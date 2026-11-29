@@ -21,7 +21,6 @@ import { IndexWebpageToolExecutor } from './src/index-webpage-executor.ts';
 import { doSearch, hasValidKeys, loadToolConfig, toolConfigFromEnv } from '../mcp/api.ts';
 import { createWebSearchToolRegistry } from '../mcp/api.ts';
 import type { SearchInput, SearchResult, ToolConfig } from '../mcp/api.ts';
-import { ensurePublicSettingKey, ensurePublicSettingPrefix, errorMessage, namespaceConfig, securityStatus } from './src/settings.ts';
 import { networkProbe } from './src/network-probe.ts';
 import { BrowserRuntimeService, type BrowserPlatform } from './src/browser-service.ts';
 import { BrowserDatabase } from './src/database.ts';
@@ -47,10 +46,8 @@ export default definePlugin({
   meta: {
     id: 'dstu.browser', lane: 'L19-mcp-browser',
     provides: ['webSearch', 'llmWebSearchFallback', 'browser', 'browserToolPolicy', 'webpageToolPolicy'],
-    commands: ['save_setting', 'get_setting', 'delete_setting', 'get_settings_by_prefix', 'delete_settings_by_prefix',
-      'get_security_status', 'detect_tool_conflicts', 'get_tools_namespace_config',
+    commands: [
       'get_cn_whitelist_config', 'get_provider_strategies_config', 'save_provider_strategies_config',
-      'get_feature_flags', 'update_feature_flag', 'is_feature_enabled',
       'test_search_engine', 'test_web_search_connectivity', 'test_all_search_engines', 'network_probe',
       'browser_open_session', 'browser_promote_to_interactive', 'browser_navigate', 'browser_back', 'browser_forward', 'browser_reload',
       'browser_get_state', 'browser_close', 'browser_focus', 'browser_release_surface_focus',
@@ -443,45 +440,9 @@ export default definePlugin({
         return browserService.getHostFacts(sessionId ?? null);
       } catch (error) { return browserFail(error); }
     });
-    ctx.commands.register<{ key: string; value: string }>('save_setting', async ({ key, value }) => {
-      ensurePublicSettingKey(key);
-      try { await ctx.settings.saveSecret(key, value); }
-      catch (e) { throw new CommandError(AppError.database(`保存设置失败: ${errorMessage(e)}`)); }
-      if (key === 'desktop.workbenchBrowserNetworkMode') ctx.get('browser')?.syncNetworkModeValue(value);
-      return true;
-    });
-    ctx.commands.register<{ key: string }>('get_setting', async ({ key }) => {
-      ensurePublicSettingKey(key);
-      try { return await ctx.settings.getSecret(key); }
-      catch (e) { throw new CommandError(AppError.database(`读取设置失败: ${errorMessage(e)}`)); }
-    });
-    ctx.commands.register<{ key: string }>('delete_setting', async ({ key }) => {
-      ensurePublicSettingKey(key);
-      try { return await ctx.settings.deleteSecret(key); }
-      catch (e) { throw new CommandError(AppError.database(`删除设置失败: ${errorMessage(e)}`)); }
-    });
-    ctx.commands.register<{ prefix: string }>('get_settings_by_prefix', ({ prefix }) => {
-      ensurePublicSettingPrefix(prefix);
-      try { return ctx.settings.listByPrefix(prefix).map(row => [row.key, row.value, row.updatedAt]); }
-      catch (e) { throw new CommandError(AppError.database(`按前缀查询设置失败: ${errorMessage(e)}`)); }
-    });
-    ctx.commands.register<{ prefix: string }>('delete_settings_by_prefix', ({ prefix }) => {
-      ensurePublicSettingPrefix(prefix);
-      try { return ctx.settings.deleteByPrefix(prefix); }
-      catch (e) { throw new CommandError(AppError.database(`按前缀批量删除设置失败: ${errorMessage(e)}`)); }
-    });
-    ctx.commands.register('get_security_status', () => securityStatus());
-    // Rust explicitly disables backend conflict detection; frontend SDK owns namespacing.
-    ctx.commands.register('detect_tool_conflicts', () => []);
-    ctx.commands.register('get_tools_namespace_config', () => namespaceConfig(ctx.settings));
-
     registerSearchSettings(ctx, () => {
       ctx.log?.logger?.('deep_student::cmd::web_search')?.info?.('Provider策略配置已保存');
     });
-
-    ctx.commands.register('get_feature_flags', flagCommands.getFeatureFlags);
-    ctx.commands.register('update_feature_flag', flagCommands.updateFeatureFlag);
-    ctx.commands.register('is_feature_enabled', flagCommands.isFeatureEnabled);
 
     ctx.commands.register<{ engine: string }>('test_search_engine', async ({ engine }) => {
       return await testSearchEngine(engine);

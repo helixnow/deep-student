@@ -1806,3 +1806,29 @@ it('undoLastReviewForSession unburies review-buried siblings while preserving ma
   expect(service.getCardState(stateB)!.buriedUntilMs).toBeNull();
   expect(service.getCardState(stateC)!.buriedUntilMs).not.toBeNull();
 });
+
+it('Bug 5b: intraday learning cards within learnAheadMinutes stay in getStats().due and getDue()', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'doc-learn-ahead', 'task-learn-ahead', 'card-learn-ahead');
+  service.updateSchedulerConfig({ learnAheadMinutes: 20, learningSteps: [1, 10] });
+  const stateId = service.enqueueCards(['card-learn-ahead']).states[0]!.id;
+
+  // Rate New card as Good -> enters Learning state with 10m step (inside 20m learnAheadMinutes).
+  const rated = service.rate(stateId, 3, 1200, null);
+  expect(rated.cardState.state).toBe(1);
+  expect(rated.dueMs).toBeGreaterThan(Date.now());
+
+  const statsWithAhead = service.getStats();
+  expect(statsWithAhead.dueLearning).toBe(1);
+  expect(statsWithAhead.due).toBe(1);
+  expect(statsWithAhead.learningWaiting).toBe(0);
+  expect(service.getDue(20).map((c) => c.id)).toEqual([stateId]);
+
+  // When learnAheadMinutes is disabled (0), the future 10m learning card is waiting, not due.
+  service.updateSchedulerConfig({ learnAheadMinutes: 0 });
+  const statsNoAhead = service.getStats();
+  expect(statsNoAhead.dueLearning).toBe(0);
+  expect(statsNoAhead.due).toBe(0);
+  expect(statsNoAhead.learningWaiting).toBe(1);
+  expect(service.getDue(20)).toEqual([]);
+});

@@ -13,6 +13,7 @@ import {
 } from './learner-profile.ts';
 import { errorText } from './memory-utils.ts';
 import type { LearnerProfileApplyOutcome, ProfileUpdateOptions } from './profile-store.ts';
+import { parsePersistedMs } from './semantic-dedup.ts';
 
 export interface PromotionReport {
   logs_scanned: number;
@@ -33,28 +34,52 @@ export interface PromotionPassHost {
   nowMs(): number;
 }
 
-/** Rust keeps `LAST_PROMOTION_MS` separate from the evolution-cycle timer. */
+export const LAST_PROMOTION_MS_KEY = 'last_promotion_ms';
+
+/** Rust keeps `LAST_PROMOTION_MS` separate from the evolution-cycle timer, persisted in `memory_config`. */
 export class PromotionThrottle {
   lastPromotionMs = 0;
+  hydrated = false;
+}
+
+function readPersistedPromotionMs(host: PromotionPassHost): number {
+  try {
+    return parsePersistedMs(host.getConfig?.(LAST_PROMOTION_MS_KEY));
+  } catch {
+    return 0;
+  }
+}
+
+function writePersistedPromotionMs(host: PromotionPassHost, ms: number): void {
+  try {
+    host.setConfig?.(LAST_PROMOTION_MS_KEY, String(Math.trunc(ms)));
+  } catch (error) {
+    host.log.debug(`[Evolution] Failed to persist ${LAST_PROMOTION_MS_KEY} (in-memory throttle active): ${errorText(error)}`);
+  }
 }
 
 /** Rust `run_promotion_throttled`: a failed pass rolls the timer back so the next write retries. */
 export async function runPromotionThrottled(host: PromotionPassHost, intervalMs: number,
   throttle: PromotionThrottle): Promise<PromotionReport | null> {
   const nowMs = host.nowMs();
+  if (!throttle.hydrated && throttle.lastPromotionMs === 0) {
+    throttle.lastPromotionMs = readPersistedPromotionMs(host);
+    throttle.hydrated = true;
+  }
   const last = throttle.lastPromotionMs;
-  if (nowMs - last < intervalMs) return null;
+  if (nowMs >= last && nowMs - last < intervalMs) return null;
   throttle.lastPromotionMs = nowMs;
 
   try {
     const report = await runPromotionPass(host);
+    writePersistedPromotionMs(host, nowMs);
     if (report.applied) {
       host.log.info(`[Evolution] Promotion pass applied: logs=${report.logs_scanned}, `
         + `new_version=${report.new_version === null ? 'None' : `Some(${report.new_version})`}`);
     }
     return report;
   } catch (error) {
-    throttle.lastPromotionMs = last;
+    if (throttle.lastPromotionMs === nowMs) throttle.lastPromotionMs = last;
     host.log.warn(`[Evolution] Promotion pass failed (non-fatal): ${errorText(error)}`);
     return null;
   }

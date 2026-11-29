@@ -213,7 +213,7 @@ export class VfsFullSearchService {
       ? await this.backend.searchMultimodal(request)
       : await this.backend.search(request);
     const best = response.result.hits[0]?.rrfScore ?? 0;
-    return response.result.hits.map((fused) => {
+    const scored = response.result.hits.map((fused, originalIndex) => {
       let score = normalizeCompatibilityRrfScore(fused.rrfScore, best);
       // Calibrate pure-vector weak hits (zero FTS lexical match & moderate/low cosine similarity) so
       // out-of-domain negative queries do not saturate to score 1.0 under relative RRF normalization.
@@ -231,17 +231,23 @@ export class VfsFullSearchService {
         score = score * ramp * 0.42;
       }
       return {
-        embeddingId: fused.hit.embeddingId,
-        resourceId: fused.hit.identity.resourceId,
-        chunkIndex: fused.hit.identity.chunkIndex,
-        chunkText: fused.hit.text,
-        score,
-        resourceTitle: fused.hit.title,
-        resourceType: fused.hit.resourceType,
-        pageIndex: fused.hit.identity.pageIndex,
-        sourceId: fused.hit.sourceId,
+        originalIndex,
+        result: {
+          embeddingId: fused.hit.embeddingId,
+          resourceId: fused.hit.identity.resourceId,
+          chunkIndex: fused.hit.identity.chunkIndex,
+          chunkText: fused.hit.text,
+          score,
+          resourceTitle: fused.hit.title,
+          resourceType: fused.hit.resourceType,
+          pageIndex: fused.hit.identity.pageIndex,
+          sourceId: fused.hit.sourceId,
+        },
       };
     });
+    // Re-sort strictly descending by calibrated score after weak-vector attenuation.
+    scored.sort((left, right) => (right.result.score - left.result.score) || (left.originalIndex - right.originalIndex));
+    return scored.map((entry) => entry.result);
   }
 
   async searchCrossDimension(

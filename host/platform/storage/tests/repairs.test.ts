@@ -662,3 +662,51 @@ describe('chat_v2 / llm_usage pre-repair', () => {
     expect(recorded(conn, 20260824)).toBe(true);
   });
 });
+
+describe('__sync_conflicts legacy upgrade pre-repair', () => {
+  it('adds missing data_hash and deduplicates unresolved rows before VFS & mistakes unique index migration', () => {
+    for (const [id, sqlFile, version] of [
+      ['vfs', 'vfs/V20261129__sync_conflicts.sql', 20261129],
+      ['mistakes', 'mistakes/V20261130__sync_conflicts.sql', 20261130],
+    ] as const) {
+      const conn = tempDb(`legacy-conflicts-${id}.db`);
+      conn.exec(`
+        CREATE TABLE __sync_conflicts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          table_name TEXT NOT NULL,
+          record_id TEXT NOT NULL,
+          side TEXT NOT NULL,
+          data_json TEXT NOT NULL,
+          winning_device_id TEXT,
+          losing_device_id TEXT,
+          detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+          resolved_at TEXT,
+          resolution TEXT
+        );
+        INSERT INTO __sync_conflicts (table_name, record_id, side, data_json, resolved_at, resolution) VALUES
+          ('notes', 'n1', 'local', '{"v":1}', NULL, NULL),
+          ('notes', 'n1', 'local', '{"v":2}', NULL, NULL),
+          ('notes', 'n1', 'local', '{"v":0}', '2026-01-01T00:00:00Z', 'keep_local'),
+          ('notes', 'n1', 'cloud', '{"v":3}', NULL, NULL);
+      `);
+      const ctx = ctxFor(conn, id);
+      preRepairSchema(ctx);
+      expect(ctx.h.columnExists('__sync_conflicts', 'data_hash')).toBe(true);
+      // Applying the formal migration SQL must succeed without unique index collision.
+      conn.exec(readSql(sqlFile));
+      const spec = ctx.set.get(version)!;
+      MigrationVerifier.verify(conn, spec);
+
+      const unresolved = conn.all<{ id: number; side: string; data_json: string }>(
+        'SELECT id, side, data_json FROM __sync_conflicts WHERE resolved_at IS NULL ORDER BY id ASC',
+      );
+      expect(unresolved).toEqual([
+        { id: 2, side: 'local', data_json: '{"v":2}' },
+        { id: 4, side: 'cloud', data_json: '{"v":3}' },
+      ]);
+      expect(
+        conn.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NOT NULL'),
+      ).toBe(1);
+    }
+  });
+});

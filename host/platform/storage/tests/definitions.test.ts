@@ -78,10 +78,11 @@ describe('migration/vfs.rs', () => {
     expect(m.expectedTables.length).toBe(25);
     expect(m.expectedQueries.length).toBe(2);
   });
-  it('registers the mastery_states lifecycle columns as the VFS schema head', () => {
-    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261125);
+  it('registers mastery_states lifecycle columns and sync_conflicts as the VFS schema head', () => {
+    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261129);
     expect(vfs.V20260912_QBANK_GENERATION_TASKS.expectedTables).toEqual(['qbank_generation_tasks']);
-    expect(vfs.VFS_MIGRATIONS[vfs.VFS_MIGRATIONS.length - 1]!.name).toBe('mastery_states_lifecycle');
+    expect(vfs.VFS_MIGRATIONS[vfs.VFS_MIGRATIONS.length - 1]!.name).toBe('sync_conflicts');
+    expect(vfs.V20261129_SYNC_CONFLICTS.expectedTables).toEqual(['__sync_conflicts']);
     expect(vfs.V20261125_MASTERY_STATES_LIFECYCLE.expectedColumns).toEqual([
       ['mastery_states', 'subject'],
       ['mastery_states', 'error_tag'],
@@ -382,7 +383,9 @@ describe('migration/mistakes.rs', () => {
     check(20260724, 'anki_dedup_index_exclude_deleted', true);
     expect(check(20260824, 'normalize_anki_card_optional_json', true).sql).toContain('WHERE extra_fields_json IS NULL');
     expect(hasColumn(check(20261005, 'fsrs_learning_step', true), 'fsrs_card_states', 'learning_step')).toBe(true);
-    expect(set.latestVersion()).toBe(20261005);
+    expect(check(20261129, 'fsrs7_log_memory', true).expectedTables).toEqual(['fsrs7_log_memory']);
+    expect(check(20261130, 'sync_conflicts', true).expectedTables).toEqual(['__sync_conflicts']);
+    expect(set.latestVersion()).toBe(20261130);
   });
 });
 

@@ -321,7 +321,7 @@ function invalidateFolderSubtree(conn: SqlExecutor, folderId: string, log?: Fold
   if (folderIds.length === 0) return;
   executeUpdateInBatches(conn, folderIds, 'UPDATE folder_items SET cached_path = NULL WHERE folder_id IN ({})');
   try {
-    invalidateByFoldersBatchWithConn(conn, folderIds);
+    vfsRepositories().pathCache.invalidateByFoldersBatch(conn, folderIds);
   } catch (error) {
     log?.warn(
       '[VFS::FolderRepo] Failed to invalidate path_cache for %s folders: %s',
@@ -795,59 +795,7 @@ export function getBreadcrumbsWithConn(conn: SqlExecutor, folderId: string): Bre
   return rows.map(row => ({ id: row.id, name: row.title }));
 }
 
-// -------------------------------------------------------------------------- path cache
-
-function ensurePathCacheTable(conn: SqlExecutor): void {
-  conn.exec(`CREATE TABLE IF NOT EXISTS path_cache (
-    item_type TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    full_path TEXT NOT NULL,
-    folder_path TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (item_type, item_id)
-  )`);
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_path_cache_path ON path_cache(full_path)');
-  conn.exec('CREATE INDEX IF NOT EXISTS idx_path_cache_folder ON path_cache(folder_path)');
-}
-
-function invalidateByFoldersBatchWithConn(conn: SqlExecutor, folderIds: string[]): number {
-  if (folderIds.length === 0) return 0;
-  ensurePathCacheTable(conn);
-  let deleted = 0;
-  for (let offset = 0; offset < folderIds.length; offset += MAX_BATCH_SIZE) {
-    const chunk = folderIds.slice(offset, offset + MAX_BATCH_SIZE);
-    const placeholders = chunk.map((_, index) => `?${index + 1}`).join(', ');
-    deleted += conn.run(
-      `DELETE FROM path_cache WHERE item_type = 'folder' AND item_id IN (${placeholders})`,
-      chunk,
-    ).changes;
-  }
-  for (let offset = 0; offset < folderIds.length; offset += MAX_BATCH_SIZE) {
-    const chunk = folderIds.slice(offset, offset + MAX_BATCH_SIZE);
-    const placeholders = chunk.map((_, index) => `?${index + 1}`).join(', ');
-    const items = conn.all<{ item_type: string; item_id: string }>(
-      `SELECT item_type, item_id FROM folder_items WHERE folder_id IN (${placeholders})`,
-      chunk,
-    );
-    const byType = new Map<string, string[]>();
-    for (const item of items) {
-      const list = byType.get(item.item_type) ?? [];
-      list.push(item.item_id);
-      byType.set(item.item_type, list);
-    }
-    for (const [itemType, itemIds] of byType) {
-      for (let index = 0; index < itemIds.length; index += MAX_BATCH_SIZE) {
-        const ids = itemIds.slice(index, index + MAX_BATCH_SIZE);
-        const idPlaceholders = ids.map((_, position) => `?${position + 2}`).join(', ');
-        deleted += conn.run(
-          `DELETE FROM path_cache WHERE item_type = ?1 AND item_id IN (${idPlaceholders})`,
-          [itemType, ...ids],
-        ).changes;
-      }
-    }
-  }
-  return deleted;
-}
+// path_cache invalidation is owned exclusively by `vfs-repos/repository/path-cache.ts` (`PathCacheRepo`).
 
 // -------------------------------------------------------------------------- soft delete cascade
 

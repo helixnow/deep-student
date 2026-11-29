@@ -58,6 +58,7 @@ describe('qbank_grading/pipeline.rs stream transport', () => {
     expect(body.stream).toBe(true);
     expect(body.temperature).toBe(0.3);
     expect(body.max_tokens).toBe(64000);
+    expect(body.cache_retention).toBe('none');
     const messages = body.messages as Array<{ role: string; content: unknown }>;
     expect(messages[0]!.role).toBe('system');
     const parts = messages[1]!.content as Array<Record<string, unknown>>;

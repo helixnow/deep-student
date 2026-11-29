@@ -53,21 +53,45 @@ it('RF-W07-llm-usage-session-caller-id: fresh database: session summary aggregat
   const db = h.ctx.storage.database('llm_usage');
   expect(columns(h)).toContain('session_id');
   expect(columns(h)).not.toContain('caller_id');
-  insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 100, 20).withCallerId('sess_a').withEstimatedCost(0.25).build());
-  insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 30, 5).withCallerId('sess_a').withEstimatedCost(0.5).build());
+  insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 100, 20).withCallerId('sess_a').withCachedTokens(60).withCacheWriteTokens(25).withEstimatedCost(0.25).build());
+  insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 30, 5).withCallerId('sess_a').withCachedTokens(15).withEstimatedCost(0.5).build());
   insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 999, 999).withCallerId('sess_b').build());
   insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 7, 7).build());
 
   expect(await h.invoke('llm_usage_session_summary', { sessionId: 'sess_a' })).toEqual({
-    sessionId: 'sess_a', requestCount: 2, promptTokens: 130, completionTokens: 25, totalTokens: 155, estimatedCostUsd: 0.75,
+    sessionId: 'sess_a', requestCount: 2, promptTokens: 130, completionTokens: 25, totalTokens: 155,
+    cachedTokens: 75, cacheWriteTokens: 25, estimatedCostUsd: 0.75,
   });
   // SUM(cost_estimate) over only NULL costs is NULL → estimated_cost_usd: None is omitted.
   expect(await h.invoke('llm_usage_session_summary', { sessionId: 'sess_b' })).toEqual({
     sessionId: 'sess_b', requestCount: 1, promptTokens: 999, completionTokens: 999, totalTokens: 1998,
+    cachedTokens: 0, cacheWriteTokens: 0,
   });
   expect(await h.invoke('llm_usage_session_summary', { sessionId: 'missing' })).toEqual({
     sessionId: 'missing', requestCount: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+    cachedTokens: 0, cacheWriteTokens: 0,
   });
+
+  // Verify the other F3-storage IPC commands expose newly contracted cache telemetry fields and pass contract validation.
+  const summary = await h.invoke('llm_usage_summary', {}) as Record<string, unknown>;
+  expect(summary).toMatchObject({ totalCachedTokens: 75, totalCacheWriteTokens: 25 });
+  expect('cacheHitRate' in summary).toBe(false);
+
+  const byModel = await h.invoke('llm_usage_by_model', { startDate: '2020-01-01', endDate: '2099-12-31' }) as Record<string, unknown>[];
+  expect(byModel[0]).toMatchObject({ modelId: 'gpt-4o', cachedTokens: 75, cacheWriteTokens: 25 });
+  expect('cacheHitRate' in byModel[0]!).toBe(false);
+
+  const byCaller = await h.invoke('llm_usage_by_caller', { startDate: '2020-01-01', endDate: '2099-12-31' }) as Record<string, unknown>[];
+  expect(byCaller[0]).toMatchObject({ callerType: 'chat_v2', promptTokens: 1136, cachedTokens: 75, cacheWriteTokens: 25 });
+  expect('cacheHitRate' in byCaller[0]!).toBe(false);
+  expect('completionTokens' in byCaller[0]!).toBe(false);
+
+  const trends = await h.invoke('llm_usage_get_trends', { days: 7, granularity: 'day' }) as Record<string, unknown>[];
+  expect(trends[0]).toMatchObject({ cachedTokens: 75, cacheWriteTokens: 25 });
+  expect('cacheHitRate' in trends[0]!).toBe(false);
+
+  const daily = await h.invoke('llm_usage_daily', { startDate: '2020-01-01', endDate: '2099-12-31' }) as Record<string, unknown>[];
+  expect(daily[0]).toMatchObject({ totalCachedTokens: 75 });
 });
 
 it('historical V20260130 database upgraded at startup keeps session rows queryable by session summary', async () => {
@@ -95,6 +119,7 @@ it('historical V20260130 database upgraded at startup keeps session rows queryab
   insertUsage(db, newUsageRecord(CallerType.ChatV2, 'gpt-4o', 5, 5).withCallerId('sess_old').withEstimatedCost(0.5).build());
 
   expect(await h.invoke('llm_usage_session_summary', { sessionId: 'sess_old' })).toEqual({
-    sessionId: 'sess_old', requestCount: 3, promptTokens: 105, completionTokens: 30, totalTokens: 135, estimatedCostUsd: 2,
+    sessionId: 'sess_old', requestCount: 3, promptTokens: 105, completionTokens: 30, totalTokens: 135,
+    cachedTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 2,
   });
 });

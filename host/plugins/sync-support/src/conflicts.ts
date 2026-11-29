@@ -35,12 +35,9 @@ import type { Json } from './json.ts';
 import { compareLwwTimestamps, lwwDevicePair, timestampValueToLwwString } from './lww.ts';
 import { getRecordData } from '../repository/records.ts';
 import {
-  ADD_CONFLICT_DATA_HASH,
-  CREATE_CONFLICT_DEDUP_INDEX,
-  CREATE_CONFLICT_TABLE,
+  ensureConflictSchema,
   hasUnsyncedChange,
   insertConflictRecord,
-  selectConflictDataHashColumn,
 } from '../repository/conflicts.ts';
 
 const REASON_POLICY_OVERRIDE = 'policy_override';
@@ -97,32 +94,12 @@ export function computeDataHash(data: JsonValue): string {
   return sha256Hex(text).slice(0, 32);
 }
 
-/** `ensure_conflict_table`。 */
+/** `ensure_conflict_table`（委托仓储层处理正式迁移表快路径与单测空库兜底）。 */
 export function ensureConflictTable(db: SqlExecutor): void {
   try {
-    db.exec(CREATE_CONFLICT_TABLE);
+    ensureConflictSchema(db);
   } catch (error) {
     databaseError(`创建 __sync_conflicts 失败: ${errorMessage(error)}`);
-  }
-
-  let hasDataHash = false;
-  try {
-    const row = db.get(selectConflictDataHashColumn, ['data_hash']);
-    hasDataHash = row !== undefined && Number(row.count) > 0;
-  } catch {
-    hasDataHash = false;
-  }
-  if (!hasDataHash) {
-    try {
-      db.exec(ADD_CONFLICT_DATA_HASH);
-    } catch { // boundary-allow empty-catch: conflict_resolver.rs:205 的 let _ = conn.execute 无日志，忽略加列错误后继续建索引。
-    }
-  }
-
-  try {
-    db.exec(CREATE_CONFLICT_DEDUP_INDEX);
-  } catch (error) {
-    databaseError(`创建冲突表去重索引失败: ${errorMessage(error)}`);
   }
 }
 

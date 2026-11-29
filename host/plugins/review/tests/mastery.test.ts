@@ -212,7 +212,7 @@ it('restart_after_mastery_recompute_has_zero_fingerprint_drift', async () => {
   const boot1 = await new MigrationCoordinator({ appDataDir: dir, auditDbPath: null, log }).runAll();
   expect(boot1.error, logs.join('\n')).toBeNull();
   expect(boot1.success).toBe(true);
-  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261125);
+  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261129);
 
   // Simulate user activity: flashcard / qbank mastery event + recomputeStateWithConn touching all lifecycle columns.
   const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
@@ -279,7 +279,7 @@ it('upgrade_from_legacy_runtime_ddl_v20261116_heals_cleanly_across_restart', asy
   const boot1 = await new MigrationCoordinator({ appDataDir: dir, auditDbPath: null }).runAll();
   expect(boot1.error).toBeNull();
   expect(boot1.success).toBe(true);
-  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261125);
+  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261129);
 
   // Subsequent mastery recompute + restart must pass with zero drift.
   const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });

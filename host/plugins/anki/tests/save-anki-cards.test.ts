@@ -331,4 +331,124 @@ describe('src/cmd/anki_connect.rs::save_anki_cards_semantics_tests', () => {
     );
     expect(fieldDeckName).toBe('Chemistry');
   });
+
+  it('Bug 1 & Bug 5e: manual Cloze save stores Text/Extra without stale Front/Back mirrors and marks manual origin', async () => {
+    const request: SaveAnkiCardsRequest = {
+      document_id: null,
+      business_session_id: null,
+      message_stable_id: null,
+      block_id: null,
+      template_id: null,
+      cards: [{
+        id: null,
+        front: '细胞能量货币是 {{c1::ATP}}',
+        back: '三磷酸腺苷',
+        text: '细胞能量货币是 {{c1::ATP}}',
+        tags: ['bio'],
+        images: [],
+        fields: { Text: '细胞能量货币是 {{c1::ATP}}', Extra: '三磷酸腺苷' },
+        template_id: null,
+      }],
+      options: {
+        deck_name: 'Biology',
+        note_type: 'Cloze',
+        enable_images: false,
+        max_cards_per_mistake: 1,
+      },
+    };
+    const response = await save(request);
+    expect(response.savedIds).toHaveLength(1);
+    const savedId = response.savedIds[0]!;
+    const row = db.one<{ extra_fields_json: string; content_segment: string }>(
+      `SELECT ac.extra_fields_json, dt.content_segment
+       FROM anki_cards ac INNER JOIN document_tasks dt ON dt.id = ac.task_id
+       WHERE ac.id = ?1`,
+      [savedId],
+    );
+    const extraFields = JSON.parse(row.extra_fields_json) as Record<string, string>;
+    expect(extraFields.Text).toBe('细胞能量货币是 {{c1::ATP}}');
+    expect(extraFields.Extra).toBe('三磷酸腺苷');
+    expect(extraFields.Front).toBeUndefined();
+    expect(extraFields.Back).toBeUndefined();
+    expect(extraFields._source_origin).toBe('manual');
+    expect(row.content_segment).toBe('manual_card');
+  });
+
+  it('Bug 3: multi-ordinal Cloze splits into distinct sibling cards with AnkiCardOrd and shared _note_key', async () => {
+    const rawCloze = '{{c1::ATP}} 是 {{c2::线粒体}} 的能量货币';
+    const response = await save({
+      document_id: 'doc-cloze-split',
+      business_session_id: null,
+      message_stable_id: null,
+      block_id: null,
+      template_id: null,
+      cards: [{
+        id: null,
+        front: rawCloze,
+        back: '细胞代谢',
+        text: rawCloze,
+        tags: ['bio'],
+        images: [],
+        fields: { Text: rawCloze, Extra: '细胞代谢' },
+        template_id: null,
+      }],
+      options: {
+        deck_name: 'Biology',
+        note_type: 'Cloze',
+        enable_images: false,
+        max_cards_per_mistake: 1,
+      },
+    });
+    expect(response.savedIds).toHaveLength(2);
+    const rows = db.all<{ id: string; front: string; text: string; extra_fields_json: string }>(
+      `SELECT id, front, text, extra_fields_json FROM anki_cards WHERE source_id = 'doc-cloze-split' ORDER BY extra_fields_json ASC`,
+    );
+    expect(rows).toHaveLength(2);
+    const parsed = rows.map((r) => ({
+      ...r,
+      extra: JSON.parse(r.extra_fields_json) as Record<string, string>,
+    })).sort((a, b) => Number(a.extra.AnkiCardOrd) - Number(b.extra.AnkiCardOrd));
+
+    expect(parsed[0]!.extra.AnkiCardOrd).toBe('0');
+    expect(parsed[0]!.extra.Text).toBe(rawCloze);
+    expect(parsed[0]!.front).toBe('{{c1::ATP}} 是 线粒体 的能量货币');
+    expect(parsed[1]!.extra.AnkiCardOrd).toBe('1');
+    expect(parsed[1]!.extra.Text).toBe(rawCloze);
+    expect(parsed[1]!.front).toBe('ATP 是 {{c2::线粒体}} 的能量货币');
+    expect(parsed[0]!.extra._note_key).toBeTruthy();
+    expect(parsed[0]!.extra._note_key).toBe(parsed[1]!.extra._note_key);
+
+    // Pre-split payloads carrying explicit AnkiCardOrd must not be double-split.
+    const preSplit = await save({
+      document_id: 'doc-cloze-presplit',
+      business_session_id: null,
+      message_stable_id: null,
+      block_id: null,
+      template_id: null,
+      cards: [
+        {
+          id: null,
+          front: '{{c1::ATP}} 是 线粒体 的能量货币',
+          back: '细胞代谢',
+          text: '{{c1::ATP}} 是 线粒体 的能量货币',
+          tags: [],
+          images: [],
+          fields: { Text: rawCloze, Extra: '细胞代谢', AnkiCardOrd: '0', _note_key: 'note-pre' },
+          template_id: null,
+        },
+        {
+          id: null,
+          front: 'ATP 是 {{c2::线粒体}} 的能量货币',
+          back: '细胞代谢',
+          text: 'ATP 是 {{c2::线粒体}} 的能量货币',
+          tags: [],
+          images: [],
+          fields: { Text: rawCloze, Extra: '细胞代谢', AnkiCardOrd: '1', _note_key: 'note-pre' },
+          template_id: null,
+        },
+      ],
+      options: null,
+    });
+    expect(preSplit.savedIds).toHaveLength(2);
+  });
 });

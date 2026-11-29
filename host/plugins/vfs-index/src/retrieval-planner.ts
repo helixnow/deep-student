@@ -145,8 +145,11 @@ export function planDerivedTextRoutes(snapshot: CapabilitySnapshot, profiles: re
   normalizeRouteFamilyWeights(routes);
   return routes;
 }
+function normalizePageIndex(pageIndex: number | null | undefined): number | null {
+  return typeof pageIndex === 'number' && Number.isInteger(pageIndex) ? pageIndex : null;
+}
 export function identityKey(identity: RetrievalIdentity): string {
-  return JSON.stringify([identity.resourceId, identity.chunkIndex, identity.pageIndex]);
+  return JSON.stringify([identity.resourceId, identity.chunkIndex, normalizePageIndex(identity.pageIndex)]);
 }
 function richer(left: RetrievalHit, right: RetrievalHit): boolean {
   const image = (h: RetrievalHit) => Number(!!h.blobHash?.length || !!h.imageUrl?.length);
@@ -154,23 +157,79 @@ function richer(left: RetrievalHit, right: RetrievalHit): boolean {
 }
 export function fuseRouteResultsPooled(results: readonly (RetrievalRouteResult | RetrievalRouteFailure)[]): FusedRetrievalResult {
   const fused = new Map<string, FusedRetrievalHit>();
+  const byEmbeddingId = new Map<string, string>();
+  const byResourceChunk = new Map<string, string[]>();
   const failures: RetrievalRouteFailure[] = [];
   for (const result of results) {
     if (!('route' in result)) { failures.push(result); continue; }
     const route = result.route;
     const weight = Number.isFinite(route.weight) && route.weight > 0 ? route.weight : 1;
-    result.hits.forEach((hit, offset) => {
+    result.hits.forEach((rawHit, offset) => {
+      const normalizedPage = normalizePageIndex(rawHit.identity.pageIndex);
+      const hit: RetrievalHit = normalizedPage === rawHit.identity.pageIndex
+        ? rawHit
+        : { ...rawHit, identity: { ...rawHit.identity, pageIndex: normalizedPage } };
       const rawRank = offset + 1, contribution = weight / (60 + rawRank);
       const provenance = { routeId: route.routeId, routeKind: route.kind, profileId: route.profileId,
         dimension: route.dimension, modality: route.modality, rawRank, rawScore: hit.rawScore,
         routeWeight: weight, rrfContribution: contribution,
         ...(route.queryDerivation != null ? { queryDerivation: structuredClone(route.queryDerivation) } : {}) };
-      const key = identityKey(hit.identity), current = fused.get(key);
-      if (current) {
+      const exactKey = identityKey(hit.identity);
+      const embeddingKey = hit.embeddingId && !hit.embeddingId.startsWith('unit:') ? hit.embeddingId : null;
+      const resourceChunkKey = `${hit.identity.resourceId}\0${hit.identity.chunkIndex}`;
+
+      let resolvedKey = fused.has(exactKey) ? exactKey : undefined;
+      if (resolvedKey === undefined && embeddingKey !== null) {
+        resolvedKey = byEmbeddingId.get(embeddingKey);
+      }
+      if (resolvedKey === undefined) {
+        const candidates = byResourceChunk.get(resourceChunkKey);
+        if (candidates) {
+          for (const candidateKey of candidates) {
+            const candidate = fused.get(candidateKey);
+            if (!candidate) continue;
+            const existingPage = normalizePageIndex(candidate.hit.identity.pageIndex);
+            // Merge identical (resourceId, chunkIndex) hits when:
+            // 1) pageIndex matches (including after a prior route updated pageIndex via richer()), or
+            // 2) one side is null (unpaged vector chunk) and the other is 0 (FTS primary unit).
+            if (
+              existingPage === normalizedPage ||
+              (existingPage === null && normalizedPage === 0) ||
+              (existingPage === 0 && normalizedPage === null)
+            ) {
+              resolvedKey = candidateKey;
+              break;
+            }
+          }
+        }
+      }
+
+      const current = resolvedKey !== undefined ? fused.get(resolvedKey) : undefined;
+      if (current && resolvedKey !== undefined) {
         current.rrfScore += contribution;
         current.provenance.push(provenance);
-        if (richer(hit, current.hit)) current.hit = structuredClone(hit);
-      } else fused.set(key, { hit: structuredClone(hit), rrfScore: contribution, provenance: [provenance] });
+        const existingPage = normalizePageIndex(current.hit.identity.pageIndex);
+        if (richer(hit, current.hit)) {
+          current.hit = structuredClone(hit);
+        }
+        // Preserve non-zero explicit pageIndex if either route carried one (e.g. PDF segment vs primary unit).
+        if ((current.hit.identity.pageIndex === null || current.hit.identity.pageIndex === 0) && existingPage !== null && existingPage > 0) {
+          current.hit.identity.pageIndex = existingPage;
+        } else if ((current.hit.identity.pageIndex === null || current.hit.identity.pageIndex === 0) && normalizedPage !== null && normalizedPage > 0) {
+          current.hit.identity.pageIndex = normalizedPage;
+        }
+        if (embeddingKey !== null && !byEmbeddingId.has(embeddingKey)) {
+          byEmbeddingId.set(embeddingKey, resolvedKey);
+        }
+      } else {
+        fused.set(exactKey, { hit: structuredClone(hit), rrfScore: contribution, provenance: [provenance] });
+        if (embeddingKey !== null) {
+          byEmbeddingId.set(embeddingKey, exactKey);
+        }
+        const existingList = byResourceChunk.get(resourceChunkKey);
+        if (existingList) existingList.push(exactKey);
+        else byResourceChunk.set(resourceChunkKey, [exactKey]);
+      }
     });
   }
   const hits = [...fused.values()];

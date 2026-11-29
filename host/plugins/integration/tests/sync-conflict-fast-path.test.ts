@@ -254,13 +254,13 @@ function tracingStorage(trace: Trace[], behaviors: Array<TransactionOptions | un
 }
 
 it('p2_3_resolve_fast_path_business_row_recheck_now_in_transaction_source_lock', async () => {
-  // Rust 原测试是 commands_sync.rs 的源码结构锁；TS 对应生产实现 conflict-commands.ts 的同一结构。
-  const source = readFileSync(new URL('../../sync/src/conflict-commands.ts', import.meta.url), 'utf8');
+  // Rust 原测试是 commands_sync.rs 的源码结构锁；TS 对应生产实现 sync/conflict-coordinator.ts 的同一结构。
+  const source = readFileSync(new URL('../../sync/src/sync/conflict-coordinator.ts', import.meta.url), 'utf8');
 
   const snapshotRead = source.indexOf('currentLocalSnapshot = getRecordData(');
   const fastPathStart = source.indexOf('if (desiredState(currentLocalSnapshot)) {');
   const helperStart = source.indexOf('function markResolvedWithoutWrite(');
-  const helperEnd = source.indexOf('function jsonEquals(', helperStart);
+  const helperEnd = source.indexOf('export function rollbackSyncSnapshotBatch(', helperStart);
   expect(snapshotRead).toBeGreaterThanOrEqual(0);
   expect(fastPathStart).toBeGreaterThan(snapshotRead);
   expect(helperStart).toBeGreaterThan(fastPathStart);

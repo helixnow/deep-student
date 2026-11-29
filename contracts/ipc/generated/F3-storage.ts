@@ -12,7 +12,10 @@ export type CallerTypeSummary = {
   callerType: CallerType;
   displayName: string;
   requestCount: number;
+  promptTokens?: number | null;
   totalTokens: number;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
   estimatedCostUsd?: number | null;
   percentage?: number | null;
 };
@@ -47,6 +50,8 @@ export type ModelSummary = {
   totalTokens: number;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
   estimatedCostUsd?: number | null;
   percentage?: number | null;
   avgTokensPerRequest?: number | null;
@@ -58,6 +63,8 @@ export type SessionUsageSummary = {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
   estimatedCostUsd?: number | null;
 };
 /** dstu_storage::staged_upload::StagedFromPath */
@@ -151,6 +158,7 @@ export type UsageSummary = {
   totalTokens: number;
   totalReasoningTokens?: number | null;
   totalCachedTokens?: number | null;
+  totalCacheWriteTokens?: number | null;
   totalEstimatedCostUsd?: number | null;
   avgTokensPerRequest?: number | null;
   avgDurationMs?: number | null;
@@ -166,6 +174,8 @@ export type UsageTrendPoint = {
   totalTokens: number;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
   estimatedCostUsd?: number | null;
   successRate?: number | null;
 };

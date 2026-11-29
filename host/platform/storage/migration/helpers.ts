@@ -142,6 +142,42 @@ export class RepairHelpers<C extends RepairConnection = Connection> {
     }
   }
 
+  /**
+   * Ensures a pre-existing legacy `__sync_conflicts` table has `data_hash` and
+   * no duplicate unresolved `(table_name, record_id, side, data_hash)` rows
+   * before `CREATE UNIQUE INDEX idx__sync_conflicts_dedup` executes.
+   */
+  ensureSyncConflictsUpgradeSafety(dbName: string): void {
+    if (!this.tableExists('__sync_conflicts')) return;
+    if (this.addColumnIfMissing('__sync_conflicts', 'data_hash', "TEXT NOT NULL DEFAULT ''")) {
+      this.log('info', `[PreRepair] ${dbName}: added missing __sync_conflicts.data_hash column`);
+    }
+    if (this.indexExists('idx__sync_conflicts_dedup')) return;
+    const removed = db(
+      () =>
+        this.conn.run(
+          `DELETE FROM __sync_conflicts
+           WHERE resolved_at IS NULL
+             AND EXISTS (
+               SELECT 1 FROM __sync_conflicts newer
+               WHERE newer.resolved_at IS NULL
+                 AND newer.table_name = __sync_conflicts.table_name
+                 AND newer.record_id = __sync_conflicts.record_id
+                 AND newer.side = __sync_conflicts.side
+                 AND newer.data_hash = __sync_conflicts.data_hash
+                 AND newer.id > __sync_conflicts.id
+             )`,
+        ).changes,
+      (e) => `清理 ${dbName} __sync_conflicts 重复未解决冲突行失败: ${e}`,
+    );
+    if (removed > 0) {
+      this.log(
+        'info',
+        `[PreRepair] ${dbName}: deduplicated ${removed} unresolved __sync_conflicts row(s) before creating idx__sync_conflicts_dedup`,
+      );
+    }
+  }
+
   /** `conn.execute(sql, [])` 包装成 `MigrationError::Database`（可选自定义文案）。 */
   execute(sql: string, wrap?: (e: string) => string): void {
     db(() => this.conn.run(sql), wrap);

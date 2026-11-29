@@ -12,9 +12,9 @@ import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { DailyActivityDetails, LearningActivity } from '../api.ts';
 import {
   ANKI_CARDS_CREATED_SQL, CHAT_MESSAGES_SQL, CHAT_SESSIONS_SQL, ESSAYS_CREATED_SQL,
-  EXAMS_CREATED_SQL, FSRS_CARDS_REVIEWED_SQL, NOTES_EDITED_SQL, POMODOROS_COMPLETED_SQL,
-  QUESTIONS_ANSWERED_SQL, STUDY_SECONDS_SQL, TEXTBOOKS_OPENED_SQL, TODOS_COMPLETED_SQL,
-  TRANSLATIONS_CREATED_SQL, queryDateCounts,
+  EXAMS_CREATED_SQL, FSRS_CARDS_REVIEWED_SQL, NOTES_EDITED_SQL, POMODORO_STUDY_SECONDS_SQL,
+  POMODOROS_COMPLETED_SQL, QUESTIONS_ANSWERED_SQL, STUDY_SECONDS_SQL, TEXTBOOKS_OPENED_SQL,
+  TODOS_COMPLETED_SQL, TRANSLATIONS_CREATED_SQL, queryDateCounts,
 } from '../repository/heatmap.ts';
 
 export interface HeatmapHost {
@@ -116,7 +116,16 @@ export function getLearningHeatmap(host: HeatmapHost, startDate: string, endDate
 
   const studySeconds = new Map<string, number>();
   for (const [date, seconds] of queryDateCounts(host.vfs, STUDY_SECONDS_SQL, startDate, endDate)) {
-    studySeconds.set(date, seconds);
+    if (seconds > 0) {
+      studySeconds.set(date, Math.min(86_400, seconds));
+    }
+  }
+  // 合并番茄专注时长（与前端 studyTimeReconciliation 口径一致：单日取保守最大值防双算，
+  // 避免仅完成番茄专注而尚未写入 study_time_daily 时热力图时长模式显示无色 0）
+  for (const [date, seconds] of queryDateCounts(host.vfs, POMODORO_STUDY_SECONDS_SQL, startDate, endDate)) {
+    if (seconds > 0) {
+      studySeconds.set(date, Math.min(86_400, Math.max(studySeconds.get(date) ?? 0, seconds)));
+    }
   }
 
   const result: LearningActivity[] = [];

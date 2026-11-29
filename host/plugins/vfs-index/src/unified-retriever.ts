@@ -634,6 +634,21 @@ export async function executeFtsRoute(
     const title = displayTitle(resourceMetadata)
       ?? (row.sourceId === null ? null : sourceDisplayTitle(db, row.sourceId));
     const metadata = parseJsonValue(row.metadataJson);
+    const metadataRecord = asRecord(metadata);
+    const metadataPageValue = metadataRecord?.['page_index'];
+    const explicitPageIndex = typeof metadataPageValue === 'number'
+      && Number.isInteger(metadataPageValue)
+      && metadataPageValue >= -2147483648
+      && metadataPageValue <= 2147483647
+      ? metadataPageValue
+      : null;
+    // Normalize FTS pageIndex to align with Lance vector rows:
+    // - explicit metadata page_index wins
+    // - multi-unit pages (unitIndex > 0) or image-backed page units keep unitIndex
+    // - single-unit non-paged text chunks (unitIndex === 0 without explicit page/image) normalize to null
+    const pageIndex = explicitPageIndex !== null
+      ? explicitPageIndex
+      : (row.unitIndex > 0 || row.imageBlobHash !== null ? row.unitIndex : null);
     // RUST-FIX(RF-W04-blob-relative-path-escape): Rust joins the synced relative_path unchecked.
     const imageUrl = row.blobRelativePath === null
       ? null
@@ -641,7 +656,7 @@ export async function executeFtsRoute(
     const identity = {
       resourceId: row.resourceId,
       chunkIndex: row.chunkIndex,
-      pageIndex: row.unitIndex,
+      pageIndex,
       timeRange: null,
     };
     const key = identityKey(identity);
@@ -726,7 +741,13 @@ export async function lanceRowsToHits(
     const metadata = parseJsonValue(row.metadata_json);
     const metadataRecord = asRecord(metadata);
     const pageValue = metadataRecord?.['page_index'];
-    const pageIndex = row.page_index ?? (
+    const rowPageIndex = typeof row.page_index === 'number'
+      && Number.isInteger(row.page_index)
+      && row.page_index >= -2147483648
+      && row.page_index <= 2147483647
+      ? row.page_index
+      : null;
+    const pageIndex = rowPageIndex ?? (
       typeof pageValue === 'number' && Number.isInteger(pageValue)
         && pageValue >= -2147483648 && pageValue <= 2147483647
         ? pageValue

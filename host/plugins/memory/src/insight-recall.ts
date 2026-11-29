@@ -7,9 +7,14 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { expandViaRelations, recallFts, type RecallCandidate } from '../repository/insight-cards.ts';
+import type { MemoryDecisionCallOptions } from './llm-decision.ts';
 
 export interface InsightRecallModel {
-  callMemoryDecisionRawPrompt(prompt: string): Promise<{ assistant_message: string }>;
+  callMemoryDecisionRawPrompt(
+    prompt: string,
+    signal?: AbortSignal,
+    opts?: MemoryDecisionCallOptions,
+  ): Promise<{ assistant_message: string }>;
 }
 
 function errorText(error: unknown): string {
@@ -39,7 +44,7 @@ async function rewriteQuery(llm: InsightRecallModel, query: string, warn: (messa
     + '请提取其中最适合在「个人方法卡片库」中做全文检索的关键词短语'
     + `（<=20 字，只输出短语本身，不要解释）。\n\n用户输入：${query}`;
   try {
-    const out = await llm.callMemoryDecisionRawPrompt(prompt);
+    const out = await llm.callMemoryDecisionRawPrompt(prompt, undefined, { forceJson: false, disableThinking: true });
     const rewritten = trimQuotes(rustTrim(out.assistant_message));
     return Array.from(rewritten).length >= 3 && rewritten !== query ? rewritten : null;
   } catch (error) {
@@ -61,7 +66,7 @@ async function adversarialFilter(llm: InsightRecallModel, query: string, candida
     + '按行输出结论，格式：序号 KEEP 或 序号 REJECT。不要输出其他内容。';
   let answer: string;
   try {
-    answer = (await llm.callMemoryDecisionRawPrompt(prompt)).assistant_message;
+    answer = (await llm.callMemoryDecisionRawPrompt(prompt, undefined, { forceJson: false, disableThinking: true })).assistant_message;
   } catch (error) {
     warn(`[InsightRecall] 唱反调核验失败，保留全部候选: ${errorText(error)}`);
     return candidates;

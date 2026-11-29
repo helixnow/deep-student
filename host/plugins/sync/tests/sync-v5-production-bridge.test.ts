@@ -382,8 +382,7 @@ describe('Sync V5 production SQLite/Host bridge', () => {
       }
       const indices = (await storage.list('sync-v5/multi/indices/')).filter(info => info.key.includes('/delta_'));
       expect(indices).toHaveLength(1);
-      const unseal = sender as unknown as { unseal(bytes: Uint8Array): { binary: string } };
-      const index = decodeShardedIndex(Buffer.from(unseal.unseal((await storage.get(indices[0]!.key))!).binary, 'base64'));
+      const index = decodeShardedIndex(Buffer.from(sender.unseal<{ binary: string }>((await storage.get(indices[0]!.key))!).binary, 'base64'));
       expect([...index.packKeys].sort()).toEqual(packs.map(pack => pack.key).sort());
       expect(new Set(index.entries.map(entry => entry.packTableIndex)).size).toBe(packs.length);
       expect(index.entries).toHaveLength(12);
@@ -531,8 +530,7 @@ describe('Sync V5 production SQLite/Host bridge', () => {
     for (let i = 19; i < 37; i++) await a.sync.publishChangesToV5Cloud([change(String(i))]);
     for (const key of initialIndices) expect(f.storage.keys()).not.toContain(key);
     const head = f.storage.keys().find(key => key.includes('/heads/'))!;
-    const unseal = a.sync as unknown as { unseal(bytes: Uint8Array): { refs?: unknown[] } };
-    expect(unseal.unseal(f.storage.bytes(head)!).refs).toBeUndefined();
+    expect(a.sync.unseal<{ refs?: unknown[] }>(f.storage.bytes(head)!).refs).toBeUndefined();
     const c = f.device('C');
     expect((await c.sync.pullAndApplyFromV5Cloud()).applied).toBe(37);
   });

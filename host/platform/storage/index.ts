@@ -51,6 +51,11 @@ import {
   getUsageByModel,
   getUsageSummary,
   getUsageTrends,
+  toWireCallerTypeSummary,
+  toWireModelSummary,
+  toWireSessionUsageSummary,
+  toWireUsageSummary,
+  toWireUsageTrendPoint,
   UsageCollector,
   cacheDebugEnabled,
   recordLlmUsage,
@@ -61,6 +66,8 @@ import {
   setCacheDebugSource,
   type TimeGranularity,
 } from './llm-usage.ts';
+
+export { getUsageByProvider, type ProviderSummary } from './llm-usage.ts';
 
 setCacheDebugSource(() => process.env.CHAT_V2_CACHE_DEBUG === '1');
 
@@ -485,23 +492,23 @@ export default definePlugin<Pick<StorageServiceOptions, 'migrationsDir' | 'dataL
       const parsed: TimeGranularity = granularity === 'hour' || granularity === 'day' || granularity === 'week' || granularity === 'month'
         ? granularity
         : 'day';
-      try { return getUsageTrends(llmUsage(), days as number, parsed); }
+      try { return getUsageTrends(llmUsage(), days as number, parsed).map(toWireUsageTrendPoint); }
       catch (error) { throw llmUsageFailure(error); }
     });
     ctx.commands.register('llm_usage_by_model', ({ startDate, endDate }) => {
-      try { return getUsageByModel(llmUsage(), startDate as string, endDate as string); }
+      try { return getUsageByModel(llmUsage(), startDate as string, endDate as string).map(toWireModelSummary); }
       catch (error) { throw llmUsageFailure(error); }
     });
     ctx.commands.register('llm_usage_by_caller', ({ startDate, endDate }) => {
-      try { return getUsageByCaller(llmUsage(), startDate as string, endDate as string); }
+      try { return getUsageByCaller(llmUsage(), startDate as string, endDate as string).map(toWireCallerTypeSummary); }
       catch (error) { throw llmUsageFailure(error); }
     });
     ctx.commands.register('llm_usage_summary', ({ startDate, endDate }) => {
-      try { return getUsageSummary(llmUsage(), startDate as string | null | undefined, endDate as string | null | undefined); }
+      try { return toWireUsageSummary(getUsageSummary(llmUsage(), startDate as string | null | undefined, endDate as string | null | undefined)); }
       catch (error) { throw llmUsageFailure(error); }
     });
     ctx.commands.register('llm_usage_session_summary', ({ sessionId }) => {
-      try { return getSessionUsage(llmUsage(), sessionId as string); }
+      try { return toWireSessionUsageSummary(getSessionUsage(llmUsage(), sessionId as string)); }
       catch (error) { throw llmUsageFailure(error); }
     });
     ctx.commands.register('llm_usage_recent', ({ limit }) => {

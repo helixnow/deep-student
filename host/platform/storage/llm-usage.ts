@@ -12,6 +12,7 @@ export * from './llm-usage-collector.ts';
 export {
   cacheDebugEnabled,
   cacheDebugUsageLine,
+  computeCacheHitRate,
   deleteOldRecords,
   getDailySummary,
   getPriceCoverage,
@@ -23,6 +24,7 @@ export {
   getStatistics,
   getUsageByCaller,
   getUsageByModel,
+  getUsageByProvider,
   getUsageSummary,
   getUsageTrends,
   inferProvider,
@@ -32,9 +34,20 @@ export {
   LLM_USAGE_SCHEMA_VERSION,
   logCacheDebugUsage,
   setCacheDebugSource,
+  toWireCallerTypeSummary,
+  toWireModelSummary,
+  toWireSessionUsageSummary,
+  toWireUsageSummary,
+  toWireUsageTrendPoint,
+  type CallerTypeSummaryWithCache,
   type LlmUsageDatabaseStats,
+  type ModelSummaryWithCache,
   type PriceCoverageDimension,
   type PriceCoverageStat,
+  type ProviderSummary,
+  type SessionUsageSummaryWithCache,
+  type UsageSummaryWithCache,
+  type UsageTrendPointWithCache,
 } from './llm-usage-repo.ts';
 
 const LOG_TARGET = 'dstu_storage::llm_usage';

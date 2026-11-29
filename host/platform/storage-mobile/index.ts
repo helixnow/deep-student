@@ -32,6 +32,7 @@ import {
   newInjectionItem,
 } from '../storage/injection-budget.ts';
 import { isVirtualUri } from '../storage/file-names.ts';
+import { setStorageLogger } from '../storage/logging.ts';
 import {
   UsageCollector,
   cacheDebugEnabled,
@@ -48,6 +49,11 @@ import {
   recordLlmUsageCacheExtWithIdentity,
   recordLlmUsageExt,
   recordUsageRecord,
+  toWireCallerTypeSummary,
+  toWireModelSummary,
+  toWireSessionUsageSummary,
+  toWireUsageSummary,
+  toWireUsageTrendPoint,
   type TimeGranularity,
 } from '../storage/llm-usage.ts';
 import { MobileStorageService } from './service.ts';
@@ -75,6 +81,7 @@ declare module '@deepseek-ai/cordis' {
 
 export { MobileStorageService } from './service.ts';
 export type { SqliteRuntime } from './sqlite-wasm.ts';
+export { getUsageByProvider, type ProviderSummary } from '../storage/llm-usage.ts';
 
 export default definePlugin<{ recoveryOnly?: boolean }>({
   meta: {
@@ -141,6 +148,18 @@ export default definePlugin<{ recoveryOnly?: boolean }>({
   },
   inject: ['sqliteRuntime', 'files', 'crypto'],
   async apply(ctx, config) {
+    setStorageLogger((target) => {
+      const sink = ctx.logger(target);
+      return {
+        target,
+        error: (message) => sink.error(message),
+        warn: (message) => sink.warn(message),
+        info: (message) => sink.info(message),
+        debug: (message) => sink.debug(message),
+        trace: (message) => sink.debug(message),
+      };
+    });
+    ctx.effect(() => () => setStorageLogger(null));
     const logger = ctx.logger('storage');
     const storage = new MobileStorageService({
       runtime: ctx.sqliteRuntime,
@@ -297,16 +316,16 @@ export default definePlugin<{ recoveryOnly?: boolean }>({
         granularity === 'hour' || granularity === 'day' || granularity === 'week' || granularity === 'month'
           ? granularity
           : 'day';
-      return getUsageTrends(llmUsageDb(), days as number, parsed);
+      return getUsageTrends(llmUsageDb(), days as number, parsed).map(toWireUsageTrendPoint);
     }));
     ctx.commands.register('llm_usage_by_model', ({ startDate, endDate }) => guard(() =>
-      getUsageByModel(llmUsageDb(), startDate as string, endDate as string)));
+      getUsageByModel(llmUsageDb(), startDate as string, endDate as string).map(toWireModelSummary)));
     ctx.commands.register('llm_usage_by_caller', ({ startDate, endDate }) => guard(() =>
-      getUsageByCaller(llmUsageDb(), startDate as string, endDate as string)));
+      getUsageByCaller(llmUsageDb(), startDate as string, endDate as string).map(toWireCallerTypeSummary)));
     ctx.commands.register('llm_usage_summary', ({ startDate, endDate }) => guard(() =>
-      getUsageSummary(llmUsageDb(), startDate as string | null | undefined, endDate as string | null | undefined)));
+      toWireUsageSummary(getUsageSummary(llmUsageDb(), startDate as string | null | undefined, endDate as string | null | undefined))));
     ctx.commands.register('llm_usage_session_summary', ({ sessionId }) => guard(() =>
-      getSessionUsage(llmUsageDb(), sessionId as string)));
+      toWireSessionUsageSummary(getSessionUsage(llmUsageDb(), sessionId as string))));
     ctx.commands.register('llm_usage_recent', ({ limit }) => guard(() =>
       getRecentUsage(llmUsageDb(), (limit as number | null | undefined) ?? 50)));
     ctx.commands.register('llm_usage_daily', ({ startDate, endDate }) => guard(() =>
@@ -606,21 +625,21 @@ export default definePlugin<{ recoveryOnly?: boolean }>({
       return storedPassword;
     };
 
-    ctx.commands.register('data_governance_export_zip', (args) => guard(async () => {
+    ctx.commands.register('data_governance_export_zip', (args) => guardAsync(async () => {
       const password = await resolveCloudBackupPassword(args.encryptionPassword, args.useStoredCloudEncryptionPassword);
       const outputPath = typeof args.outputPath === 'string' && args.outputPath.startsWith('/') ? args.outputPath : null;
       return startExport(String(args.backupId), outputPath, false, true, password,
         undefined, typeof args.compressionLevel === 'number' ? args.compressionLevel : undefined);
     }));
 
-    ctx.commands.register('data_governance_backup_and_export_zip', (args) => guard(async () => {
+    ctx.commands.register('data_governance_backup_and_export_zip', (args) => guardAsync(async () => {
       const password = await resolveCloudBackupPassword(args.encryptionPassword, args.useStoredCloudEncryptionPassword);
       const outputPath = typeof args.outputPath === 'string' && args.outputPath.startsWith('/') ? args.outputPath : null;
       return startExport(`backup-${ctx.crypto.randomUUID()}`, outputPath, true, args.addToBackupList === true, password,
         selectedBackup(args, args.useTiered === true), typeof args.compressionLevel === 'number' ? args.compressionLevel : undefined);
     }));
 
-    ctx.commands.register('data_governance_import_zip', (args) => guard(async () => {
+    ctx.commands.register('data_governance_import_zip', (args) => guardAsync(async () => {
       const password = await resolveCloudBackupPassword(args.password, args.useStoredCloudEncryptionPassword);
       const jobs = backupService().jobs;
       const job = jobs.create('import');

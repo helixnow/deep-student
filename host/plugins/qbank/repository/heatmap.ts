@@ -13,8 +13,9 @@ export function queryDateCounts(
     const rows = db.all<{ date: unknown; count: unknown }>(sql, [start, end]);
     const result: Array<[string, number]> = [];
     for (const row of rows) {
-      if (typeof row.date === 'string' && typeof row.count === 'number') {
-        result.push([row.date, row.count]);
+      const count = typeof row.count === 'bigint' ? Number(row.count) : row.count;
+      if (typeof row.date === 'string' && typeof count === 'number' && Number.isFinite(count)) {
+        result.push([row.date, count]);
       }
     }
     return result;
@@ -111,3 +112,26 @@ export const POMODOROS_COMPLETED_SQL =
      AND status = 'completed'
      AND DATE(created_at, 'localtime') >= ?1 AND DATE(created_at, 'localtime') <= ?2
    GROUP BY DATE(created_at, 'localtime')`;
+
+export const POMODORO_STUDY_SECONDS_SQL =
+  `SELECT DATE(created_at, 'localtime') as date,
+          MIN(
+            COALESCE(
+              SUM(
+                CASE
+                  WHEN actual_duration > 0 THEN actual_duration
+                  WHEN status = 'completed' AND duration > 0 THEN duration
+                  ELSE 0
+                END
+              ),
+              0
+            ),
+            86400
+          ) as count
+   FROM pomodoro_records
+   WHERE deleted_at IS NULL
+     AND type = 'work'
+     AND status IN ('completed', 'interrupted')
+     AND DATE(created_at, 'localtime') >= ?1 AND DATE(created_at, 'localtime') <= ?2
+   GROUP BY DATE(created_at, 'localtime')
+   HAVING count > 0`;

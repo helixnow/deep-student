@@ -8,9 +8,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MemorySearchResult } from '../api.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import {
-  buildDedupPrompt, createSemanticDedupHost, processCandidate, runSemanticDedupPass,
+  buildDedupPrompt, createSemanticDedupHost, LAST_SEMANTIC_DEDUP_MS_KEY, processCandidate, runSemanticDedupPass,
   runSemanticDedupThrottled, SemanticDedupThrottle, type SemanticDedupHost,
 } from '../src/semantic-dedup.ts';
+import {
+  LAST_PROMOTION_MS_KEY, PromotionThrottle, runPromotionThrottled, type PromotionPassHost,
+} from '../src/promotion-pass.ts';
+import { getConfigValue } from '../repository/config.ts';
 import { queryAuditLogs } from '../repository/audit.ts';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
 
@@ -432,6 +436,118 @@ describe('run_throttled (semantic_dedup.rs:108-159)', () => {
     broken = false;
     expect(await runSemanticDedupThrottled(host, 'balanced', throttle)).toEqual({ reviewed: 1, merged: 0, llm_calls: 0 });
     expect(f.mh.infos).toContain('[SemanticDedup] Throttled pass: reviewed=1, merged=0, llm_calls=0');
+  });
+
+  it('persists last_semantic_dedup_ms and last_promotion_ms in memory_config across simulated restarts with in-memory fallback', async () => {
+    const f = await fixture();
+    let now = 1_900_000_000_000;
+    const dedupHost = f.host({ nowMs: () => now });
+    const dedupBeforeRestart = new SemanticDedupThrottle();
+    expect(await runSemanticDedupThrottled(dedupHost, 'balanced', dedupBeforeRestart)).not.toBeNull();
+    expect(getConfigValue(f.mh.db, LAST_SEMANTIC_DEDUP_MS_KEY)).toBe(String(now));
+
+    // Simulate app restart with a fresh SemanticDedupThrottle on the same DB:
+    // within 6 hours -> throttled (null); at 6 hours -> runs again.
+    now += 360 * 60_000 - 1;
+    const dedupAfterRestart = new SemanticDedupThrottle();
+    expect(await runSemanticDedupThrottled(dedupHost, 'balanced', dedupAfterRestart)).toBeNull();
+    expect(dedupAfterRestart.lastSemanticDedupMs).toBe(1_900_000_000_000);
+    now += 1;
+    expect(await runSemanticDedupThrottled(dedupHost, 'balanced', dedupAfterRestart)).not.toBeNull();
+    expect(getConfigValue(f.mh.db, LAST_SEMANTIC_DEDUP_MS_KEY)).toBe(String(now));
+
+    // Promotion throttle persistence across simulated restart (30-minute cooldown).
+    let promotionLlmCalls = 0;
+    const promotionHost: PromotionPassHost = {
+      listRecentDailyLogs: () => [],
+      getConfig: key => f.service.config.get(key),
+      setConfig: (key, value) => f.service.config.set(key, value),
+      loadProfile: () => null,
+      applyProfilePromotionUpdate: () => { throw new Error('not expected'); },
+      completion: () => ({
+        callMemoryDecisionRawPrompt: async () => {
+          promotionLlmCalls += 1;
+          return { assistant_message: '{}' };
+        },
+      }),
+      log: { info: () => {}, warn: () => {}, debug: () => {} },
+      nowMs: () => now,
+    };
+    const promoBeforeRestart = new PromotionThrottle();
+    expect(await runPromotionThrottled(promotionHost, 30 * 60_000, promoBeforeRestart)).not.toBeNull();
+    expect(getConfigValue(f.mh.db, LAST_PROMOTION_MS_KEY)).toBe(String(now));
+
+    now += 30 * 60_000 - 1;
+    const promoAfterRestart = new PromotionThrottle();
+    expect(await runPromotionThrottled(promotionHost, 30 * 60_000, promoAfterRestart)).toBeNull();
+    expect(promotionLlmCalls).toBe(0);
+    now += 1;
+    expect(await runPromotionThrottled(promotionHost, 30 * 60_000, promoAfterRestart)).not.toBeNull();
+    expect(getConfigValue(f.mh.db, LAST_PROMOTION_MS_KEY)).toBe(String(now));
+
+    // In-memory fallback when memory_config is absent/throws in unit mocks.
+    const throwingPromoHost: PromotionPassHost = {
+      ...promotionHost,
+      getConfig: () => { throw new Error('no such table: memory_config'); },
+      setConfig: () => { throw new Error('no such table: memory_config'); },
+    };
+    const fallbackThrottle = new PromotionThrottle();
+    expect(await runPromotionThrottled(throwingPromoHost, 30 * 60_000, fallbackThrottle)).not.toBeNull();
+    expect(await runPromotionThrottled(throwingPromoHost, 30 * 60_000, fallbackThrottle)).toBeNull();
+  });
+
+  it('recovers from backward clock skew and rolls back semantic-dedup throttle when all LLM calls fail', async () => {
+    const f = await fixture(() => { throw new Error('upstream 503'); });
+    const other = f.note('相似候选', '内容', ['_type:fact']);
+    f.note('积压失败1', '内容A', ['_type:fact', REVIEW]);
+    f.note('积压失败2', '内容B', ['_type:fact', REVIEW]);
+
+    // 1. All LLM calls fail (llm_calls > 0 && reviewed === 0): must NOT persist timestamp and must roll back throttle.
+    let now = 2_000_000_000_000;
+    const dedupHost = f.host({
+      nowMs: () => now,
+      searchForPurpose: async () => [hit(other, 0.9)],
+    });
+    const dedupThrottle = new SemanticDedupThrottle();
+    const failedReport = await runSemanticDedupThrottled(dedupHost, 'balanced', dedupThrottle);
+    expect(failedReport).toEqual({ reviewed: 0, merged: 0, llm_calls: 2 });
+    expect(dedupThrottle.lastSemanticDedupMs).toBe(0);
+    expect(getConfigValue(f.mh.db, LAST_SEMANTIC_DEDUP_MS_KEY)).toBeNull();
+    // Next immediate call retries instead of being throttled for 6 hours.
+    const retryReport = await runSemanticDedupThrottled(dedupHost, 'balanced', dedupThrottle);
+    expect(retryReport).toEqual({ reviewed: 0, merged: 0, llm_calls: 2 });
+
+    // 2. Clock steps backward below persisted timestamp: neither dedup nor promotion deadlocks.
+    const futureMs = 3_000_000_000_000;
+    f.service.config.set(LAST_SEMANTIC_DEDUP_MS_KEY, String(futureMs));
+    f.service.config.set(LAST_PROMOTION_MS_KEY, String(futureMs));
+    now = futureMs - 60_000;
+
+    const cleanDedupHost = f.host({
+      nowMs: () => now,
+      searchForPurpose: async () => [],
+    });
+    const skewedDedupThrottle = new SemanticDedupThrottle();
+    const dedupAfterSkew = await runSemanticDedupThrottled(cleanDedupHost, 'balanced', skewedDedupThrottle);
+    expect(dedupAfterSkew).not.toBeNull();
+    expect(skewedDedupThrottle.lastSemanticDedupMs).toBe(now);
+    expect(getConfigValue(f.mh.db, LAST_SEMANTIC_DEDUP_MS_KEY)).toBe(String(now));
+
+    const promoHost: PromotionPassHost = {
+      listRecentDailyLogs: () => [],
+      getConfig: key => f.service.config.get(key),
+      setConfig: (key, value) => f.service.config.set(key, value),
+      loadProfile: () => null,
+      applyProfilePromotionUpdate: () => { throw new Error('unused'); },
+      completion: () => ({ callMemoryDecisionRawPrompt: async () => ({ assistant_message: '{}' }) }),
+      log: { info: () => {}, warn: () => {}, debug: () => {} },
+      nowMs: () => now,
+    };
+    const skewedPromoThrottle = new PromotionThrottle();
+    const promoAfterSkew = await runPromotionThrottled(promoHost, 30 * 60_000, skewedPromoThrottle);
+    expect(promoAfterSkew).not.toBeNull();
+    expect(skewedPromoThrottle.lastPromotionMs).toBe(now);
+    expect(getConfigValue(f.mh.db, LAST_PROMOTION_MS_KEY)).toBe(String(now));
   });
 });
 

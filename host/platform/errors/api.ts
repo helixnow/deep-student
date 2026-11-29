@@ -6,6 +6,18 @@ export { AppError, AppErrorType, CommandError, errorDisplay, isAppErrorValue } f
 export type { JsonValue } from '../../kernel/error-model.ts';
 export { UNSUPPORTED_ON_PLATFORM, UNSUPPORTED_ON_PLATFORM_PREFIX, parseUnsupportedOnPlatform, unsupportedOnPlatformMessage } from './unsupported-on-platform.ts';
 export { EXTERNAL_MCP_TOOL_PREFIX, EXTERNAL_MCP_DOTTED_TOOL_PREFIX, is_external_mcp_tool_name, strip_tool_namespace, with_localized_message, ensure_localized_error, coerce_json_array, get_json_array_arg, get_string_array_arg } from './tool-args.ts';
+export {
+  invalidArgumentError,
+  validateCommandArgs,
+  assertPlainObject,
+  assertNonEmptyString,
+  assertString,
+  assertBoolean,
+  assertStringList,
+  type CommandArgPrimitiveType,
+  type CommandArgFieldSpec,
+  type CommandArgSchema,
+} from './command-validation.ts';
 
 export type ErrorCode = 'CONFIG_MISSING' | 'CONFIG_INVALID' | 'API_KEY_MISSING' | 'API_KEY_INVALID'
   | 'NETWORK_UNREACHABLE' | 'NETWORK_TIMEOUT' | 'DNS_RESOLUTION_FAILED' | 'HTTP_CLIENT_ERROR'

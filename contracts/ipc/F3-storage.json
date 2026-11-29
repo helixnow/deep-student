@@ -1103,10 +1103,49 @@
           "x-int": "u64",
           "minimum": 0
         },
+        "promptTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
         "totalTokens": {
           "type": "integer",
           "x-int": "u64",
           "minimum": 0
+        },
+        "cachedTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "cacheWriteTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         },
         "estimatedCostUsd": {
           "anyOf": [
@@ -1329,6 +1368,32 @@
           "x-int": "u64",
           "minimum": 0
         },
+        "cachedTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "cacheWriteTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
         "estimatedCostUsd": {
           "anyOf": [
             {
@@ -1401,6 +1466,32 @@
           "type": "integer",
           "x-int": "u64",
           "minimum": 0
+        },
+        "cachedTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "cacheWriteTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         },
         "estimatedCostUsd": {
           "anyOf": [
@@ -1979,6 +2070,19 @@
           ],
           "x-option": "omit"
         },
+        "totalCacheWriteTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
         "totalEstimatedCostUsd": {
           "anyOf": [
             {
@@ -2101,6 +2205,32 @@
           "type": "integer",
           "x-int": "u64",
           "minimum": 0
+        },
+        "cachedTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "cacheWriteTokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         },
         "estimatedCostUsd": {
           "anyOf": [

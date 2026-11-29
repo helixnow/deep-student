@@ -83,11 +83,6 @@
     },
     {
       "rule": "empty-catch",
-      "file": "host/plugins/backup/src/zip.ts",
-      "count": 2
-    },
-    {
-      "rule": "empty-catch",
       "file": "host/plugins/chat-pipeline/src/execution-runtime.ts",
       "count": 1
     },
@@ -148,11 +143,6 @@
     },
     {
       "rule": "empty-catch",
-      "file": "host/plugins/sync/src/conflict-commands.ts",
-      "count": 12
-    },
-    {
-      "rule": "empty-catch",
       "file": "host/plugins/sync/src/plugin.ts",
       "count": 5
     },
@@ -163,11 +153,6 @@
     },
     {
       "rule": "empty-catch",
-      "file": "host/plugins/sync/src/run-sync.ts",
-      "count": 3
-    },
-    {
-      "rule": "empty-catch",
       "file": "host/plugins/vfs/src/dstu-trash.ts",
       "count": 5
     },
@@ -175,11 +160,6 @@
       "rule": "sql-outside-repository",
       "file": "host/plugins/backup/src/backup-manager.ts",
       "count": 12
-    },
-    {
-      "rule": "sql-outside-repository",
-      "file": "host/plugins/backup/src/zip.ts",
-      "count": 11
     },
     {
       "rule": "sql-outside-repository",
@@ -195,16 +175,6 @@
       "rule": "sql-outside-repository",
       "file": "host/plugins/sync/src/collect-sync-changes.ts",
       "count": 4
-    },
-    {
-      "rule": "sql-outside-repository",
-      "file": "host/plugins/sync/src/conflict-commands.ts",
-      "count": 33
-    },
-    {
-      "rule": "sql-outside-repository",
-      "file": "host/plugins/sync/src/run-sync.ts",
-      "count": 1
     },
     {
       "rule": "sql-outside-repository",

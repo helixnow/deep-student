@@ -22,6 +22,7 @@ import {
   exportMultiTemplateApkgReport,
   formatIoRects,
   humanizeCitationMarkers,
+  isImportedClozeInstance,
   isInternalProtocolField,
   isReservedImportMetadataField,
   normalizeCardsForExport,
@@ -1012,5 +1013,78 @@ describe('crates/dstu-anki/src/apkg_exporter_service.rs::tests', () => {
       ).anki_generation_options_json,
     ) as { imported_decks: string[] };
     expect(taskOptions.imported_decks).toEqual([deckA, deckB].sort());
+  });
+
+  it('local split multi-cloze siblings without AnkiModelId export as one Anki note without crashing or duplicating N^2 cards', () => {
+    const fullText = '{{c1::Mitochondria}} produces {{c2::ATP}} in {{c3::eukaryotes}}.';
+    const mkSibling = (id: string, ord: number, focused: string, templateId: string | null): AnkiCard => {
+      const card = testCard(id, focused, 'Cell biology');
+      card.task_id = 'local-task-1';
+      card.text = focused;
+      card.template_id = templateId;
+      card.extra_fields = {
+        Text: fullText,
+        Extra: 'Cell biology',
+        AnkiCardOrd: String(ord),
+        _note_key: 'cloze_local_group_1',
+      };
+      return card;
+    };
+
+    const noTplSiblings = [
+      mkSibling('sib-0', 0, '{{c1::Mitochondria}} produces ATP in eukaryotes.', null),
+      mkSibling('sib-1', 1, 'Mitochondria produces {{c2::ATP}} in eukaryotes.', null),
+      mkSibling('sib-2', 2, 'Mitochondria produces ATP in {{c3::eukaryotes}}.', null),
+    ];
+
+    // Must NOT be misclassified as imported Anki cards (missing AnkiModelId would crash export).
+    for (const card of noTplSiblings) {
+      expect(isImportedClozeInstance(card)).toBe(false);
+    }
+
+    const noTplOut = path.join(tmpRoot, 'local-split-cloze-no-template.apkg');
+    exportMultiTemplateApkgReport(runtime, noTplSiblings, 'BioCloze', noTplOut, new Map());
+    withCollection(noTplOut, (db) => {
+      const notes = db.all<{ id: number; flds: string }>('SELECT id, flds FROM notes');
+      const cards = db.all<{ nid: number; ord: number }>('SELECT nid, ord FROM cards ORDER BY ord ASC');
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.flds).toContain(fullText);
+      expect(cards.map((c) => c.ord)).toEqual([0, 1, 2]);
+      expect(new Set(cards.map((c) => c.nid)).size).toBe(1);
+    });
+
+    // Custom Cloze template path must ALSO merge siblings into 1 note + 3 cards (not 3*3 = 9).
+    const customTplSiblings = [
+      mkSibling('csib-0', 0, '{{c1::Mitochondria}} produces ATP in eukaryotes.', 'custom-cloze-tpl'),
+      mkSibling('csib-1', 1, 'Mitochondria produces {{c2::ATP}} in eukaryotes.', 'custom-cloze-tpl'),
+      mkSibling('csib-2', 2, 'Mitochondria produces ATP in {{c3::eukaryotes}}.', 'custom-cloze-tpl'),
+    ];
+    const customOut = path.join(tmpRoot, 'local-split-cloze-custom-template.apkg');
+    exportMultiTemplateApkgReport(
+      runtime,
+      customTplSiblings,
+      'BioClozeCustom',
+      customOut,
+      new Map([['custom-cloze-tpl', testTemplate('custom-cloze-tpl', 'Cloze', ['Text', 'Extra'])]]),
+    );
+    withCollection(customOut, (db) => {
+      const notes = db.all<{ id: number; flds: string }>('SELECT id, flds FROM notes');
+      const cards = db.all<{ nid: number; ord: number }>('SELECT nid, ord FROM cards ORDER BY ord ASC');
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.flds).toContain(fullText);
+      expect(cards.map((c) => c.ord)).toEqual([0, 1, 2]);
+      expect(new Set(cards.map((c) => c.nid)).size).toBe(1);
+    });
+
+    // Single-template export path must ALSO merge siblings cleanly.
+    const singleOut = path.join(tmpRoot, 'local-split-cloze-single-export.apkg');
+    exportCardsToApkgWithFullTemplateReport(runtime, noTplSiblings, 'BioClozeSingle', 'Cloze', singleOut, null, null);
+    withCollection(singleOut, (db) => {
+      const notes = db.all<{ id: number; flds: string }>('SELECT id, flds FROM notes');
+      const cards = db.all<{ nid: number; ord: number }>('SELECT nid, ord FROM cards ORDER BY ord ASC');
+      expect(notes).toHaveLength(1);
+      expect(notes[0]!.flds).toContain(fullText);
+      expect(cards.map((c) => c.ord)).toEqual([0, 1, 2]);
+    });
   });
 });

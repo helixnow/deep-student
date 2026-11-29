@@ -142,8 +142,11 @@ export interface FlushReport {
  * per-call cancellation; callers that need timeout/cancel wrap it themselves.
  */
 export interface MemoryDecisionCompletion {
-  callMemoryDecisionRawPrompt(prompt: string,
-    signal?: AbortSignal): Promise<{ assistant_message: string }>;
+  callMemoryDecisionRawPrompt(
+    prompt: string,
+    signal?: AbortSignal,
+    opts?: { forceJson?: boolean; disableThinking?: boolean },
+  ): Promise<{ assistant_message: string }>;
 }
 
 /** Per-fact receipt written atomically with the VFS note (`memory_write_idempotency`). */

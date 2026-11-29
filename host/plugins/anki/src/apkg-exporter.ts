@@ -109,9 +109,18 @@ export type AnkiNoteRecord = [
 
 export function isImportedClozeInstance(card: AnkiCard): boolean {
   const scope = card.extra_fields.AnkiCardScope;
-  if (scope === 'card') return true;
   if (scope === 'note') return false;
+  if (!card.extra_fields.AnkiModelId) return false;
+  if (scope === 'card') return true;
   return card.template_id === null && card.extra_fields.AnkiCardOrd !== undefined;
+}
+
+function parseNonNegativeOrd(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function importedSourceKey(card: AnkiCard): [string, string, string] | null {
@@ -129,11 +138,13 @@ export function convertCardsToAnkiRecordsWithFields(
   templateFields: readonly string[] | null,
   logger?: Pick<AnkiLogger, 'warn'>,
   cardDeckIds?: readonly number[],
+  cardNoteKeys?: readonly (string | null)[],
 ): AnkiNoteRecord[] {
   const records: AnkiNoteRecord[] = [];
   const isClozeModel = modelName.toLowerCase() === 'cloze';
   const usedGuids = new Set<string>();
   const importedNotes = new Map<string, number>();
+  const localClozeNotes = new Map<string, number>();
 
   for (let cardIndex = 0; cardIndex < cards.length; cardIndex += 1) {
     const card = cards[cardIndex]!;
@@ -141,22 +152,41 @@ export function convertCardsToAnkiRecordsWithFields(
     const noteId = nextApkgNoteId();
     const instance = isClozeModel && isImportedClozeInstance(card);
     const sourceKey = instance ? importedSourceKey(card) : null;
+    const rawLocalNoteKey = !instance && isClozeModel
+      ? (cardNoteKeys?.[cardIndex]?.trim() || card.extra_fields._note_key?.trim() || null)
+      : null;
+    const localOrd = rawLocalNoteKey !== null ? parseNonNegativeOrd(card.extra_fields.AnkiCardOrd) : null;
+    const isLocalClozeSibling = rawLocalNoteKey !== null && localOrd !== null;
+
+    // Local split Cloze siblings store focused single-ordinal text in `front`/`text`
+    // and retain the full multi-cloze note body in `extra_fields.Text`.
+    let effectiveCard = card;
+    if (isLocalClozeSibling) {
+      const fullClozeText = card.extra_fields.Text?.trim() || card.extra_fields.text?.trim() || '';
+      if (fullClozeText !== '' && containsClozeMarker(fullClozeText)) {
+        effectiveCard = {
+          ...card,
+          front: fullClozeText,
+          text: fullClozeText,
+        };
+      }
+    }
 
     let fields: string;
     let sortField: string;
     if (templateFields !== null) {
       const values = templateFields.map((fieldName) =>
-        sanitizeApkgFieldValue(resolveCardFieldValue(card, fieldName, logger)));
+        sanitizeApkgFieldValue(resolveCardFieldValue(effectiveCard, fieldName, logger)));
       fields = values.join('\u001f');
       sortField = values[0] ?? '';
     } else {
-      const front = sanitizeApkgFieldValue(cleanTemplatePlaceholders(card.front));
-      const back = sanitizeApkgFieldValue(cleanTemplatePlaceholders(card.back));
+      const front = sanitizeApkgFieldValue(cleanTemplatePlaceholders(effectiveCard.front));
+      const back = sanitizeApkgFieldValue(cleanTemplatePlaceholders(effectiveCard.back));
       fields = `${front}\u001f${back}`;
       sortField = front;
     }
 
-    const cleanedTags = card.tags
+    const cleanedTags = effectiveCard.tags
       .map((tag) => cleanTemplatePlaceholders(tag))
       .filter((tag) => tag !== '')
       .sort((a, b) => compareUtf8(a, b));
@@ -165,14 +195,18 @@ export function convertCardsToAnkiRecordsWithFields(
     const csum = fieldChecksum(sortField);
 
     let cardOrds: number[];
+    let matchesLocalClozeOrd = false;
     if (isClozeModel) {
-      const allOrds = clozeCardOrds(resolveCardFieldValue(card, 'Text', logger));
+      const allOrds = clozeCardOrds(resolveCardFieldValue(effectiveCard, 'Text', logger));
       if (instance) {
         const ord = Number(card.extra_fields.AnkiCardOrd);
         if (!Number.isInteger(ord) || !allOrds.includes(ord)) {
           throw new Error(`卡片 ${card.id} 的挖空编号与正文不一致`);
         }
         cardOrds = [ord];
+      } else if (isLocalClozeSibling && allOrds.includes(localOrd)) {
+        matchesLocalClozeOrd = true;
+        cardOrds = [localOrd];
       } else {
         cardOrds = allOrds;
       }
@@ -206,6 +240,23 @@ export function convertCardsToAnkiRecordsWithFields(
         }
         continue;
       }
+    } else if (matchesLocalClozeOrd && rawLocalNoteKey !== null) {
+      const localKey = `${card.task_id}\u0000${rawLocalNoteKey}`;
+      const existingIndex = localClozeNotes.get(localKey);
+      if (existingIndex !== undefined) {
+        const record = records[existingIndex]!;
+        if (record[2] === fields && record[5] === tags) {
+          const ord = cardOrds[0]!;
+          if (!record[6].includes(ord)) {
+            record[6].push(ord);
+            record[7].push(schedule);
+            if (record[9] !== undefined && cardDeckId !== undefined) {
+              record[9].push(cardDeckId);
+            }
+          }
+          continue;
+        }
+      }
     }
 
     let guid: string;
@@ -216,10 +267,20 @@ export function convertCardsToAnkiRecordsWithFields(
         + `:${utf8ByteLength(sourceKey[2])}:${sourceKey[2]}`;
       importedNotes.set(`${sourceKey[0]}\u0000${sourceKey[1]}\u0000${sourceKey[2]}`, records.length);
       guid = uniqueNoteGuid(identityCard, usedGuids);
+    } else if (matchesLocalClozeOrd && rawLocalNoteKey !== null) {
+      const localKey = `${card.task_id}\u0000${rawLocalNoteKey}`;
+      const identityCard: AnkiCard = structuredClone(effectiveCard);
+      identityCard.id = `local-cloze:${utf8ByteLength(card.task_id)}:${card.task_id}`
+        + `:${utf8ByteLength(rawLocalNoteKey)}:${rawLocalNoteKey}`;
+      if (!localClozeNotes.has(localKey)) {
+        localClozeNotes.set(localKey, records.length);
+      }
+      guid = uniqueNoteGuid(identityCard, usedGuids);
     } else {
-      guid = uniqueNoteGuid(card, usedGuids);
+      guid = uniqueNoteGuid(effectiveCard, usedGuids);
     }
 
+    const recordInstance = instance || matchesLocalClozeOrd;
     if (cardDeckIds !== undefined && cardDeckId !== undefined) {
       records.push([
         String(noteId),
@@ -230,7 +291,7 @@ export function convertCardsToAnkiRecordsWithFields(
         tags,
         cardOrds,
         cardOrds.map(() => schedule),
-        instance,
+        recordInstance,
         cardOrds.map(() => cardDeckId),
       ]);
     } else {
@@ -243,7 +304,7 @@ export function convertCardsToAnkiRecordsWithFields(
         tags,
         cardOrds,
         cardOrds.map(() => schedule),
-        instance,
+        recordInstance,
       ]);
     }
   }
@@ -519,6 +580,7 @@ function writeExport(
   const cardDeckIds = resolvedDeckNames.map(
     (resolved) => deckPlan.deckIdByName.get(resolved) ?? deckPlan.primaryDeckId,
   );
+  const cardNoteKeys = normalized.map((card) => card.extra_fields._note_key?.trim() || null);
   normalizeCardsForExport(normalized);
   const cardsForMedia = cloneCards(normalized);
   const tempDir = createTempDir(runtime);
@@ -574,6 +636,7 @@ function writeExport(
         fields,
         runtime.logger,
         cardDeckIds,
+        cardNoteKeys,
       );
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -646,11 +709,14 @@ export function exportMultiTemplateApkgReport(
   const resolvedDeckNames = normalized.map((card) => resolveCardDeckName(card, deckName));
   const deckPlan = buildExportDeckPlan(resolvedDeckNames, deckName);
   const cardDeckIdByCard = new Map<AnkiCard, number>();
+  const noteKeyByCard = new Map<AnkiCard, string>();
   normalized.forEach((card, index) => {
     cardDeckIdByCard.set(
       card,
       deckPlan.deckIdByName.get(resolvedDeckNames[index]!) ?? deckPlan.primaryDeckId,
     );
+    const noteKey = card.extra_fields._note_key?.trim();
+    if (noteKey) noteKeyByCard.set(card, noteKey);
   });
   normalizeCardsForExport(normalized);
   const cardsForMedia = cloneCards(normalized);
@@ -746,6 +812,8 @@ export function exportMultiTemplateApkgReport(
 
       const deckIdsFor = (batch: readonly AnkiCard[]): number[] =>
         batch.map((card) => cardDeckIdByCard.get(card) ?? deckId);
+      const noteKeysFor = (batch: readonly AnkiCard[]): Array<string | null> =>
+        batch.map((card) => noteKeyByCard.get(card) ?? null);
 
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -761,6 +829,7 @@ export function exportMultiTemplateApkgReport(
             fields,
             runtime.logger,
             deckIdsFor(groupCards),
+            noteKeysFor(groupCards),
           );
           insertAnkiNoteRecords(db, records, modelId, deckId, nowSeconds, nextDue);
         }
@@ -778,6 +847,7 @@ export function exportMultiTemplateApkgReport(
           fallbackClozeFields,
           runtime.logger,
           deckIdsFor(noTemplateClozeCards),
+          noteKeysFor(noTemplateClozeCards),
         );
         insertAnkiNoteRecords(db, clozeRecords, fallbackClozeModelId, deckId, nowSeconds, nextDue);
         db.exec('COMMIT');
