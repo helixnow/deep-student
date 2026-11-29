@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.15](https://github.com/helixnow/deep-student/compare/v0.20.14...v0.20.15) (2026-11-29)
+
+
+### Bug Fixes
+
+* resolve builtin API key policy, pairing IPC, legacy migration, and study space stability ([#587](https://github.com/helixnow/deep-student/issues/587)) ([3169001](https://github.com/helixnow/deep-student/commit/316900188a9e47ec1196f2ac6f36497d1a768a23))
+
 ## [0.20.14](https://github.com/helixnow/deep-student/compare/v0.20.13...v0.20.14) (2026-11-29)
 
 
