@@ -1,6 +1,32 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+
+const { invokeMock, showGlobalNotificationMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  showGlobalNotificationMock: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
+}));
+
+vi.mock('@tauri-apps/plugin-http', () => ({
+  fetch: vi.fn(),
+}));
+
+vi.mock('@/components/UnifiedNotification', () => ({
+  showGlobalNotification: showGlobalNotificationMock,
+}));
+
+vi.mock('@/utils/tauriApi', () => ({
+  TauriAPI: {
+    getSetting: vi.fn(),
+    saveSetting: vi.fn(),
+    deleteSetting: vi.fn(),
+  },
+}));
+
 import { SiliconFlowSection } from '../SiliconFlowSection';
 import { VendorApiKeySection } from '../VendorApiKeySection';
 import { TauriAPI } from '@/utils/tauriApi';
@@ -29,58 +55,67 @@ const installLocalStorageMock = () => {
   });
 };
 
-vi.mock('@tauri-apps/plugin-http', () => ({
-  fetch: vi.fn(),
-}));
-
-vi.mock('../../UnifiedNotification', () => ({
-  showGlobalNotification: vi.fn(),
-}));
-
-vi.mock('@/utils/tauriApi', () => ({
-  TauriAPI: {
-    getSetting: vi.fn(),
-    saveSetting: vi.fn(),
-    deleteSetting: vi.fn(),
-  },
-}));
-
 describe('API key clearing confirmation', () => {
   beforeEach(() => {
     installLocalStorageMock();
     vi.clearAllMocks();
     vi.useRealTimers();
     localStorage.clear();
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     (TauriAPI.getSetting as any).mockResolvedValue(null);
     (TauriAPI.saveSetting as any).mockResolvedValue(undefined);
     (TauriAPI.deleteSetting as any).mockResolvedValue(undefined);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vendor_configs') {
+        return [
+          {
+            id: 'builtin-siliconflow',
+            name: 'SiliconFlow',
+            providerType: 'siliconflow',
+            baseUrl: 'https://api.siliconflow.cn/v1',
+            apiKey: '',
+            apiKeys: [],
+            headers: {},
+            isBuiltin: true,
+          },
+        ];
+      }
+      return undefined;
+    });
   });
 
   afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     vi.useRealTimers();
   });
 
-  test('requires a second click before clearing the SiliconFlow key and removes legacy localStorage', async () => {
+  test('requires a second click before clearing the SiliconFlow key via vendor configs and removes legacy localStorage', async () => {
     localStorage.setItem('siliconflow_api_key', 'legacy-key');
 
     render(<SiliconFlowSection variant="inline" onCreateConfig={vi.fn()} />);
 
-    const input = await screen.findByDisplayValue('legacy-key');
+    const input = await screen.findByPlaceholderText(/API Key 已配置/);
     expect(input).toBeInTheDocument();
 
-    // react-i18next 走全局别名 mock，按 zh-CN 语言包解析出真实文案而非原始 key。
     const clearButton = screen.getByRole('button', { name: /^清除$/ });
     fireEvent.click(clearButton);
 
-    expect(TauriAPI.deleteSetting).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /^确认清除$/ })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^确认清除$/ }));
 
     await waitFor(() => {
-      expect(TauriAPI.deleteSetting).toHaveBeenCalledWith('builtin-siliconflow.api_key');
-      expect(TauriAPI.deleteSetting).toHaveBeenCalledWith('siliconflow.api_key');
+      expect(invokeMock).toHaveBeenCalledWith(
+        'save_vendor_configs',
+        expect.objectContaining({
+          configs: expect.arrayContaining([
+            expect.objectContaining({ id: 'builtin-siliconflow', apiKey: '' }),
+          ]),
+        }),
+      );
     });
+    expect(TauriAPI.deleteSetting).not.toHaveBeenCalledWith('builtin-siliconflow.api_key');
+    expect(TauriAPI.deleteSetting).not.toHaveBeenCalledWith('siliconflow.api_key');
     expect(localStorage.getItem('siliconflow_api_key')).toBeNull();
   });
 
@@ -150,8 +185,6 @@ describe('API key clearing confirmation', () => {
       />
     );
 
-    // 已保存的密钥只保留在内存中（lastSavedKeyRef），输入框保持为空并显示
-    // “API Key 已配置”占位符，点击眼睛按钮才会临时回填显示。
     const input = screen.getByPlaceholderText(/API Key 已配置/);
     expect(input).toHaveValue('');
     const revealButton = screen.getByRole('button', { name: /显示 API 密钥/ });
@@ -165,14 +198,25 @@ describe('API key clearing confirmation', () => {
   });
 
   test('keeps the SiliconFlow reveal toggle inside the input shell without absolute overlay', async () => {
-    (TauriAPI.getSetting as any).mockImplementation((key: string) => {
-      if (key === 'builtin-siliconflow.api_key') return Promise.resolve('sf-key');
-      return Promise.resolve(null);
-    });
+    render(
+      <SiliconFlowSection
+        variant="inline"
+        vendor={{
+          id: 'builtin-siliconflow',
+          name: 'SiliconFlow',
+          providerType: 'siliconflow',
+          baseUrl: 'https://api.siliconflow.cn/v1',
+          apiKey: 'sf-key',
+          headers: {},
+          isBuiltin: true,
+        }}
+        onSave={vi.fn()}
+        onClear={vi.fn()}
+        onCreateConfig={vi.fn()}
+      />,
+    );
 
-    render(<SiliconFlowSection variant="inline" onCreateConfig={vi.fn()} />);
-
-    const input = await screen.findByDisplayValue('sf-key');
+    const input = await screen.findByPlaceholderText(/API Key 已配置/);
     const revealButton = screen.getByRole('button', { name: /^显示API密钥$/ });
 
     expect(input).toHaveClass('api-key-field__input');
@@ -222,25 +266,101 @@ describe('API key clearing confirmation', () => {
     expect(showMessage).toHaveBeenCalledWith('success', expect.stringMatching(/saved|已保存/i));
   });
 
-  test('does not save a SiliconFlow API key until the user clicks save', async () => {
+  test('does not save a SiliconFlow API key until the user clicks save and emits a single error toast on failure', async () => {
     vi.useFakeTimers();
-    render(<SiliconFlowSection variant="inline" onCreateConfig={vi.fn()} />);
+    const onSave = vi.fn().mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce(undefined);
+    const showMessage = vi.fn();
+
+    render(
+      <SiliconFlowSection
+        variant="inline"
+        vendor={{
+          id: 'builtin-siliconflow',
+          name: 'SiliconFlow',
+          providerType: 'siliconflow',
+          baseUrl: 'https://api.siliconflow.cn/v1',
+          apiKey: '',
+          headers: {},
+          isBuiltin: true,
+        }}
+        onSave={onSave}
+        onClear={vi.fn()}
+        onCreateConfig={vi.fn()}
+        showMessage={showMessage}
+      />,
+    );
 
     const input = screen.getByPlaceholderText('输入您的 SiliconFlow API 密钥');
     fireEvent.paste(input, { clipboardData: { getData: () => '  sk-silicon-pasted\n' } });
 
-    expect(TauriAPI.saveSetting).not.toHaveBeenCalledWith('builtin-siliconflow.api_key', 'sk-silicon-pasted');
+    expect(onSave).not.toHaveBeenCalled();
     expect(screen.getByText(/已粘贴，保存后才会使用/)).toBeInTheDocument();
     expect(input).toHaveValue('sk-silicon-pasted');
     await vi.advanceTimersByTimeAsync(900);
-    expect(TauriAPI.saveSetting).not.toHaveBeenCalledWith('builtin-siliconflow.api_key', 'sk-silicon-pasted');
+    expect(onSave).not.toHaveBeenCalled();
     vi.useRealTimers();
 
+    // First click fails -> emits exactly ONE error toast (no double notification)
     fireEvent.click(screen.getByRole('button', { name: /save api key|保存 API 密钥/i }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith('sk-silicon-pasted');
+    });
+    expect(showMessage).toHaveBeenCalledTimes(1);
+    expect(showMessage).toHaveBeenCalledWith('error', expect.any(String));
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
+    expect(TauriAPI.saveSetting).not.toHaveBeenCalledWith('builtin-siliconflow.api_key', expect.anything());
+    expect(TauriAPI.saveSetting).not.toHaveBeenCalledWith('siliconflow.api_key', expect.anything());
+
+    // Second click succeeds
+    showMessage.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /save api key|保存 API 密钥/i }));
+    await waitFor(() => {
+      expect(showMessage).toHaveBeenCalledWith('success', expect.any(String));
+    });
+  });
+
+  test('enables SiliconFlow models fetching via fetch_vendor_models when vendor apiKey is masked (***)', async () => {
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fetch_vendor_models') {
+        return [
+          { id: 'deepseek-ai/DeepSeek-V3.2', label: 'DeepSeek-V3.2' },
+          { id: 'black-forest-labs/flux-image-gen', label: 'Flux Image' },
+        ];
+      }
+      return undefined;
+    });
+
+    render(
+      <SiliconFlowSection
+        variant="models"
+        vendor={{
+          id: 'builtin-siliconflow',
+          name: 'SiliconFlow',
+          providerType: 'siliconflow',
+          baseUrl: 'https://api.siliconflow.cn/v1',
+          apiKey: '***',
+          headers: {},
+          isBuiltin: true,
+        }}
+        onCreateConfig={vi.fn()}
+      />,
+    );
+
+    const fetchBtn = screen.getByRole('button', { name: /获取模型列表/ });
+    expect(fetchBtn).toBeEnabled();
 
     await waitFor(() => {
-      expect(TauriAPI.saveSetting).toHaveBeenCalledWith('builtin-siliconflow.api_key', 'sk-silicon-pasted');
-      expect(TauriAPI.saveSetting).toHaveBeenCalledWith('siliconflow.api_key', 'sk-silicon-pasted');
+      expect(invokeMock).toHaveBeenCalledWith('fetch_vendor_models', {
+        vendorId: 'builtin-siliconflow',
+      });
     });
+
+    // Filtered out `image` model, leaving only 1 text model
+    await waitFor(() => {
+      expect(screen.getAllByText('共 1 个模型').length).toBeGreaterThan(0);
+    });
+    expect(TauriAPI.getSetting).not.toHaveBeenCalledWith('builtin-siliconflow.api_key');
+    expect(TauriAPI.getSetting).not.toHaveBeenCalledWith('siliconflow.api_key');
   });
 });

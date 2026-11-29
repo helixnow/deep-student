@@ -156,7 +156,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
       showGlobalNotification(
         'success',
         t('learningHub:spaceMount.mountSuccess', {
-          name: stripEmojiText(chosen.name),
+          name: stripEmojiText(chosen.name) || t('learningHub:spaceMount.untitledSpace'),
         }),
       );
       onMounted?.(mount);
@@ -185,7 +185,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
         showGlobalNotification(
           'success',
           t('learningHub:spaceMount.mountSuccess', {
-            name: stripEmojiText(targetSpace.name),
+            name: stripEmojiText(targetSpace.name) || t('learningHub:spaceMount.untitledSpace'),
           }),
         );
         onMounted?.(mount);
@@ -237,7 +237,12 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
               ) : (
                 <FileText size={13} className="shrink-0 text-muted-foreground" />
               )}
-              <span className="truncate">{stripEmojiText(item.title) || item.itemId}</span>
+              <span className="truncate">
+                {stripEmojiText(item.title) ||
+                  (item.itemType === 'folder'
+                    ? t('learningHub:spaceMount.untitledFolder')
+                    : t('learningHub:spaceMount.untitledItem'))}
+              </span>
             </div>
           ) : null}
         </div>
@@ -259,7 +264,28 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                   {candidateSpaces.map((space) => {
                     const alreadyMounted = space.mountedResourceIds.includes(item.itemId);
                     const isSelected = selectedSpaceId === space.spaceId;
-                    const cleanSpaceName = stripEmojiText(space.name) || space.spaceId;
+                    const cleanSpaceName =
+                      stripEmojiText(space.name) || t('learningHub:spaceMount.untitledSpace');
+                    const cleanDescription = space.description
+                      ? stripEmojiText(space.description)
+                      : '';
+                    const subtitleParts: string[] = [];
+                    if (cleanDescription) {
+                      subtitleParts.push(cleanDescription);
+                    }
+                    if (space.mountedResourceIds.length > 0) {
+                      subtitleParts.push(
+                        t('learningHub:spaceMount.mountedCount', {
+                          count: space.mountedResourceIds.length,
+                        }),
+                      );
+                    }
+                    if (space.examDate) {
+                      subtitleParts.push(
+                        t('learningHub:spaceMount.examDateLabel', { date: space.examDate }),
+                      );
+                    }
+                    const spaceSubtitle = subtitleParts.join(' · ');
                     return (
                       <button
                         key={space.spaceId}
@@ -284,14 +310,16 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                             <div className="truncate text-sm font-medium">
                               {cleanSpaceName}
                             </div>
-                            <div className="truncate font-mono text-[11px] tabular-nums text-muted-foreground">
-                              {space.rootFolderId}
-                            </div>
+                            {spaceSubtitle ? (
+                              <div className="truncate text-2xs tabular-nums text-muted-foreground">
+                                {spaceSubtitle}
+                              </div>
+                            ) : null}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
                           {alreadyMounted ? (
-                            <Badge variant="secondary" className="text-[11px]">
+                            <Badge variant="secondary" className="text-2xs">
                               {t('learningHub:spaceMount.alreadyMounted')}
                             </Badge>
                           ) : null}
@@ -352,7 +380,12 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                                 const folderPath = `/${node.id}`;
                                 setBrowseStack((prev) => [
                                   ...prev,
-                                  { path: folderPath, label: node.name },
+                                  {
+                                    path: folderPath,
+                                    label:
+                                      stripEmojiText(node.name) ||
+                                      t('learningHub:spaceMount.untitledFolder'),
+                                  },
                                 ]);
                                 setBrowsePath(folderPath);
                               } else if (!alreadyMounted) {
@@ -373,12 +406,15 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                               />
                             )}
                             <span className="truncate">
-                              {stripEmojiText(node.name) || node.id}
+                              {stripEmojiText(node.name) ||
+                                (isFolder
+                                  ? t('learningHub:spaceMount.untitledFolder')
+                                  : t('learningHub:spaceMount.untitledItem'))}
                             </span>
                           </button>
 
                           {alreadyMounted ? (
-                            <Badge variant="secondary" className="shrink-0 text-[11px]">
+                            <Badge variant="secondary" className="shrink-0 text-2xs">
                               {t('learningHub:spaceMount.alreadyMounted')}
                             </Badge>
                           ) : (

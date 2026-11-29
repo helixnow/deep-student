@@ -193,9 +193,16 @@ export const UnsyncedItemsPanel: React.FC<{
   }, [refresh, refreshSignal]);
 
   useEffect(() => {
-    return addTypedEventListener("data-governance:local-change", () => {
+    const offLocal = addTypedEventListener("data-governance:local-change", () => {
       void refresh();
     });
+    const offCloudConfig = addTypedEventListener("data-governance:cloud-config-changed", () => {
+      void refresh();
+    });
+    return () => {
+      offLocal();
+      offCloudConfig();
+    };
   }, [refresh]);
 
   const items = report?.items ?? [];

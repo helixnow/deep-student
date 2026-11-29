@@ -836,12 +836,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const handleCancelSync = useCallback(() => {
     void useGlobalSyncStore.getState().requestCancel();
   }, []);
-  const [syncStrategy, setSyncStrategy] = useState<MergeStrategy>('keep_latest');
+  const syncStrategy = useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest');
+  const setSyncStrategy = useGlobalSyncStore((s) => s.setSyncStrategy);
+  useEffect(() => {
+    void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
+  }, []);
   // 记录最近一次同步请求快照（用于重试）
   const lastSyncRequestRef = useRef<{
     direction: 'upload' | 'download' | 'bidirectional';
     strategy: MergeStrategy;
-  }>({ direction: 'bidirectional', strategy: 'keep_latest' });
+  }>({ direction: 'bidirectional', strategy: syncStrategy });
   const syncInFlightRef = useRef(false);
   const detectInFlightRef = useRef(false);
 

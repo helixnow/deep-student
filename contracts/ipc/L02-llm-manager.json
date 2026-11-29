@@ -1456,6 +1456,33 @@
         "$ref": "_shared.json#/$defs/AppError"
       },
       "frontend": "app"
+    },
+    {
+      "name": "deepseek_get_balance",
+      "lane": "L02-llm-manager",
+      "source": "host/plugins/llm/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "vendorId",
+          "schema": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/DeepSeekBalanceResult"
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
     }
   ],
   "events": [
@@ -6275,6 +6302,19 @@
         "supportsAnthropicMessages",
         "protocols"
       ],
+      "additionalProperties": false
+    },
+    "DeepSeekBalanceResult": {
+      "type": "object",
+      "properties": {
+        "balance": { "type": "string" },
+        "currency": { "type": "string" },
+        "fetchedAt": {
+          "type": "integer",
+          "x-int": "i64"
+        }
+      },
+      "required": ["balance", "currency", "fetchedAt"],
       "additionalProperties": false
     }
   }

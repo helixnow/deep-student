@@ -184,10 +184,6 @@ vi.mock('@/api/dataGovernance', async (orig) => {
     listQuarantine: mockListQuarantine,
   };
 });
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: mockCreatePairingCode,
-  applyPairingCode: mockApplyPairingCode,
-}));
 vi.mock('@/hooks/useBackupJobListener', () => ({
   useBackupJobListener: () => ({
     startListening: vi.fn(async () => undefined),
@@ -333,12 +329,18 @@ describe('Stage 5 Round 3 W10 Defects (S5-01, S5-02, S5-07, S5-08, S5-15, S5-17,
     mockCountRecordConflicts.mockResolvedValue({ total_groups: 0, total_rows: 0, per_database: {} });
     mockListSnapshots.mockResolvedValue([]);
     mockListQuarantine.mockResolvedValue([]);
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === 'data_governance_get_pending_breakdown') {
         return {
           total_pending_changes: 0,
           databases: [],
         };
+      }
+      if (cmd === 'data_governance_create_pairing_code') {
+        return mockCreatePairingCode(args);
+      }
+      if (cmd === 'data_governance_apply_pairing_code') {
+        return mockApplyPairingCode(args);
       }
       if (cmd === 'get_setting') {
         return null;
@@ -551,15 +553,18 @@ describe('Stage 5 Round 3 W10 Defects (S5-01, S5-02, S5-07, S5-08, S5-15, S5-17,
       expect(screen.queryByText(/当前尚未保存云存储配置/)).not.toBeInTheDocument();
     });
 
-    // Generating a pairing code passes SSOT-backed cloud_storage.config.safe_v1 to createPairingCode
+    // Generating a pairing code invokes the secure backend IPC with includeCloudConfig=true
     const pinInput = screen.getByPlaceholderText(/6 位数字 PIN/);
     fireEvent.change(pinInput, { target: { value: '123456' } });
     fireEvent.click(screen.getByTestId('generate-pairing-qr-btn'));
 
     await waitFor(() => expect(mockCreatePairingCode).toHaveBeenCalledTimes(1));
-    const passedSettingsStore = mockCreatePairingCode.mock.calls[0][0];
-    const resolvedSafeJson = await passedSettingsStore.get('cloud_storage.config.safe_v1');
-    expect(JSON.parse(resolvedSafeJson)).toMatchObject({ provider: 'webdav' });
+    expect(mockCreatePairingCode).toHaveBeenCalledWith({
+      pin: '123456',
+      includeCloudConfig: true,
+      includeLlmKeys: false,
+      includeSyncPrefs: true,
+    });
   });
 
   it('S5-17: Mobile 360px DataGovernanceDashboard wraps all 7+ tabs cleanly with auto height and never blocks clicking "概览"', async () => {

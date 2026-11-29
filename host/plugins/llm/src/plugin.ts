@@ -20,6 +20,7 @@ import {
 } from './config_recovery.ts';
 import { estimateTokens, estimateTokensForRequest } from './tokens.ts';
 import { OpenCodeGoUsageError, VENDOR_ID, fetchUsage } from './opencode_go.ts';
+import { getDeepSeekBalance, type DeepSeekBalanceResult } from './deepseek_balance.ts';
 import { fetchVendorModels } from './vendor_models.ts';
 import { createLlmService } from './service.ts';
 import { createLlmStreamingService } from './streaming_service.ts';
@@ -134,7 +135,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         'get_api_configurations', 'save_api_configurations', 'get_vendor_configs', 'save_vendor_configs',
         'get_model_profiles', 'save_model_profiles', 'get_model_assignments', 'save_model_assignments',
         'get_injection_budget_config', 'simulate_budget_allocation', 'estimate_tokens',
-        'opencode_go_get_usage', 'check_api_config_status', 'restore_default_api_configs',
+        'opencode_go_get_usage', 'deepseek_get_balance', 'check_api_config_status', 'restore_default_api_configs',
         'fetch_vendor_models', 'call_llm_for_boundary', 'test_api_connection', 'test_deepseek_capability',
         'probe_gateway_protocols',
         'scan_external_llm_configs', 'probe_external_llm_candidate_models', 'import_external_llm_configs',
@@ -481,6 +482,16 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
           throwAppError(error);
         }
       });
+
+      ctx.commands.register<{ vendorId?: string | null }, DeepSeekBalanceResult>(
+        'deepseek_get_balance',
+        async (args) =>
+          asCommandError(() =>
+            getDeepSeekBalance(args ?? {}, {
+              store,
+              fetch: http.fetch,
+            })),
+      );
 
       ctx.commands.register<{ vendorId: string }>('fetch_vendor_models', async ({ vendorId }) => {
         try {

@@ -764,4 +764,93 @@ describe('DailySprintService & dstu.review remote integration', () => {
     expect(variantRes.variantQuestionId).toBe('q_geom_img');
     expect(variantRes.fallbackReason).toBe('image_question_unsupported');
   });
+
+  it('includes deck-matched cards alongside folder-scoped cards when both rootFolderId and defaultDeckId are configured (DEFECT-4)', async () => {
+    const fixture = mistakesFixture();
+    fixtures.push(fixture);
+    const mistakesDb = fixture.db;
+    const vfsDb = fixture.storage.database('vfs');
+    installVfsReviewAndMasterySchema(vfsDb);
+    vfsDb.exec(
+      readFileSync(
+        join('resources/app/migrations/vfs', 'V20261111__study_space_profiles_and_mounts.sql'),
+        'utf8',
+      ),
+    );
+
+    vfsDb.run(
+      `INSERT INTO folders (id, title, created_at, updated_at) VALUES ('fld_bio', 'Biology Space', 0, 0)`,
+    );
+    vfsDb.run(
+      `INSERT INTO folder_items (id, folder_id, item_type, item_id, created_at)
+       VALUES ('fi_bio_1', 'fld_bio', 'note', 'note_bio_1', 0)`,
+    );
+
+    const seedDeckCard = (params: {
+      cardId: string;
+      docId: string;
+      deckName: string;
+    }): string => {
+      mistakesDb.run(
+        `INSERT INTO document_tasks (
+          id, document_id, original_document_name, segment_index,
+          content_segment, status, anki_generation_options_json
+        ) VALUES (?1, ?2, ?3, 0, 'seg', 'Completed', ?4)`,
+        [`task_${params.cardId}`, params.docId, params.deckName, JSON.stringify({ deck_name: params.deckName })],
+      );
+      mistakesDb.run(
+        `INSERT INTO anki_cards (
+          id, task_id, front, back, text, template_id, source_type, source_id, tags_json
+        ) VALUES (?1, ?2, ?3, 'Answer', ?3, 'basic', 'note', ?4, '[]')`,
+        [params.cardId, `task_${params.cardId}`, `Front ${params.cardId}`, params.docId],
+      );
+      const stateId = new FsrsReviewService(mistakesDb).enqueueCards([params.cardId]).states[0]!.id;
+      const nowMs = Date.now();
+      mistakesDb.run(
+        `UPDATE fsrs_card_states
+         SET state = 2, stability = 1.5, difficulty = 5.0,
+             elapsed_days = 3, scheduled_days = 1, reps = 2, lapses = 1,
+             due_ms = ?1, last_review_ms = ?2
+         WHERE id = ?3`,
+        [nowMs - 2 * 86_400_000, nowMs - 3 * 86_400_000, stateId],
+      );
+      return stateId;
+    };
+
+    // Card A: created directly in the space's default deck (NOT linked to fld_bio)
+    const deckOnlyStateId = seedDeckCard({
+      cardId: 'card_deck_only',
+      docId: 'deck_manual_doc',
+      deckName: 'Biology::Cells',
+    });
+    // Card B: created from a note inside fld_bio (different deck)
+    const folderOnlyStateId = seedDeckCard({
+      cardId: 'card_folder_only',
+      docId: 'note_bio_1',
+      deckName: 'General',
+    });
+    // Card C: neither in Biology deck nor in fld_bio -> must be excluded
+    seedDeckCard({
+      cardId: 'card_unrelated',
+      docId: 'note_history_9',
+      deckName: 'History',
+    });
+
+    const host = await createTestHost({
+      plugins: [review],
+      provide: { storage: fixture.storage },
+    });
+    hosts.push(host);
+
+    const sprint = new DailySprintService(host.ctx);
+    const plan = await sprint.buildDailySprintPlan({
+      spaceId: 'space_bio',
+      rootFolderId: 'fld_bio',
+      defaultDeckIdOverride: 'Biology',
+      enableAiVariants: false,
+    });
+
+    const itemIds = plan.items.map((item) => item.sprintItemId).sort();
+    expect(itemIds).toEqual([`fsrs:${deckOnlyStateId}`, `fsrs:${folderOnlyStateId}`].sort());
+  });
 });

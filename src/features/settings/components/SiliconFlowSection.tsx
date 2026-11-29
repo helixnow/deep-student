@@ -21,10 +21,12 @@ import { TauriAPI } from '@/utils/tauriApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { serializeConfigForWire } from '@/utils/configApi';
 import { vfsUnifiedIndexApi } from '@/api/vfsUnifiedIndexApi';
+import type { VendorConfig } from '@/types';
 import { ApiKeyField } from './ApiKeyField';
-import { formatVendorModelFetchError } from './vendorModelService';
+import { formatVendorModelFetchError, type FetchedModel } from './vendorModelService';
 import { normalizePastedApiKey } from '../utils/apiKeyValidation';
 
 interface SiliconFlowModel {
@@ -74,7 +76,18 @@ interface ApiConfig {
 type SiliconFlowSectionVariant = 'full' | 'quick' | 'models' | 'inline';
 const TEMPORARY_API_KEY_REVEAL_MS = 8000;
 
+const isMaskedKey = (value: string | undefined | null): boolean => {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed === '***') return true;
+  return trimmed.split('').every(c => c === '*');
+};
+
 interface SiliconFlowSectionProps {
+  vendor?: VendorConfig | null;
+  onSave?: (apiKey: string) => Promise<void> | void;
+  onClear?: () => Promise<void> | void;
   onCreateConfig: (config: Omit<ApiConfig, 'id'>) => Promise<string | null | undefined> | void;
   showMessage?: (type: 'success' | 'error', text: string) => void;
   onBatchConfigsCreated?: (configIds: { [key: string]: string }) => void;
@@ -82,7 +95,16 @@ interface SiliconFlowSectionProps {
   variant?: SiliconFlowSectionVariant;
 }
 
-export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreateConfig, showMessage, onBatchConfigsCreated, onBatchCreateConfigs, variant = 'full' }) => {
+export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
+  vendor,
+  onSave,
+  onClear,
+  onCreateConfig,
+  showMessage,
+  onBatchConfigsCreated,
+  onBatchCreateConfigs,
+  variant = 'full',
+}) => {
   const { t } = useTranslation(['common', 'settings']);
   const [apiKey, setApiKey] = useState('');
   const [models, setModels] = useState<SiliconFlowModel[]>([]);
@@ -94,19 +116,31 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
   const [showApiKey, setShowApiKey] = useState(false);
   const [confirmingClearApiKey, setConfirmingClearApiKey] = useState(false);
   const [savingApiKey, setSavingApiKey] = useState(false);
-  const [hasConfiguredApiKey, setHasConfiguredApiKey] = useState(false);
+  const [hasConfiguredApiKey, setHasConfiguredApiKey] = useState(() =>
+    Boolean(vendor && (isMaskedKey(vendor.apiKey) || Boolean(vendor.apiKey?.trim()) || Boolean(vendor.apiKeys?.some(k => k.trim()))))
+  );
   const [apiKeyStatus, setApiKeyStatus] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
   const [apiKeyPasted, setApiKeyPasted] = useState(false);
   const [viewingStoredKey, setViewingStoredKey] = useState(false);
   // 一键分配后的嵌入维度创建结果（内联展示，避免静默失败）
   const [dimensionSetupResult, setDimensionSetupResult] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
-  const siliconFlowVendorKey = 'builtin-siliconflow.api_key';
-  const siliconFlowLegacyKey = 'siliconflow.api_key';
   const [lastFetchTime, setLastFetchTime] = useState<number | null>(null); // 上次获取时间
   const [isFromCache, setIsFromCache] = useState(false); // 是否来自缓存
-  const lastSavedApiKeyRef = React.useRef('');
-  const statusTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const revealTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSavedApiKeyRef = useRef(
+    vendor && !isMaskedKey(vendor.apiKey) ? (vendor.apiKey?.trim() ?? '') : ''
+  );
+  const lastVendorIdRef = useRef(vendor?.id);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchModelsRef = useRef<(forceRefresh?: boolean) => Promise<void>>(async () => undefined);
+
+  const notify = useCallback((type: 'success' | 'error', text: string) => {
+    if (showMessage) {
+      showMessage(type, text);
+    } else {
+      showGlobalNotification(type, text);
+    }
+  }, [showMessage]);
 
   const clearStatusTimer = useCallback(() => {
     if (statusTimerRef.current) {
@@ -139,8 +173,6 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
       hideRevealedApiKey();
     }, TEMPORARY_API_KEY_REVEAL_MS);
   }, [clearRevealTimer, hideRevealedApiKey]);
-
-  const getEffectiveApiKey = useCallback(() => apiKey.trim() || lastSavedApiKeyRef.current, [apiKey]);
 
   const scheduleStatusReset = useCallback((nextStatus: 'saved' | 'error', timeoutMs = 2200) => {
     clearStatusTimer();
@@ -264,19 +296,60 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     };
   }, [getModelCapabilities, selectedModelData, selectedModel]);
 
+  const hasVendorKey = Boolean(
+    vendor && (
+      isMaskedKey(vendor.apiKey)
+      || Boolean(vendor.apiKey?.trim())
+      || Boolean(vendor.apiKeys?.some(k => k.trim()))
+    )
+  );
+  const hasStoredKey = hasConfiguredApiKey || hasVendorKey;
+  const hasConfiguredKey = hasStoredKey || Boolean(apiKey.trim());
+
   const persistApiKey = useCallback(async (value: string): Promise<boolean> => {
     try {
       const trimmed = value.trim();
+      const targetId = vendor?.id || 'builtin-siliconflow';
       if (trimmed) {
-        await Promise.all([
-          TauriAPI.saveSetting(siliconFlowVendorKey, trimmed),
-          TauriAPI.saveSetting(siliconFlowLegacyKey, trimmed),
-        ]);
+        if (onSave) {
+          await onSave(trimmed);
+        } else {
+          const existingVendors = await invoke<VendorConfig[]>('get_vendor_configs');
+          const vendorsList = Array.isArray(existingVendors) ? existingVendors : [];
+          const hasTarget = vendorsList.some(v => v.id === targetId);
+          const nextVendors: VendorConfig[] = hasTarget
+            ? vendorsList.map(v => (v.id === targetId ? { ...v, apiKey: trimmed } : v))
+            : [
+                ...vendorsList,
+                {
+                  id: targetId,
+                  name: vendor?.name || 'SiliconFlow',
+                  providerType: vendor?.providerType || 'siliconflow',
+                  baseUrl: vendor?.baseUrl || 'https://api.siliconflow.cn/v1',
+                  apiKey: trimmed,
+                  apiKeys: vendor?.apiKeys ?? [],
+                  headers: vendor?.headers ?? {},
+                  isBuiltin: targetId.startsWith('builtin-'),
+                  isReadOnly: false,
+                },
+              ];
+          await invoke('save_vendor_configs', {
+            configs: nextVendors.map(serializeConfigForWire),
+          });
+        }
       } else {
-        await Promise.all([
-          TauriAPI.deleteSetting(siliconFlowVendorKey),
-          TauriAPI.deleteSetting(siliconFlowLegacyKey),
-        ]);
+        if (onClear) {
+          await onClear();
+        } else {
+          const existingVendors = await invoke<VendorConfig[]>('get_vendor_configs');
+          const vendorsList = Array.isArray(existingVendors) ? existingVendors : [];
+          const nextVendors = vendorsList.map(v =>
+            v.id === targetId ? { ...v, apiKey: '' } : v
+          );
+          await invoke('save_vendor_configs', {
+            configs: nextVendors.map(serializeConfigForWire),
+          });
+        }
         if (typeof window !== 'undefined') {
           try {
             window.localStorage?.removeItem('siliconflow_api_key');
@@ -286,9 +359,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
         }
       }
       // Broadcast the change so other views refresh immediately.
-      // 安全修复（审阅 26 P1-1）：事件 detail 不再携带明文 Key（任何注入页面的
-      // 脚本挂监听器即可收割），仅广播 hasKey 状态；需要 Key 的监听方自行从
-      // 安全存储按需读取。
+      // 事件 detail 不携带明文 Key，仅广播 hasKey 状态。
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('siliconflow-apikey-changed', { detail: { hasKey: Boolean(trimmed) } })
@@ -298,125 +369,186 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
       return true;
     } catch (error: unknown) {
       console.error('Failed to save SiliconFlow API key:', error);
-      showGlobalNotification('error', t('common:siliconflow.save_api_key_failed'));
       return false;
     }
-  }, [showGlobalNotification, siliconFlowVendorKey, siliconFlowLegacyKey, t]);
+  }, [onClear, onSave, vendor]);
 
-  // 组件加载时从持久化存储恢复API密钥
-  React.useEffect(() => {
+  // 同步外部传入的 vendor 凭据配置态（与 VendorApiKeySection 保持一致，不读取通用设置键）
+  useEffect(() => {
+    if (vendor === undefined) return;
+    const vendorChanged = lastVendorIdRef.current !== vendor?.id;
+    lastVendorIdRef.current = vendor?.id;
+
+    const masked = isMaskedKey(vendor?.apiKey);
+    const nextPlainKey = masked ? '' : (vendor?.apiKey?.trim() ?? '');
+    const nextConfigured = Boolean(
+      masked || nextPlainKey || vendor?.apiKeys?.some(k => k.trim())
+    );
+    const currentDraft = apiKey.trim();
+    const shouldPreserveDraft = !vendorChanged && (
+      apiKeyStatus === 'dirty' ||
+      (masked && currentDraft.length > 0 && currentDraft === lastSavedApiKeyRef.current)
+    );
+
+    setHasConfiguredApiKey(nextConfigured || (!vendorChanged && lastSavedApiKeyRef.current.length > 0));
+    setConfirmingClearApiKey(false);
+
+    if (shouldPreserveDraft) {
+      return;
+    }
+
+    if (nextPlainKey) {
+      lastSavedApiKeyRef.current = nextPlainKey;
+      setApiKey('');
+    } else {
+      setApiKey('');
+      if (vendorChanged || !masked) {
+        lastSavedApiKeyRef.current = '';
+      }
+    }
+
+    setShowApiKey(false);
+    setViewingStoredKey(false);
+    setApiKeyPasted(false);
+    setApiKeyStatus('idle');
+    clearStatusTimer();
+    clearRevealTimer();
+  }, [vendor?.id, vendor?.apiKey, vendor?.apiKeys]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 独立渲染（未传入 vendor prop）时，通过 get_vendor_configs 推导配置态并迁移旧 localStorage
+  useEffect(() => {
+    if (vendor !== undefined) return;
     let mounted = true;
     (async () => {
       try {
-        let savedApiKey = await TauriAPI.getSetting(siliconFlowVendorKey);
-        const legacyApiKey = await TauriAPI.getSetting(siliconFlowLegacyKey);
-        if (legacyApiKey?.trim() && legacyApiKey.trim() !== savedApiKey?.trim()) {
-          savedApiKey = legacyApiKey;
-          await persistApiKey(legacyApiKey);
+        let configured = false;
+        let plainKey = '';
+        try {
+          const vendorsList = await invoke<VendorConfig[]>('get_vendor_configs');
+          if (Array.isArray(vendorsList)) {
+            const sfVendor = vendorsList.find(
+              v => v.id === 'builtin-siliconflow' || (v.providerType ?? '').toLowerCase() === 'siliconflow'
+            );
+            if (sfVendor) {
+              const masked = isMaskedKey(sfVendor.apiKey);
+              const trimmed = masked ? '' : (sfVendor.apiKey?.trim() ?? '');
+              configured = masked || Boolean(trimmed) || Boolean(sfVendor.apiKeys?.some(k => k.trim()));
+              plainKey = trimmed;
+            }
+          }
+        } catch (error: unknown) {
+          debugLog.warn('[SiliconFlowSection] Standalone get_vendor_configs check failed:', error);
         }
-        if (!savedApiKey && typeof window !== 'undefined' && window.localStorage) {
-          const legacy = window.localStorage.getItem('siliconflow_api_key');
+
+        if (!configured && typeof window !== 'undefined' && window.localStorage) {
+          const legacy = window.localStorage.getItem('siliconflow_api_key')?.trim();
           if (legacy) {
-            savedApiKey = legacy;
-            await persistApiKey(legacy);
-            try { window.localStorage.removeItem('siliconflow_api_key'); } catch (error: unknown) { console.error('移除旧版 SiliconFlow Key 失败:', error); }
+            const migrated = await persistApiKey(legacy);
+            if (migrated) {
+              configured = true;
+              plainKey = legacy;
+              try {
+                window.localStorage.removeItem('siliconflow_api_key');
+              } catch (error: unknown) {
+                console.error('移除旧版 SiliconFlow Key 失败:', error);
+              }
+            }
           }
         }
-        if (mounted && savedApiKey) {
-          setApiKey(savedApiKey);
-          lastSavedApiKeyRef.current = savedApiKey.trim();
+
+        if (mounted) {
+          setHasConfiguredApiKey(configured);
+          if (plainKey) {
+            lastSavedApiKeyRef.current = plainKey;
+          }
         }
       } catch (error: unknown) {
-        console.error('加载SiliconFlow API Key失败:', error);
+        console.error('加载SiliconFlow API Key状态失败:', error);
       }
     })();
     return () => {
       mounted = false;
     };
-  }, [persistApiKey, siliconFlowVendorKey, siliconFlowLegacyKey]);
+  }, [persistApiKey, vendor]);
 
-  React.useEffect(() => {
+  // 监听其他实例的 API Key 变化（如 inline 与 models 同步），仅使用事件携带的 hasKey 状态
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const cleanup = addTypedEventListener<{ hasKey?: boolean }>('siliconflow-apikey-changed', (detail) => {
+      const hasKey = Boolean(detail?.hasKey);
+      setHasConfiguredApiKey(hasKey);
+      setConfirmingClearApiKey(false);
+      clearStatusTimer();
+      setApiKeyStatus('idle');
+      setApiKeyPasted(false);
+      if (!hasKey) {
+        setApiKey('');
+        lastSavedApiKeyRef.current = '';
+        setShowApiKey(false);
+        setViewingStoredKey(false);
+        clearRevealTimer();
+      }
+    });
+    return cleanup;
+  }, [clearRevealTimer, clearStatusTimer]);
+
+  useEffect(() => {
     return () => {
       clearStatusTimer();
+      clearRevealTimer();
     };
-  }, [clearStatusTimer]);
+  }, [clearRevealTimer, clearStatusTimer]);
 
-  // 监听其他实例的API Key变化（修复多实例状态不同步问题）
-  // 安全修复（审阅 26 P1-1）：事件不再携带明文 Key，收到通知后从安全存储按需回读。
-  React.useEffect(() => {
-    let disposed = false;
-    const handleApiKeyChanged = () => {
-      void (async () => {
-        let latest = '';
-        try {
-          latest = (await TauriAPI.getSetting(siliconFlowVendorKey)) ?? '';
-        } catch (error: unknown) {
-          console.warn('同步 SiliconFlow API Key 失败:', error);
-          return;
-        }
-        if (disposed) return;
-        setApiKey(latest);
-        lastSavedApiKeyRef.current = latest.trim();
-        setConfirmingClearApiKey(false);
-        clearStatusTimer();
-        setApiKeyStatus('idle');
-        setApiKeyPasted(false);
-        if (!latest.trim()) {
-          setShowApiKey(false);
-        }
-      })();
-    };
-
-    if (typeof window !== 'undefined') {
-      const cleanup = addTypedEventListener('siliconflow-apikey-changed', () => {
-        handleApiKeyChanged();
-      });
-      return () => {
-        disposed = true;
-        cleanup();
-      };
-    }
-  }, [clearStatusTimer, siliconFlowVendorKey]);
-
-  React.useEffect(() => {
-    return () => {
-      clearStatusTimer();
-    };
-  }, [clearStatusTimer]);
-
-  // API密钥加载后自动加载缓存的模型列表
-  React.useEffect(() => {
-    if (apiKey.trim()) {
+  // API密钥已配置后自动加载缓存的模型列表
+  useEffect(() => {
+    if (hasStoredKey) {
       // 自动加载缓存的模型列表，如果缓存为空或不存在则自动获取
-      (async () => {
+      void (async () => {
         const loadedFromCache = await loadCachedModels();
         if (!loadedFromCache) {
-          console.log('没有有效的缓存，将自动获取模型列表');
-          // 延迟调用 fetchSiliconFlowModels，避免循环依赖
+          debugLog.log('没有有效的缓存，将自动获取模型列表');
           setTimeout(() => {
-            void fetchSiliconFlowModels(true);
+            void fetchModelsRef.current(true);
           }, 0);
         }
       })();
-    } else {
+    } else if (!apiKey.trim()) {
       // 如果没有API key，清空模型列表和缓存状态
       setModels([]);
       setAvailableModels([]);
       setLastFetchTime(null);
       setIsFromCache(false);
     }
-  }, [apiKey, loadCachedModels]);
+  }, [hasStoredKey, apiKey, loadCachedModels]);
 
   const handleApiKeyChange = (value: string) => {
+    const trimmed = value.trim();
     setApiKey(value);
     setConfirmingClearApiKey(false);
     clearStatusTimer();
-    if (!value.trim()) {
+    setViewingStoredKey(false);
+    if (!trimmed) {
       setShowApiKey(false);
+      clearRevealTimer();
     }
-    const isDirty = value.trim() !== lastSavedApiKeyRef.current;
+    const isDirty = Boolean(trimmed) && trimmed !== lastSavedApiKeyRef.current;
     setApiKeyStatus(isDirty ? 'dirty' : 'idle');
+  };
 
+  const handleRevealToggle = () => {
+    if (showApiKey) {
+      hideRevealedApiKey();
+      return;
+    }
+    const savedApiKey = lastSavedApiKeyRef.current;
+    if (!apiKey.trim() && savedApiKey) {
+      setApiKey(savedApiKey);
+      setViewingStoredKey(true);
+    } else {
+      setViewingStoredKey(false);
+    }
+    setShowApiKey(true);
+    scheduleRevealHide();
   };
 
   const handleSaveApiKey = useCallback(async () => {
@@ -432,21 +564,26 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
       const persisted = await persistApiKey(trimmed);
       if (!persisted) {
         scheduleStatusReset('error', 3200);
-        showMessage?.('error', t('settings:vendor_panel.api_key_save_failed'));
+        notify('error', t('settings:vendor_panel.api_key_save_failed'));
         return;
       }
       lastSavedApiKeyRef.current = trimmed;
+      setHasConfiguredApiKey(true);
+      setApiKey('');
+      setShowApiKey(false);
+      setViewingStoredKey(false);
+      clearRevealTimer();
       scheduleStatusReset('saved');
       setApiKeyPasted(false);
-      showMessage?.('success', t('settings:vendor_panel.api_key_saved'));
+      notify('success', t('settings:vendor_panel.api_key_saved'));
     } catch (error: unknown) {
       console.error('保存 SiliconFlow API 密钥失败:', error);
       scheduleStatusReset('error', 3200);
-      showMessage?.('error', t('settings:vendor_panel.api_key_save_failed'));
+      notify('error', t('settings:vendor_panel.api_key_save_failed'));
     } finally {
       setSavingApiKey(false);
     }
-  }, [apiKey, clearStatusTimer, persistApiKey, scheduleStatusReset, showMessage, t]);
+  }, [apiKey, clearRevealTimer, clearStatusTimer, notify, persistApiKey, scheduleStatusReset, t]);
 
   // 清除保存的API密钥
   const clearSavedApiKey = async () => {
@@ -458,11 +595,15 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     setConfirmingClearApiKey(false);
     const cleared = await persistApiKey('');
     if (!cleared) {
+      notify('error', t('settings:vendor_panel.api_key_clear_failed'));
       return;
     }
     setApiKey('');
     lastSavedApiKeyRef.current = '';
+    setHasConfiguredApiKey(false);
     setShowApiKey(false);
+    setViewingStoredKey(false);
+    clearRevealTimer();
     clearStatusTimer();
     setApiKeyStatus('idle');
     setApiKeyPasted(false);
@@ -472,7 +613,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     setLastFetchTime(null);
     setIsFromCache(false);
     await clearCachedModels();
-    showGlobalNotification('success', t('common:siliconflow.api_key_cleared'));
+    notify('success', t('common:siliconflow.api_key_cleared'));
   };
 
   const isStreamChannelError = (error: unknown) => {
@@ -481,7 +622,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
   };
 
   const fetchSiliconFlowModels = useCallback(async (forceRefresh = false) => {
-    if (!apiKey.trim()) {
+    if (!hasConfiguredKey) {
       showGlobalNotification('warning', t('common:siliconflow.enter_api_key_first'));
       return;
     }
@@ -503,61 +644,114 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     setIsFromCache(false);
 
     try {
-      const fetchModels = async (doFetch: typeof fetch) => {
-        const response = await doFetch('https://api.siliconflow.cn/v1/models', {
-          method: 'GET',
-          headers: {
-            // 修复：去除首尾空格，避免因空白字符导致401
-            'Authorization': `Bearer ${apiKey.trim()}`,
-          },
+      const hasTauriRuntime =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+      const draftKey = apiKey.trim();
+      const effectivePlainKey = draftKey || lastSavedApiKeyRef.current;
+
+      let allModels: SiliconFlowModel[];
+
+      if (hasTauriRuntime) {
+        // 若用户在输入框填写了尚未保存的新 Key，先持久化到安全存储再由后端拉取模型
+        if (draftKey && draftKey !== lastSavedApiKeyRef.current) {
+          const persisted = await persistApiKey(draftKey);
+          if (!persisted) {
+            throw new Error(t('settings:vendor_panel.api_key_save_failed'));
+          }
+          lastSavedApiKeyRef.current = draftKey;
+          setHasConfiguredApiKey(true);
+          setApiKey('');
+          setShowApiKey(false);
+          setViewingStoredKey(false);
+          clearRevealTimer();
+          setApiKeyPasted(false);
+          scheduleStatusReset('saved');
+        }
+
+        const fetched = await invoke<FetchedModel[]>('fetch_vendor_models', {
+          vendorId: vendor?.id || 'builtin-siliconflow',
         });
-
-        if (!response.ok) {
-          // 尝试解析错误信息
-          let errorDetails: string;
-          try {
-            const errJson = await response.json();
-            errorDetails = JSON.stringify(errJson);
-          } catch {
-            errorDetails = response.statusText || `HTTP ${response.status}`;
-          }
-          throw new Error(t('common:siliconflow.api_request_failed', {
-            status: response.status,
-            statusText: errorDetails,
+        if (!Array.isArray(fetched)) {
+          throw new Error(t('common:siliconflow.invalid_response_format'));
+        }
+        allModels = fetched
+          .filter(m =>
+            typeof m?.id === 'string' &&
+            m.id.trim().length > 0 &&
+            !m.id.toLowerCase().includes('image') &&
+            !m.id.toLowerCase().includes('tts') &&
+            !m.id.toLowerCase().includes('whisper') &&
+            !m.id.toLowerCase().includes('video') &&
+            !m.id.toLowerCase().includes('kolors') &&
+            !m.id.toLowerCase().includes('flux')
+          )
+          .map(m => ({
+            id: m.id.trim(),
+            object: 'model',
+            created: 0,
+            owned_by: 'siliconflow',
+            permission: [],
+            status: 'available',
+            name: (m.label || m.id).trim(),
+            supported_features: [],
           }));
+      } else {
+        if (!effectivePlainKey) {
+          showGlobalNotification('warning', t('common:siliconflow.enter_api_key_first'));
+          return;
         }
+        const fetchModels = async (doFetch: typeof fetch) => {
+          const response = await doFetch('https://api.siliconflow.cn/v1/models', {
+            method: 'GET',
+            headers: {
+              'Authorization': `Bearer ${effectivePlainKey}`,
+            },
+          });
 
-        try {
-          return await response.json() as { data?: SiliconFlowModel[] };
-        } catch (error: unknown) {
-          if (isStreamChannelError(error)) {
-            const wrapped = new Error('TAURI_HTTP_READ_BODY_FAILED');
-            (wrapped as any).cause = error;
-            throw wrapped;
+          if (!response.ok) {
+            let errorDetails: string;
+            try {
+              const errJson = await response.json();
+              errorDetails = JSON.stringify(errJson);
+            } catch {
+              errorDetails = response.statusText || `HTTP ${response.status}`;
+            }
+            throw new Error(t('common:siliconflow.api_request_failed', {
+              status: response.status,
+              statusText: errorDetails,
+            }));
           }
-          throw error;
-        }
-      };
 
-      let data: { data?: SiliconFlowModel[] };
-      try {
-        // 使用 Tauri v2 http 插件进行网络请求（遵循标准 Fetch API）
-        data = await fetchModels(tauriFetch as typeof fetch);
-      } catch (error: unknown) {
-        if (isStreamChannelError(error) || (error instanceof Error && error.message === 'TAURI_HTTP_READ_BODY_FAILED')) {
-          // Tauri HTTP 读体失败时回退到浏览器 fetch（部分版本的插件存在 streamChannel 兼容问题）
-          data = await fetchModels(fetch);
-        } else {
-          throw error;
+          try {
+            return await response.json() as { data?: SiliconFlowModel[] };
+          } catch (error: unknown) {
+            if (isStreamChannelError(error)) {
+              const wrapped = new Error('TAURI_HTTP_READ_BODY_FAILED');
+              (wrapped as any).cause = error;
+              throw wrapped;
+            }
+            throw error;
+          }
+        };
+
+        let data: { data?: SiliconFlowModel[] };
+        try {
+          data = await fetchModels(tauriFetch as typeof fetch);
+        } catch (error: unknown) {
+          if (isStreamChannelError(error) || (error instanceof Error && error.message === 'TAURI_HTTP_READ_BODY_FAILED')) {
+            data = await fetchModels(fetch);
+          } else {
+            throw error;
+          }
         }
-      }
-      
-      if (data?.data && Array.isArray(data.data)) {
-        // 修改：获取所有可用模型，不再过滤嵌入和重排序模型
-        const allModels = data.data.filter((model: SiliconFlowModel) =>
+
+        if (!data?.data || !Array.isArray(data.data)) {
+          throw new Error(t('common:siliconflow.invalid_response_format'));
+        }
+        allModels = data.data.filter((model: SiliconFlowModel) =>
           typeof model?.id === 'string' &&
           model.id.trim().length > 0 &&
-          // 排除音频/视频模型
           !model.id.includes('tts') &&
           !model.id.includes('whisper') &&
           !model.id.includes('video') &&
@@ -565,29 +759,22 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
           !model.id.includes('kolors') &&
           !model.id.includes('flux')
         );
-        setModels(allModels);
-
-        // 提取可用模型到单独的数组
-        const availableModels = allModels.filter(model =>
-          model.status === 'available' &&
-          !model.name.includes('dev') &&
-          !model.name.includes('test')
-        );
-
-        // 保存到缓存
-        await saveCachedModels(allModels);
-        setAvailableModels(availableModels);
-
-        if (availableModels.length === 0) {
-          // 如果没有可用模型，显示获取成功但无可用模型的消息
-          showGlobalNotification('success', t('common:siliconflow.models_fetched_success', { count: allModels.length }));
-        } else {
-          // 如果有可用模型，显示获取成功和可用模型数量
-          showGlobalNotification('success', t('common:siliconflow.models_fetched_success', { count: allModels.length }));
-        }
-      } else {
-        throw new Error(t('common:siliconflow.invalid_response_format'));
       }
+
+      setModels(allModels);
+
+      // 提取可用模型到单独的数组
+      const nextAvailableModels = allModels.filter(model =>
+        model.status === 'available' &&
+        !model.name.includes('dev') &&
+        !model.name.includes('test')
+      );
+
+      // 保存到缓存
+      await saveCachedModels(allModels);
+      setAvailableModels(nextAvailableModels);
+
+      showGlobalNotification('success', t('common:siliconflow.models_fetched_success', { count: allModels.length }));
     } catch (err: unknown) {
       const detail = formatVendorModelFetchError(err, t);
       debugLog.warn('[SiliconFlowSection] Failed to fetch models:', detail, err);
@@ -597,7 +784,9 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     } finally {
       setLoading(false);
     }
-  }, [apiKey, showGlobalNotification, t, loadCachedModels, saveCachedModels]);
+  }, [apiKey, clearRevealTimer, hasConfiguredKey, loadCachedModels, persistApiKey, saveCachedModels, scheduleStatusReset, t, vendor?.id]);
+
+  fetchModelsRef.current = fetchSiliconFlowModels;
 
   /**
    * 获取特定模型的默认参数
@@ -635,7 +824,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
 
   // 创建API配置
   const handleCreateConfig = async () => {
-    if (!apiKey.trim()) {
+    if (!hasConfiguredKey) {
       showGlobalNotification('warning', t('common:siliconflow.api_key_required_create'));
       return;
     }
@@ -650,6 +839,12 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
       showGlobalNotification('error', t('common:siliconflow.selected_model_not_exist'));
       return;
     }
+
+    const configApiKey =
+      apiKey.trim() ||
+      lastSavedApiKeyRef.current ||
+      (vendor?.apiKey?.trim() ?? '') ||
+      (hasStoredKey ? '***' : '');
 
     const { isMultimodal, isReasoning, isEmbedding, isReranker, modelAdapter, supportsReasoning, supportsTools } = getModelCapabilities(modelInfo);
     const capsExt = inferApiCapabilities({ id: modelInfo.id, name: modelInfo.name, providerScope: 'siliconflow' });
@@ -676,7 +871,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     const configData: Omit<ApiConfig, 'id'> = {
       name: t('common:siliconflow.config_name_template', { model: selectedModel }),
       // 修复：存储时也去除首尾空格，避免后续请求失败
-      apiKey: apiKey.trim(),
+      apiKey: configApiKey,
       baseUrl: 'https://api.siliconflow.cn/v1',
       model: selectedModel,
       providerType: 'siliconflow',
@@ -789,7 +984,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
  
   // 一键分配处理函数
   const handleOneClickAssign = async () => {
-    if (!apiKey.trim()) {
+    if (!hasConfiguredKey) {
       showGlobalNotification('warning', t('common:siliconflow.enter_api_key_first'));
       return;
     }
@@ -798,6 +993,12 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
     setDimensionSetupResult(null);
 
     try {
+      const configApiKey =
+        apiKey.trim() ||
+        lastSavedApiKeyRef.current ||
+        (vendor?.apiKey?.trim() ?? '') ||
+        (hasStoredKey ? '***' : '');
+
       // 准备批量创建的配置
       const batchConfigs: Array<Omit<ApiConfig, 'id'> & { tempId: string }> = [];
       const configMapping: { [key: string]: string } = {};
@@ -808,7 +1009,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
 
       // 创建通用模型配置的辅助函数
       const createModelConfig = (modelId: string, modelName: string, index: number) => {
-        const compositeKey = `${baseUrl}|${modelId}|${apiKey.trim()}`;
+        const compositeKey = `${baseUrl}|${modelId}|${configApiKey}`;
         let tempId = createdMap[compositeKey];
         if (tempId) return tempId; // 已存在，直接返回 tempId
 
@@ -845,7 +1046,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
         const configData = {
           tempId,
           name: modelName,
-          apiKey: apiKey.trim(),
+          apiKey: configApiKey,
           baseUrl,
           model: modelId,
           providerType: 'siliconflow',
@@ -1045,7 +1246,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
   const showQuickCard = variant === 'full' || variant === 'quick';
   const showModelControls = variant === 'full' || variant === 'models';
   const isInline = variant === 'inline';
-  const canRevealApiKey = apiKey.trim().length > 0;
+  const canRevealApiKey = apiKey.trim().length > 0 || lastSavedApiKeyRef.current.length > 0;
   const canSaveApiKey = apiKey.trim().length > 0 && apiKey.trim() !== lastSavedApiKeyRef.current && !savingApiKey;
   const apiKeyStatusText =
     apiKeyStatus === 'saving'
@@ -1056,9 +1257,11 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
           ? t('settings:vendor_panel.api_key_save_failed')
           : apiKeyStatus === 'dirty'
             ? t('settings:vendor_panel.api_key_unsaved')
-            : lastSavedApiKeyRef.current
-              ? t('settings:vendor_panel.api_key_securely_stored')
-              : t('settings:vendor_panel.api_key_manual_save_hint');
+            : showApiKey && viewingStoredKey
+              ? t('settings:vendor_panel.hide_api_key')
+              : hasStoredKey && !apiKey.trim()
+                ? t('settings:vendor_panel.api_key_securely_stored')
+                : t('settings:vendor_panel.api_key_manual_save_hint');
   const apiKeyStatusToneClassName =
     apiKeyStatus === 'error'
       ? 'text-destructive'
@@ -1088,10 +1291,14 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
             void handleSaveApiKey();
           }
         }}
-        placeholder={t('common:siliconflow.api_key_placeholder_local')}
+        placeholder={
+          hasStoredKey && !apiKey.trim()
+            ? t('settings:vendor_panel.api_key_configured')
+            : t('common:siliconflow.api_key_placeholder_local')
+        }
         revealed={showApiKey}
         canReveal={canRevealApiKey}
-        onToggle={() => setShowApiKey(v => !v)}
+        onToggle={handleRevealToggle}
         showLabel={t('common:siliconflow.show_api_key')}
         hideLabel={t('common:siliconflow.hide_api_key')}
       />
@@ -1121,12 +1328,12 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
           </DsButton>
         </div>
         {/* 简洁风格按钮 - 一键分配 */}
-        <DsButton variant="outline" size="sm" onClick={handleOneClickAssign} disabled={loading || !apiKey.trim()} className="!text-primary [@media(pointer:coarse)]:!min-h-11">
+        <DsButton variant="outline" size="sm" onClick={handleOneClickAssign} disabled={loading || !hasConfiguredKey} className="!text-primary [@media(pointer:coarse)]:!min-h-11">
           <Lightning className="h-3.5 w-3.5" />
           {t('common:siliconflow.one_click_assign')}
         </DsButton>
         {/* 简洁风格按钮 - 清除 (右对齐) */}
-        <DsButton variant={confirmingClearApiKey ? 'danger' : 'outline'} size="sm" onClick={clearSavedApiKey} disabled={loading || (!apiKey && !lastSavedApiKeyRef.current)} title={t('common:siliconflow.clear_api_key_title')} className={confirmingClearApiKey ? '[@media(pointer:coarse)]:!min-h-11' : '!text-destructive [@media(pointer:coarse)]:!min-h-11'}>
+        <DsButton variant={confirmingClearApiKey ? 'danger' : 'outline'} size="sm" onClick={clearSavedApiKey} disabled={loading || savingApiKey || !hasConfiguredKey} title={t('common:siliconflow.clear_api_key_title')} className={confirmingClearApiKey ? '[@media(pointer:coarse)]:!min-h-11' : '!text-destructive [@media(pointer:coarse)]:!min-h-11'}>
           <Trash className="h-3.5 w-3.5" />
           {confirmingClearApiKey
             ? t('common:siliconflow.clear_confirm_button')
@@ -1228,7 +1435,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
             variant="outline"
             className="[@media(pointer:coarse)]:!min-h-11"
             onClick={() => fetchSiliconFlowModels(true)}
-            disabled={loading || !apiKey.trim()}
+            disabled={loading || !hasConfiguredKey}
           >
             {loading ? <Spinner className="h-3.5 w-3.5 animate-spin" /> : <DownloadSimple className="h-3.5 w-3.5" />}
             {loading ? t('common:siliconflow.fetching_models') : t('common:siliconflow.get_model_list')}
@@ -1269,7 +1476,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({ onCreate
         ) : (
           <div />
         )}
-        <DsButton variant="primary" onClick={handleCreateConfig} disabled={!selectedModel} className="[@media(pointer:coarse)]:!min-h-11 shrink-0 whitespace-nowrap">
+        <DsButton variant="primary" onClick={handleCreateConfig} disabled={!selectedModel || !hasConfiguredKey} className="[@media(pointer:coarse)]:!min-h-11 shrink-0 whitespace-nowrap">
           <Plus className="h-3.5 w-3.5" />
           {t('common:siliconflow.create_api_config')}
         </DsButton>

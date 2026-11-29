@@ -79,6 +79,7 @@ export async function handleFilesActivation(ctx: ActivationContext): Promise<Act
       const folderId = payloadString(ctx.payload, 'folderId');
       if (!folderId) return invalid('openFolder 需要 payload.folderId');
       await store.enterFolder(folderId);
+      await useFinderStore.getState().loadItems();
       const failed = finderError();
       if (failed) return failed;
       await flashNavigationAnchor('path');
@@ -91,6 +92,7 @@ export async function handleFilesActivation(ctx: ActivationContext): Promise<Act
       if (store.currentPath.folderId !== location.folderId) {
         if (location.folderId) await store.enterFolder(location.folderId);
         else await store.setCurrentPathWithoutHistory(null);
+        await useFinderStore.getState().loadItems();
         const failed = finderError();
         if (failed) return failed;
       }

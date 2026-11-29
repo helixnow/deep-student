@@ -1874,7 +1874,12 @@
     "canonicalOwner": "Home Space",
     "mountSuccess": "Mounted to \"{{name}}\"",
     "unmountSuccess": "Unmounted from Study Space",
-    "noSpacesAvailable": "No Study Spaces available yet. Create one in the Chat sidebar first."
+    "noSpacesAvailable": "No Study Spaces available yet. Create one in the Chat sidebar first.",
+    "untitledSpace": "Untitled Study Space",
+    "untitledFolder": "Untitled Folder",
+    "untitledItem": "Untitled Item",
+    "mountedCount": "{{count}} mounted",
+    "examDateLabel": "Exam {{date}}"
   },
   "handoutReader": {
     "defaultCourseName": "In-depth Study Handout",

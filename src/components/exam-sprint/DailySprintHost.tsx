@@ -18,11 +18,11 @@ export const DailySprintHost: React.FC = () => {
     <Suspense fallback={null}>
       <LazyUnifiedDailySprintPlayer
         key={launchSeq}
-        spaceId={launchOptions?.spaceId ?? spaceId}
-        rootFolderId={launchOptions?.rootFolderId ?? rootFolderId}
+        spaceId={launchOptions ? launchOptions.spaceId : spaceId}
+        rootFolderId={launchOptions ? launchOptions.rootFolderId : rootFolderId}
         examDateOverride={launchOptions?.examDateOverride ?? null}
         sprintBudgetMinutesOverride={launchOptions?.sprintBudgetMinutesOverride ?? null}
-        defaultDeckIdOverride={launchOptions?.defaultDeckIdOverride ?? defaultDeckId}
+        defaultDeckIdOverride={launchOptions ? launchOptions.defaultDeckIdOverride : defaultDeckId}
         initialPlan={launchOptions?.preloadedPlan ?? null}
         onClose={() => closeDailySprint()}
         onSettled={() => {

@@ -289,6 +289,8 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_mark_blob_deleted',
       'data_governance_mark_asset_deleted',
       'data_governance_list_unsynced_items',
+      'data_governance_create_pairing_code',
+      'data_governance_apply_pairing_code',
       'data_governance_pairing_get_cloud_credentials',
       'data_governance_pairing_save_cloud_credentials',
       'data_governance_get_conflict_previews',
@@ -304,7 +306,18 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       if (!settings) throw new Error('Settings service unavailable');
       return {
         get: key => settings.get(key),
-        save: (key, value) => settings.save(key, value),
+        save: async (key, value) => {
+          if (key === 'cloud_storage.config.safe_v1') {
+            const cloudConfig = ctx.reflect.get('cloudConfig', false) as
+              | { save?: (config: unknown) => Promise<unknown> }
+              | undefined;
+            if (typeof cloudConfig?.save === 'function') {
+              await cloudConfig.save(JSON.parse(value));
+              return;
+            }
+          }
+          settings.save(key, value);
+        },
         listByPrefix: prefix => settings.listByPrefix(prefix),
         getSecret: async key => {
           if (key === 'cloud_storage_credentials') {
@@ -483,6 +496,52 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
     ctx.commands.register<Record<string, never>, PendingBreakdownResponse>('data_governance_get_pending_breakdown', () => {
       assertNotInMaintenance(ctx);
       return getPendingBreakdown(ctx.storage);
+    });
+    const toPairingCommandError = (error: unknown): CommandError => {
+      if (error instanceof CommandError) return error;
+      const code = error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      return code ? new CommandError({ code, message }) : new CommandError(message);
+    };
+    ctx.commands.register<
+      {
+        pin: string;
+        includeCloudConfig?: boolean | null;
+        includeLlmKeys?: boolean | null;
+        includeSyncPrefs?: boolean | null;
+        ttlMs?: number | null;
+      },
+      Awaited<ReturnType<SyncService['createPairingCode']>>
+    >('data_governance_create_pairing_code', async (args) => {
+      try {
+        return await service.createPairingCode({
+          pin: args.pin,
+          ...(args.includeCloudConfig !== undefined && args.includeCloudConfig !== null
+            ? { includeCloudConfig: args.includeCloudConfig }
+            : {}),
+          ...(args.includeLlmKeys !== undefined && args.includeLlmKeys !== null
+            ? { includeLlmKeys: args.includeLlmKeys }
+            : {}),
+          ...(args.includeSyncPrefs !== undefined && args.includeSyncPrefs !== null
+            ? { includeSyncPrefs: args.includeSyncPrefs }
+            : {}),
+          ...(args.ttlMs !== undefined && args.ttlMs !== null ? { ttlMs: args.ttlMs } : {}),
+        });
+      } catch (error) {
+        throw toPairingCommandError(error);
+      }
+    });
+    ctx.commands.register<
+      { pairingCode: string; pin: string },
+      Awaited<ReturnType<SyncService['applyPairingCode']>>
+    >('data_governance_apply_pairing_code', async ({ pairingCode, pin }) => {
+      try {
+        return await service.applyPairingCode({ pairingCode, pin });
+      } catch (error) {
+        throw toPairingCommandError(error);
+      }
     });
     ctx.commands.register<Record<string, never>, string | null>('data_governance_pairing_get_cloud_credentials', async () => {
       try {

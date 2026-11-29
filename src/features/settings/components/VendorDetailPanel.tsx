@@ -43,7 +43,6 @@ import { ShadApiEditModal } from './ShadApiEditModal';
 import { OpenAICodexAccountSection } from './OpenAICodexAccountSection';
 import { useVendorSettings } from './VendorSettingsContext';
 import { convertProfileToApiConfig, getAllowedApiProtocolsForProviderType, normalizeApiProtocolForProviderType } from './modelConverters';
-import { resolveApiKey } from './vendorModelService';
 import {
   isOfficialHostForProvider,
   isOfficialMultiProtocolHost,
@@ -564,15 +563,21 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     probeAbortRef.current = controller;
     setProbingProtocols(true);
     try {
+      const isTauriRuntime =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
       const targetOrigin = safeParseOrigin(trimmedEditBaseUrl);
       const savedOrigin = safeParseOrigin(selectedVendor.baseUrl);
       const isSameOriginAsSavedVendor =
         targetOrigin !== null && targetOrigin === savedOrigin;
+      const savedPlainApiKey =
+        [selectedVendor.apiKey, ...(selectedVendor.apiKeys ?? [])]
+          .map(key => key?.trim() ?? '')
+          .find(key => key && key !== '***' && !key.split('').every(ch => ch === '*')) ?? '';
       const probeApiKey =
-        usesNoApiKey || !isSameOriginAsSavedVendor
+        usesNoApiKey || !isSameOriginAsSavedVendor || isTauriRuntime
           ? ''
-          : ((await Promise.resolve(resolveApiKey(selectedVendor)).catch(() => null)) ?? '');
-      if (controller.signal.aborted) return;
+          : savedPlainApiKey;
       const probeVendorId =
         !usesNoApiKey && isSameOriginAsSavedVendor && probeApiKey === '' && selectedVendor.id
           ? selectedVendor.id
@@ -1307,6 +1312,9 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       {selectedVendorIsSiliconflow ? (
                         <SiliconFlowSection
                           variant="inline"
+                          vendor={selectedVendor}
+                          onSave={(apiKey) => handleSaveVendorApiKey(selectedVendor.id, apiKey)}
+                          onClear={() => handleClearVendorApiKey(selectedVendor.id)}
                           onCreateConfig={handleSiliconFlowConfig}
                           onBatchCreateConfigs={handleBatchCreateConfigs}
                           onBatchConfigsCreated={handleBatchConfigsCreated}
@@ -1425,7 +1433,14 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           <div>
             {selectedVendorIsSiliconflow && (
               <div className="mb-6">
-                <SiliconFlowSection variant="models" onCreateConfig={handleSiliconFlowConfig} onBatchCreateConfigs={handleBatchCreateConfigs} onBatchConfigsCreated={handleBatchConfigsCreated} showMessage={showGlobalNotification} />
+                <SiliconFlowSection
+                  variant="models"
+                  vendor={selectedVendor}
+                  onCreateConfig={handleSiliconFlowConfig}
+                  onBatchCreateConfigs={handleBatchCreateConfigs}
+                  onBatchConfigsCreated={handleBatchConfigsCreated}
+                  showMessage={showGlobalNotification}
+                />
               </div>
             )}
             {/* 获取模型列表内联卡片（桌面/移动端统一内联展开，不使用 Dialog） */}

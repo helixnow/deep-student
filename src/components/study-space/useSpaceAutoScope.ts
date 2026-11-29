@@ -158,6 +158,7 @@ export interface UseSpaceAutoScopeOptions<TSessionResult = void | { id: string }
   currentSessionId: string | null;
   currentSession?: Pick<ChatSession, 'id' | 'groupId'> | null;
   groups?: SessionGroup[];
+  groupsLoaded?: boolean;
   sessions?: Pick<ChatSession, 'id'>[];
   createSession: (groupId?: string) => Promise<TSessionResult>;
 }
@@ -166,6 +167,7 @@ export function useSpaceAutoScope<TSessionResult = void | { id: string } | ChatS
   currentSessionId,
   currentSession,
   groups,
+  groupsLoaded,
   sessions,
   createSession,
 }: UseSpaceAutoScopeOptions<TSessionResult>) {
@@ -176,14 +178,14 @@ export function useSpaceAutoScope<TSessionResult = void | { id: string } | ChatS
   );
 
   useEffect(() => {
-    if (!groups) return;
+    if (!groups || groupsLoaded !== true) return;
     const signature = groups
       .map((g) => `${g.id}:${g.updatedAt}:${g.persistStatus}:${g.rootFolderId ?? ''}:${g.pinnedResourceIds.join(',')}`)
       .join('|');
     if (signature === hydratedKeysRef.current) return;
     hydratedKeysRef.current = signature;
     void useStudySpaceStore.getState().hydrateFromGroups(groups);
-  }, [groups]);
+  }, [groups, groupsLoaded]);
 
   useEffect(() => {
     if (!currentSessionId || currentSession?.id !== currentSessionId) return;

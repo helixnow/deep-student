@@ -3,6 +3,42 @@
   "generator": "deep-student/contracts-extract@1.6.0",
   "commands": [
     {
+      "name": "data_governance_apply_pairing_code",
+      "lane": "L20-sync",
+      "source": "host/plugins/sync/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "pairingCode",
+          "rustName": "pairing_code",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "pin",
+          "rustName": "pin",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        }
+      ],
+      "injected": [
+        {
+          "kind": "app-handle"
+        }
+      ],
+      "result": {
+        "$ref": "#/$defs/ApplyPairingCodeResponse"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "data_governance_cancel_sync",
       "lane": "L20-sync",
       "rust": {
@@ -38,6 +74,100 @@
       ],
       "result": {
         "$ref": "#/$defs/RecordConflictCounts"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
+      "name": "data_governance_create_pairing_code",
+      "lane": "L20-sync",
+      "source": "host/plugins/sync/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "pin",
+          "rustName": "pin",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "includeCloudConfig",
+          "rustName": "include_cloud_config",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "includeLlmKeys",
+          "rustName": "include_llm_keys",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "includeSyncPrefs",
+          "rustName": "include_sync_prefs",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "ttlMs",
+          "rustName": "ttl_ms",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-int": "u64",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [
+        {
+          "kind": "app-handle"
+        }
+      ],
+      "result": {
+        "$ref": "#/$defs/CreatePairingCodeResponse"
       },
       "error": {
         "type": "string"
@@ -2438,6 +2568,103 @@
           "type": "string"
         }
       },
+      "additionalProperties": false
+    },
+    "PairingSummary": {
+      "type": "object",
+      "properties": {
+        "cloudProvider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "llmProviders": {
+          "type": "integer",
+          "x-int": "u32",
+          "minimum": 0
+        },
+        "includeSkills": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "includePlugins": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        }
+      },
+      "required": [
+        "cloudProvider",
+        "llmProviders",
+        "includeSkills",
+        "includePlugins"
+      ],
+      "additionalProperties": false
+    },
+    "CreatePairingCodeResponse": {
+      "type": "object",
+      "properties": {
+        "pairingCode": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/$defs/PairingSummary"
+        },
+        "expiresAt": {
+          "type": "integer",
+          "x-int": "u64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pairingCode",
+        "summary",
+        "expiresAt"
+      ],
+      "additionalProperties": false
+    },
+    "ApplyPairingCodeResponse": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "$ref": "#/$defs/PairingSummary"
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u64",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        }
+      },
+      "required": [
+        "summary"
+      ],
       "additionalProperties": false
     },
     "UnsyncedItem": {

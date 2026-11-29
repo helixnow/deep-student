@@ -339,5 +339,11 @@
     "applyingChanges": "Applying changes",
     "applyingDownloadedChanges": "Applying downloaded changes",
     "uploadBatch": "Uploading batch {{batch}}"
+  },
+  "manifestDivergence": {
+    "title": "Differences detected between local and cloud",
+    "summary": "Local and cloud differ across {{count}} database(s), with 0 unresolved record conflicts so far.",
+    "hint": "Run a bidirectional sync to merge both sides using your selected merge strategy. Only if the same record was edited on both devices will it appear in the Record Conflicts panel below.",
+    "runBidirectionalNow": "Run Bidirectional Sync Now"
   }
 }

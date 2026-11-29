@@ -288,18 +288,20 @@ function resolveOrCreateVendor(
   preset: ByokProviderPreset,
   baseUrl: string,
   apiKey: string,
-  storedKeys: ReadonlyMap<string, string>,
   gatewayProtocolProbe?: GatewayProtocolProbeResult,
-): { vendor: VendorConfig; nextVendors: VendorConfig[]; isBuiltinKey: boolean } {
+): { vendor: VendorConfig; nextVendors: VendorConfig[] } {
   const normalizedTargetUrl = normalizeBaseUrl(baseUrl);
   // Adding another account/gateway must not rewrite existing models' credentials
   // or silently redirect a customized builtin endpoint.
+  // Backend `get_vendor_configs` masks configured secrets as `***` and returns `''` when unconfigured.
   const matched = existingVendors.find((item) => {
-    const existingKey = storedKeys.get(item.id) || item.apiKey;
+    const existingKey = (item.apiKey ?? '').trim();
+    const isMaskedConfigured =
+      existingKey === '***' || (existingKey !== '' && [...existingKey].every((ch) => ch === '*'));
     return item.authMode !== 'openai_codex_oauth' &&
       normalizeBaseUrl(item.baseUrl || '') === normalizedTargetUrl &&
       (item.providerType === preset.vendorProviderType || preset.id === 'custom') &&
-      (!existingKey || existingKey === apiKey);
+      (!existingKey || (!isMaskedConfigured && existingKey === apiKey));
   });
 
   const apiProtocol = defaultApiProtocolForProvider(preset.vendorProviderType, {
@@ -335,7 +337,6 @@ function resolveOrCreateVendor(
     probedSupportsOpenAIResponses ?? defaultSupportsOpenAIResponses;
 
   if (matched) {
-    const isBuiltin = Boolean(matched.isBuiltin || matched.id.startsWith('builtin-'));
     const updatedVendor: VendorConfig = {
       ...matched,
       baseUrl: baseUrl || matched.baseUrl,
@@ -351,7 +352,7 @@ function resolveOrCreateVendor(
     const nextVendors = existingVendors.map((item) =>
       item.id === matched.id ? updatedVendor : { ...item, apiKeys: item.apiKeys ?? [], headers: item.headers ?? {} },
     );
-    return { vendor: updatedVendor, nextVendors, isBuiltinKey: isBuiltin };
+    return { vendor: updatedVendor, nextVendors };
   }
 
   const vendorId = preset.builtinVendorId && !existingVendors.some((item) => item.id === preset.builtinVendorId)
@@ -381,7 +382,6 @@ function resolveOrCreateVendor(
   return {
     vendor: createdVendor,
     nextVendors: [...normalizedExisting, createdVendor],
-    isBuiltinKey: isBuiltin,
   };
 }
 
@@ -415,15 +415,6 @@ export async function provisionByokSlots(
     throw new Error('Invalid BYOK configuration response');
   }
   const existingVendors = existingVendorsRaw.map((vendor) => normalizeConfigFromWire({ ...vendor }));
-  const storedKeys = new Map<string, string>();
-  for (const vendor of existingVendors) {
-    if (vendor.isBuiltin || vendor.id.startsWith('builtin-')) {
-      const storedKey = await withConfigGuard(() =>
-        invoke<string | null>('get_setting', { key: `${vendor.id}.api_key` }),
-      );
-      if (storedKey) storedKeys.set(vendor.id, storedKey);
-    }
-  }
   const existingProfiles = Array.isArray(existingProfilesRaw) ? existingProfilesRaw : [];
   const currentAssignments: ModelAssignments = {
     ...DEFAULT_MODEL_ASSIGNMENTS,
@@ -432,21 +423,15 @@ export async function provisionByokSlots(
       : {}),
   };
 
-  const { vendor, nextVendors, isBuiltinKey } = resolveOrCreateVendor(
+  const { vendor, nextVendors } = resolveOrCreateVendor(
     existingVendors,
     probeResult.resolvedPreset,
     probeResult.resolvedBaseUrl,
     sanitizedApiKey,
-    storedKeys,
     probeResult.gatewayProtocolProbe,
   );
 
-  // Persist builtin vendor key via secure setting key AND persist vendor configs
-  if (isBuiltinKey) {
-    await withConfigGuard(() =>
-      invoke('save_setting', { key: `${vendor.id}.api_key`, value: sanitizedApiKey }),
-    );
-  }
+  // Backend `save_vendor_configs` securely persists builtin vendor API keys via encrypted secret storage.
   await withConfigGuard(() =>
     invoke('save_vendor_configs', { configs: nextVendors.map(serializeConfigForWire) }),
   );

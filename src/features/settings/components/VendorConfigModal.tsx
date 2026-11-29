@@ -24,7 +24,6 @@ import {
   normalizeApiProtocolForProviderType,
   normalizeBaseUrl,
 } from './modelConverters';
-import { resolveApiKey } from './vendorModelService';
 import {
   fromPromptCacheRoutingMode,
   GatewayProtocolProbeStatusRow,
@@ -245,6 +244,9 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
     probeAbortRef.current = controller;
     setProbingProtocols(true);
     try {
+      const isTauriRuntime =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
       let probeApiKey = formData.apiKey.trim();
       const targetOrigin = safeParseOrigin(targetUrl);
       const savedOrigin = safeParseOrigin(vendor?.baseUrl);
@@ -252,10 +254,19 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
         Boolean(vendor?.id) &&
         targetOrigin !== null &&
         targetOrigin === savedOrigin;
-      if (!probeApiKey && !usesNoApiKey && !forceClearApiKey && isSameOriginAsSavedVendor && vendor) {
-        probeApiKey = (await Promise.resolve(resolveApiKey(vendor)).catch(() => null)) ?? '';
+      if (
+        !probeApiKey &&
+        !usesNoApiKey &&
+        !forceClearApiKey &&
+        isSameOriginAsSavedVendor &&
+        vendor &&
+        !isTauriRuntime
+      ) {
+        probeApiKey =
+          [vendor.apiKey, ...(vendor.apiKeys ?? [])]
+            .map(key => key?.trim() ?? '')
+            .find(key => key && key !== '***' && !key.split('').every(ch => ch === '*')) ?? '';
       }
-      if (controller.signal.aborted) return;
       const probeVendorId =
         !probeApiKey && !usesNoApiKey && !forceClearApiKey && isSameOriginAsSavedVendor && vendor?.id
           ? vendor.id

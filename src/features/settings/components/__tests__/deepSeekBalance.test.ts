@@ -1,10 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VendorConfig } from '@/types';
 
-vi.mock('@/utils/tauriApi', () => ({
-  TauriAPI: {
-    getSetting: vi.fn().mockResolvedValue(null),
-  },
+const { invokeMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: invokeMock,
 }));
 
 import {
@@ -78,6 +80,46 @@ describe('buildDeepSeekBalanceUrl', () => {
 });
 
 describe('queryDeepSeekBalance', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it('delegates to host deepseek_get_balance in Tauri runtime when no custom fetcher is passed', async () => {
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockResolvedValueOnce({
+      balance: '12.34',
+      currency: 'CNY',
+      fetchedAt: 1_800_000_000_000,
+    });
+
+    const result = await queryDeepSeekBalance({ ...officialVendor, apiKey: '***' });
+    expect(result).toEqual({
+      balance: '12.34',
+      currency: 'CNY',
+      fetchedAt: 1_800_000_000_000,
+    });
+    expect(invokeMock).toHaveBeenCalledWith('deepseek_get_balance', {
+      vendorId: 'builtin-deepseek',
+    });
+  });
+
+  it.each([
+    [{ error_type: 'Validation', message: 'no_api_key' }, 'no_api_key'],
+    [{ error_type: 'Llm', message: 'unauthorized' }, 'unauthorized'],
+    [{ error_type: 'Llm', message: 'no_balance_info' }, 'no_balance_info'],
+    [{ error_type: 'Network', message: 'timeout' }, 'fetch_failed'],
+  ])('normalizes host error %o to %s in Tauri runtime', async (hostErr, expectedCode) => {
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockRejectedValueOnce(hostErr);
+
+    await expect(queryDeepSeekBalance({ ...officialVendor, apiKey: '***' })).rejects.toThrow(expectedCode);
+  });
+
   it('returns the first balance info on success', async () => {
     const fetcher = vi.fn().mockResolvedValue(deepseekResponse());
     const result = await queryDeepSeekBalance(officialVendor, fetcher as unknown as typeof fetch);

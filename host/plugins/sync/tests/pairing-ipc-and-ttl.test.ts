@@ -328,6 +328,107 @@ describe('W3B-1 BUG-1/BUG-2: registered sync/pairing IPC commands & credential h
     await applyPairingCode(target.store, { pairingCode: created.pairingCode, pin: '123456' });
     expect(await target.store.getSecret('cloud_storage_credentials')).toBeNull();
   });
+
+  it('P13 P0: data_governance_create_pairing_code & data_governance_apply_pairing_code round-trip cloud SSOT, .secure credentials, LLM keys, and prefs over secure backend IPC', async () => {
+    expect(sync.meta.commands).toContain('data_governance_create_pairing_code');
+    expect(sync.meta.commands).toContain('data_governance_apply_pairing_code');
+
+    const sourceSafeConfig = {
+      provider: 'webdav',
+      webdav: { endpoint: 'https://dav.example.test', username: 'alice' },
+      root: 'deep-student-sync',
+    };
+    const sourceCfg = memorySettings({
+      'cloud_storage.config.safe_v1': JSON.stringify(sourceSafeConfig),
+      'vendor_configs': JSON.stringify([{ id: 'builtin-openai', name: 'OpenAI' }]),
+      'builtin-openai.api_key': 'sk-source-key',
+      'sync.include_skills': 'false',
+      'sync.include_plugins': 'true',
+    });
+    const sourceSecrets = memorySecretsService({
+      webdavPassword: 'dav-secret-password',
+      encryptionPassword: 'e2ee-secret-password',
+    });
+
+    const sourceHost = await createTestHost({
+      plugins: [sync],
+      provide: {
+        settings: sourceCfg.store,
+        secrets: sourceSecrets.service,
+        storage: {},
+        paths: { deviceId: async () => 'source-device' },
+      },
+    });
+    cleanups.push(() => sourceHost.dispose());
+
+    const created = (await sourceHost.invoke('data_governance_create_pairing_code', {
+      pin: '246810',
+      includeCloudConfig: true,
+      includeLlmKeys: true,
+      includeSyncPrefs: true,
+    })) as {
+      pairingCode: string;
+      summary: { cloudProvider: string | null; llmProviders: number; includeSkills: boolean | null; includePlugins: boolean | null };
+      expiresAt: number;
+    };
+
+    expect(created.pairingCode.startsWith('DSPAIR1:')).toBe(true);
+    expect(created.summary).toEqual({
+      cloudProvider: 'webdav',
+      llmProviders: 1,
+      includeSkills: false,
+      includePlugins: true,
+    });
+    expect(typeof created.expiresAt).toBe('number');
+
+    const targetCfg = memorySettings({
+      cloud_storage_credentials: JSON.stringify({ webdavPassword: 'stale-slot-password' }),
+    });
+    const targetSecrets = memorySecretsService(null);
+    const cloudConfigSaveSpy = vi.fn(async (config: unknown) => {
+      targetCfg.store.save('cloud_storage.config.safe_v1', JSON.stringify(config));
+      return { configured: true, provider: 'webdav', config };
+    });
+
+    const targetHost = await createTestHost({
+      plugins: [sync],
+      provide: {
+        settings: targetCfg.store,
+        secrets: targetSecrets.service,
+        cloudConfig: { save: cloudConfigSaveSpy },
+        storage: {},
+        paths: { deviceId: async () => 'target-device' },
+      },
+    });
+    cleanups.push(() => targetHost.dispose());
+
+    const applied = (await targetHost.invoke('data_governance_apply_pairing_code', {
+      pairingCode: created.pairingCode,
+      pin: '246810',
+    })) as {
+      summary: { cloudProvider: string | null; llmProviders: number; includeSkills: boolean | null; includePlugins: boolean | null };
+      expiresAt?: number;
+    };
+
+    expect(applied.summary).toEqual(created.summary);
+    expect(cloudConfigSaveSpy).toHaveBeenCalledWith(sourceSafeConfig);
+    expect(targetSecrets.read()).toEqual({
+      webdavPassword: 'dav-secret-password',
+      encryptionPassword: 'e2ee-secret-password',
+    });
+    expect(targetCfg.deleteSecretSpy).toHaveBeenCalledWith('cloud_storage_credentials');
+    expect(await targetCfg.store.getSecret('builtin-openai.api_key')).toBe('sk-source-key');
+    expect(targetCfg.store.get('sync.include_skills')).toBe('false');
+    expect(targetCfg.store.get('sync.include_plugins')).toBe('true');
+
+    // Wrong PIN fails cleanly via CommandError without mutating target
+    await expect(
+      targetHost.invoke('data_governance_apply_pairing_code', {
+        pairingCode: created.pairingCode,
+        pin: '999999',
+      }),
+    ).rejects.toThrow(/PIN/);
+  });
 });
 
 describe('W3B-1 BUG-5: DSPAIR1 TTL expiry & backward compatibility', () => {

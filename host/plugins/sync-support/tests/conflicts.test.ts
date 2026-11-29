@@ -158,6 +158,54 @@ describe('conflict resolver (conflict_resolver.rs)', () => {
     expect(Number(db.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NOT NULL'))).toBe(1);
   });
 
+  it('ensure_conflict_table_rebuilds_preside_legacy_table_and_deduplicates_unresolved_rows', () => {
+    const db = openTestDatabase();
+    db.exec(`
+      CREATE TABLE __sync_conflicts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        local_data TEXT,
+        remote_data TEXT,
+        resolved_at TEXT
+      );
+      INSERT INTO __sync_conflicts (table_name, record_id, local_data, remote_data, resolved_at) VALUES
+        ('items', 'r1', '{"v":1}', '{"v":2}', NULL),
+        ('items', 'r1', '{"v":1}', '{"v":2}', NULL),
+        ('items', 'r2', '{"v":9}', NULL, '2026-08-01T00:00:00Z');
+    `);
+    ensureConflictTable(db);
+    const columns = db.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map(row => row.name);
+    expect(columns).toEqual(
+      expect.arrayContaining([
+        'id', 'table_name', 'record_id', 'side', 'data_json', 'data_hash',
+        'winning_device_id', 'losing_device_id', 'detected_at', 'resolved_at', 'resolution',
+      ]),
+    );
+    const indexes = db.all<{ name: string }>("PRAGMA index_list('__sync_conflicts')").map(row => row.name);
+    expect(indexes).toContain('idx__sync_conflicts_dedup');
+    const rows = db.all<{ table_name: string; record_id: string; side: string; data_json: string; data_hash: string; detected_at: string }>(
+      'SELECT table_name, record_id, side, data_json, data_hash, detected_at FROM __sync_conflicts ORDER BY side ASC',
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.map(({ table_name, record_id, side, data_json }) => ({ table_name, record_id, side, data_json }))).toEqual([
+      { table_name: 'items', record_id: 'r1', side: 'cloud', data_json: '{"v":2}' },
+      { table_name: 'items', record_id: 'r1', side: 'local', data_json: '{"v":1}' },
+    ]);
+    for (const row of rows) {
+      expect(row.data_hash.length).toBeGreaterThan(0);
+      expect(row.detected_at.length).toBeGreaterThan(0);
+    }
+
+    // Minimal empty pre-side legacy schema
+    const emptyDb = openTestDatabase();
+    emptyDb.exec('CREATE TABLE __sync_conflicts (id INTEGER PRIMARY KEY, table_name TEXT, record_id TEXT);');
+    ensureConflictTable(emptyDb);
+    expect(emptyDb.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map(r => r.name)).toContain('side');
+    expect(emptyDb.all<{ name: string }>("PRAGMA index_list('__sync_conflicts')").map(r => r.name)).toContain('idx__sync_conflicts_dedup');
+    expect(Number(emptyDb.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts'))).toBe(0);
+  });
+
   it('save_conflict_record_deduplicates_unresolved_and_allows_after_resolution', () => {
     const { db } = setup();
     const record = {

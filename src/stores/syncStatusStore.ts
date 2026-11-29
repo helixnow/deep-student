@@ -17,10 +17,54 @@ import {
 
 import {
   SYNC_PROGRESS_EVENT,
+  type MergeStrategy,
   type SyncProgress,
 } from '@/types/dataGovernance';
 
 const UNRESOLVED_CONFLICTS_STORAGE_KEY = 'dstu-unresolved-conflicts-v1';
+export const SYNC_MERGE_STRATEGY_SETTING_KEY = 'sync.merge_strategy';
+export const SYNC_MERGE_STRATEGY_STORAGE_KEY = 'ds.sync.mergeStrategy.v1';
+
+const VALID_MERGE_STRATEGIES: ReadonlySet<MergeStrategy> = new Set<MergeStrategy>([
+  'keep_latest',
+  'keep_local',
+  'use_cloud',
+  'manual',
+]);
+
+function isValidMergeStrategy(value: unknown): value is MergeStrategy {
+  return typeof value === 'string' && VALID_MERGE_STRATEGIES.has(value as MergeStrategy);
+}
+
+function readPersistedMergeStrategy(): MergeStrategy {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'keep_latest';
+    const raw = window.localStorage.getItem(SYNC_MERGE_STRATEGY_STORAGE_KEY);
+    return isValidMergeStrategy(raw) ? raw : 'keep_latest';
+  } catch {
+    return 'keep_latest';
+  }
+}
+
+function writePersistedMergeStrategy(strategy: MergeStrategy): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(SYNC_MERGE_STRATEGY_STORAGE_KEY, strategy);
+  } catch {
+    // Best effort persistence across reload
+  }
+}
+
+let mergeStrategyWriteSeq = 0;
+let mergeStrategyHydrated = false;
+let mergeStrategyHydratePromise: Promise<MergeStrategy> | null = null;
+
+/** 仅供测试：复位合并策略回水状态 */
+export function __resetSyncStrategyHydrationForTests(): void {
+  mergeStrategyWriteSeq = 0;
+  mergeStrategyHydrated = false;
+  mergeStrategyHydratePromise = null;
+}
 
 function readPersistedUnresolvedConflictCount(): number {
   try {
@@ -75,6 +119,8 @@ interface GlobalSyncState {
   hasUnsavedCloudDraft: boolean;
   /** 外部全局冲突角标触发的跳转序号（支持 Settings 冷挂载后自动聚焦冲突面板） */
   conflictJumpRequestSeq: number;
+  /** 合并策略（持久化到 sync.merge_strategy 并同步镜像到 localStorage） */
+  syncStrategy: MergeStrategy;
   /**
    * 尝试开始一次同步。成功占用时把进度置为「准备中」并复位取消标记。
    * @returns true 表示成功占用；false 表示已有同步在进行，调用方应放弃本次触发
@@ -103,6 +149,10 @@ interface GlobalSyncState {
   requestJumpToConflicts: () => void;
   /** 消费并清空待跳转记录级冲突面板请求 */
   clearJumpToConflicts: () => void;
+  /** 更新并持久化同步合并策略 */
+  setSyncStrategy: (strategy: MergeStrategy) => void;
+  /** 从后端 settings（sync.merge_strategy）回水合并策略 */
+  hydrateSyncStrategy: () => Promise<MergeStrategy>;
 }
 
 /** 同步开始时的初始进度 */
@@ -140,6 +190,7 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
   unresolvedConflictPerDb: {},
   hasUnsavedCloudDraft: false,
   conflictJumpRequestSeq: 0,
+  syncStrategy: readPersistedMergeStrategy(),
   beginSync: (source) => {
     if (get().isSyncing) {
       return false;
@@ -237,6 +288,56 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
     if (get().conflictJumpRequestSeq !== 0) {
       set({ conflictJumpRequestSeq: 0 });
     }
+  },
+  setSyncStrategy: (strategy) => {
+    const normalized: MergeStrategy = isValidMergeStrategy(strategy) ? strategy : 'keep_latest';
+    mergeStrategyWriteSeq += 1;
+    mergeStrategyHydrated = true;
+    writePersistedMergeStrategy(normalized);
+    set({ syncStrategy: normalized });
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke('save_setting', {
+          key: SYNC_MERGE_STRATEGY_SETTING_KEY,
+          value: normalized,
+        }),
+      )
+      .catch(() => {
+        // Best-effort backend persistence; localStorage mirror already saved
+      });
+  },
+  hydrateSyncStrategy: async () => {
+    if (mergeStrategyHydrated) {
+      return get().syncStrategy;
+    }
+    if (!mergeStrategyHydratePromise) {
+      const seqAtStart = mergeStrategyWriteSeq;
+      mergeStrategyHydratePromise = (async () => {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const stored = await invoke<string | null>('get_setting', {
+            key: SYNC_MERGE_STRATEGY_SETTING_KEY,
+          });
+          if (seqAtStart !== mergeStrategyWriteSeq) {
+            return get().syncStrategy;
+          }
+          mergeStrategyHydrated = true;
+          if (isValidMergeStrategy(stored)) {
+            writePersistedMergeStrategy(stored);
+            if (get().syncStrategy !== stored) {
+              set({ syncStrategy: stored });
+            }
+            return stored;
+          }
+        } catch {
+          // Fallback to localStorage mirror when IPC is unavailable
+        } finally {
+          mergeStrategyHydratePromise = null;
+        }
+        return get().syncStrategy;
+      })();
+    }
+    return mergeStrategyHydratePromise;
   },
 }));
 

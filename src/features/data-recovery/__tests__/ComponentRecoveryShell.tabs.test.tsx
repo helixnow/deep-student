@@ -6,7 +6,7 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => undefined },
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
 }));
-vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => false }));
+vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => false, isWebUiShell: () => false }));
 vi.mock('@/components/WindowControls', () => ({ WindowControls: () => null }));
 vi.mock('../dataRecoveryApi', () => ({
   exportStartupRecoveryReport: vi.fn(async () => null),

@@ -381,6 +381,18 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
     if (credentials.encryptionPassword != null) normalized.encryptionPassword = credentials.encryptionPassword;
     return normalized;
   };
+  const purgeLegacyCloudCredentialsMirror = async (): Promise<void> => {
+    try {
+      await deps.settings.deleteSecret?.('cloud_storage_credentials');
+    } catch (error) {
+      deps.warn(`清理旧版加密云凭据副本失败（不影响已提交的权威凭据）: ${messageOf(error)}`);
+    }
+    try {
+      deps.settings.delete?.('cloud_storage_credentials');
+    } catch (error) {
+      deps.warn(`清理旧版明文云凭据行失败（不影响已提交的权威凭据）: ${messageOf(error)}`);
+    }
+  };
 
   const service: CloudConfigService = {
     async save(config: SafeCloudStorageConfig): Promise<CloudConfigSsotResponse> {
@@ -441,6 +453,7 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
           data: { operation: 'cloud_config_ssot_clear', credentialsRestored },
         });
       }
+      await purgeLegacyCloudCredentialsMirror();
       return UNCONFIGURED_VIEW;
     },
 
@@ -526,6 +539,7 @@ export function createCloudConfigService(deps: CloudConfigServiceDeps): CloudCon
           data: { operation: 'commit_staged_cloud_credentials', ssotRestored },
         });
       }
+      await purgeLegacyCloudCredentialsMirror();
       return {
         ok: true,
         generation: u64ToJsonNumber(stagedGeneration),

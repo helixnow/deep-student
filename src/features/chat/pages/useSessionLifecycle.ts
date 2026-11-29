@@ -10,6 +10,8 @@ import type { ChatSession } from '../types/session';
 import { retainSessionListStore, useSessionListStore } from '../stores/sessionListStore';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getSuperAgentSessionId, useSuperAgentEnabledStore } from '@/stores/superAgentEnabledStore';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 import type { TFunction } from 'i18next';
 import {
   buildHiddenDraftSessionMetadata,
@@ -311,11 +313,14 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       || earlyNewSessionIntentRef.current
       || pendingNavAtStart !== null;
 
+    const initialActiveSpaceId = useStudySpaceStore.getState().activeSpaceId;
+    const initialDraftGroupId = initialActiveSpaceId !== INBOX_SPACE_ID ? initialActiveSpaceId : null;
+
     // ★ 性能（首屏瀑布消除）：无待恢复历史会话（或已有显式新会话/导航意图）时，
     // 启动 draft 获取与列表加载并行发起；有待恢复会话时延迟到确实回退时再创建，
     // 避免每次刷新恢复历史会话都多发一次后端 draft IPC。
     let draftSessionPromise: Promise<ChatSession> | null = shouldEagerlyPrepareDraft
-      ? getOrCreateHiddenDraftSession()
+      ? getOrCreateHiddenDraftSession(initialDraftGroupId)
       : null;
     // 列表加载失败走 catch 分支时，这里的错误由下方 await 统一处理；
     // 提前挂一个空 catch 防止 unhandled rejection 噪音
@@ -378,13 +383,33 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       }
 
       // 2. P3-2 自动恢复上次活跃会话：先在已加载会话中匹配；若不在首屏列表，单独向后端查验一次，
-      // 防止分页/冷启动导致误清 lastActiveSessionId 而跌回空白新建草稿
+      // 防止分页/冷启动导致误清 lastActiveSessionId 而跌回空白新建草稿。
+      // 若当前处于特定学习空间且 lastActiveSessionId 属于其它空间，优先恢复当前空间内的会话，
+      // 避免冷启动把对话拉回旧空间。
       if (!sessionToSelect && !hasExplicitNewSessionIntent && !hasPendingSessionNav) {
+        const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
+        const findResumableInActiveSpace = (): string | null => {
+          if (activeSpaceId === INBOX_SPACE_ID) return null;
+          const match = allSessions.find(
+            (session) => session.groupId === activeSpaceId && isResumableSession(session),
+          );
+          return match?.id ?? null;
+        };
+
         const storedId = readLastActiveSessionId(LAST_SESSION_KEY);
         if (storedId) {
           const inList = allSessions.find((session) => session.id === storedId);
           if (inList) {
-            sessionToSelect = resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
+            const resolved = resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
+            if (
+              resolved &&
+              activeSpaceId !== INBOX_SPACE_ID &&
+              (inList.groupId ?? null) !== activeSpaceId
+            ) {
+              sessionToSelect = findResumableInActiveSpace();
+            } else {
+              sessionToSelect = resolved;
+            }
           } else {
             const fetched = await invoke<ChatSession | null>('chat_v2_get_session', {
               sessionId: storedId,
@@ -394,19 +419,32 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
             }
             if (fetched && isResumableSession(fetched)) {
               setSessions((prev) => (prev.some((item) => item.id === fetched.id) ? prev : [fetched, ...prev]));
-              sessionToSelect = fetched.id;
+              if (
+                activeSpaceId !== INBOX_SPACE_ID &&
+                (fetched.groupId ?? null) !== activeSpaceId
+              ) {
+                sessionToSelect = findResumableInActiveSpace();
+              } else {
+                sessionToSelect = fetched.id;
+              }
             } else {
-              sessionToSelect = resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
+              sessionToSelect =
+                findResumableInActiveSpace() ??
+                resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
             }
           }
+        } else if (activeSpaceId !== INBOX_SPACE_ID) {
+          sessionToSelect = findResumableInActiveSpace();
         }
       }
 
       // 3. 回退行为：进入隐藏 draft（首次启动、显式新建，或上次会话已删除/归档）。它不进入左侧列表，只有首条消息后才转正。
       if (!sessionToSelect) {
+        const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
+        const draftGroupId = activeSpaceId !== INBOX_SPACE_ID ? activeSpaceId : null;
         try {
-          if (!draftSessionPromise) {
-            draftSessionPromise = getOrCreateHiddenDraftSession();
+          if (!draftSessionPromise || draftGroupId !== initialDraftGroupId) {
+            draftSessionPromise = getOrCreateHiddenDraftSession(draftGroupId);
           }
           const draftSession = await awaitWithTimeout(draftSessionPromise, STARTUP_DRAFT_FALLBACK_TIMEOUT_MS);
           sessionToSelect = draftSession.id;

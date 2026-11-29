@@ -1245,6 +1245,13 @@ export function bootstrapWebClient(): BootstrappedWebClient {
   let resumeProbeInFlight = false;
   let hiddenAt: number | null = null;
   let lastWsMessageAt = 0;
+  let onSocketOpenHook: (() => void) | null = null;
+  let webuiReloadTriggered = false;
+  const triggerWebuiReload = (): void => {
+    if (webuiReloadTriggered) return;
+    webuiReloadTriggered = true;
+    window.location.reload();
+  };
   // 首次登录闸门未完成前不允许任何 online/visibility 事件提前开 socket：
   // 服务端会 401 拒升级，而 socket error 会把离线闸门盖在令牌表单上。
   let authenticationReady = false;
@@ -1520,6 +1527,7 @@ export function bootstrapWebClient(): BootstrappedWebClient {
         if (next.invoke) inFlightInvokes.set(next.invoke.callback, { ...next.invoke, socket });
         if (next.read) next.read.socket = socket;
       }
+      onSocketOpenHook?.();
     });
 
     socket.addEventListener('message', (event) => {
@@ -1560,6 +1568,9 @@ export function bootstrapWebClient(): BootstrappedWebClient {
         // Keep the ID captured by Tauri's unlisten closure stable across reconnects.
         decoded = { ...decoded, eventId: rec.clientEventId };
       } else if (decoded.type === 'emit-js') {
+        if (decoded.event === 'host://webui-reload') {
+          triggerWebuiReload();
+        }
         if (decoded.event === 'backup-job-progress' && pendingBackupExportJobs.size > 0) {
           try {
             const payload = JSON.parse(decoded.payload) as {
@@ -1958,19 +1969,23 @@ export function bootstrapWebClient(): BootstrappedWebClient {
     if (
       msg.cmd === 'save_text_to_file' ||
       msg.cmd === 'copy_file' ||
-      msg.cmd === 'export_multi_template_apkg'
+      msg.cmd === 'export_multi_template_apkg' ||
+      msg.cmd === 'export_startup_recovery_report' ||
+      msg.cmd === 'export_startup_recovery_incident'
     ) {
       const args = parseJsonArgs(msg);
       const targetPath =
         typeof args.path === 'string'
           ? args.path
-          : typeof args.destPath === 'string'
-            ? args.destPath
-            : typeof args.outputPath === 'string'
-              ? args.outputPath
-              : typeof args.output_path === 'string'
-                ? args.output_path
-                : null;
+          : typeof args.destination === 'string'
+            ? args.destination
+            : typeof args.destPath === 'string'
+              ? args.destPath
+              : typeof args.outputPath === 'string'
+                ? args.outputPath
+                : typeof args.output_path === 'string'
+                  ? args.output_path
+                  : null;
       if (targetPath && pendingSavesByPath.has(targetPath)) {
         const origCb = msg.callback;
         const watcher = (incoming: MainToRenderer) => {
@@ -2183,6 +2198,38 @@ export function bootstrapWebClient(): BootstrappedWebClient {
   };
 
   installTauriBridge(transport, init, window);
+
+  // Register a top-level `host://webui-reload` listener during WebUI bootstrap so
+  // in-process Host restarts reload the page even in RecoveryShell / ComponentRecoveryShell
+  // where UiKernel never mounts.
+  const tauriInternals = (window as unknown as {
+    __TAURI_INTERNALS__?: {
+      invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+    };
+  }).__TAURI_INTERNALS__;
+  if (
+    typeof tauriInternals?.invoke === 'function' &&
+    typeof tauriInternals?.transformCallback === 'function'
+  ) {
+    const reloadHandler = tauriInternals.transformCallback(() => {
+      triggerWebuiReload();
+    }, false);
+    let reloadListenerSubscribed = false;
+    onSocketOpenHook = () => {
+      if (reloadListenerSubscribed) return;
+      reloadListenerSubscribed = true;
+      void tauriInternals
+        .invoke?.('plugin:event|listen', {
+          event: 'host://webui-reload',
+          target: { kind: 'Any' },
+          handler: reloadHandler,
+        })
+        .catch(() => {
+          reloadListenerSubscribed = false;
+        });
+    };
+  }
 
   // Bridge external HTML5 file drops into staged server paths + `tauri://drag-*` events so
   // `UnifiedDragDropZone` works identically to Desktop Tauri/Electron (`onPathsDropped` + `onFilesDropped`).

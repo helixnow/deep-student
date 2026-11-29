@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 import i18n from '@/i18n';
+import { isAllowedPublicSettingKey } from '../../host/platform/settings/public-key-policy.ts';
 
 const SETTINGS_CHANGED_EVENT = 'chat_v2://settings_changed';
 const MODEL_ASSIGNMENTS_CHANGED_EVENT = 'chat_v2://model_assignments_changed';
@@ -34,7 +35,7 @@ const dispatch = (name: string, detail: unknown) => {
 async function refreshChangedSetting(payload: SettingsChangedPayload): Promise<void> {
   const key = payload.key?.trim();
   dispatch('settings_changed', payload);
-  if (!key) return;
+  if (!key || !isAllowedPublicSettingKey(key)) return;
 
   try {
     const value = await invoke<string | null>('get_setting', { key });

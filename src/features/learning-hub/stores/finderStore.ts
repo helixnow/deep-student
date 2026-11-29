@@ -567,7 +567,11 @@ export function createFinderStore(bucketId: string) {
       
       // Actions
       navigateTo: (path: FinderPath) => {
-        const { history, historyIndex, _currentRequestId } = get();
+        const { currentPath: prevPath, history, historyIndex, _currentRequestId } = get();
+        const pathChanged =
+          path.folderId !== prevPath.folderId ||
+          path.viewKind !== prevPath.viewKind ||
+          path.typeFilter !== prevPath.typeFilter;
         // 截断历史记录，添加新路径
         let newHistory = history.slice(0, historyIndex + 1);
         newHistory.push(path);
@@ -586,6 +590,7 @@ export function createFinderStore(bucketId: string) {
           searchQuery: '',
           isSearching: false,
           searchMeta: null,
+          ...(pathChanged ? { items: [] } : {}),
           _currentRequestId: _currentRequestId + 1,
         });
       },
@@ -666,34 +671,46 @@ export function createFinderStore(bucketId: string) {
       },
       
       goBack: () => {
-        const { historyIndex, history, _currentRequestId } = get();
+        const { currentPath: prevPath, historyIndex, history, _currentRequestId } = get();
         if (historyIndex > 0) {
           const newIndex = historyIndex - 1;
+          const nextPath = history[newIndex];
+          const pathChanged =
+            nextPath.folderId !== prevPath.folderId ||
+            nextPath.viewKind !== prevPath.viewKind ||
+            nextPath.typeFilter !== prevPath.typeFilter;
           set({
             historyIndex: newIndex,
-            currentPath: history[newIndex],
+            currentPath: nextPath,
             selectedIds: new Set(),
             lastSelectedId: null,
             searchQuery: '',
             isSearching: false,
             searchMeta: null,
+            ...(pathChanged ? { items: [] } : {}),
             _currentRequestId: _currentRequestId + 1,
           });
         }
       },
       
       goForward: () => {
-        const { historyIndex, history, _currentRequestId } = get();
+        const { currentPath: prevPath, historyIndex, history, _currentRequestId } = get();
         if (historyIndex < history.length - 1) {
           const newIndex = historyIndex + 1;
+          const nextPath = history[newIndex];
+          const pathChanged =
+            nextPath.folderId !== prevPath.folderId ||
+            nextPath.viewKind !== prevPath.viewKind ||
+            nextPath.typeFilter !== prevPath.typeFilter;
           set({
             historyIndex: newIndex,
-            currentPath: history[newIndex],
+            currentPath: nextPath,
             selectedIds: new Set(),
             lastSelectedId: null,
             searchQuery: '',
             isSearching: false,
             searchMeta: null,
+            ...(pathChanged ? { items: [] } : {}),
             _currentRequestId: _currentRequestId + 1,
           });
         }
@@ -728,6 +745,7 @@ export function createFinderStore(bucketId: string) {
             folderId: viewKind === 'folder' ? normalizedFolderId : null,
             typeFilter: null,
           }),
+          items: [],
           selectedIds: new Set(),
           lastSelectedId: null,
           searchQuery: '',

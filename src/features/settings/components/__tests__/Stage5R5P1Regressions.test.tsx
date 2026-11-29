@@ -103,12 +103,6 @@ vi.mock('@/api/dataGovernance', async (importOriginal) => {
 });
 
 const mockCreatePairingCode = vi.hoisted(() => vi.fn());
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: (...args: unknown[]) => mockCreatePairingCode(...args),
-  applyPairingCode: vi.fn(async () => ({
-    summary: { cloudProvider: 'webdav', llmProviders: 1, includeSkills: true, includePlugins: true },
-  })),
-}));
 
 import { DevicePairingSection } from '../DevicePairingSection';
 import { SyncTab } from '../data-governance/SyncTab';
@@ -125,9 +119,15 @@ describe('Stage 5 Round 5 Vision QA P1 regressions (S5-02, S5-05, S5-17, S5-18)'
       progress: null,
       cancelRequested: false,
     });
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === 'get_setting') return null;
       if (cmd === 'data_governance_get_pending_breakdown') return { total_pending_changes: 0, databases: [] };
+      if (cmd === 'data_governance_create_pairing_code') return mockCreatePairingCode(args);
+      if (cmd === 'data_governance_apply_pairing_code') {
+        return {
+          summary: { cloudProvider: 'webdav', llmProviders: 1, includeSkills: true, includePlugins: true },
+        };
+      }
       return null;
     });
     mockCountRecordConflicts.mockResolvedValue({

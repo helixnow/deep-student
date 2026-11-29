@@ -21,12 +21,20 @@ function sortGroups(groups: SessionGroup[]): SessionGroup[] {
 }
 
 export function useGroupManagement(workspaceId?: string) {
-  const [groups, setGroups] = useState<SessionGroup[]>([]);
+  const [groups, setGroups] = useState<SessionGroup[]>(() => {
+    if (workspaceId !== undefined) return [];
+    const storeState = useSessionListStore.getState();
+    return storeState.isLoaded ? sortGroups(storeState.groups) : [];
+  });
+  const [groupsLoaded, setGroupsLoaded] = useState<boolean>(() =>
+    workspaceId === undefined ? useSessionListStore.getState().isLoaded : false,
+  );
   const [isLoading, setIsLoading] = useState(false);
 
   const applyGroups = useCallback((next: SessionGroup[]) => {
     const sorted = sortGroups(next);
     setGroups(sorted);
+    setGroupsLoaded(true);
     setGroupsCache(sorted);
     void useStudySpaceStore.getState().hydrateFromGroups(sorted);
     // Loading is a read, not a mutation: broadcasting here causes another
@@ -177,6 +185,7 @@ export function useGroupManagement(workspaceId?: string) {
 
   return {
     groups,
+    groupsLoaded,
     isLoading,
     loadGroups,
     createGroup,
