@@ -100,8 +100,8 @@ describe('WAVE0 MCP service: stdio through the real test_mcp_connection / mcp_st
     expect(await mcp.whenIdle(15_000)).toBe(true);
     const { stdio, network } = mcp.records();
     expect(network).toEqual([]);
-    expect(methods(stdio)).toEqual(['initialize', 'initialized', 'tools/list', 'prompts/list', 'resources/list']);
-    expect(messages(stdio)[1]?.raw).toBe('{"jsonrpc":"2.0","method":"initialized"}');
+    expect(methods(stdio)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'prompts/list', 'resources/list']);
+    expect(messages(stdio)[1]?.raw).toBe('{"jsonrpc":"2.0","method":"notifications/initialized"}');
     expect(lifecycle(stdio)).toEqual(['start:', 'exit:stdin-end']);
   });
 
@@ -167,7 +167,7 @@ describe('WAVE0 MCP service: stdio through the real test_mcp_connection / mcp_st
   it.each([
     ['initialize-error', ['initialize'], 'fixture initialize failure',
       '初始化失败: Protocol error: Initialize failed: code=-32603 message=fixture initialize failure', 'initializing'],
-    ['tools-list-error', ['initialize', 'initialized', 'tools/list'], 'fixture tools/list failure',
+    ['tools-list-error', ['initialize', 'notifications/initialized', 'tools/list'], 'fixture tools/list failure',
       'tools/list 调用失败: Protocol error: Failed to list tools', 'listing_tools'],
   ] as const)('%s: test_stdio returns the Rust stage error, disconnects and the child exits on stdin EOF', async (script, expected, text, error, lastStep) => {
     const mcp = await service();
@@ -206,7 +206,7 @@ describe('WAVE0 MCP service: stdio through the real test_mcp_connection / mcp_st
     expect(await mcp.whenIdle(15_000)).toBe(true);
     expect(mcp.liveStdio()).toEqual([]);
     expect(lifecycle(mcp.records().stdio)).toEqual(['start:', exit]);
-    expect(methods(mcp.records().stdio)).toEqual(['initialize', 'initialized', 'tools/list']);
+    expect(methods(mcp.records().stdio)).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
   }, 60_000);
 
   it.each([
@@ -246,8 +246,8 @@ describe('WAVE0 MCP service: streamable HTTP and SSE through test_mcp_http / tes
     expect(result).toMatchObject({ success: true, transport: 'http', tools_count: TOOLS.length, server: { name: 'mcp-test-server' } });
     expect(await mcp.whenIdle(15_000)).toBe(true);
     const http = messages(mcp.records().network);
-    expect(http.map(record => record.method)).toEqual(['initialize', 'initialized', 'tools/list', 'prompts/list', 'resources/list']);
-    expect(http[1]?.raw).toBe('{"jsonrpc":"2.0","method":"initialized"}');
+    expect(http.map(record => record.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'prompts/list', 'resources/list']);
+    expect(http[1]?.raw).toBe('{"jsonrpc":"2.0","method":"notifications/initialized"}');
     expect(http[0]?.session).toBeNull();
     expect(http.slice(1).every(record => record.session === 'http-1')).toBe(true);
     expect(http[0]?.headers?.authorization).toBe('Bearer k-fixture');
@@ -280,7 +280,7 @@ describe('WAVE0 MCP service: streamable HTTP and SSE through test_mcp_http / tes
     const { network } = mcp.records();
     expect(lifecycle(network)).toEqual(['stream-open:', 'stream-close:client-closed']);
     expect(messages(network).every(record => record.session === 's1')).toBe(true);
-    expect(methods(network)).toEqual(['initialize', 'initialized', 'tools/list', 'prompts/list', 'resources/list']);
+    expect(methods(network)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'prompts/list', 'resources/list']);
   });
 });
 
@@ -299,8 +299,8 @@ describe('WP-184: initialized through production connect and real HTTP send comp
     try {
       expect(await client?.listTools()).toEqual(TOOLS);
       const records = messages(transport === 'stdio' ? mcp.records().stdio : mcp.records().network);
-      expect(records.map(record => record.method)).toEqual(['initialize', 'initialized', 'tools/list']);
-      expect(records[1]?.raw).toBe('{"jsonrpc":"2.0","method":"initialized"}');
+      expect(records.map(record => record.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
+      expect(records[1]?.raw).toBe('{"jsonrpc":"2.0","method":"notifications/initialized"}');
       expect(JSON.parse(records[0]?.raw ?? 'null').params.clientInfo).toEqual({ name: 'deep-student', version: '1.0.0' });
       expect(client?.isConnected()).toBe(true);
     } finally { await client?.disconnect(); }
@@ -316,6 +316,10 @@ describe('WP-184: initialized through production connect and real HTTP send comp
     const info = { name: 'notification-server', version: '1', protocol_version: '2025-06-18', capabilities: {} };
     // This is only the remote peer: all client transport, RPC dispatch and state are production.
     const server = createServer(async (request, response) => {
+      if (request.method === 'DELETE') {
+        response.writeHead(200).end();
+        return;
+      }
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
       const body = Buffer.concat(chunks).toString('utf8');
@@ -353,8 +357,8 @@ describe('WP-184: initialized through production connect and real HTTP send comp
     );
     try {
       const response = await received;
-      expect(raw.map(body => JSON.parse(body).method)).toEqual(['initialize', 'initialized']);
-      expect(raw[1]).toBe('{"jsonrpc":"2.0","method":"initialized"}');
+      expect(raw.map(body => JSON.parse(body).method)).toEqual(['initialize', 'notifications/initialized']);
+      expect(raw[1]).toBe('{"jsonrpc":"2.0","method":"notifications/initialized"}');
       expect(order).toEqual(['Connected', 'ServerInfoReceived', 'notification-received']);
       expect(settled).toBe(false);
       if (outcome === 'success') response.writeHead(202).end();
@@ -378,9 +382,9 @@ describe('WP-184: initialized through production connect and real HTTP send comp
         expect(await host.ctx.mcp.getGlobalClient()).toBeNull();
         expect(errorLogs).toEqual([`Failed to initialize MCP client: ${error}`]);
         expect(raw.map(body => JSON.parse(body).method)).toEqual([
-          'initialize', 'initialized', 'initialize', 'initialized', 'initialize', 'initialized',
+          'initialize', 'notifications/initialized', 'initialize', 'notifications/initialized', 'initialize', 'notifications/initialized',
         ]);
-        expect([raw[1], raw[3], raw[5]]).toEqual(Array(3).fill('{"jsonrpc":"2.0","method":"initialized"}'));
+        expect([raw[1], raw[3], raw[5]]).toEqual(Array(3).fill('{"jsonrpc":"2.0","method":"notifications/initialized"}'));
       }
     } finally {
       server.closeAllConnections();
@@ -436,7 +440,7 @@ describe('WAVE0 MCP service: lifecycle, isolation and configuration', () => {
     const { result } = await probeStdioOn(first, 'success');
     expect(result).toMatchObject({ success: true, transport: 'stdio', tools_count: TOOLS.length });
     expect(await first.whenIdle(15_000)).toBe(true);
-    expect(methods(first.records().stdio)).toEqual(['initialize', 'initialized', 'tools/list', 'prompts/list', 'resources/list']);
+    expect(methods(first.records().stdio)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'prompts/list', 'resources/list']);
     expect(lifecycle(first.records().stdio)).toEqual(['start:', 'exit:stdin-end']);
     const bindings = first.bindings();
     await first.stop();

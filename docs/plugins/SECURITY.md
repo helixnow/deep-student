@@ -81,7 +81,7 @@ installer 的四个方法每次调用都同时核对注入授权及当前执行 
 
 ## 4. UI 半
 
-v1 插件的 UI 半由 Host 半的 `meta.ui` 带进来；v2 另支持独立纯 UI 包（无需 Host 半，profile 指向 `package.json`，见 `host/kernel/profile.ts` `screenProfileEntry` 与 [PLUGIN-V2.md](PLUGIN-V2.md)），均经 `ds-plugin://` 加载到主窗口。此外，`host/kernel/runtime.ts` `BROKERED_UI_DOMAIN_SERVICES` 允许已获同意并声明对应 `service:*` 权限的纯 UI 插件经 `plugin:host|call` 直接调用代理的 `studyData`、`pluginModel` 与 `pluginNotify`。
+v1 插件的 UI 半由 Host 半的 `meta.ui` 带进来；v2 另支持独立纯 UI 包（无需 Host 半，profile 指向 `package.json`，见 `host/kernel/profile.ts` `screenProfileEntry` 与 [PLUGIN-V2.md](PLUGIN-V2.md)），均经 `ds-plugin://` 加载到主窗口。此外，`host/kernel/runtime.ts` `BROKERED_UI_DOMAIN_SERVICE_METHODS` 以显式方法级白名单允许已获同意并声明对应 `service:*` 权限的纯 UI 插件经 `plugin:host|call` 直接调用代理的 `studyData`、`pluginModel` 与 `pluginNotify`。
 
 | 规则 | 做检查的地方 | 测试 |
 |---|---|---|
