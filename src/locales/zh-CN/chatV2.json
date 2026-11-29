@@ -297,6 +297,7 @@
     "truncation": {
       "banner": "回复可能因长度限制未完整输出",
       "stoppedBanner": "已暂停生成，可继续补充后续内容",
+      "interruptedBanner": "连接中途中断，回复尚未完整生成，可从当前位置继续",
       "continue": "继续生成",
       "continuing": "正在继续…"
     },

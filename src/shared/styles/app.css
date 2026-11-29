@@ -856,6 +856,7 @@ body {
   align-items: center;
   justify-content: center;
   min-height: 0;
+  overflow: hidden;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -872,6 +873,9 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   white-space: nowrap;
 }
 

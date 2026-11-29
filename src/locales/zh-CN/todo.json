@@ -424,7 +424,8 @@
     "editTitleHint": "点击查看详情，双击可编辑标题",
     "renameTitle": "重命名",
     "openDetail": "查看详情与子任务",
-    "setPriority": "设置优先级"
+    "setPriority": "设置优先级",
+    "more": "更多操作"
   },
   "reschedule": {
     "title": "改期",

@@ -235,7 +235,8 @@ export class PipelineExecution {
         log.info(`[ChatV2::pipeline] Pipeline cancelled for session=${sessionId}, attempting to save partial results...`);
       } else {
         ctx.failed = true;
-        log.error(`[ChatV2::pipeline] Pipeline error for session=${sessionId}: ${errorMessage(error)}, attempting to save partial results...`);
+        ctx.terminalError = errorMessage(error);
+        log.error(`[ChatV2::pipeline] Pipeline error for session=${sessionId}: ${ctx.terminalError}, attempting to save partial results...`);
       }
       const adapter = ctx.currentAdapter;
       if (adapter !== null) {

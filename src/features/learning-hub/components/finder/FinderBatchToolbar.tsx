@@ -152,17 +152,17 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
   const { isSmallScreen } = useBreakpoint();
   const isTouchOrSmall = isTouchPrimary || isSmallScreen;
   const smallIconBtnClass = isTouchPrimary
-    ? '!h-11 !w-11 !p-2.5'
+    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !p-2.5'
     : isSmallScreen
       ? '!h-9 !w-9 !p-1.5'
       : '!h-6 !w-6 !p-1';
   const actionIconBtnClass = isTouchPrimary
-    ? '!h-11 !w-11'
+    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)]'
     : isSmallScreen
       ? '!h-9 !w-9'
       : 'h-7 w-7';
 
-  // 📱 Android 返回键：排序菜单（AppMenu 自绘浮层）打开时先关闭菜单（契约第 4 条）
+  // Android 返回键：排序菜单（AppMenu 自绘浮层）打开时先关闭菜单（契约第 4 条）
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   useEffect(() => {
     if (!sortMenuOpen) return;
@@ -176,9 +176,9 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
     <div 
       className={cn(
         "relative -mr-px flex items-center gap-1.5 px-3 border-t text-sm h-10 shrink-0 overflow-hidden",
-        "max-md:h-auto max-md:min-h-11 max-md:py-1",
-        // 📱 触屏：底部工具栏贴屏幕底，留出手势导航安全区；多选态在平板窄侧栏下允许换行并收紧左右内边距，避免按钮溢出到右侧内容面板
-        "[@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:flex-wrap [@media(pointer:coarse)]:px-2 [@media(pointer:coarse)]:py-1 [@media(pointer:coarse)]:pb-[var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))]",
+        "max-md:h-auto max-md:min-h-[var(--touch-target-size)] max-md:flex-wrap max-md:px-2 max-md:py-1",
+        // 触屏：底部工具栏贴屏幕底，留出手势导航安全区；多选态在窄栏下允许换行并收紧左右内边距，避免按钮溢出到右侧内容面板
+        "[@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:flex-wrap [@media(pointer:coarse)]:px-2 [@media(pointer:coarse)]:py-1 [@media(pointer:coarse)]:pb-[var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))]",
         "bg-[color:var(--shell-toolbar-surface,var(--background))]",
         className
       )}
@@ -286,8 +286,14 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
         </div>
       )}
 
-      {/* 右侧操作区域：在平板窄栏（768px）多选态下允许自动换行，不越界溢出到相邻内容区 */}
-      <div className="flex flex-wrap items-center justify-end gap-0.5 ml-auto min-w-0 max-w-full">
+      {/* 右侧操作区域：多选态在窄屏/触屏独占第二行铺开，避免按钮裁切或折成参差三行 */}
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-end gap-0.5 ml-auto min-w-0 max-w-full',
+          hasSelection &&
+            'max-md:basis-full max-md:ml-0 max-md:justify-between max-md:border-t max-md:border-border/40 max-md:pt-1 [@media(pointer:coarse)]:basis-full [@media(pointer:coarse)]:ml-0 [@media(pointer:coarse)]:justify-between [@media(pointer:coarse)]:border-t [@media(pointer:coarse)]:border-border/40 [@media(pointer:coarse)]:pt-1',
+        )}
+      >
         {/* 批量操作按钮 - 仅在有选中项时显示 */}
         {hasSelection && (
           <>
@@ -299,7 +305,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 disabled={isProcessing}
                 className={cn(
                   'h-7 px-2 gap-1 text-xs text-primary hover:bg-primary/10',
-                  isTouchPrimary && '!h-11 px-3',
+                  isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
                 )}
                 title={t('contextMenu.open')}
                 aria-label={t('contextMenu.open')}
@@ -330,7 +336,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 data-testid="finder-toolbar-rename"
                 className={cn(
                   'h-7 px-2 gap-1 text-xs text-accent-foreground hover:bg-[var(--interactive-hover)]',
-                  isTouchPrimary && '!h-11 px-3',
+                  isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
                 )}
                 title={t('contextMenu.rename')}
                 aria-label={t('contextMenu.rename')}
@@ -375,7 +381,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
               disabled={isProcessing}
               className={cn(
                 'h-7 px-2 gap-1 text-xs text-primary hover:bg-primary/10',
-                isTouchPrimary && '!h-11 px-3',
+                isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
               )}
               title={t('finder.contextMenu.restore')}
               aria-label={t('finder.contextMenu.restore')}
@@ -436,7 +442,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                     data-testid="finder-batch-permanent-delete"
                     className={cn(
                       'h-7 px-2 gap-1 text-xs font-medium text-destructive hover:bg-destructive/10',
-                      isTouchPrimary && '!h-11 px-3',
+                      isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
                     )}
                     title={permanentDeleteLabel}
                     aria-label={permanentDeleteLabel}
@@ -461,7 +467,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
             )}
 
             {/* 清除选择按钮 */}
-            <DsButton variant="ghost" size="icon" iconOnly onClick={onClearSelection} className={cn(isTouchPrimary ? '!h-11 !w-11 !p-2.5' : '!h-7 !w-7 !p-1.5', 'hover:bg-[var(--interactive-hover)] ml-0.5')} title={t('common:close')} aria-label={t('common:close')}>
+            <DsButton variant="ghost" size="icon" iconOnly onClick={onClearSelection} className={cn(isTouchPrimary ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !p-2.5' : '!h-7 !w-7 !p-1.5', 'hover:bg-[var(--interactive-hover)] ml-0.5')} title={t('common:close')} aria-label={t('common:close')}>
               <X size={16} className="text-accent-foreground" />
             </DsButton>
           </>
@@ -491,7 +497,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
             onClick={onCloseApp}
             className={cn(
               'gap-1.5 text-xs text-muted-foreground hover:text-foreground',
-              isTouchPrimary ? '!h-11' : 'h-7',
+              isTouchPrimary ? '!h-[var(--touch-target-size)]' : 'h-7',
             )}
           >
             <X size={14} />

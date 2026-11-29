@@ -597,6 +597,37 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     getDisplayBlocks,
     hasActiveBlock,
   ]);
+  const hasPartialStreamInterruption = useMemo(() => {
+    if (isUser || isMultiVariant || isManuallyStoppedTurn || !hasConsumableAssistantContent) {
+      return false;
+    }
+    if (activeVariant?.status === 'error' || activeVariant?.status === 'interrupted') {
+      return true;
+    }
+    if (
+      assistantBlocks.some(
+        (block) =>
+          (block.type === 'content' || block.type === 'thinking') &&
+          block.status === 'error'
+      )
+    ) {
+      return true;
+    }
+    if (isVersioned && activeVariant) {
+      return false;
+    }
+    return Boolean(message?._meta?.terminalError?.trim());
+  }, [
+    activeVariant,
+    assistantBlocks,
+    hasConsumableAssistantContent,
+    isManuallyStoppedTurn,
+    isMultiVariant,
+    isUser,
+    isVersioned,
+    message?._meta?.terminalError,
+  ]);
+
   const isStoppedResumable =
     !isUser &&
     !isMultiVariant &&
@@ -606,7 +637,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     !hasActiveBlock &&
     isManuallyStoppedTurn &&
     hasConsumableAssistantContent;
-  const showContinueGenerationBanner = isTruncatedResponse || isStoppedResumable;
+  const isInterruptedResumable =
+    !isUser &&
+    !isMultiVariant &&
+    !isReadOnlySession &&
+    !isLocked &&
+    !isWaitingForContent &&
+    !hasActiveBlock &&
+    hasPartialStreamInterruption;
+  const showContinueGenerationBanner =
+    isTruncatedResponse || isStoppedResumable || isInterruptedResumable;
   // ≥768 触屏平板无 hover：coarse 指针下与小屏一样常显，避免历史消息操作（复制/重试/编辑/删除）不可达
   // 注：|| 优先级高于 ?:，等价于 (showAssistantFooterAlways || isCoarsePointer) ? ...，且保留桌面端 fine 指针的 hover 显隐契约
   const assistantFooterClassName = showAssistantFooterAlways || isCoarsePointer
@@ -1677,16 +1717,26 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
           {!isUser && !isMultiVariant && !isReadOnlySession && !isLocked && showContinueGenerationBanner && (
             <div
-              role="status"
+              role={isInterruptedResumable ? 'alert' : 'status'}
               data-testid="chat-truncated-banner"
-              className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
+              className={cn(
+                'mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs text-foreground',
+                isInterruptedResumable
+                  ? 'border-destructive/35 bg-destructive/10'
+                  : 'border-warning/35 bg-warning/10'
+              )}
             >
-              <span className="min-w-0 text-muted-foreground">
-                {isStoppedResumable && !isTruncatedResponse
-                  ? t('messageItem.truncation.stoppedBanner', {
-                      defaultValue: '已暂停生成，可继续补充后续内容',
-                    })
-                  : t('messageItem.truncation.banner')}
+              <span
+                className="min-w-0 text-muted-foreground break-words"
+                title={isInterruptedResumable && assistantFailureDetails ? assistantFailureDetails : undefined}
+              >
+                {isInterruptedResumable
+                  ? t('messageItem.truncation.interruptedBanner')
+                  : isStoppedResumable && !isTruncatedResponse
+                    ? t('messageItem.truncation.stoppedBanner', {
+                        defaultValue: '已暂停生成，可继续补充后续内容',
+                      })
+                    : t('messageItem.truncation.banner')}
               </span>
               <DsButton
                 variant="outline"

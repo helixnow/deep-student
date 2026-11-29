@@ -62,7 +62,7 @@ import { useSlashMenuCustomScrollbar } from './hooks/useSlashMenuCustomScrollbar
 import { useCrepeBlockMenu } from './hooks/useCrepeBlockMenu';
 import { useCrepeExcerptDrop } from './hooks/useCrepeExcerptDrop';
 import { CrepeBlockMenu } from './CrepeBlockMenu';
-import { createCrepeEditorApi } from './crepeApiBuilder';
+import { collapseNodeSelectionIfNeeded, createCrepeEditorApi } from './crepeApiBuilder';
 import {
   IME_PLACEHOLDER_ZWS,
   normalizeSingleLineDisplayMath,
@@ -731,10 +731,18 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
           if (changeTimer != null) window.clearTimeout(changeTimer);
           changeTimer = window.setTimeout(() => {
             if (destroyed || !crepeRef.current || isComposing) return;
+            if (viewRef.current?.isDestroyed) return;
             const currentDoc = viewRef.current?.state?.doc ?? null;
             if (currentDoc && currentDoc === lastSerializedDoc) return;
             let markdown = '';
-            try { markdown = stripImePlaceholder(crepeRef.current.getMarkdown() || ''); } catch { return; }
+            try {
+              const raw = crepeRef.current.getMarkdown();
+              if (typeof raw !== 'string') return;
+              markdown = stripImePlaceholder(raw);
+            } catch (error) {
+              debugLog.error('[CrepeEditor] scheduleEmitChange getMarkdown failed:', error);
+              return;
+            }
             if (currentDoc) lastSerializedDoc = currentDoc;
             if (markdown === lastMarkdown) return;
             const prevLen = lastMarkdown.length;
@@ -787,7 +795,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
                 if (formatRafId !== null || destroyed) return;
                 formatRafId = window.requestAnimationFrame(() => {
                   formatRafId = null;
-                  if (destroyed || !viewRef.current) return;
+                  if (destroyed || !viewRef.current || viewRef.current.isDestroyed) return;
                   try {
                     latestPropsRef.current.onFormattingChange?.(readFormattingState(viewRef.current.state));
                   } catch { /* ignore transient ProseMirror view state */ }
@@ -842,30 +850,36 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
 
               const handleCompositionEnd = () => {
                 isComposing = false;
-                if (!zwsInsertedInComposition) return;
-                try {
-                  const $from = view.state.selection.$from;
-                  let depth = $from.depth;
-                  while (depth > 0 && !$from.node(depth).isTextblock) depth -= 1;
-                  if (depth > 0) {
-                    const ranges: Array<{ from: number; to: number }> = [];
-                    view.state.doc.nodesBetween($from.start(depth), $from.end(depth), (node, pos) => {
-                      if (node?.isText && typeof node.text === 'string' && node.text.includes(IME_PLACEHOLDER_ZWS)) {
-                        for (let i = 0; i < node.text.length; i += 1) {
-                          if (node.text[i] === IME_PLACEHOLDER_ZWS) ranges.push({ from: pos + i, to: pos + i + 1 });
+                if (zwsInsertedInComposition) {
+                  try {
+                    const $from = view.state.selection.$from;
+                    let depth = $from.depth;
+                    while (depth > 0 && !$from.node(depth).isTextblock) depth -= 1;
+                    if (depth > 0) {
+                      const ranges: Array<{ from: number; to: number }> = [];
+                      view.state.doc.nodesBetween($from.start(depth), $from.end(depth), (node, pos) => {
+                        if (node?.isText && typeof node.text === 'string' && node.text.includes(IME_PLACEHOLDER_ZWS)) {
+                          for (let i = 0; i < node.text.length; i += 1) {
+                            if (node.text[i] === IME_PLACEHOLDER_ZWS) ranges.push({ from: pos + i, to: pos + i + 1 });
+                          }
                         }
+                        return true;
+                      });
+                      if (ranges.length > 0) {
+                        let tr = view.state.tr;
+                        ranges.sort((a, b) => b.from - a.from).forEach((r) => { tr = tr.delete(r.from, r.to); });
+                        view.dispatch(tr.setMeta('addToHistory', false));
+                        imePlaceholderLiveRef.current = false;
                       }
-                      return true;
-                    });
-                    if (ranges.length > 0) {
-                      let tr = view.state.tr;
-                      ranges.sort((a, b) => b.from - a.from).forEach((r) => { tr = tr.delete(r.from, r.to); });
-                      view.dispatch(tr.setMeta('addToHistory', false));
-                      imePlaceholderLiveRef.current = false;
                     }
-                  }
-                } catch { /* 非关键 */ }
-                zwsInsertedInComposition = false;
+                  } catch { /* 非关键 */ }
+                  zwsInsertedInComposition = false;
+                }
+                // IME 组词期间 updateState 因 view.composing 被跳过，提交后显式标脏并调度序列化自动保存
+                if (!destroyed && !view.isDestroyed && !readonlyRef.current) {
+                  latestPropsRef.current.onDocumentChange?.();
+                  scheduleEmitChange();
+                }
               };
 
               const handleFocus = () => {
@@ -1021,7 +1035,13 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
   /** 同步只读状态 */
   useEffect(() => {
     if (crepeRef.current && isReady) {
-      if (readonly) uploadsRef.current?.cancelAll();
+      if (viewRef.current?.isDestroyed) return;
+      if (readonly) {
+        closeBlockMenu();
+        uploadsRef.current?.cancelAll();
+        collapseNodeSelectionIfNeeded(crepeRef.current, viewRef);
+      }
+      if (viewRef.current?.isDestroyed) return;
       crepeRef.current.setReadonly(readonly);
       const editorDom = viewRef.current?.dom as HTMLElement | undefined;
       if (editorDom) {
@@ -1032,7 +1052,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
       }
     }
-  }, [readonly, isReady]);
+  }, [readonly, isReady, closeBlockMenu]);
 
   return (
     <div

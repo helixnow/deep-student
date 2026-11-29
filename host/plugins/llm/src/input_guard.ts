@@ -63,14 +63,28 @@ export function effectiveRequestInputLimit(
   return override !== null ? Math.min(override, providerLimit) : providerLimit;
 }
 
+const IMAGE_PAYLOAD_PLACEHOLDER = '[image payload]';
+
+function isInlineImageDataUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.trimStart().startsWith('data:image/');
+}
+
 /** 把内联图片替换为占位符并返回替换数量；仅用于估算副本。 */
 export function redactImagePayloadsForBudget(value: unknown): number {
   if (typeof value === 'string') {
-    return value.trimStart().startsWith('data:image/') ? 1 : 0;
+    return isInlineImageDataUrl(value) ? 1 : 0;
   }
   if (Array.isArray(value)) {
     let total = 0;
-    for (const item of value) total += redactImagePayloadsForBudget(item);
+    for (let index = 0; index < value.length; index += 1) {
+      const item: unknown = value[index];
+      if (isInlineImageDataUrl(item)) {
+        value[index] = IMAGE_PAYLOAD_PLACEHOLDER;
+        total += 1;
+      } else {
+        total += redactImagePayloadsForBudget(item);
+      }
+    }
     return total;
   }
   if (value !== null && typeof value === 'object') {
@@ -79,10 +93,17 @@ export function redactImagePayloadsForBudget(value: unknown): number {
       .find((candidate): candidate is string => typeof candidate === 'string') ?? '';
     let images = 0;
     if (mime.startsWith('image/') && typeof object.data === 'string' && object.data !== '') {
-      object.data = '[image payload]';
+      object.data = IMAGE_PAYLOAD_PLACEHOLDER;
       images += 1;
     }
-    for (const item of Object.values(object)) images += redactImagePayloadsForBudget(item);
+    for (const [key, item] of Object.entries(object)) {
+      if (isInlineImageDataUrl(item)) {
+        object[key] = IMAGE_PAYLOAD_PLACEHOLDER;
+        images += 1;
+      } else {
+        images += redactImagePayloadsForBudget(item);
+      }
+    }
     return images;
   }
   return 0;
@@ -345,7 +366,9 @@ export function inlineImageTokenBudget(value: unknown): [number, number] {
 export function estimateRequestInputTokens(body: unknown, config: ApiConfig): number {
   const textOnly = structuredClone(body);
   const imageCount = redactImagePayloadsForBudget(textOnly);
-  const serialized = JSON.stringify(textOnly);
+  const serialized = JSON.stringify(
+    isInlineImageDataUrl(textOnly) ? IMAGE_PAYLOAD_PLACEHOLDER : textOnly,
+  );
   const heuristic = estimateTokens(serialized);
   const textFloor = Math.floor(utf8ByteLength(serialized) / 4);
   const imageTokens = usesDeepseekV41ImageTokens(config)

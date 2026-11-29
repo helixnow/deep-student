@@ -424,7 +424,18 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
   let clearedStoppedRollback: {
     hadStoppedByUser: boolean;
     previousStoppedByUser: boolean | undefined;
+    hadTerminalError: boolean;
+    previousTerminalError: string | undefined;
+    variantSnapshots: Map<
+      string,
+      {
+        status: 'cancelled' | 'interrupted' | 'error';
+        hadError: boolean;
+        error: string | undefined;
+      }
+    >;
     abortedBlockIds: string[];
+    erroredBlocks: Map<string, { hadError: boolean; error: string | undefined }>;
   } | null = null;
 
   try {
@@ -482,24 +493,89 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
 
           const hadStoppedByUser = Boolean(latestMsg._meta && 'stoppedByUser' in latestMsg._meta);
           const previousStoppedByUser = latestMsg._meta?.stoppedByUser;
+          const hadTerminalError = Boolean(latestMsg._meta && 'terminalError' in latestMsg._meta);
+          const previousTerminalError = latestMsg._meta?.terminalError;
+          const variantSnapshots = new Map<
+            string,
+            {
+              status: 'cancelled' | 'interrupted' | 'error';
+              hadError: boolean;
+              error: string | undefined;
+            }
+          >();
           const abortedBlockIds: string[] = [];
+          const erroredBlocks = new Map<string, { hadError: boolean; error: string | undefined }>();
 
           const nextMessages = new Map(latestState.messageMap);
           const nextMeta = latestMsg._meta ? { ...latestMsg._meta } : undefined;
           if (nextMeta) {
             delete nextMeta.stoppedByUser;
+            delete nextMeta.terminalError;
           }
-          nextMessages.set(messageId, { ...latestMsg, _meta: nextMeta });
+          const nextVariants = latestMsg.variants?.map((variant) => {
+            const matchesTarget =
+              !variantId || variant.id === variantId || variant.id === latestMsg.activeVariantId;
+            if (
+              matchesTarget &&
+              (variant.status === 'cancelled' || variant.status === 'interrupted' || variant.status === 'error')
+            ) {
+              variantSnapshots.set(variant.id, {
+                status: variant.status,
+                hadError: 'error' in variant,
+                error: variant.error,
+              });
+              const { error: _variantError, ...restVariant } = variant;
+              void _variantError;
+              return { ...restVariant, status: 'success' as const };
+            }
+            return variant;
+          });
+          nextMessages.set(messageId, {
+            ...latestMsg,
+            _meta: nextMeta,
+            ...(nextVariants ? { variants: nextVariants } : {}),
+          });
           const nextBlocks = new Map(latestState.blocks);
           for (const blockId of latestMsg.blockIds) {
             const block = nextBlocks.get(blockId);
-            if (block?.aborted) {
+            if (!block) continue;
+            let updatedBlock = block;
+            let blockChanged = false;
+            if (updatedBlock.aborted) {
               abortedBlockIds.push(blockId);
-              nextBlocks.set(blockId, { ...block, aborted: false });
+              updatedBlock = { ...updatedBlock, aborted: false };
+              blockChanged = true;
+            }
+            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
+              erroredBlocks.set(blockId, {
+                hadError: 'error' in updatedBlock,
+                error: updatedBlock.error,
+              });
+              const { error: _blockError, ...restBlock } = updatedBlock;
+              void _blockError;
+              updatedBlock = { ...restBlock, status: 'success' };
+              blockChanged = true;
+            }
+            if (blockChanged) {
+              nextBlocks.set(blockId, updatedBlock);
             }
           }
-          if (hadStoppedByUser || abortedBlockIds.length > 0) {
-            clearedStoppedRollback = { hadStoppedByUser, previousStoppedByUser, abortedBlockIds };
+          if (
+            hadStoppedByUser ||
+            hadTerminalError ||
+            variantSnapshots.size > 0 ||
+            abortedBlockIds.length > 0 ||
+            erroredBlocks.size > 0
+          ) {
+            clearedStoppedRollback = {
+              hadStoppedByUser,
+              previousStoppedByUser,
+              hadTerminalError,
+              previousTerminalError,
+              variantSnapshots,
+              abortedBlockIds,
+              erroredBlocks,
+            };
           }
           storeApi.setState({
             sessionStatus: 'streaming' as const,
@@ -551,21 +627,66 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
       let messagesChanged = false;
       let blocksChanged = false;
       const nextMessages = new Map(latestState.messageMap);
-      if (latestMsg && clearedStoppedRollback.hadStoppedByUser) {
-        nextMessages.set(messageId, {
-          ...latestMsg,
-          _meta: {
-            ...(latestMsg._meta ?? {}),
-            stoppedByUser: clearedStoppedRollback.previousStoppedByUser,
-          },
+      if (latestMsg) {
+        const metaChanged = clearedStoppedRollback.hadStoppedByUser || clearedStoppedRollback.hadTerminalError;
+        const nextMeta = metaChanged
+          ? {
+              ...(latestMsg._meta ?? {}),
+              ...(clearedStoppedRollback.hadStoppedByUser
+                ? { stoppedByUser: clearedStoppedRollback.previousStoppedByUser }
+                : {}),
+              ...(clearedStoppedRollback.hadTerminalError
+                ? { terminalError: clearedStoppedRollback.previousTerminalError }
+                : {}),
+            }
+          : latestMsg._meta;
+        let variantsChanged = false;
+        const nextVariants = latestMsg.variants?.map((variant) => {
+          const prev = clearedStoppedRollback!.variantSnapshots.get(variant.id);
+          if (prev && variant.status === 'success') {
+            variantsChanged = true;
+            return {
+              ...variant,
+              status: prev.status,
+              ...(prev.hadError ? { error: prev.error } : {}),
+            };
+          }
+          return variant;
         });
-        messagesChanged = true;
+        if (metaChanged || variantsChanged) {
+          nextMessages.set(messageId, {
+            ...latestMsg,
+            _meta: nextMeta,
+            ...(nextVariants ? { variants: nextVariants } : {}),
+          });
+          messagesChanged = true;
+        }
       }
       const nextBlocks = new Map(latestState.blocks);
-      for (const blockId of clearedStoppedRollback.abortedBlockIds) {
+      const affectedBlockIds = new Set([
+        ...clearedStoppedRollback.abortedBlockIds,
+        ...clearedStoppedRollback.erroredBlocks.keys(),
+      ]);
+      for (const blockId of affectedBlockIds) {
         const block = nextBlocks.get(blockId);
-        if (block && !block.aborted) {
-          nextBlocks.set(blockId, { ...block, aborted: true });
+        if (!block) continue;
+        let updatedBlock = block;
+        let blockChanged = false;
+        if (clearedStoppedRollback.abortedBlockIds.includes(blockId) && !updatedBlock.aborted) {
+          updatedBlock = { ...updatedBlock, aborted: true };
+          blockChanged = true;
+        }
+        const prevError = clearedStoppedRollback.erroredBlocks.get(blockId);
+        if (prevError && updatedBlock.status === 'success') {
+          updatedBlock = {
+            ...updatedBlock,
+            status: 'error',
+            ...(prevError.hadError ? { error: prevError.error } : {}),
+          };
+          blockChanged = true;
+        }
+        if (blockChanged) {
+          nextBlocks.set(blockId, updatedBlock);
           blocksChanged = true;
         }
       }

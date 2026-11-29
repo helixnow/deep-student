@@ -424,7 +424,8 @@
     "editTitleHint": "Click to view details, double-click to edit title",
     "renameTitle": "Rename",
     "openDetail": "View details & subtasks",
-    "setPriority": "Set priority"
+    "setPriority": "Set priority",
+    "more": "More actions"
   },
   "reschedule": {
     "title": "Reschedule",

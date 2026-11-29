@@ -321,6 +321,24 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   // 按笔记 ID 记录（而非布尔值）：切换笔记时旧笔记的 unmount-flush 保存
   // 仍在途，不应压制新笔记的外部更新刷新。
   const savingContentNoteIdRef = useRef<string | null>(null);
+  // 正在保存元数据（标题/标签）的按笔记计数守卫，防止自身 setMetadata 触发的 watch 回声误刷新编辑器
+  const savingMetadataCountsRef = useRef<Map<string, number>>(new Map());
+  const isSavingMetadataForNote = useCallback(
+    (targetNoteId: string) => (savingMetadataCountsRef.current.get(targetNoteId) ?? 0) > 0,
+    [],
+  );
+  const beginMetadataSave = useCallback((targetNoteId: string) => {
+    const prev = savingMetadataCountsRef.current.get(targetNoteId) ?? 0;
+    savingMetadataCountsRef.current.set(targetNoteId, prev + 1);
+  }, []);
+  const endMetadataSave = useCallback((targetNoteId: string) => {
+    const prev = savingMetadataCountsRef.current.get(targetNoteId) ?? 0;
+    if (prev <= 1) {
+      savingMetadataCountsRef.current.delete(targetNoteId);
+    } else {
+      savingMetadataCountsRef.current.set(targetNoteId, prev - 1);
+    }
+  }, []);
 
   const noteId = node.id;
   const renderedNoteIdRef = useRef(noteId);
@@ -431,7 +449,11 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     // 刷新都必须放弃，包括 metadata/baseline/full-content refs。
     if (
       !forceApply &&
-      (savingContentNoteIdRef.current === currentNoteId || isContentDirty('note', currentNoteId))
+      (
+        savingContentNoteIdRef.current === currentNoteId ||
+        isSavingMetadataForNote(currentNoteId) ||
+        isContentDirty('note', currentNoteId)
+      )
     ) {
       if (diskUpdatedAt !== null) {
         pendingExternalUpdatedAtRef.current = Math.max(
@@ -471,7 +493,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     window.dispatchEvent(new CustomEvent('notes:external-updated', {
       detail: { noteId: currentNoteId, content: nextWindow.loadedMarkdown, force: forceApply, windowId: hostWindowId },
     }));
-  }, [hostWindowId, initialLineWindow, node.id, node.path, setMarkdownWindow, updateKnownBaseline]);
+  }, [hostWindowId, initialLineWindow, isSavingMetadataForNote, node.id, node.path, setMarkdownWindow, updateKnownBaseline]);
 
   const refreshFromDiskRef = useRef(refreshFromDisk);
   refreshFromDiskRef.current = refreshFromDisk;
@@ -524,6 +546,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       // R4：按笔记 ID 比较——旧笔记的在途保存不应压制新笔记的刷新。
       if (
         savingContentNoteIdRef.current === currentNoteId ||
+        isSavingMetadataForNote(currentNoteId) ||
         isContentDirty('note', currentNoteId)
       ) {
         pendingExternalUpdatedAtRef.current = Math.max(
@@ -535,7 +558,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       void refreshFromDiskRef.current(false);
     });
     return unwatch;
-  }, [node.id, node.path, t, updateKnownBaseline]);
+  }, [isSavingMetadataForNote, node.id, node.path, t, updateKnownBaseline]);
 
   const handleRequestLoadMore = useCallback(async (
     currentMarkdown: string,
@@ -677,45 +700,58 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     };
     savingContentNoteIdRef.current = savedNoteId;
     try {
-      const result = await writeContent(lastKnownUpdatedAtRef.current ?? undefined);
+      let result = await writeContent(lastKnownUpdatedAtRef.current ?? undefined);
       if (result.ok) {
         applySuccess(result.value.updatedAt);
         return;
       }
 
+      let latestStr: string | null = null;
       if (result.error.code === VfsErrorCode.CONFLICT) {
         // 冲突：先判断磁盘内容是否真的变化。
         // 标题/标签更新（setMetadata）也会推进 updated_at，但内容基线未变，
-        // 此时以新基线重试即可，不应丢弃用户输入。
-        const {
-          nodeResult: latestNode,
-          contentResult: latestContent,
-        } = await readOccSafeNoteSnapshot(node.path);
-        const latestStr = latestContent.ok && typeof latestContent.value === 'string'
-          ? latestContent.value
-          : null;
+        // 此时以最新基线重试最多 3 次，避免并发元数据写回误判为正文冲突。
+        const MAX_METADATA_OCC_RETRIES = 3;
+        for (let attempt = 0; attempt < MAX_METADATA_OCC_RETRIES; attempt += 1) {
+          const {
+            nodeResult: latestNode,
+            contentResult: latestContent,
+          } = await readOccSafeNoteSnapshot(node.path);
+          latestStr = latestContent.ok && typeof latestContent.value === 'string'
+            ? latestContent.value
+            : null;
 
-        if (
-          latestNode.ok && latestNode.value &&
-          latestStr !== null &&
-          // ★ R4：与保存发起时的快照比较（await 后共享 ref 可能已归属新笔记）
-          latestStr === persistedSnapshot
-        ) {
+          if (
+            !latestNode.ok ||
+            !latestNode.value ||
+            latestStr === null ||
+            // ★ R4：与保存发起时的快照比较（await 后共享 ref 可能已归属新笔记）
+            latestStr !== persistedSnapshot
+          ) {
+            break;
+          }
+
+          const nextExpectedUpdatedAt = latestNode.value.updatedAt ?? lastKnownUpdatedAtRef.current ?? undefined;
           if (isViewStillCurrent()) {
             updateKnownBaseline(latestNode.value.updatedAt ?? lastKnownUpdatedAtRef.current);
             setTitle(latestNode.value.name || '');
             setTags((latestNode.value.metadata?.tags as string[]) || []);
           }
-          const retry = await writeContent(latestNode.value.updatedAt ?? lastKnownUpdatedAtRef.current ?? undefined);
-          if (retry.ok) {
-            applySuccess(retry.value.updatedAt);
+          result = await writeContent(nextExpectedUpdatedAt);
+          if (result.ok) {
+            applySuccess(result.value.updatedAt);
             return;
           }
+          if (result.error.code !== VfsErrorCode.CONFLICT) {
+            break;
+          }
         }
+      }
 
+      if (result.error.code === VfsErrorCode.CONFLICT) {
         // 真实内容冲突：外部已写入更新版本。以外部版本为准刷新编辑器，
         // 但用户版本不丢弃——通知中提供"恢复我的版本"动作。
-        console.warn('[NoteContentView] ⚠️ 保存冲突，刷新为最新版本:', result.error);
+        console.warn('[NoteContentView] 保存冲突，刷新为最新版本:', result.error);
         const conflictNoteId = savedNoteId;
         const conflictNotePath = node.path;
         const userVersionFull = saveContent;
@@ -795,26 +831,29 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const previousTitle = titleRef.current;
     // C14：重命名前快照标题表（含本篇旧标题），供 [[旧标题]] 解析消歧
     const knownNotes = getWikilinkNotesCache().map((entry) => ({ id: entry.id, title: entry.title }));
-    const { result, retried } = await setNoteMetadataWithOcc(
-      node.path,
-      { title: newTitle },
-      lastKnownUpdatedAtRef.current,
-      (latest) => (latest.name || '') === (previousTitle || ''),
-    );
-    if (!result.ok) {
-      console.error('[NoteContentView] Failed to update title:', result.error);
-      reportError(result.error, i18n.t('backend_errors:note_content.update_title_action', { defaultValue: '更新标题' }));
-      throw new Error(result.error.toUserMessage());
-    }
-    // ★ R4：await 期间可能已切换笔记，禁止把旧笔记标题回写进当前视图
-    if (loadingNoteIdRef.current !== savedNoteId) return;
-    setTitle(newTitle);
-    // C13：元数据写回也会推进 updated_at，立即刷新 OCC 基线避免自身 watch 事件误判外部更新或后续正文保存冲突
-    if (!retried) {
+    beginMetadataSave(savedNoteId);
+    try {
+      const { result } = await setNoteMetadataWithOcc(
+        node.path,
+        { title: newTitle },
+        lastKnownUpdatedAtRef.current,
+        (latest) => (latest.name || '') === (previousTitle || ''),
+      );
+      if (!result.ok) {
+        console.error('[NoteContentView] Failed to update title:', result.error);
+        reportError(result.error, i18n.t('backend_errors:note_content.update_title_action', { defaultValue: '更新标题' }));
+        throw new Error(result.error.toUserMessage());
+      }
+      // ★ R4：await 期间可能已切换笔记，禁止把旧笔记标题回写进当前视图
+      if (loadingNoteIdRef.current !== savedNoteId) return;
+      setTitle(newTitle);
+      // C13：元数据写回（包含 OCC 重试成功）都会推进 updated_at，必须刷新基线避免自身 watch 回声或后续正文保存冲突
       const refreshed = await dstu.get(node.path);
       if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
         updateKnownBaseline(refreshed.value.updatedAt ?? null);
       }
+    } finally {
+      endMetadataSave(savedNoteId);
     }
     // 通知父级面板标题已更新
     onTitleChange?.(newTitle);
@@ -846,34 +885,36 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         }
       });
     }
-  }, [node.id, node.path, readOnly, onTitleChange, t, updateKnownBaseline]);
+  }, [node.id, node.path, readOnly, onTitleChange, t, updateKnownBaseline, beginMetadataSave, endMetadataSave]);
 
   // 标签变更
   const handleTagsChange = useCallback(async (newTags: string[]) => {
     if (readOnly) return;
     const savedNoteId = node.id;
     const previousTags = tagsRef.current;
-    const { result, retried } = await setNoteMetadataWithOcc(
-      node.path,
-      { tags: newTags },
-      lastKnownUpdatedAtRef.current,
-      (latest) => sameTags((latest.metadata?.tags as string[] | undefined) ?? [], previousTags),
-    );
-    if (!result.ok) {
-      console.error('[NoteContentView] Failed to update tags:', result.error);
-      reportError(result.error, i18n.t('backend_errors:note_content.update_tags_action', { defaultValue: '更新标签' }));
-      throw new Error(result.error.toUserMessage());
+    beginMetadataSave(savedNoteId);
+    try {
+      const { result } = await setNoteMetadataWithOcc(
+        node.path,
+        { tags: newTags },
+        lastKnownUpdatedAtRef.current,
+        (latest) => sameTags((latest.metadata?.tags as string[] | undefined) ?? [], previousTags),
+      );
+      if (!result.ok) {
+        console.error('[NoteContentView] Failed to update tags:', result.error);
+        reportError(result.error, i18n.t('backend_errors:note_content.update_tags_action', { defaultValue: '更新标签' }));
+        throw new Error(result.error.toUserMessage());
+      }
+      if (loadingNoteIdRef.current !== savedNoteId) return;
+      setTags(newTags);
+      const refreshed = await dstu.get(node.path);
+      if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
+        updateKnownBaseline(refreshed.value.updatedAt ?? null);
+      }
+    } finally {
+      endMetadataSave(savedNoteId);
     }
-    if (loadingNoteIdRef.current !== savedNoteId) return;
-    setTags(newTags);
-    if (!retried) {
-      void dstu.get(node.path).then((refreshed) => {
-        if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
-          updateKnownBaseline(refreshed.value.updatedAt ?? null);
-        }
-      });
-    }
-  }, [node.id, node.path, readOnly, updateKnownBaseline]);
+  }, [node.id, node.path, readOnly, updateKnownBaseline, beginMetadataSave, endMetadataSave]);
 
   const isFocusAlreadyInsideHost = useCallback(() => {
     if (typeof document === 'undefined') return false;

@@ -951,9 +951,9 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
                   {showSidebarAppNavigation ? (
                     <div
                       data-mobile-drawer-launcher
-                      className="shrink-0 bg-[color:var(--shell-navigation-surface)] px-2.5 pt-1 pl-[calc(0.625rem+var(--mobile-safe-area-left,0px))] pb-[calc(0.5rem+var(--mobile-safe-area-bottom,0px))]"
+                      className="shrink-0 bg-[color:var(--shell-navigation-surface)] px-[10px] pt-1 pl-[calc(10px+var(--mobile-safe-area-left,0px))] pb-[calc(8px+var(--mobile-safe-area-bottom,0px))]"
                     >
-                      <div className="rounded-2xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--surface-elevated)] p-1.5">
+                      <div className="rounded-2xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--surface-elevated)] p-[6px]">
                         <MobileSidebarNavigation
                           includeSettingsTile
                           onNavigate={closeSidebarAfterAppNavigation}

@@ -186,7 +186,7 @@ const studyUiButtonBaseClassName =
 const studyUiButtonSizeIconClassName =
   'h-[var(--button-icon-size)] w-[var(--button-icon-size)] rounded-[var(--button-radius)]';
 const studyUiSendButtonSizeClass =
-  'native-touch-target h-11 w-11 !rounded-full md:h-[var(--button-icon-size)] md:w-[var(--button-icon-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] [@media(pointer:coarse)]:!w-[var(--touch-target-size)]';
+  'native-touch-target !h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !rounded-full md:!h-[var(--button-icon-size)] md:!w-[var(--button-icon-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] [@media(pointer:coarse)]:!w-[var(--touch-target-size)]';
 const studyUiBlackActionButtonClass =
   '!border-foreground !bg-foreground hover:!bg-foreground/90 active:!bg-foreground/85 !text-background';
 const studyUiSendButtonEmptyStateClass =
@@ -764,7 +764,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           <span
             ref={runtimeModelTriggerRef}
             className={cn(
-              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
+              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center overflow-hidden rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
               // coarse 下外壳随内部触发器抬到 44 高，避免子元素纵向溢出行盒
               coarseSolidTouchHeightClass,
               'text-[color:var(--text-primary)]'
@@ -777,7 +777,11 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             }
           >
             {hasThinkingRuntimeMenu ? (
-              <AppMenu open={isModelMenuOpen} onOpenChange={handleThinkingRuntimeMenuOpenChange}>
+              <AppMenu
+                open={isModelMenuOpen}
+                onOpenChange={handleThinkingRuntimeMenuOpenChange}
+                className="min-w-0 max-w-full"
+              >
                 <AppMenuTrigger asChild>
                   <button
                     type="button"
@@ -926,7 +930,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             onClick={onStop}
             disabled={!canAbort}
             // 移动端与发送按钮同为 44px 触控目标；桌面保持 32px 视觉
-            className={cn(studyUiBlackActionButtonClass, 'native-touch-target !w-8 !h-8 max-md:!w-11 max-md:!h-11 [@media(pointer:coarse)]:!w-[var(--touch-target-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] !rounded-full shadow-sm')}
+            className={cn(studyUiBlackActionButtonClass, 'native-touch-target !w-8 !h-8 max-md:!w-[var(--touch-target-size)] max-md:!h-[var(--touch-target-size)] [@media(pointer:coarse)]:!w-[var(--touch-target-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] !rounded-full shadow-sm')}
             aria-label={canAbort
               ? t('analysis:input_bar.actions.stop')
               : t('chatV2:inputBar.stopping')}

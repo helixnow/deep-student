@@ -171,7 +171,7 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
       data-mobile-shell="sidebar-nav"
       data-mobile-app-launcher=""
       aria-label={t('common:navigation_label')}
-      className={cn('grid gap-1', includeSettingsTile ? 'grid-cols-4' : 'grid-cols-3', className)}
+      className={cn('grid gap-[2px]', includeSettingsTile ? 'grid-cols-4' : 'grid-cols-3', className)}
     >
       {launcherItems.map(({ id, owner, origin, view, icon: Icon, name, ariaLabel }) => {
         const isActive = isNavEntryActive(resolveShellView(view, viewEntries), currentCanonicalView);

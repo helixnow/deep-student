@@ -290,7 +290,18 @@ export class VfsFullIndexingService {
       setIndexState(db, resourceId, INDEX_STATE_INDEXED, resource.hash, reason);
       // RUST-FIX(RF-W04-empty-text-additional-units-folder): indexing.rs:2535 passes `None` here (its
       // other two call sites pass resolved_folder_id), so these Lance rows miss `folder_id IN (...)` filters.
-      await this.indexAdditionalPendingTextUnits(resourceId, resource.resourceType, resolvedFolderId);
+      const additionalIndexed = await this.indexAdditionalPendingTextUnits(
+        resourceId, resource.resourceType, resolvedFolderId,
+      );
+      if (additionalIndexed > 0) {
+        markIndexed(db, resourceId, resource.hash);
+        if (refreshCounts) {
+          try { refreshCountsFromSegments(db); }
+          catch (error) {
+            this.logger?.warn(`[VfsFullIndexingService] Failed to refresh embedding_dim counts after indexing ${resourceId}: ${messageOf(error)}`);
+          }
+        }
+      }
       return [0, 0];
     }
 
@@ -327,7 +338,18 @@ export class VfsFullIndexingService {
         db, resourceId, INDEX_STATE_INDEXED, resource.hash,
         '文本内容过短，无法生成有效的索引块',
       );
-      await this.indexAdditionalPendingTextUnits(resourceId, resource.resourceType, resolvedFolderId);
+      const additionalIndexed = await this.indexAdditionalPendingTextUnits(
+        resourceId, resource.resourceType, resolvedFolderId,
+      );
+      if (additionalIndexed > 0) {
+        markIndexed(db, resourceId, resource.hash);
+        if (refreshCounts) {
+          try { refreshCountsFromSegments(db); }
+          catch (error) {
+            this.logger?.warn(`[VfsFullIndexingService] Failed to refresh embedding_dim counts after indexing ${resourceId}: ${messageOf(error)}`);
+          }
+        }
+      }
       return [0, 0];
     }
 
@@ -576,7 +598,7 @@ export class VfsFullIndexingService {
     resourceId: string,
     resourceType: string,
     folderId: string | null,
-  ): Promise<void> {
+  ): Promise<number> {
     const units = requirePendingUnits(this.db, resourceId);
     let transcriptRanges: import('../api.ts').MediaTimeRange[] | undefined;
 
@@ -613,7 +635,7 @@ export class VfsFullIndexingService {
       });
     }
 
-    if (prepared.length === 0) return;
+    if (prepared.length === 0) return 0;
 
     const embeddings = this.pipeline.embeddingService();
     const batchStore = this.lanceStore as BatchCapableLanceStore;
@@ -635,7 +657,7 @@ export class VfsFullIndexingService {
           throw error;
         }
         this.logger?.warn(`[VfsFullIndexingService] Model compatibility pre-check failed for resource ${resourceId}: ${messageOf(error)}`);
-        return;
+        return 0;
       }
     }
 
@@ -643,7 +665,7 @@ export class VfsFullIndexingService {
     let embeddingResult;
     try {
       embeddingResult = await embeddings.generateEmbeddingsForChunks(allChunks, null);
-      if (embeddingResult.chunks.length === 0) return;
+      if (embeddingResult.chunks.length === 0) return 0;
       await embeddings.ensureModelAssignmentUnchanged(
         embeddingResult.model_config_id,
         embeddingResult.model_name,
@@ -662,7 +684,7 @@ export class VfsFullIndexingService {
         throw error;
       }
       this.logger?.warn(`[VfsFullIndexingService] Failed to generate embeddings for additional units of resource ${resourceId}: ${messageOf(error)}`);
-      return;
+      return 0;
     }
 
     let profile: { id: string };
@@ -687,7 +709,7 @@ export class VfsFullIndexingService {
         throw error;
       }
       this.logger?.warn(`[VfsFullIndexingService] Failed to resolve index profile for additional units of resource ${resourceId}: ${messageOf(error)}`);
-      return;
+      return 0;
     }
 
     interface BuiltUnitBatch {
@@ -730,7 +752,7 @@ export class VfsFullIndexingService {
       allRows.push(...rows);
     }
 
-    if (builtUnits.length === 0) return;
+    if (builtUnits.length === 0) return 0;
 
     try {
       await embeddings.ensureModelAssignmentUnchanged(
@@ -750,7 +772,7 @@ export class VfsFullIndexingService {
       if (retryable || isModelFingerprintMismatchError(error)) {
         throw error;
       }
-      return;
+      return 0;
     }
 
     const commitUnitsMetadata = async (unitsToCommit: readonly BuiltUnitBatch[]): Promise<BuiltUnitBatch[]> => {
@@ -808,7 +830,7 @@ export class VfsFullIndexingService {
       const staleIds = committed.flatMap((built) => built.prepared.staleRowIds);
       const keepSet = new Set(committed.flatMap((built) => built.embeddingIds));
       await this.cleanupStaleResourceRowsOnce(resourceId, staleIds, keepSet);
-      return;
+      return committed.length;
     }
 
     if (isModelFingerprintMismatchError(batchWriteError)) {
@@ -826,7 +848,7 @@ export class VfsFullIndexingService {
       }
       this.setAdditionalUnitStateBestEffort(only.prepared.unit.id, 'failed', messageOf(batchWriteError));
       this.logger?.warn(`[VfsFullIndexingService] Failed to index additional unit ${only.prepared.unit.id} for resource ${resourceId}: ${messageOf(batchWriteError)}`);
-      return;
+      return 0;
     }
 
     // Multi-unit fallback: isolate any single faulty unit using already-computed rows (zero extra API calls).
@@ -854,6 +876,7 @@ export class VfsFullIndexingService {
       const keepSet = new Set(fallbackCommitted.flatMap((built) => built.embeddingIds));
       await this.cleanupStaleResourceRowsOnce(resourceId, staleIds, keepSet);
     }
+    return fallbackCommitted.length;
   }
 
   private async clearEmptyTextIndex(resourceId: string): Promise<void> {

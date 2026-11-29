@@ -84,7 +84,7 @@
     --md-meta-size: clamp(14px, 4.3cqi, 16px);
     --md-row-height: clamp(48px, 14.5cqi, 54px);
     --md-dock-icon: clamp(25px, 7.6cqi, 29px);
-    --md-dock-label: clamp(14px, 4.3cqi, 16px);
+    --md-dock-label: clamp(11px, 3.6cqi, 13px);
     --md-dock-tile-height: clamp(64px, 19.5cqi, 74px);
     background: var(--shell-navigation-surface) !important;
     color: var(--shell-navigation-foreground) !important;
@@ -230,10 +230,10 @@
     opacity: 0.65;
   }
 
-  /* 移动统一抽屉底部 4×2 Dock：图标与标签跟随抽屉宽度等比缩放 */
+  /* 移动统一抽屉底部 4×2 Dock：图标与标签跟随抽屉宽度等比缩放（限制上限防止 130% 字号下四列英文截断） */
   [data-mobile-unified-drawer] [data-mobile-drawer-launcher] [data-mobile-app-launcher] > button {
     min-height: var(--md-dock-tile-height);
-    font-size: calc(var(--md-dock-label) * var(--font-size-scale, 1));
+    font-size: clamp(11px, calc(var(--md-dock-label) * var(--font-size-scale, 1)), 13.5px);
     gap: 0.375rem;
   }
 

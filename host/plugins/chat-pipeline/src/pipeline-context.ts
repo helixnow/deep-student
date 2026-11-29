@@ -46,6 +46,7 @@ export class PipelineContext {
   finalReasoning: string | null = null;
   aborted = false;
   failed = false;
+  terminalError: string | null = null;
   activeBlocks = new Map<string, string>();
   generatedBlocks: MessageBlock[] = [];
   streamingThinkingBlockId: string | null = null;
@@ -169,11 +170,27 @@ export class PipelineContext {
 
   /** context.rs:790 — empty segments are skipped; open segments end now. */
   collectStreamedTextSegments(segments: readonly StreamedTextSegment[], messageId: string): void {
-    for (const segment of segments) {
-      if (segment.content === '') continue;
+    const nonEmpty = segments.filter(segment => segment.content !== '');
+    const finalIndex = nonEmpty.length - 1;
+    for (let index = 0; index < nonEmpty.length; index++) {
+      const segment = nonEmpty[index]!;
       const endedAt = segment.endedAt ?? Date.now();
-      this.addInterleavedBlock({ id: segment.blockId, messageId, type: segment.blockType, status: 'success',
-        content: segment.content, startedAt: segment.startedAt, endedAt, firstChunkAt: segment.startedAt });
+      const isFinalFailedText =
+        this.failed &&
+        !this.aborted &&
+        index === finalIndex &&
+        (segment.blockType === 'content' || segment.blockType === 'thinking');
+      this.addInterleavedBlock({
+        id: segment.blockId,
+        messageId,
+        type: segment.blockType,
+        status: isFinalFailedText ? 'error' : 'success',
+        content: segment.content,
+        ...(isFinalFailedText && this.terminalError ? { error: this.terminalError } : {}),
+        startedAt: segment.startedAt,
+        endedAt,
+        firstChunkAt: segment.startedAt,
+      });
       this.lastBlockEndedAt = endedAt;
     }
   }

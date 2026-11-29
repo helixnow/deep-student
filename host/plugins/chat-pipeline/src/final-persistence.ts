@@ -105,12 +105,38 @@ export class PipelineFinalPersistence {
       retrievals(); ctx.generatedBlocks.filter(b => b.type !== 'thinking').forEach(append);
     } else if (ctx.finalContent !== '' || (ctx.finalReasoning != null && ctx.finalReasoning !== '')) {
       this.log.info(`[ChatV2::pipeline] save_results priority 3: final_content_len=${utf8ByteLength(ctx.finalContent)}, final_reasoning=${ctx.finalReasoning == null ? 'None' : `Some("${utf8ByteLength(ctx.finalReasoning)}chars")`}`);
-      if (ctx.finalReasoning != null && ctx.finalReasoning !== '') append({ id: ctx.streamingThinkingBlockId ?? blockId(),
-        messageId: ctx.assistantMessageId, type: 'thinking', status: 'success', content: ctx.finalReasoning,
-        startedAt: start, endedAt: now, firstChunkAt: start });
+      const hasContent = ctx.finalContent !== '';
+      const hasReasoning = ctx.finalReasoning != null && ctx.finalReasoning !== '';
+      const isFailedPartial = ctx.failed && !ctx.aborted;
+      const terminalErrorField = isFailedPartial && ctx.terminalError ? { error: ctx.terminalError } : {};
+      if (hasReasoning) {
+        const thinkingFailed = isFailedPartial && !hasContent;
+        append({
+          id: ctx.streamingThinkingBlockId ?? blockId(),
+          messageId: ctx.assistantMessageId,
+          type: 'thinking',
+          status: thinkingFailed ? 'error' : 'success',
+          content: ctx.finalReasoning!,
+          ...(thinkingFailed ? terminalErrorField : {}),
+          startedAt: start,
+          endedAt: now,
+          firstChunkAt: start,
+        });
+      }
       retrievals();
-      if (ctx.finalContent !== '') append({ id: ctx.streamingContentBlockId ?? blockId(), messageId: ctx.assistantMessageId,
-        type: 'content', status: 'success', content: ctx.finalContent, startedAt: start, endedAt: now, firstChunkAt: start });
+      if (hasContent) {
+        append({
+          id: ctx.streamingContentBlockId ?? blockId(),
+          messageId: ctx.assistantMessageId,
+          type: 'content',
+          status: isFailedPartial ? 'error' : 'success',
+          content: ctx.finalContent,
+          ...terminalErrorField,
+          startedAt: start,
+          endedAt: now,
+          firstChunkAt: start,
+        });
+      }
     }
     for (const result of ctx.toolResults) {
       const startedAt = now - (result.durationMs ?? 0);
@@ -193,6 +219,7 @@ export class PipelineFinalPersistence {
       ...(anchors != null && ((anchors.turnSkillIds?.length ?? 0) || (anchors.toolAnchored?.length ?? 0)) ? { skillInjectionAnchors: structuredClone(anchors) } : {}),
       ...(ctx.responseWebSearchItems.length ? { openai_responses_web_search_items: structuredClone(ctx.responseWebSearchItems) } : {}),
       ...(ctx.aborted ? { stoppedByUser: true } : {}),
+      ...(ctx.failed && !ctx.aborted && ctx.terminalError ? { terminalError: ctx.terminalError } : {}),
     } as MessageMeta;
     const resolvedVariantStatus = (ctx.aborted ? 'cancelled' : ctx.failed ? 'error' : 'success') as NonNullable<ChatMessage['variants']>[number]['status'];
     const buildUpdatedTargetVariant = (
@@ -236,7 +263,11 @@ export class PipelineFinalPersistence {
                             id: `var_v1_${ctx.assistantMessageId}`,
                             modelId: existingMessage._meta?.modelId ?? 'default',
                             blockIds: priorV1Blocks,
-                            status: (existingMessage._meta?.stoppedByUser ? 'cancelled' : 'success') as NonNullable<ChatMessage['variants']>[number]['status'],
+                            status: (existingMessage._meta?.stoppedByUser
+                              ? 'cancelled'
+                              : existingMessage._meta?.terminalError
+                                ? 'error'
+                                : 'success') as NonNullable<ChatMessage['variants']>[number]['status'],
                             ...(existingMessage._meta?.usage ? { usage: toWireTokenUsage(existingMessage._meta.usage) } : {}),
                             createdAt: existingMessage.timestamp,
                             meta: {

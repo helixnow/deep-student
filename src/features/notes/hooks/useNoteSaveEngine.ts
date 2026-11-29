@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { editorViewCtx } from '@milkdown/kit/core';
 import type { EditorView } from '@milkdown/prose/view';
 import type { CrepeEditorApi } from '@/components/crepe';
+import { readCrepeMarkdownSafe } from '@/components/crepe/crepeApiBuilder';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { dstu } from '@/dstu';
 import { addTypedEventListener } from '@/events';
@@ -358,7 +359,13 @@ export function useNoteSaveEngine({
         if (!isUnmountedRef.current && !inSourceMode && editorNoteIdRef.current === resolvedNoteId && currentRenderedNoteRef.current === resolvedNoteId) {
           wasWindowed = liveApi?.isDocumentWindowed?.() === true;
           if (wasWindowed && liveApi) {
-            fullContent = mergeExpandedMarkdown(liveApi.getMarkdown(), content, liveApi.getFullMarkdown?.() ?? content);
+            const readResult = readCrepeMarkdownSafe(liveApi);
+            if (!readResult.ok) {
+              throw readResult.error instanceof Error
+                ? readResult.error
+                : new Error(getErrorMessage(readResult.error));
+            }
+            fullContent = mergeExpandedMarkdown(readResult.markdown, content, liveApi.getFullMarkdown?.() ?? content);
           }
         }
       } catch (error) {
@@ -405,15 +412,62 @@ export function useNoteSaveEngine({
       cancelDebounce();
       const inSourceMode = Boolean(sourceModeRef?.current && resolvedNoteId === noteIdRef.current);
       const api = lifecycleApiRef.current;
-      const draft = inSourceMode
-        ? (draftByNoteRef.current.get(resolvedNoteId) ?? contentRef.current)
-        : editorNoteIdRef.current === resolvedNoteId && api?.getCrepe()
-          ? api.getMarkdown()
-          : draftByNoteRef.current.get(resolvedNoteId);
+      let draft: string | undefined;
+      if (inSourceMode) {
+        draft = draftByNoteRef.current.get(resolvedNoteId) ?? contentRef.current;
+      } else if (editorNoteIdRef.current === resolvedNoteId && api?.getCrepe()) {
+        const readResult = readCrepeMarkdownSafe(api);
+        if (!readResult.ok) {
+          // 序列化失败绝不返回空串、绝不清脏、绝不把空内容写盘覆盖原笔记
+          const readError = readResult.error instanceof Error
+            ? readResult.error
+            : new Error(getErrorMessage(readResult.error));
+          if (resolvedNoteId === noteIdRef.current) {
+            unsavedDocChangeRef.current = true;
+            if (!isUnmountedRef.current) {
+              setIsDirty(true);
+              setSaveError('failed');
+            }
+          }
+          return Promise.reject(readError);
+        }
+        draft = readResult.markdown;
+      } else {
+        draft = draftByNoteRef.current.get(resolvedNoteId);
+      }
       flushInlineCardSync(resolvedNoteId, typeof draft === 'string' ? draft : undefined);
       if (typeof draft !== 'string') return Promise.resolve();
-      unsavedDocChangeRef.current = false;
-      return queueSave(draft, resolvedNoteId);
+      const isCurrentNote = resolvedNoteId === noteIdRef.current;
+      const hadUnsavedDocChange = isCurrentNote && unsavedDocChangeRef.current;
+      const flushRevision = documentRevisionRef.current;
+      return queueSave(draft, resolvedNoteId).then(
+        () => {
+          if (resolvedNoteId === noteIdRef.current) {
+            if (documentRevisionRef.current === flushRevision) {
+              unsavedDocChangeRef.current = false;
+            }
+            if (!isUnmountedRef.current) {
+              const latestDraft = draftByNoteRef.current.get(resolvedNoteId);
+              const lastSavedSnapshot = lastSavedMapRef.current.get(resolvedNoteId) ?? '';
+              setIsDirty(
+                unsavedDocChangeRef.current ||
+                (typeof latestDraft === 'string' && latestDraft !== lastSavedSnapshot),
+              );
+            }
+          }
+        },
+        (error) => {
+          if (resolvedNoteId === noteIdRef.current) {
+            if (hadUnsavedDocChange) {
+              unsavedDocChangeRef.current = true;
+            }
+            if (!isUnmountedRef.current) {
+              setIsDirty(true);
+            }
+          }
+          throw error;
+        },
+      );
     },
     [cancelDebounce, queueSave, flushInlineCardSync, lifecycleApiRef, editorNoteIdRef, sourceModeRef],
   );
@@ -706,10 +760,15 @@ export function useNoteSaveEngine({
         if (editorApi) {
           if (inSourceMode) {
             try { editorApi.setMarkdown(newContent); } catch { /* ignore hidden editor sync errors */ }
-          } else if (editorApi.getMarkdown() !== newContent) {
-            const previousContent = editorApi.getMarkdown();
-            editorApi.setMarkdown(newContent);
-            try { editorApi.agentFlashChange?.(previousContent, newContent); } catch { /* 演出失败不影响同步 */ }
+          } else {
+            const currentRead = readCrepeMarkdownSafe(editorApi);
+            if (!currentRead.ok || currentRead.markdown !== newContent) {
+              const previousContent = currentRead.ok ? currentRead.markdown : '';
+              editorApi.setMarkdown(newContent);
+              if (currentRead.ok) {
+                try { editorApi.agentFlashChange?.(previousContent, newContent); } catch { /* 演出失败不影响同步 */ }
+              }
+            }
           }
         }
         unsavedDocChangeRef.current = false;
@@ -769,7 +828,8 @@ export function useNoteSaveEngine({
           const liveApi = lifecycleApiRef.current;
           const liveNoteId = editorNoteIdRef.current;
           if (!hasPending && !sourceModeRef?.current && liveNoteId && liveApi?.getCrepe()) {
-            hasPending = liveApi.getMarkdown() !== (lastSavedMapRef.current.get(liveNoteId) ?? '');
+            const readResult = readCrepeMarkdownSafe(liveApi);
+            hasPending = !readResult.ok || readResult.markdown !== (lastSavedMapRef.current.get(liveNoteId) ?? '');
           }
           if (!hasPending) {
             for (const [id, draft] of draftByNoteRef.current) {
