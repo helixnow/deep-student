@@ -167,7 +167,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
       submittingRef.current = false;
       setSubmitting(false);
     }
-  }, [candidateSpaces, item, mountItemToSpace, onMounted, onOpenChange, selectedSpaceId, submitting, t]);
+  }, [candidateSpaces, item, mountItemToSpace, onMounted, onOpenChange, selectedSpaceId, t]);
 
   const handleMountNodeIntoTargetSpace = useCallback(
     async (node: DstuNode) => {
@@ -197,7 +197,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
         setSubmitting(false);
       }
     },
-    [mountItemToSpace, onMounted, onOpenChange, submitting, t, targetSpace],
+    [mountItemToSpace, onMounted, onOpenChange, t, targetSpace],
   );
 
   const selectedSpaceAlreadyMounted = useMemo(() => {
@@ -209,7 +209,12 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
   return (
     <DsDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next && submittingRef.current) return;
+        onOpenChange(next);
+      }}
+      closeOnOverlay={!submitting}
+      showClose={!submitting}
       maxWidth="max-w-[480px]"
       aria-label={t('learningHub:spaceMount.pickerTitle')}
       className="rounded-[var(--radius-card)] p-0 overflow-hidden"
@@ -242,7 +247,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
             {item ? (
               loading && candidateSpaces.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
-                  <CircleNotch size={16} className="animate-spin" />
+                  <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
                   <span>{t('common:loading')}</span>
                 </div>
               ) : candidateSpaces.length === 0 ? (
@@ -321,7 +326,7 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
 
                 {browseLoading ? (
                   <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
-                    <CircleNotch size={16} className="animate-spin" />
+                    <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
                     <span>{t('common:loading')}</span>
                   </div>
                 ) : browseNodes.length === 0 ? (
@@ -409,7 +414,9 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
             >
               {t('common:cancel')}
             </DsButton>
-            <button
+            <DsButton
+              variant="primary"
+              size="sm"
               type="button"
               disabled={
                 submitting ||
@@ -418,15 +425,15 @@ export const SpaceMountPickerDialog: React.FC<SpaceMountPickerDialogProps> = ({
                 selectedSpaceAlreadyMounted
               }
               onClick={() => void handleConfirmTargetSpace()}
-              className="inline-flex h-8 [@media(pointer:coarse)]:min-h-11 items-center justify-center gap-1.5 rounded-[var(--radius-shell-control)] bg-foreground px-3.5 text-xs font-medium text-background transition-colors hover:bg-foreground/90 disabled:pointer-events-none disabled:opacity-50"
+              className="gap-1.5 [@media(pointer:coarse)]:!min-h-11"
             >
               {submitting ? (
-                <CircleNotch size={13} className="animate-spin" />
+                <CircleNotch size={13} className="animate-spin motion-reduce:animate-none" />
               ) : (
                 <LinkSimple size={13} />
               )}
               <span>{t('chatV2:studySpace.mounts.add')}</span>
-            </button>
+            </DsButton>
           </div>
         ) : null}
       </div>

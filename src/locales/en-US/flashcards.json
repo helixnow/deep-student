@@ -184,6 +184,8 @@
       "note": "From note",
       "resource": "From material",
       "task": "From card-generation task",
+      "manual": "Created manually",
+      "csv": "Imported from CSV",
       "apkg": "Imported from APKG"
     },
     "viewSource": "View source",

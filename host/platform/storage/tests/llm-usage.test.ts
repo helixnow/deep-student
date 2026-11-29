@@ -20,17 +20,21 @@ import {
   callerTypeFromStr,
   callerTypeToString,
   clearPendingUsageQueue,
+  computeCacheHitRate,
   computeModelAverages,
   deleteOldRecords,
   enqueuePending,
   extractProvider,
   getDailySummary,
+  getPriceCoverage,
+  getRecentPriceCoverage,
   getRecentUsage,
   getSchemaVersion,
   getSessionUsage,
   getStatistics,
   getUsageByCaller,
   getUsageByModel,
+  getUsageByProvider,
   getRecentUsagePage,
   getUsageSummary,
   getUsageTrends,
@@ -45,6 +49,11 @@ import {
   newUsageTrendPoint,
   pendingUsageQueue,
   timeGranularityDisplay,
+  toWireCallerTypeSummary,
+  toWireModelSummary,
+  toWireSessionUsageSummary,
+  toWireUsageSummary,
+  toWireUsageTrendPoint,
 } from '../llm-usage.ts';
 
 const dirs: string[] = [];
@@ -655,4 +664,496 @@ it('pending_queue_is_bounded', () => {
   const queue = pendingUsageQueue();
   expect(queue).toHaveLength(MAX_PENDING_USAGE_RECORDS);
   expect(queue[0]!.modelId).toBe('m-10');
+});
+
+// ------------------------------------------------------------------ cache telemetry aggregations
+
+it('computeCacheHitRate handles zero, negative, non-finite, and >100% clamp edge cases', () => {
+  expect(computeCacheHitRate(0, 0)).toBe(0);
+  expect(computeCacheHitRate(100, 0)).toBe(0);
+  expect(computeCacheHitRate(100, -50)).toBe(0);
+  expect(computeCacheHitRate(-10, 100)).toBe(0);
+  expect(computeCacheHitRate(Number.NaN, 100)).toBe(0);
+  expect(computeCacheHitRate(50, Number.POSITIVE_INFINITY)).toBe(0);
+  expect(computeCacheHitRate(750, 1000)).toBeCloseTo(0.75, 6);
+  expect(computeCacheHitRate(1500, 1000)).toBe(1);
+});
+
+it('getUsageByModel, getUsageByCaller, getUsageByProvider, getSessionUsage, and getUsageSummary aggregate cache read/write metrics', () => {
+  const { db } = openMigrated();
+  const r1 = newUsageRecord(CallerType.ChatV2, 'claude-sonnet-4-5', 1000, 200)
+    .withProviderId('anthropic')
+    .withCallerId('sess_cache_1')
+    .withCachedTokens(600)
+    .withCacheWriteTokens(300)
+    .withEstimatedCost(0.02)
+    .build();
+  r1.createdAt = '2026-11-20T10:00:00Z';
+
+  const r2 = newUsageRecord(CallerType.ChatV2, 'claude-sonnet-4-5', 1000, 100)
+    .withProviderId('anthropic')
+    .withCallerId('sess_cache_1')
+    .withCachedTokens(800)
+    .withCacheWriteTokens(0)
+    .withEstimatedCost(0.01)
+    .build();
+  r2.createdAt = '2026-11-20T10:05:00Z';
+
+  // Background memory call with unmeasured cache fields (NULL in DB)
+  const r3 = newUsageRecord(CallerType.Memory, 'gpt-5-mini', 500, 50)
+    .withProviderId('openai')
+    .withEstimatedCost(0.005)
+    .build();
+  r3.createdAt = '2026-11-20T11:00:00Z';
+
+  // Historical un-summed Anthropic row where cachedTokens > promptTokens -> must clamp to 1.0
+  const r4 = newUsageRecord(CallerType.Translation, 'legacy-claude', 200, 40)
+    .withProviderId('  ')
+    .withCachedTokens(350)
+    .withCacheWriteTokens(50)
+    .build();
+  r4.createdAt = '2026-11-20T12:00:00Z';
+
+  insertUsage(db, r1);
+  insertUsage(db, r2);
+  insertUsage(db, r3);
+  insertUsage(db, r4);
+
+  const byModel = getUsageByModel(db, '2026-11-01', '2026-11-30');
+  const sonnet = byModel.find((m) => m.modelId === 'claude-sonnet-4-5');
+  expect(sonnet).toMatchObject({
+    modelId: 'claude-sonnet-4-5',
+    requestCount: 2,
+    promptTokens: 2000,
+    completionTokens: 300,
+    totalTokens: 2300,
+    cachedTokens: 1400,
+    cacheWriteTokens: 300,
+  });
+  expect(sonnet!.cacheHitRate).toBeCloseTo(0.7, 6);
+  expect(sonnet!.estimatedCostUsd).toBeCloseTo(0.03, 6);
+
+  const mini = byModel.find((m) => m.modelId === 'gpt-5-mini');
+  expect(mini).toMatchObject({
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0,
+  });
+
+  const legacy = byModel.find((m) => m.modelId === 'legacy-claude');
+  expect(legacy).toMatchObject({
+    cachedTokens: 350,
+    cacheWriteTokens: 50,
+    cacheHitRate: 1,
+  });
+
+  const byCaller = getUsageByCaller(db, '2026-11-01', '2026-11-30');
+  const chatCaller = byCaller.find((c) => c.callerType === 'chat_v2');
+  expect(chatCaller).toMatchObject({
+    callerType: 'chat_v2',
+    requestCount: 2,
+    promptTokens: 2000,
+    completionTokens: 300,
+    totalTokens: 2300,
+    cachedTokens: 1400,
+    cacheWriteTokens: 300,
+  });
+  expect(chatCaller!.cacheHitRate).toBeCloseTo(0.7, 6);
+
+  const memCaller = byCaller.find((c) => c.callerType === 'memory');
+  expect(memCaller).toMatchObject({
+    callerType: 'memory',
+    promptTokens: 500,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0,
+  });
+
+  const byProvider = getUsageByProvider(db, '2026-11-01', '2026-11-30');
+  expect(byProvider.map((p) => p.providerId)).toEqual(['anthropic', 'openai', 'unknown']);
+  expect(byProvider[0]).toMatchObject({
+    providerId: 'anthropic',
+    requestCount: 2,
+    promptTokens: 2000,
+    completionTokens: 300,
+    totalTokens: 2300,
+    cachedTokens: 1400,
+    cacheWriteTokens: 300,
+  });
+  expect(byProvider[0]!.cacheHitRate).toBeCloseTo(0.7, 6);
+  expect(byProvider[2]).toMatchObject({
+    providerId: 'unknown',
+    cachedTokens: 350,
+    cacheWriteTokens: 50,
+    cacheHitRate: 1,
+  });
+
+  const session = getSessionUsage(db, 'sess_cache_1');
+  expect(session).toMatchObject({
+    sessionId: 'sess_cache_1',
+    requestCount: 2,
+    promptTokens: 2000,
+    completionTokens: 300,
+    totalTokens: 2300,
+    cachedTokens: 1400,
+    cacheWriteTokens: 300,
+  });
+  expect(session.cacheHitRate).toBeCloseTo(0.7, 6);
+
+  const missingSession = getSessionUsage(db, 'sess_missing');
+  expect(missingSession).toMatchObject({
+    sessionId: 'sess_missing',
+    requestCount: 0,
+    promptTokens: 0,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0,
+  });
+
+  const summary = getUsageSummary(db, '2026-11-01', '2026-11-30');
+  expect(summary.totalCachedTokens).toBe(1750);
+  expect(summary.totalCacheWriteTokens).toBe(350);
+  expect(summary.cacheHitRate).toBeCloseTo(1750 / 2700, 6);
+});
+
+it('getUsageTrends includes cachedTokens, cacheWriteTokens, and clamped cacheHitRate per bucket', () => {
+  const { db } = openMigrated();
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const r1 = newUsageRecord(CallerType.ChatV2, 'gpt-5', 1000, 100)
+    .withCachedTokens(600)
+    .withCacheWriteTokens(200)
+    .build();
+  r1.createdAt = nowIso;
+
+  const r2 = newUsageRecord(CallerType.ChatV2, 'gpt-5', 1000, 100)
+    .withCachedTokens(400)
+    .withCacheWriteTokens(100)
+    .build();
+  r2.createdAt = nowIso;
+
+  insertUsage(db, r1);
+  insertUsage(db, r2);
+
+  const trends = getUsageTrends(db, 7, 'day');
+  expect(trends).toHaveLength(1);
+  expect(trends[0]).toMatchObject({
+    requestCount: 2,
+    promptTokens: 2000,
+    completionTokens: 200,
+    totalTokens: 2200,
+    cachedTokens: 1000,
+    cacheWriteTokens: 300,
+  });
+  expect(trends[0]!.cacheHitRate).toBeCloseTo(0.5, 6);
+});
+
+function formatLocalYmd(date: Date): string {
+  const y = String(date.getFullYear()).padStart(4, '0');
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+it('cache aggregation queries gracefully return cacheWriteTokens=0 on pre-V20260824 schemas lacking cache_write_tokens', () => {
+  const dir = tempDir();
+  const file = path.join(dir, 'legacy_llm_usage.db');
+  const db = new SqliteDatabase({ name: 'llm_usage', path: file, profile: PROFILES.llm_usage });
+  opened.push(db);
+  migrate(db.rawConnection(), 20260525);
+
+  const now = new Date();
+  const nowIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  db.run(
+    `INSERT INTO llm_usage_logs (
+       id, timestamp, provider, model, prompt_tokens, completion_tokens,
+       total_tokens, cached_tokens, caller_type, session_id, status
+     ) VALUES (?, ?, 'openai', 'gpt-4o', 400, 100, 500, 200, 'chat_v2', 'legacy_sess', 'success')`,
+    ['legacy_row_1', nowIso],
+  );
+
+  const dayKey = formatLocalYmd(now);
+  expect(getUsageByModel(db, dayKey, dayKey)[0]).toMatchObject({
+    modelId: 'gpt-4o',
+    cachedTokens: 200,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+  expect(getUsageByCaller(db, dayKey, dayKey)[0]).toMatchObject({
+    callerType: 'chat_v2',
+    promptTokens: 400,
+    cachedTokens: 200,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+  expect(getUsageByProvider(db, dayKey, dayKey)[0]).toMatchObject({
+    providerId: 'openai',
+    cachedTokens: 200,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+  expect(getSessionUsage(db, 'legacy_sess')).toMatchObject({
+    cachedTokens: 200,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+  expect(getUsageTrends(db, 7, 'day')[0]).toMatchObject({
+    cachedTokens: 200,
+    cacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+  expect(getUsageSummary(db, dayKey, dayKey)).toMatchObject({
+    totalCachedTokens: 200,
+    totalCacheWriteTokens: 0,
+    cacheHitRate: 0.5,
+  });
+
+  // Regression: getRecentUsagePage must also survive pre-V20260824/V20260826 schemas
+  // lacking cache_write_tokens, variant_id, and run_id.
+  const recentLegacy = getRecentUsagePage(db, 0, 10);
+  expect(recentLegacy).toHaveLength(1);
+  expect(recentLegacy[0]).toMatchObject({
+    id: 'legacy_row_1',
+    modelId: 'gpt-4o',
+    callerId: 'legacy_sess',
+    promptTokens: 400,
+    completionTokens: 100,
+    totalTokens: 500,
+    cachedTokens: 200,
+  });
+  expect('cacheWriteTokens' in recentLegacy[0]!).toBe(false);
+  expect('variantId' in recentLegacy[0]!).toBe(false);
+  expect('runId' in recentLegacy[0]!).toBe(false);
+});
+
+it('getDailySummary aggregates totalCachedTokens and toWire projections preserve contracted cache fields while stripping non-contracted keys', () => {
+  const { db } = openMigrated();
+  const now = new Date();
+  const nowIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const dayKey = formatLocalYmd(now);
+
+  const r1 = newUsageRecord(CallerType.ChatV2, 'claude-sonnet-4-5', 1000, 100)
+    .withCallerId('sess_wire')
+    .withCachedTokens(600)
+    .withCacheWriteTokens(250)
+    .withEstimatedCost(0.02)
+    .build();
+  r1.createdAt = nowIso;
+  const r2 = newUsageRecord(CallerType.ChatV2, 'claude-sonnet-4-5', 500, 50)
+    .withCallerId('sess_wire')
+    .withCachedTokens(300)
+    .build();
+  r2.createdAt = nowIso;
+
+  insertUsage(db, r1);
+  insertUsage(db, r2);
+
+  const daily = getDailySummary(db, dayKey, dayKey);
+  expect(daily).toHaveLength(1);
+  expect(daily[0]).toMatchObject({
+    date: dayKey,
+    requestCount: 2,
+    totalPromptTokens: 1500,
+    totalCompletionTokens: 150,
+    totalTokens: 1650,
+    totalCachedTokens: 900,
+  });
+
+  const fullSummary = {
+    ...getUsageSummary(db, dayKey, dayKey),
+    unexpectedExtraField: 'must-be-stripped',
+    byCallerType: getUsageByCaller(db, dayKey, dayKey),
+    byModel: getUsageByModel(db, dayKey, dayKey),
+    trendPoints: getUsageTrends(db, 7, 'day'),
+  };
+  const wireSummary = toWireUsageSummary(fullSummary);
+  expect(wireSummary).toMatchObject({ totalCachedTokens: 900, totalCacheWriteTokens: 250 });
+  expect('cacheHitRate' in wireSummary).toBe(false);
+  expect('unexpectedExtraField' in wireSummary).toBe(false);
+  expect('cacheHitRate' in wireSummary.byCallerType![0]!).toBe(false);
+  expect('completionTokens' in wireSummary.byCallerType![0]!).toBe(false);
+  expect('cacheHitRate' in wireSummary.byModel![0]!).toBe(false);
+  expect('cacheHitRate' in wireSummary.trendPoints![0]!).toBe(false);
+
+  const wireModel = toWireModelSummary(getUsageByModel(db, dayKey, dayKey)[0]!);
+  expect(wireModel).toMatchObject({ modelId: 'claude-sonnet-4-5', cachedTokens: 900, cacheWriteTokens: 250 });
+  expect('cacheHitRate' in wireModel).toBe(false);
+
+  const wireCaller = toWireCallerTypeSummary(getUsageByCaller(db, dayKey, dayKey)[0]!);
+  expect(wireCaller).toMatchObject({ callerType: 'chat_v2', promptTokens: 1500, cachedTokens: 900, cacheWriteTokens: 250 });
+  expect('cacheHitRate' in wireCaller).toBe(false);
+  expect('completionTokens' in wireCaller).toBe(false);
+
+  const wireSession = toWireSessionUsageSummary(getSessionUsage(db, 'sess_wire'));
+  expect(wireSession).toMatchObject({ sessionId: 'sess_wire', cachedTokens: 900, cacheWriteTokens: 250 });
+  expect('cacheHitRate' in wireSession).toBe(false);
+
+  const wireTrend = toWireUsageTrendPoint(getUsageTrends(db, 7, 'day')[0]!);
+  expect(wireTrend).toMatchObject({ cachedTokens: 900, cacheWriteTokens: 250 });
+  expect('cacheHitRate' in wireTrend).toBe(false);
+});
+
+it('getUsageTrends and getRecentPriceCoverage use RFC 3339 T boundary, handle u32 max days, and skip NULL time_key', () => {
+  const { db } = openMigrated();
+  const nowMs = Date.now();
+  // 1 day and 5 minutes ago -> strictly before `-1 days` cutoff even if same UTC date earlier
+  const beforeCutoff = new Date(nowMs - (24 * 60 + 5) * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const insideWindow = new Date(nowMs - 5 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const oldRec = newUsageRecord(CallerType.ChatV2, 'gpt-5', 100, 20).withEstimatedCost(0.01).build();
+  oldRec.createdAt = beforeCutoff;
+  const freshRec = newUsageRecord(CallerType.ChatV2, 'gpt-5', 200, 30).withEstimatedCost(0.02).build();
+  freshRec.createdAt = insideWindow;
+  const badTsRec = newUsageRecord(CallerType.ChatV2, 'gpt-5', 50, 10).build();
+  insertUsage(db, oldRec);
+  insertUsage(db, freshRec);
+  insertUsage(db, badTsRec);
+  db.run("UPDATE llm_usage_logs SET timestamp = 'not-a-timestamp' WHERE id = ?", [badTsRec.id]);
+
+  // 1-day window must include only freshRec (not oldRec, and not badTsRec with NULL strftime time_key)
+  const trends1d = getUsageTrends(db, 1, 'day');
+  expect(trends1d).toHaveLength(1);
+  expect(trends1d[0]!.totalTokens).toBe(230);
+  expect(trends1d[0]!.timeLabel).not.toBe('null');
+
+  const cov1d = getRecentPriceCoverage(db, 1);
+  // Note: 'not-a-timestamp' lexicographically compares > '2026-...', so check at least freshRec is included and oldRec is excluded
+  expect(cov1d.pricedRequests).toBe(1);
+  expect(cov1d.pricedTokens).toBe(230);
+
+  // u32 max days (4294967295) must NOT evaluate strftime to NULL and return 0 rows
+  const trendsMax = getUsageTrends(db, 4294967295, 'day');
+  expect(trendsMax.reduce((acc, p) => acc + p.totalTokens, 0)).toBe(350);
+  expect(trendsMax.every((p) => p.timeLabel !== 'null')).toBe(true);
+
+  const covMax = getRecentPriceCoverage(db, 4294967295);
+  expect(covMax.pricedRequests).toBe(2);
+  expect(covMax.pricedTokens).toBe(350);
+});
+
+it('deterministic ORDER BY tie-breakers and non-negative integer sanitization hold under tied/negative SQLite rows', () => {
+  const { db } = openMigrated();
+  const ts = '2026-11-25T10:00:00Z';
+  db.run(
+    `INSERT INTO llm_usage_logs (
+       id, timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens,
+       cached_tokens, cache_write_tokens, duration_ms, caller_type, status
+     ) VALUES
+       ('rec_a', ?, 'openai', 'model-z', 100, 50, 150, 10, 5, 100, 'translation', 'success'),
+       ('rec_b', ?, 'openai', 'model-a', 100, 50, 150, 10, 5, 100, 'anki', 'success'),
+       ('rec_neg', ?, 'openai', 'model-neg', -20, -10, -30, -5, -2, -50, 'memory', 'success')`,
+    [ts, ts, ts],
+  );
+
+  // Tied total_tokens -> deterministic ASC model / caller_type tie-breaker
+  const byModel = getUsageByModel(db, '2026-11-25', '2026-11-25');
+  expect(byModel.map((m) => m.modelId)).toEqual(['model-a', 'model-z', 'model-neg']);
+  expect(byModel[2]).toMatchObject({
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+  });
+
+  const byCaller = getUsageByCaller(db, '2026-11-25', '2026-11-25');
+  expect(byCaller.map((c) => c.callerType)).toEqual(['anki', 'translation', 'memory']);
+
+  // Tied timestamp -> deterministic DESC id tie-breaker
+  const recent = getRecentUsagePage(db, 0, 10);
+  expect(recent.map((r) => r.id)).toEqual(['rec_neg', 'rec_b', 'rec_a']);
+  expect(recent[0]).toMatchObject({
+    id: 'rec_neg',
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    durationMs: 0,
+  });
+
+  // Daily summary & price coverage stay non-negative integers
+  const daily = getDailySummary(db, '2026-11-25', '2026-11-25');
+  expect(daily[0]!.totalTokens).toBeGreaterThanOrEqual(0);
+  const coverage = getPriceCoverage(db, '2026-11-25', '2026-11-25', 'model');
+  expect(coverage.find((c) => c.key === 'model-neg')?.totalTokens).toBe(0);
+});
+
+it('queries and groups UTC timestamps by local calendar day under Asia/Shanghai (00:00-07:59 boundary)', () => {
+  const prevTz = process.env.TZ;
+  process.env.TZ = 'Asia/Shanghai';
+  try {
+    const { db } = openMigrated();
+    // 2026-11-28T17:30:00Z == 2026-11-29 01:30:00+08:00 (UTC date_key is 2026-11-28, local day is 2026-11-29)
+    const lateUtcRecord = newUsageRecord(CallerType.ChatV2, 'gpt-5', 300, 120)
+      .withProviderId('openai')
+      .withEstimatedCost(0.01)
+      .build();
+    lateUtcRecord.createdAt = '2026-11-28T17:30:00Z';
+    insertUsage(db, lateUtcRecord);
+
+    // Querying local "today" (2026-11-29) must include the 01:30+08:00 request
+    const todaySummary = getUsageSummary(db, '2026-11-29', '2026-11-29');
+    expect(todaySummary.totalRequests).toBe(1);
+    expect(todaySummary.totalTokens).toBe(420);
+
+    // Querying local "yesterday" (2026-11-28) must NOT include it
+    const yesterdaySummary = getUsageSummary(db, '2026-11-28', '2026-11-28');
+    expect(yesterdaySummary.totalRequests).toBe(0);
+
+    expect(getUsageByModel(db, '2026-11-29', '2026-11-29')).toHaveLength(1);
+    expect(getUsageByCaller(db, '2026-11-29', '2026-11-29')).toHaveLength(1);
+    expect(getUsageByProvider(db, '2026-11-29', '2026-11-29')).toHaveLength(1);
+    expect(getPriceCoverage(db, '2026-11-29', '2026-11-29', 'overall')[0]?.totalRequests).toBe(1);
+
+    const daily = getDailySummary(db, '2026-11-28', '2026-11-29');
+    expect(daily).toHaveLength(1);
+    expect(daily[0]!.date).toBe('2026-11-29');
+    expect(daily[0]!.requestCount).toBe(1);
+
+    // Deleting records strictly before local 2026-11-29 must NOT delete the 01:30+08:00 record
+    expect(deleteOldRecords(db, '2026-11-29')).toBe(0);
+    // Deleting records strictly before local 2026-11-30 MUST delete it
+    expect(deleteOldRecords(db, '2026-11-30')).toBe(1);
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTz;
+  }
+});
+
+it('recentWindowFilter treats days=0 as local start-of-day instead of empty window', () => {
+  const { db } = openMigrated();
+  const now = new Date();
+  const localMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 5);
+  const yesterday = new Date(localMidnight.getTime() - 2 * 60 * 60 * 1000);
+
+  const todayRec = newUsageRecord(CallerType.ChatV2, 'gpt-5', 200, 50).withEstimatedCost(0.02).build();
+  todayRec.createdAt = localMidnight.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const yesterdayRec = newUsageRecord(CallerType.ChatV2, 'gpt-5', 100, 20).withEstimatedCost(0.01).build();
+  yesterdayRec.createdAt = yesterday.toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  insertUsage(db, yesterdayRec);
+  insertUsage(db, todayRec);
+
+  const trendsToday = getUsageTrends(db, 0, 'day');
+  expect(trendsToday).toHaveLength(1);
+  expect(trendsToday[0]!.totalTokens).toBe(250);
+
+  const covToday = getRecentPriceCoverage(db, 0);
+  expect(covToday.totalRequests).toBe(1);
+  expect(covToday.pricedTokens).toBe(250);
+});
+
+it('uses date_key B-tree index pre-filter for local calendar day queries', () => {
+  const { db } = openMigrated();
+  const plan = db.all<{ detail?: string }>(
+    `EXPLAIN QUERY PLAN
+     SELECT COUNT(*) FROM llm_usage_logs
+      WHERE date_key >= date(?, '-1 day') AND date_key <= date(?, '+1 day')
+        AND COALESCE(date(timestamp, 'localtime'), date_key) >= ?
+        AND COALESCE(date(timestamp, 'localtime'), date_key) <= ?`,
+    ['2026-11-29', '2026-11-29', '2026-11-29', '2026-11-29'],
+  );
+  const planText = plan.map((row) => String(row.detail ?? '')).join('\n');
+  expect(planText).toMatch(/SEARCH llm_usage_logs USING INDEX idx_llm_usage_logs_date_/);
 });

@@ -4,10 +4,11 @@ import type { TFunction } from 'i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody, DsDialogFooter } from '@/components/ui/DsDialog';
+import { DsAlertDialog, DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody, DsDialogFooter } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { ShellViewSwitch } from '@/components/ui/ShellViewSwitch';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import type { SlotEntry } from '@/ui-kernel/slots';
 import type { SettingsSection, SettingsSectionPlacement, SettingsSectionPropsFactories } from '@/ui-kernel/contracts/settings';
 import { SectionContent } from '@/ui-plugins/official/settings/SectionContent';
@@ -82,6 +83,30 @@ export function SettingsMainContent({
 }) {
   const localViewportRef = React.useRef<HTMLDivElement | null>(null);
   const contentWrapRef = React.useRef<HTMLDivElement | null>(null);
+  const pendingTabChange = useSettingsShellStore((state) => state.pendingTabChange);
+  const confirmPendingTabChange = useSettingsShellStore((state) => state.confirmPendingTabChange);
+  const cancelPendingTabChange = useSettingsShellStore((state) => state.cancelPendingTabChange);
+
+  const handleCategoryTabChange = React.useCallback(
+    (nextTab: string) => {
+      if (nextTab === activeTab) return;
+      const store = useSettingsShellStore.getState();
+      if (store.hasDirtySettings()) {
+        store.requestTabChange(nextTab);
+        return;
+      }
+      setActiveTab(nextTab);
+    },
+    [activeTab, setActiveTab],
+  );
+
+  const handleConfirmPendingTabChange = React.useCallback(() => {
+    const target = confirmPendingTabChange();
+    if (target) {
+      setActiveTab(target);
+    }
+  }, [confirmPendingTabChange, setActiveTab]);
+
   const handleViewportRef = React.useCallback(
     (el: HTMLDivElement | null) => {
       localViewportRef.current = el;
@@ -169,7 +194,7 @@ export function SettingsMainContent({
               <SettingsCategoryHeader
                 category={activeCategory}
                 activeTab={activeTab}
-                onTabChange={setActiveTab}
+                onTabChange={handleCategoryTabChange}
                 idPrefix={settingsNavigationId}
                 compact={mobilePageMode || isSmallScreen}
               />
@@ -246,6 +271,26 @@ export function SettingsMainContent({
         />
         {/* 原快捷键 / 关于页位于全局编辑模态之后 */}
         {renderActiveSection('after-modals')}
+        <DsAlertDialog
+          open={pendingTabChange !== null}
+          onOpenChange={(open) => {
+            if (!open) cancelPendingTabChange();
+          }}
+          title={t('workbench:settings.unsavedTabGuard.title', {
+            defaultValue: '有未保存的更改，确定要切换吗？',
+          })}
+          description={t('workbench:settings.unsavedTabGuard.desc', {
+            defaultValue: '当前设置页还有尚未保存的修改，切换标签页将放弃这些未保存内容。',
+          })}
+          confirmText={t('workbench:settings.unsavedTabGuard.confirm', {
+            defaultValue: '放弃并切换',
+          })}
+          cancelText={t('workbench:settings.unsavedTabGuard.cancel', {
+            defaultValue: '留在此页',
+          })}
+          confirmVariant="warning"
+          onConfirm={handleConfirmPendingTabChange}
+        />
             </div>
             </React.Suspense>
           </ShellViewSwitch>

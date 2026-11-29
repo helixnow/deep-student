@@ -5,34 +5,49 @@
 
 import { ModelProfile, VendorConfig, ApiConfig, type ApiProtocol, type ModelAdapter } from '@/types';
 import {
+  deepseekModelSupportsOpenaiResponses,
+  doubaoModelSupportsOpenaiResponses,
   getAllowedProtocolsForProviderType,
+  inferProviderTypeFromBaseUrl,
+  mistralModelSupportsOpenaiResponses,
+  modelSupportsOpenAiResponsesForProvider,
+  PROVIDER_DEFAULT_BASE_URL,
   providerSupportsOpenAiResponses,
+  qwenModelSupportsOpenaiResponses,
   resolveOfficialNativeProtocol,
   resolvePreferredProtocol,
 } from '@/utils/providerProtocolRegistry';
 
 const OPENAI_COMPATIBLE_PROTOCOLS: ApiProtocol[] = ['openai_chat_completions', 'openai_responses'];
+const ANTHROPIC_COMPATIBLE_ADAPTERS = new Set([
+  '',
+  'general',
+  'openai',
+  'anthropic',
+  'claude',
+  'minimax',
+  'zhipu',
+  'moonshot',
+  'kimi',
+  'mimo',
+]);
+const ANTHROPIC_NATIVE_PROVIDERS = new Set(['anthropic', 'minimax', 'zhipu', 'moonshot', 'mimo']);
+const GOOGLE_COMPATIBLE_ADAPTERS = new Set(['', 'general', 'google', 'gemini']);
+
+export {
+  doubaoModelSupportsOpenaiResponses,
+  inferProviderTypeFromBaseUrl,
+  mistralModelSupportsOpenaiResponses,
+  PROVIDER_DEFAULT_BASE_URL,
+  qwenModelSupportsOpenaiResponses,
+};
 
 /**
- * DeepSeek 官方 Responses API 模型级门控（与后端 deepseek_model_supports_openai_responses
- * 保持一致，2026-08-23 官方文档列名 flash / pro / flash-vision-exp）：
- * - `deepseek-v4-flash` 系列（contains 匹配，含 deepseek-v4-flash-vision-exp）、
- *   `deepseek-v4-pro` 系列，以及 legacy 别名（deepseek-chat/deepseek-reasoner，
- *   映射到 flash 的非思考/思考模式）支持；
- * - V3.x 等未列名型号走 Responses 会 404，必须回落 chat_completions；
- * - 空模型名（供应商级上下文）视为可支持，避免把已解锁的供应商默认误降级。
+ * DeepSeek 官方 Responses API 模型级门控（与后端 deepseekModelSupportsOpenaiResponses
+ * 保持一致）：委托至 providerProtocolRegistry 单一事实源。
  */
-export const deepseekModelSupportsResponses = (model?: string | null): boolean => {
-  const normalized = (model ?? '').trim().toLowerCase();
-  if (!normalized) return true;
-  return (
-    normalized.includes('deepseek-v4-flash') ||
-    normalized.includes('deepseek-flash') ||
-    normalized.includes('deepseek-v4-pro') ||
-    normalized === 'deepseek-chat' ||
-    normalized === 'deepseek-reasoner'
-  );
-};
+export const deepseekModelSupportsResponses = (model?: string | null): boolean =>
+  deepseekModelSupportsOpenaiResponses(model);
 
 export const defaultOpenAiCompatibleProtocol = (args: {
   providerType?: string | null;
@@ -40,22 +55,14 @@ export const defaultOpenAiCompatibleProtocol = (args: {
   model?: string | null;
   baseUrl?: string | null;
   supportsOpenAIResponses?: boolean | null;
-}): ApiProtocol => {
-  const preferred = resolvePreferredProtocol({
+}): ApiProtocol =>
+  resolvePreferredProtocol({
     providerType: args.providerType,
     adapter: args.adapter,
     baseUrl: args.baseUrl,
     supportsOpenAIResponses: args.supportsOpenAIResponses,
+    model: args.model,
   });
-  if (
-    preferred === 'openai_responses' &&
-    (args.providerType ?? '').toLowerCase() === 'deepseek' &&
-    !deepseekModelSupportsResponses(args.model)
-  ) {
-    return 'openai_chat_completions';
-  }
-  return preferred;
-};
 
 export const getAllowedApiProtocolsForProviderType = (providerType?: string | null): ApiProtocol[] =>
   getAllowedProtocolsForProviderType(providerType);
@@ -112,7 +119,7 @@ export const getAllowedApiProtocolsForModelAdapter = (
     model?: string | null;
   }
 ): ApiProtocol[] => {
-  const normalized = (adapter ?? '').toLowerCase() as ModelAdapter | '';
+  const normalized = (adapter ?? '').trim().toLowerCase() as ModelAdapter | '';
   const nativeProtocol: ApiProtocol | undefined =
     normalized === 'anthropic'
       ? 'anthropic_messages'
@@ -123,42 +130,65 @@ export const getAllowedApiProtocolsForModelAdapter = (
   // Without host context return the complete adapter capability list so the
   // settings UI can display unavailable protocols as disabled options.
   if (!options) {
-    return nativeProtocol ? [nativeProtocol, ...OPENAI_COMPATIBLE_PROTOCOLS] : OPENAI_COMPATIBLE_PROTOCOLS;
+    if (nativeProtocol) {
+      return [nativeProtocol, ...OPENAI_COMPATIBLE_PROTOCOLS];
+    }
+    if (['minimax', 'zhipu', 'moonshot', 'mimo'].includes(normalized)) {
+      return [...OPENAI_COMPATIBLE_PROTOCOLS, 'anthropic_messages'];
+    }
+    if (normalized === 'general' || normalized === '' || normalized === 'openai') {
+      return [...OPENAI_COMPATIBLE_PROTOCOLS, 'anthropic_messages', 'google_generate_content'];
+    }
+    return OPENAI_COMPATIBLE_PROTOCOLS;
   }
 
-  // 官方 Anthropic/Gemini host 只说原生协议：即使 providerType 误配为 custom/openai
-  // （其 allowed 只含 OpenAI 兼容协议），可选项也只暴露原生协议，保证 normalize/
-  // default 不会把官方端点钳回 OpenAI 兼容路由；代理/中转 host 不受影响。
+  // 官方 Anthropic/Gemini host 只说原生协议：即使 providerType 误配为 custom/openai，
+  // 可选项也只暴露原生协议，保证 normalize/default 不会把官方端点钳回 OpenAI 兼容路由。
   const officialNativeProtocol = resolveOfficialNativeProtocol(options.baseUrl);
   if (officialNativeProtocol) {
     return [officialNativeProtocol];
   }
 
+  const normalizedProvider = (options.providerType ?? '').trim().toLowerCase();
   const providerProtocols = getAllowedApiProtocolsForProviderType(options.providerType);
-  if (nativeProtocol && providerProtocols.includes(nativeProtocol)) {
-    return [nativeProtocol];
+
+  // 单原生协议官方供应商（如 anthropic、google/gemini）直接返回其唯一允许协议。
+  if (providerProtocols.length === 1) {
+    return [...providerProtocols];
   }
 
-  let openAiProtocols = providerProtocols.filter((protocol): protocol is ApiProtocol =>
-    OPENAI_COMPATIBLE_PROTOCOLS.includes(protocol)
-  );
-  if (
-    !providerSupportsOpenAiResponses({
-      providerType: options.providerType,
-      baseUrl: options.baseUrl,
-      supportsOpenAIResponses: options.supportsOpenAIResponses,
-    })
-  ) {
-    openAiProtocols = openAiProtocols.filter(protocol => protocol !== 'openai_responses');
-  } else if (
-    (options.providerType ?? '').toLowerCase() === 'deepseek' &&
-    !deepseekModelSupportsResponses(options.model)
-  ) {
-    // DeepSeek 官方 Responses API 按模型列名开放（flash / pro / flash-vision-exp）：
-    // V3.x 等未列名型号即使供应商已解锁 responses 也不可选，避免选中即 404。
-    openAiProtocols = openAiProtocols.filter(protocol => protocol !== 'openai_responses');
-  }
-  return openAiProtocols;
+  const isCustomOrGeneralProvider =
+    normalizedProvider === 'custom' || normalizedProvider === 'general' || normalizedProvider === '';
+  const responsesSupported =
+    (isCustomOrGeneralProvider ||
+      providerSupportsOpenAiResponses({
+        providerType: options.providerType,
+        baseUrl: options.baseUrl,
+        supportsOpenAIResponses: options.supportsOpenAIResponses,
+      })) &&
+    modelSupportsOpenAiResponsesForProvider(options.providerType, options.model, options.baseUrl);
+
+  const filtered = providerProtocols.filter((protocol) => {
+    if (protocol === 'openai_responses') {
+      return responsesSupported;
+    }
+    if (protocol === 'anthropic_messages') {
+      return (
+        ANTHROPIC_NATIVE_PROVIDERS.has(normalizedProvider) ||
+        ANTHROPIC_COMPATIBLE_ADAPTERS.has(normalized)
+      );
+    }
+    if (protocol === 'google_generate_content') {
+      return (
+        normalizedProvider === 'google' ||
+        normalizedProvider === 'gemini' ||
+        GOOGLE_COMPATIBLE_ADAPTERS.has(normalized)
+      );
+    }
+    return true;
+  });
+
+  return filtered.length > 0 ? filtered : ['openai_chat_completions'];
 };
 
 export const defaultApiProtocolForModelAdapter = (
@@ -276,6 +306,7 @@ export const convertProfileToApiConfig = (profile: ModelProfile, vendor: VendorC
       supportsOpenAIResponses: vendor.supportsOpenAIResponses,
     }),
     supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+    enablePromptCacheKey: vendor.enablePromptCacheKey,
     apiKey: vendor.apiKey ?? '',
     baseUrl: vendor.baseUrl,
     model: profile.model,
@@ -371,73 +402,6 @@ export const convertApiConfigToProfile = (api: ApiConfig, vendorId: string): Mod
 };
 
 export const normalizeBaseUrl = (url: string) => url.trim().replace(/\/+$/, '');
-
-export const inferProviderTypeFromBaseUrl = (baseUrl?: string | null): string | undefined => {
-  const lowerBaseUrl = normalizeBaseUrl(baseUrl ?? '').toLowerCase();
-  if (!lowerBaseUrl) return undefined;
-
-  if (lowerBaseUrl.includes('siliconflow.cn') || lowerBaseUrl.includes('siliconflow.com')) {
-    return 'siliconflow';
-  }
-  if (
-    lowerBaseUrl.includes('dashscope.aliyuncs.com') ||
-    lowerBaseUrl.includes('dashscope-intl.aliyuncs.com') ||
-    lowerBaseUrl.includes('.maas.aliyuncs.com')
-  ) {
-    return 'qwen';
-  }
-  if (lowerBaseUrl.includes('openrouter.ai')) {
-    return 'openrouter';
-  }
-  if (lowerBaseUrl.includes('://localhost:11434') || lowerBaseUrl.includes('://127.0.0.1:11434') || lowerBaseUrl.includes('ollama')) {
-    return 'ollama';
-  }
-  if (lowerBaseUrl.includes('api.deepseek.com')) {
-    return 'deepseek';
-  }
-  if (lowerBaseUrl.includes('open.bigmodel.cn')) {
-    return 'zhipu';
-  }
-  if (lowerBaseUrl.includes('volces.com') || lowerBaseUrl.includes('volcengine.com')) {
-    return 'doubao';
-  }
-  if (lowerBaseUrl.includes('api.moonshot.cn')) {
-    return 'moonshot';
-  }
-  if (lowerBaseUrl.includes('api.openai.com')) {
-    return 'openai';
-  }
-  if (lowerBaseUrl.includes('generativelanguage.googleapis.com')) {
-    return 'gemini';
-  }
-  if (lowerBaseUrl.includes('api.x.ai')) {
-    return 'grok';
-  }
-  if (lowerBaseUrl.includes('api.anthropic.com')) {
-    return 'anthropic';
-  }
-  if (
-    lowerBaseUrl.includes('api.minimax.io') ||
-    lowerBaseUrl.includes('api.minimaxi.com') ||
-    lowerBaseUrl.includes('api.minimax.chat')
-  ) {
-    return 'minimax';
-  }
-  if (lowerBaseUrl.includes('qianfan.baidubce.com')) {
-    return 'ernie';
-  }
-  if (lowerBaseUrl.includes('api.mistral.ai')) {
-    return 'mistral';
-  }
-  if (lowerBaseUrl.includes('integrate.api.nvidia.com')) {
-    return 'nvidia';
-  }
-  if (lowerBaseUrl.includes('xiaomimimo.com')) {
-    return 'mimo';
-  }
-
-  return undefined;
-};
 
 export const providerTypeFromConfig = (providerType?: string | null, adapter?: string | null) => {
   if (providerType) return providerType;

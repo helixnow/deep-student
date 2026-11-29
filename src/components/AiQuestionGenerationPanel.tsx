@@ -20,15 +20,26 @@ import {
   WarningCircle,
   CheckCircle,
   FileText,
+  Notebook,
+  GearSix,
   X,
   Plus,
   CaretDown,
 } from '@phosphor-icons/react';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { LatexText } from '@/components/LatexText';
-import { useQbankAiGeneration, type GeneratedQuestionDraft } from '@/hooks/useQbankAiGeneration';
+import {
+  useQbankAiGeneration,
+  formatQbankGenerationError,
+  isUnconfiguredModelError,
+  type GeneratedQuestionDraft,
+} from '@/hooks/useQbankAiGeneration';
 import { formatLocalizedAuthoringAttribution } from '@/hooks/useQbankGenerationTasks';
 import { useQbankGenerationStore } from '@/stores/qbankGenerationStore';
+import { useSettingsShellStore } from '@/stores/settingsShellStore';
+import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
+import { getErrorMessage } from '@/utils/errorUtils';
 import SmilesText from '@/components/SmilesText';
 import {
   UnifiedModelSelector,
@@ -81,21 +92,47 @@ const REFERENCE_FILE_ACCEPT = buildFileAccept(
   { androidExtraMimeTypes: ['application/octet-stream'] },
 );
 
-/** 已选参考文件（来源：资源库 file_id 或本地上传 base64） */
+/** 已选参考文件（来源：资源库 file_id / 用户笔记 md / 本地上传 base64） */
 interface SelectedReference {
   id: string;
   name: string;
-  source: 'library' | 'local';
-  /** 仅本地上传时有值 */
+  /** 展示名（笔记去掉 .md 后缀） */
+  displayName?: string;
+  source: 'library' | 'note' | 'local';
+  /** 本地上传与笔记转 Markdown 时有值 */
   base64?: string;
 }
 
-/** 资源库文件列表项（VfsFile 的 camelCase 序列化，仅取展示所需字段） */
-interface VfsFileMeta {
+/** 资源库文件/笔记列表项 */
+interface LibraryReferenceItem {
   id: string;
   fileName: string;
   size: number;
   fileType: string;
+  kind: 'file' | 'note';
+}
+
+interface NoteListRow {
+  id: string;
+  title?: string;
+  content_md?: string;
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+/** 将常见 LaTeX 定界符 \(...\) / \[...\] 归一为 $...$ / $$...$$ 供 LatexText 渲染 */
+function normalizeLatexForPreview(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_m, body: string) => `$$${body.trim()}$$`)
+    .replace(/\\\(([\s\S]+?)\\\)/g, (_m, body: string) => `$${body.trim()}$`);
 }
 
 interface AiQuestionGenerationPanelProps {
@@ -300,6 +337,8 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
       setDifficulty('');
       setBasedOnExisting(false);
       setReferences([]);
+      setLibraryFiles([]);
+      setLibraryLoaded(false);
       setSelectedKnowledgePoints([]);
       setKnowledgeInput('');
     }
@@ -340,10 +379,20 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
 
   // ===== 参考资料（C2）=====
   const [references, setReferences] = useState<SelectedReference[]>([]);
-  const [libraryFiles, setLibraryFiles] = useState<VfsFileMeta[]>([]);
+  const [libraryFiles, setLibraryFiles] = useState<LibraryReferenceItem[]>([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [libraryMenuOpen, setLibraryMenuOpen] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement>(null);
+
+  const openModelSettings = useCallback(() => {
+    onOpenChange(false);
+    setPendingSettingsRoute({ tab: 'apis' });
+    useSettingsShellStore.getState().applySettingsRoute({ tab: 'apis' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
+    dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'apis' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
+  }, [onOpenChange]);
 
   // ===== 知识点（C2）=====
   const [selectedKnowledgePoints, setSelectedKnowledgePoints] = useState<string[]>([]);
@@ -384,24 +433,56 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
     if (open) void loadModels();
   }, [open, loadModels]);
 
-  // 打开资源库菜单时按需拉取文档类文件列表
+  // 打开资源库菜单时同时拉取文档类文件与用户笔记
   const loadLibraryFiles = useCallback(async () => {
-    if (libraryLoading || libraryFiles.length > 0) return;
+    if (libraryLoading || libraryLoaded) return;
     setLibraryLoading(true);
     try {
-      const files = await invoke<VfsFileMeta[]>('vfs_list_files', {
-        fileType: 'document',
-        limit: 100,
-        offset: 0,
-      });
-      setLibraryFiles(files);
+      const [docsResult, notesResult] = await Promise.allSettled([
+        invoke<Array<{ id: string; fileName: string; size: number; fileType: string }>>('vfs_list_files', {
+          fileType: 'document',
+          limit: 100,
+          offset: 0,
+        }),
+        invoke<NoteListRow[]>('notes_list', {
+          limit: 100,
+          offset: 0,
+        }),
+      ]);
+      const docs: LibraryReferenceItem[] =
+        docsResult.status === 'fulfilled' && Array.isArray(docsResult.value)
+          ? docsResult.value.map((f) => ({
+              id: f.id,
+              fileName: f.fileName,
+              size: f.size,
+              fileType: f.fileType,
+              kind: 'file' as const,
+            }))
+          : [];
+      const notes: LibraryReferenceItem[] =
+        notesResult.status === 'fulfilled' && Array.isArray(notesResult.value)
+          ? notesResult.value
+              .filter((n) => n && typeof n.id === 'string')
+              .map((n) => ({
+                id: n.id,
+                fileName: (n.title ?? '').trim() || t('common:untitled', { defaultValue: '未命名笔记' }),
+                size: 0,
+                fileType: 'note',
+                kind: 'note' as const,
+              }))
+          : [];
+      if (docsResult.status === 'rejected' && notesResult.status === 'rejected') {
+        throw docsResult.reason;
+      }
+      setLibraryFiles([...notes, ...docs]);
+      setLibraryLoaded(true);
     } catch (error) {
       debugLog.error('[AiQuestionGenerationPanel] load library files failed:', error);
       showGlobalNotification('error', t('exam_sheet:aiGeneration.referenceLoadFailed'));
     } finally {
       setLibraryLoading(false);
     }
-  }, [libraryFiles.length, libraryLoading, t]);
+  }, [libraryLoaded, libraryLoading, t]);
 
   const handleLibraryMenuOpenChange = useCallback(
     (nextOpen: boolean) => {
@@ -412,7 +493,45 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
   );
 
   const addLibraryReference = useCallback(
-    (file: VfsFileMeta) => {
+    async (file: LibraryReferenceItem) => {
+      if (references.length >= MAX_REFERENCE_FILES) {
+        showGlobalNotification('warning', t('exam_sheet:aiGeneration.referenceTooMany'));
+        return;
+      }
+      if (references.some((ref) => ref.id === file.id && (ref.source === 'library' || ref.source === 'note'))) {
+        return;
+      }
+      if (file.kind === 'note') {
+        try {
+          const note = await invoke<NoteListRow | null>('notes_get', { id: file.id });
+          const title = (note?.title ?? file.fileName).trim() || file.fileName;
+          const body = (note?.content_md ?? '').trim();
+          const markdown = body ? `# ${title}\n\n${body}` : `# ${title}`;
+          const safeFileName = title.toLowerCase().endsWith('.md') ? title : `${title}.md`;
+          const base64 = utf8ToBase64(markdown);
+          setReferences((prev) => {
+            if (prev.length >= MAX_REFERENCE_FILES) {
+              showGlobalNotification('warning', t('exam_sheet:aiGeneration.referenceTooMany'));
+              return prev;
+            }
+            if (prev.some((ref) => ref.id === file.id && ref.source === 'note')) return prev;
+            return [
+              ...prev,
+              {
+                id: file.id,
+                name: safeFileName,
+                displayName: title,
+                source: 'note' as const,
+                base64,
+              },
+            ];
+          });
+        } catch (error) {
+          debugLog.error('[AiQuestionGenerationPanel] load note content failed:', error);
+          showGlobalNotification('error', getErrorMessage(error));
+        }
+        return;
+      }
       setReferences((prev) => {
         if (prev.length >= MAX_REFERENCE_FILES) {
           showGlobalNotification('warning', t('exam_sheet:aiGeneration.referenceTooMany'));
@@ -424,7 +543,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
         return [...prev, { id: file.id, name: file.fileName, source: 'library' as const }];
       });
     },
-    [t],
+    [references, t],
   );
 
   const handleUploadClick = useCallback(() => {
@@ -559,7 +678,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
           .filter((ref) => ref.source === 'library')
           .map((ref) => ref.id),
         reference_files_base64: references
-          .filter((ref) => ref.source === 'local' && ref.base64)
+          .filter((ref) => (ref.source === 'local' || ref.source === 'note') && ref.base64)
           .map((ref) => ({ name: ref.name, base64: ref.base64 as string })),
         knowledge_points: selectedKnowledgePoints,
       });
@@ -570,7 +689,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
       );
     } catch (error) {
       // 提交失败已由 submitError 呈现在面板内；吞掉 rejection 避免 unhandled
-      debugLog.warn('[AiQuestionGenerationPanel] generation failed:', error);
+      debugLog.warn('[AiQuestionGenerationPanel] generation failed:', getErrorMessage(error));
     }
   };
 
@@ -618,7 +737,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
       debugLog.error('[AiQuestionGenerationPanel] import failed:', error);
       showGlobalNotification(
         'error',
-        error instanceof Error ? error.message : t('exam_sheet:aiGeneration.importFailed'),
+        getErrorMessage(error) || t('exam_sheet:aiGeneration.importFailed'),
       );
     } finally {
       setImporting(false);
@@ -654,22 +773,48 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
             默认 z-index 110 会被对话框面板（modal+1=3001）盖住——题型/难度下拉
             表现为"点击无反应"。包一层 OverlayLayerProvider 让菜单抬到 3050。 */}
         <OverlayLayerProvider baseZ={Z_INDEX.modal}>
-        {/* 任务失败提示（后台任务错误经 store 回传） */}
-        {taskFailed && !hasDrafts && (
-          <div className="mb-3 flex items-start gap-2 rounded-md bg-destructive/10 border border-destructive/30 p-2.5 text-xs text-destructive">
-            <WarningCircle size={16} className="mt-0.5 flex-shrink-0" />
-            <div>
-              {task?.error || t('exam_sheet:aiGeneration.taskFailed', { error: '' })}
+        {/* 提交/后台任务失败提示：submitError 优先于旧失败任务，避免重复红条或新错误被旧任务掩盖 */}
+        {(() => {
+          const activeRawError = submitError
+            ?? (taskFailed && !hasDrafts ? (task?.error || t('exam_sheet:aiGeneration.taskFailed', { error: '' })) : null);
+          if (!activeRawError) return null;
+          const isUnconfigured = isUnconfiguredModelError(activeRawError);
+          const displayError = isUnconfigured
+            ? t('exam_sheet:aiGeneration.modelNotConfigured', {
+                defaultValue: formatQbankGenerationError(activeRawError),
+              })
+            : formatQbankGenerationError(activeRawError);
+          const needsModelSetup = isUnconfigured || isUnconfiguredModelError(displayError);
+          const openSettingsLabel = t('translation:actions.open_model_settings', {
+            defaultValue: (i18n.resolvedLanguage || i18n.language || '').toLowerCase().startsWith('en')
+              ? 'Open Model Settings'
+              : '前往模型设置',
+          });
+          return (
+            <div
+              role="alert"
+              data-testid="ai-generation-error-banner"
+              className="mb-3 flex items-start gap-2 rounded-md bg-destructive/10 border border-destructive/30 p-2.5 text-xs text-destructive"
+            >
+              <WarningCircle size={16} className="mt-0.5 flex-shrink-0" aria-hidden="true" />
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="break-words">{displayError}</div>
+                {needsModelSetup && (
+                  <DsButton
+                    variant="outline"
+                    size="sm"
+                    data-testid="ai-generation-open-model-settings"
+                    onClick={openModelSettings}
+                    className="gap-1.5 text-xs"
+                  >
+                    <GearSix size={13} aria-hidden="true" />
+                    {openSettingsLabel}
+                  </DsButton>
+                )}
+              </div>
             </div>
-          </div>
-        )}
-        {/* 提交阶段错误提示 */}
-        {submitError && !taskFailed && (
-          <div className="mb-3 flex items-start gap-2 rounded-md bg-destructive/10 border border-destructive/30 p-2.5 text-xs text-destructive">
-            <WarningCircle size={16} className="mt-0.5 flex-shrink-0" />
-            <div>{submitError}</div>
-          </div>
-        )}
+          );
+        })()}
         {/* 阶段一：参数面板 */}
         {!hasDrafts && !isGenerating && (
           <div className="space-y-4">
@@ -749,6 +894,17 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
               </p>
             </div>
 
+            <div className="space-y-4 rounded-lg border border-border/50 bg-muted/15 p-3">
+              <div className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                <WarningCircle
+                  size={14}
+                  className={hasGenerationContext ? 'mt-0.5 shrink-0 text-primary' : 'mt-0.5 shrink-0 text-warning'}
+                />
+                <span className={hasGenerationContext ? 'text-muted-foreground' : 'font-medium text-warning'}>
+                  {t('exam_sheet:aiGeneration.contextRequired')}
+                </span>
+              </div>
+
             <div>
               <div className="text-sm font-medium mb-2">
                 {t('exam_sheet:aiGeneration.topicHintLabel')}
@@ -763,12 +919,12 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
               />
             </div>
 
-            {/* 参考资料（C2）：资源库选择 + 本地上传，上限 3 份 */}
+            {/* 参考资料（C2）：资源库文件 + 用户笔记 + 本地上传，上限 3 份 */}
             <div>
               <div className="text-sm font-medium mb-2">
                 {t('exam_sheet:aiGeneration.referencesLabel')}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <AppMenu open={libraryMenuOpen} onOpenChange={handleLibraryMenuOpenChange}>
                   <AppMenuTrigger asChild>
                     <DsButton variant="outline" size="sm" disabled={references.length >= MAX_REFERENCE_FILES}>
@@ -790,15 +946,15 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                     ) : (
                       libraryFiles.map((file) => {
                         const selected = references.some(
-                          (ref) => ref.source === 'library' && ref.id === file.id,
+                          (ref) => (ref.source === 'library' || ref.source === 'note') && ref.id === file.id,
                         );
                         return (
                           <AppMenuItem
-                            key={file.id}
-                            icon={<FileText size={16} />}
+                            key={`${file.kind}:${file.id}`}
+                            icon={file.kind === 'note' ? <Notebook size={16} /> : <FileText size={16} />}
                             checked={selected}
                             disabled={selected}
-                            onClick={() => addLibraryReference(file)}
+                            onClick={() => void addLibraryReference(file)}
                           >
                             <span className="flex-1 truncate">{file.fileName}</span>
                           </AppMenuItem>
@@ -837,14 +993,14 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                       className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 py-0.5 pl-2 pr-1 text-xs"
                     >
                       <span className="rounded bg-primary/10 px-1.5 text-2xs text-primary">
-                        {ref.source === 'library'
-                          ? t('exam_sheet:aiGeneration.referenceSourceLibrary')
-                          : t('exam_sheet:aiGeneration.referenceSourceLocal')}
+                        {ref.source === 'local'
+                          ? t('exam_sheet:aiGeneration.referenceSourceLocal')
+                          : t('exam_sheet:aiGeneration.referenceSourceLibrary')}
                       </span>
-                      <span className="max-w-[160px] truncate">{ref.name}</span>
+                      <span className="max-w-[160px] truncate">{ref.displayName || ref.name}</span>
                       <button
                         type="button"
-                        aria-label={`${t('common:delete')} ${ref.name}`}
+                        aria-label={`${t('common:delete')} ${ref.displayName || ref.name}`}
                         className="rounded-full p-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                         onClick={() => removeReference(ref.id)}
                       >
@@ -945,6 +1101,7 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                 )}
               </span>
             </label>
+            </div>
 
             {maxQuestions > 100 && (
               <div className="flex items-center gap-2 text-sm text-destructive">
@@ -1046,7 +1203,9 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
             )}
             <div className="max-h-80 space-y-2 overflow-auto pr-1">
               {activeMaterials.map((material) => (
-                <section key={material.local_id || material.id} className="rounded-r-xl border-l-2 border-primary/35 bg-foreground/[0.025] pl-3.5 pr-3 py-2 text-sm whitespace-pre-wrap">{material.content}</section>
+                <section key={material.local_id || material.id} className="rounded-r-xl border-l-2 border-primary/35 bg-foreground/[0.025] pl-3.5 pr-3 py-2 text-sm whitespace-pre-wrap">
+                  <LatexText content={normalizeLatexForPreview(material.content)} />
+                </section>
               ))}
               {drafts.map((draft, index) => (
                 <label
@@ -1075,8 +1234,8 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                         </span>
                       ))}
                     </div>
-                    <div className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">
-                      {draft.content}
+                    <div className="mt-1 text-sm text-foreground break-words">
+                      <LatexText content={normalizeLatexForPreview(draft.content)} />
                     </div>
                     {draft.smiles && (
                       <div className="mt-1.5 flex justify-center">
@@ -1091,16 +1250,17 @@ export const AiQuestionGenerationPanel: React.FC<AiQuestionGenerationPanelProps>
                     {draft.options && draft.options.length > 0 && (
                       <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
                         {draft.options.map((opt) => (
-                          <div key={opt.key}>
-                            {opt.key}. {opt.content}
+                          <div key={opt.key} className="flex items-baseline gap-1">
+                            <span className="shrink-0">{opt.key}.</span>
+                            <LatexText content={normalizeLatexForPreview(opt.content)} className="min-w-0 flex-1" />
                           </div>
                         ))}
                       </div>
                     )}
                     {draft.answer && (
-                      <div className="mt-1 text-xs text-muted-foreground">
-                        <span className="font-medium">{t('exam_sheet:aiGeneration.answerLabel')}</span>
-                        {draft.answer}
+                      <div className="mt-1 flex items-baseline gap-1 text-xs text-muted-foreground">
+                        <span className="shrink-0 font-medium">{t('exam_sheet:aiGeneration.answerLabel')}</span>
+                        <LatexText content={normalizeLatexForPreview(draft.answer)} className="min-w-0 flex-1" />
                       </div>
                     )}
                   </div>

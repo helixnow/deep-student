@@ -52,9 +52,43 @@ export function localHasUnsyncedChange(db: SqlExecutor, tableName: string, recor
   }
 }
 
-/** `ConflictResolver::ensure_conflict_table`。 */
+/**
+ * `ConflictResolver::ensure_conflict_table`.
+ * Migrated production databases (`vfs` V20261129, `mistakes` V20261130) already own `__sync_conflicts`;
+ * fast-path when present and keep idempotent schema fallback only for bare unit-test / unmigrated handles.
+ */
 export function ensureConflictTable(db: SqlExecutor): void {
+  const exists = tableExists(db, '__sync_conflicts');
+  if (exists) {
+    const hasDedupIndex = Number(pluckSafe<number | bigint>(
+      db,
+      "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx__sync_conflicts_dedup'",
+    ) ?? 0) > 0;
+    if (hasDedupIndex) return;
+  }
   try {
+    if (exists) {
+      const hasDataHash = Number(pluckSafe<number | bigint>(
+        db,
+        "SELECT COUNT(*) FROM pragma_table_info('__sync_conflicts') WHERE name = 'data_hash'",
+      ) ?? 0) > 0;
+      if (!hasDataHash) {
+        db.exec("ALTER TABLE __sync_conflicts ADD COLUMN data_hash TEXT NOT NULL DEFAULT ''");
+      }
+      db.exec(`
+        DELETE FROM __sync_conflicts
+        WHERE resolved_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM __sync_conflicts newer
+            WHERE newer.resolved_at IS NULL
+              AND newer.table_name = __sync_conflicts.table_name
+              AND newer.record_id = __sync_conflicts.record_id
+              AND newer.side = __sync_conflicts.side
+              AND newer.data_hash = __sync_conflicts.data_hash
+              AND newer.id > __sync_conflicts.id
+          );
+      `);
+    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS __sync_conflicts (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,30 +107,12 @@ export function ensureConflictTable(db: SqlExecutor): void {
           ON __sync_conflicts(resolved_at) WHERE resolved_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx__sync_conflicts_record
           ON __sync_conflicts(table_name, record_id);
-    `);
-  } catch (error) {
-    databaseError(`创建 __sync_conflicts 失败: ${message(error)}`);
-  }
-
-  const hasDataHash = Number(pluckSafe<number | bigint>(
-    db,
-    "SELECT COUNT(*) FROM pragma_table_info('__sync_conflicts') WHERE name = 'data_hash'",
-  ) ?? 0) > 0;
-  if (!hasDataHash) {
-    try {
-      db.run("ALTER TABLE __sync_conflicts ADD COLUMN data_hash TEXT NOT NULL DEFAULT ''");
-    } catch { // boundary-allow empty-catch: Rust ensure_conflict_table 对 ALTER TABLE 失败用 `let _` 忽略（列已存在/并发迁移），无日志。
-    }
-  }
-
-  try {
-    db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx__sync_conflicts_dedup
           ON __sync_conflicts(table_name, record_id, side, data_hash)
           WHERE resolved_at IS NULL;
     `);
   } catch (error) {
-    databaseError(`创建冲突表去重索引失败: ${message(error)}`);
+    databaseError(`创建 __sync_conflicts 失败: ${message(error)}`);
   }
 }
 

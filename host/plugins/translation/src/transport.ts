@@ -12,7 +12,143 @@ import { effectiveApiProtocolForConfig, applyReasoningConfig,
 import { OpenAIAdapter, OpenAIResponsesAdapter, AnthropicAdapter, GeminiAdapter,
   type ProviderAdapter, type LlmCodexAuthService, type PreparedProviderRequest as CodexPreparedRequest, type JsonValue } from '../../llm-providers/api.ts';
 import { logWarn } from './logging.ts';
-import { create_model_wrap_token_filter, SseEventBuffer } from '../../../platform/util/portable.ts';
+import { create_model_wrap_token_filter, extractStreamDataPayload, SseEventBuffer } from '../../../platform/util/portable.ts';
+
+const TRANSLATION_CACHE_KEY_PREFIX = 'ds-bg:translate:';
+const MAX_CACHE_KEY_LEN = 64;
+const MAX_CACHE_LANG_SEGMENT_LEN = 22;
+
+const PROMPT_LANGUAGE_CODES: Record<string, string> = {
+  'simplified chinese (简体中文)': 'zh-cn',
+  'simplified chinese': 'zh-cn',
+  'traditional chinese (繁體中文)': 'zh-tw',
+  'traditional chinese': 'zh-tw',
+  english: 'en',
+  'japanese (日本語)': 'ja',
+  japanese: 'ja',
+  'korean (한국어)': 'ko',
+  korean: 'ko',
+  'french (français)': 'fr',
+  french: 'fr',
+  'german (deutsch)': 'de',
+  german: 'de',
+  'spanish (español)': 'es',
+  spanish: 'es',
+  'russian (русский)': 'ru',
+  russian: 'ru',
+  'arabic (العربية)': 'ar',
+  arabic: 'ar',
+  'portuguese (português)': 'pt',
+  portuguese: 'pt',
+  'brazilian portuguese (português brasileiro)': 'pt-br',
+  'brazilian portuguese': 'pt-br',
+  'italian (italiano)': 'it',
+  italian: 'it',
+  'vietnamese (tiếng việt)': 'vi',
+  vietnamese: 'vi',
+  'thai (ไทย)': 'th',
+  thai: 'th',
+  'hindi (हिन्दी)': 'hi',
+  hindi: 'hi',
+  'turkish (türkçe)': 'tr',
+  turkish: 'tr',
+  'polish (polski)': 'pl',
+  polish: 'pl',
+  'dutch (nederlands)': 'nl',
+  dutch: 'nl',
+  'swedish (svenska)': 'sv',
+  swedish: 'sv',
+  'latin (latina)': 'la',
+  latin: 'la',
+  'greek (ελληνικά)': 'el',
+  greek: 'el',
+  'ukrainian (українська)': 'uk',
+  ukrainian: 'uk',
+  'indonesian (bahasa indonesia)': 'id',
+  indonesian: 'id',
+  'malay (bahasa melayu)': 'ms',
+  malay: 'ms',
+  'auto-detected language': 'auto',
+  '中文': 'zh-cn',
+  '简体中文': 'zh-cn',
+  '繁体中文': 'zh-tw',
+  '繁體中文': 'zh-tw',
+  '英语': 'en',
+  '英文': 'en',
+  '日语': 'ja',
+  '日本語': 'ja',
+  '韩语': 'ko',
+  '한국어': 'ko',
+  '法语': 'fr',
+  '德语': 'de',
+  '西班牙语': 'es',
+  '俄语': 'ru',
+};
+
+function shortDeterministicHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36).padStart(6, '0').slice(0, 6);
+}
+
+function sanitizeCacheSegment(raw: string, maxLen = MAX_CACHE_LANG_SEGMENT_LEN): string {
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === '') return '';
+  const mapped = Object.hasOwn(PROMPT_LANGUAGE_CODES, lowered) ? PROMPT_LANGUAGE_CODES[lowered]! : lowered;
+  const ascii = mapped.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (ascii !== '') return ascii.slice(0, maxLen).replace(/-+$/g, '');
+  return `h${shortDeterministicHash(lowered)}`.slice(0, maxLen);
+}
+
+function inferLanguagesFromPrompts(
+  systemPrompt?: string,
+  userPrompt?: string,
+): { sourceLang: string; targetLang: string } | null {
+  const systemFirstLine = (systemPrompt ?? '').split(/\r?\n/, 1)[0] ?? '';
+  const systemMatch = /translate text from\s+(.+?)\s+to\s+([^.\n]+)\.?/i.exec(systemFirstLine);
+  if (systemMatch) {
+    return { sourceLang: systemMatch[1] ?? 'auto', targetLang: systemMatch[2] ?? 'auto' };
+  }
+  const userFirstLine = (userPrompt ?? '').split(/\r?\n/, 1)[0] ?? '';
+  const userMatch = /(?:translate the following text|translate only this part)\s+(?:from\s+(.+?)\s+)?to\s+([^:.\n]+)/i.exec(userFirstLine);
+  if (userMatch) {
+    return { sourceLang: userMatch[1] ?? 'auto', targetLang: userMatch[2] ?? 'auto' };
+  }
+  return null;
+}
+
+/** Build a stable, sanitized task-scoped `prompt_cache_key` (<= 64 chars) shared across translations. */
+export function translationPromptCacheKey(input: {
+  sourceLang?: string | null;
+  targetLang?: string | null;
+  promptCacheKey?: string | null;
+  systemPrompt?: string;
+  userPrompt?: string;
+}): string {
+  const explicitKey = (input.promptCacheKey ?? '').trim();
+  if (explicitKey !== '') {
+    const sanitized = explicitKey.toLowerCase().replace(/[^a-z0-9:_-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (sanitized !== '') return sanitized.slice(0, MAX_CACHE_KEY_LEN);
+  }
+  let rawSource = (input.sourceLang ?? '').trim();
+  let rawTarget = (input.targetLang ?? '').trim();
+  if (rawSource === '' && rawTarget === '') {
+    const inferred = inferLanguagesFromPrompts(input.systemPrompt, input.userPrompt);
+    if (inferred !== null) {
+      rawSource = inferred.sourceLang;
+      rawTarget = inferred.targetLang;
+    }
+  }
+  if (rawSource === '' && rawTarget === '') {
+    return `${TRANSLATION_CACHE_KEY_PREFIX}default`;
+  }
+  const src = sanitizeCacheSegment(rawSource || 'auto') || 'auto';
+  const tgt = sanitizeCacheSegment(rawTarget || 'auto') || 'auto';
+  return `${TRANSLATION_CACHE_KEY_PREFIX}${src}-${tgt}`.slice(0, MAX_CACHE_KEY_LEN);
+}
 
 export interface StreamOptions {
   temperature: number;
@@ -77,6 +213,7 @@ export function buildTranslationRequestBody(
     temperature: options.temperature,
     max_tokens: maxTokens,
     stream: true,
+    ...(systemPrompt.length < 3000 ? { cache_retention: 'none' } : {}),
   };
   applyReasoningConfig(body, config, options.enableThinking);
   return body;
@@ -98,6 +235,7 @@ export function prepareTranslationRequest(
 ): PreparedRequest {
   const body = buildTranslationRequestBody(config, systemPrompt, userPrompt, options);
   body.stream = stream;
+  body.cache_retention = 'none';
   const prepared = preparePlainProviderRequest(providerAdapterForConfig(config), config, body as JsonValue, apiKey, null, '翻译请求构建失败');
   return { ...prepared, body: prepared.body as JsonObject };
 }
@@ -159,16 +297,21 @@ export function networkFailure(context: string, error: unknown): StreamError {
 /** `classify_provider_block`（pipeline.rs:676–718）。 */
 export function classifyProviderBlock(info: unknown): StreamError {
   const reason = typeof field(info, 'reason') === 'string' ? field(info, 'reason') as string : '';
-  const blockType = typeof field(info, 'type') === 'string' ? field(info, 'type') as string : '';
+  const reasonLower = reason.toLowerCase();
+  const blockType = typeof field(info, 'type') === 'string' ? (field(info, 'type') as string).toLowerCase() : '';
   const details = field(info, 'details');
-  const detailMessage = typeof field(details, 'message') === 'string' ? field(details, 'message') as string : '';
-  const isContentBlock = blockType === 'content_blocked' || blockType === 'safety_error'
-    || reason.includes('safety') || reason.includes('refusal') || reason.includes('content_filter');
+  const detailMessage = typeof field(details, 'message') === 'string'
+    ? field(details, 'message') as string
+    : typeof details === 'string' ? details : '';
+  const detailReason = typeof field(details, 'reason') === 'string' ? (field(details, 'reason') as string).toLowerCase() : '';
+  const isContentBlock = blockType === 'content_blocked' || blockType === 'safety_error' || blockType === 'prompt_blocked'
+    || reasonLower.includes('safety') || reasonLower.includes('refusal') || reasonLower.includes('content_filter')
+    || detailReason.includes('content_filter') || detailReason.includes('safety') || detailReason.includes('refusal');
   if (isContentBlock) {
     return new StreamError('翻译内容被安全策略拦截，请调整文本后重试', 'content_filtered', false);
   }
-  const detailReason = typeof field(details, 'reason') === 'string' ? field(details, 'reason') as string : '';
-  if (detailReason === 'max_output_tokens' || reason.includes('max_output_tokens')) {
+  if (detailReason === 'max_output_tokens' || detailReason === 'max_tokens' || detailReason === 'length'
+    || reasonLower === 'length' || reasonLower === 'max_tokens' || reasonLower.includes('max_output_tokens')) {
     return new StreamError('译文超出模型输出长度上限，请缩短选区或在设置中更换翻译模型', 'max_output_tokens', false);
   }
   const message = detailMessage === '' ? '翻译服务返回错误，请稍后重试' : `翻译服务返回错误：${detailMessage}`;
@@ -186,6 +329,7 @@ export interface TransportControl {
 
 export interface StreamRuntime {
   codex?: LlmCodexAuthService;
+  readonly adapterFor?: (config: ApiConfig) => ProviderAdapter;
   readonly fetch: typeof fetch;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
@@ -201,6 +345,16 @@ function isDoneMarker(block: string): boolean {
   return SseEventBuffer.checkDoneMarker(block);
 }
 
+function blockHasLengthFinishReason(block: string): boolean {
+  const payload = extractStreamDataPayload(block);
+  if (payload === null || payload.trim() === '[DONE]') return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { return false; }
+  const choices = field(parsed, 'choices');
+  if (!Array.isArray(choices) || choices.length === 0) return false;
+  return choices.some((choice) => field(choice, 'finish_reason') === 'length');
+}
+
 interface StreamBudget { idleTimeoutMs: number }
 
 async function readBody(
@@ -209,31 +363,47 @@ async function readBody(
   onChunk: (chunk: string) => void,
   config: ApiConfig, adapter: ProviderAdapter,
 ): Promise<StreamStatus> {
+  void name;
   const body = response.body;
   if (body === null) {
-    await controller.abort('incomplete');
+    controller.abort('incomplete');
     return 'incomplete';
   }
   const reader = body.getReader();
   const buffer = new SseEventBuffer();
   let ended = false;
+  let sawTruncatedFinishReason = false;
   let terminal: StreamError | null = null;
   let abortReason: string | null = null;
   const wrapFilter = create_model_wrap_token_filter(config.providerType, config.providerScope, config.model);
-  const flush = (block: string): void => {
-    if (block.trim() === '') return;
-    if (isDoneMarker(block)) { ended = true; return; }
-    for (const event of parseProtocolBlock(block, protocol, adapter)) {
+  const consumeParsed = (events: readonly ParsedStreamEvent[], fromFinishStream: boolean): void => {
+    for (const event of events) {
       if (event.type === 'content') {
         const filtered = wrapFilter.process(event.text ?? '');
         if (filtered !== '') onChunk(filtered);
-      }
-      else if (event.type === 'done') { ended = true; return; }
-      else if (event.type === 'safety') {
+      } else if (event.type === 'done') {
+        if (!(fromFinishStream && sawTruncatedFinishReason)) {
+          ended = true;
+          return;
+        }
+      } else if (event.type === 'safety') {
         logWarn(`[Translation] 供应商流内错误/安全拦截: ${JSON.stringify(event.info)}`);
         terminal ??= classifyProviderBlock(event.info);
       }
     }
+  };
+  const flush = (block: string): void => {
+    if (block.trim() === '') return;
+    const doneMarker = isDoneMarker(block);
+    if (!doneMarker && protocol === 'openai_chat_completions' && blockHasLengthFinishReason(block)) {
+      sawTruncatedFinishReason = true;
+    }
+    consumeParsed(parseProtocolBlock(block, protocol, adapter), false);
+    if (terminal !== null) {
+      ended = true;
+      throw terminal;
+    }
+    if (doneMarker) ended = true;
   };
   try {
   while (!ended) {
@@ -252,7 +422,6 @@ async function readBody(
       result = await abortable(reader.read(), controller.signal);
     } catch (error) {
       clearTimeout(timer);
-      if (abortReason === 'cancel') return 'cancelled';
       if (controller.signal.aborted && controller.signal.reason === 'cancel') return 'cancelled';
       if (abortReason === 'timeout_total') {
         throw new StreamError('翻译总时长超限，请缩短文本或稍后重试', 'timeout_total', true);
@@ -270,10 +439,19 @@ async function readBody(
     }
   }
   if (!ended) for (const block of buffer.flush()) { flush(block); if (ended) break; }
+  if (!ended) {
+    const eofEvents: ParsedStreamEvent[] = [];
+    for (const event of adapter.finishStream()) {
+      if (event.type === 'ContentChunk') eofEvents.push({ type: 'content', text: event.value });
+      else if (event.type === 'Done') eofEvents.push({ type: 'done' });
+      else if (event.type === 'SafetyBlocked') eofEvents.push({ type: 'safety', info: event.value });
+    }
+    consumeParsed(eofEvents, true);
+  }
   if (terminal !== null) throw terminal;
   const wrapTail = wrapFilter.flush();
   if (wrapTail !== '') onChunk(wrapTail);
-  if (!ended) logWarn('⚠️ [Translation] SSE 流未收到完成标记就结束，结果可能不完整');
+  if (!ended) logWarn('[Translation] SSE 流未收到完成标记就结束，结果可能不完整');
   return ended ? 'completed' : 'incomplete';
   } finally {
     controller.abort();
@@ -324,7 +502,7 @@ async function requestOnce(
       } catch { // boundary-allow empty-catch: Rust `resp.text().await.unwrap_or_default()` 忽略读取错误
       }
       const snippet = Array.from(text).slice(0, 600).join('');
-      logWarn(`❌ [Translation] API error ${response.status}: ${snippet}`);
+      logWarn(`[Translation] API error ${response.status}: ${snippet}`);
       if (response.status === 400 && (text.includes('content_filter') || text.includes('content_policy') || text.includes('ResponsibleAIPolicy'))) {
         throw new StreamError('翻译内容被安全策略拦截，请调整文本后重试', 'content_filtered', false);
       }
@@ -339,6 +517,9 @@ export interface StreamTranslateRequest {
   systemPrompt: string;
   userPrompt: string;
   streamEvent: string;
+  sourceLang?: string | null;
+  targetLang?: string | null;
+  promptCacheKey?: string | null;
   control: TransportControl;
   onChunk: (chunk: string) => void;
   options?: Partial<StreamOptions>;
@@ -349,9 +530,16 @@ export interface StreamTranslateRequest {
 export async function streamTranslate(request: StreamTranslateRequest): Promise<StreamStatus> {
   const options: StreamOptions = { ...defaultStreamOptions(), ...request.options };
   const runtime = request.runtime ?? defaultRuntime;
+  const createAdapter = runtime.adapterFor ?? providerAdapterForConfig;
   const deadline = runtime.now() + options.totalTimeoutMs;
   if (await request.control.consumePendingCancel(request.streamEvent)) return 'cancelled';
-  const adapter = providerAdapterForConfig(request.config);
+  const cacheKey = translationPromptCacheKey({
+    sourceLang: request.sourceLang,
+    targetLang: request.targetLang,
+    promptCacheKey: request.promptCacheKey,
+    systemPrompt: request.systemPrompt,
+    userPrompt: request.userPrompt,
+  });
   const controller = new AbortController();
   const cancelSignal = await request.control.subscribeCancelStream(request.streamEvent);
   const onCancel = (): void => controller.abort('cancel');
@@ -360,15 +548,17 @@ export async function streamTranslate(request: StreamTranslateRequest): Promise<
   let attempt = 0;
   try {
   let response: Response;
+  let adapter: ProviderAdapter;
   for (;;) {
     attempt++;
     if (controller.signal.aborted || await request.control.consumePendingCancel(request.streamEvent)) return 'cancelled';
     if (runtime.now() >= deadline) {
       throw new StreamError('翻译总时长超限，请缩短文本或稍后重试', 'timeout_total', true);
     }
+    adapter = createAdapter(request.config);
     const body = buildTranslationRequestBody(request.config, request.systemPrompt, request.userPrompt, options);
     const built = await prepareProviderRequest({}, runtime.codex, adapter, request.config, body as JsonValue,
-      request.apiKey, request.streamEvent, '翻译请求构建失败');
+      request.apiKey, cacheKey, '翻译请求构建失败');
     const prepared: PreparedRequest = { ...built.request, body: built.request.body as JsonObject,
       ...(built.codexRequest === null ? {} : { codexRequest: built.codexRequest }) };
     let failure: StreamError;
@@ -389,8 +579,9 @@ export async function streamTranslate(request: StreamTranslateRequest): Promise<
     }
     if (!failure.retriable || attempt >= options.maxRequestAttempts) throw failure;
     const backoff = RETRY_BACKOFF_BASE_MS * 3 ** (attempt - 1);
-    logWarn(`🔁 [Translation] 请求失败（${failure.code}），${backoff}ms 后重试（第 ${attempt + 1}/${options.maxRequestAttempts} 次尝试）`);
-    try { await abortable(runtime.sleep(backoff), controller.signal); }
+    const sleepMs = Math.min(backoff, Math.max(0, deadline - runtime.now()));
+    logWarn(`[Translation] 请求失败（${failure.code}），${sleepMs}ms 后重试（第 ${attempt + 1}/${options.maxRequestAttempts} 次尝试）`);
+    try { await abortable(runtime.sleep(sleepMs), controller.signal); }
     catch (error) { if (controller.signal.aborted && controller.signal.reason === 'cancel') return 'cancelled'; throw error; }
     if (await request.control.consumePendingCancel(request.streamEvent)) return 'cancelled';
   }
@@ -411,14 +602,27 @@ export async function completeChat(
   const options: StreamOptions = {
     ...defaultStreamOptions(), temperature: config.temperature, maxTokens,
   };
-  const prepared = prepareTranslationRequest(config, apiKey, '', userPrompt, options, false);
+  const body = buildTranslationRequestBody(config, '', userPrompt, options);
+  body.stream = false;
+  body.cache_retention = 'none';
+  const createAdapter = runtime.adapterFor ?? providerAdapterForConfig;
+  const adapter = createAdapter(config);
+  const built = await prepareProviderRequest(
+    {}, runtime.codex, adapter, config, body as JsonValue, apiKey, null, 'LLM 请求构建失败',
+  );
   let response: Response;
   try {
-    response = await runtime.fetch(prepared.url, {
-      method: 'POST',
-      headers: prepared.headers,
-      body: JSON.stringify(prepared.body),
-    });
+    if (built.codexRequest !== null && runtime.codex !== undefined) {
+      response = await runtime.codex.sendWithSingleRefresh(built.codexRequest, {
+        fetch: (input, init) => runtime.fetch(input, init),
+      });
+    } else {
+      response = await runtime.fetch(built.request.url, {
+        method: 'POST',
+        headers: built.request.headers,
+        body: JSON.stringify(built.request.body),
+      });
+    }
   } catch (error) {
     throw networkFailure('LLM 请求失败', error);
   }
@@ -433,11 +637,20 @@ export async function completeChat(
   return extractNonstreamText(json, effectiveApiProtocolForConfig(config));
 }
 
+function responsesErrorDetail(error: unknown): string {
+  if (typeof error === 'string') return error.trim();
+  const msg = field(error, 'message');
+  if (typeof msg === 'string' && msg.trim() !== '') return msg.trim();
+  try { return JSON.stringify(error); } catch { return ''; }
+}
+
 export function extractNonstreamText(json: unknown, protocol: string): string {
   if (protocol === 'anthropic_messages') {
     const content = field(json, 'content');
     if (Array.isArray(content)) {
       return content.map((part) => {
+        const partType = field(part, 'type');
+        if (typeof partType === 'string' && partType !== 'text') return '';
         const text = field(part, 'text');
         return typeof text === 'string' ? text : '';
       }).join('');
@@ -451,6 +664,7 @@ export function extractNonstreamText(json: unknown, protocol: string): string {
         const parts = field(field(candidate, 'content'), 'parts');
         return Array.isArray(parts) ? parts : [];
       }).map((part) => {
+        if (field(part, 'thought') === true) return '';
         const text = field(part, 'text');
         return typeof text === 'string' ? text : '';
       }).join('');
@@ -458,19 +672,62 @@ export function extractNonstreamText(json: unknown, protocol: string): string {
     return '';
   }
   if (protocol === 'openai_responses') {
-    const direct = field(json, 'output_text');
-    if (typeof direct === 'string') return direct;
-    const output = field(json, 'output');
-    if (Array.isArray(output)) {
-      return output.flatMap((item) => {
-        const content = field(item, 'content');
-        return Array.isArray(content) ? content : [];
-      }).map((part) => {
-        const text = field(part, 'text');
-        return typeof text === 'string' ? text : '';
-      }).join('');
+    const topError = field(json, 'error');
+    if (topError !== undefined && topError !== null) {
+      const detail = responsesErrorDetail(topError);
+      throw new StreamError(
+        detail === '' ? '翻译服务返回错误，请稍后重试' : `翻译服务返回错误：${detail}`,
+        'provider_error',
+        false,
+      );
     }
-    return '';
+    const status = field(json, 'status');
+    if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+      throw new StreamError(`翻译服务返回失败状态：${status}`, 'provider_error', false);
+    }
+    if (status === 'incomplete') {
+      const reason = field(field(json, 'incomplete_details'), 'reason');
+      if (reason === 'content_filter') {
+        throw new StreamError('翻译内容被安全策略拦截，请调整文本后重试', 'content_filtered', false);
+      }
+      if (reason === 'max_output_tokens') {
+        throw new StreamError('译文超出模型输出长度上限，请缩短选区或在设置中更换翻译模型', 'max_output_tokens', false);
+      }
+      const suffix = typeof reason === 'string' && reason !== '' ? `（${reason}）` : '';
+      throw new StreamError(`翻译响应未完成${suffix}，请稍后重试`, 'provider_error', false);
+    }
+    const output = field(json, 'output');
+    const messageSegments: string[] = [];
+    if (Array.isArray(output)) {
+      for (const item of output) {
+        if (field(item, 'type') !== 'message') continue;
+        const content = field(item, 'content');
+        if (typeof content === 'string') {
+          if (content !== '') messageSegments.push(content);
+          continue;
+        }
+        if (!Array.isArray(content)) continue;
+        for (const part of content) {
+          const partType = field(part, 'type');
+          if (partType === 'refusal') {
+            const refusal = field(part, 'refusal') ?? field(part, 'text');
+            const detail = typeof refusal === 'string' ? refusal.trim() : '';
+            throw new StreamError(
+              detail === '' ? '翻译内容被安全策略拦截，请调整文本后重试' : `翻译内容被安全策略拦截：${detail}`,
+              'content_filtered',
+              false,
+            );
+          }
+          if (partType === 'output_text' || partType === 'text') {
+            const text = field(part, 'text');
+            if (typeof text === 'string' && text !== '') messageSegments.push(text);
+          }
+        }
+      }
+    }
+    const direct = field(json, 'output_text');
+    if (typeof direct === 'string' && direct !== '') return direct;
+    return messageSegments.join('');
   }
   const choices = field(json, 'choices');
   if (Array.isArray(choices) && choices.length > 0) {
@@ -478,6 +735,8 @@ export function extractNonstreamText(json: unknown, protocol: string): string {
     if (typeof content === 'string') return content;
     if (Array.isArray(content)) {
       return content.map((part) => {
+        const partType = field(part, 'type');
+        if (typeof partType === 'string' && ['thinking', 'think', 'reasoning'].includes(partType)) return '';
         const text = field(part, 'text');
         return typeof text === 'string' ? text : '';
       }).join('');

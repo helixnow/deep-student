@@ -514,9 +514,9 @@ const VariantCardImpl: React.FC<VariantCardProps> = ({
       )}
 
       {/* 底部工具栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-t border-border/50 bg-muted/20">
+      <div className="isolate flex items-center justify-between px-3 py-2 border-t border-border/50 bg-muted/20">
         {/* 操作按钮 */}
-        <div className="flex items-center gap-0.5">
+        <div className="relative z-10 flex items-center gap-0.5">
           {/* 复制 */}
           <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleCopy(); }} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
             {copied ? <Check size={16} className="text-success" /> : <Copy size={16} />}
@@ -715,8 +715,9 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
     <div className={isCoarsePointer
       ? 'mt-3 max-w-thread mx-auto'
       : 'mt-3 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity max-w-thread mx-auto'}>
-      <div className="flex items-center gap-1">
-        {/* 复制按钮 */}
+      <div className="isolate flex items-center gap-1">
+        <div className="relative z-10 flex items-center gap-1">
+          {/* 复制按钮 */}
         {onCopy && (
           <DsButton variant="ghost" size="icon" iconOnly onClick={handleCopy} aria-label={t('messageItem.actions.copy')} title={t('messageItem.actions.copy')}>
             {copied ? <Check size={16} className="text-success" /> : <Copy size={16} />}
@@ -787,6 +788,7 @@ const MessageLevelActions: React.FC<MessageLevelActionsProps> = ({
             </AppMenuContent>
           </AppMenu>
         )}
+        </div>
 
         {/* ★ 中-8：时间戳 + 聚合 Token 用量（对齐单变体消息 footer 的元信息） */}
         {timestamp && (

@@ -9,7 +9,12 @@ import { containsLatex } from '../../../utils/renderLatex';
 import type { BlankRange, MindMapImage, MindMapNodeRef } from '../../../types';
 import { getMindMapPreferences } from '../../../utils/mindmapPreferences';
 import { NodeRefList } from '../../shared/NodeRefCard';
-import { useTextSelectionBubble } from '../../../hooks/useTextSelectionBubble';
+import {
+  claimActiveSelectionBubble,
+  dismissActiveSelectionBubble,
+  releaseActiveSelectionBubble,
+  useTextSelectionBubble,
+} from '../../../hooks/useTextSelectionBubble';
 import { useImeCompositionGuard } from '../../../hooks/useImeCompositionGuard';
 import { consumePendingTypeToEditChar } from '../../../hooks/useMindMapKeyboard';
 import {
@@ -123,6 +128,8 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
 }) => {
   const { t } = useTranslation('mindmap');
   const [editValue, setEditValue] = useState(text);
+  const editValueRef = useRef(editValue);
+  editValueRef.current = editValue;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const titleCanceledRef = useRef(false);
   const originalTextRef = useRef(text);
@@ -137,6 +144,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     isBold,
     onCommitLiveText: !reciteMode
       ? (live) => {
+          editValueRef.current = live;
           setEditValue(live);
           onCommitLiveText?.(live);
         }
@@ -150,6 +158,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     titleCanceledRef.current = false;
     const pending = nodeId ? consumePendingTypeToEditChar(nodeId) : null;
     if (pending !== null) {
+      editValueRef.current = pending;
       setEditValue(pending);
       if (inputRef.current) {
         inputRef.current.focus();
@@ -165,25 +174,28 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
   }, [nodeId]);
 
   const commitText = useCallback(() => {
-    const trimmed = editValue.trim();
+    const live = inputRef.current ? inputRef.current.value : editValueRef.current;
+    const trimmed = live.trim();
     if (trimmed === '') {
+      editValueRef.current = text || '';
       setEditValue(text || '');
     } else if (trimmed !== text) {
       onTextChange?.(trimmed);
     }
-  }, [editValue, text, onTextChange]);
+  }, [text, onTextChange]);
 
   const handleSave = useCallback(() => {
     if (titleCanceledRef.current) return;
+    const live = inputRef.current ? inputRef.current.value : editValueRef.current;
     // 新建后从未输入内容的空节点：失焦时交由壳层处理（通常删除空节点），
     // 壳层自带 editingNodeId 守卫，连续建点（Enter 后旧 textarea blur）不受影响
-    if (editValue.trim() === '' && text.trim() === '' && onEmptyCommit) {
+    if (live.trim() === '' && text.trim() === '' && onEmptyCommit) {
       onEmptyCommit();
       return;
     }
     commitText();
     onEndEdit?.();
-  }, [commitText, editValue, text, onEmptyCommit, onEndEdit]);
+  }, [commitText, text, onEmptyCommit, onEndEdit]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     // IME 组字中 Enter/Tab/Escape 属于输入法确认键，不得触发提交/建点
@@ -493,12 +505,47 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
 }) => {
   const { t } = useTranslation('mindmap');
   const [previewImage, setPreviewImage] = useState<MindMapImage | null>(null);
+  const [blankResetNonce, setBlankResetNonce] = useState(0);
+  const dismissBlankPopupRef = useRef<() => void>(() => {});
+  dismissBlankPopupRef.current = () => {
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[role="toolbar"].mindmap-container')
+    ) {
+      setBlankResetNonce((nonce) => nonce + 1);
+    }
+  };
+
+  useEffect(() => {
+    if (!reciteMode) {
+      releaseActiveSelectionBubble(dismissBlankPopupRef.current);
+    }
+    return () => {
+      releaseActiveSelectionBubble(dismissBlankPopupRef.current);
+    };
+  }, [reciteMode]);
+
+  const handleBlankedHostMouseDownCapture = useCallback(() => {
+    if (!reciteMode) return;
+    claimActiveSelectionBubble(dismissBlankPopupRef.current);
+  }, [reciteMode]);
+
+  const handleRevealBlank = useCallback(
+    (rangeIndex: number) => {
+      if (typeof window !== 'undefined') {
+        window.getSelection?.()?.removeAllRanges();
+      }
+      dismissActiveSelectionBubble();
+      onRevealBlank?.(rangeIndex);
+    },
+    [onRevealBlank],
+  );
 
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
+    if (isEditing || reciteMode) return;
     e.stopPropagation();
-    if (reciteMode) return;
     onStartEdit?.();
-  }, [onStartEdit, reciteMode]);
+  }, [isEditing, onStartEdit, reciteMode]);
 
   const handleClosePreview = useCallback(() => setPreviewImage(null), []);
 
@@ -591,7 +638,10 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
           <ProgressRing progress={decorations.progress} />
         )}
         {icon && <span className="flex-shrink-0 text-base leading-none select-none">{icon}</span>}
-        <div className="relative min-w-0 flex-1 text-center">
+        <div
+          className="relative min-w-0 flex-1 text-center"
+          onMouseDownCapture={useBlankedDisplay && reciteMode ? handleBlankedHostMouseDownCapture : undefined}
+        >
           {isEditing ? (
             <NodeTitleEditor
               nodeId={nodeId}
@@ -620,13 +670,14 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
             </span>
           ) : useBlankedDisplay ? (
             <BlankedText
+              key={blankResetNonce}
               text={displayText}
               blankedRanges={blankedRanges || []}
               revealedIndices={revealedIndices}
               reciteMode={reciteMode}
               allowSelectionActions={false}
               isBold={isBold}
-              onRevealBlank={onRevealBlank}
+              onRevealBlank={onRevealBlank ? handleRevealBlank : undefined}
               onBlanksPresented={onBlanksPresented}
               onAddBlank={text.length > 0 ? onAddBlank : undefined}
               onRemoveBlank={onRemoveBlank}

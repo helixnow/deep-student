@@ -53,41 +53,71 @@ export function extractUsageTokens(
     };
   }
 
-  const rawPrompt = asU32(get(usage, 'prompt_tokens'))
-    ?? asU32(get(usage, 'input_tokens'))
+  const promptTokensField = asU32(get(usage, 'prompt_tokens'));
+  const inputTokensField = asU32(get(usage, 'input_tokens'));
+  const rawPrompt = promptTokensField
+    ?? inputTokensField
     ?? asU32(get(usage, 'promptTokenCount'))
+    ?? asU32(get(usage, 'prompt_eval_count'))
     ?? 0;
   const completionTokens = asU32(get(usage, 'completion_tokens'))
     ?? asU32(get(usage, 'output_tokens'))
     ?? asU32(get(usage, 'candidatesTokenCount'))
+    ?? asU32(get(usage, 'eval_count'))
     ?? fallbackCompletionTokens;
-
-  let promptTokens = rawPrompt;
-  if (rawPrompt === 0) {
-    const total = asU32(get(usage, 'total_tokens'))
-      ?? asU32(get(usage, 'totalTokenCount'))
-      ?? 0;
-    promptTokens = total > completionTokens ? total - completionTokens : fallbackPromptTokens;
-  }
 
   const reasoningTokens = asU32(get(usage, 'reasoning_tokens'))
     ?? asU32(get(usage, 'thoughtsTokenCount'))
     ?? asU32(get(usage, 'completion_tokens_details', 'reasoning_tokens'))
     ?? asU32(get(usage, 'output_tokens_details', 'reasoning_tokens'));
 
+  const anthropicCacheRead = asU32(get(usage, 'cache_read_input_tokens'));
   const cachedTokens = maxDefined([
-    asU32(get(usage, 'cache_read_input_tokens')),
+    anthropicCacheRead,
     asU32(get(usage, 'prompt_tokens_details', 'cached_tokens')),
     asU32(get(usage, 'input_tokens_details', 'cached_tokens')),
     asU32(get(usage, 'prompt_cache_hit_tokens')),
+    asU32(get(usage, 'cachedContentTokenCount')),
+    asU32(get(usage, 'prompt_eval_cached_count')),
     asU32(get(usage, 'cached_tokens')),
   ]);
 
+  const eph5m = asU32(get(usage, 'cache_creation', 'ephemeral_5m_input_tokens'));
+  const eph1h = asU32(get(usage, 'cache_creation', 'ephemeral_1h_input_tokens'));
+  const granularCacheCreation = eph5m !== null || eph1h !== null
+    ? Math.min((eph5m ?? 0) + (eph1h ?? 0), 0xffff_ffff)
+    : null;
+  const anthropicCacheCreation = asU32(get(usage, 'cache_creation_input_tokens')) ?? granularCacheCreation;
+
   const cacheWriteTokens = maxDefined([
-    asU32(get(usage, 'cache_creation_input_tokens')),
+    anthropicCacheCreation,
+    asU32(get(usage, 'prompt_tokens_details', 'cache_creation_input_tokens')),
+    asU32(get(usage, 'prompt_tokens_details', 'cache_write_tokens')),
+    asU32(get(usage, 'prompt_tokens_details', 'cache_creation_tokens')),
     asU32(get(usage, 'input_tokens_details', 'cache_write_tokens')),
+    asU32(get(usage, 'input_tokens_details', 'cache_creation_tokens')),
     asU32(get(usage, 'cache_write_tokens')),
+    asU32(get(usage, 'cache_creation_tokens')),
   ]);
+
+  // Anthropic raw usage reports input_tokens exclusive of cache_read and cache_creation.
+  // When llm-providers/anthropic.ts already normalized usage, prompt_tokens is populated
+  // with the summed total, so only add when input_tokens is present without prompt_tokens.
+  const isRawAnthropicAdditive = promptTokensField === null
+    && inputTokensField !== null
+    && get(usage, 'input_tokens_details') === undefined
+    && (anthropicCacheRead !== null || anthropicCacheCreation !== null);
+
+  let promptTokens = isRawAnthropicAdditive
+    ? Math.min(rawPrompt + (anthropicCacheRead ?? 0) + (anthropicCacheCreation ?? 0), 0xffff_ffff)
+    : rawPrompt;
+
+  if (promptTokens === 0) {
+    const total = asU32(get(usage, 'total_tokens'))
+      ?? asU32(get(usage, 'totalTokenCount'))
+      ?? 0;
+    promptTokens = total > completionTokens ? total - completionTokens : fallbackPromptTokens;
+  }
 
   return {
     promptTokens,

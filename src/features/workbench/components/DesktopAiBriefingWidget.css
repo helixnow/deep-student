@@ -158,6 +158,16 @@
   white-space: nowrap;
 }
 
+.wb-ai-briefing-tile-sub {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 450;
+  color: hsl(var(--foreground) / 52%);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .wb-ai-briefing-tile[data-empty] .wb-ai-briefing-tile-count {
   color: hsl(var(--foreground) / 48%);
   font-weight: 450;

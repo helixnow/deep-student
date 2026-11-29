@@ -122,6 +122,42 @@ describe('conflict resolver (conflict_resolver.rs)', () => {
     expect(indexes).toContain('idx__sync_conflicts_dedup');
   });
 
+  it('ensure_conflict_table_upgrades_legacy_table_without_data_hash_and_deduplicates_unresolved_rows', () => {
+    const db = openTestDatabase();
+    db.exec(`
+      CREATE TABLE __sync_conflicts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        side TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        winning_device_id TEXT,
+        losing_device_id TEXT,
+        detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+        resolved_at TEXT,
+        resolution TEXT
+      );
+      INSERT INTO __sync_conflicts (table_name, record_id, side, data_json, resolved_at, resolution) VALUES
+        ('items', 'r1', 'local', '{"v":1}', NULL, NULL),
+        ('items', 'r1', 'local', '{"v":2}', NULL, NULL),
+        ('items', 'r1', 'local', '{"v":0}', '2026-08-01T00:00:00Z', 'keep_local'),
+        ('items', 'r1', 'cloud', '{"v":3}', NULL, NULL);
+    `);
+    ensureConflictTable(db);
+    const columns = db.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map(row => row.name);
+    expect(columns).toContain('data_hash');
+    const indexes = db.all<{ name: string }>("PRAGMA index_list('__sync_conflicts')").map(row => row.name);
+    expect(indexes).toContain('idx__sync_conflicts_dedup');
+    const unresolved = db.all<{ id: number; side: string; data_json: string }>(
+      'SELECT id, side, data_json FROM __sync_conflicts WHERE resolved_at IS NULL ORDER BY id ASC',
+    );
+    expect(unresolved).toEqual([
+      { id: 2, side: 'local', data_json: '{"v":2}' },
+      { id: 4, side: 'cloud', data_json: '{"v":3}' },
+    ]);
+    expect(Number(db.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NOT NULL'))).toBe(1);
+  });
+
   it('save_conflict_record_deduplicates_unresolved_and_allows_after_resolution', () => {
     const { db } = setup();
     const record = {

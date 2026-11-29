@@ -14,12 +14,12 @@ const SETTINGS_UI = 'src/features/settings/components/SyncSettingsSection.tsx';
 const USER_GUIDE = 'docs/user-guide/16-数据管理与云同步.md';
 
 /** TS 后端对应 Rust `commands_sync.rs` 与 `dstu-sync/src/data_governance/sync/mod.rs`。 */
-const SYNC_COMMANDS = 'host/plugins/sync/src/run-sync.ts';
+const SYNC_COMMANDS = ['host/plugins/sync/src/run-sync.ts', 'host/plugins/sync/src/sync/orchestrator.ts'];
 const SYNC_ENGINE_E2EE = ['host/plugins/sync/src/payload.ts', 'host/plugins/sync/src/file-transfer.ts'];
 
 it('r11_autosync_run_sync_commands_use_immediate_try_acquire', () => {
   // sync_r11_autosync.rs:108-116：同步命令立即失败（不排队）且 busy 文案不变。
-  const commands = read(SYNC_COMMANDS);
+  const commands = SYNC_COMMANDS.map(read).join('\n');
   expect(commands).toContain('ports.limiter.tryAcquire()');
   expect(commands).toContain('另一个数据治理任务（同步/备份/恢复）正在进行中');
 

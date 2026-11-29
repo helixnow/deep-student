@@ -27,7 +27,7 @@ import { useTranslation } from 'react-i18next';
 import { OcrResultCard } from './OcrResultCard';
 import { InlineImageViewer } from '../InlineImageViewer';
 import type { ChatStore } from '../../core/types';
-import type { AnalysisModeState, OcrMeta } from '../../plugins/modes/analysis';
+import type { AnalysisModeState, OcrMeta } from '../../types/analysis';
 
 // ============================================================================
 // 类型定义

@@ -358,6 +358,9 @@ export function createManualChunks(options: ManualChunkOptions = {}) {
   const groupLocaleChunks = options.groupLocaleChunks === true;
   const groupWebAppShell = options.groupWebAppShell === true;
   return function manualChunks(id: string, meta: Rollup.ManualChunkMeta): string | undefined {
+    if (groupWebAppShell && normalizePath(id).includes('/src/mcp/mcpClientSdk.')) {
+      return 'mcp-client-sdk';
+    }
     return (
       (groupLocaleChunks ? localeChunkName(id) : undefined)
       ?? vendorChunkName(id)

@@ -9,9 +9,9 @@ import {
   applyAgentMeshBackendEvent,
   registerAgentMeshHostBridge,
   resetAgentMeshStore,
-  SessionMeshStreamSection,
   useAgentMeshStore,
 } from '@/features/agent-mesh';
+import { SessionMeshStreamSection } from '../components/SessionMeshStreamSection';
 import { InlineExternalTurnCard } from '../components/InlineExternalTurnCard';
 import { PeerExchangeStrip } from '../components/PeerExchangeStrip';
 

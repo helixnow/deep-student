@@ -9,6 +9,7 @@
 import { BUILTIN_VENDORS } from './data/builtin_catalog.ts';
 import {
   baseUrlHost,
+  isOfficialHostForProvider,
   providerAllowedProtocols,
   providerSupportsOpenaiResponses,
   resolvePreferredProtocolForProvider,
@@ -109,8 +110,9 @@ const KNOWN_OPENCODE_DEFAULT_ENDPOINTS: Readonly<
   xai: { name: 'xAI', baseUrl: 'https://api.x.ai/v1', protocol: 'openai_responses' },
   grok: { name: 'xAI', baseUrl: 'https://api.x.ai/v1', protocol: 'openai_responses' },
   mistral: { name: 'Mistral', baseUrl: 'https://api.mistral.ai/v1', protocol: 'openai_responses' },
-  minimax: { name: 'MiniMax', baseUrl: 'https://api.minimax.io/v1', protocol: 'openai_chat_completions' },
-  doubao: { name: 'ByteDance Doubao', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai_chat_completions' },
+  minimax: { name: 'MiniMax', baseUrl: 'https://api.minimax.io/anthropic', protocol: 'anthropic_messages' },
+  doubao: { name: 'ByteDance Doubao', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai_responses' },
+  mimo: { name: 'Xiaomi MiMo', baseUrl: 'https://api.xiaomimimo.com/v1', protocol: 'openai_chat_completions' },
   nvidia: { name: 'NVIDIA', baseUrl: 'https://integrate.api.nvidia.com/v1', protocol: 'openai_chat_completions' },
   groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', protocol: 'openai_chat_completions' },
 };
@@ -270,6 +272,44 @@ function normalizeEndpointUrl(
   return parsed.href.replace(/\/+$/, '');
 }
 
+const OFFICIAL_PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google Gemini',
+  deepseek: 'DeepSeek',
+  siliconflow: 'SiliconFlow',
+  qwen: 'Alibaba Qwen',
+  zhipu: 'Zhipu AI',
+  doubao: 'ByteDance Doubao',
+  minimax: 'MiniMax',
+  moonshot: 'Moonshot AI',
+  nvidia: 'NVIDIA',
+  mimo: 'Xiaomi MiMo',
+  grok: 'xAI',
+  ernie: 'Baidu ERNIE',
+  mistral: 'Mistral',
+  openrouter: 'OpenRouter',
+};
+
+const OFFICIAL_PROVIDER_MATCH_ORDER: readonly string[] = [
+  'openai',
+  'anthropic',
+  'google',
+  'deepseek',
+  'siliconflow',
+  'qwen',
+  'zhipu',
+  'doubao',
+  'minimax',
+  'moonshot',
+  'nvidia',
+  'mimo',
+  'grok',
+  'ernie',
+  'mistral',
+  'openrouter',
+];
+
 function inferProviderAndBuiltin(
   baseUrl: string,
   protocol: ParsedExternalVendor['apiProtocol'],
@@ -287,23 +327,46 @@ function inferProviderAndBuiltin(
     if (!allowed.includes(protocol)) continue;
     // 防止把 `https://open.bigmodel.cn/api/anthropic` 误配到仅支持 `/api/paas/v4` 的内置项
     if (protocol !== 'anthropic_messages' && lowerUrl.includes('/anthropic')) continue;
+    const defaultProtocol = resolvePreferredProtocolForProvider(
+      builtin.providerType,
+      'general',
+      builtin.baseUrl,
+      null,
+    );
+    const isDefaultProtocol = protocol === defaultProtocol;
     return {
       providerType: builtin.providerType,
-      matchedBuiltinVendorId: builtin.id,
-      displayNameFallback: builtin.name,
+      matchedBuiltinVendorId: isDefaultProtocol ? builtin.id : null,
+      displayNameFallback: isDefaultProtocol
+        ? builtin.name
+        : protocol === 'anthropic_messages'
+          ? `${builtin.name} (Anthropic)`
+          : builtin.name,
     };
+  }
+
+  // Regional or non-default-protocol official hosts across all official providers:
+  // preserve dedicated providerType while keeping matchedBuiltinVendorId null.
+  if (host !== '') {
+    for (const providerType of OFFICIAL_PROVIDER_MATCH_ORDER) {
+      if (!isOfficialHostForProvider(providerType, baseUrl)) continue;
+      if (!providerAllowedProtocols(providerType).includes(protocol)) continue;
+      const baseName = OFFICIAL_PROVIDER_DISPLAY_NAMES[providerType] ?? providerType;
+      return {
+        providerType,
+        matchedBuiltinVendorId: null,
+        displayNameFallback:
+          protocol === 'anthropic_messages' && providerType !== 'anthropic'
+            ? `${baseName} (Anthropic)`
+            : baseName,
+      };
+    }
   }
 
   if (protocol === 'anthropic_messages') {
     const anthropicBrandByHost: Readonly<Record<string, string>> = {
       'api.anthropic.com': 'Anthropic',
       'api.deepseek.com': 'DeepSeek (Anthropic)',
-      'open.bigmodel.cn': 'Zhipu AI (Anthropic)',
-      'api.z.ai': 'Zhipu AI (Anthropic)',
-      'api.moonshot.cn': 'Moonshot AI (Anthropic)',
-      'api.moonshot.ai': 'Moonshot AI (Anthropic)',
-      'api.minimax.io': 'MiniMax (Anthropic)',
-      'api.minimaxi.com': 'MiniMax (Anthropic)',
       'dashscope.aliyuncs.com': 'Alibaba Qwen (Anthropic)',
     };
     return {
@@ -319,16 +382,7 @@ function inferProviderAndBuiltin(
       displayNameFallback: host === 'generativelanguage.googleapis.com' ? 'Google Gemini' : host || 'Gemini Relay',
     };
   }
-  if (host === 'openrouter.ai') {
-    return { providerType: 'openrouter', matchedBuiltinVendorId: null, displayNameFallback: 'OpenRouter' };
-  }
-  if (host === 'api.x.ai') {
-    return { providerType: 'grok', matchedBuiltinVendorId: null, displayNameFallback: 'xAI' };
-  }
-  if (host === 'qianfan.baidubce.com') {
-    return { providerType: 'ernie', matchedBuiltinVendorId: null, displayNameFallback: 'Baidu ERNIE' };
-  }
-  if (host === '127.0.0.1' || host === 'localhost') {
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
     try {
       if (new URL(baseUrl).port === '11434') {
         return { providerType: 'ollama', matchedBuiltinVendorId: null, displayNameFallback: 'Ollama' };
@@ -674,8 +728,11 @@ function parseMagpieDrafts(text: string, companionText?: string | null): RawCand
     }
 
     const effectiveOpenAiUrl = chatUrl || knownDefault?.baseUrl || '';
+    const useKnownResponsesDefault =
+      knownDefault?.protocol === 'openai_responses'
+      && (!chatUrl || isOfficialHostForProvider(id, chatUrl));
     const openAiProtocol: ParsedExternalVendor['apiProtocol'] =
-      baseApi.includes('response') || knownDefault?.protocol === 'openai_responses'
+      baseApi.includes('response') || useKnownResponsesDefault
         ? 'openai_responses'
         : 'openai_chat_completions';
 

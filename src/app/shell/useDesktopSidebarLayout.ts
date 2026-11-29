@@ -4,12 +4,15 @@ import { useUIStore } from '@/stores/uiStore';
 import { isMacOS } from '@/utils/platform';
 import { clearNativeTitlebarSidebarMaterial } from '@/utils/sidebarTranslucency';
 import { useAndroidSafeArea } from '@/hooks/useAndroidSafeArea';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import {
   DESKTOP_SHELL,
   getShellSidebarDragLayout,
+  getShellSidebarMaxWidth,
   getShellSidebarWidth,
   resolveShellSidebarResize,
   resolveShellTitlebarTopInset,
+  shouldAutoCollapseSidebarForViewport,
 } from './desktopShell';
 import { getMobileShellCssVars } from './mobileShell';
 
@@ -37,10 +40,38 @@ export function useDesktopSidebarLayout({
 }: DesktopSidebarLayoutOptions) {
   const leftPanelCollapsed = useUIStore((state) => state.leftPanelCollapsed);
   const leftPanelWidth = useUIStore((state) => state.leftPanelWidth);
+  const [viewportWidth, setViewportWidth] = useState<number | undefined>(() =>
+    typeof window === 'undefined' ? undefined : window.innerWidth
+  );
+
+  useEventRegistry(
+    typeof window !== 'undefined'
+      ? [
+          {
+            target: 'window' as const,
+            type: 'resize',
+            options: { passive: true },
+            listener: () => {
+              setViewportWidth(window.innerWidth);
+            },
+          },
+        ]
+      : [],
+    [],
+  );
+
+  useEffect(() => {
+    if (isSmallScreen || workbenchActive || leftPanelCollapsed) return;
+    if (shouldAutoCollapseSidebarForViewport(viewportWidth)) {
+      useUIStore.setState({ leftPanelCollapsed: true });
+    }
+  }, [isSmallScreen, leftPanelCollapsed, viewportWidth, workbenchActive]);
+
+  const maxSidebarWidth = getShellSidebarMaxWidth(viewportWidth);
   const shellSidebarWidth = getShellSidebarWidth(
     isSmallScreen,
     leftPanelWidth,
-    typeof window === 'undefined' ? undefined : window.innerWidth
+    viewportWidth
   );
   const [desktopSidebarMotionWidth, setDesktopSidebarMotionWidth] = useState<number | null>(null);
   const desktopSidebarPresentationWidth = desktopSidebarMotionWidth ?? shellSidebarWidth;
@@ -189,6 +220,7 @@ export function useDesktopSidebarLayout({
   return {
     leftPanelCollapsed,
     leftPanelWidth,
+    maxSidebarWidth,
     shellSidebarWidth,
     desktopSidebarPresentationWidth,
     desktopNavigationWidth,

@@ -28,6 +28,7 @@ import { generateCardsFromText } from '@/features/anki/generateCardsFromText';
 import { CardMathText } from '@/features/flashcards/cardMathPreview';
 import { useMotionPresence } from '@/hooks/useMotionPresence';
 import { practiceAnswerText } from '@/components/practice/practiceAnswerText';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { useTranslation, Trans } from 'react-i18next';
 import type { Question, QuestionBankStats, Difficulty } from '@/api/questionBankApi';
 import './ReviewQuestionsView.css';
@@ -450,8 +451,8 @@ const ReviewQuestionCard: React.FC<{
                       className="mt-1 !px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
                     >
                       {explanationExpanded
-                        ? t('practice:questionBank.collapseExplanation')
-                        : t('practice:questionBank.expandExplanation')}
+                        ? t('practice:editor.collapseExplanation')
+                        : t('practice:editor.expandExplanation')}
                     </DsButton>
                   )}
                 </div>
@@ -737,7 +738,7 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
       setSelectedIds(new Set());
       showGlobalNotification('success', t('practice:questionBank.resetSuccess', { count: questionIds.length }));
     } catch (err: unknown) {
-      showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+      showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${getErrorMessage(err)}`);
     } finally {
       setIsOperating(false);
     }
@@ -754,7 +755,7 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
       setSelectedIds(new Set());
       showGlobalNotification('success', t('practice:questionBank.deleteSuccess', { count: questionIds.length }));
     } catch (err: unknown) {
-      showGlobalNotification('error', `${t('practice:questionBank.deleteFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+      showGlobalNotification('error', `${t('practice:questionBank.deleteFailed')}: ${getErrorMessage(err)}`);
     } finally {
       setIsOperating(false);
     }

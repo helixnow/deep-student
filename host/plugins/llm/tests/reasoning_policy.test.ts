@@ -217,4 +217,15 @@ describe('reasoning_policy.rs', () => {
   it('test_openai_native_gpt5', () => {
     expect(getPassbackPolicy(make('openai', 'gpt-5.2', false))).toBe('no_passback');
   });
+
+  it('test_gemini_4_and_gpt_6_reasoning_policy', () => {
+    for (const model of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+      expect(requiresThoughtSignature(make('google', model, false)), model).toBe(true);
+      expect(getPassbackPolicy(make('google', model, false)), model).toBe('reasoning_details');
+      expect(getPassbackPolicy(make('openrouter', `google/${model}`, false)), model).toBe('reasoning_details');
+    }
+    expect(getPassbackPolicy(make('openrouter', 'openai/gpt-6', false))).toBe('reasoning_details');
+    expect(getPassbackPolicy(make('openrouter', 'openai/gpt-6-luna', false))).toBe('reasoning_details');
+    expect(getPassbackPolicy(make('openrouter', 'openai/gpt-60', false))).toBe('no_passback');
+  });
 });

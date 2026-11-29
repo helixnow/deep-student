@@ -79,7 +79,7 @@ const ADAPTER_DEFAULT_BASE_URL: Record<string, string> = {
   doubao: 'https://ark.cn-beijing.volces.com/api/v3',
   moonshot: 'https://api.moonshot.cn/v1',
   grok: 'https://api.x.ai/v1',
-  minimax: 'https://api.minimax.io/v1',
+  minimax: 'https://api.minimax.io/anthropic',
   mimo: 'https://api.xiaomimimo.com/v1',
   ernie: 'https://qianfan.baidubce.com/v2',
   mistral: 'https://api.mistral.ai/v1',
@@ -329,10 +329,11 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
     }));
   };
 
+  const effectiveBaseUrl = formData.baseUrl || lockedVendorInfo?.baseUrl;
   const inheritedProtocol = normalizeApiProtocolForModelAdapter(
     lockedVendorInfo?.apiProtocol, formData.modelAdapter, formData.providerType, {
       model: formData.model,
-      baseUrl: formData.baseUrl,
+      baseUrl: effectiveBaseUrl,
       supportsOpenAIResponses: formData.supportsOpenAIResponses,
     });
   const effectiveProtocol = formData.apiProtocol ?? inheritedProtocol;
@@ -340,7 +341,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
     const adapterProtocols = getAllowedApiProtocolsForModelAdapter(formData.modelAdapter);
     const allowed = new Set(getAllowedApiProtocolsForModelAdapter(formData.modelAdapter, {
       providerType: formData.providerType,
-      baseUrl: formData.baseUrl,
+      baseUrl: effectiveBaseUrl,
       supportsOpenAIResponses: formData.supportsOpenAIResponses,
       model: formData.model,
     }));
@@ -368,7 +369,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       }) },
       ...options,
     ] : options;
-  }, [formData.modelAdapter, formData.providerType, formData.baseUrl, formData.supportsOpenAIResponses, formData.model, lockedVendorInfo, inheritedProtocol, t]);
+  }, [formData.modelAdapter, formData.providerType, effectiveBaseUrl, formData.supportsOpenAIResponses, formData.model, lockedVendorInfo, inheritedProtocol, t]);
 
   const inferenceTimeoutRef = useRef<number | null>(null);
   const lastInferredModelRef = useRef<string | null>(api.model ?? null);
@@ -511,13 +512,13 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       if (prev.apiProtocol == null) return prev;
       const normalizedProtocol = normalizeApiProtocolForModelAdapter(prev.apiProtocol, prev.modelAdapter, prev.providerType, {
         model: prev.model,
-        baseUrl: prev.baseUrl,
+        baseUrl: prev.baseUrl || lockedVendorInfo?.baseUrl,
         supportsOpenAIResponses: prev.supportsOpenAIResponses,
       });
       if (normalizedProtocol === prev.apiProtocol) return prev;
       return { ...prev, apiProtocol: normalizedProtocol };
     });
-  }, [formData.modelAdapter, formData.providerType, formData.model, formData.baseUrl]);
+  }, [formData.modelAdapter, formData.providerType, formData.model, formData.baseUrl, lockedVendorInfo?.baseUrl]);
 
   useEffect(() => {
     if (formData.modelAdapter !== 'general') return;
@@ -1063,7 +1064,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                                     modelAdapter: option.value,
                                     apiProtocol: prev.apiProtocol == null ? undefined : normalizeApiProtocolForModelAdapter(prev.apiProtocol, option.value, prev.providerType, {
                                       model: prev.model,
-                                      baseUrl: prev.baseUrl,
+                                      baseUrl: prev.baseUrl || lockedVendorInfo?.baseUrl,
                                       supportsOpenAIResponses: prev.supportsOpenAIResponses,
                                     }),
                                   };
@@ -1107,7 +1108,7 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
                               ...prev,
                               apiProtocol: value === 'inherit' ? undefined : normalizeApiProtocolForModelAdapter(value as ApiProtocol, prev.modelAdapter, prev.providerType, {
                                 model: prev.model,
-                                baseUrl: prev.baseUrl,
+                                baseUrl: prev.baseUrl || lockedVendorInfo?.baseUrl,
                                 supportsOpenAIResponses: prev.supportsOpenAIResponses,
                               }),
                             }))
@@ -2286,8 +2287,8 @@ export const ShadApiEditModal: React.FC<ApiEditModalProps> = ({
       }}
       closeOnOverlay={false}
       showClose={false}
-      maxWidth="max-w-[672px]"
-      className="h-[min(85dvh,720px)] max-h-[min(85dvh,720px)] min-h-0 overflow-hidden p-0"
+      maxWidth="max-w-[min(94vw,672px)]"
+      className="w-[min(94vw,672px)] h-[min(88dvh,720px)] max-h-[min(88dvh,720px)] min-h-0 overflow-hidden p-0"
     >
       {layeredFormContent}
     </DsDialog>

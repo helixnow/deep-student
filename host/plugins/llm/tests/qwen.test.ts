@@ -163,4 +163,36 @@ describe('adapters/qwen.rs', () => {
     expect(body2.reasoning_effort).toBeUndefined();
     expect(body2.thinking_budget).toBe(4096);
   });
+
+  it('test_qwen4_recognition_preserve_thinking_and_effort', () => {
+    expect(QwenAdapter.isQwen4Model('qwen4-max')).toBe(true);
+    expect(QwenAdapter.isQwen4Model('Qwen/qwen4-plus')).toBe(true);
+    expect(QwenAdapter.isQwen4Model('qwen3.8-max')).toBe(false);
+    expect(QwenAdapter.supportsPreserveThinking('qwen4-max')).toBe(true);
+
+    const body: Body = {};
+    adapter.applyReasoningConfig(body, makeConfig({
+      model: 'qwen4-max', providerType: 'qwen',
+      baseUrl: 'https://dashscope-us.aliyuncs.com/compatible-mode/v1',
+      supportsReasoning: true, isReasoning: true, enableThinking: true,
+      includeThoughts: true, reasoningEffort: 'high', thinkingBudget: 16384,
+    }), null);
+    expect(body.enable_thinking).toBe(true);
+    expect(body.preserve_thinking).toBe(true);
+    expect(body.reasoning_effort).toBe('xhigh');
+    expect(body.thinking_budget).toBeUndefined();
+  });
+
+  it('test_json_object_response_format_disables_enable_thinking_to_prevent_400', () => {
+    const body: Body = { response_format: { type: 'json_object' } };
+    adapter.applyReasoningConfig(body, makeConfig({
+      model: 'qwen3.7-plus', providerType: 'qwen',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      supportsReasoning: true, thinkingEnabled: true, enableThinking: true,
+      includeThoughts: true, thinkingBudget: 4096,
+    }), true);
+    expect(body.enable_thinking).toBe(false);
+    expect(body.preserve_thinking).toBe(false);
+    expect(body.thinking_budget).toBeUndefined();
+  });
 });

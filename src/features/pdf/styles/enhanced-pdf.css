@@ -1657,18 +1657,28 @@
 }
 
 /* 页内搜索命中（customTextRenderer 注入的 <mark>）。
-   文本层文字本身透明，mark 仅提供底色；当前命中用更强的强调色 + 描边。 */
+   严格保持零水平 padding/margin/border 与继承字形排版，避免撑宽文本层 span 引发水平偏移；
+   当前命中采用内描边 box-shadow，不外扩布局盒。 */
 .ds-pdf__page-wrapper .react-pdf__Page__textContent mark.ds-search-mark {
+  display: inline;
+  position: static;
   background-color: hsl(var(--primary) / 0.28);
   color: transparent;
   padding: 0;
+  margin: 0;
+  border: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  line-height: inherit;
+  white-space: inherit;
   border-radius: 2px;
+  box-decoration-break: clone;
 }
 
 .ds-pdf__page-wrapper .react-pdf__Page__textContent mark.ds-search-mark--current {
   background-color: hsl(var(--primary) / 0.55);
-  outline: 1.5px solid hsl(var(--primary));
-  outline-offset: 0.5px;
+  box-shadow: inset 0 0 0 1.5px hsl(var(--primary));
 }
 
 /* 暗色阅读模式下页面底色变深，加大命中底色不透明度保持可辨识 */

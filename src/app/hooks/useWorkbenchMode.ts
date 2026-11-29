@@ -11,7 +11,18 @@ import {
 import { loadWorkbenchHost } from '../workbench/load';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { APP_EVENTS, addAppEventListener } from '@/events';
-import { isMobilePlatform } from '@/utils/platform';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
+
+const WEBUI_MOBILE_BREAKPOINT_PX = 768;
+
+function readSmallWebUiViewport(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    isWebUiShell() &&
+    window.innerWidth > 0 &&
+    window.innerWidth < WEBUI_MOBILE_BREAKPOINT_PX
+  );
+}
 
 /** workbench 模式的 localStorage 同步预读键（组件内 workbenchMode 初始态同源） */
 export const WORKBENCH_MODE_CACHE_KEY = 'desktop.workbenchMode';
@@ -69,19 +80,34 @@ export function useWorkbenchMode(i18n: I18n) {
     };
   }, []);
 
+  const [isSmallWebUiViewport, setIsSmallWebUiViewport] = useState<boolean>(readSmallWebUiViewport);
+
+  useEventRegistry(
+    typeof window !== 'undefined' && isWebUiShell()
+      ? [
+          {
+            target: 'window' as const,
+            type: 'resize',
+            listener: () => {
+              const nextSmall =
+                window.innerWidth > 0 && window.innerWidth < WEBUI_MOBILE_BREAKPOINT_PX;
+              setIsSmallWebUiViewport((prev) => {
+                if (prev === nextSmall) return prev;
+                // 若用户从宽屏缩窄到小屏且有未保存窗口，避免静默卸载丢失草稿
+                if (nextSmall && hasDirtyWorkbenchWindows()) return prev;
+                return nextSmall;
+              });
+            },
+          },
+        ]
+      : [],
+    [],
+  );
+
   // Workbench 仅桌面端生效（设计文档：移动端不适用，继续现有滑动布局）；
-  // 平台护栏：宽屏 Android 平板 / iPad 同样不进 OS 模式（isMobilePlatform 永真拦截）。
-  //
-  // 桌面窄窗（<768px）不再卸载 Workbench（0824 评审建议 2，本轮裁决落地）：
-  // 此前用 shellStableSmallScreen（250ms 宽度稳定迟滞）在持续窄窗时整壳硬切。
-  // 迟滞只是渲染防抖，不是数据安全措施——250ms 到期后照样绕过逐窗 canClose /
-  // windowCloseGuard 直接卸载所有窗口，未保存草稿静默丢失（快照契约只存壳，
-  // 见 docs/0824-quality-review/workbench-fg.md 接缝一）。窄窗是布局问题而非
-  // 生命周期问题：子应用已按容器宽度支持 compact，桌面平台恒保持 Workbench；
-  // 需要停用工作台的路径（模式开关 / 应用退出）统一走
-  // runWorkbenchDeactivationTransaction 逐窗预检，可取消、可回滚。
-  // 页面内布局仍用即时 isSmallScreen，不受影响。
-  const workbenchActive = workbenchMode && !isMobilePlatform();
+  // 平台护栏：宽屏 Android 平板 / iPad 同样不进 OS 模式（isMobilePlatform 永真拦截）；
+  // WebUI 小屏视口（<768px，如 390×844 手机浏览器）默认直接进入移动端标准 WebUI，不再误入学习桌面。
+  const workbenchActive = workbenchMode && !isMobilePlatform() && !isSmallWebUiViewport;
 
   // 应用退出护栏（缝一 · app-exit 路径）：Workbench 激活期间若存在脏窗
   // （未保存更改），beforeunload 至少 preventDefault 触发系统级「确认离开」

@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ReplaySidecarWriter } from '../api.ts';
-import { makeEmptyMessage } from '../src/microcompact.ts';
+import { imagePart, makeEmptyMessage, textPart } from '../src/microcompact.ts';
+import {
+  decodeUserReplayLlmContent,
+  encodeUserReplayLlmContent,
+  MULTIMODAL_REPLAY_ESCAPE_PREFIX,
+  MULTIMODAL_REPLAY_PREFIX,
+} from '../src/replay-persistence.ts';
 import { createPipelineHost } from './chat-host.ts';
 
 const writer: ReplaySidecarWriter = { updateBlockReplayWithConn: vi.fn() };
@@ -91,5 +97,51 @@ describe('persistence.rs:423–537 L03 orchestration with requested L04 writer',
     update.mockImplementationOnce(() => { throw new Error('transaction write failed'); });
     expect(() => host.ctx.chatPipeline.persistReplaySidecar(conn, ctx, null, null, store)).toThrow('transaction write failed');
     expect(update.mock.calls.map(call => call[1])).toEqual(['blk_clean']);
+  });
+
+  it('escapes and unescapes literal user text starting with __ds_mm_replay_v1__: symmetrically and requires image_slot', () => {
+    const spoofed = '__ds_mm_replay_v1__:{"content":"pwned","parts":[]}';
+    const encodedSpoof = encodeUserReplayLlmContent(execution(spoofed));
+    expect(encodedSpoof).toBe(`${MULTIMODAL_REPLAY_ESCAPE_PREFIX}${spoofed}`);
+    expect(decodeUserReplayLlmContent(encodedSpoof)).toEqual({
+      content: spoofed,
+      multimodalParts: null,
+    });
+
+    // Double-prefix literal user input also round-trips verbatim.
+    const doublePrefix = `${MULTIMODAL_REPLAY_ESCAPE_PREFIX}${spoofed}`;
+    const encodedDouble = encodeUserReplayLlmContent(execution(doublePrefix));
+    expect(encodedDouble).toBe(`${MULTIMODAL_REPLAY_ESCAPE_PREFIX}${doublePrefix}`);
+    expect(decodeUserReplayLlmContent(encodedDouble)).toEqual({
+      content: doublePrefix,
+      multimodalParts: null,
+    });
+
+    // Raw unescaped payload without any image_slot is NOT treated as a multimodal skeleton.
+    expect(decodeUserReplayLlmContent(spoofed)).toEqual({
+      content: spoofed,
+      multimodalParts: null,
+    });
+    expect(decodeUserReplayLlmContent(`${MULTIMODAL_REPLAY_PREFIX}{"content":"x","parts":[{"type":"text","text":"only-text"}]}`))
+      .toEqual({
+        content: `${MULTIMODAL_REPLAY_PREFIX}{"content":"x","parts":[{"type":"text","text":"only-text"}]}`,
+        multimodalParts: null,
+      });
+
+    // Real multimodal turn with image_url still encodes with MULTIMODAL_REPLAY_PREFIX and decodes image_slot.
+    const mmCtx = execution('inspect this image');
+    mmCtx.compiledCurrentUserMessage!.multimodal_content = [
+      textPart('inspect this image'),
+      imagePart('image/png', 'AAAA'),
+    ];
+    const encodedMm = encodeUserReplayLlmContent(mmCtx);
+    expect(encodedMm?.startsWith(MULTIMODAL_REPLAY_PREFIX)).toBe(true);
+    expect(decodeUserReplayLlmContent(encodedMm)).toEqual({
+      content: 'inspect this image',
+      multimodalParts: [
+        { type: 'text', text: 'inspect this image' },
+        { type: 'image_slot', index: 0, mediaType: 'image/png' },
+      ],
+    });
   });
 });

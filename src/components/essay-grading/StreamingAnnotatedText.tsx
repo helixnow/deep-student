@@ -149,6 +149,8 @@ interface MarkerSpanProps {
   marker: StreamingMarker;
   index: number;
   isActive: boolean;
+  /** 该批注建议已采纳时的替换文本（del 为 ''；未采纳为 undefined） */
+  appliedReplacement?: string;
   /** 流式期间新确认的批注淡入浮现（历史回看不触发） */
   animateIn: boolean;
   onSelect: (index: number | null) => void;
@@ -163,7 +165,7 @@ const TooltipBody: React.FC<{ title: React.ReactNode; description?: string; hint
   </div>
 );
 
-const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, animateIn, onSelect, t }) => {
+const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, appliedReplacement, animateIn, onSelect, t }) => {
   if (marker.type === 'text') {
     return <span>{marker.content}</span>;
   }
@@ -196,6 +198,49 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, an
     'cursor-pointer rounded-sm transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
     animateIn && 'motion-safe:animate-chat-fade-in'
   );
+
+  // 已采纳修改：批注总览立即渲染采纳后的正确文本（不再显示旧错词），仍可点击展开详情卡撤销
+  if (appliedReplacement !== undefined) {
+    const originalForTip = marker.type === 'replace' ? marker.oldText : marker.content;
+    const appliedDesc = appliedReplacement
+      ? (originalForTip ? `${originalForTip} → ${appliedReplacement}` : appliedReplacement)
+      : originalForTip;
+    return (
+      <CommonTooltip
+        content={
+          <TooltipBody
+            title={
+              <span className="inline-flex items-center gap-1 text-success">
+                <Check size={12} weight="bold" />
+                {t('essay_grading:markers.applied')}
+              </span>
+            }
+            description={appliedDesc}
+            hint={clickHint}
+          />
+        }
+        position="top"
+        maxWidth={320}
+      >
+        <span
+          {...interactiveProps}
+          data-marker-applied="true"
+          className={cn(
+            appliedReplacement
+              ? 'inline text-success bg-success/10 rounded-sm px-1 font-medium'
+              : 'inline-flex items-center align-baseline mx-0.5 rounded-sm px-1 py-0 text-success bg-success/10',
+            baseInteractive,
+            isActive
+              ? 'bg-success/20 ring-1 ring-success/50'
+              : 'hover:bg-success/15'
+          )}
+          aria-label={appliedReplacement ? undefined : t('essay_grading:markers.applied')}
+        >
+          {appliedReplacement ? appliedReplacement : <Check size={11} weight="bold" aria-hidden="true" />}
+        </span>
+      </CommonTooltip>
+    );
+  }
 
   switch (marker.type) {
     case 'del':
@@ -742,9 +787,22 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
     [showScore, isStreaming, score, text]
   );
 
+  // 已采纳建议下标 → 替换文本映射（基于未过滤 markers 构造，与 buildSuggestionChange key 口径一致）
+  const appliedReplacementByIndex = useMemo(() => {
+    const map = new Map<number, string>();
+    if (!appliedSuggestionKeys || appliedSuggestionKeys.size === 0) return map;
+    for (let i = 0; i < markers.length; i += 1) {
+      const change = buildSuggestionChange(markers, i);
+      if (change?.key && appliedSuggestionKeys.has(change.key)) {
+        map.set(i, change.replacement);
+      }
+    }
+    return map;
+  }, [markers, appliedSuggestionKeys]);
+
   const filteredMarkers = useMemo(() => {
     if (!markerFilter || markerFilter === 'all') return markers;
-    return markers.map(marker => {
+    return markers.map((marker, idx) => {
       if (marker.type === 'text' || marker.type === 'pending') return marker;
       // 与 SentenceDetailView.groupOfMarker 一致：偏建议的 err 子类型归入建议组
       const matchesFilter =
@@ -758,13 +816,17 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
       if (marker.type === 'ins') {
         return { ...marker, type: 'text' as const, content: '' };
       }
+      // 已采纳的批注在筛选隐藏时展示采纳后的文本，避免退回旧错词
+      if (appliedReplacementByIndex.has(idx)) {
+        return { ...marker, type: 'text' as const, content: appliedReplacementByIndex.get(idx) ?? '' };
+      }
       // 被筛选隐藏的批注退化为作文原文：replace 取 oldText（content 是 "old → new" 组合串）
       const plainContent = marker.type === 'replace'
         ? (marker.oldText ?? marker.content)
         : (marker.content || marker.oldText || '');
       return { ...marker, type: 'text' as const, content: plainContent };
     });
-  }, [markers, markerFilter]);
+  }, [markers, markerFilter, appliedReplacementByIndex]);
 
   const paragraphs = useMemo(() => buildParagraphs(filteredMarkers), [filteredMarkers]);
 
@@ -864,6 +926,7 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
                     marker={item.marker}
                     index={item.index}
                     isActive={activeIndex === item.index}
+                    appliedReplacement={appliedReplacementByIndex.get(item.index)}
                     animateIn={isStreaming}
                     onSelect={handleSelect}
                     t={t}

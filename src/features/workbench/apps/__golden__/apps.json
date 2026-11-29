@@ -1039,8 +1039,8 @@
         "h": 700
       },
       "minSize": {
-        "w": 720,
-        "h": 520
+        "w": 560,
+        "h": 420
       },
       "render": "lazy",
       "confirmUnsavedOnClose": null,

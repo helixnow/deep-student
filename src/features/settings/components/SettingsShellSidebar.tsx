@@ -35,7 +35,7 @@ export const SettingsShellSidebar: React.FC<SettingsShellSidebarProps> = ({
     };
   }, [entries, t, isMobile]);
   const activeTab = useSettingsShellStore((state) => state.activeTab);
-  const setActiveTab = useSettingsShellStore((state) => state.setActiveTab);
+  const requestTabChange = useSettingsShellStore((state) => state.requestTabChange);
 
   return (
     <SettingsSidebar
@@ -50,7 +50,7 @@ export const SettingsShellSidebar: React.FC<SettingsShellSidebarProps> = ({
       sidebarNavItems={sidebarNavItems}
       sidebarCategories={sidebarCategories}
       activeTab={activeTab}
-      setActiveTab={setActiveTab}
+      setActiveTab={requestTabChange}
       setSidebarOpen={setSidebarOpen ?? setInternalSidebarOpen}
       onBack={onBack}
     />

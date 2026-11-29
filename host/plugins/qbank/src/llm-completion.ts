@@ -82,6 +82,7 @@ export function buildGradingRequestBody(input: {
     temperature: 0.3,
     max_tokens: effectiveMaxTokens(input.config.maxOutputTokens, input.config.maxTokensLimit),
     stream: true,
+    cache_retention: 'none',
   };
   applyReasoningConfig(body, input.config, null);
   return body;

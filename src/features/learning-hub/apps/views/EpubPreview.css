@@ -515,7 +515,8 @@
 }
 
 @media (pointer: coarse) {
-  .epub-preview button {
+  .epub-preview button,
+  .epub-preview-settings button {
     min-width: 44px;
     min-height: 44px;
   }

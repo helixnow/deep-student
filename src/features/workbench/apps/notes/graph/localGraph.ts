@@ -360,12 +360,14 @@ export interface PositionedGraphNode extends LocalGraphNodeDatum {
   y: number;
 }
 
-export const LOCAL_GRAPH_RING_1_RADIUS = 170;
-export const LOCAL_GRAPH_RING_2_RADIUS = 330;
+export const LOCAL_GRAPH_RING_1_RADIUS = 210;
+export const LOCAL_GRAPH_RING_2_RADIUS = 380;
 
 /**
- * 确定性同心圆布局。2 度节点按其相邻 1 度父节点的角度就近分布，
- * 让边尽量短、扇区内不交叉；无父可寻（数据异常）时退化为外环均匀分布。
+ * 确定性同心圆布局。
+ * - 1 度环优先水平/对称展开（避免 1–2 个节点与中心全叠在 x=0 竖线上）；
+ * - 2 度节点按其相邻 1 度父节点的角度就近分布，让边尽量短、扇区内不交叉；
+ * - 无父可寻（数据异常）时退化为外环均匀分布。
  */
 export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
   const ring1 = data.nodes.filter((node) => node.degree === 1);
@@ -378,8 +380,9 @@ export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
     if (node.degree === 0) positioned.push({ ...node, x: 0, y: 0 });
   }
 
+  const ring1StartAngle = ring1.length % 4 === 0 ? -Math.PI / 4 : 0;
   ring1.forEach((node, index) => {
-    const angle = (2 * Math.PI * index) / Math.max(1, ring1.length) - Math.PI / 2;
+    const angle = ring1StartAngle + (2 * Math.PI * index) / Math.max(1, ring1.length);
     angleByNodeId.set(node.id, angle);
     positioned.push({
       ...node,

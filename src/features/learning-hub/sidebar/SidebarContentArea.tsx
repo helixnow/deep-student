@@ -169,7 +169,7 @@ export function SidebarContentArea({
       {effectivePath.viewKind === 'indexStatus' ? (
         <Suspense fallback={
           <div className="flex-1 flex items-center justify-center">
-            <CircleNotch className="h-8 w-8 animate-spin text-muted-foreground" />
+            <CircleNotch className="h-8 w-8 animate-spin motion-reduce:animate-none text-muted-foreground" />
           </div>
         }>
           <IndexStatusView />
@@ -177,7 +177,7 @@ export function SidebarContentArea({
       ) : effectivePath.viewKind === 'memory' ? (
         <Suspense fallback={
           <div className="flex-1 flex items-center justify-center">
-            <CircleNotch className="h-8 w-8 animate-spin text-muted-foreground" />
+            <CircleNotch className="h-8 w-8 animate-spin motion-reduce:animate-none text-muted-foreground" />
           </div>
         }>
           <MemoryView onOpenApp={onOpenApp} />
@@ -362,6 +362,23 @@ export function SidebarContentArea({
           enableBoxSelect={mode === 'canvas' ? isMultiSelectMode : !isCollapsed}
           onSelectionChange={setSelectedIds}
           onRetry={handleRefresh}
+          onResetToRoot={
+            mode !== 'canvas' &&
+            (effectivePath.viewKind !== 'folder' ||
+              effectivePath.folderId !== null ||
+              effectivePath.typeFilter !== null ||
+              Boolean(searchQuery.trim()))
+              ? () => {
+                  setSearchQuery('');
+                  navigateTo({
+                    viewKind: 'folder',
+                    folderId: null,
+                    breadcrumbs: [],
+                    typeFilter: null,
+                  });
+                }
+              : undefined
+          }
           highlightedIds={highlightedIds}
           getItemDisplayName={getItemDisplayName}
           onRequestRename={

@@ -98,9 +98,24 @@ describe('parseCalloutMarker / remark', () => {
     expect(node.children).toHaveLength(1);
   });
 
+  it('parses GFM important and caution callouts', () => {
+    expect(parseCalloutMarker('[!important] 核心定理')).toEqual({
+      type: 'important',
+      title: '核心定理',
+      collapsed: false,
+    });
+    expect(parseCalloutMarker('[!CAUTION]- 高危操作')).toEqual({
+      type: 'caution',
+      title: '高危操作',
+      collapsed: true,
+    });
+  });
+
   it('cycles types in order', () => {
     expect(nextCalloutType('note')).toBe('tip');
-    expect(nextCalloutType('info')).toBe('note');
+    expect(nextCalloutType('info')).toBe('important');
+    expect(nextCalloutType('important')).toBe('caution');
+    expect(nextCalloutType('caution')).toBe('note');
   });
 });
 

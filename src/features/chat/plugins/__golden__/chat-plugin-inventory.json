@@ -284,21 +284,6 @@
  ],
  "modes": [
   {
-   "key": "analysis",
-   "buildSystemPrompt": "function",
-   "config": {
-    "autoStartFirstMessage": true,
-    "ocrTiming": "before",
-    "requiresOcr": true
-   },
-   "extends": "chat",
-   "getEnabledTools": "function",
-   "name": "analysis",
-   "onInit": "function",
-   "onSendMessage": "function",
-   "renderHeader": "function"
-  },
-  {
    "key": "chat",
    "buildSystemPrompt": "function",
    "config": {

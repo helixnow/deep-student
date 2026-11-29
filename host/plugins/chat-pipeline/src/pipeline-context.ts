@@ -73,6 +73,13 @@ export class PipelineContext {
   lastBlockEndedAt: number | null = null;
   workspaceId: string | null;
   workspaceInjectionCount = 0;
+  /**
+   * Mid-loop and idle workspace injections anchored at the tool call that preceded
+   * their arrival (`null` when injected before any tool call). Appended at the tail
+   * of the corresponding round rather than pushed into `chatHistory` ahead of the
+   * current user/tool rounds so the KV-cache prefix stays byte-stable.
+   */
+  tailWorkspaceInjections: { afterToolCallId: string | null; message: LegacyChatMessage }[] = [];
   private cancelSignal: AbortSignal | null = null;
   lastRoundHeartbeat = false;
   needsCompaction = false;
@@ -96,14 +103,18 @@ export class PipelineContext {
   cancellationToken(): AbortSignal | null { return this.cancelSignal; }
   elapsedMs(): number { return Math.floor(performance.now() - this.startTime); }
 
-  /** context.rs:1334–1382: append to history, before the current user's compiled message. */
+  /** Appends mid-loop / idle workspace messages at the current round's tail without mutating `chatHistory`. */
   injectWorkspaceMessages(formatted: string, log: { debug(message: string): void }): boolean {
     if (formatted === '') return false;
     const message = historyMessage('user', formatted);
     message.metadata = { workspace_injection: true, workspace_id: this.workspaceId };
-    this.chatHistory.push(message);
+    const lastToolCallId = this.toolResults.at(-1)?.toolCallId;
+    this.tailWorkspaceInjections.push({
+      afterToolCallId: lastToolCallId != null && lastToolCallId !== '' ? lastToolCallId : null,
+      message,
+    });
     this.workspaceInjectionCount++;
-    log.debug(`[ChatV2::context] Injected workspace messages, total injections: ${this.workspaceInjectionCount}`);
+    log.debug(`[ChatV2::context] Injected workspace messages at tail (afterToolCallId=${lastToolCallId ?? 'none'}), total injections: ${this.workspaceInjectionCount}`);
     return true;
   }
 

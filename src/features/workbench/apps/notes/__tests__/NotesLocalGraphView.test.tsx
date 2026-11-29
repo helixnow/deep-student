@@ -7,7 +7,7 @@ vi.mock('@xyflow/react', () => ({
   BackgroundVariant: { Dots: 'dots' },
   Handle: () => null,
   MarkerType: { ArrowClosed: 'arrowclosed' },
-  Position: { Top: 'top', Bottom: 'bottom' },
+  Position: { Top: 'top', Bottom: 'bottom', Left: 'left', Right: 'right' },
   ReactFlow: ({
     nodes,
     edges,

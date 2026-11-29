@@ -13,7 +13,7 @@ import { ChatV2StreamingAdapter } from './llm-adapter.ts';
 import { bindStreamingSink } from './stream-sink.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
 import { buildRunScopedStreamEvent, isRetryableLlmError } from './parallel-exec.ts';
-import { accumulate, fromEstimate } from './token-usage.ts';
+import { accumulate, fromEstimate, toWireTokenUsage } from './token-usage.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
@@ -105,7 +105,7 @@ export class TextTurnExecution {
       } else emitter.emitStreamError(assistantId, message(error));
       throw error;
     }
-    emitter.emitStreamCompleteWithUsage(assistantId, ctx.elapsedMs(), ctx.tokenUsage.totalTokens > 0 ? ctx.tokenUsage : null);
+    emitter.emitStreamCompleteWithUsage(assistantId, ctx.elapsedMs(), ctx.tokenUsage.totalTokens > 0 ? toWireTokenUsage(ctx.tokenUsage) : null);
     this.deps.effects.accumulateGoalUsage(ctx, emitter);
     this.log.info(`[ChatV2::pipeline] Pipeline completed for session=${ctx.sessionId}, duration=${ctx.elapsedMs()}ms`);
     await this.deps.effects.scheduleSessionMetadata(ctx, emitter);
@@ -210,7 +210,7 @@ export class TextTurnExecution {
             await guard.cleanup();
             const failedUsage = adapter.getApiUsage();
             if (failedUsage !== null) accumulate(ctx.tokenUsage, failedUsage);
-            this.deps.effects.recordUsage(ctx, failedUsage, false, message(error));
+            this.deps.effects.recordUsage(ctx, failedUsage === null ? null : toWireTokenUsage(failedUsage), false, message(error));
             adapter.onError(message(error)); this.log.error(`[ChatV2::pipeline] LLM call failed: ${message(error)}`);
             if (error instanceof ChatV2Error) throw error;
             throw new ChatV2Error(message(error).toLowerCase().includes('timed out') ? 'Timeout' : 'Llm', message(error));
@@ -235,7 +235,7 @@ export class TextTurnExecution {
       const usage = this.usage(adapter, messages, turn);
       accumulate(ctx.tokenUsage, usage);
       this.log.info(`[ChatV2::pipeline] Token usage for round 0: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, total=${usage.totalTokens}, source=${usage.source}; Accumulated: prompt=${ctx.tokenUsage.promptTokens}, completion=${ctx.tokenUsage.completionTokens}, total=${ctx.tokenUsage.totalTokens}, source=${ctx.tokenUsage.source}`);
-      this.deps.effects.recordUsage(ctx, usage, true, null);
+      this.deps.effects.recordUsage(ctx, toWireTokenUsage(usage), true, null);
       if (result.cancelled) { adapter.finalizeAll(); throw new ChatV2Error('Cancelled'); }
       const webSources = adapter.takeWebSearchSources();
       if (webSources?.length) ctx.retrievedSources.webSearch = webSources as never;

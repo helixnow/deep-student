@@ -529,6 +529,22 @@
       "dangers": []
     },
     {
+      "database": "mistakes",
+      "version": 20261129,
+      "name": "fsrs7_log_memory",
+      "path": "mistakes/V20261129__fsrs7_log_memory.sql",
+      "sha256": "8a0ba4f5a64a7831a1c0129783bd83d7481f3944176ef880b57c51659645a128",
+      "dangers": []
+    },
+    {
+      "database": "mistakes",
+      "version": 20261130,
+      "name": "sync_conflicts",
+      "path": "mistakes/V20261130__sync_conflicts.sql",
+      "sha256": "641581b2549b151961edae64fb733463b60e0fc8ea7d67d84af759c43b43d411",
+      "dangers": []
+    },
+    {
       "database": "vfs",
       "version": 20260130,
       "name": "init",
@@ -1151,6 +1167,14 @@
       "name": "mastery_states_lifecycle",
       "path": "vfs/V20261125__mastery_states_lifecycle.sql",
       "sha256": "752806f59d3dfa17b293412fe2639b1d1a2b3c55a9c62dbac8530e5707445496",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261129,
+      "name": "sync_conflicts",
+      "path": "vfs/V20261129__sync_conflicts.sql",
+      "sha256": "641581b2549b151961edae64fb733463b60e0fc8ea7d67d84af759c43b43d411",
       "dangers": []
     }
   ]

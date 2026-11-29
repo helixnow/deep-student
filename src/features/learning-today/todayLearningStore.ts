@@ -67,6 +67,7 @@ export function refreshTodayLearning(): Promise<void> {
         const next = await loadTodayLearning();
         if (
           next.cards === snapshot.cards && next.mistakes === snapshot.mistakes && next.notes === snapshot.notes
+          && next.notesTotal === snapshot.notesTotal
           && next.cardsTotal === snapshot.cardsTotal && next.plansTotal === snapshot.plansTotal
         ) continue;
         snapshot = next;

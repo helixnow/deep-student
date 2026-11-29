@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { definePlugin } from '../../../kernel/api.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
+import {
+  desktopSecurityStatus,
+  registerPublicSettingsCommands,
+} from '../../../platform/settings/public-commands.ts';
 import { f3FeatureFlags } from './support/f3-feature-flags.ts';
 import browser from '../index.ts';
 
@@ -16,8 +21,26 @@ async function setup(initial: Record<string, string> = {}, debug = true) {
     saveSecret: async () => undefined,
     deleteSecret: async () => false,
   };
+  const settingsCommandsPlugin = definePlugin({
+    meta: {
+      id: 'test.settings.flags',
+      commands: [
+        'save_setting', 'get_setting', 'delete_setting',
+        'get_settings_by_prefix', 'delete_settings_by_prefix',
+        'get_security_status', 'detect_tool_conflicts', 'get_tools_namespace_config',
+        'get_feature_flags', 'update_feature_flag', 'is_feature_enabled',
+      ],
+    },
+    apply(ctx) {
+      registerPublicSettingsCommands({
+        ctx,
+        settings: settings as never,
+        getSecurityStatus: desktopSecurityStatus,
+      });
+    },
+  });
   const host = await createTestHost({
-    plugins: [browser], provide: {
+    plugins: [settingsCommandsPlugin, browser], provide: {
       settings, log: { logger: () => undefined },
       storage: { pathOf: () => '', database: () => { throw new Error('storage not used'); } },
       featureFlags: f3FeatureFlags,

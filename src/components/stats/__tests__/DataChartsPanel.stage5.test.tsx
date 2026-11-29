@@ -55,7 +55,7 @@ vi.mock('recharts', () => ({
   Tooltip: () => null,
 }));
 
-const stableT = (key: string) => {
+const stableT = (key: string, opts?: Record<string, unknown>) => {
   if (key.startsWith('llm_usage:')) {
     const subKey = key.slice('llm_usage:'.length);
     const parts = subKey.split('.');
@@ -63,7 +63,9 @@ const stableT = (key: string) => {
     for (const p of parts) {
       cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[p] : undefined;
     }
-    if (typeof cur === 'string') return cur;
+    if (typeof cur === 'string') {
+      return cur.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts?.[k] ?? ''));
+    }
   }
   return key;
 };
@@ -168,5 +170,134 @@ describe('DataChartsPanel Stage 5 regressions', () => {
     expect(skeleton).toHaveTextContent('stats:heatmap.title');
     expect(screen.getByTestId('trend-chart-skeleton')).toBeInTheDocument();
     expect(screen.getByTestId('heatmap-chart-skeleton')).toBeInTheDocument();
+  });
+
+  it('displays prompt cache reuse summary with write tokens and per-model / per-caller inline cache rates', async () => {
+    mockGetSummary.mockResolvedValue({
+      totalRequests: 10,
+      successRequests: 10,
+      failedRequests: 0,
+      totalPromptTokens: 2000,
+      totalCompletionTokens: 500,
+      totalTokens: 2500,
+      totalCachedTokens: 1400,
+      totalCacheWriteTokens: 300,
+      avgDurationMs: 320,
+    });
+    mockGetByModel.mockResolvedValue([
+      {
+        modelId: 'anthropic/claude-sonnet-4',
+        requestCount: 6,
+        totalTokens: 1500,
+        promptTokens: 1000,
+        completionTokens: 500,
+        cachedTokens: 680,
+      },
+      {
+        modelId: 'openai/claude-sonnet-4',
+        requestCount: 4,
+        totalTokens: 1000,
+        promptTokens: 1000,
+        completionTokens: 0,
+        cachedTokens: 680,
+      },
+    ]);
+    mockGetByCaller.mockResolvedValue([
+      {
+        callerType: 'chat_v2',
+        displayName: 'Chat System',
+        requestCount: 10,
+        totalTokens: 2500,
+        promptTokens: 2000,
+        cachedTokens: 1400,
+      },
+    ]);
+
+    render(<DataChartsPanel />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Prompt Cache Reuse')).toBeInTheDocument();
+      expect(document.body.textContent).toContain('70%');
+    });
+
+    expect(document.body.textContent).toContain('Reused 1.4k / 2.0k · 300 written');
+    expect(document.body.textContent).toContain('Cache 68%');
+    expect(document.body.textContent).toContain('Cache 70%');
+  });
+
+  it('does not fabricate Cache 100% on callerItems when promptTokens is missing, and separates container root from gap query', async () => {
+    mockGetByCaller.mockResolvedValue([
+      {
+        callerType: 'chat_v2',
+        displayName: 'Chat System',
+        requestCount: 5,
+        totalTokens: 1200,
+        cachedTokens: 600,
+      },
+    ]);
+
+    const { container } = render(<DataChartsPanel />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Chat System')).toBeInTheDocument();
+    });
+
+    expect(document.body.textContent).not.toContain('Cache 100%');
+
+    const outerContainer = container.firstElementChild;
+    expect(outerContainer?.className).toContain('[container-type:inline-size]');
+    expect(outerContainer?.className).not.toContain('[@container_(min-width:560px)]:gap-6');
+    const innerWrapper = outerContainer?.firstElementChild;
+    expect(innerWrapper?.className).toContain('[@container_(min-width:560px)]:gap-6');
+    const kpiGrid = container.querySelector('.grid.grid-cols-2');
+    expect(kpiGrid?.className).toContain('[@container_(max-width:559.98px)]:[&>*:nth-child(n+3)]:border-t');
+    expect(kpiGrid?.className).toContain('[@container_(min-width:560px)]:[&>*:not(:first-child)]:border-l');
+
+    const rangeRadiogroup = screen.getByRole('radiogroup', { name: 'data:charts_panel.range_label' });
+    expect(rangeRadiogroup.className).toContain('[@container_(max-width:559.98px)]:w-full');
+    expect(rangeRadiogroup.className).toContain('[@container_(min-width:560px)]:w-auto');
+  });
+
+  it('renders 100% for legacy Anthropic (0, 800, 0) summary rows while keeping (0, 0, 0) as dash', async () => {
+    mockGetSummary.mockResolvedValueOnce({
+      totalRequests: 2,
+      successRequests: 2,
+      failedRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 100,
+      totalTokens: 900,
+      totalCachedTokens: 800,
+      totalCacheWriteTokens: 0,
+      avgDurationMs: 180,
+    });
+
+    const { unmount } = render(<DataChartsPanel />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Prompt Cache Reuse')).toBeInTheDocument();
+      expect(document.body.textContent).toContain('100%');
+      expect(document.body.textContent).toContain('Reused 800 / 800');
+    });
+    unmount();
+
+    mockGetSummary.mockResolvedValueOnce({
+      totalRequests: 0,
+      successRequests: 0,
+      failedRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      totalTokens: 0,
+      totalCachedTokens: 0,
+      totalCacheWriteTokens: 0,
+      avgDurationMs: 0,
+    });
+
+    render(<DataChartsPanel />);
+
+    await waitFor(() => {
+      const labelEl = screen.getByText('Prompt Cache Reuse');
+      expect(labelEl.parentElement).toHaveTextContent('—');
+      expect(labelEl.parentElement).not.toHaveTextContent('100%');
+    });
   });
 });

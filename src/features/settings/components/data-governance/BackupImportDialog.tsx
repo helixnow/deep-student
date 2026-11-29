@@ -14,6 +14,7 @@ import {
 import { Input } from '@/components/ui/shad/Input';
 import { Label } from '@/components/ui/shad/Label';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { isImeComposing } from '@/utils/keyboard';
 import { isWebUiShell } from '@/utils/platform';
 import {
   formatTimestamp,
@@ -441,6 +442,7 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
       <DsDialogBody
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
+            if (isImeComposing(e)) return;
             e.preventDefault();
             void handleImportConfirm();
           }

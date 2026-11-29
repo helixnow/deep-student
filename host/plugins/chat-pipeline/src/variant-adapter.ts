@@ -12,7 +12,7 @@ import {
   type StreamingToolCall, type WrapTokenFilter, type StreamEventSink, type StreamEventMeta,
 } from './llm-adapter.ts';
 import type { TokenUsage } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import { parseApiUsage } from './token-usage.ts';
+import { parseApiUsage, toWireTokenUsage } from './token-usage.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
 import { cloneAgentJson } from '../../../kernel/agent-api.ts';
 
@@ -398,7 +398,7 @@ export class VariantStreamingAdapter {
         + ` failed to parse usage`);
       return;
     }
-    this.ctx.setUsage(parsed);
+    this.ctx.setUsage(toWireTokenUsage(parsed));
     variantLogger.info(`[ChatV2::VariantAdapter] variant=${this.ctx.variantId} usage: `
       + `prompt=${parsed.promptTokens}, completion=${parsed.completionTokens}, `
       + `total=${parsed.totalTokens}, source=${parsed.source}`);

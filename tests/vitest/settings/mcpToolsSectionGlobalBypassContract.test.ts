@@ -7,7 +7,11 @@ describe('mcp tools section global bypass contract', () => {
   const componentsDir = resolve(process.cwd(), 'src/features/settings/components');
   const source = [
     resolve(componentsDir, 'McpToolsSection.tsx'),
-    ...readdirSync(resolve(componentsDir, 'mcp-tools')).sort().map((file) => resolve(componentsDir, 'mcp-tools', file)),
+    ...readdirSync(resolve(componentsDir, 'mcp-tools'), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith('__') && /\.(?:ts|tsx)$/.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+      .map((file) => resolve(componentsDir, 'mcp-tools', file)),
   ].map((file) => readFileSync(file, 'utf-8')).join('\n');
 
   it('uses the shared switch control instead of an oversized icon-only button for global bypass', () => {

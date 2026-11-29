@@ -37,6 +37,7 @@ import {
 } from '../repository/idempotency.ts';
 import { MemoryWriteStore, type WriteMode } from './write-store.ts';
 import { FactDecisionBreaker, type SmartWriteSource } from './fact-decision.ts';
+import type { MemoryDecisionCallOptions, MemoryDecisionRawPromptFn } from './llm-decision.ts';
 import {
   decodeCategoryKey, extractMemberIds, refreshAllCategories, type CategoryRefreshHost,
 } from './category-manager.ts';
@@ -567,8 +568,11 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     // Privacy mode skips every pass that sends memory content to the model.
     if (!privacyMode) {
       let shouldRefresh = false;
-      try { shouldRefresh = shouldRefreshCategories(frequency, countActiveMemories(this.db, this.rootId())); }
-      catch { /* boundary-allow empty-catch: Rust `count_active_memories` 失败按不刷新处理且无日志 */ }
+      try {
+        shouldRefresh = shouldRefreshCategories(frequency, countActiveMemories(this.db, this.rootId()));
+      } catch (error) {
+        this.debug(`[Memory] Failed to count active memories before category refresh: ${errorText(error)}`);
+      }
       if (shouldRefresh) {
         try { await refreshAllCategories(this.categoryRefreshHost()); }
         catch (error) { this.warn(`[Memory] Post-write category refresh failed: ${errorText(error)}`); }
@@ -958,15 +962,25 @@ export class MemoryServiceImpl extends Service implements MemoryService {
    * dependency; tests may provide an `llm` double but the L17 write/idempotency
    * path always stays real (`writeSmart` + `memory_write_idempotency`).
    */
-  memoryDecisionCompletion(): MemoryDecisionCompletion {
-    const llm = ctxGet(this.hostCtx, 'llmRawPrompt') as Partial<MemoryDecisionCompletion> | undefined;
+  memoryDecisionCompletion(): {
+    callMemoryDecisionRawPrompt(
+      prompt: string,
+      signal?: AbortSignal,
+      opts?: MemoryDecisionCallOptions,
+    ): Promise<{ assistant_message: string }>;
+  } {
+    const llm = ctxGet(this.hostCtx, 'llmRawPrompt') as { callMemoryDecisionRawPrompt?: MemoryDecisionRawPromptFn } | undefined;
     const call = llm?.callMemoryDecisionRawPrompt;
     if (llm === undefined || typeof call !== 'function') {
       throw new Error('L02 service does not expose callMemoryDecisionRawPrompt '
         + '(memory decision role); memory model operation cannot run');
     }
     return {
-      callMemoryDecisionRawPrompt: (prompt, signal) => call.call(llm, prompt, signal),
+      callMemoryDecisionRawPrompt: (prompt: string, signal?: AbortSignal, opts?: MemoryDecisionCallOptions) => (
+        opts === undefined
+          ? call.call(llm, prompt, signal)
+          : call.call(llm, prompt, signal, opts)
+      ),
     };
   }
 

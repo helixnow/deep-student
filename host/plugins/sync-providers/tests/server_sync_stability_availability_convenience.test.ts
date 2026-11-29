@@ -466,7 +466,7 @@ describe('Linux server sync: stability / availability / convenience', () => {
     let peak = 0, peakRetained = 0, compactions = 0, rangeBytes = 0, oldFrameReads = 0;
     const seenFrames = new Set<string>();
     const frameReadLog: { round: number; path: string; range: string }[] = [];
-    const inspect = sender as unknown as { unseal(bytes: Uint8Array): { chain: { generation: number; base: { key: string }; deltas: { key: string }[] }; retired: string[][] } };
+    type InspectedHead = { chain: { generation: number; base: { key: string }; deltas: { key: string }[] }; retired: string[][] };
     try {
       for (let i = 0; i < 300; i++) {
         folder(a, `increment-${i}`);
@@ -493,7 +493,7 @@ describe('Linux server sync: stability / availability / convenience', () => {
           rangeBytes += Number(match![2]) - Number(match![1]) + 1;
         }
         const headBytes = [...dav.objects].find(([key]) => key.includes('/sync-v5/a2/heads/'))![1];
-        const head = inspect.unseal(headBytes);
+        const head = sender.unseal<InspectedHead>(headBytes);
         const active = 1 + head.chain.deltas.length;
         peak = Math.max(peak, active); peakRetained = Math.max(peakRetained, head.retired.length);
         expect(active).toBeLessThanOrEqual(9); expect(head.retired.length).toBeLessThanOrEqual(2);

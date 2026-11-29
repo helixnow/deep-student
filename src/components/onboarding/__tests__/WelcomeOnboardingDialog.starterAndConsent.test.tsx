@@ -97,10 +97,10 @@ describe('S4-01 Onboarding starter app launch & explicit legal consent', () => {
     fireEvent.click(screen.getByRole('button', { name: /开始使用|先随便看看/ }));
 
     expect(activateSpy).toHaveBeenCalledWith({
-      typeId: 'notes',
+      typeId: 'files',
       instanceKey: '',
       action: 'openWorkspace',
-      fallbackLaunch: { typeId: 'notes', reason: 'api' },
+      fallbackLaunch: { typeId: 'files', reason: 'api' },
     });
     expect(localStorage.getItem('onboarding_starter_focus')).toBe('hub');
     unmount();

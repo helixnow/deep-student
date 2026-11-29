@@ -86,7 +86,8 @@
     "translate": "翻译",
     "clear": "清空",
     "translating": "翻译中...",
-    "swap_languages": "交换语言"
+    "swap_languages": "交换语言",
+    "open_model_settings": "前往模型设置"
   },
   "stats": {
     "characters": "字符数",
@@ -179,7 +180,7 @@
     "ocr_failed": "OCR识别失败",
     "parse_failed": "文档解析失败",
     "translate_failed": "翻译失败",
-    "model_not_configured": "未配置翻译模型或Model2",
+    "model_not_configured": "尚未配置翻译模型，请先在设置中添加可用模型",
     "file_too_large_dynamic": "文件过大，单个文件不能超过 {{size}}MB",
     "unsupported_format": "不支持的文件格式",
     "empty_text": "请输入待翻译文本",

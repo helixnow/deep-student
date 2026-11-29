@@ -14,10 +14,12 @@ import {
   CircleNotch,
   CaretLeft,
   CaretRight,
+  SlidersHorizontal,
 } from '@phosphor-icons/react';
 import { GradingStreamRenderer } from '../../essay-grading/GradingStreamRenderer';
 import { classifyEssayMistakeItems } from './essayMistakeClassifier';
 import { inferGradingPhase } from '../../essay-grading/gradingPhase';
+import type { GradingErrorKind } from '../../essay-grading/essayGradingApi';
 import type { SuggestionChange } from '../../essay-grading/suggestionAnchors';
 import {
   EssayRubricResultContext,
@@ -35,6 +37,12 @@ interface ResultPanelProps {
   currentRound: number;
   /** 错误信息 */
   error?: string | null;
+  /** 错误分类（缺密钥/无模型/鉴权失败时展示模型设置跳转按钮） */
+  errorKind?: GradingErrorKind | null;
+  /** 是否已配置可用模型（无模型错误态提供直达设置入口） */
+  hasConfiguredModels?: boolean;
+  /** 跳转到模型设置页 */
+  onOpenModelSettings?: () => void;
   /** 是否可以重试 */
   canRetry?: boolean;
   onRetry?: () => void;
@@ -126,6 +134,9 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   onExportResult,
   currentRound,
   error,
+  errorKind,
+  hasConfiguredModels,
+  onOpenModelSettings,
   canRetry,
   onRetry,
   isPartialResult,
@@ -339,20 +350,53 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
         />
       )}
       {/* 错误提示 - 细边框语义色条 */}
-      {error && !isGrading && (
-        <StatusBanner
-          tone="error"
-          title={t('essay_grading:errors.grading_failed')}
-          description={error}
-        >
-          {canRetry && onRetry && (
-            <DsButton variant="default" size="sm" onClick={onRetry} className="mt-2.5 text-xs text-foreground/80 hover:text-foreground border border-border/50 hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11">
-              <ArrowClockwise size={12} />
-              {t('essay_grading:actions.retry')}
-            </DsButton>
-          )}
-        </StatusBanner>
-      )}
+      {error && !isGrading && (() => {
+        const showModelSettingsAction = Boolean(
+          onOpenModelSettings &&
+          (
+            errorKind === 'api_key_missing' ||
+            errorKind === 'model_not_found' ||
+            errorKind === 'auth' ||
+            hasConfiguredModels === false ||
+            /api[\s_-]?key|密钥|模型|model|setting|设置/i.test(error)
+          )
+        );
+        return (
+          <StatusBanner
+            tone="error"
+            title={t('essay_grading:errors.grading_failed')}
+            description={error}
+          >
+            {(showModelSettingsAction || (canRetry && onRetry)) && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                {showModelSettingsAction && onOpenModelSettings && (
+                  <DsButton
+                    variant="default"
+                    size="sm"
+                    data-testid="essay-open-model-settings"
+                    onClick={onOpenModelSettings}
+                    className="gap-1.5 text-xs text-primary border border-primary/35 bg-primary/10 hover:bg-primary/15"
+                  >
+                    <SlidersHorizontal size={12} />
+                    {t('essay_grading:actions.open_model_settings')}
+                  </DsButton>
+                )}
+                {canRetry && onRetry && (
+                  <DsButton
+                    variant="default"
+                    size="sm"
+                    onClick={onRetry}
+                    className="gap-1.5 text-xs text-foreground/80 hover:text-foreground border border-border/50 hover:bg-[var(--interactive-hover)]"
+                  >
+                    <ArrowClockwise size={12} />
+                    {t('essay_grading:actions.retry')}
+                  </DsButton>
+                )}
+              </div>
+            )}
+          </StatusBanner>
+        );
+      })()}
     </>
   );
 

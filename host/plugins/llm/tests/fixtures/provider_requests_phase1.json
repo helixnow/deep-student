@@ -11,6 +11,7 @@
       "max_tokens",
       "messages",
       "model",
+      "prompt_cache_key",
       "stream"
     ]
   },
@@ -26,6 +27,7 @@
       "max_tokens",
       "messages",
       "model",
+      "prompt_cache_key",
       "stream"
     ]
   },
@@ -108,13 +110,10 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "include",
       "input",
       "instructions",
       "max_output_tokens",
       "model",
-      "prompt_cache_key",
-      "reasoning",
       "store",
       "stream"
     ]
@@ -128,13 +127,10 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "include",
       "input",
       "instructions",
       "max_output_tokens",
       "model",
-      "prompt_cache_key",
-      "reasoning",
       "store",
       "stream"
     ]
@@ -149,7 +145,6 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "cache_control",
       "max_tokens",
       "messages",
       "model",
@@ -166,7 +161,6 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "cache_control",
       "max_tokens",
       "messages",
       "model",
@@ -183,7 +177,6 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "cache_control",
       "max_tokens",
       "messages",
       "model",
@@ -200,7 +193,6 @@
       "x-snapshot-route"
     ],
     "body_keys": [
-      "cache_control",
       "max_tokens",
       "messages",
       "model",

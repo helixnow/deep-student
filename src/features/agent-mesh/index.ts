@@ -108,9 +108,6 @@ export {
 export { WorkspaceFolderPill, type WorkspaceFolderPillProps } from './components/WorkspaceFolderPill';
 export type { InlineExternalTurnCardProps } from './components/InlineExternalTurnCard';
 export type { PeerExchangeStripProps } from './components/PeerExchangeStrip';
-export {
-  SessionMeshStreamSection,
-  type SessionMeshStreamSectionProps,
-} from './components/SessionMeshStreamSection';
+export type { SessionMeshStreamSectionProps } from './components/SessionMeshStreamSection';
 
 export * from './workbenchPublic';

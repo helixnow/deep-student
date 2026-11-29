@@ -26,11 +26,14 @@ import {
     CircleNotch,
     CardsThree,
     DotsThree,
+    SlidersHorizontal,
+    WarningCircle,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { TranslationStreamRenderer } from '../../translation/TranslationStreamRenderer';
+import { isTranslationModelConfigError } from '../../translation/useTranslationStream';
 import { ComparisonView } from './ComparisonView';
 
 interface TargetPanelProps {
@@ -59,6 +62,10 @@ interface TargetPanelProps {
     onRetranslate?: () => void;
     onSaveAsNewVersion?: () => void;
     onKeepCurrentTranslation?: () => void;
+    /** 翻译错误信息（缺模型配置时展示直达模型设置入口） */
+    error?: string | null;
+    /** 跳转到模型设置页 */
+    onOpenModelSettings?: () => void;
 }
 
 const COPY_FEEDBACK_MS = 1500;
@@ -95,6 +102,8 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
     onRetranslate,
     onSaveAsNewVersion,
     onKeepCurrentTranslation,
+    error,
+    onOpenModelSettings,
 }, ref) => {
     const { t } = useTranslation(['translation', 'common']);
     const [showComparison, setShowComparison] = useState(false);
@@ -229,8 +238,21 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
 
     return (
         <div className="flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 bg-foreground/[0.015] relative group/target">
-            {/* 桌面右上轻量悬浮动作组（消除独立二级顶栏横线，空态仅保留对照切换） */}
-            <div className="hidden md:flex items-center gap-0.5 absolute top-2.5 right-3 z-10 rounded-full border border-border/35 bg-background px-1.5 py-0.5 shadow-xs">
+            {/* 桌面译文独立顶栏：非重叠布局，永不遮挡首行译文或段落对照列头 */}
+            <div
+                data-testid="translation-target-header"
+                className="hidden md:flex items-center justify-between gap-2 px-3 h-10 border-b border-border/35 bg-background/80 shrink-0"
+            >
+                <span className="text-xs text-muted-foreground flex items-center gap-1.5 min-w-0 truncate">
+                    <Translate size={13} className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t('translation:target_section.title')}</span>
+                    {translatedText && (
+                        <span className="font-mono tabular-nums text-muted-foreground/60 shrink-0">
+                            · {targetCharCount.toLocaleString()}
+                        </span>
+                    )}
+                </span>
+                <div className="flex items-center gap-0.5 shrink-0">
                     {/* 对照切换（tooltip 带用途说明，帮助首次用户理解该视图） */}
                     <CommonTooltip content={`${t('translation:comparison.toggle')} · ${t('translation:tabs.comparison_description')}`}>
                         <DsButton
@@ -361,6 +383,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                             </CommonTooltip>
                         </>
                     )}
+                </div>
             </div>
 
             {/* 移动端操作栏：保留高频「复制」，其余低频动作收进「更多」AppMenu 避免 7 钮拥挤 */}
@@ -448,6 +471,29 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
 
             {/* 内容区（编辑 / 对照 / 默认流式，三态互斥） */}
             <div className="flex-1 min-h-0 flex flex-col relative">
+                {/* 模型未配置错误提示条：置于视图切换之上，确保默认译文与段落对照视图下均可见直达模型设置入口 */}
+                {!isEditingTranslation && !isTranslating && error && isTranslationModelConfigError(error) && onOpenModelSettings && (
+                    <div
+                        data-testid="translation-model-config-banner"
+                        role="alert"
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-destructive/10 border-b border-destructive/20 text-xs text-destructive shrink-0"
+                    >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                            <WarningCircle size={14} className="shrink-0" aria-hidden="true" />
+                            <span className="truncate">{error}</span>
+                        </div>
+                        <DsButton
+                            variant="default"
+                            size="sm"
+                            data-testid="translation-open-model-settings"
+                            onClick={onOpenModelSettings}
+                            className="gap-1.5 shrink-0 text-xs text-primary border border-primary/35 bg-primary/10 hover:bg-primary/15"
+                        >
+                            <SlidersHorizontal size={12} aria-hidden="true" />
+                            {t('translation:actions.open_model_settings')}
+                        </DsButton>
+                    </div>
+                )}
                 {isEditingTranslation ? (
                     <div className="flex-1 min-h-0 flex flex-col p-4 ui-rise-in">
                         <Textarea
@@ -528,20 +574,22 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                 </div>
                             </div>
                         )}
-                        {/* 流式翻译实时状态胶囊 */}
+                        {/* 流式翻译实时状态条（独立流内占位，避免覆盖首行译文） */}
                         {isTranslating && (
-                            <div
-                                data-testid="translation-streaming-pill"
-                                role="status"
-                                aria-live="polite"
-                                className="pointer-events-none absolute top-3 left-4 z-10 inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-card px-2.5 py-1 text-2xs font-medium text-primary shadow-xs"
-                            >
-                                <CircleNotch size={12} className="animate-spin motion-reduce:animate-none shrink-0" aria-hidden="true" />
-                                <span className="tabular-nums">
-                                    {targetCharCount === 0
-                                        ? t('translation:target_section.streaming_preparing')
-                                        : t('translation:target_section.streaming_live', { count: targetCharCount })}
-                                </span>
+                            <div className="shrink-0 px-3 py-1.5 border-b border-primary/15 bg-primary/5">
+                                <div
+                                    data-testid="translation-streaming-pill"
+                                    role="status"
+                                    aria-live="polite"
+                                    className="inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-card px-2.5 py-0.5 text-2xs font-medium text-primary"
+                                >
+                                    <CircleNotch size={12} className="animate-spin motion-reduce:animate-none shrink-0" aria-hidden="true" />
+                                    <span className="tabular-nums">
+                                        {targetCharCount === 0
+                                            ? t('translation:target_section.streaming_preparing')
+                                            : t('translation:target_section.streaming_live', { count: targetCharCount })}
+                                    </span>
+                                </div>
                             </div>
                         )}
 

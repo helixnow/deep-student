@@ -27,6 +27,7 @@ import type { PipelineHistoryStore } from './history-port.ts';
 import { PipelinePersistence } from './incremental-persistence.ts';
 import { PipelineFinalPersistence } from './final-persistence.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
+import type { MicrocompactAnchor } from './microcompact.ts';
 import type { ContextCompilationPorts } from './context-compiler.ts';
 import { bindContextCompilationPorts } from './context-compiler-owner.ts';
 import { prepareDeepseekDocuments } from './deepseek-documents.ts';
@@ -73,6 +74,24 @@ export const REQUIRED_OWNER_METHODS = [
   'markAvailableSkillsSnapshotStaleWithConn', 'loadSessionState', 'getToolFacePrefix', 'advanceToolFacePrefix',
 ] as const satisfies readonly (keyof ExecutionOwnerStore)[];
 
+function normalizeOwnerMicrocompactAnchor(raw: unknown): MicrocompactAnchor | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const turns = typeof obj.eligible_user_turns === 'number'
+    ? obj.eligible_user_turns
+    : typeof obj.eligibleUserTurns === 'number'
+      ? obj.eligibleUserTurns
+      : null;
+  if (turns === null || !Number.isInteger(turns) || turns < 0) return null;
+  return { lineage: typeof obj.lineage === 'string' ? obj.lineage : null, eligible_user_turns: turns };
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return value !== null
+    && (typeof value === 'object' || typeof value === 'function')
+    && typeof (value as PromiseLike<unknown>).then === 'function';
+}
+
 /** Duck-typed against the injected L04 service; methods stay bound to the owner instance. */
 export function resolveExecutionOwnerStore(owner: object): ExecutionOwnerStore {
   const record = owner as Record<string, unknown>;
@@ -82,6 +101,24 @@ export function resolveExecutionOwnerStore(owner: object): ExecutionOwnerStore {
   }
   const bound: Record<string, unknown> = {};
   for (const name of REQUIRED_OWNER_METHODS) bound[name] = (record[name] as (...args: unknown[]) => unknown).bind(owner);
+  if (typeof record.getMicrocompactAnchor === 'function') {
+    const getAnchor = (record.getMicrocompactAnchor as (sessionId: string) => unknown).bind(owner);
+    bound.getMicrocompactAnchor = (sessionId: string): Promise<MicrocompactAnchor | null> | MicrocompactAnchor | null => {
+      const raw = getAnchor(sessionId);
+      if (isThenable(raw)) {
+        return Promise.resolve(raw).then(normalizeOwnerMicrocompactAnchor);
+      }
+      return normalizeOwnerMicrocompactAnchor(raw);
+    };
+  }
+  if (typeof record.setMicrocompactAnchor === 'function') {
+    const setAnchor = (record.setMicrocompactAnchor as (
+      sessionId: string,
+      anchor: { lineage: string | null; eligibleUserTurns: number },
+    ) => Promise<void> | void).bind(owner);
+    bound.setMicrocompactAnchor = (sessionId: string, anchor: MicrocompactAnchor): Promise<void> | void =>
+      setAnchor(sessionId, { lineage: anchor.lineage, eligibleUserTurns: anchor.eligible_user_turns });
+  }
   return bound as unknown as ExecutionOwnerStore;
 }
 
@@ -139,6 +176,7 @@ export function loadEffectiveSessionSkillState(store: Pick<ExecutionOwnerStore, 
 /** helpers.rs:1034/1276 — process-lifetime memory baseline plus owner persistence. */
 export class SessionToolFaceBaselines implements ToolFaceBaselineStore {
   private readonly orders = new Map<string, ToolFacePrefixSnapshot>();
+  private readonly schemas = new Map<string, { digest: string | null; schemas: unknown[] }>();
   private readonly owner: () => Pick<ExecutionOwnerStore, 'getToolFacePrefix' | 'advanceToolFacePrefix'>;
   private readonly log: Pick<Context['logger'], 'warn'> & Partial<Pick<Context['logger'], 'info'>>;
   constructor(owner: () => Pick<ExecutionOwnerStore, 'getToolFacePrefix' | 'advanceToolFacePrefix'>,
@@ -160,6 +198,26 @@ export class SessionToolFaceBaselines implements ToolFaceBaselineStore {
     try { this.owner().advanceToolFacePrefix(sessionId, structuredClone(entry)); }
     catch (error) {
       this.log.warn(`[ChatV2::pipeline] Failed to persist frozen tool schema order (in-memory baseline still active): session_id=${sessionId}, error=${errorMessage(error)}`);
+    }
+  }
+  loadSchemas(sessionId: string): unknown[] {
+    const existing = this.schemas.get(sessionId);
+    return existing === undefined ? [] : structuredClone(existing.schemas);
+  }
+  storeSchemas(sessionId: string, schemas: readonly unknown[], digest?: string | null): void {
+    if (schemas.length === 0) return;
+    const existing = this.schemas.get(sessionId);
+    if (existing !== undefined && digest != null && existing.digest === digest) {
+      this.schemas.delete(sessionId);
+      this.schemas.set(sessionId, existing);
+      return;
+    }
+    this.schemas.delete(sessionId);
+    this.schemas.set(sessionId, { digest: digest ?? null, schemas: structuredClone([...schemas]) });
+    while (this.schemas.size > 256) {
+      const oldest = this.schemas.keys().next().value;
+      if (oldest === undefined) break;
+      this.schemas.delete(oldest);
     }
   }
   /** helpers.rs:1110 converge_session_tool_face_prefix — the only generation bump point. */
@@ -187,7 +245,7 @@ export class SessionToolFaceBaselines implements ToolFaceBaselineStore {
     }
     return baseline;
   }
-  clear(): void { this.orders.clear(); }
+  clear(): void { this.orders.clear(); this.schemas.clear(); }
 }
 
 /** Optional owner capabilities: logged once per process when an owner has not published them. */
@@ -206,6 +264,7 @@ export interface ExecutionCompositionInput {
   ctx: Context;
   owner: ExecutionOwnerStore;
   toolFace: ToolFaceBaselineStore;
+  microcompactAnchors?: Map<string, MicrocompactAnchor>;
   missing: MissingCapabilityLog;
   resolveCanonicalImages(parts: readonly CanonicalContentPart[]): Promise<(ResolvedCanonicalImage | null)[]>;
   resolveSnapshot: ConstructorParameters<typeof PipelineHistoryLoader>[1]['resolveSnapshot'];
@@ -338,6 +397,7 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
       }
 
       let processed = 0;
+      let storedWrites = 0;
       for (let i = 0; i < MEMORY_FLUSH_DRAIN_BATCH_SIZE; i += 1) {
         const pending = claimNextPendingMemoryFlushWithConn(chatDbHandle, sessionId, workerId, Date.now());
         if (pending === null) break;
@@ -356,7 +416,7 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
             );
           }
 
-          await memory.applyFlushExtraction(extraction, {
+          const applied = await memory.applyFlushExtraction(extraction, {
             segmentId: pending.segmentId,
             sessionId: pending.sessionId,
             factsCompleted: pending.factsCompleted,
@@ -372,6 +432,9 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
               );
             },
           });
+          if (applied?.report != null) {
+            storedWrites += (applied.report.facts_stored ?? 0) + (applied.report.activities_stored ?? 0);
+          }
 
           completeMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, Date.now());
           try { memory.cleanupFlushReceipts(pending.segmentId); } catch { /* non-fatal */ }
@@ -383,7 +446,7 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
           break;
         }
       }
-      if (processed > 0) {
+      if (storedWrites > 0) {
         void memory.spawnPostWriteMaintenance().catch(() => undefined);
       }
       return processed >= MEMORY_FLUSH_DRAIN_BATCH_SIZE;
@@ -485,6 +548,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
       return docs.extractTextFromBase64(name, base64);
     },
     logger: log,
+    microcompactAnchors: input.microcompactAnchors,
   });
   // context_compiler.rs:721–859 owner calls: L02 llmRawPrompt (auxiliary MM) + llmOcrPages (dedicated OCR).
   const raw = ctx.get('llmRawPrompt'), ocrPages = ctx.get('llmOcrPages'), paths = ctx.get('paths');
@@ -688,6 +752,7 @@ export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execut
     connection: () => ctx.chatSession.database.getConnSafe(),
     windowEmitter: execution.windowEmitter, streamSinkFor: execution.streamSinkFor,
     rendererCapabilities: execution.prompt.rendererCapabilities,
+    prompt: execution.prompt,
     loadEffectiveSkillState: execution.loadEffectiveSkillState,
     compactForRequest,
     buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget,

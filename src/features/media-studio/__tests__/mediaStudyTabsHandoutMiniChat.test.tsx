@@ -250,8 +250,8 @@ describe('MediaStudyTabs — HandoutReaderView & ContextualMiniChat integration'
     const ctx = createMockContext({ getCurrentTime: () => 110 });
     render(<MediaAskTab ctx={ctx} meta={{ name: '线性代数第3讲.mp4', mimeType: 'video/mp4' }} />);
 
-    // 点击伴读小窗内的预设指令「解释当前段落」
-    fireEvent.click(screen.getByText('解释当前段落'));
+    // 点击伴读小窗内的预设指令「解释当前片段」
+    fireEvent.click(screen.getByText('解释当前片段'));
 
     // 点击「迁入主会话」
     fireEvent.click(screen.getByTestId('promote-to-main-chat-btn'));
@@ -370,7 +370,7 @@ describe('MediaStudyTabs — HandoutReaderView & ContextualMiniChat integration'
       <MediaAskTab ctx={ctx} meta={{ name: '线性代数第3讲.mp4', mimeType: 'video/mp4' }} />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '解释当前段落' }));
+    fireEvent.click(screen.getByRole('button', { name: '解释当前片段' }));
     const notice = await screen.findByTestId('media-qa-unconfigured-notice');
     expect(notice.textContent).toContain('未配置 AI 模型，已为您定位相关字幕片段');
     expect(notice.textContent).not.toContain('迁入主会话');

@@ -68,6 +68,30 @@ export interface EmbeddingDimensionProbeResult {
   dimension: number;
 }
 
+export type GatewayProbeProtocol =
+  | 'openai_chat_completions'
+  | 'openai_responses'
+  | 'anthropic_messages';
+
+export interface GatewayProtocolProbeItem {
+  protocol: GatewayProbeProtocol;
+  url: string;
+  supported: boolean;
+  httpStatus?: number;
+  reason: 'supported' | 'not_supported' | 'auth_required' | 'timeout' | 'network_error';
+}
+
+export interface GatewayProtocolProbeResult {
+  baseUrl: string;
+  supportedProtocols: GatewayProbeProtocol[];
+  recommendedProtocol: GatewayProbeProtocol;
+  protocols: Record<GatewayProbeProtocol, GatewayProtocolProbeItem>;
+  supportsOpenAIChatCompletions: boolean;
+  supportsOpenAIResponses: boolean;
+  supportsAnthropicMessages: boolean;
+  latencyMs: number;
+}
+
 export interface ByokEndpointProbeResult {
   resolvedPreset: ByokProviderPreset;
   resolvedBaseUrl: string;
@@ -76,6 +100,7 @@ export interface ByokEndpointProbeResult {
   rerankCandidates: ProbedModelDescriptor[];
   embeddingResult: EmbeddingDimensionProbeResult | null;
   chatOnlyReason?: 'no_embedding_endpoint' | 'provider_chat_only';
+  gatewayProtocolProbe?: GatewayProtocolProbeResult;
   latencyMs: number;
 }
 

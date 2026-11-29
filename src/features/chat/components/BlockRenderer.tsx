@@ -281,7 +281,7 @@ const BlockRendererInner: React.FC<BlockRendererProps> = ({
   const Component = plugin?.component ?? GenericBlock;
 
   return (
-    <div className={cn('block-renderer', className)}>
+    <div className={cn('block-renderer min-w-0 max-w-full', className)}>
       <BlockErrorBoundary block={block}>
         <Component block={block} isStreaming={isStreaming} />
       </BlockErrorBoundary>
@@ -348,7 +348,7 @@ const BlockRendererWithStoreInner: React.FC<BlockRendererWithStoreProps> = ({
   const Component = plugin?.component ?? GenericBlock;
 
   return (
-    <div className={cn('block-renderer', className)}>
+    <div className={cn('block-renderer min-w-0 max-w-full', className)}>
       <BlockErrorBoundary block={block}>
         {/* 🔧 P1-24: 传递 store 用于块级操作（如 MCP 工具重试） */}
         <Component block={block} isStreaming={isStreaming} store={store} />

@@ -87,6 +87,7 @@ function setupNotesVfsSchema(dir: string) {
       record_id TEXT NOT NULL,
       side TEXT NOT NULL,
       data_json TEXT NOT NULL,
+      data_hash TEXT NOT NULL DEFAULT '',
       winning_device_id TEXT,
       losing_device_id TEXT,
       detected_at TEXT NOT NULL DEFAULT (datetime('now')),

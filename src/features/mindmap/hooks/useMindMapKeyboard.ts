@@ -79,6 +79,20 @@ const ESCAPE_OVERLAY_TARGET_SELECTOR =
 const ESCAPE_OPEN_OVERLAY_SELECTOR =
   '[role="menu"][data-state="open"], .mm-settings-popover, [data-testid="mm-context-menu"], [data-testid="mm-image-lightbox"], [role="dialog"][aria-modal="true"]';
 
+const GLOBAL_BLOCKING_OVERLAY_SELECTOR =
+  '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"]';
+
+function isBlockedByGlobalOverlay(target: HTMLElement | null): boolean {
+  if (target?.closest?.(GLOBAL_BLOCKING_OVERLAY_SELECTOR)) {
+    return true;
+  }
+  const doc = typeof window !== 'undefined' ? window.document : null;
+  if (doc?.querySelector(GLOBAL_BLOCKING_OVERLAY_SELECTOR)) {
+    return true;
+  }
+  return false;
+}
+
 function isEscapeBlockedByOverlay(target: HTMLElement | null): boolean {
   if (target?.closest?.(ESCAPE_OVERLAY_TARGET_SELECTOR)) {
     return true;
@@ -156,11 +170,20 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.defaultPrevented) return;
-    const target = e.target as HTMLElement;
-    const tagName = target.tagName;
+    const target = e.target as HTMLElement | null;
+    const tagName = target?.tagName ?? '';
     const isMod = e.metaKey || e.ctrlKey;
     const lowerKey = e.key.toLowerCase();
-    const isTextInputContext = tagName === 'INPUT' || tagName === 'TEXTAREA' || target.isContentEditable;
+    // Cmd/Ctrl+K 始终留给全局命令面板/应用搜索，导图画布绝不消费或产生副作用
+    if (isMod && !e.altKey && !e.shiftKey && (lowerKey === 'k' || e.code === 'KeyK')) {
+      return;
+    }
+    // 全局命令面板 / AppsPanel / 模态框打开期间屏蔽全部画布键盘操作（含 Delete/Backspace/Ctrl+A）
+    if (isBlockedByGlobalOverlay(target)) {
+      return;
+    }
+    const isTextInputContext =
+      tagName === 'INPUT' || tagName === 'TEXTAREA' || Boolean(target?.isContentEditable);
 
     // 中文等 IME 组字键：在「选中节点 + 非编辑态 + 非输入控件 + 非背诵」时放行进入编辑，
     // 让 NodeContent 的 textarea 立即挂载聚焦承接后续组字；其它场景严格忽略，避免误触发快捷键。

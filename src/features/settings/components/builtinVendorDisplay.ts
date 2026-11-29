@@ -53,8 +53,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['Zhipu AI', '智谱AI', '智谱', 'Zhipu'],
     notesKey: 'settings:vendor_panel.builtin_notes.zhipu',
     englishNotes:
-      'Zhipu AI Open Platform. Available models: glm-5.2 (current flagship, 1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).',
+      'Zhipu AI Open Platform. Available models: glm-5.4, glm-5.3, glm-5.3-flash, glm-5.2 (1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).',
     knownDefaultNotes: [
+      'Zhipu AI Open Platform. Available models: glm-5.4, glm-5.3, glm-5.3-flash, glm-5.2 (1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).',
       'Zhipu AI Open Platform. Available models: glm-5.2 (current flagship, 1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).',
       '智谱AI 开放平台。可用模型: glm-5.2(当前旗舰, 1M 上下文, 支持 reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash(免费)',
     ],
@@ -65,8 +66,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['ByteDance Doubao', '字节豆包', '豆包', 'Doubao'],
     notesKey: 'settings:vendor_panel.builtin_notes.doubao',
     englishNotes:
-      'Volcengine Ark LLM Platform. Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.',
+      'Volcengine Ark LLM Platform (Responses API default for Seed 1.6+/2.x). Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.',
     knownDefaultNotes: [
+      'Volcengine Ark LLM Platform (Responses API default for Seed 1.6+/2.x). Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.',
       'Volcengine Ark LLM Platform. Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.',
       '火山方舟大模型平台。推荐模型: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 旗舰, 256K 上下文), doubao-seed-evolving (滚动更新 ID), Seed 2.0 全系, Seed 1.8 (doubao-seed-1-8-251228)。可直接用模型名或 ep-* 接入点调用。',
     ],
@@ -77,8 +79,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['MiniMax'],
     notesKey: 'settings:vendor_panel.builtin_notes.minimax',
     englishNotes:
-      'MiniMax API. Available models: MiniMax-M3 (latest flagship, 1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.',
+      'MiniMax API (Anthropic Messages default on official endpoints; Chat Completions and Responses also supported on /v1). Available models: MiniMax-M3.1-Flash, MiniMax-M3 (1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.',
     knownDefaultNotes: [
+      'MiniMax API (Anthropic Messages default on official endpoints; Chat Completions and Responses also supported on /v1). Available models: MiniMax-M3.1-Flash, MiniMax-M3 (1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.',
       'MiniMax API. Available models: MiniMax-M3 (latest flagship, 1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.',
       'MiniMax API。可用模型: MiniMax-M3(最新旗舰, 1M 上下文/多模态), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1',
     ],
@@ -89,8 +92,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['Moonshot AI', '月之暗面', 'Moonshot'],
     notesKey: 'settings:vendor_panel.builtin_notes.moonshot',
     englishNotes:
-      'Kimi API. Available models: kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), kimi-k2.5 (multimodal), moonshot-v1 series. kimi-k2 series and kimi-k2-thinking retired on 2026-05-25; kimi-latest retired on 2026-01-28. Note: K3 does not accept K2.x thinking objects; K2.5/K2.6 sampling parameters are locked.',
+      'Kimi API. Available models: kimi-k3.1-pro (current flagship / 1M / multimodal), kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), moonshot-v1 series. kimi-k2 series and kimi-k2.5 retired. Note: K3 does not accept K2.x thinking objects; K2.6 sampling parameters are locked.',
     knownDefaultNotes: [
+      'Kimi API. Available models: kimi-k3.1-pro (current flagship / 1M / multimodal), kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), moonshot-v1 series. kimi-k2 series and kimi-k2.5 retired. Note: K3 does not accept K2.x thinking objects; K2.6 sampling parameters are locked.',
       'Kimi API. Available models: kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), kimi-k2.5 (multimodal), moonshot-v1 series. kimi-k2 series and kimi-k2-thinking retired on 2026-05-25; kimi-latest retired on 2026-01-28. Note: K3 does not accept K2.x thinking objects; K2.5/K2.6 sampling parameters are locked.',
       'Kimi API。可用模型: kimi-k3(1M/多模态/强制最高推理), kimi-k2.6(多模态), kimi-k2.7-code(编程/强制思考), kimi-k2.5(多模态), moonshot-v1 系列。kimi-k2 全系与 kimi-k2-thinking 已于 2026-05-25 停服、kimi-latest 已于 2026-01-28 停服。注意: K3 不接受 K2.x thinking 对象；K2.5/K2.6 采样参数锁定。',
     ],
@@ -154,8 +158,9 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['Xiaomi MiMo', '小米 MiMo'],
     notesKey: 'settings:vendor_panel.builtin_notes.mimo',
     englishNotes:
-      'Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.',
+      'Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.6-Pro, MiMo V2.6-Flash, MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions; Responses and Anthropic also supported); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.',
     knownDefaultNotes: [
+      'Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.6-Pro, MiMo V2.6-Flash, MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions; Responses and Anthropic also supported); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.',
       'Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.',
       'Xiaomi MiMo API。优先内置 MiMo V2.5-Pro 与 MiMo V2.5（1M context，OpenAI-compatible Chat Completions）；Token Plan 可将 Base URL 改为 token-plan-*.xiaomimimo.com/v1。支持 thinking: { type } 与 reasoning_content 回传。V2.5 TTS/ASR 属语音专项能力，当前不放入聊天模型默认列表。',
     ],
@@ -171,8 +176,10 @@ const BUILTIN_VENDOR_DISPLAY: Record<string, BuiltinVendorDisplaySpec> = {
     knownDefaultNames: ['Google Gemini', 'Gemini'],
     notesKey: 'settings:vendor_panel.builtin_notes.gemini',
     englishNotes:
-      'Google Gemini API (native mode). Recommended models: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite remain available until 2026-10-16. Custom sampling parameters are not recommended for 3.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features.',
+      'Google Gemini API (native mode). Recommended models: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite have been retired. Custom sampling parameters are not recommended for 3.x/4.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features.',
     knownDefaultNotes: [
+      'Google Gemini API (native mode). Recommended models: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite have been retired. Custom sampling parameters are not recommended for 3.x/4.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features.',
+      'Google Gemini API (原生模式)。推荐模型: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 已关停。3.x/4.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。',
       'Google Gemini API (native mode). Recommended models: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite remain available until 2026-10-16. Custom sampling parameters are not recommended for 3.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features.',
       'Google Gemini API (原生模式)。推荐模型: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 于 2026-10-16 关停前仍可用。3.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。',
     ],
@@ -312,6 +319,17 @@ const BUILTIN_MODEL_TAG_SPECS: ReadonlyArray<{
   { key: 'multimodal', zh: '多模态', en: 'Multimodal' },
   { key: 'latest_stable', zh: '最新稳定', en: 'Latest Stable' },
   { key: 'latest_lightweight', zh: '最新轻量', en: 'Latest Lightweight' },
+  { key: 'official', zh: '官方', en: 'Official' },
+  { key: 'flagship_reasoning', zh: '旗舰推理', en: 'Flagship Reasoning' },
+  { key: 'fast_multimodal', zh: '高速/多模态', en: 'Fast / Multimodal' },
+  { key: 'fast_reasoning', zh: '高速推理', en: 'Fast Reasoning' },
+  { key: 'current_flagship_1m_multimodal', zh: '当前旗舰/1M/多模态', en: 'Current Flagship / 1M / Multimodal' },
+  { key: 'deep_reasoning', zh: '深度推理', en: 'Deep Reasoning' },
+  { key: 'high_compute_reasoning', zh: '高算力推理', en: 'High-Compute Reasoning' },
+  { key: 'high_speed_multimodal', zh: '高速多模态', en: 'High-Speed Multimodal' },
+  { key: 'thinking_retired_2026_10', zh: '思考模型, 2026-10 关停', en: 'Thinking, Retired 2026-10' },
+  { key: 'fast_retired_2026_10', zh: '高速, 2026-10 关停', en: 'Fast, Retired 2026-10' },
+  { key: 'lightweight_retired_2026_10', zh: '轻量, 2026-10 关停', en: 'Lightweight, Retired 2026-10' },
 ];
 
 const MODEL_TAG_LOOKUP = new Map<string, (typeof BUILTIN_MODEL_TAG_SPECS)[number]>();

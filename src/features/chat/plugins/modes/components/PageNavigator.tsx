@@ -9,6 +9,7 @@ import React, { useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore, type StoreApi } from 'zustand';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/keyboard';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import {
@@ -88,6 +89,7 @@ export const PageNavigator: React.FC<PageNavigatorProps> = ({ store }) => {
   const handlePageJump = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (e.key === 'Enter') {
+        if (isImeComposing(e)) return;
         const pageNum = parseInt(inputPage, 10);
         if (!isNaN(pageNum) && totalPages > 0) {
           // 超界输入钳制到首/末页，而不是静默忽略（用户输入 999 期望跳到末页）

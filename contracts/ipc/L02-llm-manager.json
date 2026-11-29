@@ -1397,6 +1397,65 @@
         "$ref": "_shared.json#/$defs/AppError"
       },
       "frontend": "app"
+    },
+    {
+      "name": "probe_gateway_protocols",
+      "lane": "L02-llm-manager",
+      "source": "host/plugins/llm/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "baseUrl",
+          "schema": { "type": "string" },
+          "optional": false
+        },
+        {
+          "key": "apiKey",
+          "schema": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ],
+            "x-option": "omit"
+          },
+          "optional": true
+        },
+        {
+          "key": "vendorId",
+          "schema": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ],
+            "x-option": "omit"
+          },
+          "optional": true
+        },
+        {
+          "key": "timeoutMs",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "x-int": "u32",
+                "minimum": 0,
+                "maximum": 4294967295
+              },
+              { "type": "null" }
+            ],
+            "x-option": "omit"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/GatewayProtocolProbeResult"
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
     }
   ],
   "events": [
@@ -2938,6 +2997,17 @@
             }
           ],
           "x-option": "null"
+        },
+        "enablePromptCacheKey": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         }
       },
       "required": [
@@ -3381,6 +3451,17 @@
             }
           ],
           "x-option": "null"
+        },
+        "enablePromptCacheKey": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         }
       },
       "required": [
@@ -5704,6 +5785,17 @@
             }
           ],
           "x-option": "null"
+        },
+        "enablePromptCacheKey": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         }
       },
       "required": [
@@ -5875,6 +5967,17 @@
             }
           ],
           "x-option": "null"
+        },
+        "enablePromptCacheKey": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
         }
       },
       "required": [
@@ -6113,6 +6216,64 @@
         "assignedSlotCount",
         "warnings",
         "vendorIds"
+      ],
+      "additionalProperties": false
+    },
+    "GatewayProtocolProbeOutcome": {
+      "type": "object",
+      "properties": {
+        "supported": { "type": "boolean" },
+        "status": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "u16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            { "type": "null" }
+          ],
+          "x-option": "null"
+        },
+        "reason": { "type": "string" }
+      },
+      "required": ["supported", "status", "reason"],
+      "additionalProperties": false
+    },
+    "GatewayProtocolProbeProtocols": {
+      "type": "object",
+      "properties": {
+        "openai_chat_completions": { "$ref": "#/$defs/GatewayProtocolProbeOutcome" },
+        "openai_responses": { "$ref": "#/$defs/GatewayProtocolProbeOutcome" },
+        "anthropic_messages": { "$ref": "#/$defs/GatewayProtocolProbeOutcome" }
+      },
+      "required": [
+        "openai_chat_completions",
+        "openai_responses",
+        "anthropic_messages"
+      ],
+      "additionalProperties": false
+    },
+    "GatewayProtocolProbeResult": {
+      "type": "object",
+      "properties": {
+        "baseUrl": { "type": "string" },
+        "supportedProtocols": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "recommendedProtocol": { "type": "string" },
+        "supportsOpenAIResponses": { "type": "boolean" },
+        "supportsAnthropicMessages": { "type": "boolean" },
+        "protocols": { "$ref": "#/$defs/GatewayProtocolProbeProtocols" }
+      },
+      "required": [
+        "baseUrl",
+        "supportedProtocols",
+        "recommendedProtocol",
+        "supportsOpenAIResponses",
+        "supportsAnthropicMessages",
+        "protocols"
       ],
       "additionalProperties": false
     }

@@ -15,12 +15,32 @@ import { invoke } from '@tauri-apps/api/core';
 import { nanoid } from 'nanoid';
 
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import i18n from '@/i18n';
 import { useQbankGenerationStore } from '@/stores/qbankGenerationStore';
+import { getErrorMessage } from '@/utils/errorUtils';
 import type {
   GeneratedQuestionDraft,
   QbankGenerationRequestPayload,
   QbankGenerationTask,
 } from '@/types/qbankGeneration';
+
+const UNCONFIGURED_MODEL_ERROR_RE =
+  /(?:未|尚未)配置.*(?:模型|api|key|密钥)|(?:模型|api\s*key|api|key|密钥).*(?:未|尚未)(?:配置|设置)|未检测到可用.*(?:模型|api|key|密钥)|没有可用.*(?:模型|api|key|密钥)|找不到.*(?:模型|api|key|密钥)|(?:模型|api\s*key).*(?:不可用|已禁用)|(?:请先|先在|请前往).*(?:(?:配置|设置|添加).*(?:模型|api|key|密钥)|(?:模型|api|key|密钥).*(?:配置|设置))|no\s+(?:[\w-]+\s+){0,5}(?:model|api\s*key|provider|config)|(?:model|api\s*key|provider)\s*(?:is\s*)?(?:not\s+(?:set|configured|found|available)|missing|required|disabled)|missing\s+api\s*key|model[_\s-]*not[_\s-]*configured|no_active_model|config_not_found/i;
+
+export function isUnconfiguredModelError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return UNCONFIGURED_MODEL_ERROR_RE.test(message);
+}
+
+export function formatQbankGenerationError(error: unknown): string {
+  const rawMessage = getErrorMessage(error);
+  if (isUnconfiguredModelError(rawMessage)) {
+    return i18n.t('exam_sheet:aiGeneration.modelNotConfigured', {
+      defaultValue: '未检测到可用的 AI 模型或 API Key，请先在「设置 → API 与模型」中完成配置后再试。',
+    });
+  }
+  return rawMessage;
+}
 
 // 类型从共享定义处再导出，保持既有 import 路径兼容
 export type {
@@ -128,7 +148,7 @@ export function useQbankAiGeneration(
         }
       })
       .catch((error) => {
-        debugLog.warn('[useQbankAiGeneration] 恢复任务列表失败:', error);
+        debugLog.warn('[useQbankAiGeneration] 恢复任务列表失败:', getErrorMessage(error));
       });
     return () => {
       cancelled = true;
@@ -153,10 +173,10 @@ export function useQbankAiGeneration(
         debugLog.info('[useQbankAiGeneration] 出题任务已提交:', view.id);
         return view;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = formatQbankGenerationError(error);
         setSubmitError(message);
-        debugLog.error('[useQbankAiGeneration] 提交出题任务失败:', error);
-        throw error instanceof Error ? error : new Error(message);
+        debugLog.error('[useQbankAiGeneration] 提交出题任务失败:', getErrorMessage(error));
+        throw new Error(message);
       } finally {
         setSubmitting(false);
       }
@@ -173,7 +193,7 @@ export function useQbankAiGeneration(
       );
       if (view) upsertTask(view);
     } catch (error) {
-      debugLog.warn('[useQbankAiGeneration] 取消失题任务失败:', error);
+      debugLog.warn('[useQbankAiGeneration] 取消出题任务失败:', getErrorMessage(error));
     }
   }, [taskId, upsertTask]);
 

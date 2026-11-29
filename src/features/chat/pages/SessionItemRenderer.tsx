@@ -419,7 +419,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
         onTogglePin={() => { void togglePinSession(session.id, !pinned, session.metadata); }}
         onRequestDelete={() => requestDeleteConfirmation(session.id)}
       >
-      <AppMenu mode="context" className="flex w-full">
+      <AppMenu mode="context" className="flex w-full min-w-0">
         <AppMenuTrigger asChild>
           <div
             ref={drag?.setNodeRef}
@@ -561,15 +561,15 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
                     <span aria-hidden="true">·</span>
                   </>
                 )}
-                <span className="shrink-0 tabular-nums">{formatTime(session.updatedAt)}</span>
+                <span className="shrink-0 whitespace-nowrap tabular-nums">{formatTime(session.updatedAt)}</span>
               </div>
             </div>
           ) : (
             <div className={cn(
-              'min-w-0 flex-1 text-[16px] font-normal leading-5 transition-colors',
+              'min-w-0 flex-1 truncate text-[16px] font-normal leading-5 transition-colors',
               currentSessionId === session.id
-                ? 'line-clamp-1 break-words text-foreground'
-                : 'truncate text-foreground/88'
+                ? 'text-foreground'
+                : 'text-foreground/88'
             )}>
                 {sessionTitle}
             </div>
@@ -586,7 +586,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
           ) : hasBlockingInteraction ? (
             <span
               data-testid="mobile-sidebar-blocking-indicator"
-              className="inline-flex min-h-5 items-center rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
+              className="inline-flex min-h-5 shrink-0 items-center whitespace-nowrap rounded-full border border-foreground/15 bg-foreground/[0.06] px-1.5 text-2xs font-medium leading-none text-foreground/80"
             >
               {t('tool_limit.continue')}
             </span>
@@ -595,7 +595,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               <span className="h-2 w-2 rounded-full bg-[hsl(var(--ring))]" />
             </span>
           ) : !pinned && (
-            <span className="text-ui tabular-nums text-muted-foreground/80">
+            <span className="shrink-0 whitespace-nowrap text-ui tabular-nums text-muted-foreground/80">
               {formatTime(session.updatedAt)}
             </span>
           )}

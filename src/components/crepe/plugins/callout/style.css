@@ -319,6 +319,28 @@
   color: hsl(var(--primary));
 }
 
+/* important — emphasized primary accent (GFM Important) */
+.crepe-callout--important {
+  background: hsl(var(--primary) / 10%);
+  color: hsl(var(--foreground));
+}
+
+.crepe-callout--important .crepe-callout__icon,
+.crepe-callout--important .crepe-callout__title {
+  color: hsl(var(--primary));
+}
+
+/* caution — destructive / danger accent (GFM Caution) */
+.crepe-callout--caution {
+  background: hsl(var(--danger, var(--destructive)) / 8.5%);
+  color: hsl(var(--foreground));
+}
+
+.crepe-callout--caution .crepe-callout__icon,
+.crepe-callout--caution .crepe-callout__title {
+  color: hsl(var(--danger, var(--destructive)));
+}
+
 /* 暗色：底 tint 加深至 /0.15，避免 /0.08–0.1 在深色底上不可辨 */
 :is(.dark, [data-theme='dark']) .crepe-callout--note {
   background: hsl(var(--info) / 0.15);
@@ -338,6 +360,14 @@
 
 :is(.dark, [data-theme='dark']) .crepe-callout--info {
   background: hsl(var(--primary) / 0.15);
+}
+
+:is(.dark, [data-theme='dark']) .crepe-callout--important {
+  background: hsl(var(--primary) / 18%);
+}
+
+:is(.dark, [data-theme='dark']) .crepe-callout--caution {
+  background: hsl(var(--danger, var(--destructive)) / 15%);
 }
 
 :is(.dark, [data-theme='dark']) .crepe-callout:hover {
@@ -456,6 +486,16 @@
   background: hsl(var(--primary) / 0.12);
 }
 
+.crepe-callout__picker-icon--important {
+  color: hsl(var(--primary));
+  background: hsl(var(--primary) / 14%);
+}
+
+.crepe-callout__picker-icon--caution {
+  color: hsl(var(--danger, var(--destructive)));
+  background: hsl(var(--danger, var(--destructive)) / 14%);
+}
+
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--note {
   background: hsl(var(--info) / 0.2);
 }
@@ -474,6 +514,14 @@
 
 :is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--info {
   background: hsl(var(--primary) / 0.2);
+}
+
+:is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--important {
+  background: hsl(var(--primary) / 22%);
+}
+
+:is(.dark, [data-theme='dark']) .crepe-callout__picker-icon--caution {
+  background: hsl(var(--danger, var(--destructive)) / 20%);
 }
 
 .crepe-callout__picker-label {

@@ -184,6 +184,8 @@
       "note": "来自笔记",
       "resource": "来自资料",
       "task": "来自制卡任务",
+      "manual": "手动创建",
+      "csv": "CSV 导入",
       "apkg": "APKG 导入"
     },
     "viewSource": "查看来源",

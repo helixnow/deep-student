@@ -128,6 +128,7 @@ describe('adapters/minimax.rs', () => {
       model: 'MiniMax-M3',
       modelAdapter: 'minimax',
       providerType: 'minimax',
+      apiProtocol: 'openai_chat_completions',
       reasoningSplit: true,
     });
     const body: Body = { model: config.model, messages: [], stream: true };
@@ -146,5 +147,49 @@ describe('adapters/minimax.rs', () => {
     expect(parseMiniMaxVersion('MiniMax-M3.555')).toStrictEqual([3, 0]);
     expect(parseMiniMaxVersion('MiniMax-M2-1234-highspeed')).toStrictEqual([2, 0]);
     expect(parseMiniMaxVersion('MiniMax-M3.55')).toStrictEqual([3, 55]);
+  });
+
+  it('test_reasoning_split_omitted_on_anthropic_and_responses', () => {
+    for (const protocol of ['anthropic_messages', 'openai_responses'] as const) {
+      const config = createTestConfig({
+        model: 'MiniMax-M3',
+        providerType: 'minimax',
+        apiProtocol: protocol,
+        supportsOpenaiResponses: true,
+        reasoningSplit: true,
+      });
+      const body: Body = { reasoning_split: true };
+      adapter.applyReasoningConfig(body, config, true);
+      adapter.applyCommonParams(body, config);
+      expect(body.reasoning_split, protocol).toBeUndefined();
+    }
+  });
+
+  it('test_m3_and_m31_flash_effort_mapping_across_protocols', () => {
+    const anthropicBody: Body = {};
+    adapter.applyReasoningConfig(anthropicBody, createTestConfig({
+      model: 'MiniMax-M3', providerType: 'minimax', apiProtocol: 'anthropic_messages',
+      reasoningEffort: 'xhigh',
+    }), true);
+    expect(anthropicBody.thinking).toStrictEqual({ type: 'adaptive' });
+    expect(anthropicBody.effort).toBe('xhigh');
+    expect(anthropicBody.reasoning_effort).toBeUndefined();
+
+    const chatBody: Body = {};
+    adapter.applyReasoningConfig(chatBody, createTestConfig({
+      model: 'MiniMax-M3.1-Flash', providerType: 'minimax', apiProtocol: 'openai_chat_completions',
+      reasoningEffort: 'high',
+    }), true);
+    expect(chatBody.thinking).toStrictEqual({ type: 'adaptive' });
+    expect(chatBody.reasoning_effort).toBe('high');
+    expect(chatBody.effort).toBeUndefined();
+
+    const alwaysThinkBody: Body = {};
+    adapter.applyReasoningConfig(alwaysThinkBody, createTestConfig({
+      model: 'MiniMax-M3.1-Flash', providerType: 'minimax', apiProtocol: 'anthropic_messages',
+      reasoningEffort: 'none',
+    }), false);
+    expect(alwaysThinkBody.thinking).toStrictEqual({ type: 'adaptive' });
+    expect(alwaysThinkBody.effort).toBe('low');
   });
 });

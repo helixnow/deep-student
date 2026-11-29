@@ -51,19 +51,65 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     expect(ctx.chatHistory).toHaveLength(450);
     expect(ctx.chatHistory.some(m => m.content.startsWith('current'))).toBe(false);
   });
-  it('unsummarized_history_keeps_old_tool_outputs_verbatim', async () => {
+  it('history_loader_applies_anchored_microcompact_without_mutating_prefix_between_turns', async () => {
     const { session, ctx, loader } = turn();
     const payload = 'important historical tool output '.repeat(100);
     for (let i = 0; i < 6; i++) {
-      put(session, `${session}_u${i}`, 'user', [content(`${session}_u${i}`, 'read file')]);
+      put(session, `${session}_u${i}`, 'user', [content(`${session}_u${i}`, `read file ${i}`)]);
       put(session, `${session}_a${i}`, 'assistant', [{ ...content(`${session}_a${i}`, ''),
         type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: 'file.txt' }, toolOutput: { content: payload } }]);
     }
+    // Initial load sets anchor at 6 - 3 = 3 eligible turns: oldest 3 compacted, latest 3 verbatim.
     await loader.loadChatHistory(ctx);
     const results = ctx.chatHistory.filter(m => m.role === 'tool');
     expect(results).toHaveLength(6);
-    expect(results.every(m => m.content.includes(payload))).toBe(true);
+    expect(results.slice(0, 3).every(m => m.content.includes('旧工具输出已省略'))).toBe(true);
+    expect(results.slice(3).every(m => m.content.includes(payload))).toBe(true);
     expect(host.ctx.chatPipeline.validateToolChain(ctx.chatHistory)).toBe(true);
+    const snapshotBeforeTurn7 = ctx.chatHistory.map(m => m.content);
+
+    // Adding turn 7 keeps the microcompact anchor frozen (turn 3 stays verbatim -> byte-identical prefix!).
+    put(session, `${session}_u6`, 'user', [content(`${session}_u6`, 'read file 6')]);
+    put(session, `${session}_a6`, 'assistant', [{ ...content(`${session}_a6`, ''),
+      type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: 'file.txt' }, toolOutput: { content: payload } }]);
+    const ctx7 = host.ctx.chatPipeline.createPipelineContext({ sessionId: session, content: 'next 7',
+      userMessageId: `${session}_cur_u7`, assistantMessageId: `${session}_cur_a7` });
+    await loader.loadChatHistory(ctx7);
+    expect(ctx7.chatHistory.slice(0, snapshotBeforeTurn7.length).map(m => m.content)).toEqual(snapshotBeforeTurn7);
+    const results7 = ctx7.chatHistory.filter(m => m.role === 'tool');
+    expect(results7).toHaveLength(7);
+    expect(results7[3]!.content).toContain(payload);
+  });
+  it('replay_restores_multimodal_part_structure_byte_identically_from_skeleton_sidecar', async () => {
+    const { session, ctx, loader } = turn();
+    const { encodeUserReplayLlmContent, MULTIMODAL_REPLAY_PREFIX } = await import('../src/replay-persistence.ts');
+    const liveCtx = host.ctx.chatPipeline.createPipelineContext({ sessionId: session, content: '看这两张图' });
+    liveCtx.compiledCurrentUserMessage = {
+      role: 'user',
+      content: '<user_query>\n看这两张图\n</user_query>\n\n<injected_context>\n图1说明\n</injected_context>',
+      multimodal_content: [
+        { type: 'text', text: '<user_query>\n看这两张图\n</user_query>' },
+        { type: 'text', text: '<injected_context>' },
+        { type: 'text', text: '图1说明' },
+        { type: 'image_url', mediaType: 'image/png', base64: 'AAA=' },
+        { type: 'text', text: '</injected_context>' },
+      ],
+    };
+    const encoded = encodeUserReplayLlmContent(liveCtx)!;
+    expect(encoded.startsWith(MULTIMODAL_REPLAY_PREFIX)).toBe(true);
+    expect(encoded).not.toContain('AAA=');
+
+    const userBlock = content(`${session}_mm_u`, '看这两张图');
+    put(session, userBlock.messageId, 'user', [userBlock], {
+      attachments: [
+        { id: 'img_1', name: 'a.png', type: 'image', mimeType: 'image/png', size: 3, status: 'ready', previewUrl: 'data:image/png;base64,AAA=' },
+      ],
+    });
+    replay.set(userBlock.id, data({ llmContent: encoded }));
+    await loader.loadChatHistory(ctx);
+    expect(ctx.chatHistory).toHaveLength(1);
+    expect(ctx.chatHistory[0]!.image_base64).toBeNull();
+    expect(ctx.chatHistory[0]!.multimodal_content).toEqual(liveCtx.compiledCurrentUserMessage.multimodal_content);
   });
   it('replay_uses_sidecar_columns_and_matches_live_bytes', async () => {
     const { session, ctx, loader } = turn();
@@ -162,6 +208,146 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     expect(ctx.chatHistory[2]).toMatchObject({ role: 'assistant', content: '收到，先处理 A' });
   });
 
+  it('replay_aligns_anchored_workspace_injection_order_with_live_tool_loop_and_idle_tail', async () => {
+    const { session, ctx, loader } = turn();
+    put(session, `${session}_u`, 'user', [content(`${session}_u`, '执行任务')]);
+    const aid = `${session}_a`;
+    put(session, aid, 'assistant', [
+      { ...content(aid, '', 0), id: 'blk_ws_tool_1', type: 'mcp_tool', toolName: 'builtin-echo',
+        toolInput: { step: 1 }, toolOutput: { ok: 1 } },
+      { ...content(aid, '[工作区消息]\nmid-loop after call_1', 1), type: 'workspace_injection',
+        toolOutput: { workspace_id: 'ws_live', message_count: 1, afterToolCallId: 'call_ws_1' } },
+      { ...content(aid, '', 2), id: 'blk_ws_tool_2', type: 'mcp_tool', toolName: 'builtin-echo',
+        toolInput: { step: 2 }, toolOutput: { ok: 2 } },
+      content(aid, '全部完成', 3),
+    ]);
+    replay.set('blk_ws_tool_1', data({ toolCallId: 'call_ws_1' }));
+    replay.set('blk_ws_tool_2', data({ toolCallId: 'call_ws_2' }));
+
+    await loader.loadChatHistory(ctx);
+    // Exact live Round 2+ order: user -> call_1 -> result_1 -> workspace_injection -> call_2 -> result_2 -> assistant
+    expect(ctx.chatHistory.map(m => [m.role, m.tool_call?.id ?? m.tool_result?.call_id ?? m.content])).toEqual([
+      ['user', '执行任务'],
+      ['assistant', 'call_ws_1'],
+      ['tool', 'call_ws_1'],
+      ['user', '[工作区消息]\nmid-loop after call_1'],
+      ['assistant', 'call_ws_2'],
+      ['tool', 'call_ws_2'],
+      ['assistant', '全部完成'],
+    ]);
+
+    // Idle injection persisted with afterToolCallId: null replays right after turn user (matching live continuation).
+    const idle = turn();
+    put(idle.session, `${idle.session}_u`, 'user', [content(`${idle.session}_u`, 'idle prompt')]);
+    put(idle.session, `${idle.session}_a`, 'assistant', [
+      { ...content(`${idle.session}_a`, '[工作区消息]\nidle update', 0), type: 'workspace_injection',
+        toolOutput: { workspace_id: 'ws_idle', message_count: 1, afterToolCallId: null } },
+      content(`${idle.session}_a`, 'idle reply', 1),
+    ]);
+    await idle.loader.loadChatHistory(idle.ctx);
+    expect(idle.ctx.chatHistory.map(m => [m.role, m.content])).toEqual([
+      ['user', 'idle prompt'],
+      ['user', '[工作区消息]\nidle update'],
+      ['assistant', 'idle reply'],
+    ]);
+  });
+
+  it('persists_microcompact_anchors_across_fresh_history_loader_instances_for_same_session', async () => {
+    const { session, ctx } = turn();
+    const payload = 'important historical tool output '.repeat(100);
+    for (let i = 0; i < 5; i++) {
+      put(session, `${session}_u${i}`, 'user', [content(`${session}_u${i}`, `turn ${i}`)]);
+      put(session, `${session}_a${i}`, 'assistant', [{ ...content(`${session}_a${i}`, ''),
+        type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: `f${i}.txt` }, toolOutput: { content: payload } }]);
+    }
+    // Turn 5 loader (fresh instance from PipelineService): 5 - 3 = 2 eligible turns compacted.
+    const loaderTurn5 = host.ctx.chatPipeline.createHistoryLoader(host.ctx.get('pendingHistoryStore') as PipelineHistoryStore);
+    await loaderTurn5.loadChatHistory(ctx);
+    const turn5Prefix = ctx.chatHistory.map(m => m.content);
+    const turn5Tools = ctx.chatHistory.filter(m => m.role === 'tool');
+    expect(turn5Tools.slice(0, 2).every(m => m.content.includes('旧工具输出已省略'))).toBe(true);
+    expect(turn5Tools.slice(2).every(m => m.content.includes(payload))).toBe(true);
+
+    // Turn 6 loader (brand-new instance from PipelineService): must share Turn 5's anchor -> byte-identical prefix!
+    put(session, `${session}_u5`, 'user', [content(`${session}_u5`, 'turn 5')]);
+    put(session, `${session}_a5`, 'assistant', [{ ...content(`${session}_a5`, ''),
+      type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: 'f5.txt' }, toolOutput: { content: payload } }]);
+    const ctx6 = host.ctx.chatPipeline.createPipelineContext({ sessionId: session, content: 'turn 6',
+      userMessageId: `${session}_cur_u6`, assistantMessageId: `${session}_cur_a6` });
+    const loaderTurn6 = host.ctx.chatPipeline.createHistoryLoader(host.ctx.get('pendingHistoryStore') as PipelineHistoryStore);
+    await loaderTurn6.loadChatHistory(ctx6);
+    expect(ctx6.chatHistory.slice(0, turn5Prefix.length).map(m => m.content)).toEqual(turn5Prefix);
+    expect(ctx6.chatHistory.filter(m => m.role === 'tool')[2]!.content).toContain(payload);
+  });
+
+  it('cold_restart_hydrates_and_persists_microcompact_anchor_from_sqlite_across_turns_1_to_10', async () => {
+    const { PipelineHistoryLoader } = await import('../src/history-loader.ts');
+    const session = `history_cold_restart_${++counter}`;
+    host.ctx.chatSession.createSession({
+      id: session,
+      mode: 'chat',
+      titleLocked: false,
+      persistStatus: 'active',
+      createdAt: '2026-11-28T00:00:00Z',
+      updatedAt: '2026-11-28T00:00:00Z',
+    });
+    const payload = 'cold restart tool output payload '.repeat(100);
+    // Simulate Turns 1..10 already in history (10 user turns -> batchEligible = 7).
+    for (let i = 0; i < 10; i++) {
+      put(session, `${session}_u${i}`, 'user', [content(`${session}_u${i}`, `turn ${i}`)]);
+      put(session, `${session}_a${i}`, 'assistant', [{ ...content(`${session}_a${i}`, ''),
+        type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: `f${i}.txt` }, toolOutput: { content: payload } }]);
+    }
+    const sqliteBackedStore: PipelineHistoryStore = {
+      ...owner,
+      getMicrocompactAnchor: (sessionId) => {
+        const anchor = host.ctx.chatSession.getMicrocompactAnchor(sessionId);
+        return anchor === null ? null : { lineage: anchor.lineage, eligible_user_turns: anchor.eligibleUserTurns };
+      },
+      setMicrocompactAnchor: (sessionId, anchor) => {
+        host.ctx.chatSession.setMicrocompactAnchor(sessionId, {
+          lineage: anchor.lineage,
+          eligibleUserTurns: anchor.eligible_user_turns,
+        });
+      },
+    };
+    const cacheBeforeRestart = new Map<string, { lineage: string | null; eligible_user_turns: number }>();
+    const makeLoader = (anchors: Map<string, { lineage: string | null; eligible_user_turns: number }>) =>
+      new PipelineHistoryLoader(sqliteBackedStore, {
+        getConnection: () => host.ctx.chatSession.database.getConnSafe(),
+        getVfsConnection: () => null,
+        resolveSnapshot: async original => [original, []],
+        extractDocument: async () => '',
+        logger: host.ctx.logger,
+        microcompactAnchors: anchors,
+      });
+
+    // Turn 11 before restart: freezes anchor at eligible_user_turns = 7 and persists to SQLite.
+    const ctx11 = host.ctx.chatPipeline.createPipelineContext({ sessionId: session, content: 'turn 11',
+      userMessageId: `${session}_cur_u11`, assistantMessageId: `${session}_cur_a11` });
+    await makeLoader(cacheBeforeRestart).loadChatHistory(ctx11);
+    const turn11Prefix = ctx11.chatHistory.map(m => m.content);
+    expect(host.ctx.chatSession.getMicrocompactAnchor(session)).toEqual({ lineage: null, eligibleUserTurns: 7 });
+
+    // Simulate cold app restart: clear in-memory Map completely and append Turn 11 to history.
+    cacheBeforeRestart.clear();
+    const freshCacheAfterRestart = new Map<string, { lineage: string | null; eligible_user_turns: number }>();
+    put(session, `${session}_u10`, 'user', [content(`${session}_u10`, 'turn 10')]);
+    put(session, `${session}_a10`, 'assistant', [{ ...content(`${session}_a10`, ''),
+      type: 'mcp_tool', toolName: 'builtin-workspace_read_file', toolInput: { path: 'f10.txt' }, toolOutput: { content: payload } }]);
+
+    // Turn 12 after cold restart: hydrates anchor (7) from SQLite instead of recomputing 8 -> byte-identical prefix!
+    const ctx12 = host.ctx.chatPipeline.createPipelineContext({ sessionId: session, content: 'turn 12',
+      userMessageId: `${session}_cur_u12`, assistantMessageId: `${session}_cur_a12` });
+    await makeLoader(freshCacheAfterRestart).loadChatHistory(ctx12);
+    expect(freshCacheAfterRestart.get(session)).toEqual({ lineage: null, eligible_user_turns: 7 });
+    expect(ctx12.chatHistory.slice(0, turn11Prefix.length).map(m => m.content)).toEqual(turn11Prefix);
+    const toolsAfterRestart = ctx12.chatHistory.filter(m => m.role === 'tool');
+    expect(toolsAfterRestart).toHaveLength(11);
+    expect(toolsAfterRestart.slice(0, 7).every(m => m.content.includes('旧工具输出已省略'))).toBe(true);
+    expect(toolsAfterRestart.slice(7).every(m => m.content.includes(payload))).toBe(true);
+  });
+
   it('lightweight_compaction_view_preserves_boundaries_and_fallbacks: actual loader filters artifacts before tail slicing', async () => {
     const { session, ctx, loader } = turn();
     const head = `${session}_head`, tail = `${session}_tail`, summary = `${session}_summary`;
@@ -216,5 +402,72 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("anchored skill 'missing' has no content"));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("anchored skill 'edited' content digest mismatch"));
     warn.mockRestore();
+  });
+
+  it('does not re-insert an LRU-evicted session into persistedAnchors after async setMicrocompactAnchor resolves', async () => {
+    const { PipelineHistoryLoader } = await import('../src/history-loader.ts');
+    const sessA = 'history_microcompact_race_a';
+    const sessB = 'history_microcompact_race_b';
+    for (const s of [sessA, sessB]) {
+      put(s, `${s}_u0`, 'user', [content(`${s}_u0`, 'hi')]);
+    }
+    let releasePersistA!: () => void;
+    const persistAStarted = new Promise<void>(resolve => {
+      releasePersistA = resolve;
+    });
+    let allowPersistAComplete!: () => void;
+    const persistAGate = new Promise<void>(resolve => {
+      allowPersistAComplete = resolve;
+    });
+    let persistACalls = 0;
+    const asyncStore: PipelineHistoryStore = {
+      ...owner,
+      getMicrocompactAnchor: () => null,
+      setMicrocompactAnchor: async (sessionId) => {
+        if (sessionId === sessA) {
+          persistACalls += 1;
+          if (persistACalls === 1) {
+            releasePersistA();
+            await persistAGate;
+          }
+        }
+      },
+    };
+    const sharedAnchors = new Map<string, { lineage: string | null; eligible_user_turns: number }>();
+    const loader = new PipelineHistoryLoader(asyncStore, {
+      getConnection: () => host.ctx.chatSession.database.getConnSafe(),
+      getVfsConnection: () => null,
+      resolveSnapshot: async original => [original, []],
+      extractDocument: async () => '',
+      logger: host.ctx.logger,
+      microcompactAnchors: sharedAnchors,
+      maxMicrocompactAnchors: 1,
+    });
+
+    const ctxA1 = host.ctx.chatPipeline.createPipelineContext({
+      sessionId: sessA, content: 'a1', userMessageId: `${sessA}_cur_u1`, assistantMessageId: `${sessA}_cur_a1`,
+    });
+    const loadA1 = loader.loadChatHistory(ctxA1);
+    await persistAStarted;
+
+    // While sessA's persist is in-flight, sessB loads and evicts sessA (maxMicrocompactAnchors=1).
+    const ctxB1 = host.ctx.chatPipeline.createPipelineContext({
+      sessionId: sessB, content: 'b1', userMessageId: `${sessB}_cur_u1`, assistantMessageId: `${sessB}_cur_a1`,
+    });
+    await loader.loadChatHistory(ctxB1);
+    expect(sharedAnchors.has(sessA)).toBe(false);
+    expect(sharedAnchors.has(sessB)).toBe(true);
+
+    // Let sessA's stale persist finish: it must NOT re-insert sessA into persistedMap as an orphan.
+    allowPersistAComplete();
+    await loadA1;
+    expect(sharedAnchors.has(sessA)).toBe(false);
+
+    // Reloading sessA (with DB still returning null) must see persisted===null and persist again.
+    const ctxA2 = host.ctx.chatPipeline.createPipelineContext({
+      sessionId: sessA, content: 'a2', userMessageId: `${sessA}_cur_u2`, assistantMessageId: `${sessA}_cur_a2`,
+    });
+    await loader.loadChatHistory(ctxA2);
+    expect(persistACalls).toBe(2);
   });
 });

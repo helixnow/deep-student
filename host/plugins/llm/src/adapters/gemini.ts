@@ -4,21 +4,63 @@ import {
   BaseAdapter, getTrimmedEffort, resolveEnableThinking, type JsonObject,
 } from './base.ts';
 
+function isGemini4(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('gemini-4') || lower.includes('gemini4');
+}
+
+function isGemini38(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('gemini-3.8') || lower.includes('gemini3.8');
+}
+
+function isGemini37(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('gemini-3.7') || lower.includes('gemini3.7');
+}
+
 function isGemini3(model: string): boolean {
   const lower = model.toLowerCase();
   return lower.includes('gemini-3') || lower.includes('gemini3');
 }
 
-function isGemini3Flash(model: string): boolean {
-  return isGemini3(model) && model.toLowerCase().includes('flash');
+export function isGemini3OrNewer(model: string): boolean {
+  return isGemini3(model) || isGemini4(model);
 }
 
 function isFlash(model: string): boolean {
   return model.toLowerCase().includes('flash');
 }
 
+function isGemini3Flash(model: string): boolean {
+  return isGemini3(model) && isFlash(model);
+}
+
+function supportsMinimalLevel(model: string): boolean {
+  return isGemini3(model) && !isGemini37(model) && !isGemini38(model) && !isGemini4(model) && isFlash(model);
+}
+
+function supportsXhighLevel(model: string): boolean {
+  if (!isGemini4(model)) return false;
+  const lower = model.toLowerCase();
+  return lower.includes('neon') || lower.includes('hydrogen');
+}
+
+function isGemini31OrLater(model: string): boolean {
+  return /gemini-?3\.[1-9]\d*/.test(model.toLowerCase());
+}
+
+function supportsMediumLevel(model: string): boolean {
+  return isGemini4(model) || isGemini31OrLater(model) || isGemini3Flash(model);
+}
+
 function defaultThinkingLevel(model: string, flash: boolean): string {
   const lower = model.toLowerCase();
+  if (isGemini4(model)) {
+    if (lower.includes('argon')) return 'medium';
+    return 'high';
+  }
+  if (isGemini38(model) || isGemini37(model)) return 'medium';
   if (lower.includes('flash-lite')) return 'minimal';
   if (lower.includes('gemini-3.5-flash')) return 'medium';
   if (lower.includes('gemini-3-flash')) return 'high';
@@ -29,11 +71,20 @@ function defaultThinkingLevel(model: string, flash: boolean): string {
 function mapEffortToLevel(effort: string | null, model: string, flash: boolean): string {
   const lower = effort?.toLowerCase();
   switch (lower) {
-    case 'high': case 'xhigh': return 'high';
-    case 'low': return 'low';
-    case 'medium': return flash ? 'medium' : 'high';
-    case 'minimal': case 'none': return flash ? 'minimal' : 'low';
-    default: return defaultThinkingLevel(model, flash);
+    case 'xhigh':
+    case 'max':
+      return supportsXhighLevel(model) ? 'xhigh' : 'high';
+    case 'high':
+      return 'high';
+    case 'low':
+      return 'low';
+    case 'medium':
+      return supportsMediumLevel(model) ? 'medium' : 'high';
+    case 'minimal':
+    case 'none':
+      return supportsMinimalLevel(model) ? 'minimal' : 'low';
+    default:
+      return defaultThinkingLevel(model, flash);
   }
 }
 
@@ -55,23 +106,23 @@ export class GeminiAdapter extends BaseAdapter {
   ): boolean {
     const enableThinkingValue = resolveEnableThinking(config, enableThinking);
     const effort = getTrimmedEffort(config);
-    const gemini3 = isGemini3(config.model);
+    const gemini3OrNewer = isGemini3OrNewer(config.model);
     const gemini3Flash = isGemini3Flash(config.model);
 
     const thinkingMap: JsonObject = {};
 
-    if (gemini3) {
+    if (gemini3OrNewer) {
       if (enableThinkingValue) {
         thinkingMap.thinkingLevel = mapEffortToLevel(effort, config.model, gemini3Flash);
       } else {
-        thinkingMap.thinkingLevel = gemini3Flash ? 'minimal' : 'low';
+        thinkingMap.thinkingLevel = supportsMinimalLevel(config.model) ? 'minimal' : 'low';
       }
     } else if (enableThinkingValue) {
       thinkingMap.thinkingBudget = config.thinkingBudget !== null
         && config.thinkingBudget !== undefined
         ? clampGemini25Budget(config.model, config.thinkingBudget)
         : -1;
-    } else if (config.model.toLowerCase().includes('flash')) {
+    } else if (isFlash(config.model)) {
       thinkingMap.thinkingBudget = 0;
     }
 

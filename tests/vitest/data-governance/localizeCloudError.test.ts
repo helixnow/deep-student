@@ -4,6 +4,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readCloudStorageSectionSource } from './readCloudStorageSectionSource';
 import { CLOUD_ENCRYPTION_PASSWORD_TOO_SHORT_CODE as hostShortPasswordCode } from '../../../host/platform/secrets/api';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -167,10 +168,7 @@ describe('localizeCloudStorageError', () => {
   });
 
   it('cloud and local ZIP restore paths refuse before restoreBackup', () => {
-    const cloud = readFileSync(
-      resolve(process.cwd(), 'src/features/settings/components/CloudStorageSection.tsx'),
-      'utf-8',
-    );
+    const cloud = readCloudStorageSectionSource();
     const cloudRestore = cloud.slice(
       cloud.indexOf('const performRestore = useCallback'),
       cloud.indexOf('const handleRestore = useCallback'),

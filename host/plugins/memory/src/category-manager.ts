@@ -1,16 +1,63 @@
 /** Rust `dstu-memory/src/memory/category_manager.rs`: key/tag codec and `refresh_all_categories`. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import type { MemoryDecisionCompletion, MemoryListItem } from '../api.ts';
+import { getConfigValue, setConfigValue } from '../repository/config.ts';
 import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
   createNote, deleteNoteWithFolderItem, findNoteByTitle, getNoteContent, markDisabled, updateNote,
 } from '../repository/vfs.ts';
 import type { EvolutionLogger } from './evolution-cycle.ts';
+import { callMemoryDecisionRawPromptWithOpts } from './llm-decision.ts';
 import { errorText } from './memory-utils.ts';
 
 const CATEGORY_NOTE_PREFIX = '__cat_';
 const CATEGORY_NOTE_SUFFIX = '__';
 const MEMBER_TAG_PREFIX = '_member:';
+export const CATEGORY_FINGERPRINT_KEY_PREFIX = 'category_refresh_fp:';
+
+/** Fallback in-memory fingerprint store when a unit-test DB omits `memory_config`. */
+const fallbackFingerprints = new WeakMap<SqlExecutor, Map<string, string>>();
+
+function fnv1a64Hex(bytes: Uint8Array): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffff_ffff_ffff_ffffn;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= BigInt(bytes[i]!);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+/** Deterministic fingerprint over a category's live `(id, updatedAt)` pairs. */
+export function computeCategoryFingerprint(
+  memories: readonly Pick<MemoryListItem, 'id' | 'updatedAt'>[],
+): string {
+  const ordered = [...memories].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const serialized = ordered.map(m => `${m.id}\u001f${m.updatedAt}`).join('\u001e');
+  return `${ordered.length}:${fnv1a64Hex(encodeUtf8(serialized))}`;
+}
+
+function readCategoryFingerprint(db: SqlExecutor, key: string): string | null {
+  const persisted = getConfigValue(db, key);
+  if (persisted !== null) return persisted;
+  return fallbackFingerprints.get(db)?.get(key) ?? null;
+}
+
+function writeCategoryFingerprint(db: SqlExecutor, key: string, value: string): void {
+  try {
+    setConfigValue(db, key, value);
+    fallbackFingerprints.get(db)?.delete(key);
+  } catch {
+    let store = fallbackFingerprints.get(db);
+    if (store === undefined) {
+      store = new Map();
+      fallbackFingerprints.set(db, store);
+    }
+    store.set(key, value);
+  }
+}
 
 export function categoryNoteTitle(categoryKey: string): string {
   return `${CATEGORY_NOTE_PREFIX}${categoryKey}${CATEGORY_NOTE_SUFFIX}`;
@@ -95,7 +142,11 @@ interface FolderTreeNode {
 export async function refreshAllCategories(host: CategoryRefreshHost): Promise<void> {
   const categories: Array<[string, string]> = SEED_CATEGORIES.map(([name, path]) => [name, path]);
   let tree: Record<string, unknown> | null = null;
-  try { tree = host.getTree(); } catch { /* boundary-allow empty-catch: Rust `if let Ok(Some(tree))` 读树失败只用种子分类且无日志 */ }
+  try {
+    tree = host.getTree();
+  } catch (error) {
+    host.log.debug(`[CategoryManager] Folder tree read failed, falling back to seed categories: ${errorText(error)}`);
+  }
   if (tree !== null) collectFolderCategories((tree as unknown as FolderTreeNode).children, '', categories);
 
   const seenPaths = new Set<string>();
@@ -125,7 +176,9 @@ function collectFolderCategories(children: readonly FolderTreeNode[], parentPath
 async function refreshCategory(host: CategoryRefreshHost, categoryName: string, folderPath: string): Promise<void> {
   const memories = host.listShallow(folderPath, 50, 0)
     .filter(memory => !memory.title.startsWith('__') && !memory.isStale && !memory.isArchived);
-  const title = categoryNoteTitle(encodeCategoryKey(categoryName, folderPath));
+  const categoryKey = encodeCategoryKey(categoryName, folderPath);
+  const title = categoryNoteTitle(categoryKey);
+  const fpKey = `${CATEGORY_FINGERPRINT_KEY_PREFIX}${categoryKey}`;
 
   if (memories.length === 0) {
     host.log.debug(`[CategoryManager] No memories in '${folderPath}', deleting stale category file if exists`);
@@ -134,6 +187,21 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
       deleteNoteWithFolderItem(host.deps, host.db, existing.id);
       host.log.debug(`[CategoryManager] Deleted empty category note: ${title}`);
     }
+    if (readCategoryFingerprint(host.db, fpKey) !== null) {
+      writeCategoryFingerprint(host.db, fpKey, '');
+    }
+    return;
+  }
+
+  const systemFolderId = host.systemFolderId();
+  const existing = findNoteByTitle(host.db, systemFolderId, title);
+  const fingerprint = computeCategoryFingerprint(memories);
+  if (
+    existing !== undefined
+    && readCategoryFingerprint(host.db, fpKey) === fingerprint
+    && getNoteContent(host.deps, host.db, existing.id).trim() !== ''
+  ) {
+    host.log.debug(`[CategoryManager] Skipping unchanged category '${categoryName}' (fp=${fingerprint})`);
     return;
   }
 
@@ -146,9 +214,11 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
   }
 
   const summary = await generateCategorySummary(host, categoryName, contents);
-  const systemFolderId = host.systemFolderId();
+  if (summary.trim() === '') {
+    host.log.warn(`[CategoryManager] LLM returned empty summary for category '${categoryName}'; skipping write`);
+    return;
+  }
   const tags = buildCategoryNoteTags(memories.map(memory => memory.id));
-  const existing = findNoteByTitle(host.db, systemFolderId, title);
   if (existing !== undefined) {
     const updated = updateNote(host.deps, host.db, existing.id, { content: summary, tags });
     try { markDisabled(host.deps, host.db, updated.resourceId, 'system category note'); }
@@ -164,6 +234,7 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
     }
     host.log.debug(`[CategoryManager] Created category note: ${title}`);
   }
+  writeCategoryFingerprint(host.db, fpKey, fingerprint);
   host.log.info(`[CategoryManager] Refreshed category '${categoryName}' with ${memories.length} memories`);
 }
 
@@ -188,7 +259,12 @@ ${factsList}
 ## 输出格式
 直接输出 Markdown 内容，不要包裹代码块。`;
   try {
-    return (await host.completion().callMemoryDecisionRawPrompt(prompt)).assistant_message;
+    return (await callMemoryDecisionRawPromptWithOpts(
+      host.completion(),
+      prompt,
+      undefined,
+      { forceJson: false, disableThinking: true },
+    )).assistant_message;
   } catch (error) {
     throw new Error(`Category summary LLM call failed: ${errorText(error)}`, { cause: error });
   }

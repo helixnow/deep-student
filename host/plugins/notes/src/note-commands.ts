@@ -2,7 +2,13 @@
 // index.ts as one-line wiring; SQL stays in repository/.
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { CommandError } from '../../../kernel/api.ts';
-import { AppError } from '../../../platform/errors/api.ts';
+import {
+  AppError,
+  assertBoolean,
+  assertNonEmptyString,
+  assertPlainObject,
+  assertString,
+} from '../../../platform/errors/api.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { NoteItem } from '../repository/notes-manager.ts';
 import { noteItem } from '../repository/notes-manager.ts';
@@ -21,6 +27,9 @@ export function createNote(
   conn: SqlExecutor,
   payload: { title: string; content_md: string; tags?: readonly string[] | null },
 ): NoteItem {
+  assertPlainObject('notes_create', payload, 'note');
+  assertString('notes_create', payload.title, 'note.title');
+  assertString('notes_create', payload.content_md, 'note.content_md');
   return noteManagerStorage(() => {
     const note = noteRepository.createNote({
       title: payload.title,
@@ -43,6 +52,8 @@ export function updateNote(
   conn: SqlExecutor,
   payload: Commands['notes_update']['args']['note'],
 ): NoteItem {
+  assertPlainObject('notes_update', payload, 'note');
+  assertNonEmptyString('notes_update', payload.id, 'note.id');
   const updated = noteRepository.updateNote(payload.id, {
     title: payload.title ?? null,
     content: payload.content_md ?? null,
@@ -67,6 +78,8 @@ export function updateNoteWithCapabilities(
   conn: SqlExecutor,
   payload: Commands['notes_update']['args']['note'],
 ): NoteItem {
+  assertPlainObject('notes_update', payload, 'note');
+  assertNonEmptyString('notes_update', payload.id, 'note.id');
   const updated = noteRepository.updateNoteWithCapabilities(conn, payload.id, {
     title: payload.title ?? null,
     content: payload.content_md ?? null,
@@ -78,6 +91,8 @@ export function updateNoteWithCapabilities(
 }
 
 export function setFavorite(conn: SqlExecutor, id: string, favorite: boolean): NoteItem {
+  assertNonEmptyString('notes_set_favorite', id, 'id');
+  assertBoolean('notes_set_favorite', favorite, 'favorite');
   noteManagerStorage(() => noteRepository.setFavorite(id, favorite, conn), 'VFS 设置收藏状态失败');
   // notes_manager.rs::set_favorite_vfs returns via get_note_vfs, which has its
   // own read prefix (not the set-favorite one).
@@ -92,6 +107,7 @@ export function setFavorite(conn: SqlExecutor, id: string, favorite: boolean): N
 }
 
 export function deleteNote(conn: SqlExecutor, id: string): boolean {
+  assertNonEmptyString('notes_delete', id, 'id');
   return noteManagerStorage(() => {
     noteRepository.deleteNoteWithFolderItem(id, conn);
     return true;
@@ -99,6 +115,7 @@ export function deleteNote(conn: SqlExecutor, id: string): boolean {
 }
 
 export function restoreNote(conn: SqlExecutor, id: string): boolean {
+  assertNonEmptyString('notes_restore', id, 'id');
   return noteManagerStorage(() => {
     noteRepository.restoreNote(id, conn);
     return true;

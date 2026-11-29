@@ -509,7 +509,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
             </div>
           </div>
 
-          {currentTaskTitle && mode !== 'idle' && (
+          {currentTaskTitle && mode !== 'idle' && !(pendingTodos.length > 0 || Boolean(currentTaskId)) && (
             <span className="wb-sys-pomo-task" title={currentTaskTitle}>
               {currentTaskTitle}
             </span>
@@ -694,19 +694,22 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                     })}
                   >
                     <DsButton
-                      variant="utility"
+                      type="button"
+                      variant="danger"
                       size="sm"
-                      onClick={handleStop}
+                      data-testid="pomodoro-stop-confirm-btn"
+                      onClick={() => handleStop()}
                       title={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
                       aria-label={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
-                      className="h-7 !px-2.5 text-xs font-medium text-[color:hsl(var(--destructive))] transition-colors duration-150 ease-standard"
+                      className="h-7 !px-2.5 text-xs font-medium transition-colors duration-150 ease-standard"
                     >
                       {t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
                     </DsButton>
                     <DsButton
+                      type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={cancelStopConfirm}
+                      onClick={() => cancelStopConfirm()}
                       title={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
                       aria-label={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
                       className="h-7 !px-2 text-xs transition-colors duration-150 ease-standard"
@@ -716,10 +719,12 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   </span>
                 ) : (
                   <DsButton
+                    type="button"
                     variant="ghost"
                     size="icon"
                     iconOnly
-                    onClick={handleStop}
+                    data-testid="pomodoro-stop-btn"
+                    onClick={() => handleStop()}
                     title={t('pomodoro.controls.stop')}
                     aria-label={t('pomodoro.controls.stop')}
                     className="!h-7 !w-7 transition-colors duration-150 ease-standard"

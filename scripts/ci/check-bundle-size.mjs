@@ -35,6 +35,16 @@
  *      - 按需导出与工具库：pdfmake (287K)、pdf-lib (175K)、jsQR (46K)、snapdom (39K) ≈ 547 KiB
  *      - 多语言文案增长 (+198 KiB) 与 +40% 业务源码（Memory v2 / Plugin v2 / Media Studio /
  *        Sandbox / Essay Grading / FSRS / Data Governance / Sync / Mobile）
+ * - 2026-11-28 (Wave-3 Audit & Bundle Ratchet, post-0.20.13):
+ *   1) 冷启动入口包瘦身 -174.0 KiB gz (1,087.6 → 917.6 KiB，硬上限锁死 <= 1,000,000 bytes)：
+ *      - McpService 将 @modelcontextprotocol/sdk + cfworker 校验器下沉为连接时按需 import('./mcpClientSdk')
+ *      - artifactSkeleton / schemaToPromptHint 解耦顶层 blockSchemas 与 zod 静态运行时依赖
+ *      - DialogControlContext / restoreActions / builtin-tools 消除首屏对 50 个内置技能 Schema 的静态拉入
+ *      - i18n.ts 排除已同步内联的 zh-CN common/sidebar 重复动态 glob 映射
+ *   2) 收紧 entry (1,113,670 → 945,000 bytes, limit 950.5 KiB < 1,000,000 bytes hard cap) 与
+ *      largest app chunk (663,408 → 655,000 bytes)；同步校准 v0.20.11–0.20.13 新增按需分包账本
+ *      (Plugin Workshop / PluginsSection / agentMesh & plugin_manager 双语词条 / T3ModelSelectorPopover / 数据恢复壳层)
+ *      对应的 total JS 基线 (9,806.1 → 10,166.0 KiB)。
  *
  * 有意降低体积后请把对应 baselineBytes 改小，收紧门禁；
  * 合理增长（新功能）需在 PR 里说明并更新基线。
@@ -62,14 +72,14 @@ const HEADROOM = 1.03;
  * baselineBytes 为 gzip(level 9) 字节数。
  */
 const BUDGETS = [
-  { name: 'entry (HTML module script)', kind: 'entry', baselineBytes: 1_113_670 },
-  { name: 'largest app chunk', kind: 'largest-app', baselineBytes: 663_408 },
+  { name: 'entry (HTML module script)', kind: 'entry', baselineBytes: 945_000, hardCapBytes: 1_000_000 },
+  { name: 'largest app chunk', kind: 'largest-app', baselineBytes: 655_000 },
   { name: 'vendor-mermaid-*.js', kind: 'chunk', pattern: /^vendor-mermaid-[\w-]+\.js$/, baselineBytes: 734_881 },
   { name: 'vendor-pptx-*.js', kind: 'chunk', pattern: /^vendor-pptx-[\w-]+\.js$/, baselineBytes: 436_143 },
   { name: 'vendor-milkdown-*.js', kind: 'chunk', pattern: /^vendor-milkdown-[\w-]+\.js$/, baselineBytes: 330_483 },
   { name: 'vendor-exceljs-*.js', kind: 'chunk', pattern: /^vendor-exceljs-[\w-]+\.js$/, baselineBytes: 269_554 },
   { name: 'vendor-katex-*.js', kind: 'chunk', pattern: /^vendor-katex-[\w-]+\.js$/, baselineBytes: 161_855 },
-  { name: 'total JS (dist/assets/*.js)', kind: 'total', baselineBytes: 10_041_440 },
+  { name: 'total JS (dist/assets/*.js)', kind: 'total', baselineBytes: 10_410_000 },
 ];
 
 const warnOnly =
@@ -110,7 +120,10 @@ const rows = [];
 const violations = [];
 
 for (const budget of BUDGETS) {
-  const maxBytes = Math.ceil(budget.baselineBytes * HEADROOM);
+  const scaledMaxBytes = Math.ceil(budget.baselineBytes * HEADROOM);
+  const maxBytes = typeof budget.hardCapBytes === 'number'
+    ? Math.min(scaledMaxBytes, budget.hardCapBytes)
+    : scaledMaxBytes;
   let actualBytes = null;
   let detail = '';
 

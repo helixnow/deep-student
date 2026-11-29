@@ -2,6 +2,7 @@
  * 文本框选区气泡：mouseup 后若有选区则弹出 BlankActionPopup（加粗 + 标记挖空）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import type { BlankRange } from '../types';
 import { BlankActionPopup } from '../components/shared/BlankActionPopup';
 
@@ -12,6 +13,37 @@ export interface TextSelectionBubbleState {
   end: number;
   isAlreadyBlanked: boolean;
   overlappingRangeIndex: number;
+}
+
+type SelectionBubbleCloser = () => void;
+
+/**
+ * 全局单一选区气泡协调器：保证整个导图/大纲页面同一时刻至多存在一个激活的
+ * BlankActionPopup（`toolbar: 挖空`），避免连续点击多个节点时气泡在 body 底部堆叠。
+ */
+let activeSelectionBubbleCloser: SelectionBubbleCloser | null = null;
+
+export function claimActiveSelectionBubble(closeSelf: SelectionBubbleCloser): void {
+  if (activeSelectionBubbleCloser && activeSelectionBubbleCloser !== closeSelf) {
+    const previous = activeSelectionBubbleCloser;
+    activeSelectionBubbleCloser = closeSelf;
+    previous();
+    return;
+  }
+  activeSelectionBubbleCloser = closeSelf;
+}
+
+export function releaseActiveSelectionBubble(closeSelf: SelectionBubbleCloser): void {
+  if (activeSelectionBubbleCloser === closeSelf) {
+    activeSelectionBubbleCloser = null;
+  }
+}
+
+export function dismissActiveSelectionBubble(): void {
+  if (!activeSelectionBubbleCloser) return;
+  const current = activeSelectionBubbleCloser;
+  activeSelectionBubbleCloser = null;
+  current();
 }
 
 function findOverlappingBlank(
@@ -171,30 +203,82 @@ export function useTextSelectionBubble(options: {
     options;
   const [popup, setPopup] = useState<TextSelectionBubbleState | null>(null);
   const lastCompositionEndAtRef = useRef<number>(0);
+  const sourceElRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  const closeSelfRef = useRef<SelectionBubbleCloser>(() => {});
+  closeSelfRef.current = () => {
+    setPopup(null);
+  };
 
-  // 气泡打开时在 document capture 阶段优先拦截 Escape：
-  // 先关闭选区气泡并阻断传播，避免 Escape 穿透到节点 textarea 误退编辑并丢弃未保存修改。
+  const close = useCallback(() => {
+    releaseActiveSelectionBubble(closeSelfRef.current);
+    setPopup(null);
+  }, []);
+
+  // 失去可用动作（例如切入背诵态）或卸载时清理气泡并释放全局占位
   useEffect(() => {
-    if (!popup) return;
-    const handleCompositionEnd = () => {
-      lastCompositionEndAtRef.current = Date.now();
-    };
-    const handleEscapeCapture = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (e.isComposing || e.keyCode === 229) return;
-      if (Date.now() - lastCompositionEndAtRef.current < 100) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation?.();
+    if (!onAddBlank && !onToggleBold) {
+      releaseActiveSelectionBubble(closeSelfRef.current);
       setPopup(null);
-    };
-    document.addEventListener('compositionend', handleCompositionEnd, true);
-    document.addEventListener('keydown', handleEscapeCapture, true);
+    }
+  }, [onAddBlank, onToggleBold]);
+
+  useEffect(() => {
     return () => {
-      document.removeEventListener('compositionend', handleCompositionEnd, true);
-      document.removeEventListener('keydown', handleEscapeCapture, true);
+      releaseActiveSelectionBubble(closeSelfRef.current);
     };
-  }, [popup]);
+  }, []);
+
+  // 气泡打开时在 document capture 阶段优先拦截 Escape，并监听跨节点外部点击：
+  // 1. Escape 先关闭选区气泡并阻断传播，避免穿透到节点 textarea 误退编辑并丢弃未保存修改；
+  // 2. capture 阶段 mousedown 保证即使相邻节点 stopPropagation，旧气泡也会立刻收起，不发生堆叠。
+  useEventRegistry(
+    popup
+      ? [
+          {
+            target: 'document',
+            type: 'compositionend',
+            options: true,
+            listener: () => {
+              lastCompositionEndAtRef.current = Date.now();
+            },
+          },
+          {
+            target: 'document',
+            type: 'keydown',
+            options: true,
+            listener: (event) => {
+              const e = event as KeyboardEvent;
+              if (e.key !== 'Escape') return;
+              if (e.isComposing || e.keyCode === 229) return;
+              if (Date.now() - lastCompositionEndAtRef.current < 100) return;
+              e.preventDefault();
+              e.stopPropagation();
+              e.stopImmediatePropagation?.();
+              close();
+            },
+          },
+          {
+            target: 'document',
+            type: 'mousedown',
+            options: true,
+            listener: (event) => {
+              const target = (event as MouseEvent).target;
+              if (target instanceof Element) {
+                if (target.closest('[role="toolbar"].mindmap-container')) return;
+                if (
+                  sourceElRef.current &&
+                  (target === sourceElRef.current || sourceElRef.current.contains(target))
+                ) {
+                  return;
+                }
+              }
+              close();
+            },
+          },
+        ]
+      : [],
+    [popup, close],
+  );
 
   // mouseup / touchend 共用：触屏上 selection 在 touchend 后一拍才稳定，
   // 统一延迟到下一宏任务读取，两种输入都取到最终选区。
@@ -202,17 +286,19 @@ export function useTextSelectionBubble(options: {
     (e: React.SyntheticEvent<HTMLTextAreaElement | HTMLInputElement>) => {
       if (!onAddBlank && !onToggleBold) return;
       const el = e.currentTarget;
+      sourceElRef.current = el;
       window.setTimeout(() => {
         if (!el.isConnected) return;
         const start = el.selectionStart ?? 0;
         const end = el.selectionEnd ?? 0;
         if (start >= end) {
-          setPopup(null);
+          close();
           return;
         }
         const overlap = findOverlappingBlank(start, end, blankedRanges);
         // 触屏：弹到选区下方，避开系统文本选择菜单
         const point = selectionPopupPoint(el, start, end, isCoarsePointerNow());
+        claimActiveSelectionBubble(closeSelfRef.current);
         setPopup({
           x: point.x,
           y: point.y,
@@ -222,10 +308,8 @@ export function useTextSelectionBubble(options: {
         });
       }, 0);
     },
-    [blankedRanges, onAddBlank, onToggleBold],
+    [blankedRanges, close, onAddBlank, onToggleBold],
   );
-
-  const close = useCallback(() => setPopup(null), []);
 
   const bubble =
     popup && (onAddBlank || onToggleBold) ? (
@@ -236,27 +320,42 @@ export function useTextSelectionBubble(options: {
         mode="edit"
         isBold={isBold}
         onBlank={() => {
+          const sourceEl = sourceElRef.current?.isConnected ? sourceElRef.current : null;
           const active = document.activeElement;
-          if (
-            active &&
-            (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement)
-          ) {
-            onCommitLiveText?.(active.value);
+          const inputEl =
+            sourceEl ??
+            (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement
+              ? active
+              : null);
+          let start = popup.start;
+          let end = popup.end;
+          if (inputEl) {
+            const liveStart = inputEl.selectionStart;
+            const liveEnd = inputEl.selectionEnd;
+            if (
+              typeof liveStart === 'number' &&
+              typeof liveEnd === 'number' &&
+              liveStart < liveEnd
+            ) {
+              start = liveStart;
+              end = liveEnd;
+            }
+            onCommitLiveText?.(inputEl.value);
           }
-          onAddBlank?.({ start: popup.start, end: popup.end });
-          setPopup(null);
+          onAddBlank?.({ start, end });
+          close();
         }}
         onUnblank={() => {
           if (popup.overlappingRangeIndex >= 0) {
             onRemoveBlank?.(popup.overlappingRangeIndex);
           }
-          setPopup(null);
+          close();
         }}
         onToggleBold={
           onToggleBold
             ? () => {
                 onToggleBold();
-                setPopup(null);
+                close();
               }
             : undefined
         }

@@ -197,9 +197,29 @@ export function createSettingsService(options: {
   };
 }
 
-/** Cordis 插件：`ctx.settings`（主库 `mistakes` + 其所在目录的 SecureStore）。 */
+import {
+  desktopSecurityStatus,
+  registerPublicSettingsCommands,
+  SHARED_SETTINGS_COMMANDS,
+} from './public-commands.ts';
+export {
+  DENIED_PUBLIC_SETTING_EXACT_KEYS,
+  DENIED_PUBLIC_SETTING_PREFIXES,
+  ensurePublicSettingKey,
+  ensurePublicSettingPrefix,
+  isAllowedPublicSettingKey,
+  PUBLIC_SETTING_KEY_ALLOWLIST,
+  PUBLIC_SETTING_PREFIX_ALLOWLIST,
+} from './public-key-policy.ts';
+
+/** Cordis 插件：`ctx.settings`（主库 `mistakes` + 其所在目录的 SecureStore）与桌面端公开设置 IPC 命令。 */
 export default definePlugin({
-  meta: { id: 'dstu.platform.settings', lane: 'F4-platform', provides: ['settings'] },
+  meta: {
+    id: 'dstu.platform.settings',
+    lane: 'F4-platform',
+    provides: ['settings'],
+    commands: [...SHARED_SETTINGS_COMMANDS],
+  },
   inject: ['storage', 'secrets'],
   apply(ctx: Context) {
     let secure: { dir: string; store: SecureStore } | null = null;
@@ -208,6 +228,22 @@ export default definePlugin({
       if (secure === null || secure.dir !== dir) secure = { dir, store: ctx.secrets.openStore(dir) };
       return secure.store;
     };
-    ctx.reflect.provide('settings', createSettingsService({ db: () => ctx.storage.database('mistakes'), secureStore, secrets: ctx.secrets }));
+    const settings = createSettingsService({
+      db: () => ctx.storage.database('mistakes'),
+      secureStore,
+      secrets: ctx.secrets,
+    });
+    ctx.reflect.provide('settings', settings);
+    registerPublicSettingsCommands({
+      ctx,
+      settings,
+      getSecurityStatus: desktopSecurityStatus,
+      onSettingSaved: (key, value) => {
+        if (key === 'desktop.workbenchBrowserNetworkMode') {
+          (ctx.reflect.get('browser', false) as { syncNetworkModeValue?: (v: string) => void } | undefined)
+            ?.syncNetworkModeValue?.(value);
+        }
+      },
+    });
   },
 });

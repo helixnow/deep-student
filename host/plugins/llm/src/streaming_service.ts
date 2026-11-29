@@ -1,30 +1,58 @@
 /** Runtime implementation of LLMManager::single_shot_completion (single_shot_stream.rs:998). */
-import type { LlmStreamingService } from '../api.ts';
+import type { LlmStreamingService, LlmUsageRecorder } from '../api.ts';
 import type { LlmAdapterService, LlmCodexAuthService } from '../../llm-providers/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
+import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import { effectiveApiProtocolForConfig } from './protocol.ts';
 import { prepareProviderRequest } from './prepared_request.ts';
 import { bodyForMode, runSingleShot, type SingleShotResponse } from './single_shot_stream.ts';
+import { extractUsageTokens } from './usage.ts';
+import { estimateTokens } from './tokens.ts';
 import { logWarn } from './logging.ts';
 import type { LlmRequestInit } from './http_proxy.ts';
+
+const MEASURED_USAGE_KEYS = [
+  'prompt_tokens', 'input_tokens', 'promptTokenCount', 'prompt_eval_count',
+  'completion_tokens', 'output_tokens', 'candidatesTokenCount', 'eval_count',
+  'total_tokens', 'totalTokenCount',
+] as const;
+
+function hasPopulatedUsage(usage: unknown): usage is Record<string, unknown> {
+  if (usage === null || usage === undefined || typeof usage !== 'object' || Array.isArray(usage)) {
+    return false;
+  }
+  const obj = usage as Record<string, unknown>;
+  return MEASURED_USAGE_KEYS.some((key) => typeof obj[key] === 'number' && Number.isFinite(obj[key]));
+}
 
 export function createLlmStreamingService(
   adapters: LlmAdapterService,
   fetcher: typeof fetch = (input, init) => fetch(input, init),
   codex?: LlmCodexAuthService,
+  usage?: () => LlmUsageRecorder | undefined,
 ): LlmStreamingService {
   return {
     async singleShotCompletion(config, requestBody, apiKey, sessionId, buildErrorContext, opts, onDelta) {
+      const started = performance.now();
+      const requestBytes = utf8ByteLength(JSON.stringify(requestBody));
       const outstanding = new Set<AbortController>();
       const abort = (): void => { for (const controller of outstanding) controller.abort(); };
       opts.cancel?.addEventListener('abort', abort, { once: true });
       try {
-        return await runSingleShot(opts, config, async (mode, requestTimeout) => {
+        const completion = await runSingleShot(opts, config, async (mode, requestTimeout) => {
           const protocol = effectiveApiProtocolForConfig(config);
           const adapter = adapters.createAdapter(protocol === 'anthropic_messages' ? 'anthropic'
             : protocol === 'google_generate_content' ? 'gemini'
               : protocol === 'openai_responses' ? 'openai_responses' : 'openai');
           const body = bodyForMode(requestBody, mode);
+          if (
+            sessionId == null
+            && body !== null && typeof body === 'object' && !Array.isArray(body)
+            && !Object.prototype.hasOwnProperty.call(body, 'cache_retention')
+            && !Object.prototype.hasOwnProperty.call(body, 'cacheRetention')
+          ) {
+            (body as { [key: string]: unknown }).cache_retention = 'none';
+          }
           const { request: prepared, codexRequest } = await prepareProviderRequest(
             adapters, codex, adapter, config, body, apiKey, sessionId, buildErrorContext);
           const controller = new AbortController();
@@ -77,6 +105,32 @@ export function createLlmStreamingService(
           return { status: response.status, headers: Object.fromEntries(response.headers), adapter,
             isCodex: codexRequest !== null, body: responseBody, close } satisfies SingleShotResponse;
         }, onDelta ?? undefined);
+
+        if (opts.recordUsage !== false) {
+          const recorder = usage?.();
+          if (recorder !== undefined) {
+            const hasMeasuredUsage = hasPopulatedUsage(completion.usage);
+            const tokens = extractUsageTokens(
+              hasMeasuredUsage ? completion.usage : null,
+              estimateTokens(completion.content),
+              Math.max(1, Math.floor(requestBytes / 4)),
+            );
+            recorder.recordLlmUsageCacheExtWithIdentity({
+              ...tokens,
+              callerType: opts.callerType ?? { other: opts.label || 'single_shot' },
+              model: config.model,
+              sessionId,
+              variantId: null,
+              runId: null,
+              durationMs: Math.max(0, Math.floor(performance.now() - started)),
+              success: completion.interrupted === null && !completion.aborted,
+              errorMessage: completion.interrupted ?? (completion.aborted ? 'aborted' : null),
+              adapter: effectiveApiProtocolForConfig(config),
+              tokenSource: hasMeasuredUsage ? 'api' : 'heuristic',
+            });
+          }
+        }
+        return completion;
       } finally {
         abort();
         opts.cancel?.removeEventListener('abort', abort);

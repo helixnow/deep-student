@@ -15,6 +15,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
 import { TauriAPI } from '@/utils/tauriApi';
+import { buildOpenAiCompatibleModelsUrl } from '@/utils/providerProtocolRegistry';
 import type { VendorConfig } from '@/types';
 
 // ============================================================================
@@ -270,15 +271,7 @@ export function mergeVendorModelRequestHeaders(
 
 /** Build an OpenAI-compatible model-list URL from either a root/base URL or a request endpoint. */
 export function buildVendorModelsUrl(baseUrl: string): string {
-  const url = new URL(baseUrl.trim());
-  const pathWithoutTrailingSlash = url.pathname.replace(/\/+$/u, '');
-  const endpointRoot = pathWithoutTrailingSlash.replace(
-    /\/(?:chat\/completions|responses|models)$/iu,
-    ''
-  );
-  url.pathname = `${endpointRoot.replace(/\/+$/u, '')}/models`;
-  url.hash = '';
-  return url.toString();
+  return buildOpenAiCompatibleModelsUrl(baseUrl);
 }
 
 // ============================================================================

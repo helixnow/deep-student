@@ -1,7 +1,36 @@
 /** Rust `dstu-memory/src/memory/llm_decision.rs`. */
+import type { MemoryDecisionCompletion } from '../api.ts';
 import { enhancedCleanJsonResponse, extractFirstJsonObject } from './json.ts';
 import { f32 } from './f32.ts';
 import { isChineseDominantText } from './hard-rules.ts';
+
+/** Optional per-call controls for L02 `callMemoryDecisionRawPrompt` (plain-text callers pass `forceJson: false`). */
+export interface MemoryDecisionCallOptions {
+  forceJson?: boolean;
+  disableThinking?: boolean;
+}
+
+export type MemoryDecisionRawPromptFn = (
+  prompt: string,
+  signal?: AbortSignal,
+  opts?: MemoryDecisionCallOptions,
+) => Promise<{ assistant_message: string }>;
+
+/**
+ * Forward optional `opts` to `callMemoryDecisionRawPrompt` while remaining
+ * backward-compatible with 2-arg `MemoryDecisionCompletion` implementations.
+ */
+export function callMemoryDecisionRawPromptWithOpts(
+  completion: MemoryDecisionCompletion,
+  prompt: string,
+  signal?: AbortSignal,
+  opts?: MemoryDecisionCallOptions,
+): Promise<{ assistant_message: string }> {
+  const fn = completion.callMemoryDecisionRawPrompt as MemoryDecisionRawPromptFn;
+  return opts === undefined
+    ? fn.call(completion, prompt, signal)
+    : fn.call(completion, prompt, signal, opts);
+}
 
 export type MemoryEvent = 'ADD' | 'UPDATE' | 'APPEND' | 'DELETE' | 'NONE';
 

@@ -117,10 +117,9 @@ vi.mock('@/components/ui/DsDialog', () => ({
 import { CloudStorageSection } from '../CloudStorageSection';
 import * as cloudApi from '@/utils/cloudStorageApi';
 
-const componentSource = readFileSync(
-  resolve(process.cwd(), 'src/features/settings/components/CloudStorageSection.tsx'),
-  'utf-8',
-);
+import { readCloudStorageSectionSource } from '../../../../../tests/vitest/data-governance/readCloudStorageSectionSource';
+
+const componentSource = readCloudStorageSectionSource();
 const zhLocale = JSON.parse(
   readFileSync(resolve(process.cwd(), 'src/locales/zh-CN/cloudStorage.json'), 'utf-8'),
 );

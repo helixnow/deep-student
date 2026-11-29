@@ -197,4 +197,89 @@ describe('commands.rs connection probe', () => {
     expect(outcome.latencyMs).toBe(0);
     expect(outcome.category).toBeUndefined();
   });
+
+  it('test_api_connection_codex_oauth_inspects_sse_response_failed_and_error_events', async () => {
+    const store = {
+      vendorConfigForRuntime: async () => null,
+      runtimeConfigForVendorModel: async () => null,
+    } as unknown as LlmConfigStore;
+    const makeCodexMock = (response: Response) => ({
+      prepareRequest: vi.fn(async () => ({
+        url: 'https://chatgpt.com/backend-api/codex/responses',
+        headers: [['authorization', 'Bearer tok']] as [string, string][],
+        body: { model: 'gpt-5', input: [], stream: true },
+        codex: { generation: 1, sessionId: 's1' },
+      })),
+      sendWithSingleRefresh: vi.fn(async () => response),
+    }) as unknown as import('../../llm-providers/api.ts').LlmCodexAuthService;
+
+    // 200 OK SSE with response.created followed by response.failed must fail cleanly
+    const failedOutcome = await testApiConnection(
+      {
+        apiKey: '',
+        apiBase: 'https://chatgpt.com/backend-api/codex',
+        model: 'gpt-5',
+        providerType: 'openai_codex',
+        authMode: 'openai_codex_oauth',
+      },
+      {
+        store,
+        fetch: vi.fn() as unknown as typeof fetch,
+        now: () => 100,
+        getSecret: async () => null,
+        codex: makeCodexMock(streamResponse([
+          'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}\n\n',
+          'event: response.failed\ndata: {"type":"response.failed","response":{"id":"r1","status":"failed","error":{"message":"model not permitted"}}}\n\n',
+        ])),
+      },
+    );
+    expect(failedOutcome.ok).toBe(false);
+    expect(failedOutcome.category).toBe('provider_error');
+    expect(failedOutcome.message).toContain('model not permitted');
+
+    // 200 OK SSE with event: error must also fail cleanly
+    const errorEventOutcome = await testApiConnection(
+      {
+        apiKey: '',
+        apiBase: 'https://chatgpt.com/backend-api/codex',
+        model: 'gpt-5',
+        providerType: 'openai_codex',
+        authMode: 'openai_codex_oauth',
+      },
+      {
+        store,
+        fetch: vi.fn() as unknown as typeof fetch,
+        now: () => 100,
+        getSecret: async () => null,
+        codex: makeCodexMock(streamResponse([
+          'event: error\ndata: {"code":"rate_limit_exceeded","message":"quota exhausted"}\n\n',
+        ])),
+      },
+    );
+    expect(errorEventOutcome.ok).toBe(false);
+    expect(errorEventOutcome.category).toBe('provider_error');
+    expect(errorEventOutcome.message).toContain('quota exhausted');
+
+    // 200 OK SSE with substantive delta succeeds cleanly
+    const okOutcome = await testApiConnection(
+      {
+        apiKey: '',
+        apiBase: 'https://chatgpt.com/backend-api/codex',
+        model: 'gpt-5',
+        providerType: 'openai_codex',
+        authMode: 'openai_codex_oauth',
+      },
+      {
+        store,
+        fetch: vi.fn() as unknown as typeof fetch,
+        now: () => 100,
+        getSecret: async () => null,
+        codex: makeCodexMock(streamResponse([
+          'event: response.created\ndata: {"type":"response.created","response":{"id":"r2","status":"in_progress"}}\n\n',
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hi"}\n\n',
+        ])),
+      },
+    );
+    expect(okOutcome.ok).toBe(true);
+  });
 });

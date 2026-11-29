@@ -1,3 +1,7 @@
+import { computeCacheHitPercent } from '@/utils/promptCacheMetrics';
+
+export { computeCacheHitPercent };
+
 export interface PromptCacheTarget {
   provider: string;
   model: string;
@@ -71,28 +75,152 @@ export function stabilizePromptCacheRequest<T extends PromptCacheRequest>(reques
 
 export interface PromptCacheObservation {
   inputTokens?: number | null;
+  promptTokens?: number | null;
   cacheReadInputTokens?: number | null;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
   input_tokens?: number | null;
-  input_tokens_details?: { cached_tokens?: number | null };
+  input_tokens_details?: {
+    cached_tokens?: number | null;
+    cache_write_tokens?: number | null;
+    cache_creation_input_tokens?: number | null;
+    cache_creation_tokens?: number | null;
+  };
   cache_read_input_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: number | null;
+    ephemeral_1h_input_tokens?: number | null;
+  };
+  cache_write_tokens?: number | null;
+  cache_creation_tokens?: number | null;
   prompt_tokens?: number | null;
-  prompt_tokens_details?: { cached_tokens?: number | null };
+  prompt_tokens_details?: {
+    cached_tokens?: number | null;
+    cache_write_tokens?: number | null;
+    cache_creation_input_tokens?: number | null;
+    cache_creation_tokens?: number | null;
+  };
+  prompt_cache_hit_tokens?: number | null;
+  cached_tokens?: number | null;
+  cachedContentTokenCount?: number | null;
+  promptTokenCount?: number | null;
+  prompt_eval_cached_count?: number | null;
+  prompt_eval_count?: number | null;
+}
+
+export interface ExtractedPromptCacheUsage {
+  inputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+}
+
+function firstValidNonNegative(values: ReadonlyArray<number | null | undefined>): number | null {
+  for (const value of values) {
+    if (value != null) {
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    }
+  }
+  return null;
+}
+
+export function extractPromptCacheUsage(observation: PromptCacheObservation): ExtractedPromptCacheUsage {
+  const cacheReadTokens = firstValidNonNegative([
+    observation.cacheReadInputTokens,
+    observation.cachedTokens,
+    observation.cache_read_input_tokens,
+    observation.prompt_cache_hit_tokens,
+    observation.cached_tokens,
+    observation.prompt_tokens_details?.cached_tokens,
+    observation.input_tokens_details?.cached_tokens,
+    observation.cachedContentTokenCount,
+    observation.prompt_eval_cached_count,
+  ]);
+
+  const ephemeral5m = observation.cache_creation?.ephemeral_5m_input_tokens;
+  const ephemeral1h = observation.cache_creation?.ephemeral_1h_input_tokens;
+  const granularWriteSum =
+    (ephemeral5m != null && Number.isFinite(ephemeral5m) && ephemeral5m >= 0) ||
+    (ephemeral1h != null && Number.isFinite(ephemeral1h) && ephemeral1h >= 0)
+      ? (ephemeral5m != null && Number.isFinite(ephemeral5m) && ephemeral5m >= 0 ? ephemeral5m : 0) +
+        (ephemeral1h != null && Number.isFinite(ephemeral1h) && ephemeral1h >= 0 ? ephemeral1h : 0)
+      : null;
+
+  const cacheWriteTokens = firstValidNonNegative([
+    observation.cacheWriteTokens,
+    observation.cache_creation_input_tokens,
+    observation.cache_write_tokens,
+    observation.cache_creation_tokens,
+    observation.prompt_tokens_details?.cache_creation_input_tokens,
+    observation.prompt_tokens_details?.cache_write_tokens,
+    observation.prompt_tokens_details?.cache_creation_tokens,
+    observation.input_tokens_details?.cache_creation_input_tokens,
+    observation.input_tokens_details?.cache_write_tokens,
+    observation.input_tokens_details?.cache_creation_tokens,
+    granularWriteSum,
+  ]);
+
+  let inputTokens: number | null = null;
+  if (observation.inputTokens != null) {
+    // Camel-case `inputTokens` measurements are already normalized.
+    inputTokens = Number.isFinite(observation.inputTokens) && observation.inputTokens >= 0
+      ? observation.inputTokens
+      : null;
+  } else if (observation.promptTokens != null) {
+    if (Number.isFinite(observation.promptTokens) && observation.promptTokens >= 0) {
+      // Guard Anthropic legacy/raw additive fallback when promptTokens excludes cached/write tokens.
+      inputTokens =
+        cacheReadTokens != null && observation.promptTokens < cacheReadTokens
+          ? observation.promptTokens + cacheReadTokens + (cacheWriteTokens ?? 0)
+          : observation.promptTokens;
+    }
+  } else if (observation.prompt_tokens != null) {
+    if (Number.isFinite(observation.prompt_tokens) && observation.prompt_tokens >= 0) {
+      // Normalized payloads (including AnthropicAdapter.buildUsageEvent) populate `prompt_tokens`
+      // with total input tokens; only apply additive fallback when raw prompt_tokens < cacheReadTokens.
+      inputTokens =
+        cacheReadTokens != null && observation.prompt_tokens < cacheReadTokens
+          ? observation.prompt_tokens + cacheReadTokens + (cacheWriteTokens ?? 0)
+          : observation.prompt_tokens;
+    }
+  } else if (observation.input_tokens != null) {
+    if (Number.isFinite(observation.input_tokens) && observation.input_tokens >= 0) {
+      // Anthropic raw usage reports input_tokens exclusive of cache_read and cache_creation;
+      // normalized AnthropicAdapter.buildUsageEvent already populates prompt_tokens with the sum.
+      const isAnthropicRawShape =
+        observation.prompt_tokens == null &&
+        observation.input_tokens_details === undefined &&
+        (observation.cache_read_input_tokens != null ||
+          observation.cache_creation_input_tokens != null ||
+          observation.cache_creation !== undefined);
+      const validCacheRead =
+        observation.cache_read_input_tokens != null &&
+        Number.isFinite(observation.cache_read_input_tokens) &&
+        observation.cache_read_input_tokens >= 0
+          ? observation.cache_read_input_tokens
+          : 0;
+      inputTokens = isAnthropicRawShape
+        ? observation.input_tokens + validCacheRead + (cacheWriteTokens ?? 0)
+        : observation.input_tokens;
+    }
+  } else {
+    inputTokens = firstValidNonNegative([
+      observation.promptTokenCount,
+      observation.prompt_eval_count,
+    ]);
+  }
+
+  return { inputTokens, cacheReadTokens, cacheWriteTokens };
 }
 
 export function computePromptCacheHitRate(observations: readonly PromptCacheObservation[]): number | null {
   let totalInput = 0;
   let totalRead = 0;
   for (const observation of observations) {
-    const read = observation.cacheReadInputTokens ?? observation.cache_read_input_tokens
-      ?? observation.prompt_tokens_details?.cached_tokens ?? observation.input_tokens_details?.cached_tokens;
-    // Camel-case measurements are already normalized; Anthropic raw input excludes cache read/write.
-    const input = observation.inputTokens ?? (observation.input_tokens != null
-      ? observation.input_tokens + (observation.cache_read_input_tokens ?? 0) + (observation.cache_creation_input_tokens ?? 0)
-      : observation.prompt_tokens);
-    if (input == null || read == null || !Number.isFinite(input) || !Number.isFinite(read) || input < 0 || read < 0) continue;
-    totalInput += input;
-    totalRead += read;
+    const { inputTokens, cacheReadTokens } = extractPromptCacheUsage(observation);
+    if (inputTokens == null || cacheReadTokens == null) continue;
+    totalInput += inputTokens;
+    totalRead += cacheReadTokens;
   }
   return totalInput === 0 ? null : Math.max(0, Math.min(1, totalRead / totalInput));
 }

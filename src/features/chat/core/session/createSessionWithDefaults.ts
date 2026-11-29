@@ -57,7 +57,9 @@ export async function createSessionWithDefaults(options: CreateSessionWithDefaul
     initConfig: options.initConfig,
   });
 
+  const initialTitle = (session.title ?? options.title ?? '').trim();
   store.setState({
+    ...(initialTitle ? { title: initialTitle } : {}),
     groupId: session.groupId ?? options.groupId ?? null,
     sessionMetadata: (metadata ?? null) as Record<string, unknown> | null,
   });

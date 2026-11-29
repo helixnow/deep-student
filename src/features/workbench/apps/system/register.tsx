@@ -301,7 +301,7 @@ export function registerSystemApps(): void {
     instanceMode: 'single',
     memoryWeight: 2,
     defaultFrame: { w: 1020, h: 700 },
-    minSize: { w: 720, h: 520 },
+    minSize: { w: 560, h: 420 },
     render: React.lazy(() => import('./SettingsAppWindow')),
     agentManifest: settingsAgentManifest,
   });

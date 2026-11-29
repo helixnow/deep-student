@@ -1,10 +1,19 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { createCspSafeJsonSchemaValidator } from './cspSafeJsonSchemaValidator';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
-import { EmptyResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+
+type McpClientSdkModule = typeof import('./mcpClientSdk');
+let mcpClientSdkPromise: Promise<McpClientSdkModule> | null = null;
+
+function loadMcpClientSdk(): Promise<McpClientSdkModule> {
+  if (!mcpClientSdkPromise) {
+    mcpClientSdkPromise = import('./mcpClientSdk').catch((err) => {
+      mcpClientSdkPromise = null;
+      throw err;
+    });
+  }
+  return mcpClientSdkPromise;
+}
 import { v4 as uuidv4 } from 'uuid';
 import i18next from 'i18next';
 import { getErrorMessage } from '../utils/errorUtils';
@@ -169,7 +178,7 @@ export interface ResourceInfo { uri: string; name?: string; description?: string
 
 interface ServerRuntime {
   cfg: McpServerConfig;
-  client: Client;
+  client?: Client;
   transport?: any; // 保存当前 transport 引用，重连前用于清理旧资源
   connectPromise?: Promise<void>;
   connected: boolean;
@@ -436,11 +445,7 @@ class McpServiceImpl {
     this.resourceCacheByServer.clear();
     this.rateLimitTimestamps = [];
     for (const s of cfg.servers) {
-      const client = new Client(
-        { name: 'dstu-frontend-mcp', version: '1.0.0' },
-        { jsonSchemaValidator: createCspSafeJsonSchemaValidator() },
-      );
-      this.servers.set(s.id, { cfg: s, client, connected: false });
+      this.servers.set(s.id, { cfg: s, connected: false });
     }
     // 初始化时加载持久化缓存
     this.loadCacheFromStorage();
@@ -483,8 +488,10 @@ class McpServiceImpl {
       // 复用会导致 listTools() 返回空或挂起。
 
       // ★ 关键：先清除旧 Client 的回调，防止关闭 transport 时触发 onclose 引发级联重连
-      rt.client.onclose = undefined;
-      rt.client.onerror = undefined;
+      if (rt.client) {
+        rt.client.onclose = undefined;
+        rt.client.onerror = undefined;
+      }
 
       if (rt.transport) {
         try { await rt.transport.close?.(); } catch { /* best-effort cleanup */ }
@@ -494,11 +501,19 @@ class McpServiceImpl {
         clearInterval(rt.keepaliveTimer);
         rt.keepaliveTimer = undefined;
       }
+      const {
+        Client,
+        EmptyResultSchema,
+        SSEClientTransport,
+        WebSocketClientTransport,
+        StreamableHTTPClientTransport,
+        createCspSafeJsonSchemaValidator,
+      } = await loadMcpClientSdk();
       // 每次连接都创建新 Client，确保 Protocol 状态干净
       // MCP SDK v2: 启用 listChanged autoRefresh，当服务器发送 notifications/tools/list_changed 等通知时自动刷新
       // onChanged 回调均为箭头函数，直接沿用词法 this，无需 self 别名
       const serverId = rt.cfg.id;
-      rt.client = new Client(
+      const client = new Client(
         { name: 'dstu-frontend-mcp', version: '1.0.0' },
         {
           capabilities: {
@@ -562,8 +577,9 @@ class McpServiceImpl {
           },
         },
       );
+      rt.client = client;
 
-      const { cfg, client } = rt;
+      const { cfg } = rt;
       // 认证优先级：apiKey / 已有 Authorization > OAuth Bearer
       const headers = await resolveMcpAuthHeaders(cfg);
 
@@ -752,7 +768,7 @@ class McpServiceImpl {
       const KEEPALIVE_MAX_FAILURES = 3; // 连续3次失败才触发重连
       rt.keepaliveFailCount = 0;
       rt.keepaliveTimer = setInterval(async () => {
-        if (!rt.connected || this._disposing) {
+        if (!rt.connected || !rt.client || this._disposing) {
           if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
           return;
         }
@@ -779,7 +795,7 @@ class McpServiceImpl {
           // 设置标志位，防止 onclose 回调再次触发重连（避免双重重连）
           rt.reconnectingFromKeepalive = true;
           // 连续失败达到阈值，判定连接已死，主动触发 close 后直接重连
-          try { await rt.client.close(); } catch { /* ignore */ }
+          try { await rt.client?.close(); } catch { /* ignore */ }
           // keepalive 自行发起重连
           rt.connected = false;
           rt.connectPromise = undefined;
@@ -1060,11 +1076,12 @@ class McpServiceImpl {
         aggregated.push(...(cache?.tools || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         // 断开时保留旧缓存（与 refreshPrompts/refreshResources 行为一致）
         if (cache && cache.tools?.length) aggregated.push(...cache.tools);
         continue;
       }
+      const client = rt.client;
       // 行业标准：不做 capabilities 预检，直接尝试 listTools()，
       // 依赖 -32601 错误处理作为真正的 fallback（官方 SDK 示例模式）
       try {
@@ -1073,7 +1090,7 @@ class McpServiceImpl {
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const list = await rt.client.listTools(cursor ? { cursor } : undefined);
+          const list = await client.listTools(cursor ? { cursor } : undefined);
           if (list.tools) allTools.push(...list.tools);
           cursor = (list as any).nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1127,13 +1144,14 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for tools fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allTools: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const list = await rt.client.listTools(cursor ? { cursor } : undefined);
+        const list = await client.listTools(cursor ? { cursor } : undefined);
         if (list.tools) allTools.push(...list.tools);
         cursor = (list as any).nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1227,13 +1245,14 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for prompts fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allPrompts: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const resp = await rt.client.listPrompts(cursor ? { cursor } : undefined);
+        const resp = await client.listPrompts(cursor ? { cursor } : undefined);
         if (resp?.prompts) allPrompts.push(...resp.prompts);
         cursor = (resp as any)?.nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1249,13 +1268,14 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for resources fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allResources: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const resp = await rt.client.listResources(cursor ? { cursor } : undefined);
+        const resp = await client.listResources(cursor ? { cursor } : undefined);
         if (resp?.resources) allResources.push(...resp.resources);
         cursor = (resp as any)?.nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1287,17 +1307,18 @@ class McpServiceImpl {
         aggregated.push(...(cache?.prompts || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         if (cache && cache.prompts?.length) aggregated.push(...cache.prompts);
         continue;
       }
+      const client = rt.client;
       try {
         // MCP 规范：支持 pagination cursor（安全上限 100 页）
         const allPrompts: any[] = [];
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const resp = await rt.client.listPrompts(cursor ? { cursor } : undefined);
+          const resp = await client.listPrompts(cursor ? { cursor } : undefined);
           if (resp?.prompts) allPrompts.push(...resp.prompts);
           cursor = (resp as any)?.nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1348,17 +1369,18 @@ class McpServiceImpl {
         aggregated.push(...(cache?.resources || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         if (cache && cache.resources?.length) aggregated.push(...cache.resources);
         continue;
       }
+      const client = rt.client;
       try {
         // MCP 规范：支持 pagination cursor（安全上限 100 页）
         const allResources: any[] = [];
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const resp = await rt.client.listResources(cursor ? { cursor } : undefined);
+          const resp = await client.listResources(cursor ? { cursor } : undefined);
           if (resp?.resources) allResources.push(...resp.resources);
           cursor = (resp as any)?.nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1403,7 +1425,7 @@ class McpServiceImpl {
 
   async readResource(uri: string): Promise<{ mime_type?: string; text?: string; base64?: string }> {
     for (const rt of this.servers.values()) {
-      if (!rt.connected) continue;
+      if (!rt.connected || !rt.client) continue;
       try {
         if (typeof (rt.client as any).readResource === 'function') {
           const res = await (rt.client as any).readResource(uri);
@@ -1420,7 +1442,7 @@ class McpServiceImpl {
    * 确保服务器已连接，未连接时尝试快速重连（最多等待 reconnectTimeoutMs）
    */
   private async ensureConnected(rt: ServerRuntime, reconnectTimeoutMs = 8000): Promise<boolean> {
-    if (rt.connected) return true;
+    if (rt.connected && rt.client) return true;
     // 如果已有正在进行的连接尝试，等待它完成
     if (rt.connectPromise) {
       try {
@@ -1428,7 +1450,7 @@ class McpServiceImpl {
           rt.connectPromise,
           new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
         ]);
-        return rt.connected;
+        return Boolean(rt.connected && rt.client);
       } catch {
         return false;
       }
@@ -1441,7 +1463,7 @@ class McpServiceImpl {
         rt.connectPromise,
         new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
       ]);
-      return rt.connected;
+      return Boolean(rt.connected && rt.client);
     } catch {
       return false;
     }
@@ -1499,9 +1521,9 @@ class McpServiceImpl {
     }
 
     // 连接预检：未连接时先尝试重连
-    if (!rt.connected) {
+    if (!rt.connected || !rt.client) {
       const reconnected = await this.ensureConnected(rt);
-      if (!reconnected) {
+      if (!reconnected || !rt.client) {
         // 🔧 标记 [MCP_SERVER_DISCONNECTED] 便于后端 pipeline 识别连接断开类错误
         // 后端可据此告知 LLM 该工具暂时不可用，避免反复重试
         return { ok: false, error: `[MCP_SERVER_DISCONNECTED] ${i18next.t('mcp:service.connection_lost')} (server: ${rt.cfg.id})` };
@@ -1527,6 +1549,9 @@ class McpServiceImpl {
 
     // 内部执行函数，支持重试
     const executeCall = async (): Promise<{ ok: boolean; data?: any; error?: string; usage?: any }> => {
+      if (!rt.client) {
+        throw new Error(i18next.t('mcp:service.connection_lost'));
+      }
       const controller = new AbortController();
       const to = setTimeout(() => {
         controller.abort('timeout');
@@ -1761,9 +1786,11 @@ class McpServiceImpl {
         if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
         if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
         // 清除被动断开检测回调，避免 close() 触发重连逻辑
-        rt.client.onclose = undefined;
-        rt.client.onerror = undefined;
-        rt.client.close();
+        if (rt.client) {
+          rt.client.onclose = undefined;
+          rt.client.onerror = undefined;
+          rt.client.close();
+        }
         // 显式关闭 transport，释放 Tauri HTTP 资源（避免 resource id invalid 泄漏）
         if (rt.transport) {
           try { rt.transport.close?.(); } catch { /* best-effort */ }

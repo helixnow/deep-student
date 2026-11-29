@@ -4,16 +4,13 @@ import LanguageDetector from 'i18next-browser-languagedetector';
 import { normalizeSupportedLanguage, type SupportedLanguage } from './types/i18n';
 
 // ============================================================================
-// 🚀 性能优化：只同步导入首屏必需的核心翻译（common + sidebar）
-// 其余 ~1MB+ 命名空间在 i18n 初始化后通过 import.meta.glob 异步加载
-// 大幅减少初始 bundle 体积，缩短白屏时间
+// 性能优化：仅同步导入默认激活语言（zh-CN）的首屏核心翻译（common + sidebar）
+// 非活动语种（en-US）与其余 ~1MB+ 命名空间在 i18n 初始化后按需异步加载
+// 大幅减少初始 main.js 体积，缩短首屏白屏时间
 // ============================================================================
 
-// 首屏核心翻译 — 两种语言都需要（fallbackLng: 'en-US' 要求 en-US 始终可用）
 import zhCNCommon from './locales/zh-CN/common.json';
 import zhCNSidebar from './locales/zh-CN/sidebar.json';
-import enUSCommon from './locales/en-US/common.json';
-import enUSSidebar from './locales/en-US/sidebar.json';
 
 // 完整命名空间列表（保持与组件 useTranslation 引用一致）
 // 注：knowledge_graph 在 common.json 内；graph 无独立文件，已移除
@@ -32,6 +29,14 @@ const ALL_NS = [
 
 const FALLBACK_NS = ALL_NS.filter((namespace) => namespace !== 'common');
 
+const SYNC_DEFAULT_LANG: SupportedLanguage = 'zh-CN';
+const SYNC_CORE_NS = ['common', 'sidebar'] as const;
+
+// 官网演示的构建（vite.demo.config.ts）由演示入口按语言把全部文案整包加进来（src/locales/bundles），
+// 这里既不打包按命名空间拆开的语言包，也不在启动后补载另一种语言
+const IS_DEMO_BUILD = import.meta.env.VITE_DS_DEMO === '1';
+const IS_MOBILE_BUILD = import.meta.env.VITE_DS_PLATFORM === 'mobile';
+
 type DeferredLocaleState = {
   loadedNamespaces: Set<string>;
   inFlight: Promise<void> | null;
@@ -44,38 +49,31 @@ function getDeferredLocaleState(lang: SupportedLanguage): DeferredLocaleState {
   if (existing) return existing;
 
   const created: DeferredLocaleState = {
-    loadedNamespaces: new Set(),
+    loadedNamespaces:
+      !IS_DEMO_BUILD && lang === SYNC_DEFAULT_LANG ? new Set<string>(SYNC_CORE_NS) : new Set<string>(),
     inFlight: null,
   };
   DEFERRED_LOCALE_STATES.set(lang, created);
   return created;
 }
 
-// 已同步加载的核心命名空间（延迟加载时跳过）
-const CORE_NS = new Set(['common', 'sidebar']);
-
-// 官网演示的构建（vite.demo.config.ts）由演示入口按语言把全部文案整包加进来（src/locales/bundles），
-// 这里既不打包按命名空间拆开的语言包，也不在启动后补载另一种语言
-const IS_DEMO_BUILD = import.meta.env.VITE_DS_DEMO === '1';
-const IS_MOBILE_BUILD = import.meta.env.VITE_DS_PLATFORM === 'mobile';
-
-// Vite glob 延迟导入：匹配所有 locale JSON 文件
+// Vite glob 延迟导入：匹配延迟命名空间 JSON（排除已同步内联的 zh-CN common/sidebar，消除静态+动态重复映射告警）
 // 每个条目是 () => Promise<module>，在调用时才加载对应 chunk
-const localeModules: Record<string, () => Promise<unknown>> = IS_DEMO_BUILD || IS_MOBILE_BUILD
+const localeModules: Record<string, () => Promise<unknown>> = IS_DEMO_BUILD
   ? {}
-  : import.meta.glob('./locales/**/*.json');
+  : import.meta.glob([
+      './locales/**/*.json',
+      '!./locales/zh-CN/common.json',
+      '!./locales/zh-CN/sidebar.json',
+    ]);
 
-// 初始资源：仅含核心命名空间
+// 初始资源：仅含默认主语言（zh-CN）的核心命名空间
 const resources = IS_DEMO_BUILD
   ? {}
   : {
       'zh-CN': {
         common: zhCNCommon,
         sidebar: zhCNSidebar,
-      },
-      'en-US': {
-        common: enUSCommon,
-        sidebar: enUSSidebar,
       },
     };
 
@@ -89,9 +87,9 @@ if (!i18n.isInitialized) {
       ns: ALL_NS,
       supportedLngs: ['en-US', 'zh-CN'],
       fallbackLng: {
-        'en': ['en-US'],
+        'en': ['en-US', 'zh-CN'],
         'zh': ['zh-CN'],
-        default: ['en-US'],
+        default: ['zh-CN'],
       },
       fallbackNS: FALLBACK_NS,
 
@@ -151,8 +149,8 @@ function isolateCommunityNamespaces(): void {
 }
 
 /**
- * 🚀 异步加载指定语言的所有延迟命名空间
- * 使用 import.meta.glob 生成的懒加载器，并行请求 JSON chunk
+ * 异步加载指定语言的所有延迟命名空间
+ * 使用 import.meta.glob 生成的懒加载器（移动端优先使用单包 bundles，失败时回退到按需模块）
  * addResourceBundle 会触发 react-i18next 的 'added' 事件，自动刷新使用对应 ns 的组件
  */
 async function loadDeferredNamespaces(lang: string): Promise<void> {
@@ -171,35 +169,47 @@ async function loadDeferredNamespaces(lang: string): Promise<void> {
     const bundle = resolvedLang === 'zh-CN' ? import('./locales/bundles/zh-CN') : import('./locales/bundles/en-US');
     tasks.push(
       bundle
-        .then(({ default: resources }) => {
-          for (const [ns, data] of Object.entries(resources)) {
-            if (CORE_NS.has(ns) || state.loadedNamespaces.has(ns)) continue;
+        .then(({ default: bundledResources }) => {
+          for (const [ns, data] of Object.entries(bundledResources)) {
+            if (state.loadedNamespaces.has(ns)) continue;
             i18n.addResourceBundle(resolvedLang, ns, data, true, true);
             state.loadedNamespaces.add(ns);
           }
         })
-        .catch((error) => {
-          console.error('[i18n] Failed to load mobile locale bundle:', resolvedLang, error);
-          throw error;
+        .catch(async (error) => {
+          console.error('[i18n] Failed to load mobile locale bundle, falling back to per-namespace loaders:', resolvedLang, error);
+          const fallbackTasks: Promise<void>[] = [];
+          for (const [path, loader] of Object.entries(localeModules)) {
+            if (!path.startsWith(prefix)) continue;
+            const ns = path.slice(prefix.length).replace(/\.json$/, '');
+            if (state.loadedNamespaces.has(ns)) continue;
+            fallbackTasks.push(
+              (async () => {
+                const mod = await (loader() as Promise<{ default?: Record<string, unknown> }>);
+                i18n.addResourceBundle(resolvedLang, ns, mod.default ?? mod, true, true);
+                state.loadedNamespaces.add(ns);
+              })(),
+            );
+          }
+          await Promise.all(fallbackTasks);
         }),
     );
-  }
+  } else {
+    for (const [path, loader] of Object.entries(localeModules)) {
+      if (!path.startsWith(prefix)) continue;
+      // ./locales/zh-CN/settings.json -> settings
+      const ns = path.slice(prefix.length).replace(/\.json$/, '');
+      if (state.loadedNamespaces.has(ns)) continue;
 
-  for (const [path, loader] of Object.entries(localeModules)) {
-    if (!path.startsWith(prefix)) continue;
-    // ./locales/zh-CN/settings.json -> settings
-    const ns = path.slice(prefix.length).replace(/\.json$/, '');
-    if (CORE_NS.has(ns)) continue;
-    if (state.loadedNamespaces.has(ns)) continue;
-
-    tasks.push(
-      (async () => {
-        const mod = await (loader() as Promise<{ default?: Record<string, unknown> }>);
-        i18n.addResourceBundle(resolvedLang, ns, mod.default ?? mod, true, true);
-        // 仅在资源真正写入 store 后置为成功；失败项保持未加载，允许后续重试。
-        state.loadedNamespaces.add(ns);
-      })()
-    );
+      tasks.push(
+        (async () => {
+          const mod = await (loader() as Promise<{ default?: Record<string, unknown> }>);
+          i18n.addResourceBundle(resolvedLang, ns, mod.default ?? mod, true, true);
+          // 仅在资源真正写入 store 后置为成功；失败项保持未加载，允许后续重试。
+          state.loadedNamespaces.add(ns);
+        })(),
+      );
+    }
   }
 
   const batch = Promise.allSettled(tasks).then(() => undefined);

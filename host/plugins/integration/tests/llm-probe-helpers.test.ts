@@ -104,6 +104,12 @@ describe('src/commands.rs probe helpers', () => {
     )).toEqual({ kind: 'success' });
     expect(inspectProbeBuffer(
       encode('event: response.created\ndata: {"type":"response.created"}\n\n'), false,
+    )).toEqual({ kind: 'pending' });
+    expect(inspectProbeBuffer(
+      encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'), false,
+    )).toEqual({ kind: 'success' });
+    expect(inspectProbeBuffer(
+      encode('event: response.completed\ndata: {"type":"response.completed"}\n\n'), false,
     )).toEqual({ kind: 'success' });
     expect(inspectProbeBuffer(encode('data: [DONE]\n\n'), false)).toEqual({ kind: 'success' });
 

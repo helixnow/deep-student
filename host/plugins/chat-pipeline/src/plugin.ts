@@ -12,7 +12,7 @@ import {
   permissionPresetWireName, planCallBindingKey, requiresToolApproval,
 } from './authority-mode.ts';
 import { freezeToolFaceForPromptCache, mergeFrozenToolSchemaOrderBaseline } from './tool-face.ts';
-import { parseApiUsage } from './token-usage.ts';
+import { parseApiUsage, toWireTokenUsage } from './token-usage.ts';
 import { configureTokenizer } from './token-budget.ts';
 import { PipelineContext } from './pipeline-context.ts';
 import { PipelinePersistence } from './incremental-persistence.ts';
@@ -50,6 +50,7 @@ import { buildSystemPromptWithProfileAndAgents, parseRendererCapabilities } from
 import { ChatPipelineHooksRegistry } from './pipeline-hooks.ts';
 import {
   advanceMicrocompactAnchor, microcompactBatchEligibleTurns, microcompactOldToolOutputs,
+  type MicrocompactAnchor,
 } from './microcompact.ts';
 import {
   advanceToolFacePrefixIntoMetadata, convergeToolFaceOrdersByVariantIndex,
@@ -171,6 +172,7 @@ import { buildStaticFallbackSummary, compactionProfileForMode, extractOpaqueIden
 class PipelineService extends Service implements ChatPipelineService, SinglePipelineExecution {
   private readonly missingCapabilities: MissingCapabilityLog;
   private readonly toolFaceBaselines: SessionToolFaceBaselines;
+  private readonly microcompactAnchors = new Map<string, MicrocompactAnchor>();
   private readonly compactionRunner: CompactionRunner;
   private readonly memoryFlushRecovery: MemoryFlushRecovery;
   constructor(ctx: Context) {
@@ -211,7 +213,8 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     const owner = resolveExecutionOwnerStore(this.ctx.chatSession);
     const missing = this.missingCapabilities;
     const runner = this.compactionRunner;
-    const deps = composeExecution({ ctx: this.ctx, owner, toolFace: this.toolFaceBaselines, missing,
+    const deps = composeExecution({ ctx: this.ctx, owner, toolFace: this.toolFaceBaselines,
+      microcompactAnchors: this.microcompactAnchors, missing,
       memoryFlushRecovery: this.memoryFlushRecovery,
       // L11 has not published getBlobHashByFileOrResourceId; an unresolved hash is Rust's None slot.
       resolveCanonicalImages: parts => this.resolveCanonicalImagePayloads(parts, () => {
@@ -305,17 +308,46 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     if (!events || !manager) throw new Error('Stream hooks require llmStreamEvents and llm services');
     return new StreamHooksGuard(events, manager, streamEvent, owner);
   };
-  createHistoryLoader: ChatPipelineService['createHistoryLoader'] = store => new PipelineHistoryLoader(store, {
-    getConnection: () => this.ctx.chatSession.database.getConnSafe(),
-    getVfsConnection: () => this.ctx.get('vfs')?.database.getConnSafe() ?? null,
-    resolveSnapshot: (original, message, conn) => this.resolveHistoryContextSnapshot(original, message, conn),
-    extractDocument: (name, base64) => {
-      const docs = this.ctx.get('docs');
-      if (!docs) throw new Error('History document parsing requires docs service');
-      return docs.extractTextFromBase64(name, base64);
-    },
-    logger: this.ctx.logger,
-  });
+  createHistoryLoader: ChatPipelineService['createHistoryLoader'] = store => {
+    const chatSession = this.ctx.chatSession;
+    const wiredStore = store.getMicrocompactAnchor !== undefined || store.setMicrocompactAnchor !== undefined
+      ? store
+      : {
+          ...store,
+          ...(typeof chatSession?.getMicrocompactAnchor === 'function'
+            ? {
+                getMicrocompactAnchor: (sessionId: string): MicrocompactAnchor | null => {
+                  const anchor = chatSession.getMicrocompactAnchor(sessionId);
+                  return anchor === null
+                    ? null
+                    : { lineage: anchor.lineage, eligible_user_turns: anchor.eligibleUserTurns };
+                },
+              }
+            : {}),
+          ...(typeof chatSession?.setMicrocompactAnchor === 'function'
+            ? {
+                setMicrocompactAnchor: (sessionId: string, anchor: MicrocompactAnchor): void => {
+                  chatSession.setMicrocompactAnchor(sessionId, {
+                    lineage: anchor.lineage,
+                    eligibleUserTurns: anchor.eligible_user_turns,
+                  });
+                },
+              }
+            : {}),
+        };
+    return new PipelineHistoryLoader(wiredStore, {
+      getConnection: () => this.ctx.chatSession.database.getConnSafe(),
+      getVfsConnection: () => this.ctx.get('vfs')?.database.getConnSafe() ?? null,
+      resolveSnapshot: (original, message, conn) => this.resolveHistoryContextSnapshot(original, message, conn),
+      extractDocument: (name, base64) => {
+        const docs = this.ctx.get('docs');
+        if (!docs) throw new Error('History document parsing requires docs service');
+        return docs.extractTextFromBase64(name, base64);
+      },
+      logger: this.ctx.logger,
+      microcompactAnchors: this.microcompactAnchors,
+    });
+  };
   validateToolChain: ChatPipelineService['validateToolChain'] = messages => validateToolChain(messages, this.ctx.logger);
   getBlockTypeForToolStatic = getBlockTypeForToolStatic;
   createSessionEventEmitter: ChatPipelineService['createSessionEventEmitter'] = (sessionId, options = {}) => {
@@ -349,7 +381,10 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   planCallBindingKey = planCallBindingKey;
   freezeToolFace = freezeToolFaceForPromptCache;
   mergeFrozenToolSchemaOrderBaseline = mergeFrozenToolSchemaOrderBaseline;
-  parseApiUsage = parseApiUsage;
+  parseApiUsage: ChatPipelineService['parseApiUsage'] = usage => {
+    const parsed = parseApiUsage(usage);
+    return parsed === null ? null : toWireTokenUsage(parsed);
+  };
   usableTokens = usableTokens;
   effectiveUsableTokens = effectiveUsableTokens;
   shouldCompact = shouldCompact;

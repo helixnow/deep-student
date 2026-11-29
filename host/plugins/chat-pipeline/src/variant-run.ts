@@ -17,7 +17,7 @@ import { isConfigIdFormat } from './constants.ts';
 import { errorMessage } from './tool-loop.ts';
 import type { ToolFacePrefixSnapshot } from './tool-face.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
-import { accumulate, hasTokens, zero } from './token-usage.ts';
+import { accumulate, hasTokens, toWireTokenUsage, zero } from './token-usage.ts';
 import type { VariantDependencies, VariantExecution } from './variant-run-ports.ts';
 import { saveMultiVariantResults, updateVariantAfterRetry } from './variant-run-persist.ts';
 import { runVariant } from './variant-run-single.ts';
@@ -205,7 +205,7 @@ export class VariantPipeline {
       const duration = Math.floor(performance.now() - started);
       const total = zero();
       for (const [ctx] of contexts) { const usage = ctx.getUsage(); if (hasTokens(usage)) accumulate(total, usage); }
-      emitter.emitStreamCompleteWithUsage(assistantMessageId, duration, hasTokens(total) ? total : null);
+      emitter.emitStreamCompleteWithUsage(assistantMessageId, duration, hasTokens(total) ? toWireTokenUsage(total) : null);
       log.info(`[ChatV2::pipeline] Multi-variant pipeline completed in ${duration}ms`);
       const activeCtx = active === null ? undefined : contexts.find(([ctx]) => ctx.variantId() === active)?.[0];
       if (activeCtx !== undefined) {

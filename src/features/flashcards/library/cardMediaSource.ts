@@ -7,28 +7,56 @@
  */
 import {
   findFirstMediaRef,
+  formatMediaRefTimestamp,
   MEDIA_REF_PATTERN_SOURCE,
+  parseMediaRefTimestamp,
   type MediaRefTarget,
 } from '@/features/learning-hub/apps/views/media/mediaRefTime';
+import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import type { ReviewCard } from '../store/fsrsReviewStore';
 
 export type CardMediaSource = MediaRefTarget;
 
-/** 依次扫描文本，返回第一个合法的媒体出处 */
+/**
+ * 兼容 `[媒体@file_xxx:01:23]` 以及带空格的 `[媒体 @file_xxx:01:23]` / `[media @file_xxx:01:23]`。
+ */
+const FLEXIBLE_MEDIA_REF_PATTERN_SOURCE =
+  '\\[(?:媒体|media)\\s*@\\s*([^\\s:\\]]+?)\\s*:\\s*(\\d{1,3}(?::\\d{1,3}){1,2})\\]';
+const FLEXIBLE_MEDIA_REF_RE = new RegExp(FLEXIBLE_MEDIA_REF_PATTERN_SOURCE, 'gi');
+const HAS_MEDIA_REF_HINT_RE = /\[(?:媒体|media)\s*@/i;
+
+/** 依次扫描文本，返回第一个合法的媒体出处（兼容空格与中英文前缀） */
 export function findCardMediaSource(texts: Array<string | null | undefined>): CardMediaSource | null {
-  return findFirstMediaRef(texts);
+  const canonical = findFirstMediaRef(texts);
+  if (canonical) return canonical;
+  for (const text of texts) {
+    if (!text || !HAS_MEDIA_REF_HINT_RE.test(text)) continue;
+    FLEXIBLE_MEDIA_REF_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = FLEXIBLE_MEDIA_REF_RE.exec(text)) !== null) {
+      const resourceId = (match[1] ?? '').trim();
+      const seconds = parseMediaRefTimestamp(match[2] ?? '');
+      if (resourceId && seconds !== null) {
+        return { resourceId, seconds, label: formatMediaRefTimestamp(seconds) };
+      }
+    }
+  }
+  return null;
 }
 
 /** 行首的「出处：」标签连同锚点一起去掉；$1 保留行首分隔符 */
 const LABELED_MEDIA_REF_RE = new RegExp(
-  `(^|\\n|>)[ \\t]*(?:(?:出处|来源|依据|source)[ \\t]*[:：]?[ \\t]*)?${MEDIA_REF_PATTERN_SOURCE}`,
+  `(^|\\n|>)[ \\t]*(?:(?:出处|来源|依据|source)[ \\t]*[:：]?[ \\t]*)?(?:${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE})`,
   'gi',
 );
-const ANY_MEDIA_REF_RE = new RegExp(MEDIA_REF_PATTERN_SOURCE, 'g');
+const ANY_MEDIA_REF_RE = new RegExp(
+  `${MEDIA_REF_PATTERN_SOURCE}|${FLEXIBLE_MEDIA_REF_PATTERN_SOURCE}`,
+  'gi',
+);
 
 /** 去掉文本里的媒体出处锚点，以及它留下的空段落与末尾空行 / <br> */
 export function stripCardMediaSourceRefs(text: string): string {
-  if (!text.includes('[媒体@')) return text;
+  if (!HAS_MEDIA_REF_HINT_RE.test(text)) return text;
   return text
     .replace(LABELED_MEDIA_REF_RE, '$1')
     .replace(ANY_MEDIA_REF_RE, '')
@@ -55,12 +83,26 @@ export function withoutCardMediaSourceRefs(card: ReviewCard): ReviewCard {
 /** 复习卡（camelCase 字段）的出处 */
 export function findReviewCardMediaSource(card: ReviewCard | null | undefined): CardMediaSource | null {
   if (!card) return null;
-  return findCardMediaSource(cardMediaSourceTexts({
+  const fromTexts = findCardMediaSource(cardMediaSourceTexts({
     back: card.back,
     front: card.front,
     text: card.text,
     fields: card.extraFields,
   }));
+  if (fromTexts) return fromTexts;
+  const rawAnchor = card.extraFields?._source_anchor?.trim();
+  if (rawAnchor) {
+    const parsed = parseSemanticAnchor(rawAnchor);
+    if (parsed?.kind === 'media') {
+      const seconds = Math.max(0, parsed.startMs / 1000);
+      return {
+        resourceId: parsed.resourceId,
+        seconds,
+        label: formatMediaRefTimestamp(seconds),
+      };
+    }
+  }
+  return null;
 }
 
 /** 卡片的全部文本字段（背面优先：出处约定写在背面末尾） */

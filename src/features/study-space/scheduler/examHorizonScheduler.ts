@@ -798,6 +798,29 @@ export function interleaveSprintQueue(items: readonly SprintQueueItem[]): Sprint
   return out;
 }
 
+/**
+ * 统计薄弱导图候选覆盖的「不重复导图份数」与「薄弱挖空节点数」，
+ * 供展示层清晰区分（避免把 1 张导图内的 6 个挖空节点误显示为「导图 6」）。
+ */
+export function summarizeWeakMindmapCandidates(
+  candidates: readonly TriageCandidateInput[],
+): { distinctMindmapCount: number; weakNodeCount: number } {
+  const mindmapIds = new Set<string>();
+  let weakNodeCount = 0;
+  for (const candidate of candidates) {
+    if (candidate.kind !== 'mindmap_cloze') continue;
+    const errRate = computeMindmapSmoothedErrorRate(candidate.attempts, candidate.misses);
+    const isWeak =
+      candidate.isWeakCandidate ??
+      (errRate >= 0.45 || (candidate.attempts === 0 && candidate.blankedRanges.length > 0));
+    if (isWeak) {
+      weakNodeCount += 1;
+      if (candidate.mindmapId) mindmapIds.add(candidate.mindmapId);
+    }
+  }
+  return { distinctMindmapCount: mindmapIds.size, weakNodeCount };
+}
+
 export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizonTriageResult {
   const safeNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
   const rolloverHour = sanitizeRolloverHour(input.config.dayRolloverHour);

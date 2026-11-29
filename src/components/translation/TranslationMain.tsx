@@ -15,6 +15,8 @@ import { Switch } from '../ui/shad/Switch';
 import { Label } from '../ui/shad/Label';
 import { CommonTooltip } from '../shared/CommonTooltip';
 import { ArrowsLeftRight, BookBookmark, CircleNotch, Columns, GearSix, Rows } from '@phosphor-icons/react';
+import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { cn } from '@/utils/cn';
 
 interface TranslationMainProps {
@@ -76,6 +78,10 @@ interface TranslationMainProps {
   isOutdated?: boolean;
   onSaveAsNewVersion?: () => void;
   onKeepCurrentTranslation?: () => void;
+  /** 翻译错误信息（可选；显式传入且属于模型配置错误时在译文区展示直达模型设置入口） */
+  error?: string | null;
+  /** 跳转到模型设置页（可选；未传时走全局设置导航） */
+  onOpenModelSettings?: () => void;
 }
 
 type LayoutMode = 'split' | 'stacked';
@@ -91,10 +97,8 @@ function loadLayoutMode(): LayoutMode {
   }
 }
 
-/** 主区窄于该宽度时强制上下布局 */
-// 低于此宽度强制上下分栏：500 时约 515px 的预览栏仍左右分栏，每栏只剩 ~210px，
-// 译文栏标题被右侧图标挤成「翻译结」
-const NARROW_LAYOUT_THRESHOLD = 680;
+/** 主区窄于该宽度时强制上下布局（520px 保证 1440px 展开侧栏时仍可自由切换左右/上下分栏，同时让 460px 窄分屏自动堆叠） */
+const NARROW_LAYOUT_THRESHOLD = 520;
 /** 工具条放不下「自动翻译 / 同步滚动」两个开关的容器宽度（开关仍在设置面板里） */
 const TOOLBAR_COMPACT_THRESHOLD = 860;
 
@@ -149,10 +153,24 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   isOutdated,
   onSaveAsNewVersion,
   onKeepCurrentTranslation,
+  error,
+  onOpenModelSettings,
 }) => {
   const { t } = useTranslation(['translation', 'common']);
   const { isSmallScreen } = useBreakpoint();
   const useSettingsPage = settingsAsPage || !isSmallScreen;
+  const effectiveError = error ?? null;
+
+  const handleOpenModelSettings = useCallback(() => {
+    if (onOpenModelSettings) {
+      onOpenModelSettings();
+      return;
+    }
+    setPendingSettingsRoute({ tab: 'models' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
+    dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'models' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
+  }, [onOpenModelSettings]);
 
   const sourceCharCount = sourceText.length;
   const targetCharCount = translatedText.length;
@@ -509,6 +527,8 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
       onRetranslate={onTranslate}
       onSaveAsNewVersion={onSaveAsNewVersion}
       onKeepCurrentTranslation={onKeepCurrentTranslation}
+      error={effectiveError}
+      onOpenModelSettings={handleOpenModelSettings}
     />
   );
 

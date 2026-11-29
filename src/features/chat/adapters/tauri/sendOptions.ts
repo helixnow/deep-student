@@ -40,6 +40,134 @@ import { getRegisteredSkillRuntimeAdmission } from './skillRuntime';
 
 export { buildStudySpaceMemoryPromptBlock };
 
+const MAX_FROZEN_SESSION_PREFIXES = 32;
+
+interface FrozenSessionSystemPrefix {
+  groupId: string | null;
+  mode: string;
+  proactiveKbEnabled: boolean;
+  memoryEnabled: boolean;
+  groupSystemPromptKey: string;
+  groupMemoryScope: string;
+  groupSystemPrompt?: string;
+  proactiveKbPrompt?: string;
+  memoryPromptBlock?: string;
+}
+
+/**
+ * Per-session LRU freeze table for frontend-assembled system prompt prefix blocks
+ * (`group.systemPrompt`, `PROACTIVE_KB_SYSTEM_PROMPT`, `memoryPromptBlock`).
+ *
+ * Once a session has persisted turns (`hasPriorTurns === true`), background refreshes
+ * of study-space metadata (e.g. group name renames) keep `memoryPromptBlock` byte-stable
+ * to preserve provider KV cache, while explicit user toggles (`ragEnabled`, `kbProactive`,
+ * `memoryEnabled`) or Settings edits (`group.systemPrompt`, `memoryScope`) invalidate
+ * the frozen entry and take effect immediately.
+ * Bounded to `MAX_FROZEN_SESSION_PREFIXES` (32) sessions with LRU eviction.
+ */
+const frozenSessionSystemPrefixes = new Map<string, FrozenSessionSystemPrefix>();
+
+function touchFrozenSessionPrefix(
+  sessionId: string,
+  entry: FrozenSessionSystemPrefix,
+): void {
+  if (frozenSessionSystemPrefixes.has(sessionId)) {
+    frozenSessionSystemPrefixes.delete(sessionId);
+  } else if (frozenSessionSystemPrefixes.size >= MAX_FROZEN_SESSION_PREFIXES) {
+    const oldestKey = frozenSessionSystemPrefixes.keys().next().value;
+    if (oldestKey !== undefined) {
+      frozenSessionSystemPrefixes.delete(oldestKey);
+    }
+  }
+  frozenSessionSystemPrefixes.set(sessionId, entry);
+}
+
+/**
+ * Invalidate the frozen frontend system prompt prefix for a single session
+ * (e.g., on explicit settings reset or session disposal), or clear all entries
+ * when called without a `sessionId`.
+ */
+export function invalidateFrozenSessionSystemPrefix(sessionId?: string): void {
+  if (sessionId === undefined) {
+    frozenSessionSystemPrefixes.clear();
+    return;
+  }
+  frozenSessionSystemPrefixes.delete(sessionId);
+}
+
+export function getFrozenSessionSystemPrefixCacheSize(): number {
+  return frozenSessionSystemPrefixes.size;
+}
+
+function resolveSessionSystemPrefixParts(args: {
+  sessionId: string;
+  hasPriorTurns: boolean;
+  groupId: string | null;
+  mode: string;
+  proactiveKbEnabled: boolean;
+  memoryEnabled: boolean;
+  groupSystemPromptKey: string;
+  groupMemoryScope: string;
+  computeFresh: () => {
+    groupSystemPrompt?: string;
+    proactiveKbPrompt?: string;
+    memoryPromptBlock?: string;
+  };
+}): {
+  groupSystemPrompt?: string;
+  proactiveKbPrompt?: string;
+  memoryPromptBlock?: string;
+} {
+  const {
+    sessionId,
+    hasPriorTurns,
+    groupId,
+    mode,
+    proactiveKbEnabled,
+    memoryEnabled,
+    groupSystemPromptKey,
+    groupMemoryScope,
+    computeFresh,
+  } = args;
+  if (!sessionId) {
+    return computeFresh();
+  }
+
+  const existing = frozenSessionSystemPrefixes.get(sessionId);
+  const sameContext =
+    existing !== undefined &&
+    existing.groupId === groupId &&
+    existing.mode === mode &&
+    existing.proactiveKbEnabled === proactiveKbEnabled &&
+    existing.memoryEnabled === memoryEnabled &&
+    existing.groupSystemPromptKey === groupSystemPromptKey &&
+    existing.groupMemoryScope === groupMemoryScope;
+  const shouldReuseFrozen = hasPriorTurns && sameContext;
+
+  if (shouldReuseFrozen && existing) {
+    touchFrozenSessionPrefix(sessionId, existing);
+    return {
+      groupSystemPrompt: existing.groupSystemPrompt,
+      proactiveKbPrompt: existing.proactiveKbPrompt,
+      memoryPromptBlock: existing.memoryPromptBlock,
+    };
+  }
+
+  const fresh = computeFresh();
+  touchFrozenSessionPrefix(sessionId, {
+    groupId,
+    mode,
+    proactiveKbEnabled,
+    memoryEnabled,
+    groupSystemPromptKey,
+    groupMemoryScope,
+    groupSystemPrompt: fresh.groupSystemPrompt,
+    proactiveKbPrompt: fresh.proactiveKbPrompt,
+    memoryPromptBlock: fresh.memoryPromptBlock,
+  });
+  return fresh;
+}
+
 export function resolveInputContextLimit(
   host: TauriAdapterHost,
   modelId: string | undefined,
@@ -109,18 +237,74 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
   // 获取模式插件（使用 getResolved 获取合并了继承链的完整插件）
   const modePlugin = modeRegistry.getResolved(mode);
 
-  // 构建系统提示
-  let systemPromptOverride: string | undefined;
+  // 根据模式工具配置与会话 features 覆写解析功能开关（与 InputBarV2 共用）
+  const { ragEnabled, memoryEnabled, webSearchEnabled, ankiEnabled } = resolveSessionFeatureFlags(
+    currentState,
+    (error) => {
+      console.error(LOG_PREFIX, 'Error getting enabled tools:', getErrorMessage(error));
+    },
+  );
 
-  // 1) 分组 System Prompt（同步缓存）
-  if (groupId) {
-    const group = groupCache.get(groupId);
-    if (group?.systemPrompt) {
-      systemPromptOverride = group.systemPrompt;
-    } else if (sessionMetadata?.groupSystemPromptSnapshot) {
-      systemPromptOverride = sessionMetadata.groupSystemPromptSnapshot as string;
-    }
-  }
+  // 构建系统提示（按会话冻结 memoryPromptBlock 等后台派生块以保护大模型 KV Cache；
+  // 显式用户开关 ragEnabled/kbProactive/memoryEnabled 与 Settings 中的 group.systemPrompt / memoryScope 变更立即生效）。
+  const effectiveSessionId = (sessionId || host.sessionId || '').trim();
+  const hasPriorTurns =
+    (Array.isArray(currentState.messageOrder) && currentState.messageOrder.length > 0) ||
+    (currentState.messageMap instanceof Map && currentState.messageMap.size > 0);
+  const proactiveKbEnabled = Boolean(ragEnabled && features.get('kbProactive'));
+  const liveGroup = groupId ? groupCache.get(groupId) : undefined;
+  const liveGroupSystemPrompt = liveGroup
+    ? (liveGroup.systemPrompt ?? '')
+    : (typeof sessionMetadata?.groupSystemPromptSnapshot === 'string'
+        ? sessionMetadata.groupSystemPromptSnapshot
+        : '');
+  const liveGroupMemoryScope = groupId
+    ? (useStudySpaceStore.getState().profilesBySpaceId[groupId]?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope)
+    : '';
+  const frozenPrefixParts = resolveSessionSystemPrefixParts({
+    sessionId: effectiveSessionId,
+    hasPriorTurns,
+    groupId: groupId || null,
+    mode,
+    proactiveKbEnabled,
+    memoryEnabled: Boolean(memoryEnabled),
+    groupSystemPromptKey: liveGroupSystemPrompt,
+    groupMemoryScope: liveGroupMemoryScope,
+    computeFresh: () => {
+      let groupSystemPrompt: string | undefined;
+      if (groupId) {
+        const group = groupCache.get(groupId);
+        if (group?.systemPrompt) {
+          groupSystemPrompt = group.systemPrompt;
+        } else if (!group && sessionMetadata?.groupSystemPromptSnapshot) {
+          groupSystemPrompt = sessionMetadata.groupSystemPromptSnapshot as string;
+        }
+      }
+
+      // 知识库主动检索提示词（加号菜单 → 知识库 → 主动检索）
+      // 仅在 RAG 未被关闭时注入，否则模型会被引导去调用注定被拦截的工具
+      const proactiveKbPrompt = proactiveKbEnabled
+        ? PROACTIVE_KB_SYSTEM_PROMPT
+        : undefined;
+
+      // 学习空间长期记忆隔离/偏好范围指令（在 buildSystemPromptWithSkills 前确定性注入）
+      let memoryPromptBlock: string | undefined;
+      if (memoryEnabled && groupId) {
+        const spaceState = useStudySpaceStore.getState();
+        const spaceProfile = spaceState.profilesBySpaceId[groupId];
+        const memoryScope = spaceProfile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope;
+        const spaceName =
+          groupCache.get(groupId)?.name ??
+          spaceState.groupsById[groupId]?.name ??
+          groupId;
+        memoryPromptBlock = buildStudySpaceMemoryPromptBlock(memoryScope, spaceName) ?? undefined;
+      }
+
+      return { groupSystemPrompt, proactiveKbPrompt, memoryPromptBlock };
+    },
+  });
+
+  let systemPromptOverride: string | undefined = frozenPrefixParts.groupSystemPrompt;
 
   // 2) 模式插件 System Prompt（追加）
   if (modePlugin?.buildSystemPrompt) {
@@ -140,37 +324,18 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     }
   }
 
-  // 根据模式工具配置与会话 features 覆写解析功能开关（与 InputBarV2 共用）
-  const { ragEnabled, memoryEnabled, webSearchEnabled, ankiEnabled } = resolveSessionFeatureFlags(
-    currentState,
-    (error) => {
-      console.error(LOG_PREFIX, 'Error getting enabled tools:', getErrorMessage(error));
-    },
-  );
-
-  // 3) 知识库主动检索提示词（加号菜单 → 知识库 → 主动检索）
-  // 仅在 RAG 未被关闭时注入，否则模型会被引导去调用注定被拦截的工具
-  if (ragEnabled && features.get('kbProactive')) {
+  // 3) 知识库主动检索提示词（会话冻结）
+  if (frozenPrefixParts.proactiveKbPrompt) {
     systemPromptOverride = systemPromptOverride
-      ? `${systemPromptOverride}\n\n${PROACTIVE_KB_SYSTEM_PROMPT}`
-      : PROACTIVE_KB_SYSTEM_PROMPT;
+      ? `${systemPromptOverride}\n\n${frozenPrefixParts.proactiveKbPrompt}`
+      : frozenPrefixParts.proactiveKbPrompt;
   }
 
-  // 4) 学习空间长期记忆隔离/偏好范围指令（在 buildSystemPromptWithSkills 前确定性注入，保持会话前缀缓存稳定）
-  if (memoryEnabled && groupId) {
-    const spaceState = useStudySpaceStore.getState();
-    const spaceProfile = spaceState.profilesBySpaceId[groupId];
-    const memoryScope = spaceProfile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope;
-    const spaceName =
-      groupCache.get(groupId)?.name ??
-      spaceState.groupsById[groupId]?.name ??
-      groupId;
-    const memoryPromptBlock = buildStudySpaceMemoryPromptBlock(memoryScope, spaceName);
-    if (memoryPromptBlock) {
-      systemPromptOverride = systemPromptOverride
-        ? `${systemPromptOverride}\n\n${memoryPromptBlock}`
-        : memoryPromptBlock;
-    }
+  // 4) 学习空间长期记忆隔离/偏好范围指令（会话冻结）
+  if (frozenPrefixParts.memoryPromptBlock) {
+    systemPromptOverride = systemPromptOverride
+      ? `${systemPromptOverride}\n\n${frozenPrefixParts.memoryPromptBlock}`
+      : frozenPrefixParts.memoryPromptBlock;
   }
 
   // pendingParallelModelIds 也从 currentState 获取（保持一致性）

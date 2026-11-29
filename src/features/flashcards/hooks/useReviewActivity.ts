@@ -9,6 +9,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { FsrsRating } from '../store/fsrsReviewStore';
+import {
+  DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
+  formatLogicalDateKey,
+  shiftLocalDateKey,
+} from '../store/localDate';
 
 const PAGE_SIZE = 200;
 const MAX_PAGES = 5;
@@ -57,18 +62,24 @@ export function addDays(date: Date, delta: number): Date {
 }
 
 /**
- * 当前连续学习天数：从今天（或今天尚无记录时从昨天）向前数连续活跃日。
+ * 当前连续学习天数：按 FSRS 逻辑学习日（默认凌晨 4 点日切）从当前学习日
+ * （或当前学习日尚无记录时从前一个学习日）向前数连续活跃日。
  * `todayActive` 允许调用方用 `fsrs_get_stats.reviewsToday > 0` 补足
- * 「今天复习过但最近一次复习被后续覆盖」的情况。
+ * 「当前学习日复习过但尚未刷新日志聚合」的情况。
  */
-export function computeCurrentStreak(activeDays: Set<string>, todayActive: boolean): number {
-  const days = todayActive ? new Set(activeDays).add(localDayKey(new Date())) : activeDays;
-  let cursor = new Date();
-  if (!days.has(localDayKey(cursor))) cursor = addDays(cursor, -1);
+export function computeCurrentStreak(
+  activeDays: Set<string>,
+  todayActive: boolean,
+  options?: { dayRolloverHour?: number; now?: Date },
+): number {
+  const rolloverHour = options?.dayRolloverHour ?? DEFAULT_FSRS_DAY_ROLLOVER_HOUR;
+  const logicalToday = formatLogicalDateKey(options?.now ?? new Date(), rolloverHour);
+  const days = todayActive ? new Set(activeDays).add(logicalToday) : activeDays;
+  let cursorKey = days.has(logicalToday) ? logicalToday : shiftLocalDateKey(logicalToday, -1);
   let streak = 0;
-  while (days.has(localDayKey(cursor))) {
+  while (days.has(cursorKey)) {
     streak += 1;
-    cursor = addDays(cursor, -1);
+    cursorKey = shiftLocalDateKey(cursorKey, -1);
   }
   return streak;
 }
@@ -116,7 +127,18 @@ function readFiniteNumber(value: unknown): number | null {
   return null;
 }
 
-function ingestItem(item: unknown, data: ReviewActivityData): void {
+function normalizeRolloverHour(dayRolloverHour?: number): number {
+  if (typeof dayRolloverHour === 'number' && Number.isFinite(dayRolloverHour)) {
+    return Math.min(23, Math.max(0, Math.floor(dayRolloverHour)));
+  }
+  return DEFAULT_FSRS_DAY_ROLLOVER_HOUR;
+}
+
+function ingestItem(
+  item: unknown,
+  data: ReviewActivityData,
+  dayRolloverHour: number = DEFAULT_FSRS_DAY_ROLLOVER_HOUR,
+): void {
   if (!item || typeof item !== 'object') return;
   const latest = (item as Record<string, unknown>).latestReview;
   if (!latest || typeof latest !== 'object') return;
@@ -124,7 +146,7 @@ function ingestItem(item: unknown, data: ReviewActivityData): void {
   if (typeof row.reviewedAt === 'string' && row.reviewedAt.trim()) {
     const reviewedAt = new Date(row.reviewedAt);
     if (!Number.isNaN(reviewedAt.getTime())) {
-      const key = localDayKey(reviewedAt);
+      const key = formatLogicalDateKey(reviewedAt, dayRolloverHour);
       data.dayCounts.set(key, (data.dayCounts.get(key) ?? 0) + 1);
     }
   }
@@ -194,7 +216,7 @@ async function fetchRealStatistics(): Promise<ReviewActivityData | null> {
   }
 }
 
-async function fetchActivity(): Promise<ReviewActivityData | null> {
+async function fetchActivity(dayRolloverHour: number): Promise<ReviewActivityData | null> {
   // 首选后端真实聚合；命令不可用（旧后端 / 失败）时回退近似路径
   const real = await fetchRealStatistics();
   if (real) return real;
@@ -218,7 +240,7 @@ async function fetchActivity(): Promise<ReviewActivityData | null> {
     if (!items) return page === 1 ? null : { ...data, truncated: true };
     const total = readFiniteNumber(response.total);
     if (total != null && total >= 0) data.totalCards = Math.floor(total);
-    for (const item of items) ingestItem(item, data);
+    for (const item of items) ingestItem(item, data, dayRolloverHour);
     data.sampledCards += items.length;
     if (items.length < PAGE_SIZE) return data;
     if (data.totalCards != null && data.sampledCards >= data.totalCards) return data;
@@ -230,30 +252,46 @@ async function fetchActivity(): Promise<ReviewActivityData | null> {
 interface ActivityCache {
   data: ReviewActivityData | null;
   fetchedAt: number;
+  dayRolloverHour: number;
 }
 
 let cache: ActivityCache | null = null;
-let inFlight: Promise<ReviewActivityData | null> | null = null;
+let inFlight: { promise: Promise<ReviewActivityData | null>; dayRolloverHour: number } | null = null;
 
-async function loadActivity(force: boolean): Promise<ReviewActivityData | null> {
-  if (!force && cache && Date.now() - cache.fetchedAt < CACHE_TTL_MS) {
+async function loadActivity(force: boolean, dayRolloverHour: number): Promise<ReviewActivityData | null> {
+  if (
+    !force
+    && cache
+    && cache.dayRolloverHour === dayRolloverHour
+    && Date.now() - cache.fetchedAt < CACHE_TTL_MS
+  ) {
     return cache.data;
   }
-  if (!inFlight) {
-    inFlight = fetchActivity()
+  if (!inFlight || inFlight.dayRolloverHour !== dayRolloverHour) {
+    const promise = fetchActivity(dayRolloverHour)
       .then((data) => {
-        cache = { data, fetchedAt: Date.now() };
+        cache = { data, fetchedAt: Date.now(), dayRolloverHour };
         return data;
       })
       .finally(() => {
-        inFlight = null;
+        if (inFlight?.promise === promise) {
+          inFlight = null;
+        }
       });
+    inFlight = { promise, dayRolloverHour };
   }
-  return inFlight;
+  return inFlight.promise;
 }
 
 /** 聚合复习活动；Today / Statistics 屏共享（模块级缓存 + 请求去重）。 */
-export function useReviewActivity(): ReviewActivityState {
+export function useReviewActivity(
+  dayRolloverHourOrOptions?: number | { dayRolloverHour?: number },
+): ReviewActivityState {
+  const dayRolloverHour = normalizeRolloverHour(
+    typeof dayRolloverHourOrOptions === 'number'
+      ? dayRolloverHourOrOptions
+      : dayRolloverHourOrOptions?.dayRolloverHour,
+  );
   const [status, setStatus] = useState<ReviewActivityStatus>('loading');
   const [data, setData] = useState<ReviewActivityData>(emptyData);
   const requestIdRef = useRef(0);
@@ -262,7 +300,7 @@ export function useReviewActivity(): ReviewActivityState {
   const reload = useCallback((force = false) => {
     const requestId = ++requestIdRef.current;
     setStatus((previous) => (previous === 'ready' ? 'ready' : 'loading'));
-    void loadActivity(force)
+    void loadActivity(force, dayRolloverHour)
       .then((result) => {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
         if (result == null) {
@@ -278,7 +316,7 @@ export function useReviewActivity(): ReviewActivityState {
         setStatus('unavailable');
         setData(emptyData());
       });
-  }, []);
+  }, [dayRolloverHour]);
 
   useEffect(() => {
     mountedRef.current = true;

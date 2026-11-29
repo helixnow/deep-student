@@ -140,4 +140,99 @@ describe('sessionActions continueMessage', () => {
     expect(getState().inputValue).toBe('my unsent draft');
     expect(getState().inputValueDirty).toBe(true);
   });
+
+  it('clears stoppedByUser / block.aborted / variant.cancelled and inherits sources onto fallback continuation message', async () => {
+    const continueCallback = vi.fn().mockRejectedValue(new Error('No incomplete TODO list found'));
+    const origMessages = new Map([
+      [
+        'msg_stopped',
+        {
+          id: 'msg_stopped',
+          role: 'assistant' as const,
+          timestamp: 1000,
+          blockIds: ['blk_rag', 'blk_content'],
+          activeVariantId: 'var_1',
+          variants: [
+            {
+              id: 'var_1',
+              modelId: 'm1',
+              blockIds: ['blk_rag', 'blk_content'],
+              status: 'cancelled' as const,
+              createdAt: 1000,
+            },
+          ],
+          _meta: {
+            stoppedByUser: true,
+          },
+        },
+      ],
+    ]);
+    const origBlocks = new Map([
+      [
+        'blk_rag',
+        {
+          id: 'blk_rag',
+          messageId: 'msg_stopped',
+          type: 'rag' as const,
+          status: 'success' as const,
+          content: '',
+          citations: [
+            {
+              id: 'cit_1',
+              type: 'rag' as const,
+              title: '概率论讲义',
+              snippet: '大数定律核心结论',
+              score: 0.91,
+              metadata: { resourceId: 'res_pdf_1', pageIndex: 2, resourceType: 'textbook' },
+            },
+          ],
+        },
+      ],
+      [
+        'blk_content',
+        {
+          id: 'blk_content',
+          messageId: 'msg_stopped',
+          type: 'content' as const,
+          status: 'success' as const,
+          content: '已输出前半段[1]',
+          aborted: true,
+        },
+      ],
+    ]);
+
+    let stateGetter: (() => ChatStoreState) | null = null;
+    const sendMessage = vi.fn().mockImplementation(async () => {
+      const current = stateGetter!();
+      current.messageMap.set('msg_cont', {
+        id: 'msg_cont',
+        role: 'assistant',
+        timestamp: 2000,
+        blockIds: ['blk_cont'],
+        _meta: {},
+      });
+      current.messageOrder = ['msg_stopped', 'msg_cont'];
+      current.currentStreamingMessageId = 'msg_cont';
+    });
+
+    const { actions, getState } = harness({
+      messageMap: origMessages,
+      blocks: origBlocks,
+      messageOrder: ['msg_stopped'],
+      _continueMessageCallback: continueCallback,
+      sendMessage,
+    } as Partial<ChatStoreState>);
+    stateGetter = getState;
+
+    await actions.continueMessage('msg_stopped', 'var_1');
+
+    const updatedStopped = getState().messageMap.get('msg_stopped');
+    expect(updatedStopped?._meta?.stoppedByUser).toBeUndefined();
+    expect(updatedStopped?.variants?.[0]?.status).toBe('success');
+    expect(getState().blocks.get('blk_content')?.aborted).toBe(false);
+
+    const continuationMsg = getState().messageMap.get('msg_cont');
+    const inherited = continuationMsg?._meta?.inheritedSourceBundle as { total?: number } | undefined;
+    expect(inherited?.total).toBeGreaterThan(0);
+  });
 });

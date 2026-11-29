@@ -313,7 +313,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           ? [{
               id: 'code',
               labelKey: 'notes:mobileToolbar.inlineCode',
-              defaultLabel: '行内代码',
+              defaultLabel: 'Inline code',
               icon: <Code size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />,
               onAction: commands.toggleInlineCode,
             }]

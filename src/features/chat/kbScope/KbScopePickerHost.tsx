@@ -39,6 +39,7 @@ export const KbScopePickerHost: React.FC<KbScopePickerHostProps> = ({ initialSes
       open={sessionId !== null}
       onOpenChange={(open) => { if (!open) setSessionId(null); }}
       title={t('inputBar.plusMenu.kbScopePick', { defaultValue: '选择检索范围（课程 / 文件夹）' })}
+      confirmLabel={t('inputBar.plusMenu.kbScopeConfirm', { defaultValue: '确认范围' })}
       inline={isSmallScreen}
       onConfirm={(folderId) => {
         const id = sessionId;

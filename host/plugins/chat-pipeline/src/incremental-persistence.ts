@@ -5,6 +5,7 @@ import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../pla
 import type { PipelineContext } from './pipeline-context.ts';
 import type { PipelinePersistenceStore } from './persistence-port.ts';
 import { existingUserContentBlockId, persistReplaySidecar, persistUserLlmContentEarly } from './replay-persistence.ts';
+import { toWireTokenUsage } from './token-usage.ts';
 import { cloneAgentJson } from '../../../kernel/agent-api.ts';
 
 type Logger = Pick<Context['logger'], 'debug' | 'info' | 'warn' | 'error'>;
@@ -152,7 +153,7 @@ export class PipelinePersistence {
             modelId: existingMessage._meta?.modelId ?? 'default',
             blockIds: priorV1Blocks,
             status: (existingMessage._meta?.stoppedByUser ? 'cancelled' : 'success') as NonNullable<typeof existingMessage.variants>[number]['status'],
-            ...(existingMessage._meta?.usage ? { usage: structuredClone(existingMessage._meta.usage) } : {}),
+            ...(existingMessage._meta?.usage ? { usage: toWireTokenUsage(existingMessage._meta.usage) } : {}),
             createdAt: existingMessage.timestamp,
             meta: { versioned: true },
           }] : [];

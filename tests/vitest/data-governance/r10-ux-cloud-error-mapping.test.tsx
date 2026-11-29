@@ -118,10 +118,9 @@ const backendSource = readFileSync(
   resolve(process.cwd(), 'host/plugins/sync-providers/src/config.ts'),
   'utf-8',
 );
-const componentSource = readFileSync(
-  resolve(process.cwd(), 'src/features/settings/components/CloudStorageSection.tsx'),
-  'utf-8',
-);
+import { readCloudStorageSectionSource } from './readCloudStorageSectionSource';
+
+const componentSource = readCloudStorageSectionSource();
 const localizeSource = readFileSync(
   resolve(
     process.cwd(),

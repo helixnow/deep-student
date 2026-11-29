@@ -6,12 +6,19 @@ import { decodeUtf8Strict, rustTrim, utf8ByteLength } from '../../../platform/ut
 import type { PipelineHistoryStore } from './history-port.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 import type { PipelineContext } from './pipeline-context.ts';
-import type { LegacyChatMessage } from './microcompact.ts';
+import {
+  advanceMicrocompactAnchor, imagePart, microcompactBatchEligibleTurns, microcompactOldToolOutputs, textPart,
+  type LegacyChatMessage, type MicrocompactAnchor, type MultimodalContentPart,
+} from './microcompact.ts';
 import { makeSummarySystemMessage } from './compaction-prompts.ts';
 import { activeVariantArtifactsByUser, buildToolRoundMessages, canonicalContentForHistory,
-  filterBlocksForActiveVariant, historyMessage, isToolCallBlock, repairToolChain, restoreWorkspaceInjections, validateToolChain } from './history-replay.ts';
+  filterBlocksForActiveVariant, historyMessage, isToolCallBlock, partitionWorkspaceInjections,
+  repairToolChain, validateToolChain } from './history-replay.ts';
+import { decodeUserReplayLlmContent, type ReplayMultimodalSkeletonPart } from './replay-persistence.ts';
 import { insertTransientSkillMessages, parseSkillInjectionAnchors, rebuildAnchoredSkillMessagesGated } from './skill-injection.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
+
+export const DEFAULT_MAX_MICROCOMPACT_ANCHORS = 256;
 
 type Logger = Pick<Context['logger'], 'warn' | 'info' | 'debug'>;
 export interface HistoryDependencies {
@@ -20,15 +27,72 @@ export interface HistoryDependencies {
   resolveSnapshot(original: string, message: ChatMessage, conn: SqlExecutor): Promise<[string, string[]]>;
   extractDocument(name: string, base64: string): Promise<string>;
   logger: Logger;
+  /** Shared per-session microcompact anchors persisted across turns on PipelineService. */
+  microcompactAnchors?: Map<string, MicrocompactAnchor>;
+  /** Bounded LRU cap for `microcompactAnchors` (default 256). */
+  maxMicrocompactAnchors?: number;
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function reconstructMultimodalParts(
+  skeleton: readonly ReplayMultimodalSkeletonPart[] | null,
+  images: readonly string[],
+  canonicalImageCount: number,
+): MultimodalContentPart[] | null {
+  if (skeleton === null || skeleton.length === 0) return null;
+  const availableSlots = Math.max(images.length, canonicalImageCount);
+  if (availableSlots === 0) return null;
+  const parts: MultimodalContentPart[] = [];
+  for (const part of skeleton) {
+    if (part.type === 'text') {
+      parts.push(textPart(part.text));
+    } else if (part.index < availableSlots) {
+      parts.push(imagePart(part.mediaType, images[part.index] ?? ''));
+    }
+  }
+  return parts.some(part => part.type === 'image_url') ? parts : null;
+}
+
+function normalizeMicrocompactAnchor(raw: unknown): MicrocompactAnchor | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const turns = typeof obj.eligible_user_turns === 'number'
+    ? obj.eligible_user_turns
+    : typeof obj.eligibleUserTurns === 'number'
+      ? obj.eligibleUserTurns
+      : null;
+  if (turns === null || !Number.isInteger(turns) || turns < 0) return null;
+  const lineage = typeof obj.lineage === 'string' ? obj.lineage : null;
+  return { lineage, eligible_user_turns: turns };
+}
+
+const persistedMicrocompactAnchorsByMap = new WeakMap<
+  Map<string, MicrocompactAnchor>,
+  Map<string, MicrocompactAnchor>
+>();
 
 export class PipelineHistoryLoader {
   private readonly store: PipelineHistoryStore;
   private readonly deps: HistoryDependencies;
-  constructor(store: PipelineHistoryStore, deps: HistoryDependencies) { this.store = store; this.deps = deps; }
+  private readonly microcompactAnchors: Map<string, MicrocompactAnchor>;
+  private readonly maxMicrocompactAnchors: number;
+  constructor(store: PipelineHistoryStore, deps: HistoryDependencies) {
+    this.store = store;
+    this.deps = deps;
+    this.microcompactAnchors = deps.microcompactAnchors ?? new Map<string, MicrocompactAnchor>();
+    this.maxMicrocompactAnchors = Math.max(1, Math.trunc(deps.maxMicrocompactAnchors ?? DEFAULT_MAX_MICROCOMPACT_ANCHORS));
+  }
 
-  private compactionView(conn: SqlExecutor, session: string, ids: string[]): [LegacyChatMessage | null, string[]] {
+  private persistedAnchors(): Map<string, MicrocompactAnchor> {
+    let persistedMap = persistedMicrocompactAnchorsByMap.get(this.microcompactAnchors);
+    if (persistedMap === undefined) {
+      persistedMap = new Map<string, MicrocompactAnchor>();
+      persistedMicrocompactAnchorsByMap.set(this.microcompactAnchors, persistedMap);
+    }
+    return persistedMap;
+  }
+
+  private compactionView(conn: SqlExecutor, session: string, ids: string[]): [LegacyChatMessage | null, string[], string | null] {
     const log = this.deps.logger;
     try {
       const artifacts = new Set(this.store.getCompactionSummaryMessageIdsWithConn(conn, session));
@@ -38,24 +102,86 @@ export class PipelineHistoryLoader {
     try { record = this.store.getActiveCompactionWithConn(conn, session); }
     catch (error) {
       log.warn(`[compaction] apply_compaction_view: get_active_compaction failed for session=${session}: ${errorText(error)}; falling back to raw history (may exceed context window)`);
-      return [null, ids];
+      return [null, ids, null];
     }
-    if (record === null) return [null, ids];
+    if (record === null) return [null, ids, null];
     let summary = '';
     try { summary = this.store.getMessageBlocksWithConn(conn, record.summaryMessageId).find(b => b.type === 'compaction_summary')?.content ?? ''; }
     catch (error) { log.warn(`[compaction] apply_compaction_view: read summary blocks failed for session=${session} msg=${record.summaryMessageId}: ${errorText(error)}`); }
     if (rustTrim(summary) === '') {
       log.warn(`[compaction] apply_compaction_view: summary text is empty for session=${session}; falling back to raw history`);
-      return [null, ids];
+      return [null, ids, null];
     }
     const summaryOnly = record.tailStartMessageId === record.summaryMessageId;
     const boundary = summaryOnly ? record.rangeEndMessageId ?? '' : record.tailStartMessageId;
     const index = ids.indexOf(boundary);
     if (index < 0) {
       log.warn(`[compaction] tail boundary missing for session=${session} compaction=${record.id}; using raw history`);
-      return [null, ids];
+      return [null, ids, null];
     }
-    return [makeSummarySystemMessage(summary, record.id), ids.slice(index + (summaryOnly ? 1 : 0))];
+    return [makeSummarySystemMessage(summary, record.id), ids.slice(index + (summaryOnly ? 1 : 0)), record.id];
+  }
+
+  private async applyAnchoredMicrocompact(sessionId: string, activeCompactionId: string | null,
+    history: LegacyChatMessage[]): Promise<void> {
+    const batchEligible = microcompactBatchEligibleTurns(history);
+    const persistedMap = this.persistedAnchors();
+    let previous = this.microcompactAnchors.get(sessionId) ?? null;
+    let persisted = persistedMap.get(sessionId) ?? null;
+    if (previous === null && typeof this.store.getMicrocompactAnchor === 'function') {
+      try {
+        const hydrated = await this.store.getMicrocompactAnchor(sessionId);
+        const normalized = normalizeMicrocompactAnchor(hydrated);
+        if (normalized !== null) {
+          previous = normalized;
+          persisted = normalized;
+          persistedMap.delete(sessionId);
+          persistedMap.set(sessionId, { ...normalized });
+        }
+      } catch (error) {
+        this.deps.logger.debug(
+          `[ChatV2::pipeline] Failed to hydrate microcompact anchor for session=${sessionId}: ${errorText(error)}`,
+        );
+      }
+    }
+    const [nextAnchor, effectiveEligible] = advanceMicrocompactAnchor(
+      previous,
+      activeCompactionId,
+      batchEligible,
+    );
+    this.microcompactAnchors.delete(sessionId);
+    this.microcompactAnchors.set(sessionId, nextAnchor);
+    while (this.microcompactAnchors.size > this.maxMicrocompactAnchors) {
+      const oldestKey = this.microcompactAnchors.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.microcompactAnchors.delete(oldestKey);
+      persistedMap.delete(oldestKey);
+    }
+    const changed = persisted === null
+      || persisted.lineage !== nextAnchor.lineage
+      || persisted.eligible_user_turns !== nextAnchor.eligible_user_turns;
+    if (changed && typeof this.store.setMicrocompactAnchor === 'function') {
+      try {
+        await this.store.setMicrocompactAnchor(sessionId, { ...nextAnchor });
+        if (this.microcompactAnchors.get(sessionId) === nextAnchor) {
+          persistedMap.delete(sessionId);
+          persistedMap.set(sessionId, { ...nextAnchor });
+        }
+      } catch (error) {
+        this.deps.logger.debug(
+          `[ChatV2::pipeline] Failed to persist microcompact anchor for session=${sessionId}: ${errorText(error)}`,
+        );
+      }
+    }
+    if (effectiveEligible > 0) {
+      const compacted = microcompactOldToolOutputs(history, effectiveEligible);
+      if (compacted > 0) {
+        this.deps.logger.debug(
+          `[ChatV2::pipeline] Microcompacted ${compacted} old tool output(s) for session=${sessionId} `
+          + `(eligible_turns=${effectiveEligible}, lineage=${activeCompactionId ?? 'none'})`,
+        );
+      }
+    }
   }
 
   private async documents(message: ChatMessage): Promise<NonNullable<LegacyChatMessage['doc_attachments']> | null> {
@@ -97,7 +223,7 @@ export class PipelineHistoryLoader {
       log.debug(`[ChatV2::pipeline] No chat history found for session=${ctx.sessionId}`);
       ctx.chatHistory = []; return;
     }
-    const [summary, ids] = this.compactionView(conn, ctx.sessionId,
+    const [summary, ids, activeCompactionId] = this.compactionView(conn, ctx.sessionId,
       allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId));
     if (!ids.length) {
       log.debug(`[ChatV2::pipeline] No chat history after excluding current messages for session=${ctx.sessionId}`);
@@ -114,7 +240,13 @@ export class PipelineHistoryLoader {
     let lastUser: number | null = null;
     for (const message of messages) {
       const blocks = filterBlocksForActiveVariant(message, byMessage.get(message.id) ?? []);
-      if (message.role === 'assistant') lastUser = restoreWorkspaceInjections(blocks, history, lastUser);
+      const wsInjections = message.role === 'assistant' ? partitionWorkspaceInjections(blocks) : null;
+      if (wsInjections !== null && wsInjections.legacy.length > 0) {
+        for (const wsMsg of wsInjections.legacy) {
+          history.splice(Math.min(lastUser ?? history.length, history.length), 0, wsMsg);
+          if (lastUser !== null) lastUser++;
+        }
+      }
       const anchorValue = message.role === 'assistant' ? message._meta?.skillInjectionAnchors : null;
       const anchors = anchorValue == null ? null : parseSkillInjectionAnchors(JSON.stringify(anchorValue));
       if (anchors?.turnSkillIds.length) {
@@ -124,6 +256,13 @@ export class PipelineHistoryLoader {
           const before = history.length;
           insertTransientSkillMessages(history, at, restored);
           if (lastUser !== null && at <= lastUser) lastUser += history.length - before;
+        }
+      }
+      if (wsInjections !== null && wsInjections.afterUser.length > 0) {
+        let at = lastUser !== null ? Math.min(lastUser + 1, history.length) : history.length;
+        for (const wsMsg of wsInjections.afterUser) {
+          history.splice(at, 0, wsMsg);
+          at += 1;
         }
       }
       let content = blocks.filter(b => b.type === 'content').map(b => b.content ?? '').join('');
@@ -136,11 +275,17 @@ export class PipelineHistoryLoader {
       }
       const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking').map(b => b.content ?? '').join('') || null;
       let override: string | null = null;
+      let replayMultimodalParts: ReplayMultimodalSkeletonPart[] | null = null;
       if (message.role === 'user') {
         for (const block of blocks) {
           if (block.type !== 'content') continue;
           const value = replay.get(block.id)?.llmContent;
-          if (value != null) { override = value === '' ? null : value; break; }
+          if (value != null) {
+            const decoded = decodeUserReplayLlmContent(value);
+            override = decoded.content;
+            replayMultimodalParts = decoded.multimodalParts;
+            break;
+          }
         }
       }
       let vfsImages: string[] = [];
@@ -160,25 +305,41 @@ export class PipelineHistoryLoader {
             history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
           }
           pending = rest;
+          const anchoredWs = wsInjections?.byToolCallId.get(callId);
+          if (anchoredWs !== undefined) {
+            history.push(...anchoredWs);
+            wsInjections!.byToolCallId.delete(callId);
+          }
           log.debug(`[ChatV2::pipeline] Loaded tool call from history: tool=${tool.toolName ?? ''}, block_type=${tool.type}, block_id=${tool.id}, index=${index}, has_thinking=${reasoning !== null}`);
         }
         if (tools.length) for (const anchor of pending) {
           log.warn(`[ChatV2::pipeline] P1-8: tool-anchored skills ${JSON.stringify(anchor.skillIds)} did not match any tool_call_id (anchor=${anchor.toolCallId}); appending after tool messages`);
           history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
         }
+        if (wsInjections !== null && wsInjections.byToolCallId.size > 0) {
+          for (const unmatched of wsInjections.byToolCallId.values()) {
+            history.push(...unmatched);
+          }
+        }
       }
       const images = (message.attachments ?? []).filter(a => a.type === 'image')
         .flatMap(a => { const value = a.previewUrl?.split(',')[1]; return value === undefined ? [] : [value]; });
       images.push(...vfsImages);
       const documents = await this.documents(message);
-      if (content === '' && !images.length && documents === null && (thinking === null || rustTrim(thinking) === '')) continue;
+      const canonical = canonicalContentForHistory(message, activeArtifacts.get(message.id));
+      const canonicalImageCount = canonical?.filter(part => part.type === 'image_ref').length ?? 0;
+      const reconstructedMultimodal = message.role === 'user'
+        ? reconstructMultimodalParts(replayMultimodalParts, images, canonicalImageCount)
+        : null;
+      if (content === '' && !images.length && reconstructedMultimodal === null && documents === null
+        && (thinking === null || rustTrim(thinking) === '')) continue;
       const out = historyMessage(message.role, content === '' && message.role === 'user' ? '[用户发送了附件]' : content);
       out.thinking_content = thinking;
-      out.image_base64 = images.length ? images : null;
+      out.multimodal_content = reconstructedMultimodal;
+      out.image_base64 = reconstructedMultimodal !== null ? null : (images.length ? images : null);
       out.doc_attachments = documents;
       out.persistent_stable_id = message.persistentStableId ?? null;
       const metadata: Record<string, unknown> = {};
-      const canonical = canonicalContentForHistory(message, activeArtifacts.get(message.id));
       if (canonical !== null) metadata.canonicalContent = canonical;
       if (message.role === 'assistant') {
         if (message._meta?.openai_responses_web_search_items?.length) metadata.openai_responses_web_search_items = structuredClone(message._meta.openai_responses_web_search_items);
@@ -201,6 +362,7 @@ export class PipelineHistoryLoader {
     }
     if (summary !== null) history.unshift(summary);
     if (!validateToolChain(history, log)) repairToolChain(history, log);
+    await this.applyAnchoredMicrocompact(ctx.sessionId, activeCompactionId, history);
     ctx.chatHistory = history;
   }
 
@@ -225,7 +387,7 @@ export class PipelineHistoryLoader {
         all = all.filter(message => message.id !== assistantMessageId && (sourceUser === null || message.id !== sourceUser));
       }
     }
-    const [summary, ids] = this.compactionView(conn, sessionId, all.map(message => message.id));
+    const [summary, ids, activeCompactionId] = this.compactionView(conn, sessionId, all.map(message => message.id));
     const keep = new Set(ids);
     const messages = all.filter(message => keep.has(message.id));
     const [byMessage, replay] = this.store.getHistoryBlocksWithReplayWithConn(conn, messages.map(m => m.id));
@@ -235,17 +397,36 @@ export class PipelineHistoryLoader {
     let lastUser: number | null = null;
     for (const message of messages) {
       const blocks = filterBlocksForActiveVariant(message, byMessage.get(message.id) ?? []);
-      if (message.role === 'assistant') lastUser = restoreWorkspaceInjections(blocks, history, lastUser);
+      const wsInjections = message.role === 'assistant' ? partitionWorkspaceInjections(blocks) : null;
+      if (wsInjections !== null && wsInjections.legacy.length > 0) {
+        for (const wsMsg of wsInjections.legacy) {
+          history.splice(Math.min(lastUser ?? history.length, history.length), 0, wsMsg);
+          if (lastUser !== null) lastUser++;
+        }
+      }
+      if (wsInjections !== null && wsInjections.afterUser.length > 0) {
+        let at = lastUser !== null ? Math.min(lastUser + 1, history.length) : history.length;
+        for (const wsMsg of wsInjections.afterUser) {
+          history.splice(at, 0, wsMsg);
+          at += 1;
+        }
+      }
       let content = blocks.filter(b => b.type === 'content').map(b => b.content ?? '').join('');
       const thinkingText = blocks.filter(b => b.type === 'thinking').map(b => b.content ?? '').join('');
       const thinking = thinkingText === '' ? null : thinkingText;
       const tools = blocks.filter(b => b.type === 'mcp_tool').sort((a, b) => (a as PersistenceBlock).blockIndex - (b as PersistenceBlock).blockIndex);
       let override: string | null = null;
+      let replayMultimodalParts: ReplayMultimodalSkeletonPart[] | null = null;
       if (message.role === 'user') {
         for (const block of blocks) {
           if (block.type !== 'content') continue;
           const value = replay.get(block.id)?.llmContent;
-          if (value != null) { override = value === '' ? null : value; break; }
+          if (value != null) {
+            const decoded = decodeUserReplayLlmContent(value);
+            override = decoded.content;
+            replayMultimodalParts = decoded.multimodalParts;
+            break;
+          }
         }
       }
       let vfsImages: string[] = [];
@@ -255,21 +436,39 @@ export class PipelineHistoryLoader {
       }
       if (message.role === 'assistant') {
         for (const [index, tool] of tools.entries()) {
-          history.push(...buildToolRoundMessages(message._meta, replay.get(tool.id), tool, null));
+          const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, null);
+          history.push(...pair);
+          const callId = pair[1].tool_result!.call_id;
+          const anchoredWs = wsInjections?.byToolCallId.get(callId);
+          if (anchoredWs !== undefined) {
+            history.push(...anchoredWs);
+            wsInjections!.byToolCallId.delete(callId);
+          }
           log.debug(`[ChatV2::pipeline] Loaded variant tool call from history: tool=${tool.toolName ?? ''}, block_id=${tool.id}, index=${index}`);
+        }
+        if (wsInjections !== null && wsInjections.byToolCallId.size > 0) {
+          for (const unmatched of wsInjections.byToolCallId.values()) {
+            history.push(...unmatched);
+          }
         }
       }
       const images = (message.attachments ?? []).filter(a => a.type === 'image')
         .flatMap(a => { const value = a.previewUrl?.split(',')[1]; return value === undefined ? [] : [value]; });
       images.push(...vfsImages);
       const documents = await this.documents(message);
-      if (content === '' && !images.length && documents === null && (thinking === null || rustTrim(thinking) === '')) continue;
+      const canonical = canonicalContentForHistory(message, activeArtifacts.get(message.id));
+      const canonicalImageCount = canonical?.filter(part => part.type === 'image_ref').length ?? 0;
+      const reconstructedMultimodal = message.role === 'user'
+        ? reconstructMultimodalParts(replayMultimodalParts, images, canonicalImageCount)
+        : null;
+      if (content === '' && !images.length && reconstructedMultimodal === null && documents === null
+        && (thinking === null || rustTrim(thinking) === '')) continue;
       const out = historyMessage(message.role, content === '' && message.role === 'user' ? '[用户发送了附件]' : content);
       out.thinking_content = thinking;
-      out.image_base64 = images.length ? images : null;
+      out.multimodal_content = reconstructedMultimodal;
+      out.image_base64 = reconstructedMultimodal !== null ? null : (images.length ? images : null);
       out.doc_attachments = documents;
       out.persistent_stable_id = message.persistentStableId ?? null;
-      const canonical = canonicalContentForHistory(message, activeArtifacts.get(message.id));
       out.metadata = canonical === null ? null : { canonicalContent: canonical };
       if (message.role === 'user') lastUser = history.length;
       history.push(out);
@@ -277,6 +476,7 @@ export class PipelineHistoryLoader {
     log.info(`[ChatV2::pipeline] Loaded ${history.length} variant messages from history for session=${sessionId}`);
     if (!validateToolChain(history, log)) repairToolChain(history, log);
     if (summary !== null) history.unshift(summary);
+    await this.applyAnchoredMicrocompact(sessionId, activeCompactionId, history);
     return history;
   }
 }

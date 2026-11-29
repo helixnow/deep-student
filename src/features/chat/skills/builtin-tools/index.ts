@@ -183,21 +183,18 @@ const allBuiltinToolSkills: SkillDefinition[] = [
 // Internal model-facing tool bundles are progressively loaded by the agent runtime
 // (or activated programmatically by dedicated slash workflows like /goal, /anki, /quiz)
 // and should not clutter user-facing `/` skill autocomplete unless explicitly opted in.
-for (const skill of allBuiltinToolSkills) {
-  if (skill.userInvocable === undefined) {
-    skill.userInvocable = false;
+// Wrapped in a pure IIFE so Rollup can tree-shake the 50-file builtin-tools catalog
+// out of the startup entry chunk when only lightweight helpers are imported.
+export const builtinToolSkills: SkillDefinition[] = /*#__PURE__*/ (() => {
+  for (const skill of allBuiltinToolSkills) {
+    if (skill.userInvocable === undefined) {
+      skill.userInvocable = false;
+    }
   }
-}
-
-// The result-returning browser bridge is implemented for Windows WebView2 and
-// macOS WKWebView. Other runtimes fail closed and do not advertise tools that
-// can only return BRIDGE_UNSUPPORTED.
-const runtimePlatform =
-  typeof window === 'undefined' || typeof navigator === 'undefined' ? 'unknown' : getPlatform();
-export const builtinToolSkills: SkillDefinition[] = filterBuiltinToolSkillsForPlatform(
-  allBuiltinToolSkills,
-  runtimePlatform,
-);
+  const runtimePlatform =
+    typeof window === 'undefined' || typeof navigator === 'undefined' ? 'unknown' : getPlatform();
+  return filterBuiltinToolSkillsForPlatform(allBuiltinToolSkills, runtimePlatform);
+})();
 
 /**
  * 获取所有内置工具组 Skills

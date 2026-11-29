@@ -336,11 +336,17 @@ function buildModelProfile(
       model: modelId,
     });
 
+  const normalizedProvider = (vendor.providerType ?? '').trim().toLowerCase();
+  const hasDedicatedAnthropicAdapter =
+    normalizedProvider === 'minimax'
+    || normalizedProvider === 'zhipu'
+    || normalizedProvider === 'moonshot'
+    || normalizedProvider === 'mimo';
   const modelAdapter =
     protocol === 'google_generate_content'
       ? 'google'
       : protocol === 'anthropic_messages'
-        ? 'anthropic'
+        ? (hasDedicatedAnthropicAdapter ? normalizedProvider : 'anthropic')
         : vendor.providerType && vendor.providerType !== 'custom'
           ? vendor.providerType
           : 'general';
@@ -734,12 +740,15 @@ export class ExternalLlmImportService {
     ]);
 
     const provenance = readProvenanceMap(this.deps.settings);
-    const vendorsToPersist = userVendors.map((v) => ({
-      ...v,
-      apiKey: v.apiKey ? '***' : '',
-      apiKeys: v.apiKeys.map(() => '***'),
-      headers: { ...v.headers },
-    }));
+    const vendorsToPersist = userVendors.map((v) => {
+      const isBuiltinVendor = v.isBuiltin || v.id.startsWith('builtin-');
+      return {
+        ...v,
+        apiKey: isBuiltinVendor || v.apiKey ? '***' : '',
+        apiKeys: v.apiKeys.map(() => '***'),
+        headers: { ...v.headers },
+      };
+    });
     const profilesToPersist = existingProfiles.map((p) => ({ ...p }));
 
     let importedVendorCount = 0;

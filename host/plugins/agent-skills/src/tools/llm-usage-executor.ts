@@ -10,10 +10,10 @@
  */
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import {
-  callerTypeToString, getPriceCoverage, getRecentPriceCoverage, getRecentUsagePage,
+  callerTypeFromStr, callerTypeToString, computeCacheHitRate, getPriceCoverage, getRecentPriceCoverage, getRecentUsagePage,
   getUsageByCaller, getUsageByModel, getUsageSummary, getUsageTrends,
-  type CallerTypeSummary, type ModelSummary,
-  type PriceCoverageStat, type UsageRecord, type UsageTrendPoint,
+  type CallerTypeSummaryWithCache, type ModelSummaryWithCache,
+  type PriceCoverageStat, type UsageRecord, type UsageTrendPointWithCache,
 } from '../../../../platform/storage/llm-usage.ts';
 import { parseRfc3339, toRfc3339 } from '../../../../platform/time/index.ts';
 
@@ -261,7 +261,7 @@ function costJson(
   };
 }
 
-function trendJson(point: UsageTrendPoint): Record<string, unknown> {
+function trendJson(point: UsageTrendPointWithCache): Record<string, unknown> {
   return {
     timeLabel: point.timeLabel,
     timestamp: point.timestamp,
@@ -269,13 +269,16 @@ function trendJson(point: UsageTrendPoint): Record<string, unknown> {
     promptTokens: point.promptTokens,
     completionTokens: point.completionTokens,
     totalTokens: point.totalTokens,
+    cachedTokens: point.cachedTokens,
+    cacheWriteTokens: point.cacheWriteTokens,
+    cacheHitRate: point.cacheHitRate,
     estimatedCostUsd: point.estimatedCostUsd ?? null,
     successRate: point.successRate ?? null,
   };
 }
 
 function modelJson(
-  summary: ModelSummary,
+  summary: ModelSummaryWithCache,
   coverage: PriceCoverageStat | undefined,
 ): Record<string, unknown> {
   const fallback: PriceCoverageStat = {
@@ -293,12 +296,15 @@ function modelJson(
     promptTokens: summary.promptTokens,
     completionTokens: summary.completionTokens,
     totalTokens: summary.totalTokens,
+    cachedTokens: summary.cachedTokens,
+    cacheWriteTokens: summary.cacheWriteTokens,
+    cacheHitRate: summary.cacheHitRate,
     cost: costJson(summary.estimatedCostUsd, coverage ?? fallback),
   };
 }
 
 function callerJson(
-  summary: CallerTypeSummary,
+  summary: CallerTypeSummaryWithCache,
   coverage: PriceCoverageStat | undefined,
 ): Record<string, unknown> {
   const fallback: PriceCoverageStat = {
@@ -316,7 +322,11 @@ function callerJson(
     displayName,
     displayNameTruncated,
     requestCount: summary.requestCount,
+    promptTokens: summary.promptTokens,
     totalTokens: summary.totalTokens,
+    cachedTokens: summary.cachedTokens,
+    cacheWriteTokens: summary.cacheWriteTokens,
+    cacheHitRate: summary.cacheHitRate,
     cost: costJson(summary.estimatedCostUsd, coverage ?? fallback),
   };
 }
@@ -350,6 +360,7 @@ function recentJson(record: UsageRecord): Record<string, unknown> {
     totalTokens: record.totalTokens,
     reasoningTokens: record.reasoningTokens ?? 0,
     cachedTokens: record.cachedTokens ?? 0,
+    cacheWriteTokens: record.cacheWriteTokens ?? 0,
     durationMs: record.durationMs ?? 0,
     success: record.success,
     hadError: record.errorMessage !== null && record.errorMessage !== undefined,
@@ -364,7 +375,7 @@ function boundedString(value: string): [string, boolean] {
   return [chars.slice(0, MAX_TEXT_FIELD_CHARS).join(''), true];
 }
 
-function sumTrendCosts(items: readonly UsageTrendPoint[]): number | null {
+function sumTrendCosts(items: readonly UsageTrendPointWithCache[]): number | null {
   const values = items
     .map(item => item.estimatedCostUsd)
     .filter((value): value is number => value !== null && value !== undefined);
@@ -389,6 +400,8 @@ function querySummary(db: SqlExecutor, startDate: string, endDate: string): Reco
     totalTokens: summary.totalTokens,
     reasoningTokens: summary.totalReasoningTokens ?? 0,
     cachedTokens: summary.totalCachedTokens ?? 0,
+    cacheWriteTokens: summary.totalCacheWriteTokens,
+    cacheHitRate: summary.cacheHitRate,
     averageTokensPerRequest: summary.avgTokensPerRequest ?? null,
     averageDurationMs: summary.avgDurationMs ?? null,
     cost: costJson(summary.totalEstimatedCostUsd, coverage),
@@ -434,14 +447,63 @@ function queryByModel(
   };
 }
 
+function callerKeyedCoverage(stats: readonly PriceCoverageStat[]): Map<string, PriceCoverageStat> {
+  const map = new Map<string, PriceCoverageStat>();
+  for (const stat of stats) {
+    if (stat.key === null) continue;
+    const normalizedKey = callerTypeToString(callerTypeFromStr(stat.key));
+    const existing = map.get(normalizedKey);
+    if (existing === undefined) {
+      map.set(normalizedKey, { ...stat, key: normalizedKey });
+    } else {
+      existing.totalRequests += stat.totalRequests;
+      existing.pricedRequests += stat.pricedRequests;
+      existing.totalTokens += stat.totalTokens;
+      existing.pricedTokens += stat.pricedTokens;
+    }
+  }
+  return map;
+}
+
+function mergeCallerSummaries(
+  summaries: readonly CallerTypeSummaryWithCache[],
+): CallerTypeSummaryWithCache[] {
+  const merged = new Map<string, CallerTypeSummaryWithCache>();
+  for (const summary of summaries) {
+    const key = callerTypeToString(summary.callerType);
+    const existing = merged.get(key);
+    if (existing === undefined) {
+      merged.set(key, { ...summary });
+      continue;
+    }
+    existing.requestCount += summary.requestCount;
+    existing.promptTokens += summary.promptTokens;
+    existing.completionTokens += summary.completionTokens;
+    existing.totalTokens += summary.totalTokens;
+    existing.cachedTokens += summary.cachedTokens;
+    existing.cacheWriteTokens += summary.cacheWriteTokens;
+    existing.cacheHitRate = computeCacheHitRate(existing.cachedTokens, existing.promptTokens);
+    const nextCost = summary.estimatedCostUsd;
+    if (nextCost !== null && nextCost !== undefined) {
+      existing.estimatedCostUsd = (existing.estimatedCostUsd ?? 0) + nextCost;
+    }
+  }
+  return [...merged.entries()]
+    .sort(([leftKey, left], [rightKey, right]) => (
+      right.totalTokens - left.totalTokens
+      || (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0)
+    ))
+    .map(([, summary]) => summary);
+}
+
 function queryByCaller(
   db: SqlExecutor,
   startDate: string,
   endDate: string,
   page: PageRequest,
 ): Record<string, unknown> {
-  const summaries = getUsageByCaller(db, startDate, endDate);
-  const coverage = keyedCoverage(
+  const summaries = mergeCallerSummaries(getUsageByCaller(db, startDate, endDate));
+  const coverage = callerKeyedCoverage(
     getPriceCoverage(db, startDate, endDate, 'caller_type'),
   );
   const total = summaries.length;

@@ -1,3 +1,4 @@
+import { inferProviderTypeFromBaseUrl } from '@/utils/providerProtocolRegistry';
 import { normalizeBaseUrl } from './providerConfig';
 import type {
   ByokPresetId,
@@ -226,20 +227,43 @@ function matchBasePreset(sanitizedKey: string): {
   };
 }
 
+const INFERRED_CUSTOM_PROVIDER_METADATA: Readonly<
+  Record<string, { displayName: string; iconModelId: string; builtinVendorId?: string }>
+> = {
+  doubao: { displayName: 'ByteDance Doubao', iconModelId: 'doubao', builtinVendorId: 'builtin-doubao' },
+  minimax: { displayName: 'MiniMax', iconModelId: 'minimax', builtinVendorId: 'builtin-minimax' },
+  mimo: { displayName: 'Xiaomi MiMo', iconModelId: 'mimo', builtinVendorId: 'builtin-mimo' },
+  mistral: { displayName: 'Mistral', iconModelId: 'mistral', builtinVendorId: 'builtin-mistral' },
+  nvidia: { displayName: 'NVIDIA', iconModelId: 'nvidia', builtinVendorId: 'builtin-nvidia' },
+  ernie: { displayName: 'Baidu ERNIE', iconModelId: 'ernie' },
+  ollama: { displayName: 'Ollama', iconModelId: 'ollama' },
+  opencode_go: { displayName: 'OpenCode Go', iconModelId: 'opencode_go', builtinVendorId: 'builtin-opencode-go' },
+};
+
 export function detectByokProvider(input: KeyDetectionInput): KeyDetectionResult {
   const sanitizedApiKey = sanitizeRawApiKey(input.rawApiKey);
   const customUrl = normalizeBaseUrl(input.customBaseUrl ?? '');
 
   if (customUrl) {
     const transportType = inferTransportFromBaseUrl(customUrl);
-    const matchedPreset = Object.values(BYOK_PRESETS).find((preset) => {
-      if (!preset.baseUrl) return false;
-      try {
-        return new URL(preset.baseUrl).hostname === new URL(customUrl).hostname;
-      } catch {
-        return false;
-      }
-    });
+    const inferredProvider = inferProviderTypeFromBaseUrl(customUrl);
+    const matchedPreset =
+      Object.values(BYOK_PRESETS).find((preset) => {
+        if (!preset.baseUrl) return false;
+        try {
+          return new URL(preset.baseUrl).hostname === new URL(customUrl).hostname;
+        } catch {
+          return false;
+        }
+      }) ??
+      (inferredProvider
+        ? Object.values(BYOK_PRESETS).find(
+            (preset) =>
+              preset.vendorProviderType === inferredProvider ||
+              (inferredProvider === 'gemini' && preset.id === 'gemini'),
+          )
+        : undefined);
+    const inferredMeta = inferredProvider ? INFERRED_CUSTOM_PROVIDER_METADATA[inferredProvider] : undefined;
     const customPreset: ByokProviderPreset = matchedPreset
       ? {
           ...matchedPreset,
@@ -248,9 +272,17 @@ export function detectByokProvider(input: KeyDetectionInput): KeyDetectionResult
         }
       : {
           ...BYOK_PRESETS.custom,
+          ...(inferredMeta
+            ? {
+                displayName: inferredMeta.displayName,
+                iconModelId: inferredMeta.iconModelId,
+                builtinVendorId: inferredMeta.builtinVendorId,
+                i18nProviderKey: `settings:vendor_modal.providers.${inferredProvider}`,
+              }
+            : {}),
           baseUrl: customUrl,
           providerType: transportType,
-          vendorProviderType: 'custom',
+          vendorProviderType: inferredProvider ?? 'custom',
         };
 
     return {

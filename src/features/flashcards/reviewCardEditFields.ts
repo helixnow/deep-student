@@ -1,5 +1,5 @@
 import type { AnkiCard, CustomAnkiTemplate } from '@/types';
-import { hasValidCloze } from './cloze';
+import { extractClozeIndices, focusClozeForIndex, hasValidCloze } from './cloze';
 
 export type ReviewEditTemplate = Pick<CustomAnkiTemplate, 'fields' | 'note_type'>;
 
@@ -109,7 +109,7 @@ export function isClozeReviewCard(
   const noteType = template?.note_type?.trim().toLowerCase();
   if (noteType) return noteType === 'cloze';
   const extraText = extraFieldValue(card.extraFields, 'Text');
-  return hasValidCloze(extraText) || hasValidCloze(card.text);
+  return hasValidCloze(extraText) || hasValidCloze(card.text) || hasValidCloze(card.front);
 }
 
 function resolvePrimaryFields(
@@ -171,9 +171,20 @@ export function getReviewCardEditValues(
       card.front,
     ),
     back: primary.cloze
-      ? primaryBackValue ?? ''
+      ? (primaryBackValue !== undefined
+        ? primaryBackValue
+        : firstNonBlank(card.back, extraFieldValue(card.extraFields, 'Back')))
       : firstNonBlank(primaryBackValue, card.back),
   };
+}
+
+function parseClozeCardOrd(extraFields: Record<string, string>): number | null {
+  const raw = definedExtraFieldValue(extraFields, 'AnkiCardOrd');
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const ord = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(ord) && ord >= 0 ? ord : null;
 }
 
 export function applyReviewCardEdit(
@@ -186,10 +197,31 @@ export function applyReviewCardEdit(
   assignExtraField(extraFields, primary.front, values.front);
   assignExtraField(extraFields, primary.back, values.back);
 
+  let resolvedFront = values.front;
+  if (primary.cloze) {
+    // 清理旧版保存路径误写入的 Front/Back 镜像字段，保证 Text/Extra 为 Cloze 唯一权威源。
+    for (const key of Object.keys(extraFields)) {
+      const normalized = normalizeFieldName(key);
+      if (normalized === 'front' || normalized === 'back') {
+        delete extraFields[key];
+      }
+    }
+    // 对多编号拆卡的 Cloze 兄弟卡，写回 `front`/`text` 时按自身 `AnkiCardOrd` 重新聚焦，
+    // 确保各兄弟卡在内容去重唯一索引上保持互异，同时 `extraFields.Text` 保留完整多空原文。
+    const ord = parseClozeCardOrd(extraFields);
+    if (ord !== null) {
+      const activeIndex = ord + 1;
+      const indices = extractClozeIndices(values.front);
+      if (indices.includes(activeIndex)) {
+        resolvedFront = focusClozeForIndex(values.front, activeIndex);
+      }
+    }
+  }
+
   return {
-    front: values.front,
+    front: resolvedFront,
     back: values.back,
-    ...(primary.cloze ? { text: values.front } : card.text !== undefined ? { text: card.text } : {}),
+    ...(primary.cloze ? { text: resolvedFront } : card.text !== undefined ? { text: card.text } : {}),
     extraFields,
   };
 }

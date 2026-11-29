@@ -32,67 +32,38 @@ function browserToolMessage(
 }
 
 describe('foldHistoricalBrowserSnapshots', () => {
-  it('keeps the latest 2 browser snapshots intact and folds older ones while preserving metadata', () => {
-    const snap1 = wrapSnapshot('https://example.com/1', 'PAGE 1 CONTENT '.repeat(40));
-    const snap2 = wrapSnapshot('https://example.com/2', 'PAGE 2 CONTENT '.repeat(40));
-    const snap3 = wrapSnapshot('https://example.com/3', 'PAGE 3 CONTENT '.repeat(40));
-    const snap4 = wrapSnapshot('https://example.com/4', 'PAGE 4 CONTENT '.repeat(40));
-
-    const payload1 = {
-      ok: true,
-      action: 'click',
-      ref: 'e12',
-      url: 'https://example.com/1',
-      title: 'Step 1',
-      session_id: 'bs-1',
-      ref_epoch: 1,
-      snapshot: snap1,
+  it('folds in hysteresis batches by default so intermediate rounds keep a byte-identical prefix', () => {
+    const makeMsg = (n: number) => {
+      const snap = wrapSnapshot(`https://example.com/${n}`, `PAGE ${n} CONTENT `.repeat(40));
+      return {
+        snap,
+        msg: browserToolMessage(`call_${n}`, {
+          ok: true,
+          action: n === 1 ? 'click' : 'snapshot',
+          ...(n === 1 ? { ref: 'e12' } : {}),
+          url: `https://example.com/${n}`,
+          title: `Step ${n}`,
+          session_id: 'bs-1',
+          ref_epoch: n,
+          snapshot: snap,
+        }),
+      };
     };
-    const payload2 = {
-      ok: true,
-      action: 'snapshot',
-      url: 'https://example.com/2',
-      title: 'Step 2',
-      session_id: 'bs-1',
-      ref_epoch: 2,
-      snapshot: snap2,
-    };
-    const payload3 = {
-      ok: true,
-      action: 'snapshot',
-      url: 'https://example.com/3',
-      title: 'Step 3',
-      session_id: 'bs-1',
-      ref_epoch: 3,
-      snapshot: snap3,
-    };
-    const payload4 = {
-      ok: true,
-      action: 'snapshot',
-      url: 'https://example.com/4',
-      title: 'Step 4',
-      session_id: 'bs-1',
-      ref_epoch: 4,
-      snapshot: snap4,
-    };
+    const items = Array.from({ length: 10 }, (_, idx) => makeMsg(idx + 1));
+    const user: LegacyChatMessage = { role: 'user', content: 'Browse ten pages' };
 
-    const messages: LegacyChatMessage[] = [
-      { role: 'user', content: 'Browse four pages' },
-      browserToolMessage('call_1', payload1),
-      browserToolMessage('call_2', payload2),
-      browserToolMessage('call_3', payload3),
-      browserToolMessage('call_4', payload4),
-    ];
+    // Rounds 1..5: below high-water mark (keepRecent=2 + batch=4 => fold at 6), 0 mutations!
+    const round3 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 3).map(i => i.msg)]);
+    const round5 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 5).map(i => i.msg)]);
+    expect(round5.slice(0, round3.length).map(m => m.content)).toEqual(round3.map(m => m.content));
+    expect(JSON.parse(round5[1]!.content).snapshot).toBe(items[0]!.snap);
 
-    const folded = foldHistoricalBrowserSnapshots(messages);
-
-    // Non-destructive: original messages and payloads are never mutated.
-    expect(folded).not.toBe(messages);
-    expect(JSON.parse(messages[1]!.content).snapshot).toBe(snap1);
-    expect((messages[1]!.tool_result!.data_json as Record<string, unknown>).snapshot).toBe(snap1);
-
-    // Older two snapshots are folded with 1-line summary and preserved metadata.
-    const parsed1 = JSON.parse(folded[1]!.content) as Record<string, unknown>;
+    // Round 6: batch-folds the oldest 4 in one step, preserving latest 2 intact + original unmutated.
+    const round6Input = [user, ...items.slice(0, 6).map(i => i.msg)];
+    const round6 = foldHistoricalBrowserSnapshots(round6Input);
+    expect(round6).not.toBe(round6Input);
+    expect(JSON.parse(items[0]!.msg.content).snapshot).toBe(items[0]!.snap);
+    const parsed1 = JSON.parse(round6[1]!.content) as Record<string, unknown>;
     expect(parsed1).toEqual({
       ok: true,
       action: 'click',
@@ -101,20 +72,26 @@ describe('foldHistoricalBrowserSnapshots', () => {
       title: 'Step 1',
       session_id: 'bs-1',
       ref_epoch: 1,
-      snapshot: `[earlier browser snapshot folded: url=https://example.com/1, title=Step 1, epoch=1, chars=${snap1.length}; inspect latest snapshot for current page state]`,
+      snapshot: `[earlier browser snapshot folded: url=https://example.com/1, title=Step 1, epoch=1, chars=${items[0]!.snap.length}; inspect latest snapshot for current page state]`,
     });
-    expect(folded[1]!.tool_result!.data_json).toEqual(parsed1);
+    expect(round6[1]!.tool_result!.data_json).toEqual(parsed1);
+    for (let i = 1; i <= 4; i += 1) {
+      expect(JSON.parse(round6[i]!.content).snapshot).toContain('[earlier browser snapshot folded:');
+    }
+    expect(JSON.parse(round6[5]!.content).snapshot).toBe(items[4]!.snap);
+    expect(JSON.parse(round6[6]!.content).snapshot).toBe(items[5]!.snap);
 
-    const parsed2 = JSON.parse(folded[2]!.content) as Record<string, unknown>;
-    expect(parsed2.snapshot).toBe(
-      `[earlier browser snapshot folded: url=https://example.com/2, title=Step 2, epoch=2, chars=${snap2.length}; inspect latest snapshot for current page state]`,
-    );
+    // Rounds 7..9: prefix from Round 6 stays 100% byte-identical (no per-round cache bust!).
+    const round9 = foldHistoricalBrowserSnapshots([user, ...items.slice(0, 9).map(i => i.msg)]);
+    expect(round9.slice(0, round6.length).map(m => m.content)).toEqual(round6.map(m => m.content));
 
-    // Latest two snapshots remain completely intact.
-    expect(JSON.parse(folded[3]!.content).snapshot).toBe(snap3);
-    expect(JSON.parse(folded[4]!.content).snapshot).toBe(snap4);
-    expect(folded[3]).toBe(messages[3]);
-    expect(folded[4]).toBe(messages[4]);
+    // Round 10: next batch fold folds 8 oldest, keeps latest 2 intact.
+    const round10 = foldHistoricalBrowserSnapshots([user, ...items.map(i => i.msg)]);
+    for (let i = 1; i <= 8; i += 1) {
+      expect(JSON.parse(round10[i]!.content).snapshot).toContain('[earlier browser snapshot folded:');
+    }
+    expect(JSON.parse(round10[9]!.content).snapshot).toBe(items[8]!.snap);
+    expect(JSON.parse(round10[10]!.content).snapshot).toBe(items[9]!.snap);
   });
 
   it('leaves non-browser tools and non-tool messages completely untouched', () => {
@@ -138,7 +115,7 @@ describe('foldHistoricalBrowserSnapshots', () => {
       browserToolMessage('snap_3', { ok: true, url: 'https://c.example', title: 'C', ref_epoch: 3, snapshot: snap3 }),
     ];
 
-    const folded = foldHistoricalBrowserSnapshots(messages);
+    const folded = foldHistoricalBrowserSnapshots(messages, { foldBatchSize: 1 });
 
     expect(folded[0]).toBe(messages[0]);
     expect(folded[1]).toBe(messages[1]);
@@ -181,7 +158,7 @@ describe('foldHistoricalBrowserSnapshots', () => {
       }),
     ];
 
-    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1 });
+    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1, foldBatchSize: 1 });
 
     const parsed1 = JSON.parse(folded[0]!.content) as Record<string, unknown>;
     expect(parsed1.action).toBe('extract_content');
@@ -198,7 +175,7 @@ describe('foldHistoricalBrowserSnapshots', () => {
     expect(parsed3.content).toBe(extract3);
 
     // Folding again is idempotent (already-folded summaries are not re-folded).
-    const foldedAgain = foldHistoricalBrowserSnapshots(folded, { keepRecentSnapshots: 1 });
+    const foldedAgain = foldHistoricalBrowserSnapshots(folded, { keepRecentSnapshots: 1, foldBatchSize: 1 });
     expect(foldedAgain[0]!.content).toBe(folded[0]!.content);
     expect(foldedAgain[1]!.content).toBe(folded[1]!.content);
     expect(foldedAgain[2]!.content).toBe(folded[2]!.content);
@@ -236,7 +213,7 @@ describe('foldHistoricalBrowserSnapshots', () => {
       }),
     ];
 
-    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1 });
+    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1, foldBatchSize: 1 });
     const parsed1 = JSON.parse(folded[0]!.content) as Record<string, unknown>;
     expect(parsed1).toEqual({
       ok: true,
@@ -254,8 +231,90 @@ describe('foldHistoricalBrowserSnapshots', () => {
     expect(folded[2]).toBe(messages[2]);
 
     // Idempotent on second pass.
-    const foldedAgain = foldHistoricalBrowserSnapshots(folded, { keepRecentSnapshots: 1 });
+    const foldedAgain = foldHistoricalBrowserSnapshots(folded, { keepRecentSnapshots: 1, foldBatchSize: 1 });
     expect(foldedAgain[0]!.content).toBe(folded[0]!.content);
     expect(foldedAgain[1]!.content).toBe(folded[1]!.content);
+  });
+
+  it('falls back to tool_result.data_json when message.content is plain non-JSON text', () => {
+    const snap1 = wrapSnapshot('https://datajson.example/1', 'PAGE 1 '.repeat(30));
+    const snap2 = wrapSnapshot('https://datajson.example/2', 'PAGE 2 '.repeat(30));
+    const snap3 = wrapSnapshot('https://datajson.example/3', 'PAGE 3 '.repeat(30));
+
+    const makePlainContentMsg = (callId: string, epoch: number, url: string, title: string, snapshot: string): LegacyChatMessage => ({
+      role: 'tool',
+      content: `Browser snapshot captured for ${title}`,
+      tool_result: {
+        call_id: callId,
+        ok: true,
+        error: null,
+        data_json: {
+          ok: true,
+          action: 'snapshot',
+          url,
+          title,
+          ref_epoch: epoch,
+          snapshot,
+        },
+      },
+    });
+
+    const messages: LegacyChatMessage[] = [
+      makePlainContentMsg('dj_1', 1, 'https://datajson.example/1', 'Step 1', snap1),
+      makePlainContentMsg('dj_2', 2, 'https://datajson.example/2', 'Step 2', snap2),
+      makePlainContentMsg('dj_3', 3, 'https://datajson.example/3', 'Step 3', snap3),
+    ];
+
+    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1, foldBatchSize: 1 });
+
+    const parsed1 = JSON.parse(folded[0]!.content) as Record<string, unknown>;
+    expect(parsed1.snapshot).toBe(
+      `[earlier browser snapshot folded: url=https://datajson.example/1, title=Step 1, epoch=1, chars=${snap1.length}; inspect latest snapshot for current page state]`,
+    );
+    expect(folded[0]!.tool_result!.data_json).toEqual(parsed1);
+
+    const parsed2 = JSON.parse(folded[1]!.content) as Record<string, unknown>;
+    expect(parsed2.snapshot).toContain('[earlier browser snapshot folded:');
+    expect(folded[1]!.tool_result!.data_json).toEqual(parsed2);
+
+    // Most recent snapshot stays untouched.
+    expect(folded[2]).toBe(messages[2]);
+    expect((folded[2]!.tool_result!.data_json as Record<string, unknown>).snapshot).toBe(snap3);
+  });
+
+  it('folds RFC 8259 JSON payloads that escape < as \\u003c in untrusted_web_content', () => {
+    const snap1 = wrapSnapshot('https://escaped.example/1', 'ESCAPED 1 '.repeat(30));
+    const snap2 = wrapSnapshot('https://escaped.example/2', 'ESCAPED 2 '.repeat(30));
+    const snap3 = wrapSnapshot('https://escaped.example/3', 'ESCAPED 3 '.repeat(30));
+
+    const makeEscapedMsg = (epoch: number, url: string, title: string, snapshot: string): LegacyChatMessage => ({
+      role: 'tool',
+      content: JSON.stringify({
+        ok: true,
+        action: 'snapshot',
+        url,
+        title,
+        ref_epoch: epoch,
+        snapshot,
+      }).replaceAll('<', '\\u003c'),
+    });
+
+    const messages: LegacyChatMessage[] = [
+      makeEscapedMsg(1, 'https://escaped.example/1', 'Esc 1', snap1),
+      makeEscapedMsg(2, 'https://escaped.example/2', 'Esc 2', snap2),
+      makeEscapedMsg(3, 'https://escaped.example/3', 'Esc 3', snap3),
+    ];
+    expect(messages[0]!.content).toContain('\\u003cuntrusted_web_content');
+    expect(messages[0]!.content).not.toContain('<untrusted_web_content');
+
+    const folded = foldHistoricalBrowserSnapshots(messages, { keepRecentSnapshots: 1, foldBatchSize: 1 });
+
+    const parsed1 = JSON.parse(folded[0]!.content) as Record<string, unknown>;
+    expect(parsed1.snapshot).toBe(
+      `[earlier browser snapshot folded: url=https://escaped.example/1, title=Esc 1, epoch=1, chars=${snap1.length}; inspect latest snapshot for current page state]`,
+    );
+    const parsed2 = JSON.parse(folded[1]!.content) as Record<string, unknown>;
+    expect(parsed2.snapshot).toContain('[earlier browser snapshot folded:');
+    expect(folded[2]).toBe(messages[2]);
   });
 });

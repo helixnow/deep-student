@@ -664,6 +664,37 @@ export async function applyStudyFlowStagePreset(
     for (const win of tiledWindows) {
       useWindowStore.getState().setDisplayMode(win.id, 'floating');
     }
+    // 防止历史上保存了相同 restoreFrame 的多个窗口切回自由桌面后完全叠压在同一起点
+    const afterRestore = useWindowStore.getState();
+    const restoredVisible = Object.values(afterRestore.windows)
+      .filter((win) => !win.minimized && win.displayMode === 'floating')
+      .sort((a, b) => a.zIndex - b.zIndex);
+    const placed: Array<{ x: number; y: number }> = [];
+    const CASCADE_STEP = 24;
+    const { w: deskW, h: deskH } = afterRestore.desktopSize;
+    for (const win of restoredVisible) {
+      let { x, y } = win.frame;
+      const collides = (cx: number, cy: number) =>
+        placed.some(
+          (p) => Math.abs(p.x - cx) < CASCADE_STEP / 2 && Math.abs(p.y - cy) < CASCADE_STEP / 2,
+        );
+      if (collides(x, y)) {
+        const maxX = Math.max(0, deskW - win.frame.w);
+        const maxY = Math.max(0, deskH - win.frame.h);
+        let tries = 0;
+        while (collides(x, y) && tries < 16) {
+          tries += 1;
+          const nextX = x + CASCADE_STEP;
+          const nextY = y + CASCADE_STEP;
+          x = nextX <= maxX ? nextX : Math.min(48 + ((tries * CASCADE_STEP) % Math.max(CASCADE_STEP, maxX || CASCADE_STEP)), maxX);
+          y = nextY <= maxY ? nextY : Math.min(48 + ((tries * CASCADE_STEP) % Math.max(CASCADE_STEP, maxY || CASCADE_STEP)), maxY);
+        }
+        if (x !== win.frame.x || y !== win.frame.y) {
+          useWindowStore.getState().moveWindow(win.id, { ...win.frame, x, y });
+        }
+      }
+      placed.push({ x, y });
+    }
     if (ctx?.closeUnmatched) {
       for (const win of Object.values(useWindowStore.getState().windows)) {
         if (!win.minimized) {

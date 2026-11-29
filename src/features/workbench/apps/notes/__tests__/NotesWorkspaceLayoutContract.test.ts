@@ -50,4 +50,12 @@ describe('NotesWorkspaceApp layout contract', () => {
 
     expect(pageActionsSource).toContain('notes-page-actions-meta');
   });
+
+  it('keeps the editor panes visible and renders narrow backlinks as a right slide-over drawer', () => {
+    expect(workspaceCss).not.toMatch(/\.notes-panes\s*\{[^}]*visibility:\s*hidden/s);
+    const overlayPanelRule =
+      workspaceCss.match(/\[data-backlinks-overlay='true'\]\s+\.notes-backlinks-panel\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(overlayPanelRule).toMatch(/inset:\s*0\s+0\s+0\s+auto\s*;/);
+    expect(overlayPanelRule).toMatch(/width:\s*min\(360px,\s*85%\)\s*;/);
+  });
 });

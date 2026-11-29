@@ -63,7 +63,12 @@ import { useCrepeBlockMenu } from './hooks/useCrepeBlockMenu';
 import { useCrepeExcerptDrop } from './hooks/useCrepeExcerptDrop';
 import { CrepeBlockMenu } from './CrepeBlockMenu';
 import { createCrepeEditorApi } from './crepeApiBuilder';
-import { IME_PLACEHOLDER_ZWS, sanitizeAssetUrlsForCrepe, stripImePlaceholder } from './crepeMarkdownSanitizer';
+import {
+  IME_PLACEHOLDER_ZWS,
+  normalizeSingleLineDisplayMath,
+  sanitizeAssetUrlsForCrepe,
+  stripImePlaceholder,
+} from './crepeMarkdownSanitizer';
 import { resolveViewFromCtx } from './crepeViewAccess';
 import { scrollSelectionIntoEditorViewport } from './scrollSelectionIntoEditorViewport';
 import type { AgentScrollFollower } from './agentScrollFollow';
@@ -510,10 +515,11 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         if (destroyed) return;
 
         const rawDefaultValue = defaultValueRef.current;
-        const processedDefaultValue = sanitizeAssetUrlsForCrepe(rawDefaultValue);
-        if (rawDefaultValue !== processedDefaultValue) {
+        const sanitizedAssetValue = sanitizeAssetUrlsForCrepe(rawDefaultValue);
+        if (rawDefaultValue !== sanitizedAssetValue) {
           emitCrepeDebug('init', 'warning', '修复了已有 asset:// URL 中的格式问题', { hadIssue: true });
         }
+        const processedDefaultValue = normalizeSingleLineDisplayMath(sanitizedAssetValue);
 
         const blobUrlRegistry = createTransientBlobUrlRegistry();
         const uploadLifecycle = createUploadLifecycle({

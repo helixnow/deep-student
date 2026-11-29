@@ -24,13 +24,20 @@ export function defaultVendorConfig(): VendorConfig {
     baseUrl: '', apiKey: '', apiKeys: [], headers: {}, rateLimitPerMinute: null, defaultTimeoutMs: null,
     notes: null, isBuiltin: false, isReadOnly: false, sortOrder: null, maxTokensLimit: null, websiteUrl: null };
 }
+function readSupportsOpenaiResponsesAlias(de: object): boolean | null {
+  const raw = (de as Record<string, unknown>)['supportsOpenAIResponses'];
+  return typeof raw === 'boolean' ? raw : null;
+}
+
 export function vendorConfigFromDe(de: VendorConfig__De): VendorConfig {
   return { id: de.id, name: de.name, providerType: de.providerType, authMode: de.authMode ?? null,
-    apiProtocol: de.apiProtocol ?? null, supportsOpenaiResponses: de.supportsOpenaiResponses ?? null,
+    apiProtocol: de.apiProtocol ?? null,
+    supportsOpenaiResponses: de.supportsOpenaiResponses ?? readSupportsOpenaiResponsesAlias(de),
     baseUrl: de.baseUrl, apiKey: de.apiKey, apiKeys: de.apiKeys ?? [], headers: de.headers ?? {},
     rateLimitPerMinute: de.rateLimitPerMinute ?? null, defaultTimeoutMs: de.defaultTimeoutMs ?? null,
     notes: de.notes ?? null, isBuiltin: de.isBuiltin ?? false, isReadOnly: de.isReadOnly ?? false,
-    sortOrder: de.sortOrder ?? null, maxTokensLimit: de.maxTokensLimit ?? null, websiteUrl: de.websiteUrl ?? null };
+    sortOrder: de.sortOrder ?? null, maxTokensLimit: de.maxTokensLimit ?? null, websiteUrl: de.websiteUrl ?? null,
+    ...(de.enablePromptCacheKey !== undefined ? { enablePromptCacheKey: de.enablePromptCacheKey } : {}) };
 }
 export function modelProfileFromDe(de: ModelProfile__De): ModelProfile {
   return { id: de.id, vendorId: de.vendorId, label: de.label, model: de.model,
@@ -53,7 +60,8 @@ export type ApiConfigInput = ApiConfig__De & { supports_tools?: boolean };
 export function apiConfigFromDe(de: ApiConfigInput): ApiConfig {
   return { id: de.id, name: de.name, vendorId: de.vendorId ?? null, vendorName: de.vendorName ?? null,
     providerType: de.providerType ?? null, providerScope: de.providerScope ?? null, authMode: de.authMode ?? null,
-    apiProtocol: de.apiProtocol ?? null, supportsOpenaiResponses: de.supportsOpenaiResponses ?? null,
+    apiProtocol: de.apiProtocol ?? null,
+    supportsOpenaiResponses: de.supportsOpenaiResponses ?? readSupportsOpenaiResponsesAlias(de),
     apiKey: de.apiKey, baseUrl: de.baseUrl, model: de.model, isMultimodal: de.isMultimodal,
     isReasoning: de.isReasoning, isEmbedding: de.isEmbedding, isReranker: de.isReranker,
     isImageGeneration: de.isImageGeneration ?? false, enabled: de.enabled, modelAdapter: de.modelAdapter ?? 'general',
@@ -68,7 +76,8 @@ export function apiConfigFromDe(de: ApiConfigInput): ApiConfig {
     repetitionPenalty: optionalF32(de.repetitionPenalty), reasoningSplit: de.reasoningSplit ?? null,
     effort: de.effort ?? null, verbosity: de.verbosity ?? null, isFavorite: de.isFavorite ?? false,
     maxTokensLimit: de.maxTokensLimit ?? null, contextWindow: de.contextWindow ?? de.context_window ?? null,
-    extraBody: de.extraBody ?? null, resolvedAdapterId: null };
+    extraBody: de.extraBody ?? null, resolvedAdapterId: null,
+    ...(de.enablePromptCacheKey !== undefined ? { enablePromptCacheKey: de.enablePromptCacheKey } : {}) };
 }
 export const EMPTY_MODEL_ASSIGNMENTS: ModelAssignments = {
   model2_config_id: null, review_analysis_model_config_id: null, anki_card_model_config_id: null,
@@ -186,21 +195,26 @@ function stringMap(record: Record<string, unknown>, key: string): Record<string,
 export function normalizeVendorRecord(value: unknown): VendorConfig {
   const record = serdeRecord(value, ['id', 'name', 'providerType', 'authMode', 'apiProtocol', 'supportsOpenaiResponses',
     'baseUrl', 'apiKey', 'apiKeys', 'headers', 'rateLimitPerMinute', 'defaultTimeoutMs', 'notes', 'isBuiltin',
-    'isReadOnly', 'sortOrder', 'maxTokensLimit', 'websiteUrl'], 'VendorConfig');
+    'isReadOnly', 'sortOrder', 'maxTokensLimit', 'websiteUrl', 'enablePromptCacheKey'], 'VendorConfig');
   const apiKeys = record['apiKeys'];
   if (apiKeys !== undefined && !Array.isArray(apiKeys)) throw invalidType(apiKeys, 'a sequence');
   for (const key of apiKeys ?? []) if (typeof key !== 'string') throw invalidType(key, 'a string');
+  const enablePromptCacheKey = record['enablePromptCacheKey'] === undefined
+    ? undefined
+    : nullableBoolean(record, 'enablePromptCacheKey');
   return { id: requiredString(record, 'id'), name: requiredString(record, 'name'),
     providerType: requiredString(record, 'providerType'), authMode: optionalString(record, 'authMode'),
     apiProtocol: optionalString(record, 'apiProtocol'),
-    supportsOpenaiResponses: nullableBoolean(record, 'supportsOpenaiResponses'),
+    supportsOpenaiResponses: nullableBoolean(record, 'supportsOpenaiResponses')
+      ?? (record['supportsOpenAIResponses'] !== undefined ? nullableBoolean(record, 'supportsOpenAIResponses') : null),
     baseUrl: requiredString(record, 'baseUrl'), apiKey: requiredString(record, 'apiKey'),
     apiKeys: apiKeys === undefined ? [] : [...apiKeys] as string[],
     headers: stringMap(record, 'headers'), rateLimitPerMinute: optionalNumber(record, 'rateLimitPerMinute'),
     defaultTimeoutMs: optionalNumber(record, 'defaultTimeoutMs'), notes: optionalString(record, 'notes'),
     isBuiltin: optionalBoolean(record, 'isBuiltin'), isReadOnly: optionalBoolean(record, 'isReadOnly'),
     sortOrder: optionalNumber(record, 'sortOrder'), maxTokensLimit: optionalNumber(record, 'maxTokensLimit'),
-    websiteUrl: optionalString(record, 'websiteUrl') };
+    websiteUrl: optionalString(record, 'websiteUrl'),
+    ...(enablePromptCacheKey !== undefined ? { enablePromptCacheKey } : {}) };
 }
 export function normalizeProfileRecord(value: unknown): ModelProfile {
   const record = serdeRecord(value, ['id', 'vendorId', 'label', 'model', 'providerScope', 'apiProtocol', 'modelAdapter',

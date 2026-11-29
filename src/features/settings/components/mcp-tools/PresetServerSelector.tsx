@@ -1,7 +1,8 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Key, Package, ArrowSquareOut, Check, Shield } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { Z_INDEX } from '@/config/zIndex';
 import { isMobilePlatform } from '@/utils/platform';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -12,7 +13,7 @@ import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { 
   PRESET_MCP_SERVERS, 
   CATEGORY_LABELS,
@@ -82,10 +83,28 @@ export function PresetServerSelector({
     });
   }, []);
 
+  const resolveElevatedPopoverZIndex = useCallback((): number | undefined => {
+    const trigger = addPresetBtnRef.current;
+    if (!trigger || typeof window === 'undefined') return undefined;
+    let highestAncestorZ = 0;
+    let cursor: HTMLElement | null = trigger.parentElement;
+    while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+      const zRaw = window.getComputedStyle(cursor).zIndex;
+      if (zRaw && zRaw !== 'auto') {
+        const parsed = Number.parseInt(zRaw, 10);
+        if (Number.isFinite(parsed) && parsed > highestAncestorZ) {
+          highestAncestorZ = parsed;
+        }
+      }
+      cursor = cursor.parentElement;
+    }
+    return highestAncestorZ >= Z_INDEX.popover ? highestAncestorZ + 1 : undefined;
+  }, []);
+
   useEffect(() => {
     if (!isOpen) return undefined;
-    const panel = selectorPanelRef.current;
     const focusFirst = () => {
+      const panel = selectorPanelRef.current;
       const first = panel?.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
@@ -98,7 +117,7 @@ export function PresetServerSelector({
   }, [isOpen]);
 
   useEventRegistry(
-    isOpen
+    isOpen && (isSmallScreen || !pendingPreset)
       ? [
           {
             target: 'window',
@@ -108,16 +127,20 @@ export function PresetServerSelector({
               if ((e as KeyboardEvent).key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
-                closeSelector();
+                if (isSmallScreen && pendingPreset) {
+                  closePermissionDrawer();
+                } else {
+                  closeSelector();
+                }
               }
             },
           },
         ]
       : [],
-    [isOpen, closeSelector],
+    [isOpen, isSmallScreen, pendingPreset, closePermissionDrawer, closeSelector],
   );
 
-  // 📱 Android 返回键：选择器为自绘浮层（桌面 fixed 遮罩 / 移动内联展开），
+  // Android 返回键：选择器为自绘浮层（桌面 fixed 遮罩 / 移动内联展开），
   // 无 data-state="open"，Radix 兜底探测不到；打开期间显式注册 overlay 档
   // handler。层级语义：先关权限确认（移动内联卡 / 桌面 Sheet），再关预置列表。
   useEffect(() => {
@@ -171,6 +194,9 @@ export function PresetServerSelector({
                           if (!isAdded) {
                             setPendingPreset(preset);
                             setEnableOauth(oauthSupported && isOAuthCapablePreset(preset) && !preset.requiresApiKey);
+                            if (!isSmallScreen) {
+                              setIsOpen(false);
+                            }
                           }
                         }}
                         disabled={isAdded}
@@ -347,19 +373,18 @@ export function PresetServerSelector({
           outClass="ui-zoom-fade-out"
           className="mt-1 w-full"
         >
-          <CustomScrollArea
+          <ScrollArea
             ref={selectorPanelRef}
             className="!h-[min(60dvh,30rem)] w-full rounded-lg border border-border bg-popover mcp-preset-selector"
             viewportClassName="p-2"
-            trackOffsetTop={4}
-            trackOffsetBottom={4}
+            trackOffset={{ top: 4, bottom: 4 }}
             role="group"
             aria-label={t('settings:mcp_presets.title')}
             tabIndex={-1}
             data-testid="mcp-preset-selector"
           >
             {selectorContent}
-          </CustomScrollArea>
+          </ScrollArea>
         </UiPresence>
 
         <UiPresence
@@ -397,6 +422,8 @@ export function PresetServerSelector({
   // 旧实现是 `absolute right-0` + z-50：预置弹层在窄视口下向左溢出屏幕、
   // 被设置内容滚动容器裁切、被侧栏 stacking context 压住。
   // Popover 原语自带视口碰撞钳制（resolvePopoverPosition）与 Z_INDEX.popover 层级。
+  const elevatedPopoverZIndex = isOpen ? resolveElevatedPopoverZIndex() : undefined;
+
   return (
     <div className="relative">
       <Popover
@@ -413,7 +440,16 @@ export function PresetServerSelector({
             size="sm"
             className="[@media(pointer:coarse)]:!min-h-11"
             aria-haspopup="dialog"
+            aria-expanded={isOpen}
             data-testid="mcp-preset-add-btn"
+            onClick={(event) => {
+              event.preventDefault();
+              if (isOpen) {
+                closeSelector();
+              } else {
+                setIsOpen(true);
+              }
+            }}
           >
             <Package className="w-4 h-4 mr-1" aria-hidden="true" />
             {t('settings:mcp_presets.add_preset')}
@@ -422,21 +458,21 @@ export function PresetServerSelector({
         <PopoverContent
           align="end"
           sideOffset={4}
-          aria-modal="true"
           aria-label={t('settings:mcp_presets.title')}
           data-testid="mcp-preset-selector"
           className="w-[380px] max-w-[calc(100vw-1.5rem)] overflow-hidden !p-0"
+          style={elevatedPopoverZIndex !== undefined ? { zIndex: elevatedPopoverZIndex } : undefined}
+          onWheel={(event) => event.stopPropagation()}
         >
-          <CustomScrollArea
+          <ScrollArea
             ref={selectorPanelRef}
             className="!h-[min(60dvh,30rem)] w-full mcp-preset-selector"
             viewportClassName="p-2"
-            trackOffsetTop={4}
-            trackOffsetBottom={4}
+            trackOffset={{ top: 4, bottom: 4 }}
             tabIndex={-1}
           >
             {selectorContent}
-          </CustomScrollArea>
+          </ScrollArea>
         </PopoverContent>
       </Popover>
 
@@ -460,16 +496,15 @@ export function PresetServerSelector({
                   {t(pendingPreset.descriptionKey)}
                 </SheetDescription>
               </SheetHeader>
-              <CustomScrollArea
+              <ScrollArea
                 className="mt-4 min-h-0 flex-1"
                 viewportClassName="pr-2 text-sm"
-                trackOffsetTop={4}
-                trackOffsetBottom={4}
+                trackOffset={{ top: 4, bottom: 4 }}
               >
                 <div className="space-y-4">
                   {permissionBody}
                 </div>
-              </CustomScrollArea>
+              </ScrollArea>
               <SheetFooter className="mt-6 shrink-0 flex gap-2 sm:justify-end">
                 {permissionFooterButtons}
               </SheetFooter>

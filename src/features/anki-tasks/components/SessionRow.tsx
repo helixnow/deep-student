@@ -32,6 +32,37 @@ import {
 import { PropRow, StatusTag, InlineProgress } from './bits';
 import { FailedTasksPanel } from './FailedTasksPanel';
 
+const INTERNAL_CARD_BOOKKEEPING_KEYS = new Set([
+  'ankicardord',
+  'ankinoteid',
+  'ankicardid',
+  'ankimodelid',
+  'ankicardscope',
+  'ankiivl',
+  'ankireps',
+  'ankischedtype',
+  'ankilapses',
+  'ankifactor',
+  'ankidue',
+  'ankiqueue',
+  'ankileft',
+  'sourcenodeid',
+  'sourcemindmapid',
+  'sourcedocumentid',
+  'sourcesessionid',
+  'sourcemessageid',
+  'sourceanchor',
+  'sourceanchoruri',
+  'sourceblockid',
+]);
+
+/** 过滤内部元数据字段（`_qa_flags` / `_original_generation` / `_deck` 等下划线字段，以及大小写不敏感的 Anki 调度与内部溯源键）。 */
+export function isInternalCardField(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.startsWith('_')) return true;
+  return INTERNAL_CARD_BOOKKEEPING_KEYS.has(trimmed.toLowerCase());
+}
+
 export const SessionRow: React.FC<{
   session: DocumentSession;
   isSmallScreen: boolean;
@@ -233,21 +264,23 @@ export const SessionRow: React.FC<{
         .filter((id): id is string => !!id && id.trim() !== '')
     )];
 
-    // 单模板场景：直接使用模板声明的字段列表
+    // 单模板场景：直接使用模板声明的可见字段列表（过滤内部元数据字段）
     if (templateIds.length === 1 && templateMap[templateIds[0]]) {
       const tmpl = templateMap[templateIds[0]];
-      if (tmpl.fields.length > 0) {
-        return { templateName: tmpl.name, columns: tmpl.fields, isFallback: false };
+      const visibleFields = tmpl.fields.filter((f) => !isInternalCardField(f));
+      if (visibleFields.length > 0) {
+        return { templateName: tmpl.name, columns: visibleFields, isFallback: false };
       }
     }
 
-    // 从卡片 extra_fields 推导列（保持首次出现顺序）
+    // 从卡片 extra_fields 推导列（保持首次出现顺序，过滤 `_` 开头与内部追踪键）
     const fieldKeys: string[] = [];
     const seen = new Set<string>();
     for (const c of normalCards) {
       const ef = c.extra_fields ?? c.fields;
       if (ef) {
         for (const k of Object.keys(ef)) {
+          if (isInternalCardField(k)) continue;
           if (!seen.has(k)) { seen.add(k); fieldKeys.push(k); }
         }
       }
@@ -521,7 +554,7 @@ export const SessionRow: React.FC<{
               <CircleNotch size={16} className="animate-spin" />{t('taskDashboard.loadingCards')}
             </div>
           ) : normalCards.length > 0 ? (
-            <div>
+            <div className="min-w-0 max-w-full overflow-hidden">
               {/* 模板标签 */}
               {templateName && (
                 <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs">
@@ -529,8 +562,9 @@ export const SessionRow: React.FC<{
                   <span className="text-foreground/70 font-medium">{templateName}</span>
                 </div>
               )}
-              {/* 表头+卡片列表 — 可水平滚动，避免窄容器多列时列宽坍缩 */}
-              <CustomScrollArea className="min-w-0" orientation="horizontal" fullHeight={false}>
+              {/* 表头+卡片列表 — 可水平滚动，避免窄容器多列时列宽坍缩或撑破父容器 */}
+              <div className="w-full max-w-full overflow-x-auto" data-testid="session-cards-scroll-container">
+              <CustomScrollArea className="min-w-0 max-w-full" orientation="horizontal" fullHeight={false}>
                 <div style={!isFallback && columns.length > 2 ? { minWidth: `${columns.length * 120 + 36}px` } : undefined}>
                   {/* 表头 — 根据模板字段动态生成列 */}
                   <div className="flex items-center gap-3 px-2 py-1.5 text-xs font-medium text-muted-foreground/50 uppercase tracking-wider">
@@ -580,6 +614,7 @@ export const SessionRow: React.FC<{
                   </CustomScrollArea>
                 </div>
               </CustomScrollArea>
+              </div>
               {hasMoreCards && (
                 <DsButton variant="ghost" size="sm" onClick={() => setShowAllCards(v => !v)} className="w-full !py-1.5 text-sm text-muted-foreground/50 hover:text-muted-foreground">
                   {showAllCards

@@ -166,6 +166,7 @@ export class FsrsReviewService {
     const newRemaining = Math.min(fetchLimit, Math.max(0, config.newPerDay - counters.newIntroduced));
     const reviewRemaining = Math.min(fetchLimit, Math.max(0, config.reviewsPerDay - counters.reviewsDone));
 
+    const learnAheadHorizonMs = nowMs + Math.max(0, config.learnAheadMinutes) * 60_000;
     let out = repo.dueLearning(this.db, nowMs, fetchLimit);
     const review = this.trialV7 && config.reviewOrder === 'retrievability' && reviewRemaining > 0
       ? repo.dueReview(this.db, nowMs, nextDayStartMs, -1, 'due').map(card => ({
@@ -184,7 +185,10 @@ export class FsrsReviewService {
       default:
         out = [...out, ...review, ...fresh];
     }
-    if (conceptScores === null) return out.slice(0, limit);
+    const learningAhead = config.learnAheadMinutes > 0 && out.length < fetchLimit
+      ? repo.dueLearningAhead(this.db, nowMs, learnAheadHorizonMs, fetchLimit - out.length)
+      : [];
+    if (conceptScores === null) return [...out, ...learningAhead].slice(0, limit);
     out.sort((a, b) => {
       const conceptA = a.tags.map(rustTrim).find(tag => tag.length > 0);
       const conceptB = b.tags.map(rustTrim).find(tag => tag.length > 0);
@@ -194,7 +198,7 @@ export class FsrsReviewService {
       const keyB = queueSortKey(b.state, scoreB, b.dueMs);
       return keyA[0] - keyB[0] || keyA[1] - keyB[1];
     });
-    return out.slice(0, limit);
+    return [...out, ...learningAhead].slice(0, limit);
   }
 
   getCardState(cardStateId: string): FsrsCardState | null {
@@ -847,7 +851,8 @@ export class FsrsReviewService {
     const counters = repo.dailyCounters(this.db, dayStartMs, nextDayStartMs);
     const newRemaining = Math.max(0, config.newPerDay - counters.newIntroduced);
     const reviewRemaining = Math.max(0, config.reviewsPerDay - counters.reviewsDone);
-    const counts = repo.statsCounts(this.db, nowMs, nextDayStartMs);
+    const learnAheadHorizonMs = nowMs + Math.max(0, config.learnAheadMinutes) * 60_000;
+    const counts = repo.statsCounts(this.db, nowMs, nextDayStartMs, learnAheadHorizonMs);
     const reviewCapped = Math.min(counts.reviewDue, reviewRemaining);
     const newCapped = Math.min(counts.newDue, newRemaining);
     return {

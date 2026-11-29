@@ -274,7 +274,8 @@ function findIncompleteMarkerStart(text: string): number {
 
 const DEL_REGEX = /<del(?:\s+([\s\S]*?))?>([\s\S]*?)<\/del>/gi;
 const INS_REGEX = /<ins>([\s\S]*?)<\/ins>/gi;
-const REPLACE_REGEX = /<replace\s+([\s\S]*?)\/>/gi;
+// 禁止跨越下一个 <replace 标签头，避免缺 '/' 的畸形 <replace ...> 吞掉后续正文直至下一个 />
+const REPLACE_REGEX = /<replace\s+((?:(?!<replace\b)[\s\S])*?)\/>/gi;
 // 畸形容错：<replace ...>（缺 '/'）成对形式与仅开始标签形式。
 // 成对形式的内文限定为不含 '<'，避免与远处的孤儿 </replace> 误配而吞掉中间的合法标记
 const REPLACE_MALFORMED_PAIRED_REGEX = /<replace\b([^>]*[^/\s])\s*>([^<]*)<\/replace>/gi;

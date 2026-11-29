@@ -16,9 +16,13 @@ const GET_SQL = 'SELECT value FROM settings WHERE key = ?1';
 // boundary-allow sql-outside-repository: settings 表是 F4 平台服务自有的仓储（Rust Database::*_setting），只经 ctx.storage 执行
 const DELETE_SQL = 'DELETE FROM settings WHERE key = ?1';
 // boundary-allow sql-outside-repository: settings 表是 F4 平台服务自有的仓储（Rust Database::*_setting），只经 ctx.storage 执行
-const BY_PREFIX_SQL = 'SELECT key, value, updated_at FROM settings WHERE key LIKE ?1 ORDER BY updated_at DESC';
+const BY_PREFIX_SQL = "SELECT key, value, updated_at FROM settings WHERE key LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC";
 // boundary-allow sql-outside-repository: settings 表是 F4 平台服务自有的仓储（Rust Database::*_setting），只经 ctx.storage 执行
-const DELETE_BY_PREFIX_SQL = 'DELETE FROM settings WHERE key LIKE ?1';
+const DELETE_BY_PREFIX_SQL = "DELETE FROM settings WHERE key LIKE ?1 ESCAPE '\\'";
+
+function toEscapedLikePrefixPattern(prefix: string): string {
+  return `${prefix.replace(/[\\%_]/g, '\\$&')}%`;
+}
 
 export function saveSettingRow(exec: SqlExecutor, key: string, value: string, updatedAt: string): void {
   exec.run(SAVE_SQL, [key, value, updatedAt]);
@@ -35,10 +39,10 @@ export function deleteSettingRow(exec: SqlExecutor, key: string): boolean {
 
 export function listSettingRowsByPrefix(exec: SqlExecutor, prefix: string): SettingRow[] {
   return exec
-    .all<{ key: string; value: string; updated_at: string }>(BY_PREFIX_SQL, [`${prefix}%`])
+    .all<{ key: string; value: string; updated_at: string }>(BY_PREFIX_SQL, [toEscapedLikePrefixPattern(prefix)])
     .map((r): SettingRow => ({ key: r.key, value: r.value, updatedAt: r.updated_at }));
 }
 
 export function deleteSettingRowsByPrefix(exec: SqlExecutor, prefix: string): number {
-  return exec.run(DELETE_BY_PREFIX_SQL, [`${prefix}%`]).changes;
+  return exec.run(DELETE_BY_PREFIX_SQL, [toEscapedLikePrefixPattern(prefix)]).changes;
 }

@@ -92,6 +92,7 @@ export function createOcrHedgeService(transport: OcrTransport, streaming: LlmStr
           { type: 'image_url', image_url: { url: dataUrl, detail: adapter.requiresHighDetail() ? 'high' : 'low' } },
           { type: 'text', text: adapter.buildPrompt('free_ocr') },
         ] }], adapter.recommendedTemperature()) as JsonObject;
+        body.cache_retention = 'none';
         applyReasoningConfig(body, config, null);
         const extra = adapter.getExtraRequestParams();
         if (extra !== null && typeof extra === 'object' && !Array.isArray(extra)) Object.assign(body, extra);

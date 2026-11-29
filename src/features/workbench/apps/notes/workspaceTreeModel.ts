@@ -101,6 +101,21 @@ export const RESOURCE_LIST_MAX_TOTAL = 20000;
  */
 export const BACKLINKS_SIDE_BY_SIDE_MIN_WIDTH = 1120;
 
+/**
+ * 冷启动首帧宽度不足以并排显示右侧栏（< BACKLINKS_SIDE_BY_SIDE_MIN_WIDTH）时，
+ * 默认收起持久化的 backlinksOpen，避免窄窗启动即被反向链接/图谱抽屉遮盖正文。
+ */
+export function resolveBacklinksOpenForInitialWidth(
+  persistedOpen: boolean,
+  measuredWidth: number,
+): boolean {
+  if (!persistedOpen) return false;
+  if (measuredWidth > 0 && measuredWidth < BACKLINKS_SIDE_BY_SIDE_MIN_WIDTH) {
+    return false;
+  }
+  return true;
+}
+
 export const EMPTY_RESOURCE_FOLDER_IDS: ReadonlyMap<string, string> = new Map();
 
 // 互斥 never 字段与 shared/result 的 Ok/Err 同款（strict:false 下无收窄）

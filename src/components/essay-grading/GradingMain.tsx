@@ -11,7 +11,7 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { HorizontalResizable, VerticalResizable } from '../shared/Resizable';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import type { GradingMode, ModelInfo } from '@/essay-grading/essayGradingApi';
+import type { GradingErrorKind, GradingMode, ModelInfo } from '@/essay-grading/essayGradingApi';
 import { inferGradingPhase, type GradingPhase } from '@/essay-grading/gradingPhase';
 import { getModeDisplayName } from '@/essay-grading/modeI18n';
 import { parseStreamingContent } from '@/essay-grading/streamingMarkerParser';
@@ -82,6 +82,10 @@ interface GradingMainProps {
   onExportResult: () => void;
   /** 错误信息 */
   error?: string | null;
+  /** 错误分类 */
+  errorKind?: GradingErrorKind | null;
+  /** 跳转到模型设置页 */
+  onOpenModelSettings?: () => void;
   /** 是否可以重试 */
   canRetry?: boolean;
   /** 重试回调 */
@@ -175,6 +179,8 @@ export const GradingMain: React.FC<GradingMainProps> = ({
   onCopyResult,
   onExportResult,
   error,
+  errorKind,
+  onOpenModelSettings,
   canRetry,
   onRetry,
   onRegrade,
@@ -521,6 +527,9 @@ export const GradingMain: React.FC<GradingMainProps> = ({
       onCopyResult={onCopyResult}
       onExportResult={onExportResult}
       error={error}
+      errorKind={errorKind}
+      hasConfiguredModels={models.length > 0}
+      onOpenModelSettings={onOpenModelSettings}
       canRetry={canRetry}
       onRetry={onRetry}
       onRegrade={onRegrade}

@@ -203,6 +203,7 @@ export function preRepairVfsSchema(ctx: RepairContext): void {
   }
 
   h.ensureChangeLogTable('vfs', readSql(migrationsDir, 'vfs/V20260131__add_change_log.sql'), 'resources');
+  h.ensureSyncConflictsUpgradeSafety('vfs');
 
   const TARGET_VERSION = 20260201;
   if (!h.tableExists('resources')) return;
@@ -743,6 +744,8 @@ export function preRepairMistakesSchema(ctx: RepairContext): void {
       h.markMigrationComplete(runner, PREVIEW_VERSION);
     }
   }
+
+  h.ensureSyncConflictsUpgradeSafety('mistakes');
 }
 
 /** `apply_mistakes_init_compat`。 */

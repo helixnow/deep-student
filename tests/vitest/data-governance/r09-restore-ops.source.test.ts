@@ -116,7 +116,13 @@ describe('P2-2: resumable cloud ZIP download stays honest', () => {
 });
 
 describe('P3: encrypted ZIP import without password fails before extraction', () => {
-  const zipExport = read('host/plugins/backup/src/zip.ts');
+  const zipExport = [
+    'host/plugins/backup/src/zip.ts',
+    'host/plugins/backup/src/zip/shared.ts',
+    'host/plugins/backup/src/zip/ArchiveReader.ts',
+    'host/plugins/backup/src/zip/ArchiveWriter.ts',
+    'host/plugins/backup/src/zip/EncryptionStream.ts',
+  ].map(read).join('\n');
 
   it('routes imports through one shared password precheck', () => {
     expect(zipExport).toContain('async function precheckSealedPayloadPassword');

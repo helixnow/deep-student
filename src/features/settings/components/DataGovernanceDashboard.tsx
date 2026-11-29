@@ -980,11 +980,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setHealthCheck(health);
     } catch (error: unknown) {
       console.error('加载概览数据失败:', error);
-      showGlobalNotification('error', formatGovernanceError(error, t));
+      showGlobalNotification('error', formatGovernanceError(error, tRef.current));
     } finally {
       stopTabLoading('overview');
     }
-  }, [startTabLoading, stopTabLoading, t]);
+  }, [startTabLoading, stopTabLoading]);
 
   // 加载备份列表
   const loadBackups = useCallback(async () => {
@@ -1291,14 +1291,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     } catch (error: unknown) {
       console.error('加载同步状态失败:', error);
       if (!silent) {
-        notifyErrorDeduped('error', formatGovernanceError(error, t, i18n?.language));
+        notifyErrorDeduped('error', formatGovernanceError(error, tRef.current, i18n?.language));
       }
     } finally {
       if (!silent) {
         stopTabLoading('sync');
       }
     }
-  }, [startTabLoading, stopTabLoading, readCloudSyncSummary, refreshCloudSyncConfigured, t, i18n?.language]);
+  }, [startTabLoading, stopTabLoading, readCloudSyncSummary, refreshCloudSyncConfigured, i18n?.language]);
 
   // 加载审计日志
   const loadAuditLogs = useCallback(async (

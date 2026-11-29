@@ -885,7 +885,8 @@
     },
     "error": {
       "title": "加载失败",
-      "retry": "重新加载"
+      "retry": "重新加载",
+      "backToHome": "返回资源库首页"
     },
     "actions": {
       "newFolder": "新建文件夹",
@@ -1084,7 +1085,7 @@
     "navTitle": "AI 记忆",
     "navDescription": "保存偏好与长期事实",
     "setup_title": "设置记忆存储位置",
-    "setup_description": "VFS 记忆系统将记忆存储为普通笔记文件。请选择或创建一个文件夹作为记忆根目录。",
+    "setup_description": "记忆系统将长期记忆保存为资料库中的普通笔记文件。请选择或创建一个文件夹作为记忆根目录。",
     "select_folder": "选择现有文件夹",
     "create_folder": "创建新文件夹",
     "select_root_folder": "选择记忆根文件夹",
@@ -1291,8 +1292,8 @@
     "indexingWithProgress": "索引中 {{progress}}%",
     "failed": "{{count}} 项索引失败",
     "pending": "{{count}} 项待索引",
-    "embeddingMissing": "知识库未启用 · 配置嵌入模型",
-    "embeddingMissingTooltip": "未配置默认嵌入维度。请在「设置 > 模型分配 > 嵌入维度管理」中设置默认维度。"
+    "embeddingMissing": "知识库未启用 · 配置资料索引模型",
+    "embeddingMissingTooltip": "尚未配置知识库索引模型或默认维度。请在「设置 → 模型分配 → 学习资料库与智能检索」中完成配置。"
   },
   "indexStatus": {
     "introTitle": "知识库索引",
@@ -1335,7 +1336,7 @@
     },
     "action": {
       "refresh": "刷新",
-      "refreshTitle": "刷新向量化状态",
+      "refreshTitle": "刷新内容索引状态",
       "refreshResetTitle": "刷新并重置不适用资源",
       "oneClickIndex": "一键索引",
       "ocrIndexing": "OCR索引中...",
@@ -1399,7 +1400,7 @@
       "recallTestFailed": "召回测试失败",
       "mmIndexFailed": "原生多模态索引失败",
       "skippedNoSourceId": "{{count}} 个资源因缺少 sourceId 被跳过索引",
-      "checkEmbeddingModel": "请检查嵌入模型是否已正确配置（设置 → AI 模型）",
+      "checkEmbeddingModel": "请检查资料索引模型是否已正确配置（设置 → 模型分配 → 学习资料库与智能检索）",
       "checkNetwork": "请检查网络连接后重试",
       "checkDb": "数据库可能正忙，请稍后重试",
       "getOcrInfoFailed": "获取 OCR 信息失败",
@@ -1495,11 +1496,11 @@
       "adjustFilters": "尝试调整筛选条件",
       "noResourcesTitle": "还没有可索引的内容",
       "noResourcesDesc": "把笔记、教材或文件加入学习中心后，这里会展示它们的索引状态。",
-      "configureEmbeddingHint": "尚未配置嵌入模型：请先到 设置 → 模型 → RAG 与知识库 配置嵌入模型，才能建立索引。"
+      "configureEmbeddingHint": "尚未配置资料索引模型：请先到「设置 → 模型分配 → 学习资料库与智能检索」配置模型，才能建立内容索引。"
     },
     "test": {
       "title": "召回测试",
-      "description": "（使用与 Chat V2 相同的 vfs_rag_search API）",
+      "description": "（使用与对话相同的知识库检索接口）",
       "placeholder": "输入测试查询...",
       "resultCount": "找到 {{count}} 条结果，耗时 {{elapsed}}ms",
       "score": "得分:",
@@ -1738,9 +1739,9 @@
     "run_ended": "run 已结束"
   },
   "embeddingReadiness": {
-    "title": "知识库尚未启用：没有可用的嵌入模型",
-    "body": "资料可以上传和阅读，但无法被向量化，对话时检索不到。配置嵌入模型后，失败和待处理的资料会自动重新索引。",
-    "action": "配置嵌入模型"
+    "title": "知识库检索尚未启用：没有可用的资料索引模型",
+    "body": "资料可以上传和阅读，但暂时无法建立内容索引，对话时无法进行知识库检索。配置资料索引模型后，失败和待处理的资料会自动重新索引。",
+    "action": "配置资料索引模型"
   },
   "vectorIndexUnavailable": {
     "title": "此版本使用关键词检索",

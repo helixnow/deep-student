@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useEffect, useRef, useState } from 'react';
 import {
   ReactFlow, MiniMap, Background, BackgroundVariant, useReactFlow, ReactFlowProvider,
-  type Edge, type Node, type NodeChange, type Connection,
+  type Edge, type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useTranslation } from 'react-i18next';
@@ -52,8 +52,8 @@ import {
   useCanvasNodeDrag,
   enrichCanvasNodes,
   applyDragPositionOverrides,
-  captureRfNodeDimensions,
 } from './hooks/useCanvasNodeDrag';
+import { useCanvasPointerHandlers } from './hooks/useCanvasPointerHandlers';
 import { useCanvasAssociationMode } from './hooks/useCanvasAssociationMode';
 import {
   useCanvasExcerptDrop,
@@ -506,6 +506,11 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       [enrichedNodes, drag.dragPositionOverride],
     );
 
+    const renderedNodeById = useMemo(
+      () => new Map(nodes.map((n) => [n.id, n])),
+      [nodes],
+    );
+
     const parentIdByNodeId = useMemo(() => {
       const map = new Map<string, string>();
       for (const edge of edges) map.set(edge.target, edge.source);
@@ -719,6 +724,25 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       if (!focusedNodeId) prevFocusedNodeId.current = null;
     }, [focusedNodeId, ensureNodeVisible]);
 
+    // 进入背诵模式后（ReciteStatusBar 挂载导致画布可用高度变化）自动 fitVisibleNodes，
+    // 防止默认缩放裁切根节点或叶节点。
+    const prevReciteModeRef = useRef(reciteMode);
+    useEffect(() => {
+      const enteredRecite = reciteMode && !prevReciteModeRef.current;
+      prevReciteModeRef.current = reciteMode;
+      if (!enteredRecite || !isCanvasReady || nodes.length === 0) return;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const raf = requestAnimationFrame(() => {
+        timer = setTimeout(() => {
+          fitVisibleNodes(prefersReducedMotion() ? 0 : 250, 0.16);
+        }, 80);
+      });
+      return () => {
+        cancelAnimationFrame(raf);
+        if (timer) clearTimeout(timer);
+      };
+    }, [reciteMode, isCanvasReady, nodes.length, fitVisibleNodes]);
+
     // 引用回链定位与 Agent 批量演出结束镜头跟随
     const nodesRef = useRef(nodes);
     nodesRef.current = nodes;
@@ -752,117 +776,25 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
       ensureNodeVisible,
     });
 
-    const onConnect = useCallback(
-      (connection: Connection) => {
-        const { source: sourceId, target: targetId } = connection;
-        if (!sourceId || !targetId || sourceId === targetId) return;
-        const targetNode = findNodeById(document.root, targetId);
-        if (!targetNode) return;
-        const state = storeApi.getState();
-        state.moveNode(sourceId, targetId, targetNode.children.length);
-        state.setSelection([sourceId]);
-        state.setFocusedNodeId(sourceId);
-      },
-      [document.root, storeApi],
-    );
-
-    const onNodesChange = useCallback((changes: NodeChange[]) => {
-      captureRfNodeDimensions(changes, rfMeasuredRef.current);
-    }, []);
-
-    const onNodeClick = useCallback(
-      (event: React.MouseEvent, node: Node) => {
-        if (touch.suppressNodeClickRef.current) {
-          touch.suppressNodeClickRef.current = false;
-          return;
-        }
-        const state = storeApi.getState();
-        if (assoc.associatingFromId) {
-          event.stopPropagation();
-          if (node.id !== assoc.associatingFromId) {
-            state.addAssociation(assoc.associatingFromId, node.id);
-          }
-          assoc.clearAssociationMode();
-          assoc.setSelectedAssociationId(null);
-          state.setSelection([node.id]);
-          state.setFocusedNodeId(node.id);
-          return;
-        }
-
-        assoc.setSelectedAssociationId(null);
-        assoc.setEditingAssociationId(null);
-        if (event.metaKey || event.ctrlKey || event.shiftKey) {
-          const curSel = state.selection;
-          state.setSelection(
-            curSel.includes(node.id) ? curSel.filter((id) => id !== node.id) : [...curSel, node.id],
-          );
-          state.setFocusedNodeId(node.id);
-          return;
-        }
-
-        if (isCoarsePointer && !reciteMode) {
-          const wasSoleSelection =
-            state.focusedNodeId === node.id &&
-            state.selection.length === 1 &&
-            state.selection[0] === node.id &&
-            state.editingNodeId !== node.id;
-          if (wasSoleSelection) {
-            prevFocusedNodeId.current = node.id;
-            state.setSelection([node.id]);
-            state.setFocusedNodeId(node.id);
-            state.setEditingNodeId(node.id);
-            return;
-          }
-        }
-
-        state.setSelection([node.id]);
-        state.setFocusedNodeId(node.id);
-      },
-      [touch.suppressNodeClickRef, storeApi, assoc, isCoarsePointer, reciteMode],
-    );
-
-    const onNodeDoubleClick = useCallback(
-      (_: React.MouseEvent, node: Node) => {
-        if (reciteMode) return;
-        const state = storeApi.getState();
-        if (state.editingNodeId === node.id) return;
-        prevFocusedNodeId.current = node.id;
-        state.setSelection([node.id]);
-        state.setFocusedNodeId(node.id);
-        state.setEditingNodeId(node.id);
-      },
-      [reciteMode, storeApi],
-    );
-
-    const onPaneClick = useCallback(() => {
-      if (assoc.associatingFromId) {
-        assoc.clearAssociationMode();
-        return;
-      }
-      const state = storeApi.getState();
-      state.setFocusedNodeId(null);
-      state.setSelection([]);
-      state.setEditingNodeId(null);
-      state.setEditingNoteNodeId(null);
-      assoc.setSelectedAssociationId(null);
-      assoc.setEditingAssociationId(null);
-      closeContextMenu();
-    }, [assoc, closeContextMenu, storeApi]);
-
-    const onNodeContextMenu = useCallback(
-      (event: React.MouseEvent, node: Node) => {
-        event.preventDefault();
-        if (reciteMode) return;
-        if (isCoarsePointer) {
-          touch.cancelLongPress();
-          touch.suppressNextNodeClick();
-          touch.openMobileNodeActions(node.id);
-          return;
-        }
-        openNodeContextMenu(node.id, { x: event.clientX, y: event.clientY });
-      },
-      [openNodeContextMenu, reciteMode, isCoarsePointer, touch],
-    );
+    const {
+      onConnect,
+      onNodesChange,
+      onNodeClick,
+      onNodeDoubleClick,
+      onPaneClick,
+      onNodeContextMenu,
+    } = useCanvasPointerHandlers({
+      root: document.root,
+      storeApi,
+      assoc,
+      touch,
+      isCoarsePointer,
+      reciteMode,
+      rfMeasuredRef,
+      prevFocusedNodeIdRef: prevFocusedNodeId,
+      openNodeContextMenu,
+      closeContextMenu,
+    });
 
     const handleAddTopic = useCallback(() => {
       const state = storeApi.getState();
@@ -1020,7 +952,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
             dragNodeSize={drag.dragNodeSizeRef.current}
             summaries={document.summaries}
             root={document.root}
-            layoutNodeById={layoutNodeById}
+            layoutNodeById={renderedNodeById}
             layoutDirection={effectiveLayoutDirection}
             readonlySummary={reciteMode || isExporting}
             onUpdateSummaryLabel={storeApi.getState().updateSummaryBrace}

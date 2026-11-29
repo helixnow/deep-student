@@ -24,6 +24,9 @@ export {
 } from './src/routing.ts';
 export {
   effectiveApiProtocolForConfig, requestAdapterIdForConfig,
+  rewriteVendorBaseUrlForProtocol, isOfficialHostForProvider,
+  doubaoModelSupportsOpenaiResponses, qwenModelSupportsOpenaiResponses,
+  mistralModelSupportsOpenaiResponses,
   type ProtocolConfigLike,
 } from './src/protocol.ts';
 export { AUTH_MODE_OPENAI_CODEX_OAUTH, AUTH_MODE_NONE } from './src/protocol.ts';
@@ -31,7 +34,12 @@ export {
   computeReasoningStateScope, canReplayReasoningState, sanitizeHistoryReasoningForTarget,
   pickCanonicalReasoningText, deduplicateReasoningChunks,
 } from './src/reasoning_state_scope.ts';
-export { scopedPromptCacheKey, resolveToolChoicePreservingCache, normalizeProviderUsageWithCache } from './src/prompt_cache.ts';
+export {
+  scopedPromptCacheKey, normalizePromptCacheKey,
+  providerAcceptsPromptCacheKey, providerCacheAffinityHeader,
+  providerSupportsLongCacheRetention, providerSupportsToolChoiceNone,
+  resolveToolChoicePreservingCache, normalizeProviderUsageWithCache,
+} from './src/prompt_cache.ts';
 export { mapSiliconFlowReasoningOverride, resolveAlwaysThinkingFallback } from './src/reasoning_level_map.ts';
 /** Stable pure request-policy functions shared with L01. */
 export { applyReasoningConfig } from './src/question_authoring.ts';
@@ -374,7 +382,11 @@ export interface LlmRawPrompt {
    * CommandError from getMemoryDecisionModelConfig; transport errors are the original AppError values.
    * Rust has no token here (consumers drop the future); an aborted `signal` stops HTTP/retry waits
    * and rejects with `signal.reason`, with no further request or usage. */
-  callMemoryDecisionRawPrompt(prompt: string, signal?: AbortSignal): Promise<StandardModel2Output>;
+  callMemoryDecisionRawPrompt(
+    prompt: string,
+    signal?: AbortSignal,
+    opts?: { forceJson?: boolean; disableThinking?: boolean },
+  ): Promise<StandardModel2Output>;
   /** call_raw_prompt_with_config_id_and_images: exact config (id or model), no failover, force_json=false. */
   callRawPromptWithConfigIdAndImages(configId: string, prompt: string, images: ImagePayload[],
     callerType: LlmCallerType): Promise<StandardModel2Output>;

@@ -7,6 +7,28 @@
 import type { GenerativeComponentConfig, GenerativeComponentSchemaConfig } from './types';
 import { schemaToPromptHint } from './utils/schemaToPromptHint';
 
+/** 内置 generative-ui 块类型白名单（供骨架类型轻量校验，无需在首屏提前加载 Zod schema 全家桶） */
+export const BUILTIN_GENERATIVE_BLOCK_TYPE_SET: ReadonlySet<string> = new Set([
+  'stat-card',
+  'alert',
+  'list',
+  'progress',
+  'action-bar',
+  'text',
+  'key-value-grid',
+  'flashcard-preview',
+  'review-calendar',
+  'mistake-analysis',
+  'mindmap-embed',
+  'paper-digest',
+  'research-plan',
+  'research-report',
+  'markdown',
+  'chart',
+  'steps',
+  'table',
+]);
+
 class GenerativeUIRegistryClass {
   private components = new Map<string, GenerativeComponentSchemaConfig & {
     component?: GenerativeComponentConfig['component'];

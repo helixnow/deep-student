@@ -22,7 +22,7 @@ import {
   hasActiveRetrievalInBlocks,
   hasSourcesInBlocks,
 } from './sourceAdapter';
-import { useMessageBlocks } from '../../hooks/useChatStore';
+import { useMessage, useMessageBlocks } from '../../hooks/useChatStore';
 import { useStableSourceBlocks } from './useStableSourceBlocks';
 
 /** 检索中但尚无来源时使用的空 bundle（保持引用稳定，避免面板重复重置状态） */
@@ -98,6 +98,8 @@ export const SourcePanelV2: React.FC<SourcePanelV2Props> = ({ store, messageId, 
   
   // 🚀 细粒度订阅：只订阅该消息相关的块
   const subscribedBlocks = useMessageBlocks(store, messageId);
+  const message = useMessage(store, messageId);
+  const inheritedSourceBundle = message?._meta?.inheritedSourceBundle as UnifiedSourceBundle | undefined;
   
   // 优先使用传入的 blocks（避免重复订阅），否则使用订阅的数据
   const allMessageBlocks = propBlocks ?? subscribedBlocks;
@@ -129,9 +131,19 @@ export const SourcePanelV2: React.FC<SourcePanelV2Props> = ({ store, messageId, 
       return errors.length > 0 ? { ...bundle, errors } : bundle;
     }
 
-    // 2. 从 blocks 提取（单变体消息；内部已附带检索错误信息）
-    return extractSourcesFromMessageBlocks(sourceBlocks);
-  }, [sharedContext, sourceBlocks]);
+    // 2. 从 blocks 提取（单变体消息；内部已附带检索错误信息）；
+    //    若为续写降级创建的新助手消息，回退到继承自原停止消息的来源束。
+    const extracted = extractSourcesFromMessageBlocks(sourceBlocks);
+    if (extracted && extracted.total > 0) {
+      return extracted;
+    }
+    if (inheritedSourceBundle && inheritedSourceBundle.total > 0) {
+      return extracted?.errors?.length
+        ? { ...inheritedSourceBundle, errors: extracted.errors }
+        : inheritedSourceBundle;
+    }
+    return extracted;
+  }, [sharedContext, sourceBlocks, inheritedSourceBundle]);
 
   // ========== 渲染 ==========
 

@@ -937,7 +937,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     if (confirmingStop) {
       return (
         <span
-          className="ui-rise-in motion-reduce:animate-none inline-flex flex-shrink-0 items-center gap-1"
+          className="ui-rise-in motion-reduce:animate-none inline-flex max-w-full flex-wrap items-center gap-1"
           role="group"
           aria-label={abandonConfirmLabel}
         >
@@ -950,27 +950,30 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             {abandonConfirmLabel}
           </span>
           <DsButton
-            variant="utility"
+            type="button"
+            variant="danger"
             size="sm"
-            onClick={handleStop}
+            data-testid="pomodoro-stop-confirm-btn"
+            onClick={() => handleStop()}
             title={abandonLabel}
             aria-label={abandonLabel}
             className={cn(
-              '!px-2.5 text-xs font-medium text-[color:hsl(var(--destructive))] transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-              touch ? 'h-11 flex-shrink-0' : 'h-6',
+              '!px-2.5 text-xs font-medium transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
+              touch ? 'h-11 flex-shrink-0' : 'h-7',
             )}
           >
             {abandonLabel}
           </DsButton>
           <DsButton
+            type="button"
             variant="ghost"
             size="sm"
-            onClick={cancelStopConfirm}
+            onClick={() => cancelStopConfirm()}
             title={keepGoingLabel}
             aria-label={keepGoingLabel}
             className={cn(
               '!px-2 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-              touch ? 'h-11 flex-shrink-0' : 'h-6',
+              touch ? 'h-11 flex-shrink-0' : 'h-7',
             )}
           >
             {keepGoingLabel}
@@ -984,7 +987,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         variant="utility"
         size="sm"
         data-testid="pomodoro-stop-btn"
-        onClick={handleStop}
+        onClick={() => handleStop()}
         title={t('pomodoro.controls.stop')}
         aria-label={t('pomodoro.controls.stop')}
         className={cn(
@@ -1003,7 +1006,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const renderDurationPresets = (touch: boolean) =>
     mode === 'idle' && !settings.countUp ? (
       <span
-        className="inline-flex flex-shrink-0 items-center gap-1"
+        className="inline-flex min-w-0 flex-wrap items-center gap-1"
         role="group"
         aria-label={t('pomodoro.presets.label')}
       >
@@ -1250,9 +1253,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </>
           )}
 
-          {/* 行 3：次要操作横滑区（运行中常显；空闲态由 ⋯ 展开），全部 ≥44px 触控 */}
+          {/* 行 3：次要操作区（运行中常显；空闲态由 ⋯ 展开）——自动换行绝不在 390px+125% 下横向溢出裁切 */}
           {(mode !== 'idle' || mobileMoreOpen) && (
-            <div className="scrollbar-none ui-rise-in motion-reduce:animate-none -mx-1 flex items-center gap-1 overflow-x-auto px-1">
+            <div
+              data-testid="pomodoro-mobile-secondary-bar"
+              className="ui-rise-in motion-reduce:animate-none flex flex-wrap items-center gap-1.5"
+            >
               {renderStopControl(true)}
               {renderDurationPresets(true)}
               {mode === 'work' && (
@@ -1369,7 +1375,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               {currentTaskTitle}
             </span>
           )}
-          <div className="flex items-baseline gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
             {/* 逐位滚动：每秒仅变化的数字位做 transform 过渡 */}
             <RollingTime
               text={formatTime(timeLeft)}
@@ -1469,11 +1475,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         </div>
 
         {/* 控制按钮组 */}
-        <div className="flex flex-shrink-0 flex-wrap items-center gap-1">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
           {mode === 'idle' && !pauseLocked && (
             <span
               data-testid="pomodoro-space-hint"
-              className="mr-1.5 hidden font-mono text-2xs text-muted-foreground/50 lg:inline"
+              className="mr-1.5 hidden whitespace-nowrap font-mono text-2xs text-muted-foreground/50 xl:inline"
             >
               {t('pomodoro.controls.spaceShortcutHint')}
             </span>

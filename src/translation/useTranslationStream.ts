@@ -29,6 +29,29 @@ const POST_INVOKE_GRACE_MS = 3000;
 /** 组件卸载导致的 Promise 终止哨兵，调用方可据此静默忽略 */
 export const TRANSLATION_STREAM_UNMOUNTED_ERROR = 'TRANSLATION_STREAM_UNMOUNTED';
 
+const RAW_MODEL2_OR_UNCONFIGURED_RE = /未配置翻译模型|尚未配置翻译模型|翻译模型未配置|\bmodel2\b|translation model.*not configured|no translation model/i;
+const MODEL_CONFIG_ERROR_RE = /未配置翻译模型|尚未配置翻译模型|翻译模型未配置|找不到翻译模型|翻译模型已禁用|对话模型未配置|模型未配置|api[\s_-]?key|密钥|model.*not configured|no translation model|model.*not found|invalid.*api/i;
+
+/** 将底层含内部代号（如 model2）的报错改写为面向学习者的友好提示 */
+export function normalizeTranslationErrorMessage(
+  rawMessage: string | null | undefined,
+  modelNotConfiguredMessage: string,
+  fallbackMessage: string,
+): string {
+  const trimmed = (rawMessage ?? '').trim();
+  if (!trimmed) return fallbackMessage;
+  if (RAW_MODEL2_OR_UNCONFIGURED_RE.test(trimmed)) {
+    return modelNotConfiguredMessage;
+  }
+  return trimmed;
+}
+
+/** 判断翻译报错是否由缺少模型/密钥配置引起（用于展示直达模型设置按钮） */
+export function isTranslationModelConfigError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return MODEL_CONFIG_ERROR_RE.test(message);
+}
+
 /**
  * 翻译请求参数
  */
@@ -352,7 +375,11 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
                 }
 
                 if (payload.type === 'error') {
-                  const message = payload.message || t('translation:errors.translate_failed');
+                  const message = normalizeTranslationErrorMessage(
+                    payload.message,
+                    t('translation:errors.model_not_configured'),
+                    t('translation:errors.translate_failed'),
+                  );
                   finishSession();
                   safeSetState((prev) => ({
                     ...prev,
@@ -440,16 +467,22 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
           } catch (error: unknown) {
             // invoke reject（当前后端错误主通道）或 listen 失败
             if (!settled) {
+              const rawMessage = getErrorMessage(error);
+              const friendlyMessage = normalizeTranslationErrorMessage(
+                rawMessage,
+                t('translation:errors.model_not_configured'),
+                t('translation:errors.translate_failed'),
+              );
               finishSession();
               safeSetState((prev) => ({
                 ...prev,
                 isTranslating: false,
                 translatedText: accumulatedTextRef.current,
-                error: getErrorMessage(error),
+                error: friendlyMessage,
                 sessionId: null,
                 isPartialResult: accumulatedTextRef.current.length > 0,
               }));
-              fail(error);
+              fail(friendlyMessage === rawMessage ? error : new Error(friendlyMessage));
             }
           }
         })().catch(reject);
@@ -579,6 +612,7 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
         wordCount: state.wordCount,
         detectedLang: state.detectedLang,
         isPartialResult: state.isPartialResult,
+        error: state.error,
         phase,
       },
       bridgeOwnerTokenRef.current ?? undefined,

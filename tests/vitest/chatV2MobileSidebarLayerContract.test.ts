@@ -59,7 +59,10 @@ describe('chat v2 mobile sidebar layer contract', () => {
     expect(scrollBlock).not.toContain('MobileSidebarNavigation');
     expect(mobileLayoutSource).not.toContain("position: 'fixed'");
     expect(mobileLayoutSource).not.toContain('overlayViewport');
-    expect(mobileLayoutSource).not.toContain('useSetMobileDrawerOpen');
+    // 左抽屉状态仅向 MobileHeaderContext 报告供全局悬浮层（如番茄钟）让位，且卸载/关闭时必定清零；
+    // UnifiedMobileHeader 本身保持文档流内渲染，不消费 ctx?.drawerOpen（见上方断言）。
+    expect(mobileLayoutSource).toContain('shouldReportDrawerOpen');
+    expect(mobileLayoutSource).toContain('setMobileDrawerOpen(false)');
   });
 
   it('gives the mobile session drawer its own navigation surface and depth boundary', () => {

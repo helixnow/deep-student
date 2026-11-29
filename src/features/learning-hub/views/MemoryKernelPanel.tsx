@@ -53,6 +53,22 @@ interface DeletedRuleSnapshot {
 
 const RULE_UNDO_DURATION_MS = 5000;
 
+function formatKernelDisplayTitle(rawTitle: string | null | undefined, language?: string): string {
+  const trimmed = (rawTitle ?? '').trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(/^#{1,6}\s+/, '').trim();
+  return sanitizeKernelPreviewText(stripped, language).trim();
+}
+
+function sanitizeKernelPreviewText(text: string | null | undefined, language?: string): string {
+  if (!text) return '';
+  const isEn = (language ?? '').toLowerCase().startsWith('en');
+  return text
+    .replace(/__learner_profile__/g, isEn ? 'Learner Profile' : '学习者画像')
+    .replace(/__memory_hard_rules__/g, isEn ? 'Explicit Learning Rules' : '显式学习规则')
+    .replace(/^(?:#{1,6}\s+)/gm, '');
+}
+
 const SCOPE_OPTIONS = [
   { value: 'global', labelKey: 'settings:memory.kernel.scopeGlobal' },
   { value: 'subject:math', labelKey: 'settings:memory.kernel.scopeMath' },
@@ -78,7 +94,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   refreshSignal = 0,
   defaultExpanded = true,
 }) => {
-  const { t } = useTranslation(['settings', 'common']);
+  const { t, i18n } = useTranslation(['settings', 'common']);
   const [view, setView] = useState<MemoryInspectionView | null>(null);
   const [auditLogs, setAuditLogs] = useState<MemoryAuditLogItem[]>([]);
   const [unavailable, setUnavailable] = useState(false);
@@ -461,7 +477,9 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               className="rounded-md bg-primary/[0.04] p-2.5 space-y-2 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-foreground">{reflectionReport.summary}</span>
+                <span className="font-medium text-foreground">
+                  {sanitizeKernelPreviewText(reflectionReport.summary, i18n.language)}
+                </span>
               </div>
               {reflectionReport.proposals.length > 0 && (
                 <div className="divide-y divide-border/35">
@@ -471,8 +489,12 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       className="flex items-start justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
                     >
                       <div className="min-w-0">
-                        <div className="font-medium text-foreground/90">{p.title}</div>
-                        <div className="text-xs text-muted-foreground">{p.rationale}</div>
+                        <div className="font-medium text-foreground/90">
+                          {sanitizeKernelPreviewText(p.title, i18n.language)}
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          {sanitizeKernelPreviewText(p.rationale, i18n.language)}
+                        </div>
                       </div>
                       {p.kind === 'promote_preference_to_rule' && typeof p.suggestedPayload?.instruction === 'string' && (
                         <DsButton
@@ -767,7 +789,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 {t('settings:memory.kernel.previewHeading')}
               </div>
               <pre className="rounded bg-muted/35 p-2 text-xs text-foreground/90 whitespace-pre-wrap break-words font-mono max-h-48 overflow-y-auto">
-                {view.renderedKernelPreview || t('settings:memory.kernel.previewEmpty')}
+                {sanitizeKernelPreviewText(view.renderedKernelPreview, i18n.language) || t('settings:memory.kernel.previewEmpty')}
               </pre>
             </div>
           )}
@@ -799,12 +821,13 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                                 {opBadge}
                               </span>
                               <span className="font-medium text-foreground truncate">
-                                {entry.title || entry.operation}
+                                {formatKernelDisplayTitle(entry.title, i18n.language)
+                                  || sanitizeKernelPreviewText(entry.operation, i18n.language)}
                               </span>
                             </div>
                             {(entry.contentPreview || entry.reason) && (
                               <div className="text-2xs text-muted-foreground truncate">
-                                {entry.contentPreview || entry.reason}
+                                {sanitizeKernelPreviewText(entry.contentPreview || entry.reason, i18n.language)}
                               </div>
                             )}
                           </div>

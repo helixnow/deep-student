@@ -3,12 +3,11 @@ import i18n from '../i18n';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 import {
   BUILTIN_SERVER_ID,
-  getBuiltinServer,
   isBuiltinServer,
+  setAvailableSearchEngines as updateSearchEngineCache,
   type McpServer,
   type McpTool,
-} from '../mcp/builtinMcpServer';
-import { setAvailableSearchEngines as updateSearchEngineCache } from '../mcp/searchEngineAvailability';
+} from '../mcp/searchEngineAvailability';
 
 export type { McpServer, McpTool };
 
@@ -290,6 +289,7 @@ export const DialogControlProvider: React.FC<{ children: React.ReactNode }> = ({
           });
           
           // 添加内置服务器到列表开头
+          const { getBuiltinServer } = await import('../mcp/builtinMcpServer');
           const builtinServer = getBuiltinServer();
           const allServers = [builtinServer, ...servers];
           const allToolsWithBuiltin = [...builtinServer.tools, ...allTools];
@@ -351,6 +351,7 @@ export const DialogControlProvider: React.FC<{ children: React.ReactNode }> = ({
           }));
 
           // 🆕 即使是静态配置回退，也添加内置服务器
+          const { getBuiltinServer } = await import('../mcp/builtinMcpServer');
           const builtinServer = getBuiltinServer();
           const allToolsWithBuiltin = [...builtinServer.tools, ...staticTools];
           setAvailableMcpTools(allToolsWithBuiltin);
@@ -385,6 +386,7 @@ export const DialogControlProvider: React.FC<{ children: React.ReactNode }> = ({
           debugLog.log(`📋 使用静态MCP配置占位（含内置服务器），共${allToolsWithBuiltin.length}项`);
         } catch {
           // 即使静态配置也失败，仍然提供内置服务器
+          const { getBuiltinServer } = await import('../mcp/builtinMcpServer');
           const builtinServer = getBuiltinServer();
           setAvailableMcpTools(builtinServer.tools);
           setAvailableMcpServers([builtinServer]);

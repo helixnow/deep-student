@@ -160,6 +160,22 @@ function webHtmlAndPwaAssets(): Plugin {
         next();
       });
     },
+    generateBundle(_options, bundle) {
+      // 防止 Rollup 把共享动态入口 façade 合并进 WebUI 入口 chunk，导致
+      // `app-main`/`workbench-core` 在 `bootstrapWebClient()` 安装 Tauri 桥之前求值
+      for (const output of Object.values(bundle)) {
+        if (output.type === 'chunk' && output.isEntry) {
+          const illegal = output.imports.filter(
+            (imp) => imp.includes('app-main') || imp.includes('workbench-core') || imp.includes('chat-core'),
+          );
+          if (illegal.length > 0) {
+            throw new Error(
+              `[web/vite.config] Entry chunk ${output.fileName} statically imports app chunks (${illegal.join(', ')}) before bootstrapWebClient() runs.`,
+            );
+          }
+        }
+      }
+    },
     writeBundle(options) {
       const outDir = options.dir ?? WEB_DIST_STAGING_DIR;
       const nestedHtml = path.join(outDir, 'web', 'index.html');

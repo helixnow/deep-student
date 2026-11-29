@@ -5,8 +5,14 @@ import { describe, expect, it } from 'vitest';
 const readSource = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf8');
 
 describe('settings data-governance mobile lists', () => {
+  it('uses container-query responsive table/cards in BackupTab.tsx', () => {
+    const source = readSource('src/features/settings/components/data-governance/BackupTab.tsx');
+
+    expect(source).toContain('[@container_(min-width:700px)]:block');
+    expect(source).toContain('[@container_(min-width:700px)]:hidden');
+  });
+
   it.each([
-    'BackupTab.tsx',
     'SyncTab.tsx',
     'AuditTab.tsx',
   ])('keeps the wide table on desktop and renders cards below md in %s', (file) => {

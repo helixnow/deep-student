@@ -95,9 +95,9 @@ function turn() {
       .map(e => (e.payload as { eventType: string }).eventType),
   };
 }
-const injected = (index: number) => requests[index]!.messages.filter(m => String(m.content).startsWith('[工作区消息]'));
+const injected = (index: number) => requests[index]!.messages.filter(m => String(m.content).includes('[工作区消息]'));
 
-it.each([false, true])('idle injection consumes inbox, precedes current user and preserves Rust pre-save order (assistant exists=%s)', async existing => {
+it.each([false, true])('idle injection consumes inbox, appends after current user for prefix stability and preserves pre-save order (assistant exists=%s)', async existing => {
   const t = turn(); t.send('短消息内容'); t.send('长'.repeat(MAX_INJECTED_MESSAGE_CHARS + 100));
   if (existing) host.ctx.chatSession.createMessage({ id: t.assistantId, sessionId: t.sessionId,
     role: 'assistant', blockIds: [], timestamp: Date.now() });
@@ -113,12 +113,12 @@ it.each([false, true])('idle injection consumes inbox, precedes current user and
   try { expect(await t.run()).toBe(t.assistantId); } finally { off(); }
   expect(requests).toHaveLength(2); expect(injected(0)).toEqual([]);
   const content = `[工作区消息]\n来自 ${t.worker}: [result] 短消息内容\n来自 ${t.worker}: [result] ${'长'.repeat(4000)}…[truncated]\n`;
-  // L02 merges adjacent user messages (model2_pipeline.rs:5818); assert the full HTTP bytes.
+  // Tail-append preserves the compiled current user message prefix; L02 merges adjacent user messages.
   const current = requests[0]!.messages.find(m => m.role === 'user')!.content;
-  expect(injected(1)).toEqual([{ role: 'user', content: `${content}\n\n${current}` }]);
+  expect(injected(1)).toEqual([{ role: 'user', content: `${current}\n\n${content}` }]);
   const second = requests[1]!.messages;
-  expect(String(second.find(m => m.role === 'user')!.content).indexOf(content))
-    .toBeLessThan(String(second.find(m => m.role === 'user')!.content).indexOf('current user'));
+  expect(String(second.find(m => m.role === 'user')!.content).indexOf('current user'))
+    .toBeLessThan(String(second.find(m => m.role === 'user')!.content).indexOf(content));
   expect(t.peek()).toEqual([]);
   expect(host.ctx.agentWorkspace.pendingInboxCount(t.workspaceId, t.sessionId)).toBe(0);
   const block = t.blocks().find(b => b.type === 'workspace_injection')!;
@@ -168,13 +168,29 @@ it('tool checkpoints share cooldown and two-batch limit; idle and continuation g
   expect(calls[5]!.throttle).not.toBe(calls[4]!.throttle);
   const current = requests[0]!.messages.find(m => m.role === 'user')!.content;
   const batches = [[1], [2, 3], [4], [5]].map(ids => `[工作区消息]\n${ids.map(id => `来自 ${t.worker}: [result] batch-${id}\n`).join('')}`);
-  const merged = (count: number) => [{ role: 'user', content: [...batches.slice(0, count), current].join('\n\n') }];
-  expect(injected(1)).toEqual(merged(1));
+  // Each mid-loop workspace injection is appended at the tail of its triggering tool round,
+  // keeping `current` and every preceding round's prefix byte-identical!
+  expect(requests[1]!.messages.find(m => m.role === 'user')!.content).toBe(current);
+  expect(injected(1)).toEqual([{ role: 'user', content: batches[0] }]);
   expect(injected(2)).toEqual(injected(1));
-  expect(injected(3)).toEqual(merged(2)); expect(injected(4)).toEqual(injected(3));
-  expect(injected(5)).toEqual(merged(3)); expect(injected(6)).toEqual(merged(4));
-  expect(requests[1]!.messages.findIndex(m => String(m.content).startsWith('[工作区消息]')))
-    .toBeLessThan(requests[1]!.messages.findIndex(m => m.role === 'tool'));
+  expect(injected(3)).toEqual([{ role: 'user', content: batches[0] }, { role: 'user', content: batches[1] }]);
+  expect(injected(4)).toEqual(injected(3));
+  expect(injected(5)).toEqual([
+    { role: 'user', content: batches[0] },
+    { role: 'user', content: batches[1] },
+    { role: 'user', content: batches[2] },
+  ]);
+  expect(injected(6)).toEqual([
+    { role: 'user', content: batches[0] },
+    { role: 'user', content: batches[1] },
+    { role: 'user', content: batches[2] },
+    { role: 'user', content: batches[3] },
+  ]);
+  // Tail-append invariant: batch-1 appears AFTER tool result call_1, not ahead of current user / tool.
+  expect(requests[1]!.messages.findIndex(m => String(m.content).includes('[工作区消息]')))
+    .toBeGreaterThan(requests[1]!.messages.findIndex(m => m.role === 'tool'));
+  // Prefix stability invariant: request 2's prefix matches request 1 byte-for-byte.
+  expect(requests[2]!.messages.slice(0, requests[1]!.messages.length)).toEqual(requests[1]!.messages);
   expect(t.peek()).toEqual([]);
   expect(t.events().filter(e => e.type === 'workspace_injection' && e.phase === 'start').map(e => e.roundId))
     .toEqual(['tool-round-0', 'tool-round-2', undefined, 'tool-round-0']);

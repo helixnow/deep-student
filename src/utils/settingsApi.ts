@@ -14,8 +14,9 @@ export async function saveSetting(key: string, value: string): Promise<void> {
     }
     await invoke<void>('save_setting', { key, value });
   } catch (error) {
-    console.error('Failed to save setting:', error);
-    throw new Error(`Failed to save setting: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to save setting:', message);
+    throw new Error(`Failed to save setting: ${message}`);
   }
 }
 
@@ -30,7 +31,7 @@ export async function getSetting(key: string): Promise<string | null> {
     // 宽松读取仅供展示路径：Tauri 运行时的 IPC 失败回退 localStorage（通常
     // 为 null）。注意：写路径/回滚基线必须使用 getSettingStrict——把"读失败"
     // 当"键不存在"会让 saveSettings 用错误基线回滚（2026-09-07 审阅 N06）。
-    console.error('Failed to get setting:', error);
+    console.error('Failed to get setting:', getErrorMessage(error));
     const fallback = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
     return fallback;
   }
@@ -77,7 +78,7 @@ export async function saveSettings(settings: Record<string, string>): Promise<vo
         if (oldValue == null) await deleteSetting(key);
         else await saveSetting(key, oldValue);
       } catch (rollbackError) {
-        console.error(`Failed to roll back setting "${key}":`, rollbackError);
+        console.error(`Failed to roll back setting "${key}":`, getErrorMessage(rollbackError));
       }
     }
     throw error;
@@ -96,8 +97,9 @@ export async function deleteSetting(key: string): Promise<void> {
   } catch (error) {
     // N06：原生删除失败必须可见——只清 localStorage 并正常返回会让调用方
     // 以为权威存储已删除（Promise 成功 ≠ 删除成功）。
-    console.error('Failed to delete setting:', error);
-    throw new Error(`Failed to delete setting: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to delete setting:', message);
+    throw new Error(`Failed to delete setting: ${message}`);
   }
 }
 
@@ -113,8 +115,9 @@ export async function testMcpConnection(command: string, args: string[], env?: R
     });
     return response;
   } catch (error) {
-    console.error('Failed to test MCP connection:', error);
-    throw new Error(`Failed to test MCP connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test MCP connection:', message);
+    throw new Error(`Failed to test MCP connection: ${message}`);
   }
 }
 
@@ -134,8 +137,9 @@ export async function testMcpWebsocket(url: string, env?: Record<string, string>
     const response = await invoke<any>('test_mcp_websocket', { url, env });
     return response;
   } catch (error) {
-    console.error('Failed to test MCP WebSocket connection:', error);
-    throw new Error(`Failed to test MCP WebSocket connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test MCP WebSocket connection:', message);
+    throw new Error(`Failed to test MCP WebSocket connection: ${message}`);
   }
 }
 
@@ -144,8 +148,9 @@ export async function testMcpSse(endpoint: string, apiKey: string, env?: Record<
     const response = await invoke<any>('test_mcp_sse', { endpoint, apiKey, env });
     return response;
   } catch (error) {
-    console.error('Failed to test MCP SSE connection:', error);
-    throw new Error(`Failed to test MCP SSE connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test MCP SSE connection:', message);
+    throw new Error(`Failed to test MCP SSE connection: ${message}`);
   }
 }
 
@@ -154,8 +159,9 @@ export async function testMcpHttp(endpoint: string, apiKey: string, env?: Record
     const response = await invoke<any>('test_mcp_http', { endpoint, apiKey, env });
     return response;
   } catch (error) {
-    console.error('Failed to test MCP HTTP connection:', error);
-    throw new Error(`Failed to test MCP HTTP connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test MCP HTTP connection:', message);
+    throw new Error(`Failed to test MCP HTTP connection: ${message}`);
   }
 }
 
@@ -164,8 +170,9 @@ export async function reloadMcpClient(): Promise<{ success: boolean; message?: s
     const response = await invoke<{ success: boolean; message?: string; error?: string }>('reload_mcp_client');
     return response;
   } catch (error) {
-    console.error('Failed to reload MCP client:', error);
-    throw new Error(`Failed to reload MCP client: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to reload MCP client:', message);
+    throw new Error(`Failed to reload MCP client: ${message}`);
   }
 }
 
@@ -175,8 +182,9 @@ export async function testWebSearchConnectivity(engine?: string): Promise<any> {
     const response = await invoke<any>('test_web_search_connectivity', { engine: engine || null });
     return response;
   } catch (error) {
-    console.error('Failed to test external search connection:', error);
-    throw new Error(`Failed to test external search connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test external search connection:', message);
+    throw new Error(`Failed to test external search connection: ${message}`);
   }
 }
 
@@ -185,8 +193,9 @@ export async function getMcpStatus(): Promise<any> {
   try {
     return await invoke<any>('get_mcp_status');
   } catch (error) {
-    console.error('Failed to get MCP status:', error);
-    throw new Error(`Failed to get MCP status: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to get MCP status:', message);
+    throw new Error(`Failed to get MCP status: ${message}`);
   }
 }
 
@@ -194,8 +203,9 @@ export async function getMcpTools(): Promise<Array<{ name: string; description?:
   try {
     return await invoke<Array<{ name: string; description?: string; input_schema: any }>>('get_mcp_tools');
   } catch (error) {
-    console.error('Failed to get MCP tools:', error);
-    throw new Error(`Failed to get MCP tools: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to get MCP tools:', message);
+    throw new Error(`Failed to get MCP tools: ${message}`);
   }
 }
 
@@ -218,8 +228,9 @@ export async function testAllSearchEngines(): Promise<{
   try {
     return await invoke('test_all_search_engines');
   } catch (error) {
-    console.error('Search engine health check failed:', error);
-    throw new Error(`Search engine health check failed: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Search engine health check failed:', message);
+    throw new Error(`Search engine health check failed: ${message}`);
   }
 }
 
@@ -245,8 +256,9 @@ export async function testApiConnection(apiKey: string, apiBase: string, model?:
       isReranker,
     });
   } catch (error) {
-    console.error('Failed to test API connection:', error);
-    throw new Error(`Failed to test API connection: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to test API connection:', message);
+    throw new Error(`Failed to test API connection: ${message}`);
   }
 }
 
@@ -257,8 +269,9 @@ export async function getEnhancedStatistics(): Promise<any> {
     const response = await invoke<any>('get_enhanced_statistics');
     return response;
   } catch (error) {
-    console.error('Failed to get enhanced statistics:', error);
-    throw new Error(`Failed to get enhanced statistics: ${getErrorMessage(error)}`);
+    const message = getErrorMessage(error);
+    console.error('Failed to get enhanced statistics:', message);
+    throw new Error(`Failed to get enhanced statistics: ${message}`);
   }
 }
 

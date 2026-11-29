@@ -36,6 +36,7 @@ import { MemoryCurvePanel } from '../components/MemoryCurvePanel';
 import { RetentionInsightsPanel } from '../components/RetentionInsightsPanel';
 import { ReviewHeatmap } from '../components/ReviewHeatmap';
 import { useFsrsReviewStore, type FsrsRating } from '../store/fsrsReviewStore';
+import { formatLogicalDateKey, shiftLocalDateKey } from '../store/localDate';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
 
 const DAILY_WINDOW_DAYS = 14;
@@ -141,7 +142,8 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
   const translationRef = useRef(t);
   translationRef.current = t;
 
-  const activity = useReviewActivity();
+  const dayRolloverHour = useFsrsReviewStore((s) => s.dayRolloverHour);
+  const activity = useReviewActivity({ dayRolloverHour });
   const reloadActivity = activity.reload;
 
   const load = useCallback(async () => {
@@ -206,28 +208,26 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
     [activity.dayCounts],
   );
   const currentStreak = useMemo(
-    () => computeCurrentStreak(activeDays, (stats?.reviewsToday ?? 0) > 0),
-    [activeDays, stats?.reviewsToday],
+    () => computeCurrentStreak(activeDays, (stats?.reviewsToday ?? 0) > 0, { dayRolloverHour }),
+    [activeDays, stats?.reviewsToday, dayRolloverHour],
   );
   const bestStreak = useMemo(() => computeBestStreak(activeDays), [activeDays]);
 
   const dailyBars = useMemo(() => {
     const bars: Array<{ key: string; label: string; count: number; isToday: boolean }> = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const logicalTodayKey = formatLogicalDateKey(new Date(), dayRolloverHour);
     for (let offset = DAILY_WINDOW_DAYS - 1; offset >= 0; offset -= 1) {
-      const date = new Date(today);
-      date.setDate(date.getDate() - offset);
-      const key = `${date.getFullYear()}-${`${date.getMonth() + 1}`.padStart(2, '0')}-${`${date.getDate()}`.padStart(2, '0')}`;
+      const key = shiftLocalDateKey(logicalTodayKey, -offset);
+      const dayNumber = Number.parseInt(key.slice(8, 10), 10);
       bars.push({
         key,
-        label: `${date.getDate()}`,
+        label: Number.isFinite(dayNumber) ? `${dayNumber}` : key,
         count: activity.dayCounts.get(key) ?? 0,
         isToday: offset === 0,
       });
     }
     return bars;
-  }, [activity.dayCounts]);
+  }, [activity.dayCounts, dayRolloverHour]);
   const dailyMax = Math.max(1, ...dailyBars.map((bar) => bar.count));
   const forecast = activity.scheduledForecast;
   const forecastMax = Math.max(1, ...(forecast ?? []).map(({ count }) => count));

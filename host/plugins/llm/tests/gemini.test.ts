@@ -149,4 +149,42 @@ describe('adapters/gemini.rs', () => {
     expect(body.presence_penalty).toBe(0.5);
     expect(body.temperature).toBe(0.7);
   });
+
+  it('test_gemini_4_and_38_never_send_thinking_budget_and_clamp_minimal', () => {
+    for (const model of [
+      'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash',
+    ]) {
+      const minimalBody: Body = {};
+      adapter.applyReasoningConfig(minimalBody, makeConfig({
+        thinkingEnabled: true, reasoningEffort: 'minimal', thinkingBudget: 4096, model,
+      }), null);
+      expect(config(minimalBody).thinkingLevel, `${model} minimal`).toBe('low');
+      expect(config(minimalBody).thinkingBudget, `${model} no budget`).toBeUndefined();
+
+      const disabledBody: Body = {};
+      adapter.applyReasoningConfig(disabledBody, makeConfig({
+        thinkingEnabled: false, thinkingBudget: 4096, model,
+      }), null);
+      expect(config(disabledBody).thinkingLevel, `${model} disabled`).toBe('low');
+      expect(config(disabledBody).thinkingBudget, `${model} disabled no budget`).toBeUndefined();
+    }
+  });
+
+  it('test_gemini_4_xhigh_only_on_neon_and_hydrogen', () => {
+    for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
+      const body: Body = {};
+      adapter.applyReasoningConfig(body, makeConfig({
+        thinkingEnabled: true, reasoningEffort: 'xhigh', model,
+      }), null);
+      expect(config(body).thinkingLevel, model).toBe('xhigh');
+      expect(config(body).thinkingBudget, model).toBeUndefined();
+    }
+    for (const model of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash']) {
+      const body: Body = {};
+      adapter.applyReasoningConfig(body, makeConfig({
+        thinkingEnabled: true, reasoningEffort: 'xhigh', model,
+      }), null);
+      expect(config(body).thinkingLevel, model).toBe('high');
+    }
+  });
 });

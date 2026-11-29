@@ -288,6 +288,7 @@ export class AnkiGenerationService {
       model: config.model,
       messages: [{ role: 'user', content: finalPrompt }],
       temperature,
+      cache_retention: 'none',
     };
     const tokenField = quirks.legacy_max_tokens_field;
     body[tokenField] = maxTokens;
@@ -512,6 +513,7 @@ export class AnkiGenerationService {
       max_tokens: input.maxTokens,
       temperature: input.temperature,
       stream: true,
+      cache_retention: 'none',
     };
     const responseFormat = buildResponseFormat(input.protocol, input.options);
     if (responseFormat !== null) body.response_format = responseFormat;

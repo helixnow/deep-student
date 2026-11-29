@@ -59,3 +59,75 @@ export function sanitizeAssetUrlsForCrepe(markdown: string): string {
     return fixed;
   });
 }
+
+/**
+ * 将独立成行的单行 `$$...$$` 公式规范化为多行块级 math 语法（`$$\n...\n$$`）：
+ * remark-math 默认把单行 `$$expr$$` 识别为 inlineMath（左对齐行内公式），
+ * 展开为标准多行块级形式后，Milkdown Crepe 内置的 LaTeX 块插件即可按
+ * KaTeX `displayMode: true`（`.katex-display`）居中渲染。
+ *
+ * 跳过围栏代码块（``` / ~~~）、已有的多行 `$$` 块，以及含正文混排或多个 `$$` 片段的行。
+ */
+export function normalizeSingleLineDisplayMath(markdown: string): string {
+  if (!markdown || !markdown.includes('$$')) return markdown;
+
+  const lineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const lines = markdown.split(/\r?\n/);
+  let changed = false;
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let inMathFence = false;
+
+  const out: string[] = [];
+
+  for (const line of lines) {
+    const strippedQuote = line.replace(/^[ \t]*(?:>[ \t]*)*/, '');
+    const strippedTrimmed = strippedQuote.trim();
+
+    if (fenceChar !== null) {
+      out.push(line);
+      const closeMatch = strippedTrimmed.match(/^(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openFence = strippedTrimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (openFence && !inMathFence) {
+      const char = openFence[1][0] as '`' | '~';
+      const infoString = openFence[2] ?? '';
+      // CommonMark §4.5: 反引号围栏的信息串不能包含反引号，避免行首内联代码（如 ```foo```）锁死围栏状态。
+      if (char === '~' || !infoString.includes('`')) {
+        fenceChar = char;
+        fenceLen = openFence[1].length;
+        out.push(line);
+        continue;
+      }
+    }
+
+    if (strippedTrimmed === '$$') {
+      inMathFence = !inMathFence;
+      out.push(line);
+      continue;
+    }
+
+    if (!inMathFence) {
+      const singleLineMatch = line.match(/^([ \t]*(?:>[ \t]*)*)\$\$(.+?)\$\$[ \t]*$/);
+      if (singleLineMatch) {
+        const prefix = singleLineMatch[1] ?? '';
+        const expr = singleLineMatch[2].trim();
+        if (expr.length > 0 && !expr.includes('$$')) {
+          changed = true;
+          out.push(`${prefix}$$`, `${prefix}${expr}`, `${prefix}$$`);
+          continue;
+        }
+      }
+    }
+
+    out.push(line);
+  }
+
+  return changed ? out.join(lineEnding) : markdown;
+}

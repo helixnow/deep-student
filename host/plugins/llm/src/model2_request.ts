@@ -15,6 +15,7 @@ import { isTransientSkillMessage } from './injection.ts';
 import { logDebug, logInfo, logWarn } from './logging.ts';
 import { sanitizeRequestBodyForAudit } from './audit.ts';
 import { isOfficialDeepseekFlashResponses } from './deepseek_files.ts';
+import { providerSupportsLongCacheRetention, resolveToolChoicePreservingCache } from './prompt_cache.ts';
 
 export interface WebSearchFallback {
   call(input: { window: UnifiedModel2StreamInput['window']; streamEvent: string; memoryEnabled: boolean | null;
@@ -137,13 +138,48 @@ export async function buildModel2Request(config: ApiConfig, input: UnifiedModel2
       const rewrites = normalizeToolSchemasForMfjs(tools);
       if (rewrites) logDebug(`[LLM] Moonshot MFJS 规范化工具 schema：${rewrites} 处改写`);
     }
-    body.tools = tools;
-    if (!(quirks.strip_tool_choice_on_tool_result && messages.some(message => object(message)?.role === 'tool'))) body.tool_choice = 'auto';
-    else logDebug('[LLM] Qwen tool-result follow-up request: removed tool_choice per official Function Calling guidance');
+    const allowToolCalls = context.allow_tool_calls !== false && context.tool_choice_mode !== 'none';
+    const resolved = resolveToolChoicePreservingCache(config, tools, allowToolCalls);
+    if (resolved.tools && resolved.tools.length > 0) {
+      body.tools = [...resolved.tools];
+      if (resolved.tool_choice === 'none') {
+        body.tool_choice = 'none';
+      } else if (!(quirks.strip_tool_choice_on_tool_result && messages.some(message => object(message)?.role === 'tool'))) {
+        body.tool_choice = resolved.tool_choice ?? 'auto';
+      } else {
+        logDebug('[LLM] Qwen tool-result follow-up request: removed tool_choice per official Function Calling guidance');
+      }
+    }
   }
   applyGenerationParams(body, config, quirks);
   if (deepseekChat && readModel2Setting(settings, 'deepseek.chat.safety_check') === 'true') body.safety_check = { level: 'high' };
   ensureOfficialDeepseekV4ReasoningPassback(body, config);
+  const isMainChat = input.taskContext === 'chat_v2' || input.taskContext === 'chat_v2_variant';
+  const rawExtraRetention = config.extraBody?.cache_retention ?? config.extraBody?.cacheRetention;
+  const normalizedExtraRetention = typeof rawExtraRetention === 'string'
+    ? rawExtraRetention.trim().toLowerCase()
+    : undefined;
+  const explicitExtraRetention = normalizedExtraRetention === 'none'
+    || normalizedExtraRetention === 'short'
+    || normalizedExtraRetention === 'long'
+    ? normalizedExtraRetention
+    : undefined;
+  const hasExplicitOpenAiCacheParam =
+    (body.prompt_cache_retention !== undefined && body.prompt_cache_retention !== null)
+    || (body.prompt_cache_options !== undefined && body.prompt_cache_options !== null);
+  if (!isMainChat) {
+    body.cache_retention = 'none';
+    delete body.cacheRetention;
+  } else if (explicitExtraRetention === 'none') {
+    body.cache_retention = 'none';
+    delete body.cacheRetention;
+  } else if (explicitExtraRetention === 'long') {
+    body.cache_retention = providerSupportsLongCacheRetention(config.providerType) ? 'long' : 'short';
+    delete body.cacheRetention;
+  } else if (explicitExtraRetention === 'short' || !hasExplicitOpenAiCacheParam) {
+    body.cache_retention = 'short';
+    delete body.cacheRetention;
+  }
   const error = checkRequestInputBudget(body, effectiveRequestInputLimit(config, input.maxInputTokensOverride), config,
     ['chat_v2', 'chat_v2_variant'].includes(input.taskContext ?? '') && context[COMPACTION_CHECKED_CONTEXT_KEY] !== true);
   if (error) throw error;

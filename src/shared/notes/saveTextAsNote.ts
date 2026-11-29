@@ -130,6 +130,44 @@ async function resolveLandedFolder(noteId: string, folderId: string): Promise<'f
   return items.ok && items.value.some((item) => item.itemId === noteId) ? 'folder' : 'root';
 }
 
+function normalizeComparableTitle(value: string): string {
+  return value
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/\s*#*$/, '')
+    .replace(/<\/?[^>]+>/g, '')
+    .replace(/[*_`>~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 若正文首个非空行是 Markdown 标题（`#`–`######`）且与已抽取的笔记标题重复，
+ * 从正文首行剥离该标题行及紧随空行，避免笔记编辑器顶部标题与正文首行 H1/H2 重复。
+ * 仅在剥离后仍有正文时生效；普通非标题首行原样保留。
+ */
+export function stripLeadingDuplicateTitle(content: string, title: string): string {
+  const normalizedTitle = normalizeComparableTitle(title);
+  if (!normalizedTitle) return content;
+
+  const lines = content.split('\n');
+  const firstNonEmptyIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return content;
+
+  const firstLine = lines[firstNonEmptyIdx].trim();
+  const headingMatch = firstLine.match(/^#{1,6}\s+(.+?)\s*#*$/);
+  if (!headingMatch) return content;
+
+  const normalizedHeading = normalizeComparableTitle(headingMatch[1]);
+  const titleWithoutEllipsis = normalizedTitle.replace(/(?:\.\.\.|…)$/, '').trim();
+  const isDuplicateHeading =
+    normalizedHeading === normalizedTitle
+    || (titleWithoutEllipsis.length >= 12 && normalizedHeading.startsWith(titleWithoutEllipsis));
+  if (!isDuplicateHeading) return content;
+
+  const remaining = lines.slice(firstNonEmptyIdx + 1).join('\n').replace(/^\s*\n/, '').trimStart();
+  return remaining.length > 0 ? remaining : content;
+}
+
 /**
  * 写入笔记：folderId + tags 随一次 dstu_create 提交。
  *
@@ -137,12 +175,13 @@ async function resolveLandedFolder(noteId: string, folderId: string): Promise<'f
  * 不再存在旧两步模型「先建到根、再移动失败」的部分成功窗口。
  */
 export async function saveTextAsNote(input: SaveTextAsNoteInput): Promise<SaveTextAsNoteResult> {
-  const content = input.content?.trim() ?? '';
-  if (!content) {
+  const rawContent = input.content?.trim() ?? '';
+  if (!rawContent) {
     return { ok: false, error: i18n.t('chatV2:messageItem.actions.noContentToExport') };
   }
 
-  const title = input.title?.trim() || deriveNoteTitle(content);
+  const title = input.title?.trim() || deriveNoteTitle(rawContent);
+  const content = stripLeadingDuplicateTitle(rawContent, title);
 
   try {
     const created = await notesDstuAdapter.createNote(

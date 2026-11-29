@@ -170,4 +170,137 @@ describe('llm_usage_executor.rs', () => {
     expect(instance.concurrencyClass(LLM_USAGE_TOOL_NAME)).toBe('read_only');
     expect(instance.name()).toBe('LlmUsageToolExecutor');
   });
+
+  it('exposes cachedTokens, cacheWriteTokens, cacheHitRate, by_caller.promptTokens, and custom caller_type price coverage', () => {
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const dayKey = nowIso.slice(0, 10);
+
+    // Insert rows with explicit cache read/write tokens and custom unprefixed + prefixed caller_type values.
+    db.run(
+      `INSERT INTO llm_usage_logs (
+         id, timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens,
+         cached_tokens, cache_write_tokens, caller_type, status, cost_estimate
+       ) VALUES
+         ('c1', ?, 'anthropic', 'claude-sonnet', 1000, 200, 1200, 600, 250, 'chat_v2', 'success', 0.04),
+         ('c2', ?, 'openai', 'gpt-5', 400, 100, 500, 100, 50, 'custom_plugin', 'success', 0.02),
+         ('c3', ?, 'openai', 'gpt-5', 200, 50, 250, 0, 0, 'other:custom_plugin', 'success', null)`,
+      [nowIso, nowIso, nowIso],
+    );
+
+    const summary = executor().executeQuery(db, {
+      action: 'summary', start_date: dayKey, end_date: dayKey,
+    });
+    expect(summary.cachedTokens).toBe(700);
+    expect(summary.cacheWriteTokens).toBe(300);
+    expect(summary.cacheHitRate as number).toBeCloseTo(700 / 1600, 6);
+
+    const trends = executor().executeQuery(db, {
+      action: 'trends', days: 7, granularity: 'day', limit: 20,
+    });
+    const trendItems = trends.items as Array<Record<string, any>>;
+    expect(trendItems).toHaveLength(1);
+    expect(trendItems[0]!.cachedTokens).toBe(700);
+    expect(trendItems[0]!.cacheWriteTokens).toBe(300);
+    expect(trendItems[0]!.cacheHitRate).toBeCloseTo(700 / 1600, 6);
+
+    const byModel = executor().executeQuery(db, {
+      action: 'by_model', start_date: dayKey, end_date: dayKey,
+    });
+    const modelItems = byModel.items as Array<Record<string, any>>;
+    const sonnet = modelItems.find((m) => m.modelId === 'claude-sonnet');
+    expect(sonnet).toMatchObject({
+      cachedTokens: 600,
+      cacheWriteTokens: 250,
+    });
+    expect(sonnet!.cacheHitRate).toBeCloseTo(0.6, 6);
+
+    const byCaller = executor().executeQuery(db, {
+      action: 'by_caller', start_date: dayKey, end_date: dayKey,
+    });
+    const callerItems = byCaller.items as Array<Record<string, any>>;
+    const chatCaller = callerItems.find((c) => c.callerType === 'chat_v2');
+    expect(chatCaller).toMatchObject({
+      promptTokens: 1000,
+      cachedTokens: 600,
+      cacheWriteTokens: 250,
+    });
+    expect(chatCaller!.cacheHitRate).toBeCloseTo(0.6, 6);
+    expect(chatCaller!.cost.priceCoverage).toMatchObject({
+      status: 'complete',
+      pricedRequests: 1,
+      totalRequests: 1,
+    });
+
+    // Unprefixed 'custom_plugin' and prefixed 'other:custom_plugin' both normalize to 'other:custom_plugin'
+    // and merge into a single summary row with 1:1 priceCoverage cardinality.
+    const customCallers = callerItems.filter((c) => c.callerType === 'other:custom_plugin');
+    expect(customCallers).toHaveLength(1);
+    expect(customCallers[0]).toMatchObject({
+      requestCount: 2,
+      promptTokens: 600,
+      totalTokens: 750,
+      cachedTokens: 100,
+      cacheWriteTokens: 50,
+    });
+    expect(customCallers[0]!.cacheHitRate).toBeCloseTo(100 / 600, 6);
+    expect(customCallers[0]!.cost.estimatedUsd).toBeCloseTo(0.02, 6);
+    expect(customCallers[0]!.cost.priceCoverage).toMatchObject({
+      status: 'partial',
+      pricedRequests: 1,
+      totalRequests: 2,
+      pricedTokens: 500,
+      totalTokens: 750,
+    });
+
+    const recent = executor().executeQuery(db, { action: 'recent', limit: 10 });
+    const recentItems = recent.items as Array<Record<string, any>>;
+    const recentC1 = recentItems.find((r) => r.id === 'c1');
+    expect(recentC1).toMatchObject({
+      cachedTokens: 600,
+      cacheWriteTokens: 250,
+    });
+  });
+
+  it('by_caller merges unprefixed and prefixed custom rows, recomputes cacheHitRate, keeps 1:1 coverage, and re-sorts', () => {
+    db.run(
+      `INSERT INTO llm_usage_logs (
+         id, timestamp, provider, model, prompt_tokens, completion_tokens, total_tokens,
+         cached_tokens, cache_write_tokens, caller_type, status, cost_estimate
+       ) VALUES
+         ('m1', '2026-07-10T10:00:00Z', 'openai', 'gpt-5', 400, 100, 500, 100, 50, 'custom', 'success', 0.02),
+         ('m2', '2026-07-10T10:05:00Z', 'openai', 'gpt-5', 300, 100, 400, 250, 25, 'other:custom', 'success', null),
+         ('m3', '2026-07-10T10:10:00Z', 'openai', 'gpt-5', 600, 100, 700, 0, 0, 'translation', 'success', 0.05),
+         ('m4', '2026-07-10T10:15:00Z', 'openai', 'gpt-5', 600, 100, 700, 0, 0, 'chat_v2', 'success', 0.03)`,
+    );
+
+    const byCaller = executor().executeQuery(db, {
+      action: 'by_caller', start_date: '2026-07-10', end_date: '2026-07-10',
+    });
+    const items = byCaller.items as Array<Record<string, any>>;
+    const page = byCaller.page as Record<string, unknown>;
+
+    expect(page.total).toBe(3);
+    expect(items).toHaveLength(3);
+    // Re-sorted by merged totalTokens DESC (900 > 700 = 700), then callerKey ASC ('chat_v2' < 'translation').
+    expect(items.map((item) => item.callerType)).toEqual(['other:custom', 'chat_v2', 'translation']);
+
+    const mergedCustom = items[0]!;
+    expect(mergedCustom).toMatchObject({
+      callerType: 'other:custom',
+      requestCount: 2,
+      promptTokens: 700,
+      totalTokens: 900,
+      cachedTokens: 350,
+      cacheWriteTokens: 75,
+    });
+    expect(mergedCustom.cacheHitRate).toBeCloseTo(350 / 700, 6);
+    expect(mergedCustom.cost.estimatedUsd).toBeCloseTo(0.02, 6);
+    expect(mergedCustom.cost.priceCoverage).toMatchObject({
+      status: 'partial',
+      pricedRequests: 1,
+      totalRequests: 2,
+      pricedTokens: 500,
+      totalTokens: 900,
+    });
+  });
 });

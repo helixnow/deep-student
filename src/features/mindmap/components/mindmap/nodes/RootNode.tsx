@@ -106,7 +106,11 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
   }, [nodeId, storeApi]);
 
   const handleStartEdit = useCallback(() => {
-    storeApi.getState().setEditingNodeId(nodeId);
+    const state = storeApi.getState();
+    if (state.editingNodeId === nodeId) return;
+    state.setSelection([nodeId]);
+    state.setFocusedNodeId(nodeId);
+    state.setEditingNodeId(nodeId);
   }, [nodeId, storeApi]);
 
   // 按 nodeId 守卫：连续建点时旧 textarea blur 不得清掉新节点的 editingNodeId
@@ -228,8 +232,9 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
         if (!isEmbed) storeApi.getState().setFocusedNodeId(nodeId);
       }}
       onDoubleClick={(e) => {
+        if (isEditing || reciteMode || isEmbed) return;
         e.stopPropagation();
-        if (!reciteMode && !isEmbed) handleStartEdit();
+        handleStartEdit();
       }}
     >
       {activeMasteryStatus && (

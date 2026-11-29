@@ -29,7 +29,8 @@ import {
   Plus,
   X,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { springSoft, tweenFast } from '@/styles/motion-springs';
@@ -347,7 +348,7 @@ export const SubtaskSection: React.FC<{
       // 新子任务经 reload 进入 store，行高度展开动画渐入
       await reloadCurrentView();
     } catch (err) {
-      showInlineError(String(err));
+      showInlineError(getErrorMessage(err));
     } finally {
       setAiBreaking(false);
     }

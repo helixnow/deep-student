@@ -16,7 +16,7 @@
  * body is an async byte stream.
  */
 import { AppError } from '../../../platform/errors/api.ts';
-import type { ApiConfig } from '../api.ts';
+import type { ApiConfig, LlmCallerType } from '../api.ts';
 import type { JsonValue, ProviderAdapter } from '../../llm-providers/api.ts';
 import { redactSensitiveText } from '../../../platform/log/redact.ts';
 import { logWarn } from './logging.ts';
@@ -54,6 +54,10 @@ export interface SingleShotOptions {
   backoffBaseMs: number;
   backoffMaxMs: number;
   cancel?: AbortSignal;
+  /** Optional usage caller type for centralized singleShotCompletion telemetry. */
+  callerType?: LlmCallerType;
+  /** Set false when the caller records its own usage entry (avoids double-counting). */
+  recordUsage?: boolean;
 }
 
 export function defaultSingleShotOptions(label: string): SingleShotOptions {

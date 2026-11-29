@@ -14,6 +14,7 @@ import type { ExecutionOwnerStore, SessionToolFaceBaselines } from './execution-
 import type { PipelineHistoryLoader } from './history-loader.ts';
 import type { ContextCompilationPorts } from './context-compiler.ts';
 import type { RendererCapabilities } from './prompt-builder.ts';
+import type { PromptSources } from './execute.ts';
 import type { SessionSkillState } from './skill-injection.ts';
 import type { RetrievalPageImageBudget } from './retrieval-images.ts';
 import type { ToolRounds } from './tool-round.ts';
@@ -60,6 +61,8 @@ export interface VariantDependencies {
   windowEmitter(window: WindowRef, sessionId: string, streamGeneration: number | null): ChatV2Emitter;
   streamSinkFor(emitter: ChatV2Emitter): LlmStreamEventSink;
   rendererCapabilities(): RendererCapabilities;
+  /** Shared prompt sources aligned with `execute.ts` so variant `stableSystem` matches single-variant prefix bytes. */
+  prompt?: PromptSources;
   loadEffectiveSkillState(sessionId: string, options: PipelineContext['options']): SessionSkillState;
   compactForRequest(sessionId: string, options: PipelineContext['options'], excludeIds: readonly string[],
     emitter: ChatV2Emitter, signal: AbortSignal | null, error: unknown): Promise<boolean>;

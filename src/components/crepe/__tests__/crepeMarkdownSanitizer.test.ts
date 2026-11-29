@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   IME_PLACEHOLDER_ZWS,
+  normalizeSingleLineDisplayMath,
   sanitizeAssetUrlsForCrepe,
   stripImePlaceholder,
 } from '../crepeMarkdownSanitizer';
@@ -57,6 +58,34 @@ describe('crepeMarkdownSanitizer', () => {
 
     it('handles empty input gracefully', () => {
       expect(sanitizeAssetUrlsForCrepe('')).toBe('');
+    });
+  });
+
+  describe('normalizeSingleLineDisplayMath', () => {
+    it('expands standalone single-line $$...$$ into multi-line display math blocks', () => {
+      const md = 'Intro\n\n$$\\int_a^b f(x)\\,dx = F(b) - F(a)$$\n\nOutro';
+      expect(normalizeSingleLineDisplayMath(md)).toBe(
+        'Intro\n\n$$\n\\int_a^b f(x)\\,dx = F(b) - F(a)\n$$\n\nOutro',
+      );
+    });
+
+    it('preserves blockquote prefixes around standalone single-line $$...$$', () => {
+      const md = '> [!important]\n> $$E = mc^2$$';
+      expect(normalizeSingleLineDisplayMath(md)).toBe('> [!important]\n> $$\n> E = mc^2\n> $$');
+    });
+
+    it('leaves inline math, mixed prose lines, multiple $$ spans, and fenced code blocks untouched', () => {
+      const md = [
+        'Inline $a + b$ and mixed $$x^2$$ text',
+        '$$a$$ + $$b$$',
+        '```tex',
+        '$$\\alpha + \\beta$$',
+        '```',
+        '$$',
+        '\\sum_{i=1}^n i',
+        '$$',
+      ].join('\n');
+      expect(normalizeSingleLineDisplayMath(md)).toBe(md);
     });
   });
 });

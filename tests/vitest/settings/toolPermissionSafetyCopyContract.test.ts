@@ -11,7 +11,11 @@ describe('tool permission protected-action copy contract', () => {
   const componentsDir = resolve(process.cwd(), 'src/features/settings/components');
   const componentSource = [
     resolve(componentsDir, 'McpToolsSection.tsx'),
-    ...readdirSync(resolve(componentsDir, 'mcp-tools')).sort().map((file) => resolve(componentsDir, 'mcp-tools', file)),
+    ...readdirSync(resolve(componentsDir, 'mcp-tools'), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith('__') && /\.(?:ts|tsx)$/.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+      .map((file) => resolve(componentsDir, 'mcp-tools', file)),
   ].map((file) => readFileSync(file, 'utf-8')).join('\n');
   const zh = readJson('src/locales/zh-CN/settings.json').tool_permissions;
   const en = readJson('src/locales/en-US/settings.json').tool_permissions;

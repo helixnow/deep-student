@@ -5,40 +5,56 @@ import {
 } from './base.ts';
 import { GenericOpenAIAdapter } from './generic_openai.ts';
 import { removeKey } from '../json_map.ts';
+import { baseUrlHost, isOfficialDashScopeHost } from '../protocol.ts';
 
 const FORCED_QWEN37_MAX = [
   'qwen3.7-max-preview', 'qwen3-7-max-preview', 'qwen3.7-max-2026-05-17',
   'qwen3-7-max-2026-05-17', 'qwen3.7-max-20260517', 'qwen3-7-max-20260517',
 ];
 
+function hasJsonObjectResponseFormat(body: JsonObject): boolean {
+  const format = body.response_format;
+  if (typeof format !== 'object' || format === null || Array.isArray(format)) return false;
+  const typeValue = (format as JsonObject).type;
+  return typeof typeValue === 'string' && typeValue.trim().toLowerCase() === 'json_object';
+}
+
 export class QwenAdapter extends GenericOpenAIAdapter {
   override readonly id: string = 'qwen';
   override get label(): string { return '通义千问'; }
   override get description(): string { return 'Qwen 系列，支持 enable_thinking/thinking_budget 参数'; }
 
+  static isQwen4Model(model: string): boolean {
+    const segment = model.trim().toLowerCase().split('/').at(-1) ?? '';
+    return /^qwen-?4(?:\b|[-._])/.test(segment);
+  }
+
   static isForcedThinkingModel(model: string): boolean {
     const lower = model.toLowerCase();
     if (lower.includes('qwq')) return true;
     if (FORCED_QWEN37_MAX.some((value) => lower.includes(value))) return true;
-    return lower.includes('qwen3') && lower.split(/[-_/]/).some((token) => token === 'thinking');
+    return (lower.includes('qwen3') || QwenAdapter.isQwen4Model(model))
+      && lower.split(/[-_/]/).some((token) => token === 'thinking');
   }
 
   static isSiliconflow(config: ApiConfig): boolean {
+    const host = baseUrlHost(config.baseUrl);
     return config.providerType?.toLowerCase() === 'siliconflow'
-      || config.baseUrl.includes('siliconflow.cn') || config.baseUrl.includes('siliconflow.com');
+      || host === 'siliconflow.cn' || host.endsWith('.siliconflow.cn')
+      || host === 'siliconflow.com' || host.endsWith('.siliconflow.com');
   }
 
   static isDashscope(config: ApiConfig): boolean {
     return config.providerType?.toLowerCase() === 'qwen'
-      || config.baseUrl.includes('dashscope.aliyuncs.com')
-      || config.baseUrl.includes('dashscope-intl.aliyuncs.com')
-      || config.baseUrl.includes('.maas.aliyuncs.com')
-      || config.baseUrl.includes('qianwenaiapi.com');
+      || isOfficialDashScopeHost(baseUrlHost(config.baseUrl));
   }
 
   static supportsPreserveThinking(model: string): boolean {
-    return model.trim().toLowerCase().includes('qwen3.6')
-      || model.trim().toLowerCase().includes('qwen3.7');
+    const lower = model.trim().toLowerCase();
+    return lower.includes('qwen3.6')
+      || lower.includes('qwen3.7')
+      || lower.includes('qwen3.8')
+      || QwenAdapter.isQwen4Model(model);
   }
 
   static isQwen38EffortModel(model: string): boolean {
@@ -46,9 +62,13 @@ export class QwenAdapter extends GenericOpenAIAdapter {
     return segment.startsWith('qwen3.8');
   }
 
+  static supportsQwenEffort(model: string): boolean {
+    return QwenAdapter.isQwen38EffortModel(model) || QwenAdapter.isQwen4Model(model);
+  }
+
   static isQwen38OmniModel(model: string): boolean {
     const lower = model.trim().toLowerCase();
-    return lower.includes('qwen3.8') && lower.includes('omni');
+    return (lower.includes('qwen3.8') || QwenAdapter.isQwen4Model(model)) && lower.includes('omni');
   }
 
   static normalizeQwen38Effort(effort: string | null, isOmni: boolean): string | null {
@@ -70,47 +90,80 @@ export class QwenAdapter extends GenericOpenAIAdapter {
     const isDashscope = QwenAdapter.isDashscope(config);
     if (isDashscope) removeKey(body, 'frequency_penalty');
 
+    const jsonObjectConflict = hasJsonObjectResponseFormat(body);
     const forcedThinking = QwenAdapter.isForcedThinkingModel(config.model);
-    const isQwen38 = QwenAdapter.isQwen38EffortModel(config.model);
-    const isQwen38Omni = isQwen38 && QwenAdapter.isQwen38OmniModel(config.model);
-    let qwen38Effort = isQwen38
-      ? QwenAdapter.normalizeQwen38Effort(getTrimmedEffort(config), isQwen38Omni) : null;
+    const supportsEffort = QwenAdapter.supportsQwenEffort(config.model);
+    const isOmni = supportsEffort && QwenAdapter.isQwen38OmniModel(config.model);
+    let qwenEffort = supportsEffort
+      ? QwenAdapter.normalizeQwen38Effort(getTrimmedEffort(config), isOmni) : null;
+    let thinkingDisabled = !forcedThinking
+      && (enableThinking === false || (enableThinking === null && config.enableThinking === false));
 
     if (config.supportsReasoning || forcedThinking) {
-      const enableThinkingValue = forcedThinking || resolveEnableThinking(config, enableThinking);
+      // DashScope returns HTTP 400 when response_format={type:'json_object'} and enable_thinking=true are combined.
+      const enableThinkingValue = jsonObjectConflict
+        ? false
+        : (forcedThinking || resolveEnableThinking(config, enableThinking));
       body.enable_thinking = enableThinkingValue;
-      if (isQwen38 && isQwen38Omni && !enableThinkingValue) qwen38Effort = 'none';
+      thinkingDisabled = !enableThinkingValue;
+      if (supportsEffort && !enableThinkingValue) {
+        qwenEffort = isOmni ? 'none' : null;
+      }
       if (isDashscope && QwenAdapter.supportsPreserveThinking(config.model)) {
         body.preserve_thinking = enableThinkingValue && config.includeThoughts;
       }
-      if (config.thinkingBudget !== null && config.thinkingBudget !== undefined
-        && qwen38Effort === null) {
+      if (!jsonObjectConflict && enableThinkingValue && config.thinkingBudget !== null && config.thinkingBudget !== undefined
+        && qwenEffort === null) {
         const sanitized = isSiliconflow
           ? Math.min(32768, Math.max(128, config.thinkingBudget))
           : Math.max(0, config.thinkingBudget);
         if (sanitized > 0) body.thinking_budget = sanitized;
+      } else if (jsonObjectConflict || !enableThinkingValue) {
+        removeKey(body, 'thinking_budget');
       }
     }
 
-    if (isDashscope || isSiliconflow) {
+    if (isDashscope || isSiliconflow || thinkingDisabled) {
       removeKey(body, 'reasoning_effort');
-    } else {
+    } else if (!jsonObjectConflict) {
       const effort = getTrimmedEffort(config);
       if (effort !== null && effort.toLowerCase() !== 'none' && effort.toLowerCase() !== 'unset') {
         body.reasoning_effort = effort.toLowerCase();
       }
     }
 
-    if (isQwen38) {
-      if (qwen38Effort !== null) {
-        body.reasoning_effort = qwen38Effort;
+    if (supportsEffort) {
+      if (jsonObjectConflict || thinkingDisabled) {
+        if (isOmni) body.reasoning_effort = 'none';
+        else removeKey(body, 'reasoning_effort');
         removeKey(body, 'thinking_budget');
-      } else if (isQwen38Omni) {
+      } else if (qwenEffort !== null) {
+        body.reasoning_effort = qwenEffort;
+        removeKey(body, 'thinking_budget');
+      } else if (isOmni) {
         body.reasoning_effort = 'xhigh';
         removeKey(body, 'thinking_budget');
       }
     }
     return false;
+  }
+
+  override applyCommonParams(body: JsonObject, config: ApiConfig): void {
+    super.applyCommonParams(body, config);
+    if (hasJsonObjectResponseFormat(body)) {
+      if (Object.prototype.hasOwnProperty.call(body, 'enable_thinking')) {
+        body.enable_thinking = false;
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'preserve_thinking')) {
+        body.preserve_thinking = false;
+      }
+      removeKey(body, 'thinking_budget');
+      if (QwenAdapter.supportsQwenEffort(config.model) && QwenAdapter.isQwen38OmniModel(config.model)) {
+        body.reasoning_effort = 'none';
+      } else {
+        removeKey(body, 'reasoning_effort');
+      }
+    }
   }
 
   override shouldRemoveSamplingParams(_config: ApiConfig): boolean {

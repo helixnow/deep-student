@@ -158,8 +158,12 @@ export function createUnifiedModel2(runtime: UnifiedModel2Runtime): LlmUnifiedMo
     if (modality !== null) throw modality;
     const quirks = resolveQuirks(config);
     logInfo(`调用统一模型二接口: 科目=${subject}, 思维链=${enableChainOfThought}, 图片数量=${imagePaths?.length ?? 0}, model=${config.model}`);
-    const body: JsonObject = { model: config.model, messages: buildUnifiedModel2Messages(config, context, history, taskContext),
-      stream: false };
+    const body: JsonObject = {
+      model: config.model,
+      messages: buildUnifiedModel2Messages(config, context, history, taskContext),
+      stream: false,
+      cache_retention: 'none',
+    };
     requestAdapterForConfig(config).validateReasoningConfig(config);
     applyReasoningConfig(body, config, null);
     applyGenerationParams(body, config, quirks);

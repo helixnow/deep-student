@@ -285,6 +285,7 @@ export interface ApiConfig {
   providerScope?: string;
   apiProtocol?: ApiProtocol;
   supportsOpenAIResponses?: boolean;
+  enablePromptCacheKey?: boolean | null;
   apiKey: string;
   baseUrl: string;
   model: string;
@@ -342,6 +343,7 @@ export interface VendorConfig {
   authMode?: 'api_key' | 'none' | 'openai_codex_oauth' | string;
   apiProtocol?: ApiProtocol;
   supportsOpenAIResponses?: boolean;
+  enablePromptCacheKey?: boolean | null;
   baseUrl: string;
   /** 仅保存时可提交明文；读取配置时后端只返回与数量相同的 "***" 占位符。 */
   apiKeys?: string[];

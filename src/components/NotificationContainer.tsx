@@ -18,7 +18,7 @@ export const NotificationContainer: React.FC = () => {
           key={n.id}
           layout={prefersReducedMotion ? false : 'position'}
           transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-          className="flex w-full justify-center"
+          className="flex w-full justify-center md:justify-end"
         >
           <UnifiedNotification
             notification={{ ...n, visible: true }}

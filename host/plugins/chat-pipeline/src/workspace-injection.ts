@@ -30,12 +30,17 @@ export class WorkspaceInjectionRuntime {
   apply(ctx: PipelineContext, emitter: ChatV2Emitter, workspaceId: string,
     messages: readonly WorkspaceMessage[], roundId: string | null): void {
     const formatted = WorkspaceInjector.formatInjectedMessages(messages);
-    ctx.injectWorkspaceMessages(formatted, this.log);
+    const injected = ctx.injectWorkspaceMessages(formatted, this.log);
+    const lastToolCallId = ctx.toolResults.at(-1)?.toolCallId;
+    const afterToolCallId = injected
+      ? (ctx.tailWorkspaceInjections.at(-1)?.afterToolCallId ?? null)
+      : (lastToolCallId != null && lastToolCallId !== '' ? lastToolCallId : null);
     const blockId = ChatV2StreamingAdapter.generateBlockId();
     const now = Date.now();
     const meta = { workspace_id: workspaceId, message_count: messages.length,
       senders: [...new Set(messages.map(message => message.senderSessionId))],
-      message_types: messages.map(message => message.messageType), injected_at: toRfc3339() };
+      message_types: messages.map(message => message.messageType), injected_at: toRfc3339(),
+      afterToolCallId };
     const block: PersistenceBlock = { id: blockId, messageId: ctx.assistantMessageId, type: 'workspace_injection',
       status: 'success', content: formatted, toolOutput: meta, startedAt: now, endedAt: now,
       firstChunkAt: now, blockIndex: 0 };

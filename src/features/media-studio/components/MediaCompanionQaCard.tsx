@@ -57,19 +57,19 @@ export interface MediaCompanionQaMessage {
 
 export const MEDIA_QA_DEFAULT_PRESETS: MediaCompanionQaPreset[] = [
   {
-    id: 'explain_paragraph',
-    label: '解释当前段落',
-    promptTemplate: '请结合当前上下文，用直观易懂的方式解释当前段落的核心概念与逻辑脉络。',
+    id: 'explain_segment',
+    label: '解释当前片段',
+    promptTemplate: '请结合当前播放时间点附近的课程字幕，用通俗清晰的方式解释老师刚才讲解的核心内容，并附上对应的时间引用。',
   },
   {
-    id: 'derive_formula',
-    label: '推导此步公式',
-    promptTemplate: '请逐步推导当前位置的公式，写明每一步使用的定理或恒等变形条件。',
+    id: 'summarize_key_points',
+    label: '总结本段要点',
+    promptTemplate: '请梳理当前片段及所在章节的核心要点、关键结论与易错点，按要点列出并标注对应的时间戳。',
   },
   {
-    id: 'generate_variant',
-    label: '出一道变式题',
-    promptTemplate: '请围绕当前锚点考查的知识点，命制一道难度相当的变式训练题并附简要解析。',
+    id: 'generate_quiz',
+    label: '出题自测本段',
+    promptTemplate: '请围绕当前播放片段讲解的知识点，出一道随堂自测题并给出参考答案、解析与对应时间戳。',
   },
 ];
 
@@ -339,7 +339,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
   const handlePresetClick = useCallback(
     (preset: MediaCompanionQaPreset) => {
       if (isSending) return;
-      const localizedPrompt = t(`chatV2:miniChat.presets.${preset.id}.prompt`, {
+      const localizedPrompt = t(`mediaStudio:miniChat.presets.${preset.id}.prompt`, {
         defaultValue: preset.promptTemplate,
       });
       const contextualPrefix = boundAnchor
@@ -435,7 +435,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       data-testid="contextual-mini-chat"
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'w-full max-w-none shrink-0 rounded-xl border border-border/35 bg-card text-card-foreground shadow-sm flex flex-col overflow-hidden motion-safe:animate-chat-rise-in motion-reduce:animate-none transition-shadow duration-200 ease-standard motion-reduce:transition-none',
+        'w-full max-w-none min-h-0 flex-1 rounded-xl border border-border/35 bg-card text-card-foreground shadow-sm flex flex-col overflow-hidden motion-safe:animate-chat-rise-in motion-reduce:animate-none transition-shadow duration-200 ease-standard motion-reduce:transition-none',
         className,
       )}
     >
@@ -482,16 +482,16 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
         </div>
       </header>
 
-      {/* 对话消息流列表 */}
+      {/* 对话消息流列表：原生独立滚动，确保底部快捷栏与输入框始终固定吸底 */}
       <div
         ref={messageListRef}
         data-testid="mini-chat-message-list"
+        data-native-scrollbars="true"
         role="log"
         aria-live="polite"
         aria-relevant="additions"
         className={cn(
-          'flex-1 max-h-[280px] overflow-y-auto px-3 py-2 sm:p-3 flex flex-col gap-2.5',
-          messages.length === 0 && !isSending ? 'min-h-[44px] sm:min-h-[120px]' : 'min-h-[110px] sm:min-h-[160px]',
+          'min-h-0 flex-1 overflow-y-auto px-3 py-2 sm:p-3 flex flex-col gap-2.5',
         )}
       >
         {messages.length === 0 && !isSending ? (
@@ -704,7 +704,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       {/* 快捷指令预设栏 */}
       <div className="shrink-0 px-3 py-1.5 sm:py-2 border-t border-border/35 bg-muted/10 flex flex-nowrap sm:flex-wrap overflow-x-auto scrollbar-none items-center gap-1.5">
         {presets.map((preset) => {
-          const presetLabel = t(`chatV2:miniChat.presets.${preset.id}.label`, {
+          const presetLabel = t(`mediaStudio:miniChat.presets.${preset.id}.label`, {
             defaultValue: preset.label,
           });
           return (

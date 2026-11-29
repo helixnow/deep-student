@@ -11,6 +11,7 @@
  *   由渲染层以醒目的「建议补充」样式区分，绝不伪装为学生原文。
  */
 import type { StreamingMarker } from './streamingMarkerParser';
+import { markerOriginalText } from './suggestionAnchors';
 
 /** 触发原文比对的最小有效字符数（不含空白与标点），避免误伤短衔接词/标点 */
 const MIN_CHECK_CHARS = 10;
@@ -18,10 +19,174 @@ const MIN_CHECK_CHARS = 10;
 /** bigram 命中率低于该阈值视为模型私自补充的未提交文本 */
 const ORIGINAL_CONTAINMENT_THRESHOLD = 0.45;
 
+/** 恢复缺失首段前缀时用于定位原文起点的最大归一化锚点长度 */
+const LEADING_ANCHOR_MAX_CHARS = 48;
+/** 触发前缀恢复的最小锚点归一化长度（避免单个高频短词误匹配） */
+const LEADING_ANCHOR_MIN_CHARS = 6;
+/** 短锚点（<= 16 归一化字符）时仅在原文前段窗口内恢复，防止误配文末重复片段 */
+const SHORT_ANCHOR_MAX_ORIG_OFFSET = 200;
+
+const IGNORED_MATCH_CHAR_RE = /[\s\p{P}\p{S}]/u;
+
 function normalizeForMatch(text: string): string {
   return text
     .replace(/[\s\p{P}\p{S}]+/gu, '')
     .toLowerCase();
+}
+
+/**
+ * 将原文归一化并记录每个归一化字符在原文中的 UTF-16 起始下标，
+ * 便于把归一化偏移精确反查回原文切片位置（保留原有空格与大小写）。
+ */
+function normalizeWithIndexMap(text: string): { normalized: string; origIndices: number[] } {
+  let normalized = '';
+  const origIndices: number[] = [];
+  let utf16Index = 0;
+  for (const ch of text) {
+    if (!IGNORED_MATCH_CHAR_RE.test(ch)) {
+      const lower = ch.toLowerCase();
+      for (const lch of lower) {
+        normalized += lch;
+        origIndices.push(utf16Index);
+      }
+    }
+    utf16Index += ch.length;
+  }
+  return { normalized, origIndices };
+}
+
+/**
+ * 拼接补回的原文前缀与首个文本标记内容，去重衔接处重叠标点/符号与多余空格：
+ * `origPos` 指向首个非空白/非标点字符，因此若模型首段自带前导标点或空格（如 `", spends..."`
+ * 或 `"  spends..."`），直接拼接会与 `missingPrefix` 末尾标点/空格重复。
+ */
+function joinPrefixAndContent(missingPrefix: string, content: string): string {
+  if (!missingPrefix || !content) return missingPrefix + content;
+  const leadingMatch = /^[\s\p{P}\p{S}]+/u.exec(content);
+  if (!leadingMatch) return missingPrefix + content;
+  const trailingMatch = /[\s\p{P}\p{S}]+$/u.exec(missingPrefix);
+  if (!trailingMatch) return missingPrefix + content;
+
+  const trailingSep = trailingMatch[0];
+  let leadingSep = leadingMatch[0];
+  const rest = content.slice(leadingSep.length);
+
+  // 1. 消费 leadingSep 开头已包含在 missingPrefix 尾部标点序列中的重复标点/符号
+  const trailingPuncts = trailingSep.replace(/\s+/gu, '');
+  if (trailingPuncts) {
+    let cursor = 0;
+    let punctIdx = 0;
+    let consumedEnd = 0;
+    while (cursor < leadingSep.length) {
+      const ch = leadingSep[cursor]!;
+      if (/\s/u.test(ch)) {
+        cursor += 1;
+        continue;
+      }
+      const foundAt = trailingPuncts.indexOf(ch, punctIdx);
+      if (foundAt !== -1) {
+        punctIdx = foundAt + 1;
+        cursor += 1;
+        consumedEnd = cursor;
+        continue;
+      }
+      break;
+    }
+    if (consumedEnd > 0) {
+      leadingSep = leadingSep.slice(consumedEnd).replace(/^\s+/u, '');
+    }
+  }
+
+  // 2. 衔接处空白去重：前缀已以空白结尾时去掉 content 开头多余空白；否则将多余前导空白收敛为单空格
+  if (/\s$/u.test(missingPrefix)) {
+    leadingSep = leadingSep.replace(/^\s+/u, '');
+  } else if (/^\s/u.test(leadingSep)) {
+    leadingSep = leadingSep.replace(/^\s+/u, ' ');
+  }
+
+  return missingPrefix + leadingSep + rest;
+}
+
+/**
+ * 恢复批注流开头缺失的学生原文前缀：
+ * 部分模型会跳过首句无错的开头词（例如原句 "Nowadays many students spends..."
+ * 直接从 `<err>spends</err>` 或 `<replace old="spends" .../>` 开始输出），
+ * 导致「批注总览」丢失第一个标记前的前缀。
+ *
+ * 这里把 marker 流中属于原文的起始片段（排除 `ins` / `pending`）与 `originalText` 对齐；
+ * 若首个原文贡献落在 `originalText` 非零偏移处，则将 `originalText.slice(0, origPos)` 补回至
+ * 该标记之前，确保首句完整呈现且不重复拼接。
+ */
+function restoreMissingLeadingPrefix(
+  markers: StreamingMarker[],
+  originalText: string,
+  normalizedOriginal: string,
+  origIndices: number[],
+): { markers: StreamingMarker[]; restored: boolean } {
+  let firstOrigMarkerIdx = -1;
+  let reconstructedNorm = '';
+
+  for (let i = 0; i < markers.length; i += 1) {
+    const piece = markerOriginalText(markers[i]);
+    if (!piece) continue;
+    const normPiece = normalizeForMatch(piece);
+    if (!normPiece) continue;
+    if (firstOrigMarkerIdx === -1) firstOrigMarkerIdx = i;
+    reconstructedNorm += normPiece;
+    if (reconstructedNorm.length >= LEADING_ANCHOR_MAX_CHARS) break;
+  }
+
+  if (firstOrigMarkerIdx === -1 || reconstructedNorm.length < LEADING_ANCHOR_MIN_CHARS) {
+    return { markers, restored: false };
+  }
+
+  const anchor = reconstructedNorm.slice(0, LEADING_ANCHOR_MAX_CHARS);
+  let normIdx = normalizedOriginal.indexOf(anchor);
+  let matchedLen = anchor.length;
+
+  if (normIdx === -1 && anchor.length > 16) {
+    const shorter = anchor.slice(0, 16);
+    normIdx = normalizedOriginal.indexOf(shorter);
+    matchedLen = shorter.length;
+  }
+
+  if (normIdx <= 0) {
+    return { markers, restored: false };
+  }
+
+  const origPos = origIndices[normIdx];
+  if (origPos === undefined || origPos <= 0) {
+    return { markers, restored: false };
+  }
+
+  // 短锚点（<= 16 字符，含 16 字符降级锚点）时要求在原文开头合理窗口内且无多处歧义，避免误匹配
+  if (matchedLen <= 16) {
+    const secondHit = normalizedOriginal.indexOf(anchor.slice(0, matchedLen), normIdx + 1);
+    if (origPos > SHORT_ANCHOR_MAX_ORIG_OFFSET || secondHit !== -1) {
+      return { markers, restored: false };
+    }
+  }
+
+  const missingPrefix = originalText.slice(0, origPos);
+  if (!missingPrefix.trim()) {
+    return { markers, restored: false };
+  }
+
+  const next = markers.slice();
+  const target = next[firstOrigMarkerIdx];
+  if (target && target.type === 'text') {
+    next[firstOrigMarkerIdx] = {
+      ...target,
+      content: joinPrefixAndContent(missingPrefix, target.content),
+    };
+  } else {
+    next.splice(firstOrigMarkerIdx, 0, {
+      type: 'text',
+      content: missingPrefix,
+      isComplete: true,
+    });
+  }
+  return { markers: next, restored: true };
 }
 
 function buildBigramSet(normalized: string): Set<string> {
@@ -100,7 +265,7 @@ export function reconcileMarkersWithOriginal(
   originalText?: string | null,
 ): StreamingMarker[] {
   if (!originalText || !originalText.trim()) return markers;
-  const normalizedOriginal = normalizeForMatch(originalText);
+  const { normalized: normalizedOriginal, origIndices } = normalizeWithIndexMap(originalText);
   if (Array.from(normalizedOriginal).length < MIN_CHECK_CHARS) return markers;
 
   const originalBigrams = buildBigramSet(normalizedOriginal);
@@ -151,5 +316,13 @@ export function reconcileMarkersWithOriginal(
     }
   }
 
-  return changed ? reconciled : markers;
+  const base = changed ? reconciled : markers;
+  const prefixRestored = restoreMissingLeadingPrefix(
+    base,
+    originalText,
+    normalizedOriginal,
+    origIndices,
+  );
+  if (prefixRestored.restored) return prefixRestored.markers;
+  return base;
 }

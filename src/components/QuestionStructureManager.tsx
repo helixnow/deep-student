@@ -30,6 +30,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { isImeComposing } from '@/utils/keyboard';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
 import {
@@ -561,6 +562,7 @@ export function QuestionStructureManager({
                           onChange={(event) => setLabelDraft(event.target.value)}
                           onKeyDown={(event) => {
                             if (event.key === 'Enter') {
+                              if (isImeComposing(event)) return;
                               event.preventDefault();
                               void handleSaveLabel(group);
                             }

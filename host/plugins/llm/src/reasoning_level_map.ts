@@ -6,7 +6,8 @@
  */
 import type { ApiConfig } from '../api.ts';
 import {
-  baseUrlHost, effectiveApiProtocolForConfig, isOfficialDeepseekConfig, providerIsOfficial,
+  baseUrlHost, effectiveApiProtocolForConfig, isAnyOfficialProviderHost,
+  isOfficialDeepseekConfig, providerIsOfficial, resolvesToOfficialOpenai,
 } from './protocol.ts';
 import { REASONING_LEVEL_PROFILES, type ReasoningLevelProfile } from './data/reasoning_level_registry.ts';
 
@@ -18,12 +19,14 @@ export function levelRank(level: string): number | null {
   return LEVEL_RANKS[level.trim().toLowerCase()] ?? null;
 }
 
-/** 包含命中只认版本边界：片段后紧跟数字是另一个版本（gpt-60 ≠ gpt-6）。 */
+/** 包含命中只认词元与版本边界：片段后紧跟数字是另一个版本（gpt-60 ≠ gpt-6），左边界拒绝拼词误命中（foo3 ≠ o3）。 */
 export function containsAtVersionBoundary(model: string, fragment: string): boolean {
+  const requireLeftBoundary = /^[a-z0-9]/.test(fragment);
   let index = model.indexOf(fragment);
   while (index !== -1) {
+    const leftOk = !requireLeftBoundary || index === 0 || !/[a-z0-9]/.test(model[index - 1]!);
     const next = model.slice(index + fragment.length);
-    if (!/^\d/.test(next)) return true;
+    if (leftOk && !/^\d/.test(next)) return true;
     index = model.indexOf(fragment, index + 1);
   }
   return false;
@@ -39,7 +42,7 @@ export function findReasoningLevelProfile(config: ApiConfig): ReasoningLevelProf
       containsAtVersionBoundary(model, fragment.toLowerCase()));
     if (!matches) continue;
     const length = profile.modelContains.reduce((sum, fragment) => sum + fragment.length, 0);
-    if (length > bestLength) {
+    if (length > bestLength || (length === bestLength && !profile.canDisable && (best?.canDisable ?? true))) {
       best = profile;
       bestLength = length;
     }
@@ -49,8 +52,12 @@ export function findReasoningLevelProfile(config: ApiConfig): ReasoningLevelProf
 
 function isOfficialChannel(config: ApiConfig): boolean {
   const provider = config.providerType ?? config.providerScope ?? '';
-  if (provider.toLowerCase() === 'deepseek') return isOfficialDeepseekConfig(config);
-  return providerIsOfficial(provider);
+  if (config.baseUrl.trim() === '') {
+    if (provider.toLowerCase() === 'deepseek') return isOfficialDeepseekConfig(config);
+    return providerIsOfficial(provider);
+  }
+  if (resolvesToOfficialOpenai(provider, config.baseUrl)) return true;
+  return isAnyOfficialProviderHost(config.baseUrl);
 }
 
 function snapToLevels(
@@ -128,11 +135,23 @@ export function mapReasoningLevelForConfig(config: ApiConfig): ApiConfig | null 
 /** A persisted off preference must not turn into an invalid effort on a forced-thinking model. */
 export function resolveAlwaysThinkingFallback(config: ApiConfig): ApiConfig | null {
   if (config.reasoningEffort?.trim().toLowerCase() !== 'none') return null;
-  const model = config.model.trim().toLowerCase().replace(/^openai\//, '');
-  if (!model.includes('chat-latest') && /^gpt-5(?:-|$)/.test(model)) {
-    return { ...config, reasoningEffort: model.includes('-pro') ? 'high' : 'minimal' };
+  const leaf = config.model.trim().toLowerCase().split('/').pop() ?? '';
+  if (!leaf.includes('-chat') && /^gpt-5(?:-|$)/.test(leaf)) {
+    return { ...config, reasoningEffort: leaf.includes('-pro') ? 'high' : 'minimal' };
   }
-  if (/^o[134](?:-|$)/.test(model) && !['o1-mini', 'o1-preview'].includes(model)) {
+  if (!leaf.includes('-chat') && /^gpt-(?:5\.\d+|6(?:\.\d+)?)(?:$|[-_.])/.test(leaf) && leaf.includes('-pro')) {
+    const profile = findReasoningLevelProfile(config);
+    if (profile && !profile.canDisable) {
+      const lowest = [...profile.levels].filter(level => level !== 'none')
+        .sort((a, b) => (levelRank(a) ?? Infinity) - (levelRank(b) ?? Infinity))[0];
+      if (lowest) return { ...config, reasoningEffort: lowest };
+    }
+    return { ...config, reasoningEffort: 'high' };
+  }
+  if (/^o[134](?:-|$)/.test(leaf) && !['o1-mini', 'o1-preview'].includes(leaf)) {
+    return { ...config, reasoningEffort: 'low' };
+  }
+  if (/^claude-/.test(leaf) && (leaf.includes('mythos') || leaf.includes('fable') || /opus-5[.-]5(?:$|[._-])/.test(leaf))) {
     return { ...config, reasoningEffort: 'low' };
   }
   const profile = findReasoningLevelProfile(config);

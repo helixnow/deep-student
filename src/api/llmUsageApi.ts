@@ -7,6 +7,8 @@ export interface UsageTrendPoint {
   promptTokens: number;
   completionTokens: number;
   requestCount: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
   estimatedCostUsd?: number;
   successRate?: number;
 }
@@ -17,6 +19,8 @@ export interface ModelSummary {
   totalTokens: number;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
   estimatedCostUsd?: number;
   percentage?: number;
   avgTokensPerRequest?: number;
@@ -26,22 +30,42 @@ export interface CallerTypeSummary {
   callerType: string;
   displayName: string;
   requestCount: number;
+  promptTokens?: number;
   totalTokens: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
   estimatedCostUsd?: number;
   percentage?: number;
 }
 
+export type CallerType =
+  | 'chat_v2'
+  | 'translation'
+  | 'anki'
+  | 'analysis'
+  | 'exam_sheet'
+  | 'memory'
+  | 'vfs_indexing'
+  | 'embedding'
+  | 'reranker'
+  | 'voice_input'
+  | 'media_transcription'
+  | { other: string };
+
 export interface DailySummary {
-  dateKey: string;
-  model: string;
-  callerType: string;
-  callCount: number;
+  date: string;
+  callerType?: CallerType | null;
+  modelId?: string | null;
+  requestCount: number;
+  successCount: number;
+  errorCount: number;
   totalPromptTokens: number;
   totalCompletionTokens: number;
   totalTokens: number;
-  successCount: number;
-  errorCount: number;
-  totalCostEstimate?: number;
+  totalReasoningTokens?: number | null;
+  totalCachedTokens?: number | null;
+  totalEstimatedCostUsd?: number | null;
+  avgDurationMs?: number | null;
 }
 
 export interface UsageSummary {
@@ -55,6 +79,7 @@ export interface UsageSummary {
   totalTokens: number;
   totalReasoningTokens?: number;
   totalCachedTokens?: number;
+  totalCacheWriteTokens?: number;
   totalEstimatedCostUsd?: number;
   avgTokensPerRequest?: number;
   avgDurationMs?: number;
@@ -67,9 +92,13 @@ export interface UsageRecord {
   id: string;
   callerType: string;
   callerId?: string;
+  variantId?: string;
+  runId?: string;
   modelId: string;
   configId?: string;
   providerId?: string;
+  adapter?: string;
+  tokenSource?: string;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -82,7 +111,6 @@ export interface UsageRecord {
   success: boolean;
   errorMessage?: string;
   createdAt: string;
-  workspaceId?: string;
 }
 
 export type TimeGranularity = 'hour' | 'day' | 'week' | 'month';
@@ -94,6 +122,8 @@ export interface SessionUsageSummary {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
   estimatedCostUsd?: number;
 }
 

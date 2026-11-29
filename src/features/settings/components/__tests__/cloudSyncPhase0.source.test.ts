@@ -1,15 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 
-describe("cloud sync Phase 0 frontend guarantees", () => {
-  const cloudStorageSection = readFileSync(
-    resolve(
-      process.cwd(),
-      "src/features/settings/components/CloudStorageSection.tsx",
-    ),
-    "utf-8",
+function readCloudStorageBundle(): string {
+  const settingsComponentsDir = resolve(
+    process.cwd(),
+    "src/features/settings/components",
   );
+  const cloudSyncDir = resolve(settingsComponentsDir, "cloud-sync");
+  const subFiles = readdirSync(cloudSyncDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        !entry.name.startsWith("__") &&
+        /\.(?:ts|tsx)$/.test(entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort()
+    .map((name) => resolve(cloudSyncDir, name));
+
+  return [resolve(settingsComponentsDir, "CloudStorageSection.tsx"), ...subFiles]
+    .map((filePath) => readFileSync(filePath, "utf-8"))
+    .join("\n");
+}
+
+describe("cloud sync Phase 0 frontend guarantees", () => {
+  const cloudStorageSection = readCloudStorageBundle();
   const syncSettingsSection = readFileSync(
     resolve(
       process.cwd(),
@@ -89,9 +105,11 @@ describe("cloud sync Phase 0 frontend guarantees", () => {
       "const doSaveConfig = useCallback",
     );
     const saveEnd = cloudStorageSection.indexOf(
-      "  // 保存配置（先检查不安全连接）",
+      "const validationErrors = useMemo",
       saveStart,
     );
+    expect(saveStart).toBeGreaterThan(-1);
+    expect(saveEnd).toBeGreaterThan(saveStart);
     const saveBlock = cloudStorageSection.slice(saveStart, saveEnd);
 
     expect(saveBlock.indexOf("await cloudApi.publishCloudConfig")).toBeGreaterThan(-1);

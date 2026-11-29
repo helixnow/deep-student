@@ -350,7 +350,7 @@
       "frozenIntake": "Pre-exam buffer · new intake paused",
       "breakdownCards": "Cards {{count}}",
       "breakdownMistakes": "Mistakes {{count}}",
-      "breakdownMindmap": "MindMap {{count}}"
+      "breakdownMindmap": "Map Nodes {{count}}"
     },
     "player": {
       "dialogLabel": "Unified Daily Sprint",
@@ -437,7 +437,7 @@
       "durationMinutes": "{{minutes}}m",
       "durationUnderOneMinute": "< 1m",
       "metricCompleted": "Items Completed",
-      "completedBreakdown": "Cards {{cards}} · Mistakes {{mistakes}} · Map {{mindmaps}}",
+      "completedBreakdown": "Cards {{cards}} · Mistakes {{mistakes}} · Map Nodes {{mindmaps}}",
       "variantsSolvedNote": "Includes {{count}} AI variants",
       "metricFirstPass": "First-Pass Recall",
       "firstPassDetail": "{{passed}} / {{total}} passed",

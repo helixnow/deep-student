@@ -10,6 +10,7 @@ import type {
   MemorySearchResult,
 } from '../api.ts';
 import type { AuditEntryInput } from '../repository/audit.ts';
+import { getConfigValue, setConfigValue } from '../repository/config.ts';
 import {
   getNote, getNoteContent, listDedupReviewBacklog, readNoteTags, rewriteNoteTags,
   type MemoryVfsDependencies, type VfsNote,
@@ -146,10 +147,14 @@ export interface SemanticDedupReport {
   llm_calls: number;
 }
 
+export const LAST_SEMANTIC_DEDUP_MS_KEY = 'last_semantic_dedup_ms';
+
 export interface SemanticDedupHost {
   readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   getConfig(): Pick<MemoryConfigOutput, 'privacyMode'>;
+  getConfigValue?(key: string): string | null;
+  setConfigValue?(key: string, value: string): void;
   getEvolutionTuning(): EvolutionTuning;
   /** Rust `MemoryService::read`: the note with its tags, `null` when missing or outside the memory root. */
   read(noteId: string): { note: VfsNote; content: string } | null;
@@ -168,6 +173,7 @@ export interface SemanticDedupHost {
 export interface SemanticDedupService {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
+  readonly config?: { get(key: string): string | null; set(key: string, value: string): void };
   rootId(): string;
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
   getConfig(): MemoryConfigOutput;
@@ -188,6 +194,11 @@ export function createSemanticDedupHost(service: SemanticDedupService): Semantic
     get db() { return service.db; },
     get deps() { return service.deps; },
     getConfig: () => service.getConfig(),
+    getConfigValue: key => service.config ? service.config.get(key) : getConfigValue(service.db, key),
+    setConfigValue: (key, value) => {
+      if (service.config) service.config.set(key, value);
+      else setConfigValue(service.db, key, value);
+    },
     getEvolutionTuning: () => service.getEvolutionTuning(),
     read: noteId => {
       const rootId = service.rootId();
@@ -210,9 +221,42 @@ export function createSemanticDedupHost(service: SemanticDedupService): Semantic
   };
 }
 
-/** Rust's process-wide `static LAST_SEMANTIC_DEDUP_MS`: one per memory plugin instance, like `EvolutionThrottle`. */
+/** Rust's process-wide `static LAST_SEMANTIC_DEDUP_MS`: one per memory plugin instance, persisted in `memory_config`. */
 export class SemanticDedupThrottle {
   lastSemanticDedupMs = 0;
+  hydrated = false;
+}
+
+export function parsePersistedMs(raw: string | null | undefined): number {
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function readPersistedSemanticDedupMs(host: SemanticDedupHost): number {
+  try {
+    if (typeof host.getConfigValue === 'function') {
+      return parsePersistedMs(host.getConfigValue(LAST_SEMANTIC_DEDUP_MS_KEY));
+    }
+    return parsePersistedMs(getConfigValue(host.db, LAST_SEMANTIC_DEDUP_MS_KEY));
+  } catch {
+    return 0;
+  }
+}
+
+function writePersistedSemanticDedupMs(host: SemanticDedupHost, ms: number): void {
+  try {
+    const serialized = String(Math.trunc(ms));
+    if (typeof host.setConfigValue === 'function') {
+      host.setConfigValue(LAST_SEMANTIC_DEDUP_MS_KEY, serialized);
+    } else {
+      setConfigValue(host.db, LAST_SEMANTIC_DEDUP_MS_KEY, serialized);
+    }
+  } catch (error) {
+    host.log.debug(`[SemanticDedup] Failed to persist ${LAST_SEMANTIC_DEDUP_MS_KEY} (in-memory throttle active): ${errorText(error)}`);
+  }
 }
 
 /** Rust `SemanticDedup::run_throttled`: a failed pass rolls the timer back so the next write retries. */
@@ -223,19 +267,29 @@ export async function runSemanticDedupThrottled(host: SemanticDedupHost, frequen
     ? Math.max(Math.trunc(baseIntervalMs / 3), DEDUP_INTERVAL_AGGRESSIVE_FLOOR_MS)
     : baseIntervalMs;
   const nowMs = host.nowMs();
+  if (!throttle.hydrated && throttle.lastSemanticDedupMs === 0) {
+    throttle.lastSemanticDedupMs = readPersistedSemanticDedupMs(host);
+    throttle.hydrated = true;
+  }
   const last = throttle.lastSemanticDedupMs;
-  if (nowMs - last < intervalMs) return null;
+  if (nowMs >= last && nowMs - last < intervalMs) return null;
   throttle.lastSemanticDedupMs = nowMs;
 
   try {
     const report = await runSemanticDedupPass(host);
+    if (report.llm_calls > 0 && report.reviewed === 0) {
+      if (throttle.lastSemanticDedupMs === nowMs) throttle.lastSemanticDedupMs = last;
+      host.log.warn(`[SemanticDedup] Throttled pass had all LLM calls fail (llm_calls=${report.llm_calls}, reviewed=0); rolling back throttle`);
+      return report;
+    }
+    writePersistedSemanticDedupMs(host, nowMs);
     if (report.reviewed > 0 || report.merged > 0) {
       host.log.info(`[SemanticDedup] Throttled pass: reviewed=${report.reviewed}, merged=${report.merged}, `
         + `llm_calls=${report.llm_calls}`);
     }
     return report;
   } catch (error) {
-    throttle.lastSemanticDedupMs = last;
+    if (throttle.lastSemanticDedupMs === nowMs) throttle.lastSemanticDedupMs = last;
     host.log.warn(`[SemanticDedup] Throttled pass failed (non-fatal): ${errorText(error)}`);
     return null;
   }

@@ -144,7 +144,7 @@ describe('settings modelConverters DeepSeek adapter normalization', () => {
     expect(api.apiProtocol).toBe('openai_responses');
   });
 
-  it('defaults third-party vendors with declared responses support to responses when protocol is absent', () => {
+  it('does not invert third-party custom vendor default protocol when supportsOpenAIResponses is true', () => {
     const proxyVendor: VendorConfig = {
       ...baseVendor,
       id: 'vendor-proxy',
@@ -165,7 +165,14 @@ describe('settings modelConverters DeepSeek adapter normalization', () => {
 
     const api = convertProfileToApiConfig(profile, proxyVendor);
 
-    expect(api.apiProtocol).toBe('openai_responses');
+    expect(api.apiProtocol).toBe('openai_chat_completions');
+    expect(
+      getAllowedApiProtocolsForModelAdapter('general', {
+        providerType: 'custom',
+        baseUrl: 'https://proxy.example.com/v1',
+        supportsOpenAIResponses: true,
+      }),
+    ).toContain('openai_responses');
   });
 
   it('defaults official openai-compatible configs to responses when protocol is absent', () => {
@@ -212,40 +219,59 @@ describe('settings modelConverters DeepSeek adapter normalization', () => {
     expect(api.apiProtocol).toBe('openai_chat_completions');
   });
 
-  it('only exposes and preserves responses after a custom vendor declares support', () => {
-    const unsupportedOptions = {
+  it('allows per-model responses opt-in on custom/general relays while keeping chat completions as default', () => {
+    const relayOptions = {
       providerType: 'custom',
       baseUrl: 'https://proxy.example.com/v1',
       supportsOpenAIResponses: false,
     };
 
-    expect(getAllowedApiProtocolsForModelAdapter('general', unsupportedOptions)).toEqual([
+    expect(getAllowedApiProtocolsForModelAdapter('general', relayOptions)).toContain(
+      'openai_responses',
+    );
+    expect(getAllowedApiProtocolsForModelAdapter('general', relayOptions)).toContain(
       'openai_chat_completions',
-    ]);
-    expect(
-      normalizeApiProtocolForModelAdapter(
-        'openai_responses',
-        'general',
-        unsupportedOptions.providerType,
-        unsupportedOptions
-      )
-    ).toBe('openai_chat_completions');
-
-    const supportedOptions = { ...unsupportedOptions, supportsOpenAIResponses: true };
-    expect(getAllowedApiProtocolsForModelAdapter('general', supportedOptions)).toContain(
-      'openai_responses'
     );
     expect(
       normalizeApiProtocolForModelAdapter(
         'openai_responses',
         'general',
-        supportedOptions.providerType,
-        supportedOptions
+        relayOptions.providerType,
+        relayOptions
       )
     ).toBe('openai_responses');
+    expect(
+      normalizeApiProtocolForModelAdapter(
+        undefined,
+        'general',
+        relayOptions.providerType,
+        relayOptions
+      )
+    ).toBe('openai_chat_completions');
+
+    // Official CC-only providers (siliconflow / nvidia) remain strictly gated
+    for (const providerType of ['siliconflow', 'nvidia']) {
+      expect(
+        getAllowedApiProtocolsForModelAdapter('general', {
+          providerType,
+          baseUrl: providerType === 'siliconflow' ? 'https://api.siliconflow.cn/v1' : 'https://integrate.api.nvidia.com/v1',
+          supportsOpenAIResponses: true,
+        }),
+      ).not.toContain('openai_responses');
+    }
+
+    // Forwarding enablePromptCacheKey from vendor to ApiConfig
+    const cacheVendor: VendorConfig = {
+      ...baseVendor,
+      id: 'vendor-cache-flag',
+      providerType: 'custom',
+      baseUrl: 'https://proxy.example.com/v1',
+      enablePromptCacheKey: false,
+    };
+    expect(convertProfileToApiConfig({ ...baseProfile, vendorId: cacheVendor.id }, cacheVendor).enablePromptCacheKey).toBe(false);
   });
 
-  it('makes native adapter protocols provider-aware', () => {
+  it('makes native adapter protocols provider-aware without breaking Chat Completions defaults', () => {
     expect(
       getAllowedApiProtocolsForModelAdapter('anthropic', {
         providerType: 'anthropic',
@@ -259,21 +285,35 @@ describe('settings modelConverters DeepSeek adapter normalization', () => {
       })
     ).toEqual(['google_generate_content']);
 
-    for (const adapter of ['anthropic', 'google']) {
-      expect(
-        getAllowedApiProtocolsForModelAdapter(adapter, {
-          providerType: 'custom',
-          baseUrl: 'https://one-api.example.com/v1',
-        })
-      ).toEqual(['openai_chat_completions']);
-      expect(
-        getAllowedApiProtocolsForModelAdapter(adapter, {
-          providerType: 'openrouter',
-          baseUrl: 'https://openrouter.ai/api/v1',
-          supportsOpenAIResponses: true,
-        })
-      ).toEqual(['openai_chat_completions', 'openai_responses']);
-    }
+    // Custom gateways unlock native and Responses protocols as opt-in while keeping Chat Completions available
+    expect(
+      getAllowedApiProtocolsForModelAdapter('anthropic', {
+        providerType: 'custom',
+        baseUrl: 'https://one-api.example.com/v1',
+      })
+    ).toEqual(['openai_chat_completions', 'openai_responses', 'anthropic_messages']);
+    expect(
+      getAllowedApiProtocolsForModelAdapter('google', {
+        providerType: 'custom',
+        baseUrl: 'https://one-api.example.com/v1',
+      })
+    ).toEqual(['openai_chat_completions', 'openai_responses', 'google_generate_content']);
+
+    // OpenRouter unlocks Responses and Anthropic Messages for Claude, while Google models use CC/Responses
+    expect(
+      getAllowedApiProtocolsForModelAdapter('anthropic', {
+        providerType: 'openrouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        supportsOpenAIResponses: true,
+      })
+    ).toEqual(['openai_chat_completions', 'openai_responses', 'anthropic_messages']);
+    expect(
+      getAllowedApiProtocolsForModelAdapter('google', {
+        providerType: 'openrouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        supportsOpenAIResponses: true,
+      })
+    ).toEqual(['openai_chat_completions', 'openai_responses']);
   });
 
   it('round-trips proxied Claude and Gemini profiles through OpenAI protocols', () => {
@@ -507,11 +547,22 @@ describe('settings modelConverters official native-host protocol override', () =
         normalizeApiProtocolForProviderType('openai_chat_completions', 'custom', { baseUrl }),
         baseUrl,
       ).toBe('openai_chat_completions');
-      for (const adapter of ['anthropic', 'google'] as const) {
-        expect(getAllowedApiProtocolsForModelAdapter(adapter, { providerType: 'custom', baseUrl }), baseUrl).toEqual([
-          'openai_chat_completions',
-        ]);
-      }
+      expect(
+        normalizeApiProtocolForModelAdapter(undefined, 'anthropic', 'custom', { baseUrl }),
+        `default anthropic on relay ${baseUrl}`,
+      ).toBe('openai_chat_completions');
+      expect(
+        normalizeApiProtocolForModelAdapter(undefined, 'google', 'custom', { baseUrl }),
+        `default google on relay ${baseUrl}`,
+      ).toBe('openai_chat_completions');
+      expect(
+        getAllowedApiProtocolsForModelAdapter('anthropic', { providerType: 'custom', baseUrl }),
+        baseUrl,
+      ).toContain('openai_chat_completions');
+      expect(
+        getAllowedApiProtocolsForModelAdapter('google', { providerType: 'custom', baseUrl }),
+        baseUrl,
+      ).toContain('openai_chat_completions');
     }
   });
 });
@@ -602,5 +653,147 @@ describe('settings modelConverters Xiaomi MiMo provider support', () => {
     expect(roundTripped.modelAdapter).toBe('mimo');
     expect(roundTripped.providerScope).toBe('mimo');
     expect(roundTripped.includeThoughts).toBe(true);
+  });
+});
+
+describe('settings modelConverters 2026-11 Responses-first & model gating', () => {
+  it('routes official Doubao Seed 2.x to Responses and legacy Doubao 1.5 to CC', () => {
+    const arkVendor: VendorConfig = {
+      ...baseVendor,
+      id: 'builtin-doubao',
+      name: 'Doubao',
+      providerType: 'doubao',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    };
+
+    expect(
+      convertProfileToApiConfig(
+        { ...baseProfile, model: 'doubao-seed-2-0-pro-260215', modelAdapter: 'doubao', providerScope: 'doubao' },
+        arkVendor,
+      ).apiProtocol,
+    ).toBe('openai_responses');
+
+    expect(
+      convertProfileToApiConfig(
+        { ...baseProfile, model: 'doubao-1-5-pro-32k', modelAdapter: 'doubao', providerScope: 'doubao' },
+        arkVendor,
+      ).apiProtocol,
+    ).toBe('openai_chat_completions');
+
+    expect(
+      getAllowedApiProtocolsForModelAdapter('doubao', {
+        providerType: 'doubao',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+        model: 'doubao-1-5-pro-32k',
+      }),
+    ).not.toContain('openai_responses');
+  });
+
+  it('defaults official MiniMax to anthropic_messages and routes proxy MiniMax to CC', () => {
+    const officialMiniMax: VendorConfig = {
+      ...baseVendor,
+      id: 'builtin-minimax',
+      name: 'MiniMax',
+      providerType: 'minimax',
+      baseUrl: 'https://api.minimaxi.com/v1',
+    };
+    const profile: ModelProfile = {
+      ...baseProfile,
+      model: 'MiniMax-M2.7',
+      modelAdapter: 'minimax',
+      providerScope: 'minimax',
+    };
+
+    expect(convertProfileToApiConfig(profile, officialMiniMax).apiProtocol).toBe('anthropic_messages');
+    expect(
+      convertProfileToApiConfig(profile, { ...officialMiniMax, baseUrl: 'https://relay.example.com/v1' }).apiProtocol,
+    ).toBe('openai_chat_completions');
+  });
+
+  it('gates Qwen audio/qwq and Mistral Magistral out of Responses', () => {
+    expect(
+      getAllowedApiProtocolsForModelAdapter('qwen', {
+        providerType: 'qwen',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        model: 'qwen3.5-plus',
+      }),
+    ).toContain('openai_responses');
+    expect(
+      getAllowedApiProtocolsForModelAdapter('qwen', {
+        providerType: 'qwen',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        model: 'qwen-audio-turbo',
+      }),
+    ).not.toContain('openai_responses');
+
+    const mistralVendor: VendorConfig = {
+      ...baseVendor,
+      id: 'builtin-mistral',
+      name: 'Mistral',
+      providerType: 'mistral',
+      baseUrl: 'https://api.mistral.ai/v1',
+    };
+    expect(
+      convertProfileToApiConfig(
+        { ...baseProfile, model: 'magistral-medium-latest', modelAdapter: 'mistral', providerScope: 'mistral' },
+        mistralVendor,
+      ).apiProtocol,
+    ).toBe('openai_chat_completions');
+    expect(
+      convertProfileToApiConfig(
+        { ...baseProfile, model: 'mistral-large-latest', modelAdapter: 'mistral', providerScope: 'mistral' },
+        mistralVendor,
+      ).apiProtocol,
+    ).toBe('openai_responses');
+  });
+
+  it('infers newly added official hosts for Qwen, Zhipu, Doubao, Moonshot, and OpenCode Go', () => {
+    expect(inferProviderTypeFromBaseUrl('https://dashscope-us.aliyuncs.com/compatible-mode/v1')).toBe('qwen');
+    expect(inferProviderTypeFromBaseUrl('https://qianwenaiapi.com/v1')).toBe('qwen');
+    expect(inferProviderTypeFromBaseUrl('https://api.z.ai/api/paas/v4')).toBe('zhipu');
+    expect(inferProviderTypeFromBaseUrl('https://ark.ap-southeast.bytepluses.com/api/v3')).toBe('doubao');
+    expect(inferProviderTypeFromBaseUrl('https://api.moonshot.ai/v1')).toBe('moonshot');
+    expect(inferProviderTypeFromBaseUrl('https://api.kimi.com/coding')).toBe('moonshot');
+    expect(inferProviderTypeFromBaseUrl('https://opencode.ai/zen/go/v1')).toBe('opencode_go');
+    expect(inferProviderTypeFromBaseUrl('http://localhost:11434')).toBe('ollama');
+    expect(inferProviderTypeFromBaseUrl('http://127.0.0.1:11434/v1')).toBe('ollama');
+  });
+
+  it('parses URL hostname in inferProviderTypeFromBaseUrl so proxy paths and lookalike hosts stay custom', () => {
+    expect(inferProviderTypeFromBaseUrl('https://my-proxy.example.com/api.anthropic.com/v1')).toBeUndefined();
+    expect(inferProviderTypeFromBaseUrl('https://api.anthropic.com.evil.example/v1')).toBeUndefined();
+    expect(inferProviderTypeFromBaseUrl('https://ollama-gateway.example.com/v1')).toBeUndefined();
+    expect(inferProviderTypeFromBaseUrl('https://my-proxy.example.com/api.openai.com/v1')).toBeUndefined();
+    expect(inferProviderTypeFromBaseUrl('https://my-proxy.example.com/dashscope.aliyuncs.com/v1')).toBeUndefined();
+  });
+
+  it('scopes vendor-specific Responses model gates to official hosts only', () => {
+    // Official DeepSeek host gates out deepseek-v3.2
+    expect(
+      getAllowedApiProtocolsForModelAdapter('deepseek', {
+        providerType: 'deepseek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        supportsOpenAIResponses: true,
+        model: 'deepseek-v3.2',
+      }),
+    ).not.toContain('openai_responses');
+
+    // Third-party relay with supportsOpenAIResponses=true is NOT blocked by official DeepSeek/Doubao/Qwen/Mistral gates
+    expect(
+      getAllowedApiProtocolsForModelAdapter('deepseek', {
+        providerType: 'deepseek',
+        baseUrl: 'https://relay.example.com/v1',
+        supportsOpenAIResponses: true,
+        model: 'deepseek-v3.2',
+      }),
+    ).toContain('openai_responses');
+    expect(
+      getAllowedApiProtocolsForModelAdapter('qwen', {
+        providerType: 'qwen',
+        baseUrl: 'https://relay.example.com/v1',
+        supportsOpenAIResponses: true,
+        model: 'qwen3.5-vl-plus',
+      }),
+    ).toContain('openai_responses');
   });
 });

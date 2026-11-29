@@ -409,7 +409,13 @@ describe('LibraryScreen', () => {
     fireEvent.click(screen.getByTestId('fc-lib-csv-confirm-btn'));
     await waitFor(() => {
       expect(mocks.saveAnkiCards).toHaveBeenCalledWith({
-        cards: [{ front: 'New Front', back: 'New Back', tags: ['t1'], images: [] }],
+        cards: [{
+          front: 'New Front',
+          back: 'New Back',
+          extra_fields: { _source_origin: 'csv_import' },
+          tags: ['t1'],
+          images: [],
+        }],
       });
       expect(mocks.invoke).toHaveBeenCalledWith('fsrs_enqueue_cards', {
         ankiCardIds: ['new-1'],

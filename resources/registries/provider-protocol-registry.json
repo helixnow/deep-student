@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-09-10",
-  "purpose": "统一维护供应商协议能力、默认协议与 OpenAI-compatible Responses 支持声明，供前后端共享路由决策。supports_openai_responses=true 仅解锁可选协议，默认路由由 default_protocol 决定。后端已按 effective_api_protocol 选择传输适配器；但同一供应商不同协议若使用不同根路径，仍需用户配置对应 Base URL。",
+  "updated_at": "2026-11-28",
+  "purpose": "统一维护供应商协议能力、默认协议、官方域名门控与缓存/工具兼容元数据，供前后端共享路由决策。supports_openai_responses=true 仅解锁可选协议，默认路由由 default_protocol 决定，且非官方域名默认回落 openai_chat_completions。",
   "providers": [
     {
       "provider_type": "openai",
@@ -11,7 +11,12 @@
       ],
       "default_protocol": "openai_responses",
       "official": true,
-      "supports_openai_responses": true
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "api.openai.com"
+      ],
+      "supports_long_cache_retention": true,
+      "supports_tool_choice_none": true
     },
     {
       "provider_type": "openai_codex",
@@ -21,6 +26,11 @@
       "default_protocol": "openai_responses",
       "official": false,
       "supports_openai_responses": true,
+      "official_hosts": [
+        "chatgpt.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
       "notes": "ChatGPT/Codex subscription OAuth transport. Responses-only; authentication is provided by the native OpenAI Codex OAuth session rather than an API key."
     },
     {
@@ -29,7 +39,12 @@
         "anthropic_messages"
       ],
       "default_protocol": "anthropic_messages",
-      "official": true
+      "official": true,
+      "official_hosts": [
+        "api.anthropic.com"
+      ],
+      "supports_long_cache_retention": true,
+      "supports_tool_choice_none": true
     },
     {
       "provider_type": "google",
@@ -37,7 +52,12 @@
         "google_generate_content"
       ],
       "default_protocol": "google_generate_content",
-      "official": true
+      "official": true,
+      "official_hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true
     },
     {
       "provider_type": "gemini",
@@ -45,7 +65,12 @@
         "google_generate_content"
       ],
       "default_protocol": "google_generate_content",
-      "official": true
+      "official": true,
+      "official_hosts": [
+        "generativelanguage.googleapis.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true
     },
     {
       "provider_type": "deepseek",
@@ -56,7 +81,12 @@
       "default_protocol": "openai_responses",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "官方协议：Chat Completions / Responses / Anthropic。2026-09-12 核验：主推 deepseek-flash（V4.1 Flash），旧名 deepseek-v4-flash / deepseek-v4-flash-vision-exp 路由到它；V4 Pro 的 9 月 14 日下线计划已撤回，继续独立服务。Responses 模型门控由 effective_api_protocol_for_config 与 modelConverters 共同执行，未列名型号回落 Chat Completions。Responses 思考开关必须映射 reasoning.effort=none/low/high/max，不能依赖 thinking 扩展；top_p 在思考模式有效。内置工具（web_search / file_search 等）被忽略，仅 function 与 apply_patch custom 受支持，联网搜索走本地 function 工具；旧 web_search_call 历史 item 仍原样回传。is_official_deepseek_config 要求 host 精确匹配 api.deepseek.com（空 base_url 且 provider=deepseek 时视为内置端点），第三方默认回落 Chat Completions，显式 supports_openai_responses=true 时保留 Responses。官方 Anthropic 端点 api.deepseek.com/anthropic 暂不声明，见顶部 purpose。"
+      "official_hosts": [
+        "api.deepseek.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
+      "notes": "官方协议：Chat Completions / Responses。主推 deepseek-flash（V4.1 Flash）与 deepseek-v4-pro，Responses 模型门控由后端与前端共同执行，未列名型号回落 Chat Completions。仅官方域名 api.deepseek.com 默认使用 Responses，第三方代理默认回落 Chat Completions。"
     },
     {
       "provider_type": "siliconflow",
@@ -66,7 +96,13 @@
       "default_protocol": "openai_chat_completions",
       "official": false,
       "supports_openai_responses": false,
-      "notes": "无 OpenAI Responses 端点（2026-07 调研 09 §2）。Anthropic 端点 /v1/messages 暂不声明，见顶部 purpose 遗留说明。"
+      "official_hosts": [
+        "api.siliconflow.cn",
+        "api.siliconflow.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false,
+      "notes": "仅支持 Chat Completions（无 /responses 端点）。"
     },
     {
       "provider_type": "qwen",
@@ -77,49 +113,87 @@
       "default_protocol": "openai_chat_completions",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "百炼 /compatible-mode/v1/responses 已正式提供（2026-07 调研 05 §2.2），但为模型白名单制且不支持视频/语音输入，故仅解锁可选项、默认保持 chat_completions。"
+      "official_hosts": [
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "dashscope-us.aliyuncs.com",
+        "qianwenaiapi.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
+      "notes": "阿里云百炼 /compatible-mode/v1/responses 已提供，但为模型白名单制且不支持语音/音频机型，默认保持 openai_chat_completions，Responses 作为可选项。"
     },
     {
       "provider_type": "zhipu",
       "allowed_protocols": [
-        "openai_chat_completions"
-      ],
-      "default_protocol": "openai_chat_completions",
-      "official": true,
-      "supports_openai_responses": false,
-      "notes": "无 OpenAI Responses 端点（2026-07 调研 07）。Anthropic 端点 open.bigmodel.cn/api/anthropic 暂不声明，见顶部 purpose 遗留说明。"
-    },
-    {
-      "provider_type": "doubao",
-      "allowed_protocols": [
         "openai_chat_completions",
-        "openai_responses"
-      ],
-      "default_protocol": "openai_chat_completions",
-      "official": true,
-      "supports_openai_responses": true,
-      "notes": "方舟 /api/v3/responses 已正式提供（联网/缓存/MCP 仅此通道，2026-07 调研 06 §1.3），但以 0615 之后模型为限，故仅解锁可选项、默认保持 chat_completions。"
-    },
-    {
-      "provider_type": "minimax",
-      "allowed_protocols": [
-        "openai_chat_completions",
+        "openai_responses",
         "anthropic_messages"
       ],
       "default_protocol": "openai_chat_completions",
       "official": true,
-      "supports_openai_responses": false,
-      "notes": "无 OpenAI Responses 端点（2026-07 调研 08）。anthropic_messages 为既有遗留声明：后端 build_provider_adapter 尚不按 api_protocol 路由到 Anthropic 实现（r5 §1.3），选中后实际仍走 OpenAI 通道。"
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "open.bigmodel.cn",
+        "api.z.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false,
+      "notes": "智谱开放平台默认 openai_chat_completions（/api/paas/v4），已解锁官方 Responses（/api/v1）与 Anthropic（/api/anthropic）。Chat 端不支持 tool_choice=none。"
+    },
+    {
+      "provider_type": "doubao",
+      "allowed_protocols": [
+        "openai_responses",
+        "openai_chat_completions"
+      ],
+      "default_protocol": "openai_responses",
+      "official": true,
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "ark.cn-beijing.volces.com",
+        "ark.cn-shanghai.volces.com",
+        "ark.ap-southeast.bytepluses.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
+      "notes": "火山方舟官方域名对 Seed 1.6+/2.x/evolving/ep-* 默认使用无状态 Responses（store=false），旧机型与非官域回落 Chat Completions。"
+    },
+    {
+      "provider_type": "minimax",
+      "allowed_protocols": [
+        "anthropic_messages",
+        "openai_chat_completions",
+        "openai_responses"
+      ],
+      "default_protocol": "anthropic_messages",
+      "official": true,
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "api.minimaxi.com",
+        "api.minimax.io"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false,
+      "notes": "MiniMax 官方域名默认使用 Anthropic Messages（/anthropic），同时解锁 Chat Completions 与 Responses（/v1）；非官域代理默认回落 Chat Completions。"
     },
     {
       "provider_type": "moonshot",
       "allowed_protocols": [
-        "openai_chat_completions"
+        "openai_chat_completions",
+        "openai_responses",
+        "anthropic_messages"
       ],
       "default_protocol": "openai_chat_completions",
       "official": true,
-      "supports_openai_responses": false,
-      "notes": "无 OpenAI Responses 端点（2026-07 调研 07）。Anthropic 端点 api.moonshot.{ai,cn}/anthropic 暂不声明，见顶部 purpose 遗留说明。"
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "api.moonshot.cn",
+        "api.moonshot.ai"
+      ],
+      "supports_long_cache_retention": true,
+      "supports_tool_choice_none": true,
+      "notes": "Moonshot Kimi 默认 openai_chat_completions（/v1），已解锁 Responses（/v1）与 Anthropic（/anthropic）。"
     },
     {
       "provider_type": "nvidia",
@@ -129,17 +203,32 @@
       "default_protocol": "openai_chat_completions",
       "official": true,
       "supports_openai_responses": false,
-      "notes": "NIM 托管端点无 Responses、无 Anthropic（2026-07 调研 09 §10）。"
+      "official_hosts": [
+        "integrate.api.nvidia.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false,
+      "notes": "NVIDIA NIM 托管端点仅支持 Chat Completions（无 /responses 端点）。"
     },
     {
       "provider_type": "mimo",
       "allowed_protocols": [
-        "openai_chat_completions"
+        "openai_chat_completions",
+        "openai_responses",
+        "anthropic_messages"
       ],
       "default_protocol": "openai_chat_completions",
       "official": true,
-      "supports_openai_responses": false,
-      "notes": "无 OpenAI Responses 端点（2026-07 调研 08 §5）。Anthropic 端点 api.xiaomimimo.com/anthropic 暂不声明，见顶部 purpose 遗留说明。"
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "api.xiaomimimo.com",
+        "token-plan-cn.xiaomimimo.com",
+        "token-plan-sgp.xiaomimimo.com",
+        "token-plan-ams.xiaomimimo.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false,
+      "notes": "小米 MiMo 默认 openai_chat_completions（/v1），已解锁 Responses（/v1）与 Anthropic（/anthropic）。不支持 tool_choice=none。"
     },
     {
       "provider_type": "grok",
@@ -150,7 +239,13 @@
       "default_protocol": "openai_responses",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "xAI 主推 Responses，Chat Completions 已标 legacy；后端先应用 Grok 参数适配，再由 Responses transport 转换请求。Anthropic 端点已弃用。"
+      "official_hosts": [
+        "api.x.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "cache_affinity_header": "x-grok-conv-id",
+      "supports_tool_choice_none": true,
+      "notes": "xAI 主推 Responses，Chat Completions 仍可选；携带 x-grok-conv-id 保持会话缓存路由亲和。"
     },
     {
       "provider_type": "xai",
@@ -161,6 +256,12 @@
       "default_protocol": "openai_responses",
       "official": true,
       "supports_openai_responses": true,
+      "official_hosts": [
+        "api.x.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "cache_affinity_header": "x-grok-conv-id",
+      "supports_tool_choice_none": true,
       "notes": "grok 的别名条目，默认与 grok 一致使用 Responses。"
     },
     {
@@ -172,7 +273,12 @@
       "default_protocol": "openai_chat_completions",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "百度千帆 v2：qianfan.baidubce.com/v2/responses 已上线（2026-07 调研 06 §2.2），默认保持 chat_completions、Responses 作为可选项。无 Anthropic 端点。"
+      "official_hosts": [
+        "qianfan.baidubce.com"
+      ],
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
+      "notes": "百度千帆 v2：qianfan.baidubce.com/v2/responses 已上线，默认保持 chat_completions、Responses 作为可选项。"
     },
     {
       "provider_type": "mistral",
@@ -183,18 +289,31 @@
       "default_protocol": "openai_responses",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "官方 /v1/responses 默认使用无状态 Responses 协议，Chat Completions 仍可选。"
+      "official_hosts": [
+        "api.mistral.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "cache_affinity_header": "x-affinity",
+      "supports_tool_choice_none": true,
+      "notes": "官方 /v1/responses 默认使用无状态 Responses 协议，Chat Completions 仍可选；携带 x-affinity 保持缓存亲和。"
     },
     {
       "provider_type": "openrouter",
       "allowed_protocols": [
         "openai_chat_completions",
-        "openai_responses"
+        "openai_responses",
+        "anthropic_messages"
       ],
       "default_protocol": "openai_chat_completions",
       "official": false,
-      "supports_openai_responses": false,
-      "notes": "/api/v1/responses 已上线但为 Beta 且无状态实现（不支持 previous_response_id，2026-07 调研 09 要点 1），保持 supports=false、仅保留可选项，2026-07-08 复核。Anthropic 端点 /api/v1/messages 暂不声明，见顶部 purpose 遗留说明。"
+      "supports_openai_responses": true,
+      "official_hosts": [
+        "openrouter.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "cache_affinity_header": "x-session-id",
+      "supports_tool_choice_none": true,
+      "notes": "默认 openai_chat_completions，已解锁无状态 Responses 与 Anthropic Messages（/api/v1/messages），全协议携带 x-session-id。"
     },
     {
       "provider_type": "ollama",
@@ -204,8 +323,10 @@
       ],
       "default_protocol": "openai_chat_completions",
       "official": false,
-      "supports_openai_responses": false,
-      "notes": "v0.13.3+ 支持 /v1/responses 但为无状态实现（不支持 previous_response_id，2026-07 调研 10 要点 1），保持 supports=false、仅保留可选项，2026-07-08 复核。"
+      "supports_openai_responses": true,
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": true,
+      "notes": "默认 openai_chat_completions，已解锁无状态 /v1/responses 作为可选项。"
     },
     {
       "provider_type": "opencode_go",
@@ -218,27 +339,41 @@
       "default_protocol": "openai_chat_completions",
       "official": true,
       "supports_openai_responses": true,
-      "notes": "OpenCode Go 订阅网关（2026-10-31 核对 opencode.ai/docs/go）。每个模型按官方端点表使用原生协议：openai/v1（chat/completions 与 responses）、anthropic/v1/messages、google/v1beta；内置模型显式声明 api_protocol，后端 merge_vendor_profile 按生效协议改写 Base URL（opencode_go::base_url_for_protocol）。仅允许 Agent 对话使用，请求携带 DeepStudent User-Agent 与 x-opencode-session。"
+      "official_hosts": [
+        "opencode.ai"
+      ],
+      "supports_long_cache_retention": false,
+      "cache_affinity_header": "x-opencode-session",
+      "supports_tool_choice_none": true,
+      "notes": "OpenCode Go 订阅网关。每个模型按官方端点表使用原生协议：openai/v1（chat/completions 与 responses）、anthropic/v1/messages、google/v1beta；请求携带 DeepStudent User-Agent 与 x-opencode-session。"
     },
     {
       "provider_type": "custom",
       "allowed_protocols": [
         "openai_chat_completions",
-        "openai_responses"
+        "openai_responses",
+        "anthropic_messages",
+        "google_generate_content"
       ],
       "default_protocol": "openai_chat_completions",
       "official": false,
-      "supports_openai_responses": false
+      "supports_openai_responses": false,
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false
     },
     {
       "provider_type": "general",
       "allowed_protocols": [
         "openai_chat_completions",
-        "openai_responses"
+        "openai_responses",
+        "anthropic_messages",
+        "google_generate_content"
       ],
       "default_protocol": "openai_chat_completions",
       "official": false,
-      "supports_openai_responses": false
+      "supports_openai_responses": false,
+      "supports_long_cache_retention": false,
+      "supports_tool_choice_none": false
     }
   ]
 }

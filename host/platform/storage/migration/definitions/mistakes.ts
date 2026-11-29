@@ -307,6 +307,32 @@ export const V20260720_FSRS_MASTERY_OUTBOX: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261129_FSRS7_LOG_MEMORY: MigrationDefSpec = {
+  refineryVersion: 20261129,
+  name: 'fsrs7_log_memory',
+  file: 'mistakes/V20261129__fsrs7_log_memory.sql',
+  expectedTables: ['fsrs7_log_memory'],
+  expectedColumns: [
+    ['fsrs7_log_memory', 'log_id'],
+    ['fsrs7_log_memory', 'stability_fast'],
+  ],
+  idempotent: true,
+};
+
+export const V20261130_SYNC_CONFLICTS: MigrationDefSpec = {
+  refineryVersion: 20261130,
+  name: 'sync_conflicts',
+  file: 'mistakes/V20261130__sync_conflicts.sql',
+  expectedTables: ['__sync_conflicts'],
+  expectedColumns: [['__sync_conflicts', 'data_hash']],
+  expectedIndexes: [
+    'idx__sync_conflicts_unresolved',
+    'idx__sync_conflicts_record',
+    'idx__sync_conflicts_dedup',
+  ],
+  idempotent: true,
+};
+
 /** Rust `MISTAKES_MIGRATIONS` 的迁移列表（Rust 中内联在 MigrationSet 里）。 */
 export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20260130_INIT,
@@ -332,4 +358,6 @@ export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20260724_ANKI_DEDUP_INDEX_EXCLUDE_DELETED,
   V20260824_NORMALIZE_ANKI_CARD_OPTIONAL_JSON,
   V20261005_FSRS_LEARNING_STEP,
+  V20261129_FSRS7_LOG_MEMORY,
+  V20261130_SYNC_CONFLICTS,
 ];

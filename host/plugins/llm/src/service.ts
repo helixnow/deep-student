@@ -75,7 +75,7 @@ export function createLlmService(store: LlmConfigStore, control: LlmControl): Ll
       const assignments = await store.getModelAssignments();
       const modelId = assignments.translation_model_config_id ?? assignments.model2_config_id;
       if (modelId === null) {
-        throw new CommandError(AppError.configuration('未配置翻译模型或model2'));
+        throw new CommandError(AppError.configuration('尚未配置翻译模型，请先在设置中添加可用模型'));
       }
       if (assignments.translation_model_config_id === null) logWarn('未配置翻译专用模型，回退到model2');
       const configs = await getApiConfigs();
