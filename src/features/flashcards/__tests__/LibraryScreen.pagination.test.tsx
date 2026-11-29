@@ -108,6 +108,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const jumpInput = screen.getByTestId('library-page-jump-input') as HTMLInputElement;
@@ -156,6 +159,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
     expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, page_size: 20 }),
@@ -168,6 +174,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const firstBtn = screen.getByTestId('library-page-first-btn');
@@ -200,6 +209,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     fireEvent.click(firstBtn);
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
     expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, page_size: 20 }),
@@ -216,6 +228,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const pageSizeSelect = screen.getByTestId('library-page-size-select') as HTMLSelectElement;
@@ -268,6 +283,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     vi.useFakeTimers();
