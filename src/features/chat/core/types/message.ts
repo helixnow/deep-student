@@ -348,6 +348,12 @@ export interface MessageMeta {
 
   /** 用户主动点击停止中断了本轮流式生成（用于渲染「已手动停止」徽章） */
   stoppedByUser?: boolean;
+
+  /**
+   * 续写消息继承自原停止消息的来源束（UnifiedSourceBundle），
+   * 确保降级创建新助手消息时正文中的 `[1]` / `[知识库-1]` 依然可点击与悬停溯源。
+   */
+  inheritedSourceBundle?: unknown;
 }
 
 /**

@@ -351,12 +351,16 @@ function fixSchemaForGemini(value: JsonValue): void {
 function convertOpenAiToGemini(request: OpenAiRequest, logger?: PluginLogger): GeminiRequestDraft {
   const contents: GeminiContent[] = [];
   let systemInstruction: GeminiContent | undefined;
+  let toolCallNames: Map<string, string> | undefined;
 
   for (const message of request.messages) {
-    if (message.role === 'system') {
+    if (message.role === 'system' || message.role === 'developer') {
       if (message.content) {
         const text = extractTextFromContent(message.content);
-        if (text !== '') systemInstruction = { role: 'user', parts: [textPart(text)] };
+        if (text !== '') {
+          if (systemInstruction === undefined) systemInstruction = { role: 'user', parts: [textPart(text)] };
+          else systemInstruction.parts.push(textPart(text));
+        }
       }
     } else if (message.role === 'user') {
       if (message.content) {
@@ -370,27 +374,35 @@ function convertOpenAiToGemini(request: OpenAiRequest, logger?: PluginLogger): G
         if (text !== '') parts.push(textPart(text));
       }
       const toolCalls = message.toolCalls ?? [];
-      for (let index = 0; index < toolCalls.length; index += 1) {
-        const toolCall = toolCalls[index]!;
+      let signatureAttached = false;
+      for (const toolCall of toolCalls) {
         if (toolCall.type !== 'function') continue;
         const args = parseJson(toolCall.function.arguments) ?? {};
         const nativeId = nativeToolCallId(toolCall.id);
         const functionCall: JsonObject = { name: toolCall.function.name, args };
         if (nativeId !== undefined) functionCall.id = nativeId;
         const part: JsonObject = { functionCall };
-        // Gemini 3 requires the signature on the first functionCall part only.
-        if (index === 0 && message.thoughtSignature !== undefined) part.thoughtSignature = message.thoughtSignature;
+        // Gemini 3 requires a non-empty signature on the first emitted functionCall part only.
+        if (!signatureAttached && message.thoughtSignature !== undefined && message.thoughtSignature !== '') {
+          part.thoughtSignature = message.thoughtSignature;
+          signatureAttached = true;
+        }
         parts.push(part);
       }
       if (parts.length) contents.push({ role: 'model', parts });
     } else if (message.role === 'function' || message.role === 'tool') {
       let resolvedName = message.name;
       if (resolvedName === undefined && message.toolCallId !== undefined) {
-        for (const previous of request.messages) {
-          if (previous.role !== 'assistant') continue;
-          const match = (previous.toolCalls ?? []).find(toolCall => toolCall.id === message.toolCallId);
-          if (match) { resolvedName = match.function.name; break; }
+        if (toolCallNames === undefined) {
+          toolCallNames = new Map();
+          for (const previous of request.messages) {
+            if (previous.role !== 'assistant') continue;
+            for (const toolCall of previous.toolCalls ?? []) {
+              if (!toolCallNames.has(toolCall.id)) toolCallNames.set(toolCall.id, toolCall.function.name);
+            }
+          }
         }
+        resolvedName = toolCallNames.get(message.toolCallId);
       }
       if (resolvedName !== undefined && message.content) {
         const responseText = extractTextFromContent(message.content);
@@ -424,16 +436,21 @@ function convertOpenAiToGemini(request: OpenAiRequest, logger?: PluginLogger): G
     contents.push(...merged);
   }
 
-  // Gemini 3 rejects functionCall parts without a real thoughtSignature.
+  // Gemini 3 requires a non-empty thoughtSignature on the first functionCall part of a model turn.
+  // Downgrade all functionCall parts in a model turn when its first functionCall lacks a non-empty signature.
   for (let index = 0; index < contents.length; index += 1) {
     const content = contents[index]!;
-    const hasUnprotected = content.role === 'model'
-      && content.parts.some(part => object(part.functionCall) !== undefined && part.thoughtSignature === undefined);
+    const firstFunctionCall = content.role === 'model'
+      ? content.parts.find(part => object(part.functionCall) !== undefined)
+      : undefined;
+    const hasUnprotected = firstFunctionCall !== undefined
+      && (typeof firstFunctionCall.thoughtSignature !== 'string' || firstFunctionCall.thoughtSignature === '');
     if (!hasUnprotected) continue;
     for (const part of content.parts) {
       const functionCall = object(part.functionCall);
-      if (!functionCall || part.thoughtSignature !== undefined) continue;
+      if (!functionCall) continue;
       delete part.functionCall;
+      delete part.thoughtSignature;
       part.text = `[Tool call: ${String(functionCall.name)}(${compactJson(functionCall.args)})]`;
     }
     const next = contents[index + 1];
@@ -517,6 +534,39 @@ function ensureGenerationConfig(draft: GeminiRequestDraft, request: OpenAiReques
   return draft.generationConfig;
 }
 
+const GEMINI_3_OR_NEWER_RE = /gemini-(?:[3-9]|[1-9]\d+)(?:[.-]|$)/;
+const GEMINI_4_OR_NEWER_RE = /gemini-(?:[4-9]|[1-9]\d+)(?:[.-]|$)/;
+const GEMINI_3_FAMILY_RE = /gemini-3(?:[.-]|$)/;
+const GEMINI_31_OR_NEWER_RE = /gemini-3\.[1-9]\d*(?:[.-]|$)/;
+const GEMINI_37_PLUS_FLASH_RE = /gemini-3\.(?:[7-9]|[1-9]\d+)(?:[.-]|$)/;
+
+function isGemini3OrNewerLower(lower: string): boolean {
+  return GEMINI_3_OR_NEWER_RE.test(lower);
+}
+
+function supportsMinimalThinkingLevelLower(lower: string): boolean {
+  if (GEMINI_4_OR_NEWER_RE.test(lower)) return false;
+  if (GEMINI_37_PLUS_FLASH_RE.test(lower)) return false;
+  return GEMINI_3_FAMILY_RE.test(lower) && lower.includes('flash');
+}
+
+function supportsXhighThinkingLevelLower(lower: string): boolean {
+  return GEMINI_4_OR_NEWER_RE.test(lower)
+    && (lower.includes('neon') || lower.includes('hydrogen'));
+}
+
+export function isGemini3OrNewer(model: string): boolean {
+  return isGemini3OrNewerLower(model.toLowerCase());
+}
+
+export function supportsMinimalThinkingLevel(model: string): boolean {
+  return supportsMinimalThinkingLevelLower(model.toLowerCase());
+}
+
+export function supportsXhighThinkingLevel(model: string): boolean {
+  return supportsXhighThinkingLevelLower(model.toLowerCase());
+}
+
 /** adapters/gemini-openai-converter.rs:424 `build_gemini_request`. */
 export function buildGeminiRequest(baseUrl: string, apiKey: string, model: string, openaiBody: JsonValue): ProviderRequest {
   return buildGeminiRequestWithVersion(baseUrl, apiKey, model, openaiBody, undefined);
@@ -531,8 +581,9 @@ export function buildGeminiRequestWithVersion(
   apiVersion?: string,
   logger?: PluginLogger,
 ): ProviderRequest {
-  const normalizedBody = structuredClone(openaiBody);
-  const bodyMap = object(normalizedBody);
+  const rawBodyMap = object(openaiBody);
+  const bodyMap = rawBodyMap ? { ...rawBodyMap } : undefined;
+  const normalizedBody: JsonValue = bodyMap ?? openaiBody;
   let reasoningEffort: string | undefined;
   let googleThinkingConfig: JsonValue | null | undefined;
   let injectedTopK: number | undefined;
@@ -540,12 +591,12 @@ export function buildGeminiRequestWithVersion(
   if (bodyMap) {
     if (Object.hasOwn(bodyMap, 'max_total_tokens')) {
       const value = bodyMap.max_total_tokens;
-      if (!Object.hasOwn(bodyMap, 'max_tokens')) bodyMap.max_tokens = value === undefined ? null : structuredClone(value);
+      if (!Object.hasOwn(bodyMap, 'max_tokens')) bodyMap.max_tokens = value === undefined ? null : value;
       delete bodyMap.max_total_tokens;
     }
     if (Object.hasOwn(bodyMap, 'max_completion_tokens')) {
       const value = bodyMap.max_completion_tokens;
-      if (!Object.hasOwn(bodyMap, 'max_tokens')) bodyMap.max_tokens = value === undefined ? null : structuredClone(value);
+      if (!Object.hasOwn(bodyMap, 'max_tokens')) bodyMap.max_tokens = value === undefined ? null : value;
       delete bodyMap.max_completion_tokens;
     }
     if (Object.hasOwn(bodyMap, 'reasoning_effort')) reasoningEffort = string(bodyMap.reasoning_effort);
@@ -553,12 +604,12 @@ export function buildGeminiRequestWithVersion(
 
     if (Object.hasOwn(bodyMap, 'google_thinking_config')) {
       const value = bodyMap.google_thinking_config;
-      googleThinkingConfig = value === undefined ? null : structuredClone(value);
+      googleThinkingConfig = value === undefined ? null : value;
     }
     delete bodyMap.google_thinking_config;
     if (googleThinkingConfig === undefined && Object.hasOwn(bodyMap, 'thinkingConfig')) {
       const value = bodyMap.thinkingConfig;
-      googleThinkingConfig = value === undefined ? null : structuredClone(value);
+      googleThinkingConfig = value === undefined ? null : value;
     }
     delete bodyMap.thinkingConfig;
     delete bodyMap.gemini_api_version;
@@ -574,8 +625,13 @@ export function buildGeminiRequestWithVersion(
   if (injectedTopK !== undefined) ensureGenerationConfig(gemini, request).topK = injectedTopK;
 
   const lowerModel = model.toLowerCase();
-  const isGemini3 = lowerModel.includes('gemini-3');
-  const isGemini3Flash = isGemini3 && lowerModel.includes('flash');
+  const useThinkingLevel = isGemini3OrNewerLower(lowerModel);
+  const isGemini4OrNewer = GEMINI_4_OR_NEWER_RE.test(lowerModel);
+  const isGemini3Flash = GEMINI_3_FAMILY_RE.test(lowerModel) && lowerModel.includes('flash');
+  const isGemini31OrNewer = GEMINI_31_OR_NEWER_RE.test(lowerModel);
+  const allowMinimal = supportsMinimalThinkingLevelLower(lowerModel);
+  const allowMedium = isGemini3Flash || isGemini31OrNewer || isGemini4OrNewer;
+  const allowXhigh = supportsXhighThinkingLevelLower(lowerModel);
 
   let thinkingBudget: number | undefined;
   let thinkingLevel: string | undefined;
@@ -596,31 +652,48 @@ export function buildGeminiRequestWithVersion(
 
   if (reasoningEffort !== undefined) {
     const effort = asciiLower(reasoningEffort);
-    if (isGemini3) {
+    if (useThinkingLevel) {
       let level: string;
-      if ((effort === 'minimal' || effort === 'none' || effort === 'unset') && isGemini3Flash) level = 'minimal';
-      else if (effort === 'low') level = 'low';
-      else if (effort === 'medium') level = isGemini3Flash ? 'medium' : 'high';
-      else if (effort === 'high') level = 'high';
-      else level = 'low';
+      if (effort === 'minimal' || effort === 'none' || effort === 'unset') {
+        level = allowMinimal ? 'minimal' : 'low';
+      } else if (effort === 'low') {
+        level = 'low';
+      } else if (effort === 'medium') {
+        level = allowMedium ? 'medium' : 'high';
+      } else if (effort === 'high') {
+        level = 'high';
+      } else if (effort === 'xhigh' || effort === 'max') {
+        level = allowXhigh ? 'xhigh' : 'high';
+      } else {
+        level = 'low';
+      }
       thinkingLevel = level;
     } else {
       const budget = effort === 'minimal' ? 256
         : effort === 'low' ? 1024
           : effort === 'medium' ? 8192
-            : effort === 'high' ? 24576
+            : effort === 'high' || effort === 'xhigh' || effort === 'max' ? 24576
               : effort === 'none' || effort === 'unset' ? 0
                 : undefined;
       if (thinkingBudget === undefined && budget !== undefined) thinkingBudget = clamp(budget, -1, 2147483647);
     }
   }
 
+  if (useThinkingLevel && thinkingLevel !== undefined) {
+    const lowerLevel = asciiLower(thinkingLevel);
+    if (lowerLevel === 'minimal' && !allowMinimal) thinkingLevel = 'low';
+    else if (lowerLevel === 'medium' && !allowMedium) thinkingLevel = 'high';
+    else if (lowerLevel === 'xhigh' && !allowXhigh) thinkingLevel = 'high';
+  }
+
   if (thinkingBudget !== undefined || thinkingLevel !== undefined || includeThoughts !== undefined) {
     const thinkingConfig: JsonObject = {};
-    if (!isGemini3 && thinkingBudget !== undefined) thinkingConfig.thinkingBudget = thinkingBudget;
-    if (isGemini3 && thinkingLevel !== undefined) thinkingConfig.thinkingLevel = thinkingLevel;
+    if (!useThinkingLevel && thinkingBudget !== undefined) thinkingConfig.thinkingBudget = thinkingBudget;
+    if (useThinkingLevel && thinkingLevel !== undefined) thinkingConfig.thinkingLevel = thinkingLevel;
     if (includeThoughts !== undefined) thinkingConfig.includeThoughts = includeThoughts;
-    ensureGenerationConfig(gemini, request).thinkingConfig = thinkingConfig;
+    if (Object.keys(thinkingConfig).length > 0) {
+      ensureGenerationConfig(gemini, request).thinkingConfig = thinkingConfig;
+    }
   }
 
   const isStream = request.stream ?? false;
@@ -630,7 +703,7 @@ export function buildGeminiRequestWithVersion(
   let resolvedVersion = apiVersion;
   const thinkingConfigPresent = gemini.generationConfig !== undefined
     && object(gemini.generationConfig.thinkingConfig) !== undefined;
-  const requireV1beta = thinkingConfigPresent || systemInstructionPresent || isGemini3;
+  const requireV1beta = thinkingConfigPresent || systemInstructionPresent || useThinkingLevel;
 
   if (requireV1beta) {
     if (resolvedVersion === undefined) resolvedVersion = 'v1beta';

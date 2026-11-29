@@ -55,4 +55,60 @@ describe('adapters/doubao.rs', () => {
     expect(adapter.applyReasoningConfig(body, makeConfig({ model: 'doubao-1.5-pro-32k' }), null)).toBe(false);
     expect(body.thinking).toBeUndefined();
   });
+
+  it('test_seed_2x_responses_maps_7_levels_to_reasoning_effort', () => {
+    const cases: Array<[string | null, boolean, string]> = [
+      ['minimal', true, 'minimal'],
+      ['low', true, 'low'],
+      ['medium', true, 'medium'],
+      ['high', true, 'high'],
+      ['xhigh', true, 'xhigh'],
+      ['max', true, 'max'],
+      ['none', true, 'minimal'],
+      ['high', false, 'minimal'],
+      [null, true, 'high'],
+    ];
+    for (const [effort, enabled, expected] of cases) {
+      const body: Body = { thinking: { type: 'enabled' }, reasoning_effort: 'old' };
+      adapter.applyReasoningConfig(body, makeConfig({
+        providerType: 'doubao',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+        apiProtocol: 'openai_responses',
+        supportsOpenaiResponses: true,
+        supportsReasoning: true,
+        thinkingEnabled: enabled,
+        reasoningEffort: effort,
+        model: 'doubao-seed-2-1-pro-260628',
+      }), null);
+      expect(body.reasoning, `effort=${effort} enabled=${enabled}`).toEqual({ effort: expected });
+      expect(body.thinking).toBeUndefined();
+      expect(body.reasoning_effort).toBeUndefined();
+    }
+  });
+
+  it('test_seed_2x_chat_completions_shapes_thinking_and_reasoning_effort', () => {
+    const body: Body = {};
+    adapter.applyReasoningConfig(body, makeConfig({
+      providerType: 'doubao',
+      apiProtocol: 'openai_chat_completions',
+      supportsReasoning: true,
+      thinkingEnabled: true,
+      reasoningEffort: 'xhigh',
+      model: 'doubao-seed-2-0-pro-260215',
+    }), null);
+    expect(body.thinking).toEqual({ type: 'enabled' });
+    expect(body.reasoning_effort).toBe('xhigh');
+    expect(body.reasoning).toBeUndefined();
+
+    const offBody: Body = { reasoning_effort: 'high' };
+    adapter.applyReasoningConfig(offBody, makeConfig({
+      providerType: 'doubao',
+      apiProtocol: 'openai_chat_completions',
+      supportsReasoning: true,
+      thinkingEnabled: false,
+      model: 'doubao-seed-evolving',
+    }), null);
+    expect(offBody.thinking).toEqual({ type: 'disabled' });
+    expect(offBody.reasoning_effort).toBeUndefined();
+  });
 });

@@ -19,6 +19,10 @@ function createHost(): TauriAdapterHost {
       completeStream: vi.fn(),
     },
     storeApi: {
+      getState: vi.fn(() => ({
+        messageMap: new Map(),
+        blocks: new Map(),
+      })),
       setState: vi.fn(),
     },
     getErrorStoreApi: vi.fn(() => ({ setState: vi.fn() })),

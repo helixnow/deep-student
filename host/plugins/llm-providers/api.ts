@@ -40,12 +40,22 @@ export interface ProviderAdapter {
 }
 
 export type ProviderKind = 'openai' | 'openai_responses' | 'anthropic' | 'gemini';
-export { OpenAIAdapter, openaiEndpointUrl, normalizeOllamaRootBaseUrl, normalizeOpenaiNonstreamResponse } from './src/providers/openai-chat.ts';
-export { OpenAIResponsesAdapter } from './src/providers/openai-responses.ts';
+export type { CacheRetention } from './src/providers/provider-utils.ts';
+export { clampPromptCacheKey, isQwenCacheWhitelistedModel, safeParseUrl } from './src/providers/provider-utils.ts';
+export {
+  OpenAIAdapter, endpointSupportsStreamIncludeUsage, openaiEndpointUrl,
+  normalizeOllamaRootBaseUrl, normalizeOpenaiNonstreamResponse, sanitizeOpenaiRequestBody,
+  type SanitizeOpenaiRequestOptions,
+} from './src/providers/openai-chat.ts';
+export {
+  OpenAIResponsesAdapter, detectResponsesDialect, normalizeResponsesNonstreamToOpenai,
+  type ResponsesDialect,
+} from './src/providers/openai-responses.ts';
 export { GeminiAdapter } from './src/providers/gemini.ts';
 export {
   AdapterError, buildGeminiRequest, buildGeminiRequestWithVersion, convertGeminiNonstreamResponseToOpenai,
-  isSyntheticToolCallId, parseGeminiStreamLine,
+  isGemini3OrNewer, isSyntheticToolCallId, parseGeminiStreamLine,
+  supportsMinimalThinkingLevel, supportsXhighThinkingLevel,
 } from './src/adapters/gemini-openai-converter.ts';
 export type { GeminiPendingToolCall } from './src/adapters/gemini-openai-converter.ts';
 export {

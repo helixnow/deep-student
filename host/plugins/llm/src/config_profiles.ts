@@ -212,9 +212,15 @@ export class ModelProfileStore {
         try { await this.write(profiles); }
         catch (error) { logWarn(`[VendorModel] 迁移保存失败（不影响本次读取）: ${messageOf(error)}`); }
       }
-      try { this.settings.save(SNAPSHOT, '[]'); } catch { // boundary-allow empty-catch: Rust let _ = save_setting ignores this result
+      try {
+        this.settings.save(SNAPSHOT, '[]');
+      } catch (error) {
+        logWarn(`[VendorModel] 初始化内置模型快照占位失败: ${messageOf(error)}`);
       }
-      try { this.settings.save(CAPS, 'done'); } catch { // boundary-allow empty-catch: Rust independently attempts the migration marker write
+      try {
+        this.settings.save(CAPS, 'done');
+      } catch (error) {
+        logWarn(`[VendorModel] 写入能力迁移完成标记失败: ${messageOf(error)}`);
       }
       logInfo('[VendorModel] 能力字段迁移完成');
     }

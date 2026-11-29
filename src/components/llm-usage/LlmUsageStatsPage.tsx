@@ -36,6 +36,8 @@ import {
   TableRow,
 } from '../ui/shad/Table';
 import { LlmUsageApi, UsageSummary, UsageTrendPoint, ModelSummary, CallerTypeSummary, UsageRecord } from '../../api/llmUsageApi';
+import { formatLocalDateYmd } from '@/hooks/useLearningHeatmap';
+import { getErrorMessage } from '@/utils/errorUtils';
 
 const DESIGN = {
   colors: {
@@ -116,14 +118,14 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
       }
       setError(null);
 
-      const today = new Date().toISOString().split('T')[0];
-      const startDate = new Date();
-      startDate.setDate(startDate.getDate() - parseInt(timeRange));
-      const start = startDate.toISOString().split('T')[0];
+      const now = new Date();
+      const today = formatLocalDateYmd(now);
+      const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - parseInt(timeRange, 10));
+      const start = formatLocalDateYmd(startDate);
 
       const [summaryData, trendsData, modelData, callerData, recentData] = await Promise.all([
         LlmUsageApi.getSummary(start, today),
-        LlmUsageApi.getTrends(parseInt(timeRange), 'day'),
+        LlmUsageApi.getTrends(parseInt(timeRange, 10), 'day'),
         LlmUsageApi.getByModel(start, today),
         LlmUsageApi.getByCaller(start, today),
         LlmUsageApi.getRecent(20),
@@ -135,8 +137,8 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
       setByCaller(callerData);
       setRecentCalls(recentData);
     } catch (err) {
-      console.error('[LlmUsageStats] Load error:', err);
-      const errorMsg = err instanceof Error ? err.message : (typeof err === 'string' ? err : JSON.stringify(err));
+      const errorMsg = getErrorMessage(err);
+      console.error('[LlmUsageStats] Load error:', errorMsg);
       setError(errorMsg || t('error.loadFailed'));
     } finally {
       setLoading(false);

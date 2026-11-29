@@ -155,6 +155,29 @@ export async function saveCardsToLibrary(
   }
 
   try {
+    const rawOptions = context?.options;
+    const normalizedOptions = rawOptions
+      ? {
+          ...rawOptions,
+          deck_name:
+            typeof rawOptions.deck_name === 'string' && rawOptions.deck_name.trim()
+              ? rawOptions.deck_name.trim()
+              : 'Default',
+          note_type:
+            typeof rawOptions.note_type === 'string' && rawOptions.note_type.trim()
+              ? rawOptions.note_type.trim()
+              : 'Basic',
+          enable_images:
+            typeof rawOptions.enable_images === 'boolean' ? rawOptions.enable_images : false,
+          max_cards_per_mistake:
+            typeof rawOptions.max_cards_per_mistake === 'number'
+            && Number.isInteger(rawOptions.max_cards_per_mistake)
+            && rawOptions.max_cards_per_mistake > 0
+              ? rawOptions.max_cards_per_mistake
+              : 3,
+        }
+      : undefined;
+
     const result = await ankiApiAdapter.saveAnkiCards({
       cards: savableCards,
       documentId: context?.documentId ?? null,
@@ -162,7 +185,7 @@ export async function saveCardsToLibrary(
       messageStableId: context?.messageStableId ?? null,
       blockId: context?.blockId ?? null,
       templateId: context?.templateId ?? null,
-      options: context?.options,
+      options: normalizedOptions,
     });
 
     const savedIds = result.savedIds ?? [];

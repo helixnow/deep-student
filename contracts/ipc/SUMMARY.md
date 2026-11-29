@@ -4,7 +4,7 @@
 
 源文件：`contracts/ipc/*.json`。生成与校验不读取实现源码，不依赖 Rust 工具链。
 
-命令 1081；事件 128（按所属契约计）；类型定义 1002。
+命令 1082；事件 128（按所属契约计）；类型定义 1005。
 
 | 契约 | 命令 | 事件 | 类型 |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@
 | F3-storage | 33 | 0 | 15 |
 | F4-security | 44 | 1 | 26 |
 | L01-llm-providers | 5 | 0 | 8 |
-| L02-llm-manager | 30 | 24 | 38 |
+| L02-llm-manager | 31 | 24 | 41 |
 | L04-chat-session | 107 | 6 | 101 |
 | L05-agent-workspace | 12 | 9 | 18 |
 | L06-agent-orchestration | 18 | 8 | 18 |

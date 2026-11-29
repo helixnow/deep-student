@@ -71,6 +71,41 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     expect(selected.has(imageSlotKey(2, 0))).toBe(false);
   });
 
+  it('history_image_budget_uses_hysteresis_batch_eviction_for_prefix_stability', () => {
+    const runWithHistoryCount = (historyCount: number) => {
+      const candidates: ImageBudgetCandidate[] = [];
+      for (let i = 0; i < historyCount; i += 1) {
+        candidates.push(candidate(i, 0, i, false, false));
+      }
+      candidates.push(candidate(historyCount, 0, historyCount, true, false));
+      return selectImagesWithBudget(candidates, 8, 4);
+    };
+
+    // H=5 and H=6 stay below/at high-water (6): zero history evictions (prefix intact!).
+    const sel5 = runWithHistoryCount(5);
+    for (let i = 0; i < 5; i += 1) expect(sel5.has(imageSlotKey(i, 0))).toBe(true);
+    const sel6 = runWithHistoryCount(6);
+    for (let i = 0; i < 6; i += 1) expect(sel6.has(imageSlotKey(i, 0))).toBe(true);
+
+    // H=7 crosses high-water (6): batch-evicts oldest 3 (0, 1, 2) down to 4 (3, 4, 5, 6).
+    const sel7 = runWithHistoryCount(7);
+    expect([0, 1, 2].every(i => !sel7.has(imageSlotKey(i, 0)))).toBe(true);
+    expect([3, 4, 5, 6].every(i => sel7.has(imageSlotKey(i, 0)))).toBe(true);
+
+    // H=8 and H=9 keep the exact same evicted set (0, 1, 2) so prefix [3..7] never mutates!
+    const sel8 = runWithHistoryCount(8);
+    expect([0, 1, 2].every(i => !sel8.has(imageSlotKey(i, 0)))).toBe(true);
+    expect([3, 4, 5, 6, 7].every(i => sel8.has(imageSlotKey(i, 0)))).toBe(true);
+    const sel9 = runWithHistoryCount(9);
+    expect([0, 1, 2].every(i => !sel9.has(imageSlotKey(i, 0)))).toBe(true);
+    expect([3, 4, 5, 6, 7, 8].every(i => sel9.has(imageSlotKey(i, 0)))).toBe(true);
+
+    // H=10 triggers next batch eviction: evicts oldest 6 (0..5), keeps latest 4 (6..9).
+    const sel10 = runWithHistoryCount(10);
+    expect([0, 1, 2, 3, 4, 5].every(i => !sel10.has(imageSlotKey(i, 0)))).toBe(true);
+    expect([6, 7, 8, 9].every(i => sel10.has(imageSlotKey(i, 0)))).toBe(true);
+  });
+
   it('multimodal_compiler_keeps_raw_images_without_ocr_text', () => {
     expect(contextImageCompileStrategy(true, true)).toBe('multimodalDirect');
     const messages: LegacyChatMessage[] = [{
@@ -96,6 +131,47 @@ describe('chat_v2/pipeline/context_compiler/images.rs::tests', () => {
     }])).toBe(1);
     expect(message.image_base64).toBeNull();
     expect(imageParts(message)).toEqual([{ mediaType: 'image/png', base64: 'original-blob' }]);
+  });
+
+  it('prunes_empty_base64_placeholder_slots_when_canonical_hydration_returns_null', () => {
+    // Reproduces reconstructMultimodalParts placeholder slot when images[0] is missing and blob_hash is null.
+    const message: LegacyChatMessage = {
+      role: 'user',
+      content: 'describe image',
+      multimodal_content: [
+        { type: 'text', text: 'describe image' },
+        { type: 'image_url', mediaType: 'image/png', base64: '' },
+      ],
+    };
+    expect(overrideMessageImagesWithCanonical(message, [null])).toBe(0);
+    expect(message.multimodal_content).toBeNull();
+
+    // Mixed valid + unhydrated empty slot: only the valid hydrated image survives.
+    const mixed: LegacyChatMessage = {
+      role: 'user',
+      content: 'two images',
+      multimodal_content: [
+        { type: 'text', text: 'first' },
+        { type: 'image_url', mediaType: 'image/png', base64: '' },
+        { type: 'text', text: 'second' },
+        { type: 'image_url', mediaType: 'image/jpeg', base64: '' },
+      ],
+    };
+    expect(overrideMessageImagesWithCanonical(mixed, [null, { mimeType: 'image/jpeg', base64: 'VALID_B64' }])).toBe(1);
+    expect(imageParts(mixed)).toEqual([{ mediaType: 'image/jpeg', base64: 'VALID_B64' }]);
+    expect(textParts(mixed)).toEqual(['first', 'second']);
+
+    // Defensive pruning in retainSelectedImagesForMultimodal also strips any lingering empty base64 slots.
+    const defensive: LegacyChatMessage = {
+      role: 'user',
+      content: 'fallback',
+      multimodal_content: [
+        { type: 'text', text: 'fallback' },
+        { type: 'image_url', mediaType: 'image/png', base64: '   ' },
+      ],
+    };
+    retainSelectedImagesForMultimodal([defensive], new Set([imageSlotKey(0, 0)]));
+    expect(defensive.multimodal_content).toBeNull();
   });
 
   it('tm_mm_alternating_turns_recompile_the_same_original_image', () => {

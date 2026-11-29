@@ -12,10 +12,22 @@
 import type { LegacyChatMessage } from './microcompact.ts';
 
 export const DEFAULT_KEEP_RECENT_BROWSER_SNAPSHOTS = 2;
+/**
+ * Batch stride for hysteresis folding so intermediate agent steps keep a
+ * byte-identical KV-cache prefix instead of mutating historical snapshots on
+ * every round after Round 2.
+ */
+export const DEFAULT_BROWSER_SNAPSHOT_FOLD_BATCH = 4;
 
 export interface FoldBrowserSnapshotsOptions {
-  /** Number of most recent browser snapshot/extract outputs to preserve intact (default 2). */
+  /** Number of most recent browser snapshot/extract outputs to preserve intact after a batch fold (default 2). */
   keepRecentSnapshots?: number;
+  /**
+   * Batch stride for hysteresis folding (default 4). Folding only advances in
+   * multiples of `foldBatchSize` once `matched >= keepRecentSnapshots + foldBatchSize`,
+   * preserving a byte-identical prefix on intermediate rounds. Pass `1` for immediate sliding folding.
+   */
+  foldBatchSize?: number;
 }
 
 type FoldableField = 'snapshot' | 'content' | 'markdown' | 'observations';
@@ -49,7 +61,12 @@ function isBrowserObserveString(value: unknown): value is string {
 }
 
 function parseToolPayload(message: LegacyChatMessage): Record<string, unknown> | null {
-  if (typeof message.content === 'string' && message.content.trim().startsWith('{')) {
+  if (
+    typeof message.content === 'string'
+    && message.content !== ''
+    && message.content.includes('untrusted_web_content')
+    && message.content.trim().startsWith('{')
+  ) {
     let parsed: unknown = null;
     try {
       parsed = JSON.parse(message.content);
@@ -106,6 +123,8 @@ export function foldHistoricalBrowserSnapshots(
 ): LegacyChatMessage[] {
   const rawKeep = options?.keepRecentSnapshots ?? DEFAULT_KEEP_RECENT_BROWSER_SNAPSHOTS;
   const keepRecent = Number.isFinite(rawKeep) ? Math.max(0, Math.trunc(rawKeep)) : DEFAULT_KEEP_RECENT_BROWSER_SNAPSHOTS;
+  const rawBatch = options?.foldBatchSize ?? DEFAULT_BROWSER_SNAPSHOT_FOLD_BATCH;
+  const batchSize = Number.isFinite(rawBatch) ? Math.max(1, Math.trunc(rawBatch)) : DEFAULT_BROWSER_SNAPSHOT_FOLD_BATCH;
 
   const matches = new Map<number, FoldableMatch>();
   const matchedIndices: number[] = [];
@@ -117,11 +136,12 @@ export function foldHistoricalBrowserSnapshots(
     }
   }
 
-  if (matchedIndices.length <= keepRecent) {
+  const excess = matchedIndices.length - keepRecent;
+  if (excess < batchSize) {
     return messages.slice();
   }
 
-  const foldCount = matchedIndices.length - keepRecent;
+  const foldCount = Math.floor(excess / batchSize) * batchSize;
   const foldIndices = new Set<number>(matchedIndices.slice(0, foldCount));
 
   return messages.map((message, index) => {

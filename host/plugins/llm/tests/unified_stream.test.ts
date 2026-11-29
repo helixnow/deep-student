@@ -123,7 +123,9 @@ describe('production unified model-2 stream', () => {
     // :6135 max_tokens, temperature; :6216 / :678-684 remove enable_thinking (temperature takes its slot),
     // then thinking_budget (max_tokens takes its slot).
     expect(bodies).toHaveLength(1);
-    expect(Object.keys(bodies[0]!)).toEqual(['model', 'messages', 'stream', 'temperature', 'max_tokens', 'tools', 'tool_choice']);
+    expect(Object.keys(bodies[0]!)).toEqual([
+      'model', 'messages', 'stream', 'temperature', 'max_tokens', 'tools', 'tool_choice', 'stream_options',
+    ]);
   });
   it('deepseek_chat_audit_toggle_does_not_change_the_final_request', async () => {
     const requests: unknown[] = [];

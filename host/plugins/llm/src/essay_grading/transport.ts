@@ -3,7 +3,7 @@ import { delay } from '../delay.ts';
 import { AppError } from '../../../../platform/errors/api.ts';
 import type { JsonValue } from '../../../../platform/errors/api.ts';
 import type { ApiConfig, LLMManager } from '../../api.ts';
-import type { ProviderAdapter, LlmCodexAuthService } from '../../../llm-providers/api.ts';
+import type { ProviderAdapter, LlmCodexAuthService, StreamEvent } from '../../../llm-providers/api.ts';
 import { effectiveMaxTokens } from '../generation.ts';
 import { applyReasoningConfig } from '../question_authoring.ts';
 import { prepareProviderRequest } from '../prepared_request.ts';
@@ -12,6 +12,101 @@ import { create_model_wrap_token_filter } from '../../../../platform/util/portab
 import { logWarn } from '../logging.ts';
 import { classifyLlmHttpError, errorIsRetryable, EssayGradingError, guessImageMime } from './pipeline.ts';
 import { errorText } from './errors.ts';
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function stringField(record: Record<string, unknown> | null, key: string): string {
+  const value = record?.[key];
+  return typeof value === 'string' ? value : '';
+}
+
+function extractSafetyDetailMessage(record: Record<string, unknown> | null): string {
+  if (record === null) return '';
+  const details = record.details;
+  if (typeof details === 'string' && details.trim() !== '') return details.trim();
+  const detailObj = asRecord(details);
+  if (detailObj !== null) {
+    const direct = stringField(detailObj, 'message').trim();
+    if (direct !== '') return direct;
+    const nestedError = asRecord(detailObj.error);
+    const nestedMsg = stringField(nestedError, 'message').trim();
+    if (nestedMsg !== '') return nestedMsg;
+  }
+  const topMessage = stringField(record, 'message').trim();
+  return topMessage;
+}
+
+/** Classify mid-stream `SafetyBlocked` events so Responses/provider failures are never swallowed. */
+export function classifyEssaySafetyBlock(info: JsonValue): EssayGradingError {
+  const record = asRecord(info);
+  const blockType = stringField(record, 'type').toLowerCase();
+  const rawReason = stringField(record, 'reason');
+  const reason = rawReason.toLowerCase();
+  const detailObj = asRecord(record?.details);
+  const rawDetailReason = stringField(detailObj, 'reason');
+  const detailReason = rawDetailReason.toLowerCase();
+  const detailMessage = extractSafetyDetailMessage(record);
+
+  const isContentBlock = blockType === 'content_blocked'
+    || blockType === 'safety_error'
+    || blockType === 'prompt_blocked'
+    || reason.includes('safety')
+    || reason.includes('refusal')
+    || reason.includes('content_filter')
+    || reason.includes('recitation')
+    || reason.includes('prohibited')
+    || detailReason.includes('content_filter')
+    || detailReason.includes('safety')
+    || detailReason.includes('refusal');
+
+  if (isContentBlock) {
+    const message = detailMessage !== ''
+      ? `批改内容被安全策略拦截：${detailMessage}`
+      : '批改内容被安全策略拦截，请调整作文或提示后重试';
+    return new EssayGradingError('LLM', message, {
+      code: 'ESSAY_CONTENT_FILTERED',
+      category: 'content_filter',
+      reason: rawReason || rawDetailReason || 'content_filter',
+      retryable: false,
+    });
+  }
+
+  const isMaxTokens = detailReason === 'max_output_tokens'
+    || detailReason === 'max_tokens'
+    || detailReason === 'length'
+    || reason === 'max_output_tokens'
+    || reason === 'max_tokens'
+    || reason === 'length'
+    || reason === 'model_context_window_exceeded'
+    || reason.includes('max_output_tokens');
+
+  if (isMaxTokens) {
+    return new EssayGradingError(
+      'LLM',
+      '批改输出超出模型长度上限，请在设置中调大最大输出 Token 或更换模型后重试',
+      {
+        code: 'ESSAY_MAX_OUTPUT_TOKENS',
+        category: 'max_output_tokens',
+        reason: rawDetailReason || rawReason || 'max_output_tokens',
+        retryable: false,
+      },
+    );
+  }
+
+  const message = detailMessage !== ''
+    ? `批改服务返回错误：${detailMessage}`
+    : '批改服务返回错误，请稍后重试';
+  return new EssayGradingError('LLM', message, {
+    code: 'ESSAY_PROVIDER_ERROR',
+    category: 'provider_error',
+    reason: rawReason || 'provider_error',
+    retryable: false,
+  });
+}
 
 export interface EssayStreamRequest {
   config: ApiConfig;
@@ -61,6 +156,7 @@ export function gradingRequestBody(request: EssayStreamRequest): { [key: string]
     temperature: Math.abs(Math.fround(config.temperature) - Math.fround(0.7)) > 2 ** -23 ? config.temperature : 0.3,
     max_tokens: effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit),
     stream: true,
+    cache_retention: 'none',
   };
   applyReasoningConfig(body, config, null);
   return body;
@@ -78,7 +174,7 @@ export function createEssayTransport(
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const body = gradingRequestBody(request);
-      const adapter = adapterFor(request.config);
+      let adapter: ProviderAdapter | undefined;
       await llm.consumePendingCancel(request.streamEvent);
       cancelSignal = await llm.subscribeCancelStream(request.streamEvent);
       request.signal.addEventListener('abort', cancel, { once: true });
@@ -87,6 +183,7 @@ export function createEssayTransport(
       let response: Response | undefined;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
+          adapter = adapterFor(request.config);
           const { request: prepared, codexRequest } = await prepareProviderRequest({}, codex, adapter,
             request.config, body, request.apiKey, request.streamEvent, '批改请求构建失败');
           try {
@@ -116,7 +213,7 @@ export function createEssayTransport(
           if (await llm.consumePendingCancel(request.streamEvent)) return 'cancelled';
         }
       }
-      if (!response?.body) return 'incomplete';
+      if (!response?.body || adapter === undefined) return 'incomplete';
       reader = response.body.getReader();
       const buffer = new SseEventBuffer();
       const wrapFilter = create_model_wrap_token_filter(request.config.providerType, request.config.providerScope, request.config.model);
@@ -125,16 +222,27 @@ export function createEssayTransport(
         if (tail !== '') onChunk(tail);
         return status;
       };
+      let terminalError: EssayGradingError | null = null;
+      const processEvents = (events: readonly StreamEvent[]): boolean => {
+        let done = false;
+        for (const event of events) {
+          if (event.type === 'ContentChunk') {
+            const filtered = wrapFilter.process(event.value);
+            if (filtered !== '') onChunk(filtered);
+          } else if (event.type === 'SafetyBlocked') {
+            logWarn(`[EssayGrading] 供应商流内错误/安全拦截: ${JSON.stringify(event.value)}`);
+            terminalError ??= classifyEssaySafetyBlock(event.value);
+          } else if (event.type === 'Done') {
+            done = true;
+          }
+        }
+        return done;
+      };
       const consume = (blocks: string[]): boolean => {
         for (const block of blocks) {
-          if (SseEventBuffer.checkDoneMarker(block)) return true;
-          for (const event of adapter.parseStream(block)) {
-            if (event.type === 'ContentChunk') {
-              const filtered = wrapFilter.process(event.value);
-              if (filtered !== '') onChunk(filtered);
-            }
-            if (event.type === 'Done') return true;
-          }
+          const done = processEvents(adapter.parseStream(block));
+          if (terminalError !== null) throw terminalError;
+          if (done || SseEventBuffer.checkDoneMarker(block)) return true;
         }
         return false;
       };
@@ -158,6 +266,9 @@ export function createEssayTransport(
         if (consume(buffer.processBytes(next.value))) return finish('completed');
       }
       if (consume(buffer.flush())) return finish('completed');
+      const finishDone = processEvents(adapter.finishStream());
+      if (terminalError !== null) throw terminalError;
+      if (finishDone) return finish('completed');
       finish('incomplete');
       logWarn('[EssayGrading] SSE 流未收到 DONE 标记就结束，结果可能不完整');
       return 'incomplete';

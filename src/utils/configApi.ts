@@ -38,11 +38,55 @@ export async function getImageAsBase64(relativePath: string): Promise<string> {
   }
 }
 
+type ConfigWithWireSupportsOpenAi<T> = T & {
+  supportsOpenAIResponses?: boolean | null;
+  supportsOpenaiResponses?: boolean | null;
+};
+
+/**
+ * Normalize backend wire casing (`supportsOpenaiResponses`) to canonical frontend TS
+ * casing (`supportsOpenAIResponses`) on read, dropping the duplicate wire key.
+ */
+export function normalizeConfigFromWire<T extends { supportsOpenAIResponses?: boolean }>(
+  item: ConfigWithWireSupportsOpenAi<T>,
+): T {
+  if (!item || typeof item !== 'object') return item;
+  const { supportsOpenaiResponses, supportsOpenAIResponses, ...rest } = item;
+  const normalized = supportsOpenAIResponses ?? supportsOpenaiResponses;
+  return {
+    ...rest,
+    ...(typeof normalized === 'boolean' ? { supportsOpenAIResponses: normalized } : {}),
+  } as T;
+}
+
+/**
+ * Serialize canonical frontend `supportsOpenAIResponses` into the IPC wire key
+ * `supportsOpenaiResponses` expected by `contracts/ipc/L02-llm-manager.json`
+ * (and omit `supportsOpenAIResponses` so `additionalProperties: false` passes).
+ */
+export function serializeConfigForWire<T extends { supportsOpenAIResponses?: boolean }>(
+  item: ConfigWithWireSupportsOpenAi<T>,
+): Omit<T, 'supportsOpenAIResponses'> & { supportsOpenaiResponses?: boolean | null } {
+  if (!item || typeof item !== 'object') {
+    return item as unknown as Omit<T, 'supportsOpenAIResponses'> & {
+      supportsOpenaiResponses?: boolean | null;
+    };
+  }
+  const { supportsOpenAIResponses, supportsOpenaiResponses, ...rest } = item;
+  const resolved = supportsOpenAIResponses ?? supportsOpenaiResponses;
+  return {
+    ...rest,
+    ...(resolved !== undefined ? { supportsOpenaiResponses: resolved } : {}),
+  } as unknown as Omit<T, 'supportsOpenAIResponses'> & {
+    supportsOpenaiResponses?: boolean | null;
+  };
+}
+
 // API配置管理API
 export async function getApiConfigurations(): Promise<ApiConfig[]> {
   try {
-    const response = await invoke<ApiConfig[]>('get_api_configurations');
-    return response;
+    const response = await invoke<Array<ConfigWithWireSupportsOpenAi<ApiConfig>>>('get_api_configurations');
+    return Array.isArray(response) ? response.map(normalizeConfigFromWire) : response;
   } catch (error) {
     console.error('Failed to get API configurations:', error);
     throw new Error(`Failed to get API configurations: ${getErrorMessage(error)}`);
@@ -51,10 +95,12 @@ export async function getApiConfigurations(): Promise<ApiConfig[]> {
 
 export async function saveApiConfigurations(configs: ApiConfig[]): Promise<void> {
   try {
-    const filtered = (configs || []).filter((cfg: any) => {
-      const isBuiltin = cfg?.isBuiltin ?? cfg?.is_builtin ?? false;
-      return !isBuiltin;
-    });
+    const filtered = (configs || [])
+      .filter((cfg: any) => {
+        const isBuiltin = cfg?.isBuiltin ?? cfg?.is_builtin ?? false;
+        return !isBuiltin;
+      })
+      .map(serializeConfigForWire);
     await invoke<void>('save_api_configurations', { configs: filtered });
   } catch (error) {
     console.error('Failed to save API configurations:', error);
@@ -64,7 +110,8 @@ export async function saveApiConfigurations(configs: ApiConfig[]): Promise<void>
 
 export async function getVendorConfigs(): Promise<VendorConfig[]> {
   try {
-    return await invoke<VendorConfig[]>('get_vendor_configs');
+    const response = await invoke<Array<ConfigWithWireSupportsOpenAi<VendorConfig>>>('get_vendor_configs');
+    return Array.isArray(response) ? response.map(normalizeConfigFromWire) : response;
   } catch (error) {
     console.error('Failed to get vendor configs:', error);
     throw new Error(`Failed to get vendor configs: ${getErrorMessage(error)}`);
@@ -73,7 +120,8 @@ export async function getVendorConfigs(): Promise<VendorConfig[]> {
 
 export async function saveVendorConfigs(configs: VendorConfig[]): Promise<void> {
   try {
-    await invoke<void>('save_vendor_configs', { configs });
+    const serialized = (configs || []).map(serializeConfigForWire);
+    await invoke<void>('save_vendor_configs', { configs: serialized });
   } catch (error) {
     console.error('Failed to save vendor configs:', error);
     throw new Error(`Failed to save vendor configs: ${getErrorMessage(error)}`);

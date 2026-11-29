@@ -153,4 +153,22 @@ describe('adapters/mistral.rs', () => {
     expect(body.top_k).toBe(50);
     expect(body.repetition_penalty).toBe(1.1);
   });
+
+  it('test_official_mistral_chat_strips_extra_forbidden_sampling_params', () => {
+    const body: Body = { min_p: 0.2, top_k: 40, repetition_penalty: 1.2 };
+    adapter.applyCommonParams(body, makeConfig({
+      providerType: 'mistral',
+      baseUrl: 'https://api.mistral.ai/v1',
+      apiProtocol: 'openai_chat_completions',
+      model: 'mistral-large-latest',
+      minP: 0.1,
+      topK: 50,
+      repetitionPenalty: 1.1,
+      extraBody: { min_p: 0.3, top_k: 20, repetition_penalty: 1.3, safe_prompt: true },
+    }));
+    expect(body.min_p).toBeUndefined();
+    expect(body.top_k).toBeUndefined();
+    expect(body.repetition_penalty).toBeUndefined();
+    expect(body.safe_prompt).toBe(true);
+  });
 });

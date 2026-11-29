@@ -14,6 +14,16 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import { normalizeConfigFromWire } from '@/utils/configApi';
+
+function normalizeWireList<T>(items: unknown): T[] {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) =>
+    item && typeof item === 'object'
+      ? (normalizeConfigFromWire(item as { supportsOpenAIResponses?: boolean }) as unknown as T)
+      : (item as T),
+  );
+}
 
 export interface ModelConfigSnapshot<TConfig = unknown, TVendor = unknown> {
   configs: TConfig[];
@@ -61,8 +71,8 @@ export function loadModelConfigSnapshot<TConfig = unknown, TVendor = unknown>(
     ),
   ]).then(([configs, vendorConfigs, assignments]) => {
     const next: CachedSnapshot = {
-      configs: configs ?? [],
-      vendorConfigs: vendorConfigs ?? [],
+      configs: normalizeWireList<TConfig>(configs),
+      vendorConfigs: normalizeWireList<TVendor>(vendorConfigs),
       assignments: assignments ?? {},
       loadedAt: Date.now(),
     };

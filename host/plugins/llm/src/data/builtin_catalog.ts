@@ -45,7 +45,7 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "providerType": "zhipu",
     "authMode": null,
     "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
-    "notes": "Zhipu AI Open Platform. Available models: glm-5.2 (current flagship, 1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).",
+    "notes": "Zhipu AI Open Platform. Available models: glm-5.4, glm-5.3, glm-5.3-flash, glm-5.2 (1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).",
     "maxTokensLimit": null,
     "websiteUrl": "https://open.bigmodel.cn"
   },
@@ -55,7 +55,7 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "providerType": "doubao",
     "authMode": null,
     "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
-    "notes": "Volcengine Ark LLM Platform. Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.",
+    "notes": "Volcengine Ark LLM Platform (Responses API default for Seed 1.6+/2.x). Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.",
     "maxTokensLimit": null,
     "websiteUrl": "https://www.volcengine.com/product/doubao"
   },
@@ -64,8 +64,8 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "name": "MiniMax",
     "providerType": "minimax",
     "authMode": null,
-    "baseUrl": "https://api.minimax.io/v1",
-    "notes": "MiniMax API. Available models: MiniMax-M3 (latest flagship, 1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.",
+    "baseUrl": "https://api.minimax.io/anthropic",
+    "notes": "MiniMax API (Anthropic Messages default on official endpoints; Chat Completions and Responses also supported on /v1). Available models: MiniMax-M3.1-Flash, MiniMax-M3 (1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.",
     "maxTokensLimit": null,
     "websiteUrl": "https://platform.minimaxi.com"
   },
@@ -75,7 +75,7 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "providerType": "moonshot",
     "authMode": null,
     "baseUrl": "https://api.moonshot.cn/v1",
-    "notes": "Kimi API. Available models: kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), kimi-k2.5 (multimodal), moonshot-v1 series. kimi-k2 series and kimi-k2-thinking retired on 2026-05-25; kimi-latest retired on 2026-01-28. Note: K3 does not accept K2.x thinking objects; K2.5/K2.6 sampling parameters are locked.",
+    "notes": "Kimi API. Available models: kimi-k3.1-pro (current flagship / 1M / multimodal), kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), moonshot-v1 series. kimi-k2 series and kimi-k2.5 retired. Note: K3 does not accept K2.x thinking objects; K2.6 sampling parameters are locked.",
     "maxTokensLimit": null,
     "websiteUrl": "https://platform.moonshot.cn"
   },
@@ -135,7 +135,7 @@ export const BUILTIN_VENDORS: readonly BuiltinVendorDef[] = [
     "providerType": "mimo",
     "authMode": null,
     "baseUrl": "https://api.xiaomimimo.com/v1",
-    "notes": "Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.",
+    "notes": "Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.6-Pro, MiMo V2.6-Flash, MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions; Responses and Anthropic also supported); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.",
     "maxTokensLimit": null,
     "websiteUrl": "https://platform.xiaomimimo.com"
   },
@@ -379,9 +379,45 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "temperature": 0.7
   },
   {
+    "id": "builtin-glm-5.4",
+    "vendorId": "builtin-zhipu",
+    "label": "GLM-5.4 (Current Flagship)",
+    "model": "glm-5.4",
+    "isMultimodal": false,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 65536,
+    "temperature": 0.7,
+    "contextWindow": 1000000
+  },
+  {
+    "id": "builtin-glm-5.3",
+    "vendorId": "builtin-zhipu",
+    "label": "GLM-5.3 (Flagship Reasoning)",
+    "model": "glm-5.3",
+    "isMultimodal": false,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 65536,
+    "temperature": 0.7,
+    "contextWindow": 1000000
+  },
+  {
+    "id": "builtin-glm-5.3-flash",
+    "vendorId": "builtin-zhipu",
+    "label": "GLM-5.3 Flash (Fast / Multimodal)",
+    "model": "glm-5.3-flash",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 65536,
+    "temperature": 0.7,
+    "contextWindow": 1000000
+  },
+  {
     "id": "builtin-glm-5.2",
     "vendorId": "builtin-zhipu",
-    "label": "GLM-5.2 (Current Flagship)",
+    "label": "GLM-5.2 (Previous Flagship)",
     "model": "glm-5.2",
     "isMultimodal": false,
     "isReasoning": true,
@@ -533,6 +569,18 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "temperature": 0.7
   },
   {
+    "id": "builtin-minimax-m3.1-flash",
+    "vendorId": "builtin-minimax",
+    "label": "MiniMax M3.1 Flash (Fast Reasoning)",
+    "model": "MiniMax-M3.1-Flash",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 32768,
+    "temperature": 1,
+    "contextWindow": 1000000
+  },
+  {
     "id": "builtin-minimax-m3",
     "vendorId": "builtin-minimax",
     "label": "MiniMax M3 (Latest Flagship / Multimodal)",
@@ -588,6 +636,18 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "temperature": 1
   },
   {
+    "id": "builtin-kimi-k3.1-pro",
+    "vendorId": "builtin-moonshot",
+    "label": "Kimi K3.1 Pro (Current Flagship / 1M / Multimodal)",
+    "model": "kimi-k3.1-pro",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 131072,
+    "temperature": 1,
+    "contextWindow": 1000000
+  },
+  {
     "id": "builtin-kimi-k3",
     "vendorId": "builtin-moonshot",
     "label": "Kimi K3 (Flagship / 1M / Multimodal)",
@@ -615,17 +675,6 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "label": "Kimi K2.7 Code (Coding / Always-On Thinking)",
     "model": "kimi-k2.7-code",
     "isMultimodal": false,
-    "isReasoning": true,
-    "supportsTools": true,
-    "maxOutputTokens": 32768,
-    "temperature": 1
-  },
-  {
-    "id": "builtin-kimi-k2.5",
-    "vendorId": "builtin-moonshot",
-    "label": "Kimi K2.5 (Previous Multimodal Flagship)",
-    "model": "kimi-k2.5",
-    "isMultimodal": true,
     "isReasoning": true,
     "supportsTools": true,
     "maxOutputTokens": 32768,
@@ -973,6 +1022,30 @@ export const BUILTIN_MODELS: readonly BuiltinModelDef[] = [
     "temperature": 0.7
   },
   {
+    "id": "builtin-mimo-v2.6-pro",
+    "vendorId": "builtin-mimo",
+    "label": "MiMo V2.6 Pro",
+    "model": "mimo-v2.6-pro",
+    "isMultimodal": false,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 131072,
+    "temperature": 1,
+    "contextWindow": 1000000
+  },
+  {
+    "id": "builtin-mimo-v2.6-flash",
+    "vendorId": "builtin-mimo",
+    "label": "MiMo V2.6 Flash (Multimodal)",
+    "model": "mimo-v2.6-flash",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "supportsTools": true,
+    "maxOutputTokens": 131072,
+    "temperature": 1,
+    "contextWindow": 1000000
+  },
+  {
     "id": "builtin-mimo-v2.5-pro",
     "vendorId": "builtin-mimo",
     "label": "MiMo V2.5 Pro",
@@ -1005,12 +1078,21 @@ export const OPENCODE_GO_PROVIDER_TYPE = "opencode_go";
 export const OPENCODE_GO_OPENAI_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
   {
+    "id": "builtin-opencode-go-grok-4.7",
+    "label": "Grok 4.7 (Go)",
+    "model": "grok-4.7",
+    "protocol": "openai_responses",
+    "isMultimodal": true,
+    "isReasoning": true,
+    "maxOutputTokens": 32768
+  },
+  {
     "id": "builtin-opencode-go-deepseek-v4.1-flash",
     "label": "DeepSeek V4.1 Flash (Go)",
     "model": "deepseek-v4.1-flash",
     "protocol": "openai_chat_completions",
     "isMultimodal": true,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1019,7 +1101,7 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "model": "deepseek-v4-pro",
     "protocol": "openai_chat_completions",
     "isMultimodal": false,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1028,7 +1110,7 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "model": "glm-5.3",
     "protocol": "openai_chat_completions",
     "isMultimodal": false,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1036,8 +1118,8 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "label": "GLM-5.3-Flash (Go)",
     "model": "glm-5.3-flash",
     "protocol": "openai_chat_completions",
-    "isMultimodal": false,
-    "isReasoning": false,
+    "isMultimodal": true,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1045,8 +1127,8 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "label": "Kimi K3 (Go)",
     "model": "kimi-k3",
     "protocol": "openai_chat_completions",
-    "isMultimodal": false,
-    "isReasoning": false,
+    "isMultimodal": true,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1054,8 +1136,8 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "label": "Kimi K3.1 Pro (Go)",
     "model": "kimi-k3.1-pro",
     "protocol": "openai_chat_completions",
-    "isMultimodal": false,
-    "isReasoning": false,
+    "isMultimodal": true,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1064,7 +1146,7 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "model": "mimo-v2.6-pro",
     "protocol": "openai_chat_completions",
     "isMultimodal": false,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1073,7 +1155,7 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "model": "qwen3.8-max",
     "protocol": "anthropic_messages",
     "isMultimodal": false,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1081,8 +1163,8 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "label": "Qwen3.8 Flash (Go)",
     "model": "qwen3.8-flash",
     "protocol": "anthropic_messages",
-    "isMultimodal": false,
-    "isReasoning": false,
+    "isMultimodal": true,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1090,8 +1172,8 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "label": "MiniMax M3 (Go)",
     "model": "minimax-m3",
     "protocol": "anthropic_messages",
-    "isMultimodal": false,
-    "isReasoning": false,
+    "isMultimodal": true,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   },
   {
@@ -1118,7 +1200,7 @@ export const OPENCODE_GO_BUILTIN_MODELS: readonly GoBuiltinModelDef[] = [
     "model": "gemini-4-argon",
     "protocol": "google_generate_content",
     "isMultimodal": true,
-    "isReasoning": false,
+    "isReasoning": true,
     "maxOutputTokens": 32768
   }
 ];

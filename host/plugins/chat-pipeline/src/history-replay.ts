@@ -21,17 +21,48 @@ export function filterBlocksForActiveVariant(message: ChatMessage, blocks: Messa
   return blocks.filter(block => !owned.has(block.id) || active.has(block.id));
 }
 
-export function restoreWorkspaceInjections(blocks: readonly MessageBlock[], messages: LegacyChatMessage[],
-  lastUser: number | null): number | null {
+export interface PartitionedWorkspaceInjections {
+  /** Legacy blocks without an explicit `afterToolCallId` anchor (restored before turn user). */
+  legacy: LegacyChatMessage[];
+  /** Idle tail injections persisted with `afterToolCallId: null` (restored right after turn user). */
+  afterUser: LegacyChatMessage[];
+  /** Mid-loop injections anchored to a specific `toolCallId` (restored right after that tool result). */
+  byToolCallId: Map<string, LegacyChatMessage[]>;
+}
+
+function buildWorkspaceInjectionMessage(block: MessageBlock): LegacyChatMessage {
+  const message = historyMessage('user', block.content!);
+  const meta = block.toolOutput as Record<string, unknown> | null | undefined;
+  message.metadata = { workspace_injection: true, workspace_id: meta?.workspace_id ?? null };
+  return message;
+}
+
+export function partitionWorkspaceInjections(blocks: readonly MessageBlock[]): PartitionedWorkspaceInjections {
+  const legacy: LegacyChatMessage[] = [];
+  const afterUser: LegacyChatMessage[] = [];
+  const byToolCallId = new Map<string, LegacyChatMessage[]>();
   for (const block of blocks) {
     if (block.type !== 'workspace_injection' || block.content == null || block.content === '') continue;
-    const message = historyMessage('user', block.content);
-    const meta = block.toolOutput as Record<string, unknown> | null | undefined;
-    message.metadata = { workspace_injection: true, workspace_id: meta?.workspace_id ?? null };
-    messages.splice(Math.min(lastUser ?? messages.length, messages.length), 0, message);
-    if (lastUser !== null) lastUser++;
+    const message = buildWorkspaceInjectionMessage(block);
+    const meta = block.toolOutput !== null && typeof block.toolOutput === 'object' && !Array.isArray(block.toolOutput)
+      ? block.toolOutput as Record<string, unknown>
+      : null;
+    const hasAnchor = meta !== null
+      && (Object.hasOwn(meta, 'afterToolCallId') || Object.hasOwn(meta, 'after_tool_call_id'));
+    if (!hasAnchor) {
+      legacy.push(message);
+      continue;
+    }
+    const rawAnchor = Object.hasOwn(meta, 'afterToolCallId') ? meta.afterToolCallId : meta.after_tool_call_id;
+    if (typeof rawAnchor === 'string' && rawAnchor !== '') {
+      const bucket = byToolCallId.get(rawAnchor);
+      if (bucket !== undefined) bucket.push(message);
+      else byToolCallId.set(rawAnchor, [message]);
+    } else {
+      afterUser.push(message);
+    }
   }
-  return lastUser;
+  return { legacy, afterUser, byToolCallId };
 }
 
 export function isToolCallBlock(block: MessageBlock): boolean {

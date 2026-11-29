@@ -74,6 +74,13 @@ describe('vendorModelService request headers', () => {
       'https://proxy.example.com/v1/models/?token=signed#tenant-a',
       'https://proxy.example.com/v1/models?token=signed',
     ],
+    ['https://api.minimax.io/anthropic', 'https://api.minimax.io/v1/models'],
+    ['https://api.minimaxi.com/anthropic', 'https://api.minimaxi.com/v1/models'],
+    ['https://open.bigmodel.cn/api/anthropic', 'https://open.bigmodel.cn/api/paas/v4/models'],
+    ['https://open.bigmodel.cn/api/v1', 'https://open.bigmodel.cn/api/paas/v4/models'],
+    ['https://open.bigmodel.cn/api/coding/paas/v4', 'https://open.bigmodel.cn/api/paas/v4/models'],
+    ['https://api.moonshot.cn/anthropic', 'https://api.moonshot.cn/v1/models'],
+    ['https://api.xiaomimimo.com/anthropic', 'https://api.xiaomimimo.com/v1/models'],
   ])('builds a model-list URL from %s', (baseUrl, expected) => {
     expect(buildVendorModelsUrl(baseUrl)).toBe(expected);
   });

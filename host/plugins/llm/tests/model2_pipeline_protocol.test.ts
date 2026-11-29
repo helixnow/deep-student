@@ -11,8 +11,11 @@ describe('llm_manager/model2_pipeline.rs', () => {
       modelAdapter: 'general', model: 'gpt-4o-mini',
       supportsOpenaiResponses: true, isReasoning: false, supportsReasoning: false,
     });
-    expect(shouldUseOpenaiResponsesForConfig(config)).toBe(true);
-    expect(providerAdapterForConfig(config).requiresExplicitStreamCompletion()).toBe(true);
+    // supportsOpenaiResponses alone only unlocks the option; it does not invert default_protocol.
+    expect(shouldUseOpenaiResponsesForConfig(config)).toBe(false);
+    const explicit = { ...config, apiProtocol: 'openai_responses' };
+    expect(shouldUseOpenaiResponsesForConfig(explicit)).toBe(true);
+    expect(providerAdapterForConfig(explicit).requiresExplicitStreamCompletion()).toBe(true);
   });
 
   it('test_should_not_use_openai_responses_for_non_general_adapter', () => {
@@ -116,13 +119,14 @@ describe('llm_manager/model2_pipeline.rs', () => {
     expect(shouldUseOpenaiResponsesForConfig(explicit)).toBe(false);
   });
 
-  it('test_third_party_declared_responses_support_defaults_to_responses_without_explicit_protocol', () => {
+  it('test_third_party_declared_responses_support_requires_explicit_protocol', () => {
     const config = makeConfig({
       modelAdapter: 'general', providerType: 'custom',
       baseUrl: 'https://proxy.example.com/v1', supportsOpenaiResponses: true,
       model: 'gpt-4o-mini', isReasoning: false, supportsReasoning: false,
     });
-    expect(shouldUseOpenaiResponsesForConfig(config)).toBe(true);
+    expect(shouldUseOpenaiResponsesForConfig(config)).toBe(false);
+    expect(shouldUseOpenaiResponsesForConfig({ ...config, apiProtocol: 'openai_responses' })).toBe(true);
   });
 
   it('test_generic_third_party_gpt4_stays_on_chat_completions_without_explicit_protocol', () => {

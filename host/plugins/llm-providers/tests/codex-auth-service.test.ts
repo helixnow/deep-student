@@ -607,4 +607,42 @@ describe('Codex response normalization / bridge / timeout (03.b/03.c/03.e)', () 
       });
     } finally { await host.dispose(); }
   });
+
+  it('skips injecting prompt_cache_key when cache_retention is none', async () => {
+    const { host } = await hostWithSession();
+    try {
+      const adapter = host.ctx.llmAdapters.createAdapter('openai_responses');
+      const snakeNone = await host.ctx.llmCodexAuth.prepareRequest(
+        adapter,
+        config,
+        { ...requestBody, cache_retention: 'none', prompt_cache_key: 'stale-key' },
+        { sessionId: 'sess-none' },
+      );
+      expect(snakeNone.body).not.toHaveProperty('prompt_cache_key');
+
+      const camelNone = await host.ctx.llmCodexAuth.prepareRequest(
+        adapter,
+        config,
+        { ...requestBody, cacheRetention: 'none' },
+        { sessionId: 'sess-none-camel' },
+      );
+      expect(camelNone.body).not.toHaveProperty('prompt_cache_key');
+
+      const defaultShort = await host.ctx.llmCodexAuth.prepareRequest(
+        adapter,
+        config,
+        requestBody,
+        { sessionId: 'sess-short' },
+      );
+      expect(defaultShort.body).toHaveProperty('prompt_cache_key', 'sess-short');
+
+      const blankKeyFallback = await host.ctx.llmCodexAuth.prepareRequest(
+        adapter,
+        config,
+        { ...requestBody, prompt_cache_key: '   ' },
+        { sessionId: 'sess-fallback' },
+      );
+      expect(blankKeyFallback.body).toHaveProperty('prompt_cache_key', 'sess-fallback');
+    } finally { await host.dispose(); }
+  });
 });

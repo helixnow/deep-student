@@ -1,5 +1,10 @@
 import type { ApiProtocol } from '@/types';
-import { getAllowedProtocolsForProviderType, resolveOfficialNativeProtocol, resolvePreferredProtocol } from '@/utils/providerProtocolRegistry';
+import {
+  buildOpenAiCompatibleModelsUrl,
+  getAllowedProtocolsForProviderType,
+  resolveOfficialNativeProtocol,
+  resolvePreferredProtocol,
+} from '@/utils/providerProtocolRegistry';
 
 export const normalizeBaseUrl = (url: string): string => url.trim().replace(/\/+$/u, '');
 
@@ -12,8 +17,5 @@ export function defaultApiProtocolForProvider(providerType: string, options: { b
 }
 
 export function buildModelsUrl(baseUrl: string): string {
-  const url = new URL(baseUrl.trim());
-  url.pathname = `${url.pathname.replace(/\/+$/u, '').replace(/\/(?:chat\/completions|responses|models|embeddings)$/iu, '')}/models`;
-  url.hash = '';
-  return url.toString();
+  return buildOpenAiCompatibleModelsUrl(baseUrl);
 }

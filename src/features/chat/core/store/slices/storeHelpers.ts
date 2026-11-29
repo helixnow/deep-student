@@ -1,0 +1,158 @@
+import i18n from 'i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import type { BlockStatus, BlockType } from '../../types/block';
+import type { GetState, SetState } from '../types';
+import {
+  addToSet,
+  updateMultipleBlocks,
+  updateSingleMessage,
+} from '../immerHelpers';
+
+export const IS_VITEST = typeof process !== 'undefined' && Boolean(process.env?.VITEST);
+const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
+
+export const OPERATION_LOCK_TIMEOUT_MS = 30_000;
+
+let idCounter = 0;
+const ID_COUNTER_RESET_THRESHOLD = 1_000_000;
+
+export function generateId(prefix: string): string {
+  const timestamp = Date.now().toString(36);
+  const random = Math.random().toString(36).substring(2, 8);
+  const counter = (idCounter++).toString(36);
+  if (idCounter >= ID_COUNTER_RESET_THRESHOLD) {
+    idCounter = 0;
+  }
+  return `${prefix}_${timestamp}_${random}_${counter}`;
+}
+
+const lastOperationLockNotificationTimes = new Map<string, number>();
+const OPERATION_LOCK_NOTIFICATION_THROTTLE_MS = 3000;
+
+export function showOperationLockNotification(sessionId = ''): void {
+  const now = Date.now();
+  const last = lastOperationLockNotificationTimes.get(sessionId) ?? 0;
+  if (now - last >= OPERATION_LOCK_NOTIFICATION_THROTTLE_MS) {
+    lastOperationLockNotificationTimes.set(sessionId, now);
+    showGlobalNotification('info', i18n.t('chatV2:chat.operation_in_progress'));
+  }
+}
+
+export function deepCloneForSnapshot<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  try {
+    if (typeof structuredClone === 'function') {
+      return structuredClone(value);
+    }
+  } catch {
+    // Fallback to JSON roundtrip below
+  }
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
+
+export function createBlockInternal(
+  messageId: string,
+  type: BlockType,
+  blockId: string,
+  set: SetState,
+  _getState: GetState,
+): string {
+  const block = {
+    id: blockId,
+    type,
+    status: 'pending' as BlockStatus,
+    messageId,
+    startedAt: Date.now(),
+  };
+
+  set((s) => {
+    const message = s.messageMap.get(messageId);
+    const blocksUpdate = updateMultipleBlocks((draft) => {
+      draft.set(blockId, block);
+    })(s);
+
+    if (!message) {
+      console.warn(
+        '[ChatStore] createBlockInternal: Message not found, creating placeholder:',
+        messageId,
+        'for block:',
+        blockId,
+        'type:',
+        type,
+      );
+      const placeholderMessage = {
+        id: messageId,
+        role: 'assistant' as const,
+        blockIds: [blockId],
+        timestamp: Date.now(),
+      };
+      const newMessageMap = new Map(s.messageMap);
+      newMessageMap.set(messageId, placeholderMessage);
+      const newMessageOrder = s.messageOrder.includes(messageId)
+        ? s.messageOrder
+        : [...s.messageOrder, messageId];
+
+      return {
+        blocks: blocksUpdate.blocks,
+        messageMap: newMessageMap,
+        messageOrder: newMessageOrder,
+        activeBlockIds: addToSet(s.activeBlockIds, blockId),
+        sessionStatus: 'streaming' as const,
+        currentStreamingMessageId: messageId,
+      };
+    }
+
+    const blockStartedAt = block.startedAt;
+    const insertBlockOrdered = (existing: string[]): void => {
+      if (existing.includes(blockId)) return;
+      const lastBlockId = existing.length > 0 ? existing[existing.length - 1] : undefined;
+      const lastBlock = lastBlockId ? s.blocks.get(lastBlockId) : undefined;
+      if (!lastBlockId || (lastBlock?.startedAt ?? 0) <= blockStartedAt) {
+        existing.push(blockId);
+        return;
+      }
+      let insertAt = existing.length;
+      for (let i = 0; i < existing.length; i++) {
+        const b = s.blocks.get(existing[i]);
+        if (b !== undefined && (b.startedAt ?? 0) > blockStartedAt) {
+          insertAt = i;
+          break;
+        }
+      }
+      existing.splice(insertAt, 0, blockId);
+    };
+
+    const messageUpdate = updateSingleMessage(messageId, (draft) => {
+      insertBlockOrdered(draft.blockIds);
+      if (draft.variants) {
+        const activeVariant = draft.activeVariantId
+          ? draft.variants.find((v) => v.id === draft.activeVariantId)
+          : undefined;
+        const targetVersionedVariant =
+          activeVariant
+          && activeVariant.meta?.versioned === true
+          && (activeVariant.status === 'streaming' || activeVariant.status === 'pending')
+            ? activeVariant
+            : draft.variants.find(
+                (v) => v.meta?.versioned === true && (v.status === 'streaming' || v.status === 'pending'),
+              );
+        if (targetVersionedVariant) {
+          insertBlockOrdered(targetVersionedVariant.blockIds);
+        }
+      }
+    })(s);
+
+    return {
+      blocks: blocksUpdate.blocks,
+      messageMap: messageUpdate.messageMap,
+      activeBlockIds: addToSet(s.activeBlockIds, blockId),
+    };
+  });
+
+  return blockId;
+}

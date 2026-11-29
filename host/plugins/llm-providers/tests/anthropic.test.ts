@@ -43,6 +43,8 @@ describe('anthropic adapter', () => {
     expect(claudeGeneration('claude-sonnet-4-5-20250929')).toBe('manual');
     expect(claudeGeneration('claude-3-7-sonnet')).toBe('manual');
     expect(claudeGeneration('claude-haiku-4-5')).toBe('manual');
+    expect(claudeGeneration('claude-haiku-5-5')).toBe('adaptive');
+    expect(claudeGeneration('claude-haiku-5')).toBe('adaptive');
     expect(claudeGeneration('claude-2')).toBe('unsupported');
     expect(claudeGeneration('gpt-4o')).toBe('unsupported');
     expect(mapBudgetTokensToEffort(10240)).toBe('medium');
@@ -86,7 +88,7 @@ describe('anthropic adapter', () => {
       && block.name === 'lookup_weather' && block.input.city === 'Paris')).toBe(true);
   });
 
-  it('anthropic_adds_tools_and_system_tail_cache_breakpoints', () => {
+  it('anthropic_adds_tools_system_and_message_tail_block_cache_breakpoints', () => {
     const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
       messages: [
         { role: 'system', content: 'stable instructions' },
@@ -97,7 +99,7 @@ describe('anthropic adapter', () => {
         { type: 'function', function: { name: 'beta_tool', parameters: { type: 'object' } } },
       ],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     const system = request.system;
     expect(system).toHaveLength(1);
     expect(system[0]).toEqual({ type: 'text', text: 'stable instructions', cache_control: ephemeral() });
@@ -105,6 +107,7 @@ describe('anthropic adapter', () => {
     expect(tools).toHaveLength(2);
     expect(Object.hasOwn(tools[0], 'cache_control')).toBe(false);
     expect(tools[1]!.cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
   it('anthropic_preserves_caller_block_level_system_cache_control', () => {
@@ -154,10 +157,11 @@ describe('anthropic adapter', () => {
       ],
       tools: [{ type: 'function', function: { name: 'alpha_tool', parameters: { type: 'object' } } }],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     expect(request.tools[0].cache_control).toEqual(ephemeral());
     expect(request.system[0].cache_control).toEqual(ephemeral());
     expect(request.system[1].cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
   it('anthropic_cache_breakpoint_budget_strips_earliest_markers_on_overflow', () => {
@@ -178,10 +182,11 @@ describe('anthropic adapter', () => {
         { type: 'function', cache_control: ephemeral(), function: { name: 'beta_tool', parameters: { type: 'object' } } },
       ],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     expect(Object.hasOwn(request.tools[0], 'cache_control')).toBe(false);
     expect(Object.hasOwn(request.tools[1], 'cache_control')).toBe(false);
     expect(request.system.map((block: { cache_control?: unknown }) => block.cache_control)).toEqual([ephemeral(), ephemeral(), ephemeral()]);
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
   it('anthropic_build_usage_event_collects_cached_tokens', () => {
@@ -294,11 +299,14 @@ describe('anthropic adapter', () => {
       'data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":0}}}');
     expect((start[0] as Wire).value.cached_tokens).toBe(900);
     expect((start[0] as Wire).value.cache_write_tokens).toBe(50);
+    expect((start[0] as Wire).value.prompt_tokens).toBe(960);
     const delta = adapter.parseStream(
       'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}');
     const merged = (delta[0] as Wire).value;
-    expect(merged.input_tokens).toBe(10);
+    expect(merged.input_tokens).toBe(960);
+    expect(merged.prompt_tokens).toBe(960);
     expect(merged.output_tokens).toBe(42);
+    expect(merged.total_tokens).toBe(1002);
     expect(merged.cached_tokens).toBe(900);
     expect(merged.cache_write_tokens).toBe(50);
     expect(adapter.parseStream('data: {"type":"message_stop"}')).toEqual([{ type: 'Done' }]);
@@ -315,7 +323,9 @@ describe('anthropic adapter', () => {
       'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42,"cache_read_input_tokens":1200}}');
     const usage = (delta[0] as Wire).value;
     expect(usage.cached_tokens).toBe(1200);
-    expect(usage.input_tokens).toBe(10);
+    expect(usage.input_tokens).toBe(1210);
+    expect(usage.prompt_tokens).toBe(1210);
+    expect(usage.total_tokens).toBe(1252);
   });
 
   it('convert_anthropic_response_passes_cache_fields', () => {
@@ -326,8 +336,9 @@ describe('anthropic adapter', () => {
       stop_reason: 'end_turn',
       usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 900, cache_creation_input_tokens: 50 },
     }, 'claude-test') as Wire;
-    expect(converted.usage.prompt_tokens).toBe(10);
+    expect(converted.usage.prompt_tokens).toBe(960);
     expect(converted.usage.completion_tokens).toBe(20);
+    expect(converted.usage.total_tokens).toBe(980);
     expect(converted.usage.cache_read_input_tokens).toBe(900);
     expect(converted.usage.cache_creation_input_tokens).toBe(50);
     expect(converted.choices[0].finish_reason).toBe('stop');
@@ -475,29 +486,32 @@ describe('anthropic cache breakpoint budget guard', () => {
     ];
     enforceAnthropicCacheBreakpointBudget(undefined, system);
     expect(Object.hasOwn(system[0]!, 'cache_control')).toBe(false);
-    expect(Object.hasOwn(system[1]!, 'cache_control')).toBe(false);
+    expect(system[1]!.cache_control).toEqual(ephemeral());
     expect(system[2]!.cache_control).toEqual(ephemeral());
     expect(system[3]!.cache_control).toEqual(ephemeral());
     expect(system[4]!.cache_control).toEqual(ephemeral());
   });
 
   it('guard_strips_earliest_tool_markers_and_leaves_no_null_on_serialize', () => {
-    const tools = [makeTool('t1', ephemeral()), makeTool('t2', ephemeral()), makeTool('t3', ephemeral()), makeTool('t4', ephemeral())];
+    const tools = [
+      makeTool('t1', ephemeral()), makeTool('t2', ephemeral()), makeTool('t3', ephemeral()),
+      makeTool('t4', ephemeral()), makeTool('t5', ephemeral()),
+    ];
     const system = [systemBlock('s1')];
     enforceAnthropicCacheBreakpointBudget(tools, system);
     expect(tools[0]!.cache_control).toBeUndefined();
-    expect(tools.filter(tool => Object.hasOwn(tool, 'cache_control'))).toHaveLength(3);
-    expect(tools[3]!.cache_control).toEqual(ephemeral());
+    expect(tools.filter(tool => Object.hasOwn(tool, 'cache_control'))).toHaveLength(4);
+    expect(tools[4]!.cache_control).toEqual(ephemeral());
     expect(JSON.stringify(tools[0])).not.toContain('cache_control');
-    expect(JSON.stringify(tools[3])).toContain('"cache_control":{"type":"ephemeral"}');
+    expect(JSON.stringify(tools[4])).toContain('"cache_control":{"type":"ephemeral"}');
   });
 
   it('guard_overflow_crosses_from_tools_into_system', () => {
-    const tools = [makeTool('t1', ephemeral())];
+    const tools = [makeTool('t1', ephemeral()), makeTool('t2', ephemeral())];
     const system = [systemBlock('s1', ephemeral()), systemBlock('s2', ephemeral()), systemBlock('s3', ephemeral()), systemBlock('s4', ephemeral())];
     enforceAnthropicCacheBreakpointBudget(tools, system);
     expect(tools.filter(tool => Object.hasOwn(tool, 'cache_control'))).toHaveLength(0);
-    expect(Object.hasOwn(system[0]!, 'cache_control')).toBe(false);
+    expect(system[0]!.cache_control).toEqual(ephemeral());
     expect(system[1]!.cache_control).toEqual(ephemeral());
     expect(system[2]!.cache_control).toEqual(ephemeral());
     expect(system[3]!.cache_control).toEqual(ephemeral());
@@ -505,12 +519,13 @@ describe('anthropic cache breakpoint budget guard', () => {
 
   it('guard_preserves_surviving_marker_payload_verbatim', () => {
     const tools = [makeTool('t1', ephemeral()), makeTool('t2', ephemeralWithTtl())];
-    const system = [systemBlock('s1', ephemeral()), systemBlock('s2', ephemeralWithTtl())];
+    const system = [systemBlock('s1', ephemeral()), systemBlock('s2', ephemeralWithTtl()), systemBlock('s3', ephemeral())];
     enforceAnthropicCacheBreakpointBudget(tools, system);
     expect(tools[0]!.cache_control).toBeUndefined();
     expect(tools[1]!.cache_control).toEqual(ephemeralWithTtl());
     expect(system[0]!.cache_control).toEqual(ephemeral());
     expect(system[1]!.cache_control).toEqual(ephemeralWithTtl());
+    expect(system[2]!.cache_control).toEqual(ephemeral());
   });
 
   it('guard_handles_empty_inputs_without_panic', () => {
@@ -530,7 +545,7 @@ describe('anthropic cache breakpoint budget guard', () => {
         { type: 'function', function: { name: 'gamma_tool', parameters: { type: 'object' } } },
       ],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     const tools = request.tools;
     expect(tools).toHaveLength(3);
     expect(Object.hasOwn(tools[0], 'cache_control')).toBe(false);
@@ -578,8 +593,9 @@ describe('anthropic cache breakpoint budget guard', () => {
       tools: [{ type: 'custom', cache_control: ephemeral(), function: { name: 'dropped_tool', parameters: { type: 'object' } } }],
     });
     expect(request).not.toHaveProperty('tools');
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     expect(request.system[0].cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
   it('anthropic_auto_tools_tail_breakpoint_yields_to_caller_system_markers', () => {
@@ -600,10 +616,11 @@ describe('anthropic cache breakpoint budget guard', () => {
         { type: 'function', function: { name: 'beta_tool', parameters: { type: 'object' } } },
       ],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     expect(Object.hasOwn(request.tools[0], 'cache_control')).toBe(false);
     expect(Object.hasOwn(request.tools[1], 'cache_control')).toBe(false);
     expect(request.system.map((block: { cache_control?: unknown }) => block.cache_control)).toEqual([ephemeral(), ephemeral(), ephemeral()]);
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
   it('anthropic_passthrough_marker_survives_budget_guard_within_budget', () => {
@@ -618,9 +635,10 @@ describe('anthropic cache breakpoint budget guard', () => {
         function: { name: 'alpha_tool', parameters: { type: 'object' } },
       }],
     });
-    expect(request.cache_control).toEqual(ephemeral());
+    expect(request.cache_control).toBeUndefined();
     expect(request.tools[0].cache_control).toEqual(ephemeralWithTtl());
     expect(request.system[0].cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 });
 
@@ -833,7 +851,7 @@ describe('anthropic image payloads and tool input fidelity', () => {
         tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: 'null' } }],
       }],
     }) as Wire;
-    expect(converted.messages[0].content[0]).toEqual({ type: 'tool_use', id: 'call_1', name: 'lookup', input: null });
+    expect(converted.messages[0].content[0]).toMatchObject({ type: 'tool_use', id: 'call_1', name: 'lookup', input: null });
   });
 
   it('convert_anthropic_response_to_openai_preserves_null_tool_input', () => {
@@ -843,5 +861,389 @@ describe('anthropic image payloads and tool input fidelity', () => {
       stop_reason: 'tool_use',
     }, 'claude-sonnet-4-5')!);
     expect(converted.choices[0].message.tool_calls[0].function.arguments).toBe('null');
+  });
+});
+
+describe('anthropic caching modes, host gating, thinking hygiene, and granular usage', () => {
+  it('strips all cache_control breakpoints when cache_retention is none', () => {
+    const adapter = new AnthropicAdapter();
+    const built = adapter.buildRequest('https://api.anthropic.com', 'k', 'claude-sonnet-5', {
+      cache_retention: 'none',
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'sys', cache_control: ephemeral() }] },
+        { role: 'user', content: [{ type: 'text', text: 'hi', cache_control: ephemeral() }] },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'result', cache_control: ephemeral() },
+      ],
+      tools: [{ type: 'function', cache_control: ephemeral(), function: { name: 'lookup', parameters: { type: 'object' } } }],
+    });
+    const req = wire(built.body);
+    expect(req.cache_control).toBeUndefined();
+    expect(req.system[0].cache_control).toBeUndefined();
+    expect(req.tools[0].cache_control).toBeUndefined();
+    expect(req.messages[0].content[0].cache_control).toBeUndefined();
+    expect(req.messages[2].content[0].cache_control).toBeUndefined();
+  });
+
+  it('uses top-level cache_control exclusively on Moonshot /anthropic and block-level elsewhere', () => {
+    const adapter = new AnthropicAdapter();
+    const payload = {
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hi' },
+      ],
+      tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+      cache_retention: 'long',
+    };
+    const moonshot = wire(adapter.buildRequest('https://api.moonshot.cn/anthropic', 'k', 'kimi-k3', payload).body);
+    expect(moonshot.cache_control).toEqual({ type: 'ephemeral' });
+    expect(moonshot.system[0].cache_control).toBeUndefined();
+    expect(moonshot.tools[0].cache_control).toBeUndefined();
+    expect(moonshot.messages[0].content[0].cache_control).toBeUndefined();
+
+    const official = wire(adapter.buildRequest('https://api.anthropic.com', 'k', 'claude-sonnet-5', payload).body);
+    expect(official.cache_control).toBeUndefined();
+    expect(official.system[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(official.tools[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(official.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+
+    // Third-party Anthropic-compat hosts (MiniMax, Zhipu, MiMo) omit ttl: '1h' and anthropic-beta headers.
+    const minimax = adapter.buildRequest('https://api.minimaxi.com/anthropic', 'k', 'claude-sonnet-4-5', {
+      ...payload,
+      thinking: { type: 'enabled', budget_tokens: 2048 },
+      effort: 'high',
+    });
+    const minimaxBody = wire(minimax.body);
+    expect(minimaxBody.cache_control).toBeUndefined();
+    expect(minimaxBody.system[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(minimax.headers.some(([name]) => name === 'anthropic-beta')).toBe(false);
+  });
+
+  it('passes through user and tool_result block-level cache_control and skips thinking blocks for tail breakpoint', () => {
+    const adapter = new AnthropicAdapter();
+    const withPassthrough = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'question', cache_control: ephemeral() }] },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'output', cache_control: ephemeralWithTtl() },
+      ],
+    });
+    expect(withPassthrough.messages[0].content[0].cache_control).toEqual(ephemeral());
+    expect(withPassthrough.messages[2].content[0].cache_control).toEqual(ephemeralWithTtl());
+
+    const trailingThinking = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        { role: 'user', content: 'hello' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'visible reply' },
+            { type: 'thinking', thinking: 'secret', signature: 'sig_1' },
+            { type: 'redacted_thinking', data: 'opaque' },
+          ],
+        },
+      ],
+    });
+    const lastContent = trailingThinking.messages[1].content as Wire[];
+    expect(lastContent[0].cache_control).toEqual(ephemeral());
+    expect(lastContent[1].cache_control).toBeUndefined();
+    expect(lastContent[2].cache_control).toBeUndefined();
+  });
+
+  it('preserves thought_signature on plain assistant messages and strips unsigned thinking blocks', () => {
+    const adapter = new AnthropicAdapter();
+    const request = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        { role: 'user', content: 'explain' },
+        { role: 'assistant', content: 'plain answer', thought_signature: 'sig_plain_turn' },
+        { role: 'user', content: 'next' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'unsigned thought that would 400' },
+            { type: 'text', text: 'safe reply' },
+          ],
+        },
+      ],
+    });
+    expect(request.messages[1].content[0]).toEqual({ type: 'thinking', thinking: '', signature: 'sig_plain_turn' });
+    expect(request.messages[1].content[1]).toEqual({ type: 'text', text: 'plain answer' });
+    expect(request.messages[3].content.some((block: Wire) => block.type === 'thinking')).toBe(false);
+    expect(request.messages[3].content[0].text).toBe('safe reply');
+  });
+
+  it('preserves granular 5m and 1h cache_creation tokens across stream start/delta and nonstream conversion', () => {
+    const adapter = new AnthropicAdapter();
+    const start = adapter.parseStream(
+      'data: {"type":"message_start","message":{"id":"msg_g","usage":{"input_tokens":50,"cache_read_input_tokens":400,"cache_creation_input_tokens":150,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":100},"output_tokens":0}}}',
+    );
+    expect((start[0] as Wire).value.prompt_tokens).toBe(600);
+    expect((start[0] as Wire).value.cache_creation).toEqual({
+      ephemeral_5m_input_tokens: 50,
+      ephemeral_1h_input_tokens: 100,
+    });
+    const delta = adapter.parseStream(
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}',
+    );
+    const merged = (delta[0] as Wire).value;
+    expect(merged.prompt_tokens).toBe(600);
+    expect(merged.total_tokens).toBe(630);
+    expect(merged.cache_creation).toEqual({
+      ephemeral_5m_input_tokens: 50,
+      ephemeral_1h_input_tokens: 100,
+    });
+
+    const nonstream = wire(convertAnthropicResponseToOpenai({
+      type: 'message',
+      id: 'msg_g',
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: {
+        input_tokens: 50,
+        output_tokens: 30,
+        cache_read_input_tokens: 400,
+        cache_creation_input_tokens: 150,
+        cache_creation: { ephemeral_5m_input_tokens: 50, ephemeral_1h_input_tokens: 100 },
+      },
+    }, 'claude-sonnet-5')!);
+    expect(nonstream.usage.prompt_tokens).toBe(600);
+    expect(nonstream.usage.total_tokens).toBe(630);
+    expect(nonstream.usage.cache_creation).toEqual({
+      ephemeral_5m_input_tokens: 50,
+      ephemeral_1h_input_tokens: 100,
+    });
+  });
+
+  it('preserves 100% cache hit input_tokens: 0 and explicit zero cache counters across message_start/message_delta', () => {
+    const adapter = new AnthropicAdapter();
+    const start = adapter.parseStream(
+      'data: {"type":"message_start","message":{"id":"msg_100pct","usage":{"input_tokens":0,"cache_read_input_tokens":2000,"cache_creation_input_tokens":0,"output_tokens":0}}}',
+    );
+    const startUsage = (start[0] as Wire).value;
+    expect(startUsage.input_tokens).toBe(2000);
+    expect(startUsage.prompt_tokens).toBe(2000);
+    expect(startUsage.cached_tokens).toBe(2000);
+    expect(startUsage.cache_read_input_tokens).toBe(2000);
+    expect(startUsage.cache_creation_input_tokens).toBe(0);
+
+    const delta = adapter.parseStream(
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}',
+    );
+    const merged = (delta[0] as Wire).value;
+    expect(merged.input_tokens).toBe(2000);
+    expect(merged.prompt_tokens).toBe(2000);
+    expect(merged.output_tokens).toBe(50);
+    expect(merged.total_tokens).toBe(2050);
+    expect(merged.cached_tokens).toBe(2000);
+    expect(merged.cache_read_input_tokens).toBe(2000);
+    expect(merged.cache_creation_input_tokens).toBe(0);
+    expect(merged.original.input_tokens).toBe(0);
+
+    // Explicit cache_read_input_tokens: 0 from message_start is also preserved when message_delta omits it.
+    const zeroReadAdapter = new AnthropicAdapter();
+    zeroReadAdapter.parseStream(
+      'data: {"type":"message_start","message":{"id":"msg_zero","usage":{"input_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}',
+    );
+    const zeroReadDelta = zeroReadAdapter.parseStream(
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}',
+    );
+    const zeroReadMerged = (zeroReadDelta[0] as Wire).value;
+    expect(zeroReadMerged.prompt_tokens).toBe(300);
+    expect(zeroReadMerged.cache_read_input_tokens).toBe(0);
+    expect(zeroReadMerged.cache_creation_input_tokens).toBe(0);
+
+    // buildUsageEvent additive formula holds even when input_tokens is omitted alongside Anthropic cache fields.
+    const omittedInput = buildUsageEvent({ cache_read_input_tokens: 1500, cache_creation_input_tokens: 200, output_tokens: 40 }) as Wire;
+    expect(omittedInput.input_tokens).toBe(1700);
+    expect(omittedInput.prompt_tokens).toBe(1700);
+    expect(omittedInput.total_tokens).toBe(1740);
+  });
+
+  it('enforces max_tokens > thinking.budget_tokens >= 1024 invariant for enabled thinking', () => {
+    const adapter = new AnthropicAdapter();
+
+    // Default max_tokens (1024) must bump above budget_tokens (2048 -> 2049).
+    const defaultMax = convert(adapter, 'claude-sonnet-4-5', {
+      messages: [{ role: 'user', content: 'solve' }],
+      thinking: { type: 'enabled', budget_tokens: 2048 },
+    });
+    expect(defaultMax.thinking).toEqual({ type: 'enabled', budget_tokens: 2048 });
+    expect(defaultMax.max_tokens).toBe(2049);
+
+    // Equal max_tokens == budget_tokens bumps by 1 across Anthropic-compatible hosts (Zhipu/MiniMax/MiMo/Moonshot).
+    const equalMax = wire(adapter.buildRequest('https://api.minimaxi.com/anthropic', 'k', 'minimax-m2.5', {
+      messages: [{ role: 'user', content: 'solve' }],
+      max_tokens: 4096,
+      thinking: { type: 'enabled', budget_tokens: 4096 },
+    }).body);
+    expect(equalMax.thinking).toEqual({ type: 'enabled', budget_tokens: 4096 });
+    expect(equalMax.max_tokens).toBe(4097);
+
+    // Sub-1024 budget_tokens is floored at 1024 and max_tokens bumped to at least 1025.
+    const lowBudget = convert(adapter, 'claude-sonnet-4-5', {
+      messages: [{ role: 'user', content: 'solve' }],
+      max_tokens: 512,
+      thinking: { type: 'enabled', budget_tokens: 256 },
+    });
+    expect(lowBudget.thinking).toEqual({ type: 'enabled', budget_tokens: 1024 });
+    expect(lowBudget.max_tokens).toBe(1025);
+
+    // Sufficient max_tokens is preserved as-is.
+    const sufficient = convert(adapter, 'claude-sonnet-4-5', {
+      messages: [{ role: 'user', content: 'solve' }],
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 2048 },
+    });
+    expect(sufficient.max_tokens).toBe(8192);
+  });
+
+  it('drops empty system messages and empty system text parts to prevent HTTP 400', () => {
+    const adapter = new AnthropicAdapter();
+    const emptyStringSystem = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        { role: 'system', content: '' },
+        { role: 'user', content: 'translate' },
+      ],
+    });
+    expect(emptyStringSystem.system).toBeUndefined();
+
+    const mixedPartsSystem = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        {
+          role: 'system',
+          content: [
+            { type: 'text', text: '' },
+            { type: 'text', text: 'Real prompt' },
+            { type: 'text', text: '' },
+          ],
+        },
+        { role: 'user', content: 'hi' },
+      ],
+    });
+    expect(mixedPartsSystem.system).toEqual([
+      { type: 'text', text: 'Real prompt', cache_control: ephemeral() },
+    ]);
+  });
+
+  it('buildUsageEvent falls back to top-level cache_creation_tokens for cache_write_tokens', () => {
+    const event = buildUsageEvent({
+      prompt_tokens: 500,
+      completion_tokens: 50,
+      cache_creation_tokens: 180,
+    }) as Wire;
+    expect(event.cache_write_tokens).toBe(180);
+    expect(event.prompt_tokens).toBe(500);
+  });
+
+  it('merges consecutive parallel tool_result messages into a single user turn (P1-1)', () => {
+    const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
+      messages: [
+        { role: 'user', content: 'check weather in two cities' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'call_a', type: 'function', function: { name: 'weather', arguments: '{"city":"Paris"}' } },
+            { id: 'call_b', type: 'function', function: { name: 'weather', arguments: '{"city":"Tokyo"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'call_a', content: 'Sunny 20C' },
+        { role: 'tool', tool_call_id: 'call_b', content: 'Rainy 15C' },
+      ],
+    });
+    expect(request.messages).toHaveLength(3);
+    expect(request.messages[0].role).toBe('user');
+    expect(request.messages[1].role).toBe('assistant');
+    expect(request.messages[2].role).toBe('user');
+    expect(request.messages[2].content).toHaveLength(2);
+    expect(request.messages[2].content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'call_a' });
+    expect(request.messages[2].content[1]).toMatchObject({ type: 'tool_result', tool_use_id: 'call_b' });
+  });
+
+  it('drops non-object cache_control markers like null instead of emitting invalid wire fields (P1-2)', () => {
+    const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
+      messages: [
+        { role: 'system', content: 'sys', cache_control: null },
+        { role: 'user', content: [{ type: 'text', text: 'hi', cache_control: null }], cache_control: 'invalid' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'res', cache_control: null },
+      ],
+      tools: [{ type: 'function', cache_control: null, function: { name: 'lookup', parameters: { type: 'object' } } }],
+    });
+    // Non-object markers are ignored so auto-breakpoints cleanly apply as valid objects (never null).
+    expect(request.system[0].cache_control).toEqual(ephemeral());
+    expect(request.tools[0].cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toBeUndefined();
+    expect(request.messages[2].content[0].cache_control).toEqual(ephemeral());
+    expect(JSON.stringify(request)).not.toContain('"cache_control":null');
+  });
+
+  it('merges message_start usage across explicit null keys and empty cache_creation object (P2-3)', () => {
+    const adapter = new AnthropicAdapter();
+    adapter.parseStream(
+      'data: {"type":"message_start","message":{"id":"msg_null","usage":{"input_tokens":0,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":200},"output_tokens":0}}}',
+    );
+    const delta = adapter.parseStream(
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_5m_input_tokens":null},"output_tokens":40}}',
+    );
+    const merged = (delta[0] as Wire).value;
+    expect(merged.input_tokens).toBe(1000);
+    expect(merged.cache_read_input_tokens).toBe(1000);
+    expect(merged.cache_creation_input_tokens).toBe(0);
+    expect(merged.cache_creation).toEqual({ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 200 });
+    expect(merged.output_tokens).toBe(40);
+  });
+
+  it('strips budget_tokens on adaptive thinking and ignores non-string effort for beta headers (P2-4)', () => {
+    const adapter = new AnthropicAdapter();
+    const adaptive = convert(adapter, 'claude-opus-4-8', {
+      messages: [{ role: 'user', content: 'hi' }],
+      thinking: { type: 'adaptive', budget_tokens: 8192 },
+    });
+    expect(adaptive.thinking).toEqual({ type: 'adaptive' });
+    expect(Object.hasOwn(adaptive.thinking, 'budget_tokens')).toBe(false);
+
+    const nullEffort = adapter.buildRequest('https://api.anthropic.com', 'key', 'claude-sonnet-4-5', {
+      messages: [{ role: 'user', content: 'hi' }],
+      effort: null,
+    });
+    expect(nullEffort.headers.some(([name]) => name === 'anthropic-beta')).toBe(false);
+
+    const validEffort = adapter.buildRequest('https://api.anthropic.com', 'key', 'claude-sonnet-4-5', {
+      messages: [{ role: 'user', content: 'hi' }],
+      effort: 'high',
+    });
+    expect(validEffort.headers.find(([name]) => name === 'anthropic-beta')?.[1]).toBe('effort-2025-11-24');
+  });
+
+  it('splices merged tool_result blocks before preceding user text and rejects invalid cache_control objects (RT4-A)', () => {
+    const adapter = new AnthropicAdapter();
+    const request = convert(adapter, 'claude-sonnet-5', {
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'sys', cache_control: {} }] },
+        { role: 'user', content: [{ type: 'text', text: 'existing user text', cache_control: { type: 'persistent' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'first tool result', cache_control: {} },
+        { role: 'tool', tool_call_id: 'call_2', content: 'second tool result' },
+      ],
+      tools: [{ type: 'function', cache_control: {}, function: { name: 'lookup', parameters: { type: 'object' } } }],
+    });
+
+    // All tool_result blocks must precede any non-tool_result blocks in the merged user turn, preserving order.
+    expect(request.messages).toHaveLength(1);
+    expect(request.messages[0].role).toBe('user');
+    expect(request.messages[0].content.map((block: Wire) => block.type)).toEqual([
+      'tool_result',
+      'tool_result',
+      'text',
+    ]);
+    expect(request.messages[0].content[0].tool_use_id).toBe('call_1');
+    expect(request.messages[0].content[1].tool_use_id).toBe('call_2');
+    expect(request.messages[0].content[2].text).toBe('existing user text');
+
+    // Invalid object cache_control markers ({}, { type: 'persistent' }) are rejected so valid auto-breakpoints apply.
+    expect(request.system[0].cache_control).toEqual(ephemeral());
+    expect(request.tools[0].cache_control).toEqual(ephemeral());
+    expect(request.messages[0].content[0].cache_control).toBeUndefined();
+    expect(request.messages[0].content[2].cache_control).toEqual(ephemeral());
   });
 });

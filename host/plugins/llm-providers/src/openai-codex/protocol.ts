@@ -3,6 +3,7 @@ import type { JsonObject, JsonValue } from '../../api.ts';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { array, field, object, parseJson, string, u64At } from '../json.ts';
 import { removeKey } from '../json_map.ts';
+import { clampPromptCacheKey, normalizeCacheRetention } from '../providers/provider-utils.ts';
 import { CodexAuthError } from './error.ts';
 import type { CodexRequestAuth } from './types.ts';
 
@@ -61,7 +62,31 @@ export function prepareCodexResponsesBody(body: JsonValue): JsonObject {
   const include = array(removeKey(payload, 'include') as JsonValue | undefined) ?? [];
   if (!include.includes('reasoning.encrypted_content')) include.push('reasoning.encrypted_content');
   payload.include = include;
-  for (const key of ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max_total_tokens', 'temperature', 'top_p']) removeKey(payload, key);
+  const cacheRetention = normalizeCacheRetention(payload.cache_retention ?? payload.cacheRetention);
+  for (const key of [
+    'max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max_total_tokens', 'temperature', 'top_p',
+    'cache_retention', 'cacheRetention', 'prompt_cache_retention', 'prompt_cache_options', 'prompt_cache_breakpoint',
+  ]) removeKey(payload, key);
+  // Strip any nested prompt_cache_breakpoint markers inside input content parts (Codex backend rejects them).
+  for (const item of array(payload.input) ?? []) {
+    const itemObj = object(item);
+    if (!itemObj) continue;
+    removeKey(itemObj, 'prompt_cache_breakpoint');
+    for (const part of array(itemObj.content) ?? []) {
+      const partObj = object(part);
+      if (partObj) removeKey(partObj, 'prompt_cache_breakpoint');
+    }
+  }
+  if (!Object.hasOwn(payload, 'instructions') || typeof payload.instructions !== 'string') {
+    payload.instructions = '';
+  }
+  if (cacheRetention === 'none') {
+    removeKey(payload, 'prompt_cache_key');
+  } else if (typeof payload.prompt_cache_key === 'string') {
+    const trimmedKey = rustTrim(payload.prompt_cache_key);
+    if (trimmedKey === '') removeKey(payload, 'prompt_cache_key');
+    else payload.prompt_cache_key = clampPromptCacheKey(trimmedKey);
+  }
   return payload;
 }
 

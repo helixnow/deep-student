@@ -79,7 +79,98 @@ function splitMarkdownTableCells(line: string): string[] {
     withoutLeading.endsWith('|') && !withoutLeading.endsWith('\\|')
       ? withoutLeading.slice(0, -1)
       : withoutLeading;
-  return withoutTrailing.split(/(?<!\\)\|/).map((cell) => cell.trim());
+
+  // 忽略行内代码（`...`）及数学公式（$...$ / $$...$$ / \(...\) / \[...\]）中的竖线，
+  // 避免如 $E|X|$ 或 \(P(A|B)\) 被误拆成额外单元格导致流式稳定器截断后续列。
+  const cells: string[] = [];
+  let current = '';
+  let inCodeTicks = 0;
+  let inDollarMath: 0 | 1 | 2 = 0;
+  let inParenMath = false;
+  let inBracketMath = false;
+
+  for (let i = 0; i < withoutTrailing.length; i += 1) {
+    const ch = withoutTrailing[i];
+    const prev = i > 0 ? withoutTrailing[i - 1] : '';
+    const next = i + 1 < withoutTrailing.length ? withoutTrailing[i + 1] : '';
+
+    if (ch === '`' && inDollarMath === 0 && !inParenMath && !inBracketMath) {
+      let tickRun = 1;
+      while (i + tickRun < withoutTrailing.length && withoutTrailing[i + tickRun] === '`') {
+        tickRun += 1;
+      }
+      current += withoutTrailing.slice(i, i + tickRun);
+      if (inCodeTicks === 0) {
+        inCodeTicks = tickRun;
+      } else if (inCodeTicks === tickRun) {
+        inCodeTicks = 0;
+      }
+      i += tickRun - 1;
+      continue;
+    }
+
+    if (inCodeTicks === 0) {
+      if (ch === '\\' && prev !== '\\') {
+        if (next === '(' && inDollarMath === 0 && !inBracketMath) {
+          inParenMath = true;
+          current += '\\(';
+          i += 1;
+          continue;
+        }
+        if (next === ')' && inParenMath) {
+          inParenMath = false;
+          current += '\\)';
+          i += 1;
+          continue;
+        }
+        if (next === '[' && inDollarMath === 0 && !inParenMath) {
+          inBracketMath = true;
+          current += '\\[';
+          i += 1;
+          continue;
+        }
+        if (next === ']' && inBracketMath) {
+          inBracketMath = false;
+          current += '\\]';
+          i += 1;
+          continue;
+        }
+      }
+
+      if (ch === '$' && prev !== '\\' && !inParenMath && !inBracketMath) {
+        if (next === '$') {
+          inDollarMath = inDollarMath === 2 ? 0 : inDollarMath === 0 ? 2 : inDollarMath;
+          current += '$$';
+          i += 1;
+          continue;
+        }
+        if (inDollarMath === 0 && next && !/\s/.test(next)) {
+          inDollarMath = 1;
+        } else if (inDollarMath === 1 && prev && !/\s/.test(prev)) {
+          inDollarMath = 0;
+        }
+        current += ch;
+        continue;
+      }
+
+      if (
+        ch === '|'
+        && prev !== '\\'
+        && inDollarMath === 0
+        && !inParenMath
+        && !inBracketMath
+      ) {
+        cells.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+
+    current += ch;
+  }
+
+  cells.push(current.trim());
+  return cells;
 }
 
 /**

@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { JsonValue, StreamEvent } from '../api.ts';
 import { SseEventBuffer } from '../../../platform/util/api.ts';
 import { OpenAIAdapter } from '../src/providers/openai-chat.ts';
-import { OpenAIResponsesAdapter } from '../src/providers/openai-responses.ts';
+import {
+  OpenAIResponsesAdapter, detectResponsesDialect, normalizeResponsesNonstreamToOpenai,
+} from '../src/providers/openai-responses.ts';
 import { createRecordingLogger } from './recording-logger.ts';
 
 /**
@@ -56,12 +58,12 @@ describe('openai responses adapter', () => {
         { role: 'system', content: 'You are helpful.' },
         { role: 'user', content: [
           { type: 'text', text: 'hi' },
-          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,abc', detail: 'high' } },
         ] },
       ],
       max_tokens: 256, temperature: 0.2, response_format: { type: 'json_object' },
     };
-    const payload = convert('gpt-5.2', body);
+    const payload = convertForEndpoint('gpt-5.2', body, 'https://api.openai.com/v1');
     expect(payload.stream).toBe(true);
     expect(payload.instructions).toBe('You are helpful.');
     expect(payload.reasoning.summary).toBe('auto');
@@ -72,17 +74,17 @@ describe('openai responses adapter', () => {
     expect(input).toHaveLength(1);
     expect(input[0].role).toBe('user');
     expect(input[0].content[0].type).toBe('input_text');
-    expect(input[0].content[1].type).toBe('input_image');
+    expect(input[0].content[1]).toEqual({ type: 'input_image', image_url: 'data:image/png;base64,abc', detail: 'high' });
   });
 
   it('openai_responses_adapter_maps_reasoning_effort_and_verbosity', () => {
-    const payload = convert('gpt-5', { messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high', verbosity: 'low' });
+    const payload = convertForEndpoint('gpt-5', { messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high', verbosity: 'low' }, 'https://api.openai.com/v1');
     expect(payload.reasoning).toEqual({ effort: 'high', summary: 'auto' });
     expect(payload.text).toEqual({ verbosity: 'low' });
   });
 
   it('openai_responses_adapter_maps_runtime_off_to_reasoning_none', () => {
-    const payload = convert('gpt-5', { messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'none' });
+    const payload = convertForEndpoint('gpt-5', { messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'none' }, 'https://api.openai.com/v1');
     expect(payload.reasoning).toEqual({ effort: 'none', summary: 'auto' });
   });
 
@@ -176,7 +178,7 @@ describe('openai responses adapter', () => {
     expect(tools[0]!.name).toBe('lookup_weather');
     expect(tools[0].description).toBe('lookup');
     expect(tools[0].parameters.type).toBe('object');
-    expect(tools[0].strict).toBe(false);
+    expect(tools[0].strict).toBeUndefined();
     expect(tools[0].function).toBeUndefined();
     expect(payload.tool_choice).toEqual({ type: 'function', name: 'lookup_weather' });
     expect(payload.parallel_tool_calls).toBe(false);
@@ -348,12 +350,13 @@ describe('openai responses adapter', () => {
         { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
       ],
       stream: true, store: false, reasoning: { summary: 'auto' }, include: ['reasoning.encrypted_content'],
+      prompt_cache_options: { mode: 'automatic', retention: '30m' },
     });
     const thirdParty = convertForEndpoint('gpt-5.6', body, 'https://gateway.example/v1');
     expect(thirdParty).toEqual({
       model: 'gpt-5.6',
       input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
-      stream: true, store: false, instructions: 'You are helpful.', reasoning: { summary: 'auto' }, include: ['reasoning.encrypted_content'],
+      stream: true, store: false, instructions: 'You are helpful.',
     });
     const accidental = convertForEndpoint('deployment-not-gpt-6-preview', body, 'https://api.openai.com/v1');
     expect(accidental).toEqual({
@@ -631,11 +634,14 @@ describe('openai responses adapter', () => {
 describe('prompt cache breakpoint model gate', () => {
   it('model_supports_prompt_cache_breakpoint_parses_versions_as_u32', () => {
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.6')).toBe(true);
+    expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.6.1')).toBe(true);
+    expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.6.1-preview')).toBe(true);
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-6')).toBe(true);
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('deploy/gpt-6-preview')).toBe(true);
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-99999999999999999999')).toBe(false);
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.99999999999999999999')).toBe(false);
     expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.5')).toBe(false);
+    expect(OpenAIResponsesAdapter.modelSupportsPromptCacheBreakpoint('gpt-5.5.1')).toBe(false);
   });
 });
 
@@ -653,4 +659,646 @@ it('openai_responses_adapter_logs_untyped_and_failed_stream_errors', () => {
     ['error', '[OpenAIResponsesAdapter] Untyped stream error: %s'],
     ['error', '[OpenAIResponsesAdapter] Stream failed event: %s'],
   ]);
+});
+
+describe('responses dialects, caching guards, state reset, and nonstream normalizer', () => {
+  it('detects all 14 Responses dialects accurately', () => {
+    expect(detectResponsesDialect('https://api.openai.com/v1')).toBe('openai');
+    expect(detectResponsesDialect('https://chatgpt.com/backend-api/codex/responses')).toBe('codex');
+    expect(detectResponsesDialect('https://api.deepseek.com/v1')).toBe('deepseek');
+    expect(detectResponsesDialect('https://api.x.ai/v1')).toBe('xai');
+    expect(detectResponsesDialect('https://api.mistral.ai/v1')).toBe('mistral');
+    expect(detectResponsesDialect('https://dashscope.aliyuncs.com/compatible-mode/v1')).toBe('dashscope');
+    expect(detectResponsesDialect('https://qianwenaiapi.com/v1')).toBe('dashscope');
+    expect(detectResponsesDialect('https://ark.cn-beijing.volces.com/api/v3')).toBe('ark');
+    expect(detectResponsesDialect('https://ark.ap-southeast.bytepluses.com/api/v3')).toBe('ark');
+    expect(detectResponsesDialect('https://qianfan.baidubce.com/v2')).toBe('qianfan');
+    expect(detectResponsesDialect('https://open.bigmodel.cn/api/v1')).toBe('zhipu');
+    expect(detectResponsesDialect('https://api.z.ai/api/v1')).toBe('zhipu');
+    expect(detectResponsesDialect('https://api.moonshot.cn/v1')).toBe('moonshot');
+    expect(detectResponsesDialect('https://api.moonshot.ai/v1')).toBe('moonshot');
+    expect(detectResponsesDialect('https://api.minimaxi.com/v1')).toBe('minimax');
+    expect(detectResponsesDialect('https://api.minimax.io/v1')).toBe('minimax');
+    expect(detectResponsesDialect('https://api.xiaomimimo.com/v1')).toBe('mimo');
+    expect(detectResponsesDialect('http://localhost:11434/v1')).toBe('ollama');
+    expect(detectResponsesDialect('http://192.168.1.50:11434/v1')).toBe('ollama');
+    expect(detectResponsesDialect('http://ollama:11434/v1')).toBe('ollama');
+    expect(detectResponsesDialect('https://proxy.example.com/v1')).toBe('generic');
+    expect(detectResponsesDialect('https://proxy.example.com/v1', 'doubao', 'ark')).toBe('ark');
+  });
+
+  it('resets all mutable per-request stream state in buildRequest across retries', () => {
+    const adapter = new OpenAIResponsesAdapter();
+    adapter.buildRequest('https://api.openai.com/v1', 'k', 'gpt-5', { messages: [{ role: 'user', content: 'turn 1' }] });
+    adapter.parseStream('data: {"type":"response.output_text.delta","delta":"partial"}');
+    adapter.parseStream('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"tool_a","arguments":""}}');
+    adapter.parseStream('data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"tool_a","arguments":"{}"}}');
+    adapter.parseStream('data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}}');
+
+    // Reusing the same adapter instance on retry must start completely clean.
+    adapter.buildRequest('https://api.openai.com/v1', 'k', 'gpt-5', { messages: [{ role: 'user', content: 'retry' }] });
+    const retryEvents = adapter.parseStream('data: {"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc"},{"type":"function_call","call_id":"call_1","name":"tool_a","arguments":"{}"},{"type":"message","content":[{"type":"output_text","text":"fresh"}]}]}}');
+    expect(retryEvents).toContainEqual({ type: 'ContentChunk', value: 'fresh' });
+    expect(retryEvents.some(e => e.type === 'ToolCall' && wireValue(e).id === 'call_1')).toBe(true);
+    expect(retryEvents.some(e => e.type === 'ResponseReasoningItem' && wireValue(e).id === 'rs_1')).toBe(true);
+  });
+
+  it('enforces GPT-5.5 vs GPT-5.6+/GPT-6.2+ bidirectional 400 cache guards and developer input placement', () => {
+    const baseBody = {
+      messages: [
+        { role: 'system', content: 'System prompt' },
+        { role: 'user', content: 'Hello' },
+      ],
+      prompt_cache_key: 'k'.repeat(90),
+    };
+
+    // GPT-5.5 on official OpenAI: never prompt_cache_options; prompt_cache_retention: '24h' only on long.
+    const pre56Long = convertForEndpoint('gpt-5.5', { ...baseBody, cache_retention: 'long', prompt_cache_options: { mode: 'automatic' } }, 'https://api.openai.com/v1');
+    expect(pre56Long.prompt_cache_retention).toBe('24h');
+    expect(pre56Long.prompt_cache_options).toBeUndefined();
+    expect(pre56Long.instructions).toBe('System prompt');
+    expect(pre56Long.prompt_cache_key.length).toBeLessThanOrEqual(64);
+
+    const pre56Short = convertForEndpoint('gpt-5.5', { ...baseBody, cache_retention: 'short', prompt_cache_retention: '24h' }, 'https://api.openai.com/v1');
+    expect(pre56Short.prompt_cache_retention).toBeUndefined();
+    expect(pre56Short.prompt_cache_options).toBeUndefined();
+
+    // GPT-6.2 on official OpenAI: never prompt_cache_retention; developer in input.
+    const gpt62None = convertForEndpoint('gpt-6.2', { ...baseBody, cache_retention: 'none', prompt_cache_retention: '24h' }, 'https://api.openai.com/v1');
+    expect(gpt62None.prompt_cache_retention).toBeUndefined();
+    expect(gpt62None.prompt_cache_key).toBeUndefined();
+    expect(gpt62None.prompt_cache_options).toEqual({ mode: 'explicit' });
+    expect(gpt62None.instructions).toBeUndefined();
+    expect(gpt62None.input[0]).toEqual({ role: 'developer', content: [{ type: 'input_text', text: 'System prompt' }] });
+    expect(gpt62None.include).toEqual(['reasoning.encrypted_content']);
+    expect(gpt62None.reasoning).toEqual({ summary: 'auto' });
+
+    const gpt62Short = convertForEndpoint('gpt-6.2', { ...baseBody, cache_retention: 'short' }, 'https://api.openai.com/v1');
+    expect(gpt62Short.prompt_cache_options).toEqual({ mode: 'automatic', retention: '30m' });
+    expect(gpt62Short.input[0].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+
+    const gpt62Long = convertForEndpoint('gpt-6.2', { ...baseBody, cache_retention: 'long' }, 'https://api.openai.com/v1');
+    expect(gpt62Long.prompt_cache_options).toEqual({ mode: 'automatic', retention: '12h' });
+
+    // OpenCode Go hosting gpt-6-luna / gpt-5.6-luna: developer in input, no top-level instructions.
+    const luna = convertForEndpoint('gpt-6-luna', baseBody, 'https://opencode.ai/zen/go/v1');
+    expect(luna.instructions).toBeUndefined();
+    expect(luna.input[0]).toEqual({ role: 'developer', content: [{ type: 'input_text', text: 'System prompt' }] });
+    expect(luna.include).toEqual(['reasoning.encrypted_content']);
+
+    // Ollama must NEVER emit developer role.
+    const ollama = convertForEndpoint('gpt-6.2', {
+      messages: [{ role: 'developer', content: 'Dev prompt' }, { role: 'user', content: 'Hi' }],
+      prompt_cache_key: 'sess-1',
+    }, 'http://localhost:11434/v1');
+    expect(ollama.instructions).toBe('Dev prompt');
+    expect(ollama.input.every((item: Wire) => item.role !== 'developer')).toBe(true);
+    expect(ollama.prompt_cache_key).toBeUndefined();
+    expect(ollama.reasoning).toBeUndefined();
+  });
+
+  it('handles xAI Grok encrypted_content and strips OpenAI-only summary/retention/prompt_cache_key', () => {
+    const grok4 = convertForEndpoint('grok-4', {
+      messages: [{ role: 'user', content: 'reason' }],
+      reasoning_effort: 'high',
+      prompt_cache_key: 'conv-1',
+      prompt_cache_retention: '24h',
+    }, 'https://api.x.ai/v1');
+    expect(grok4.include).toEqual(['reasoning.encrypted_content']);
+    expect(grok4.reasoning).toEqual({ effort: 'high' });
+    expect(grok4.prompt_cache_key).toBeUndefined();
+    expect(grok4.prompt_cache_retention).toBeUndefined();
+
+    const grok4NonReasoning = convertForEndpoint('grok-4-fast-non-reasoning', {
+      messages: [{ role: 'user', content: 'fast' }],
+    }, 'https://api.x.ai/v1');
+    expect(grok4NonReasoning.include).toBeUndefined();
+
+    const grok4Off = convertForEndpoint('grok-4', {
+      messages: [{ role: 'user', content: 'no reason' }],
+      reasoning_effort: 'none',
+    }, 'https://api.x.ai/v1');
+    expect(grok4Off.include).toBeUndefined();
+  });
+
+  it('handles Volcengine Ark stateless vs opt-in stateful caching and strips rejected fields', () => {
+    const common = {
+      messages: [{ role: 'system', content: 'Ark sys' }, { role: 'user', content: 'Hi' }],
+      prompt_cache_key: 'bad-for-ark',
+      prompt_cache_retention: '24h',
+      prompt_cache_options: { mode: 'automatic' },
+      include: ['reasoning.encrypted_content'],
+      metadata: { trace: '1' },
+      reasoning: { effort: 'high', summary: 'auto' },
+      tools: [{ type: 'function', function: { name: 'calc', parameters: { type: 'object', properties: {} } } }],
+    };
+
+    const stateless = convertForEndpoint('doubao-seed-2-0-pro', { ...common, expire_at: 12345, previous_response_id: 'resp_prev' }, 'https://ark.cn-beijing.volces.com/api/v3');
+    expect(stateless.store).toBe(false);
+    expect(stateless.instructions).toBe('Ark sys');
+    expect(stateless.caching).toBeUndefined();
+    expect(stateless.expire_at).toBeUndefined();
+    expect(stateless.previous_response_id).toBeUndefined();
+    expect(stateless.prompt_cache_key).toBeUndefined();
+    expect(stateless.prompt_cache_retention).toBeUndefined();
+    expect(stateless.prompt_cache_options).toBeUndefined();
+    expect(stateless.include).toBeUndefined();
+    expect(stateless.metadata).toBeUndefined();
+    expect(stateless.reasoning).toEqual({ effort: 'high' });
+    expect(stateless.tools[0].strict).toBeUndefined();
+
+    const stateful = convertForEndpoint('doubao-seed-2-0-pro', {
+      ...common,
+      caching: { type: 'enabled' },
+      expire_at: 1799999999,
+      previous_response_id: 'resp_prev',
+    }, 'https://ark.cn-beijing.volces.com/api/v3');
+    expect(stateful.store).toBe(true);
+    expect(stateful.instructions).toBeUndefined();
+    expect(stateful.input[0]).toEqual({ role: 'system', content: [{ type: 'input_text', text: 'Ark sys' }] });
+    expect(stateful.caching).toEqual({ type: 'enabled' });
+    expect(stateful.expire_at).toBe(1799999999);
+    expect(stateful.previous_response_id).toBe('resp_prev');
+  });
+
+  it('handles DashScope preserve_thinking, qianwenaiapi.com, and Qwen explicit breakpoints', () => {
+    const qwen4 = convertForEndpoint('qwen4-max', {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'cached', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+      preserve_thinking: true,
+      enable_thinking: true,
+      prompt_cache_key: 'strip-me',
+      reasoning: { effort: 'high', summary: 'auto' },
+    }, 'https://qianwenaiapi.com/v1');
+    expect(qwen4.preserve_thinking).toBe(true);
+    expect(qwen4.enable_thinking).toBe(true);
+    expect(qwen4.prompt_cache_key).toBeUndefined();
+    expect(qwen4.reasoning).toEqual({ effort: 'high' });
+    expect(qwen4.input[0].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+
+    const nonWhitelisted = convertForEndpoint('qwq-32b', {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+    }, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    expect(nonWhitelisted.input[0].content[0].prompt_cache_breakpoint).toBeUndefined();
+
+    const qwenVl = convertForEndpoint('qwen3.5-vl-max', {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'img', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+    }, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    expect(qwenVl.input[0].content[0].prompt_cache_breakpoint).toBeUndefined();
+
+    const hyphenQwen4 = convertForEndpoint('qwen-4-max', {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'cached', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+    }, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    expect(hyphenQwen4.input[0].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+  });
+
+  it('handles DeepSeek store/parallel_tool_calls omission, Mistral reasoning_content replay, and Zhipu/Moonshot/MiniMax/MiMo', () => {
+    const deepseek = convertForEndpoint('deepseek-v4-flash', {
+      messages: [{ role: 'user', content: 'hi' }],
+      store: false,
+      parallel_tool_calls: true,
+      prompt_cache_key: 'nope',
+    }, 'https://api.deepseek.com/v1');
+    expect(Object.hasOwn(deepseek, 'store')).toBe(false);
+    expect(Object.hasOwn(deepseek, 'parallel_tool_calls')).toBe(false);
+    expect(deepseek.prompt_cache_key).toBeUndefined();
+
+    const mistral = convertForEndpoint('zai-glm-5-3', {
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: 'a', reasoning_content: 'glm thought' },
+      ],
+      tools: [{ type: 'function', function: { name: 't', parameters: { type: 'object', properties: {} } } }],
+    }, 'https://api.mistral.ai/v1');
+    expect(mistral.input[1]).toEqual({ type: 'reasoning', content: [{ type: 'reasoning_text', text: 'glm thought' }] });
+    expect(mistral.tools[0].strict).toBeUndefined();
+
+    const zhipu = convertForEndpoint('glm-5.4', {
+      messages: [{ role: 'user', content: 'hi' }],
+      tool_stream: true,
+      prompt_cache_key: 'zhipu-k',
+      prompt_cache_retention: '24h',
+      reasoning: { effort: 'high', summary: 'auto' },
+    }, 'https://open.bigmodel.cn/api/v1');
+    expect(zhipu.tool_stream).toBeUndefined();
+    expect(zhipu.prompt_cache_key).toBeUndefined();
+    expect(zhipu.prompt_cache_retention).toBeUndefined();
+    expect(zhipu.reasoning).toEqual({ effort: 'high' });
+
+    const moonshot = convertForEndpoint('kimi-k3.1-pro', {
+      messages: [{ role: 'user', content: 'hi' }],
+      prompt_cache_key: 'kimi-k',
+      prompt_cache_options: { mode: 'implicit', ttl: '1h' },
+    }, 'https://api.moonshot.cn/v1');
+    expect(moonshot.prompt_cache_key).toBe('kimi-k');
+    expect(moonshot.prompt_cache_options).toEqual({ mode: 'implicit', ttl: '1h' });
+
+    const moonshotK2 = convertForEndpoint('kimi-k2.5', {
+      messages: [{ role: 'user', content: 'hi' }],
+      prompt_cache_key: 'kimi-k2',
+      prompt_cache_options: { mode: 'implicit', ttl: '1h' },
+    }, 'https://api.moonshot.cn/v1');
+    expect(moonshotK2.prompt_cache_key).toBe('kimi-k2');
+    expect(moonshotK2.prompt_cache_options).toBeUndefined();
+
+    const moonshotV1 = convertForEndpoint('moonshot-v1-128k', {
+      messages: [{ role: 'user', content: 'hi' }],
+      prompt_cache_options: { mode: 'implicit', ttl: '1h' },
+    }, 'https://api.moonshot.cn/v1');
+    expect(moonshotV1.prompt_cache_options).toBeUndefined();
+
+    const mimo = convertForEndpoint('mimo-v2.6-pro', {
+      messages: [{ role: 'user', content: 'hi' }],
+      thinking: { type: 'enabled' },
+      previous_response_id: 'drop-me',
+      background: true,
+    }, 'https://api.xiaomimimo.com/v1');
+    expect(mimo.reasoning).toEqual({ effort: 'high' });
+    expect(mimo.previous_response_id).toBeUndefined();
+    expect(mimo.background).toBeUndefined();
+  });
+
+  it('guards usage: null, handles refusal/content_part.done, and deduplicates tool call starts', () => {
+    const adapter = new OpenAIResponsesAdapter();
+    const completedWithNullUsage = adapter.parseStream('data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":null}}');
+    expect(completedWithNullUsage.some(e => e.type === 'Usage')).toBe(false);
+    expect(completedWithNullUsage.at(-1)).toEqual({ type: 'Done' });
+
+    const incompleteWithNullUsage = new OpenAIResponsesAdapter().parseStream('data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":null}}');
+    expect(incompleteWithNullUsage.some(e => e.type === 'Usage')).toBe(false);
+
+    const refusalAdapter = new OpenAIResponsesAdapter();
+    expect(refusalAdapter.parseStream('data: {"type":"response.refusal.delta","delta":"Cannot "}')).toEqual([]);
+    const refusalDone = refusalAdapter.parseStream('data: {"type":"response.refusal.done","refusal":"Cannot comply"}');
+    expect(refusalDone).toEqual([{ type: 'SafetyBlocked', value: { type: 'content_blocked', reason: 'refusal', details: 'Cannot comply' } }]);
+
+    const partDoneAdapter = new OpenAIResponsesAdapter();
+    expect(partDoneAdapter.parseStream('data: {"type":"response.content_part.done","part":{"type":"output_text","text":"fallback part"}}')).toEqual([
+      { type: 'ContentChunk', value: 'fallback part' },
+    ]);
+
+    const dupStartAdapter = new OpenAIResponsesAdapter();
+    const firstStart = dupStartAdapter.parseStream('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_dup","name":"search","arguments":""}}');
+    const secondStart = dupStartAdapter.parseStream('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_dup","name":"search","arguments":""}}');
+    expect(firstStart).toHaveLength(1);
+    expect(secondStart).toEqual([]);
+  });
+
+  it('normalizeResponsesNonstreamToOpenai handles messages, tools, reasoning isolation, refusal, incomplete, error, and usage', () => {
+    const full = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_1',
+      model: 'gpt-6.2',
+      status: 'completed',
+      output: [
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'internal thought' }] },
+        { type: 'message', content: [{ type: 'output_text', text: 'final answer' }] },
+        { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"q":"test"}' },
+      ],
+      usage: {
+        input_tokens: 100,
+        output_tokens: 25,
+        total_tokens: 125,
+        input_tokens_details: { cached_tokens: 80 },
+        output_tokens_details: { reasoning_tokens: 10 },
+      },
+    }));
+    expect(full.choices[0].message.content).toBe('final answer');
+    expect(full.choices[0].message.reasoning_content).toBe('internal thought');
+    expect(full.choices[0].message.tool_calls).toEqual([
+      { index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"test"}' } },
+    ]);
+    expect(full.choices[0].finish_reason).toBe('tool_calls');
+    expect(full.usage.prompt_tokens).toBe(100);
+    expect(full.usage.completion_tokens).toBe(25);
+    expect(full.usage.prompt_tokens_details.cached_tokens).toBe(80);
+
+    const incomplete = wire(normalizeResponsesNonstreamToOpenai({
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output_text: 'cut off',
+    }));
+    expect(incomplete.choices[0].message.content).toBe('cut off');
+    expect(incomplete.choices[0].finish_reason).toBe('length');
+
+    const refused = wire(normalizeResponsesNonstreamToOpenai({
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'Not allowed' }] }],
+    }));
+    expect(refused.choices[0].message.refusal).toBe('Not allowed');
+    expect(refused.choices[0].finish_reason).toBe('content_filter');
+
+    const errored = wire(normalizeResponsesNonstreamToOpenai({
+      status: 'failed',
+      error: { code: 'server_error', message: 'boom' },
+    }));
+    expect(errored.error).toEqual({ code: 'server_error', message: 'boom' });
+
+    const refusalTextFallback = wire(normalizeResponsesNonstreamToOpenai({
+      status: 'completed',
+      output: [
+        { type: 'message', content: [{ type: 'refusal', text: 'Policy text refusal' }] },
+        { type: 'message', content: [{ type: 'refusal', refusal: '', text: 'Empty refusal fallback' }] },
+      ],
+      usage: {
+        input_tokens: 120,
+        output_tokens: 15,
+        prompt_cache_hit_tokens: 90,
+        prompt_cache_miss_tokens: 30,
+        cache_write_tokens: 20,
+        cache_creation_tokens: 20,
+        cached_tokens: 90,
+        reasoning_tokens: 5,
+      },
+    }));
+    expect(refusalTextFallback.choices[0].message.refusal).toBe('Policy text refusalEmpty refusal fallback');
+    expect(refusalTextFallback.choices[0].finish_reason).toBe('content_filter');
+    expect(refusalTextFallback.usage.prompt_cache_hit_tokens).toBe(90);
+    expect(refusalTextFallback.usage.prompt_cache_miss_tokens).toBe(30);
+    expect(refusalTextFallback.usage.cache_write_tokens).toBe(20);
+    expect(refusalTextFallback.usage.cache_creation_tokens).toBe(20);
+    expect(refusalTextFallback.usage.cached_tokens).toBe(90);
+    expect(refusalTextFallback.usage.reasoning_tokens).toBe(5);
+  });
+
+  it('strips strict: false from already-flat Responses function tools while preserving strict: true', () => {
+    const payload = convertForEndpoint('gpt-5.6.1', {
+      messages: [{ role: 'user', content: 'call tools' }],
+      tools: [
+        { type: 'function', name: 'flat_non_strict', parameters: { type: 'object', properties: {} }, strict: false },
+        { type: 'function', name: 'flat_strict', parameters: { type: 'object', properties: {} }, strict: true },
+      ],
+      tool_choice: { type: 'function', name: 'flat_non_strict' },
+    }, 'https://api.openai.com/v1');
+    expect(payload.tools).toHaveLength(2);
+    expect(payload.tools[0].name).toBe('flat_non_strict');
+    expect(Object.hasOwn(payload.tools[0], 'strict')).toBe(false);
+    expect(payload.tools[1].name).toBe('flat_strict');
+    expect(payload.tools[1].strict).toBe(true);
+    expect(payload.tool_choice).toEqual({ type: 'function', name: 'flat_non_strict' });
+  });
+
+  it('wave6 hardening: default short cache retention, deepseek [DONE]/flash trim, gpt-*-chat, opencode xai, zhipu/minimax thinking off, and ollama usage fallbacks', () => {
+    // R2-C P0-1: GPT-5.6+/6* defaults cacheRetention to 'short' -> automatic 30m + developer breakpoint.
+    const defaultGpt6 = convertForEndpoint('gpt-6.2', {
+      messages: [{ role: 'system', content: 'Sys' }, { role: 'user', content: 'Hi' }],
+    }, 'https://api.openai.com/v1');
+    expect(defaultGpt6.prompt_cache_options).toEqual({ mode: 'automatic', retention: '30m' });
+    expect(defaultGpt6.input[0].content[0].prompt_cache_breakpoint).toEqual({ mode: 'explicit' });
+
+    // Explicit caller prompt_cache_options without cache_retention is preserved.
+    const explicitOpts = convertForEndpoint('gpt-6.2', {
+      messages: [{ role: 'user', content: 'Hi' }],
+      prompt_cache_options: { mode: 'automatic', retention: '12h' },
+    }, 'https://api.openai.com/v1');
+    expect(explicitOpts.prompt_cache_options).toEqual({ mode: 'automatic', retention: '12h' });
+
+    // R2-B P1-5: DeepSeek normalized model matching + trimmed [DONE] check during moderation.
+    const dsAdapter = new OpenAIResponsesAdapter();
+    const dsReq = dsAdapter.buildRequest('https://api.deepseek.com/v1', 'k', '  DeepSeek-Flash  ', {
+      messages: [{ role: 'user', content: 'hi' }],
+      safety_check: { level: 'high' },
+      title: 'Lesson',
+    });
+    expect(wire(dsReq.body).safety_check).toEqual({ level: 'high' });
+    expect(wire(dsReq.body).title).toBe('Lesson');
+    expect(dsAdapter.parseStream('data:   [DONE]   \n')).toMatchObject([
+      { type: 'SafetyBlocked', value: { reason: 'missing_terminal' } },
+    ]);
+
+    // R2-A P2-5: Exclude -chat models from OpenAI reasoning defaults/encrypted_content.
+    for (const chatModel of ['gpt-5-chat-latest', 'gpt-6-chat']) {
+      const chatPayload = convertForEndpoint(chatModel, {
+        messages: [{ role: 'user', content: 'hi' }],
+      }, 'https://api.openai.com/v1');
+      expect(chatPayload.reasoning, chatModel).toBeUndefined();
+      expect(chatPayload.include, chatModel).toBeUndefined();
+    }
+
+    // R2-A P2-5: OpenCode Go hosting Grok 4.7 detects xai dialect and emits encrypted_content.
+    expect(detectResponsesDialect('https://opencode.ai/zen/go/v1', 'grok-4.7')).toBe('xai');
+    const opencodeGrok = convertForEndpoint('grok-4.7', {
+      messages: [{ role: 'user', content: 'reason' }],
+    }, 'https://opencode.ai/zen/go/v1');
+    expect(opencodeGrok.include).toEqual(['reasoning.encrypted_content']);
+
+    // R2-B P2-4: Zhipu and MiniMax translate thinking.type === 'disabled' to reasoning.effort = 'none'.
+    for (const [baseUrl, model] of [
+      ['https://open.bigmodel.cn/api/v1', 'glm-5.4'],
+      ['https://api.minimaxi.com/v1', 'minimax-m2.5'],
+    ] as const) {
+      const disabled = convertForEndpoint(model, {
+        messages: [{ role: 'user', content: 'hi' }],
+        thinking: { type: 'disabled' },
+      }, baseUrl);
+      expect(disabled.reasoning, baseUrl).toEqual({ effort: 'none' });
+
+      const explicitReasoning = convertForEndpoint(model, {
+        messages: [{ role: 'user', content: 'hi' }],
+        thinking: { type: 'disabled' },
+        reasoning: { effort: 'medium' },
+      }, baseUrl);
+      expect(explicitReasoning.reasoning, baseUrl).toEqual({ effort: 'medium' });
+    }
+
+    // R2-A Low-2: normalizeResponsesNonstreamToOpenai reads Ollama prompt_eval_count / eval_count / prompt_eval_cached_count.
+    const ollamaNorm = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_ollama',
+      model: 'llama3.3',
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+      usage: {
+        prompt_eval_count: 140,
+        eval_count: 35,
+        prompt_eval_cached_count: 96,
+      },
+    }));
+    expect(ollamaNorm.usage).toEqual({
+      prompt_tokens: 140,
+      completion_tokens: 35,
+      total_tokens: 175,
+      input_tokens: 140,
+      output_tokens: 35,
+      prompt_eval_cached_count: 96,
+    });
+  });
+
+  it('wave7 hardening: reasoning leak guard, object tool args, empty reasoning guard, plural replay, refusal flush, empty usage, gpt-04, and ark host tightening', () => {
+    // P1-3: reasoning_summary / reasoning_text items never leak into message.content.
+    const noLeak = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_noleak',
+      status: 'completed',
+      output: [
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thought A' }] },
+        { type: 'reasoning_summary', content: [{ type: 'text', text: 'leaked summary' }] },
+        { type: 'reasoning_text', text: 'thought B' },
+        { type: 'message', content: [{ type: 'output_text', text: 'clean answer' }] },
+      ],
+    }));
+    expect(noLeak.choices[0].message.content).toBe('clean answer');
+    expect(noLeak.choices[0].message.reasoning_content).toContain('thought A');
+    expect(noLeak.choices[0].message.reasoning_content).toContain('thought B');
+    expect(noLeak.choices[0].message.response_reasoning_items).toHaveLength(1);
+    expect(noLeak.choices[0].message.response_reasoning_item).toEqual(noLeak.choices[0].message.response_reasoning_items[0]);
+
+    // P1-4: convertResponseToolCall serializes non-string JSON object arguments/input instead of '{}'.
+    const objArgsNorm = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_objargs',
+      status: 'completed',
+      output: [
+        { type: 'function_call', call_id: 'call_obj', name: 'search', arguments: { query: 'optics', limit: 3 } },
+        { type: 'function_call', call_id: 'call_inp', name: 'lookup', input: { city: 'Paris' } },
+      ],
+    }));
+    expect(objArgsNorm.choices[0].message.tool_calls[0].function.arguments).toBe('{"query":"optics","limit":3}');
+    expect(objArgsNorm.choices[0].message.tool_calls[1].function.arguments).toBe('{"city":"Paris"}');
+
+    const streamObjArgs = new OpenAIResponsesAdapter().parseStream(
+      'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_s","name":"search","arguments":{"q":"wave"}}}',
+    );
+    expect(streamObjArgs).toEqual([
+      { type: 'ToolCall', value: { index: 0, id: 'call_s', type: 'function', function: { name: 'search', arguments: '{"q":"wave"}' } } },
+    ]);
+
+    // P1-5: Stripping summary: 'auto' on non-OpenAI dialects never emits empty reasoning: {} and allows Zhipu/MiniMax thinking disabled fallback.
+    const zhipuDisabled = convertForEndpoint('glm-5.4', {
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoning: { summary: 'auto' },
+      thinking: { type: 'disabled' },
+    }, 'https://open.bigmodel.cn/api/v1');
+    expect(zhipuDisabled.reasoning).toEqual({ effort: 'none' });
+
+    const dashscopeSummaryOnly = convertForEndpoint('qwen4-max', {
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoning: { summary: 'auto' },
+    }, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    expect(dashscopeSummaryOnly.reasoning).toBeUndefined();
+
+    // P2-1: convertToResponsesFormatForEndpoint replays response_reasoning_items when singular response_reasoning_item is absent.
+    const r1 = { type: 'reasoning', id: 'rs_p1', encrypted_content: 'enc1' };
+    const r2 = { type: 'reasoning', id: 'rs_p2', encrypted_content: 'enc2' };
+    const pluralReplay = convert('gpt-5.2', {
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: 'a', response_reasoning_items: [r1, { type: 'other' }, r2] },
+        { role: 'user', content: 'next' },
+      ],
+    });
+    expect(pluralReplay.input.filter((item: Wire) => item.type === 'reasoning')).toEqual([r1, r2]);
+
+    // P2-2: response.completed flushes buffered refusal delta or output refusal part when refusal.done was never received.
+    const bufRefusalAdapter = new OpenAIResponsesAdapter();
+    expect(bufRefusalAdapter.parseStream('data: {"type":"response.refusal.delta","delta":"Policy refused."}')).toEqual([]);
+    const bufDone = bufRefusalAdapter.parseStream('data: {"type":"response.completed","response":{"output":[]}}');
+    expect(bufDone).toContainEqual({
+      type: 'SafetyBlocked',
+      value: { type: 'content_blocked', reason: 'refusal', details: 'Policy refused.' },
+    });
+
+    const outputRefusalAdapter = new OpenAIResponsesAdapter();
+    const outDone = outputRefusalAdapter.parseStream(
+      'data: {"type":"response.done","response":{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Blocked by safety"}]}]}}',
+    );
+    expect(outDone).toContainEqual({
+      type: 'SafetyBlocked',
+      value: { type: 'content_blocked', reason: 'refusal', details: 'Blocked by safety' },
+    });
+
+    // P2-8: Empty usage: {} in nonstream response does not fabricate zeroed usage.
+    const emptyUsage = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_empty_usage',
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }],
+      usage: {},
+    }));
+    expect(emptyUsage.usage).toBeUndefined();
+
+    // P2-9: Zero-prefixed gpt-04 does not match GPT-5/6+ reasoning defaults, while gpt-10 does.
+    const gpt04 = convertForEndpoint('gpt-04', { messages: [{ role: 'user', content: 'hi' }] }, 'https://api.openai.com/v1');
+    expect(gpt04.reasoning).toBeUndefined();
+    expect(gpt04.include).toBeUndefined();
+    const gpt10 = convertForEndpoint('gpt-10', { messages: [{ role: 'user', content: 'hi' }] }, 'https://api.openai.com/v1');
+    expect(gpt10.reasoning).toEqual({ summary: 'auto' });
+    expect(gpt10.include).toEqual(['reasoning.encrypted_content']);
+
+    // OPT-4: Tightened isArkHost requires ark.* subdomain.
+    expect(detectResponsesDialect('https://foo.volces.com/api/v3')).toBe('generic');
+    expect(detectResponsesDialect('https://api.bytepluses.com/api/v3')).toBe('generic');
+    expect(detectResponsesDialect('https://ark.cn-beijing.volces.com/api/v3')).toBe('ark');
+  });
+
+  it('hardens multi-item reasoning replay, max_total_tokens, empty tool arguments fallback, reasoning: null, and empty stream usage (RT4-A)', () => {
+    // P2-1: Prefer non-empty response_reasoning_items over singular response_reasoning_item.
+    const r0 = { type: 'reasoning', id: 'rs_0', encrypted_content: 'enc_0', summary: [{ type: 'summary_text', text: 'step 1' }] };
+    const r1 = { type: 'reasoning', id: 'rs_1', encrypted_content: 'enc_1', summary: [{ type: 'summary_text', text: 'step 2' }] };
+    const replayed = convertForEndpoint('gpt-5.4', {
+      messages: [
+        { role: 'user', content: 'solve' },
+        {
+          role: 'assistant',
+          content: 'done',
+          response_reasoning_item: r0,
+          response_reasoning_items: [r0, r1],
+        },
+        { role: 'user', content: 'next' },
+      ],
+    }, 'https://api.openai.com/v1');
+    const replayedReasoning = (replayed.input as Wire[]).filter(item => item.type === 'reasoning');
+    expect(replayedReasoning).toEqual([r0, r1]);
+
+    // P2-2: max_total_tokens maps to max_output_tokens even though sanitizeOpenaiRequestBody strips it.
+    const withTotal = convertForEndpoint('gpt-5.4', {
+      messages: [{ role: 'user', content: 'hi' }],
+      max_total_tokens: 2048,
+    }, 'https://api.openai.com/v1');
+    expect(withTotal.max_output_tokens).toBe(2048);
+
+    // P2-3: convertResponseToolCall falls back from arguments: "" to input, then '{}'.
+    const emptyArgsFallback = wire(normalizeResponsesNonstreamToOpenai({
+      id: 'resp_empty_args',
+      status: 'completed',
+      output: [
+        { type: 'function_call', call_id: 'call_obj_in', name: 'search', arguments: '', input: { query: 'laser' } },
+        { type: 'function_call', call_id: 'call_str_in', name: 'fetch', arguments: '', input: '{"url":"https://example.com"}' },
+        { type: 'function_call', call_id: 'call_none', name: 'ping', arguments: '' },
+      ],
+    }));
+    expect(emptyArgsFallback.choices[0].message.tool_calls[0].function.arguments).toBe('{"query":"laser"}');
+    expect(emptyArgsFallback.choices[0].message.tool_calls[1].function.arguments).toBe('{"url":"https://example.com"}');
+    expect(emptyArgsFallback.choices[0].message.tool_calls[2].function.arguments).toBe('{}');
+
+    // Low-3: explicit reasoning: null does not emit payload.reasoning = null or block Zhipu/MiniMax thinking disabled fallback.
+    const zhipuNullReasoning = convertForEndpoint('glm-5.4', {
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoning: null,
+      thinking: { type: 'disabled' },
+    }, 'https://open.bigmodel.cn/api/v1');
+    expect(zhipuNullReasoning.reasoning).toEqual({ effort: 'none' });
+
+    const genericNullReasoning = convertForEndpoint('gpt-4.1', {
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoning: null,
+    }, 'https://api.openai.com/v1');
+    expect(genericNullReasoning.reasoning).toBeUndefined();
+
+    // Low-3: empty usage: {} in streaming terminal events does not emit a Usage event.
+    for (const line of [
+      'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{}}}',
+      'data: {"type":"response.incomplete","response":{"id":"r2","status":"incomplete","output":[],"usage":{}}}',
+      'data: {"type":"response.failed","response":{"id":"r3","status":"failed","error":{"message":"err"},"usage":{}}}',
+    ]) {
+      const adapter = new OpenAIResponsesAdapter();
+      const events = adapter.parseStream(line);
+      expect(events.some(event => event.type === 'Usage'), line).toBe(false);
+    }
+
+    const dsAdapter = new OpenAIResponsesAdapter();
+    dsAdapter.buildRequest('https://api.deepseek.com/v1', 'k', 'deepseek-flash', {
+      messages: [{ role: 'user', content: 'hi' }],
+      safety_check: { level: 'high' },
+    });
+    const dsEvents = dsAdapter.parseStream(
+      'data: {"type":"response.completed","response":{"id":"r4","incomplete_details":{"reason":"content_filter"},"output":[],"usage":{}}}',
+    );
+    expect(dsEvents.some(event => event.type === 'Usage')).toBe(false);
+    expect(dsEvents.some(event => event.type === 'SafetyBlocked')).toBe(true);
+  });
 });

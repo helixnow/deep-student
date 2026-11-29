@@ -17,13 +17,17 @@ vi.mock('@/utils/settingsApi', () => ({
     settings.set(key, value);
   }),
 }));
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string, options?: Record<string, unknown>) =>
-      key === 'chatV2:modelPicker.openCodeGoRequests' ? `≈${options?.count}/5h` : key,
-    i18n: { language: 'en-US' },
-  }),
-}));
+vi.mock('react-i18next', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-i18next')>();
+  return {
+    ...actual,
+    useTranslation: () => ({
+      t: (key: string, options?: Record<string, unknown>) =>
+        key === 'chatV2:modelPicker.openCodeGoRequests' ? `≈${options?.count}/5h` : key,
+      i18n: { language: 'en-US' },
+    }),
+  };
+});
 
 import { ModelPicker } from '../ModelPicker';
 

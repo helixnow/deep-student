@@ -370,7 +370,7 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   };
 
   return (
-    <div className={cn('relative inline-flex items-center', className)}>
+    <div className={cn('relative inline-flex shrink-0 items-center', className)}>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <button
@@ -378,14 +378,14 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
             data-testid="memory-kernel-attribution-pill"
             aria-haspopup="dialog"
             className={cn(
-              'pointer-events-auto inline-flex items-center gap-1 rounded-md py-0.5 text-[11px] text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground',
+              'pointer-events-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md py-0.5 text-[11px] text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground',
               compact ? 'px-1' : 'px-1.5',
               open && 'bg-muted/70 text-foreground',
             )}
             title={t('memoryAttribution.pillTitle')}
           >
             <Brain className="h-3 w-3 shrink-0 opacity-75" />
-            <span className={compact ? 'sr-only' : undefined}>
+            <span className={compact ? 'sr-only' : 'whitespace-nowrap'}>
               {t('memoryAttribution.label')} · {summaryParts.join(' / ')}
             </span>
           </button>

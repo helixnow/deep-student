@@ -120,6 +120,40 @@ type MarkdownRendererRuntime = Pick<
 
 const MarkdownRendererContext = React.createContext<MarkdownRendererRuntime | null>(null);
 
+const PDF_IMAGE_CITATION_RESOURCE_TYPES = new Set([
+  'pdf',
+  'textbook',
+  'exam',
+  'attachment',
+  'image',
+  'file',
+  'multimodal',
+]);
+
+const NON_PDF_CITATION_ID_PREFIXES = ['mm_', 'mindmap_', 'note_', 'essay_', 'tr_'];
+
+/**
+ * 仅 PDF/图片类文档才允许调用 `getPdfPageImageDataUrl` 异步拉取页面图；
+ * 思维导图（mindmap/mindmaps）、笔记（note/notes）等非分页文档严禁走 PDF 渲染通道。
+ */
+export function canLoadCitationPdfPage(imageInfo: CitationImageInfo | null | undefined): boolean {
+  if (!imageInfo) return false;
+  const resourceId = typeof imageInfo.resourceId === 'string' ? imageInfo.resourceId.trim() : '';
+  if (!resourceId) return false;
+  if (typeof imageInfo.pageIndex !== 'number' || !Number.isFinite(imageInfo.pageIndex) || imageInfo.pageIndex < 0) {
+    return false;
+  }
+  const lowerId = resourceId.toLowerCase();
+  if (NON_PDF_CITATION_ID_PREFIXES.some((prefix) => lowerId.startsWith(prefix))) {
+    return false;
+  }
+  if (typeof imageInfo.resourceType === 'string' && imageInfo.resourceType.trim().length > 0) {
+    const normalizedType = imageInfo.resourceType.trim().toLowerCase();
+    return PDF_IMAGE_CITATION_RESOURCE_TYPES.has(normalizedType);
+  }
+  return true;
+}
+
 /**
  * 异步加载的引用图片组件
  * 支持：1) 直接 URL 2) PDF 页面异步加载
@@ -128,17 +162,21 @@ const AsyncCitationImage: React.FC<{
   imageInfo: CitationImageInfo;
   citationIndex: number;
   resolveImageSrc: (src: string) => string;
-}> = ({ imageInfo, citationIndex, resolveImageSrc }) => {
+  onLoadError?: () => void;
+}> = ({ imageInfo, citationIndex, resolveImageSrc, onLoadError }) => {
+  const canLoadPdf = canLoadCitationPdfPage(imageInfo);
   const [imageUrl, setImageUrl] = useState<string | null>(
     imageInfo.url ? resolveImageSrc(imageInfo.url) : null
   );
-  const [loading, setLoading] = useState(!imageInfo.url && !!imageInfo.resourceId);
-  const [error, setError] = useState(false);
+  const [loading, setLoading] = useState(!imageInfo.url && canLoadPdf);
+  const [error, setError] = useState(!imageInfo.url && !canLoadPdf);
+  const onLoadErrorRef = useRef(onLoadError);
+  onLoadErrorRef.current = onLoadError;
 
   useEffect(() => {
     // 🔧 修复：添加 cancelled 标志防止竞态条件
     let cancelled = false;
-    
+
     // 如果已有 URL，不需要异步加载
     if (imageInfo.url) {
       setImageUrl(resolveImageSrc(imageInfo.url));
@@ -147,8 +185,8 @@ const AsyncCitationImage: React.FC<{
       return;
     }
 
-    // 如果有 resourceId + pageIndex，异步加载 PDF 页面图片
-    if (imageInfo.resourceId && imageInfo.pageIndex !== undefined && imageInfo.pageIndex !== null) {
+    // 仅 PDF/图片类文档才允许异步拉取页面图片
+    if (canLoadPdf && imageInfo.resourceId && imageInfo.pageIndex !== undefined && imageInfo.pageIndex !== null) {
       // 🔧 P18 优化：先检查缓存
       const cached = getCachedPdfPageImage(imageInfo.resourceId, imageInfo.pageIndex);
       if (cached) {
@@ -157,13 +195,19 @@ const AsyncCitationImage: React.FC<{
         setError(false);
         return;
       }
-      
+
       setLoading(true);
       setError(false);
-      
+
       getPdfPageImageDataUrl(imageInfo.resourceId, imageInfo.pageIndex)
         .then((dataUrl) => {
           if (!cancelled) {
+            if (!dataUrl) {
+              setError(true);
+              setLoading(false);
+              onLoadErrorRef.current?.();
+              return;
+            }
             // 🔧 P18 优化：存入缓存
             setCachedPdfPageImage(imageInfo.resourceId!, imageInfo.pageIndex!, dataUrl);
             setImageUrl(dataUrl);
@@ -175,15 +219,21 @@ const AsyncCitationImage: React.FC<{
             console.warn('[AsyncCitationImage] Failed to load PDF page image:', err);
             setError(true);
             setLoading(false);
+            onLoadErrorRef.current?.();
           }
         });
+    } else {
+      setImageUrl(null);
+      setLoading(false);
+      setError(true);
+      onLoadErrorRef.current?.();
     }
-    
+
     // 🔧 修复：cleanup 函数设置 cancelled 标志
     return () => {
       cancelled = true;
     };
-  }, [imageInfo.url, imageInfo.resourceId, imageInfo.pageIndex, resolveImageSrc]);
+  }, [imageInfo.url, imageInfo.resourceId, imageInfo.pageIndex, canLoadPdf, resolveImageSrc]);
 
   if (loading) {
     return (
@@ -200,11 +250,85 @@ const AsyncCitationImage: React.FC<{
       src={imageUrl}
       alt={imageInfo.title || `image-${citationIndex}`}
       className="citation-inline-image"
-      onError={(e) => {
+      onError={() => {
         console.warn('[MarkdownRenderer] Citation image load failed:', imageUrl);
-        (e.target as HTMLImageElement).style.display = 'none';
+        setError(true);
+        onLoadErrorRef.current?.();
       }}
     />
+  );
+};
+
+/**
+ * 引用图片容器：加载成功时显示引用角标 + 可点击缩略图；
+ * 若资源并非 PDF 页面图或图片加载失败，立即降级为可点击引用角标，避免留下 0px 空胶囊。
+ */
+const CitationImageBlock: React.FC<{
+  citationType: RetrievalSourceType | undefined;
+  citationIndex: number;
+  bareNumeric: boolean;
+  imageInfo: CitationImageInfo;
+  resolveImageSrc: (src: string) => string;
+  onNavigate: () => void;
+}> = ({
+  citationType,
+  citationIndex,
+  bareNumeric,
+  imageInfo,
+  resolveImageSrc,
+  onNavigate,
+}) => {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [imageInfo.url, imageInfo.resourceId, imageInfo.pageIndex, imageInfo.resourceType]);
+
+  if (imageFailed) {
+    return (
+      <CitationBadgeWithPopover
+        citationType={citationType}
+        citationIndex={citationIndex}
+        bareNumeric={bareNumeric}
+        onNavigate={onNavigate}
+      />
+    );
+  }
+
+  return (
+    <div
+      className="citation-image-block"
+      data-citation="true"
+      data-citation-type={citationType}
+      data-citation-index={citationIndex}
+    >
+      <CitationBadgeWithPopover
+        citationType={citationType}
+        citationIndex={citationIndex}
+        bareNumeric={bareNumeric}
+        onNavigate={onNavigate}
+      />
+      {/* 页面图本身也可点：点击由容器的 [data-citation] 委托统一处理（不在此重复触发），
+          这里只补键盘可达与指针样式 */}
+      <div
+        role="button"
+        tabIndex={0}
+        className="citation-image-open"
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onNavigate();
+          }
+        }}
+      >
+        <AsyncCitationImage
+          imageInfo={imageInfo}
+          citationIndex={citationIndex}
+          resolveImageSrc={resolveImageSrc}
+          onLoadError={() => setImageFailed(true)}
+        />
+      </div>
+    </div>
   );
 };
 
@@ -281,10 +405,18 @@ const fixCjkAdjacentBoldSyntaxSafely = (content: string): string => {
 };
 
 /**
- * 表格行里公式内的竖线：GFM 先按 `|` 切单元格、后解析行内公式，`$|E+A^n|$` 会把单元格从中间切断
- * （「Q13 … 的特征值与 $」后半截丢失）。公式内改写为 `\vert` / `\Vert`，渲染结果不变。
- * 不能用 `\|` 转义：那在公式里是范数符号 ‖。
+ * 表格行里公式内的竖线：GFM 先按 `|` 切单元格、后解析行内公式，`$|E+A^n|$` / `$E|X|$`
+ * 会把单元格从中间切断。公式内改写为 `\vert` / `\Vert`，渲染结果不变；
+ * 仅在紧随其后为英文字母时补一个空格，避免末尾在闭合 `$` 前留下多余空格导致行内公式失效。
  */
+function replaceMathPipesForTable(math: string): string {
+  if (!math.includes('|')) return math;
+  return math
+    .replace(/\\\|/g, '\\Vert ')
+    .replace(/(?<!\\)\|\|/g, '\\Vert ')
+    .replace(/(?<!\\)\|/g, '\\vert ');
+}
+
 export const escapePipesInTableMath = (content: string): string => {
   if (!content.includes('|') || !content.includes('$')) return content;
   return content
@@ -293,9 +425,7 @@ export const escapePipesInTableMath = (content: string): string => {
       isLikelyMarkdownTableLine(line) && line.includes('$')
         // 行内公式按 Pandoc 规则（定界符内侧不能是空白），避免 `$5 | $10` 这类货币跨单元格配对
         ? line.replace(/\$\$[^$]+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$/g, (math) => (
-          math.includes('|')
-            ? math.replace(/\\\|/g, '\\Vert ').replace(/(?<!\\)\|/g, '\\vert ')
-            : math
+          replaceMathPipesForTable(math)
         ))
         : line
     ))
@@ -347,8 +477,6 @@ export const preprocessContent = (content: string, isStreaming = false): string 
       return `\x00CB${codeBlockPlaceholders.length - 1}\x00`;
     });
   }
-  // 表格单元格里公式内的 |（代码已占位保护）
-  processedContent = escapePipesInTableMath(processedContent);
   // CJK 紧邻加粗修复：仅在存在加粗语法时逐行处理
   if (processedContent.includes('**') || processedContent.includes('__')) {
     processedContent = fixCjkAdjacentBoldSyntaxSafely(processedContent);
@@ -357,16 +485,17 @@ export const preprocessContent = (content: string, isStreaming = false): string 
   if (hasBackslash && processedContent.includes('\\(')) {
     processedContent = processedContent.replace(
       /(?<!\\)\\\((.+?)(?<!\\)\\\)/g,
-      (match, math) => {
+      (match, math: string) => {
         if (CJK_CONSECUTIVE_RE.test(math) && !/\\[a-zA-Z]+/.test(math)) return match;
-        return `$${math}$`;
+        const trimmed = math.trim();
+        return trimmed ? `$${trimmed}$` : match;
       },
     );
   }
   if (hasBackslash && processedContent.includes('\\[')) {
     processedContent = processedContent.replace(
       /(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g,
-      (match, math) => {
+      (match, math: string) => {
         if (CJK_CONSECUTIVE_RE.test(math) && !/\\[a-zA-Z]+/.test(math)) return match;
         return `$$${math}$$`;
       },
@@ -394,7 +523,7 @@ export const preprocessContent = (content: string, isStreaming = false): string 
       (match, inner: string) => {
         if (!BARE_LATEX_MATH_RE.test(inner) && !/[_^]\{/.test(inner)) return match;
         if (CJK_CONSECUTIVE_RE.test(inner)) return match;
-        return `$${inner}$`;
+        return `$${inner.trim()}$`;
       },
     );
 
@@ -404,6 +533,9 @@ export const preprocessContent = (content: string, isStreaming = false): string 
       processedContent = processedContent.replace(/\x00MB(\d+)\x00/g, (_m, idx) => mathBlockPlaceholders[Number(idx)]);
     }
   }
+
+  // 表格单元格里公式内的 |（必须在 \(...\) → $...$ / 裸公式转换之后执行，且代码已占位保护）
+  processedContent = escapePipesInTableMath(processedContent);
 
   // 专门处理 bmatrix 环境
   if (processedContent.includes('\\begin{bmatrix}')) {
@@ -463,45 +595,151 @@ const EMPTY_REMARK_PLUGINS: any[] = [];
 // `katex.renderToString` 单次调用 ~1-3ms，长公式更慢。模块级缓存让命中后 0 成本。
 //
 // Key: `${displayMode ? 'b' : 'i'}|${latex}` —— display/inline 渲染产物不同，需分开。
-// 容量上限 200，超出时丢弃最旧的一半（简化版 LRU，避免 O(n) 维护成本）。
-const KATEX_CACHE_MAX_SIZE = 200;
-const katexHtmlCache = new Map<string, string>();
+// 容量上限 600，覆盖多轮长对话（避免 F5 切回后频繁淘汰重渲）。
+const KATEX_CACHE_MAX_SIZE = 600;
+type KatexCacheEntry = { ok: true; html: string } | { ok: false };
+const katexHtmlCache = new Map<string, KatexCacheEntry>();
 
-function getCachedKatex(latex: string, displayMode: boolean): string | undefined {
-  return katexHtmlCache.get(`${displayMode ? 'b' : 'i'}|${latex}`);
+// 分片水合调度器：
+// 防止 F5 刷新后切回含大量公式的长对话时，数百个 <LazyMath> 在同一帧同步
+// 执行 katex.renderToString + forceRender 导致主线程卡死。
+const KATEX_HYDRATION_FRAME_BUDGET_MS = 8;
+const KATEX_HYDRATION_MAX_PER_FRAME = 10;
+const KATEX_SYNC_RENDER_LIMIT_PER_TICK = 12;
+
+interface KatexHydrationTask {
+  latex: string;
+  displayMode: boolean;
+  options: KatexOptions;
+  notify: (entry: KatexCacheEntry) => void;
+  cancelled: boolean;
 }
 
-function setCachedKatex(latex: string, displayMode: boolean, html: string): void {
+const katexHydrationQueue: KatexHydrationTask[] = [];
+let katexHydrationRafId: number | null = null;
+let syncKatexRendersInTick = 0;
+let syncKatexResetScheduled = false;
+
+function getKatexCacheKey(latex: string, displayMode: boolean): string {
+  return `${displayMode ? 'b' : 'i'}|${latex}`;
+}
+
+function tryConsumeSyncKatexBudget(): boolean {
+  if (syncKatexRendersInTick >= KATEX_SYNC_RENDER_LIMIT_PER_TICK) {
+    return false;
+  }
+  syncKatexRendersInTick += 1;
+  if (!syncKatexResetScheduled) {
+    syncKatexResetScheduled = true;
+    const reset = () => {
+      syncKatexRendersInTick = 0;
+      syncKatexResetScheduled = false;
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(reset);
+    } else {
+      void Promise.resolve().then(reset);
+    }
+  }
+  return true;
+}
+
+function renderKatexToCacheEntry(
+  katex: NonNullable<ReturnType<typeof getLoadedKatex>>,
+  latex: string,
+  displayMode: boolean,
+  options: KatexOptions,
+): KatexCacheEntry {
+  try {
+    const html = katex.renderToString(latex, { ...options, displayMode });
+    const entry: KatexCacheEntry = { ok: true, html };
+    setCachedKatex(latex, displayMode, entry);
+    return entry;
+  } catch (error: unknown) {
+    console.error('[MarkdownRenderer] KaTeX render failed:', error, 'latex=', latex);
+    const entry: KatexCacheEntry = { ok: false };
+    setCachedKatex(latex, displayMode, entry);
+    return entry;
+  }
+}
+
+function drainKatexHydrationQueue(): void {
+  katexHydrationRafId = null;
+  const katex = getLoadedKatex();
+  if (!katex) return;
+
+  const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  let processed = 0;
+  const toNotify: Array<() => void> = [];
+
+  // LIFO（从后往前）：长对话中最新轮次位于视口底部，优先水合用户正在看的内容
+  while (katexHydrationQueue.length > 0 && processed < KATEX_HYDRATION_MAX_PER_FRAME) {
+    const task = katexHydrationQueue.pop()!;
+    if (task.cancelled) continue;
+
+    let entry = getCachedKatex(task.latex, task.displayMode);
+    if (entry === undefined) {
+      entry = renderKatexToCacheEntry(katex, task.latex, task.displayMode, task.options);
+      processed += 1;
+    }
+    const resolvedEntry = entry;
+    toNotify.push(() => task.notify(resolvedEntry));
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - startTime >= KATEX_HYDRATION_FRAME_BUDGET_MS) {
+      break;
+    }
+  }
+
+  if (toNotify.length > 0) {
+    React.startTransition(() => {
+      for (const notify of toNotify) notify();
+    });
+  }
+
+  if (katexHydrationQueue.length > 0 && katexHydrationRafId === null) {
+    scheduleKatexHydrationDrain();
+  }
+}
+
+function scheduleKatexHydrationDrain(): void {
+  if (katexHydrationRafId !== null) return;
+  if (typeof requestAnimationFrame === 'function') {
+    katexHydrationRafId = requestAnimationFrame(drainKatexHydrationQueue);
+  } else {
+    katexHydrationRafId = setTimeout(drainKatexHydrationQueue, 0) as unknown as number;
+  }
+}
+
+function enqueueKatexHydration(task: KatexHydrationTask): void {
+  katexHydrationQueue.push(task);
+  scheduleKatexHydrationDrain();
+}
+
+function getCachedKatex(latex: string, displayMode: boolean): KatexCacheEntry | undefined {
+  return katexHtmlCache.get(getKatexCacheKey(latex, displayMode));
+}
+
+function setCachedKatex(latex: string, displayMode: boolean, entry: KatexCacheEntry): void {
   if (katexHtmlCache.size >= KATEX_CACHE_MAX_SIZE) {
     const half = KATEX_CACHE_MAX_SIZE / 2;
     const keysToDelete = Array.from(katexHtmlCache.keys()).slice(0, half);
     for (const k of keysToDelete) katexHtmlCache.delete(k);
   }
-  katexHtmlCache.set(`${displayMode ? 'b' : 'i'}|${latex}`, html);
+  katexHtmlCache.set(getKatexCacheKey(latex, displayMode), entry);
 }
 
 /**
- * LazyMath：katex 懒加载下的数学节点渲染。
- * - 缓存命中：直接输出 HTML（0 成本，不依赖 katex 模块）
- * - katex 已加载：同步渲染并写缓存
- * - katex 未加载：先渲染原文降级（与流式期间未闭合公式的表现一致），
- *   触发加载并在完成后重渲染接管
+ * 块级公式横向滚动壳（仅 displayMode 使用，避免行内公式挂载多余 ref/effect 开销）
  */
-const MathScrollShell: React.FC<{ displayMode: boolean; children: React.ReactNode }> = ({
-  displayMode,
-  children,
-}) => {
+const DisplayMathScrollShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
 
-  useHorizontalScrollCue(wrapperRef, scrollerRef, displayMode);
-
-  if (!displayMode) {
-    return <span className="math-inline-scroll">{children}</span>;
-  }
+  useHorizontalScrollCue(wrapperRef, scrollerRef, true);
 
   return (
-    <div ref={wrapperRef} data-slot="math-scroll" className="math-scroll-wrapper">
+    <div ref={wrapperRef} data-slot="math-scroll" className="math-scroll-wrapper min-w-0 max-w-full">
       <div
         ref={scrollerRef}
         data-orientation="horizontal"
@@ -514,68 +752,129 @@ const MathScrollShell: React.FC<{ displayMode: boolean; children: React.ReactNod
   );
 };
 
+const MathScrollShell: React.FC<{ displayMode: boolean; children: React.ReactNode }> = ({
+  displayMode,
+  children,
+}) => {
+  if (!displayMode) {
+    return <span className="math-inline-scroll">{children}</span>;
+  }
+  return <DisplayMathScrollShell>{children}</DisplayMathScrollShell>;
+};
+
+/**
+ * 快速检测文本是否可能包含数学公式或化学式语法。
+ * 纯文本消息（不含 `$`、`\[`、`\\(`、`\\begin`、常见 LaTeX 命令或上下标）不加载 KaTeX CSS/JS。
+ */
+export function hasLikelyMathSyntax(text: string): boolean {
+  if (!text) return false;
+  if (text.includes('$')) return true;
+  return /\\[([\]]|\\(?:begin|end|ce|pu|smiles|frac|sqrt|sum|int|prod|lim|alpha|beta|gamma|delta|epsilon|varepsilon|theta|lambda|mu|nu|pi|rho|sigma|tau|phi|varphi|psi|omega|Gamma|Delta|Theta|Lambda|Sigma|Phi|Psi|Omega|infty|partial|nabla|cdot|times|div|pm|mp|geq?|leq?|neq?|approx|equiv|sim|propto|binom|vec|hat|bar|tilde|overline|mathrm|mathbb|mathcal|mathbf|text|hbar|ell|to|rightarrow|leftarrow|bmatrix|pmatrix|vmatrix)\b|[_^]\{/.test(
+    text,
+  );
+}
+
+/**
+ * LazyMath：katex 懒加载 + 帧预算分片水合下的数学节点渲染。
+ * - 缓存命中：直接输出 HTML（0 成本，不依赖 katex 模块）
+ * - katex 已加载且当前 tick 未超同步预算：同步渲染并写缓存
+ * - katex 未加载或同帧冷启动突发超过预算：先渲染原文降级，按 rAF 预算分片水合，防止主线程卡死
+ */
 const LazyMath: React.FC<{
   latex: string;
   displayMode: boolean;
   options: KatexOptions;
 }> = ({ latex, displayMode, options }) => {
-  const cached = getCachedKatex(latex, displayMode);
-  const katex = getLoadedKatex();
-  const [, forceRender] = useState(0);
+  const cacheKey = getKatexCacheKey(latex, displayMode);
+  const cached = katexHtmlCache.get(cacheKey);
+  const [localState, setLocalState] = useState<{ key: string; entry: KatexCacheEntry } | null>(() =>
+    cached !== undefined ? { key: cacheKey, entry: cached } : null,
+  );
 
-  const needsLoad = cached === undefined && !katex;
+  // 组件本地持有已水合结果，避免全局 600 条 LRU 淘汰后因 deps 未变化而永久停在 katex-loading
+  const resolvedEntry = cached ?? (localState?.key === cacheKey ? localState.entry : undefined);
+  const needsAsyncHydration = resolvedEntry === undefined;
+
   useEffect(() => {
-    if (!needsLoad) return;
-    let cancelled = false;
-    ensureKatexLoaded()
-      .then(() => {
-        if (!cancelled) forceRender((n) => n + 1);
-      })
-      .catch((error) => {
-        console.error('[MarkdownRenderer] KaTeX lazy load failed:', error);
-      });
-    return () => {
-      cancelled = true;
+    ensureKatexStyles();
+  }, []);
+
+  useEffect(() => {
+    if (!needsAsyncHydration) return;
+
+    const existing = katexHtmlCache.get(cacheKey);
+    if (existing !== undefined) {
+      setLocalState({ key: cacheKey, entry: existing });
+      return;
+    }
+
+    const loadedKatex = getLoadedKatex();
+    if (loadedKatex && tryConsumeSyncKatexBudget()) {
+      const entry = renderKatexToCacheEntry(loadedKatex, latex, displayMode, options);
+      setLocalState({ key: cacheKey, entry });
+      return;
+    }
+
+    const task: KatexHydrationTask = {
+      latex,
+      displayMode,
+      options,
+      notify: (entry) => {
+        if (!task.cancelled) {
+          setLocalState({ key: cacheKey, entry });
+        }
+      },
+      cancelled: false,
     };
-  }, [needsLoad]);
 
-  if (cached !== undefined) {
+    if (loadedKatex) {
+      enqueueKatexHydration(task);
+    } else {
+      ensureKatexLoaded()
+        .then(() => {
+          if (!task.cancelled) {
+            enqueueKatexHydration(task);
+          }
+        })
+        .catch((error) => {
+          console.error('[MarkdownRenderer] KaTeX lazy load failed:', error);
+          if (!task.cancelled) {
+            setLocalState({ key: cacheKey, entry: { ok: false } });
+          }
+        });
+    }
+
+    return () => {
+      task.cancelled = true;
+    };
+  }, [needsAsyncHydration, cacheKey, latex, displayMode, options]);
+
+  if (resolvedEntry?.ok) {
     return (
       <MathScrollShell displayMode={displayMode}>
-        <span dangerouslySetInnerHTML={{ __html: cached }} />
+        <span key="rendered" dangerouslySetInnerHTML={{ __html: resolvedEntry.html }} />
       </MathScrollShell>
     );
   }
 
-  if (!katex) {
-    // 加载中降级：显示原文（KaTeX 到位后自动补渲）
+  if (resolvedEntry && !resolvedEntry.ok) {
     return (
       <MathScrollShell displayMode={displayMode}>
-        <span className="katex-loading" style={{ display: displayMode ? 'block' : 'inline' }}>
+        <span key="error" className="katex-error" style={{ display: displayMode ? 'block' : 'inline' }}>
           {latex}
         </span>
       </MathScrollShell>
     );
   }
 
-  try {
-    const html = katex.renderToString(latex, { ...options, displayMode });
-    setCachedKatex(latex, displayMode, html);
-    return (
-      <MathScrollShell displayMode={displayMode}>
-        <span dangerouslySetInnerHTML={{ __html: html }} />
-      </MathScrollShell>
-    );
-  } catch (error: unknown) {
-    console.error('[MarkdownRenderer] KaTeX render failed:', error, 'latex=', latex);
-    return (
-      <MathScrollShell displayMode={displayMode}>
-        <span className="katex-error" style={{ display: displayMode ? 'block' : 'inline' }}>
-          {latex}
-        </span>
-      </MathScrollShell>
-    );
-  }
+  // 加载或分片排队中降级：先显示原文，帧预算到位后自动无缝替换
+  return (
+    <MathScrollShell displayMode={displayMode}>
+      <span key="loading" className="katex-loading" style={{ display: displayMode ? 'block' : 'inline' }}>
+        {latex}
+      </span>
+    </MathScrollShell>
+  );
 };
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
@@ -599,11 +898,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   const shouldEnableCitations = enableCitations ?? !!(onCitationClick || resolveCitationImage);
   const { query: searchQuery } = useMessageSearchContext();
   const containerRef = useRef<HTMLDivElement | null>(null);
-  // 🚀 性能优化：按需加载 KaTeX CSS；JS 模块空闲期预取（避免首条公式原文闪烁）
+  const mathLikely = useMemo(() => hasLikelyMathSyntax(content), [content]);
+  // 🚀 性能优化：仅在消息包含数学/化学公式迹象时按需加载 KaTeX CSS 与预取 JS
   useEffect(() => {
+    if (!mathLikely) return;
     ensureKatexStyles();
     scheduleKatexIdlePrefetch();
-  }, []);
+  }, [mathLikely]);
 
   // 注入引用徽章样式（P2-7：幂等注入，多实例共用同一 <style>，支持热更新）
   useEffect(() => {
@@ -670,9 +971,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   const processedContent = useMemo(() => preprocessContent(content, isStreaming), [content, isStreaming]);
 
   useEffect(() => {
-    // 流式期间跳过：这是纯调试日志，热路径上每个 token 都做一次
-    // querySelectorAll 全树扫描会白白消耗主线程时间
-    if (isStreaming) return;
+    // 流式期间及不含 PDF 页码引用时跳过：避免每次切换长对话对全部块执行 DOM querySelectorAll
+    if (isStreaming || (!processedContent.includes('PDF@') && !processedContent.includes('pdf-ref'))) return;
     const container = containerRef.current;
     if (!container) return;
     const pdfRefs = Array.from(container.querySelectorAll('[data-pdf-ref="true"]')) as HTMLElement[];
@@ -923,53 +1223,29 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
           ? resolveCitationImage(citationType, citationIndex)
           : null;
 
-      // 判断是否有可渲染的图片（直接 URL 或可异步加载）
-      const hasImage = imageInfo && (
-        imageInfo.url ||
-        (imageInfo.resourceId && imageInfo.pageIndex !== undefined && imageInfo.pageIndex !== null)
+      // 判断是否有可渲染的图片（直接 URL 或合法的 PDF/图片页面异步加载）
+      const hasImage = Boolean(
+        imageInfo && (imageInfo.url || canLoadCitationPdfPage(imageInfo))
       );
+      const bareNumeric = props['data-citation-bare'] === 'true';
 
-      // ★ 2026-01 修复：有图片时使用 div 块级容器
+      // ★ 2026-01 修复：有图片时使用 div 块级容器；加载失败时安全降级为可点击引用角标
       // 注意：不展开 props 以避免原始 class 覆盖我们的 className
       if (hasImage && imageInfo) {
         return (
-          <div
-            className="citation-image-block"
-            data-citation="true"
-            data-citation-type={citationType}
-            data-citation-index={citationIndex}
-          >
-            <CitationBadgeWithPopover
-              citationType={citationType}
-              citationIndex={citationIndex}
-              onNavigate={handleBadgeNavigate}
-            />
-            {/* 页面图本身也可点：点击由容器的 [data-citation] 委托统一处理（不在此重复触发），
-                这里只补键盘可达与指针样式 */}
-            <div
-              role="button"
-              tabIndex={0}
-              className="citation-image-open"
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  handleBadgeNavigate();
-                }
-              }}
-            >
-              <AsyncCitationImage
-                imageInfo={imageInfo}
-                citationIndex={citationIndex}
-                resolveImageSrc={resolveImageSrc}
-              />
-            </div>
-          </div>
+          <CitationImageBlock
+            citationType={citationType}
+            citationIndex={citationIndex}
+            bareNumeric={bareNumeric}
+            imageInfo={imageInfo}
+            resolveImageSrc={resolveImageSrc}
+            onNavigate={handleBadgeNavigate}
+          />
         );
       }
 
       // 无图片时直接返回带 hover 预览的徽章（不再套外层 span）
       // 来源数据经 CitationSourceContext resolve（content.tsx 提供）
-      const bareNumeric = props['data-citation-bare'] === 'true';
       return (
         <CitationBadgeWithPopover
           citationType={citationType}

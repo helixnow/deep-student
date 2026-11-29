@@ -8,6 +8,7 @@ import type { PersistenceBlock, PipelineFinalStore, PipelinePostCommitEffects } 
 import { existingUserContentBlockId, persistReplaySidecar } from './replay-persistence.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { isConfigIdFormat } from './constants.ts';
+import { toWireTokenUsage } from './token-usage.ts';
 import { cloneAgentJson } from '../../../kernel/agent-api.ts';
 
 type Log = Pick<Context['logger'], 'debug' | 'info' | 'warn' | 'error'>;
@@ -182,7 +183,7 @@ export class PipelineFinalPersistence {
     const meta = {
       ...(model == null ? {} : { modelId: model }),
       ...(ctx.executionSnapshot === null ? {} : { executionSnapshot: structuredClone(ctx.executionSnapshot) }),
-      chatParams, usage: structuredClone(ctx.tokenUsage),
+      chatParams, usage: toWireTokenUsage(ctx.tokenUsage),
       ...([ctx.retrievedSources.rag, ctx.retrievedSources.memory, ctx.retrievedSources.webSearch].some(v => v != null)
         ? { sources: structuredClone(ctx.retrievedSources) } : {}),
       ...(ctx.toolResults.length ? { toolResults: cloneAgentJson(ctx.toolResults) } : {}),
@@ -205,7 +206,7 @@ export class PipelineFinalPersistence {
       blockIds: [...ids],
       status: resolvedVariantStatus,
       ...(model == null ? {} : { modelId: model }),
-      usage: structuredClone(ctx.tokenUsage),
+      usage: toWireTokenUsage(ctx.tokenUsage),
       meta: {
         ...(base?.meta ?? {}),
         ...(ctx.executionSnapshot === null ? {} : { executionSnapshot: structuredClone(ctx.executionSnapshot) }),
@@ -236,7 +237,7 @@ export class PipelineFinalPersistence {
                             modelId: existingMessage._meta?.modelId ?? 'default',
                             blockIds: priorV1Blocks,
                             status: (existingMessage._meta?.stoppedByUser ? 'cancelled' : 'success') as NonNullable<ChatMessage['variants']>[number]['status'],
-                            ...(existingMessage._meta?.usage ? { usage: structuredClone(existingMessage._meta.usage) } : {}),
+                            ...(existingMessage._meta?.usage ? { usage: toWireTokenUsage(existingMessage._meta.usage) } : {}),
                             createdAt: existingMessage.timestamp,
                             meta: {
                               ...(existingMessage._meta?.executionSnapshot ? { executionSnapshot: structuredClone(existingMessage._meta.executionSnapshot) } : {}),

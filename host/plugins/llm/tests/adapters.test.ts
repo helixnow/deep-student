@@ -80,6 +80,35 @@ describe('adapters/mod.rs', () => {
     expect(body.temperature).toBe(1.0);
   });
 
+  it('test_mimo_adapter_maps_responses_reasoning_and_coerces_object_tool_choice', () => {
+    const adapter = getAdapter('mimo', 'mimo', 'mimo');
+    const body: Body = {
+      thinking: { type: 'enabled' },
+      previous_response_id: 'resp_123',
+      background: true,
+      tool_choice: { type: 'function', function: { name: 'lookup' } },
+    };
+    adapter.applyReasoningConfig(body, makeConfig({
+      model: 'mimo-v2.6-pro', providerType: 'mimo', providerScope: 'mimo',
+      apiProtocol: 'openai_responses', supportsOpenaiResponses: true,
+      supportsReasoning: true, thinkingEnabled: true, reasoningEffort: 'high',
+    }), null);
+    expect(body.reasoning).toEqual({ effort: 'high' });
+    expect(body.thinking).toBeUndefined();
+    expect(body.previous_response_id).toBeUndefined();
+    expect(body.background).toBeUndefined();
+    expect(body.tool_choice).toBe('auto');
+
+    const offBody: Body = { tool_choice: 'none' };
+    adapter.applyReasoningConfig(offBody, makeConfig({
+      model: 'mimo-v2.6-flash', providerType: 'mimo', providerScope: 'mimo',
+      apiProtocol: 'openai_responses', supportsOpenaiResponses: true,
+      supportsReasoning: true, thinkingEnabled: false,
+    }), null);
+    expect(offBody.reasoning).toEqual({ effort: 'none' });
+    expect(offBody.tool_choice).toBe('auto');
+  });
+
   it('test_extra_body_merges_without_overwriting_existing_fields', () => {
     const adapter = getAdapter(null, null, 'general');
     const config = makeConfig({

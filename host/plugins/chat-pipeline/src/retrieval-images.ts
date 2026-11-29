@@ -32,10 +32,17 @@ export const MAX_RETRIEVAL_PAGE_IMAGE_BYTES = 4 * 1024 * 1024;
 export const RETRIEVAL_PAGE_IMAGES_METADATA_KIND = 'retrieval_page_images';
 /** Body tag used by request budget trimming to keep this message out of FIFO removal. */
 export const RETRIEVAL_PAGE_IMAGES_TAG = '<retrieval_page_images>';
-/** Transient browser-screenshot message metadata kind (max 1 active across tool rounds). */
+/** Transient browser-screenshot message metadata kind (hysteresis batch retention for KV-cache prefix stability). */
 export const BROWSER_SCREENSHOT_IMAGE_METADATA_KIND = 'browser_screenshot_image';
 /** Single browser screenshot byte cap (4 MiB). */
 export const MAX_BROWSER_SCREENSHOT_IMAGE_BYTES = 4 * 1024 * 1024;
+/** Low-water mark after a batch eviction of transient browser screenshots. */
+export const DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT = 1;
+/** Hysteresis batch stride: allow up to keepRecent + batchStride - 1 screenshots append-only before batch-evicting. */
+export const DEFAULT_BROWSER_SCREENSHOT_BATCH_STRIDE = 3;
+/** Default high-water mark before a batch eviction triggers (`1 + 3 - 1 = 3`). */
+export const DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER =
+  DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT + DEFAULT_BROWSER_SCREENSHOT_BATCH_STRIDE - 1;
 
 export type ArtifactBytesReader = (path: string) => Promise<Uint8Array | null>;
 
@@ -152,8 +159,10 @@ export class RetrievalPageImageBudget {
   constructor(imageBudget: number, imagesInRequest: number,
     alreadyReferencedBlobs: ReadonlySet<string>) {
     this.seenBlobHashes = new Set(alreadyReferencedBlobs);
+    const safeBudget = Number.isFinite(imageBudget) ? Math.max(0, Math.trunc(imageBudget)) : 0;
+    const safeInRequest = Number.isFinite(imagesInRequest) ? Math.max(0, Math.trunc(imagesInRequest)) : 0;
     this.remainingCount = Math.min(
-      Math.max(0, imageBudget - imagesInRequest),
+      Math.max(0, safeBudget - safeInRequest),
       MAX_RETRIEVAL_PAGE_IMAGES_PER_TURN,
     );
   }
@@ -272,16 +281,126 @@ export function insertRetrievalPageImageMessage(messages: LegacyChatMessage[],
   return true;
 }
 
+export interface BrowserScreenshotRetentionOptions {
+  /** Screenshots preserved after a batch eviction (default 1). */
+  keepRecent?: number;
+  /** Maximum active screenshots tolerated before batch-evicting down to `keepRecent` (default 3). */
+  maxBeforeEvict?: number;
+}
+
+export interface BrowserScreenshotBudgetPlan {
+  /** Effective hysteresis high-water mark clamped to remaining image budget (0 when no screenshot can fit). */
+  maxBeforeEvict: number;
+  /** Pre-add image count accounting for batch eviction if inserting the new screenshot crosses `maxBeforeEvict`. */
+  imagesInRequest: number;
+}
+
 /**
- * Replaces any older transient browser screenshot message in `messages` and
- * inserts the latest screenshot right after `roundLastToolCallId` so vision
- * tokens stay bounded to at most 1 active screenshot across multi-step loops.
+ * Computes the effective hysteresis high-water mark and pre-insertion image count for a new
+ * browser screenshot, preventing both:
+ * 1. Budget deadlock when `nonScreenshotImages + activeScreenshots === imageBudget` right before
+ *    batch eviction would free older screenshots.
+ * 2. Budget overrun when `imageBudget - nonScreenshotImages < DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER`.
  */
-export function insertOrReplaceBrowserScreenshotMessage(messages: LegacyChatMessage[],
-  roundLastToolCallId: string, message: LegacyChatMessage): boolean {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
+export function planBrowserScreenshotBudget(
+  imageBudget: number,
+  nonScreenshotImages: number,
+  existingScreenshotMessages: readonly LegacyChatMessage[],
+  options?: BrowserScreenshotRetentionOptions,
+): BrowserScreenshotBudgetPlan {
+  const safeBudget = Number.isFinite(imageBudget) ? Math.max(0, Math.trunc(imageBudget)) : 0;
+  const safeNonScreenshot = Number.isFinite(nonScreenshotImages) ? Math.max(0, Math.trunc(nonScreenshotImages)) : 0;
+  const available = Math.max(0, safeBudget - safeNonScreenshot);
+  if (available <= 0) {
+    return {
+      maxBeforeEvict: 0,
+      imagesInRequest: Math.max(safeBudget, safeNonScreenshot),
+    };
+  }
+  const rawKeepOption = options?.keepRecent ?? DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const rawKeepRecent = Number.isFinite(rawKeepOption)
+    ? Math.max(1, Math.trunc(rawKeepOption))
+    : DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const keepRecent = Math.min(rawKeepRecent, available);
+  const rawHighOption = options?.maxBeforeEvict ?? DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER;
+  const requestedHighWater = Math.max(
+    keepRecent,
+    Number.isFinite(rawHighOption) ? Math.trunc(rawHighOption) : DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER,
+  );
+  const maxBeforeEvict = Math.min(requestedHighWater, available);
+  const activeExisting = retainBrowserScreenshotBatches(existingScreenshotMessages, {
+    keepRecent,
+    maxBeforeEvict,
+  });
+  const willEvict = activeExisting.length + 1 > maxBeforeEvict;
+  const keptExisting = willEvict
+    ? activeExisting.slice(Math.max(0, activeExisting.length - Math.max(0, keepRecent - 1)))
+    : activeExisting;
+  return {
+    maxBeforeEvict,
+    imagesInRequest: safeNonScreenshot + countRequestImages(keptExisting),
+  };
+}
+
+/**
+ * Deterministic hysteresis retention for append-only browser screenshot batches.
+ * Keeps every batch intact while `batches.length <= maxBeforeEvict`; once exceeded,
+ * drops oldest batches in multiples of `stride = maxBeforeEvict - keepRecent + 1`
+ * so intermediate rounds preserve a byte-identical prefix.
+ */
+export function retainBrowserScreenshotBatches<T>(
+  batches: readonly T[],
+  options?: BrowserScreenshotRetentionOptions,
+): T[] {
+  const rawKeep = options?.keepRecent ?? DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const keepRecent = Number.isFinite(rawKeep)
+    ? Math.max(1, Math.trunc(rawKeep))
+    : DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const rawMax = options?.maxBeforeEvict ?? DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER;
+  const maxBeforeEvict = Math.max(
+    keepRecent,
+    Number.isFinite(rawMax) ? Math.trunc(rawMax) : DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER,
+  );
+  const stride = Math.max(1, maxBeforeEvict - keepRecent + 1);
+  const excess = batches.length - keepRecent;
+  if (excess < stride) return batches.slice();
+  const dropCount = Math.floor(excess / stride) * stride;
+  return batches.slice(dropCount);
+}
+
+/**
+ * Inserts a transient browser screenshot message right after `roundLastToolCallId`
+ * with hysteresis batch eviction: up to `maxBeforeEvict` (default 3) screenshots
+ * remain append-only in place without mutating earlier messages; once exceeded,
+ * older screenshots are evicted in a single batch down to `keepRecent` (default 1).
+ */
+export function insertOrReplaceBrowserScreenshotMessage(
+  messages: LegacyChatMessage[],
+  roundLastToolCallId: string,
+  message: LegacyChatMessage,
+  options?: BrowserScreenshotRetentionOptions,
+): boolean {
+  const rawKeep = options?.keepRecent ?? DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const keepRecent = Number.isFinite(rawKeep)
+    ? Math.max(1, Math.trunc(rawKeep))
+    : DEFAULT_BROWSER_SCREENSHOT_KEEP_RECENT;
+  const rawMax = options?.maxBeforeEvict ?? DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER;
+  const maxBeforeEvict = Math.max(
+    keepRecent,
+    Number.isFinite(rawMax) ? Math.trunc(rawMax) : DEFAULT_BROWSER_SCREENSHOT_HIGH_WATER,
+  );
+  const existingIndices: number[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
     if (isBrowserScreenshotImageMessage(messages[index]!)) {
-      messages.splice(index, 1);
+      existingIndices.push(index);
+    }
+  }
+  const totalAfterInsert = existingIndices.length + 1;
+  if (totalAfterInsert > maxBeforeEvict) {
+    const keepExisting = Math.max(0, keepRecent - 1);
+    const removeCount = Math.max(0, existingIndices.length - keepExisting);
+    for (let i = removeCount - 1; i >= 0; i -= 1) {
+      messages.splice(existingIndices[i]!, 1);
     }
   }
   return insertRetrievalPageImageMessage(messages, roundLastToolCallId, message);
@@ -432,7 +551,9 @@ export async function buildBrowserScreenshotImageInjection(
     logger: Pick<Context['logger'], 'warn' | 'info'>;
   },
 ): Promise<LegacyChatMessage | null> {
-  const remaining = Math.max(0, options.imageBudget - options.imagesInRequest);
+  const safeBudget = Number.isFinite(options.imageBudget) ? Math.max(0, Math.trunc(options.imageBudget)) : 0;
+  const safeInRequest = Number.isFinite(options.imagesInRequest) ? Math.max(0, Math.trunc(options.imagesInRequest)) : 0;
+  const remaining = Math.max(0, safeBudget - safeInRequest);
   if (remaining <= 0) return null;
   const candidate = collectBrowserScreenshotCandidate(results);
   if (candidate === null) return null;

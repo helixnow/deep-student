@@ -19,8 +19,8 @@ import {
   ArrowClockwise,
 } from '@phosphor-icons/react';
 import type { ChatStore } from '../../../core/types';
-import type { AnalysisModeState, OcrMeta } from '../analysis';
-import { retryOcr } from '../analysis';
+import type { AnalysisModeState, OcrMeta } from '../../../types/analysis';
+import { retryOcr } from '../../../types/analysis';
 
 // ============================================================================
 // 类型定义

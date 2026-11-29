@@ -2,11 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
 import type { ModelAssignments, ModelProfile, VendorConfig } from '@/types';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
+import { normalizeConfigFromWire, serializeConfigForWire } from '@/utils/configApi';
 import {
   applyProviderSpecificAdjustments,
   getModelDefaultParameters,
   inferCapabilities,
 } from '@/utils/modelCapabilities';
+import {
+  getAllowedProtocolsForProviderType,
+  providerSupportsOpenAiResponses,
+} from '@/utils/providerProtocolRegistry';
 import {
   defaultApiProtocolForProvider,
   normalizeBaseUrl,
@@ -15,6 +20,7 @@ import type {
   ByokEndpointProbeResult,
   ByokProviderPreset,
   ByokSlotAssignment,
+  GatewayProtocolProbeResult,
   ProbedModelDescriptor,
   SlotProvisionResult,
 } from './types';
@@ -224,7 +230,7 @@ function buildModelProfileForDescriptor(
     label: existingProfile?.label || label,
     model: modelId,
     providerScope: vendor.providerType,
-    apiProtocol: vendor.apiProtocol,
+    apiProtocol: existingProfile?.apiProtocol,
     modelAdapter,
     status: 'enabled',
     enabled: true,
@@ -283,6 +289,7 @@ function resolveOrCreateVendor(
   baseUrl: string,
   apiKey: string,
   storedKeys: ReadonlyMap<string, string>,
+  gatewayProtocolProbe?: GatewayProtocolProbeResult,
 ): { vendor: VendorConfig; nextVendors: VendorConfig[]; isBuiltinKey: boolean } {
   const normalizedTargetUrl = normalizeBaseUrl(baseUrl);
   // Adding another account/gateway must not rewrite existing models' credentials
@@ -298,6 +305,34 @@ function resolveOrCreateVendor(
   const apiProtocol = defaultApiProtocolForProvider(preset.vendorProviderType, {
     baseUrl,
   });
+  const allowed = getAllowedProtocolsForProviderType(preset.vendorProviderType);
+  const allowedSupportedProtocols = gatewayProtocolProbe
+    ? gatewayProtocolProbe.supportedProtocols.filter((protocol) => allowed.includes(protocol))
+    : [];
+  const probedRecommendedProtocol =
+    gatewayProtocolProbe && allowedSupportedProtocols.length > 0
+      ? allowedSupportedProtocols.includes(gatewayProtocolProbe.recommendedProtocol)
+        ? gatewayProtocolProbe.recommendedProtocol
+        : allowedSupportedProtocols[0]
+      : undefined;
+  const probedSupportsOpenAIResponses: boolean | undefined =
+    gatewayProtocolProbe && allowed.includes('openai_responses')
+      ? gatewayProtocolProbe.protocols.openai_responses.supported
+        ? true
+        : gatewayProtocolProbe.protocols.openai_responses.reason === 'not_supported'
+          ? false
+          : undefined
+      : undefined;
+
+  const resolvedProtocol = probedRecommendedProtocol ?? apiProtocol;
+  const defaultSupportsOpenAIResponses =
+    resolvedProtocol === 'openai_responses' ||
+    providerSupportsOpenAiResponses({
+      providerType: preset.vendorProviderType,
+      baseUrl,
+    });
+  const supportsOpenAIResponses =
+    probedSupportsOpenAIResponses ?? defaultSupportsOpenAIResponses;
 
   if (matched) {
     const isBuiltin = Boolean(matched.isBuiltin || matched.id.startsWith('builtin-'));
@@ -307,7 +342,11 @@ function resolveOrCreateVendor(
       apiKey,
       apiKeys: matched.apiKeys ?? [],
       headers: matched.headers ?? {},
-      apiProtocol: matched.apiProtocol ?? apiProtocol,
+      apiProtocol: probedRecommendedProtocol ?? matched.apiProtocol ?? apiProtocol,
+      supportsOpenAIResponses:
+        probedSupportsOpenAIResponses ??
+        matched.supportsOpenAIResponses ??
+        defaultSupportsOpenAIResponses,
     };
     const nextVendors = existingVendors.map((item) =>
       item.id === matched.id ? updatedVendor : { ...item, apiKeys: item.apiKeys ?? [], headers: item.headers ?? {} },
@@ -323,8 +362,8 @@ function resolveOrCreateVendor(
     name: preset.displayName,
     providerType: preset.vendorProviderType,
     authMode: 'api_key',
-    apiProtocol,
-    supportsOpenAIResponses: apiProtocol === 'openai_responses',
+    apiProtocol: resolvedProtocol,
+    supportsOpenAIResponses,
     baseUrl,
     apiKey,
     apiKeys: [],
@@ -375,7 +414,7 @@ export async function provisionByokSlots(
   if (!Array.isArray(existingVendorsRaw) || !Array.isArray(existingProfilesRaw)) {
     throw new Error('Invalid BYOK configuration response');
   }
-  const existingVendors = existingVendorsRaw.map((vendor) => ({ ...vendor }));
+  const existingVendors = existingVendorsRaw.map((vendor) => normalizeConfigFromWire({ ...vendor }));
   const storedKeys = new Map<string, string>();
   for (const vendor of existingVendors) {
     if (vendor.isBuiltin || vendor.id.startsWith('builtin-')) {
@@ -399,6 +438,7 @@ export async function provisionByokSlots(
     probeResult.resolvedBaseUrl,
     sanitizedApiKey,
     storedKeys,
+    probeResult.gatewayProtocolProbe,
   );
 
   // Persist builtin vendor key via secure setting key AND persist vendor configs
@@ -407,7 +447,9 @@ export async function provisionByokSlots(
       invoke('save_setting', { key: `${vendor.id}.api_key`, value: sanitizedApiKey }),
     );
   }
-  await withConfigGuard(() => invoke('save_vendor_configs', { configs: nextVendors }));
+  await withConfigGuard(() =>
+    invoke('save_vendor_configs', { configs: nextVendors.map(serializeConfigForWire) }),
+  );
 
   // Select winning models for the 8 Core Functional Slots
   const chatPool = probeResult.chatModels;

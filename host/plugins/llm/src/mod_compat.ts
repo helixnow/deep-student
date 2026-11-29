@@ -15,7 +15,7 @@ import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import { AppError, type JsonValue } from '../../../platform/errors/api.ts';
 import {
   convertAnthropicResponseToOpenai, convertGeminiNonstreamResponseToOpenai,
-  normalizeOpenaiNonstreamResponse,
+  normalizeOpenaiNonstreamResponse, normalizeResponsesNonstreamToOpenai,
 } from '../../llm-providers/api.ts';
 import { effectiveMaxTokens } from './generation.ts';
 import { MODEL_CAPABILITY_REGISTRY_DOCUMENT } from './data/model_capability_registry.ts';
@@ -175,45 +175,59 @@ function geminiSafetyMessage(response: JsonValue): string | null {
   return null;
 }
 
-function convertResponsesToOpenaiResponse(response: JsonValue): JsonValue {
+function finalizeOpenaiNonstream(converted: JsonValue): JsonValue {
+  const obj = isJsonObject(converted) ? converted : null;
+  if (obj === null) return converted;
+  const choices = Array.isArray(obj.choices) ? obj.choices : [];
+  const firstChoice = isJsonObject(choices[0]) ? choices[0] : null;
+  const message = firstChoice !== null && isJsonObject(firstChoice.message) ? firstChoice.message : null;
+  if (message !== null && typeof message.refusal === 'string' && message.refusal !== '') {
+    throw AppError.llm('模型拒绝了该请求');
+  }
+  if (firstChoice?.finish_reason === 'content_filter') {
+    throw AppError.llm('内容被安全策略拦截');
+  }
+  const topUsage = isJsonObject(obj.usage) ? obj.usage : null;
+  const choiceUsage = firstChoice !== null && isJsonObject(firstChoice.usage) ? firstChoice.usage : null;
+  if (
+    (topUsage === null || Object.keys(topUsage).length === 0)
+    && choiceUsage !== null
+    && Object.keys(choiceUsage).length > 0
+  ) {
+    obj.usage = structuredClone(choiceUsage);
+  }
+  return converted;
+}
+
+function convertResponsesToOpenaiResponse(response: JsonValue, model: string): JsonValue {
   const record = isJsonObject(response) ? response : null;
   const status = record !== null && typeof record.status === 'string' ? record.status : null;
-  const error = record !== null ? record.error : undefined;
-  if ((error !== undefined && error !== null)
-    || status === 'failed' || status === 'cancelled' || status === 'canceled') {
-    const errorRecord = isJsonObject(error) ? error : null;
+  const incompleteReason = record !== null && isJsonObject(record.incomplete_details)
+    && typeof record.incomplete_details.reason === 'string'
+    ? record.incomplete_details.reason : null;
+  const converted = normalizeResponsesNonstreamToOpenai(response, model);
+
+  if (converted.error !== undefined && converted.error !== null) {
+    const errorRecord = isJsonObject(converted.error) ? converted.error : null;
     const rawCode = errorRecord !== null ? (errorRecord.code ?? errorRecord.type) : undefined;
     const code = typeof rawCode === 'string' ? rawCode : 'response_failed';
     throw AppError.llm(`Responses 请求失败: ${code}`);
   }
 
-  const textSegments: string[] = [];
-  const output = record !== null ? record.output : undefined;
-  if (Array.isArray(output)) {
-    for (const item of output) {
-      if (!isJsonObject(item) || !Array.isArray(item.content)) continue;
-      for (const entry of item.content) {
-        if (!isJsonObject(entry)) continue;
-        const entryType = typeof entry.type === 'string' ? entry.type : '';
-        if (entryType === 'refusal') throw AppError.llm('模型拒绝了该请求');
-        if (entryType === 'output_text' || entryType === 'text') {
-          if (typeof entry.text === 'string' && entry.text !== '') textSegments.push(entry.text);
-        }
-      }
-    }
+  const choices = Array.isArray(converted.choices) ? converted.choices : [];
+  const firstChoice = isJsonObject(choices[0]) ? choices[0] : null;
+  const message = firstChoice !== null && isJsonObject(firstChoice.message) ? firstChoice.message : null;
+  if (message !== null && typeof message.refusal === 'string' && message.refusal !== '') {
+    throw AppError.llm('模型拒绝了该请求');
   }
-  if (textSegments.length === 0 && record !== null && typeof record.output_text === 'string'
-    && record.output_text !== '') {
-    textSegments.push(record.output_text);
+  if (firstChoice?.finish_reason === 'content_filter') {
+    throw AppError.llm('内容被安全策略拦截');
   }
-  if (textSegments.length === 0 && status === 'incomplete') {
+  const content = message !== null && typeof message.content === 'string' ? message.content : '';
+  if (content === '' && status === 'incomplete' && incompleteReason !== 'max_output_tokens') {
     throw AppError.llm('Responses 请求未能完成');
   }
-
-  return {
-    choices: [{ message: { content: textSegments.join('') } }],
-    usage: record !== null ? (record.usage ?? null) : null,
-  };
+  return finalizeOpenaiNonstream(converted);
 }
 
 function convertAnthropicToOpenaiResponse(config: ApiConfig, response: JsonValue): JsonValue {
@@ -228,7 +242,7 @@ function convertAnthropicToOpenaiResponse(config: ApiConfig, response: JsonValue
   }
   const converted = convertAnthropicResponseToOpenai(response, config.model);
   if (converted === undefined) throw AppError.llm('解析Anthropic响应失败');
-  return converted;
+  return finalizeOpenaiNonstream(converted);
 }
 
 /**
@@ -243,14 +257,14 @@ export function normalizeNonstreamResponseToOpenaiForConfig(
     case 'google_generate_content': {
       const safety = geminiSafetyMessage(responseJson);
       if (safety !== null) throw AppError.llm(safety);
-      return convertGeminiNonstreamResponseToOpenai(responseJson, config.model);
+      return finalizeOpenaiNonstream(convertGeminiNonstreamResponseToOpenai(responseJson, config.model));
     }
     case 'anthropic_messages':
       return convertAnthropicToOpenaiResponse(config, responseJson);
     case 'openai_responses':
-      return convertResponsesToOpenaiResponse(responseJson);
+      return convertResponsesToOpenaiResponse(responseJson, config.model);
     default:
-      return normalizeOpenaiNonstreamResponse(responseJson);
+      return finalizeOpenaiNonstream(normalizeOpenaiNonstreamResponse(responseJson));
   }
 }
 
@@ -394,6 +408,7 @@ export function questionParsingRequestBody(apiConfig: ApiConfig, prompt: string)
     ],
     temperature: 0.3,
     max_tokens: effectiveMaxTokens(apiConfig.maxOutputTokens, apiConfig.maxTokensLimit),
+    cache_retention: 'none',
   };
   applyReasoningConfig(body, apiConfig, null);
   return body;

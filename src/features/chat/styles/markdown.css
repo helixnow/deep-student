@@ -724,6 +724,7 @@
   position: relative;
   box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   max-width: 100%;
   min-width: 0;
   margin: calc(var(--chat-md-table-gap) * 0.5) 0;

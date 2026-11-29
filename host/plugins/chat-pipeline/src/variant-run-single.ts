@@ -38,8 +38,9 @@ import {
 import {
   buildBrowserScreenshotImageInjection, canonicalImageBlobHashes, countRequestImages,
   insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage, isBrowserScreenshotImageMessage,
-  RetrievalPageImageBudget,
+  planBrowserScreenshotBudget, RetrievalPageImageBudget,
 } from './retrieval-images.ts';
+import { toWireTokenUsage } from './token-usage.ts';
 import { foldHistoricalBrowserSnapshots } from './browser-snapshot-folding.ts';
 import { sourceUserCanonicalBeforeAssistant } from './multi-variant.ts';
 import type { VariantDependencies, VariantExecution } from './variant-run-ports.ts';
@@ -80,7 +81,7 @@ class VariantHostBridge implements VariantStreamHost {
   appendReasoning(text: string): void { this.ctx.appendReasoning(text); }
   addToolCall(call: StreamingToolCall): void { this.ctx.addToolCall(call); }
   takeToolCalls(): StreamingToolCall[] { return this.ctx.takeToolCalls(); }
-  setUsage(usage: TokenUsage): void { this.ctx.setUsage(usage); }
+  setUsage(usage: TokenUsage): void { this.ctx.setUsage(toWireTokenUsage(usage)); }
   resetForNewRound(): void { this.ctx.resetForNewRound(); }
   emitToolCallPreparingStart(toolCallId: string, toolName: string, blockId: string, metadata?: StreamEventMeta): void {
     this.sink.emitToolCallPreparingStart(this.messageId, toolCallId, toolName, blockId, {
@@ -108,15 +109,49 @@ async function resolveApiConfigById(deps: VariantDependencies, key: string | nul
   return configs.find(config => config.id === trimmed) ?? configs.find(config => config.model === trimmed) ?? null;
 }
 
-/** multi_variant.rs:2061 build_system_prompt_with_shared_context */
-function buildPrompt(deps: VariantDependencies, options: PipelineContext['options'], shared: SharedContext) {
-  // canvas_note_source / VFS todo summary / memory profile / goals are owner providers (Rust Option sources).
-  if (options.canvasNoteId != null) deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
-  if (options.memoryEnabled !== false) deps.missing('memory profile (variant)', 'user profile is not injected for variants');
-  deps.missing('VfsTodoRepo.get_active_todo_summary', 'active todo summary is not injected for variants');
-  return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options)
-    .withCanvasNote(null).withUserProfile(null).withActiveTodos(null).withActiveGoal(null)
-    .withRendererCapabilities(deps.rendererCapabilities()).buildSplit();
+/** multi_variant.rs:2061 build_system_prompt_with_shared_context — aligned with execute.ts for byte-identical stableSystem prefix. */
+async function buildPrompt(
+  deps: VariantDependencies,
+  compile: PipelineContext,
+  options: PipelineContext['options'],
+  shared: SharedContext,
+) {
+  const sources = deps.prompt;
+  if (sources === undefined) {
+    // Legacy/minimal unit-test mocks without full PromptSources.
+    if (options.canvasNoteId != null) deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
+    if (options.memoryEnabled !== false) deps.missing('memory profile (variant)', 'user profile is not injected for variants');
+    deps.missing('VfsTodoRepo.get_active_todo_summary', 'active todo summary is not injected for variants');
+    return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options)
+      .withCanvasNote(null).withUserProfile(null).withActiveTodos(null).withActiveGoal(null)
+      .withRendererCapabilities(deps.rendererCapabilities()).buildSplit();
+  }
+  const canvasNote = await sources.canvasNote(compile);
+  const kernelResult = sources.memoryKernel
+    ? await sources.memoryKernel(compile)
+    : { kernel: null, delta: null, handled: false };
+  const userProfile = kernelResult.handled ? null : await sources.userProfile(compile);
+  const learnerProfile = kernelResult.handled ? null : sources.learnerProfile(compile);
+  const pluginExtensions = sources.pluginExtensions ? await sources.pluginExtensions(compile) : null;
+  const agents = sources.agentsInstructions(compile);
+  const activeGoal = sources.activeGoal(compile.sessionId);
+  const insightHints = sources.insightHints(compile);
+  const rendererCapabilities = sources.rendererCapabilities();
+  return new PromptBuilder(options.systemPromptOverride)
+    .withSharedContext(shared)
+    .withOptions(options)
+    .withCanvasNote(canvasNote)
+    .withUserProfile(userProfile)
+    .withLearnerProfile(learnerProfile)
+    .withMemoryKernel(kernelResult.kernel)
+    .withMemoryDelta(kernelResult.delta)
+    .withPluginExtensions(pluginExtensions)
+    .withProjectAgentsInstructions(agents)
+    .withActiveTodos(null)
+    .withActiveGoal(activeGoal)
+    .withInsightHints(insightHints)
+    .withRendererCapabilities(rendererCapabilities)
+    .buildSplit();
 }
 
 /** multi_variant.rs:2270 */
@@ -157,7 +192,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
   }
   await freezeExecutionContext(compile, deps.llm, deps.ocr, () => buildCanonicalCurrentContent(compile, null), log);
   options = structuredClone(compile.options);
-  const parts = buildPrompt(deps, options, shared);
+  const parts = await buildPrompt(deps, compile, options, shared);
   compile.turnVolatileContext = parts.turnVolatile;
   compile.chatHistory = await deps.history.loadVariantChatHistory(sessionId, ctx.messageId());
   await compileFrozenContext(compile, deps.compilePorts, log);
@@ -242,14 +277,31 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
       }
       return values;
     };
-    if (!disableTools && options.mcpToolSchemas != null) {
+    const userDisabledTools = options.disableTools === true;
+    const hasFrozenToolFace = baseline.order.length > 0;
+    if ((!disableTools || (userDisabledTools && hasFrozenToolFace)) && options.mcpToolSchemas != null) {
       const values = prepareAll(options.mcpToolSchemas as McpToolSchema[], false);
       if (values.length > 0) {
         const digest = freezeToolFaceForPromptCache(values, frozenOrder, frozenSchemas);
-        if (digest !== null) variantDigest = digest;
+        if (digest !== null && digest !== variantDigest) {
+          variantDigest = digest;
+        }
+        deps.toolFace.storeSchemas?.(sessionId, values, digest);
         context.custom_tools = values as JsonValue;
         log.info(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} injected ${values.length} tools`);
       }
+    }
+    if (userDisabledTools && hasFrozenToolFace && context.custom_tools === undefined) {
+      const savedSchemas = deps.toolFace.loadSchemas?.(sessionId) ?? [];
+      if (savedSchemas.length > 0) {
+        const values = savedSchemas;
+        const digest = freezeToolFaceForPromptCache(values, frozenOrder, frozenSchemas);
+        if (digest !== null) variantDigest = digest;
+        context.custom_tools = values as JsonValue;
+      }
+    }
+    if (userDisabledTools) {
+      context.allow_tool_calls = false;
     }
     const snapshotState = variantMeta?.skillSnapshotAfter ?? variantMeta?.skillSnapshotBefore ?? null;
     let skillState = snapshotState !== null ? stateFromSnapshot(snapshotState)
@@ -342,6 +394,13 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
       }
       const toolCalls = adapter.takeToolCalls();
       if (toolCalls.length === 0) { adapter.finalizeAll(); ctx.complete(); break; }
+      if (userDisabledTools) {
+        log.warn(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} round=${toolRound} ignoring ${toolCalls.length} model-emitted tool call(s) because disableTools=true (names=${JSON.stringify(toolCalls.map(call => call.name))})`);
+        adapter.discardPreparingBlocks();
+        adapter.finalizeAll();
+        ctx.complete();
+        break;
+      }
       log.info(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} round=${toolRound} has ${toolCalls.length} tool calls`);
       const currentReasoning = ctx.getAccumulatedReasoning();
       adapter.finalizeAll();
@@ -386,6 +445,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
             const refreshed = prepareAll(schemas, true);
             const digest = freezeToolFaceForPromptCache(refreshed, frozenOrder, frozenSchemas);
             if (digest !== null) variantDigest = digest;
+            deps.toolFace.storeSchemas?.(sessionId, refreshed, variantDigest);
             context.custom_tools = refreshed as JsonValue;
           }
         }
@@ -404,11 +464,14 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         const last = results.at(-1)?.toolCallId;
         pendingBatches.push([anchor, last == null || last === '' ? null : last, batch.messages]);
       }
-      for (const call of toolCalls) {
-        const message: LegacyChatMessage = { ...messageForTemplate('assistant', ''), thinking_content: currentReasoning,
-          tool_call: { id: call.id, tool_name: call.name, args_json: structuredClone(call.arguments) as JsonValue } };
+      toolCalls.forEach((call, index) => {
+        const message: LegacyChatMessage = {
+          ...messageForTemplate('assistant', ''),
+          thinking_content: index === 0 ? currentReasoning : null,
+          tool_call: { id: call.id, tool_name: call.name, args_json: structuredClone(call.arguments) as JsonValue },
+        };
         messages.push(message);
-      }
+      });
       for (const result of results) {
         const content = result.success ? JSON.stringify(result.output) ?? '{}' : `Error: ${result.error ?? 'Unknown error'}`;
         messages.push({ ...messageForTemplate('tool', content), tool_result: { call_id: result.toolCallId ?? '',
@@ -424,8 +487,14 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
             const page = deps.buildRetrievalPageImageInjection(results, pageBudget);
             if (page !== null) insertRetrievalPageImageMessage(messages, last, page);
           }
-          const imagesInRequest = countRequestImages(
+          const nonScreenshotImages = countRequestImages(
             messages.filter(message => !isBrowserScreenshotImageMessage(message)),
+          );
+          const existingScreenshots = messages.filter(isBrowserScreenshotImageMessage);
+          const screenshotPlan = planBrowserScreenshotBudget(
+            seed[0],
+            nonScreenshotImages,
+            existingScreenshots,
           );
           const screenshotInjector = (deps as VariantDependencies & {
             buildBrowserScreenshotImageInjection?: (
@@ -433,14 +502,31 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
               budget: { imageBudget: number; imagesInRequest: number },
             ) => Promise<LegacyChatMessage | null>;
           }).buildBrowserScreenshotImageInjection;
-          const screenshot = typeof screenshotInjector === 'function'
-            ? await screenshotInjector(results, { imageBudget: seed[0], imagesInRequest })
-            : await buildBrowserScreenshotImageInjection(results, {
-              imageBudget: seed[0],
-              imagesInRequest,
-              logger: log,
+          const screenshot = screenshotPlan.maxBeforeEvict <= 0
+            ? null
+            : typeof screenshotInjector === 'function'
+              ? await screenshotInjector(results, { imageBudget: seed[0], imagesInRequest: screenshotPlan.imagesInRequest })
+              : await buildBrowserScreenshotImageInjection(results, {
+                imageBudget: seed[0],
+                imagesInRequest: screenshotPlan.imagesInRequest,
+                logger: log,
+              });
+          if (screenshot !== null) {
+            insertOrReplaceBrowserScreenshotMessage(messages, last, screenshot, {
+              maxBeforeEvict: screenshotPlan.maxBeforeEvict,
             });
-          if (screenshot !== null) insertOrReplaceBrowserScreenshotMessage(messages, last, screenshot);
+          } else if (existingScreenshots.length > screenshotPlan.maxBeforeEvict) {
+            const existingIndices: number[] = [];
+            for (let index = 0; index < messages.length; index += 1) {
+              if (isBrowserScreenshotImageMessage(messages[index]!)) {
+                existingIndices.push(index);
+              }
+            }
+            const removeCount = Math.max(0, existingIndices.length - Math.max(0, screenshotPlan.maxBeforeEvict));
+            for (let i = removeCount - 1; i >= 0; i -= 1) {
+              messages.splice(existingIndices[i]!, 1);
+            }
+          }
         }
       }
       if (results.some(r => (r.output as { task_completed?: unknown } | null)?.task_completed === true)) {

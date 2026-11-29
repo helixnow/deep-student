@@ -25,9 +25,13 @@ describe('llm_manager/model2_pipeline.rs', () => {
     expect(providerAcceptsPromptCacheKey(openaiOfficial)).toBe(true);
 
     const responsesGateway = makeConfig({
-      modelAdapter: 'general', model: 'gpt-4o-mini', supportsOpenaiResponses: true,
+      providerType: 'custom', modelAdapter: 'general', model: 'gpt-4o-mini',
+      baseUrl: 'https://responses.example.com/v1', apiProtocol: 'openai_responses',
+      supportsOpenaiResponses: true,
     });
-    expect(providerAcceptsPromptCacheKey(responsesGateway)).toBe(true);
+    expect(providerAcceptsPromptCacheKey(responsesGateway)).toBe(false);
+    expect(providerAcceptsPromptCacheKey({ ...responsesGateway, enablePromptCacheKey: true })).toBe(true);
+    expect(providerAcceptsPromptCacheKey({ ...openaiOfficial, enablePromptCacheKey: false })).toBe(false);
 
     const deepseekOfficial = makeConfig({
       providerType: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash',

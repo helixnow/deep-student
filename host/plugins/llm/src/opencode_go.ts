@@ -59,6 +59,37 @@ export function baseUrlForProtocol(currentBaseUrl: string, effectiveProtocol: st
   }
 }
 
+export function protocolForGoModel(model: string): string {
+  const normalized = model.trim().toLowerCase().split('/').at(-1) ?? '';
+  if (normalized === '') return 'openai_chat_completions';
+
+  const builtin = OPENCODE_GO_BUILTIN_MODELS.find(
+    (entry) => entry.model.toLowerCase() === normalized,
+  );
+  if (builtin !== undefined) return builtin.protocol;
+
+  if (
+    /^gpt-6\b/.test(normalized)
+    || normalized.startsWith('gpt-5.6')
+    || normalized.startsWith('grok-')
+    || normalized.startsWith('muse-spark-')
+  ) {
+    return 'openai_responses';
+  }
+  if (
+    normalized.startsWith('claude-')
+    || normalized.startsWith('qwen3.8-')
+    || normalized.startsWith('qwen3.7-')
+    || normalized === 'minimax-m3'
+  ) {
+    return 'anthropic_messages';
+  }
+  if (normalized.startsWith('gemini-')) {
+    return 'google_generate_content';
+  }
+  return 'openai_chat_completions';
+}
+
 export function modelAdapterForProtocol(protocol: string): string {
   if (protocol === 'anthropic_messages') return 'anthropic';
   if (protocol === 'google_generate_content') return 'google';

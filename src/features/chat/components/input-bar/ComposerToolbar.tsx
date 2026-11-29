@@ -213,10 +213,10 @@ function ResizingThinkingLabel({ text }: { text: string }) {
   return (
     <span
       data-testid="thinking-runtime-state-label"
-      className="relative inline-block max-w-[7.5rem] sm:max-w-[10.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)]"
+      className="relative inline-block min-w-0 max-w-[4.75rem] min-[420px]:max-w-[6.75rem] sm:max-w-[10.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)]"
     >
       <span
-        className="t-resize inline-block whitespace-nowrap"
+        className="t-resize inline-block max-w-full overflow-hidden text-ellipsis whitespace-nowrap align-bottom"
         style={labelWidth ? { width: labelWidth } : undefined}
       >
         <TextSwap text={text} />
@@ -681,9 +681,9 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   }, [isModelMenuOpen, runtimeModelTriggerRef, syncPopoverLayout]);
 
   return (
-    <div className="flex items-center justify-between gap-2">
-      {/* 左侧按钮 - 窄屏时可横向滚动 */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pr-2 scrollbar-none">
+    <div className="flex min-w-0 items-center justify-between gap-1 sm:gap-2">
+      {/* 左侧按钮 - 窄屏保留 Add 完整热区不被右侧挤扁 */}
+      <div className="flex min-w-0 shrink-0 sm:flex-1 items-center gap-1 sm:gap-1.5 overflow-x-auto pr-0.5 sm:pr-2 scrollbar-none">
         {/* 加号菜单：附件 / 模式 / 技能 / 连接器（AppMenu 次级飞出） */}
         <ComposerPlusMenu
           open={isPlusMenuOpen}
@@ -737,8 +737,8 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
 
       </div>
 
-      {/* 右侧按钮 - 固定不滚动 */}
-      <div className="flex items-center gap-2 flex-shrink-0">
+      {/* 右侧按钮 - 窄屏压缩模型胶囊宽度，确保 Context Window 不与 Add 重叠且 Send 严格留在视口内 */}
+      <div className="flex min-w-0 flex-1 sm:flex-initial items-center justify-end gap-1 sm:gap-2">
         {extraButtonsRight}
 
         {contextWindowUsage && (
@@ -764,7 +764,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           <span
             ref={runtimeModelTriggerRef}
             className={cn(
-              'relative inline-flex h-8 min-w-0 max-w-[11rem] sm:max-w-[15rem] shrink-0 items-center rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
+              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
               // coarse 下外壳随内部触发器抬到 44 高，避免子元素纵向溢出行盒
               coarseSolidTouchHeightClass,
               'text-[color:var(--text-primary)]'
@@ -783,7 +783,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                     type="button"
                     data-testid="thinking-runtime-menu-trigger"
                     className={cn(
-                      'inline-flex h-7 min-w-0 items-center gap-1.5 rounded-[var(--radius-shell-control)] bg-muted/65 px-2.5 text-xs font-medium text-[color:var(--text-primary)] transition-colors hover:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
+                      'inline-flex h-7 max-w-full min-w-0 items-center gap-1 sm:gap-1.5 overflow-hidden rounded-[var(--radius-shell-control)] bg-muted/65 px-2 sm:px-2.5 text-xs font-medium text-[color:var(--text-primary)] transition-colors hover:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
                       coarseSolidTouchHeightClass
                     )}
                     title={thinkingRuntimeTitle}
@@ -946,7 +946,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             content={disabledSend ? sendBlockedReason : undefined}
             disabled={!disabledSend || isMobile || !sendBlockedReason}
           >
-            <span className="relative inline-flex">
+            <span className="relative inline-flex shrink-0">
               <button
                 data-testid="btn-send"
                 type="button"

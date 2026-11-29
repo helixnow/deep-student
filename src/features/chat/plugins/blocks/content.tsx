@@ -16,7 +16,8 @@ import type { RetrievalSource, RetrievalSourceType } from './components/types';
 import { useMessage, useMessageBlocks } from '../../hooks/useChatStore';
 import { extractSourcesFromMessageBlocks, resolveCitationSource as resolveSourceByCitation } from '../../components/panels/sourceAdapter';
 import { useStableSourceBlocks } from '../../components/panels/useStableSourceBlocks';
-import type { UnifiedSourceItem } from '../../components/panels/sourceTypes';
+import type { UnifiedSourceBundle, UnifiedSourceItem } from '../../components/panels/sourceTypes';
+import type { CitationImageInfo } from '../../components/renderers/MarkdownRenderer';
 import { maskSecrets, shouldMaskUserContent } from '../../utils/secretMask';
 
 // ============================================================================
@@ -34,7 +35,7 @@ import { maskSecrets, shouldMaskUserContent } from '../../utils/secretMask';
  * 5. 用户消息展示级密钥/令牌默认脱敏（可切换显示原文，见 secretMask.ts）
  */
 type ContentBlockBaseProps = Pick<BlockComponentProps, 'block' | 'isStreaming'> & {
-  resolveCitationImage?: (type: RetrievalSourceType, index: number) => { url: string; title?: string } | null | undefined;
+  resolveCitationImage?: (type: RetrievalSourceType, index: number) => CitationImageInfo | null | undefined;
   /** 用户消息展示级脱敏后的正文；null/undefined 表示渲染原文（assistant 消息恒为 null） */
   maskedContent?: string | null;
   /** 本块被隐藏的敏感串数量；0/undefined 不渲染脱敏提示 */
@@ -138,7 +139,7 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
   }
 
   return (
-    <div className="chat-message-body chat-message-body--markdown">
+    <div className="chat-message-body chat-message-body--markdown min-w-0 max-w-full">
       <StreamingBlockRenderer
         content={displayContent}
         isStreaming={isStreaming ?? false}
@@ -165,6 +166,37 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
     </div>
   );
 };
+
+const PDF_OR_IMAGE_CITATION_RESOURCE_TYPES = new Set([
+  'pdf',
+  'textbook',
+  'exam',
+  'attachment',
+  'image',
+  'file',
+  'multimodal',
+]);
+
+const NON_PDF_CITATION_ID_PREFIXES = ['mm_', 'mindmap_', 'note_', 'essay_', 'tr_'];
+
+function isPdfOrImageCitationResource(item: UnifiedSourceItem): boolean {
+  const resourceType = typeof item.resourceType === 'string'
+    ? item.resourceType.trim().toLowerCase()
+    : '';
+  if (!resourceType || !PDF_OR_IMAGE_CITATION_RESOURCE_TYPES.has(resourceType)) {
+    return false;
+  }
+  const sourceId = (item.sourceId || item.raw?.source_id || '').trim().toLowerCase();
+  const resourceId = (item.resourceId || '').trim().toLowerCase();
+  if (
+    NON_PDF_CITATION_ID_PREFIXES.some(
+      (prefix) => sourceId.startsWith(prefix) || resourceId.startsWith(prefix),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
 
 const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreaming, store }) => {
   const messageBlocks = useMessageBlocks(store!, block.messageId);
@@ -199,9 +231,17 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
   // 下游三个 resolver 回调与 CitationSourceContext value 不再每次 flush 击穿
   // MemoizedBlock 的已完成块缓存
   const sourceBlocks = useStableSourceBlocks(messageBlocks);
+  const inheritedSourceBundle = message?._meta?.inheritedSourceBundle as UnifiedSourceBundle | undefined;
   const sourceBundle = useMemo(() => {
-    return extractSourcesFromMessageBlocks(sourceBlocks);
-  }, [sourceBlocks]);
+    const extracted = extractSourcesFromMessageBlocks(sourceBlocks);
+    if (extracted && extracted.total > 0) {
+      return extracted;
+    }
+    if (inheritedSourceBundle && inheritedSourceBundle.total > 0) {
+      return inheritedSourceBundle;
+    }
+    return extracted;
+  }, [sourceBlocks, inheritedSourceBundle]);
 
   // 按"类型内 1-based 序号"（[类型-N] 的 N，契约不可变）查找来源项。
   // 使用 adapter 的 resolveCitationSource（基于 typeIndex，按全局出现顺序计数），
@@ -213,22 +253,28 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
   const resolveCitationImage = useCallback((type: RetrievalSourceType, index: number) => {
     const item = findSourceItem(type, index);
     if (!item) return null;
-    
-    // 🔧 修复：优先使用后端返回的 imageUrl 字段，支持 RAG 和多模态检索结果
-    const url = item.imageUrl || item.multimodal?.thumbnailBase64 || item.raw?.url || item.link;
-    
-    // 🔧 新增：如果没有直接的图片 URL，但有 resourceId + pageIndex，返回用于异步加载
-    // 支持 PDF 页面图片的按需获取（textbook/attachment/exam 类型）
-    const canLoadPdfPage = item.resourceId && item.pageIndex !== undefined && item.pageIndex !== null;
-    
+
+    // 优先使用后端返回的明确图片字段；item.link 对网页/非图片资源不是图片，仅多模态或显式图片 URL 才用
+    const url = item.imageUrl || item.multimodal?.thumbnailBase64;
+
+    // 仅 PDF/图片类文档允许走 getPdfPageImage 异步拉取页面图；
+    // 导图（mindmap/mindmaps）、笔记（note/notes）等严禁调用 PDF 页面接口。
+    const canLoadPdfPage = Boolean(
+      item.resourceId
+      && item.pageIndex !== undefined
+      && item.pageIndex !== null
+      && item.pageIndex >= 0
+      && isPdfOrImageCitationResource(item)
+    );
+
     if (!url && !canLoadPdfPage) return null;
-    
-    return { 
-      url, 
+
+    return {
+      url,
       title: item.title,
       // PDF 页面图片异步加载所需字段
-      resourceId: item.resourceId,
-      pageIndex: item.pageIndex,
+      resourceId: canLoadPdfPage ? item.resourceId : undefined,
+      pageIndex: canLoadPdfPage ? item.pageIndex : undefined,
       resourceType: item.resourceType,
     };
   }, [findSourceItem]);

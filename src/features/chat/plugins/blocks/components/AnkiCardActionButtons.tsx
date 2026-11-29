@@ -44,9 +44,10 @@ import {
   importCardsViaAnkiConnect,
   logChatAnkiEvent,
 } from '../../../anki';
-import type { AnkiCard, AnkiGenerationOptions } from '@/types';
+import type { AnkiCard } from '@/types';
 import type { SaveAnkiCardIdMapping } from '@/services/ankiApiAdapter';
 import type { ActionStatus, AnkiCardsBlockData } from './ankiCardsBlockTypes';
+import { buildAnkiGenerationOptions, hasRealCardId } from './ankiCardsBlockFields';
 
 export interface AnkiCardActionButtonsProps {
   cards: AnkiCard[];
@@ -91,6 +92,7 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
 }) => {
   const { t } = useTranslation('chatV2');
   const [saveStatus, setSaveStatus] = useState<ActionStatus>('idle');
+  const [savedDeckName, setSavedDeckName] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<ActionStatus>('idle');
   const [syncStatus, setSyncStatus] = useState<ActionStatus>('idle');
   const [taskControlStatus, setTaskControlStatus] = useState<ActionStatus>('idle');
@@ -116,11 +118,8 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
       messageStableId: data?.messageStableId ?? null,
       blockId,
       templateId: data?.templateId ?? null,
-      // 用户选择的牌组名优先于生成期 options 中的 deck_name
-      options: {
-        ...(data?.options ?? {}),
-        deck_name: deckName,
-      } as AnkiGenerationOptions,
+      // 用户选择的牌组名优先于生成期 options 中的 deck_name，并补齐契约必填默认值
+      options: buildAnkiGenerationOptions(data?.options, deckName),
     }),
     [blockId, data, deckName]
   );
@@ -204,6 +203,9 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
         context,
       );
       setSaveStatus('success');
+      if (result.warning?.code !== 'anki_save_partial') {
+        setSavedDeckName(deckName.trim() || 'Default');
+      }
       if (result.warning?.code === 'anki_save_partial') {
         showGlobalNotification(
           'warning',
@@ -250,7 +252,7 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
     }
     actionLockRef.current.delete('save');
     resetStatusAfterDelay(setSaveStatus);
-  }, [cards, context, saveStatus, resetStatusAfterDelay, t, onCardsPersisted]);
+  }, [cards, context, deckName, saveStatus, resetStatusAfterDelay, t, onCardsPersisted]);
 
   const handleExport = useCallback(async () => {
     if (cards.length === 0 || exportStatus === 'loading' || actionLockRef.current.has('export')) return;
@@ -452,6 +454,25 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
   // 整批交付动作（加入卡片库/导出/同步/复习这批）仍等终态；
   // 展开浏览按动作粒度解锁，生成中即可用（见下方 expand 按钮）。
   const isDisabled = cards.length === 0 || isStreaming || (isBlockBusy && !isPaused);
+  const allReviewableHaveRealIds =
+    reviewableCards.length > 0 && reviewableCards.every((card) => hasRealCardId(card));
+  const persistedDeckName = (data?.options?.deck_name ?? '').trim() || 'Default';
+  const normalizedDeckName = deckName.trim() || 'Default';
+  const deckChangedFromPersisted = normalizedDeckName !== persistedDeckName;
+  const isAutoPersistedInLibrary =
+    !isBlockBusy
+    && !isStreaming
+    && allReviewableHaveRealIds
+    && (Boolean(documentId) || data?.deliveryStatus === 'ready');
+  const isAlreadyInLibrary =
+    (isAutoPersistedInLibrary && !deckChangedFromPersisted)
+    || (savedDeckName !== null && savedDeckName === normalizedDeckName);
+  const effectiveSaveStatus: ActionStatus =
+    saveStatus === 'loading' || saveStatus === 'error'
+      ? saveStatus
+      : isAlreadyInLibrary
+        ? 'success'
+        : saveStatus;
   const showRetryFailedSegments = retryableTaskCount > 0;
   const isAnkiConnectAvailable = data?.ankiConnect?.available === true;
   const syncDisabledReason = !isAnkiConnectAvailable
@@ -580,13 +601,13 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
           <DsButton
             type="button"
             onClick={handleSave}
-            disabled={isDisabled || saveStatus === 'loading'}
-            variant={saveStatus === 'success' ? 'success' : saveStatus === 'error' ? 'danger' : canReviewBatch ? 'default' : 'primary'}
+            disabled={isDisabled || saveStatus === 'loading' || isAlreadyInLibrary}
+            variant={effectiveSaveStatus === 'success' ? 'success' : effectiveSaveStatus === 'error' ? 'danger' : canReviewBatch ? 'default' : 'primary'}
             className="min-h-10 text-xs sm:text-sm"
           >
-            {renderIcon(saveStatus, FloppyDisk)}
+            {renderIcon(effectiveSaveStatus, FloppyDisk)}
             {t(
-              saveStatus === 'success'
+              effectiveSaveStatus === 'success'
                 ? 'blocks.ankiCards.addedToLibrary'
                 : 'blocks.ankiCards.addToLibrary'
             )}

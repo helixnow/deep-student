@@ -29,7 +29,7 @@ import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
 import { SourcePanelV2, hasSourcesInBlocks } from './panels';
-import type { TokenUsage } from '../core/types';
+import { aggregateVariantUsage, extractNoteTitle as extractNoteTitleFromContent } from './message/messageItemUtils';
 import { ActivityTimelineWithStore, isTimelineBlockType } from './ActivityTimeline';
 
 import type { ChatStore, Block } from '../core/types';
@@ -72,29 +72,6 @@ import { isInboundUserMessage } from '../superSession/inboundOrigin';
 // ============================================================================
 
 const EMPTY_ACTIVE_SKILL_IDS: string[] = [];
-
-/**
- * 聚合多个变体的 Token 使用统计
- * @param variants 变体列表
- * @returns 聚合后的 TokenUsage 或 undefined
- */
-function aggregateVariantUsage(variants: { usage?: TokenUsage }[]): TokenUsage | undefined {
-  const usages = variants.map(v => v.usage).filter((u): u is TokenUsage => !!u);
-  if (usages.length === 0) return undefined;
-
-  return {
-    promptTokens: usages.reduce((sum, u) => sum + u.promptTokens, 0),
-    completionTokens: usages.reduce((sum, u) => sum + u.completionTokens, 0),
-    totalTokens: usages.reduce((sum, u) => sum + u.totalTokens, 0),
-    reasoningTokens: usages.some(u => u.reasoningTokens !== undefined)
-      ? usages.reduce((sum, u) => sum + (u.reasoningTokens ?? 0), 0)
-      : undefined,
-    cachedTokens: usages.some(u => u.cachedTokens !== undefined)
-      ? usages.reduce((sum, u) => sum + (u.cachedTokens ?? 0), 0)
-      : undefined,
-    source: usages.length > 1 ? 'mixed' : usages[0].source,
-  };
-}
 
 /**
  * 检查消息是否有共享上下文来源（多变体使用）
@@ -222,6 +199,9 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // hasSources 复用原 hasSourcesInBlocks 判定（防规则漂移），但用
   // 指纹元信息组装最小 Block 适配——其判定只读 type/status/citations/
   // toolOutput，这些在指纹里均有忠实对应（正文/来源内容不参与判定）。
+  const inheritedSourceBundle = message?._meta?.inheritedSourceBundle as
+    | import('./panels/sourceTypes').UnifiedSourceBundle
+    | undefined;
   const hasSources = useMemo(() => {
     const adapted = segmentMetas.map((meta) =>
       ({
@@ -233,8 +213,8 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
         toolOutput: meta.hasToolOutput ? {} : undefined,
       }) as unknown as Block
     );
-    return hasSourcesInBlocks(adapted);
-  }, [segmentMetas]);
+    return hasSourcesInBlocks(adapted) || Boolean(inheritedSourceBundle && inheritedSourceBundle.total > 0);
+  }, [segmentMetas, inheritedSourceBundle]);
 
 
   // 🔧 P1修复：使用响应式订阅替代直接调用 getState()
@@ -633,16 +613,11 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     ? 'mt-3'
     : 'mt-3 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity';
 
-  // 🆕 从内容中提取笔记标题（剥离 XML 标签，防止 <thinking> 作为标题）
-  const extractNoteTitle = useCallback((content: string): string => {
-    const headingMatch = content.match(/^#\s+(.+)$/m);
-    if (headingMatch) return headingMatch[1].trim().slice(0, 100);
-    const firstLine = content.split('\n')[0].replace(/<\/?[^>]+>/g, '').trim();
-    if (firstLine.length > 0) return firstLine.slice(0, 60) + (firstLine.length > 60 ? '...' : '');
-    return t('messageItem.actions.noteDefaultTitle', {
-      date: new Date().toLocaleDateString(locale),
-    });
-  }, [locale, t]);
+  // 🆕 从内容中提取笔记标题（复用 messageItemUtils，剥离所有级别 # 前缀与 XML 标签）
+  const extractNoteTitle = useCallback(
+    (content: string): string => extractNoteTitleFromContent(content, locale),
+    [locale],
+  );
 
   // 复制消息内容
   // 默认只复制 content 块（向后兼容）；当 content 为空时，回退包含 thinking / tool 结果
@@ -1006,13 +981,55 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       showGlobalNotification('error', t('messageItem.actions.noContentToExport'));
       return;
     }
-    const [{ chatCitationsToNoteMarkdown }, { buildPdfRefHref }, { createCitationPattern }] = await Promise.all([
+    const [
+      { chatCitationsToNoteMarkdown },
+      { buildPdfRefHref },
+      { createCitationPattern, resolveCitationTypeAlias },
+      { extractSourcesFromMessageBlocks, resolveCitationSource },
+      { stripLeadingDuplicateTitle },
+    ] = await Promise.all([
       import('@/features/notes/noteOrigin'),
       import('@/components/crepe/plugins/pdfRef/protocol'),
       import('../utils/citationParser'),
+      import('./panels/sourceAdapter'),
+      import('@/shared/notes/saveTextAsNote'),
     ]);
-    const content = chatCitationsToNoteMarkdown(text, (page) => t('messageItem.actions.notePageRef', { defaultValue: '第 {{page}} 页', page }),
-      { buildPdfRefHref, createCitationPattern });
+    const displayBlocks = getDisplayBlocks();
+    const extractedBundle = extractSourcesFromMessageBlocks(displayBlocks);
+    const sourceBundle =
+      extractedBundle && extractedBundle.total > 0
+        ? extractedBundle
+        : (inheritedSourceBundle && inheritedSourceBundle.total > 0 ? inheritedSourceBundle : null);
+    const resolveNoteCitation = (typeText: string, index: number) => {
+      if (!sourceBundle) return null;
+      const mappedType = typeText ? resolveCitationTypeAlias(typeText) : undefined;
+      const item =
+        (mappedType ? resolveCitationSource(sourceBundle, mappedType, index) : null)
+        ?? resolveCitationSource(sourceBundle, 'rag', index)
+        ?? resolveCitationSource(sourceBundle, 'web_search', index)
+        ?? resolveCitationSource(sourceBundle, 'multimodal', index)
+        ?? resolveCitationSource(sourceBundle, 'memory', index);
+      if (!item) return null;
+      return {
+        title: item.title,
+        url: item.link || item.raw?.url,
+        resourceId: item.resourceId,
+        pageIndex: item.pageIndex ?? item.multimodal?.pageIndex,
+        resourceType: item.resourceType,
+      };
+    };
+    const title = extractNoteTitle(text);
+    const bodyWithoutDupHeading = stripLeadingDuplicateTitle(text, title);
+    const content = chatCitationsToNoteMarkdown(
+      bodyWithoutDupHeading,
+      (page) => t('messageItem.actions.notePageRef', { defaultValue: '第 {{page}} 页', page }),
+      {
+        buildPdfRefHref,
+        createCitationPattern,
+        resolveCitation: sourceBundle ? resolveNoteCitation : undefined,
+        referencesHeading: t('messageItem.actions.noteSourcesHeading', { defaultValue: '参考来源' }),
+      },
+    );
     const pdfRefs = [...text.matchAll(/\[PDF@([a-zA-Z0-9_-]+):\s*(\d+)(?:[-,]\d+)*\]/gi)];
     const existingRefs = new Set([...content.matchAll(/pdfref:\/\/[^)]+/g)].map(([href]) => href));
     const backlinks = [...new Map(pdfRefs.map(([, id, page]) => [`${id}:${page}`, { id: id!, page: Number(page) }])).values()]
@@ -1026,10 +1043,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     // 来源：这条消息所在的对话——笔记属性面板可一键回到这条消息
     startSaveAsNote({
       content: noteContent,
-      title: extractNoteTitle(text),
+      title,
       origin: { kind: 'chat', sessionId: state.sessionId, messageId, title: state.title || undefined },
     });
-  }, [message, extractMessageContent, extractNoteTitle, startSaveAsNote, t, store, messageId]);
+  }, [message, extractMessageContent, extractNoteTitle, getDisplayBlocks, inheritedSourceBundle, startSaveAsNote, t, store, messageId]);
 
   // 划词「保存为笔记」：走同一套目录选择 + 打开笔记
   const handleSelectionSaveAsNote = useCallback((text: string) => {
@@ -1708,13 +1725,13 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               {/* 第一行：移动端 = 时间(左) + 精简操作(右)；桌面端 = 模型名+操作按钮+时间(左) + Token(右) */}
               <div
                 className={cn(
-                  'flex items-center gap-1.5',
+                  'flex flex-wrap items-center gap-x-1.5 gap-y-1',
                   isUser ? 'justify-end' : 'justify-between'
                 )}
               >
                 {/* 📱 移动端左侧：弱化元信息，只保留必要状态 */}
                 {isSmallScreen && !isUser && (
-                  <div className="flex items-center gap-1 flex-shrink-0">
+                  <div className="flex flex-wrap items-center gap-1 min-w-0">
                     {message.timestamp && (
                       <span
                         className="text-caption leading-none text-muted-foreground/45 flex items-center whitespace-nowrap"
@@ -1751,7 +1768,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
                 {/* 💻 桌面端左侧：模型名称 + 操作按钮 + 时间 */}
                 {!isSmallScreen && (
-                  <div className="flex items-center gap-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-1 gap-y-1 min-w-0">
                     {!isUser && !isMultiVariant && singleVariantModelId && (
                       isFailedOrEmptyAssistantTurn ? (
                         <DsButton

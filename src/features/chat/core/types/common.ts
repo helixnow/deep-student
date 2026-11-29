@@ -350,6 +350,9 @@ export interface TokenUsage {
   /** 缓存命中的 token（可选，某些 API 支持，如 Anthropic） */
   cachedTokens?: number;
 
+  /** 写入提示缓存的 token（可选，某些 API 支持，如 Anthropic / Qwen / Moonshot） */
+  cacheWriteTokens?: number;
+
   /** 最后一轮请求的 prompt token（上下文窗口使用量） */
   lastRoundPromptTokens?: number;
 }

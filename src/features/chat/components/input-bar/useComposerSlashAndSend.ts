@@ -1,0 +1,743 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TFunction } from 'i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
+import { runSlotCallback } from '@/ui-kernel/outlet';
+import type { PanelStates } from '../../core/types/common';
+import type { PermissionPreset } from '../../core/types/store';
+import {
+  isZeroModelSlashSubmission,
+  parseSubmittedBuiltinSlashCommand,
+} from '../../commands/slashCommandProtocol';
+import {
+  matchSubmittedPluginSlashCommand,
+  useSkillSlashCommands,
+  type BuiltinSlashActionPayload,
+  type SlashApplyTrigger,
+  type SlashCommandRuntimeStatus,
+} from './SkillSlashPopover';
+import type { InputBarUIProps } from './types';
+import { INPUT_BAR_CONFIG } from './inputBarConfig';
+import { clearComposerDraft } from './composerDraftStorage';
+import {
+  expandInputWithPills,
+  globalSessionDraftLru,
+  type PastedTextPill,
+} from './composerDraftAndPaste';
+
+interface UseComposerSlashAndSendOptions {
+  t: TFunction;
+  isZh: boolean;
+  sessionId?: string;
+  inputValue: string;
+  onInputChange: (value: string) => void;
+  composerCaretPos: number;
+  setComposerCaretPos: (pos: number) => void;
+  isStreaming: boolean;
+  queueEnabled: boolean;
+  queueFull: boolean;
+  allowSteer: boolean;
+  canAbort: boolean;
+  canSendWithAttachments: boolean;
+  disabledSend: boolean;
+  sendBlockedReason?: string;
+  missingApiKey: boolean;
+  setMissingApiKeyAttention: (value: boolean) => void;
+  configureApiKeyBtnRef: React.RefObject<HTMLButtonElement | null>;
+  suppressDraftRestore: boolean;
+  latestPersistedUserText: string | null;
+  pastedPills: PastedTextPill[];
+  setPastedPills: React.Dispatch<React.SetStateAction<PastedTextPill[]>>;
+  pastedPillsRef: React.MutableRefObject<PastedTextPill[]>;
+  setLongPasteCandidate: (value: { text: string } | null) => void;
+  panelStatesRef: React.MutableRefObject<PanelStates>;
+  onSetPanelState: (panel: keyof PanelStates, open: boolean) => void;
+  onSend: () => void | Promise<void>;
+  onSteerSend?: () => void | Promise<void>;
+  onAbort: () => void | Promise<void>;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  textareaScrollViewportRef: React.RefObject<HTMLDivElement | null>;
+  ghostRef: React.RefObject<HTMLDivElement | null>;
+  inputContainerRef: React.RefObject<HTMLDivElement | null>;
+  setTextareaViewportHeight: (height: number) => void;
+  setInputContainerHeight: (height: number) => void;
+  enableThinking?: boolean;
+  thinkingStateLabel?: string;
+  thinkingDepthValue?: string;
+  permissionPreset?: PermissionPreset;
+  webSearchEnabled?: boolean;
+  ragEnabled?: boolean;
+  knowledgeBaseProactive?: boolean;
+  runtimeModelLabel?: string;
+  runtimeCurrentModelId?: string;
+  runtimeModelOptions?: InputBarUIProps['runtimeModelOptions'];
+  activeSkillIds?: string[];
+  textbookOpen?: boolean;
+  hasTextbookToggle: boolean;
+  selectedMcpServerCount: number;
+  slashRuntimeStatus?: Partial<SlashCommandRuntimeStatus>;
+  onExecuteBuiltinSlashCommand?: (action: BuiltinSlashActionPayload) => void | Promise<void>;
+  modelMentionShowAutoComplete?: boolean;
+  togglePanel: (panel: keyof PanelStates) => void;
+  onToggleThinking?: () => void;
+  hasAdvancedPanel: boolean;
+  hasMcpPanel: boolean;
+  hasSkillPanel: boolean;
+  setIsAttachmentMenuOpen: (open: boolean) => void;
+}
+
+export function useComposerSlashAndSend({
+  t,
+  isZh,
+  sessionId,
+  inputValue,
+  onInputChange,
+  composerCaretPos,
+  setComposerCaretPos,
+  isStreaming,
+  queueEnabled,
+  queueFull,
+  allowSteer,
+  canAbort,
+  canSendWithAttachments,
+  disabledSend,
+  sendBlockedReason,
+  missingApiKey,
+  setMissingApiKeyAttention,
+  configureApiKeyBtnRef,
+  suppressDraftRestore,
+  latestPersistedUserText,
+  pastedPills,
+  setPastedPills,
+  pastedPillsRef,
+  setLongPasteCandidate,
+  panelStatesRef,
+  onSetPanelState,
+  onSend,
+  onSteerSend,
+  onAbort,
+  textareaRef,
+  textareaScrollViewportRef,
+  ghostRef,
+  inputContainerRef,
+  setTextareaViewportHeight,
+  setInputContainerHeight,
+  enableThinking,
+  thinkingStateLabel,
+  thinkingDepthValue,
+  permissionPreset,
+  webSearchEnabled,
+  ragEnabled,
+  knowledgeBaseProactive,
+  runtimeModelLabel,
+  runtimeCurrentModelId,
+  runtimeModelOptions,
+  activeSkillIds,
+  textbookOpen,
+  hasTextbookToggle,
+  selectedMcpServerCount,
+  slashRuntimeStatus,
+  onExecuteBuiltinSlashCommand,
+  modelMentionShowAutoComplete,
+  togglePanel,
+  onToggleThinking,
+  hasAdvancedPanel,
+  hasMcpPanel,
+  hasSkillPanel,
+  setIsAttachmentMenuOpen,
+}: UseComposerSlashAndSendOptions) {
+  const inputValueRef = useRef(inputValue);
+  inputValueRef.current = inputValue;
+  const prevDraftSessionIdRef = useRef<string | undefined>(undefined);
+  const pendingRestoredTextRef = useRef<{ sessionId: string; text: string } | null>(null);
+  const suppressSentSnapshotRef = useRef<{
+    sessionId: string;
+    raw: string;
+    expanded: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (suppressDraftRestore) {
+      return;
+    }
+
+    if (prevDraftSessionIdRef.current !== sessionId) {
+      prevDraftSessionIdRef.current = sessionId;
+      pendingRestoredTextRef.current = null;
+      suppressSentSnapshotRef.current = null;
+
+      if (!sessionId) {
+        if (pastedPillsRef.current.length > 0) {
+          pastedPillsRef.current = [];
+          setPastedPills([]);
+        }
+        return;
+      }
+
+      const draft = globalSessionDraftLru.getDraft(sessionId);
+      const isCurrentInputEmpty = inputValue.trim().length === 0;
+      if (draft) {
+        const isStaleSentDraft = Boolean(
+          draft.text &&
+          latestPersistedUserText &&
+          draft.text.trim() === latestPersistedUserText
+        );
+        if (isStaleSentDraft) {
+          globalSessionDraftLru.deleteDraft(sessionId);
+          clearComposerDraft(sessionId);
+          if (pastedPillsRef.current.length > 0) {
+            pastedPillsRef.current = [];
+            setPastedPills([]);
+          }
+          return;
+        }
+        const restoredPills = draft.pastedPills ?? [];
+        pastedPillsRef.current = restoredPills;
+        setPastedPills(restoredPills);
+        if (draft.text && isCurrentInputEmpty && inputValue === '' && !isStreaming) {
+          pendingRestoredTextRef.current = { sessionId, text: draft.text };
+          onInputChange(draft.text);
+        } else if (!isCurrentInputEmpty && inputValue !== draft.text) {
+          globalSessionDraftLru.saveDraft(sessionId, {
+            text: inputValue,
+            attachments: [],
+            pastedPills: restoredPills,
+          });
+        }
+      } else {
+        if (pastedPillsRef.current.length > 0) {
+          pastedPillsRef.current = [];
+          setPastedPills([]);
+        }
+        if (!isCurrentInputEmpty) {
+          globalSessionDraftLru.saveDraft(sessionId, {
+            text: inputValue,
+            attachments: [],
+            pastedPills: [],
+          });
+        }
+      }
+      return;
+    }
+
+    if (!sessionId) return;
+
+    if (
+      suppressSentSnapshotRef.current &&
+      suppressSentSnapshotRef.current.sessionId === sessionId
+    ) {
+      const { raw, expanded } = suppressSentSnapshotRef.current;
+      if (
+        (inputValue === raw || inputValue === expanded || inputValue === '') &&
+        pastedPills.length === 0
+      ) {
+        if (inputValue === '') {
+          suppressSentSnapshotRef.current = null;
+          globalSessionDraftLru.deleteDraft(sessionId);
+        }
+        return;
+      }
+      suppressSentSnapshotRef.current = null;
+    }
+
+    if (
+      pendingRestoredTextRef.current &&
+      pendingRestoredTextRef.current.sessionId === sessionId
+    ) {
+      if (inputValue !== '') {
+        pendingRestoredTextRef.current = null;
+      } else {
+        globalSessionDraftLru.saveDraft(sessionId, {
+          text: pendingRestoredTextRef.current.text,
+          attachments: [],
+          pastedPills,
+        });
+        return;
+      }
+    }
+
+    globalSessionDraftLru.saveDraft(sessionId, {
+      text: inputValue,
+      attachments: [],
+      pastedPills,
+    });
+  }, [sessionId, inputValue, pastedPills, pastedPillsRef, setPastedPills, onInputChange, isStreaming, suppressDraftRestore, latestPersistedUserText]);
+
+  const effectiveSlashRuntimeStatus = useMemo<SlashCommandRuntimeStatus>(() => ({
+    enableThinking,
+    thinkingStateLabel,
+    thinkingDepthValue,
+    permissionPreset,
+    permissionLabel: permissionPreset
+      ? t(`chatV2:authority.permissionPreset.modes.${permissionPreset}`)
+      : undefined,
+    webSearchEnabled,
+    ragEnabled,
+    knowledgeBaseProactive,
+    runtimeModelLabel,
+    runtimeCurrentModelId,
+    runtimeModelOptions,
+    pluginWorkshopActive: Boolean(activeSkillIds?.includes('dstu-plugin-development')),
+    textbookOpen,
+    hasTextbookToggle,
+    selectedMcpServerCount,
+    activeSkillCount: activeSkillIds?.length ?? 0,
+    ...slashRuntimeStatus,
+  }), [
+    enableThinking,
+    thinkingStateLabel,
+    thinkingDepthValue,
+    permissionPreset,
+    t,
+    webSearchEnabled,
+    ragEnabled,
+    knowledgeBaseProactive,
+    runtimeModelLabel,
+    runtimeCurrentModelId,
+    runtimeModelOptions,
+    activeSkillIds,
+    textbookOpen,
+    hasTextbookToggle,
+    selectedMcpServerCount,
+    slashRuntimeStatus,
+  ]);
+
+  const skillSlash = useSkillSlashCommands({
+    inputValue,
+    caretPos: composerCaretPos,
+    enabled: !(isStreaming && !queueEnabled),
+    activeSkillIds,
+    runtimeStatus: effectiveSlashRuntimeStatus,
+  });
+
+  const uiKernel = useOptionalUiKernel();
+  const composerCommandEntries = useOptionalSlot('chat.composer.commands');
+  const slashPopoverEverOpenedRef = useRef(false);
+  if (skillSlash.open) {
+    slashPopoverEverOpenedRef.current = true;
+  }
+  const modelMentionEverOpenedRef = useRef(false);
+  if (modelMentionShowAutoComplete) {
+    modelMentionEverOpenedRef.current = true;
+  }
+  const pendingSlashSendRef = useRef(false);
+  const [slashSendTick, setSlashSendTick] = useState(0);
+  const latestRenderedInputRef = useRef(inputValue);
+  latestRenderedInputRef.current = inputValue;
+  const liveSlashInputRef = useRef(inputValue);
+  useEffect(() => {
+    liveSlashInputRef.current = inputValue;
+  }, [inputValue]);
+
+  const handleStepOutSlashSubpicker = useCallback(() => {
+    const next = skillSlash.stepOutSubpicker();
+    if (!next) return;
+    liveSlashInputRef.current = next.value;
+    onInputChange(next.value);
+    setComposerCaretPos(next.caret);
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.focus();
+      requestAnimationFrame(() => {
+        textarea.setSelectionRange(next.caret, next.caret);
+      });
+    }
+  }, [skillSlash, onInputChange, setComposerCaretPos, textareaRef]);
+
+  const applySkillSlashSelection = useCallback((index?: number, trigger: SlashApplyTrigger = 'enter') => {
+    const result = skillSlash.applySelection(index, trigger);
+    if (!result) return false;
+    liveSlashInputRef.current = result.value;
+    let targetCaret = result.caret;
+    onInputChange(result.value);
+    setComposerCaretPos(result.caret);
+    if (result.builtinAction) {
+      void onExecuteBuiltinSlashCommand?.(result.builtinAction);
+    } else if (result.packWorkflowCommand) {
+      const { workflow, strippedInput } = result.packWorkflowCommand;
+      const promptText = t('chatV2:slashCommands.dspack.workflowPrompt', {
+        pack: workflow.packName,
+        workflow: workflow.workflowTitle,
+        input: strippedInput,
+      }).trim();
+      pendingSlashSendRef.current = true;
+      liveSlashInputRef.current = promptText;
+      targetCaret = promptText.length;
+      onInputChange(promptText);
+      setComposerCaretPos(promptText.length);
+      if (promptText === latestRenderedInputRef.current) {
+        setSlashSendTick((tick) => tick + 1);
+      }
+    } else if (result.command) {
+      const { entry, strippedInput } = result.command;
+      let liveCaret = result.caret;
+      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () =>
+        entry.value.run({
+          input: strippedInput,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          getInput: () => liveSlashInputRef.current,
+          setInput: (text: string) => {
+            liveSlashInputRef.current = text;
+            liveCaret = text.length;
+            targetCaret = liveCaret;
+            onInputChange(text);
+            setComposerCaretPos(liveCaret);
+          },
+          insertText: (text: string) => {
+            const current = liveSlashInputRef.current;
+            const pos = Math.max(0, Math.min(liveCaret, current.length));
+            const next = current.slice(0, pos) + text + current.slice(pos);
+            liveSlashInputRef.current = next;
+            liveCaret = pos + text.length;
+            targetCaret = liveCaret;
+            onInputChange(next);
+            setComposerCaretPos(liveCaret);
+          },
+          send: (text?: string) => {
+            pendingSlashSendRef.current = true;
+            if (text !== undefined) {
+              liveSlashInputRef.current = text;
+              targetCaret = text.length;
+              onInputChange(text);
+              setComposerCaretPos(text.length);
+            }
+            if (text === undefined || text === latestRenderedInputRef.current) {
+              setSlashSendTick((tick) => tick + 1);
+            }
+          },
+        })
+      );
+    }
+    const textarea = textareaRef.current;
+    if (textarea) {
+      textarea.focus();
+      requestAnimationFrame(() => {
+        textarea.setSelectionRange(targetCaret, targetCaret);
+      });
+    }
+    return true;
+  }, [skillSlash, onInputChange, setComposerCaretPos, onExecuteBuiltinSlashCommand, uiKernel, sessionId, t, textareaRef]);
+
+  const scrollCaretIntoView = useCallback(() => {
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      const ghost = ghostRef.current;
+      const viewport = textareaScrollViewportRef.current;
+      if (!textarea || !ghost || !viewport) return;
+      if (viewport.scrollHeight <= viewport.clientHeight) return;
+      const caret = textarea.selectionEnd ?? textarea.value.length;
+      const prevText = ghost.textContent;
+      ghost.textContent = textarea.value.slice(0, caret) + '\u200b';
+      const caretBottom = ghost.scrollHeight;
+      ghost.textContent = prevText;
+      const lineHeight = 24;
+      const top = viewport.scrollTop;
+      const bottom = top + viewport.clientHeight;
+      if (caretBottom > bottom) {
+        viewport.scrollTop = caretBottom - viewport.clientHeight;
+      } else if (caretBottom - lineHeight < top) {
+        viewport.scrollTop = Math.max(0, caretBottom - lineHeight);
+      }
+    });
+  }, [textareaRef, ghostRef, textareaScrollViewportRef]);
+
+  const ghostStylesSyncedRef = useRef(false);
+  const syncGhostStyles = useCallback(() => {
+    const textarea = textareaRef.current;
+    const ghost = ghostRef.current;
+    if (!textarea || !ghost) return;
+    const styles = window.getComputedStyle(textarea);
+    ghost.style.width = styles.width;
+    ghost.style.padding = styles.padding;
+    ghost.style.border = styles.border;
+    ghost.style.boxSizing = styles.boxSizing;
+    ghost.style.font = styles.font;
+    ghost.style.lineHeight = styles.lineHeight;
+    ghost.style.letterSpacing = styles.letterSpacing;
+    ghost.style.whiteSpace = 'pre-wrap';
+    ghost.style.wordWrap = 'break-word';
+    ghostStylesSyncedRef.current = true;
+  }, [textareaRef, ghostRef]);
+
+  const adjustTextareaHeight = useCallback(() => {
+    const textarea = textareaRef.current;
+    const ghost = ghostRef.current;
+    const maxHeight = INPUT_BAR_CONFIG.heights.textareaMax;
+    const minHeight = INPUT_BAR_CONFIG.heights.textareaMin;
+    if (textarea && ghost) {
+      if (!ghostStylesSyncedRef.current) {
+        syncGhostStyles();
+      }
+      ghost.textContent = textarea.value + '\u200b';
+      const contentHeight = Math.max(ghost.scrollHeight, minHeight);
+      const targetViewportHeight = Math.min(contentHeight, maxHeight);
+      textarea.style.height = `${contentHeight}px`;
+      setTextareaViewportHeight(targetViewportHeight);
+      if (inputContainerRef.current) {
+        setInputContainerHeight(inputContainerRef.current.offsetHeight);
+      }
+    } else if (textarea) {
+      textarea.style.height = 'auto';
+      const contentHeight = Math.max(textarea.scrollHeight, minHeight);
+      const targetViewportHeight = Math.min(contentHeight, maxHeight);
+      textarea.style.height = `${contentHeight}px`;
+      setTextareaViewportHeight(targetViewportHeight);
+      if (inputContainerRef.current) {
+        setInputContainerHeight(inputContainerRef.current.offsetHeight);
+      }
+    } else {
+      setTextareaViewportHeight(minHeight);
+    }
+  }, [textareaRef, ghostRef, inputContainerRef, setTextareaViewportHeight, setInputContainerHeight, syncGhostStyles]);
+
+  useEffect(() => {
+    adjustTextareaHeight();
+  }, [inputValue, adjustTextareaHeight]);
+
+  const flushPillsAndDraftForSend = useCallback(() => {
+    const currentInput = inputValueRef.current;
+    const currentPills = pastedPillsRef.current;
+    const expanded =
+      currentPills.length > 0
+        ? expandInputWithPills(currentInput, currentPills)
+        : currentInput;
+    if (sessionId) {
+      suppressSentSnapshotRef.current = {
+        sessionId,
+        raw: currentInput,
+        expanded,
+      };
+      globalSessionDraftLru.deleteDraft(sessionId);
+      clearComposerDraft(sessionId);
+    }
+    if (currentPills.length > 0) {
+      pastedPillsRef.current = [];
+      setPastedPills([]);
+      onInputChange(expanded);
+    }
+    setLongPasteCandidate(null);
+    if (panelStatesRef.current.attachment) {
+      onSetPanelState('attachment', false);
+    }
+  }, [onInputChange, onSetPanelState, panelStatesRef, pastedPillsRef, sessionId, setLongPasteCandidate, setPastedPills]);
+
+  const handleSend = useCallback(() => {
+    const currentRawText = inputValueRef.current;
+    const submittedBuiltin = parseSubmittedBuiltinSlashCommand(currentRawText);
+    const submittedPlugin = !submittedBuiltin
+      ? matchSubmittedPluginSlashCommand(currentRawText, composerCommandEntries)
+      : null;
+    if (submittedPlugin) {
+      const { entry, strippedInput } = submittedPlugin;
+      flushPillsAndDraftForSend();
+      let liveCaret = strippedInput.length;
+      liveSlashInputRef.current = strippedInput;
+      onInputChange(strippedInput);
+      setComposerCaretPos(liveCaret);
+      runSlotCallback(uiKernel, 'chat.composer.commands', entry, () =>
+        entry.value.run({
+          input: strippedInput,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          getInput: () => liveSlashInputRef.current,
+          setInput: (text: string) => {
+            liveSlashInputRef.current = text;
+            liveCaret = text.length;
+            onInputChange(text);
+            setComposerCaretPos(liveCaret);
+          },
+          insertText: (text: string) => {
+            const current = liveSlashInputRef.current;
+            const pos = Math.max(0, Math.min(liveCaret, current.length));
+            const next = current.slice(0, pos) + text + current.slice(pos);
+            liveSlashInputRef.current = next;
+            liveCaret = pos + text.length;
+            onInputChange(next);
+            setComposerCaretPos(liveCaret);
+          },
+          send: (text?: string) => {
+            pendingSlashSendRef.current = true;
+            if (text !== undefined) {
+              liveSlashInputRef.current = text;
+              onInputChange(text);
+              setComposerCaretPos(text.length);
+            }
+            if (text === undefined || text === latestRenderedInputRef.current) {
+              setSlashSendTick((tick) => tick + 1);
+            }
+          },
+        }),
+      );
+      return;
+    }
+
+    const bypassMissingKey = isZeroModelSlashSubmission(currentRawText);
+    const bypassStreamBlock = Boolean(submittedBuiltin?.spec.allowDuringStream);
+
+    if (!canSendWithAttachments && !submittedBuiltin) {
+      showGlobalNotification('warning', t('common:messages.error.empty_input'));
+      return;
+    }
+    if (missingApiKey && !bypassMissingKey) {
+      setMissingApiKeyAttention(true);
+      configureApiKeyBtnRef.current?.focus();
+      showGlobalNotification(
+        'info',
+        isZh
+          ? '请先配置一个 AI 模型服务，再发送问题。'
+          : 'Please configure an AI model before sending a question.',
+      );
+      return;
+    }
+    if (disabledSend && !bypassStreamBlock && !bypassMissingKey) {
+      if (sendBlockedReason) {
+        showGlobalNotification('info', sendBlockedReason);
+      }
+      return;
+    }
+    flushPillsAndDraftForSend();
+    const result = onSend();
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => {});
+    }
+  }, [
+    canSendWithAttachments,
+    composerCommandEntries,
+    configureApiKeyBtnRef,
+    disabledSend,
+    flushPillsAndDraftForSend,
+    isZh,
+    missingApiKey,
+    onInputChange,
+    onSend,
+    sendBlockedReason,
+    sessionId,
+    setComposerCaretPos,
+    setMissingApiKeyAttention,
+    t,
+    uiKernel,
+  ]);
+
+  useEffect(() => {
+    if (!pendingSlashSendRef.current) return;
+    pendingSlashSendRef.current = false;
+    handleSend();
+  }, [inputValue, slashSendTick, handleSend]);
+
+  const handleFloatingQueueSend = useCallback(() => {
+    if (!queueEnabled || queueFull) return;
+    flushPillsAndDraftForSend();
+    const result = onSend();
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => {});
+    }
+  }, [flushPillsAndDraftForSend, onSend, queueEnabled, queueFull]);
+
+  const handleFloatingSteerSend = useCallback(async () => {
+    if (!canAbort || allowSteer === false) return;
+    if (onSteerSend) {
+      flushPillsAndDraftForSend();
+      try {
+        await Promise.resolve(onSteerSend());
+      } catch {
+        // 错误已在上层处理
+      }
+      return;
+    }
+    try {
+      await Promise.resolve(onAbort());
+    } catch {
+      return;
+    }
+    flushPillsAndDraftForSend();
+    try {
+      await Promise.resolve(onSend());
+    } catch {
+      // 错误已在上层处理
+    }
+  }, [allowSteer, canAbort, flushPillsAndDraftForSend, onAbort, onSend, onSteerSend]);
+
+  const handleStop = useCallback(() => {
+    if (canAbort) {
+      const result = onAbort();
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => {});
+      }
+    }
+  }, [canAbort, onAbort]);
+
+  const togglePanelRef = useRef<(panel: keyof PanelStates) => void>(() => {});
+  const onToggleThinkingRef = useRef(onToggleThinking);
+  useEffect(() => {
+    togglePanelRef.current = togglePanel;
+  }, [togglePanel]);
+  useEffect(() => {
+    onToggleThinkingRef.current = onToggleThinking;
+  }, [onToggleThinking]);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key !== 't' && key !== 'k' && key !== 'm' && key !== 's') return;
+
+      const target = e.target;
+      const isOwnComposer = target === textareaRef.current;
+      const isEditableTarget = target instanceof Element && (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        !!target.closest('[contenteditable="true"]')
+      );
+      const inModal = target instanceof Element && !!target.closest('[role="dialog"], [role="alertdialog"]');
+      if ((isEditableTarget && !isOwnComposer) || inModal) return;
+
+      if (key === 't') {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleThinkingRef.current?.();
+        return;
+      }
+      if (key === 'k') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hasAdvancedPanel) {
+          togglePanelRef.current('advanced');
+        }
+        return;
+      }
+      if (key === 'm') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hasMcpPanel) {
+          togglePanelRef.current('mcp');
+        }
+        return;
+      }
+      if (key === 's') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hasSkillPanel) {
+          setIsAttachmentMenuOpen(true);
+        }
+      }
+    };
+
+    document.addEventListener('keydown', handleGlobalKeyDown);
+    return () => document.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [hasAdvancedPanel, hasMcpPanel, hasSkillPanel, setIsAttachmentMenuOpen, textareaRef]);
+
+  return {
+    skillSlash,
+    slashPopoverEverOpenedRef,
+    modelMentionEverOpenedRef,
+    handleStepOutSlashSubpicker,
+    applySkillSlashSelection,
+    scrollCaretIntoView,
+    syncGhostStyles,
+    adjustTextareaHeight,
+    handleSend,
+    handleFloatingQueueSend,
+    handleFloatingSteerSend,
+    handleStop,
+  };
+}

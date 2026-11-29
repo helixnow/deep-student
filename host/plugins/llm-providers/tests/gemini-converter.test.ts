@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { JsonValue, ProviderRequest } from '../api.ts';
 import {
   AdapterError, buildGeminiRequest, buildGeminiRequestWithVersion, convertGeminiNonstreamResponseToOpenai,
-  isSyntheticToolCallId, parseGeminiStreamLine, type GeminiPendingToolCall,
+  isGemini3OrNewer, isSyntheticToolCallId, parseGeminiStreamLine,
+  supportsMinimalThinkingLevel, supportsXhighThinkingLevel, type GeminiPendingToolCall,
 } from '../src/adapters/gemini-openai-converter.ts';
 import { setRemoteImageFetcher } from '../src/media/remote-image.ts';
 import { createRecordingLogger } from './recording-logger.ts';
@@ -560,5 +561,277 @@ it('gemini_converter_logs_unsupported_parts_and_merged_turns', () => {
     level: 'warn',
     message: "[GeminiConverter] Merged consecutive '%s' turns (%d parts appended)",
     args: ['user', 1],
+  });
+});
+
+describe('gemini 4 thinkingLevel & multi-system concatenation', () => {
+  it('classifies Gemini 3+ and Gemini 4 thinking level capabilities accurately', () => {
+    for (const m of ['gemini-3-flash', 'gemini-3.8-flash', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+      expect(isGemini3OrNewer(m), m).toBe(true);
+    }
+    expect(isGemini3OrNewer('gemini-2.5-pro')).toBe(false);
+
+    expect(supportsMinimalThinkingLevel('gemini-3.5-flash')).toBe(true);
+    expect(supportsMinimalThinkingLevel('gemini-3.7-flash')).toBe(false);
+    expect(supportsMinimalThinkingLevel('gemini-3.8-flash')).toBe(false);
+    for (const m of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+      expect(supportsMinimalThinkingLevel(m), m).toBe(false);
+    }
+
+    expect(supportsXhighThinkingLevel('gemini-4-neon')).toBe(true);
+    expect(supportsXhighThinkingLevel('gemini-4.0-neon')).toBe(true);
+    expect(supportsXhighThinkingLevel('gemini-4-pro-neon')).toBe(true);
+    expect(supportsXhighThinkingLevel('gemini-4-hydrogen')).toBe(true);
+    expect(supportsXhighThinkingLevel('gemini-4.1-hydrogen')).toBe(true);
+    expect(supportsXhighThinkingLevel('gemini-4-carbon')).toBe(false);
+    expect(supportsXhighThinkingLevel('gemini-4-argon')).toBe(false);
+    expect(supportsXhighThinkingLevel('gemini-3.8-flash')).toBe(false);
+  });
+
+  it('never emits thinkingBudget on Gemini 4 and maps minimal/xhigh safely', () => {
+    for (const model of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen']) {
+      const minimalReq = build({
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        reasoning_effort: 'minimal',
+        google_thinking_config: { thinking_budget: 8192 },
+      }, model);
+      expect(minimalReq.url).toContain('/v1beta/');
+      const tc = wire(minimalReq.body).generationConfig.thinkingConfig;
+      expect(tc.thinkingBudget).toBeUndefined();
+      expect(tc.thinkingLevel).toBe('low');
+    }
+
+    const neonXhigh = build({
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: 'solve' }],
+      reasoning_effort: 'xhigh',
+    }, 'gemini-4-neon');
+    expect(wire(neonXhigh.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'xhigh' });
+
+    const argonXhigh = build({
+      model: 'gemini-4-argon',
+      messages: [{ role: 'user', content: 'solve' }],
+      reasoning_effort: 'xhigh',
+    }, 'gemini-4-argon');
+    expect(wire(argonXhigh.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'high' });
+
+    const neon40Xhigh = build({
+      model: 'gemini-4.0-neon',
+      messages: [{ role: 'user', content: 'solve' }],
+      reasoning_effort: 'xhigh',
+    }, 'gemini-4.0-neon');
+    expect(wire(neon40Xhigh.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'xhigh' });
+
+    const flash37Minimal = build({
+      model: 'gemini-3.7-flash',
+      messages: [{ role: 'user', content: 'fast' }],
+      reasoning_effort: 'minimal',
+    }, 'gemini-3.7-flash');
+    expect(wire(flash37Minimal.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+
+    const flash38Minimal = build({
+      model: 'gemini-3.8-flash',
+      messages: [{ role: 'user', content: 'fast' }],
+      reasoning_effort: 'minimal',
+    }, 'gemini-3.8-flash');
+    expect(wire(flash38Minimal.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+  });
+
+  it('appends multiple system messages into systemInstruction.parts without overwriting', () => {
+    const request = build({
+      model: 'gemini-4-argon',
+      messages: [
+        { role: 'system', content: 'First instruction.' },
+        { role: 'system', content: 'Second instruction.' },
+        { role: 'user', content: 'Hello' },
+      ],
+    }, 'gemini-4-argon');
+    expect(wire(request.body).systemInstruction).toEqual({
+      role: 'user',
+      parts: [{ text: 'First instruction.' }, { text: 'Second instruction.' }],
+    });
+  });
+
+  it('allows medium thinkingLevel on gemini-3.1+ Pro models while mapping gemini-3/3.0 Pro to high', () => {
+    for (const model of ['gemini-3.1-pro', 'gemini-3.1-pro-preview', 'gemini-3.5-pro', 'gemini-3.9-pro']) {
+      const req = build({
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        reasoning_effort: 'medium',
+      }, model);
+      expect(wire(req.body).generationConfig.thinkingConfig, model).toEqual({ thinkingLevel: 'medium' });
+    }
+    for (const model of ['gemini-3-pro', 'gemini-3-pro-preview', 'gemini-3.0-pro']) {
+      const req = build({
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        reasoning_effort: 'medium',
+      }, model);
+      expect(wire(req.body).generationConfig.thinkingConfig, model).toEqual({ thinkingLevel: 'high' });
+    }
+  });
+
+  it('preserves parallel functionCall turns when first call carries thoughtSignature (P1-6)', () => {
+    const request = build({
+      model: 'gemini-3.5-flash',
+      messages: [
+        { role: 'user', content: 'check Paris and Tokyo' },
+        {
+          role: 'assistant',
+          thought_signature: 'sig-parallel',
+          tool_calls: [
+            { id: 'fc-1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } },
+            { id: 'fc-2', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Tokyo"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'fc-1', content: '{"temp":20}' },
+        { role: 'tool', tool_call_id: 'fc-2', content: '{"temp":15}' },
+      ],
+    }, 'gemini-3.5-flash');
+
+    const contents = wire(request.body).contents;
+    expect(contents).toHaveLength(3);
+    expect(contents[1].role).toBe('model');
+    expect(contents[1].parts).toEqual([
+      { functionCall: { id: 'fc-1', name: 'get_weather', args: { city: 'Paris' } }, thoughtSignature: 'sig-parallel' },
+      { functionCall: { id: 'fc-2', name: 'get_weather', args: { city: 'Tokyo' } } },
+    ]);
+    expect(contents[2].role).toBe('user');
+    expect(contents[2].parts).toEqual([
+      { functionResponse: { id: 'fc-1', name: 'get_weather', response: { temp: 20 } } },
+      { functionResponse: { id: 'fc-2', name: 'get_weather', response: { temp: 15 } } },
+    ]);
+  });
+
+  it('maps Gemini 2.5 xhigh/max effort to 24576, widens minimal Flash exclusion, and clamps direct medium on gemini-3/3.0 Pro (P2-5)', () => {
+    for (const effort of ['xhigh', 'max'] as const) {
+      const req = build({
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'solve' }],
+        reasoning_effort: effort,
+      }, 'gemini-2.5-pro');
+      expect(wire(req.body).generationConfig.thinkingConfig, effort).toEqual({ thinkingBudget: 24576 });
+    }
+
+    expect(supportsMinimalThinkingLevel('gemini-3.9-flash')).toBe(false);
+    expect(supportsMinimalThinkingLevel('gemini-3.10-flash')).toBe(false);
+    expect(supportsMinimalThinkingLevel('gemini-3.6-flash')).toBe(true);
+
+    for (const model of ['gemini-3-pro', 'gemini-3.0-pro']) {
+      const directSnake = build({
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        google_thinking_config: { thinking_level: 'medium' },
+      }, model);
+      expect(wire(directSnake.body).generationConfig.thinkingConfig, model).toEqual({ thinkingLevel: 'high' });
+
+      const directCamel = build({
+        model,
+        messages: [{ role: 'user', content: 'hi' }],
+        thinkingConfig: { thinkingLevel: 'medium' },
+      }, model);
+      expect(wire(directCamel.body).generationConfig.thinkingConfig, model).toEqual({ thinkingLevel: 'high' });
+    }
+
+    const pro31 = build({
+      model: 'gemini-3.1-pro',
+      messages: [{ role: 'user', content: 'hi' }],
+      google_thinking_config: { thinking_level: 'medium' },
+    }, 'gemini-3.1-pro');
+    expect(wire(pro31.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'medium' });
+  });
+
+  it('does not mutate caller openaiBody when stripping top-level hints (OPT-1)', () => {
+    const input: Record<string, unknown> = {
+      model: 'gemini-3.5-flash',
+      messages: [{ role: 'user', content: 'hello' }],
+      max_total_tokens: 512,
+      reasoning_effort: 'low',
+      google_thinking_config: { include_thoughts: true },
+    };
+    const snapshot = JSON.stringify(input);
+    build(input, 'gemini-3.5-flash');
+    expect(JSON.stringify(input)).toBe(snapshot);
+  });
+
+  it('downgrades merged [unsigned, signed] turns and rejects empty thoughtSignature while clamping gemini-3.8-live-flash (RT4-A)', () => {
+    // Merged consecutive assistant turns [unsigned, signed]: first functionCall lacks signature -> downgrade ALL and strip thoughtSignature.
+    const merged = build({
+      model: 'gemini-3.5-flash',
+      messages: [
+        { role: 'user', content: 'run both' },
+        {
+          role: 'assistant',
+          tool_calls: [{ id: 'fc-u', type: 'function', function: { name: 'first_tool', arguments: '{"a":1}' } }],
+        },
+        {
+          role: 'assistant',
+          thought_signature: 'sig-second',
+          tool_calls: [{ id: 'fc-s', type: 'function', function: { name: 'second_tool', arguments: '{"b":2}' } }],
+        },
+        { role: 'tool', tool_call_id: 'fc-u', content: '{"ok":1}' },
+        { role: 'tool', tool_call_id: 'fc-s', content: '{"ok":2}' },
+      ],
+    }, 'gemini-3.5-flash');
+    const mergedContents = wire(merged.body).contents;
+    expect(mergedContents).toHaveLength(3);
+    expect(mergedContents[1].parts).toEqual([
+      { text: '[Tool call: first_tool({"a":1})]' },
+      { text: '[Tool call: second_tool({"b":2})]' },
+    ]);
+    expect(mergedContents[2].parts).toEqual([
+      { text: '[Tool result for first_tool: {"ok":1}]' },
+      { text: '[Tool result for second_tool: {"ok":2}]' },
+    ]);
+
+    // Empty thought_signature: "" must never be emitted and must downgrade the functionCall.
+    const emptySig = build({
+      model: 'gemini-3.5-flash',
+      messages: [
+        { role: 'user', content: 'run' },
+        {
+          role: 'assistant',
+          thought_signature: '',
+          tool_calls: [{ id: 'fc-e', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'fc-e', content: '{"hit":true}' },
+      ],
+    }, 'gemini-3.5-flash');
+    const emptySigContents = wire(emptySig.body).contents;
+    expect(emptySigContents[1].parts).toEqual([{ text: '[Tool call: lookup({"q":"x"})]' }]);
+    expect(emptySigContents[1].parts[0].thoughtSignature).toBeUndefined();
+    expect(emptySigContents[2].parts).toEqual([{ text: '[Tool result for lookup: {"hit":true}]' }]);
+
+    // Non-function tool call before function tool call still attaches signature to the first emitted functionCall.
+    const skippedFirst = build({
+      model: 'gemini-3.5-flash',
+      messages: [
+        { role: 'user', content: 'run' },
+        {
+          role: 'assistant',
+          thought_signature: 'sig-first-emitted',
+          tool_calls: [
+            { id: 'fc-skip', type: 'custom', function: { name: 'ignored', arguments: '{}' } },
+            { id: 'fc-ok', type: 'function', function: { name: 'lookup', arguments: '{"q":"y"}' } },
+            { id: 'fc-ok2', type: 'function', function: { name: 'lookup', arguments: '{"q":"z"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'fc-ok', content: '{"ok":1}' },
+      ],
+    }, 'gemini-3.5-flash');
+    expect(wire(skippedFirst.body).contents[1].parts).toEqual([
+      { functionCall: { id: 'fc-ok', name: 'lookup', args: { q: 'y' } }, thoughtSignature: 'sig-first-emitted' },
+      { functionCall: { id: 'fc-ok2', name: 'lookup', args: { q: 'z' } } },
+    ]);
+
+    // Widened GEMINI_37_PLUS_FLASH_RE clamps minimal on gemini-3.8-live-flash.
+    expect(supportsMinimalThinkingLevel('gemini-3.8-live-flash')).toBe(false);
+    const liveFlash = build({
+      model: 'gemini-3.8-live-flash',
+      messages: [{ role: 'user', content: 'hi' }],
+      reasoning_effort: 'minimal',
+    }, 'gemini-3.8-live-flash');
+    expect(wire(liveFlash.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
   });
 });

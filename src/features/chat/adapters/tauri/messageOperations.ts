@@ -421,6 +421,11 @@ export async function executeEditAndResend(
 
 export async function continueMessage(host: TauriAdapterHost, messageId: string, variantId?: string): Promise<void> {
   console.log(LOG_PREFIX, 'Continue message:', messageId, 'variant:', variantId);
+  let clearedStoppedRollback: {
+    hadStoppedByUser: boolean;
+    previousStoppedByUser: boolean | undefined;
+    abortedBlockIds: string[];
+  } | null = null;
 
   try {
     host.beginStreamExpectation(messageId);
@@ -437,12 +442,76 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
     );
     await host.applyRuntimeModelSelection(options);
 
-    // 🔧 竞态修复：invoke 前立即设置 streaming 状态，防止窗口期内重复点击
-    // 与 sendMessageWithIds / retryVariant 保持一致
+    // 🔧 竞态修复：invoke 前立即设置 streaming 状态，防止窗口期内重复点击，
+    // 同时清除原停止消息的 stoppedByUser / block.aborted 标记（异步 import 后重读最新状态，失败时回滚）
     host.store.setCurrentStreamingMessage(messageId);
     const storeApi = host.storeApi ?? sessionManager.get(host.sessionId);
+    let inheritedSourceBundle: unknown = null;
     if (storeApi) {
-      storeApi.setState({ sessionStatus: 'streaming' as const });
+      const preImportMsg = storeApi.getState().messageMap.get(messageId);
+      if (preImportMsg) {
+        try {
+          const { extractSourcesFromMessageBlocks, extractSourcesFromSharedContext } = await import(
+            '../../components/panels/sourceAdapter'
+          );
+          const afterImportState = storeApi.getState();
+          const afterImportMsg = afterImportState.messageMap.get(messageId) ?? preImportMsg;
+          const origBlocks = afterImportMsg.blockIds
+            .map((id) => afterImportState.blocks.get(id))
+            .filter((block): block is NonNullable<typeof block> => Boolean(block));
+          const fromBlocks = extractSourcesFromMessageBlocks(origBlocks);
+          if (fromBlocks && fromBlocks.total > 0) {
+            inheritedSourceBundle = fromBlocks;
+          } else if (afterImportMsg.sharedContext) {
+            const fromShared = extractSourcesFromSharedContext(afterImportMsg.sharedContext);
+            if (fromShared && fromShared.total > 0) {
+              inheritedSourceBundle = fromShared;
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        // 重新读取 await import 之后的最新 store 状态，消除陈旧快照覆写竞态
+        const latestState = storeApi.getState();
+        const latestMsg = latestState.messageMap.get(messageId);
+        if (latestMsg) {
+          if (!inheritedSourceBundle && latestMsg._meta?.inheritedSourceBundle) {
+            inheritedSourceBundle = latestMsg._meta.inheritedSourceBundle;
+          }
+
+          const hadStoppedByUser = Boolean(latestMsg._meta && 'stoppedByUser' in latestMsg._meta);
+          const previousStoppedByUser = latestMsg._meta?.stoppedByUser;
+          const abortedBlockIds: string[] = [];
+
+          const nextMessages = new Map(latestState.messageMap);
+          const nextMeta = latestMsg._meta ? { ...latestMsg._meta } : undefined;
+          if (nextMeta) {
+            delete nextMeta.stoppedByUser;
+          }
+          nextMessages.set(messageId, { ...latestMsg, _meta: nextMeta });
+          const nextBlocks = new Map(latestState.blocks);
+          for (const blockId of latestMsg.blockIds) {
+            const block = nextBlocks.get(blockId);
+            if (block?.aborted) {
+              abortedBlockIds.push(blockId);
+              nextBlocks.set(blockId, { ...block, aborted: false });
+            }
+          }
+          if (hadStoppedByUser || abortedBlockIds.length > 0) {
+            clearedStoppedRollback = { hadStoppedByUser, previousStoppedByUser, abortedBlockIds };
+          }
+          storeApi.setState({
+            sessionStatus: 'streaming' as const,
+            messageMap: nextMessages,
+            blocks: nextBlocks,
+          });
+        } else {
+          storeApi.setState({ sessionStatus: 'streaming' as const });
+        }
+      } else {
+        storeApi.setState({ sessionStatus: 'streaming' as const });
+      }
     }
 
     const resultMessageId = await invoke<string>('chat_v2_continue_message', {
@@ -453,16 +522,60 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
     });
 
     console.log(LOG_PREFIX, 'Continue message initiated:', resultMessageId);
-    
-    // 更新流式消息 ID
+
+    // 更新流式消息 ID，并在后端新建续写消息时继承原消息来源束
     if (resultMessageId && resultMessageId !== messageId) {
       host.setStreamExpectationMessageId(resultMessageId);
       host.store.setCurrentStreamingMessage(resultMessageId);
+      if (storeApi && inheritedSourceBundle) {
+        const latest = storeApi.getState();
+        const target = latest.messageMap.get(resultMessageId);
+        if (target) {
+          const nextMessages = new Map(latest.messageMap);
+          nextMessages.set(resultMessageId, {
+            ...target,
+            _meta: { ...target._meta, inheritedSourceBundle },
+          });
+          storeApi.setState({ messageMap: nextMessages });
+        }
+      }
     }
   } catch (error) {
     host.clearStreamExpectation(messageId);
     const errorMsg = getErrorMessage(error);
     const isTodoFallback = errorMsg.includes('No incomplete TODO list found');
+    const storeApiForRollback = host.storeApi ?? sessionManager.get(host.sessionId);
+    if (!isTodoFallback && storeApiForRollback && clearedStoppedRollback) {
+      const latestState = storeApiForRollback.getState();
+      const latestMsg = latestState.messageMap.get(messageId);
+      let messagesChanged = false;
+      let blocksChanged = false;
+      const nextMessages = new Map(latestState.messageMap);
+      if (latestMsg && clearedStoppedRollback.hadStoppedByUser) {
+        nextMessages.set(messageId, {
+          ...latestMsg,
+          _meta: {
+            ...(latestMsg._meta ?? {}),
+            stoppedByUser: clearedStoppedRollback.previousStoppedByUser,
+          },
+        });
+        messagesChanged = true;
+      }
+      const nextBlocks = new Map(latestState.blocks);
+      for (const blockId of clearedStoppedRollback.abortedBlockIds) {
+        const block = nextBlocks.get(blockId);
+        if (block && !block.aborted) {
+          nextBlocks.set(blockId, { ...block, aborted: true });
+          blocksChanged = true;
+        }
+      }
+      if (messagesChanged || blocksChanged) {
+        storeApiForRollback.setState({
+          ...(messagesChanged ? { messageMap: nextMessages } : {}),
+          ...(blocksChanged ? { blocks: nextBlocks } : {}),
+        });
+      }
+    }
     if (isTodoFallback) {
       // 无可续跑的 TODO 列表时仅记录 debug 日志，交由 store.continueMessage 决定兜底策略，不触发 console.error
       console.debug(LOG_PREFIX, 'Continue message fallback (no incomplete TODO list):', errorMsg);

@@ -2,7 +2,7 @@
  * Chat V2 - Anki 卡片块纯逻辑工具（字段归一化、模板兼容性、状态映射、Zombie 终态归约）
  */
 
-import type { AnkiCard, CustomAnkiTemplate } from '@/types';
+import type { AnkiCard, AnkiGenerationOptions, CustomAnkiTemplate } from '@/types';
 import type { AnkiCardStackPreviewStatus } from '../../../anki';
 import { isInternalAnkiField } from './ankiQaFlags';
 import type {
@@ -10,6 +10,51 @@ import type {
   ZombieCardLike,
   ZombieCompletionState,
 } from './ankiCardsBlockTypes';
+
+const DEFAULT_ANKI_DECK_NAME = 'Default';
+const DEFAULT_ANKI_NOTE_TYPE = 'Basic';
+const DEFAULT_MAX_CARDS_PER_MISTAKE = 3;
+
+/**
+ * 补齐 `save_anki_cards` 契约要求的全部必填生成选项字段，避免旧块/工具产物缺失
+ * `max_cards_per_mistake` / `note_type` / `enable_images` / `deck_name` 触发后端校验失败。
+ */
+export function buildAnkiGenerationOptions(
+  rawOptions?: Partial<AnkiGenerationOptions> | null,
+  deckNameOverride?: string | null,
+): AnkiGenerationOptions {
+  const raw = rawOptions ?? {};
+  const resolvedDeckName =
+    (typeof deckNameOverride === 'string' && deckNameOverride.trim())
+    || (typeof raw.deck_name === 'string' && raw.deck_name.trim())
+    || DEFAULT_ANKI_DECK_NAME;
+  const resolvedNoteType =
+    (typeof raw.note_type === 'string' && raw.note_type.trim())
+    || DEFAULT_ANKI_NOTE_TYPE;
+  const resolvedEnableImages =
+    typeof raw.enable_images === 'boolean' ? raw.enable_images : false;
+  const isPositiveInt = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isInteger(value) && value > 0;
+
+  const resolvedMaxPerSource = isPositiveInt(raw.max_cards_per_source)
+    ? raw.max_cards_per_source
+    : isPositiveInt(raw.max_cards_per_mistake)
+      ? raw.max_cards_per_mistake
+      : DEFAULT_MAX_CARDS_PER_MISTAKE;
+
+  const resolvedMaxCards = isPositiveInt(raw.max_cards_per_mistake)
+    ? raw.max_cards_per_mistake
+    : resolvedMaxPerSource;
+
+  return {
+    ...raw,
+    deck_name: resolvedDeckName,
+    note_type: resolvedNoteType,
+    enable_images: resolvedEnableImages,
+    max_cards_per_source: resolvedMaxPerSource,
+    max_cards_per_mistake: resolvedMaxCards,
+  };
+}
 
 export function getRetryableTaskIds(tasks: unknown): string[] {
   if (!Array.isArray(tasks)) return [];

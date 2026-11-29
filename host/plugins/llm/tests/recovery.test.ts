@@ -143,7 +143,7 @@ describe('llm@1 service', () => {
     const host = await createTestHost({ plugins: [llm], provide: { settings, secrets: secretsStub() } });
     hosts.push(host);
     await expect(host.ctx.llm.getTranslationModelConfig()).rejects.toMatchObject({
-      value: { error_type: 'Configuration', message: '未配置翻译模型或model2' },
+      value: { error_type: 'Configuration', message: '尚未配置翻译模型，请先在设置中添加可用模型' },
     });
   });
 

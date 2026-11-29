@@ -43,8 +43,7 @@ function coalesce(texts: readonly string[]): string | null {
 export function buildModel2Messages(config: ApiConfig, history: readonly Model2HistoryMessage[],
   systemPrompt: string | null, requestHasTools: boolean, injectionTexts: readonly string[], deepseekFiles = false): JsonValue[] {
   const messages: JsonObject[] = [{ role: 'system', content: [{ type: 'text',
-    text: systemPrompt ?? `你是一个教学专家。请仔细分析这道错题，提供详细的解题思路和知识点讲解。\n\n${LATEX_OUTPUT_BRIEF}`,
-    cache_control: { type: 'ephemeral' } }] }];
+    text: systemPrompt ?? `你是一个教学专家。请仔细分析这道错题，提供详细的解题思路和知识点讲解。\n\n${LATEX_OUTPUT_BRIEF}` }] }];
   const originals = new Map<ToolCallMessage, Model2HistoryMessage>();
   const normalized = history.map(original => {
     // Legacy unscoped history keeps its existing replay policy. Scoped state may
@@ -125,18 +124,32 @@ export function buildModel2Messages(config: ApiConfig, history: readonly Model2H
       }
     } else if (message.role === 'assistant') {
       const thinking = message.thinking_content;
+      const signature = message.thought_signature != null && message.thought_signature !== ''
+        ? message.thought_signature : null;
       let assistant: JsonObject = { role: 'assistant', content: message.content };
       if (thinking != null && thinking !== '' && adapter.requiresThinkingInHistory(config)) {
         const formatted = adapter.formatToolCallMessage([], thinking);
-        const blocks: JsonValue[] = formatted === null ? [{ type: 'thinking', thinking }]
+        const blocks: JsonValue[] = formatted === null
+          ? [{ type: 'thinking', thinking, ...(signature === null ? {} : { signature }) }]
           : Array.isArray(formatted) ? structuredClone(formatted) as JsonValue[] : [formatted as JsonValue];
+        if (signature !== null) {
+          for (const block of blocks) {
+            if (block !== null && typeof block === 'object' && !Array.isArray(block)
+              && (block as JsonObject).type === 'thinking'
+              && !Object.prototype.hasOwnProperty.call(block, 'signature')) {
+              (block as JsonObject).signature = signature;
+              break;
+            }
+          }
+        }
         if (message.content !== '') blocks.push({ type: 'text', text: message.content });
         assistant = { role: 'assistant', content: blocks };
       } else if (thinking != null && thinking !== '' && shouldPassbackPlainAssistantReasoningForRequest(config, requestHasTools)) {
         if (policy === 'deep_seek_style') assistant.reasoning_content = thinking;
         else if (policy === 'reasoning_details') assistant.reasoning_details = [{ type: 'thinking', text: thinking,
-          ...(message.thought_signature == null ? {} : { signature: message.thought_signature }) }];
+          ...(signature === null ? {} : { signature }) }];
       }
+      if (signature !== null) assistant.thought_signature = signature;
       attachWebSearchReplayItems(message.metadata, assistant);
       attachResponseReasoningReplayItem(message.metadata, assistant);
       messages.push(assistant);

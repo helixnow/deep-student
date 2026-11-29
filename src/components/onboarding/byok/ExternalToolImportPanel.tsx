@@ -765,10 +765,6 @@ export const ExternalToolImportPanel: React.FC<ExternalToolImportPanelProps> = (
           </p>
           {activeTab === 'scan' && (
             <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
-              <DsButton variant="ghost" size="sm" onClick={() => void handlePickFile()}>
-                <FolderOpen size={13} />
-                <span>{t('settings:external_import.actions.pick_file')}</span>
-              </DsButton>
               <DsButton
                 variant="ghost"
                 size="sm"

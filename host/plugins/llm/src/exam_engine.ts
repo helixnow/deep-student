@@ -5,7 +5,7 @@
  * 对冲策略：多个引擎并发请求，先返回者胜出；落败引擎通过 AbortSignal 取消，
  * 使其 HTTP 响应流被关闭，避免供应商在后台继续生成。
  */
-import type { ApiConfig } from '../api.ts';
+import type { ApiConfig, LlmUsageRecorder } from '../api.ts';
 import type { LlmAdapterService, LlmCodexAuthService, JsonValue } from '../../llm-providers/api.ts';
 import { effectiveMaxTokens } from './generation.ts';
 import { createLlmStreamingService } from './streaming_service.ts';
@@ -34,6 +34,7 @@ export interface OcrTransport {
   fetch: typeof fetch;
   adapters: LlmAdapterService;
   codex?: LlmCodexAuthService;
+  usage?: () => LlmUsageRecorder | undefined;
 }
 
 export interface HedgeEngineOptions {
@@ -85,6 +86,7 @@ export function buildOcrRequestBody(
     messages,
     temperature,
     max_tokens: effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit),
+    cache_retention: 'none',
   };
 }
 
@@ -135,7 +137,9 @@ async function streamOcrCompletion(
   try {
     if (request.deepseekImage !== undefined) return await recognizeDeepseekPage(transport.fetch,
       request.apiKey, request.deepseekImage, 'text_recognition', signal);
-    const result = await createLlmStreamingService(transport.adapters, transport.fetch).singleShotCompletion(
+    const result = await createLlmStreamingService(
+      transport.adapters, transport.fetch, transport.codex, transport.usage,
+    ).singleShotCompletion(
       request.config, request.requestBody as JsonValue, request.apiKey, null, opts.label,
       { ...defaultSingleShotOptions(opts.label), ...opts, cancel: signal });
     return result.content;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MoonshotAdapter, normalizeToolSchemasForMfjs, parseKVersion,
+  MoonshotAdapter, buildMoonshotPromptCacheOptions, normalizeToolSchemasForMfjs, parseKVersion,
   shouldApplyMfjsToolSchemaDialect,
 } from '../src/adapters/moonshot.ts';
 import { makeConfig, type Body } from './support.ts';
@@ -146,17 +146,22 @@ describe('adapters/moonshot.rs', () => {
     }
   });
 
-  it('test_k3_forces_reasoning_effort_max', () => {
+  it('test_k3_forces_reasoning_effort_max_by_default_and_clamps_to_low_when_disabled', () => {
     for (const model of ['kimi-k3', 'kimi-k3-0905-preview', 'moonshotai/Kimi-K3-Instruct']) {
-      const body: Body = {
+      const defaultBody: Body = {
         thinking: { type: 'enabled' }, enable_thinking: false, thinking_budget: 8192,
       };
-      const handled = adapter.applyReasoningConfig(body, makeConfig({ model }), false);
-      expect(handled, model).toBe(true);
-      expect(body.thinking, model).toBeUndefined();
-      expect(body.enable_thinking, model).toBeUndefined();
-      expect(body.thinking_budget, model).toBeUndefined();
-      expect(body.reasoning_effort, model).toBe('max');
+      const defaultHandled = adapter.applyReasoningConfig(defaultBody, makeConfig({ model }), null);
+      expect(defaultHandled, model).toBe(true);
+      expect(defaultBody.thinking, model).toBeUndefined();
+      expect(defaultBody.enable_thinking, model).toBeUndefined();
+      expect(defaultBody.thinking_budget, model).toBeUndefined();
+      expect(defaultBody.reasoning_effort, model).toBe('max');
+
+      const offBody: Body = {};
+      const offHandled = adapter.applyReasoningConfig(offBody, makeConfig({ model }), false);
+      expect(offHandled, model).toBe(true);
+      expect(offBody.reasoning_effort, model).toBe('low');
     }
   });
 
@@ -431,5 +436,35 @@ describe('adapters/moonshot.rs', () => {
       body, makeConfig({ model: 'kimi-k3', reasoningEffort: 'xhigh' }), null,
     );
     expect(body.reasoning_effort).toBe('max');
+  });
+
+  it('mfjs_gate_matches_moonshot_ai_international_host', () => {
+    expect(shouldApplyMfjsToolSchemaDialect(makeConfig({
+      modelAdapter: 'openai', model: 'custom-model', baseUrl: 'https://api.moonshot.ai/v1',
+    }))).toBe(true);
+  });
+
+  it('test_k3_anthropic_effort_mapping_and_prompt_cache_options', () => {
+    const anthropicBody: Body = { reasoning_effort: 'high', prompt_cache_options: { mode: 'implicit', ttl: '1h' } };
+    const anthropicCfg = makeConfig({
+      model: 'kimi-k3.1-pro', providerType: 'moonshot', apiProtocol: 'anthropic_messages',
+      reasoningEffort: 'medium',
+    });
+    adapter.applyReasoningConfig(anthropicBody, anthropicCfg, null);
+    adapter.applyCommonParams(anthropicBody, anthropicCfg);
+    expect(anthropicBody.effort).toBe('high');
+    expect(anthropicBody.reasoning_effort).toBeUndefined();
+    expect(anthropicBody.prompt_cache_options).toBeUndefined();
+
+    const chatBody: Body = {};
+    const chatCfg = makeConfig({
+      model: 'kimi-k3.1-pro', providerType: 'moonshot', apiProtocol: 'openai_chat_completions',
+      extraBody: { prompt_cache_options: buildMoonshotPromptCacheOptions('kimi-k3.1-pro', 'long') },
+    });
+    adapter.applyCommonParams(chatBody, chatCfg);
+    expect(chatBody.prompt_cache_options).toEqual({ mode: 'implicit', ttl: '1h' });
+    expect(buildMoonshotPromptCacheOptions('kimi-k3.1-pro', 'short')).toEqual({ mode: 'implicit', ttl: '5m' });
+    expect(buildMoonshotPromptCacheOptions('kimi-k3.1-pro', 'none')).toBeNull();
+    expect(buildMoonshotPromptCacheOptions('kimi-k2.6', 'long')).toBeNull();
   });
 });

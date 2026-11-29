@@ -61,7 +61,11 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       if (await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
       const requestAdapter = requestAdapterForConfig(config);
       if (body.tools !== undefined && requestAdapter.shouldDisableThinkingForTools(config, body)) {
+        const savedCacheRetention = Object.prototype.hasOwnProperty.call(body, 'cache_retention')
+          ? body.cache_retention : undefined;
+        if (savedCacheRetention !== undefined) delete body.cache_retention;
         for (const key of ['enable_thinking', 'include_thoughts', 'thinking_budget', 'thinking']) removeKey(body, key);
+        if (savedCacheRetention !== undefined) body.cache_retention = savedCacheRetention;
         logDebug(`[LLMManager] Adapter ${requestAdapter.id} disabled thinking for tool calls`);
       }
       const prepared = await runtime.requests.prepareModel2Async(config, body, input.streamEvent, input.messageId ?? null,

@@ -103,13 +103,21 @@ describe('adapters/zhipu.rs', () => {
   });
 
   it('test_glm53_forced_thinking_and_effort_subset', () => {
-    const body: Body = {};
-    adapter.applyReasoningConfig(body, makeConfig({
+    const enabledBody: Body = {};
+    adapter.applyReasoningConfig(enabledBody, makeConfig({
+      model: 'glm-5.3', providerType: 'zhipu', supportsReasoning: true, isReasoning: true,
+      enableThinking: true, reasoningEffort: 'medium',
+    }), null);
+    expect((enabledBody.thinking as Body).type).toBe('enabled');
+    expect(enabledBody.reasoning_effort).toBe('high');
+
+    const disabledBody: Body = {};
+    adapter.applyReasoningConfig(disabledBody, makeConfig({
       model: 'glm-5.3', providerType: 'zhipu', supportsReasoning: true, isReasoning: true,
       enableThinking: false, reasoningEffort: 'medium',
     }), false);
-    expect((body.thinking as Body).type).toBe('enabled');
-    expect(body.reasoning_effort).toBe('high');
+    expect((disabledBody.thinking as Body).type).toBe('enabled');
+    expect(disabledBody.reasoning_effort).toBe('low');
   });
 
   it('test_glm53_xhigh_maps_to_high', () => {
@@ -124,5 +132,34 @@ describe('adapters/zhipu.rs', () => {
       model: 'glm-5.2', supportsReasoning: true, isReasoning: true, enableThinking: false,
     }), false);
     expect((body.thinking as Body).type).toBe('disabled');
+  });
+
+  it('test_glm54_supports_thinking_and_forced_effort_subset', () => {
+    expect(ZhipuAdapter.supportsThinking('glm-5.4')).toBe(true);
+    expect(ZhipuAdapter.supportsThinking('glm-5.3-flash')).toBe(true);
+    const enabledBody: Body = {};
+    adapter.applyReasoningConfig(enabledBody, makeConfig({
+      model: 'glm-5.4', providerType: 'zhipu', supportsReasoning: true, isReasoning: true,
+      enableThinking: true, reasoningEffort: 'medium',
+    }), null);
+    expect((enabledBody.thinking as Body).type).toBe('enabled');
+    expect(enabledBody.reasoning_effort).toBe('high');
+
+    const disabledBody: Body = {};
+    adapter.applyReasoningConfig(disabledBody, makeConfig({
+      model: 'glm-5.4', providerType: 'zhipu', supportsReasoning: true, isReasoning: true,
+      enableThinking: false, reasoningEffort: 'medium',
+    }), false);
+    expect((disabledBody.thinking as Body).type).toBe('enabled');
+    expect(disabledBody.reasoning_effort).toBe('low');
+  });
+
+  it('test_tool_stream_never_emitted_on_openai_responses', () => {
+    const body: Body = { tools: [{ type: 'function' }], tool_stream: true };
+    adapter.applyReasoningConfig(body, makeConfig({
+      model: 'glm-5.4', providerType: 'zhipu', apiProtocol: 'openai_responses',
+      supportsOpenaiResponses: true, baseUrl: 'https://open.bigmodel.cn/api/v1',
+    }), null);
+    expect(body.tool_stream).toBeUndefined();
   });
 });
