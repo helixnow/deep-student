@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/licenses/collect-frontend-bundle-packages.mjs",
-  "packageLockSha256": "be55ebe30a396ae87c40a35cb32f742da2168eff54fb492c463c9fc4bffa0aa7",
+  "packageLockSha256": "298dc3cc1623bad766c13c2685fbaf45eb082d03e6bf152b6d7099b7710d2b58",
   "packages": [
     {
       "path": "node_modules/@babel/runtime",
@@ -277,7 +277,7 @@
     },
     {
       "path": "node_modules/@mermaid-js/parser",
-      "version": "1.1.1",
+      "version": "1.2.1",
       "via": [
         "bundle"
       ]
@@ -1015,28 +1015,28 @@
     },
     {
       "path": "node_modules/@vue/reactivity",
-      "version": "3.5.40",
+      "version": "3.5.46",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/runtime-core",
-      "version": "3.5.40",
+      "version": "3.5.46",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/runtime-dom",
-      "version": "3.5.40",
+      "version": "3.5.46",
       "via": [
         "bundle"
       ]
     },
     {
       "path": "node_modules/@vue/shared",
-      "version": "3.5.40",
+      "version": "3.5.46",
       "via": [
         "bundle"
       ]
@@ -1148,6 +1148,13 @@
       ]
     },
     {
+      "path": "node_modules/content-type",
+      "version": "1.0.5",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
       "path": "node_modules/cose-base",
       "version": "1.0.3",
       "via": [
@@ -1163,7 +1170,7 @@
     },
     {
       "path": "node_modules/cytoscape",
-      "version": "3.33.4",
+      "version": "3.35.0",
       "via": [
         "bundle"
       ]
@@ -1415,7 +1422,7 @@
     },
     {
       "path": "node_modules/dayjs",
-      "version": "1.11.20",
+      "version": "1.11.23",
       "via": [
         "bundle"
       ]
@@ -1542,6 +1549,13 @@
     {
       "path": "node_modules/extend",
       "version": "3.0.2",
+      "via": [
+        "bundle"
+      ]
+    },
+    {
+      "path": "node_modules/fastdom",
+      "version": "1.0.12",
       "via": [
         "bundle"
       ]
@@ -1892,7 +1906,7 @@
     },
     {
       "path": "node_modules/mermaid",
-      "version": "11.15.0",
+      "version": "11.17.2",
       "via": [
         "bundle"
       ]
