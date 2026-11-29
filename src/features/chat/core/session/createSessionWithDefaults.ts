@@ -5,6 +5,13 @@ import { groupCache } from '../store/groupCache';
 import { skillDefaults } from '../../skills/skillDefaults';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { getDefaultPermissionPreset } from './permissionPresetDefaults';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import {
+  INBOX_FOLDER_ID,
+  INBOX_SPACE_FILTER_KEY,
+  inferLegacyRootFolderId,
+} from '@/shared/study-space/types';
+import { getKbScopeRevision, setKbScope } from '../../kbScope/kbScope';
 
 interface CreateSessionWithDefaultsOptions {
   /** Explicit per-session override; never changes the saved global skill defaults. */
@@ -154,6 +161,33 @@ export async function createSessionWithDefaults(options: CreateSessionWithDefaul
         }
       } catch (pinnedErr) {
         console.warn('[createSessionWithDefaults] Failed to inject pinned resources:', getErrorMessage(pinnedErr));
+      }
+    }
+  }
+
+  const effectiveGroupId = (session.groupId ?? options.groupId ?? '').trim();
+  if (
+    effectiveGroupId &&
+    effectiveGroupId !== INBOX_FOLDER_ID &&
+    effectiveGroupId !== INBOX_SPACE_FILTER_KEY &&
+    effectiveGroupId !== 'ungrouped'
+  ) {
+    const cachedGroup = groupCache.get(effectiveGroupId);
+    const spaceState = useStudySpaceStore.getState();
+    const rootFolderId = (
+      spaceState.getStudySpace(effectiveGroupId, cachedGroup)?.rootFolderId?.trim() ||
+      spaceState.profilesBySpaceId[effectiveGroupId]?.rootFolderId?.trim() ||
+      (cachedGroup ? inferLegacyRootFolderId(cachedGroup) : null) ||
+      ''
+    ).trim();
+    if (rootFolderId && getKbScopeRevision(session.id) === 0) {
+      try {
+        await setKbScope(session.id, [rootFolderId]);
+      } catch (kbScopeError) {
+        console.warn(
+          '[createSessionWithDefaults] Failed to initialize study space KB scope:',
+          getErrorMessage(kbScopeError),
+        );
       }
     }
   }

@@ -100,10 +100,6 @@ vi.mock('@/api/dataGovernance', async (orig) => {
     discardAllQuarantine: mockDataGovApi.discardAllQuarantine,
   };
 });
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: mockCreatePairingCode,
-  applyPairingCode: mockApplyPairingCode,
-}));
 vi.mock('@/hooks/useBackupJobListener', () => ({
   useBackupJobListener: () => ({ startListening: vi.fn(async () => undefined), stopListening: vi.fn() }),
 }));
@@ -149,7 +145,15 @@ beforeEach(() => {
   localStorage.clear();
   mockLanguage.current = 'zh-CN';
   act(() => { useSystemStatusStore.getState().exitMaintenanceMode(); });
-  mockInvoke.mockResolvedValue(null);
+  mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === 'data_governance_create_pairing_code') {
+      return mockCreatePairingCode(args);
+    }
+    if (cmd === 'data_governance_apply_pairing_code') {
+      return mockApplyPairingCode(args);
+    }
+    return null;
+  });
   mockListRecordConflicts.mockResolvedValue([]);
   mockCountRecordConflicts.mockResolvedValue({ per_database: {}, total_groups: 0, total_rows: 0 });
   mockListSnapshots.mockResolvedValue([]);
@@ -275,9 +279,10 @@ describe('Stage 5 R2-C regressions', () => {
   });
 
   it('S5-02/S5-17/S5-18: DevicePairingSection generates fresh random PIN over typed PIN, awaits upload sync before QR, and Settings Search + 8 sub-tabs work', async () => {
-    mockCreatePairingCode.mockImplementation(async (_s, opts: { pin: string }) => ({
+    mockCreatePairingCode.mockImplementation(async (opts: { pin: string }) => ({
       pairingCode: `DSPAIR1:code_${opts.pin}`,
       summary: { cloudProvider: 'webdav', llmProviders: 0, includeSkills: true, includePlugins: true },
+      expiresAt: Date.now() + 15 * 60 * 1000,
     }));
     const onRunSync = vi.fn(async () => true);
 
@@ -289,7 +294,7 @@ describe('Stage 5 R2-C regressions', () => {
     await waitFor(() => {
       expect(mockCreatePairingCode).toHaveBeenCalledTimes(1);
     });
-    const usedPin = mockCreatePairingCode.mock.calls[0]![1].pin;
+    const usedPin = mockCreatePairingCode.mock.calls[0]![0].pin;
     expect(usedPin).toMatch(/^\d{6}$/);
     expect((pinInput as HTMLInputElement).value).toBe(usedPin);
 

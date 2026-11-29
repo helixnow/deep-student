@@ -162,8 +162,12 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
     [t]
   );
 
-  // 合并策略（与数据治理仪表盘 SyncTab 保持一致，不再硬编码 keep_latest）
-  const [syncStrategy, setSyncStrategy] = useState<MergeStrategy>('keep_latest');
+  // 合并策略（持久化在全局 syncStatusStore 中，与 SyncTab / CloudStorageSection 共享）
+  const syncStrategy = useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest');
+  const setSyncStrategy = useGlobalSyncStore((s) => s.setSyncStrategy);
+  useEffect(() => {
+    void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
+  }, []);
 
   // 是否使用 Mock 模式（开发测试用）
   const useMock = import.meta.env.DEV && import.meta.env.VITE_USE_MOCK_SYNC === 'true';

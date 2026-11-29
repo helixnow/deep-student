@@ -3,17 +3,12 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { probeGatewayProtocolsMock, resolveApiKeyMock } = vi.hoisted(() => ({
+const { probeGatewayProtocolsMock } = vi.hoisted(() => ({
   probeGatewayProtocolsMock: vi.fn(),
-  resolveApiKeyMock: vi.fn(),
 }));
 
 vi.mock('@/components/onboarding/byok/endpointProber', () => ({
   probeGatewayProtocols: probeGatewayProtocolsMock,
-}));
-
-vi.mock('../vendorModelService', () => ({
-  resolveApiKey: resolveApiKeyMock,
 }));
 
 import { VendorConfigModal } from '../VendorConfigModal';
@@ -126,8 +121,6 @@ vi.mock('@/components/ui/shad/Select', async () => {
 describe('VendorConfigModal add vendor flow', () => {
   beforeEach(() => {
     probeGatewayProtocolsMock.mockReset();
-    resolveApiKeyMock.mockReset();
-    resolveApiKeyMock.mockResolvedValue(null);
   });
 
   it('uses a single protocol selector for OpenAI-compatible providers and persists responses compatibility from that choice', async () => {
@@ -408,7 +401,6 @@ describe('VendorConfigModal add vendor flow', () => {
 
   it('enforces same-origin secret boundary and clear-key guard before probing stored vendor API keys', async () => {
     const user = userEvent.setup();
-    resolveApiKeyMock.mockResolvedValue('sk-stored-secret');
     probeGatewayProtocolsMock.mockResolvedValue({
       baseUrl: 'https://other-host.example.com/v1',
       supportedProtocols: ['openai_chat_completions'],
@@ -458,27 +450,26 @@ describe('VendorConfigModal add vendor flow', () => {
       />,
     );
 
-    // Same origin: resolves stored key
+    // Same origin: delegates stored secret resolution to backend via vendorId
     await user.click(screen.getByRole('button', { name: 'Detect protocols' }));
-    expect(resolveApiKeyMock).toHaveBeenCalledTimes(1);
     expect(probeGatewayProtocolsMock).toHaveBeenLastCalledWith(
       'https://saved-host.example.com/v1',
-      'sk-stored-secret',
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      '',
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        vendorId: 'vendor-saved-relay',
+      }),
     );
 
-    // Changing to a different origin must NOT resolve or leak stored secret
-    resolveApiKeyMock.mockClear();
+    // Changing to a different origin must NOT pass vendorId or leak stored secret
     const baseUrlInput = screen.getByLabelText('接口地址');
     await user.clear(baseUrlInput);
     await user.type(baseUrlInput, 'https://other-host.example.com/v1');
     await user.click(screen.getByRole('button', { name: 'Detect protocols' }));
-    expect(resolveApiKeyMock).not.toHaveBeenCalled();
-    expect(probeGatewayProtocolsMock).toHaveBeenLastCalledWith(
-      'https://other-host.example.com/v1',
-      '',
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    const lastCall = probeGatewayProtocolsMock.mock.calls.at(-1);
+    expect(lastCall?.[0]).toBe('https://other-host.example.com/v1');
+    expect(lastCall?.[1]).toBe('');
+    expect(lastCall?.[2]?.vendorId).toBeUndefined();
   }, 15000);
 
   it('preserves existing protocol and shows localized hint when probe is inconclusive (auth_required)', async () => {
@@ -577,7 +568,6 @@ describe('VendorConfigModal add vendor flow', () => {
 
   it('passes vendorId to probeGatewayProtocols for masked custom vendors only on same origin', async () => {
     const user = userEvent.setup();
-    resolveApiKeyMock.mockResolvedValue(null);
     probeGatewayProtocolsMock.mockResolvedValue({
       baseUrl: 'https://saved-host.example.com/v1',
       supportedProtocols: ['openai_chat_completions'],

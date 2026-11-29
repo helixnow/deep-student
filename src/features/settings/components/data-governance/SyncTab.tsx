@@ -1376,47 +1376,84 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         onRunSync={(direction) => onRunSync(direction, syncStrategy)}
       />
 
-      {/* 冲突信息（引导至下方记录级冲突面板逐条处理；不再暴露已停用的批量清单级覆盖按钮） */}
-      {conflicts && conflicts.has_conflicts && (
-        <div
-          data-testid="sync-conflict-summary-card"
-          className="rounded-lg border border-warning/30 bg-warning/5 p-4 space-y-3"
-        >
-          <div className="flex items-center gap-2 text-warning font-medium">
-            <Warning size={16} />
-            {t("data:governance.conflicts_detected")}
-          </div>
+      {/* 冲突信息（区分纯清单版本差异与真实记录级冲突；不再暴露已停用的批量清单级覆盖按钮） */}
+      {conflicts && conflicts.has_conflicts && (() => {
+        const effectiveRecordConflicts = Math.max(
+          conflicts.record_conflict_count,
+          liveRecordConflictGroups,
+        );
+        const isManifestDivergenceOnly =
+          effectiveRecordConflicts === 0 && !conflicts.needs_migration;
+        return (
+          <div
+            data-testid="sync-conflict-summary-card"
+            className="rounded-lg border border-warning/30 bg-warning/5 p-4 space-y-3"
+          >
+            <div className="flex items-center gap-2 text-warning font-medium">
+              <Warning size={16} />
+              {isManifestDivergenceOnly
+                ? t("sync:manifestDivergence.title", {
+                    defaultValue: "检测到本地与云端存在待合并差异",
+                  })
+                : t("data:governance.conflicts_detected")}
+            </div>
 
-          <p className="text-sm text-muted-foreground">
-            {t("data:governance.conflicts_count", {
-              count: conflicts.database_conflicts.length,
-              records: Math.max(conflicts.record_conflict_count, liveRecordConflictGroups),
-            })}
-          </p>
-
-          {conflicts.needs_migration && (
-            <p className="text-xs text-warning">
-              {t("data:governance.schema_mismatch_needs_migration")}
+            <p className="text-sm text-muted-foreground">
+              {isManifestDivergenceOnly
+                ? t("sync:manifestDivergence.summary", {
+                    count: conflicts.database_conflicts.length,
+                    defaultValue: `共 ${conflicts.database_conflicts.length} 个数据库存在版本差异，目前有 0 条未解决的记录级冲突。`,
+                  })
+                : t("data:governance.conflicts_count", {
+                    count: conflicts.database_conflicts.length,
+                    records: effectiveRecordConflicts,
+                  })}
             </p>
-          )}
 
-          <p className="text-xs text-muted-foreground/90">
-            {t("data:governance.conflict_review_record_level_hint")}
-          </p>
+            {conflicts.needs_migration && (
+              <p className="text-xs text-warning">
+                {t("data:governance.schema_mismatch_needs_migration")}
+              </p>
+            )}
 
-          <div className="flex flex-wrap gap-2 pt-1">
-            <DsButton
-              variant="warning"
-              size="sm"
-              data-testid="sync-conflict-open-record-panel-btn"
-              onClick={handleJumpToConflicts}
-              disabled={loading || conflicts.needs_migration}
-            >
-              {t("data:governance.open_record_conflicts_panel")}
-            </DsButton>
+            <p className="text-xs text-muted-foreground/90">
+              {isManifestDivergenceOnly
+                ? t("sync:manifestDivergence.hint", {
+                    defaultValue:
+                      "直接执行一次双向同步即可按当前合并策略自动合并两边变更；仅当同步过程中发现同一条记录在两端同时修改时，才会在下方「记录级冲突」面板出现待人工处理的条目。",
+                  })
+                : t("data:governance.conflict_review_record_level_hint")}
+            </p>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              {isManifestDivergenceOnly ? (
+                <DsButton
+                  variant="primary"
+                  size="sm"
+                  data-testid="sync-conflict-run-bidirectional-btn"
+                  onClick={() => handleRunSyncGuarded("bidirectional")}
+                  disabled={loading || syncRunning}
+                >
+                  <ArrowsLeftRight size={14} className="mr-1.5" />
+                  {t("sync:manifestDivergence.runBidirectionalNow", {
+                    defaultValue: "立即执行双向同步",
+                  })}
+                </DsButton>
+              ) : effectiveRecordConflicts > 0 ? (
+                <DsButton
+                  variant="warning"
+                  size="sm"
+                  data-testid="sync-conflict-open-record-panel-btn"
+                  onClick={handleJumpToConflicts}
+                  disabled={loading || conflicts.needs_migration}
+                >
+                  {t("data:governance.open_record_conflicts_panel")}
+                </DsButton>
+              ) : null}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 记录级冲突面板（__sync_conflicts 表） */}
       <RecordConflictsPanel
@@ -1428,7 +1465,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       {/* [R11-unsynced-ui] 未同步文件清单常驻面板（仅挂载行） */}
       <UnsyncedPendingUploadsProvider value={true}>
         <UnsyncedItemsPanel
-          refreshSignal={conflictRefreshSignal}
+          refreshSignal={`${conflictRefreshSignal}:${cloudSyncConfigured ? "1" : "0"}`}
           onRunSync={
             cloudSyncConfigured
               ? () => onRunSync("bidirectional", syncStrategy)

@@ -14,7 +14,6 @@ import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
-import { TauriAPI } from '@/utils/tauriApi';
 import { buildOpenAiCompatibleModelsUrl } from '@/utils/providerProtocolRegistry';
 import type { VendorConfig } from '@/types';
 
@@ -279,9 +278,9 @@ export function buildVendorModelsUrl(baseUrl: string): string {
 // ============================================================================
 
 /**
- * 解析供应商的明文 API Key。
- * 内置供应商 → 优先从 Tauri 安全存储读取，回退到 vendor.apiKey
- * 普通供应商 → 直接返回（排除掩码 ***）
+ * 解析前端表单/内存中的明文 API Key（仅用于非 Tauri 浏览器回退与测试路径）。
+ * 内置与已保存供应商的安全存储凭据均由后端 Host 命令按 `vendorId` 内部解析，
+ * 渲染层不再通过通用 `get_setting` 读取凭据。
  * authMode=none（兼容 noApiKey）供应商 → 返回空字符串（允许无 Key 获取模型）
  */
 export async function resolveApiKey(vendor: VendorConfig): Promise<string | null> {
@@ -292,24 +291,6 @@ export async function resolveApiKey(vendor: VendorConfig): Promise<string | null
   const submittedKey = [vendor.apiKey, ...(vendor.apiKeys ?? [])]
     .map(key => key?.trim() ?? '')
     .find(key => key && key !== '***' && !key.split('').every(character => character === '*'));
-
-  const isBuiltin = vendor.isBuiltin || vendor.id.startsWith('builtin-');
-
-  if (isBuiltin) {
-    try {
-      let key = await TauriAPI.getSetting(`${vendor.id}.api_key`);
-      // 兼容 SiliconFlow 旧格式
-      if (!key && vendor.id === 'builtin-siliconflow') {
-        key = await TauriAPI.getSetting('siliconflow.api_key');
-      }
-      // 回退：Tauri 存储为空时，检查 vendor.apiKey（handleSaveVendorApiKey 临时存入）
-      if (!key && submittedKey) return submittedKey;
-      return key && key.trim() ? key.trim() : null;
-    } catch {
-      debugLog.warn(`[vendorModelService] Failed to resolve builtin API key for ${vendor.id}`);
-      return submittedKey ?? null;
-    }
-  }
 
   return submittedKey ?? null;
 }

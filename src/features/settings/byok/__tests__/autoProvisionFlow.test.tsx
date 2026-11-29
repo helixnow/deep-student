@@ -224,10 +224,11 @@ describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)',
   });
 
   it('does not replace an existing secure-only builtin key', async () => {
-    ipcState.savedSettings.set('builtin-siliconflow.api_key', 'old-secure-fixture-key');
+    ipcState.vendors[0].apiKey = '***';
     const result = await provisionByokSlots(fixtureProbe(), 'new-fixture-key');
     expect(result.vendor.id).not.toBe('builtin-siliconflow');
-    expect(ipcState.savedSettings.get('builtin-siliconflow.api_key')).toBe('old-secure-fixture-key');
+    expect(ipcState.vendors.find((v) => v.id === 'builtin-siliconflow')?.apiKey).toBe('***');
+    expect(ipcState.invokeCalls.some((c) => c.cmd === 'get_setting' || c.cmd === 'save_setting')).toBe(false);
   });
 
   it('fails closed on configuration read errors without saving or logging credential-bearing errors', async () => {
@@ -302,7 +303,8 @@ describe('autoProvisionFlow (QuickByokProvisionerCard + 8-Slot + Vector Index)',
     });
     expect(result.current.summary).toBe(newerSummary);
     expect(result.current.state).toBe('partial_chat_only');
-    expect(ipcState.savedSettings.get('builtin-anthropic.api_key')).toBe('sk-ant-newfixture1234567890');
+    expect(ipcState.vendors.find((v) => v.id === 'builtin-anthropic')?.apiKey).toBe('sk-ant-newfixture1234567890');
+    expect(ipcState.invokeCalls.some((c) => c.cmd === 'save_setting')).toBe(false);
   });
 
   it('does not mutate vector configuration when reading dimensions fails', async () => {

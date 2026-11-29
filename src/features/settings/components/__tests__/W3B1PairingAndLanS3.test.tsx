@@ -128,11 +128,11 @@ vi.mock('@/components/ui/DsDialog', () => ({
 }));
 
 import { CloudStorageSection } from '../CloudStorageSection';
-import { DevicePairingSection, ipcPairingSettings } from '../DevicePairingSection';
+import { DevicePairingSection } from '../DevicePairingSection';
 import { probeStoredCloudConfigured } from '../QuickSyncNowButton';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
-import { createPairingCode } from '../../../../../host/plugins/sync/src/device-pairing';
+import { applyPairingCode, createPairingCode } from '../../../../../host/plugins/sync/src/device-pairing';
 
 describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
   beforeEach(() => {
@@ -165,11 +165,43 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
       skipped_changes: 0,
       error_message: null,
     });
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_setting') return null;
       if (cmd === 'get_settings_by_prefix') return [];
       if (cmd === 'data_governance_pairing_get_cloud_credentials') return null;
       if (cmd === 'data_governance_pairing_save_cloud_credentials') return true;
+      if (cmd === 'data_governance_create_pairing_code') {
+        return createPairingCode(
+          {
+            get: () => null,
+            save: () => undefined,
+            listByPrefix: () => [],
+            getSecret: async () => null,
+            saveSecret: async () => undefined,
+          },
+          {
+            pin: String(args?.pin ?? ''),
+            includeCloudConfig: Boolean(args?.includeCloudConfig ?? true),
+            includeLlmKeys: Boolean(args?.includeLlmKeys ?? false),
+            includeSyncPrefs: Boolean(args?.includeSyncPrefs ?? true),
+          },
+        );
+      }
+      if (cmd === 'data_governance_apply_pairing_code') {
+        return applyPairingCode(
+          {
+            get: () => null,
+            save: () => undefined,
+            listByPrefix: () => [],
+            getSecret: async () => null,
+            saveSecret: async () => undefined,
+          },
+          {
+            pairingCode: String(args?.pairingCode ?? ''),
+            pin: String(args?.pin ?? ''),
+          },
+        );
+      }
       if (cmd === 'delete_setting') return true;
       return null;
     });
@@ -179,40 +211,27 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
     useGlobalSyncStore.getState().endSync();
   });
 
-  it('BUG-2: ipcPairingSettings reads authoritative pairing command first and never leaks stale get_setting credentials when empty', async () => {
-    mockInvoke.mockImplementation(async (cmd: string, args?: { key?: string }) => {
-      if (cmd === 'data_governance_pairing_get_cloud_credentials') return null;
-      if (cmd === 'get_setting' && args?.key === 'cloud_storage_credentials') {
-        return JSON.stringify({ webdavPassword: 'stale-leaked-password' });
-      }
-      return null;
-    });
+  it('P13 P0: DevicePairingSection uses dedicated backend pairing IPC commands and never calls generic setting IPC for secrets or prefixes', async () => {
+    render(<DevicePairingSection cloudConfigured />);
 
-    const secret = await ipcPairingSettings.getSecret('cloud_storage_credentials');
-    expect(secret).toBeNull();
-    expect(mockInvoke).toHaveBeenCalledWith('data_governance_pairing_get_cloud_credentials');
+    fireEvent.change(screen.getByPlaceholderText(enSync.pairing.pinPlaceholder), {
+      target: { value: '123456' },
+    });
+    fireEvent.click(screen.getByTestId('generate-pairing-qr-btn'));
+    expect(await screen.findByTestId('device-pairing-qr-panel')).toBeInTheDocument();
+
+    expect(mockInvoke).toHaveBeenCalledWith('data_governance_create_pairing_code', {
+      pin: '123456',
+      includeCloudConfig: true,
+      includeLlmKeys: false,
+      includeSyncPrefs: true,
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith('get_settings_by_prefix', expect.anything());
     expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', { key: 'cloud_storage_credentials' });
+    expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', { key: 'cloud_storage.config.safe_v1' });
   });
 
-  it('BUG-2: ipcPairingSettings.saveSecret writes authoritative command and purges slotA mirror instead of calling save_setting', async () => {
-    await ipcPairingSettings.saveSecret(
-      'cloud_storage_credentials',
-      JSON.stringify({ webdavPassword: 'new-dav-password', encryptionPassword: 'new-e2ee-password' }),
-    );
-    expect(mockInvoke).toHaveBeenCalledWith('data_governance_pairing_save_cloud_credentials', {
-      credentials: {
-        webdavPassword: 'new-dav-password',
-        encryptionPassword: 'new-e2ee-password',
-      },
-    });
-    expect(mockInvoke).toHaveBeenCalledWith('delete_setting', { key: 'cloud_storage_credentials' });
-    expect(mockInvoke).not.toHaveBeenCalledWith(
-      'save_setting',
-      expect.objectContaining({ key: 'cloud_storage_credentials' }),
-    );
-  });
-
-  it('BUG-2: CloudStorageSection clearConfig and disableEncryption purge cloud_storage_credentials via delete_setting', async () => {
+  it('P14: CloudStorageSection clearConfig and disableEncryption rely on backend SSOT/secure commands and never invoke forbidden delete_setting(cloud_storage_credentials)', async () => {
     vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValue({
       provider: 'webdav',
       webdav: { endpoint: 'https://dav.example.test', username: 'student', password: '' },
@@ -228,26 +247,26 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
 
     render(<CloudStorageSection />);
 
-    // Disable encryption -> must purge legacy cloud_storage_credentials
+    // Disable encryption -> calls backend clearEncryptionPassword, never forbidden delete_setting
     const disableBtn = await screen.findByRole('button', { name: 'cloudStorage:encryption.disableAction' });
     fireEvent.click(disableBtn);
     fireEvent.click(await screen.findByRole('button', { name: 'cloudStorage:encryption.disableConfirm.confirm' }));
 
     await waitFor(() => {
       expect(cloudApi.clearEncryptionPassword).toHaveBeenCalledTimes(1);
-      expect(mockInvoke).toHaveBeenCalledWith('delete_setting', { key: 'cloud_storage_credentials' });
     });
+    expect(mockInvoke).not.toHaveBeenCalledWith('delete_setting', { key: 'cloud_storage_credentials' });
 
     mockInvoke.mockClear();
 
-    // Clear config -> must also purge legacy cloud_storage_credentials
+    // Clear config -> calls backend clearCloudConfigSsot, never forbidden delete_setting
     fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.clearConfig' }));
     fireEvent.click(await screen.findByRole('button', { name: 'cloudStorage:clearConfirm.confirm' }));
 
     await waitFor(() => {
       expect(cloudApi.clearCloudConfigSsot).toHaveBeenCalledTimes(1);
-      expect(mockInvoke).toHaveBeenCalledWith('delete_setting', { key: 'cloud_storage_credentials' });
     });
+    expect(mockInvoke).not.toHaveBeenCalledWith('delete_setting', { key: 'cloud_storage_credentials' });
   });
 
   it('BUG-5: DevicePairingSection shows expiry hint, localizes expired DSPAIR1 cleanly in en-US (0 CJK) and zh-CN, and wraps post-pairing sync in work()', async () => {
@@ -540,68 +559,25 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
     });
   });
 
-  it('BUG-T3: ipcPairingSettings.get/save for cloud_storage.config.safe_v1 use SSOT commands only and never call get_setting/save_setting', async () => {
-    const safeWebdav = {
-      provider: 'webdav' as const,
-      webdav: { endpoint: 'https://dav.example.test', username: 'alice' },
-      root: 'deep-student-sync',
-    };
-
-    // get -> resolves via resolveCloudStorageConfig, never calls get_setting
-    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce({
-      ...safeWebdav,
-      webdav: { ...safeWebdav.webdav, password: '' },
-      allowInsecure: false,
-    });
-    const raw = await ipcPairingSettings.get('cloud_storage.config.safe_v1');
-    expect(JSON.parse(raw!)).toEqual(safeWebdav);
-    expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', {
-      key: 'cloud_storage.config.safe_v1',
-    });
-
-    // get when backend explicitly returns null -> must NOT resurrect stale localStorage cache
-    localStorage.setItem(
-      cloudApi.CLOUD_STORAGE_CONFIG_V2_STORAGE_KEY,
-      JSON.stringify(safeWebdav),
-    );
-    vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValueOnce(null);
-    expect(await ipcPairingSettings.get('cloud_storage.config.safe_v1')).toBeNull();
-    expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', {
-      key: 'cloud_storage.config.safe_v1',
-    });
-
-    // get when IPC throws in isolated unit test -> falls back to localStorage safe cache
-    vi.mocked(cloudApi.resolveCloudStorageConfig).mockRejectedValueOnce(new Error('IPC unavailable'));
-    const fallbackRaw = await ipcPairingSettings.get('cloud_storage.config.safe_v1');
-    expect(JSON.parse(fallbackRaw!)).toEqual(safeWebdav);
-    expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', {
-      key: 'cloud_storage.config.safe_v1',
-    });
-
-    // save -> invokes cloud_config_ssot_save ONLY, never save_setting
-    mockInvoke.mockClear();
-    await ipcPairingSettings.save('cloud_storage.config.safe_v1', JSON.stringify(safeWebdav));
-    expect(mockInvoke).toHaveBeenCalledWith('cloud_config_ssot_save', { config: safeWebdav });
-    expect(mockInvoke).not.toHaveBeenCalledWith(
-      'save_setting',
-      expect.objectContaining({ key: 'cloud_storage.config.safe_v1' }),
-    );
-  });
-
-  it('BUG-T3: DevicePairingSection cold-cache mount and QR generation never invoke get_setting/save_setting for cloud_storage.config.safe_v1', async () => {
+  it('BUG-T3: DevicePairingSection cold-cache mount and QR generation use SSOT & backend pairing IPC without calling get_setting/save_setting for cloud_storage.config.safe_v1', async () => {
     const lanSafeConfig = {
       provider: 'webdav' as const,
       webdav: { endpoint: 'http://192.168.1.42:8080/dav', username: 'alice' },
       root: 'deep-student-sync',
       allow_insecure: true,
     };
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'cloud_config_ssot_get') {
         return { configured: true, provider: 'webdav', config: lanSafeConfig };
       }
+      if (cmd === 'data_governance_create_pairing_code') {
+        return {
+          pairingCode: `DSPAIR1:generated_${String(args?.pin ?? '')}`,
+          summary: { cloudProvider: 'webdav', llmProviders: 0, includeSkills: true, includePlugins: true },
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        };
+      }
       if (cmd === 'get_setting') return null;
-      if (cmd === 'get_settings_by_prefix') return [];
-      if (cmd === 'data_governance_pairing_get_cloud_credentials') return null;
       return null;
     });
     vi.mocked(cloudApi.resolveCloudStorageConfig).mockResolvedValue({
@@ -617,7 +593,7 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
     const lanWarning = await screen.findByTestId('pairing-lan-endpoint-warning');
     expect(lanWarning.textContent).toContain('192.168.1.42');
 
-    // Generate pairing QR code -> reads cloud_storage.config.safe_v1 through ipcPairingSettings.get
+    // Generate pairing QR code -> invokes backend data_governance_create_pairing_code
     fireEvent.change(screen.getByPlaceholderText(enSync.pairing.pinPlaceholder), {
       target: { value: '123456' },
     });
@@ -625,6 +601,12 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
     expect(await screen.findByTestId('device-pairing-qr-panel')).toBeInTheDocument();
 
     expect(mockInvoke).toHaveBeenCalledWith('cloud_config_ssot_get');
+    expect(mockInvoke).toHaveBeenCalledWith('data_governance_create_pairing_code', {
+      pin: '123456',
+      includeCloudConfig: true,
+      includeLlmKeys: false,
+      includeSyncPrefs: true,
+    });
     expect(mockInvoke).not.toHaveBeenCalledWith('get_setting', {
       key: 'cloud_storage.config.safe_v1',
     });

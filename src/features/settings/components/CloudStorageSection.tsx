@@ -5,7 +5,7 @@
  * 逻辑与子视图已拆分为 `./cloud-sync/` 模块。
  */
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WarningCircle } from '@phosphor-icons/react';
 import { GroupTitle } from './settingsTabPrimitives';
@@ -42,6 +42,10 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
     onConfigChanged?.();
   };
 
+  useEffect(() => {
+    void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
+  }, []);
+
   const handlePairingRunSync = useCallback(
     async (direction: 'upload' | 'download' | 'bidirectional'): Promise<boolean> => {
       let acquiredSyncLock = false;
@@ -72,7 +76,8 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
             );
           }
         }
-        const result = await DataGovernanceApi.runSyncWithProgress(direction, resolved, 'keep_latest');
+        const strategy = useGlobalSyncStore?.getState?.()?.syncStrategy ?? 'keep_latest';
+        const result = await DataGovernanceApi.runSyncWithProgress(direction, resolved, strategy);
         if (!result.success) {
           const rawErr =
             result.error_message || t('sync:messages.syncFailed', { defaultValue: '同步失败' });

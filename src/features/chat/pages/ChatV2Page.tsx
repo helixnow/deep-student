@@ -334,6 +334,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // 分组管理
   const {
     groups,
+    groupsLoaded,
     isLoading: isGroupsLoading,
     loadGroups,
     createGroup,
@@ -671,23 +672,47 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   });
 
   const groupEditorCloseConfirmKeyRef = useRef(0);
+  const groupEditorOpenRef = useRef(groupEditorOpen);
+  groupEditorOpenRef.current = groupEditorOpen;
+  const groupEditorDirtyRef = useRef(groupEditorDirty);
+  groupEditorDirtyRef.current = groupEditorDirty;
   useEffect(() => {
     if (groupEditorOpen) {
       groupEditorCloseConfirmKeyRef.current += 1;
     }
   }, [groupEditorOpen]);
 
-  const requestCloseGroupEditor = useCallback(() => {
-    if (groupEditorDirty && !unifiedConfirm(
-      t('page.groupUnsavedChangesConfirm'),
-      { key: `chat-group-editor-unsaved-${groupEditorCloseConfirmKeyRef.current}` },
-    )) {
+  const requestCloseGroupEditor = useCallback((options?: { force?: boolean }) => {
+    if (
+      options?.force !== true &&
+      groupEditorDirty &&
+      !unifiedConfirm(
+        t('page.groupUnsavedChangesConfirm'),
+        { key: `chat-group-editor-unsaved-${groupEditorCloseConfirmKeyRef.current}` },
+      )
+    ) {
       return false;
     }
     setGroupEditorDirty(false);
     closeGroupEditor();
     return true;
   }, [closeGroupEditor, groupEditorDirty, t]);
+
+  const handleMobileHeaderCloseGroupEditor = useCallback(() => {
+    requestCloseGroupEditor();
+  }, [requestCloseGroupEditor]);
+
+  const closeGroupEditorIfClean = useCallback(() => {
+    if (groupEditorOpenRef.current && !groupEditorDirtyRef.current) {
+      setGroupEditorDirty(false);
+      closeGroupEditor();
+    }
+  }, [closeGroupEditor]);
+
+  const createSessionAndReveal = useCallback(async (groupId?: string) => {
+    closeGroupEditorIfClean();
+    return createSession(groupId);
+  }, [closeGroupEditorIfClean, createSession]);
 
   // ===== 左侧主导航栏分组操作事件监听 =====
   useEffect(() => {
@@ -698,6 +723,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
           openCreateGroup();
           break;
         case 'create-session':
+          closeGroupEditorIfClean();
           void createSession(typeof groupId === 'string' && groupId.trim() ? groupId : undefined);
           break;
         case 'rename-group':
@@ -713,7 +739,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     };
     window.addEventListener('modern-sidebar:group-action', handler);
     return () => window.removeEventListener('modern-sidebar:group-action', handler);
-  }, [createSession, openCreateGroup, openRenameGroup, openEditGroup, setPendingArchiveGroup]);
+  }, [closeGroupEditorIfClean, createSession, openCreateGroup, openRenameGroup, openEditGroup, setPendingArchiveGroup]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -830,14 +856,16 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     attachmentPreviewOpen, setAttachmentPreviewOpen,
     sidebarCollapsed, handleSidebarCollapsedChange, setSessionSheetOpen,
     onEarlyNewSessionIntent: handleEarlyNewSessionIntent,
+    onBeforeSessionReveal: closeGroupEditorIfClean,
   });
 
   // 用户手动点选会话：先作废导航握手里挂起的意图（冷启动期的自动导航
   // 不得在就绪后把用户拽回目标会话），再执行常规切换
   const setCurrentSessionIdByUser = useCallback<typeof setCurrentSessionId>((value) => {
     invalidatePendingChatNavigation();
+    closeGroupEditorIfClean();
     setCurrentSessionId(value);
-  }, [setCurrentSessionId]);
+  }, [closeGroupEditorIfClean, setCurrentSessionId]);
 
   // ===== 会话项渲染 hook =====
   const {
@@ -853,6 +881,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     // B3: 移动端点会话条目后收起左抽屉并回到聊天中屏
     //（浏览视图下打开抽屉选会话也能闭环；桌面端不渲染该侧栏，空操作无副作用）
     onSessionActivated: () => {
+      closeGroupEditorIfClean();
       setViewMode('sidebar');
       setSessionSheetOpen(false);
     },
@@ -867,12 +896,12 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     onEditGroup: openEditGroup,
     // 移动侧栏自带分组归档行内确认，确认后直接执行（不再走 pendingArchiveGroup 主区确认条）
     onArchiveGroup: (group) => { void archiveGroupDirect(group); },
-    isInitialLoading, sessions: sidebarVisibleSessions, visibleGroups, sessionsByGroup, ungroupedSessions,
+    isInitialLoading, sessions: sidebarVisibleSessions, visibleGroups, allGroups: groups, groupsLoaded, sessionsByGroup, ungroupedSessions,
     currentSessionId,
     hasMoreSessions, isLoadingMore,
     t,
     resetDeleteConfirmation,
-    createSession, loadMoreSessions,
+    createSession: createSessionAndReveal, loadMoreSessions,
     renderSessionItem,
     // 会话拖入分组（dnd-kit DnD；handleDragEnd 识别 session-group:/session-ungrouped）
     onSessionDragEnd: handleDragEnd,
@@ -1161,7 +1190,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     closeMobileOpenApp,
     groupEditorOpen,
     groupEditorMode: editingGroup ? 'edit' : 'create',
-    closeGroupEditor: requestCloseGroupEditor,
+    closeGroupEditor: handleMobileHeaderCloseGroupEditor,
     resourceMultiSelectActive,
     resourceMultiSelectToggleRef,
   });

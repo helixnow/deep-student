@@ -9,8 +9,70 @@ import { sanitizeCSS } from '../utils/templateValidation';
 import i18n from '@/i18n';
 
 // 模板数据已迁移到数据库，不再使用硬编码
-// ⚠️ 已彻底移除旧的 _DEPRECATED_TEMPLATE_STRUCTURE 以避免误导和臃肿
+// 已彻底移除旧的 _DEPRECATED_TEMPLATE_STRUCTURE 以避免误导和臃肿
 // -----------------------------------------------------------------------------
+
+function formatTemplateError(error: unknown): string {
+  const parseStructured = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const nested = parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as Record<string, unknown>)
+        : undefined;
+      for (const candidate of [
+        parsed.message,
+        parsed.detail,
+        typeof parsed.error === 'string' ? parsed.error : undefined,
+        nested?.message,
+        nested?.detail,
+        parsed.code,
+        nested?.code,
+      ]) {
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          return candidate.trim();
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  if (error instanceof Error) {
+    return parseStructured(error.message) ?? (error.message || error.name || 'Unknown error');
+  }
+  if (typeof error === 'string') {
+    return parseStructured(error) ?? (error.trim() || 'Unknown error');
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    const nested = record.error && typeof record.error === 'object'
+      ? formatTemplateError(record.error)
+      : typeof record.error === 'string'
+        ? parseStructured(record.error) ?? record.error
+        : undefined;
+    for (const candidate of [
+      record.message,
+      record.detail,
+      nested,
+      record.code,
+      record.errorCode,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized && serialized !== '{}') return serialized;
+    } catch {
+      return 'Unserializable error';
+    }
+  }
+  return 'Unknown error';
+}
 
 /** delete_custom_template 的返回结构（后端 commands.rs，旧调用方忽略返回值不受影响） */
 export interface TemplateDeleteResult {
@@ -26,18 +88,33 @@ export class TemplateManager {
   private customTemplates: CustomAnkiTemplate[] = [];
   private listeners: Array<(templates: CustomAnkiTemplate[]) => void> = [];
   private userDefaultTemplateId: string | null = null;
+  private loadStarted = false;
 
   constructor() {
-    // 初始化时加载模板
-    this.loadTemplates().catch(error => {
-      console.error('Constructor loadTemplates failed:', error);
-      // 强制重试一次
-      setTimeout(() => this.loadTemplates(), 1000);
+    // 延迟到首次访问或正常业务挂载后再加载，避免启动进入恢复/维护模式时在模块求值期误发模板 IPC
+  }
+
+  private isRecoveryShellActive(): boolean {
+    if (typeof document === 'undefined') return false;
+    return Boolean(document.querySelector('[data-recovery-shell="true"]'));
+  }
+
+  private ensureLoaded(): void {
+    if (this.loadStarted || this.isRecoveryShellActive()) {
+      return;
+    }
+    this.loadStarted = true;
+    void this.loadTemplates().catch((error) => {
+      console.error('Lazy loadTemplates failed:', formatTemplateError(error));
     });
   }
 
   // 从数据库加载所有模板
   async loadTemplates(): Promise<void> {
+    if (this.isRecoveryShellActive()) {
+      return;
+    }
+    this.loadStarted = true;
     try {
       const { invoke } = await import('@tauri-apps/api/core');
 
@@ -45,7 +122,7 @@ export class TemplateManager {
       try {
         await invoke('import_builtin_templates');
       } catch (syncErr) {
-        console.warn('Failed to sync builtin templates by version:', syncErr);
+        console.warn('Failed to sync builtin templates by version:', formatTemplateError(syncErr));
       }
 
       // 并行加载所有模板和默认模板设置
@@ -60,7 +137,7 @@ export class TemplateManager {
           allTemplates = await invoke<CustomAnkiTemplate[]>('get_all_custom_templates');
           defaultTemplateId = await invoke<string | null>('get_default_template_id').catch(() => null);
         } catch (importErr) {
-          console.warn('Failed to auto-import builtin templates:', importErr);
+          console.warn('Failed to auto-import builtin templates:', formatTemplateError(importErr));
         }
       }
 
@@ -73,10 +150,8 @@ export class TemplateManager {
       this.customTemplates = allTemplates;
       this.userDefaultTemplateId = defaultTemplateId;
       this.notifyListeners();
-
-      console.log(`🎯 Loaded ${allTemplates.length} templates from database`);
     } catch (error) {
-      console.error('Failed to load templates from database:', error);
+      console.error('Failed to load templates from database:', formatTemplateError(error));
 
       // 如果加载失败，使用最小的后备模板
       this.customTemplates = [this.createEmptyTemplate()];
@@ -86,21 +161,25 @@ export class TemplateManager {
 
   // 获取所有模板
   getAllTemplates(): CustomAnkiTemplate[] {
+    this.ensureLoaded();
     return this.customTemplates;
   }
 
   // 获取活跃模板
   getActiveTemplates(): CustomAnkiTemplate[] {
+    this.ensureLoaded();
     return this.customTemplates.filter(t => t.is_active);
   }
 
   // 根据ID获取模板
   getTemplateById(id: string): CustomAnkiTemplate | undefined {
+    this.ensureLoaded();
     return this.customTemplates.find(template => template.id === id);
   }
 
   // 获取默认模板
   getDefaultTemplate(): CustomAnkiTemplate {
+    this.ensureLoaded();
     // 如果用户设置了默认模板，优先使用用户设置的
     if (this.userDefaultTemplateId) {
       const userDefault = this.customTemplates.find(t => t.id === this.userDefaultTemplateId);
@@ -169,6 +248,7 @@ export class TemplateManager {
 
   // 订阅模板变化
   subscribe(listener: (templates: CustomAnkiTemplate[]) => void): () => void {
+    this.ensureLoaded();
     this.listeners.push(listener);
     return () => {
       const index = this.listeners.indexOf(listener);
@@ -303,11 +383,14 @@ export class TemplateManager {
 
   // 加载用户默认模板设置
   async loadUserDefaultTemplate(): Promise<void> {
+    if (this.isRecoveryShellActive()) {
+      return;
+    }
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       this.userDefaultTemplateId = await invoke<string | null>('get_default_template_id');
     } catch (error) {
-      console.warn('Failed to load user default template:', error);
+      console.warn('Failed to load user default template:', formatTemplateError(error));
       this.userDefaultTemplateId = null;
     }
   }
@@ -320,18 +403,20 @@ export class TemplateManager {
       this.userDefaultTemplateId = templateId;
       this.notifyListeners(); // 通知UI更新
     } catch (error) {
-      console.error('Failed to set default template:', error);
+      console.error('Failed to set default template:', formatTemplateError(error));
       throw error;
     }
   }
 
   // 获取当前默认模板ID
   getDefaultTemplateId(): string | null {
+    this.ensureLoaded();
     return this.userDefaultTemplateId;
   }
 
   // 检查模板是否为默认模板
   isDefaultTemplate(templateId: string): boolean {
+    this.ensureLoaded();
     return this.userDefaultTemplateId === templateId;
   }
 }

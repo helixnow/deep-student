@@ -7,7 +7,7 @@ import { WindowControls } from '@/components/WindowControls';
 import { DsButton } from '@/components/ui/DsButton';
 import { getMobileShellCssVars } from '@/app/shell/mobileShell';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { isMobilePlatform } from '@/utils/platform';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import type { StartupRecoveryStatus } from './dataRecoveryApi';
 import { RecoveryCenter } from './RecoveryCenter';
 import { MobileRestoreRecovery } from './MobileRestoreRecovery';
@@ -18,21 +18,31 @@ interface RecoveryShellProps {
   onDebugExit?: () => void;
 }
 
+const detectWebUiShell = (): boolean => {
+  try {
+    return isWebUiShell();
+  } catch {
+    return Boolean((globalThis as { __DS_WEBUI__?: unknown }).__DS_WEBUI__ === true);
+  }
+};
+
 export const RecoveryShell: React.FC<RecoveryShellProps> = ({
   status,
   debugPreview = false,
   onDebugExit,
 }) => {
   const { t } = useTranslation(['data']);
-  // 对齐 App.tsx 标题栏契约：窗口控制与拖拽区仅在桌面平台且非小屏渲染，
-  // 移动端顶栏只保留标题并避让系统安全区。
+  // 对齐 App.tsx 标题栏契约：窗口控制与拖拽区仅在桌面原生壳且非小屏渲染，
+  // 移动端与 WebUI/PWA 浏览器顶栏只保留标题并避让系统安全区。
   const { isSmallScreen } = useBreakpoint();
-  const showDesktopWindowChrome = !isMobilePlatform() && !isSmallScreen;
+  const isWebUi = detectWebUiShell();
+  const showDesktopWindowChrome = !isMobilePlatform() && !isWebUi && !isSmallScreen;
   const dragRegion = showDesktopWindowChrome ? true : undefined;
   const mobileIncident = status.incident?.kind === 'mobile_pending_restore' ? status.incident : null;
 
   return (
     <div
+      data-recovery-shell="true"
       className="flex h-screen min-h-0 flex-col overflow-hidden bg-background text-foreground"
       // 恢复壳挂载在 App shell 之外，--mobile-safe-area-* 需在本树根部自行定义
       style={getMobileShellCssVars() as React.CSSProperties}

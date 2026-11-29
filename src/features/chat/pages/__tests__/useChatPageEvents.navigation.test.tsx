@@ -13,6 +13,9 @@ import {
 } from '../useChatPageEvents';
 import { addTypedEventListener } from '@/events';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 
 const { invokeMock, notifyMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -178,5 +181,39 @@ describe('useChatPageEvents navigation handshake', () => {
       offPreview();
       isEnabledSpy.mockRestore();
     }
+  });
+
+  it('falls back to activeSpaceId when creating a new session via CHAT_NEW_SESSION and invokes onBeforeSessionReveal', async () => {
+    useStudySpaceStore.getState().resetForTests();
+    useStudySpaceStore.getState().setActiveSpace('grp_physics');
+    const createSession = vi.fn().mockResolvedValue(undefined);
+    const onBeforeSessionReveal = vi.fn();
+
+    render(
+      <Harness
+        deps={makeDeps({
+          isInitialLoading: false,
+          currentSessionId: null,
+          createSession,
+          onBeforeSessionReveal,
+        })}
+      />,
+    );
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_NEW_SESSION));
+    });
+
+    expect(onBeforeSessionReveal).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledWith('grp_physics');
+
+    // In Inbox, passes undefined
+    createSession.mockClear();
+    useStudySpaceStore.getState().setActiveSpace(INBOX_SPACE_ID);
+    act(() => {
+      window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_NEW_SESSION));
+    });
+    expect(createSession).toHaveBeenCalledWith(undefined);
+    useStudySpaceStore.getState().resetForTests();
   });
 });

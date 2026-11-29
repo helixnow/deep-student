@@ -1874,7 +1874,12 @@
     "canonicalOwner": "所属空间",
     "mountSuccess": "已挂载至「{{name}}」",
     "unmountSuccess": "已解除空间挂载",
-    "noSpacesAvailable": "暂无可挂载的学习空间，请先在对话侧栏创建学习空间"
+    "noSpacesAvailable": "暂无可挂载的学习空间，请先在对话侧栏创建学习空间",
+    "untitledSpace": "未命名学习空间",
+    "untitledFolder": "未命名文件夹",
+    "untitledItem": "未命名资料",
+    "mountedCount": "已挂载 {{count}} 项",
+    "examDateLabel": "考期 {{date}}"
   },
   "handoutReader": {
     "defaultCourseName": "深度精读讲义",

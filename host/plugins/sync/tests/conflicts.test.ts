@@ -6,6 +6,7 @@ import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { createTestHost } from './host-fixture.ts';
 import { countUnresolvedConflicts, listUnresolvedConflictRows } from '../repository/conflicts.ts';
+import { ensureConflictTable } from '../repository/conflict-resolver.ts';
 import sync from '../index.ts';
 
 let root: string;
@@ -95,4 +96,56 @@ it('discards quarantine rows without changing business data and retains exact er
     await expect(host.invoke('data_governance_discard_all_quarantine')).rejects.toBe('批量清除失败: blocked');
     expect(db.pluck('SELECT COUNT(*) FROM __sync_quarantine')).toBe(1);
   } finally { await host.dispose(); }
+});
+
+it('ensureConflictTable upgrades pre-side legacy __sync_conflicts (both local_data/remote_data and minimal empty schema)', () => {
+  conn.exec(`
+    CREATE TABLE __sync_conflicts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      local_data TEXT,
+      cloud_data TEXT,
+      resolved_at TEXT
+    );
+    INSERT INTO __sync_conflicts (table_name, record_id, local_data, cloud_data, resolved_at) VALUES
+      ('notes', 'n1', '{"a":1}', '{"a":2}', NULL),
+      ('notes', 'n1', '{"a":1}', '{"a":2}', NULL);
+  `);
+  // Verify SAVEPOINT works even when invoked inside an active outer transaction.
+  conn.transaction((tx) => {
+    ensureConflictTable(tx);
+  });
+  const cols = conn.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map((r) => r.name);
+  expect(cols).toEqual(
+    expect.arrayContaining([
+      'id', 'table_name', 'record_id', 'side', 'data_json', 'data_hash',
+      'winning_device_id', 'losing_device_id', 'detected_at', 'resolved_at', 'resolution',
+    ]),
+  );
+  const indexes = conn.all<{ name: string }>("PRAGMA index_list('__sync_conflicts')").map((r) => r.name);
+  expect(indexes).toContain('idx__sync_conflicts_dedup');
+  const migrated = conn.all<{ side: string; data_json: string; data_hash: string; detected_at: string }>(
+    'SELECT side, data_json, data_hash, detected_at FROM __sync_conflicts ORDER BY side ASC',
+  );
+  expect(migrated).toHaveLength(2);
+  expect(migrated.map(({ side, data_json }) => ({ side, data_json }))).toEqual([
+    { side: 'cloud', data_json: '{"a":2}' },
+    { side: 'local', data_json: '{"a":1}' },
+  ]);
+  for (const row of migrated) {
+    expect(row.data_hash.length).toBeGreaterThan(0);
+    expect(row.detected_at.length).toBeGreaterThan(0);
+  }
+
+  const empty = storage.openFile(':memory:');
+  try {
+    empty.exec('CREATE TABLE __sync_conflicts (id INTEGER PRIMARY KEY, table_name TEXT, record_id TEXT);');
+    ensureConflictTable(empty);
+    expect(empty.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map((r) => r.name)).toContain('side');
+    expect(empty.all<{ name: string }>("PRAGMA index_list('__sync_conflicts')").map((r) => r.name)).toContain('idx__sync_conflicts_dedup');
+    expect(Number(empty.pluck('SELECT COUNT(*) FROM __sync_conflicts'))).toBe(0);
+  } finally {
+    storage.close(empty);
+  }
 });

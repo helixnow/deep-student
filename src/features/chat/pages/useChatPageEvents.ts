@@ -18,6 +18,8 @@ import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { addTypedEventListener } from '@/events';
 import type { ChatSession } from '../types/session';
 import { useViewStore } from '@/stores/viewStore';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import { INBOX_FOLDER_ID, INBOX_SPACE_FILTER_KEY } from '@/shared/study-space/types';
 import { APP_EVENTS } from '@/events/app';
 import { CHAT_PANEL_PDF_FOCUS_SCOPE, requestPdfFocusUntilHandled } from './chatPdfFocus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -68,6 +70,8 @@ export interface UseChatPageEventsDeps {
   setSessionSheetOpen: React.Dispatch<React.SetStateAction<boolean>>;
   /** 冷启动加载期间收到显式新建会话意图（如跨功能 PREFILL_CHAT_INPUT newSession），避免自动恢复旧会话 */
   onEarlyNewSessionIntent?: () => void;
+  /** 导航或新建会话前调用，用于关闭未修改的分组编辑器以立即呈现对话区 */
+  onBeforeSessionReveal?: () => void;
 }
 
 export function useChatPageEvents(deps: UseChatPageEventsDeps) {
@@ -79,7 +83,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     setOpenApp, isSmallScreen, setMobileResourcePanelOpen,
     attachmentPreviewOpen, setAttachmentPreviewOpen,
     sidebarCollapsed, handleSidebarCollapsedChange, setSessionSheetOpen,
-    onEarlyNewSessionIntent,
+    onEarlyNewSessionIntent, onBeforeSessionReveal,
   } = deps;
   // 导航事件监听器保持稳定，ready effect 重放事件时读取本次 render 的加载态。
   // 若把 isInitialLoading 放进监听器依赖，React 会先移除旧监听器，再由前面的
@@ -176,7 +180,10 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
 
     // 内存里已有 store 的会话（已打开过 / 刚建的 draft）必然存在：立即切换，保持同步语义
     const knownInMemory = sessionManager.has(sid);
-    if (knownInMemory) setCurrentSessionId(sid);
+    if (knownInMemory) {
+      onBeforeSessionReveal?.();
+      setCurrentSessionId(sid);
+    }
 
     let session: ChatSession | null;
     try {
@@ -184,7 +191,10 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     } catch (error) {
       // 查询失败（IPC 异常 / 非标准 id）不代表会话不存在：保持旧行为照常切换
       console.warn('[ChatV2Page] Failed to verify navigation target session:', getErrorMessage(error));
-      if (!knownInMemory && isLatest()) setCurrentSessionId(sid);
+      if (!knownInMemory && isLatest()) {
+        onBeforeSessionReveal?.();
+        setCurrentSessionId(sid);
+      }
       return;
     }
 
@@ -198,6 +208,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         showGlobalNotification('warning', t('notes:reference.session_not_found', { defaultValue: 'Session not found' }));
         return;
       }
+      onBeforeSessionReveal?.();
       setCurrentSessionId(sid);
     }
 
@@ -205,7 +216,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     if (!session || isHiddenDraftSession(session)) return;
     const found = session;
     setSessions((prev) => (prev.some((item) => item.id === found.id) ? prev : [found, ...prev]));
-  }, [setCurrentSessionId, setSessions, t]);
+  }, [onBeforeSessionReveal, setCurrentSessionId, setSessions, t]);
 
   useEventRegistry([
     {
@@ -735,7 +746,20 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   }, []);
   const getCurrentSessionGroupId = useCallback(() => {
     const groupId = getCurrentStore()?.getState().groupId;
-    return typeof groupId === 'string' && groupId.trim() ? groupId : undefined;
+    if (typeof groupId === 'string' && groupId.trim()) {
+      return groupId.trim();
+    }
+    const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
+    if (
+      typeof activeSpaceId === 'string' &&
+      activeSpaceId.trim() &&
+      activeSpaceId !== INBOX_FOLDER_ID &&
+      activeSpaceId !== INBOX_SPACE_FILTER_KEY &&
+      activeSpaceId !== 'ungrouped'
+    ) {
+      return activeSpaceId.trim();
+    }
+    return undefined;
   }, [getCurrentStore]);
 
   // 注册命令面板事件监听
@@ -752,6 +776,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         }
         // 事件已被直接消费：清掉握手挂起意图，避免就绪后重复创建
         invalidatePendingChatNavigation();
+        onBeforeSessionReveal?.();
         createSession(getCurrentSessionGroupId());
       },
       // P1-06: 新建分析会话

@@ -4,9 +4,30 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DevicePairingSection } from '../DevicePairingSection';
 
 const mockInvoke = vi.hoisted(() =>
-  vi.fn(async (cmd: string) => {
+  vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     if (cmd === 'get_setting') return null;
-    if (cmd === 'get_settings_by_prefix') return [];
+    if (cmd === 'data_governance_create_pairing_code') {
+      return {
+        pairingCode: `DSPAIR1:generated_payload_${String(args?.pin ?? '')}`,
+        summary: {
+          cloudProvider: 'webdav',
+          llmProviders: 1,
+          includeSkills: true,
+          includePlugins: true,
+        },
+        expiresAt: Date.now() + 15 * 60 * 1000,
+      };
+    }
+    if (cmd === 'data_governance_apply_pairing_code') {
+      return {
+        summary: {
+          cloudProvider: 'webdav',
+          llmProviders: 1,
+          includeSkills: true,
+          includePlugins: true,
+        },
+      };
+    }
     return null;
   }),
 );
@@ -18,7 +39,7 @@ const mockDecodePairingFrame = vi.hoisted(() => vi.fn());
 let currentLang = 'zh-CN';
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: [string, unknown?]) => mockInvoke(...args),
+  invoke: (...args: [string, Record<string, unknown>?]) => mockInvoke(...args),
 }));
 
 vi.mock('@/utils/clipboardUtils', () => ({
@@ -32,26 +53,6 @@ vi.mock('@/components/UnifiedNotification', () => ({
 vi.mock('../../utils/decodePairingQr', () => ({
   decodePairingImage: (...args: [File]) => mockDecodePairingImage(...args),
   decodePairingFrame: (...args: unknown[]) => mockDecodePairingFrame(...args),
-}));
-
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: vi.fn(async (_store: unknown, opts: { pin: string }) => ({
-    pairingCode: `DSPAIR1:generated_payload_${opts.pin}`,
-    summary: {
-      cloudProvider: 'webdav',
-      llmProviders: 1,
-      includeSkills: true,
-      includePlugins: true,
-    },
-  })),
-  applyPairingCode: vi.fn(async () => ({
-    summary: {
-      cloudProvider: 'webdav',
-      llmProviders: 1,
-      includeSkills: true,
-      includePlugins: true,
-    },
-  })),
 }));
 
 vi.mock('react-i18next', async (importOriginal) => {

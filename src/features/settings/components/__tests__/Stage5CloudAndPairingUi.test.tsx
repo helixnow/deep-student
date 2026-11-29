@@ -70,11 +70,6 @@ vi.mock('@/api/dataGovernance', () => ({
   listSyncSnapshotBatches: mockListSnapshots,
 }));
 
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: mockCreatePairingCode,
-  applyPairingCode: vi.fn(),
-}));
-
 const stableT = (key: string, opts?: Record<string, unknown>) => {
   if (key.startsWith('sync:')) {
     const sub = key.slice('sync:'.length).split('.');
@@ -108,10 +103,16 @@ describe('Stage 5 CloudStorage, DevicePairing & ACL Sanitization UI', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    mockInvoke.mockResolvedValue('true');
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'data_governance_create_pairing_code') {
+        return mockCreatePairingCode(args);
+      }
+      return 'true';
+    });
     mockCreatePairingCode.mockResolvedValue({
       pairingCode: 'DSPAIR1:stable-generated-code',
       summary: { cloudProvider: null, llmProviders: 1, includeSkills: true, includePlugins: true },
+      expiresAt: Date.now() + 15 * 60 * 1000,
     });
     mockListQuarantine.mockResolvedValue([]);
     mockListConflicts.mockResolvedValue([]);

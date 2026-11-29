@@ -2,13 +2,13 @@
   "$comment": "由 `node scripts/lint/check-lint-ratchet.mjs --update` 生成：受棘轮约束规则的存量告警，按 (规则, 模块) 只减不增。totals 仅供阅读。",
   "totals": {
     "ds-components/coarse-touch-target": 1211,
-    "ds-components/no-arbitrary-font-size": 673,
+    "ds-components/no-arbitrary-font-size": 668,
     "ds-components/no-arbitrary-z-index": 26,
     "ds-components/no-hardcoded-color": 18,
     "ds-components/no-native-button": 690,
-    "no-console": 503,
+    "no-console": 501,
     "no-restricted-syntax": 586,
-    "react-hooks/exhaustive-deps": 155
+    "react-hooks/exhaustive-deps": 152
   },
   "counts": {
     "ds-components/coarse-touch-target": {
@@ -32,9 +32,9 @@
       "features/workbench": 17
     },
     "ds-components/no-arbitrary-font-size": {
-      "components": 213,
+      "components": 210,
       "debug-panel": 183,
-      "features/chat": 138,
+      "features/chat": 136,
       "features/data-recovery": 7,
       "features/flashcards": 2,
       "features/generative-ui": 2,
@@ -90,7 +90,6 @@
       "app": 1,
       "command-palette": 2,
       "components": 17,
-      "data": 1,
       "debug-panel": 65,
       "dev": 2,
       "dstu": 60,
@@ -101,7 +100,7 @@
       "features/mindmap": 1,
       "features/notes": 15,
       "features/pdf": 1,
-      "features/settings": 4,
+      "features/settings": 3,
       "features/template-management": 2,
       "features/workbench": 4,
       "hooks": 12,
@@ -156,7 +155,7 @@
       "features/notes": 16,
       "features/pdf": 7,
       "features/plugin-workshop": 1,
-      "features/settings": 27,
+      "features/settings": 24,
       "features/study-space": 1,
       "features/todo": 2,
       "features/workbench": 8,

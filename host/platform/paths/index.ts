@@ -7,7 +7,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { definePlugin } from '../../kernel/api.ts';
-import type { DataSlot, PathsService, SlotLayout } from './api.ts';
+import type { DataSlot, OsDirs, PathsService, SlotLayout } from './api.ts';
 import type { PathFlavor } from '../files/api.ts';
 import { isWithin, parseAbsolute } from '../files/path.ts';
 import type { Logger, LogService } from '../log/api.ts';
@@ -15,7 +15,7 @@ import { decodeUtf8Strict, rustTrim, utf8ErrorMessage } from '../util/portable.t
 import { atomicWriteFile, createDirAll } from '../util/durable-fs.ts';
 import { ioMessage, rustJoin } from './compat.ts';
 import { deviceIdShortHash, normalizeDeviceId } from './device-id-core.ts';
-import { SHELL_OS_DIRS_ENV, parseShellOsDirs, resolveAppIdentifier, resolveOsDirs, resolveOsHome, type Env, type Platform } from './os-dirs.ts';
+import { APP_IDENTIFIER_ENV, SHELL_OS_DIRS_ENV, parseShellOsDirs, resolveAppIdentifier, resolveOsDirs, resolveOsHome, type Env, type Platform } from './os-dirs.ts';
 
 export type * from './api.ts';
 export { APP_IDENTIFIER_ENV, SHELL_OS_DIRS_ENV, parseShellOsDirs, resolveAppIdentifier, resolveOsDirs, resolveOsHome } from './os-dirs.ts';
@@ -257,6 +257,49 @@ function isolatedTestEnv(platform: Platform, dataDir: string): Record<string, st
   return process.env.VITEST === undefined ? null : sandboxTestEnv(process.env, platform, dataDir, currentUserHomeRoots());
 }
 
+const DEFAULT_APP_DATA_DIR_NAMES = ['com.deepstudent.app', 'deep-student', 'DeepStudent'] as const;
+
+function normalizeComparablePath(path: string, platform: Platform): string {
+  const unified = platform === 'win32'
+    ? path.replace(/\/+/g, '\\').replace(/\\+$/, '')
+    : path.replace(/\/+$/, '');
+  const canonical = unified === '' ? (platform === 'win32' ? '\\' : '/') : unified;
+  return platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+/**
+ * Only the standard per-user app data directory should migrate OS-global legacy `.device_id` files.
+ * Custom `--data-dir` / isolated profile instances must stay isolated so distinct local instances
+ * never inherit the same global `device_id`.
+ */
+function isDefaultAppDataDir(
+  base: string,
+  os: OsDirs,
+  env: Env,
+  identifier: string,
+  platform: Platform,
+  sep: '/' | '\\',
+): boolean {
+  const normalizedBase = normalizeComparablePath(base, platform);
+  if (normalizedBase === normalizeComparablePath(os.home, platform)) {
+    return true;
+  }
+  const explicitIdentifier = env[APP_IDENTIFIER_ENV];
+  const dirNames = new Set<string>(DEFAULT_APP_DATA_DIR_NAMES);
+  if (explicitIdentifier && explicitIdentifier === identifier) {
+    dirNames.add(explicitIdentifier);
+  }
+  for (const name of dirNames) {
+    if (
+      normalizeComparablePath(rustJoin(os.data, sep, name), platform) === normalizedBase
+      || normalizeComparablePath(rustJoin(os.dataLocal, sep, name), platform) === normalizedBase
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createPaths(options: PathsOptions): PathsService {
   const platform = options.platform;
   // 注入的环境做副本：persistDeviceIdAfterRestore 写入 DEVICE_ID 时不影响调用方对象。
@@ -277,7 +320,9 @@ export function createPaths(options: PathsOptions): PathsService {
   const legacyRootDeviceIdFile = j(base, 'device_id');
   const legacyDeviceIdFiles = [
     legacyRootDeviceIdFile,
-    ...[os.dataLocal, os.config, os.home].map((dir) => j(dir, 'deep-student', '.device_id')),
+    ...(isDefaultAppDataDir(base, os, env, identifier, platform, sep)
+      ? [os.dataLocal, os.config, os.home].map((dir) => j(dir, 'deep-student', '.device_id'))
+      : []),
   ];
   const debugLogRoots = [...new Set([appLogDir, base, j(slotsDir, 'slotA'), j(slotsDir, 'slotB')])]
     .sort((a, b) => compareRustPaths(a, b, platform));

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import zhData from '@/locales/zh-CN/data.json';
 import type { StartupComponentIssue } from '@/stores/systemStatusStore';
 
-vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => false }));
+vi.mock('@/utils/platform', () => ({ isMobilePlatform: () => false, isWebUiShell: () => false }));
 vi.mock('@/components/WindowControls', () => ({ WindowControls: () => null }));
 vi.mock('../dataRecoveryApi', () => ({
   exportStartupRecoveryReport: vi.fn(async () => null),

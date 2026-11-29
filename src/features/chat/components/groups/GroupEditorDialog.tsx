@@ -181,7 +181,7 @@ export interface GroupEditorPanelProps {
   initial?: SessionGroup | null;
   autoFocusField?: 'name' | null;
   onSubmit: (payload: CreateGroupRequest | UpdateGroupRequest) => Promise<SessionGroup | void>;
-  onClose: () => void;
+  onClose: (options?: { force?: boolean }) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onArchive?: () => void;
   onMobileBrowse?: (
@@ -226,6 +226,32 @@ function sanitizeIconToken(rawIcon: string | undefined): string {
   return PRESET_ICONS.some((item) => item.name === trimmed) ? trimmed : '';
 }
 
+function getLocalizedResourceTypeLabel(
+  itemType: string,
+  t: (key: string, options?: { defaultValue?: string }) => string,
+): string {
+  const normalized = itemType.trim().toLowerCase();
+  switch (normalized) {
+    case 'folder':
+      return t('learningHub:folder.label', { defaultValue: 'Folder' });
+    case 'exam':
+    case 'exam_sheet':
+      return t('learningHub:resourceType.exam', { defaultValue: 'Exam' });
+    case 'note':
+    case 'textbook':
+    case 'mistake':
+    case 'translation':
+    case 'essay':
+    case 'image':
+    case 'file':
+    case 'mindmap':
+    case 'todo':
+      return t(`learningHub:resourceType.${normalized}`, { defaultValue: normalized });
+    default:
+      return t('learningHub:resourceType.file', { defaultValue: 'Document' });
+  }
+}
+
 export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   mode,
   initial,
@@ -237,7 +263,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   onMobileBrowse,
   embeddedInDialog = false,
 }) => {
-  const { t } = useTranslation(['chatV2', 'common', 'skills']);
+  const { t } = useTranslation(['chatV2', 'common', 'skills', 'learningHub']);
   const [activeTab, setActiveTab] = useState<EditorTabId>('general');
 
   // General & Prompt state
@@ -864,7 +890,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
           });
         }
       }
-      onClose();
+      onDirtyChange?.(false);
+      onClose({ force: true });
     } catch (error: unknown) {
       useStudySpaceStore.getState().stageCreateProfileDraft(null);
       console.error('[GroupEditorPanel] Failed to save group:', getErrorMessage(error));
@@ -887,6 +914,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     mode,
     name,
     onClose,
+    onDirtyChange,
     onSubmit,
     parseDailyBudgetMinutes,
     pinnedResourceIds,
@@ -1030,7 +1058,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
             <DsButton
               variant="ghost"
               type="button"
-              onClick={onClose}
+              onClick={() => onClose()}
               disabled={isSaving}
               className="h-8 [@media(pointer:coarse)]:!h-11 px-3"
             >
@@ -1356,7 +1384,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               {stripEmojiText(ref.name) || ref.name}
                             </span>
                             <span className="shrink-0 text-xs text-muted-foreground/60">
-                              {ref.type}
+                              {getLocalizedResourceTypeLabel(ref.type, t)}
                             </span>
                           </div>
                           <button
@@ -1725,12 +1753,12 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               {displayTitle}
                             </span>
                             {isMissingSource ? (
-                              <span className="shrink-0 text-[11px] text-warning">
+                              <span className="shrink-0 text-xs text-warning">
                                 {t('studySpace.mounts.missingHint')}
                               </span>
                             ) : (
-                              <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                                {mount.itemType}
+                              <span className="shrink-0 text-xs text-muted-foreground">
+                                {getLocalizedResourceTypeLabel(mount.itemType, t)}
                               </span>
                             )}
                           </div>
@@ -1771,7 +1799,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
 export interface GroupEditorDialogProps extends Omit<GroupEditorPanelProps, 'onClose'> {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onClose?: () => void;
+  onClose?: (options?: { force?: boolean }) => void;
 }
 
 export const GroupEditorDialog: React.FC<GroupEditorDialogProps> = ({
@@ -1781,8 +1809,8 @@ export const GroupEditorDialog: React.FC<GroupEditorDialogProps> = ({
   ...panelProps
 }) => {
   const { t } = useTranslation('chatV2');
-  const handleClose = useCallback(() => {
-    onClose?.();
+  const handleClose = useCallback((options?: { force?: boolean }) => {
+    onClose?.(options);
     onOpenChange(false);
   }, [onClose, onOpenChange]);
 

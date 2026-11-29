@@ -142,4 +142,30 @@ describe('finderStore.enterFolder', () => {
     await enterPromise;
     expect(useFinderStore.getState().currentPath.breadcrumbs[0]?.name).toBe('真实名称');
   });
+
+  it('clears stale items immediately when switching to a different folder (DEFECT-6)', async () => {
+    useFinderStore.setState({
+      items: [
+        {
+          id: 'note_prev_dir',
+          path: '/note_prev_dir',
+          name: 'Old Directory Note',
+          type: 'note',
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
+    });
+    getBreadcrumbsMock.mockResolvedValueOnce({
+      ok: true,
+      value: [{ id: 'fld_space_target', name: '物理空间' }],
+    });
+
+    const enterPromise = useFinderStore.getState().enterFolder('fld_space_target', '物理空间');
+    // Stale items from the previous directory must be cleared immediately on navigateTo
+    expect(useFinderStore.getState().items).toEqual([]);
+    await enterPromise;
+    expect(useFinderStore.getState().currentPath.folderId).toBe('fld_space_target');
+    expect(useFinderStore.getState().items).toEqual([]);
+  });
 });

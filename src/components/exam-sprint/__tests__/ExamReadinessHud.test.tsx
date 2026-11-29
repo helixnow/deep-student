@@ -1,6 +1,7 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import zhReview from '../../../locales/zh-CN/review.json';
 import enReview from '../../../locales/en-US/review.json';
 import { ExamReadinessHud } from '../ExamReadinessHud';
@@ -57,6 +58,7 @@ function collectKeyPaths(obj: Record<string, unknown>, prefix = ''): string[] {
 
 describe('ExamReadinessHud', () => {
   beforeEach(() => {
+    resetCtInvokeHandlers();
     resetSprintLauncherStoreForTest();
   });
 
@@ -142,6 +144,79 @@ describe('ExamReadinessHud', () => {
     render(<ExamReadinessHud variant="mobile-banner" />);
     expect(screen.getByTestId('hud-mobile-set-exam').textContent).toContain('设置考期');
     expect(screen.getByTestId('exam-readiness-hud-mobile').textContent).toContain('7 日预测提取率 86.4%');
+  });
+
+  it('launches global sprint when active space has 0 items but global due items exist, and disables caught-up CTA when global is also 0 (DEFECT-4)', async () => {
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'getExamReadiness') {
+          return buildHudReadiness({
+            spaceId: null,
+            selectedSprintCount: 5,
+            estimatedSprintMinutes: 3,
+            estimatedSprintSeconds: 180,
+          });
+        }
+        return null;
+      },
+    });
+    setSprintReadinessForTest(
+      buildHudReadiness({
+        spaceId: 'space_empty',
+        selectedSprintCount: 0,
+        estimatedSprintMinutes: 0,
+        estimatedSprintSeconds: 0,
+      }),
+    );
+
+    const view = render(<ExamReadinessHud variant="agenda-strip" />);
+    const cta = screen.getByTestId('wb-agenda-sprint-cta');
+    await waitFor(() => {
+      expect(cta.textContent).toContain('冲刺全部待复习');
+      expect(cta).not.toBeDisabled();
+    });
+
+    fireEvent.click(cta);
+    expect(getSprintLauncherSnapshot().isOpen).toBe(true);
+    expect(getSprintLauncherSnapshot().launchOptions).toMatchObject({
+      source: 'desktop-agenda',
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    });
+    view.unmount();
+
+    resetSprintLauncherStoreForTest();
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'getExamReadiness') {
+          return buildHudReadiness({
+            spaceId: null,
+            selectedSprintCount: 0,
+            estimatedSprintMinutes: 0,
+            estimatedSprintSeconds: 0,
+          });
+        }
+        return null;
+      },
+    });
+    setSprintReadinessForTest(
+      buildHudReadiness({
+        spaceId: 'space_empty',
+        selectedSprintCount: 0,
+        estimatedSprintMinutes: 0,
+        estimatedSprintSeconds: 0,
+      }),
+    );
+
+    render(<ExamReadinessHud variant="agenda-strip" />);
+    const idleCta = screen.getByTestId('wb-agenda-sprint-cta');
+    await waitFor(() => {
+      expect(idleCta.textContent).toContain('今日已清零');
+      expect(idleCta).toBeDisabled();
+    });
+    fireEvent.click(idleCta);
+    expect(getSprintLauncherSnapshot().isOpen).toBe(false);
   });
 
   it('maintains 100% examSprint key tree parity between zh-CN/review.json and en-US/review.json', () => {

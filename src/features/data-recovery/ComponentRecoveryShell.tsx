@@ -16,7 +16,8 @@ import { useComponentReasonText } from '@/components/system-status/useComponentR
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/shad/Tabs';
 import { getMobileShellCssVars } from '@/app/shell/mobileShell';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { isMobilePlatform } from '@/utils/platform';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import type { StartupComponentIssue } from '@/stores/systemStatusStore';
 import { exportStartupRecoveryReport, retryRecoveryStartup } from './dataRecoveryApi';
 import { describeComponentRecovery, type ComponentRecoveryDescription } from './recoveryDescription';
@@ -38,6 +39,14 @@ interface ComponentRecoveryShellProps {
   onDebugExit?: () => void;
 }
 
+const detectWebUiShell = (): boolean => {
+  try {
+    return isWebUiShell();
+  } catch {
+    return Boolean((globalThis as { __DS_WEBUI__?: unknown }).__DS_WEBUI__ === true);
+  }
+};
+
 export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
   components,
   debugPreview = false,
@@ -47,16 +56,63 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
   const reasonText = useComponentReasonText();
   const affected = components.filter((component) => component.status !== 'healthy');
   const healthy = components.filter((component) => component.status === 'healthy');
+  const [retrying, setRetrying] = useState(false);
+  const [retryStatus, setRetryStatus] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [tab, setTab] = useState<RecoveryTab>('status');
-  // 对齐 App.tsx 标题栏契约：窗口控制与拖拽区仅在桌面平台且非小屏渲染，
-  // 移动端顶栏只保留标题并避让系统安全区。
+  // 对齐 App.tsx 标题栏契约：窗口控制与拖拽区仅在桌面原生壳且非小屏渲染，
+  // 移动端与 WebUI/PWA 浏览器顶栏只保留标题并避让系统安全区。
   const { isSmallScreen } = useBreakpoint();
-  const showDesktopWindowChrome = !isMobilePlatform() && !isSmallScreen;
+  const isWebUi = detectWebUiShell();
+  const showDesktopWindowChrome = !isMobilePlatform() && !isWebUi && !isSmallScreen;
   const dragRegion = showDesktopWindowChrome ? true : undefined;
+
+  const handleRetryStartup = async () => {
+    if (debugPreview) {
+      onDebugExit?.();
+      return;
+    }
+    if (retrying) return;
+    setRetrying(true);
+    setRetryError(null);
+    setRetryStatus(null);
+    try {
+      await retryRecoveryStartup();
+      setRetryStatus(t('data:recovery.retry_startup_requested'));
+    } catch (error) {
+      setRetryError(getErrorMessage(error));
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleExportDiagnostic = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    setExportSuccess(null);
+    try {
+      const savedPath = await exportStartupRecoveryReport();
+      if (savedPath) {
+        setExportSuccess(
+          isWebUi
+            ? t('data:recovery.export_diagnostic_success_webui')
+            : t('data:recovery.export_diagnostic_success', { path: savedPath }),
+        );
+      }
+    } catch (error) {
+      setExportError(getErrorMessage(error));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div
+      data-recovery-shell="true"
       className="flex h-screen min-h-0 flex-col overflow-hidden bg-background text-foreground"
       // 恢复壳挂载在 App shell 之外，--mobile-safe-area-* 需在本树根部自行定义
       style={getMobileShellCssVars() as React.CSSProperties}
@@ -163,33 +219,37 @@ export const ComponentRecoveryShell: React.FC<ComponentRecoveryShellProps> = ({
                     <div className="mt-4 flex flex-wrap gap-2">
                       <DsButton
                         className="[@media(pointer:coarse)]:!min-h-11"
+                        disabled={retrying}
                         onClick={() => {
-                          if (debugPreview) {
-                            onDebugExit?.();
-                          } else {
-                            void retryRecoveryStartup();
-                          }
+                          void handleRetryStartup();
                         }}
                       >
-                        <ArrowClockwise size={16} className="mr-1.5" />
-                        {t('data:recovery.retry_startup')}
+                        <ArrowClockwise size={16} className={retrying ? 'mr-1.5 animate-spin' : 'mr-1.5'} />
+                        {t(retrying ? 'data:recovery.retrying_startup' : 'data:recovery.retry_startup')}
                       </DsButton>
                       {!debugPreview && <DsButton
                         className="[@media(pointer:coarse)]:!min-h-11"
                         variant="secondary"
+                        disabled={exporting}
                         onClick={() => {
-                          setExportError(null);
-                          void exportStartupRecoveryReport().catch((error) => {
-                            setExportError(error instanceof Error ? error.message : String(error));
-                          });
+                          void handleExportDiagnostic();
                         }}
                       >
                         <Export size={16} className="mr-1.5" />
-                        {t('data:recovery.export_diagnostic')}
+                        {t(exporting ? 'data:recovery.exporting_diagnostic' : 'data:recovery.export_diagnostic')}
                       </DsButton>}
                     </div>
+                    {retryStatus && (
+                      <p role="status" className="mt-3 break-words text-sm text-muted-foreground">{retryStatus}</p>
+                    )}
+                    {retryError && (
+                      <p role="alert" className="mt-3 break-words text-sm text-destructive">{retryError}</p>
+                    )}
+                    {exportSuccess && (
+                      <p role="status" className="mt-3 break-words text-sm text-success">{exportSuccess}</p>
+                    )}
                     {exportError && (
-                      <p className="mt-3 break-words text-sm text-destructive">{exportError}</p>
+                      <p role="alert" className="mt-3 break-words text-sm text-destructive">{exportError}</p>
                     )}
                   </div>
                 </div>

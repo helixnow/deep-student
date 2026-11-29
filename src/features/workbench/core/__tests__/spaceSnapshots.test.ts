@@ -278,7 +278,8 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
     expect(restoredMath.tilingRatios[tilingPairKey(mathPdfId, mathNotesId)]).toBe(0.62);
     expect(getStagePresetState().activeStagePreset).toBe('deep-reading-map');
 
-    // Switch back to Space B (space_physics): customized 0.36 ratio restored
+    // Switch back to Space B (space_physics): customized 0.36 ratio restored,
+    // and live singleton `notes` preserves its window id across the space transition
     await handleStudySpaceChanged(
       makeSpaceEventDetail({
         spaceId: 'space_physics',
@@ -287,10 +288,13 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
       }),
     );
     const restoredPhysics = useWindowStore.getState();
-    expect(restoredPhysics.tilingRatios[tilingPairKey(physNotes.id, physChat.id)]).toBe(0.36);
+    const restoredPhysNotes = Object.values(restoredPhysics.windows).find((w) => w.typeId === 'notes')!;
+    const restoredPhysChat = Object.values(restoredPhysics.windows).find((w) => w.typeId === 'chat')!;
+    expect(restoredPhysNotes.id).toBe(mathNotesId);
+    expect(restoredPhysics.tilingRatios[tilingPairKey(restoredPhysNotes.id, restoredPhysChat.id)]).toBe(0.36);
     expect(getStagePresetState().activeStagePreset).toBe('note-cocreation');
 
-    // Switch back to Inbox: floating window frame restored
+    // Switch back to Inbox: floating window frame restored while live singleton `chat` preserves its id
     await handleStudySpaceChanged(
       makeSpaceEventDetail({
         spaceId: null,
@@ -299,13 +303,15 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
       }),
     );
     const restoredInbox = useWindowStore.getState();
-    expect(restoredInbox.windows[inboxWinId]?.frame).toEqual({
+    const restoredInboxChat = Object.values(restoredInbox.windows).find((w) => w.typeId === 'chat');
+    expect(restoredInboxChat?.id).toBe(restoredPhysChat.id);
+    expect(restoredInboxChat?.frame).toEqual({
       x: 210,
       y: 140,
       w: 640,
       h: 480,
     });
-    expect(restoredInbox.windows[inboxWinId]?.displayMode).toBe('floating');
+    expect(restoredInboxChat?.displayMode).toBe('floating');
   });
 
   it('synchronously captures outgoing Space A layout before concurrent microtask preset mutations', async () => {
@@ -373,7 +379,11 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
         .sort();
       expect(spaceBTypes).toEqual(['files', 'notes']);
 
-      // Switching back to Space A restores exact frames & 0.64 ratio despite W03 microtask race
+      // Switching back to Space A restores exact frames & 0.64 ratio despite W03 microtask race,
+      // while preserving live singleton `notes` window id and remapping tilingRatios accordingly
+      const liveNotesBeforeReturn = Object.values(useWindowStore.getState().windows).find(
+        (w) => w.typeId === 'notes',
+      )!;
       await handleStudySpaceChanged(
         makeSpaceEventDetail({
           spaceId: 'space_math',
@@ -381,8 +391,11 @@ describe('Per-Space Workbench Layout Isolation & Synchronous Outgoing Capture', 
           workbenchLayoutPreset: 'split_reader_chat',
         }),
       );
-      expect(useWindowStore.getState().tilingRatios[pairKey]).toBe(0.64);
-      expect(useWindowStore.getState().windows[winLeft]?.restoreFrame).toEqual({
+      const restoredMathState = useWindowStore.getState();
+      const restoredNotes = Object.values(restoredMathState.windows).find((w) => w.typeId === 'notes')!;
+      expect(restoredNotes.id).toBe(liveNotesBeforeReturn.id);
+      expect(restoredMathState.tilingRatios[tilingPairKey(winLeft, restoredNotes.id)]).toBe(0.64);
+      expect(restoredMathState.windows[winLeft]?.restoreFrame).toEqual({
         x: 50,
         y: 40,
         w: 600,
@@ -531,5 +544,81 @@ describe('Legacy Migration, Mirror Hook & LRU Eviction', () => {
     const survivor = useWindowStore.getState().windows[dirtyWinId];
     expect(survivor).toBeDefined();
     expect(survivor.minimized).toBe(true);
+  });
+
+  it('preserves live singleton window ids and remaps tilingRatios and focusStack across space transitions without remounting', async () => {
+    localStorage.setItem(ACTIVE_STUDY_SPACE_STORAGE_KEY, 'space_alpha');
+    await bootInitialSpaceWorkbench('space_alpha');
+
+    const liveChatId = useWindowStore.getState().openWindow({
+      typeId: 'chat',
+      title: 'Alpha Chat',
+      initialFrame: { x: 40, y: 40, w: 600, h: 520 },
+    });
+    const liveNotesId = useWindowStore.getState().openWindow({
+      typeId: 'notes',
+      title: 'Alpha Notes',
+      initialFrame: { x: 660, y: 40, w: 600, h: 520 },
+    });
+    useWindowStore.getState().batchSetDisplayModes?.([
+      { id: liveNotesId, mode: 'tiled-left' },
+      { id: liveChatId, mode: 'tiled-right' },
+    ]);
+    useWindowStore.getState().setTilingRatio(tilingPairKey(liveNotesId, liveChatId), 0.44);
+
+    // Pre-populate Space Beta snapshot with different saved window IDs for the same singletons
+    const betaSnapChat = makeWin({
+      id: 'snap_beta_chat',
+      typeId: 'chat',
+      title: 'Beta Chat',
+      displayMode: 'tiled-right',
+      frame: { x: 760, y: 60, w: 640, h: 560 },
+      restoreFrame: { x: 760, y: 60, w: 640, h: 560 },
+      zIndex: 20,
+      lastFocusedAt: 2000,
+    });
+    const betaSnapNotes = makeWin({
+      id: 'snap_beta_notes',
+      typeId: 'notes',
+      title: 'Beta Notes',
+      displayMode: 'tiled-left',
+      frame: { x: 60, y: 60, w: 640, h: 560 },
+      restoreFrame: { x: 60, y: 60, w: 640, h: 560 },
+      zIndex: 10,
+      lastFocusedAt: 1000,
+    });
+    await saveSpaceWorkbenchEntry({
+      spaceKey: 'space_beta',
+      snapshot: {
+        version: 1,
+        windows: [betaSnapNotes, betaSnapChat],
+        dockPinned: ['chat', 'notes'],
+        tilingRatios: { 'snap_beta_notes:snap_beta_chat': 0.58 },
+      },
+      activeStagePreset: 'note-cocreation',
+      nextActiveSpaceKey: 'space_alpha',
+    });
+
+    await handleStudySpaceChanged(
+      makeSpaceEventDetail({
+        spaceId: 'space_beta',
+        rootFolderId: 'fld_beta',
+        workbenchLayoutPreset: 'split_notes_chat',
+      }),
+    );
+
+    const betaState = useWindowStore.getState();
+    // Both singleton windows keep their live IDs (preventing ChatAppWindow/NotesApp unmount/remount)
+    expect(betaState.windows[liveChatId]).toBeDefined();
+    expect(betaState.windows[liveNotesId]).toBeDefined();
+    expect(betaState.windows['snap_beta_chat']).toBeUndefined();
+    expect(betaState.windows['snap_beta_notes']).toBeUndefined();
+    // Geometry & title come from Beta's snapshot
+    expect(betaState.windows[liveChatId].title).toBe('Beta Chat');
+    expect(betaState.windows[liveChatId].restoreFrame).toEqual({ x: 760, y: 60, w: 640, h: 560 });
+    // tilingRatios & focusStack are remapped to the preserved live IDs
+    expect(betaState.tilingRatios[tilingPairKey(liveNotesId, liveChatId)]).toBe(0.58);
+    expect(betaState.focusStack).toEqual([liveNotesId, liveChatId]);
+    expect(betaState.lifecycles[liveChatId]).toBe('focused');
   });
 });

@@ -373,4 +373,44 @@ describe('useSpaceAutoScope & sendOptions memory scoping', () => {
     expect(globalOnlyOpts.systemPromptOverride).toBe('Base group prompt.');
     expect(globalOnlyOpts.systemPromptOverride).not.toContain('Study Space Memory Scope');
   });
+
+  it('does NOT call hydrateFromGroups or kick activeSpaceId back to inbox when mounted with unloaded empty groups', async () => {
+    const physicsGroup = makeSpaceGroup('grp_physics', 'Physics I', 'fld_physics_101');
+    useStudySpaceStore.getState().upsertGroupInState(physicsGroup);
+    useStudySpaceStore.getState().setActiveSpace('grp_physics');
+
+    const hydrateSpy = vi.spyOn(useStudySpaceStore.getState(), 'hydrateFromGroups');
+    const createSessionMock = vi.fn(async () => undefined);
+
+    const { rerender } = renderHook(
+      ({ groups, groupsLoaded }: { groups: SessionGroup[]; groupsLoaded?: boolean }) =>
+        useSpaceAutoScope({
+          currentSessionId: null,
+          currentSession: null,
+          groups,
+          groupsLoaded,
+          createSession: createSessionMock,
+        }),
+      { initialProps: { groups: [] as SessionGroup[], groupsLoaded: false as boolean | undefined } },
+    );
+
+    await act(async () => undefined);
+    expect(hydrateSpy).not.toHaveBeenCalled();
+    expect(useStudySpaceStore.getState().activeSpaceId).toBe('grp_physics');
+
+    // Also safe when groupsLoaded is omitted with empty groups
+    rerender({ groups: [], groupsLoaded: undefined });
+    await act(async () => undefined);
+    expect(hydrateSpy).not.toHaveBeenCalled();
+    expect(useStudySpaceStore.getState().activeSpaceId).toBe('grp_physics');
+
+    // Once groups finish loading (groupsLoaded: true), hydrate runs cleanly without kicking activeSpaceId
+    invokeMock.mockResolvedValue([]);
+    rerender({ groups: [physicsGroup], groupsLoaded: true });
+    await act(async () => undefined);
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    expect(hydrateSpy).toHaveBeenCalledWith([physicsGroup]);
+    expect(useStudySpaceStore.getState().activeSpaceId).toBe('grp_physics');
+    hydrateSpy.mockRestore();
+  });
 });

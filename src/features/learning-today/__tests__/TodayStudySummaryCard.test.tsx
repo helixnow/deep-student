@@ -2,11 +2,14 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { snapshot, openTodayReviewTarget, openDailySprint, todoState } = vi.hoisted(() => ({
+const { snapshot, openTodayReviewTarget, openDailySprint, todoState, sprintState } = vi.hoisted(() => ({
   snapshot: { cards: 0, mistakes: 0, notes: 0, dueNotes: [] as unknown[] },
   openTodayReviewTarget: vi.fn(),
   openDailySprint: vi.fn(),
   todoState: { count: 0 },
+  sprintState: {
+    readiness: null as { selectedSprintCount: number; estimatedSprintMinutes: number } | null,
+  },
 }));
 
 vi.mock('../todayLearningStore', () => ({
@@ -20,7 +23,7 @@ vi.mock('../todayTodoCount', () => ({
 }));
 vi.mock('@/components/exam-sprint', () => ({
   openDailySprint,
-  useSprintLauncherSnapshot: () => ({ readiness: null }),
+  useSprintLauncherSnapshot: () => ({ readiness: sprintState.readiness }),
 }));
 
 import { TodayStudySummaryCard } from '../TodayStudySummaryCard';
@@ -30,6 +33,7 @@ describe('TodayStudySummaryCard', () => {
     vi.clearAllMocks();
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
     todoState.count = 0;
+    sprintState.readiness = null;
   });
 
   it('returns null when nothing is due', () => {
@@ -39,6 +43,7 @@ describe('TodayStudySummaryCard', () => {
 
   it('aggregates due flashcards, mistake FSRS, review notes, and today todos with one-click navigation', () => {
     Object.assign(snapshot, { cards: 5, mistakes: 3, notes: 2 });
+    sprintState.readiness = { selectedSprintCount: 8, estimatedSprintMinutes: 5 };
     const onOpenTodos = vi.fn();
 
     render(<TodayStudySummaryCard inTodayTodoView todoDueCount={4} onOpenTodos={onOpenTodos} />);
@@ -60,6 +65,21 @@ describe('TodayStudySummaryCard', () => {
 
     fireEvent.click(screen.getByTestId('today-summary-sprint'));
     expect(openDailySprint).toHaveBeenCalledWith({ source: 'todo-today' });
+  });
+
+  it('launches explicit global sprint scope when active space has 0 items but global due items exist', () => {
+    Object.assign(snapshot, { cards: 2, mistakes: 1, notes: 0 });
+    sprintState.readiness = { selectedSprintCount: 0, estimatedSprintMinutes: 0 };
+
+    render(<TodayStudySummaryCard inTodayTodoView todoDueCount={0} />);
+    fireEvent.click(screen.getByTestId('today-summary-sprint'));
+
+    expect(openDailySprint).toHaveBeenCalledWith({
+      source: 'todo-today',
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    });
   });
 
   it('falls back to openTodayReviewTarget("todos") when onOpenTodos is not provided', () => {

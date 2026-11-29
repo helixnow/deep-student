@@ -5,8 +5,10 @@
  * 返回 balance_infos[0].total_balance / currency。
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import type { VendorConfig } from '@/types';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { resolveApiKey } from './vendorModelService';
 
 export const DEEPSEEK_OFFICIAL_HOST = 'api.deepseek.com';
@@ -50,19 +52,43 @@ export function buildDeepSeekBalanceUrl(): string {
   return DEEPSEEK_BALANCE_URL;
 }
 
+function normalizeDeepSeekBalanceError(error: unknown): Error {
+  const message = getErrorMessage(error).toLowerCase();
+  if (message.includes('no_api_key')) return new Error('no_api_key');
+  if (message.includes('unauthorized')) return new Error('unauthorized');
+  if (message.includes('no_balance_info')) return new Error('no_balance_info');
+  return new Error('fetch_failed');
+}
+
 /**
- * 查询余额。fetcher 可注入以便测试；默认走 Tauri HTTP 插件（绕过 CORS）。
+ * 查询余额。fetcher 可注入以便测试；Tauri 运行时默认走后端 `deepseek_get_balance`（安全读取内置凭据），
+ * 非 Tauri 环境或注入自定义 fetcher 时走直接 HTTP 查询。
  */
 export async function queryDeepSeekBalance(
   vendor: VendorConfig,
-  fetcher: typeof fetch = tauriFetch as unknown as typeof fetch,
+  fetcher?: typeof fetch,
 ): Promise<DeepSeekBalanceResult> {
+  const hasTauriRuntime =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+  if (!fetcher && hasTauriRuntime) {
+    try {
+      return await invoke<DeepSeekBalanceResult>('deepseek_get_balance', {
+        vendorId: vendor.id,
+      });
+    } catch (error: unknown) {
+      throw normalizeDeepSeekBalanceError(error);
+    }
+  }
+
   const key = await resolveApiKey(vendor);
   if (!key) {
     throw new Error('no_api_key');
   }
 
-  const response = await fetcher(buildDeepSeekBalanceUrl(), {
+  const effectiveFetcher = fetcher ?? (tauriFetch as unknown as typeof fetch);
+  const response = await effectiveFetcher(buildDeepSeekBalanceUrl(), {
     method: 'GET',
     headers: { Authorization: `Bearer ${key}` },
   });

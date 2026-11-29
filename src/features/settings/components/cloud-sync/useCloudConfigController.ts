@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { invoke } from '@tauri-apps/api/core';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -144,7 +143,6 @@ export function useCloudConfigController({
   );
 
   useEffect(() => {
-    formRevisionRef.current += 1;
     const currentFormKey = JSON.stringify([
       provider,
       webdavConfig,
@@ -162,6 +160,7 @@ export function useCloudConfigController({
       hydratingFormRef.current = false;
       return;
     }
+    formRevisionRef.current += 1;
     userEditedRef.current = true;
     setHasUserEdited(true);
     setConfigPhase('draft');
@@ -221,6 +220,29 @@ export function useCloudConfigController({
             }
             if (config.root) setRoot(config.root);
             setAllowInsecure(config.allowInsecure ?? false);
+            void (async () => {
+              try {
+                if (typeof cloudApi.getSyncStatus === 'function') {
+                  const status = await cloudApi.getSyncStatus(config);
+                  if (!active || userEditedRef.current) return;
+                  if (status) {
+                    setSyncStatus(status);
+                    if (status.connected !== false) {
+                      setConnectionStatus('connected');
+                    }
+                  }
+                }
+                if (typeof cloudApi.listVersions === 'function') {
+                  const versionList = await cloudApi.listVersions(config);
+                  if (!active || userEditedRef.current) return;
+                  if (Array.isArray(versionList)) {
+                    setVersions(versionList);
+                  }
+                }
+              } catch (refreshError: unknown) {
+                console.warn('Failed to hydrate cloud status/versions on mount:', refreshError);
+              }
+            })();
           }
           void probeRemoteSyncDataset(config).then((hasRemote) => {
             if (active && !userEditedRef.current) {
@@ -359,12 +381,6 @@ export function useCloudConfigController({
           `${secureMessage ?? t('cloudStorage:messages.configPublishFailed')}: ${localizeCloudError(e)}`,
         );
         return;
-      }
-
-      try {
-        await invoke('delete_setting', { key: 'cloud_storage_credentials' });
-      } catch {
-        // Best-effort cleanup when delete_setting is absent in isolated test mocks
       }
 
       setSecureStoreIssue(null);
@@ -839,11 +855,6 @@ export function useCloudConfigController({
       clearFailed = true;
       console.warn('Failed to clear cloud config backend SSOT:', e);
     }
-    try {
-      await invoke('delete_setting', { key: 'cloud_storage_credentials' });
-    } catch {
-      // Best-effort purge of legacy slot-scoped credentials mirror
-    }
     localStorage.removeItem(CONFIG_STORAGE_KEY);
     localStorage.removeItem(cloudApi.CLOUD_STORAGE_LEGACY_STORAGE_KEY);
     localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
@@ -884,11 +895,6 @@ export function useCloudConfigController({
   const disableEncryption = useCallback(async () => {
     try {
       const status = await cloudApi.clearEncryptionPassword();
-      try {
-        await invoke('delete_setting', { key: 'cloud_storage_credentials' });
-      } catch {
-        // Best-effort purge of legacy slot-scoped credentials mirror
-      }
       setCredentialStatus(status);
       setEncryptionPassword('');
       setShowEncryptionPwd(false);

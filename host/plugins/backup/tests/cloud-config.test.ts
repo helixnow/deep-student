@@ -499,4 +499,30 @@ describe('cloudConfig 服务接线（F4 cloud_config_ssot_* / cloud_config_publi
     expect(u64ToJsonNumber(BigInt(Number.MAX_SAFE_INTEGER) + 1n))
       .toBe(Number(BigInt(Number.MAX_SAFE_INTEGER) + 1n));
   });
+
+  it('publish and clear purge any legacy cloud_storage_credentials mirror in settings', async () => {
+    const { host, settings: stored } = await createBackupHost({
+      secrets: true,
+      credentials: { webdavPassword: 'active-secret' },
+      generation: 1n,
+    });
+    hosts.push({ host });
+    await host.install(cloudConfigCommands);
+
+    stored.set('cloud_storage_credentials', '{"webdavPassword":"stale"}');
+    const config = {
+      provider: 'webdav',
+      webdav: { endpoint: 'https://dav.example.test', username: 'student' },
+      root: 'deep-student-sync',
+    };
+    await host.invoke('cloud_config_publish', {
+      config,
+      credentials: { webdavPassword: 'fresh-secret' },
+    });
+    expect(stored.has('cloud_storage_credentials')).toBe(false);
+
+    stored.set('cloud_storage_credentials', '{"webdavPassword":"stale-again"}');
+    await host.invoke('cloud_config_ssot_clear');
+    expect(stored.has('cloud_storage_credentials')).toBe(false);
+  });
 });

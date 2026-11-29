@@ -564,6 +564,12 @@ export type GatewayProtocolProbeResult = {
   supportsAnthropicMessages: boolean;
   protocols: GatewayProtocolProbeProtocols;
 };
+/** DeepSeekBalanceResult */
+export type DeepSeekBalanceResult = {
+  balance: string;
+  currency: string;
+  fetchedAt: number;
+};
 
 export interface Commands {
   /** src/commands.rs:4051 `call_llm_for_boundary` */
@@ -833,6 +839,14 @@ export interface Commands {
     result: GatewayProtocolProbeResult;
     error: Shared.AppError;
   };
+  /** host/plugins/llm/src/plugin.ts */
+  deepseek_get_balance: {
+    args: {
+      vendorId?: string | null;
+    };
+    result: DeepSeekBalanceResult;
+    error: Shared.AppError;
+  };
 }
 
 export interface Events {
@@ -1025,3 +1039,5 @@ export type ImportExternalLlmConfigsCommandArgs = Commands['import_external_llm_
 export type ImportExternalLlmConfigsCommandResult = Commands['import_external_llm_configs']['result'];
 export type ProbeGatewayProtocolsCommandArgs = Commands['probe_gateway_protocols']['args'];
 export type ProbeGatewayProtocolsCommandResult = Commands['probe_gateway_protocols']['result'];
+export type DeepseekGetBalanceCommandArgs = Commands['deepseek_get_balance']['args'];
+export type DeepseekGetBalanceCommandResult = Commands['deepseek_get_balance']['result'];

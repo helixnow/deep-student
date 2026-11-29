@@ -134,7 +134,21 @@ function formatDaysFromTodayIso(daysAhead: number): string {
   return `${y}-${m}-${d}`;
 }
 
-function StudySpaceSidebarTestHarness({ examDate, sessionLoaded = true }: { examDate: string; sessionLoaded?: boolean }) {
+function StudySpaceSidebarTestHarness({
+  examDate,
+  sessionLoaded = true,
+  groupsLoaded = true,
+  loadedGroups,
+  currentSessionIdOverride,
+  seedStoreOnMount = true,
+}: {
+  examDate: string;
+  sessionLoaded?: boolean;
+  groupsLoaded?: boolean;
+  loadedGroups?: SessionGroup[];
+  currentSessionIdOverride?: string | null;
+  seedStoreOnMount?: boolean;
+}) {
   const group: SessionGroup = {
     id: 'grp_cet6',
     name: '大学英语六级冲刺',
@@ -176,6 +190,7 @@ function StudySpaceSidebarTestHarness({ examDate, sessionLoaded = true }: { exam
   } as ChatSession;
 
   React.useLayoutEffect(() => {
+    if (!seedStoreOnMount) return;
     useStudySpaceStore.setState({
       activeSpaceId: 'grp_cet6',
       groupsById: { grp_cet6: group },
@@ -195,7 +210,9 @@ function StudySpaceSidebarTestHarness({ examDate, sessionLoaded = true }: { exam
       },
       mountsBySpaceId: { grp_cet6: [] },
     });
-  }, [examDate]);
+  }, [examDate, seedStoreOnMount]);
+
+  const effectiveGroups = loadedGroups ?? [group];
 
   const { renderSessionSidebarContent } = useSessionSidebarContent({
     searchQuery: '',
@@ -203,17 +220,19 @@ function StudySpaceSidebarTestHarness({ examDate, sessionLoaded = true }: { exam
     viewMode: 'sidebar',
     setViewMode: vi.fn(),
     setSessionSheetOpen: vi.fn(),
-    editableGroupIds: new Set(['grp_cet6']),
+    editableGroupIds: new Set(effectiveGroups.map((g) => g.id)),
     onCreateGroup: vi.fn(),
     onRenameGroup: vi.fn(),
     onEditGroup: vi.fn(),
     onArchiveGroup: vi.fn(),
     isInitialLoading: false,
     sessions: sessionLoaded ? [spaceSession, inboxSessionA, inboxSessionB] : [],
-    visibleGroups: [group],
+    visibleGroups: effectiveGroups,
+    allGroups: effectiveGroups,
+    groupsLoaded,
     sessionsByGroup: new Map([['grp_cet6', [spaceSession]]]),
     ungroupedSessions: [inboxSessionA, inboxSessionB],
-    currentSessionId: spaceSession.id,
+    currentSessionId: currentSessionIdOverride !== undefined ? currentSessionIdOverride : spaceSession.id,
     hasMoreSessions: false,
     isLoadingMore: false,
     t: ((key: string, opts?: Record<string, unknown>) => lookupZhChatV2(key, opts)) as any,
@@ -247,13 +266,228 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
     });
   });
 
-  it('waits for asynchronously loaded current-session metadata before recording the sidebar selection', async () => {
+  it('does not hijack activeSpaceId on initial mount hydration or unloaded empty groups, and syncs only on explicit session switches', async () => {
     invokeMock.mockResolvedValue([]);
     const examDate = '2026-11-26';
-    const { rerender } = render(<StudySpaceSidebarTestHarness examDate={examDate} sessionLoaded={false} />);
+    // Seed active space grp_cet6 before sidebar mounts with unloaded empty groups
+    const cet6Group: SessionGroup = {
+      id: 'grp_cet6',
+      name: '大学英语六级冲刺',
+      color: '#10b981',
+      rootFolderId: 'fld_cet6_root',
+      defaultSkillIds: [],
+      pinnedResourceIds: ['fld_cet6_root'],
+      sortOrder: 0,
+      persistStatus: 'active',
+      createdAt: '2026-11-01T08:00:00Z',
+      updatedAt: '2026-11-01T08:00:00Z',
+    };
+    useStudySpaceStore.getState().upsertGroupInState(cet6Group);
+    useStudySpaceStore.getState().setActiveSpace('grp_cet6');
+
+    // 1. Mounting with unloaded [] groups MUST NOT kick activeSpaceId back to null (Inbox)
+    const { rerender } = render(
+      <StudySpaceSidebarTestHarness
+        examDate={examDate}
+        sessionLoaded={false}
+        groupsLoaded={false}
+        loadedGroups={[]}
+        seedStoreOnMount={false}
+      />,
+    );
+    await act(async () => undefined);
+    expect(useStudySpaceStore.getState().activeSpaceId).toBe('grp_cet6');
+
+    // 2. Switching active space to Inbox while initial currentSession hydrates must NOT ping-pong back to grp_cet6
     act(() => useStudySpaceStore.getState().setActiveSpace(null));
-    rerender(<StudySpaceSidebarTestHarness examDate={examDate} />);
+    expect(useStudySpaceStore.getState().activeSpaceId).toBeNull();
+    rerender(
+      <StudySpaceSidebarTestHarness
+        examDate={examDate}
+        sessionLoaded
+        groupsLoaded
+        loadedGroups={[cet6Group]}
+        currentSessionIdOverride="sess_cet6_1"
+        seedStoreOnMount={false}
+      />,
+    );
+    await act(async () => undefined);
+    expect(useStudySpaceStore.getState().activeSpaceId).toBeNull();
+
+    // 3. Subsequent explicit switch to another session DOES sync activeSpaceId
+    rerender(
+      <StudySpaceSidebarTestHarness
+        examDate={examDate}
+        sessionLoaded
+        groupsLoaded
+        loadedGroups={[cet6Group]}
+        currentSessionIdOverride="sess_inbox_1"
+        seedStoreOnMount={false}
+      />,
+    );
+    await act(async () => undefined);
+    expect(useStudySpaceStore.getState().activeSpaceId).toBeNull();
+
+    rerender(
+      <StudySpaceSidebarTestHarness
+        examDate={examDate}
+        sessionLoaded
+        groupsLoaded
+        loadedGroups={[cet6Group]}
+        currentSessionIdOverride="sess_cet6_1"
+        seedStoreOnMount={false}
+      />,
+    );
     await waitFor(() => expect(useStudySpaceStore.getState().activeSpaceId).toBe('grp_cet6'));
+  });
+
+  it('closes GroupEditorPanel immediately with force: true after create submit without dirty confirmation, while dirty cancel stays non-forced', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'chat_v2_list_runtime_roots') return [];
+      if (cmd === STUDY_SPACE_IPC_COMMANDS.upsertProfile) {
+        return {
+          spaceId: 'grp_created',
+          rootFolderId: 'fld_created',
+          examDate: null,
+          dailyBudgetMinutes: 45,
+          targetRetention: 0.9,
+          workbenchLayoutPreset: 'split_reader_chat',
+          defaultDeckId: null,
+          memoryScope: 'space_and_global',
+          createdAt: '2026-11-11T12:00:00Z',
+          updatedAt: '2026-11-11T12:00:00Z',
+        };
+      }
+      return null;
+    });
+
+    const onSubmitMock = vi.fn(async () => ({
+      id: 'grp_created',
+      name: '概率论冲刺',
+      rootFolderId: 'fld_created',
+      defaultSkillIds: [],
+      pinnedResourceIds: ['fld_created'],
+      sortOrder: 0,
+      persistStatus: 'active' as const,
+      createdAt: '2026-11-11T12:00:00Z',
+      updatedAt: '2026-11-11T12:00:00Z',
+    }));
+    const onCloseMock = vi.fn();
+    const onDirtyChangeMock = vi.fn();
+
+    render(
+      <GroupEditorPanel
+        mode="create"
+        onSubmit={onSubmitMock}
+        onClose={onCloseMock}
+        onDirtyChange={onDirtyChangeMock}
+        embeddedInDialog
+      />,
+    );
+
+    const nameInput = screen.getByPlaceholderText(lookupZhChatV2('page.groupNamePlaceholder'));
+    fireEvent.change(nameInput, { target: { value: '概率论冲刺' } });
+    await waitFor(() => expect(onDirtyChangeMock).toHaveBeenCalledWith(true));
+
+    // Clicking Cancel while dirty calls onClose() with no force flag (so host asks confirmation)
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onCloseMock).toHaveBeenCalledTimes(1);
+    expect(onCloseMock).toHaveBeenLastCalledWith();
+
+    // Clicking Create submits, clears dirty, and closes with { force: true }
+    onCloseMock.mockClear();
+    onDirtyChangeMock.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+
+    await waitFor(() => {
+      expect(onSubmitMock).toHaveBeenCalledTimes(1);
+      expect(onCloseMock).toHaveBeenCalledWith({ force: true });
+    });
+    expect(onDirtyChangeMock).toHaveBeenCalledWith(false);
+  });
+
+  it('renders localized mount itemType labels instead of raw internal enum keys in workspace tab', async () => {
+    const initialGroup: SessionGroup = {
+      id: 'grp_mounts',
+      name: '线性代数空间',
+      rootFolderId: 'fld_linalg',
+      defaultSkillIds: [],
+      pinnedResourceIds: ['fld_linalg'],
+      sortOrder: 0,
+      persistStatus: 'active',
+      createdAt: '2026-11-01T08:00:00Z',
+      updatedAt: '2026-11-01T08:00:00Z',
+    };
+
+    const mounts: StudySpaceMount[] = [
+      {
+        id: 'mnt_1',
+        spaceId: 'grp_mounts',
+        targetFolderId: 'fld_linalg',
+        itemType: 'file',
+        itemId: 'file_1',
+        createdAt: '2026-11-01T08:00:00Z',
+      },
+      {
+        id: 'mnt_2',
+        spaceId: 'grp_mounts',
+        targetFolderId: 'fld_linalg',
+        itemType: 'exam',
+        itemId: 'exam_1',
+        createdAt: '2026-11-01T08:00:00Z',
+      },
+      {
+        id: 'mnt_3',
+        spaceId: 'grp_mounts',
+        targetFolderId: 'fld_linalg',
+        itemType: 'folder',
+        itemId: 'fld_sub_1',
+        createdAt: '2026-11-01T08:00:00Z',
+      },
+    ];
+
+    useStudySpaceStore.setState({
+      groupsById: { grp_mounts: initialGroup },
+      mountsBySpaceId: { grp_mounts: mounts },
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === STUDY_SPACE_IPC_COMMANDS.getProfile) return null;
+      if (cmd === STUDY_SPACE_IPC_COMMANDS.listMounts) return mounts;
+      if (cmd === 'chat_v2_list_runtime_roots') return [];
+      if (cmd === 'vfs_get_resource_refs') {
+        return {
+          refs: [
+            { sourceId: 'file_1', resourceHash: 'h1', type: 'file', name: '矩阵论讲义.pdf' },
+            { sourceId: 'exam_1', resourceHash: 'h2', type: 'exam', name: '期中模拟卷' },
+            { sourceId: 'fld_sub_1', resourceHash: 'h3', type: 'folder', name: '习题目录' },
+          ],
+          totalCount: 3,
+          truncated: false,
+        };
+      }
+      return null;
+    });
+
+    render(
+      <GroupEditorPanel
+        mode="edit"
+        initial={initialGroup}
+        onSubmit={vi.fn(async () => initialGroup)}
+        onClose={vi.fn()}
+        embeddedInDialog
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: '挂载与工作台' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('矩阵论讲义.pdf')).toBeInTheDocument();
+    });
+    expect(screen.getByText('文档')).toBeInTheDocument();
+    expect(screen.getByText('题目集')).toBeInTheDocument();
+    expect(screen.getByText('文件夹')).toBeInTheDocument();
+    expect(screen.queryByText('exam_sheet')).not.toBeInTheDocument();
   });
 
   it('renders GroupEditorPanel with 3 segmented tabs, edits Study Space fields across tabs, and persists via vfs_study_space_upsert_profile', async () => {

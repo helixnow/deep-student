@@ -51,13 +51,29 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
     return null;
   }
 
+  const activeSpaceHasSprintItems = Boolean(
+    sprintReadiness && sprintReadiness.selectedSprintCount > 0,
+  );
   const estimatedSprintMinutes =
-    sprintReadiness && sprintReadiness.estimatedSprintMinutes > 0
+    activeSpaceHasSprintItems && sprintReadiness && sprintReadiness.estimatedSprintMinutes > 0
       ? sprintReadiness.estimatedSprintMinutes
       : Math.max(
           1,
           Math.min(15, Math.ceil((today.cards * 15 + today.mistakes * 40) / 60)),
         );
+
+  const handleStartSprint = () => {
+    if (activeSpaceHasSprintItems) {
+      openDailySprint({ source: 'todo-today' });
+    } else {
+      openDailySprint({
+        source: 'todo-today',
+        spaceId: null,
+        rootFolderId: null,
+        defaultDeckIdOverride: null,
+      });
+    }
+  };
 
   const handleOpenTodos = () => {
     if (onOpenTodos) {
@@ -158,7 +174,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
             variant="ghost"
             size="sm"
             data-testid="today-summary-sprint"
-            onClick={() => openDailySprint({ source: 'todo-today' })}
+            onClick={handleStartSprint}
             className="gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/15"
           >
             <Play size={11} weight="fill" aria-hidden="true" />

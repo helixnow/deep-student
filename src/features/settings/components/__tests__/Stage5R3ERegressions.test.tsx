@@ -113,10 +113,6 @@ vi.mock('@/api/dataGovernance', async (orig) => {
     listQuarantine: mockListQuarantine,
   };
 });
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: mockCreatePairingCode,
-  applyPairingCode: mockApplyPairingCode,
-}));
 vi.mock('@/hooks/useBackupJobListener', () => ({
   useBackupJobListener: () => ({ startListening: vi.fn(async () => undefined), stopListening: vi.fn() }),
 }));
@@ -187,12 +183,18 @@ describe('Stage 5 R3-E UI Regressions', () => {
     mockCountRecordConflicts.mockResolvedValue({ total_groups: 0, total_rows: 0, per_database: {} });
     mockListSnapshots.mockResolvedValue([]);
     mockListQuarantine.mockResolvedValue([]);
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === 'data_governance_get_pending_breakdown') {
         return {
           total_pending_changes: 3,
           databases: [{ id: 'vfs', pending_changes: 3, tables: [{ table_name: 'notes', count: 3 }] }],
         };
+      }
+      if (cmd === 'data_governance_create_pairing_code') {
+        return mockCreatePairingCode(args);
+      }
+      if (cmd === 'data_governance_apply_pairing_code') {
+        return mockApplyPairingCode(args);
       }
       return undefined;
     });

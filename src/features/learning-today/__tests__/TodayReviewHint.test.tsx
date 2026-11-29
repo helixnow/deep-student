@@ -2,7 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { snapshot, openTodayReviewTarget, openResourceLibrary, weakState, todoState } = vi.hoisted(() => ({
+const { snapshot, openTodayReviewTarget, openResourceLibrary, weakState, todoState, openDailySprint, sprintState } = vi.hoisted(() => ({
   snapshot: { cards: 0, mistakes: 0, notes: 0, dueNotes: [] as unknown[] } as {
     cards: number; mistakes: number; notes: number; dueNotes: unknown[]; cardsTotal?: number; plansTotal?: number;
   },
@@ -10,6 +10,10 @@ const { snapshot, openTodayReviewTarget, openResourceLibrary, weakState, todoSta
   openResourceLibrary: vi.fn(),
   weakState: { value: [] as Array<{ conceptKey: string; score: number; total: number; wrongCount: number }> | null },
   todoState: { count: 0 },
+  openDailySprint: vi.fn(),
+  sprintState: {
+    readiness: null as { selectedSprintCount: number; estimatedSprintMinutes: number } | null,
+  },
 }));
 vi.mock('../todayLearningStore', () => ({
   getTodayLearningSnapshot: () => snapshot,
@@ -18,6 +22,10 @@ vi.mock('../todayLearningStore', () => ({
 }));
 vi.mock('../openTodayReview', () => ({ openTodayReviewTarget, openResourceLibrary }));
 vi.mock('../todayTodoCount', () => ({ useTodayTodoCount: () => todoState.count }));
+vi.mock('@/components/exam-sprint', () => ({
+  openDailySprint,
+  useSprintLauncherSnapshot: () => ({ readiness: sprintState.readiness }),
+}));
 vi.mock('@/components/dashboard/WeakConceptsStrip', () => ({
   useWeakConcepts: () => weakState.value,
   WeakConceptsStrip: ({ concepts }: { concepts?: Array<{ conceptKey: string }> | null }) =>
@@ -35,6 +43,7 @@ describe('TodayReviewHint', () => {
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, cardsTotal: undefined, plansTotal: undefined });
     weakState.value = [];
     todoState.count = 0;
+    sprintState.readiness = null;
     localStorage.removeItem('learningToday.starterDismissed');
   });
 
@@ -103,11 +112,26 @@ describe('TodayReviewHint', () => {
     expect(openTodayReviewTarget).toHaveBeenCalledWith('notes');
   });
 
-  it('ensures >=36px touch height on the sprint CTA when cards or mistakes are due', () => {
+  it('ensures >=36px touch height on the sprint CTA when cards or mistakes are due and falls back to global scope when active space is empty', () => {
     Object.assign(snapshot, { cards: 2, mistakes: 0, notes: 1 });
-    render(<TodayReviewHint />);
+    sprintState.readiness = { selectedSprintCount: 0, estimatedSprintMinutes: 0 };
+    const view = render(<TodayReviewHint />);
     const sprintCta = screen.getByTestId('today-sprint-cta');
     expect(sprintCta.className).toContain('min-h-9');
     expect(screen.queryByTestId('today-review-notes-cta')).toBeNull();
+    fireEvent.click(sprintCta);
+    expect(openDailySprint).toHaveBeenCalledWith({
+      source: 'today-hint',
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    });
+    view.unmount();
+
+    openDailySprint.mockClear();
+    sprintState.readiness = { selectedSprintCount: 3, estimatedSprintMinutes: 2 };
+    render(<TodayReviewHint />);
+    fireEvent.click(screen.getByTestId('today-sprint-cta'));
+    expect(openDailySprint).toHaveBeenCalledWith({ source: 'today-hint' });
   });
 });

@@ -990,20 +990,25 @@ export class DailySprintService {
     const out: FsrsTriageCandidate[] = [];
     for (const row of rows) {
       const { state, card } = row;
-      if (deckFilter !== null) {
-        const deckMatches =
-          card.deckName === deckFilter ||
+      const deckMatches =
+        deckFilter !== null &&
+        (card.deckName === deckFilter ||
           (card.deckName !== null && card.deckName.startsWith(`${deckFilter}::`)) ||
-          state.deckId === deckFilter;
-        if (!deckMatches) continue;
-      }
+          state.deckId === deckFilter);
 
       const inFolderScope =
         params.folderScope !== null &&
         (params.folderScope.itemIds.has(card.ankiCardId) ||
           (card.sourceId !== null && params.folderScope.itemIds.has(card.sourceId)) ||
           params.folderScope.itemIds.has(card.documentId));
-      if (params.config.rootFolderId !== null && !inFolderScope) continue;
+
+      if (params.config.rootFolderId !== null && deckFilter !== null) {
+        if (!inFolderScope && !deckMatches) continue;
+      } else if (deckFilter !== null) {
+        if (!deckMatches) continue;
+      } else if (params.config.rootFolderId !== null) {
+        if (!inFolderScope) continue;
+      }
 
       const isBuried = state.buriedUntilMs !== null && state.buriedUntilMs > params.nowMs;
       let isDue = false;
@@ -1065,7 +1070,7 @@ export class DailySprintService {
         historicalMeanSeconds: hist?.meanSeconds ?? null,
         historicalReviewCount: hist?.reviewCount ?? 0,
         conceptMasteryScore,
-        inActiveSpaceScope: deckFilter !== null || inFolderScope,
+        inActiveSpaceScope: deckMatches || inFolderScope,
         hasExamPriorityTag: card.tags.some((t) => EXAM_TAG_RE.test(t)),
         conceptTags,
         sourceAnchor,
