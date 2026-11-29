@@ -6,11 +6,14 @@ describe('UnifiedNotification visual contract', () => {
   const source = readFileSync(resolve(process.cwd(), 'src/components/UnifiedNotification.css'), 'utf-8');
   const componentSource = readFileSync(resolve(process.cwd(), 'src/components/UnifiedNotification.tsx'), 'utf-8');
 
-  it('uses a top-center compact (≤2 lines collapsed) Codex-like notification with control radius', () => {
-    expect(source).toContain('left: 50%');
+  it('uses desktop bottom-right avoidance-zone layout with compact (≤2 lines collapsed) control radius and mobile top-center override', () => {
+    expect(source).toContain('inset: auto 20px calc(20px + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))) auto;');
+    expect(source).toContain('align-items: flex-end;');
+    expect(source).toContain('width: min(420px, calc(100vw - 32px));');
+    expect(source).toContain('@media (max-width: 767.98px)');
+    expect(source).toContain('width: calc(100vw - 20px);');
     expect(source).toContain('transform: translateX(-50%)');
     expect(source).toContain('align-items: center');
-    expect(source).toContain('width: min(420px, calc(100vw - 24px))');
     expect(source).toContain('max-width: min(320px, calc(100vw - 24px))');
     expect(source).toContain('min-height: 28px');
     expect(source).toContain('border-radius: var(--radius-shell-control);');

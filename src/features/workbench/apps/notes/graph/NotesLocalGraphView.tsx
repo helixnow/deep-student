@@ -38,6 +38,32 @@ interface GraphNodeData extends Record<string, unknown> {
 
 type GraphFlowNode = Node<GraphNodeData, 'localGraphNode'>;
 
+const HANDLE_POSITIONS = [
+  { id: 'top', position: Position.Top },
+  { id: 'right', position: Position.Right ?? ('right' as Position) },
+  { id: 'bottom', position: Position.Bottom },
+  { id: 'left', position: Position.Left ?? ('left' as Position) },
+] as const;
+
+function resolveDirectionalHandles(
+  sourcePos: { x: number; y: number } | undefined,
+  targetPos: { x: number; y: number } | undefined,
+): { sourceHandle: string; targetHandle: string } {
+  if (!sourcePos || !targetPos) {
+    return { sourceHandle: 's-right', targetHandle: 't-left' };
+  }
+  const dx = targetPos.x - sourcePos.x;
+  const dy = targetPos.y - sourcePos.y;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0
+      ? { sourceHandle: 's-right', targetHandle: 't-left' }
+      : { sourceHandle: 's-left', targetHandle: 't-right' };
+  }
+  return dy >= 0
+    ? { sourceHandle: 's-bottom', targetHandle: 't-top' }
+    : { sourceHandle: 's-top', targetHandle: 't-bottom' };
+}
+
 const GraphNodeView: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
   const isActive = data.degree === 0;
   return (
@@ -52,15 +78,19 @@ const GraphNodeView: React.FC<NodeProps<GraphFlowNode>> = ({ data }) => {
       aria-label={isActive ? `${data.title} (${data.currentBadge})` : data.title}
       title={data.title}
     >
-      {/* 隐形连接柄：仅为让边有锚点，视觉上不存在 */}
-      <Handle type="target" position={Position.Top} className="notes-graph-handle" isConnectable={false} />
+      {/* 隐形四向连接柄：让水平/垂直连线走最短边，避免绕行遮挡节点标签 */}
+      {HANDLE_POSITIONS.map(({ id, position }) => (
+        <React.Fragment key={id}>
+          <Handle id={`t-${id}`} type="target" position={position} className="notes-graph-handle" isConnectable={false} />
+          <Handle id={`s-${id}`} type="source" position={position} className="notes-graph-handle" isConnectable={false} />
+        </React.Fragment>
+      ))}
       <span className="notes-graph-node-dot" aria-hidden="true" />
       <span className="notes-graph-node-label">{data.title}</span>
       {isActive && <span className="notes-graph-node-badge">{data.currentBadge}</span>}
       {!isActive && data.degreeLabel && (
         <span className="notes-graph-node-degree" data-degree={data.degree}>{data.degreeLabel}</span>
       )}
-      <Handle type="source" position={Position.Bottom} className="notes-graph-handle" isConnectable={false} />
     </button>
   );
 };
@@ -94,6 +124,7 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
     const cycleNodeSet = new Set(cycles.cycleNodeIds);
     const cycleEdgeSet = new Set(cycles.cycleEdgeIds);
     const positioned = layoutLocalGraph(data);
+    const positionById = new Map(positioned.map((node) => [node.id, { x: node.x, y: node.y }]));
     const flowNodes: GraphFlowNode[] = positioned.map((node) => ({
       id: node.id,
       type: 'localGraphNode',
@@ -113,13 +144,28 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
       focusable: true,
       ariaLabel: node.title,
     }));
+    // 双向边避让：同一对节点存在互指边时，仅在主边展示标签，另一条用平滑弧线避开重影
+    const directedPairSet = new Set(data.edges.map((edge) => `${edge.source}->${edge.target}`));
+    const labeledUndirectedPairs = new Set<string>();
     const flowEdges: Edge[] = data.edges.map((edge) => {
       const isCycle = cycleEdgeSet.has(edge.id);
+      const hasReverse = directedPairSet.has(`${edge.target}->${edge.source}`);
+      const undirectedKey = edge.source < edge.target
+        ? `${edge.source}<->${edge.target}`
+        : `${edge.target}<->${edge.source}`;
+      const showLabel = !hasReverse || !labeledUndirectedPairs.has(undirectedKey);
+      if (showLabel) labeledUndirectedPairs.add(undirectedKey);
+      const { sourceHandle, targetHandle } = resolveDirectionalHandles(
+        positionById.get(edge.source),
+        positionById.get(edge.target),
+      );
       return {
         id: edge.id,
         source: edge.source,
         target: edge.target,
-        type: 'straight',
+        sourceHandle,
+        targetHandle,
+        type: hasReverse ? 'default' : 'straight',
         focusable: false,
         markerEnd: {
           type: MarkerType?.ArrowClosed ?? ('arrowclosed' as MarkerType),
@@ -131,9 +177,9 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
               ? 'hsl(var(--info))'
               : 'hsl(var(--muted-foreground))',
         },
-        label: edge.kind === 'noteref' ? noterefLabel : wikilinkLabel,
+        label: showLabel ? (edge.kind === 'noteref' ? noterefLabel : wikilinkLabel) : undefined,
         labelStyle: { fontSize: 9.5, fill: isCycle ? 'hsl(var(--warning))' : 'hsl(var(--muted-foreground))' },
-        labelBgStyle: { fill: 'hsl(var(--background) / 86%)' },
+        labelBgStyle: { fill: 'hsl(var(--background) / 92%)' },
         labelBgPadding: [4, 1.5] as [number, number],
         labelBgBorderRadius: 4,
         // 按链接类型分色（RemNote 图谱心智）：unknown 与 wikilink 共用中性样式；环路边叠加强调

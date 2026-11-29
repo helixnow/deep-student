@@ -228,4 +228,24 @@ describe('layoutLocalGraph', () => {
     // 单个子节点直接落在父节点的角度上（外环）
     expect(angle(byId.get('child')!)).toBeCloseTo(angle(byId.get('p2')!), 6);
   });
+
+  it('spreads 1-2 ring-1 neighbors horizontally instead of stacking vertically on x=0', () => {
+    const twoNeighbors: LocalGraphData = {
+      nodes: [
+        { id: 'c', title: 'C', degree: 0, exists: true },
+        { id: 'n1', title: 'N1', degree: 1, exists: true },
+        { id: 'n2', title: 'N2', degree: 1, exists: true },
+      ],
+      edges: [
+        { id: 'e-0', source: 'c', target: 'n1', kind: 'wikilink' },
+        { id: 'e-1', source: 'c', target: 'n2', kind: 'wikilink' },
+      ],
+      truncated: false,
+    };
+    const byId = new Map(layoutLocalGraph(twoNeighbors).map((node) => [node.id, node]));
+    expect(Math.abs(byId.get('n1')!.x)).toBeCloseTo(LOCAL_GRAPH_RING_1_RADIUS, 6);
+    expect(Math.abs(byId.get('n2')!.x)).toBeCloseTo(LOCAL_GRAPH_RING_1_RADIUS, 6);
+    expect(Math.abs(byId.get('n1')!.y)).toBeCloseTo(0, 6);
+    expect(Math.abs(byId.get('n2')!.y)).toBeCloseTo(0, 6);
+  });
 });

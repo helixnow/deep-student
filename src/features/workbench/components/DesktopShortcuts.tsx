@@ -42,6 +42,7 @@ import {
   registerDesktopResourceDropHandler,
 } from '../apps/files/desktopDragBridge';
 import { requestQuickLook } from '../apps/preview/quickLook';
+import { requestPreferMindmap } from '../apps/notes/workspaceRegistry';
 import { inlineAppMenuSubmenus } from '@/ui-plugins/official/menu/appMenu';
 import { officialDesktopShortcutMenuEntries } from '@/ui-plugins/official/menu/desktopShortcutMenu';
 import { useAppMenuRows } from './appMenuHost';
@@ -127,6 +128,17 @@ export function openDesktopShortcut(
       if (!appType) return;
       if (appType === 'textbook') {
         openFilesWithActivation('openQuickAccess', { type: APP_TYPE_TO_QUICK_ACCESS[appType] });
+      } else if (appType === 'mindmap') {
+        requestPreferMindmap();
+        workbenchBus.launch({
+          typeId: APP_TYPE_TO_WORKBENCH_TYPE_ID[appType],
+          reason: 'shortcut',
+        });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('workbench:prefer-mindmap-tab', {
+            detail: { forceFocusMindmap: true, preferredView: 'mindmap' },
+          }));
+        }
       } else {
         workbenchBus.launch({
           typeId: APP_TYPE_TO_WORKBENCH_TYPE_ID[appType],

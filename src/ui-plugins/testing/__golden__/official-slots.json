@@ -4389,11 +4389,6 @@
   ],
   "modes": [
    {
-    "key": "analysis",
-    "owner": "dstu.ui.chat",
-    "origin": "builtin"
-   },
-   {
     "key": "chat",
     "owner": "dstu.ui.chat",
     "origin": "builtin"

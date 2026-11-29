@@ -26,6 +26,7 @@ import { AnkiCardPreviewPanel } from '@/components/anki/AnkiCardPreviewPanel';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
+import { getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
@@ -71,8 +72,18 @@ const RATING_LABEL_KEY: Record<number, string> = {
 const RESET_DISARM_MS = 4000;
 
 /** 来源类型 → 展示文案 key；未知来源不展示。 */
-function sourceLabelKey(sourceType: string | null | undefined): string | null {
+function sourceLabelKey(
+  sourceType: string | null | undefined,
+  sourceOrigin?: string | null,
+): string | null {
+  const normalizedOrigin = sourceOrigin?.trim().toLowerCase();
+  if (normalizedOrigin === 'manual') return 'library.source.manual';
+  if (normalizedOrigin === 'csv_import') return 'library.source.csv';
   switch (sourceType) {
+    case 'manual':
+      return 'library.source.manual';
+    case 'csv_import':
+      return 'library.source.csv';
     case 'chat_message':
     case 'chat_session':
       return 'library.source.chat';
@@ -188,6 +199,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const status = getCardStatus(card);
   const front = getCardFront(card);
   const back = getCardBack(card);
+  const visibleTags = useMemo(() => getVisibleCardTags(card.tags), [card.tags]);
   const cardMedia = useMemo(() => summarizeCardMedia(card), [card]);
   const hasEmbeddedMedia = cardMedia.imageCount > 0 || cardMedia.audioCount > 0;
 
@@ -219,12 +231,13 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const sourceTexts = useMemo(() => cardMediaSourceTexts(card), [card]);
   const sourceTarget = useMemo(() => resolveCardSource(card, sourceTexts), [card, sourceTexts]);
   const mediaSource = useMemo(() => resolveCardMediaSource(card, sourceTexts), [card, sourceTexts]);
+  const sourceOrigin = card.extra_fields?._source_origin ?? card.fields?._source_origin ?? null;
   const sourceKey = sourceRef
     ? (sourceRef.kind === 'note' ? 'library.source.note' : 'library.source.resource')
     : sourceTarget?.kind === 'anchor'
       ? (sourceTarget.anchorUri.startsWith('ds-anchor://v1/note/') ? 'library.source.note' : 'library.source.resource')
       : sourceSessionId ? 'library.source.chat'
-        : sourceLabelKey(card.sourceType) ?? (mediaSource ? 'library.source.resource' : null);
+        : sourceLabelKey(card.sourceType, sourceOrigin) ?? (mediaSource ? 'library.source.resource' : null);
   const relativeDue = card.enqueued && !card.suspended
     ? formatRelativeDue(card.dueMs, locale)
     : null;
@@ -406,11 +419,11 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                 <span>{cardMedia.audioCount}</span>
               </span>
             ) : null}
-            {card.tags.slice(0, 3).map((tag) => (
+            {visibleTags.slice(0, 3).map((tag) => (
               <span key={tag} className="wb-fc-tag">{tag}</span>
             ))}
-            {card.tags.length > 3 ? (
-              <span className="wb-fc-tag">+{card.tags.length - 3}</span>
+            {visibleTags.length > 3 ? (
+              <span className="wb-fc-tag">+{visibleTags.length - 3}</span>
             ) : null}
           </div>
         </div>
@@ -719,10 +732,10 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     </div>
                   ) : null}
                   {/* 模板预览面板内部已展示标签，避免重复 */}
-                  {!template && card.tags.length > 0 ? (
+                  {!template && visibleTags.length > 0 ? (
                     <div>
                       <dt>{translate('library.meta.tags')}</dt>
-                      <dd>{card.tags.join(', ')}</dd>
+                      <dd>{visibleTags.join(', ')}</dd>
                     </div>
                   ) : null}
                 </dl>

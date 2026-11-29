@@ -44,6 +44,56 @@ import { useShallow } from 'zustand/react/shallow';
 import { useQuestionBankStore, type Question } from '../stores/questionBankStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { registerDomainListener } from '@/features/workbench/agent/domainEvents';
+import { CardMathText } from '@/features/flashcards/cardMathPreview';
+import { getErrorMessage } from '@/utils/errorUtils';
+
+const MATH_TOKEN_RE = /\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)/g;
+
+/** 安全截断预览文本：绝不从 $...$ / $$...$$ / \(...\) / \[...\] 公式内部劈开 */
+export function truncatePreservingMath(raw: string, maxChars = 120): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxChars) return collapsed;
+
+  let result = '';
+  let lastIndex = 0;
+  MATH_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = MATH_TOKEN_RE.exec(collapsed);
+
+  while (match !== null) {
+    const plainBefore = collapsed.slice(lastIndex, match.index);
+    if (plainBefore) {
+      const remaining = maxChars - result.length;
+      if (plainBefore.length >= remaining) {
+        result += plainBefore.slice(0, Math.max(0, remaining)).trimEnd();
+        return `${result}…`;
+      }
+      result += plainBefore;
+    }
+
+    const formula = match[0];
+    // 尽量保留完整公式，绝不劈开定界符；若开篇即超长公式也完整保留首条
+    if (result.length + formula.length > maxChars && result.length > 0) {
+      return `${result.trimEnd()}…`;
+    }
+    result += formula;
+    lastIndex = match.index + formula.length;
+    if (result.length >= maxChars) {
+      return lastIndex < collapsed.length ? `${result.trimEnd()}…` : result;
+    }
+    match = MATH_TOKEN_RE.exec(collapsed);
+  }
+
+  const tail = collapsed.slice(lastIndex);
+  if (tail) {
+    const remaining = maxChars - result.length;
+    if (tail.length > remaining) {
+      result += tail.slice(0, Math.max(0, remaining)).trimEnd();
+      return `${result}…`;
+    }
+    result += tail;
+  }
+  return result;
+}
 
 // ============================================================================
 // 类型定义
@@ -167,8 +217,11 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
         {/* 题目信息 */}
         <div className="min-w-0 flex-1">
           <p className="line-clamp-1 text-sm leading-snug text-foreground">
-            {question?.content?.slice(0, 80) || t('review:unknownQuestion')}
-            {(question?.content?.length || 0) > 80 && '...'}
+            {question?.content ? (
+              <CardMathText text={truncatePreservingMath(question.content, 120)} inline />
+            ) : (
+              t('review:unknownQuestion')
+            )}
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
             <span className={cn('font-medium', statusTone.text)}>{statusLabel}</span>
@@ -407,7 +460,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     } catch (err: unknown) {
       showGlobalNotification(
         'error',
-        err instanceof Error && err.message ? err.message : String(err),
+        getErrorMessage(err),
       );
     }
   }, [suspendPlan, t]);
@@ -427,7 +480,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     } catch (err: unknown) {
       showGlobalNotification(
         'error',
-        `${t('review:toast.createFailed')}: ${err instanceof Error ? err.message : String(err)}`,
+        `${t('review:toast.createFailed')}: ${getErrorMessage(err)}`,
       );
     } finally {
       setIsCreatingPlans(false);

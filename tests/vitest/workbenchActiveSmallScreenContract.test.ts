@@ -14,11 +14,11 @@ import { readAppShellSource } from '@/app/__tests__/appShellSources';
 describe('workbenchActive small-screen shell-swap contract', () => {
   const appSource = readAppShellSource();
 
-  it('workbenchActive 护栏表达式恒为 workbenchMode && !isMobilePlatform()', () => {
+  it('workbenchActive 护栏表达式含 workbenchMode、移动平台拦截与小屏 WebUI 视口回退', () => {
     const declarations = appSource.match(/const workbenchActive =[^;]*;/g) ?? [];
     expect(declarations).toHaveLength(1);
     expect(declarations[0]).toBe(
-      'const workbenchActive = workbenchMode && !isMobilePlatform();',
+      'const workbenchActive = workbenchMode && !isMobilePlatform() && !isSmallWebUiViewport;',
     );
   });
 

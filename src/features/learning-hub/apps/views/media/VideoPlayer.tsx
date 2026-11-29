@@ -50,8 +50,10 @@ const DOUBLE_TAP_ZONE = 0.35;
 const SEEK_FLASH_MS = 650;
 
 const HIDE_CONTROLS_DELAY_MS = 2500;
-/** 低于该宽度（px）收起循环与音量，保证控件一行放得下 */
-const NARROW_PLAYER_WIDTH = 520;
+/** 低于该宽度（px）采用紧凑间距并隐藏低频循环按钮 */
+const COMPACT_PLAYER_WIDTH = 520;
+/** 仅低于该极窄宽度（px）才收起 ±10s 与静音/音量，确保 440–520px 默认分屏下仍可直接操作 */
+const ULTRA_NARROW_PLAYER_WIDTH = 380;
 
 export interface VideoPlayerProps {
   src: string;
@@ -109,10 +111,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const hideTimerRef = useRef<number | null>(null);
   const [showControls, setShowControls] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  // 倍速 / 清晰度菜单打开期间控制条不自动隐藏（否则菜单会随控制条一起消失）
+  // 倍速 / 清晰度 / 音量滑块打开期间控制条不自动隐藏（否则菜单或滑块会随控制条一起消失）
   const [rateMenuOpen, setRateMenuOpen] = useState(false);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
-  const menuOpen = rateMenuOpen || qualityMenuOpen;
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const volumeGroupRef = useRef<HTMLDivElement>(null);
+  const volumePointerTypeRef = useRef<string>('mouse');
+  const volumePointerDownRef = useRef(false);
+  const menuOpen = rateMenuOpen || qualityMenuOpen || volumeOpen;
 
   const {
     mediaRef,
@@ -527,24 +533,81 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     : currentTime;
   const firstFrameVisible = isFirstFrameReady || isReady;
 
-  // 窄播放器（手机竖屏 / 窄分栏）：一行放不下全部控件时收起 ±10s、循环与音量（触屏已有双击左右±10s和系统音量键），
-  // 确保 390px 窄屏下播放、时间、倍速、字幕、全屏稳稳落在视口内不被挤飞
-  const [isNarrow, setIsNarrow] = useState(false);
+  // 分屏自适应：440–520px 紧凑排版保留 ±10s 与静音/音量；仅 < 380px 极窄视口才收起次级按钮
+  const [containerWidth, setContainerWidth] = useState(0);
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     if (el.clientWidth > 0) {
-      setIsNarrow(el.clientWidth < NARROW_PLAYER_WIDTH);
+      setContainerWidth(el.clientWidth);
     }
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(([entry]) => {
       const width = entry?.contentRect.width ?? 0;
       if (width > 0) {
-        setIsNarrow(width < NARROW_PLAYER_WIDTH);
+        setContainerWidth(width);
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  const isCompact = containerWidth > 0 && containerWidth < COMPACT_PLAYER_WIDTH;
+  const isUltraNarrow = containerWidth > 0 && containerWidth < ULTRA_NARROW_PLAYER_WIDTH;
+
+  // 点击音量组外部时自动收起已展开的音量滑块
+  const handleVolumeOutsidePointerDown = useCallback((event: Event) => {
+    const group = volumeGroupRef.current;
+    if (group && event.target instanceof Node && group.contains(event.target)) {
+      return;
+    }
+    setVolumeOpen(false);
+  }, []);
+
+  useEventRegistry(
+    volumeOpen
+      ? [{ target: 'window', type: 'pointerdown', listener: handleVolumeOutsidePointerDown, options: true }]
+      : [],
+    [volumeOpen, handleVolumeOutsidePointerDown],
+  );
+
+  const handleVolumeButtonPointerDown = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
+    volumePointerTypeRef.current = event.pointerType || 'mouse';
+    volumePointerDownRef.current = true;
+  }, []);
+
+  const handleVolumeButtonFocus = useCallback((event: React.FocusEvent<HTMLButtonElement>) => {
+    // 触屏轻点会先触发 focus 再触发 click：指针按下触发的聚焦不提前展开滑块，
+    // 避免首次轻点误判为已展开而直接静音；仅键盘 :focus-visible 聚焦时自动展开。
+    if (volumePointerDownRef.current) return;
+    let isFocusVisible = false;
+    try {
+      isFocusVisible = event.currentTarget.matches(':focus-visible');
+    } catch {
+      isFocusVisible = false;
+    }
+    if (isFocusVisible) {
+      setVolumeOpen(true);
+    }
+  }, []);
+
+  const handleVolumeButtonClick = useCallback(() => {
+    const pointerType = volumePointerTypeRef.current;
+    volumePointerDownRef.current = false;
+    // 触屏首次轻点先展开滑块，方便直接调节音量；滑块已展开时再次轻点切换静音
+    if (pointerType !== 'mouse' && !volumeOpen) {
+      setVolumeOpen(true);
+      return;
+    }
+    setVolumeOpen(true);
+    toggleMute();
+  }, [toggleMute, volumeOpen]);
+
+  const handleVolumeGroupBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
+    volumePointerDownRef.current = false;
+    const next = event.relatedTarget;
+    if (next instanceof Node && volumeGroupRef.current?.contains(next)) return;
+    setVolumeOpen(false);
   }, []);
 
   // 画面字幕避让底部控制条：控制条可见时按其实际高度把 cue 底边放到它上方，
@@ -707,7 +770,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ref={controlsBarRef}
         className={cn(
           'absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/70 via-black/35 to-transparent pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-10',
-          isNarrow ? 'px-2' : 'px-4',
+          isCompact ? 'px-2' : 'px-4',
           'transition-opacity duration-150 motion-reduce:transition-none',
           controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0',
         )}
@@ -726,7 +789,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           previewCrossOrigin={crossOrigin}
         />
 
-        <div className={cn('mt-1.5 flex min-w-0 items-center', isNarrow ? 'gap-0.5' : 'gap-1')}>
+        <div className={cn('mt-1.5 flex min-w-0 items-center', isCompact ? 'gap-0.5' : 'gap-1')}>
           <DsButton
             variant="ghost"
             size="sm"
@@ -752,7 +815,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             )}
           </DsButton>
 
-          {!isNarrow && (
+          {!isUltraNarrow && (
             <>
               <DsButton
                 variant="ghost"
@@ -785,7 +848,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <span
             className={cn(
               'shrink-0 whitespace-nowrap font-mono tabular-nums text-white/90',
-              isNarrow ? 'ml-1 text-[11px]' : 'ml-1.5 text-xs',
+              isCompact ? 'ml-1 text-2xs' : 'ml-1.5 text-xs',
             )}
           >
             {formatMediaTime(displayedCurrentTime)}
@@ -794,9 +857,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           <div className="min-w-0 flex-1" />
 
-          {/* 音量：按钮 + hover 展开滑杆（窄播放器收起） */}
-          {!isNarrow && (
-            <div className="group/volume flex items-center gap-1">
+          {/* 音量：支持 hover、点击与键盘聚焦展开滑杆，默认分屏及触屏均可直接调节 */}
+          {!isUltraNarrow && (
+            <div
+              ref={volumeGroupRef}
+              onBlur={handleVolumeGroupBlur}
+              onPointerEnter={(event) => {
+                if (event.pointerType === 'mouse') setVolumeOpen(true);
+              }}
+              onPointerLeave={(event) => {
+                if (
+                  event.pointerType === 'mouse' &&
+                  !volumeGroupRef.current?.contains(document.activeElement)
+                ) {
+                  setVolumeOpen(false);
+                }
+              }}
+              data-volume-open={volumeOpen ? 'true' : 'false'}
+              className="group/volume flex items-center gap-1 shrink-0"
+            >
               <DsButton
                 variant="ghost"
                 size="sm"
@@ -806,26 +885,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     ? t('learningHub:mediaPreview.unmute')
                     : t('learningHub:mediaPreview.mute')
                 }
+                aria-expanded={volumeOpen}
                 title={
                   muted
                     ? t('learningHub:mediaPreview.unmute')
                     : t('learningHub:mediaPreview.mute')
                 }
-                onClick={toggleMute}
+                onPointerDown={handleVolumeButtonPointerDown}
+                onFocus={handleVolumeButtonFocus}
+                onClick={handleVolumeButtonClick}
                 className={overlayButtonClass}
               >
                 <VolumeIcon size={16} aria-hidden="true" />
               </DsButton>
-              {/* 触屏无 hover 无法展开滑杆，直接隐藏（对齐 AudioPlayer）；
-                  保留静音钮，音量走系统控制 */}
-              <div className="w-0 overflow-hidden transition-all duration-150 group-hover/volume:w-20 motion-reduce:transition-none [@media(pointer:coarse)]:hidden">
+              <div
+                data-testid="video-volume-slider-wrap"
+                className={cn(
+                  'overflow-hidden transition-all duration-150 motion-reduce:transition-none',
+                  volumeOpen
+                    ? isCompact ? 'w-16' : 'w-20'
+                    : isCompact
+                      ? 'w-0 group-hover/volume:w-16'
+                      : 'w-0 group-hover/volume:w-20',
+                )}
+              >
                 <Slider
                   value={[muted ? 0 : volume]}
                   max={1}
                   step={0.05}
                   onValueChange={handleVolumeSlider}
                   aria-label={t('learningHub:mediaPreview.volume')}
-                  className="w-20"
+                  className={isCompact ? 'w-16' : 'w-20'}
                 />
               </div>
             </div>
@@ -849,7 +939,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onOpenChange={setRateMenuOpen}
           />
 
-          {!isNarrow && (
+          {!isCompact && (
             <DsButton
               variant="ghost"
               size="sm"

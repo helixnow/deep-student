@@ -21,7 +21,7 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { ExamReadinessHud } from '@/components/exam-sprint';
 import { cn } from '@/utils/cn';
-import { cardDisplayFront } from '../cardDisplay';
+import { cardDisplayFront, getVisibleCardTags } from '../cardDisplay';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { toReviewContent } from '../library/libraryView';
 import { setLibraryReturnOrigin } from '../library/libraryViewState';
@@ -47,6 +47,9 @@ function parseFsrsStats(raw: unknown): FsrsStats | null {
   const row = raw as Record<string, unknown>;
   const total = readCount(row, 'total', 'total');
   const due = readCount(row, 'due', 'due');
+  const dueReview = readCount(row, 'dueReview', 'due_review');
+  const dueLearning = readCount(row, 'dueLearning', 'due_learning');
+  const dueNew = readCount(row, 'dueNew', 'due_new');
   const newCount = readCount(row, 'newCount', 'new_count');
   const learning = readCount(row, 'learning', 'learning');
   const review = readCount(row, 'review', 'review');
@@ -66,6 +69,9 @@ function parseFsrsStats(raw: unknown): FsrsStats | null {
   return {
     total,
     due,
+    ...(dueReview != null ? { dueReview } : {}),
+    ...(dueLearning != null ? { dueLearning } : {}),
+    ...(dueNew != null ? { dueNew } : {}),
     newCount,
     learning,
     review,
@@ -108,13 +114,14 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const startDueSession = useFsrsReviewStore((s) => s.startDueSession);
   const startBatchSession = useFsrsReviewStore((s) => s.startBatchSession);
   const setScreen = useFsrsReviewStore((s) => s.setScreen);
+  const dayRolloverHour = useFsrsReviewStore((s) => s.dayRolloverHour);
 
   const [stats, setStats] = useState<FsrsStats | null>(null);
   const [extraBusy, setExtraBusy] = useState(false);
   const statsRequestRef = useRef(0);
-  const activity = useReviewActivity();
+  const activity = useReviewActivity({ dayRolloverHour });
 
-  const displayDueCount = dueTotal > 0 ? dueTotal : dueCards.length;
+  const displayDueCount = stats?.due ?? (dueTotal > 0 ? dueTotal : dueCards.length);
   const batchCapped = dueTotal > dueCards.length && dueCards.length > 0;
   // F08：due 可能已扣额度；backlog 是额度外的已到期积压，learningWaiting 是等待学习步
   const backlog = stats?.backlog ?? 0;
@@ -198,9 +205,9 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   );
   const streak = useMemo(
     () => (activity.status === 'ready'
-      ? computeCurrentStreak(activeDays, (stats?.reviewsToday ?? 0) > 0)
+      ? computeCurrentStreak(activeDays, (stats?.reviewsToday ?? 0) > 0, { dayRolloverHour })
       : 0),
-    [activity.status, activeDays, stats?.reviewsToday],
+    [activity.status, activeDays, stats?.reviewsToday, dayRolloverHour],
   );
 
   const doneToday = stats?.reviewsToday ?? 0;
@@ -209,7 +216,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // 旧实现在 stats 存在时回落到 1，空卡库会显示「100%」这种伪完成态。
   const progress = todayTarget > 0 ? doneToday / todayTarget : 0;
   const progressPercent = Math.round(progress * 100);
-  const learningCount = stats == null ? null : stats.learning + stats.relearning;
+  const dueNewCount = stats == null ? null : (stats.dueNew ?? stats.newCount);
+  const dueLearningCount = stats == null ? null : (stats.dueLearning ?? (stats.learning + stats.relearning));
+  const dueReviewCount = loading
+    ? null
+    : stats == null
+      ? displayDueCount
+      : (stats.dueReview ?? Math.max(0, displayDueCount - (dueNewCount ?? 0) - (dueLearningCount ?? 0)));
   // 新生成的卡默认停在卡片库「待入队」，不进复习统计：单独取卡片库总数，
   // 否则有卡却显示「卡片库还是空的」，学习者以为卡片丢了。同一请求顺带取牌组计数。
   // 依赖整个 stats：每次评分 / 刷新后重取，牌组到期数跟着变
@@ -328,10 +341,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <div
                     className={cn(
                       'wb-fcx-count-value font-mono tabular-nums',
-                      !loading && displayDueCount > 0 && 'text-success',
+                      (dueReviewCount ?? 0) > 0 && 'text-success',
                     )}
                   >
-                    <CountValue value={loading ? null : displayDueCount} />
+                    <CountValue value={dueReviewCount} />
                   </div>
                 </div>
                 <div className="wb-fcx-count" data-tone="new">
@@ -341,10 +354,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <div
                     className={cn(
                       'wb-fcx-count-value font-mono tabular-nums',
-                      (stats?.newCount ?? 0) > 0 && 'text-primary',
+                      (dueNewCount ?? 0) > 0 && 'text-primary',
                     )}
                   >
-                    <CountValue value={stats?.newCount ?? null} />
+                    <CountValue value={dueNewCount} />
                   </div>
                 </div>
                 <div className="wb-fcx-count" data-tone="learning">
@@ -354,10 +367,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <div
                     className={cn(
                       'wb-fcx-count-value font-mono tabular-nums',
-                      (learningCount ?? 0) > 0 && 'text-warning',
+                      (dueLearningCount ?? 0) > 0 && 'text-warning',
                     )}
                   >
-                    <CountValue value={learningCount} />
+                    <CountValue value={dueLearningCount} />
                   </div>
                 </div>
               </div>
@@ -474,9 +487,21 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </p>
                 </div>
                 <div className="wb-fcx-empty-actions">
+                  {libraryEmpty && onQuickNewCard ? (
+                    <DsButton
+                      type="button"
+                      variant="primary"
+                      onClick={onQuickNewCard}
+                      data-testid="fc-today-empty-new-card"
+                      className="wb-fcx-empty-cta text-sm"
+                    >
+                      <Plus size={15} weight="bold" />
+                      {t('library.create.new')}
+                    </DsButton>
+                  ) : null}
                   <DsButton
                     type="button"
-                    variant={libraryEmpty || pendingEnqueue > 0 ? 'primary' : 'default'}
+                    variant={(libraryEmpty && !onQuickNewCard) || pendingEnqueue > 0 ? 'primary' : 'default'}
                     onClick={() => setScreen('library')}
                     className="wb-fcx-empty-cta text-sm"
                   >
@@ -512,6 +537,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                 <ul className="wb-fc-list-ul">
                   {dueCards.map((card) => {
                     const cardMedia = summarizeCardMedia(card);
+                    const visibleTags = getVisibleCardTags(card.tags);
                     return (
                     <li
                       key={card.id}
@@ -533,7 +559,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                                 : t('card.untitled')}
                             </span>
                           </div>
-                          {(cardMedia.imageCount > 0 || cardMedia.audioCount > 0 || (card.tags && card.tags.length > 0)) ? (
+                          {(cardMedia.imageCount > 0 || cardMedia.audioCount > 0 || visibleTags.length > 0) ? (
                             <div className="wb-fc-tags">
                               {cardMedia.imageCount > 0 ? (
                                 <span className="wb-fc-tag inline-flex items-center gap-0.5 tabular-nums">
@@ -547,7 +573,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                                   {cardMedia.audioCount}
                                 </span>
                               ) : null}
-                              {(card.tags ?? []).slice(0, 4).map((tag, index) => (
+                              {visibleTags.slice(0, 4).map((tag, index) => (
                                 <span key={`${tag}-${index}`} className="wb-fc-tag">{tag}</span>
                               ))}
                             </div>

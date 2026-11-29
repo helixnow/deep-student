@@ -37,6 +37,8 @@ interface BriefingTile {
   key: TodayReviewTarget | 'todos';
   label: string;
   count: number;
+  /** 可选副说明（如笔记总数或零待复习说明，避免无复习日期的笔记误显示成令人恐慌的「0 笔记」） */
+  sub?: string;
   /** 逾期提示（仅待办） */
   alert?: string;
   onOpen: () => void;
@@ -77,10 +79,39 @@ export const DesktopAiBriefingWidget: React.FC = React.memo(() => {
   );
 
   const totalDue = dueCards + today.mistakes + today.notes;
+  const hasNotesInLibrary = typeof today.notesTotal === 'number' && today.notesTotal > 0;
+  const notesTile: BriefingTile =
+    today.notes > 0
+      ? {
+          key: 'notes',
+          label: t('workbench:desktopWidgets.briefingNotesDue', { defaultValue: '待复习笔记' }),
+          count: today.notes,
+          sub: hasNotesInLibrary
+            ? t('workbench:desktopWidgets.briefingNotesTotalShort', {
+                count: today.notesTotal,
+                defaultValue: '共 {{count}} 篇',
+              })
+            : undefined,
+          onOpen: () => openTodayReviewTarget('notes'),
+        }
+      : hasNotesInLibrary
+        ? {
+            key: 'notes',
+            label: t('workbench:desktopWidgets.briefingNotesTotal', { defaultValue: '知识库笔记' }),
+            count: today.notesTotal!,
+            sub: t('workbench:desktopWidgets.briefingNoDueShort', { defaultValue: '0 待复习' }),
+            onOpen: () => openTodayReviewTarget('notes'),
+          }
+        : {
+            key: 'notes',
+            label: t('workbench:desktopWidgets.briefingNotesDue', { defaultValue: '待复习笔记' }),
+            count: 0,
+            onOpen: () => openTodayReviewTarget('notes'),
+          };
   const tiles: BriefingTile[] = [
     { key: 'cards', label: t('generativeUi:workbench.briefing.tile_cards'), count: dueCards, onOpen: () => openTodayReviewTarget('cards') },
     { key: 'mistakes', label: t('generativeUi:workbench.briefing.tile_mistakes'), count: today.mistakes, onOpen: () => openTodayReviewTarget('mistakes') },
-    { key: 'notes', label: t('generativeUi:workbench.briefing.tile_notes'), count: today.notes, onOpen: () => openTodayReviewTarget('notes') },
+    notesTile,
     {
       key: 'todos',
       label: t('generativeUi:workbench.briefing.todos_title'),
@@ -136,7 +167,8 @@ export const DesktopAiBriefingWidget: React.FC = React.memo(() => {
                 onClick={tile.onOpen}
               >
                 <span className="wb-ai-briefing-tile-count">{tile.count}</span>
-                <span className="wb-ai-briefing-tile-label">{tile.label}</span>
+                <span className="wb-ai-briefing-tile-label" title={tile.label}>{tile.label}</span>
+                {tile.sub ? <span className="wb-ai-briefing-tile-sub">{tile.sub}</span> : null}
                 {tile.alert ? <span className="wb-ai-briefing-tile-alert">{tile.alert}</span> : null}
               </button>
             ))}

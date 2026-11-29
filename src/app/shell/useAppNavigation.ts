@@ -30,6 +30,21 @@ import { requestLearningHubIntent } from '@/features/learning-hub/navigation/pen
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
+
+const MOBILE_VIEW_TO_WORKBENCH_TYPE_ID: Partial<Record<CurrentView, string>> = {
+  'chat-v2': 'chat',
+  'learning-hub': 'files',
+  'flashcards': 'flashcards',
+  'task-dashboard': 'taskDashboard',
+  'todo': 'todo',
+  'settings': 'settings',
+  'skills-management': 'skills',
+  'template-management': 'templates',
+  'sandbox-workbench': 'sandbox',
+  'dashboard': 'aiDashboard',
+  'media': 'media',
+};
 
 interface AppNavigationOptions {
   workbenchActive: boolean;
@@ -344,6 +359,12 @@ export function useAppNavigation({
   // 返回 false 表示导航被拦截（抽屉侧据此保持展开，不产生点了没反应还关菜单）
   const handleMobileAppNavigate = useCallback((view: CurrentView): boolean => {
     if (shouldBlockMobileNavigation()) return false;
+    if (isWorkbenchHostEnabled()) {
+      const typeId = MOBILE_VIEW_TO_WORKBENCH_TYPE_ID[view];
+      if (typeId) {
+        launchWorkbenchApp({ typeId, reason: 'shortcut' });
+      }
+    }
     handleViewChange(view);
     return true;
   }, [handleViewChange]);

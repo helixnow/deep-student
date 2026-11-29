@@ -33,7 +33,12 @@ import type { AppWindowProps } from '../../core/types';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
 import { ContentEmptyState } from '../content/ContentEmptyState';
 import { normalizeResourceInstanceKey } from '../content/resourceIdentity';
-import { openFileExternally, revealFileOrOpen } from '@/utils/systemFileOpener';
+import {
+  canOpenFilesExternally,
+  canRevealInFolder,
+  openFileExternally,
+  revealFileOrOpen,
+} from '@/utils/systemFileOpener';
 import {
   isPrintablePreview,
   isTextSearchablePreview,
@@ -681,6 +686,8 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
   }
 
   const actionsDisabled = !sourcePath || busyAction !== null;
+  const allowOpenExternal = canOpenFilesExternally();
+  const allowRevealInFolder = canRevealInFolder();
   // 保存有 base64 回退通道，不依赖 blob 路径；打开/定位必须有真实文件路径
   const saveDisabled = !node || busyAction !== null;
   const collapseActions = toolbarWidth < (searchOpen ? 560 : 300);
@@ -734,22 +741,26 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
             >
               <FloppyDisk size={16} />
             </ToolbarAction>
-            <ToolbarAction
-              label={t('filePreview.openExternal')}
-              disabled={actionsDisabled}
-              busy={busyAction === 'open'}
-              onClick={() => { void handleOpen(); }}
-            >
-              <ArrowSquareOut size={16} />
-            </ToolbarAction>
-            <ToolbarAction
-              label={t('filePreview.showInFolder')}
-              disabled={actionsDisabled}
-              busy={busyAction === 'reveal'}
-              onClick={() => { void handleReveal(); }}
-            >
-              <FolderOpen size={16} />
-            </ToolbarAction>
+            {allowOpenExternal && (
+              <ToolbarAction
+                label={t('filePreview.openExternal')}
+                disabled={actionsDisabled}
+                busy={busyAction === 'open'}
+                onClick={() => { void handleOpen(); }}
+              >
+                <ArrowSquareOut size={16} />
+              </ToolbarAction>
+            )}
+            {allowRevealInFolder && (
+              <ToolbarAction
+                label={t('filePreview.showInFolder')}
+                disabled={actionsDisabled}
+                busy={busyAction === 'reveal'}
+                onClick={() => { void handleReveal(); }}
+              >
+                <FolderOpen size={16} />
+              </ToolbarAction>
+            )}
             <ToolbarSeparator />
             <ToolbarAction
               label={t('filePreview.print')}
@@ -863,20 +874,24 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
               >
                 {t('filePreview.saveAs')}
               </AppMenuItem>
-              <AppMenuItem
-                icon={<ArrowSquareOut size={16} />}
-                disabled={actionsDisabled}
-                onClick={() => { void handleOpen(); }}
-              >
-                {t('filePreview.openExternal')}
-              </AppMenuItem>
-              <AppMenuItem
-                icon={<FolderOpen size={16} />}
-                disabled={actionsDisabled}
-                onClick={() => { void handleReveal(); }}
-              >
-                {t('filePreview.showInFolder')}
-              </AppMenuItem>
+              {allowOpenExternal && (
+                <AppMenuItem
+                  icon={<ArrowSquareOut size={16} />}
+                  disabled={actionsDisabled}
+                  onClick={() => { void handleOpen(); }}
+                >
+                  {t('filePreview.openExternal')}
+                </AppMenuItem>
+              )}
+              {allowRevealInFolder && (
+                <AppMenuItem
+                  icon={<FolderOpen size={16} />}
+                  disabled={actionsDisabled}
+                  onClick={() => { void handleReveal(); }}
+                >
+                  {t('filePreview.showInFolder')}
+                </AppMenuItem>
+              )}
               <AppMenuSeparator />
               <AppMenuItem
                 icon={<Printer size={16} />}

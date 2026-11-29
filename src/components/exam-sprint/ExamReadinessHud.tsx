@@ -346,7 +346,10 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
   const breakdownParts = [
     cardsBreakdownCount > 0 ? t('examSprint.hud.breakdownCards', { count: cardsBreakdownCount }) : null,
     readiness.breakdown.mistakeDueCount > 0 ? t('examSprint.hud.breakdownMistakes', { count: readiness.breakdown.mistakeDueCount }) : null,
-    readiness.breakdown.mindmapWeakCount > 0 ? t('examSprint.hud.breakdownMindmap', { count: readiness.breakdown.mindmapWeakCount }) : null,
+    // mindmapWeakCount 统计的是待复习导图挖空节点数而非导图份数，使用「导图节点 N」避免把 1 张导图内的 6 个挖空误显为「导图 6」
+    readiness.breakdown.mindmapWeakCount > 0
+      ? `${t('examSprint.player.provenance.mindmapNode')} ${readiness.breakdown.mindmapWeakCount}`
+      : null,
   ].filter((part): part is string => Boolean(part));
 
   return (

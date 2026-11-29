@@ -885,7 +885,8 @@
     },
     "error": {
       "title": "Failed to load",
-      "retry": "Reload"
+      "retry": "Reload",
+      "backToHome": "Back to Library Home"
     },
     "actions": {
       "newFolder": "New Folder",
@@ -1084,7 +1085,7 @@
     "navTitle": "AI memory",
     "navDescription": "Saved preferences and long-term facts",
     "setup_title": "Set Memory Storage Location",
-    "setup_description": "The VFS memory system stores memories as regular note files. Please select or create a folder as the memory root directory.",
+    "setup_description": "Memories are saved as regular note files in your library. Select or create a folder as the memory root directory.",
     "select_folder": "Select Existing Folder",
     "create_folder": "Create New Folder",
     "select_root_folder": "Select Memory Root Folder",
@@ -1291,8 +1292,8 @@
     "indexingWithProgress": "Indexing {{progress}}%",
     "failed": "{{count}} failed to index",
     "pending": "{{count}} pending index",
-    "embeddingMissing": "Knowledge base off · set up embeddings",
-    "embeddingMissingTooltip": "No default embedding dimension configured. Set a default dimension in Settings > Model Assignments > Embedding Dimensions."
+    "embeddingMissing": "Knowledge base off · set up indexing model",
+    "embeddingMissingTooltip": "No indexing model or default dimension configured. Set it up in Settings → Model Assignment → Study Library & Search."
   },
   "indexStatus": {
     "introTitle": "Knowledge index",
@@ -1399,7 +1400,7 @@
       "recallTestFailed": "Recall test failed",
       "mmIndexFailed": "Native multimodal indexing failed",
       "skippedNoSourceId": "{{count}} resource(s) skipped due to missing sourceId",
-      "checkEmbeddingModel": "Please check that the embedding model is configured correctly (Settings → AI Models)",
+      "checkEmbeddingModel": "Please check that the indexing model is configured correctly (Settings → Model Assignment → Study Library & Search)",
       "checkNetwork": "Please check your network connection and try again",
       "checkDb": "Database may be busy, please try again later",
       "getOcrInfoFailed": "Failed to get OCR info",
@@ -1495,11 +1496,11 @@
       "adjustFilters": "Try adjusting your filters",
       "noResourcesTitle": "Nothing to index yet",
       "noResourcesDesc": "Add notes, textbooks or files to the Learning Hub and their index status will show up here.",
-      "configureEmbeddingHint": "No embedding model configured: go to Settings → Models → RAG & Knowledge Base to configure one before indexing."
+      "configureEmbeddingHint": "No indexing model configured: go to Settings → Model Assignment → Study Library & Search to configure one before indexing."
     },
     "test": {
       "title": "Recall Test",
-      "description": "(Uses the same vfs_rag_search API as Chat V2)",
+      "description": "(Uses the same knowledge base search engine as chat)",
       "placeholder": "Enter test query...",
       "resultCount": "Found {{count}} result(s) in {{elapsed}}ms",
       "score": "Score:",
@@ -1738,9 +1739,9 @@
     "run_ended": "Run already finished"
   },
   "embeddingReadiness": {
-    "title": "Knowledge base is off: no usable embedding model",
-    "body": "You can upload and read materials, but they can’t be vectorized or retrieved in chat. Once an embedding model is configured, failed and pending items are re-indexed automatically.",
-    "action": "Configure embeddings"
+    "title": "Knowledge search is off: no usable indexing model",
+    "body": "You can upload and read materials, but they can’t be indexed for knowledge search in chat yet. Once an indexing model is configured, failed and pending items are re-indexed automatically.",
+    "action": "Configure indexing model"
   },
   "vectorIndexUnavailable": {
     "title": "This version searches by keyword",

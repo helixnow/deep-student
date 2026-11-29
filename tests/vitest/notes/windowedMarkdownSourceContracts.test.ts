@@ -35,13 +35,14 @@ describe('windowed markdown source contracts', () => {
     expect(keySegment).not.toMatch(/loadedLineCount|loadedMarkdown|totalLineCount|hasMore/);
   });
 
-  it('keeps Crepe content replacement on replaceAll(markdown)', () => {
+  it('keeps Crepe content replacement on normalized replaceAll fallback', () => {
     const source = [
       read('src/components/crepe/CrepeEditor.tsx'),
       read('src/components/crepe/crepeApiBuilder.ts'),
     ].join('\n');
 
-    expect(source).toContain('replaceAll(markdown)');
+    expect(source).toContain('const normalizedInput = normalizeSingleLineDisplayMath(markdown);');
+    expect(source).toContain('replaceAll(normalizedInput)');
   });
 
   it('contains exact UI-SPEC copy in English locales', () => {

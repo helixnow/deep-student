@@ -336,6 +336,8 @@ export const SyncTab: React.FC<SyncTabProps> = ({
     }
   }, []);
 
+  const quarantineRefreshKey = `${syncStatus?.total_pending_changes ?? 0}:${syncStatus?.total_synced_changes ?? 0}`;
+
   React.useEffect(() => {
     void refreshQuarantineCount();
     const onLocalChange = () => {
@@ -345,7 +347,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
     return () => {
       window.removeEventListener("data-governance:local-change", onLocalChange);
     };
-  }, [refreshQuarantineCount, syncStatus]);
+  }, [refreshQuarantineCount, quarantineRefreshKey]);
 
   React.useEffect(() => {
     if (showCloudSettingsEditor) setCloudEditorMounted(true);

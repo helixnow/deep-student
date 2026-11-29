@@ -902,7 +902,7 @@
     inset: -2px 0;
   }
 
-  /* Windows 窗控三键同款伪元素外扩（26px 视觉不变） */
+  /* Windows 窗控三键同款伪元素外扩至 ≥44×44px（26×32px 视觉不变） */
   .wb-menubar-window-controls [data-shell-window-button] {
     position: relative;
   }
@@ -910,7 +910,7 @@
   .wb-menubar-window-controls [data-shell-window-button]::after {
     content: '';
     position: absolute;
-    inset: -7px 0;
+    inset: -9px -6px;
   }
 
   /* 时钟 flyout：议程行（~31px）与「打开待办」（~29px）升到 44px 命中高度

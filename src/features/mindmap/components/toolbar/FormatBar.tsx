@@ -702,7 +702,7 @@ export const MindMapFormatBar: React.FC = () => {
             data-testid="mm-format-flashcard-toggle"
           >
             <Cards className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">{t('mn5.projectAsFlashcard')}</span>
+            <span className="mm-format-pill-label">{t('mn5.projectAsFlashcard')}</span>
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">
@@ -720,7 +720,7 @@ export const MindMapFormatBar: React.FC = () => {
             data-testid="mm-format-export-handout"
           >
             <Article className="w-3.5 h-3.5 text-[var(--mm-celadon-accent)]" />
-            <span className="hidden xl:inline">{t('mn5.exportHandout')}</span>
+            <span className="mm-format-pill-label">{t('mn5.exportHandout')}</span>
           </DsButton>
         </TooltipTrigger>
         <TooltipContent side="bottom">{t('mn5.exportHandoutHint')}</TooltipContent>
@@ -745,7 +745,7 @@ export const MindMapFormatBar: React.FC = () => {
                     data-testid="mm-format-ai-trigger"
                   >
                     <Sparkle className="w-3.5 h-3.5 text-[var(--mm-primary)]" />
-                    <span className="hidden xl:inline">{t('ai.label', { defaultValue: 'AI' })}</span>
+                    <span className="mm-format-pill-label">{t('ai.label', { defaultValue: 'AI' })}</span>
                   </DsButton>
                 </PopoverTrigger>
               </TooltipTrigger>

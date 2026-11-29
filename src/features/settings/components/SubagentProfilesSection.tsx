@@ -572,10 +572,15 @@ export const SubagentProfilesSection: React.FC = () => {
   const builtinDisplayName = (id: string): string =>
     isBuiltinProfileId(id) ? t(`settings:subagentProfiles.builtin_names.${id}`) : id;
 
-  const builtinDescription = (profile: BuiltinProfileSummary): string | null =>
-    profile.id === 'browser'
-      ? t('settings:subagentProfiles.builtin_descriptions.browser')
-      : profile.description;
+  const builtinDescription = (profile: BuiltinProfileSummary): string | null => {
+    if (!isBuiltinProfileId(profile.id)) return profile.description;
+    const key = `settings:subagentProfiles.builtin_descriptions.${profile.id}`;
+    const translated = t(key, { defaultValue: '' });
+    if (translated && translated !== key) {
+      return translated;
+    }
+    return profile.description;
+  };
 
   const formatModified = (value: string | null): string | null => {
     if (!value) return null;

@@ -74,10 +74,6 @@
       "note": "迁移欠账：7 处调用待改写为 @/components/ui/shad/Tooltip 三段式 API。"
     },
     {
-      "path": "src/features/chat/components/TokenUsageDisplay.tsx",
-      "note": "迁移欠账：2 处调用待改写为 @/components/ui/shad/Tooltip 三段式 API。"
-    },
-    {
       "path": "src/features/chat/components/input-bar/BlockingAskUserBar.tsx",
       "note": "迁移欠账：1 处调用待改写为 @/components/ui/shad/Tooltip 三段式 API。"
     },

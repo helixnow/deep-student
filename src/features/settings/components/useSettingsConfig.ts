@@ -5,6 +5,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { normalizeMcpToolList } from './mcpUtils';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { normalizeConfigFromWire } from '@/utils/configApi';
 import { getSetting, saveSetting, saveSettings } from '@/utils/settingsApi';
 import type { ThemeMode, ThemePalette } from '@/hooks/useTheme';
 import type { UseSettingsConfigDeps } from './hookDepsTypes';
@@ -170,12 +171,15 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           webInjectTotal,
         ] = results;
 
-        // 处理API配置的字段映射（snake_case to camelCase）
-        const mappedApiConfigs = (apiConfigs || []).map((c: ApiConfig) => ({
-          ...c,
-          maxOutputTokens: c.maxOutputTokens,
-          temperature: c.temperature,
-        }));
+        // 处理API配置的字段映射（snake_case to camelCase）并规范化 wire 字段
+        const mappedApiConfigs = (apiConfigs || []).map((c: ApiConfig) => {
+          const normalized = normalizeConfigFromWire(c);
+          return {
+            ...normalized,
+            maxOutputTokens: normalized.maxOutputTokens,
+            temperature: normalized.temperature,
+          };
+        });
 
         const parsedMcpTimeout = (() => {
           const parsed = parseInt(mcpTimeoutMs || '15000', 10);

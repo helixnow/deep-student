@@ -491,6 +491,8 @@ interface FinderFileListProps {
   enableBoxSelect?: boolean;
   /** ★ 加载失败时的重试回调 */
   onRetry?: () => void;
+  /** ★ 加载失败时返回资源库首页（重置失效文件夹/筛选路径） */
+  onResetToRoot?: () => void;
   /** ★ 高亮标记的项 ID（如已关联资源） */
   highlightedIds?: Set<string>;
   /**
@@ -559,6 +561,7 @@ export function FinderFileList({
   enableBoxSelect = true,
   onSelectionChange,
   onRetry,
+  onResetToRoot,
   highlightedIds,
   getItemDisplayName,
   onRequestRename,
@@ -1323,7 +1326,7 @@ export function FinderFileList({
   if (isLoading) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center bg-background">
-        <CircleNotch size={24} className="text-muted-foreground animate-spin" />
+        <CircleNotch size={24} className="text-muted-foreground animate-spin motion-reduce:animate-none" />
         <p className="mt-4 text-sm text-muted-foreground/70 finder-fade-in">
           {t('finder.loading.resources')}
         </p>
@@ -1338,16 +1341,32 @@ export function FinderFileList({
         <WarningCircle size={30} className="mb-4 text-destructive/80" aria-hidden />
         <p className="text-sm font-medium text-destructive mb-1">{t('finder.error.title')}</p>
         <p className="text-xs text-muted-foreground/70 text-center max-w-[280px] mb-4">{error}</p>
-        {onRetry && (
-          <DsButton
-            variant="default"
-            size="sm"
-            onClick={onRetry}
-            className="[@media(pointer:coarse)]:!min-h-11"
-          >
-            <ArrowClockwise size={14} className="mr-1.5" />
-            {t('finder.error.retry')}
-          </DsButton>
+        {(onRetry || onResetToRoot) && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onRetry && (
+              <DsButton
+                variant="default"
+                size="sm"
+                onClick={onRetry}
+                className="[@media(pointer:coarse)]:!min-h-11"
+              >
+                <ArrowClockwise size={14} className="mr-1.5" />
+                {t('finder.error.retry')}
+              </DsButton>
+            )}
+            {onResetToRoot && (
+              <DsButton
+                variant="outline"
+                size="sm"
+                onClick={onResetToRoot}
+                data-testid="finder-error-reset-root"
+                className="[@media(pointer:coarse)]:!min-h-11"
+              >
+                <FolderOpen size={14} className="mr-1.5" />
+                {t('finder.error.backToHome')}
+              </DsButton>
+            )}
+          </div>
         )}
       </div>
     );

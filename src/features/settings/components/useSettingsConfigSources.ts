@@ -4,6 +4,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import { addTypedEventListener } from '@/events';
 import type { ThemeMode, ThemePalette } from '@/hooks/useTheme';
 import type { ApiConfig, ModelAssignments } from '@/types';
+import { normalizeConfigFromWire } from '@/utils/configApi';
 import { normalizeMcpToolList } from './mcpUtils';
 import type { SystemConfig } from './types';
 
@@ -37,11 +38,14 @@ export function useSettingsConfigSources({
     try {
       if (!invoke) return;
       const apiConfigs = (await invoke('get_api_configurations').catch(() => [])) as ApiConfig[];
-      const mappedApiConfigs = (apiConfigs || []).map((c: ApiConfig) => ({
-        ...c,
-        maxOutputTokens: c.maxOutputTokens,
-        temperature: c.temperature,
-      }));
+      const mappedApiConfigs = (apiConfigs || []).map((c: ApiConfig) => {
+        const normalized = normalizeConfigFromWire(c);
+        return {
+          ...normalized,
+          maxOutputTokens: normalized.maxOutputTokens,
+          temperature: normalized.temperature,
+        };
+      });
       setConfig((prev) => {
         if (prev.apiConfigs.length === mappedApiConfigs.length &&
             prev.apiConfigs.every((c, i) => c.id === mappedApiConfigs[i]?.id && c.enabled === mappedApiConfigs[i]?.enabled)) {

@@ -99,12 +99,15 @@ function nextCascadeOrigin(
       y: Math.max(0, Math.min(offset, maxY)),
     };
   };
-  // 占用判定：现有 floating 窗（含最小化，恢复时会回原位）左上角落在槽位半步内
-  const occupied = Object.values(windows).filter((win) => win.displayMode === 'floating');
+  // 占用判定：不仅看现有 floating 窗，也覆盖 tiled / maximized 窗的 restoreFrame / frame，
+  // 防止在平铺预设下连续开窗后切回 freeform-desktop 时多窗叠压在同一起点 (48, 48)。
+  const occupiedOrigins = Object.values(windows).map((win) =>
+    win.displayMode === 'floating' ? win.frame : (win.restoreFrame ?? win.frame),
+  );
   const isFree = (x: number, y: number): boolean =>
-    !occupied.some(
-      (win) =>
-        Math.abs(win.frame.x - x) < CASCADE_STEP / 2 && Math.abs(win.frame.y - y) < CASCADE_STEP / 2,
+    !occupiedOrigins.some(
+      (origin) =>
+        Math.abs(origin.x - x) < CASCADE_STEP / 2 && Math.abs(origin.y - y) < CASCADE_STEP / 2,
     );
   for (let k = 0; k < slotCount; k++) {
     const pos = slotPos(k);

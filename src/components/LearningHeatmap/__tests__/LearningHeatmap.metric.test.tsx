@@ -38,6 +38,8 @@ const { data, localKey } = vi.hoisted(() => {
     { date: localKey(1), count: 40, details: { ...emptyDetails, chatMessages: 40 }, studySeconds: 5 * 60 },
     // 活动少、学习时长长
     { date: localKey(2), count: 1, details: { ...emptyDetails, chatSessions: 1 }, studySeconds: 2 * 3600 + 5 * 60 },
+    // 仅番茄专注 2 分钟（count=0），且日期带时间戳后缀，时长模式仍应着色为 1 档
+    { date: `${localKey(0)}T08:00:00Z`, count: 0, details: { ...emptyDetails }, studySeconds: 120 },
   ];
   return { data, localKey };
 });
@@ -75,7 +77,8 @@ describe('LearningHeatmap metric toggle', () => {
     await userEvent.click(screen.getByRole('radio', { name: 'heatmap.metric.duration' }));
 
     expect(screen.getByRole('radio', { name: 'heatmap.metric.duration' })).toHaveAttribute('aria-checked', 'true');
-    // 时长口径按绝对刻度：5 分钟 → 1 档；2 小时 → 4 档
+    // 时长口径按绝对刻度：2 分钟 / 5 分钟 → 1 档；2 小时 → 4 档
+    expect(cellLevel(localKey(0))).toBe('1');
     expect(cellLevel(localKey(1))).toBe('1');
     expect(cellLevel(localKey(2))).toBe('4');
     expect(screen.getByText('heatmap.duration.total')).toBeInTheDocument();

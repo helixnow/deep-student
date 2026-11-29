@@ -62,6 +62,19 @@ interface PendingOpen {
 }
 const pendingOpens: PendingOpen[] = [];
 let registrationSequence = 0;
+let pendingPreferMindmapFlag = false;
+
+/** 请求工作区在挂载或收到通知后切到思维导图标签（无导图时新建一张）。 */
+export function requestPreferMindmap(): void {
+  pendingPreferMindmapFlag = true;
+}
+
+/** 消费一次待处理的思维导图切入请求（冷挂载握手，避免 setTimeout 竞态）。 */
+export function consumePreferMindmap(): boolean {
+  if (!pendingPreferMindmapFlag) return false;
+  pendingPreferMindmapFlag = false;
+  return true;
+}
 const HOST_READY_TIMEOUT_MS = 10_000;
 const RESOURCE_READY_TIMEOUT_MS = 8_000;
 

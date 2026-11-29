@@ -63,6 +63,7 @@ import { getQuestionTypeMeta, QUESTION_TYPE_ORDER, type ExtendedQuestionType } f
 import katex from 'katex';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { getErrorMessage } from '@/utils/errorUtils';
 
 export const QBANK_LIST_DEFAULT_PAGE_SIZE = 50;
 export const QBANK_LIST_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
@@ -616,7 +617,7 @@ const QuestionListRow: React.FC<{
       }}
       style={staggerStyle(listIndex)}
       className={cn(
-        'ui-rise-in group flex w-full cursor-pointer items-center justify-start gap-3.5 rounded-lg px-3 py-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:animate-none',
+        'ui-rise-in group flex w-full min-w-0 cursor-pointer items-center justify-start gap-2 @[460px]/qbank-list:gap-3.5 rounded-lg px-2.5 @[460px]/qbank-list:px-3 py-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:animate-none',
         // 长列表渲染优化：视口外行跳过渲染（记忆上次尺寸避免滚动条跳动）
         '[content-visibility:auto] [contain-intrinsic-size:auto_44px]',
         !isSelected && 'hover:bg-foreground/[0.035]',
@@ -631,7 +632,7 @@ const QuestionListRow: React.FC<{
           {isSelected && <Check size={12} />}
         </div>
       ) : (
-        <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground w-8 flex-shrink-0 text-left">
+        <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground w-7 @[460px]/qbank-list:w-8 flex-shrink-0 text-left">
           {question.questionLabel || `${index + 1}`}
         </span>
       )}
@@ -639,21 +640,21 @@ const QuestionListRow: React.FC<{
       {question.images && question.images.length > 0 && (
         <ImageIcon size={14} className="flex-shrink-0 text-muted-foreground" />
       )}
-      <span className="flex-1 text-sm truncate text-foreground/85 text-left">
+      <span className="min-w-0 flex-1 text-sm truncate text-foreground/85 text-left">
         <HighlightText
           text={question.content || question.ocrText || t('practice:questionBank.noContent')}
           query={highlight}
         />
       </span>
       
-      <div className="flex items-center gap-1.5 flex-shrink-0">
+      <div className="flex items-center gap-1 @[460px]/qbank-list:gap-1.5 flex-shrink-0">
         {question.questionType && question.questionType !== 'other' && (
-          <span className="hidden md:inline-block rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
+          <span className="hidden @[560px]/qbank-list:inline-block rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
             {t(typeMeta.labelKey)}
           </span>
         )}
         {question.difficulty && (
-          <span className="hidden sm:inline-block rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
+          <span className="hidden @[440px]/qbank-list:inline-block rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
             {t(`practice:${DIFFICULTY_CONFIG[question.difficulty].labelKey}`)}
           </span>
         )}
@@ -661,7 +662,7 @@ const QuestionListRow: React.FC<{
           <Star
             size={13}
             weight="fill"
-            className={cn('fill-warning text-warning', actionProps.onToggleFavorite && 'sm:hidden')}
+            className={cn('fill-warning text-warning', actionProps.onToggleFavorite && '@[500px]/qbank-list:hidden')}
           />
         )}
         {hasAttempt && (
@@ -672,9 +673,9 @@ const QuestionListRow: React.FC<{
             {isCorrect ? <Check size={10} /> : <X size={10} />}
           </div>
         )}
-        {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（窄屏隐藏行内 4 按钮，避免挤占题干可读宽度） */}
+        {/* hover 浮现快捷操作：收藏 / 编辑 / 删除（窄容器隐藏行内 4 按钮，避免挤占题干可读宽度） */}
         {!isEditMode && (
-          <div className="hidden sm:contents">
+          <div className="hidden @[500px]/qbank-list:contents">
             <RowHoverActions question={question} onEdit={onEdit} {...actionProps} />
           </div>
         )}
@@ -696,16 +697,16 @@ const LauncherCard: React.FC<{
     variant="ghost"
     onClick={onClick}
     className={cn(
-      'group !h-auto !flex-col !items-start !justify-start gap-2.5 !rounded-xl !p-4 border border-border/60 bg-card/40 text-left',
+      'group !h-auto w-full min-w-0 !flex-col !items-start !justify-start gap-2.5 !rounded-xl !p-4 !whitespace-normal overflow-hidden border border-border/60 bg-card/40 text-left',
       'transition-[background-color,border-color,color,box-shadow] duration-200',
       'hover:border-primary/40 hover:bg-primary/5 hover:shadow-[var(--shadow-card)]'
     )}
   >
-    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
+    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:bg-primary/10 group-hover:text-primary">
       {icon}
     </div>
-    <div className="text-sm font-medium">{title}</div>
-    <div className="text-xs leading-relaxed text-muted-foreground whitespace-normal">{desc}</div>
+    <div className="w-full min-w-0 text-sm font-medium leading-snug whitespace-normal break-words">{title}</div>
+    <div className="w-full min-w-0 text-xs leading-relaxed text-muted-foreground whitespace-normal break-words">{desc}</div>
   </DsButton>
 );
 
@@ -1846,8 +1847,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
         )}
 
         {hasLauncherActions && (
-          <>
-            <div className="grid w-full max-w-2xl gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          <div className="@container w-full max-w-2xl">
+            <div className="grid w-full grid-cols-1 gap-3 @[420px]:grid-cols-2 @[640px]:grid-cols-3 @[820px]:grid-cols-4">
               {canCreate && (
                 <LauncherCard
                   icon={<Plus size={18} />}
@@ -1882,11 +1883,11 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               )}
             </div>
             {canImport && onUploadFiles && (
-              <p className="mt-6 text-xs text-muted-foreground/80">
+              <p className="mt-6 text-center text-xs text-muted-foreground/80">
                 {t('practice:questionBank.emptyDropHint')}
               </p>
             )}
-          </>
+          </div>
         )}
       </CustomScrollArea>
     );
@@ -2267,7 +2268,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             ))}
           </div>
         ) : (
-          <div key="list" className="space-y-0.5">
+          <div key="list" className="@container/qbank-list space-y-0.5">
             {paginatedQuestions.map((q, idx) => (
               <React.Fragment key={q.id}>
                 {displayGroupByStartIndex.get(idx) && renderGroupHeader(displayGroupByStartIndex.get(idx)!, idx)}

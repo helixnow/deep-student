@@ -58,8 +58,29 @@ const SOUND_TOKEN_RE = /\[sound:([^\]]+)\]/gi;
 const SAFE_INLINE_TAG_RE = /<(\/?)(b|strong|i|em|u|s|del|sub|sup|br)\b[^>]*>/gi;
 const STRIP_WRAPPER_TAG_RE = /<\/?(?:span|font|center)\b[^>]*>/gi;
 const BLOCK_BREAK_TAG_RE = /<\/?(?:p|div|ul|ol|li|hr|h[1-6]|blockquote)\b[^>]*>/gi;
-const MEDIA_FILENAME_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|mp3|ogg|oga|opus|wav|m4a|aac|flac|webm|mp4)(?:$|[?#])/i;
+const MEDIA_FILENAME_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|tiff?|mp3|ogg|oga|opus|wav|m4a|aac|flac|webm|mp4)(?:$|[?#])/i;
+const IMAGE_FILENAME_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|tiff?)(?:$|[?#])/i;
 const AUDIO_FILENAME_EXT_RE = /\.(?:mp3|ogg|oga|opus|wav|m4a|aac|flac|webm)(?:$|[?#])/i;
+const VALID_IMAGE_SRC_SCHEME_RE = /^(?:https?:\/\/|data:image\/|blob:|asset:\/\/|anki-media:\/\/|vfs:\/\/|\/api\/)/i;
+
+/**
+ * 校验 `<img src=...>` 是否指向真实合法图片源（协议 URL、本地资产/API 路径或标准图片文件名），
+ * 避免把 XSS 测试串（如 `<img src=x onerror=alert(1)>`）或非法占位符误计为图片。
+ */
+export function isValidCardImageSrc(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (/^(?:javascript|vbscript|file):/i.test(trimmed)) return false;
+  if (VALID_IMAGE_SRC_SCHEME_RE.test(trimmed)) return true;
+  if (trimmed.includes(':')) return false;
+  return IMAGE_FILENAME_EXT_RE.test(trimmed);
+}
+
+function extractImgSrc(attrs: string): string {
+  const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i.exec(attrs);
+  return (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim();
+}
 
 function isLikelyMediaFilename(value: string): boolean {
   const trimmed = value.trim();
@@ -122,7 +143,6 @@ export function summarizeCardMedia(card: {
 }): CardMediaSummary {
   const images = new Set<string>();
   const audios = new Set<string>();
-  let anonymousImage = 0;
   let anonymousAudio = 0;
 
   for (const item of card.images ?? []) {
@@ -132,7 +152,7 @@ export function summarizeCardMedia(card: {
     if (!key) continue;
     if (AUDIO_FILENAME_EXT_RE.test(trimmed)) {
       audios.add(key);
-    } else if (!/\.mp4(?:$|[?#])/i.test(trimmed)) {
+    } else if (!/\.mp4(?:$|[?#])/i.test(trimmed) && isValidCardImageSrc(trimmed)) {
       images.add(key);
     }
   }
@@ -148,11 +168,8 @@ export function summarizeCardMedia(card: {
   for (const text of texts) {
     if (!text) continue;
     for (const match of text.matchAll(IMG_TAG_RE)) {
-      const attrs = match[1] ?? '';
-      const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i.exec(attrs);
-      const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim();
-      if (src) images.add(mediaSummaryKey(src));
-      else anonymousImage += 1;
+      const src = extractImgSrc(match[1] ?? '');
+      if (isValidCardImageSrc(src)) images.add(mediaSummaryKey(src));
     }
     for (const match of text.matchAll(SOUND_TOKEN_RE)) {
       const name = (match[1] ?? '').trim();
@@ -160,15 +177,14 @@ export function summarizeCardMedia(card: {
       else anonymousAudio += 1;
     }
     for (const match of text.matchAll(AUDIO_TAG_RE)) {
-      const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i.exec(match[0]);
-      const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim();
+      const src = extractImgSrc(match[0]);
       if (src) audios.add(mediaSummaryKey(src));
       else anonymousAudio += 1;
     }
   }
 
   return {
-    imageCount: images.size + anonymousImage,
+    imageCount: images.size,
     audioCount: audios.size + anonymousAudio,
   };
 }
@@ -201,7 +217,8 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
   let prepared: string;
   if (inline) {
     prepared = text
-      .replace(IMG_TAG_RE, () => {
+      .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
+        if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
         sawImg = true;
         return ' ';
       })
@@ -225,7 +242,10 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
     }
   } else {
     prepared = text
-      .replace(IMG_TAG_RE, (_m, attrs: string) => formatImgPlaceholder(attrs))
+      .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
+        if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
+        return formatImgPlaceholder(attrs);
+      })
       .replace(AUDIO_TAG_RE, '[音频]')
       .replace(VIDEO_TAG_RE, '[视频]')
       .replace(SOUND_TOKEN_RE, '[音频]')

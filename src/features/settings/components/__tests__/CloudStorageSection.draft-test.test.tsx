@@ -136,10 +136,9 @@ type DraftAwareCloudApi = typeof cloudApi & {
 };
 const draftApi = cloudApi as DraftAwareCloudApi;
 
-const componentSource = readFileSync(
-  resolve(process.cwd(), 'src/features/settings/components/CloudStorageSection.tsx'),
-  'utf-8',
-);
+import { readCloudStorageSectionSource } from '../../../../../tests/vitest/data-governance/readCloudStorageSectionSource';
+
+const componentSource = readCloudStorageSectionSource();
 
 async function fillValidWebdavForm(): Promise<void> {
   fireEvent.change(

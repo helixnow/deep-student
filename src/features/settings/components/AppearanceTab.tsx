@@ -454,15 +454,15 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                 value={themeMode}
                 onValueChange={(nextMode) => { void handleThemeModeChange(nextMode); }}
                 stretch
-                className="w-full flex-nowrap md:w-auto"
-                itemClassName="px-2 sm:px-3.5 whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
+                className="w-full min-w-0 flex-nowrap md:w-auto"
+                itemClassName="min-w-0 gap-1 px-2 text-xs sm:gap-1.5 sm:px-3.5 sm:text-sm whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
                 options={themeModeOptions.map(({ mode, label, icon: Icon, title }) => ({
                   value: mode,
                   title,
                   label: (
                     <>
-                      <Icon className="h-[18px] w-[18px] shrink-0" weight="bold" aria-hidden="true" />
-                      <span className="whitespace-nowrap">{label}</span>
+                      <Icon className="h-4 w-4 sm:h-[18px] sm:w-[18px] shrink-0" weight="bold" aria-hidden="true" />
+                      <span className="truncate whitespace-nowrap">{label}</span>
                     </>
                   ),
                 }))}
@@ -557,6 +557,16 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
             >
               <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+                <AppSelect
+                  value={uiFont}
+                  onValueChange={val => { void handleFontChange(val); }}
+                  groups={fontSelectGroups}
+                  placeholder={t('settings:font.select_placeholder')}
+                  disabled={fontSaving || fontLoading}
+                  width={180}
+                  variant="outline"
+                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                />
                 <DsButton
                   type="button"
                   variant="outline"
@@ -568,16 +578,6 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   {fontSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                   {t('settings:font.reset')}
                 </DsButton>
-                <AppSelect
-                  value={uiFont}
-                  onValueChange={val => { void handleFontChange(val); }}
-                  groups={fontSelectGroups}
-                  placeholder={t('settings:font.select_placeholder')}
-                  disabled={fontSaving || fontLoading}
-                  width={180}
-                  variant="outline"
-                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
-                />
               </div>
             </SettingRow>
 

@@ -34,12 +34,14 @@ describe('note origin', () => {
     expect(parseNoteOrigin(metadata.props._origin)).toMatchObject({ sessionId: 's1', messageId: 'm1' });
   });
 
-  it('turns PDF citations into pdfref links and drops numbered badges', () => {
+  it('turns PDF citations into pdfref links and preserves numbered citation references', () => {
     const out = chatCitationsToNoteMarkdown(
       '定理见 [PDF@file_a:12] 与 [PDF@file_a:3-4]，参考 [知识库-2]。',
       (page) => `第 ${page} 页`,
       { buildPdfRefHref: (id, page) => `pdfref://${id}?page=${page}`, createCitationPattern: () => /\[(知识库)-(\d+)\]/g },
     );
-    expect(out).toBe('定理见 [第 12 页](pdfref://file_a?page=12) 与 [第 3 页](pdfref://file_a?page=3)，参考。');
+    expect(out).toBe(
+      '定理见 [第 12 页](pdfref://file_a?page=12) 与 [第 3 页](pdfref://file_a?page=3)，参考 [2]。\n\n---\n\n### 参考来源\n\n- [2] 知识库-2',
+    );
   });
 });

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import zhGenerativeUi from '@/locales/zh-CN/generativeUi.json';
 import zhStats from '@/locales/zh-CN/stats.json';
+import zhWorkbench from '@/locales/zh-CN/workbench.json';
 
 function lookupLocale(root: unknown, pathStr: string, opts?: Record<string, unknown>): string | null {
   const path = pathStr.split('.');
@@ -26,6 +27,10 @@ vi.mock('react-i18next', () => ({
       }
       if (key.startsWith('stats:')) {
         const found = lookupLocale(zhStats, key.slice('stats:'.length), opts);
+        if (found !== null) return found;
+      }
+      if (key.startsWith('workbench:')) {
+        const found = lookupLocale(zhWorkbench, key.slice('workbench:'.length), opts);
         if (found !== null) return found;
       }
       return key;
@@ -414,5 +419,196 @@ describe('AiDashboardAppWindow insights and navigation', () => {
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
     }
+  });
+
+  it('renders real prompt cache hit rate and reused token savings from usage summary', async () => {
+    getUsageSummaryMock.mockResolvedValue({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 6,
+      successRequests: 6,
+      errorRequests: 0,
+      totalPromptTokens: 1000,
+      totalCompletionTokens: 400,
+      totalTokens: 1400,
+      totalCachedTokens: 650,
+    });
+
+    render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    const cacheSummary = await screen.findByTestId('wb-ai-dashboard-cache-summary');
+    await waitFor(() => {
+      expect(cacheSummary).toHaveAttribute('data-has-prompt-usage', 'true');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('65%');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-tokens')).toHaveTextContent('已复用 650 / 1.0k 输入 token');
+    });
+  });
+
+  it('shows a clean dash when there are zero prompt tokens and applies truthful Anthropic fallback when raw promptTokens < cachedTokens', async () => {
+    getUsageSummaryMock.mockResolvedValueOnce({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 0,
+      successRequests: 0,
+      errorRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      totalTokens: 0,
+      totalCachedTokens: 0,
+    });
+
+    const { unmount } = render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard-empty"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-ai-dashboard-cache-summary')).toHaveAttribute('data-has-prompt-usage', 'false');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('—');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-tokens')).toHaveTextContent('当前周期暂无输入记录');
+    });
+    unmount();
+
+    getUsageSummaryMock.mockResolvedValueOnce({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 2,
+      successRequests: 2,
+      errorRequests: 0,
+      totalPromptTokens: 500,
+      totalCompletionTokens: 100,
+      totalTokens: 600,
+      totalCachedTokens: 800,
+    });
+
+    const { unmount: unmountFallback } = render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard-fallback"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('62%');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-tokens')).toHaveTextContent('已复用 800 / 1.3k 输入 token');
+    });
+    unmountFallback();
+
+    getUsageSummaryMock.mockResolvedValueOnce({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 3,
+      successRequests: 3,
+      errorRequests: 0,
+      totalPromptTokens: 2000,
+      totalCompletionTokens: 300,
+      totalTokens: 2300,
+      totalCachedTokens: 1200,
+      totalCacheWriteTokens: 450,
+    });
+
+    render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard-write"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('60%');
+      const cacheTokensEl = screen.getByTestId('wb-ai-dashboard-cache-tokens');
+      expect(cacheTokensEl).toHaveTextContent(
+        '已复用 1.2k / 2.0k 输入 token · 写入 450',
+      );
+      expect(cacheTokensEl).toHaveAttribute(
+        'title',
+        '已复用 1.2k / 2.0k 输入 token · 写入 450',
+      );
+    });
+  });
+
+  it('renders 100% for legacy Anthropic (0, 800, 0) summary while keeping (0, 0, 200) as dash', async () => {
+    getUsageSummaryMock.mockResolvedValueOnce({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 2,
+      successRequests: 2,
+      errorRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 120,
+      totalTokens: 920,
+      totalCachedTokens: 800,
+      totalCacheWriteTokens: 0,
+    });
+
+    const { unmount } = render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard-legacy-zero-prompt"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-ai-dashboard-cache-summary')).toHaveAttribute('data-has-prompt-usage', 'true');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('100%');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-tokens')).toHaveTextContent('已复用 800 / 800 输入 token');
+    });
+    unmount();
+
+    getUsageSummaryMock.mockResolvedValueOnce({
+      startDate: todayStr,
+      endDate: todayStr,
+      totalRequests: 1,
+      successRequests: 1,
+      errorRequests: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 50,
+      totalTokens: 250,
+      totalCachedTokens: 0,
+      totalCacheWriteTokens: 200,
+    });
+
+    render(
+      <AiDashboardAppWindow
+        windowId="win-dashboard-zero-prompt-write-only"
+        instanceKey=""
+        typeId="aiDashboard"
+        payload={undefined}
+        isFocused
+        onTitleChange={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wb-ai-dashboard-cache-summary')).toHaveAttribute('data-has-prompt-usage', 'false');
+      expect(screen.getByTestId('wb-ai-dashboard-cache-hit-rate')).toHaveTextContent('—');
+    });
   });
 });

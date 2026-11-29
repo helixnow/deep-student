@@ -8,7 +8,7 @@
  * - 键盘导航：方向键在卡片间移动，Enter 打开（选择模式下为选用），Delete 触发删除确认；
  * - 加载骨架 / 空态 / 无匹配态。
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   PencilSimple, Copy, Trash, FileText, Lightbulb, Download,
@@ -16,7 +16,12 @@ import {
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { IframePreview } from '@/components/SharedPreview';
-import { cn } from '@/lib/utils';
+import {
+  buildCardFaceCss,
+  useCardFaceSurfaceColor,
+  useDocumentDarkMode,
+} from '@/components/anki/utils/cardFaceStyles';
+import { cn } from '@/utils/cn';
 import type { CustomAnkiTemplate } from '@/types';
 import type { TemplateViewMode } from '../lib/templateLibrary';
 import { getTemplateKind, formatTemplateDate } from '../lib/templateLibrary';
@@ -38,6 +43,12 @@ const ScaledTemplatePreview: React.FC<{ htmlContent: string; cssContent: string 
   htmlContent,
   cssContent,
 }) => {
+  const darkMode = useDocumentDarkMode();
+  const surfaceColor = useCardFaceSurfaceColor();
+  const effectiveCss = useMemo(
+    () => buildCardFaceCss(cssContent, { darkMode, surfaceColor }),
+    [cssContent, darkMode, surfaceColor],
+  );
   const outerRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
@@ -75,7 +86,12 @@ const ScaledTemplatePreview: React.FC<{ htmlContent: string; cssContent: string 
           ? { width: PREVIEW_DESIGN_WIDTH, transform: `scale(${scale})` }
           : undefined}
       >
-        <IframePreview htmlContent={htmlContent} cssContent={cssContent} />
+        <IframePreview
+          htmlContent={htmlContent}
+          cssContent={effectiveCss}
+          fidelity="anki"
+          darkMode={darkMode}
+        />
       </div>
     </div>
   );

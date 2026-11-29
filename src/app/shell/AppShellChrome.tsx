@@ -429,7 +429,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
             label={desktopSidebarResizeLabel}
             width={desktopNavigationWidth}
             minWidth={DESKTOP_SHELL.navigationMinWidth}
-            maxWidth={getShellSidebarMaxWidth(typeof window === 'undefined' ? undefined : window.innerWidth)}
+            maxWidth={layout.maxSidebarWidth ?? getShellSidebarMaxWidth(typeof window === 'undefined' ? undefined : window.innerWidth)}
             onResizeStart={handleDesktopSidebarResizeStart}
             onResize={handleDesktopSidebarResize}
             onResizeEnd={handleDesktopSidebarResizeEnd}
@@ -553,7 +553,12 @@ export function AppShellChrome(props: AppShellChromeProps) {
       )}
 
       {/* 云存储配置弹窗 - 移到全局位置避免被 renderViewLayer 的 visibility 影响 */}
-      <DsDialog open={showCloudStorageSettings} onOpenChange={setShowCloudStorageSettings} maxWidth="max-w-[560px]">
+      <DsDialog
+        open={showCloudStorageSettings}
+        onOpenChange={setShowCloudStorageSettings}
+        maxWidth="max-w-[min(94vw,640px)]"
+        className="w-[min(94vw,640px)] max-h-[min(88dvh,780px)]"
+      >
         <DsDialogBody>
           <Suspense fallback={<PageLoadingFallback />}>
             <CloudStorageSection isDialog />

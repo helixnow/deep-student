@@ -117,20 +117,148 @@ export async function navigateToNoteOrigin(
   );
 }
 
+export interface NoteCitationSourceEntry {
+  /** 来源标题 */
+  title?: string;
+  /** 网页或其他外部链接 */
+  url?: string;
+  /** PDF/资源 ID（用于生成可点击 pdfref:// 溯源链接） */
+  resourceId?: string;
+  /** 0-based 页码（仅 PDF/分页资源有效，输出时转为 1-based） */
+  pageIndex?: number;
+  /** 原始资源类型（如 pdf/textbook/note/mindmap） */
+  resourceType?: string;
+}
+
+const PDF_REF_RESOURCE_TYPES = new Set(['pdf', 'textbook', 'exam', 'attachment', 'file']);
+
+function canBuildPdfBacklinkForCitation(entry: NoteCitationSourceEntry): boolean {
+  if (!entry.resourceId) return false;
+  if (typeof entry.pageIndex !== 'number' || !Number.isFinite(entry.pageIndex) || entry.pageIndex < 0) {
+    return false;
+  }
+  const type = typeof entry.resourceType === 'string' ? entry.resourceType.trim().toLowerCase() : '';
+  if (!type) return !entry.resourceId.startsWith('mm_') && !entry.resourceId.startsWith('note_');
+  return PDF_REF_RESOURCE_TYPES.has(type);
+}
+
 /**
- * 聊天回答 → 笔记正文：引用标记离开会话即失效。
- * - [PDF@id:N] / [PDF@id:N-M] → 可点击回到原页的 pdfref:// 链接（笔记编辑器内置处理）
- * - [知识库-N] / [记忆-N] / [搜索-N] 等编号徽章 → 去掉（编号只在该次回答的来源面板中有意义；
- *   笔记本身已通过 origin 链回这条消息，可在对话里查看全部来源）
+ * 聊天回答 → 笔记正文：保留可读的 `[N]` 引用标记，并在文末附加可追溯的引用来源清单。
+ * - `[PDF@id:N]` / `[PDF@id:N-M]` → 可点击回到原页的 `pdfref://` 链接（笔记编辑器内置处理）
+ * - `[知识库-N]` / `[记忆-N]` / `[搜索-N]` 等类型编号徽章 → 保留为可读脚注编号 `[k]` 并写入文末引用清单
+ * - 裸数字引用 `[1]` / `[2]` → 保留原地标记，若能解析到来源则一并写入文末引用清单
  */
 export function chatCitationsToNoteMarkdown(
   text: string,
   pageLabel: (page: number) => string,
-  helpers: { buildPdfRefHref: (sourceId: string, page: number) => string; createCitationPattern: () => RegExp },
+  helpers: {
+    buildPdfRefHref: (sourceId: string, page: number) => string;
+    createCitationPattern: () => RegExp;
+    resolveCitation?: (typeText: string, index: number) => NoteCitationSourceEntry | null | undefined;
+    referencesHeading?: string;
+  },
 ): string {
   const pdf = /\[PDF@([a-zA-Z0-9_-]+):\s*(\d+)(?:[-,]\d+)*\]/gi;
-  return text
-    .replace(pdf, (_m, sourceId: string, page: string) => `[${pageLabel(Number(page))}](${helpers.buildPdfRefHref(sourceId, Number(page))})`)
-    .replace(helpers.createCitationPattern(), '')
-    .replace(/[ \t]+([，。；、,.;!?！？])/g, '$1');
+  const codePlaceholders: string[] = [];
+  const maskCode = (input: string): string =>
+    input.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+      codePlaceholders.push(match);
+      return `\u0000CODE_${codePlaceholders.length - 1}\u0000`;
+    });
+  const restoreCode = (input: string): string =>
+    // eslint-disable-next-line no-control-regex
+    input.replace(/\u0000CODE_(\d+)\u0000/g, (_m, idx) => codePlaceholders[Number(idx)] ?? '');
+
+  // 记录引用清单（按首次出现顺序去重）
+  const orderedRefs: Array<{
+    displayNum: number;
+    label: string;
+    entry?: NoteCitationSourceEntry | null;
+  }> = [];
+  const refByKey = new Map<string, number>();
+
+  const registerRef = (
+    key: string,
+    preferredNum: number,
+    fallbackLabel: string,
+    entry?: NoteCitationSourceEntry | null,
+  ): number => {
+    const existing = refByKey.get(key);
+    if (existing !== undefined) return existing;
+    const usedNums = new Set(orderedRefs.map((item) => item.displayNum));
+    let displayNum = preferredNum;
+    if (!Number.isInteger(displayNum) || displayNum <= 0 || usedNums.has(displayNum)) {
+      displayNum = orderedRefs.length + 1;
+      while (usedNums.has(displayNum)) displayNum += 1;
+    }
+    refByKey.set(key, displayNum);
+    orderedRefs.push({ displayNum, label: fallbackLabel, entry });
+    return displayNum;
+  };
+
+  let body = maskCode(text)
+    .replace(
+      pdf,
+      (_m, sourceId: string, page: string) =>
+        `[${pageLabel(Number(page))}](${helpers.buildPdfRefHref(sourceId, Number(page))})`,
+    )
+    .replace(helpers.createCitationPattern(), (fullMatch, typeText?: string, rawIndex?: string) => {
+      const parsedIndex = Number(rawIndex);
+      if (!typeText || !Number.isInteger(parsedIndex) || parsedIndex <= 0) {
+        return fullMatch;
+      }
+      const normalizedType = typeText.trim().toLowerCase();
+      const entry = helpers.resolveCitation?.(typeText, parsedIndex);
+      const displayNum = registerRef(
+        `${normalizedType}:${parsedIndex}`,
+        parsedIndex,
+        `${typeText.trim()}-${parsedIndex}`,
+        entry,
+      );
+      return `[${displayNum}]`;
+    });
+
+  // 同时识别正文中的裸数字引用 [1] / [2]（排除 Markdown 链接 [1](...)、引用定义 [1]: 与代码）
+  if (helpers.resolveCitation) {
+    const bareNumericRe = /(?<!\[)\[(\d{1,3})\](?![([:])/g;
+    body = body.replace(bareNumericRe, (fullMatch, rawIndex: string) => {
+      const parsedIndex = Number(rawIndex);
+      if (!Number.isInteger(parsedIndex) || parsedIndex <= 0) return fullMatch;
+      // 若已经被 typed citation 注册为同编号，直接复用
+      if (orderedRefs.some((item) => item.displayNum === parsedIndex)) {
+        return fullMatch;
+      }
+      const entry = helpers.resolveCitation?.('', parsedIndex);
+      if (!entry) return fullMatch;
+      const displayNum = registerRef(`bare:${parsedIndex}`, parsedIndex, `${parsedIndex}`, entry);
+      return `[${displayNum}]`;
+    });
+  }
+
+  body = restoreCode(body).replace(/[ \t]+([，。；、,.;!?！？])/g, '$1');
+
+  if (orderedRefs.length === 0) {
+    return body;
+  }
+
+  const refLines = orderedRefs
+    .slice()
+    .sort((a, b) => a.displayNum - b.displayNum)
+    .map(({ displayNum, label, entry }) => {
+      const title = entry?.title?.trim() || label;
+      const parts: string[] = [];
+      if (entry?.url && /^https?:\/\//i.test(entry.url.trim())) {
+        parts.push(`[${title}](${entry.url.trim()})`);
+      } else {
+        parts.push(title);
+      }
+      if (entry && canBuildPdfBacklinkForCitation(entry)) {
+        const pageNum = (entry.pageIndex as number) + 1;
+        parts.push(`[${pageLabel(pageNum)}](${helpers.buildPdfRefHref(entry.resourceId!, pageNum)})`);
+      }
+      return `- [${displayNum}] ${parts.join(' · ')}`;
+    });
+
+  const heading = helpers.referencesHeading?.trim() || '参考来源';
+  return `${body.trimEnd()}\n\n---\n\n### ${heading}\n\n${refLines.join('\n')}`;
 }

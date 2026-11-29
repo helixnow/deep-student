@@ -1,6 +1,49 @@
+import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import type { PendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import type { DashboardTab } from '@/types/dataGovernance';
+
+export type SettingsDirtyChecker = () => boolean;
+
+const dirtyCheckerRegistry = new Map<string, SettingsDirtyChecker>();
+
+/** 注册当前设置页的未保存脏态检查函数；返回注销函数。 */
+export function registerSettingsDirtyChecker(id: string, checker: SettingsDirtyChecker): () => void {
+  dirtyCheckerRegistry.set(id, checker);
+  return () => {
+    if (dirtyCheckerRegistry.get(id) === checker) {
+      dirtyCheckerRegistry.delete(id);
+    }
+  };
+}
+
+/** 查询当前是否存在任意未保存的设置修改。 */
+export function hasDirtySettings(): boolean {
+  for (const checker of dirtyCheckerRegistry.values()) {
+    try {
+      if (checker()) return true;
+    } catch {
+      // 忽略异常检查器，避免阻断正常切换
+    }
+  }
+  return false;
+}
+
+/** 轻量钩子：在设置子页组件内一键注册未保存脏态检查。 */
+export function useRegisterSettingsDirtyCheck(
+  id: string,
+  dirtyOrChecker: boolean | SettingsDirtyChecker,
+): void {
+  const latestRef = useRef(dirtyOrChecker);
+  latestRef.current = dirtyOrChecker;
+
+  useEffect(() => {
+    return registerSettingsDirtyChecker(id, () => {
+      const current = latestRef.current;
+      return typeof current === 'function' ? Boolean(current()) : Boolean(current);
+    });
+  }, [id]);
+}
 
 export type DataGovernanceTabTarget = {
   tab: DashboardTab;
@@ -14,9 +57,16 @@ export type SettingsSectionTarget = {
 
 interface SettingsShellState {
   activeTab: string;
+  pendingTabChange: string | null;
   dataGovernanceTabTarget: DataGovernanceTabTarget | null;
   pendingSectionTarget: SettingsSectionTarget | null;
   setActiveTab: (tab: string) => void;
+  /** 带未保存脏态检查的 Tab 切换：干净时立即切换并返回 true；存在未保存更改时挂起确认并返回 false。 */
+  requestTabChange: (tab: string) => boolean;
+  confirmPendingTabChange: () => string | null;
+  cancelPendingTabChange: () => void;
+  registerDirtyChecker: (id: string, checker: SettingsDirtyChecker) => () => void;
+  hasDirtySettings: () => boolean;
   requestDataGovernanceTab: (tab: unknown) => void;
   requestSettingsSection: (section: unknown) => void;
   consumeSettingsSection: (requestId?: number) => void;
@@ -84,9 +134,28 @@ function normalizeSettingsTab(value: string): string {
 
 export const useSettingsShellStore = create<SettingsShellState>()((set, get) => ({
   activeTab: 'apis',
+  pendingTabChange: null,
   dataGovernanceTabTarget: null,
   pendingSectionTarget: null,
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActiveTab: (tab) => set({ activeTab: tab, pendingTabChange: null }),
+  requestTabChange: (tab) => {
+    if (tab === get().activeTab) return true;
+    if (hasDirtySettings()) {
+      set({ pendingTabChange: tab });
+      return false;
+    }
+    set({ activeTab: tab, pendingTabChange: null });
+    return true;
+  },
+  confirmPendingTabChange: () => {
+    const target = get().pendingTabChange;
+    if (!target) return null;
+    set({ activeTab: target, pendingTabChange: null });
+    return target;
+  },
+  cancelPendingTabChange: () => set({ pendingTabChange: null }),
+  registerDirtyChecker: registerSettingsDirtyChecker,
+  hasDirtySettings,
   requestDataGovernanceTab: (tab) => {
     const normalized = normalizeDataGovernanceTab(tab);
     if (!normalized) return;

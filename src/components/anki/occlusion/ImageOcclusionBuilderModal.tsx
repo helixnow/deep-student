@@ -122,27 +122,109 @@ type DragInteraction =
       origH: number;
     };
 
-// Module-level singleton owner stack so mounting <ImageOcclusionBuilderModal /> in both
-// NotesCrepeEditor and FlashcardsApp never opens two modals simultaneously.
-const mountedBuilderOwners: string[] = [];
+// Module-level singleton owner registry so mounting <ImageOcclusionBuilderModal /> in
+// NotesCrepeEditor, EnhancedPdfViewer, and FlashcardsApp never opens duplicate modals,
+// while always routing events to the currently visible & focused/active host window.
+interface MountedBuilderOwner {
+  ownerId: string;
+  getIsActive: () => boolean | undefined;
+  getAnchor: () => HTMLElement | null;
+}
 
-function registerBuilderOwner(ownerId: string): () => void {
-  if (!mountedBuilderOwners.includes(ownerId)) {
-    mountedBuilderOwners.push(ownerId);
+const mountedBuilderOwners: MountedBuilderOwner[] = [];
+
+function registerBuilderOwner(owner: MountedBuilderOwner): () => void {
+  const existingIdx = mountedBuilderOwners.findIndex((item) => item.ownerId === owner.ownerId);
+  if (existingIdx >= 0) {
+    mountedBuilderOwners[existingIdx] = owner;
+  } else {
+    mountedBuilderOwners.push(owner);
   }
   return () => {
-    const idx = mountedBuilderOwners.indexOf(ownerId);
+    const idx = mountedBuilderOwners.findIndex((item) => item.ownerId === owner.ownerId);
     if (idx >= 0) {
       mountedBuilderOwners.splice(idx, 1);
     }
   };
 }
 
+function isOwnerHostHidden(anchor: HTMLElement | null): boolean {
+  if (!anchor || !anchor.isConnected) return true;
+  if (anchor.parentElement?.closest('[hidden], [inert], [aria-hidden="true"]')) return true;
+
+  const canReadStyle = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+  let current: HTMLElement | null = anchor.parentElement;
+  while (current && current !== document.documentElement) {
+    if ((current as HTMLElement & { inert?: boolean }).inert === true) return true;
+    if (
+      current.getAttribute('data-window-minimized') === 'true'
+      || current.getAttribute('data-occluded') === 'true'
+    ) {
+      return true;
+    }
+    if (canReadStyle) {
+      const style = window.getComputedStyle(current);
+      if (
+        style.display === 'none'
+        || style.visibility === 'hidden'
+        || style.visibility === 'collapse'
+        || (style.opacity === '0' && style.pointerEvents === 'none')
+      ) {
+        return true;
+      }
+    }
+    current = current.parentElement;
+  }
+
+  // In real browser engines (where document.body has non-zero layout dimensions),
+  // an absolute-positioned anchor with offsetParent === null indicates a display:none ancestor.
+  const bodyRect = typeof document !== 'undefined' ? document.body?.getBoundingClientRect() : null;
+  const hasRealLayout = Boolean(bodyRect && (bodyRect.width > 0 || bodyRect.height > 0));
+  if (hasRealLayout && anchor.offsetParent === null) {
+    return true;
+  }
+
+  return false;
+}
+
+function scoreBuilderOwner(owner: MountedBuilderOwner): number {
+  const anchor = owner.getAnchor();
+  const hidden = isOwnerHostHidden(anchor);
+  const explicitActive = owner.getIsActive();
+
+  let score = hidden ? -1000 : 0;
+  if (explicitActive === true) score += 100;
+  else if (explicitActive === false) score -= 200;
+
+  if (!hidden && anchor) {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const hostContainer = anchor.closest('[data-wb-window], [data-flashcards-app], [role="tabpanel"], main');
+    if (hostContainer && activeEl && activeEl !== document.body && hostContainer.contains(activeEl)) {
+      score += 500;
+    } else if (
+      anchor.closest('[data-wb-window][data-focused="true"], [data-wb-window][data-active="true"]')
+    ) {
+      score += 250;
+    }
+  }
+
+  return score;
+}
+
 function isPrimaryBuilderOwner(ownerId: string): boolean {
-  return (
-    mountedBuilderOwners.length === 0 ||
-    mountedBuilderOwners[mountedBuilderOwners.length - 1] === ownerId
-  );
+  if (mountedBuilderOwners.length <= 1) return true;
+  let bestOwner: MountedBuilderOwner = mountedBuilderOwners[0]!;
+  let bestScore = scoreBuilderOwner(bestOwner);
+  for (let i = 1; i < mountedBuilderOwners.length; i += 1) {
+    const candidate = mountedBuilderOwners[i]!;
+    const score = scoreBuilderOwner(candidate);
+    // Prefer higher score; ties go to the more recently mounted owner.
+    if (score >= bestScore) {
+      bestOwner = candidate;
+      bestScore = score;
+    }
+  }
+  return bestOwner.ownerId === ownerId;
 }
 
 function clamp01(value: number): number {
@@ -193,6 +275,8 @@ export interface ImageOcclusionBuilderModalProps {
   onOpenChange?: (open: boolean) => void;
   initialDetail?: OpenImageOcclusionBuilderDetail;
   defaultDeckName?: string;
+  /** Whether the surrounding host window/tab is currently active/visible. */
+  isActive?: boolean;
 }
 
 export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProps> = ({
@@ -200,6 +284,7 @@ export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProp
   onOpenChange: controlledOnOpenChange,
   initialDetail,
   defaultDeckName,
+  isActive,
 }) => {
   const { t } = useTranslation('flashcards');
   const { isSmallScreen } = useBreakpoint();
@@ -207,6 +292,9 @@ export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProp
   const touchFriendlyHandles = isCoarsePointer || isSmallScreen;
   const ownerId = useId();
   const titleId = useId();
+  const hostAnchorRef = useRef<HTMLSpanElement | null>(null);
+  const isActiveRef = useRef<boolean | undefined>(isActive);
+  isActiveRef.current = isActive;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const svgStageRef = useRef<SVGSVGElement | null>(null);
   const imageReadSeqRef = useRef(0);
@@ -285,7 +373,11 @@ export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProp
   // Register singleton event listener when running in global host mode.
   useEffect(() => {
     if (isControlled) return;
-    const unregister = registerBuilderOwner(ownerId);
+    const unregister = registerBuilderOwner({
+      ownerId,
+      getIsActive: () => isActiveRef.current,
+      getAnchor: () => hostAnchorRef.current,
+    });
     const handleOpenEvent = (detail: OpenImageOcclusionBuilderDetail) => {
       if (!isPrimaryBuilderOwner(ownerId)) return;
       applyLaunchDetail(detail);
@@ -764,14 +856,27 @@ export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProp
   const canSave = hasImage && uniqueCardCount > 0 && !saving;
 
   return (
-    <DsDialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!saving) setOpen(next);
-      }}
-      maxWidth="max-w-3xl"
-      aria-labelledby={titleId}
-    >
+    <>
+      <span
+        ref={hostAnchorRef}
+        aria-hidden="true"
+        data-occlusion-builder-host=""
+        style={{
+          position: 'absolute',
+          width: 0,
+          height: 0,
+          overflow: 'hidden',
+          pointerEvents: 'none',
+        }}
+      />
+      <DsDialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!saving) setOpen(next);
+        }}
+        maxWidth="max-w-3xl"
+        aria-labelledby={titleId}
+      >
       <div className="flex max-h-[85vh] flex-col overflow-hidden text-foreground" data-testid="image-occlusion-builder-modal">
         {/* Header */}
         <header className="flex items-center justify-between gap-3 border-b border-border/35 px-5 py-3.5 pr-12">
@@ -1125,6 +1230,7 @@ export const ImageOcclusionBuilderModal: React.FC<ImageOcclusionBuilderModalProp
         </footer>
       </div>
     </DsDialog>
+    </>
   );
 };
 

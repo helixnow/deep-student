@@ -121,6 +121,7 @@
     "delete": "删除",
     "view_history": "查看历史轮次",
     "retry": "重试",
+    "open_model_settings": "前往模型设置",
     "cancel_confirm_title": "取消批改",
     "cancel_confirm_message": "确定要取消当前批改吗？已生成的内容将不会保存。",
     "grade_shortcut_hint": "开始批改 (Ctrl/Cmd + Enter)"

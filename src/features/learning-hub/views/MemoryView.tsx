@@ -118,6 +118,82 @@ const LIST_PAGE_SIZE = 100;
 /** 行内删除确认的自动复位时间 */
 const DELETE_CONFIRM_TIMEOUT_MS = 3000;
 
+/**
+ * 将记忆系统内部保留标识统一映射为面向学习者的自然语言，防止审计日志、预览或标题裸露内部键名。
+ */
+export function sanitizeMemoryDisplayText(rawText: string | null | undefined, language?: string): string {
+  if (!rawText) return '';
+  const isEn = (language ?? '').toLowerCase().startsWith('en');
+  const profileLabel = isEn ? 'Learner Profile' : '学习者画像';
+  const rulesLabel = isEn ? 'Explicit Learning Rules' : '显式学习规则';
+  return rawText
+    .replace(/__learner_profile__/g, profileLabel)
+    .replace(/__memory_hard_rules__/g, rulesLabel);
+}
+
+/**
+ * 将记忆系统内部保留标题映射到面向学习者的友好名称，同时去除误存的原始 `# ` Markdown 标题符。
+ */
+export function formatMemoryDisplayTitle(rawTitle: string | null | undefined, language?: string): string {
+  const trimmed = (rawTitle ?? '').trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(/^#{1,6}\s+/, '').trim();
+  return sanitizeMemoryDisplayText(stripped, language);
+}
+
+/**
+ * 将画像 Markdown 段落解析为干净的结构化行（剥离原始 `# ` / `## ` 标题符与 `**` 标记，
+ * 避免向学习者直接裸露 Markdown 源码）。
+ */
+function renderProfileMarkdownSection(content: string): React.ReactNode {
+  const lines = content
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^[-*_]{3,}$/.test(line));
+
+  const renderInlineText = (text: string): React.ReactNode => {
+    const clean = text.replace(/`([^`]+)`/g, '$1');
+    const parts = clean.split(/(\*\*[^*]+\*\*)/g);
+    if (parts.length === 1) return clean;
+    return parts.map((part, idx) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        return <strong key={idx} className="font-medium text-foreground/85">{part.slice(2, -2)}</strong>;
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  return (
+    <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+      {lines.map((line, index) => {
+        const headingMatch = line.match(/^#{1,6}\s+(.+?)\s*#*$/);
+        if (headingMatch) {
+          return (
+            <div key={index} className="pt-1 first:pt-0 text-xs font-medium text-foreground/85">
+              {renderInlineText(headingMatch[1])}
+            </div>
+          );
+        }
+        const bulletMatch = line.match(/^[-*+•]\s+(.+)$/);
+        if (bulletMatch) {
+          return (
+            <div key={index} className="flex items-start gap-1.5 pl-1">
+              <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-muted-foreground/50" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{renderInlineText(bulletMatch[1])}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={index} className="m-0">
+            {renderInlineText(line)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
 interface MemoryViewProps {
   className?: string;
   /** 打开应用回调 - 用于在右侧面板打开笔记编辑器 */
@@ -129,7 +205,7 @@ interface MemoryViewProps {
 // ============================================================================
 
 export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) => {
-  const { t } = useTranslation(['learningHub', 'common']);
+  const { t, i18n } = useTranslation(['learningHub', 'common']);
   const disclosureMotion = useDisclosureMotion();
 
   // ========== 状态 ==========
@@ -2033,8 +2109,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     <div className="px-3 py-2.5 space-y-2.5">
                       {profileSections.map((section) => (
                         <div key={section.category}>
-                          <div className="text-xs font-medium text-foreground/70 mb-1">{section.category}</div>
-                          <div className="text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed">{section.content}</div>
+                          <div className="text-xs font-medium text-foreground/75 mb-1">
+                            {formatMemoryDisplayTitle(section.category, i18n.language)}
+                          </div>
+                          {renderProfileMarkdownSection(section.content)}
                         </div>
                       ))}
                     </div>
@@ -2258,7 +2336,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                             )} />
                           )}
                           <FileText size={14} className="text-muted-foreground" />
-                          <span className="text-sm font-medium truncate">{result.noteTitle}</span>
+                          <span className="text-sm font-medium truncate">
+                            {formatMemoryDisplayTitle(result.noteTitle, i18n.language)}
+                          </span>
                           <span className="text-2xs text-muted-foreground/60 ml-auto font-mono tabular-nums">
                             {(result.score * 100).toFixed(0)}%
                           </span>
@@ -2275,7 +2355,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           <motion.div key="expand" {...disclosureMotion} className="overflow-hidden">
                             <MemoryExpandPanel
                               noteId={result.noteId}
-                              noteTitle={result.noteTitle}
+                              noteTitle={formatMemoryDisplayTitle(result.noteTitle, i18n.language)}
                               isLoadingContent={isLoadingContent}
                               expandedContent={expandedContent}
                               editingMemoryId={editingMemoryId}
@@ -2342,7 +2422,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                       )}
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium truncate">{memory.title}</span>
+                          <span className="text-sm font-medium truncate">
+                            {formatMemoryDisplayTitle(memory.title, i18n.language)}
+                          </span>
                           {memory.memoryType === 'fact' && (
                             <span className="rounded bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground flex-shrink-0">
                               {t('memory.type_fact')}
@@ -2433,7 +2515,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                         <motion.div key="expand" {...disclosureMotion} className="overflow-hidden">
                           <MemoryExpandPanel
                             noteId={memory.id}
-                            noteTitle={memory.title}
+                            noteTitle={formatMemoryDisplayTitle(memory.title, i18n.language)}
                             isLoadingContent={isLoadingContent}
                             expandedContent={expandedContent}
                             editingMemoryId={editingMemoryId}
@@ -2514,7 +2596,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
   editingMemoryId, editContent, onEditContentChange, onStartEdit, onSaveEdit, onCancelEdit,
   isLoading, depth, isRoot,
 }) => {
-  const { t } = useTranslation('learningHub');
+  const { t, i18n } = useTranslation('learningHub');
   const disclosureMotion = useDisclosureMotion();
   const isFolderExpanded = isRoot || expandedFolders.has(node.folder.id);
   const hasChildren = node.children.length > 0 || node.items.length > 0;
@@ -2591,7 +2673,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
               const isNoteExpanded = expandedMemoryId === noteId;
               const childPadding = (isRoot ? depth : depth + 1) * 16;
               const meta = noteTitleMap[noteId];
-              const noteTitle = meta?.title || noteId;
+              const noteTitle = formatMemoryDisplayTitle(meta?.title || noteId, i18n.language);
               const isConfirmingDelete = confirmingDeleteId === noteId;
 
               return (
@@ -2910,10 +2992,18 @@ const AuditLogRow: React.FC<{ log: MemoryAuditLogItem }> = React.memo(({ log }) 
   const [expanded, setExpanded] = React.useState(false);
   const disclosureMotion = useDisclosureMotion();
   const sourceMeta = SOURCE_META[log.source] ?? { labelKey: '', icon: null, color: 'text-muted-foreground' };
-  const sourceLabel = sourceMeta.labelKey ? t(sourceMeta.labelKey) : log.source;
+  const sourceLabel = sourceMeta.labelKey
+    ? t(sourceMeta.labelKey)
+    : sanitizeMemoryDisplayText(log.source, i18n.language);
   const operationLabel = OPERATION_I18N_KEYS[log.operation]
     ? t(OPERATION_I18N_KEYS[log.operation])
-    : log.operation;
+    : sanitizeMemoryDisplayText(log.operation, i18n.language);
+  const displayTitle = formatMemoryDisplayTitle(log.title, i18n.language);
+  const displayPreview = sanitizeMemoryDisplayText(log.contentPreview, i18n.language).trim();
+  const displayFolder = log.folder
+    ? sanitizeMemoryDisplayText(localizeMemoryFolderPath(log.folder, t), i18n.language)
+    : '';
+  const displayReason = sanitizeMemoryDisplayText(log.reason, i18n.language).trim();
   const ts = new Date(log.timestamp);
   const timeStr = `${ts.toLocaleDateString(i18n.language)} ${ts.toLocaleTimeString(i18n.language, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
 
@@ -2966,7 +3056,7 @@ const AuditLogRow: React.FC<{ log: MemoryAuditLogItem }> = React.memo(({ log }) 
 
         {/* 标题 */}
         <span className="text-xs truncate flex-1 min-w-0">
-          {log.title || log.contentPreview || '—'}
+          {displayTitle || displayPreview || '—'}
         </span>
 
         {/* 时间 */}
@@ -2990,19 +3080,21 @@ const AuditLogRow: React.FC<{ log: MemoryAuditLogItem }> = React.memo(({ log }) 
               {log.noteId && (
                 <div className="text-2xs">
                   <span className="text-muted-foreground/60">{t('memory.audit_field.note_id')}: </span>
-                  <code className="text-2xs font-mono bg-muted/50 px-1 rounded">{log.noteId}</code>
+                  <code className="text-2xs font-mono bg-muted/50 px-1 rounded">
+                    {sanitizeMemoryDisplayText(log.noteId, i18n.language)}
+                  </code>
                 </div>
               )}
-              {log.contentPreview && (
+              {displayPreview && (
                 <div className="text-2xs">
                   <span className="text-muted-foreground/60">{t('memory.audit_field.content')}: </span>
-                  <span className="text-muted-foreground">{log.contentPreview}</span>
+                  <span className="text-muted-foreground">{displayPreview}</span>
                 </div>
               )}
-              {log.folder && (
+              {displayFolder && (
                 <div className="text-2xs">
                   <span className="text-muted-foreground/60">{t('memory.audit_field.folder')}: </span>
-                  <span className="text-muted-foreground">{log.folder}</span>
+                  <span className="text-muted-foreground">{displayFolder}</span>
                 </div>
               )}
               {log.confidence != null && (
@@ -3017,10 +3109,10 @@ const AuditLogRow: React.FC<{ log: MemoryAuditLogItem }> = React.memo(({ log }) 
                   </span>
                 </div>
               )}
-              {log.reason && (
+              {displayReason && (
                 <div className="text-2xs">
                   <span className="text-muted-foreground/60">{t('memory.audit_field.reason')}: </span>
-                  <span className="text-muted-foreground">{log.reason}</span>
+                  <span className="text-muted-foreground">{displayReason}</span>
                 </div>
               )}
               {log.sessionId && (

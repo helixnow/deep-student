@@ -24,6 +24,7 @@ import {
   readPersistedWorkspaceState,
   reconcileTabsWithResources,
   reorderWorkspaceTabs,
+  resolveBacklinksOpenForInitialWidth,
   resolveCoherentPaneState,
   resolveExplorerDeleteTargets,
   resolveMoveDestinationFolderId,
@@ -272,6 +273,14 @@ describe('workspaceTreeModel', () => {
         explorerOpen: true,
         collapsedFolderPaths: [],
       });
+    });
+
+    it('collapses persisted backlinks panel on cold start when window width is narrower than side-by-side threshold', () => {
+      expect(resolveBacklinksOpenForInitialWidth(true, 791)).toBe(false);
+      expect(resolveBacklinksOpenForInitialWidth(true, 1119)).toBe(false);
+      expect(resolveBacklinksOpenForInitialWidth(true, 1120)).toBe(true);
+      expect(resolveBacklinksOpenForInitialWidth(false, 1440)).toBe(false);
+      expect(resolveBacklinksOpenForInitialWidth(true, 0)).toBe(true);
     });
   });
 

@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Trash, CaretDown, CaretUp, CodeBlock, FileCode } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { UnifiedCodeEditor } from '@/components/shared/UnifiedCodeEditor';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
@@ -9,6 +9,26 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@
 import { ApiKeyField } from '../ApiKeyField';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
 import type { McpServer } from './types';
+
+type ServerEditFieldErrors = {
+  name?: string;
+  url?: string;
+  command?: string;
+};
+
+function isValidUrlForTransport(raw: string, transport: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (transport === 'websocket') {
+      return parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+    }
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 // 服务器编辑面板 - 支持表单/JSON双模式
 export function ServerEditPanel({
@@ -23,7 +43,20 @@ export function ServerEditPanel({
   const { t } = useTranslation(['settings', 'common']);
   const [editMode, setEditMode] = useState<'form' | 'json'>('form');
   const [jsonError, setJsonError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<ServerEditFieldErrors>({});
   const [isSaving, setIsSaving] = useState(false);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearFieldError = (field: keyof ServerEditFieldErrors) => {
+    setFieldErrors(prev => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  };
 
   const isMountedRef = useRef(true);
   useEffect(() => {
@@ -219,6 +252,33 @@ export function ServerEditPanel({
       return;
     }
 
+    // 表单模式提交前校验：内联错误提示并高亮字段
+    const nextErrors: ServerEditFieldErrors = {};
+    let firstInvalidRef: React.RefObject<HTMLInputElement | null> | null = null;
+    if (!formData.name.trim()) {
+      nextErrors.name = t('settings:validations.enter_tool_name');
+      firstInvalidRef ??= nameInputRef;
+    }
+    if (formData.transportType === 'stdio') {
+      if (!formData.command.trim()) {
+        nextErrors.command = t('settings:validations.enter_command');
+        firstInvalidRef ??= commandInputRef;
+      }
+    } else if (!isValidUrlForTransport(formData.url, formData.transportType)) {
+      nextErrors.url =
+        formData.transportType === 'websocket'
+          ? t('settings:validations.invalid_ws_url')
+          : t('settings:validations.invalid_http_url');
+      firstInvalidRef ??= urlInputRef;
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      firstInvalidRef?.current?.focus();
+      firstInvalidRef?.current?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+    setFieldErrors({});
+
     // 表单模式提交
     const updatedServer: Partial<McpServer> = {
       id: server.id,
@@ -253,7 +313,7 @@ export function ServerEditPanel({
         </DsButton>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-6">
+      <form onSubmit={handleSubmit} noValidate className="space-y-6">
         {editMode === 'form' ? (
           <>
             {/* 表单模式内容 */}
@@ -264,11 +324,21 @@ export function ServerEditPanel({
                   {t('settings:mcp_server_edit.server_name')} *
                 </label>
                 <Input
+                  ref={nameInputRef}
                   value={formData.name}
-                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  onChange={(e) => {
+                    clearFieldError('name');
+                    setFormData({ ...formData, name: e.target.value });
+                  }}
+                  aria-invalid={Boolean(fieldErrors.name)}
+                  className={cn(fieldErrors.name && 'border-destructive focus-visible:ring-destructive')}
                   placeholder={t('settings:mcp_server_edit.server_name_placeholder')}
-                  required
                 />
+                {fieldErrors.name && (
+                  <p role="alert" className="mt-1 text-xs text-destructive">
+                    {fieldErrors.name}
+                  </p>
+                )}
               </div>
 
               {/* 命名空间 */}
@@ -290,7 +360,13 @@ export function ServerEditPanel({
               <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
                 {t('settings:mcp_server_edit.transport_type')}
               </label>
-              <Select value={formData.transportType} onValueChange={(val) => setFormData({ ...formData, transportType: val as McpServer['transportType'] })}>
+              <Select
+                value={formData.transportType}
+                onValueChange={(val) => {
+                  setFieldErrors(prev => (prev.name ? { name: prev.name } : {}));
+                  setFormData({ ...formData, transportType: val as McpServer['transportType'] });
+                }}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -311,13 +387,22 @@ export function ServerEditPanel({
                     {t('settings:mcp_server_edit.command')} *
                   </label>
                   <Input
+                    ref={commandInputRef}
                     {...TECHNICAL_INPUT_PROPS}
                     value={formData.command}
-                    onChange={(e) => setFormData({ ...formData, command: e.target.value })}
-                    className="font-mono"
+                    onChange={(e) => {
+                      clearFieldError('command');
+                      setFormData({ ...formData, command: e.target.value });
+                    }}
+                    aria-invalid={Boolean(fieldErrors.command)}
+                    className={cn('font-mono', fieldErrors.command && 'border-destructive focus-visible:ring-destructive')}
                     placeholder="npx, node, python..."
-                    required
                   />
+                  {fieldErrors.command && (
+                    <p role="alert" className="mt-1 text-xs text-destructive">
+                      {fieldErrors.command}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="text-2xs text-muted-foreground uppercase tracking-wider mb-1.5 block">
@@ -338,14 +423,23 @@ export function ServerEditPanel({
                   {t('settings:mcp_server_edit.server_url')} *
                 </label>
                 <Input
-                  type="url"
+                  ref={urlInputRef}
+                  type="text"
                   {...TECHNICAL_INPUT_PROPS}
                   value={formData.url}
-                  onChange={(e) => setFormData({ ...formData, url: e.target.value })}
-                  className="font-mono"
-                  placeholder="http://localhost:3000/sse"
-                  required
+                  onChange={(e) => {
+                    clearFieldError('url');
+                    setFormData({ ...formData, url: e.target.value });
+                  }}
+                  aria-invalid={Boolean(fieldErrors.url)}
+                  className={cn('font-mono', fieldErrors.url && 'border-destructive focus-visible:ring-destructive')}
+                  placeholder={formData.transportType === 'websocket' ? 'ws://localhost:8000' : 'http://localhost:3000/sse'}
                 />
+                {fieldErrors.url && (
+                  <p role="alert" className="mt-1 text-xs text-destructive">
+                    {fieldErrors.url}
+                  </p>
+                )}
               </div>
             )}
 

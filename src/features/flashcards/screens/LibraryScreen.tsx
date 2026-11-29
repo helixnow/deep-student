@@ -322,10 +322,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [draftDeck, setDraftDeck] = useState('');
   const [draftTags, setDraftTags] = useState('');
   const [draftTemplateId, setDraftTemplateId] = useState<string>('');
+  const [composerSessionKey, setComposerSessionKey] = useState(0);
   const [customTemplates, setCustomTemplates] = useState<Array<{ id: string; name: string; note_type?: string }>>([]);
   const [pageJumpInput, setPageJumpInput] = useState(() => String(page));
   const mobileFrontRef = useRef<HTMLTextAreaElement | null>(null);
+  const mobileBackRef = useRef<HTMLTextAreaElement | null>(null);
   const desktopFrontRef = useRef<HTMLInputElement | null>(null);
+  const desktopBackRef = useRef<HTMLInputElement | null>(null);
+  const submittingDraftRef = useRef(false);
   const apkgFileInputRef = useRef<HTMLInputElement | null>(null);
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
@@ -827,6 +831,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       return deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '';
     });
     setImportPanelMode(null);
+    setComposerSessionKey((seq) => seq + 1);
     setComposerOpen(true);
   }, [deckFilter]);
 
@@ -853,27 +858,38 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   }, [draftFront, translate]);
 
   const handleSubmitDraft = useCallback(() => {
-    if (!draftValid || creating) return;
+    if (creating || submittingDraftRef.current) return;
+    const effectiveFront = draftFront || desktopFrontRef.current?.value || mobileFrontRef.current?.value || '';
+    const effectiveBack = draftBack || desktopBackRef.current?.value || mobileBackRef.current?.value || '';
+    const effectiveValid = effectiveFront.trim().length > 0
+      && (draftMode === 'cloze' ? hasValidCloze(effectiveFront) : effectiveBack.trim().length > 0);
+    if (!effectiveValid) return;
+    submittingDraftRef.current = true;
     const targetDeck = draftDeck.trim();
     const tags = parseTagsInput(draftTags);
     void createCard({
-      front: draftFront,
-      back: draftBack,
+      front: effectiveFront,
+      back: effectiveBack,
       tags,
       noteType: draftMode === 'cloze' ? 'Cloze' : 'Basic',
       ...(targetDeck ? { deckName: targetDeck } : {}),
       ...(draftTemplateId ? { templateId: draftTemplateId } : {}),
-    }).then((ok) => {
-      if (!ok) return;
-      setDraftFront('');
-      setDraftBack('');
-      setDraftTags('');
-      setDraftTemplateId('');
-      setDraftMode('basic');
-      setComposerOpen(false);
-      showGlobalNotification('success', translate('library.create.success'));
-    });
-  }, [draftValid, creating, createCard, draftFront, draftBack, draftDeck, draftTags, draftTemplateId, draftMode, translate]);
+    })
+      .then((ok) => {
+        if (!ok) return;
+        setDraftFront('');
+        setDraftBack('');
+        setDraftTags('');
+        setDraftTemplateId('');
+        setDraftMode('basic');
+        setComposerSessionKey((seq) => seq + 1);
+        setComposerOpen(false);
+        showGlobalNotification('success', translate('library.create.success'));
+      })
+      .finally(() => {
+        submittingDraftRef.current = false;
+      });
+  }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, draftTemplateId, draftMode, translate]);
 
   const preferDomFileInput = !isTauriEnvironment() || usesAndroidSaf() || isWebUiShell();
 
@@ -1264,7 +1280,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   // while the host owns the title, back and save action.
   if (mobileChrome && composerOpen) {
     return <CustomScrollArea className="min-h-0 flex-1">
-      <div className="wb-fc-screen fc-lib-mobile-composer">
+      <div key={composerSessionKey} className="wb-fc-screen fc-lib-mobile-composer">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div
             role="group"
@@ -1304,21 +1320,23 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
             </DsButton>
           </div>
-          <DsButton
-            type="button"
-            variant="default"
-            size="sm"
-            data-testid="fc-lib-create-insert-cloze"
-            onClick={() => handleInsertDraftCloze(mobileFrontRef.current)}
-            className="min-h-[36px] gap-1.5 text-xs"
-          >
-            <BracketsCurly size={14} aria-hidden="true" />
-            <span>
-              {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
-              {' '}
-              <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
-            </span>
-          </DsButton>
+          {draftMode === 'cloze' ? (
+            <DsButton
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="fc-lib-create-insert-cloze"
+              onClick={() => handleInsertDraftCloze(mobileFrontRef.current)}
+              className="min-h-[36px] gap-1.5 text-xs"
+            >
+              <BracketsCurly size={14} aria-hidden="true" />
+              <span>
+                {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
+                {' '}
+                <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
+              </span>
+            </DsButton>
+          ) : null}
         </div>
         <label className="flex flex-col gap-2 text-sm font-medium">
           {draftMode === 'cloze'
@@ -1347,6 +1365,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
             : t('library.create.backLabel')}
           <textarea
+            ref={mobileBackRef}
             rows={4}
             value={draftBack}
             onChange={(event) => setDraftBack(event.target.value)}
@@ -1818,37 +1837,40 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   {translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
                 </label>
                 <div className="flex flex-1 flex-wrap items-center gap-2">
-                  <select
-                    id="fc-lib-csv-target-deck-select"
-                    data-testid="fc-lib-csv-target-deck-select"
-                    aria-label={translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
-                    value={
-                      csvTargetDeck && namedDeckPaths.includes(csvTargetDeck)
-                        ? csvTargetDeck
-                        : csvTargetDeck
-                          ? '__custom__'
-                          : ''
-                    }
-                    onChange={(event) => {
-                      const nextVal = event.target.value;
-                      if (nextVal !== '__custom__') {
-                        setCsvTargetDeck(nextVal);
+                  <span className="relative inline-flex items-center">
+                    <select
+                      id="fc-lib-csv-target-deck-select"
+                      data-testid="fc-lib-csv-target-deck-select"
+                      aria-label={translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
+                      value={
+                        csvTargetDeck && namedDeckPaths.includes(csvTargetDeck)
+                          ? csvTargetDeck
+                          : csvTargetDeck
+                            ? '__custom__'
+                            : ''
                       }
-                    }}
-                    className="h-9 rounded-md border border-border bg-background px-2.5 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
-                  >
-                    <option value="">
-                      {translate('library.import.csvTargetDeckDefault', { defaultValue: 'Auto (use CSV deck column or current deck)' })}
-                    </option>
-                    {namedDeckPaths.map((deckPath) => (
-                      <option key={deckPath} value={deckPath}>
-                        {deckPath}
+                      onChange={(event) => {
+                        const nextVal = event.target.value;
+                        if (nextVal !== '__custom__') {
+                          setCsvTargetDeck(nextVal);
+                        }
+                      }}
+                      className="fc-lib-native-select h-9 appearance-none rounded-md border border-border bg-background bg-none pl-2.5 pr-7 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+                    >
+                      <option value="">
+                        {translate('library.import.csvTargetDeckDefault', { defaultValue: 'Auto (use CSV deck column or current deck)' })}
                       </option>
-                    ))}
-                    {csvTargetDeck && !namedDeckPaths.includes(csvTargetDeck) ? (
-                      <option value="__custom__">{csvTargetDeck}</option>
-                    ) : null}
-                  </select>
+                      {namedDeckPaths.map((deckPath) => (
+                        <option key={deckPath} value={deckPath}>
+                          {deckPath}
+                        </option>
+                      ))}
+                      {csvTargetDeck && !namedDeckPaths.includes(csvTargetDeck) ? (
+                        <option value="__custom__">{csvTargetDeck}</option>
+                      ) : null}
+                    </select>
+                    <CaretDown size={12} className="pointer-events-none absolute right-2.5 text-muted-foreground" aria-hidden="true" />
+                  </span>
                   <Input
                     type="text"
                     data-testid="fc-lib-csv-target-deck-input"
@@ -2036,7 +2058,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       ) : null}
 
       {composerOpen ? (
-        <div className="fc-lib-composer">
+        <div key={composerSessionKey} className="fc-lib-composer">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
               role="group"
@@ -2076,21 +2098,23 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
               </DsButton>
             </div>
-            <DsButton
-              type="button"
-              variant="default"
-              size="sm"
-              data-testid="fc-lib-create-insert-cloze"
-              onClick={() => handleInsertDraftCloze(desktopFrontRef.current)}
-              className="min-h-[36px] gap-1.5 text-xs"
-            >
-              <BracketsCurly size={14} aria-hidden="true" />
-              <span>
-                {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
-                {' '}
-                <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
-              </span>
-            </DsButton>
+            {draftMode === 'cloze' ? (
+              <DsButton
+                type="button"
+                variant="default"
+                size="sm"
+                data-testid="fc-lib-create-insert-cloze"
+                onClick={() => handleInsertDraftCloze(desktopFrontRef.current)}
+                className="min-h-[36px] gap-1.5 text-xs"
+              >
+                <BracketsCurly size={14} aria-hidden="true" />
+                <span>
+                  {translate('library.create.insertCloze', { defaultValue: 'Insert cloze' })}
+                  {' '}
+                  <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
+                </span>
+              </DsButton>
+            ) : null}
           </div>
           <Input
             ref={desktopFrontRef}
@@ -2109,6 +2133,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             </p>
           ) : null}
           <Input
+            ref={desktopBackRef}
             aria-label={translate('library.create.backLabel')}
             value={draftBack}
             onChange={(event) => setDraftBack(event.target.value)}
@@ -2135,22 +2160,25 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
               data-testid="fc-lib-create-deck"
             />
-            <select
-              aria-label={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-              value={draftTemplateId}
-              onChange={(event) => setDraftTemplateId(event.target.value)}
-              className="h-10 rounded-md border border-border/60 bg-background px-2.5 text-sm text-foreground [@media(pointer:coarse)]:!h-11"
-              data-testid="fc-lib-create-template"
-            >
-              <option value="">
-                {translate('library.create.defaultTemplateOption', { defaultValue: 'Default standard template' })}
-              </option>
-              {customTemplates.map((tpl) => (
-                <option key={tpl.id} value={tpl.id}>
-                  {tpl.name}
+            <span className="relative inline-flex w-full items-center">
+              <select
+                aria-label={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
+                value={draftTemplateId}
+                onChange={(event) => setDraftTemplateId(event.target.value)}
+                className="fc-lib-native-select h-10 w-full appearance-none rounded-md border border-border/60 bg-background bg-none pl-2.5 pr-7 text-sm text-foreground [@media(pointer:coarse)]:!h-11"
+                data-testid="fc-lib-create-template"
+              >
+                <option value="">
+                  {translate('library.create.defaultTemplateOption', { defaultValue: 'Default standard template' })}
                 </option>
-              ))}
-            </select>
+                {customTemplates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name}
+                  </option>
+                ))}
+              </select>
+              <CaretDown size={12} className="pointer-events-none absolute right-2.5 text-muted-foreground" aria-hidden="true" />
+            </span>
           </div>
           <datalist id={`${filtersId}-deck-suggestions`}>
             {namedDeckPaths.map((path) => (
@@ -2215,7 +2243,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <span className="fc-lib-deck-select-wrap">
               <select
                 id={`${filtersId}-deck`}
-                className="fc-lib-deck-select"
+                className="fc-lib-native-select fc-lib-deck-select appearance-none bg-none"
                 data-active={deckFilter !== null ? 'true' : undefined}
                 value={deckFilter ?? DECK_FILTER_ALL}
                 onChange={(event) => handleSetDeckFilter(
@@ -2457,7 +2485,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     });
                   }
                 }}
-                className="fc-lib-page-size-select min-h-8 appearance-none rounded-md border border-border/60 bg-background pl-2.5 pr-6 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [@media(pointer:coarse)]:min-h-11"
+                className="fc-lib-native-select fc-lib-page-size-select min-h-8 appearance-none rounded-md border border-border/60 bg-background bg-none pl-2.5 pr-6 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [@media(pointer:coarse)]:min-h-11"
               >
                 {FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS.map((size) => (
                   <option key={size} value={size}>

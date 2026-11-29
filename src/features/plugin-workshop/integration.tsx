@@ -88,6 +88,7 @@ function Creations({ adapter, modify, includeInstalled = false }: { adapter: Wor
         onRepair={() => modify(item.id)} onRefresh={() => { void state.refresh(); }} />)}
     {rows.length > 0 || state.loading || state.error || !active.length
       ? <WorkshopCreations {...state} items={rows} showDescription={false} emptyHidden={active.length > 0}
+        emptyTextKey={includeInstalled ? 'workshop.allCreationsEmpty' : 'workshop.creationsEmpty'}
         onAction={(action, item) => { void state.act(action, item); }} onModify={item => modify(item.id)} />
       : null}
   </div>;

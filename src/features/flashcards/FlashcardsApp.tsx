@@ -38,6 +38,7 @@ import {
   useFsrsReviewStore,
   type FlashcardsScreen,
 } from './store/fsrsReviewStore';
+import { subscribeFlashcardsDueRefresh } from './events';
 import './flashcards.css';
 import './flashcards-dashboard.css';
 
@@ -98,6 +99,26 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   useEffect(() => {
     if (screen !== 'session') reviewOrigin.current = screen;
   }, [screen]);
+
+  // 常驻监听到期队列刷新事件：停留在「库 / 统计 / 设置」新建或编辑卡片时，
+  // 顶栏「今日」Tab 的到期角标也能实时同步（TodayScreen 自身已负责 today 屏同步）。
+  useEffect(() => {
+    let timer: number | null = null;
+    const unsubscribe = subscribeFlashcardsDueRefresh(() => {
+      if (timer != null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        const current = useFsrsReviewStore.getState();
+        if (current.screen !== 'today' && current.screen !== 'session') {
+          void current.loadDue();
+        }
+      }, 200);
+    });
+    return () => {
+      unsubscribe();
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, []);
   const exitReview = useCallback(() => {
     endSession();
     setScreen(reviewOrigin.current);
@@ -355,7 +376,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
           </MobileSlidingLayout>
         ) : content}
       </FlashcardsMobileChromeContext.Provider>
-      <ImageOcclusionBuilderModal />
+      <ImageOcclusionBuilderModal isActive={isActive} />
     </div>
   );
 };

@@ -103,6 +103,7 @@ img[data-anki-media-pending="1"] {
   vertical-align: baseline;
 }
 .anki-type-answer { font-weight: 600; border-bottom: 1.5px solid currentColor; }
+.arch-card.flipped .arch-content { display: block; }
 `;
 
 /**
@@ -126,9 +127,10 @@ export const CARD_FACE_DARK_CSS = `
   padding: 1px 6px;
   font-weight: 600;
 }
-body.card.nightMode:has(.glass-panel, .lab-card, .redact-card, .exam-paper, .mono-page, .fn-page, .mg-sheet, .sem-sheet, .nom-sheet),
-body.card.night_mode:has(.glass-panel, .lab-card, .redact-card, .exam-paper, .mono-page, .fn-page, .mg-sheet, .sem-sheet, .nom-sheet) {
+body.card.nightMode:has(.glass-panel, .lab-card, .redact-card, .exam-paper, .mono-page, .fn-page, .mg-sheet, .sem-sheet, .nom-sheet, .swiss-wrapper, .manuscript-card, .polar-card, .arch-card, .lex-card, .bot-card, .eink-card),
+body.card.night_mode:has(.glass-panel, .lab-card, .redact-card, .exam-paper, .mono-page, .fn-page, .mg-sheet, .sem-sheet, .nom-sheet, .swiss-wrapper, .manuscript-card, .polar-card, .arch-card, .lex-card, .bot-card, .eink-card) {
   background: #14161a !important;
+  background-color: #14161a !important;
   color: #f3f4f6 !important;
 }
 body.card.nightMode .glass-panel,
@@ -280,33 +282,398 @@ body.card.night_mode .explanation-box {
   background: #252a34 !important;
   color: #d1d5db !important;
 }
+body.nightMode .mono-page,
+body.night_mode .mono-page,
 body.card.nightMode .mono-page,
 body.card.night_mode .mono-page,
+body.nightMode .fn-page,
+body.night_mode .fn-page,
 body.card.nightMode .fn-page,
 body.card.night_mode .fn-page,
+body.nightMode .mg-sheet,
+body.night_mode .mg-sheet,
 body.card.nightMode .mg-sheet,
 body.card.night_mode .mg-sheet,
+body.nightMode .sem-sheet,
+body.night_mode .sem-sheet,
 body.card.nightMode .sem-sheet,
 body.card.night_mode .sem-sheet,
+body.nightMode .nom-sheet,
+body.night_mode .nom-sheet,
 body.card.nightMode .nom-sheet,
 body.card.night_mode .nom-sheet {
-  background: #211f1c !important;
-  color: #edeae2 !important;
-  border: 1px solid #38332c;
+  background: #1f1d1a !important;
+  color: #f5f2eb !important;
+  border: 1px solid #443e35 !important;
 }
+/* design-monograph dark contrast */
+body.nightMode .mono-q,
+body.night_mode .mono-q,
+body.card.nightMode .mono-q,
+body.card.night_mode .mono-q {
+  color: #faf7f0 !important;
+}
+body.nightMode .mono-series,
+body.night_mode .mono-series,
+body.card.nightMode .mono-series,
+body.card.night_mode .mono-series,
+body.nightMode .mono-src,
+body.night_mode .mono-src,
+body.card.nightMode .mono-src,
+body.card.night_mode .mono-src {
+  color: #cdc4b4 !important;
+}
+body.nightMode .mono-rule,
+body.night_mode .mono-rule,
+body.card.nightMode .mono-rule,
+body.card.night_mode .mono-rule {
+  border-color: #a39886 !important;
+}
+body.nightMode .mono-sep,
+body.night_mode .mono-sep,
+body.card.nightMode .mono-sep,
+body.card.night_mode .mono-sep {
+  color: #fca5a5 !important;
+}
+body.nightMode .mono-hint,
+body.night_mode .mono-hint,
+body.card.nightMode .mono-hint,
+body.card.night_mode .mono-hint {
+  color: #d6cebe !important;
+}
+/* design-seminar dark contrast */
+body.nightMode .sem-head,
+body.night_mode .sem-head,
+body.card.nightMode .sem-head,
+body.card.night_mode .sem-head {
+  color: #d0c7b6 !important;
+  border-bottom-color: #6b6356 !important;
+}
+body.nightMode .sem-q,
+body.night_mode .sem-q,
+body.card.nightMode .sem-q,
+body.card.night_mode .sem-q {
+  color: #faf7f0 !important;
+}
+body.nightMode .sem-step,
+body.night_mode .sem-step,
+body.card.nightMode .sem-step,
+body.card.night_mode .sem-step {
+  border-bottom-color: #3f3a32 !important;
+}
+body.nightMode .sem-num,
+body.night_mode .sem-num,
+body.card.nightMode .sem-num,
+body.card.night_mode .sem-num {
+  color: #d9f99d !important;
+}
+body.nightMode .sem-note,
+body.night_mode .sem-note,
+body.card.nightMode .sem-note,
+body.card.night_mode .sem-note {
+  color: #d4cbb9 !important;
+}
+body.nightMode .sem-note .sem-nb,
+body.night_mode .sem-note .sem-nb,
+body.card.nightMode .sem-note .sem-nb,
+body.card.night_mode .sem-note .sem-nb {
+  color: #fda4af !important;
+}
+body.nightMode .sem-hint,
+body.night_mode .sem-hint,
+body.card.nightMode .sem-hint,
+body.card.night_mode .sem-hint {
+  color: #d6cebe !important;
+}
+body.nightMode .mono-a,
+body.night_mode .mono-a,
 body.card.nightMode .mono-a,
 body.card.night_mode .mono-a,
 body.card.nightMode .fn-note,
 body.card.night_mode .fn-note,
 body.card.nightMode .mg-def,
 body.card.night_mode .mg-def,
+body.nightMode .sem-text,
+body.night_mode .sem-text,
 body.card.nightMode .sem-text,
 body.card.night_mode .sem-text,
 body.card.nightMode .nom-def-body,
 body.card.night_mode .nom-def-body,
 body.card.nightMode .nom-name,
 body.card.night_mode .nom-name {
+  color: #ebe5d9 !important;
+}
+/* design-swiss */
+body.nightMode .swiss-shell,
+body.night_mode .swiss-shell,
+body.card.nightMode .swiss-shell,
+body.card.night_mode .swiss-shell {
+  background: #1c2028 !important;
+  color: #f8fafc !important;
+  box-shadow: inset 0 0 0 1px #3b4454 !important;
+}
+body.nightMode .swiss-h1,
+body.night_mode .swiss-h1,
+body.nightMode .swiss-front-face .swiss-h1,
+body.night_mode .swiss-front-face .swiss-h1,
+body.card.nightMode .swiss-front-face .swiss-h1,
+body.card.night_mode .swiss-front-face .swiss-h1 {
+  color: #f8fafc !important;
+}
+body.nightMode .swiss-auth,
+body.night_mode .swiss-auth,
+body.nightMode .swiss-front-face .swiss-auth,
+body.night_mode .swiss-front-face .swiss-auth,
+body.card.nightMode .swiss-front-face .swiss-auth,
+body.card.night_mode .swiss-front-face .swiss-auth {
+  color: #cbd5e1 !important;
+}
+body.nightMode .swiss-def-t,
+body.night_mode .swiss-def-t,
+body.nightMode .swiss-back-face .swiss-def-t,
+body.night_mode .swiss-back-face .swiss-def-t,
+body.card.nightMode .swiss-back-face .swiss-def-t,
+body.card.night_mode .swiss-back-face .swiss-def-t {
+  color: #ff6b63 !important;
+}
+body.nightMode .swiss-def-p,
+body.night_mode .swiss-def-p,
+body.nightMode .swiss-back-face .swiss-def-p,
+body.night_mode .swiss-back-face .swiss-def-p,
+body.card.nightMode .swiss-back-face .swiss-def-p,
+body.card.night_mode .swiss-back-face .swiss-def-p,
+body.nightMode .swiss-back-face .swiss-auth,
+body.night_mode .swiss-back-face .swiss-auth,
+body.card.nightMode .swiss-back-face .swiss-auth,
+body.card.night_mode .swiss-back-face .swiss-auth {
+  color: #f1f5f9 !important;
+}
+/* design-manuscript */
+body.card.nightMode .manuscript-card,
+body.card.night_mode .manuscript-card {
+  background: #211f1c !important;
+  border-color: #3a342c !important;
+  color: #edeae2 !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
+}
+body.card.nightMode .manuscript-fig,
+body.card.night_mode .manuscript-fig {
+  color: #b5aa97 !important;
+}
+body.card.nightMode .manuscript-q,
+body.card.night_mode .manuscript-q {
+  color: #f3efe6 !important;
+}
+body.card.nightMode .manuscript-btn,
+body.card.night_mode .manuscript-btn {
   color: #d6d0c4 !important;
+  border-color: #3e3830 !important;
+  background: #2a2621 !important;
+}
+body.card.nightMode .manuscript-btn:hover:not(.answered),
+body.card.night_mode .manuscript-btn:hover:not(.answered) {
+  color: #f9f6ef !important;
+  border-color: #6b6356 !important;
+}
+body.card.nightMode .manuscript-btn.correct,
+body.card.night_mode .manuscript-btn.correct {
+  color: #fca5a5 !important;
+  border-color: #f87171 !important;
+}
+body.card.nightMode .expl-text,
+body.card.night_mode .expl-text {
+  border-top-color: #3e3830 !important;
+  color: #c7bfb1 !important;
+}
+/* design-polaroid */
+body.card.nightMode .polar-card,
+body.card.night_mode .polar-card {
+  background: #22252c !important;
+  color: #f3f4f6 !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5) !important;
+}
+body.card.nightMode .polar-inner,
+body.card.night_mode .polar-inner {
+  border-color: #363b47 !important;
+}
+body.card.nightMode .polar-dot,
+body.card.night_mode .polar-dot {
+  background: #4b5563 !important;
+}
+body.card.nightMode .polar-icon,
+body.card.night_mode .polar-icon {
+  color: #6b7280 !important;
+}
+body.card.nightMode .polar-q,
+body.card.night_mode .polar-q,
+body.card.nightMode .polar-name,
+body.card.night_mode .polar-name {
+  color: #f3f4f6 !important;
+}
+body.card.nightMode .polar-hint,
+body.card.night_mode .polar-hint,
+body.card.nightMode .polar-source,
+body.card.night_mode .polar-source {
+  color: #9ca3af !important;
+}
+body.card.nightMode .polar-avatar,
+body.card.night_mode .polar-avatar {
+  background: #2f3542 !important;
+  color: #e5e7eb !important;
+}
+/* design-architect */
+body.nightMode .arch-card,
+body.night_mode .arch-card,
+body.card.nightMode .arch-card,
+body.card.night_mode .arch-card {
+  background-color: #151d2b !important;
+  border-color: #3b557a !important;
+  background-image: linear-gradient(rgba(147, 197, 253, 0.14) 1px, transparent 1px), linear-gradient(90deg, rgba(147, 197, 253, 0.14) 1px, transparent 1px) !important;
+  color: #f1f5f9 !important;
+}
+body.nightMode .arch-marker,
+body.night_mode .arch-marker,
+body.card.nightMode .arch-marker,
+body.card.night_mode .arch-marker {
+  border-color: #93c5fd !important;
+}
+body.nightMode .arch-idx,
+body.night_mode .arch-idx,
+body.card.nightMode .arch-idx,
+body.card.night_mode .arch-idx {
+  background: #1e293b !important;
+  border-color: #476894 !important;
+  color: #bfdbfe !important;
+}
+body.nightMode .arch-q,
+body.night_mode .arch-q,
+body.card.nightMode .arch-q,
+body.card.night_mode .arch-q {
+  background: #1e293b !important;
+  border-color: #60a5fa !important;
+  color: #f8fafc !important;
+}
+body.nightMode .arch-content,
+body.night_mode .arch-content,
+body.card.nightMode .arch-content,
+body.card.night_mode .arch-content {
+  background: #1d4ed8 !important;
+  border: 1px solid #60a5fa !important;
+  color: #ffffff !important;
+}
+body.nightMode .arch-formula,
+body.night_mode .arch-formula,
+body.card.nightMode .arch-formula,
+body.card.night_mode .arch-formula {
+  color: #ffffff !important;
+}
+body.nightMode .arch-content p,
+body.night_mode .arch-content p,
+body.card.nightMode .arch-content p,
+body.card.night_mode .arch-content p {
+  color: #e0f2fe !important;
+}
+/* design-lexicon */
+body.card.nightMode .lex-card,
+body.card.night_mode .lex-card {
+  background: #201e1a !important;
+  border-color: #3a352c !important;
+  color: #edeae2 !important;
+}
+body.card.nightMode .lex-src,
+body.card.night_mode .lex-src,
+body.card.nightMode .lex-pho,
+body.card.night_mode .lex-pho,
+body.card.nightMode .lex-pos,
+body.card.night_mode .lex-pos {
+  color: #a8a093 !important;
+}
+body.card.nightMode .lex-word,
+body.card.night_mode .lex-word,
+body.card.nightMode .lex-def,
+body.card.night_mode .lex-def {
+  color: #f5f2eb !important;
+}
+body.card.nightMode .lex-back-content,
+body.card.night_mode .lex-back-content {
+  border-top-color: #3a352c !important;
+}
+body.card.nightMode .lex-etym,
+body.card.night_mode .lex-etym {
+  color: #b8b0a2 !important;
+  border-left-color: #524b3f !important;
+}
+/* design-botanical */
+body.card.nightMode .bot-card,
+body.card.night_mode .bot-card {
+  background: #18211b !important;
+  border-color: #2b3b30 !important;
+  color: #e6efe8 !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
+}
+body.card.nightMode .bot-blob1,
+body.card.night_mode .bot-blob1 {
+  background: #233b2c !important;
+  mix-blend-mode: normal !important;
+  opacity: 0.45 !important;
+}
+body.card.nightMode .bot-blob2,
+body.card.night_mode .bot-blob2 {
+  background: #332e23 !important;
+  mix-blend-mode: normal !important;
+  opacity: 0.4 !important;
+}
+body.card.nightMode .bot-spec,
+body.card.night_mode .bot-spec,
+body.card.nightMode .bot-icon,
+body.card.night_mode .bot-icon {
+  color: #9cb8a2 !important;
+}
+body.card.nightMode .bot-h1,
+body.card.night_mode .bot-h1,
+body.card.nightMode .bot-cn,
+body.card.night_mode .bot-cn {
+  color: #e8f3ea !important;
+}
+body.card.nightMode .bot-div,
+body.card.night_mode .bot-div {
+  background: #4b6452 !important;
+}
+body.card.nightMode .bot-back-box,
+body.card.night_mode .bot-back-box {
+  background: rgba(24, 33, 27, 0.88) !important;
+  border-color: rgba(156, 184, 162, 0.22) !important;
+}
+body.card.nightMode .bot-desc,
+body.card.night_mode .bot-desc {
+  color: #c7d8cb !important;
+}
+/* design-eink */
+body.card.nightMode .eink-card,
+body.card.night_mode .eink-card {
+  background: #1b1d20 !important;
+  border-color: #3f444c !important;
+  color: #e5e7eb !important;
+}
+body.card.nightMode .eink-status,
+body.card.night_mode .eink-status {
+  color: #9ca3af !important;
+  border-bottom-color: rgba(156, 163, 175, 0.2) !important;
+}
+body.card.nightMode .eink-tag,
+body.card.night_mode .eink-tag,
+body.card.nightMode .eink-sub,
+body.card.night_mode .eink-sub,
+body.card.nightMode .eink-footer,
+body.card.night_mode .eink-footer {
+  color: #9ca3af !important;
+}
+body.card.nightMode .eink-h1,
+body.card.night_mode .eink-h1,
+body.card.nightMode .eink-p,
+body.card.night_mode .eink-p {
+  color: #f3f4f6 !important;
+  text-shadow: none !important;
 }
 `;
 

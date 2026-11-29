@@ -44,6 +44,12 @@ import { buildMediaRefMarker, formatMediaRefTimestamp } from '@/features/learnin
 import { makeMediaCards } from '@/features/learning-hub/apps/views/media/mediaCards';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
+import {
+  FLASHCARDS_CHANGED_EVENT,
+  FSRS_LIBRARY_REFRESH_EVENT,
+  subscribeFlashcardsDueRefresh,
+} from '@/events/flashcards';
 import {
   buildTranscriptQuote,
   RECENT_MOMENT_WINDOW_SECONDS,
@@ -196,7 +202,7 @@ export function parseHandoutMarkdownToDocument(
       summaryLines.push(line);
       continue;
     }
-    const anchorMatch = /^\[媒体@[^:\]]+:(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.*)$/.exec(line);
+    const anchorMatch = /^\[媒体\s*@\s*[^:\]]+:(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.*)$/.exec(line);
     if (anchorMatch) {
       flushList();
       if (current.anchorSeconds == null) {
@@ -883,42 +889,41 @@ export const MediaAskTab: React.FC<{
   }, []);
 
   return (
-    <TabScroll nativeScrollbars viewportRef={askScrollViewportRef}>
-      <div
-        data-media-ask-composer-host=""
-        className="flex flex-col gap-2 px-3 py-2 sm:py-3"
-      >
-        <MediaCompanionQaCard
-          anchor={anchorDismissed ? null : miniChatAnchor}
-          onClearAnchor={handleClearAnchor}
-          defaultMinimized={false}
-          expandSignal={isVisible}
-          className="max-w-none"
-          onAskQuestion={handleCompanionAsk}
-          onCancelRequest={handleCancelCompanionAsk}
-          onSeekTimestamp={ctx.seekTo}
-          onOpenSettings={handleOpenSettings}
-          onPromoteToMainChat={({ messages, anchor }) => {
-            const firstAnchoredMsg = messages.find((m) => m.anchor?.referenceId);
-            const effectiveRef =
-              firstAnchoredMsg?.anchor?.referenceId ??
-              anchor?.referenceId ??
-              miniChatAnchor.referenceId;
-            const conversationLines = messages
-              .filter((m) => m.content.trim().length > 0)
-              .map((m) => `${m.role === 'user' ? 'Q' : 'A'}: ${m.content.trim()}`);
-            const promptOrConversation =
-              conversationLines.length > 0
-                ? `${effectiveRef}\n${conversationLines.join('\n\n')}`
-                : buildRecentMomentPrompt(ctx, name, t);
-            void start('mini-chat-promote', promptOrConversation);
-          }}
-        />
-        {!ctx.hasTranscript ? (
-          <p className="px-1 text-xs text-muted-foreground">{t('mediaStudio:ask.needTranscript')}</p>
-        ) : null}
-      </div>
-    </TabScroll>
+    <div
+      ref={askScrollViewportRef}
+      data-media-ask-composer-host=""
+      className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2 sm:py-3 pb-[calc(0.75rem+var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))+var(--wb-mobile-dock-clearance,var(--mobile-dock-height,var(--wb-dock-clearance,0px))))]"
+    >
+      <MediaCompanionQaCard
+        anchor={anchorDismissed ? null : miniChatAnchor}
+        onClearAnchor={handleClearAnchor}
+        defaultMinimized={false}
+        expandSignal={isVisible}
+        className="flex-1 min-h-0 max-w-none"
+        onAskQuestion={handleCompanionAsk}
+        onCancelRequest={handleCancelCompanionAsk}
+        onSeekTimestamp={ctx.seekTo}
+        onOpenSettings={handleOpenSettings}
+        onPromoteToMainChat={({ messages, anchor }) => {
+          const firstAnchoredMsg = messages.find((m) => m.anchor?.referenceId);
+          const effectiveRef =
+            firstAnchoredMsg?.anchor?.referenceId ??
+            anchor?.referenceId ??
+            miniChatAnchor.referenceId;
+          const conversationLines = messages
+            .filter((m) => m.content.trim().length > 0)
+            .map((m) => `${m.role === 'user' ? 'Q' : 'A'}: ${m.content.trim()}`);
+          const promptOrConversation =
+            conversationLines.length > 0
+              ? `${effectiveRef}\n${conversationLines.join('\n\n')}`
+              : buildRecentMomentPrompt(ctx, name, t);
+          void start('mini-chat-promote', promptOrConversation);
+        }}
+      />
+      {!ctx.hasTranscript ? (
+        <p className="shrink-0 px-1 text-xs text-muted-foreground">{t('mediaStudio:ask.needTranscript')}</p>
+      ) : null}
+    </div>
   );
 };
 
@@ -959,17 +964,55 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
   const [makingCards, setMakingCards] = useState(false);
   const name = meta.name.replace(/\.[^.]+$/, '') || meta.name;
 
+  const mountedRef = useRef(true);
+  const refreshTimersRef = useRef<number[]>([]);
+
+  const clearScheduledRefreshes = useCallback(() => {
+    for (const id of refreshTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    refreshTimersRef.current = [];
+  }, []);
+
   useEffect(() => {
-    if (!visible) return;
-    let cancelled = false;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearScheduledRefreshes();
+    };
+  }, [clearScheduledRefreshes]);
+
+  const refreshPracticeData = useCallback(() => {
     void mediaTranscriptApi.getProgress(ctx.resourceId)
-      .then((value) => { if (!cancelled) setPlayback(value); })
+      .then((value) => { if (mountedRef.current) setPlayback(value); })
       .catch(() => undefined);
     void mediaStudioApi.studyLedger([ctx.resourceId], true)
-      .then(([value]) => { if (!cancelled) setLedger(value ?? null); })
+      .then(([value]) => { if (mountedRef.current) setLedger(value ?? null); })
       .catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [ctx.resourceId, visible]);
+  }, [ctx.resourceId]);
+
+  const handleLedgerVisibilityChange = useCallback(() => {
+    if (document.visibilityState === 'visible') refreshPracticeData();
+  }, [refreshPracticeData]);
+
+  useEventRegistry(
+    visible
+      ? [
+          { target: 'window', type: FLASHCARDS_CHANGED_EVENT, listener: refreshPracticeData },
+          { target: 'window', type: FSRS_LIBRARY_REFRESH_EVENT, listener: refreshPracticeData },
+          { target: 'window', type: 'exam-sets-updated', listener: refreshPracticeData },
+          { target: 'window', type: 'focus', listener: refreshPracticeData },
+          { target: 'document', type: 'visibilitychange', listener: handleLedgerVisibilityChange },
+        ]
+      : [],
+    [visible, refreshPracticeData, handleLedgerVisibilityChange],
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    refreshPracticeData();
+    return subscribeFlashcardsDueRefresh(refreshPracticeData);
+  }, [visible, refreshPracticeData]);
 
   // 整节课直接制卡：不开聊天，CardForge 后台任务（任务台跟踪），来源记为该媒体
   const makeCards = useCallback(async () => {
@@ -983,10 +1026,22 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
         maxCards: lectureCardBudget(ctx.segments),
         t,
       });
+      // 制卡完成/提交后立即刷新本课台账，并补一次延时刷新覆盖后台异步入库
+      refreshPracticeData();
+      clearScheduledRefreshes();
+      refreshTimersRef.current.push(
+        window.setTimeout(() => { if (mountedRef.current) refreshPracticeData(); }, 3000),
+        window.setTimeout(() => { if (mountedRef.current) refreshPracticeData(); }, 8000),
+      );
     } finally {
-      setMakingCards(false);
+      if (mountedRef.current) setMakingCards(false);
     }
-  }, [ctx.resourceId, ctx.segments, makingCards, meta.name, t]);
+  }, [clearScheduledRefreshes, ctx.resourceId, ctx.segments, makingCards, meta.name, refreshPracticeData, t]);
+
+  const startPracticeChat = useCallback(async (key: string, prompt: string) => {
+    await start(key, prompt);
+    if (mountedRef.current) refreshPracticeData();
+  }, [refreshPracticeData, start]);
 
   const duration = formatDuration(playback?.durationMs ?? null);
   const position = formatDuration(playback?.lastPositionMs ?? null);
@@ -1017,7 +1072,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
         <DsButton
           variant="ghost"
           size="sm"
-          onClick={() => void start('questions', t('mediaStudio:practice.prompt.questions', { name }))}
+          onClick={() => void startPracticeChat('questions', t('mediaStudio:practice.prompt.questions', { name }))}
           disabled={busy || !ctx.hasTranscript}
           data-media-practice="questions"
           className={cn(actionButtonClass, 'study-shell-secondary-card !h-auto !py-2.5 text-left')}
@@ -1033,7 +1088,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
         <DsButton
           variant="ghost"
           size="sm"
-          onClick={() => void start('checkpoints', t('mediaStudio:practice.prompt.checkpoints', { name, id: ctx.resourceId }))}
+          onClick={() => void startPracticeChat('checkpoints', t('mediaStudio:practice.prompt.checkpoints', { name, id: ctx.resourceId }))}
           disabled={busy || !ctx.hasTranscript}
           data-media-practice="checkpoints"
           className={cn(actionButtonClass, 'study-shell-secondary-card !h-auto !py-2.5 text-left')}
@@ -1049,7 +1104,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
         <DsButton
           variant="ghost"
           size="sm"
-          onClick={() => void start('cardsChat', t('mediaStudio:practice.prompt.cards', { name }))}
+          onClick={() => void startPracticeChat('cardsChat', t('mediaStudio:practice.prompt.cards', { name }))}
           disabled={busy || !ctx.hasTranscript}
           data-media-practice="cards-chat"
           className="self-start gap-1.5 text-xs text-muted-foreground"

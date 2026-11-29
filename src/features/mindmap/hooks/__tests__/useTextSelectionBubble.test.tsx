@@ -150,4 +150,48 @@ describe('useTextSelectionBubble Escape hierarchy', () => {
     fireEvent.keyDown(textarea, { key: 'Escape' });
     expect(onTextareaEscape).toHaveBeenCalledTimes(1);
   });
+
+  it('commits live text and preserves the full selection including the final character when blanking', () => {
+    const onCommitLiveText = vi.fn();
+    const onAddBlank = vi.fn();
+
+    const Harness: React.FC = () => {
+      const { handleMouseUp, bubble } = useTextSelectionBubble({
+        onCommitLiveText,
+        onAddBlank,
+        onToggleBold: vi.fn(),
+      });
+      return (
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <textarea
+            aria-label="editor"
+            defaultValue="定积分公式"
+            onMouseUp={handleMouseUp}
+          />
+          {bubble}
+        </MindMapActiveContext.Provider>
+      );
+    };
+
+    render(<Harness />);
+    const textarea = screen.getByLabelText('editor') as HTMLTextAreaElement;
+    textarea.focus();
+    // 选中「积分公式」（包含末尾最后一个字符「式」，索引 1..5）
+    textarea.setSelectionRange(1, 5);
+
+    fireEvent.mouseUp(textarea);
+    act(() => {
+      vi.runAllTimers();
+    });
+
+    const blankBtn = screen.getByRole('button', { name: /recite\.markBlank/i });
+    expect(blankBtn).toBeTruthy();
+
+    // 模拟点击前编辑框仍保留最新选区（含末尾字符）
+    fireEvent.mouseDown(blankBtn);
+    fireEvent.click(blankBtn);
+
+    expect(onCommitLiveText).toHaveBeenCalledWith('定积分公式');
+    expect(onAddBlank).toHaveBeenCalledWith({ start: 1, end: 5 });
+  });
 });

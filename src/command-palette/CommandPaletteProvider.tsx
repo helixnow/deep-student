@@ -398,6 +398,7 @@ export function CommandPaletteProvider({
         if (isInRichEditor) return;
         e.__dsCommandPaletteHandled = true;
         e.preventDefault();
+        e.stopPropagation();
         currentToggle();
         return;
       }
@@ -425,6 +426,7 @@ export function CommandPaletteProvider({
           e.preventDefault();
           if (matchedCommand.id === 'global.command-palette') {
             e.__dsCommandPaletteHandled = true;
+            e.stopPropagation();
             currentToggle();
             return;
           }

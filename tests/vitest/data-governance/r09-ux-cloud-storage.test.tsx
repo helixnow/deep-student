@@ -133,10 +133,9 @@ vi.mock('@/components/ui/DsDialog', () => ({
 import { CloudStorageSection } from '@/features/settings/components/CloudStorageSection';
 import * as cloudApi from '@/utils/cloudStorageApi';
 
-const componentSource = readFileSync(
-  resolve(process.cwd(), 'src/features/settings/components/CloudStorageSection.tsx'),
-  'utf-8',
-);
+import { readCloudStorageSectionSource } from './readCloudStorageSectionSource';
+
+const componentSource = readCloudStorageSectionSource();
 const localizeSource = readFileSync(
   resolve(
     process.cwd(),

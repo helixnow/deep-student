@@ -590,15 +590,12 @@
 .notes-main-content[data-backlinks-overlay='true'] .notes-backlinks-panel {
   position: absolute;
   z-index: 6;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  width: 100%;
-}
-
-.notes-main-content[data-backlinks-overlay='true'][data-backlinks-open='true'] .notes-panes {
-  visibility: hidden;
+  inset: 0 0 0 auto;
+  width: min(360px, 85%);
+  max-width: 100%;
+  border-left: 1px solid var(--notes-border);
+  background: var(--notes-surface-elevated, var(--notes-surface));
+  box-shadow: var(--notes-popover-shadow, -8px 0 24px hsl(var(--shadow-base) / 16%));
 }
 
 .notes-panes {
@@ -1416,11 +1413,12 @@
 .notes-workspace[data-compact='true'] .notes-main-content .notes-backlinks-panel {
   position: absolute;
   z-index: 6;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  width: 100%;
+  inset: 0 0 0 auto;
+  width: min(360px, 85%);
+  max-width: 100%;
+  border-left: 1px solid var(--notes-border);
+  background: var(--notes-surface-elevated, var(--notes-surface));
+  box-shadow: var(--notes-popover-shadow, -8px 0 24px hsl(var(--shadow-base) / 16%));
 }
 
 /* compact 分屏固定 50/50、不渲染拖拽手柄（对照 VerticalResizable fixed），仅留 1px 静态分隔线 */

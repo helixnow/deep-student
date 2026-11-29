@@ -31,7 +31,7 @@ import {
   type CrepeCommandId,
   type CrepeCommandRequest,
 } from './commandRegistry';
-import { stripImePlaceholder } from './crepeMarkdownSanitizer';
+import { normalizeSingleLineDisplayMath, stripImePlaceholder } from './crepeMarkdownSanitizer';
 import {
   resolveCrepeEditorView,
   resolveCrepeEditorViewWithSource,
@@ -224,13 +224,14 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
       try {
         closeBlockMenu();
         uploadsRef.current?.cancelAll();
+        const normalizedInput = normalizeSingleLineDisplayMath(markdown);
         // 最小差异替换：只重建真正变化的区间（结果与 replaceAll 同一文档），
         // 未变化的段落/图片/代码块 NodeView 保留，选区与滚动按映射保持，不再整篇闪烁
         let applied = false;
         try {
           withCrepeEditorView(crepe, viewRef, (view, ctx) => {
             if (!ctx) return;
-            const next = ctx.get(parserCtx)(markdown);
+            const next = ctx.get(parserCtx)(normalizedInput);
             if (!next) return;
             const tr = minimalReplace(view.state, next);
             if (tr) view.dispatch(tr);
@@ -240,7 +241,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
           debugLog.warn('[CrepeEditor] minimal setMarkdown failed, falling back to replaceAll:', diffError);
         }
         // Milkdown 版本类型差异，运行时兼容
-        if (!applied) (crepe.editor as any).action(replaceAll(markdown));
+        if (!applied) (crepe.editor as any).action(replaceAll(normalizedInput));
         identityOriginalRef.current = markdown;
         // 文档已整体对齐到传入内容，残留的 IME 占位随之消失
         imePlaceholderLiveRef.current = false;

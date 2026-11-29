@@ -44,6 +44,34 @@ function readActiveUiLocale(explicitLocale?: string): string {
   return 'en-US';
 }
 
+export const WORKSHOP_SESSION_TITLE_READY_EVENT = 'workshop:session-title-ready';
+
+const rememberedWorkshopSessionTitles = new Map<string, string>();
+const MAX_REMEMBERED_TITLES = 64;
+
+export function rememberWorkshopSessionTitle(sessionId: string, title: string): void {
+  const normalizedId = sessionId.trim();
+  const normalizedTitle = title.trim();
+  if (!normalizedId || !normalizedTitle) return;
+  if (rememberedWorkshopSessionTitles.size >= MAX_REMEMBERED_TITLES) {
+    const oldestKey = rememberedWorkshopSessionTitles.keys().next().value;
+    if (oldestKey !== undefined) rememberedWorkshopSessionTitles.delete(oldestKey);
+  }
+  rememberedWorkshopSessionTitles.set(normalizedId, normalizedTitle);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(
+      new CustomEvent(WORKSHOP_SESSION_TITLE_READY_EVENT, {
+        detail: { sessionId: normalizedId, title: normalizedTitle },
+      }),
+    );
+  }
+}
+
+export function getRememberedWorkshopSessionTitle(sessionId: string | null | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  return rememberedWorkshopSessionTitles.get(sessionId);
+}
+
 export function resolveWorkshopSessionTitle(target?: WorkshopSessionTarget, explicitLocale?: string): string {
   const activeLocale = readActiveUiLocale(explicitLocale);
   const isZh = activeLocale.toLowerCase().startsWith('zh');
@@ -55,18 +83,21 @@ export function resolveWorkshopSessionTitle(target?: WorkshopSessionTarget, expl
 
   if (i18n.isInitialized && i18n.hasResourceBundle(normalizedLocale, 'plugin_manager')) {
     const translated = i18n.t(`plugin_manager:${key}`, { lng: normalizedLocale, defaultValue: '' });
-    if (translated && translated !== key && translated !== `plugin_manager:${key}`) {
-      return translated;
+    const trimmed = typeof translated === 'string' ? translated.trim() : '';
+    if (trimmed && trimmed !== key && trimmed !== `plugin_manager:${key}`) {
+      return trimmed;
     }
   }
   return fallback;
 }
 
 export async function openWorkshopSession(port: WorkshopSessionPort, target?: WorkshopSessionTarget, prompt?: string): Promise<string> {
+  const title = resolveWorkshopSessionTitle(target);
   const session = await port.create({
-    mode: 'chat', title: resolveWorkshopSessionTitle(target),
+    mode: 'chat', title,
     metadata: { dstuWorkshop: { kind: target ? 'modify' : 'create', ...target } },
   });
+  rememberWorkshopSessionTitle(session.id, title);
   if (target) await port.bindSession(target.workshopId, target.revision, session.id);
   // Only this new session is touched. Existing session input/attachments and global defaults are preserved.
   const activated = await port.activateSkill(session.id, 'dstu-plugin-development');

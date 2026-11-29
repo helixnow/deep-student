@@ -200,6 +200,9 @@ describe('flashcards library store', () => {
       cards: [{
         front: 'Q1, line 1\nline 2',
         back: 'Answer 1',
+        extra_fields: {
+          _source_origin: 'csv_import',
+        },
         tags: ['bio', 'exam'],
         images: [],
       }],
@@ -219,6 +222,7 @@ describe('flashcards library store', () => {
         extra_fields: {
           Text: '{{c1::ATP}} is energy currency',
           Extra: 'Metabolism',
+          _source_origin: 'csv_import',
         },
         tags: ['bio'],
         images: [],

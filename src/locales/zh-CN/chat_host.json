@@ -96,7 +96,7 @@
       "topk_disabled_hint": "等待文档解析完成或停止生成后，可再次调整检索条数",
       "rerank_helper": "开启后对检索结果进行语义重排序，提高相关性",
       "create_library": "新增知识库",
-      "vfs_subtitle": "基于虚拟文件系统的知识库检索",
+      "vfs_subtitle": "基于学习资料库的知识库检索",
       "multimodal_label": "多模态检索",
       "multimodal_helper": "开启后检索结果将包含图片等多模态内容，需要多模态模型支持。",
       "topk_helper_short": "每次检索返回的文档数量"

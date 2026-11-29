@@ -1,0 +1,349 @@
+import React from 'react';
+import { useTranslation } from 'react-i18next';
+import {
+  CheckCircle,
+  CircleNotch,
+  ClockCounterClockwise,
+  Download,
+  Trash,
+  Upload,
+  WarningCircle,
+  XCircle,
+} from '@phosphor-icons/react';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { DsButton } from '@/components/ui/DsButton';
+import { useBreakpoint } from '@/hooks/useBreakpoint';
+import * as cloudApi from '@/utils/cloudStorageApi';
+import type { SyncOpProgress } from './types';
+
+interface SyncStatusAndHistoryCardProps {
+  syncStatus: cloudApi.SyncStatus | null;
+  effectiveDeviceLastSyncTime: string | null;
+  downloading: boolean;
+  uploading: boolean;
+  restoreVersionId: string | null;
+  opProgress: SyncOpProgress | null;
+  setOpProgress: React.Dispatch<React.SetStateAction<SyncOpProgress | null>>;
+  retryFailedOperation: () => void;
+  requestBackupAndUpload: () => void;
+  openRestoreConfirm: (versionId: string) => void;
+  showHistory: boolean;
+  setShowHistory: (show: boolean) => void;
+  versions: cloudApi.BackupVersion[];
+  currentDeviceId: string | null;
+  confirmingDeleteVersionId: string | null;
+  setConfirmingDeleteVersionId: (versionId: string | null) => void;
+  setPendingDeleteVersionId: (versionId: string | null) => void;
+  openDeleteConfirm: (versionId: string) => void;
+  handleDeleteVersion: () => Promise<void>;
+}
+
+export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> = ({
+  syncStatus,
+  effectiveDeviceLastSyncTime,
+  downloading,
+  uploading,
+  restoreVersionId,
+  opProgress,
+  setOpProgress,
+  retryFailedOperation,
+  requestBackupAndUpload,
+  openRestoreConfirm,
+  showHistory,
+  setShowHistory,
+  versions,
+  currentDeviceId,
+  confirmingDeleteVersionId,
+  setConfirmingDeleteVersionId,
+  setPendingDeleteVersionId,
+  openDeleteConfirm,
+  handleDeleteVersion,
+}) => {
+  const { t } = useTranslation(['cloudStorage', 'common', 'data']);
+  const { isSmallScreen } = useBreakpoint();
+
+  return (
+    <>
+      {syncStatus && (
+        <div className="border rounded-lg p-4 space-y-3">
+          <h4 className="font-medium flex items-center gap-2">
+            {syncStatus.connected ? (
+              <CheckCircle size={16} className="text-success" />
+            ) : (
+              <XCircle size={16} className="text-destructive" />
+            )}
+            {t('cloudStorage:status.title')}
+          </h4>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+            <div>
+              <span className="text-muted-foreground">{t('cloudStorage:status.cloudVersions')}:</span>
+              <span className="ml-2 font-medium">{syncStatus.cloudVersionCount}</span>
+            </div>
+            <div data-testid="cloud-device-last-sync">
+              <span className="text-muted-foreground">{t('cloudStorage:status.lastSync')}:</span>
+              <span className="ml-2 font-medium">
+                {effectiveDeviceLastSyncTime
+                  ? cloudApi.formatTimestamp(effectiveDeviceLastSyncTime)
+                  : t('cloudStorage:status.never')}
+              </span>
+            </div>
+            <div data-testid="cloud-last-archive-backup">
+              <span className="text-muted-foreground">
+                {t('data:governance.last_cloud_archive_backup', {
+                  defaultValue: '最近整包云备份',
+                })}:
+              </span>
+              <span className="ml-2 font-medium">
+                {syncStatus.latestVersion?.timestamp
+                  ? cloudApi.formatTimestamp(syncStatus.latestVersion.timestamp)
+                  : syncStatus.lastSyncTime
+                    ? cloudApi.formatTimestamp(syncStatus.lastSyncTime)
+                    : t('data:governance.no_cloud_archive_yet', {
+                        defaultValue: '暂无整包备份',
+                      })}
+              </span>
+            </div>
+            {syncStatus.latestVersion && (
+              <div className="col-span-2 space-y-2">
+                <div>
+                  <span className="text-muted-foreground">{t('cloudStorage:status.latestVersion')}:</span>
+                  <span className="ml-2 font-medium">
+                    {syncStatus.latestVersion.id} ({cloudApi.formatFileSize(syncStatus.latestVersion.size)})
+                    {syncStatus.latestVersion.recoveryKind === 'partial_archive'
+                      ? ` · ${t('cloudStorage:history.portableArchive')}`
+                      : syncStatus.latestVersion.recoveryKind === 'disaster_recovery'
+                        ? ` · ${t('cloudStorage:history.fullFidelity')}`
+                        : null}
+                  </span>
+                </div>
+                <DsButton
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    downloading
+                    || syncStatus.latestVersion.recoveryKind === 'partial_archive'
+                  }
+                  title={
+                    syncStatus.latestVersion.recoveryKind === 'partial_archive'
+                      ? t('cloudStorage:history.portableArchiveNotRestorable')
+                      : t('cloudStorage:actions.downloadLatest')
+                  }
+                  onClick={() => openRestoreConfirm(syncStatus.latestVersion!.id)}
+                >
+                  {t('cloudStorage:actions.downloadLatest')}
+                </DsButton>
+              </div>
+            )}
+          </div>
+
+          {syncStatus.encryptionMemoryPersistFailure && (
+            <div className="flex items-start gap-2 rounded-md border border-warning/50 bg-warning/10 p-2 text-sm">
+              <WarningCircle size={16} className="mt-0.5 shrink-0 text-warning" />
+              <span>
+                {t('cloudStorage:status.encryptionMemoryPersistFailed')}
+                <span className="ml-1 text-xs text-muted-foreground">
+                  ({syncStatus.encryptionMemoryPersistFailure.code})
+                </span>
+              </span>
+            </div>
+          )}
+
+          {opProgress && (
+            <div
+              data-testid="cloud-op-progress-panel"
+              className={`rounded-lg border p-3 space-y-2 text-sm ${
+                opProgress.error
+                  ? 'border-destructive/50 bg-destructive/5'
+                  : 'border-border bg-muted/30'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {opProgress.error ? (
+                    <WarningCircle size={16} className="shrink-0 text-destructive" />
+                  ) : (
+                    <CircleNotch size={16} className="shrink-0 animate-spin text-primary" />
+                  )}
+                  <span className={`font-medium truncate ${opProgress.error ? 'text-destructive' : ''}`}>
+                    {opProgress.error ?? opProgress.stageLabel}
+                  </span>
+                </div>
+                <span className="text-xs text-muted-foreground shrink-0">
+                  {opProgress.stageIndex}/{opProgress.stageTotal}
+                </span>
+              </div>
+
+              {!opProgress.error && opProgress.isTransferring && (
+                <>
+                  <div className="w-full bg-secondary rounded-full h-1.5 overflow-hidden">
+                    <div
+                      className="bg-primary h-1.5 rounded-full transition-all duration-200"
+                      style={{
+                        width: opProgress.bytesTotal > 0
+                          ? `${Math.min(100, opProgress.bytesDone / opProgress.bytesTotal * 100)}%`
+                          : '0%',
+                      }}
+                    />
+                  </div>
+                  <div className="flex justify-between text-xs text-muted-foreground">
+                    <span>{cloudApi.formatFileSize(opProgress.bytesDone)}</span>
+                    {opProgress.bytesTotal > 0 && (
+                      <span>{cloudApi.formatFileSize(opProgress.bytesTotal)}</span>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {!opProgress.error && !opProgress.isTransferring && (
+                <div className="w-full bg-secondary rounded-full h-1.5 overflow-hidden">
+                  <div className="bg-primary/60 h-1.5 rounded-full animate-pulse motion-reduce:animate-none w-full" />
+                </div>
+              )}
+
+              {opProgress.error && (
+                <div className="flex gap-2">
+                  <DsButton
+                    size="sm"
+                    variant="outline"
+                    className="px-2 text-xs"
+                    disabled={uploading || downloading}
+                    onClick={retryFailedOperation}
+                  >
+                    {t('common:actions.retry')}
+                  </DsButton>
+                  <DsButton
+                    size="sm"
+                    variant="ghost"
+                    className="px-2 text-xs text-muted-foreground"
+                    onClick={() => setOpProgress(null)}
+                  >
+                    {t('common:actions.close')}
+                  </DsButton>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2 pt-2 max-md:justify-end">
+            <DsButton
+              size="sm"
+              variant="outline"
+              onClick={requestBackupAndUpload}
+              disabled={uploading || downloading}
+              data-testid="cloud-backup-upload-now-btn"
+            >
+              {uploading ? (
+                <>
+                  <CircleNotch size={16} className="mr-2 animate-spin motion-reduce:animate-none" />
+                  {t('cloudStorage:actions.uploading')}
+                </>
+              ) : (
+                <>
+                  <Upload size={16} className="mr-2" />
+                  {t('cloudStorage:actions.uploadNow')}
+                </>
+              )}
+            </DsButton>
+            <DsButton
+              size="sm"
+              variant="outline"
+              onClick={() => setShowHistory(!showHistory)}
+            >
+              <ClockCounterClockwise size={16} className="mr-2" />
+              {t('cloudStorage:actions.viewHistory')}
+            </DsButton>
+          </div>
+          <p className="text-xs text-muted-foreground pt-1">
+            {t('cloudStorage:actions.fullZipHint')}
+          </p>
+        </div>
+      )}
+
+      {showHistory && (
+        <div className="border rounded-lg p-4 space-y-3">
+          <h4 className="font-medium">{t('cloudStorage:history.title')}</h4>
+          {versions.length === 0 ? (
+            <p className="text-sm text-muted-foreground">{t('cloudStorage:history.empty')}</p>
+          ) : (
+            <ScrollArea className="h-64" viewportClassName="pr-1">
+              <div className="space-y-2">
+                {versions.map((version) => (
+                  <div
+                    key={version.id}
+                    className="flex items-center justify-between p-3 rounded-lg border bg-muted/30"
+                  >
+                    <div className="space-y-1">
+                      <div className="font-medium">{version.id}</div>
+                      <div className="text-xs text-muted-foreground">
+                        {cloudApi.formatFileSize(version.size)} • {cloudApi.formatTimestamp(version.timestamp)}
+                        {version.note && ` • ${version.note}`}
+                        {version.recoveryKind === 'partial_archive'
+                          ? ` • ${t('cloudStorage:history.portableArchive')}`
+                          : version.recoveryKind === 'disaster_recovery'
+                            ? ` • ${t('cloudStorage:history.fullFidelity')}`
+                            : null}
+                      </div>
+                    </div>
+                    <div className="flex gap-1">
+                      <DsButton
+                        size="sm"
+                        variant="outline"
+                        title={
+                          version.recoveryKind === 'partial_archive'
+                            ? t('cloudStorage:history.portableArchiveNotRestorable')
+                            : t('cloudStorage:history.restore')
+                        }
+                        disabled={downloading || version.recoveryKind === 'partial_archive'}
+                        onClick={() => openRestoreConfirm(version.id)}
+                      >
+                        {downloading && restoreVersionId === version.id ? (
+                          <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" />
+                        ) : (
+                          <Download size={16} />
+                        )}
+                      </DsButton>
+                      {currentDeviceId === version.deviceId && (
+                        isSmallScreen && confirmingDeleteVersionId === version.id ? (
+                          <DsButton
+                            size="sm"
+                            variant="danger"
+                            className="whitespace-nowrap"
+                            onClick={() => {
+                              setConfirmingDeleteVersionId(null);
+                              void handleDeleteVersion();
+                            }}
+                          >
+                            <Trash size={14} />
+                            {t('common:actions.confirm_delete')}
+                          </DsButton>
+                        ) : (
+                          <DsButton
+                            size="sm"
+                            variant="outline"
+                            className="!text-destructive"
+                            title={t('cloudStorage:history.delete')}
+                            aria-label={t('cloudStorage:history.delete')}
+                            onClick={() => {
+                              if (isSmallScreen) {
+                                setPendingDeleteVersionId(version.id);
+                                setConfirmingDeleteVersionId(version.id);
+                                return;
+                              }
+                              openDeleteConfirm(version.id);
+                            }}
+                          >
+                            <Trash size={16} className="text-destructive" />
+                          </DsButton>
+                        )
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+        </div>
+      )}
+    </>
+  );
+};

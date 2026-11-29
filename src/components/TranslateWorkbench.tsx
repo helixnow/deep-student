@@ -11,14 +11,17 @@ import { showGlobalNotification } from './UnifiedNotification';
 // 独立翻译流式管线
 import {
   useTranslationStream,
+  isTranslationModelConfigError,
   TRANSLATION_STREAM_UNMOUNTED_ERROR,
 } from '../translation/useTranslationStream';
 import * as TTS from '../utils/tts';
 import { fileManager } from '../utils/fileManager';
 import { isWebUiShell } from '@/utils/platform';
 import { MacTopSafeDragZone } from './layout/MacTopSafeDragZone';
-import { WarningCircle, ArrowClockwise, WifiSlash, Info, Translate } from '@phosphor-icons/react';
+import { WarningCircle, ArrowClockwise, WifiSlash, Info, Translate, SlidersHorizontal } from '@phosphor-icons/react';
 import { DsButton } from './ui/DsButton';
+import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
+import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 
@@ -2583,6 +2586,13 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     { combo: 'Esc', label: t('translation:workbench_ui.shortcut_cancel'), visible: isTranslating },
   ];
 
+  const handleOpenModelSettings = useCallback(() => {
+    setPendingSettingsRoute({ tab: 'models' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_TAB, { tabName: 'settings' });
+    dispatchAppEvent(APP_EVENTS.SETTINGS_NAVIGATE_TAB, { tab: 'models' });
+    dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'settings' });
+  }, []);
+
   // 单一优先级顶部通知槽（每次最多展示 1 条高优提示，避免 7-8 条横幅叠加挤占视口）
   const activeTopNotice: React.ReactNode = (() => {
     if (isExternalSettingsPageOpen) return null;
@@ -2597,22 +2607,41 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     }
 
     if (translationError && !isTranslating) {
+      const needsModelSettings = isTranslationModelConfigError(translationError);
       return (
-        <div className="flex items-center justify-between gap-2 px-4 py-2 bg-destructive/10 border-b border-destructive/20 ui-drop-in">
+        <div
+          role="alert"
+          data-testid={needsModelSettings ? 'translation-model-config-banner' : undefined}
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-destructive/10 border-b border-destructive/20 ui-drop-in"
+        >
           <div className="flex items-center gap-2 text-destructive min-w-0">
-            <WarningCircle size={16} className="shrink-0" />
+            <WarningCircle size={16} className="shrink-0" aria-hidden="true" />
             <span className="text-sm truncate">{translationError}</span>
           </div>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={handleRetryTranslation}
-            disabled={isRetrying || !isOnline}
-            className="shrink-0 text-destructive hover:bg-destructive/10"
-          >
-            <ArrowClockwise className={`h-3.5 w-3.5 mr-1.5 ${isRetrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
-            {t('common:retry')}
-          </DsButton>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {needsModelSettings && (
+              <DsButton
+                variant="default"
+                size="sm"
+                data-testid="translation-open-model-settings"
+                onClick={handleOpenModelSettings}
+                className="gap-1.5 shrink-0 text-xs text-primary border border-primary/35 bg-primary/10 hover:bg-primary/15"
+              >
+                <SlidersHorizontal size={13} aria-hidden="true" />
+                {t('translation:actions.open_model_settings')}
+              </DsButton>
+            )}
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={handleRetryTranslation}
+              disabled={isRetrying || !isOnline}
+              className="shrink-0 text-destructive hover:bg-destructive/10"
+            >
+              <ArrowClockwise className={`h-3.5 w-3.5 mr-1.5 ${isRetrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+              {t('common:retry')}
+            </DsButton>
+          </div>
         </div>
       );
     }
@@ -2919,6 +2948,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               isOutdated={isOutdated}
               onSaveAsNewVersion={handleSaveAsNewVersionAndTranslate}
               onKeepCurrentTranslation={handleKeepCurrentTranslation}
+              // 顶部 activeTopNotice 已统一展示错误与「前往模型设置」入口（含段落对照视图），避免与译文区双红条重复
+              error={null}
+              onOpenModelSettings={handleOpenModelSettings}
 />
         </div>
 

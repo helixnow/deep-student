@@ -50,7 +50,7 @@ export type LearningHeatmapMetric = 'activity' | 'duration';
 
 const CELL = 11;
 const GAP = 3;
-/** 📱 触屏：11px 格子无法点准，coarse 指针下放大格子/间距 */
+/** 触屏：11px 格子无法点准，coarse 指针下放大格子/间距 */
 const CELL_COARSE = 15;
 const GAP_COARSE = 4;
 /** 月份标签行高度 */
@@ -68,10 +68,12 @@ function toDateKey(d: Date): string {
   return `${d.getFullYear()}-${m}-${day}`;
 }
 
-/** 后端返回 "YYYY-MM-DD"；宽容处理斜杠 / 不补零的变体 */
+/** 后端返回 "YYYY-MM-DD"；宽容处理斜杠、时间后缀与不补零的变体 */
 function normalizeDateKey(raw: string): string {
-  const parts = raw.split(/[-/]/).map(Number);
-  if (parts.length < 3 || parts.some(p => !Number.isFinite(p) || p <= 0)) return raw;
+  const trimmed = raw.trim();
+  const datePart = trimmed.split(/[T\s]/)[0] ?? trimmed;
+  const parts = datePart.split(/[-/]/).map(Number);
+  if (parts.length < 3 || parts.some(p => !Number.isFinite(p) || p <= 0)) return trimmed;
   const [y, m, d] = parts;
   return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
@@ -331,7 +333,7 @@ export function LearningHeatmap({
   const gridRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<HoverState | null>(null);
 
-  // 📱 触屏：格子/间距放大便于点按；tooltip 改为点击显示（无 hover）
+  // 触屏：格子/间距放大便于点按；tooltip 改为点击显示（无 hover）
   const isCoarse = useMediaQuery('(pointer: coarse)');
   const cell = isCoarse ? CELL_COARSE : CELL;
   const gap = isCoarse ? GAP_COARSE : GAP;
@@ -379,7 +381,8 @@ export function LearningHeatmap({
     (activity: LearningActivity | undefined) => {
       if (metric === 'duration') {
         const seconds = activity?.studySeconds ?? 0;
-        return computeHeatLevel(seconds) || studyHeatLevel(seconds);
+        if (!(seconds > 0)) return 0;
+        return Math.max(1, computeHeatLevel(seconds) || studyHeatLevel(seconds));
       }
       const count = activity?.count ?? 0;
       if (count <= 0 || maxCount <= 0) return 0;
@@ -540,7 +543,7 @@ export function LearningHeatmap({
     [activeFocusDateKey, byDate, cellAriaLabel, grid, levelOf, todayKey],
   );
 
-  // 📱 触屏：点格子显示 tooltip，再点同格或空白处关闭
+  // 触屏：点格子显示 tooltip，再点同格或空白处关闭
   const handleGridClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!isCoarse) return;

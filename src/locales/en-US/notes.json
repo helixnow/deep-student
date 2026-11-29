@@ -1864,7 +1864,9 @@
     "type": {
       "note": "Note",
       "tip": "Tip",
+      "important": "Important",
       "warning": "Warning",
+      "caution": "Caution",
       "danger": "Danger",
       "info": "Info"
     },
@@ -1917,6 +1919,9 @@
     "unwrapColumns": "Unwrap into regular blocks",
     "insert": "Insert",
     "strikethrough": "Strikethrough",
+    "inlineCode": "Inline code",
+    "inlineMath": "Inline math",
+    "math": "Math block",
     "blockActions": "Block actions",
     "find": "Find",
     "orderedList": "Numbered list",

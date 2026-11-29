@@ -901,6 +901,7 @@ export function DevicePairingSection({
     <div className="space-y-6" data-testid="device-pairing-section">
       {/* 1. 同步内容扩展（技能与插件） */}
       <SettingsGroup
+        className="[content-visibility:visible]"
         title={t('sync:pairing.extensionsTitle', { defaultValue: '同步内容扩展（技能与插件）' })}
         description={t('sync:pairing.extensionsDesc', {
           defaultValue: '随云同步传输可移植文件；不会自动授予插件信任，移动端自动跳过桌面专用插件。',
@@ -928,6 +929,7 @@ export function DevicePairingSection({
 
       {/* 2. 扫码同步 & 局域网/跨端一键配对中心 */}
       <SettingsGroup
+        className="[content-visibility:visible]"
         title={t('sync:pairing.cardTitle', { defaultValue: '扫码同步与跨设备一键配对' })}
         description={t('sync:pairing.cardDesc', {
           defaultValue:

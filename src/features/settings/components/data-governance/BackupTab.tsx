@@ -1267,14 +1267,14 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       </section>}
 
       {/* 备份列表 */}
-      <section className="min-w-0">
+      <section className="min-w-0 [container-type:inline-size]">
         <GroupTitle
           title={t('data:governance.backup_list')}
           description={t('data:governance.backup_list_desc')}
         />
 
-        {/* ≥md：原宽表；<md：下方卡片列表（同 DimensionManagement 的响应式模式，仅展示层） */}
-        <div className="hidden md:block">
+        {/* 容器宽 >= 700px：宽表；< 700px（含窄设置窗与移动端）：下方卡片列表，确保「恢复」「删除」列永不溢出裁切 */}
+        <div className="hidden [@container_(min-width:700px)]:block">
         <CustomScrollArea
           orientation="horizontal"
           fullHeight={false}
@@ -1409,8 +1409,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         </CustomScrollArea>
         </div>
 
-        {/* <md：卡片列表（信息与动作同上表；动作按钮走 DsButton icon 契约，<lg 天然 44px） */}
-        <div className="space-y-2 rounded-2xl bg-muted p-4 md:hidden">
+        {/* 容器宽 < 700px：卡片列表（信息与动作同上表；动作按钮走 DsButton icon 契约） */}
+        <div className="space-y-2 rounded-2xl bg-muted p-4 [@container_(min-width:700px)]:hidden">
           {backups.map((backup) => (
             <div
               key={backup.path}

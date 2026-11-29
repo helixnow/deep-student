@@ -350,7 +350,7 @@
       "frozenIntake": "考前缓冲期 · 暂停普通新卡",
       "breakdownCards": "闪卡 {{count}}",
       "breakdownMistakes": "错题 {{count}}",
-      "breakdownMindmap": "导图 {{count}}"
+      "breakdownMindmap": "导图节点 {{count}}"
     },
     "player": {
       "dialogLabel": "今日冲刺复习",
@@ -437,7 +437,7 @@
       "durationMinutes": "{{minutes}} 分钟",
       "durationUnderOneMinute": "< 1 分钟",
       "metricCompleted": "完成条目",
-      "completedBreakdown": "闪卡 {{cards}} · 错题 {{mistakes}} · 导图 {{mindmaps}}",
+      "completedBreakdown": "闪卡 {{cards}} · 错题 {{mistakes}} · 导图节点 {{mindmaps}}",
       "variantsSolvedNote": "含 {{count}} 道 AI 变式",
       "metricFirstPass": "一次提取率",
       "firstPassDetail": "一次通过 {{passed}} / {{total}}",

@@ -38,6 +38,13 @@ export interface SummaryBraceGeometry {
   /** Anchor position for the summary pill container */
   labelX: number;
   labelY: number;
+  /** Bounding box of the brace stroke in flow coordinates (used to size SVG without 1x1 culling) */
+  bounds: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  };
 }
 
 const MAX_SUMMARY_LABEL_CHARS = 240;
@@ -132,18 +139,70 @@ export function sanitizeDocumentSummaries(
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const candidate = item as Record<string, unknown>;
     const rawId = typeof candidate.id === 'string' ? candidate.id.trim() : '';
-    const parentId = typeof candidate.parentId === 'string' ? candidate.parentId.trim() : '';
-    const rawStart = typeof candidate.startChildId === 'string' ? candidate.startChildId.trim() : '';
-    const rawEnd = typeof candidate.endChildId === 'string' ? candidate.endChildId.trim() : '';
+    let parentId = typeof candidate.parentId === 'string' ? candidate.parentId.trim() : '';
+    let rawStart =
+      typeof candidate.startChildId === 'string'
+        ? candidate.startChildId.trim()
+        : typeof candidate.startId === 'string'
+          ? candidate.startId.trim()
+          : typeof candidate.startNodeId === 'string'
+            ? candidate.startNodeId.trim()
+            : '';
+    let rawEnd =
+      typeof candidate.endChildId === 'string'
+        ? candidate.endChildId.trim()
+        : typeof candidate.endId === 'string'
+          ? candidate.endId.trim()
+          : typeof candidate.endNodeId === 'string'
+            ? candidate.endNodeId.trim()
+            : '';
+
+    const rawNodeIds = Array.isArray(candidate.nodeIds)
+      ? candidate.nodeIds.filter((value): value is string => typeof value === 'string' && value.trim().length > 0).map((value) => value.trim())
+      : [];
+    if ((!parentId || !rawStart || !rawEnd) && rawNodeIds.length > 0) {
+      const parentMap = buildParentChildMap(root);
+      let inferredParent: MindMapNode | null = null;
+      let minIdx = Infinity;
+      let maxIdx = -1;
+      for (const nid of rawNodeIds) {
+        const hit = parentMap.get(nid);
+        if (!hit) {
+          inferredParent = null;
+          break;
+        }
+        if (!inferredParent) {
+          inferredParent = hit.parent;
+        } else if (inferredParent.id !== hit.parent.id) {
+          inferredParent = null;
+          break;
+        }
+        if (hit.index < minIdx) minIdx = hit.index;
+        if (hit.index > maxIdx) maxIdx = hit.index;
+      }
+      if (inferredParent && minIdx <= maxIdx && minIdx >= 0) {
+        parentId = parentId || inferredParent.id;
+        rawStart = rawStart || inferredParent.children[minIdx].id;
+        rawEnd = rawEnd || inferredParent.children[maxIdx].id;
+      }
+    }
+    if (!parentId && rawStart && rawEnd) {
+      const parentMap = buildParentChildMap(root);
+      const hitA = parentMap.get(rawStart);
+      const hitB = parentMap.get(rawEnd);
+      if (hitA && hitB && hitA.parent.id === hitB.parent.id) {
+        parentId = hitA.parent.id;
+      }
+    }
     if (!parentId || !rawStart || !rawEnd) continue;
     if (rawId && seenIds.has(rawId)) continue;
 
     const parent = findNodeById(root, parentId);
-    if (!parent || !Array.isArray(parent.children) || parent.children.length < 2) continue;
+    if (!parent || !Array.isArray(parent.children) || parent.children.length < 1) continue;
 
     const idxA = parent.children.findIndex((c) => c.id === rawStart);
     const idxB = parent.children.findIndex((c) => c.id === rawEnd);
-    if (idxA < 0 || idxB < 0 || idxA === idxB) continue;
+    if (idxA < 0 || idxB < 0) continue;
 
     const startIndex = Math.min(idxA, idxB);
     const endIndex = Math.max(idxA, idxB);
@@ -162,6 +221,7 @@ export function sanitizeDocumentSummaries(
       }
     }
 
+    const rawLabel = candidate.label ?? candidate.text ?? candidate.title;
     seenIds.add(id);
     seenRanges.add(rangeKey);
     out.push({
@@ -169,7 +229,7 @@ export function sanitizeDocumentSummaries(
       parentId,
       startChildId,
       endChildId,
-      label: sanitizeSummaryLabel(candidate.label, ''),
+      label: sanitizeSummaryLabel(rawLabel, ''),
     });
   }
 
@@ -283,7 +343,7 @@ export function computeSummaryBraceGeometry(
 
   const idxA = parent.children.findIndex((c) => c.id === summary.startChildId);
   const idxB = parent.children.findIndex((c) => c.id === summary.endChildId);
-  if (idxA < 0 || idxB < 0 || idxA === idxB) return null;
+  if (idxA < 0 || idxB < 0) return null;
 
   const startIdx = Math.min(idxA, idxB);
   const endIdx = Math.max(idxA, idxB);
@@ -323,11 +383,14 @@ export function computeSummaryBraceGeometry(
   const gap = 14;
   const labelGap = 8;
   if (orientation === 'right') {
+    const spanStart = union.minY + 2;
+    const spanEnd = Math.max(union.maxY - 2, spanStart + 20);
+    const baseX = union.maxX + gap;
     const { path, tipX, tipY } = buildCurlyBraceSvgPath(
       'right',
-      union.minY + 2,
-      union.maxY - 2,
-      union.maxX + gap,
+      spanStart,
+      spanEnd,
+      baseX,
     );
     return {
       id: summary.id,
@@ -338,14 +401,23 @@ export function computeSummaryBraceGeometry(
       tipY,
       labelX: tipX + labelGap,
       labelY: tipY,
+      bounds: {
+        minX: Math.min(baseX, tipX),
+        minY: spanStart,
+        maxX: Math.max(baseX, tipX),
+        maxY: spanEnd,
+      },
     };
   }
   if (orientation === 'left') {
+    const spanStart = union.minY + 2;
+    const spanEnd = Math.max(union.maxY - 2, spanStart + 20);
+    const baseX = union.minX - gap;
     const { path, tipX, tipY } = buildCurlyBraceSvgPath(
       'left',
-      union.minY + 2,
-      union.maxY - 2,
-      union.minX - gap,
+      spanStart,
+      spanEnd,
+      baseX,
     );
     return {
       id: summary.id,
@@ -356,14 +428,23 @@ export function computeSummaryBraceGeometry(
       tipY,
       labelX: tipX - labelGap,
       labelY: tipY,
+      bounds: {
+        minX: Math.min(baseX, tipX),
+        minY: spanStart,
+        maxX: Math.max(baseX, tipX),
+        maxY: spanEnd,
+      },
     };
   }
   if (orientation === 'down') {
+    const spanStart = union.minX + 2;
+    const spanEnd = Math.max(union.maxX - 2, spanStart + 20);
+    const baseY = union.maxY + gap;
     const { path, tipX, tipY } = buildCurlyBraceSvgPath(
       'down',
-      union.minX + 2,
-      union.maxX - 2,
-      union.maxY + gap,
+      spanStart,
+      spanEnd,
+      baseY,
     );
     return {
       id: summary.id,
@@ -374,13 +455,22 @@ export function computeSummaryBraceGeometry(
       tipY,
       labelX: tipX,
       labelY: tipY + labelGap,
+      bounds: {
+        minX: spanStart,
+        minY: Math.min(baseY, tipY),
+        maxX: spanEnd,
+        maxY: Math.max(baseY, tipY),
+      },
     };
   }
+  const spanStart = union.minX + 2;
+  const spanEnd = Math.max(union.maxX - 2, spanStart + 20);
+  const baseY = union.minY - gap;
   const { path, tipX, tipY } = buildCurlyBraceSvgPath(
     'up',
-    union.minX + 2,
-    union.maxX - 2,
-    union.minY - gap,
+    spanStart,
+    spanEnd,
+    baseY,
   );
   return {
     id: summary.id,
@@ -391,5 +481,11 @@ export function computeSummaryBraceGeometry(
     tipY,
     labelX: tipX,
     labelY: tipY - labelGap,
+    bounds: {
+      minX: spanStart,
+      minY: Math.min(baseY, tipY),
+      maxX: spanEnd,
+      maxY: Math.max(baseY, tipY),
+    },
   };
 }

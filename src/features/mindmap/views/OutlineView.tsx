@@ -456,7 +456,15 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (
+        globalThis.document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
       if (storeApi.getState().focusedNodeId) return;
       const target = e.target as HTMLElement | null;
@@ -481,7 +489,15 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        globalThis.document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       const key = e.key;
       if (key !== 'Enter' && key !== 'Tab') return;
       const state = storeApi.getState();
@@ -630,6 +646,13 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       if (e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       // 行级「Esc 清焦点」等已消费的按键不再叠加缩放返回
       if (e.defaultPrevented) return;
+      if (
+        globalThis.document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       const state = storeApi.getState();
       if (!state.viewRootId) return;
       if (state.focusedNodeId || state.selection.length > 0) return;
@@ -769,6 +792,15 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     if (!isBatchSelectActive) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        globalThis.document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement;
       const inEditable =
         target.tagName === 'INPUT' ||

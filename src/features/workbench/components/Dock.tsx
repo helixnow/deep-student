@@ -1303,7 +1303,7 @@ function DockImpl({
             'wb-dock-hotzone absolute bottom-0',
             hidden
               ? isCompactViewport
-                ? 'wb-dock-mobile-handle pointer-events-auto left-1/2 flex h-10 min-h-[40px] min-w-[148px] -translate-x-1/2 cursor-pointer items-center justify-center'
+                ? 'wb-dock-mobile-handle pointer-events-auto left-1/2 flex h-10 min-h-[40px] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-h-11 min-w-[148px] -translate-x-1/2 cursor-pointer items-center justify-center'
                 : 'pointer-events-auto inset-x-0 h-1.5 min-h-[6px] cursor-pointer'
               : isCompactViewport
                 ? 'pointer-events-none inset-x-0 h-4 min-h-[16px]'

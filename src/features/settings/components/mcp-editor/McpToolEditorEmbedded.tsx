@@ -155,33 +155,43 @@ function McpToolEditorEmbeddedView({
           return;
         }
       } else {
+        let validationError: string | null = null;
         if (!draft.name.trim()) {
-          showGlobalNotification('error', t('settings:validations.enter_tool_name'));
-          return;
-        }
-        if (transport === 'websocket') {
+          validationError = t('settings:validations.enter_tool_name');
+        } else if (transport === 'websocket') {
           const wsUrl = (draft.url || '').trim();
-          if (!wsUrl || !/^wss?:\/\//i.test(wsUrl)) {
-            showGlobalNotification('error', t('settings:mcp_descriptions.websocket_url_required'));
-            return;
+          let validWs = false;
+          try {
+            const parsed = new URL(wsUrl);
+            validWs = parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+          } catch {
+            validWs = false;
           }
-        }
-        if (transport === 'sse' || transport === 'streamable_http') {
+          if (!validWs) {
+            validationError = t('settings:validations.invalid_ws_url');
+          }
+        } else if (transport === 'sse' || transport === 'streamable_http') {
           const endpointUrl = (draft.endpoint || draft.fetch?.url || '').trim();
-          if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
-            showGlobalNotification(
-              'error',
-              transport === 'streamable_http'
-                ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *')
-                : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *'),
-            );
-            return;
+          let validHttp = false;
+          try {
+            const parsed = new URL(endpointUrl);
+            validHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+          } catch {
+            validHttp = false;
           }
+          if (!validHttp) {
+            validationError = t('settings:validations.invalid_http_url');
+          }
+        } else if (transport === 'stdio' && !draft.command?.trim()) {
+          validationError = t('settings:validations.enter_command');
         }
-        if (transport === 'stdio' && !draft.command?.trim()) {
-          showGlobalNotification('error', t('settings:validations.enter_command'));
+
+        if (validationError) {
+          setMcpToolModal(prev => ({ ...prev, error: validationError }));
+          showGlobalNotification('error', validationError);
           return;
         }
+        setMcpToolModal(prev => (prev.error ? { ...prev, error: null } : prev));
 
         const argsSource = draft.args;
         const normalizedArgs = Array.isArray(argsSource)

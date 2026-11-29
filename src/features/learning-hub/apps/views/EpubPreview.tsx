@@ -20,6 +20,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { isImeComposing } from '@/utils/keyboard';
 import {
   EPUB_SEARCH_RESULT_LIMIT,
   loadEpubBook,
@@ -775,7 +776,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
   }, [pageBy]);
 
   const handleSearchInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter' || !searchResults.length) return;
+    if (event.key !== 'Enter' || isImeComposing(event) || !searchResults.length) return;
     event.preventDefault();
     const step = event.shiftKey ? -1 : 1;
     const next = activeResultIndex < 0
@@ -1088,7 +1089,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
         </aside>
 
         <main className="epub-preview-reader">
-          {loading && <div className="epub-preview-loading"><CircleNotch className="animate-spin" size={28} /></div>}
+          {loading && <div className="epub-preview-loading"><CircleNotch className="animate-spin motion-reduce:animate-none" size={28} /></div>}
           <iframe
             key={frameGeneration}
             ref={setIframeElement}

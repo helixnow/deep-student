@@ -874,7 +874,14 @@
     "browserEnabled": {
       "title": "Built-in Browser",
       "desc": "Open a dedicated browser window on the Study Desktop (pages run in an isolated environment). Study Desktop must be enabled first.",
-      "needWorkbench": "Enable Study Desktop first to change built-in browser options."
+      "needWorkbench": "Enable Study Desktop first to change built-in browser options.",
+      "webUiUnavailable": "Built-in browser is only available in the desktop app and is not supported in the web version."
+    },
+    "unsavedTabGuard": {
+      "title": "Unsaved changes",
+      "desc": "You have unsaved changes on this page. Switching tabs will discard them.",
+      "confirm": "Discard and switch",
+      "cancel": "Stay here"
     },
     "browserNetworkMode": {
       "title": "Assistant HTTP Scope",
@@ -1413,7 +1420,11 @@
   },
   "desktopWidgets": {
     "collapse": "Collapse",
-    "expand": "Expand"
+    "expand": "Expand",
+    "briefingNotesDue": "Notes due",
+    "briefingNotesTotal": "Notes",
+    "briefingNotesTotalShort": "{{count}} total",
+    "briefingNoDueShort": "0 due"
   },
   "stagePresets": {
     "groupLabel": "Study stage presets",
@@ -1433,5 +1444,11 @@
     "title": "Safe mode active",
     "description": "Community plugins are paused. Open Plugin Manager to disable or uninstall problematic plugins.",
     "openManager": "Open Plugin Manager"
+  },
+  "aiDashboard": {
+    "cacheHitRateLabel": "Context cache reuse",
+    "cacheHitSummary": "Reused {{cached}} of {{prompt}} input tokens",
+    "cacheHitSummaryWithWrite": "Reused {{cached}} of {{prompt}} input tokens · {{write}} written",
+    "cacheHitSummaryEmpty": "No input usage in this range"
   }
 }

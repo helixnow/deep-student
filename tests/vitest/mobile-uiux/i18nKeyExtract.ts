@@ -277,6 +277,8 @@ export const INPUT_BAR_TEMPLATE_EXPANSIONS: readonly TemplateExpansion[] = [
  */
 export const SPLIT_INPUT_BAR_SCAN_FILES: readonly ScanFileSpec[] = [
   { file: 'src/features/chat/components/input-bar/InputBarUI.tsx' },
+  { file: 'src/features/chat/components/input-bar/useComposerAttachmentPipeline.ts' },
+  { file: 'src/features/chat/components/input-bar/useComposerSlashAndSend.ts' },
   { file: 'src/features/chat/components/input-bar/InputBarV2.tsx' },
   { file: 'src/features/chat/components/input-bar/useInputBarV2.ts' },
   { file: 'src/features/chat/components/input-bar/ComposerToolbar.tsx' },

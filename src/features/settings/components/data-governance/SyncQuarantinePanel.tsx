@@ -63,6 +63,9 @@ export const SyncQuarantinePanel: React.FC<{
     return () => window.clearTimeout(timer);
   }, [confirmingBatch]);
 
+  const tRef = React.useRef(t);
+  tRef.current = t;
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
@@ -71,12 +74,12 @@ export const SyncQuarantinePanel: React.FC<{
     } catch (e: unknown) {
       showGlobalNotification(
         "error",
-        t("data:governance.quarantine_load_failed", { error: formatQuarantineError(e, t) }),
+        tRef.current("data:governance.quarantine_load_failed", { error: formatQuarantineError(e, tRef.current) }),
       );
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, []);
 
   useRefreshOnReturn(refresh);
 

@@ -1,24 +1,15 @@
-/* 通知容器 */
+/* 通知容器：桌面端固定在右下角避让区，完全避开窗口标题栏、二级 Tab 与顶部工具栏 */
 .notification-container {
   position: fixed;
-
-  /* Android env() 不可靠，--android-safe-area-top 由 platform.ts/SA-1 注入 */
-  top: calc(12px + var(--android-safe-area-top, env(safe-area-inset-top, 0px)));
-  left: 50%;
-  right: auto;
-  width: min(420px, calc(100vw - 24px));
-  transform: translateX(-50%);
+  inset: auto 20px calc(20px + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))) auto;
+  width: min(420px, calc(100vw - 32px));
+  transform: none;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   z-index: var(--z-toast);
   pointer-events: none;
-}
-
-/* Workbench 学习桌面激活时：避让顶部菜单栏（--wb-menubar-height 默认 40px + 12px = 52px），经典壳保持 12px */
-:root:has([data-wb-desktop]) .notification-container {
-  top: calc(var(--wb-menubar-height, 40px) + 12px);
 }
 
 /* 统一通知样式 */
@@ -65,13 +56,13 @@
 
 .unified-notification.hide {
   opacity: 0;
-  transform: translateY(-8px) scale(0.98);
+  transform: translateY(8px) scale(0.98);
   transition-timing-function: ease-in;
   pointer-events: none;
 }
 
 @keyframes notificationIn {
-  from { opacity: 0; transform: translateY(-10px) scale(0.98); }
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
@@ -299,8 +290,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .unified-notification,
   .unified-notification.show,
-  .unified-notification.hide {
+  .unified-notification.hide,
+  .unified-notification-text,
+  .unified-notification-text.expanded {
     animation: none !important;
     transition: none !important;
   }
@@ -354,10 +348,9 @@
 @media (max-width: 767.98px) {
   .notification-container {
     /* 容器挂在 body 上，--mobile-header-total-height（app-shell 作用域）不可见时
-       fallback 必须走 :root 级 --android-safe-area-top 链（Android env() 不可靠） */
-    top: calc(var(--mobile-header-total-height, calc(56px + var(--android-safe-area-top, env(safe-area-inset-top, 0px)))) + 8px);
-    left: 50%;
-    right: auto;
+       fallback 必须走 :root 级 --android-safe-area-top 链（Android env() 不可靠）；
+       移动端置于顶栏下方、不压住底部导航栏与软键盘 */
+    inset: calc(var(--mobile-header-total-height, calc(56px + var(--android-safe-area-top, env(safe-area-inset-top, 0px)))) + 8px) auto auto 50%;
     width: calc(100vw - 20px);
     transform: translateX(-50%);
     align-items: center;

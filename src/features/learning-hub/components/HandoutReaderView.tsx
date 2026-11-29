@@ -150,6 +150,61 @@ function inferTranslateTargetLang(text: string): string {
 // 表格数值与 SVG 消毒工具函数
 // ============================================================================
 
+const INLINE_MARKDOWN_RE = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*(?!\s)[^*\n]+?(?<!\s)\*)/g;
+
+/**
+ * 解析讲义正文/列表中的行内 Markdown（**加粗**、*斜体*、`行内代码`），
+ * 纯 React 节点渲染，避免裸显 `**...**` 或引入 HTML 注入风险。
+ */
+export function renderHandoutInlineMarkdown(text: string): React.ReactNode {
+  if (!text || (!text.includes('`') && !text.includes('*'))) {
+    return text;
+  }
+  const nodes: React.ReactNode[] = [];
+  const re = new RegExp(INLINE_MARKDOWN_RE.source, 'g');
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('`') && token.endsWith('`')) {
+      nodes.push(
+        <code
+          key={`md-code-${keyIdx++}`}
+          className="rounded bg-muted/70 px-1 py-0.5 font-mono text-xs text-foreground"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      nodes.push(
+        <strong key={`md-strong-${keyIdx++}`} className="font-semibold text-foreground">
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith('*') && token.endsWith('*')) {
+      nodes.push(
+        <em key={`md-em-${keyIdx++}`} className="italic">
+          {token.slice(1, -1)}
+        </em>,
+      );
+    } else {
+      nodes.push(token);
+    }
+    lastIndex = match.index + token.length;
+  }
+
+  if (nodes.length === 0) return text;
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
 const NUMERIC_CELL_RE = /^[+-]?(?:\d+(?:[.,]\d+)?|\.\d+)(?:%|e[+-]?\d+)?$/i;
 
 function isNumericTableCell(cell: string): boolean {
@@ -975,7 +1030,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
             </h1>
             {doc.summary && (
               <p className="text-sm text-muted-foreground leading-relaxed bg-muted/25 p-4 rounded-lg border border-border/35">
-                {doc.summary}
+                {renderHandoutInlineMarkdown(doc.summary)}
               </p>
             )}
           </div>
@@ -1161,7 +1216,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                             key={blockKey}
                             className="text-sm font-medium text-foreground/90 leading-7 bg-primary/5 px-4 py-2.5 rounded-md border-l-2 border-primary"
                           >
-                            {block.text}
+                            {renderHandoutInlineMarkdown(block.text)}
                           </p>
                         );
 
@@ -1171,7 +1226,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                             key={blockKey}
                             className="text-sm text-foreground/90 leading-7 indent-8"
                           >
-                            {block.text}
+                            {renderHandoutInlineMarkdown(block.text)}
                           </p>
                         );
 
@@ -1186,7 +1241,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                 defaultValue: '批注：',
                               })}
                             </span>
-                            {block.text}
+                            {renderHandoutInlineMarkdown(block.text)}
                           </div>
                         );
 
@@ -1215,7 +1270,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                           >
                             {block.items.map((item, i) => (
                               <li key={i} className="leading-6">
-                                {item}
+                                {renderHandoutInlineMarkdown(item)}
                               </li>
                             ))}
                           </ListTag>
@@ -1261,7 +1316,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                             'font-mono tabular-nums',
                                         )}
                                       >
-                                        {cell}
+                                        {renderHandoutInlineMarkdown(cell)}
                                       </td>
                                     ))}
                                   </tr>
@@ -1287,7 +1342,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                               </span>
                             </div>
                             <p className="text-sm text-foreground/90 leading-relaxed">
-                              {block.text}
+                              {renderHandoutInlineMarkdown(block.text)}
                             </p>
                           </div>
                         );
@@ -1314,7 +1369,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                 {t('learningHub:handoutReader.derivationPrefix', {
                                   defaultValue: '推导注记：',
                                 })}
-                                {block.explanation}
+                                {renderHandoutInlineMarkdown(block.explanation)}
                               </p>
                             )}
                           </div>
@@ -1436,7 +1491,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                             </div>
 
                             <p className="text-sm font-medium text-foreground">
-                              {block.question}
+                              {renderHandoutInlineMarkdown(block.question)}
                             </p>
 
                             <div className="grid grid-cols-1 gap-2">
@@ -1475,7 +1530,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                       <span className="font-mono tabular-nums font-semibold">
                                         {optionLetter}.
                                       </span>
-                                      <span>{option}</span>
+                                      <span>{renderHandoutInlineMarkdown(option)}</span>
                                     </span>
                                     {isAnswered && isRightOption && (
                                       <span className="text-2xs text-success shrink-0">
@@ -1499,7 +1554,7 @@ export const HandoutReaderView: React.FC<HandoutReaderViewProps> = ({
                                     defaultValue: '答案解析：',
                                   })}
                                 </span>
-                                {block.explanation}
+                                {renderHandoutInlineMarkdown(block.explanation)}
                               </div>
                             )}
                           </div>

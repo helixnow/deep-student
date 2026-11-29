@@ -35,8 +35,8 @@ export function parseMediaRefTimestamp(raw: unknown): number | null {
   return parts[0] * 60 + secs;
 }
 
-/** `[媒体@{resource_id}:{mm:ss}]` 的正则源（组 1 资源 id，组 2 时间） */
-export const MEDIA_REF_PATTERN_SOURCE = String.raw`\[媒体@([^\s:\]]+):(\d{1,3}(?::\d{1,3}){1,2})\]`;
+/** `[媒体@{resource_id}:{mm:ss}]`（兼容 `媒体` 与 `@` 间可选空格）的正则源（组 1 资源 id，组 2 时间） */
+export const MEDIA_REF_PATTERN_SOURCE = String.raw`\[媒体\s*@\s*([^\s:\]]+):(\d{1,3}(?::\d{1,3}){1,2})\]`;
 
 export interface MediaRefTarget {
   resourceId: string;
