@@ -130,7 +130,7 @@ const PASSWORD_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set([
 ]);
 
 const PASSWORD_OR_OTP_FIELD_RE =
-  /\b(otp|one[-_ ]?time|2fa|mfa|totp|passcode|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|password)\b/i;
+  /(?:^|[^a-z0-9])(otp|one[-_ ]?time|2fa|mfa|totp|passcode|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|password)(?:$|[^a-z0-9])/i;
 
 export interface CdpBase64FilePayload {
   name: string;
@@ -1749,6 +1749,142 @@ export class BrowserCdpSession {
     });
   }
 
+  private async assertCoordinateNotPasswordOrOtp(x: number, y: number): Promise<void> {
+    const roundedX = Math.round(x);
+    const roundedY = Math.round(y);
+    try {
+      const located = await this.send<{ backendNodeId?: number; nodeId?: number }>(
+        'DOM.getNodeForLocation',
+        {
+          x: roundedX,
+          y: roundedY,
+          includeUserAgentShadowDOM: true,
+          ignorePointerEventsNone: false,
+        },
+      );
+      if (typeof located?.backendNodeId === 'number' && located.backendNodeId > 0) {
+        const described = await this.send<{ node?: { nodeName?: string; attributes?: string[] } }>(
+          'DOM.describeNode',
+          { backendNodeId: located.backendNodeId },
+        );
+        if (isPasswordOrOtpNode(described?.node)) {
+          throw new BrowserBridgeError({
+            code: 'BLOCKED',
+            message: 'password/OTP fields cannot be interacted with by agent bridge',
+            details: { reason: 'password_field', point: { x: roundedX, y: roundedY } },
+          });
+        }
+      }
+    } catch (error) {
+      if (error instanceof BrowserBridgeError) throw error;
+      this.log(`[browser.cdp] DOM.getNodeForLocation check skipped: ${messageOf(error)}`);
+    }
+
+    try {
+      const hitNodes = await this.evaluateInternal<Array<{ nodeName?: string; attributes?: string[] }> | null>(
+        `(function(px, py) {
+          function serialize(el) {
+            if (!el || !el.nodeName) return null;
+            var flat = [];
+            if (el.attributes) {
+              for (var i = 0; i < el.attributes.length; i += 1) {
+                flat.push(el.attributes[i].name, el.attributes[i].value);
+              }
+            }
+            return { nodeName: String(el.nodeName), attributes: flat };
+          }
+          var out = [];
+          var el = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(px, py) : null;
+          var depth = 0;
+          while (el && depth < 16) {
+            depth += 1;
+            var s = serialize(el);
+            if (s) out.push(s);
+            var lbl = typeof el.closest === 'function' ? el.closest('label') : null;
+            if (lbl && lbl.control) {
+              var cs = serialize(lbl.control);
+              if (cs) out.push(cs);
+            }
+            if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+              var inner = el.shadowRoot.elementFromPoint(px, py);
+              if (inner && inner !== el) {
+                el = inner;
+                continue;
+              }
+            }
+            break;
+          }
+          return out;
+        })(${JSON.stringify(x)}, ${JSON.stringify(y)})`,
+      );
+      if (Array.isArray(hitNodes)) {
+        for (const node of hitNodes) {
+          if (isPasswordOrOtpNode(node)) {
+            throw new BrowserBridgeError({
+              code: 'BLOCKED',
+              message: 'password/OTP fields cannot be interacted with by agent bridge',
+              details: { reason: 'password_field', point: { x: roundedX, y: roundedY } },
+            });
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof BrowserBridgeError) throw error;
+      this.log(`[browser.cdp] coordinate hit-test check skipped: ${messageOf(error)}`);
+    }
+  }
+
+  private async assertFocusedElementNotPasswordOrOtp(key: string): Promise<void> {
+    const inspectActiveExpr = `(function() {
+      var el = document.activeElement;
+      var depth = 0;
+      while (el && depth < 16) {
+        depth += 1;
+        if (el.shadowRoot && el.shadowRoot.activeElement) {
+          el = el.shadowRoot.activeElement;
+          continue;
+        }
+        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+          try {
+            if (el.contentDocument && el.contentDocument.activeElement) {
+              el = el.contentDocument.activeElement;
+              continue;
+            }
+          } catch (_e) {}
+        }
+        break;
+      }
+      if (!el || !el.nodeName) return null;
+      var flat = [];
+      if (el.attributes) {
+        for (var i = 0; i < el.attributes.length; i += 1) {
+          flat.push(el.attributes[i].name, el.attributes[i].value);
+        }
+      }
+      return { nodeName: String(el.nodeName), attributes: flat };
+    })()`;
+
+    const sessionsToCheck: Array<string | undefined> = [undefined, ...this.childSessions.keys()];
+    for (const sessionId of sessionsToCheck) {
+      try {
+        const focused = await this.evaluateInternal<{ nodeName?: string; attributes?: string[] } | null>(
+          inspectActiveExpr,
+          sessionId,
+        );
+        if (isPasswordOrOtpNode(focused)) {
+          throw new BrowserBridgeError({
+            code: 'BLOCKED',
+            message: 'password/OTP fields cannot receive key presses from agent bridge',
+            details: { reason: 'password_field', key },
+          });
+        }
+      } catch (error) {
+        if (error instanceof BrowserBridgeError) throw error;
+        this.log(`[browser.cdp] activeElement password/OTP check skipped: ${messageOf(error)}`);
+      }
+    }
+  }
+
   async click(target: BrowserClickOptions): Promise<unknown> {
     await this.ensureAttached();
     let x: number;
@@ -1775,6 +1911,8 @@ export class BrowserCdpSession {
     } else if (typeof target.x === 'number' && Number.isFinite(target.x) && typeof target.y === 'number' && Number.isFinite(target.y)) {
       x = target.x;
       y = target.y;
+      // Security invariant: inspect DOM node at (x, y) BEFORE dispatching mouse events to prevent password/OTP bypass.
+      await this.assertCoordinateNotPasswordOrOtp(x, y);
     } else {
       throw new BrowserBridgeError({
         code: 'INVALID_ARGS',
@@ -1977,6 +2115,8 @@ export class BrowserCdpSession {
 
   async pressKey(options: BrowserPressKeyOptions): Promise<unknown> {
     await this.ensureAttached();
+    // Security invariant: NEVER dispatch key events while a password/OTP input has focus.
+    await this.assertFocusedElementNotPasswordOrOtp(options.key);
     const spec = resolveCdpKeySpec(options.key, options.modifiers);
     const downParams: Record<string, unknown> = {
       type: spec.text !== undefined ? 'keyDown' : 'rawKeyDown',

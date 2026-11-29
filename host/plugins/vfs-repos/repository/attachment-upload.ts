@@ -505,9 +505,17 @@ export class AttachmentUploadPipeline {
             deleted_at: existingByHash.deletedAt ?? null,
           };
         } else {
+          if (blobHash !== null) {
+            try { this.host.blobs.decrementRef(conn, blobHash); }
+            catch (decError) { logWarn(`[VFS::AttachmentRepo] Failed to rollback blob ref ${blobHash} after upload error:`, decError); }
+          }
           throw error;
         }
       } else {
+        if (blobHash !== null) {
+          try { this.host.blobs.decrementRef(conn, blobHash); }
+          catch (decError) { logWarn(`[VFS::AttachmentRepo] Failed to rollback blob ref ${blobHash} after upload error:`, decError); }
+        }
         throw error;
       }
     }
@@ -578,6 +586,13 @@ export class AttachmentUploadPipeline {
     }
 
     // Conflict path: another concurrent writer or prior file record already owns this hash.
+    // Release the extra blob ref incremented by storeExternal before returning the winning row.
+    if (blobHash !== null) {
+      try { this.host.blobs.decrementRef(conn, blobHash); }
+      catch (decError) {
+        logWarn(`[VFS::AttachmentRepo] Failed to release duplicate blob ref ${blobHash} on conflict:`, decError);
+      }
+    }
     // Restore if soft-deleted, then return the winning row without throwing notFound.
     if (upsertRow !== undefined && upsertRow.deleted_at !== null) {
       logInfo(`[VFS::AttachmentRepo] Restoring deleted attachment on conflict: ${upsertedId} (new name: ${params.name})`);

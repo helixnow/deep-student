@@ -16,6 +16,7 @@ import {
   getByKey,
   getProfileById,
   listAll,
+  listByModality,
   modelFingerprint,
   optimizeTableNames,
   profileIsReferenced,
@@ -39,6 +40,7 @@ import {
   MIN_ROWS_FOR_ANN_INDEX,
   OPTIMIZE_MIN_INTERVAL_SECS,
   VFS_MUTATION_LOCK,
+  VfsStoreError,
   type LanceSearchRequest,
   type LanceTable,
   type LanceTableDiagnostic,
@@ -96,6 +98,29 @@ const SEARCH_RESULT_COLUMNS = [
   'generation',
 ] as const;
 
+export const VFS_EMBEDDING_MODEL_MISMATCH_CODE = 'VFS_EMBEDDING_MODEL_MISMATCH';
+
+function modelFingerprintMismatchError(
+  modality: string,
+  dim: number,
+  modelConfigId: string,
+  effectiveModelName: string,
+  currentFingerprint: string | null,
+): VfsStoreError {
+  return new VfsStoreError(
+    VFS_EMBEDDING_MODEL_MISMATCH_CODE,
+    `INVALID_STATE: Embedding model mismatch for ${modelConfigId}/${effectiveModelName} on ${modality}:${dim} (existing profile ${JSON.stringify(currentFingerprint)}). 当前嵌入模型与已有索引不匹配，请在设置中重建索引或切回原模型 / Current embedding model does not match the existing index; please rebuild/reindex in Settings or switch back to the original model.`,
+  );
+}
+
+export function isModelFingerprintMismatchError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ('code' in error && error.code === VFS_EMBEDDING_MODEL_MISMATCH_CODE) return true;
+  const msg = error.message;
+  return msg.includes('Embedding model mismatch')
+    || (msg.includes('Embedding result for ') && msg.includes(' is stale; writable '));
+}
+
 export class VfsLanceStore {
   private readonly db: SqlExecutor;
   private readonly tables: LanceTables;
@@ -130,6 +155,56 @@ export class VfsLanceStore {
     );
   }
 
+  /**
+   * Read-only pre-flight check invoked before calling paid embedding APIs.
+   * Rejects immediately with a non-retryable `VFS_EMBEDDING_MODEL_MISMATCH`
+   * error when populated index profiles for `modality` belong to a different
+   * embedding model fingerprint.
+   */
+  checkModelProfileCompatibility(
+    modality: string,
+    modelConfigId: string,
+    modelName: string | null | undefined,
+    expectedFingerprint: string,
+    dim?: number | null,
+  ): void {
+    const effectiveModelName = modelName ?? modelConfigId;
+    const expectedLegacyFingerprint = `legacy:model-config:${modelConfigId}`;
+    const isCompatibleRow = (row: VfsEmbeddingDim): boolean => {
+      if (row.record_count <= 0) return true;
+      const sameProfile = row.model_fingerprint === expectedFingerprint;
+      const legacyProfileForConfig = row.model_fingerprint === expectedLegacyFingerprint
+        && row.model_config_id === modelConfigId;
+      return sameProfile || legacyProfileForConfig;
+    };
+
+    if (dim !== undefined && dim !== null) {
+      const current = getByKey(this.db, dim, modality);
+      if (current !== undefined && !isCompatibleRow(current)) {
+        throw modelFingerprintMismatchError(
+          modality,
+          dim,
+          modelConfigId,
+          effectiveModelName,
+          current.model_fingerprint,
+        );
+      }
+      return;
+    }
+
+    const populated = listByModality(this.db, modality).filter((row) => row.record_count > 0);
+    if (populated.length === 0) return;
+    if (populated.some(isCompatibleRow)) return;
+    const conflict = populated[0]!;
+    throw modelFingerprintMismatchError(
+      modality,
+      conflict.dimension,
+      modelConfigId,
+      effectiveModelName,
+      conflict.model_fingerprint,
+    );
+  }
+
   ensureModelProfileWithFingerprint(
     modality: string,
     dim: number,
@@ -137,19 +212,7 @@ export class VfsLanceStore {
     modelName: string | null | undefined,
     expectedFingerprint: string,
   ): VfsIndexProfile {
-    const effectiveModelName = modelName ?? modelConfigId;
-    const current = getByKey(this.db, dim, modality);
-    if (current !== undefined) {
-      const sameProfile = current.model_fingerprint === expectedFingerprint;
-      const expectedLegacyFingerprint = `legacy:model-config:${modelConfigId}`;
-      const legacyProfileForConfig = current.model_fingerprint === expectedLegacyFingerprint
-        && current.model_config_id === modelConfigId;
-      if (current.record_count > 0 && !sameProfile && !legacyProfileForConfig) {
-        throw invalidState(
-          `Embedding result for ${modelConfigId}/${effectiveModelName} is stale; writable ${modality}:${dim} profile is ${JSON.stringify(current.model_fingerprint)}`,
-        );
-      }
-    }
+    this.checkModelProfileCompatibility(modality, modelConfigId, modelName, expectedFingerprint, dim);
     const registered = registerWithModelFingerprint(this.db, {
       dimension: dim,
       modality,

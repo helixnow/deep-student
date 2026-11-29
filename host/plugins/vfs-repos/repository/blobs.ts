@@ -4,7 +4,7 @@ import { createHasherSync, sha256HexSync } from '../../../platform/crypto/sync.t
 import { hostPath as path, basename, dirname, join, win32 } from '../../../platform/util/path.ts';
 import { nanoid } from 'nanoid';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { vfsReposLocalRuntime, type LocalWriteHandle } from '../src/local-runtime.ts';
+import { vfsReposLocalRuntime, type LocalReadHandle, type LocalWriteHandle } from '../src/local-runtime.ts';
 import {
   VfsRepositoryError,
   type BlobRepository,
@@ -177,9 +177,93 @@ function safeBlobPath(
   return resolved;
 }
 
-function computeFileHash(path: string): string {
-  try { return computeBlobHash(localRuntime().readFile(path)); }
-  catch (error) { throw ioError(`Failed to hash ${path}`, error); }
+const STREAM_CHUNK_BYTES = 256 * 1024;
+const inFlightBlobHashes = new Map<string, number>();
+
+function enterBlobHashGuard(hash: string): () => void {
+  inFlightBlobHashes.set(hash, (inFlightBlobHashes.get(hash) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (inFlightBlobHashes.get(hash) ?? 1) - 1;
+    if (next <= 0) inFlightBlobHashes.delete(hash);
+    else inFlightBlobHashes.set(hash, next);
+  };
+}
+
+function isBlobHashInFlight(hash: string): boolean {
+  return (inFlightBlobHashes.get(hash) ?? 0) > 0;
+}
+
+function withImmediateWriteLock<T>(conn: SqlExecutor, name: string, run: () => T): T {
+  const outermost = conn.inTransaction === false;
+  if (outermost) {
+    conn.exec('BEGIN IMMEDIATE');
+    try {
+      const result = run();
+      conn.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { conn.exec('ROLLBACK'); }
+      catch (rollbackError) { logWarn('[VFS::BlobRepo] Immediate transaction rollback failed:', rollbackError); }
+      throw error;
+    }
+  }
+  return withSavepoint(conn, name, () => {
+    // Already inside an enclosing transaction: acquire the SQLite write lock before reading.
+    conn.run('UPDATE blobs SET ref_count = ref_count WHERE 0');
+    return run();
+  });
+}
+
+function computeFileHash(filePath: string): string {
+  let handle: LocalReadHandle;
+  try { handle = localRuntime().openRead(filePath); }
+  catch (error) { throw ioError(`Failed to hash ${filePath}`, error); }
+  try {
+    const hasher = createHasherSync('SHA-256');
+    const buffer = new Uint8Array(STREAM_CHUNK_BYTES);
+    for (;;) {
+      const bytesRead = handle.read(buffer);
+      if (bytesRead <= 0) break;
+      hasher.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+    return hasher.digestHex();
+  } catch (error) {
+    throw ioError(`Failed to hash ${filePath}`, error);
+  } finally {
+    try { handle.close(); }
+    catch (closeError) { logWarn('[VFS::BlobRepo] Failed to close file handle after hashing:', closeError); }
+  }
+}
+
+function readFileChunked(filePath: string, expectedSize: number): Uint8Array {
+  let handle: LocalReadHandle;
+  try { handle = localRuntime().openRead(filePath); }
+  catch (error) { throw ioError(`Failed to read staged blob ${filePath}`, error); }
+  try {
+    const actualSize = handle.size();
+    if (actualSize !== expectedSize) throw invalidState('staged attachment size changed');
+    const out = new Uint8Array(actualSize);
+    const buffer = new Uint8Array(STREAM_CHUNK_BYTES);
+    let offset = 0;
+    for (;;) {
+      const bytesRead = handle.read(buffer);
+      if (bytesRead <= 0) break;
+      if (offset + bytesRead > actualSize) throw invalidState('staged attachment size changed');
+      out.set(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead), offset);
+      offset += bytesRead;
+    }
+    if (offset !== actualSize) throw invalidState('staged attachment size changed');
+    return out;
+  } catch (error) {
+    if (error instanceof VfsRepositoryError) throw error;
+    throw ioError(`Failed to read staged blob ${filePath}`, error);
+  } finally {
+    try { handle.close(); }
+    catch (closeError) { logWarn('[VFS::BlobRepo] Failed to close staged blob handle:', closeError); }
+  }
 }
 
 function quarantinePath(path: string, operationId: string): string {
@@ -192,7 +276,12 @@ export class BlobRepo implements BlobRepository {
     if (!runtime.writeDurableFile) return undefined;
     const hash = computeBlobHash(data);
     if (expectedHash !== undefined && hash !== expectedHash) throw invalidState('uploaded bytes do not match the existing blob');
-    return this.persistBytes(conn, blobsDir, data, hash, extension ?? null, runtime.writeDurableFile);
+    const releaseGuard = enterBlobHashGuard(hash);
+    try {
+      return await this.persistBytes(conn, blobsDir, data, hash, extension ?? null, runtime.writeDurableFile);
+    } finally {
+      releaseGuard();
+    }
   }
 
   storeBlob(conn: SqlExecutor, blobsDir: string, data: Uint8Array, mimeType?: string | null, extension?: string | null, persistedPath?: string): VfsBlob {
@@ -206,18 +295,26 @@ export class BlobRepo implements BlobRepository {
       catch (error) { throw ioError('Failed to create blob staging dir', error); }
       const staged = new StagedBlobValue(join(stagingDir, `${nanoid(16)}.tmp`));
       const hash = createHasherSync('SHA-256');
+      let handle: LocalWriteHandle | null = null;
       try {
+        handle = localRuntime().openWrite(staged.path!);
         for (const chunk of chunks) {
           staged.size += chunk.length;
           if (staged.size > maxBytes) {
             throw invalidArgument('content', `File too large: max ${Math.trunc(maxBytes / (1024 * 1024))}MB`);
           }
           hash.update(chunk);
-          localRuntime().appendFile(staged.path!, chunk);
+          if (chunk.length > 0) handle.write(chunk);
         }
+        handle.close();
+        handle = null;
         staged.hash = hash.digestHex();
         return staged;
       } catch (error) {
+        if (handle !== null) {
+          try { handle.close(); }
+          catch (closeError) { logWarn('[VFS::BlobRepo] Failed to close staged blob write handle:', closeError); }
+        }
         staged.dispose();
         if (error instanceof VfsRepositoryError) throw error;
         throw ioError('Failed to write staged blob', error);
@@ -235,9 +332,21 @@ export class BlobRepo implements BlobRepository {
   async persistStagedBlob(conn: SqlExecutor, blobsDir: string, staged: StagedBlob, extension?: string | null): Promise<string | undefined> {
     const runtime = localRuntime();
     if (!runtime.writeDurableFile) return undefined;
-    const data = staged.path === null && staged.size === 0 ? new Uint8Array() : runtime.readFile(staged.path!);
-    if (data.byteLength !== staged.size) throw invalidState('staged attachment size changed');
-    return this.persistBytes(conn, blobsDir, data, staged.hash, extension ?? null, runtime.writeDurableFile);
+    const releaseGuard = enterBlobHashGuard(staged.hash);
+    try {
+      let data: Uint8Array;
+      if (staged.path === null && staged.size === 0) {
+        data = new Uint8Array();
+      } else if (staged.path === null) {
+        throw invalidState('staged attachment path missing');
+      } else {
+        data = readFileChunked(staged.path, staged.size);
+      }
+      if (data.byteLength !== staged.size) throw invalidState('staged attachment size changed');
+      return await this.persistBytes(conn, blobsDir, data, staged.hash, extension ?? null, runtime.writeDurableFile);
+    } finally {
+      releaseGuard();
+    }
   }
 
   private async persistBytes(conn: SqlExecutor, blobsDir: string, data: Uint8Array, hash: string, extension: string | null,
@@ -268,6 +377,15 @@ export class BlobRepo implements BlobRepository {
 
   private storeSource(conn: SqlExecutor, blobsDir: string, source: BlobSource, mimeType: string | null, extension: string | null, persistedPath?: string): VfsBlob {
     const hash = source.kind === 'bytes' ? computeBlobHash(source.data) : source.staged.hash;
+    const releaseGuard = enterBlobHashGuard(hash);
+    try {
+      return this.storeSourceGuarded(conn, blobsDir, source, hash, mimeType, extension, persistedPath);
+    } finally {
+      releaseGuard();
+    }
+  }
+
+  private storeSourceGuarded(conn: SqlExecutor, blobsDir: string, source: BlobSource, hash: string, mimeType: string | null, extension: string | null, persistedPath?: string): VfsBlob {
     const dataLength = source.kind === 'bytes' ? source.data.length : source.staged.size;
 
     // Reserve the write lock before the first read in a deferred savepoint.
@@ -430,21 +548,31 @@ export class BlobRepo implements BlobRepository {
     });
   }
 
-  private recoverPreparedBlobDeletionsInternal(conn: SqlExecutor, blobsDir: string): number {
+  private recoverPreparedBlobDeletionsInternal(conn: SqlExecutor, blobsDir: string, bestEffort = false): number {
     const rows = conn.all(`SELECT operation_id, entity_key, local_path, expected_hash, size
       FROM __file_deletion_journal
       WHERE target_kind = 'blob' AND state = 'prepared'
       ORDER BY prepared_at, operation_id`);
     let recovered = 0;
     for (const row of rows) {
-      this.finishBlobDeletion(conn, blobsDir, {
+      const intent: BlobDeletionIntent = {
         operationId: String(row.operation_id),
         hash: String(row.entity_key),
         relativePath: String(row.local_path),
         expectedHash: row.expected_hash === null ? null : String(row.expected_hash),
         size: row.size === null ? null : Number(row.size),
-      });
-      recovered++;
+      };
+      if (!bestEffort) {
+        this.finishBlobDeletion(conn, blobsDir, intent);
+        recovered++;
+        continue;
+      }
+      try {
+        this.finishBlobDeletion(conn, blobsDir, intent);
+        recovered++;
+      } catch (error) {
+        logWarn(`[VFS::BlobRepo] Failed to recover prepared blob deletion ${intent.hash} (continuing sweep):`, error);
+      }
     }
     return recovered;
   }
@@ -539,37 +667,58 @@ export class BlobRepo implements BlobRepository {
   removeUnregisteredBlobFile(conn: SqlExecutor, blobsDir: string, hash: string): boolean {
     return databaseResult(() => {
       if (hash.length < 2) return false;
-      if (this.blobExists(conn, hash)) return false;
-      const prefixDir = join(blobsDir, hash.slice(0, 2));
-      let entries: string[];
-      try { entries = localRuntime().readdir(prefixDir); }
-      catch (error) {
-        if (errorCode(error) === 'ENOENT') return false;
-        throw ioError(`Failed to enumerate orphan blob directory ${prefixDir}`, error);
-      }
-      let removed = false;
-      for (const name of entries) {
-        if (!name.startsWith(hash) || name.endsWith('.tmp')) continue;
-        if (this.blobExists(conn, hash)) return removed;
-        try { localRuntime().remove(join(prefixDir, name)); }
-        catch (error) { throw ioError(`Failed to remove unregistered orphan blob file ${name}`, error); }
-        removed = true;
-      }
-      return removed;
+      if (isBlobHashInFlight(hash)) return false;
+      return withImmediateWriteLock(conn, 'remove_unregistered_blob', () => {
+        if (isBlobHashInFlight(hash) || this.blobExists(conn, hash)) return false;
+        const hasPendingDeletion = Number(conn.pluck<number>(
+          `SELECT EXISTS(
+             SELECT 1 FROM __file_deletion_journal
+             WHERE target_kind = 'blob' AND entity_key = ?1 AND state = 'prepared'
+           )`,
+          [hash],
+        ) ?? 0) !== 0;
+        if (hasPendingDeletion) return false;
+
+        const prefixDir = join(blobsDir, hash.slice(0, 2));
+        let entries: string[];
+        try { entries = localRuntime().readdir(prefixDir); }
+        catch (error) {
+          if (errorCode(error) === 'ENOENT') return false;
+          throw ioError(`Failed to enumerate orphan blob directory ${prefixDir}`, error);
+        }
+        let removed = false;
+        for (const name of entries) {
+          if (!name.startsWith(hash) || name.endsWith('.tmp') || name.includes('.deleting-')) continue;
+          if (isBlobHashInFlight(hash) || this.blobExists(conn, hash)) return removed;
+          try { localRuntime().remove(join(prefixDir, name)); }
+          catch (error) {
+            if (errorCode(error) === 'ENOENT') continue;
+            throw ioError(`Failed to remove unregistered orphan blob file ${name}`, error);
+          }
+          removed = true;
+        }
+        return removed;
+      });
     });
   }
 
   cleanupUnreferenced(conn: SqlExecutor, blobsDir: string): number {
     return databaseResult(() => {
       ensureDeletionBoundary(conn);
-      this.recoverPreparedBlobDeletionsInternal(conn, blobsDir);
+      this.recoverPreparedBlobDeletionsInternal(conn, blobsDir, true);
       const hashes = conn.all<{ hash: string }>('SELECT hash FROM blobs WHERE ref_count = 0').map(row => row.hash);
       let cleaned = 0;
+      let failed = 0;
       for (const hash of hashes) {
-        if (this.cleanupBlobAfterRecovery(conn, blobsDir, hash)) cleaned++;
+        try {
+          if (this.cleanupBlobAfterRecovery(conn, blobsDir, hash)) cleaned++;
+        } catch (error) {
+          failed++;
+          logWarn(`[VFS::BlobRepo] Failed to clean up unreferenced blob ${hash} (continuing sweep):`, error);
+        }
       }
       this.sweepStaleTempFiles(blobsDir);
-      logInfo(`[VFS::BlobRepo] Cleaned up ${cleaned} unreferenced blobs`);
+      logInfo(`[VFS::BlobRepo] Cleaned up ${cleaned} unreferenced blobs${failed > 0 ? ` (${failed} failed, skipped)` : ''}`);
       return cleaned;
     });
   }

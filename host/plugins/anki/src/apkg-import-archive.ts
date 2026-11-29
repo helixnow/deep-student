@@ -14,15 +14,7 @@ import {
   APKG_ERROR_COLPKG,
   APKG_ERROR_INVALID_ARCHIVE,
   APKG_ERROR_LIMIT_EXCEEDED,
-  APKG_ERROR_NOT_FOUND,
-  ANKI_SCHED_METADATA_KEYS,
-  ANKI_DUE_TIMESTAMP_THRESHOLD,
-  MAX_APKG_ARCHIVE_BYTES,
-  MAX_COLLECTION_BYTES,
-  MAX_ENTRY_BYTES,
   MAX_MEDIA_MANIFEST_BYTES,
-  MAX_TOTAL_UNCOMPRESSED_BYTES,
-  MAX_ZIP_ENTRIES,
   MEDIA_SKIP_REASON_ENTRY_MISSING,
   MEDIA_SKIP_REASON_ENTRY_OVERSIZED,
   MEDIA_SKIP_REASON_FILENAME_CONFLICT,
@@ -33,14 +25,14 @@ import {
   MEDIA_SKIP_REASON_ORPHAN_ENTRY,
   MEDIA_SKIP_REASON_UNSAFE_FILENAME,
   SQLITE_HEADER,
-  ZSTD_MAGIC,
-  appErrorWithCode,
   byteLen,
   eqIgnoreAsciiCase,
   rustExtension,
   compareUtf8,
+  errorCodeOf,
   errorMessage,
   fileError,
+  isAppErrorValue,
   limitError,
   validationError,
   type ApkgImportRuntime,
@@ -53,11 +45,42 @@ import { MediaSkipTracker, sanitizeMediaFilename } from './apkg-import-media.ts'
 import { parseCollectionDatabase } from './apkg-import-collection.ts';
 import {
   isZstdFrame,
-  parseModernMediaManifest,
+  parseModernMediaManifestDetailed,
   zstdDecompressUpTo,
   zstdDecompressUpToWith,
+  type ModernMediaEntry,
 } from './apkg-import-zstd.ts';
 import type { NativeCompression } from '../../../platform/native/api.ts';
+
+// ============================================================================
+// 真实累计解压字节预算（防御 zstd 多条目解压炸弹）
+// ============================================================================
+
+class UncompressedBudget {
+  private used = 0;
+  readonly maxTotal: number;
+
+  constructor(maxTotal: number) {
+    this.maxTotal = maxTotal;
+  }
+
+  get remaining(): number {
+    return Math.max(0, this.maxTotal - this.used);
+  }
+
+  overflowError(): AppErrorValue {
+    return limitError(
+      `APKG uncompressed content exceeds the ${this.maxTotal} byte limit`,
+    );
+  }
+
+  consume(bytes: number): void {
+    this.used += bytes;
+    if (!Number.isSafeInteger(this.used) || this.used > this.maxTotal) {
+      throw this.overflowError();
+    }
+  }
+}
 
 // ============================================================================
 // 集合库字节：SQLite 校验 / zstd 解压
@@ -104,6 +127,98 @@ export function decodeCollection(
       'Decompressed APKG collection is not a SQLite database',
     );
   }
+  return decoded;
+}
+
+function decodeCollectionWithBudget(
+  bytes: Uint8Array,
+  collectionLimit: number,
+  budget: UncompressedBudget,
+  predecoded?: Uint8Array,
+): Uint8Array {
+  if (predecoded !== undefined) {
+    budget.consume(predecoded.length);
+    return decodeCollection(bytes, collectionLimit, predecoded);
+  }
+  if (equalBytes(bytes.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
+    budget.consume(bytes.length);
+    return bytes;
+  }
+  if (!isZstdFrame(bytes)) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      'APKG collection is neither SQLite nor supported zstd-compressed SQLite',
+    );
+  }
+  const remaining = budget.remaining;
+  const budgetTighter = remaining < collectionLimit;
+  const decodeLimit = budgetTighter ? remaining : collectionLimit;
+  let decompressed: { overflow: boolean; data: Uint8Array };
+  try {
+    decompressed = zstdDecompressUpTo(bytes, decodeLimit);
+  } catch (error) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      `Failed to decompress APKG collection: ${errorMessage(error)}`,
+    );
+  }
+  if (decompressed.overflow || decompressed.data.length > decodeLimit) {
+    throw budgetTighter
+      ? budget.overflowError()
+      : limitError(`Decompressed APKG collection exceeds the ${collectionLimit} byte limit`);
+  }
+  const decoded = decompressed.data;
+  if (!equalBytes(decoded.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      'Decompressed APKG collection is not a SQLite database',
+    );
+  }
+  budget.consume(decoded.length);
+  return decoded;
+}
+
+async function decodeCollectionWithBudgetAsync(
+  bytes: Uint8Array,
+  collectionLimit: number,
+  budget: UncompressedBudget,
+  compression: NativeCompression,
+): Promise<Uint8Array> {
+  if (equalBytes(bytes.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
+    budget.consume(bytes.length);
+    return bytes;
+  }
+  if (!isZstdFrame(bytes)) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      'APKG collection is neither SQLite nor supported zstd-compressed SQLite',
+    );
+  }
+  const remaining = budget.remaining;
+  const budgetTighter = remaining < collectionLimit;
+  const decodeLimit = budgetTighter ? remaining : collectionLimit;
+  let decompressed: { overflow: boolean; data: Uint8Array };
+  try {
+    decompressed = await zstdDecompressUpToWith(compression, bytes, decodeLimit);
+  } catch (error) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      `Failed to decompress APKG collection: ${errorMessage(error)}`,
+    );
+  }
+  if (decompressed.overflow || decompressed.data.length > decodeLimit) {
+    throw budgetTighter
+      ? budget.overflowError()
+      : limitError(`Decompressed APKG collection exceeds the ${collectionLimit} byte limit`);
+  }
+  const decoded = decompressed.data;
+  if (!equalBytes(decoded.subarray(0, SQLITE_HEADER.length), SQLITE_HEADER)) {
+    throw validationError(
+      APKG_ERROR_COLLECTION_INVALID,
+      'Decompressed APKG collection is not a SQLite database',
+    );
+  }
+  budget.consume(decoded.length);
   return decoded;
 }
 
@@ -173,69 +288,279 @@ function readZipEntryBounded(
   }
 }
 
-/** 把单个媒体条目按包版本解出，最多读取 `maxBytes + 1` 字节。 */
-function copyMediaEntry(
+type DecodeMediaOutcome =
+  | { kind: 'ok'; bytes: Uint8Array }
+  | { kind: 'oversized' }
+  | { kind: 'budget_exceeded' };
+
+/** 把单个媒体条目按包版本与实时累计预算解出，避免解压炸弹耗尽内存。 */
+function decodeMediaEntryBounded(
   entryBytes: Uint8Array,
-  maxBytes: number,
+  maxEntryBytes: number,
+  budget: UncompressedBudget,
   modernPackage: boolean,
   predecoded?: Uint8Array,
-): { written: number; bytes: Uint8Array | null } {
+): DecodeMediaOutcome {
   if (modernPackage && predecoded !== undefined) {
-    return predecoded.length > maxBytes
-      ? { written: predecoded.length, bytes: null }
-      : { written: predecoded.length, bytes: predecoded };
+    if (predecoded.length > maxEntryBytes) return { kind: 'oversized' };
+    if (predecoded.length > budget.remaining) return { kind: 'budget_exceeded' };
+    return { kind: 'ok', bytes: predecoded };
   }
-  if (!modernPackage) {
-    const limited = entryBytes.subarray(0, maxBytes + 1);
-    return limited.length > maxBytes
-      ? { written: limited.length, bytes: null }
-      : { written: limited.length, bytes: limited };
+  if (!modernPackage || !isZstdFrame(entryBytes)) {
+    if (entryBytes.length > maxEntryBytes) return { kind: 'oversized' };
+    if (entryBytes.length > budget.remaining) return { kind: 'budget_exceeded' };
+    return { kind: 'ok', bytes: entryBytes };
   }
-  // 现代 APKG 的媒体条目通常是 zstd 帧：探测 magic 后解压；非 zstd 数据原样拷贝。
-  const header = entryBytes.subarray(0, 4);
-  if (header.length === 4 && equalBytes(header, ZSTD_MAGIC)) {
-    let result: { overflow: boolean; data: Uint8Array };
-    try {
-      result = zstdDecompressUpTo(entryBytes, maxBytes + 1);
-    } catch (error) {
-      throw new Error(errorMessage(error));
-    }
-    if (result.overflow || result.data.length > maxBytes) {
-      return { written: maxBytes + 1, bytes: null };
-    }
-    return { written: result.data.length, bytes: result.data };
+  const remaining = budget.remaining;
+  const budgetTighter = remaining < maxEntryBytes;
+  const decodeLimit = budgetTighter ? remaining : maxEntryBytes;
+  let result: { overflow: boolean; data: Uint8Array };
+  try {
+    result = zstdDecompressUpTo(entryBytes, decodeLimit);
+  } catch (error) {
+    throw new Error(errorMessage(error));
   }
-  const limited = entryBytes.subarray(0, maxBytes + 1);
-  return limited.length > maxBytes
-    ? { written: limited.length, bytes: null }
-    : { written: limited.length, bytes: limited };
+  if (result.overflow || result.data.length > decodeLimit) {
+    return budgetTighter ? { kind: 'budget_exceeded' } : { kind: 'oversized' };
+  }
+  return { kind: 'ok', bytes: result.data };
 }
 
-function mediaFilesHaveEqualContents(leftPath: string, rightPath: string): boolean {
-  const left = ankiLocalRuntime().readBytes(leftPath);
-  const right = ankiLocalRuntime().readBytes(rightPath);
-  return equalBytes(left, right);
+/** 异步按需单条目解压（F7 `nativeCompression`），受真实累计预算约束。 */
+async function decodeMediaEntryBoundedAsync(
+  entryBytes: Uint8Array,
+  maxEntryBytes: number,
+  budget: UncompressedBudget,
+  modernPackage: boolean,
+  compression: NativeCompression,
+): Promise<DecodeMediaOutcome> {
+  if (!modernPackage || !isZstdFrame(entryBytes)) {
+    if (entryBytes.length > maxEntryBytes) return { kind: 'oversized' };
+    if (entryBytes.length > budget.remaining) return { kind: 'budget_exceeded' };
+    return { kind: 'ok', bytes: entryBytes };
+  }
+  const remaining = budget.remaining;
+  const budgetTighter = remaining < maxEntryBytes;
+  const decodeLimit = budgetTighter ? remaining : maxEntryBytes;
+  let result: { overflow: boolean; data: Uint8Array };
+  try {
+    result = await zstdDecompressUpToWith(compression, entryBytes, decodeLimit);
+  } catch (error) {
+    throw new Error(errorMessage(error));
+  }
+  if (result.overflow || result.data.length > decodeLimit) {
+    return budgetTighter ? { kind: 'budget_exceeded' } : { kind: 'oversized' };
+  }
+  return { kind: 'ok', bytes: result.data };
+}
+
+function rollbackCreatedMedia(createdPaths: ReadonlySet<string>): void {
+  const local = ankiLocalRuntime();
+  for (const writtenPath of createdPaths) {
+    try {
+      local.remove(writtenPath);
+    } catch {
+      // ignore rollback cleanup error
+    }
+  }
 }
 
 interface ExtractMediaResult {
   mediaPaths: Map<string, string>;
+  createdPaths: Set<string>;
   importedKeys: number;
+}
+
+interface CachedSha1Blob {
+  readonly targetPath: string;
+  readonly size: number;
+}
+
+interface PreparedMediaTarget {
+  readonly fileName: string;
+  readonly target: string;
+  readonly entryIndex: number;
+  readonly existingMetadata: { kind: string; size: number } | null;
+}
+
+function prepareMediaTarget(
+  archive: ZipArchiveReader,
+  key: string,
+  rawName: string,
+  mediaDir: string,
+  warnings: string[],
+  skipTracker: MediaSkipTracker,
+): PreparedMediaTarget | null {
+  const fileName = sanitizeMediaFilename(rawName);
+  if (fileName === null) {
+    warnings.push(`媒体清单文件名不安全，已跳过: ${rawName}`);
+    skipTracker.record(MEDIA_SKIP_REASON_UNSAFE_FILENAME, rawName);
+    return null;
+  }
+  const target = path.join(mediaDir, fileName);
+  // 纵深防御：安全化后的目标必须仍在媒体目录内（zip slip / 路径穿越兜底）。
+  if (path.normalize(path.dirname(target)) !== path.normalize(mediaDir)) {
+    warnings.push(`媒体目标路径越出媒体目录，已跳过: ${rawName}`);
+    skipTracker.record(MEDIA_SKIP_REASON_UNSAFE_FILENAME, rawName);
+    return null;
+  }
+
+  // 必须先确认包内条目存在，再考虑复用同名目标。
+  const entryIndex = archive.findLastIndexByName(key);
+  if (entryIndex === undefined) {
+    warnings.push(`媒体清单声明的条目在包内缺失，已跳过: ${key} (${fileName})`);
+    skipTracker.record(MEDIA_SKIP_REASON_ENTRY_MISSING, fileName);
+    return null;
+  }
+
+  let existingMetadata: { kind: string; size: number } | null = null;
+  try {
+    const stats = ankiLocalRuntime().lstat(target);
+    if (stats.kind !== 'file') {
+      warnings.push(`媒体目标已存在但不是普通文件，已跳过: ${fileName}`);
+      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+      return null;
+    }
+    existingMetadata = stats;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      warnings.push(`检查媒体目标失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+      return null;
+    }
+    existingMetadata = null;
+  }
+
+  return { fileName, target, entryIndex, existingMetadata };
+}
+
+function commitMediaBytes(
+  bytes: Uint8Array,
+  rawName: string,
+  prepared: PreparedMediaTarget,
+  entryMeta: ModernMediaEntry,
+  mediaPaths: Map<string, string>,
+  createdPaths: Set<string>,
+  writtenBySha1: Map<string, CachedSha1Blob>,
+  warnings: string[],
+  skipTracker: MediaSkipTracker,
+): boolean {
+  const { fileName, target, existingMetadata } = prepared;
+  if (existingMetadata !== null) {
+    try {
+      const existingBytes = ankiLocalRuntime().readBytes(target);
+      if (equalBytes(bytes, existingBytes)) {
+        mediaPaths.set(rawName, target);
+        if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
+        if (entryMeta.sha1Hex !== null && !writtenBySha1.has(entryMeta.sha1Hex)) {
+          writtenBySha1.set(entryMeta.sha1Hex, { targetPath: target, size: bytes.length });
+        }
+        return true;
+      }
+      warnings.push(`媒体目录已有同名但内容不同的文件，已跳过: ${fileName}`);
+      skipTracker.record(MEDIA_SKIP_REASON_FILENAME_CONFLICT, fileName);
+      return false;
+    } catch (error) {
+      warnings.push(`校验同名媒体内容失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+      return false;
+    }
+  }
+
+  try {
+    // create_new 语义（O_CREAT|O_EXCL）：拒绝符号链接、绝不截断既有路径。
+    ankiLocalRuntime().writeBytes(target, bytes, { exclusive: true });
+    createdPaths.add(target);
+  } catch (error) {
+    warnings.push(`创建媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+    skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+    return false;
+  }
+  mediaPaths.set(rawName, target);
+  if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
+  if (entryMeta.sha1Hex !== null && !writtenBySha1.has(entryMeta.sha1Hex)) {
+    writtenBySha1.set(entryMeta.sha1Hex, { targetPath: target, size: bytes.length });
+  }
+  return true;
+}
+
+function tryReuseSha1Blob(
+  cached: CachedSha1Blob,
+  rawName: string,
+  prepared: PreparedMediaTarget,
+  limits: ImportLimits,
+  budget: UncompressedBudget,
+  mediaPaths: Map<string, string>,
+  createdPaths: Set<string>,
+  warnings: string[],
+  skipTracker: MediaSkipTracker,
+): boolean {
+  const { fileName, target, existingMetadata } = prepared;
+  if (cached.size > limits.maxEntryBytes) {
+    warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${fileName}`);
+    skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, fileName);
+    return false;
+  }
+  if (existingMetadata !== null) {
+    try {
+      const same = target === cached.targetPath
+        || equalBytes(ankiLocalRuntime().readBytes(cached.targetPath), ankiLocalRuntime().readBytes(target));
+      if (same) {
+        mediaPaths.set(rawName, target);
+        if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
+        return true;
+      }
+      warnings.push(`媒体目录已有同名但内容不同的文件，已跳过: ${fileName}`);
+      skipTracker.record(MEDIA_SKIP_REASON_FILENAME_CONFLICT, fileName);
+      return false;
+    } catch (error) {
+      warnings.push(`校验同名媒体内容失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+      return false;
+    }
+  }
+
+  budget.consume(cached.size);
+  try {
+    const cachedBytes = ankiLocalRuntime().readBytes(cached.targetPath);
+    ankiLocalRuntime().writeBytes(target, cachedBytes, { exclusive: true });
+    createdPaths.add(target);
+  } catch (error) {
+    warnings.push(`创建媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
+    skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+    return false;
+  }
+  mediaPaths.set(rawName, target);
+  if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
+  return true;
+}
+
+function sortManifestEntries(
+  manifestEntries: ReadonlyMap<string, ModernMediaEntry>,
+): Array<[string, ModernMediaEntry]> {
+  // 按清单键排序，保证告警/报告顺序稳定可测：先字节长度，再字典序（数字键即数值序）。
+  return [...manifestEntries.entries()].sort((left, right) => {
+    const leftKey = left[0];
+    const rightKey = right[0];
+    return byteLen(leftKey) - byteLen(rightKey) || compareUtf8(leftKey, rightKey);
+  });
 }
 
 function extractDeclaredMedia(
   archive: ZipArchiveReader,
-  manifestEntries: ReadonlyMap<string, string>,
+  manifestEntries: ReadonlyMap<string, ModernMediaEntry>,
   mediaDir: string,
   limits: ImportLimits,
+  budget: UncompressedBudget,
   warnings: string[],
   skipTracker: MediaSkipTracker,
   modernPackage: boolean,
-  logger: AnkiLogger,
   predecoded: ReadonlyMap<number, Uint8Array>,
 ): ExtractMediaResult {
   const mediaPaths = new Map<string, string>();
+  const createdPaths = new Set<string>();
   let importedKeys = 0;
-  if (manifestEntries.size === 0) return { mediaPaths, importedKeys };
+  if (manifestEntries.size === 0) return { mediaPaths, createdPaths, importedKeys };
 
   try {
     ankiLocalRuntime().mkdirp(mediaDir);
@@ -243,233 +568,200 @@ function extractDeclaredMedia(
     warnings.push(
       `创建媒体目录失败，本次导入跳过全部媒体 (${mediaDir}): ${ioErrorText(error)}`,
     );
-    const names = [...manifestEntries.values()].sort(compareUtf8);
+    const names = [...manifestEntries.values()].map((entry) => entry.name).sort(compareUtf8);
     for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_MEDIA_DIR_UNAVAILABLE, name);
-    return { mediaPaths, importedKeys };
+    return { mediaPaths, createdPaths, importedKeys };
   }
 
-  // 按清单键排序，保证告警/报告顺序稳定可测：先字节长度，再字典序（数字键即数值序）。
-  const sortedEntries = [...manifestEntries.entries()].sort((left, right) => {
-    const leftKey = left[0];
-    const rightKey = right[0];
-    return byteLen(leftKey) - byteLen(rightKey) || compareUtf8(leftKey, rightKey);
-  });
+  const writtenBySha1 = new Map<string, CachedSha1Blob>();
+  try {
+    for (const [key, entryMeta] of sortManifestEntries(manifestEntries)) {
+      const rawName = entryMeta.name;
+      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker);
+      if (prepared === null) continue;
 
-  for (const [key, rawName] of sortedEntries) {
-    const fileName = sanitizeMediaFilename(rawName);
-    if (fileName === null) {
-      warnings.push(`媒体清单文件名不安全，已跳过: ${rawName}`);
-      skipTracker.record(MEDIA_SKIP_REASON_UNSAFE_FILENAME, rawName);
-      continue;
-    }
-    const target = path.join(mediaDir, fileName);
-    // 纵深防御：安全化后的目标必须仍在媒体目录内（zip slip / 路径穿越兜底）。
-    if (path.normalize(path.dirname(target)) !== path.normalize(mediaDir)) {
-      warnings.push(`媒体目标路径越出媒体目录，已跳过: ${rawName}`);
-      skipTracker.record(MEDIA_SKIP_REASON_UNSAFE_FILENAME, rawName);
-      continue;
-    }
-
-    // 必须先确认包内条目存在，再考虑复用同名目标。
-    const entryIndex = archive.findLastIndexByName(key);
-    if (entryIndex === undefined) {
-      warnings.push(`媒体清单声明的条目在包内缺失，已跳过: ${key} (${fileName})`);
-      skipTracker.record(MEDIA_SKIP_REASON_ENTRY_MISSING, fileName);
-      continue;
-    }
-
-    let existingMetadata: { kind: string; size: number } | null = null;
-    try {
-      const stats = ankiLocalRuntime().lstat(target);
-      if (stats.kind !== 'file') {
-        warnings.push(`媒体目标已存在但不是普通文件，已跳过: ${fileName}`);
-        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-        continue;
+      if (modernPackage && entryMeta.sha1Hex !== null) {
+        const cached = writtenBySha1.get(entryMeta.sha1Hex);
+        if (cached !== undefined && (entryMeta.size === null || cached.size === entryMeta.size)) {
+          if (tryReuseSha1Blob(
+            cached, rawName, prepared, limits, budget, mediaPaths, createdPaths, warnings, skipTracker,
+          )) {
+            importedKeys += 1;
+          }
+          continue;
+        }
       }
-      existingMetadata = stats;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        warnings.push(`检查媒体目标失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-        continue;
-      }
-      existingMetadata = null;
-    }
 
-    let entryBytes: Uint8Array;
-    try {
-      entryBytes = archive.readEntry(entryIndex);
-    } catch (error) {
-      warnings.push(`解压媒体文件失败，已跳过 ${fileName}: ${errorMessage(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      continue;
-    }
-
-    if (existingMetadata !== null) {
-      // 先把包内（现代包为解压后的）内容落在内存里，再与既有目标逐字节比较。
-      // 只凭文件名复用会让卡片静默链接到旧内容。
-      let copied: { written: number; bytes: Uint8Array | null };
+      let entryBytes: Uint8Array;
       try {
-        copied = copyMediaEntry(
+        entryBytes = archive.readEntry(prepared.entryIndex);
+      } catch (error) {
+        warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
+        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
+        continue;
+      }
+
+      let outcome: DecodeMediaOutcome;
+      try {
+        outcome = decodeMediaEntryBounded(
           entryBytes,
           limits.maxEntryBytes,
+          budget,
           modernPackage,
-          modernPackage ? predecoded.get(entryIndex) : undefined,
+          modernPackage ? predecoded.get(prepared.entryIndex) : undefined,
         );
       } catch (error) {
-        warnings.push(`解压媒体文件失败，已跳过 ${fileName}: ${errorMessage(error)}`);
-        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
+        warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
+        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
         continue;
       }
-      if (copied.written > limits.maxEntryBytes || copied.bytes === null) {
-        warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${fileName}`);
-        skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, fileName);
-        continue;
-      }
-      const stagedPath = path.join(
-        path.dirname(mediaDir),
-        `.apkg-media-check-${globalThis.crypto.randomUUID()}.tmp`,
-      );
-      try {
-        ankiLocalRuntime().writeBytes(stagedPath, copied.bytes);
-        if (mediaFilesHaveEqualContents(stagedPath, target)) {
-          mediaPaths.set(rawName, target);
-          if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
-          importedKeys += 1;
-        } else {
-          warnings.push(`媒体目录已有同名但内容不同的文件，已跳过: ${fileName}`);
-          skipTracker.record(MEDIA_SKIP_REASON_FILENAME_CONFLICT, fileName);
-        }
-      } catch (error) {
-        warnings.push(`校验同名媒体内容失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      } finally {
-        try {
-          ankiLocalRuntime().remove(stagedPath);
-        } catch (error) {
-          logger.warn(`[apkg_import] 清理媒体校验临时文件失败: ${ioErrorText(error)}`);
-        }
-      }
-      continue;
-    }
 
-    let copied: { written: number; bytes: Uint8Array | null };
-    try {
-      copied = copyMediaEntry(entryBytes, limits.maxEntryBytes, modernPackage,
-        modernPackage ? predecoded.get(entryIndex) : undefined);
-    } catch (error) {
-      warnings.push(`解压媒体文件失败，已跳过 ${fileName}: ${errorMessage(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      continue;
+      if (outcome.kind === 'budget_exceeded') {
+        throw budget.overflowError();
+      }
+      if (outcome.kind === 'oversized') {
+        warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${prepared.fileName}`);
+        skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, prepared.fileName);
+        continue;
+      }
+      budget.consume(outcome.bytes.length);
+
+      if (commitMediaBytes(
+        outcome.bytes,
+        rawName,
+        prepared,
+        entryMeta,
+        mediaPaths,
+        createdPaths,
+        writtenBySha1,
+        warnings,
+        skipTracker,
+      )) {
+        importedKeys += 1;
+      }
     }
-    // 解压炸弹防护：实际解压量超过单条目上限时中止并不落盘。
-    if (copied.written > limits.maxEntryBytes || copied.bytes === null) {
-      warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${fileName}`);
-      skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, fileName);
-      continue;
-    }
-    try {
-      // create_new 语义（O_CREAT|O_EXCL）：拒绝符号链接、绝不截断既有路径。
-      ankiLocalRuntime().writeBytes(target, copied.bytes, { exclusive: true });
-    } catch (error) {
-      warnings.push(`创建媒体文件失败，已跳过 ${fileName}: ${ioErrorText(error)}`);
-      skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, fileName);
-      continue;
-    }
-    mediaPaths.set(rawName, target);
-    if (fileName !== rawName && !mediaPaths.has(fileName)) mediaPaths.set(fileName, target);
-    importedKeys += 1;
+  } catch (error) {
+    rollbackCreatedMedia(createdPaths);
+    throw error;
   }
-  return { mediaPaths, importedKeys };
+  return { mediaPaths, createdPaths, importedKeys };
 }
 
-/** `parse_archive`：扫描归档 → 集合库 → 媒体。 */
-/**
- * 异步路径：用 F7 `nativeCompression` 预解压所有可识别的 zstd 条目。
- *
- * 只缓存成功且未超限的结果；任何失败都留给同步路径按原有错误/告警文案处理，
- * 保证窗口上限、输出上限与媒体 skip 语义不变。
- */
-export async function predecodeArchiveZstdEntries(
-  archiveBytes: Uint8Array,
+async function extractDeclaredMediaAsync(
+  archive: ZipArchiveReader,
+  manifestEntries: ReadonlyMap<string, ModernMediaEntry>,
+  mediaDir: string,
   limits: ImportLimits,
+  budget: UncompressedBudget,
+  warnings: string[],
+  skipTracker: MediaSkipTracker,
+  modernPackage: boolean,
   compression: NativeCompression,
-  logger?: Pick<AnkiLogger, 'debug'>,
-): Promise<Map<number, Uint8Array>> {
-  const predecoded = new Map<number, Uint8Array>();
-  let archive: ZipArchiveReader;
+): Promise<ExtractMediaResult> {
+  const mediaPaths = new Map<string, string>();
+  const createdPaths = new Set<string>();
+  let importedKeys = 0;
+  if (manifestEntries.size === 0) return { mediaPaths, createdPaths, importedKeys };
+
   try {
-    archive = ZipArchiveReader.open(archiveBytes);
-  } catch {
-    return predecoded;
+    ankiLocalRuntime().mkdirp(mediaDir);
+  } catch (error) {
+    warnings.push(
+      `创建媒体目录失败，本次导入跳过全部媒体 (${mediaDir}): ${ioErrorText(error)}`,
+    );
+    const names = [...manifestEntries.values()].map((entry) => entry.name).sort(compareUtf8);
+    for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_MEDIA_DIR_UNAVAILABLE, name);
+    return { mediaPaths, createdPaths, importedKeys };
   }
-  for (let index = 0; index < archive.length; index += 1) {
-    let name: string;
-    try {
-      name = archive.entry(index).name;
-    } catch {
-      continue;
+
+  const writtenBySha1 = new Map<string, CachedSha1Blob>();
+  try {
+    for (const [key, entryMeta] of sortManifestEntries(manifestEntries)) {
+      const rawName = entryMeta.name;
+      const prepared = prepareMediaTarget(archive, key, rawName, mediaDir, warnings, skipTracker);
+      if (prepared === null) continue;
+
+      if (modernPackage && entryMeta.sha1Hex !== null) {
+        const cached = writtenBySha1.get(entryMeta.sha1Hex);
+        if (cached !== undefined && (entryMeta.size === null || cached.size === entryMeta.size)) {
+          if (tryReuseSha1Blob(
+            cached, rawName, prepared, limits, budget, mediaPaths, createdPaths, warnings, skipTracker,
+          )) {
+            importedKeys += 1;
+          }
+          continue;
+        }
+      }
+
+      let entryBytes: Uint8Array;
+      try {
+        entryBytes = archive.readEntry(prepared.entryIndex);
+      } catch (error) {
+        warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
+        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
+        continue;
+      }
+
+      let outcome: DecodeMediaOutcome;
+      try {
+        outcome = await decodeMediaEntryBoundedAsync(
+          entryBytes,
+          limits.maxEntryBytes,
+          budget,
+          modernPackage,
+          compression,
+        );
+      } catch (error) {
+        warnings.push(`解压媒体文件失败，已跳过 ${prepared.fileName}: ${errorMessage(error)}`);
+        skipTracker.record(MEDIA_SKIP_REASON_IO_ERROR, prepared.fileName);
+        continue;
+      }
+
+      if (outcome.kind === 'budget_exceeded') {
+        throw budget.overflowError();
+      }
+      if (outcome.kind === 'oversized') {
+        warnings.push(`媒体文件解压后超过 ${limits.maxEntryBytes} 字节上限，已跳过: ${prepared.fileName}`);
+        skipTracker.record(MEDIA_SKIP_REASON_ENTRY_OVERSIZED, prepared.fileName);
+        continue;
+      }
+      budget.consume(outcome.bytes.length);
+
+      if (commitMediaBytes(
+        outcome.bytes,
+        rawName,
+        prepared,
+        entryMeta,
+        mediaPaths,
+        createdPaths,
+        writtenBySha1,
+        warnings,
+        skipTracker,
+      )) {
+        importedKeys += 1;
+      }
     }
-    let limit: number;
-    let readLimit: number | undefined;
-    if (name === 'collection.anki21' || name === 'collection.anki2' || name === 'collection.anki21b') {
-      limit = limits.maxCollectionBytes;
-      readLimit = limit;
-    } else if (name === 'media') {
-      limit = MAX_MEDIA_MANIFEST_BYTES;
-      readLimit = limit;
-    } else if (isNumericMediaName(name)) {
-      limit = limits.maxEntryBytes;
-      readLimit = undefined;
-    } else {
-      continue;
-    }
-    let raw: Uint8Array;
-    try {
-      raw = archive.readEntry(index, readLimit);
-    } catch {
-      continue;
-    }
-    if (!isZstdFrame(raw)) continue;
-    try {
-      const decoded = await zstdDecompressUpToWith(compression, raw, limit);
-      if (!decoded.overflow) predecoded.set(index, decoded.data);
-    } catch (error) {
-      // 保留同步路径的错误/告警映射；本缓存失败不改变可观察行为。
-      logger?.debug(
-        `[apkg_import] native zstd 预解压跳过 ${name}: ${errorMessage(error)}`,
-      );
-    }
+  } catch (error) {
+    rollbackCreatedMedia(createdPaths);
+    throw error;
   }
-  return predecoded;
+  return { mediaPaths, createdPaths, importedKeys };
 }
 
-/** 异步路径入口：有 F7 服务时先预解压，再复用同步归档扫描。 */
-export async function parseArchiveWithNativeCompression(
-  archiveBytes: Uint8Array,
-  limits: ImportLimits,
-  runtime: ApkgImportRuntime,
-  mediaDir: string | null,
-): Promise<ParsedPackage> {
-  const compression = runtime.compression;
-  const predecoded = compression === null || compression === undefined
-    ? undefined
-    : await predecodeArchiveZstdEntries(archiveBytes, limits, compression, runtime.logger);
-  const files = new Set<string>();
-  const parsed = parseArchive(archiveBytes, limits, runtime, mediaDir, predecoded, files);
-  const local = ankiLocalRuntime();
-  if (local.persistFile) for (const path of files) await local.persistFile(path);
-  return parsed;
+interface ScannedArchive {
+  readonly archive: ZipArchiveReader;
+  readonly slots: {
+    anki21: number | null;
+    anki2: number | null;
+    anki21b: number | null;
+    manifest: number | null;
+  };
+  readonly numericMedia: Set<string>;
+  readonly collectionIndex: number;
+  readonly modernPackage: boolean;
 }
 
-export function parseArchive(
-  archiveBytes: Uint8Array,
-  limits: ImportLimits,
-  runtime: ApkgImportRuntime,
-  mediaDir: string | null,
-  predecoded: ReadonlyMap<number, Uint8Array> = new Map(),
-  mediaToPersist?: Set<string>,
-): ParsedPackage {
+function scanArchiveHeaders(archiveBytes: Uint8Array, limits: ImportLimits): ScannedArchive {
   let archive: ZipArchiveReader;
   try {
     archive = ZipArchiveReader.open(archiveBytes);
@@ -490,7 +782,7 @@ export function parseArchive(
     manifest: number | null;
   } = { anki21: null, anki2: null, anki21b: null, manifest: null };
   const numericMedia = new Set<string>();
-  let totalUncompressed = 0;
+  let totalDeclared = 0;
 
   for (let index = 0; index < archive.length; index += 1) {
     const entry = archive.entry(index);
@@ -501,11 +793,11 @@ export function parseArchive(
     if (entry.declaredSize > limits.maxEntryBytes) {
       throw limitError(`APKG entry ${name} exceeds the ${limits.maxEntryBytes} byte limit`);
     }
-    totalUncompressed += entry.declaredSize;
-    if (!Number.isSafeInteger(totalUncompressed)) {
+    totalDeclared += entry.declaredSize;
+    if (!Number.isSafeInteger(totalDeclared)) {
       throw limitError('APKG uncompressed size overflow');
     }
-    if (totalUncompressed > limits.maxTotalUncompressedBytes) {
+    if (totalDeclared > limits.maxTotalUncompressedBytes) {
       throw limitError(
         `APKG uncompressed content exceeds the ${limits.maxTotalUncompressedBytes} byte limit`,
       );
@@ -554,123 +846,65 @@ export function parseArchive(
     );
   }
 
-  const encodedCollection = readZipEntryBounded(
-    archive,
-    collectionIndex,
-    limits.maxCollectionBytes,
-    'collection database',
-  );
-  const collectionBytes = decodeCollection(
-    encodedCollection,
-    limits.maxCollectionBytes,
-    predecoded.get(collectionIndex),
-  );
+  return { archive, slots, numericMedia, collectionIndex, modernPackage };
+}
 
-  const declaredMedia = new Set<string>();
-  const manifestEntries = new Map<string, string>();
-  const mediaWarnings: string[] = [];
-  let manifestUnparsed = false;
-  if (slots.manifest !== null) {
-    const manifest = readZipEntryBounded(
-      archive,
-      slots.manifest,
-      MAX_MEDIA_MANIFEST_BYTES,
-      'media manifest',
+function parseLegacyManifestJson(manifest: Uint8Array, manifestEntries: Map<string, ModernMediaEntry>): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decodeUtf8Lossy(manifest)) as unknown;
+  } catch (error) {
+    throw validationError(
+      APKG_ERROR_INVALID_ARCHIVE,
+      `APKG media manifest is invalid JSON: ${errorMessage(error)}`,
     );
-    if (modernPackage) {
-      // 现代包媒体清单是 zstd + protobuf（MediaEntries）；
-      // 解析失败降级为“无媒体导入”，不阻断卡片导入。
-      try {
-        for (const [key, value] of parseModernMediaManifest(
-          manifest,
-          predecoded.get(slots.manifest),
-        )) manifestEntries.set(key, value);
-      } catch (error) {
-        manifestUnparsed = true;
-        mediaWarnings.push(
-          `现代 APKG 媒体清单解析失败，本次导入跳过全部媒体: ${errorMessage(error)}`,
-        );
-      }
-    } else {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(decodeUtf8Lossy(manifest)) as unknown;
-      } catch (error) {
-        throw validationError(
-          APKG_ERROR_INVALID_ARCHIVE,
-          `APKG media manifest is invalid JSON: ${errorMessage(error)}`,
-        );
-      }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        throw validationError(
-          APKG_ERROR_INVALID_ARCHIVE,
-          'APKG media manifest is invalid JSON: invalid type: expected map',
-        );
-      }
-      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value !== 'string') {
-          throw validationError(
-            APKG_ERROR_INVALID_ARCHIVE,
-            'APKG media manifest is invalid JSON: invalid type: expected string',
-          );
-        }
-        manifestEntries.set(key, value);
-      }
-    }
-    for (const key of manifestEntries.keys()) {
-      if (!isNumericMediaName(key)) {
-        throw validationError(
-          APKG_ERROR_INVALID_ARCHIVE,
-          `APKG media manifest contains an invalid key: ${key}`,
-        );
-      }
-      declaredMedia.add(key);
-    }
   }
-  for (const key of numericMedia) declaredMedia.add(key);
-
-  // 媒体导入：仅当调用方提供媒体目录时进行；未提供时保持旧行为（全部计入 skipped）。
-  const skipTracker = new MediaSkipTracker();
-  let mediaPaths = new Map<string, string>();
-  let mediaImported = 0;
-  if (mediaDir !== null) {
-    if (manifestUnparsed) {
-      // 清单不可解析时无法知道数字条目对应的真实文件名，按 zip 键统计。
-      const keys = [...declaredMedia].sort(compareUtf8);
-      for (const key of keys) skipTracker.record(MEDIA_SKIP_REASON_MANIFEST_UNPARSED, key);
-      mediaPaths = new Map();
-      mediaImported = 0;
-    } else {
-      const extracted = extractDeclaredMedia(
-        archive,
-        manifestEntries,
-        mediaDir,
-        limits,
-        mediaWarnings,
-        skipTracker,
-        modernPackage,
-        runtime.logger,
-        predecoded,
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw validationError(
+      APKG_ERROR_INVALID_ARCHIVE,
+      'APKG media manifest is invalid JSON: invalid type: expected map',
+    );
+  }
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value !== 'string') {
+      throw validationError(
+        APKG_ERROR_INVALID_ARCHIVE,
+        'APKG media manifest is invalid JSON: invalid type: expected string',
       );
-      mediaPaths = extracted.mediaPaths;
-      mediaImported = extracted.importedKeys;
-      // 包内存在但清单未声明的数字条目：无文件名可用，结构化记为孤儿条目。
-      const orphans = [...numericMedia]
-        .filter((key) => !manifestEntries.has(key))
-        .sort(compareUtf8);
-      for (const key of orphans) {
-        mediaWarnings.push(`包内数字媒体条目未出现在 media 清单中，已跳过: ${key}`);
-        skipTracker.record(MEDIA_SKIP_REASON_ORPHAN_ENTRY, key);
-      }
     }
-  } else {
-    const names = [...declaredMedia]
-      .map((key) => manifestEntries.get(key) ?? key)
-      .sort(compareUtf8);
-    for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_IMPORT_DISABLED, name);
-    mediaPaths = new Map();
-    mediaImported = 0;
+    manifestEntries.set(key, { name: value, size: null, sha1Hex: null });
   }
+}
+
+function validateManifestKeys(
+  manifestEntries: ReadonlyMap<string, ModernMediaEntry>,
+  declaredMedia: Set<string>,
+): void {
+  for (const key of manifestEntries.keys()) {
+    if (!isNumericMediaName(key)) {
+      throw validationError(
+        APKG_ERROR_INVALID_ARCHIVE,
+        `APKG media manifest contains an invalid key: ${key}`,
+      );
+    }
+    declaredMedia.add(key);
+  }
+}
+
+function finalizeParsedPackage(
+  runtime: ApkgImportRuntime,
+  limits: ImportLimits,
+  modernPackage: boolean,
+  collectionBytes: Uint8Array,
+  mediaDir: string | null,
+  declaredMedia: ReadonlySet<string>,
+  mediaPaths: ReadonlyMap<string, string>,
+  createdMediaPaths: ReadonlySet<string>,
+  mediaImported: number,
+  skipTracker: MediaSkipTracker,
+  mediaWarnings: readonly string[],
+  mediaToPersist?: Set<string>,
+): ParsedPackage {
   const mediaSkipped = Math.max(0, declaredMedia.size - mediaImported);
   const mediaReport: ApkgMediaReport = {
     declared: declaredMedia.size,
@@ -692,14 +926,7 @@ export function parseArchive(
     );
   } catch (collectionErr) {
     // 集合库校验失败时原子回滚本次新建的媒体文件，避免坏包/恶意包残留脏媒体
-    const local = ankiLocalRuntime();
-    for (const writtenPath of new Set(mediaPaths.values())) {
-      try {
-        local.remove(writtenPath);
-      } catch {
-        // ignore rollback cleanup error
-      }
-    }
+    rollbackCreatedMedia(createdMediaPaths);
     throw collectionErr;
   } finally {
     try {
@@ -710,13 +937,351 @@ export function parseArchive(
       runtime.logger.warn(`[apkg_import] 清理临时集合文件失败: ${ioErrorText(error)}`);
     }
   }
-  for (const path of mediaPaths.values()) mediaToPersist?.add(path);
+  for (const filePath of mediaPaths.values()) mediaToPersist?.add(filePath);
 
   packageResult.mediaSkipped = mediaSkipped;
   packageResult.mediaImported = mediaImported;
   packageResult.mediaReport = mediaReport;
   packageResult.warnings.push(...mediaWarnings);
   return packageResult;
+}
+
+/**
+ * 兼容导出：有界预解压归档内 zstd 条目（先检查 `maxEntries`，并受累计真实解压字节预算约束）。
+ * 正常异步导入路径已切换为按需单条目流式解压，不再把全部媒体预载进内存。
+ */
+export async function predecodeArchiveZstdEntries(
+  archiveBytes: Uint8Array,
+  limits: ImportLimits,
+  compression: NativeCompression,
+  logger?: Pick<AnkiLogger, 'debug'>,
+): Promise<Map<number, Uint8Array>> {
+  const predecoded = new Map<number, Uint8Array>();
+  let archive: ZipArchiveReader;
+  try {
+    archive = ZipArchiveReader.open(archiveBytes);
+  } catch {
+    return predecoded;
+  }
+  if (archive.length > limits.maxEntries) {
+    throw limitError(`APKG archive contains more than ${limits.maxEntries} entries`);
+  }
+  const budget = new UncompressedBudget(limits.maxTotalUncompressedBytes);
+  for (let index = 0; index < archive.length; index += 1) {
+    let name: string;
+    try {
+      name = archive.entry(index).name;
+    } catch {
+      continue;
+    }
+    let entryLimit: number;
+    let readLimit: number | undefined;
+    if (name === 'collection.anki21' || name === 'collection.anki2' || name === 'collection.anki21b') {
+      entryLimit = limits.maxCollectionBytes;
+      readLimit = entryLimit;
+    } else if (name === 'media') {
+      entryLimit = MAX_MEDIA_MANIFEST_BYTES;
+      readLimit = entryLimit;
+    } else if (isNumericMediaName(name)) {
+      entryLimit = limits.maxEntryBytes;
+      readLimit = undefined;
+    } else {
+      continue;
+    }
+    let raw: Uint8Array;
+    try {
+      raw = archive.readEntry(index, readLimit);
+    } catch {
+      continue;
+    }
+    if (!isZstdFrame(raw)) continue;
+    const remaining = budget.remaining;
+    const budgetTighter = remaining < entryLimit;
+    const decodeLimit = budgetTighter ? remaining : entryLimit;
+    try {
+      const decoded = await zstdDecompressUpToWith(compression, raw, decodeLimit);
+      if (decoded.overflow || decoded.data.length > decodeLimit) {
+        if (budgetTighter) throw budget.overflowError();
+        continue;
+      }
+      budget.consume(decoded.data.length);
+      predecoded.set(index, decoded.data);
+    } catch (error) {
+      if (isAppErrorValue(error) && errorCodeOf(error) === APKG_ERROR_LIMIT_EXCEEDED) throw error;
+      logger?.debug(
+        `[apkg_import] native zstd 预解压跳过 ${name}: ${errorMessage(error)}`,
+      );
+    }
+  }
+  return predecoded;
+}
+
+/** 异步路径入口：先校验条目数/头信息，再按需逐条目使用 F7 `nativeCompression` 流式解压并累计预算。 */
+export async function parseArchiveWithNativeCompression(
+  archiveBytes: Uint8Array,
+  limits: ImportLimits,
+  runtime: ApkgImportRuntime,
+  mediaDir: string | null,
+): Promise<ParsedPackage> {
+  const compression = runtime.compression;
+  const files = new Set<string>();
+  if (compression === null || compression === undefined) {
+    const parsed = parseArchive(archiveBytes, limits, runtime, mediaDir, undefined, files);
+    const local = ankiLocalRuntime();
+    if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
+    return parsed;
+  }
+
+  const { archive, slots, numericMedia, collectionIndex, modernPackage } = scanArchiveHeaders(
+    archiveBytes,
+    limits,
+  );
+  const budget = new UncompressedBudget(limits.maxTotalUncompressedBytes);
+
+  const encodedCollection = readZipEntryBounded(
+    archive,
+    collectionIndex,
+    limits.maxCollectionBytes,
+    'collection database',
+  );
+  const collectionBytes = await decodeCollectionWithBudgetAsync(
+    encodedCollection,
+    limits.maxCollectionBytes,
+    budget,
+    compression,
+  );
+
+  const declaredMedia = new Set<string>();
+  const manifestEntries = new Map<string, ModernMediaEntry>();
+  const mediaWarnings: string[] = [];
+  let manifestUnparsed = false;
+  if (slots.manifest !== null) {
+    const manifest = readZipEntryBounded(
+      archive,
+      slots.manifest,
+      MAX_MEDIA_MANIFEST_BYTES,
+      'media manifest',
+    );
+    if (modernPackage) {
+      try {
+        let decodedManifest = manifest;
+        if (isZstdFrame(manifest)) {
+          const remaining = budget.remaining;
+          const budgetTighter = remaining < MAX_MEDIA_MANIFEST_BYTES;
+          const decodeLimit = budgetTighter ? remaining : MAX_MEDIA_MANIFEST_BYTES;
+          const result = await zstdDecompressUpToWith(compression, manifest, decodeLimit);
+          if (result.overflow || result.data.length > decodeLimit) {
+            if (budgetTighter) throw budget.overflowError();
+            throw new Error(`解压后的媒体清单超过 ${MAX_MEDIA_MANIFEST_BYTES} 字节上限`);
+          }
+          decodedManifest = result.data;
+        }
+        budget.consume(decodedManifest.length);
+        for (const [key, entry] of parseModernMediaManifestDetailed(manifest, decodedManifest)) {
+          manifestEntries.set(key, entry);
+        }
+      } catch (error) {
+        if (isAppErrorValue(error) && errorCodeOf(error) === APKG_ERROR_LIMIT_EXCEEDED) throw error;
+        manifestUnparsed = true;
+        mediaWarnings.push(
+          `现代 APKG 媒体清单解析失败，本次导入跳过全部媒体: ${errorMessage(error)}`,
+        );
+      }
+    } else {
+      budget.consume(manifest.length);
+      parseLegacyManifestJson(manifest, manifestEntries);
+    }
+    validateManifestKeys(manifestEntries, declaredMedia);
+  }
+  for (const key of numericMedia) declaredMedia.add(key);
+
+  const skipTracker = new MediaSkipTracker();
+  let mediaPaths = new Map<string, string>();
+  let createdMediaPaths = new Set<string>();
+  let mediaImported = 0;
+  if (mediaDir !== null) {
+    if (manifestUnparsed) {
+      const keys = [...declaredMedia].sort(compareUtf8);
+      for (const key of keys) skipTracker.record(MEDIA_SKIP_REASON_MANIFEST_UNPARSED, key);
+    } else {
+      const extracted = await extractDeclaredMediaAsync(
+        archive,
+        manifestEntries,
+        mediaDir,
+        limits,
+        budget,
+        mediaWarnings,
+        skipTracker,
+        modernPackage,
+        compression,
+      );
+      mediaPaths = extracted.mediaPaths;
+      createdMediaPaths = extracted.createdPaths;
+      mediaImported = extracted.importedKeys;
+      const orphans = [...numericMedia]
+        .filter((key) => !manifestEntries.has(key))
+        .sort(compareUtf8);
+      for (const key of orphans) {
+        mediaWarnings.push(`包内数字媒体条目未出现在 media 清单中，已跳过: ${key}`);
+        skipTracker.record(MEDIA_SKIP_REASON_ORPHAN_ENTRY, key);
+      }
+    }
+  } else {
+    const names = [...declaredMedia]
+      .map((key) => manifestEntries.get(key)?.name ?? key)
+      .sort(compareUtf8);
+    for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_IMPORT_DISABLED, name);
+  }
+
+  const parsed = finalizeParsedPackage(
+    runtime,
+    limits,
+    modernPackage,
+    collectionBytes,
+    mediaDir,
+    declaredMedia,
+    mediaPaths,
+    createdMediaPaths,
+    mediaImported,
+    skipTracker,
+    mediaWarnings,
+    files,
+  );
+  const local = ankiLocalRuntime();
+  if (local.persistFile) for (const filePath of files) await local.persistFile(filePath);
+  return parsed;
+}
+
+/** `parse_archive`：扫描归档 → 集合库 → 按需媒体落盘（受真实累计解压字节预算约束）。 */
+export function parseArchive(
+  archiveBytes: Uint8Array,
+  limits: ImportLimits,
+  runtime: ApkgImportRuntime,
+  mediaDir: string | null,
+  predecoded: ReadonlyMap<number, Uint8Array> = new Map(),
+  mediaToPersist?: Set<string>,
+): ParsedPackage {
+  const { archive, slots, numericMedia, collectionIndex, modernPackage } = scanArchiveHeaders(
+    archiveBytes,
+    limits,
+  );
+  const budget = new UncompressedBudget(limits.maxTotalUncompressedBytes);
+
+  const encodedCollection = readZipEntryBounded(
+    archive,
+    collectionIndex,
+    limits.maxCollectionBytes,
+    'collection database',
+  );
+  const collectionBytes = decodeCollectionWithBudget(
+    encodedCollection,
+    limits.maxCollectionBytes,
+    budget,
+    predecoded.get(collectionIndex),
+  );
+
+  const declaredMedia = new Set<string>();
+  const manifestEntries = new Map<string, ModernMediaEntry>();
+  const mediaWarnings: string[] = [];
+  let manifestUnparsed = false;
+  if (slots.manifest !== null) {
+    const manifest = readZipEntryBounded(
+      archive,
+      slots.manifest,
+      MAX_MEDIA_MANIFEST_BYTES,
+      'media manifest',
+    );
+    if (modernPackage) {
+      // 现代包媒体清单是 zstd + protobuf（MediaEntries）；
+      // 解析失败降级为“无媒体导入”，不阻断卡片导入；但超出总解压预算必须硬拒。
+      try {
+        const predecodedManifest = predecoded.get(slots.manifest);
+        let decodedManifest = predecodedManifest ?? manifest;
+        if (predecodedManifest === undefined && isZstdFrame(manifest)) {
+          const remaining = budget.remaining;
+          const budgetTighter = remaining < MAX_MEDIA_MANIFEST_BYTES;
+          const decodeLimit = budgetTighter ? remaining : MAX_MEDIA_MANIFEST_BYTES;
+          const result = zstdDecompressUpTo(manifest, decodeLimit);
+          if (result.overflow || result.data.length > decodeLimit) {
+            if (budgetTighter) throw budget.overflowError();
+            throw new Error(`解压后的媒体清单超过 ${MAX_MEDIA_MANIFEST_BYTES} 字节上限`);
+          }
+          decodedManifest = result.data;
+        }
+        budget.consume(decodedManifest.length);
+        for (const [key, entry] of parseModernMediaManifestDetailed(manifest, decodedManifest)) {
+          manifestEntries.set(key, entry);
+        }
+      } catch (error) {
+        if (isAppErrorValue(error) && errorCodeOf(error) === APKG_ERROR_LIMIT_EXCEEDED) throw error;
+        manifestUnparsed = true;
+        mediaWarnings.push(
+          `现代 APKG 媒体清单解析失败，本次导入跳过全部媒体: ${errorMessage(error)}`,
+        );
+      }
+    } else {
+      budget.consume(manifest.length);
+      parseLegacyManifestJson(manifest, manifestEntries);
+    }
+    validateManifestKeys(manifestEntries, declaredMedia);
+  }
+  for (const key of numericMedia) declaredMedia.add(key);
+
+  // 媒体导入：仅当调用方提供媒体目录时进行；未提供时保持旧行为（全部计入 skipped）。
+  const skipTracker = new MediaSkipTracker();
+  let mediaPaths = new Map<string, string>();
+  let createdMediaPaths = new Set<string>();
+  let mediaImported = 0;
+  if (mediaDir !== null) {
+    if (manifestUnparsed) {
+      // 清单不可解析时无法知道数字条目对应的真实文件名，按 zip 键统计。
+      const keys = [...declaredMedia].sort(compareUtf8);
+      for (const key of keys) skipTracker.record(MEDIA_SKIP_REASON_MANIFEST_UNPARSED, key);
+    } else {
+      const extracted = extractDeclaredMedia(
+        archive,
+        manifestEntries,
+        mediaDir,
+        limits,
+        budget,
+        mediaWarnings,
+        skipTracker,
+        modernPackage,
+        predecoded,
+      );
+      mediaPaths = extracted.mediaPaths;
+      createdMediaPaths = extracted.createdPaths;
+      mediaImported = extracted.importedKeys;
+      // 包内存在但清单未声明的数字条目：无文件名可用，结构化记为孤儿条目。
+      const orphans = [...numericMedia]
+        .filter((key) => !manifestEntries.has(key))
+        .sort(compareUtf8);
+      for (const key of orphans) {
+        mediaWarnings.push(`包内数字媒体条目未出现在 media 清单中，已跳过: ${key}`);
+        skipTracker.record(MEDIA_SKIP_REASON_ORPHAN_ENTRY, key);
+      }
+    }
+  } else {
+    const names = [...declaredMedia]
+      .map((key) => manifestEntries.get(key)?.name ?? key)
+      .sort(compareUtf8);
+    for (const name of names) skipTracker.record(MEDIA_SKIP_REASON_IMPORT_DISABLED, name);
+  }
+
+  return finalizeParsedPackage(
+    runtime,
+    limits,
+    modernPackage,
+    collectionBytes,
+    mediaDir,
+    declaredMedia,
+    mediaPaths,
+    createdMediaPaths,
+    mediaImported,
+    skipTracker,
+    mediaWarnings,
+    mediaToPersist,
+  );
 }
 
 function writeTemporaryCollection(tempDir: string, bytes: Uint8Array): string {

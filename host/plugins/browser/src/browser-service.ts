@@ -284,6 +284,7 @@ export class BrowserRuntimeService {
     width?: number | null; height?: number | null; focused?: boolean | null;
     reuseExisting?: boolean | null; fromAgent?: boolean | null;
     headless?: boolean | null;
+    ephemeral?: boolean | null;
   }): Promise<BrowserSessionState> {
     await this.assertGatesOpen();
     await this.syncSurfaceHostMode();
@@ -293,7 +294,8 @@ export class BrowserRuntimeService {
     await this.checkNavigationUrl(options.url, allowHttp, fromAgent);
     this.db.ensureOpen();
 
-    const reuse = options.reuseExisting ?? true;
+    const ephemeral = options.ephemeral === true;
+    const reuse = (options.reuseExisting ?? true) && !ephemeral;
     if (reuse && this.session !== null && this.session.alive && this.surface !== null
       && this.surface.hasContentWindow()) {
       const id = this.session.id;
@@ -367,6 +369,7 @@ export class BrowserRuntimeService {
       url: parsed.toString(), title, width, height, focused, profileDir,
       initializationScript,
       ...(options.headless === true ? { headless: true } : {}),
+      ...(ephemeral ? { ephemeral: true } : {}),
     };
     const surface = this.surface;
     await surfaceOp(() => surface.createContentWindow(createOptions));

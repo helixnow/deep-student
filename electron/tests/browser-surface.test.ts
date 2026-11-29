@@ -496,6 +496,51 @@ describe('browser-protocol::handleBrowserShellRequest', () => {
       'browser surface does not support browser.hover',
     );
   });
+
+  it('PR-06-1: forwards ephemeral flag only when explicitly requested, keeping headless default persistent', async () => {
+    const s = surface();
+    await handleBrowserShellRequest(s, 'browser.createContentWindow', {
+      url: 'https://scholar.example.edu/',
+      profileDir: '/tmp/profile',
+      headless: true,
+    });
+    await handleBrowserShellRequest(s, 'browser.createContentWindow', {
+      url: 'https://untrusted.example.com/',
+      profileDir: '/tmp/profile',
+      headless: true,
+      ephemeral: true,
+    });
+
+    expect(s.calls).toEqual([
+      {
+        name: 'createContentWindow',
+        args: [{
+          url: 'https://scholar.example.edu/',
+          title: 'Browser',
+          width: 960,
+          height: 720,
+          focused: true,
+          profileDir: '/tmp/profile',
+          initializationScript: '',
+          headless: true,
+        }],
+      },
+      {
+        name: 'createContentWindow',
+        args: [{
+          url: 'https://untrusted.example.com/',
+          title: 'Browser',
+          width: 960,
+          height: 720,
+          focused: true,
+          profileDir: '/tmp/profile',
+          initializationScript: '',
+          headless: true,
+          ephemeral: true,
+        }],
+      },
+    ]);
+  });
 });
 
 describe('browser-protocol::ax-lite scroll translation & download sanitization', () => {

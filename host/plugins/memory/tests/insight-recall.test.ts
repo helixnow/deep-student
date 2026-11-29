@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
 import {
+  bm25ToConfidence, buildFtsMatchQuery,
   expandViaRelations, insertInsightCardFixture, insertInsightRelationFixture,
   recallFts, setInsightCardStatus, softDeleteInsightCard,
 } from '../repository/insight-cards.ts';
+import { decidePassive, defaultDisclosurePolicy } from '../src/disclosure.ts';
 
 let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; });
@@ -93,5 +95,67 @@ describe('insight recall', () => {
     expect(expanded[0]!.card.id).toBe('ic_indirect');
     expect(expanded[0]!.matchedVia).toBe('relation');
     expect(expanded[0]!.confidence).toBeLessThan(hits[0]!.confidence);
+  });
+
+  it('PR-16-3: bm25ToConfidence maps more-negative BM25 ranks monotonically higher and filters weak noise', () => {
+    const strong = bm25ToConfidence(-12.0);
+    const weak = bm25ToConfidence(-0.04);
+    expect(strong).toBeGreaterThan(weak);
+    expect(strong).toBeCloseTo(12.0 / 14.5, 5);
+    expect(weak).toBeCloseTo(0.04 / 2.54, 5);
+    expect(bm25ToConfidence(0)).toBe(0);
+    expect(bm25ToConfidence(3.0)).toBe(0);
+
+    const policy = defaultDisclosurePolicy();
+    expect(decidePassive(policy, [{ confidence: strong }, { confidence: weak }])).toEqual([
+      { kind: 'disclose', level: 'existence' },
+      { kind: 'silence', reason: 'low_confidence' },
+    ]);
+  });
+
+  it('PR-16-3: multi-word Chinese/English queries recall non-contiguous insight cards and strong hits pass disclosure', async () => {
+    const { db } = await setup();
+    sampleCard('ic_calc');
+    insertInsightCardFixture(db, {
+      id: 'ic_en',
+      title: 'Chain Rule Substitution Strategy',
+      situation: 'Evaluating nested calculus derivatives with composite polynomials',
+      stuckPoint: 'Direct expansion is algebraically messy',
+      turningPoint: 'Spot the inner derivative factor outside the power',
+      rule: 'Use u-substitution when integrand contains derivative of inner function',
+      createdAt: '2026-07-10T00:01:00+00:00',
+    });
+    // Populate realistic background cards so FTS5 BM25 IDF is non-degenerate (N >= 10).
+    for (let i = 0; i < 12; i += 1) {
+      insertInsightCardFixture(db, {
+        id: `ic_bg_${i}`,
+        title: `物理动力学错题笔记 ${i}`,
+        situation: `斜面滑块受力分析与牛顿第二定律平衡方程推导 ${i}`,
+        rule: `先画受力图再正交分解加速度方向 ${i}`,
+        createdAt: '2026-07-09T00:00:00+00:00',
+      });
+    }
+
+    // Multi-word Chinese query with non-contiguous terms across title & body.
+    expect(buildFtsMatchQuery('导数结构识别 被积函数')).toBe('"导数结构识别" OR "被积函数"');
+    const zhHits = recallFts(db, '导数结构识别 被积函数', 5);
+    expect(zhHits).toHaveLength(1);
+    expect(zhHits[0]!.card.id).toBe('ic_calc');
+    expect(zhHits[0]!.matchedVia).toBe('fts');
+    expect(zhHits[0]!.confidence).toBeGreaterThanOrEqual(defaultDisclosurePolicy().min_confidence);
+
+    // Multi-word English query with punctuation and short/stop words.
+    expect(buildFtsMatchQuery('How to apply calculus substitution?')).toBe('"apply" OR "calculus" OR "substitution"');
+    const enHits = recallFts(db, 'How to apply calculus substitution?', 5);
+    expect(enHits).toHaveLength(1);
+    expect(enHits[0]!.card.id).toBe('ic_en');
+    expect(enHits[0]!.matchedVia).toBe('fts');
+    expect(enHits[0]!.confidence).toBeGreaterThanOrEqual(defaultDisclosurePolicy().min_confidence);
+
+    // Short (<3 chars) Chinese/English terms still fall back to LIKE.
+    expect(buildFtsMatchQuery('换元')).toBeNull();
+    expect(buildFtsMatchQuery('dp')).toBeNull();
+    const shortZh = recallFts(db, '换元', 5);
+    expect(shortZh.some(hit => hit.card.id === 'ic_calc' && hit.matchedVia === 'like')).toBe(true);
   });
 });

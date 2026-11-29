@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createWorkspaceHost } from './host-support.ts';
@@ -18,10 +19,9 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 it('W1 settings failures retain the complete Rust error at the IPC boundary', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w1-root-errors-'));
   try {
     const settings = host.ctx.settings;
-    const root = path.join(host.app.dataDir, 'root');
-    fs.mkdirSync(root);
     const fail = () => { throw new Error('database is locked'); };
     const get = vi.spyOn(settings, 'get').mockImplementation(fail);
     await expect(host.invoke('chat_v2_list_runtime_roots', {})).rejects.toBe('Failed to load workspace runtime root: database is locked');
@@ -47,6 +47,7 @@ it('W1 settings failures retain the complete Rust error at the IPC boundary', as
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -89,6 +90,7 @@ it('W1 record decoding applies defaults, enum map form and ignores unknown field
 
 it('W1 malformed settings reject through the production command with serde context', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w1-malformed-ws-'));
   try {
     host.ctx.settings.save(AUTHORIZED_ROOTS_KEY, '{}');
     await expect(host.invoke('chat_v2_list_runtime_roots', {}))
@@ -100,7 +102,7 @@ it('W1 malformed settings reject through the production command with serde conte
     host.ctx.settings.save(WORKSPACE_ROOT_KEY, '{"path":"/tmp","label":"x","identity":{"kind":"unix","device":1}}');
     await expect(host.invoke('chat_v2_list_runtime_roots', {}))
       .rejects.toBe(`Failed to parse workspace runtime root setting '${WORKSPACE_ROOT_KEY}': missing field \`inode\` at line 1 column 64`);
-    await host.invoke('chat_v2_set_workspace_root', { path: host.app.dataDir });
+    await host.invoke('chat_v2_set_workspace_root', { path: workspaceDir });
     const record = loadWorkspaceRecord(host.ctx.settings);
     if (!record?.identity) throw new Error('missing persisted identity');
     const reordered = { ...record, identity: Object.fromEntries(Object.entries(record.identity).reverse()) };
@@ -110,6 +112,7 @@ it('W1 malformed settings reject through the production command with serde conte
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
   }
 });
 
@@ -142,9 +145,8 @@ it('R2-W1 typed field errors precede later truncated JSON at the IPC boundary', 
 
 it('W1 runtime preview read failure keeps the read step prefix', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w1-preview-'));
   try {
-    const root = path.join(host.app.dataDir, 'preview');
-    fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'hello');
     await host.invoke('chat_v2_set_workspace_root', { path: root });
     const original = (await vi.importActual<typeof import('node:fs')>('node:fs')).readSync;
@@ -170,5 +172,6 @@ it('W1 runtime preview read failure keeps the read step prefix', async () => {
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

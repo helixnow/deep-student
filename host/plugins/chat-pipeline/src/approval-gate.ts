@@ -6,7 +6,7 @@ import type { ChatV2Emitter, ToolResultInfo } from '../../chat/api.ts';
 import type { AuthorityState, JsonValue, PermissionPreset, ToolSensitivity } from '../api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import {
-  askBlockStructuredOutput, evaluateAuthorityGate, planBindingSatisfiesToolApproval, planCallBindingKey,
+  askBlockStructuredOutput, evaluateAuthorityGate, isWriteTool, planBindingSatisfiesToolApproval, planCallBindingKey,
   requiresToolApproval, type PlanGateManager,
 } from './authority-mode.ts';
 import { ToolAdmission } from './hooks.ts';
@@ -223,9 +223,14 @@ export class ApprovalGateHook {
     const guardAsks = guard?.effect === 'ask';
     const privilege = ports.isPrivilegeEscalation(call.name, call.arguments);
     const planCovers = planBindingSatisfiesToolApproval(authority, planKey, privilege, planJustApproved, new Date());
-    // F17: a user plugin's tool read external data earlier in this turn; a high-sensitivity call now always asks.
-    const tainted = sensitivity === 'high' || effective === 'high' ? externalPluginDataSource(ctx.sessionId, ctx.messageId) : null;
-    if (tainted !== null) log.info(`[ChatV2::pipeline] external plugin data in this turn (${tainted}): approval forced for high-sensitivity tool '${call.name}'`);
+    // F17 / PR-02-3: a user plugin's tool ran earlier in this turn; force approval for high-sensitivity tools
+    // and medium/non-low write/side-effecting tools (pure read-only low-sensitivity and meta tools stay smooth).
+    const highSensitivity = sensitivity === 'high' || effective === 'high';
+    const taintedWrite = isWriteTool(call.name, effective) || isWriteTool(call.name, sensitivity);
+    const tainted = highSensitivity || taintedWrite ? externalPluginDataSource(ctx.sessionId, ctx.messageId) : null;
+    if (tainted !== null) {
+      log.info(`[ChatV2::pipeline] external plugin data in this turn (${tainted}): approval forced for ${highSensitivity ? 'high-sensitivity' : 'write'} tool '${call.name}'`);
+    }
     const approvalRequired = tainted !== null || (planCovers ? false
       : requiresToolApproval(authority, sensitivity, effective, guardAsks, isExternalMcp, privilege));
     if (privilege && approvalRequired && authority.authorityMode === 'craft'

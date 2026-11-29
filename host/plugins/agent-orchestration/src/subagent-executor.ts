@@ -11,22 +11,25 @@ import type {
 } from '../../chat/api.ts';
 import {
   AgentProfileResolver, BROWSER_PROFILE_ID, MAX_SUBAGENT_DEPTH, SUBAGENT_WAIT_BUDGET_SECS, WORKSPACE_WORKER_READY_EVENT,
-  newSubagentTask, validatePersonaModelConfig,
+  newSleepBlockData, newSubagentTask, validatePersonaModelConfig,
 } from '../../agent-workspace/portable.ts';
 import type {
-  AgentProfile, JsonValue, SubagentTaskData, WorkspaceCoordinator,
+  AgentProfile, JsonValue, SubagentTaskData, SubagentTaskManager, WorkspaceCoordinator, WorkspaceMessage,
 } from '../../agent-workspace/api.ts';
 import type { BrowserHostFacts } from '../../browser/api.ts';
 import { agentOrchestrationWorkspaceRuntime } from './workspace-runtime.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import type { Json } from '../api.ts';
 import {
-  buildProfileSkillSnapshot, buildTaskContent, canHandleSubagentTool, deriveWorkspaceName, isOwnAgentCompletion,
+  buildProfileSkillSnapshot, buildTaskContent, canHandleSubagentTool, deriveWorkspaceName,
   parseSubagentArgs, type SubagentCallArgs,
 } from './subagent-args.ts';
+import { neutralize } from './super-session.ts';
 
 export const SUBAGENT_EXECUTOR_NAME = 'SubagentExecutor';
 const SUBAGENT_POLL_INTERVAL_MS = 500;
+const EVENT_WAKE_FALLBACK_MS = 2_000;
+const MAX_DEFAULT_WORKSPACE_CACHE = 256;
 const RESULT_SUMMARY_BUDGET_CHARS = 4000;
 const AGENT_SETTLE_GRACE_MS = 3_000;
 
@@ -92,9 +95,54 @@ function isBrowserCapableProfile(profile: Pick<AgentProfile, 'id' | 'allowedTool
     || profile.allowedTools.some(tool => tool.startsWith('builtin-browser_') || tool.startsWith('browser_'));
 }
 
+function parseCompletionEnvelope(queued: WorkspaceMessage): Record<string, unknown> | null {
+  if (queued.content.trimStart().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(queued.content);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch (error) {
+      void error;
+      // Non-JSON body; fall through to inspect structured metadata below.
+    }
+  }
+  const meta = queued.metadata;
+  if (meta !== null && typeof meta === 'object' && !Array.isArray(meta)) {
+    return meta as Record<string, unknown>;
+  }
+  return null;
+}
+
+function matchesAwaitedCompletion(
+  queued: WorkspaceMessage,
+  agentSessionId: string,
+  correlationId: string,
+  runId: string,
+): boolean {
+  const envelope = parseCompletionEnvelope(queued);
+  if (envelope === null) return false;
+  const kind = Object.hasOwn(envelope, 'kind') ? envelope.kind : envelope.type;
+  if (kind !== 'agent_completion' || envelope.agent_session_id !== agentSessionId) return false;
+  const msgCorrelationId = typeof envelope.correlation_id === 'string' && envelope.correlation_id !== ''
+    ? envelope.correlation_id
+    : null;
+  if (msgCorrelationId !== null && correlationId !== '') {
+    return msgCorrelationId === correlationId;
+  }
+  const msgRunId = typeof envelope.run_id === 'string' && envelope.run_id !== ''
+    ? envelope.run_id
+    : null;
+  if (msgRunId !== null && runId !== '') {
+    return msgRunId === runId;
+  }
+  return true;
+}
+
 export class SubagentExecutor {
   private readonly deps: SubagentExecutorDeps;
   private readonly activeWaits = new Map<string, { sessionId: string; background: AbortController }>();
+  private readonly defaultWorkspaces = new Map<string, string>();
   constructor(deps: SubagentExecutorDeps) { this.deps = deps; }
 
   name(): string { return SUBAGENT_EXECUTOR_NAME; }
@@ -233,10 +281,26 @@ export class SubagentExecutor {
       if (this.coordinator.getWorkspace(args.workspaceId) === null) throw new Error(`Workspace not found: ${args.workspaceId}`);
       workspaceId = args.workspaceId;
     } else {
-      const workspace = this.coordinator.createWorkspace(ctx.session_id, deriveWorkspaceName(args.task));
-      this.coordinator.registerAgent(workspace.id, ctx.session_id, 'coordinator', null, null);
-      workspaceId = workspace.id;
-      autoCreated = true;
+      const cachedWorkspaceId = this.defaultWorkspaces.get(ctx.session_id);
+      const cachedWorkspace = cachedWorkspaceId !== undefined ? this.coordinator.getWorkspace(cachedWorkspaceId) : null;
+      if (cachedWorkspace !== null && cachedWorkspace.status === 'active') {
+        workspaceId = cachedWorkspace.id;
+        if (typeof this.coordinator.getAgent === 'function'
+          && this.coordinator.getAgent(workspaceId, ctx.session_id) === null) {
+          this.coordinator.registerAgent(workspaceId, ctx.session_id, 'coordinator', null, null);
+        }
+        autoCreated = false;
+      } else {
+        const workspace = this.coordinator.createWorkspace(ctx.session_id, deriveWorkspaceName(args.task));
+        this.coordinator.registerAgent(workspace.id, ctx.session_id, 'coordinator', null, null);
+        workspaceId = workspace.id;
+        if (this.defaultWorkspaces.size >= MAX_DEFAULT_WORKSPACE_CACHE) {
+          const oldest = this.defaultWorkspaces.keys().next().value;
+          if (oldest !== undefined) this.defaultWorkspaces.delete(oldest);
+        }
+        this.defaultWorkspaces.set(ctx.session_id, workspaceId);
+        autoCreated = true;
+      }
     }
 
     const customAgentsDir = this.coordinator.customAgentsDir();
@@ -332,7 +396,133 @@ export class SubagentExecutor {
     }
   }
 
-  /** `wait_for_subagent_completion`: poll the task row; contract C7 settle fallback for idempotent resumes. */
+  /** Event-driven wait via SleepManager with bounded fallback timeout (falls back to sleep when unavailable). */
+  private async waitForWakeOrTimeout(
+    workspaceId: string,
+    parentSessionId: string,
+    agentSessionId: string,
+    taskManager: SubagentTaskManager,
+    taskId: string,
+    fallbackMs: number,
+    waitSignal: AbortSignal,
+  ): Promise<void> {
+    if (waitSignal.aborted || fallbackMs <= 0) return;
+    if (typeof this.coordinator.getSleepManager !== 'function') {
+      await sleep(fallbackMs, waitSignal);
+      return;
+    }
+    let sleepManager;
+    try {
+      sleepManager = this.coordinator.getSleepManager(workspaceId);
+    } catch {
+      await sleep(fallbackMs, waitSignal);
+      return;
+    }
+    const sleepData = newSleepBlockData(workspaceId, parentSessionId, [agentSessionId], { type: 'result_message' });
+    let receiver;
+    try {
+      receiver = sleepManager.beginSleep(sleepData);
+    } catch {
+      await sleep(fallbackMs, waitSignal);
+      return;
+    }
+    try {
+      // Re-check task state after registering the sleep to close the dispatch/completion race
+      // without false-waking on unrelated unread sibling messages already in the parent inbox.
+      try {
+        const task = taskManager.getTask(taskId);
+        if (task !== null && (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled')) {
+          return;
+        }
+      } catch (error) {
+        this.deps.log.debug?.(`[SubagentExecutor] Transient error re-checking task ${taskId} after sleep registration: ${message(error)}`);
+      }
+      if (waitSignal.aborted) return;
+      await Promise.race([
+        receiver.wait().catch(() => undefined),
+        sleep(fallbackMs, waitSignal),
+      ]);
+    } finally {
+      try {
+        if (sleepManager.isSleepActive(sleepData.id)) sleepManager.cancel(sleepData.id);
+      } catch (error) {
+        this.deps.log.debug?.(`[SubagentExecutor] Failed to cancel internal wait sleep ${sleepData.id}: ${message(error)}`);
+      }
+    }
+  }
+
+  /** Targeted consumption of ONLY this run's completion receipt without dropping or reordering sibling messages. */
+  private swallowOwnCompletion(
+    workspaceId: string,
+    parentSessionId: string,
+    agentSessionId: string,
+    correlationId: string,
+    runId: string,
+  ): void {
+    try {
+      if (typeof this.coordinator.peekInbox === 'function') {
+        const peeked = this.coordinator.peekInbox(workspaceId, parentSessionId);
+        const matchingIndices: number[] = [];
+        for (let i = 0; i < peeked.length; i += 1) {
+          if (matchesAwaitedCompletion(peeked[i]!, agentSessionId, correlationId, runId)) {
+            matchingIndices.push(i);
+          }
+        }
+        if (matchingIndices.length === 0) return;
+
+        // Fast path: all matching receipts sit at the front of the inbox; drain ONLY those,
+        // leaving all sibling messages untouched in both memory and SQLite.
+        if (matchingIndices[matchingIndices.length - 1] === matchingIndices.length - 1) {
+          const drained = this.coordinator.drainInbox(workspaceId, parentSessionId, matchingIndices.length);
+          for (const queued of drained) {
+            if (matchesAwaitedCompletion(queued, agentSessionId, correlationId, runId)) {
+              this.deps.log.debug?.(`[SubagentExecutor] Swallowed duplicate completion message ${queued.id} for agent ${agentSessionId}`);
+              continue;
+            }
+            try { this.coordinator.reEnqueueMessage(workspaceId, parentSessionId, queued.id); }
+            catch (error) { this.deps.log.warn(`[SubagentExecutor] Failed to re-enqueue inbox message ${queued.id}: ${message(error)}`); }
+          }
+          return;
+        }
+
+        // General path: matching receipt sits behind sibling messages (possibly in a full inbox).
+        // Drain synchronously in full, drop ONLY matching receipts, and restore every sibling in exact FIFO order.
+        // Because at least one matching receipt is dropped, re-enqueueing preserved items never overflows MAX_INBOX_SIZE.
+        const preserved: WorkspaceMessage[] = [];
+        const maxDrainRounds = Math.max(10, Math.ceil((peeked.length + 100) / 10));
+        for (let round = 0; round < maxDrainRounds; round += 1) {
+          const batch = this.coordinator.drainInbox(workspaceId, parentSessionId, 10);
+          if (batch.length === 0) break;
+          for (const queued of batch) {
+            if (matchesAwaitedCompletion(queued, agentSessionId, correlationId, runId)) {
+              this.deps.log.debug?.(`[SubagentExecutor] Swallowed duplicate completion message ${queued.id} for agent ${agentSessionId}`);
+              continue;
+            }
+            preserved.push(queued);
+          }
+        }
+        for (const item of preserved) {
+          try { this.coordinator.reEnqueueMessage(workspaceId, parentSessionId, item.id); }
+          catch (error) { this.deps.log.warn(`[SubagentExecutor] Failed to re-enqueue inbox message ${item.id}: ${message(error)}`); }
+        }
+        return;
+      }
+
+      // Legacy fallback for minimal test doubles that do not implement peekInbox.
+      for (const queued of this.coordinator.drainInbox(workspaceId, parentSessionId, 10)) {
+        if (matchesAwaitedCompletion(queued, agentSessionId, correlationId, runId)) {
+          this.deps.log.debug?.(`[SubagentExecutor] Swallowed duplicate completion message ${queued.id} for agent ${agentSessionId}`);
+          continue;
+        }
+        try { this.coordinator.reEnqueueMessage(workspaceId, parentSessionId, queued.id); }
+        catch (error) { this.deps.log.warn(`[SubagentExecutor] Failed to re-enqueue inbox message ${queued.id}: ${message(error)}`); }
+      }
+    } catch (error) {
+      this.deps.log.warn(`[SubagentExecutor] Failed to drain parent inbox for dedup: ${message(error)}`);
+    }
+  }
+
+  /** `wait_for_subagent_completion`: event-driven wakeup with bounded fallback; contract C7 settle fallback. */
   private async pollForCompletion(ctx: ChatExecutionContext, run: SubagentWaitRun, background: AbortSignal): Promise<JsonValue> {
     const { workspaceId, agentSessionId } = run;
     const timing = this.timing();
@@ -377,8 +567,15 @@ export class SubagentExecutor {
           this.deps.log.warn(`[SubagentExecutor] Transient error polling agent ${agentSessionId} status: ${message(error)}`);
         }
       }
-      if (this.now() >= deadline) break;
-      await sleep(timing.pollIntervalMs, waitSignal);
+      const remainingMs = deadline - this.now();
+      if (remainingMs <= 0) break;
+      const fallbackSliceMs = this.deps.timing !== undefined || run.watchAgentSettle
+        ? timing.pollIntervalMs
+        : EVENT_WAKE_FALLBACK_MS;
+      await this.waitForWakeOrTimeout(
+        workspaceId, ctx.session_id, agentSessionId, taskManager, run.taskId,
+        Math.min(remainingMs, fallbackSliceMs), waitSignal,
+      );
     }
 
     const common = { workspace_id: workspaceId, agent_session_id: agentSessionId, run_id: run.runId,
@@ -391,27 +588,17 @@ export class SubagentExecutor {
         skill_id: run.skillId, resumed: run.resumed, message: hint };
     }
 
-    try {
-      for (const queued of this.coordinator.drainInbox(workspaceId, ctx.session_id, 10)) {
-        if (isOwnAgentCompletion(queued.content, agentSessionId)) {
-          this.deps.log.debug?.(`[SubagentExecutor] Swallowed duplicate completion message ${queued.id} for agent ${agentSessionId}`);
-          continue;
-        }
-        try { this.coordinator.reEnqueueMessage(workspaceId, ctx.session_id, queued.id); }
-        catch (error) { this.deps.log.warn(`[SubagentExecutor] Failed to re-enqueue inbox message ${queued.id}: ${message(error)}`); }
-      }
-    } catch (error) {
-      this.deps.log.warn(`[SubagentExecutor] Failed to drain parent inbox for dedup: ${message(error)}`);
-    }
+    this.swallowOwnCompletion(workspaceId, ctx.session_id, agentSessionId, run.taskMessageId, run.runId);
 
-    const output = terminal.resultSummary ?? '';
+    const rawSummary = terminal.resultSummary ?? '';
+    const output = neutralize(rawSummary);
     const result: JsonObject = { ...common, status: terminal.status, output,
-      output_truncated: [...output].length >= RESULT_SUMMARY_BUDGET_CHARS, auto_created_workspace: run.autoCreatedWorkspace,
+      output_truncated: [...rawSummary].length >= RESULT_SUMMARY_BUDGET_CHARS, auto_created_workspace: run.autoCreatedWorkspace,
       profile_id: run.profileId, skill_id: run.skillId, resumed: run.resumed,
       token_usage: run.runId === '' || ctx.chat_v2_db === null ? null : this.runUsage(run.runId) };
     if (terminal.status === 'failed') {
-      result.error = terminal.resultSummary !== null && terminal.resultSummary !== ''
-        ? terminal.resultSummary : 'Subagent failed without an error summary';
+      result.error = rawSummary !== ''
+        ? output : 'Subagent failed without an error summary';
     }
     if (run.isBrowserWorker && typeof this.deps.getBrowserHostFacts === 'function') {
       try {

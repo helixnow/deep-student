@@ -79,6 +79,7 @@ export interface FsrsImportedSchedule {
   state: number; stability: number | null; difficulty: number | null;
   elapsedDays: number; scheduledDays: number; reps: number; lapses: number;
   dueMs: number; lastReviewMs: number | null; suspended: boolean;
+  desiredRetention?: number | null; decay?: number | null;
 }
 /** 外部导入卡片的历史复习日志条（Anki `revlog` → `fsrs_review_logs`）。 */
 export interface FsrsImportedReviewLog {

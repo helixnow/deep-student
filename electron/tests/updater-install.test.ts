@@ -11,18 +11,32 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import { c as createTar } from 'tar';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CheckedUpdate, UpdaterRuntime } from '../shell/updater.ts';
-import { escapeMsiArg, escapeNsisArg, extractZip, installPackage, type ShellExecuteW } from '../shell/updater-install.ts';
+import { buildMacElevatedMoveOsascriptArgs, escapeMsiArg, escapeNsisArg, extractZip, installPackage, type ShellExecuteW } from '../shell/updater-install.ts';
 
 const spawned = vi.hoisted(() => [] as Array<{ command: string; args: string[]; options: unknown }>);
-vi.mock('node:child_process', async (importOriginal) => ({
-  ...await importOriginal<typeof import('node:child_process')>(),
-  spawn: (command: string, args: string[], options: unknown) => {
-    spawned.push({ command, args, options });
-    return { unref: () => undefined };
-  },
-}));
+const execFileSyncCalls = vi.hoisted(() => [] as Array<{ command: string; args: string[]; options: unknown }>);
+const mockExecFileSyncOsascript = vi.hoisted(() => ({ enabled: false }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: (command: string, args: string[], options: unknown) => {
+      spawned.push({ command, args, options });
+      return { unref: () => undefined };
+    },
+    execFileSync: ((command: string, args: string[], options: unknown) => {
+      if (mockExecFileSyncOsascript.enabled && command === 'osascript') {
+        execFileSyncCalls.push({ command, args: [...args], options });
+        return Buffer.alloc(0);
+      }
+      return actual.execFileSync(command, args, options as Parameters<typeof actual.execFileSync>[2]);
+    }) as typeof actual.execFileSync,
+  };
+});
 /** 对这个路径的 chmodSync 失败（EPERM），其余照常。 */
 const failChmod = vi.hoisted(() => ({ path: null as string | null }));
+/** 对这个源路径的 renameSync 失败（EACCES），其余照常。 */
+const failRename = vi.hoisted(() => ({ path: null as string | null }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
   return {
@@ -30,6 +44,10 @@ vi.mock('node:fs', async (importOriginal) => {
     chmodSync: (path: string, mode: number) => {
       if (path === failChmod.path) throw Object.assign(new Error(`EPERM: operation not permitted, chmod '${path}'`), { code: 'EPERM' });
       fs.chmodSync(path, mode);
+    },
+    renameSync: (oldPath: string, newPath: string) => {
+      if (oldPath === failRename.path) throw Object.assign(new Error(`EACCES: permission denied, rename '${oldPath}'`), { code: 'EACCES' });
+      fs.renameSync(oldPath, newPath);
     },
   };
 });
@@ -45,8 +63,11 @@ beforeEach(() => {
   mkdirSync(temp);
   vi.stubEnv('TMPDIR', temp);
   spawned.length = 0;
+  execFileSyncCalls.length = 0;
+  mockExecFileSyncOsascript.enabled = false;
   koffiLoad.mockReset();
   failChmod.path = null;
+  failRename.path = null;
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -259,6 +280,51 @@ describe.skipIf(process.platform === 'win32')('install on macOS', () => {
       .rejects.toThrow();
     expect(readFileSync(join(app, 'Contents/MacOS/Deep Student'), 'utf8')).toBe('old binary');
     expect(readdirSync(temp)).toEqual([]);
+  });
+
+  it('builds argv-safe osascript arguments without interpolating paths into AppleScript or shell quotes', async () => {
+    const hostileApp = `/Applications/Bob's "App" $(touch /tmp/pwn) \`id\`.app`;
+    const hostileExtract = `/tmp/-weird'dir/tauri_updated_app`;
+    const args = buildMacElevatedMoveOsascriptArgs(hostileApp, hostileExtract);
+
+    const separatorIndex = args.indexOf('--');
+    expect(separatorIndex).toBeGreaterThan(0);
+    const scriptChunks = args.slice(0, separatorIndex);
+    const trailingArgv = args.slice(separatorIndex + 1);
+
+    expect(trailingArgv).toEqual([hostileApp, hostileExtract]);
+    const joinedScript = scriptChunks.join('\n');
+    expect(joinedScript).toContain('on run argv');
+    expect(joinedScript).toContain('quoted form of (item 1 of argv)');
+    expect(joinedScript).toContain('quoted form of (item 2 of argv)');
+    expect(joinedScript).toContain('with administrator privileges');
+    expect(joinedScript).not.toContain(hostileApp);
+    expect(joinedScript).not.toContain(hostileExtract);
+    expect(joinedScript).not.toContain('$(touch');
+
+    // End-to-end elevated fallback when moving the existing .app hits EACCES
+    const app = join(scratch, `Bob's $(id).app`);
+    const executable = join(app, 'Contents/MacOS/Deep Student');
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(executable, 'old binary');
+    const bytes = await tarGz(scratch, {
+      'Deep Student.app/Contents/MacOS/Deep Student': 'new binary',
+      'Deep Student.app/Contents/Info.plist': '<plist/>',
+      'Deep Student.app/Contents/Resources/app.asar': 'sealed app content',
+    }, 'Deep Student.app');
+
+    failRename.path = app;
+    mockExecFileSyncOsascript.enabled = true;
+    await installPackage(update(), bytes, runtime({ platform: 'darwin', execPath: executable }));
+
+    expect(execFileSyncCalls).toHaveLength(1);
+    const call = execFileSyncCalls[0]!;
+    expect(call.command).toBe('osascript');
+    const dashIndex = call.args.indexOf('--');
+    expect(dashIndex).toBeGreaterThan(0);
+    expect(call.args.slice(0, dashIndex).join('\n')).not.toContain(`Bob's`);
+    expect(call.args[dashIndex + 1]).toBe(app);
+    expect(call.args[dashIndex + 2]).toMatch(/tauri_updated_app/);
   });
 });
 

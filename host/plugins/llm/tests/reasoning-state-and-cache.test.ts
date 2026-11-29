@@ -5,6 +5,10 @@ import {
   pickCanonicalReasoningText, sanitizeHistoryReasoningForTarget,
 } from '../src/reasoning_state_scope.ts';
 import {
+  buildModel2Messages, scopeThoughtSignature, unwrapThoughtSignatureForTarget,
+} from '../src/model2_messages.ts';
+import { readModel2 } from '../src/model2_transport.ts';
+import {
   normalizeProviderUsageWithCache, providerAcceptsPromptCacheKey, resolveToolChoicePreservingCache,
   scopedPromptCacheKey, stablePromptCacheKey,
 } from '../src/prompt_cache.ts';
@@ -202,5 +206,113 @@ describe('audited reasoning levels', () => {
     expect(mapSiliconFlowReasoningOverride({ ...config, reasoningEffort: 'none' })).toBeNull();
     expect(mapSiliconFlowReasoningOverride({ ...config, providerType: 'custom' })).toBeNull();
     expect(mapSiliconFlowReasoningOverride({ ...config, providerType: 'custom', baseUrl: 'https://api.siliconflow.cn/v1' })?.reasoningEffort).toBe('max');
+  });
+});
+
+describe('PR-15-1: cross-provider thought_signature stateScope isolation (Gemini <-> Claude)', () => {
+  const gemini = makeConfig({
+    providerType: 'google', modelAdapter: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-2.5-pro', apiProtocol: 'gemini', isReasoning: true, supportsTools: true,
+  });
+  const claude = makeConfig({
+    providerType: 'anthropic', modelAdapter: 'anthropic', baseUrl: 'https://api.anthropic.com/v1',
+    model: 'claude-sonnet-4-6', apiProtocol: 'anthropic_messages', isReasoning: true, supportsTools: true,
+    thinkingEnabled: true, enableThinking: true,
+  });
+
+  it('strips Gemini thought_signature when switching to Claude and strips Claude thought_signature when switching to Gemini', () => {
+    const geminiScope = computeReasoningStateScope(gemini);
+    const claudeScope = computeReasoningStateScope(claude);
+    const scopedGeminiSig = scopeThoughtSignature('gem_raw_sig_1', geminiScope);
+    const scopedClaudeSig = scopeThoughtSignature('claude_raw_sig_1', claudeScope);
+
+    // Same-provider unwraps raw signature; cross-provider returns null.
+    expect(unwrapThoughtSignatureForTarget(scopedGeminiSig, gemini)).toBe('gem_raw_sig_1');
+    expect(unwrapThoughtSignatureForTarget(scopedGeminiSig, claude)).toBeNull();
+    expect(unwrapThoughtSignatureForTarget(scopedClaudeSig, claude)).toBe('claude_raw_sig_1');
+    expect(unwrapThoughtSignatureForTarget(scopedClaudeSig, gemini)).toBeNull();
+
+    // Gemini -> Claude: buildModel2Messages strips foreign thought_signature on both tool-call and plain turns.
+    const geminiToClaude = buildModel2Messages(claude, [
+      { role: 'user', content: 'q1' },
+      {
+        role: 'assistant', content: '', thinking_content: 'gemini thought', thought_signature: scopedGeminiSig,
+        tool_call: { id: 'tc1', tool_name: 'lookup', args_json: { q: 'a' } },
+      },
+      { role: 'tool', content: 'res', tool_result: { call_id: 'tc1' } },
+      { role: 'assistant', content: 'answer', thinking_content: 'gemini final thought', thought_signature: scopedGeminiSig },
+    ], 'sys', true, []);
+    const toolTurn = geminiToClaude[2] as Record<string, unknown>;
+    const plainTurn = geminiToClaude[4] as Record<string, unknown>;
+    expect(toolTurn.thought_signature).toBeUndefined();
+    expect(plainTurn.thought_signature).toBeUndefined();
+
+    // Claude -> Gemini: strips foreign Claude signature and redacted_thinking replay item!
+    const claudeToGemini = buildModel2Messages(gemini, [
+      { role: 'user', content: 'q1' },
+      {
+        role: 'assistant', content: 'claude answer', thinking_content: 'claude thought', thought_signature: scopedClaudeSig,
+        metadata: { openai_responses_reasoning_item: { type: 'redacted_thinking', data: 'opaque_claude', stateScope: claudeScope } },
+      },
+    ], 'sys', false, []);
+    const claudeTurnForGemini = claudeToGemini[2] as Record<string, unknown>;
+    expect(claudeTurnForGemini.thought_signature).toBeUndefined();
+    expect(claudeTurnForGemini.response_reasoning_item).toBeUndefined();
+
+    // Claude -> Claude: preserves unwrapped raw signature and redacted_thinking replay item (without internal stateScope).
+    const claudeToClaude = buildModel2Messages(claude, [
+      { role: 'user', content: 'q1' },
+      {
+        role: 'assistant', content: 'claude answer', thinking_content: 'claude thought', thought_signature: scopedClaudeSig,
+        metadata: { openai_responses_reasoning_item: { type: 'redacted_thinking', data: 'opaque_claude', stateScope: claudeScope } },
+      },
+    ], 'sys', false, []);
+    const claudeTurnForClaude = claudeToClaude[2] as Record<string, unknown>;
+    expect(claudeTurnForClaude.thought_signature).toBe('claude_raw_sig_1');
+    expect(claudeTurnForClaude.response_reasoning_item).toEqual({ type: 'redacted_thinking', data: 'opaque_claude' });
+  });
+
+  it('readModel2 stamps stateScope onto streamed ThoughtSignature and ResponseReasoningItem events', async () => {
+    const scope = computeReasoningStateScope(claude);
+    const dispatched: unknown[] = [];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"ok":1}\n\n'));
+        controller.close();
+      },
+    });
+    const collector = {
+      ended: false,
+      dispatch(events: readonly unknown[]) {
+        dispatched.push(...events);
+        if (events.some(e => (e as { type: string }).type === 'Done')) collector.ended = true;
+      },
+      finishPending() {},
+      snapshot: () => ({ content: 'hi', reasoning: '', chunkCount: 1, usage: null, toolCalls: [], terminalSuccess: true, terminalFailure: null, ended: true }),
+    };
+    await readModel2(
+      new Response(body, { status: 200 }),
+      {
+        adapter: {
+          parseStream: () => [
+            { type: 'ThoughtSignature', value: 'raw_sig_stream' },
+            { type: 'ResponseReasoningItem', value: { type: 'redacted_thinking', data: 'opaque_1' } },
+            { type: 'ContentChunk', value: 'hi' },
+            { type: 'Done' },
+          ],
+          finishStream: () => [],
+        },
+        requiresExplicitStreamCompletion: false,
+        request: { codex: false },
+      } as never,
+      { streamEvent: 'evt_scope', sink: { emit: () => undefined } } as never,
+      'req_1',
+      { consumePendingCancel: async () => false, clearCancelStream: async () => undefined },
+      new AbortController().signal,
+      collector as never,
+      scope,
+    );
+    expect(dispatched).toContainEqual({ type: 'ThoughtSignature', value: scopeThoughtSignature('raw_sig_stream', scope) });
+    expect(dispatched).toContainEqual({ type: 'ResponseReasoningItem', value: { type: 'redacted_thinking', data: 'opaque_1', stateScope: scope } });
   });
 });

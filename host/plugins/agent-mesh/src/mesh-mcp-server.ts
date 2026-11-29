@@ -4,11 +4,13 @@
  * Binds strictly to `127.0.0.1:0` (ephemeral loopback port) and authenticates
  * every request with per-agent scoped `Authorization: Bearer <token>` credentials.
  *
- * Exposes two simultaneous protocols backed by the same 8 Mesh & Study tools:
+ * Exposes three simultaneous protocols backed by the same 8 Mesh & Study tools:
  * 1. `POST /mcp` — Streamable HTTP / JSON-RPC 2.0 MCP server (`initialize`,
  *    `notifications/initialized`, `ping`, `tools/list`, `tools/call`);
- * 2. `POST /api/call` — Clean JSON RPC-over-REST endpoint consumed by `dstu-mesh`
- *    CLI shims (`cli-shim.ts`).
+ * 2. `POST /api/call` — Clean JSON RPC-over-REST endpoint;
+ * 3. `POST /api/cli-argv` — Raw argv dispatch endpoint (JSON `{ argv }` or
+ *    NUL-delimited `application/x-dstu-argv0`) consumed by `dstu-mesh` CLI shims
+ *    (`cli-shim.ts`) without shell JSON quoting or `ELECTRON_RUN_AS_NODE`.
  */
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -40,6 +42,7 @@ export interface MeshAgentTokenScope {
   rosterName: string;
   threadId: string;
   rootPath: string;
+  readOnly?: boolean;
 }
 
 export interface MeshPostBoardInput {
@@ -367,15 +370,266 @@ function optionalStringArray(obj: Record<string, unknown>, field: string, requir
   return val as string[];
 }
 
+const CLI_SUBCOMMAND_TO_TOOL: Readonly<Record<string, MeshToolName>> = {
+  post: 'mesh_post_board',
+  read: 'mesh_read_board',
+  ask: 'mesh_ask_peer',
+  handoff: 'mesh_handoff',
+  claim: 'mesh_claim_files',
+  release: 'mesh_release_files',
+  park: 'mesh_park',
+  context: 'study_read_context',
+};
+
+export const MESH_CLI_USAGE_TEXT = [
+  'Usage: dstu-mesh <subcommand> [options]',
+  '',
+  'Subcommands:',
+  '  post <text...> [--mention @a,@b] [--channel <name>] [--reply-to <seq>]',
+  '  read [--since <seq>] [--limit <n>]',
+  '  ask <targetAgent> <question...> [--context <p1,p2>]',
+  '  handoff <targetAgent> --summary <text> --next <task> [--files <f1,f2>]',
+  '  claim <path1> [path2...] [--wait <ms>]',
+  '  release [path1] [path2...]',
+  '  park [summary...]',
+  '  context <query...> [--resource <id>] [--max-chars <n>]',
+].join('\n');
+
+export type ParsedMeshCliArgv =
+  | { kind: 'help'; usage: string; exitCode: number }
+  | { kind: 'call'; tool: MeshToolName; args: Record<string, unknown> };
+
+function parseCliFlagsAndPositionals(rawArgs: readonly string[]): {
+  flags: Map<string, string[]>;
+  positionals: string[];
+} {
+  const flags = new Map<string, string[]>();
+  const positionals: string[] = [];
+  let literalRest = false;
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (literalRest) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      literalRest = true;
+      continue;
+    }
+    if (arg.startsWith('--') && arg.length > 2) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx > 2) {
+        const key = arg.slice(2, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        const list = flags.get(key) ?? [];
+        list.push(val);
+        flags.set(key, list);
+      } else {
+        const key = arg.slice(2);
+        const next = rawArgs[i + 1];
+        if (next !== undefined && !next.startsWith('--')) {
+          const list = flags.get(key) ?? [];
+          list.push(next);
+          flags.set(key, list);
+          i++;
+        } else {
+          flags.set(key, ['true']);
+        }
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  return { flags, positionals };
+}
+
+function cliFirstFlag(flags: Map<string, string[]>, ...names: string[]): string | undefined {
+  for (const name of names) {
+    const vals = flags.get(name);
+    if (vals && vals.length > 0) return vals[vals.length - 1];
+  }
+  return undefined;
+}
+
+function cliSplitListFlag(flags: Map<string, string[]>, ...names: string[]): string[] | undefined {
+  const collected: string[] = [];
+  for (const name of names) {
+    const vals = flags.get(name);
+    if (!vals) continue;
+    for (const v of vals) {
+      for (const item of v.split(',')) {
+        const trimmed = item.trim();
+        if (trimmed) collected.push(trimmed);
+      }
+    }
+  }
+  return collected.length > 0 ? collected : undefined;
+}
+
+function cliParseOptionalInt(raw: string | undefined, label: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) {
+    throw new ToolArgumentValidationError(`Invalid integer for ${label}: ${raw}`);
+  }
+  return n;
+}
+
+/**
+ * Parses raw `dstu-mesh` CLI arguments into a Mesh tool call (or usage response).
+ * Executed inside the Host process for `POST /api/cli-argv` so thin CLI shims
+ * (`node`, `python3`, `powershell.exe`, `curl`) never duplicate flag parsing or
+ * build JSON strings in shell scripts.
+ */
+export function parseMeshCliArgv(argv: readonly string[]): ParsedMeshCliArgv {
+  if (argv.length === 0) {
+    return { kind: 'help', usage: MESH_CLI_USAGE_TEXT, exitCode: 1 };
+  }
+  const subcommand = argv[0]!;
+  if (subcommand === '--help' || subcommand === '-h' || subcommand === 'help') {
+    return { kind: 'help', usage: MESH_CLI_USAGE_TEXT, exitCode: 0 };
+  }
+
+  const tool = CLI_SUBCOMMAND_TO_TOOL[subcommand];
+  if (!tool) {
+    throw new ToolArgumentValidationError(
+      `Unknown subcommand "${subcommand}". Expected one of: ${Object.keys(CLI_SUBCOMMAND_TO_TOOL).join(', ')}`,
+    );
+  }
+  const { flags, positionals } = parseCliFlagsAndPositionals(argv.slice(1));
+
+  switch (subcommand) {
+    case 'post': {
+      const text = cliFirstFlag(flags, 'text', 'message') ?? positionals.join(' ').trim();
+      if (!text) throw new ToolArgumentValidationError('dstu-mesh post requires message text');
+      const mentions = cliSplitListFlag(flags, 'mention', 'mentions');
+      const channel = cliFirstFlag(flags, 'channel');
+      const replyToSeq = cliParseOptionalInt(cliFirstFlag(flags, 'reply-to', 'replyToSeq'), '--reply-to');
+      const args: Record<string, unknown> = { text };
+      if (mentions) args.mentions = mentions;
+      if (channel !== undefined) args.channel = channel;
+      if (replyToSeq !== undefined) args.replyToSeq = replyToSeq;
+      return { kind: 'call', tool, args };
+    }
+
+    case 'read': {
+      const sinceRaw = cliFirstFlag(flags, 'since', 'since-seq', 'sinceSeq') ?? positionals[0];
+      const limitRaw = cliFirstFlag(flags, 'limit') ?? positionals[1];
+      const sinceSeq = cliParseOptionalInt(sinceRaw, '--since');
+      const limit = cliParseOptionalInt(limitRaw, '--limit');
+      const args: Record<string, unknown> = {};
+      if (sinceSeq !== undefined) args.sinceSeq = sinceSeq;
+      if (limit !== undefined) args.limit = limit;
+      return { kind: 'call', tool, args };
+    }
+
+    case 'ask': {
+      const targetFlag = cliFirstFlag(flags, 'target', 'to', 'targetAgent');
+      const targetAgent = targetFlag ?? positionals[0];
+      const question =
+        cliFirstFlag(flags, 'question') ??
+        (targetFlag ? positionals.join(' ') : positionals.slice(1).join(' ')).trim();
+      if (!targetAgent || !question) {
+        throw new ToolArgumentValidationError('Usage: dstu-mesh ask <targetAgent> <question...> [--context p1,p2]');
+      }
+      const contextPaths = cliSplitListFlag(flags, 'context', 'context-paths', 'contextPaths');
+      const args: Record<string, unknown> = { targetAgent, question };
+      if (contextPaths) args.contextPaths = contextPaths;
+      return { kind: 'call', tool, args };
+    }
+
+    case 'handoff': {
+      const targetFlag = cliFirstFlag(flags, 'target', 'to', 'targetAgent');
+      const targetAgent = targetFlag ?? positionals[0];
+      const posOffset = targetFlag ? 0 : 1;
+      const summary = cliFirstFlag(flags, 'summary') ?? positionals[posOffset];
+      const nextTask =
+        cliFirstFlag(flags, 'next', 'next-task', 'nextTask') ??
+        positionals.slice(posOffset + 1).join(' ').trim();
+      if (!targetAgent || !summary || !nextTask) {
+        throw new ToolArgumentValidationError(
+          'Usage: dstu-mesh handoff <targetAgent> --summary <summary> --next <nextTask> [--files f1,f2]',
+        );
+      }
+      const changedFiles = cliSplitListFlag(flags, 'files', 'changed-files', 'changedFiles');
+      const args: Record<string, unknown> = { targetAgent, summary, nextTask };
+      if (changedFiles) args.changedFiles = changedFiles;
+      return { kind: 'call', tool, args };
+    }
+
+    case 'claim': {
+      const flagPaths = cliSplitListFlag(flags, 'paths', 'path') ?? [];
+      const posPaths: string[] = [];
+      for (const p of positionals) {
+        for (const item of p.split(',')) {
+          const trimmed = item.trim();
+          if (trimmed) posPaths.push(trimmed);
+        }
+      }
+      const paths = [...flagPaths, ...posPaths];
+      if (paths.length === 0) {
+        throw new ToolArgumentValidationError('Usage: dstu-mesh claim <path1> [path2...] [--wait <ms>]');
+      }
+      const waitMs = cliParseOptionalInt(cliFirstFlag(flags, 'wait', 'wait-ms', 'waitMs'), '--wait');
+      const args: Record<string, unknown> = { paths };
+      if (waitMs !== undefined) args.waitMs = waitMs;
+      return { kind: 'call', tool, args };
+    }
+
+    case 'release': {
+      const flagPaths = cliSplitListFlag(flags, 'paths', 'path') ?? [];
+      const posPaths: string[] = [];
+      for (const p of positionals) {
+        for (const item of p.split(',')) {
+          const trimmed = item.trim();
+          if (trimmed) posPaths.push(trimmed);
+        }
+      }
+      const paths = [...flagPaths, ...posPaths];
+      const args: Record<string, unknown> = paths.length > 0 ? { paths } : {};
+      return { kind: 'call', tool, args };
+    }
+
+    case 'park': {
+      const summary =
+        cliFirstFlag(flags, 'summary') ??
+        (positionals.length > 0 ? positionals.join(' ').trim() : undefined);
+      const args: Record<string, unknown> = summary ? { summary } : {};
+      return { kind: 'call', tool, args };
+    }
+
+    case 'context': {
+      const query = cliFirstFlag(flags, 'query', 'q') ?? positionals.join(' ').trim();
+      const resourceId = cliFirstFlag(flags, 'resource', 'resource-id', 'resourceId');
+      const maxChars = cliParseOptionalInt(cliFirstFlag(flags, 'max-chars', 'maxChars'), '--max-chars');
+      const effectiveQuery = query || (resourceId ?? '');
+      if (!effectiveQuery) {
+        throw new ToolArgumentValidationError('Usage: dstu-mesh context <query...> [--resource <id>] [--max-chars <n>]');
+      }
+      const args: Record<string, unknown> = { query: effectiveQuery };
+      if (resourceId !== undefined) args.resourceId = resourceId;
+      if (maxChars !== undefined) args.maxChars = maxChars;
+      return { kind: 'call', tool, args };
+    }
+
+    default:
+      throw new ToolArgumentValidationError(`Unsupported subcommand: ${subcommand}`);
+  }
+}
+
 export function normalizeMeshBridgeUrls(endpointUrl: string): {
   baseUrl: string;
   mcpEndpointUrl: string;
   apiEndpointUrl: string;
+  cliArgvEndpointUrl: string;
 } {
   const trimmed = endpointUrl.trim().replace(/\/+$/, '');
   let baseUrl = trimmed;
   if (baseUrl.endsWith('/mcp')) {
     baseUrl = baseUrl.slice(0, -'/mcp'.length);
+  } else if (baseUrl.endsWith('/api/cli-argv')) {
+    baseUrl = baseUrl.slice(0, -'/api/cli-argv'.length);
   } else if (baseUrl.endsWith('/api/call')) {
     baseUrl = baseUrl.slice(0, -'/api/call'.length);
   }
@@ -383,6 +637,7 @@ export function normalizeMeshBridgeUrls(endpointUrl: string): {
     baseUrl,
     mcpEndpointUrl: `${baseUrl}/mcp`,
     apiEndpointUrl: `${baseUrl}/api/call`,
+    cliArgvEndpointUrl: `${baseUrl}/api/cli-argv`,
   };
 }
 
@@ -585,6 +840,10 @@ export class MeshMcpServer {
     return `${this.baseUrl}/api/call`;
   }
 
+  get apiCliArgvUrl(): string {
+    return `${this.baseUrl}/api/cli-argv`;
+  }
+
   /**
    * Issues a cryptographically random Bearer token bound strictly to a single agent thread scope.
    */
@@ -738,7 +997,7 @@ export class MeshMcpServer {
     });
   }
 
-  async #readJsonBody(req: http.IncomingMessage): Promise<{ ok: true; value: unknown } | { ok: false; status: number; message: string }> {
+  async #readRawBody(req: http.IncomingMessage): Promise<{ ok: true; buffer: Buffer } | { ok: false; status: number; message: string }> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
@@ -751,7 +1010,14 @@ export class MeshMcpServer {
       chunks.push(buf);
     }
 
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    return { ok: true, buffer: Buffer.concat(chunks) };
+  }
+
+  async #readJsonBody(req: http.IncomingMessage): Promise<{ ok: true; value: unknown } | { ok: false; status: number; message: string }> {
+    const rawResult = await this.#readRawBody(req);
+    if (!rawResult.ok) return rawResult;
+
+    const raw = rawResult.buffer.toString('utf8').trim();
     if (!raw) {
       return { ok: false, status: 400, message: 'Empty JSON request body' };
     }
@@ -760,6 +1026,58 @@ export class MeshMcpServer {
     } catch {
       return { ok: false, status: 400, message: 'Malformed JSON body' };
     }
+  }
+
+  #decodeNulDelimitedArgv(buf: Buffer): string[] {
+    if (buf.length === 0) return [];
+    const args: string[] = [];
+    let start = 0;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 0) {
+        args.push(buf.subarray(start, i).toString('utf8'));
+        start = i + 1;
+      }
+    }
+    if (start < buf.length) {
+      args.push(buf.subarray(start).toString('utf8'));
+    }
+    return args;
+  }
+
+  async #readCliArgvBody(req: http.IncomingMessage): Promise<{ ok: true; argv: string[] } | { ok: false; status: number; message: string }> {
+    const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+    const rawResult = await this.#readRawBody(req);
+    if (!rawResult.ok) return rawResult;
+
+    if (
+      contentType.includes('application/x-dstu-argv0') ||
+      contentType.includes('application/octet-stream')
+    ) {
+      return { ok: true, argv: this.#decodeNulDelimitedArgv(rawResult.buffer) };
+    }
+
+    const raw = rawResult.buffer.toString('utf8').trim();
+    if (!raw) {
+      return { ok: false, status: 400, message: 'Empty request body' };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return { ok: false, status: 400, message: 'Malformed JSON body' };
+    }
+
+    let rawArgv: unknown;
+    if (Array.isArray(parsed)) {
+      rawArgv = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>;
+      rawArgv = typeof record.argv === 'string' ? [record.argv] : record.argv;
+    }
+    if (!Array.isArray(rawArgv) || !rawArgv.every((item) => typeof item === 'string')) {
+      return { ok: false, status: 400, message: 'Request body must be a JSON object { argv: string[] }' };
+    }
+    return { ok: true, argv: rawArgv };
   }
 
   #sendJson(
@@ -771,6 +1089,22 @@ export class MeshMcpServer {
     const body = JSON.stringify(payload);
     res.writeHead(statusCode, {
       'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(body)),
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  #sendText(
+    res: http.ServerResponse,
+    statusCode: number,
+    text: string,
+    extraHeaders?: Record<string, string>,
+  ): void {
+    const body = text.endsWith('\n') ? text : `${text}\n`;
+    res.writeHead(statusCode, {
+      'Content-Type': 'text/plain; charset=utf-8',
       'Content-Length': String(Buffer.byteLength(body)),
       'Cache-Control': 'no-store',
       ...extraHeaders,
@@ -832,6 +1166,11 @@ export class MeshMcpServer {
       }
 
       case 'mesh_claim_files': {
+        if (scope.readOnly === true) {
+          throw new Error(
+            'AGENT_MESH_READ_ONLY_VIOLATION: mesh_claim_files is forbidden during a read-only turn (readOnly: true)',
+          );
+        }
         const paths = optionalStringArray(args, 'paths', true)!;
         const waitMs = optionalNumber(args, 'waitMs');
         const input: MeshClaimFilesInput = {
@@ -969,12 +1308,15 @@ export class MeshMcpServer {
       }
 
       case 'tools/list': {
+        const tools = scope.readOnly === true
+          ? MESH_MCP_TOOLS.filter((tool) => tool.name !== 'mesh_claim_files')
+          : MESH_MCP_TOOLS;
         return {
           response: {
             jsonrpc: '2.0',
             id,
             result: {
-              tools: MESH_MCP_TOOLS,
+              tools,
             },
           },
         };
@@ -1064,8 +1406,21 @@ export class MeshMcpServer {
 
   async #handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
+      const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const pathname = parsedUrl.pathname;
+      const cliTextFormat = pathname === '/api/cli-argv' && parsedUrl.searchParams.get('format') === 'cli';
+
       const scope = this.#authenticateRequest(req);
       if (!scope) {
+        if (cliTextFormat) {
+          this.#sendText(
+            res,
+            401,
+            'dstu-mesh error (401): Unauthorized: valid Bearer token required',
+            { 'WWW-Authenticate': 'Bearer realm="dstu-mesh"' },
+          );
+          return;
+        }
         this.#sendJson(
           res,
           401,
@@ -1074,9 +1429,6 @@ export class MeshMcpServer {
         );
         return;
       }
-
-      const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const pathname = parsedUrl.pathname;
 
       if (pathname === '/mcp') {
         if (req.method === 'GET') {
@@ -1207,6 +1559,74 @@ export class MeshMcpServer {
           }
           const message = err instanceof Error ? err.message : String(err);
           this.#sendJson(res, 500, { ok: false, error: message });
+        }
+        return;
+      }
+
+      if (pathname === '/api/cli-argv') {
+        if (req.method !== 'POST') {
+          if (cliTextFormat) {
+            this.#sendText(res, 405, 'dstu-mesh error (405): Method not allowed; use POST', { Allow: 'POST' });
+          } else {
+            this.#sendJson(res, 405, { ok: false, error: 'Method not allowed; use POST' }, { Allow: 'POST' });
+          }
+          return;
+        }
+
+        const argvResult = await this.#readCliArgvBody(req);
+        if (!argvResult.ok) {
+          if (cliTextFormat) {
+            this.#sendText(res, argvResult.status, `dstu-mesh error (${argvResult.status}): ${argvResult.message}`);
+          } else {
+            this.#sendJson(res, argvResult.status, { ok: false, error: argvResult.message });
+          }
+          return;
+        }
+
+        let parsedCli: ParsedMeshCliArgv;
+        try {
+          parsedCli = parseMeshCliArgv(argvResult.argv);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (cliTextFormat) {
+            this.#sendText(res, 400, `dstu-mesh argument error: ${message}`);
+          } else {
+            this.#sendJson(res, 400, { ok: false, error: message });
+          }
+          return;
+        }
+
+        if (parsedCli.kind === 'help') {
+          const status = parsedCli.exitCode === 0 ? 200 : 400;
+          if (cliTextFormat) {
+            this.#sendText(res, status, parsedCli.usage);
+          } else {
+            this.#sendJson(res, status, {
+              ok: parsedCli.exitCode === 0,
+              help: true,
+              exitCode: parsedCli.exitCode,
+              result: parsedCli.usage,
+              ...(parsedCli.exitCode !== 0 ? { error: parsedCli.usage } : {}),
+            });
+          }
+          return;
+        }
+
+        try {
+          const result = await this.#dispatchTool(scope, parsedCli.tool, parsedCli.args);
+          if (cliTextFormat) {
+            this.#sendText(res, 200, JSON.stringify(result ?? null, null, 2));
+          } else {
+            this.#sendJson(res, 200, { ok: true, tool: parsedCli.tool, result });
+          }
+        } catch (err) {
+          const status = err instanceof ToolArgumentValidationError ? 400 : 500;
+          const message = err instanceof Error ? err.message : String(err);
+          if (cliTextFormat) {
+            this.#sendText(res, status, `dstu-mesh error (${status}): ${message}`);
+          } else {
+            this.#sendJson(res, status, { ok: false, error: message });
+          }
         }
         return;
       }

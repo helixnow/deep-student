@@ -60,6 +60,7 @@ export interface BrowserCreateOptions {
   profileDir: string;
   initializationScript: string;
   headless?: boolean;
+  ephemeral?: boolean;
 }
 
 export interface BrowserTabInfo {
@@ -624,6 +625,7 @@ export async function handleBrowserShellRequest(
         profileDir: requireString(args, 'profileDir'),
         initializationScript: typeof args.initializationScript === 'string' ? args.initializationScript : '',
         ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
+        ...(typeof args.ephemeral === 'boolean' ? { ephemeral: args.ephemeral } : {}),
       };
       await surface.createContentWindow(options);
       return null;

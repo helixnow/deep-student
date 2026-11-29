@@ -90,11 +90,13 @@ describe('data_space/device_id.rs::get_device_id', () => {
   it('a primary .device_id that is not valid UTF-8 counts as absent: legacy copy wins and is migrated over it', async () => {
     // device_id.rs:76-77 `read_to_string(path).ok()?`：非法 UTF-8 是读取错误，该候选视为不存在。
     const dir = tempDir();
-    writeFileSync(join(dir, '.device_id'), Buffer.from([0x62, 0x6f, 0x78, 0xff, 0x2d, 0x31]));
+    const appDataDir = join(dir, 'xdg-data', 'com.deepstudent.app');
+    mkdirSync(appDataDir, { recursive: true });
+    writeFileSync(join(appDataDir, '.device_id'), Buffer.from([0x62, 0x6f, 0x78, 0xff, 0x2d, 0x31]));
     write(join(dir, 'home', 'deep-student', '.device_id'), 'global-id');
-    const paths = createPaths({ dataDir: dir, platform: 'linux', env: envFor(dir), log: () => {} });
+    const paths = createPaths({ dataDir: appDataDir, platform: 'linux', env: envFor(dir), log: () => {} });
     expect(await paths.dataSpaceDeviceId()).toBe('global-id');
-    expect(readFileSync(join(dir, '.device_id'), 'utf8')).toBe('global-id');
+    expect(readFileSync(join(appDataDir, '.device_id'), 'utf8')).toBe('global-id');
   });
 
   it('with no readable candidate a non-UTF-8 primary is replaced by a fresh hostname id, not a hash of its bytes', async () => {

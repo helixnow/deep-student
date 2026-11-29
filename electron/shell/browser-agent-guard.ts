@@ -23,6 +23,8 @@ import { isInternalIp, parseIp } from '../../host/platform/net-policy/index.ts';
 import { allowNavigationWithOptions, isBlockedForAgent, navigationDenyMessage } from '../../host/platform/net-policy/navigation.ts';
 
 export const AGENT_DNS_TIMEOUT_MS = 2_000;
+export const AGENT_DNS_CACHE_TTL_MS = 15_000;
+const MAX_DNS_CACHE_ENTRIES = 512;
 
 export interface AgentNavigationPolicyState {
   agentPrivateNetworkGuard: boolean;
@@ -44,7 +46,14 @@ export interface AgentNavigationGuardOptions {
   /** browser-content 会话尚未创建时（插件 preflight 先于建窗）使用的解析会话。 */
   fallbackSession?: Session;
   timeoutMs?: number;
+  dnsCacheTtlMs?: number;
+  now?: () => number;
   onBlocked?: AgentNavigationBlocked;
+}
+
+interface DnsCacheEntry {
+  addresses: string[];
+  expiresAt: number;
 }
 
 const LITERAL_BLOCKED = 'private/internal address literal is blocked for agent navigation';
@@ -71,11 +80,14 @@ export function resolvedAddressesVerdict(addresses: readonly string[]): string |
 export class AgentNavigationGuard {
   private state: AgentNavigationPolicyState = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
   private readonly timeoutMs: number;
+  private readonly dnsCacheTtlMs: number;
+  private readonly now: () => number;
   private readonly injectedLookup: ((host: string) => Promise<string[]>) | null;
   private readonly onBlocked: AgentNavigationBlocked;
   private session: Session | null;
   private readonly sessions = new WeakSet<Session>();
   private readonly contents = new WeakSet<WebContents>();
+  private readonly dnsCache = new Map<string, DnsCacheEntry>();
   /** 已超时但仍未返回的解析数；Rust 的单 worker 卡住期间新请求得到 busy。 */
   private stuck = 0;
 
@@ -83,6 +95,8 @@ export class AgentNavigationGuard {
     this.injectedLookup = options.lookup ?? null;
     this.session = options.fallbackSession ?? null;
     this.timeoutMs = options.timeoutMs ?? AGENT_DNS_TIMEOUT_MS;
+    this.dnsCacheTtlMs = options.dnsCacheTtlMs ?? AGENT_DNS_CACHE_TTL_MS;
+    this.now = options.now ?? Date.now;
     this.onBlocked = options.onBlocked ?? (() => undefined);
   }
 
@@ -104,11 +118,40 @@ export class AgentNavigationGuard {
       agentPrivateNetworkGuard: record.agentPrivateNetworkGuard as boolean,
       agentAllowInsecureHttp: record.agentAllowInsecureHttp as boolean,
     };
+    if (!this.state.agentPrivateNetworkGuard) {
+      this.dnsCache.clear();
+    }
   }
 
   /** 关闭 Agent 防护（Host 进程退出后插件状态随之失效，回到用户浏览的默认值）。 */
   reset(): void {
     this.state = { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false };
+    this.dnsCache.clear();
+  }
+
+  private getCachedAddresses(host: string): string[] | null {
+    if (this.dnsCacheTtlMs <= 0) return null;
+    const key = host.trim().toLowerCase();
+    const entry = this.dnsCache.get(key);
+    if (!entry) return null;
+    if (this.now() >= entry.expiresAt) {
+      this.dnsCache.delete(key);
+      return null;
+    }
+    return entry.addresses;
+  }
+
+  private setCachedAddresses(host: string, addresses: readonly string[]): void {
+    if (this.dnsCacheTtlMs <= 0) return;
+    const key = host.trim().toLowerCase();
+    if (this.dnsCache.size >= MAX_DNS_CACHE_ENTRIES && !this.dnsCache.has(key)) {
+      const oldestKey = this.dnsCache.keys().next().value;
+      if (oldestKey !== undefined) this.dnsCache.delete(oldestKey);
+    }
+    this.dnsCache.set(key, {
+      addresses: [...addresses],
+      expiresAt: this.now() + this.dnsCacheTtlMs,
+    });
   }
 
   /** `navigation_allowed` 不需要解析的部分。 */
@@ -128,12 +171,51 @@ export class AgentNavigationGuard {
     return { resolve: { host: parsed.hostname, port } };
   }
 
+  /**
+   * Subresource SSRF precheck (`xhr`, `fetch`, `script`, `image`, `stylesheet`, `subFrame`, `webSocket`, etc.).
+   * Exempts ONLY `data:` and `blob:` schemes; NEVER exempts `ws:` or `wss:`.
+   */
+  precheckSubresource(url: string): AgentPrecheck {
+    if (!this.state.agentPrivateNetworkGuard) return { allow: true };
+    let parsed: URL;
+    try { parsed = new URL(url); }
+    catch { return { block: LITERAL_BLOCKED }; }
+    const scheme = parsed.protocol.endsWith(':')
+      ? parsed.protocol.slice(0, -1).toLowerCase()
+      : parsed.protocol.toLowerCase();
+    if (scheme === 'data' || scheme === 'blob') return { allow: true };
+    if (scheme !== 'http' && scheme !== 'https' && scheme !== 'ws' && scheme !== 'wss') {
+      return { block: `scheme '${scheme}' is not allowed for agent subresource request` };
+    }
+    if (isBlockedForAgent(url)) return { block: LITERAL_BLOCKED };
+    if (parseAddress(parsed.hostname) !== null) return { allow: true };
+    const port = parsed.port !== ''
+      ? Number(parsed.port)
+      : scheme === 'http' || scheme === 'ws' ? 80 : 443;
+    if (!Number.isFinite(port)) return { block: 'missing port for agent subresource request' };
+    return { resolve: { host: parsed.hostname, port } };
+  }
+
   async check(url: string): Promise<string | null> {
     const pre = this.precheck(url);
     if ('allow' in pre) return null;
     if ('block' in pre) return pre.block;
     const answer = await this.resolveHost(pre.resolve.host);
-    return 'error' in answer ? answer.error : resolvedAddressesVerdict(answer.addresses);
+    if ('error' in answer) return answer.error;
+    this.setCachedAddresses(pre.resolve.host, answer.addresses);
+    return resolvedAddressesVerdict(answer.addresses);
+  }
+
+  async checkSubresource(url: string): Promise<string | null> {
+    const pre = this.precheckSubresource(url);
+    if ('allow' in pre) return null;
+    if ('block' in pre) return pre.block;
+    const cached = this.getCachedAddresses(pre.resolve.host);
+    if (cached !== null) return resolvedAddressesVerdict(cached);
+    const answer = await this.resolveHost(pre.resolve.host);
+    if ('error' in answer) return answer.error;
+    this.setCachedAddresses(pre.resolve.host, answer.addresses);
+    return resolvedAddressesVerdict(answer.addresses);
   }
 
   /** `BoundedDnsResolver::resolve`：2 s 超时；超时的解析未返回前，新的解析直接 busy。 */
@@ -178,20 +260,27 @@ export class AgentNavigationGuard {
     if (this.sessions.has(ses)) return;
     this.sessions.add(ses);
     ses.webRequest.onBeforeRequest((details, callback) => {
-      if (!this.enabled || details.resourceType !== 'mainFrame') {
+      if (!this.enabled) {
         callback({});
         return;
       }
-      void this.check(details.url).then((reason) => {
+      const verdictPromise = details.resourceType === 'mainFrame'
+        ? this.check(details.url)
+        : this.checkSubresource(details.url);
+      void verdictPromise.then((reason) => {
         if (reason !== null) this.onBlocked(details.url, reason, details.webContents ?? null);
         // RUST-FIX(RF-W06-agent-block-request-level-error-page): Rust 的同步拦截停在原页；请求层取消后 Chromium 在被拦 URL 上提交 ERR_BLOCKED_BY_CLIENT 错误页。
         callback(reason === null ? {} : { cancel: true });
       });
     });
     ses.webRequest.onHeadersReceived((details, callback) => {
+      if (!this.enabled) {
+        callback({});
+        return;
+      }
       // Electron 45 运行时带 `ip`（与 onResponseStarted 相同），类型声明里缺这一项。
       const { ip } = details as typeof details & { ip?: string };
-      const reason = details.resourceType === 'mainFrame' ? this.connectedAddressBlocked(ip) : null;
+      const reason = this.connectedAddressBlocked(ip);
       if (reason === null) {
         callback({});
         return;

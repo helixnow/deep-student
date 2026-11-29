@@ -20,6 +20,7 @@ function load() {
     setSecurity: advapi.func('uint32 __stdcall SetNamedSecurityInfoW(str16 path, uint32 type, uint32 info, void *owner, void *group, void *dacl, void *sacl)'),
     createJob: kernel.func('void * __stdcall CreateJobObjectW(void *security, str16 name)'),
     setJob: kernel.func('int __stdcall SetInformationJobObject(void *job, int kind, void *info, uint32 length)'),
+    openProcess: kernel.func('void * __stdcall OpenProcess(uint32 desired_access, int inherit_handle, uint32 process_id)'),
     assign: kernel.func('int __stdcall AssignProcessToJobObject(void *job, void *process)'),
     terminateJob: kernel.func('int __stdcall TerminateJobObject(void *job, uint32 code)'),
     close: kernel.func('int __stdcall CloseHandle(void *handle)'),
@@ -211,6 +212,84 @@ async function run(profile: AppContainerProfile, request: WindowsAppContainerLau
     if (thread !== null) win.close(thread);
     if (process !== null) win.close(process);
     win.close(job); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE applies to the whole tree.
+  }
+}
+
+export interface WindowsProcessJobHandle {
+  terminate(exitCode?: number): boolean;
+  close(): void;
+}
+
+const PROCESS_TERMINATE = 0x0001;
+const PROCESS_SET_QUOTA = 0x0100;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+/**
+ * Attaches an already-spawned Windows x64 child PID to an anonymous
+ * `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job Object so terminating or closing
+ * the Job (or an unexpected Host exit) reclaims the entire grandchild process tree.
+ *
+ * Returns `null` cleanly on non-Windows, Windows ARM64/non-x64, invalid PIDs, or
+ * if assignment fails so callers fall back to `taskkill /T /F`.
+ */
+export function attachProcessToKillOnCloseJob(pid: number): WindowsProcessJobHandle | null {
+  if (process.platform !== 'win32' || process.arch !== 'x64') return null;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+
+  let job: unknown = null;
+  try {
+    const win = api();
+    job = win.createJob(null, null);
+    if (job === null) return null;
+
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (Windows x64 ABI: 144 bytes).
+    const limits = Buffer.alloc(144);
+    limits.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 16);
+    if (win.setJob(job, 9, limits, limits.length) === 0) {
+      win.close(job);
+      return null;
+    }
+
+    const procHandle: unknown = win.openProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid >>> 0);
+    if (procHandle === null) {
+      win.close(job);
+      return null;
+    }
+
+    let assigned = false;
+    try {
+      assigned = win.assign(job, procHandle) !== 0;
+    } finally {
+      win.close(procHandle);
+    }
+
+    if (!assigned) {
+      win.close(job);
+      return null;
+    }
+
+    const attachedJob = job;
+    let closed = false;
+    return {
+      terminate(exitCode = 1): boolean {
+        if (closed) return false;
+        return win.terminateJob(attachedJob, exitCode >>> 0) !== 0;
+      },
+      close(): void {
+        if (closed) return;
+        closed = true;
+        win.close(attachedJob);
+      },
+    };
+  } catch (err) {
+    if (job !== null) {
+      try {
+        api().close(job);
+      } catch (closeErr) {
+        if (closeErr instanceof Error) return null;
+      }
+    }
+    return err instanceof Error ? null : null;
   }
 }
 

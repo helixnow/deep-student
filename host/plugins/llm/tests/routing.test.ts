@@ -8,7 +8,8 @@ import {
   modelFallbackAllowed, providerBodyIndicatesContextWindow, resolveFallbackChain,
   resolvePurposeModelId, tagEstablishFailure, supportsRequiredModality,
   resolveEnabledTextModel, buildAttemptPlan, keyFingerprint, failoverToNextAllowed,
-  runWithFailover, ESTABLISH_RETRIES_WITHOUT_FALLBACK,
+  runWithFailover, ESTABLISH_RETRIES_WITHOUT_FALLBACK, ESTABLISH_RETRIES_WITH_FALLBACK,
+  RATE_LIMIT_FAILOVER_JITTER_MIN_MS, RATE_LIMIT_FAILOVER_JITTER_MAX_MS,
   type FailoverRuntime, type ModelKeySet, type PlannedAttempt,
 } from '../src/routing.ts';
 
@@ -227,6 +228,78 @@ describe('routing.rs', () => {
 
       expect(result).toBe('oauth-attempted');
       expect(attempts).toBe(1);
+    });
+
+    it('PR-14-2: 429 fails over immediately with establishRetries=0 and 50-150ms burst jitter (skipping 1.5s sleep), while 401 never cross-vendor fails over', async () => {
+      const policy = defaultFailoverPolicy();
+      policy.enabled = true;
+      policy.autoDegradeChat = true;
+      policy.defaultFallbacks = ['backup-model'];
+      policy.rateLimitBackoffMs = 1500;
+      const primary = makeConfig({ id: 'primary-model', vendorId: 'vendor-a', model: 'model-a', enabled: true, apiKey: 'key-a' });
+      const backup = makeConfig({ id: 'backup-model', vendorId: 'vendor-b', model: 'model-b', enabled: true, apiKey: 'key-b' });
+
+      const sleeps: number[] = [];
+      const seen: Array<{ id: string; retries: number }> = [];
+      const result = await runWithFailover(
+        {
+          getFailoverPolicy: async () => policy,
+          getApiConfigs: async () => [primary, backup],
+          candidateApiKeysFor: async cfg => [cfg.apiKey],
+          cooldowns: new CooldownTable(),
+          sleep: async ms => { sleeps.push(ms); },
+        },
+        {
+          task: 'default',
+          scenario: 'ChatMain',
+          userPinned: false,
+          attemptsHandle429Internally: false,
+          requiredIsMultimodal: null,
+        },
+        primary,
+        async (cfg, retries) => {
+          seen.push({ id: cfg.id, retries });
+          if (cfg.id === 'primary-model') throw err(429, 'rate limited');
+          return 'backup-ok';
+        },
+      );
+
+      expect(result).toBe('backup-ok');
+      expect(ESTABLISH_RETRIES_WITH_FALLBACK).toBe(0);
+      expect(seen).toEqual([
+        { id: 'primary-model', retries: 0 },
+        { id: 'backup-model', retries: 0 },
+      ]);
+      // Must skip 1500ms in-place backoff and sleep ONLY the tiny 50-150ms burst jitter.
+      expect(sleeps).toHaveLength(1);
+      expect(sleeps[0]).toBeGreaterThanOrEqual(RATE_LIMIT_FAILOVER_JITTER_MIN_MS);
+      expect(sleeps[0]).toBeLessThanOrEqual(RATE_LIMIT_FAILOVER_JITTER_MAX_MS);
+
+      // 401 AuthFailed must NOT silently cross-vendor failover to backup-model!
+      const authAttempts: string[] = [];
+      const authErr = await rejection(runWithFailover(
+        {
+          getFailoverPolicy: async () => policy,
+          getApiConfigs: async () => [primary, backup],
+          candidateApiKeysFor: async cfg => [cfg.apiKey],
+          cooldowns: new CooldownTable(),
+          sleep: async () => undefined,
+        },
+        {
+          task: 'default',
+          scenario: 'ChatMain',
+          userPinned: false,
+          attemptsHandle429Internally: true,
+          requiredIsMultimodal: null,
+        },
+        primary,
+        async cfg => {
+          authAttempts.push(cfg.id);
+          throw err(401, 'invalid api key');
+        },
+      ));
+      expect(authErr.message).toBe('invalid api key');
+      expect(authAttempts).toEqual(['primary-model']);
     });
   });
 });

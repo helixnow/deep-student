@@ -66,7 +66,7 @@ it('anthropic retains malformed/empty-buffer fallback and signature-before-tool 
     const delta = (partial: string) => adapter.parseStream(`data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: partial } })}`);
     const stop = () => adapter.parseStream('data: {"type":"content_block_stop","index":0}');
     start(',"input":{"n":9}'); delta('{');
-    expect(toolArguments(stop())).toBe('{}'); // Nonempty invalid buffer does not fall back to baseInput.
+    expect(toolArguments(stop())).toBe('{'); // Nonempty malformed buffer is preserved raw (neither baseInput nor '{}').
     start(''); expect(toolArguments(stop())).toBe('{}');
     start(',"input":null'); delta(' \n\t'); expect(toolArguments(stop())).toBe('null');
     start(',"input":{}'); delta('null'); expect(toolArguments(stop())).toBe('null');

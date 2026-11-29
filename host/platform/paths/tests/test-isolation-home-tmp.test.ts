@@ -51,7 +51,7 @@ it('an explicit XDG_DATA_HOME under the temp dir survives the sandbox, so sync_s
 it('a test HOME under the temp dir is the test home, not the real one', () => {
   const dir = tempDir();
   vi.stubEnv('HOME', join(dir, 'home'));
-  const paths = createPaths({ dataDir: join(dir, 'app'), platform: 'linux', log: () => {} });
+  const paths = createPaths({ dataDir: join(dir, 'home', '.local', 'share', 'com.deepstudent.app'), platform: 'linux', log: () => {} });
   expect(paths.os.home).toBe(join(dir, 'home'));
   expect(paths.legacyDeviceIdFiles).toContain(join(dir, 'home', 'deep-student', '.device_id'));
 });

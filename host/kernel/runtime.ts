@@ -78,23 +78,67 @@ export type HostCallCallerMode = 'warn' | 'require';
 export const DEFAULT_HOST_CALL_CALLER_MODE: HostCallCallerMode = 'require';
 
 /**
- * Services a consented community/UI-only plugin may invoke directly via `plugin:host|call`
- * without shipping a boilerplate Host half (RFC-002 P1/P2).
+ * Explicit static allowlist of callable method paths for services a consented community/UI-only plugin
+ * may invoke directly via `plugin:host|call` without shipping a boilerplate Host half (RFC-002 P1/P2).
+ *
+ * SECURITY (PR-02-2): Never allow arbitrary dot-path property traversal on Cordis `Service` instances
+ * (e.g. `PluginNotify extends Service` holds `this.ctx` as an own property, so traversing `ctx.shell.request`
+ * or `ctx.secrets` would grant full host takeover).
  * Callers MUST declare `service:<name>` in `package.json#deepStudent.permissions` and pass K3 consent.
  */
-const BROKERED_UI_DOMAIN_SERVICES = new Set(['studyData', 'pluginModel', 'pluginNotify']);
+const BROKERED_UI_DOMAIN_SERVICE_METHODS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  studyData: new Set([
+    'notes.list', 'notes.get', 'notes.search', 'notes.create', 'notes.update', 'notes.append',
+    'cards.list', 'cards.get', 'cards.create',
+    'questions.sets', 'questions.list', 'questions.search', 'questions.get', 'questions.create',
+    'review.stats', 'review.due', 'review.enqueue',
+    'todos.lists', 'todos.list', 'todos.search', 'todos.add', 'todos.complete',
+    'resources.list', 'resources.search', 'resources.readText',
+  ]),
+  pluginModel: new Set([
+    'complete',
+    'stream',
+  ]),
+  pluginNotify: new Set([
+    'notify',
+  ]),
+});
+
+const FORBIDDEN_BROKERED_SEGMENTS = new Set([
+  '',
+  '__proto__',
+  'constructor',
+  'prototype',
+  'ctx',
+  'caller',
+  'parent',
+  'root',
+  'fiber',
+  'runtime',
+  'registry',
+  'scope',
+  'store',
+  'props',
+]);
 
 function resolveBrokeredMethod(
+  service: string,
   root: Record<string, unknown> | undefined,
   methodPath: string,
 ): { receiver: unknown; fn: (...params: unknown[]) => unknown } | null {
   if (!root || !methodPath) return null;
+  const allowedMethods = Object.hasOwn(BROKERED_UI_DOMAIN_SERVICE_METHODS, service)
+    ? BROKERED_UI_DOMAIN_SERVICE_METHODS[service]
+    : undefined;
+  if (!allowedMethods || !allowedMethods.has(methodPath)) return null;
   const parts = methodPath.split('.');
-  if (parts.some(p => p === '' || p === '__proto__' || p === 'constructor' || p === 'prototype')) return null;
+  if (parts.some((p) => FORBIDDEN_BROKERED_SEGMENTS.has(p) || p.startsWith('_'))) return null;
   let current: unknown = root;
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (current === null || typeof current !== 'object') return null;
-    current = (current as Record<string, unknown>)[parts[i]!];
+    const segment = parts[i]!;
+    if (!Object.prototype.hasOwnProperty.call(current, segment)) return null;
+    current = (current as Record<string, unknown>)[segment];
   }
   if (current === null || typeof current !== 'object') return null;
   const fn = (current as Record<string, unknown>)[parts[parts.length - 1]!];
@@ -472,7 +516,7 @@ export class HostRuntime {
     if (caller !== undefined) {
       const own = providers.filter((entry) => entry.id === caller);
       if (own.length === 0) {
-        if (BROKERED_UI_DOMAIN_SERVICES.has(service)) {
+        if (Object.hasOwn(BROKERED_UI_DOMAIN_SERVICE_METHODS, service)) {
           const callerEntry = this.installed.find((entry) => entry.id === caller);
           const allowed = callerEntry?.manifest?.permissions.includes(`service:${service}`) === true;
           if (callerEntry && allowed) {
@@ -495,13 +539,15 @@ export class HostRuntime {
         this.ctx.logger('host').warn(`[host] ${HOST_CALL_COMMAND} to service "${service}" carries no "caller" plugin id; cross-plugin calls are not rejected until the UI kernel sends it (SEC-E06)`);
       }
     }
-    const target = this.ctx.get(service) as Record<string, unknown> | undefined;
+    // PR-02-2: resolve brokered services through the calling plugin's own Cordis Context so Service subclasses
+    // (such as PluginNotify) bind `this.ctx` to the calling plugin and resolve callerPluginId cleanly.
+    const target = (brokeredCaller ? brokeredCaller.fiber.ctx : this.ctx).get(service) as Record<string, unknown> | undefined;
     let receiver: unknown = target;
     let fn: ((...params: unknown[]) => unknown) | undefined;
     if (brokeredCaller !== null) {
-      const resolved = resolveBrokeredMethod(target, method);
+      const resolved = resolveBrokeredMethod(service, target, method);
       if (!resolved) {
-        throw new CommandError(AppError.validation(`brokered service "${service}" has no method "${method}"`));
+        throw new CommandError(AppError.validation(`brokered service "${service}" does not allow method "${method}"`));
       }
       receiver = resolved.receiver;
       fn = resolved.fn;

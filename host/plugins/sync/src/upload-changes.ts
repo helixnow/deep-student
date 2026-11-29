@@ -1,5 +1,7 @@
 /** mod.rs:2456-2705: compress/encrypt once, verify remote bytes before publication. */
 import { join } from '../../../platform/util/path.ts';
+import type { StorageService } from '../../../platform/storage/api.ts';
+import { isJsonObject, type DbJson } from '../../../platform/util/lossless-json.ts';
 import type { CloudStorage, UploadProgressCallback } from '../../sync-providers/api.ts';
 import { isCloudRateLimited } from '../../sync-providers/api.ts';
 import type { SyncStateStore } from '../../sync-support/api.ts';
@@ -8,6 +10,9 @@ import { nowEpochNanos } from '../../../platform/time/index.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
 import type { EngineChange } from './change-payload.ts';
 import { serializeSyncChange } from './change-payload.ts';
+import { advanceMonotonicPhysicalMs, formatMonotonicTimestampLike } from './hlc.ts';
+import { lwwTimestampMillis, timestampValueToLwwString } from './lww.ts';
+import { persistHlcFloorAcrossDatabases, readMaxPersistedHlcFloorMs } from '../repository/apply-record.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
 import { ensureRemoteInstanceId } from './manifest-upload.ts';
 import { fs } from './local-runtime.ts';
@@ -65,8 +70,85 @@ async function putVerified(storage: CloudStorage, key: string, bytes: Uint8Array
   }, options.logger);
 }
 
+export interface UploadChangesOptions extends ValidateRemoteFormatOptions {
+  localStorage?: StorageService;
+  now?: () => number;
+  hlcFloorMs?: number;
+}
+
+/**
+ * Lift outgoing row-level change timestamps strictly above the persisted HLC
+ * physical-ms floor (`max(wallClockMs, floorMs + 1)`) so slow-clock devices beat
+ * previously pulled baselines in LWW without hitting `skipStale` or echoing `__change_log`.
+ */
+export function applyMonotonicHlcFloorToChanges(
+  changes: readonly EngineChange[],
+  initialFloorMs: number,
+  wallClockMs: number = Date.now(),
+): { changes: EngineChange[]; nextFloorMs: number; advanced: boolean } {
+  const baseFloorMs = Number.isFinite(initialFloorMs) && initialFloorMs > 0 ? Math.trunc(initialFloorMs) : 0;
+  if (baseFloorMs <= 0) {
+    return { changes: [...changes], nextFloorMs: 0, advanced: false };
+  }
+  let liftedFloorMs = baseFloorMs;
+  let maxObservedMs = baseFloorMs;
+  let advanced = false;
+  const output: EngineChange[] = [];
+  for (const change of changes) {
+    const dataObj = isJsonObject(change.data) ? change.data : null;
+    const hasUpdatedAt = dataObj !== null && Object.hasOwn(dataObj, 'updated_at');
+    const updatedAtRaw = hasUpdatedAt ? dataObj.updated_at : undefined;
+    const updatedAtStr = updatedAtRaw !== undefined ? timestampValueToLwwString(updatedAtRaw) : null;
+    const updatedAtMs = updatedAtStr !== null ? lwwTimestampMillis(updatedAtStr) : null;
+    const changedAtMs = change.changed_at ? lwwTimestampMillis(change.changed_at) : null;
+
+    // LWW compares `data.updated_at` for upserts (when present) and `changed_at` for deletes or rows without `updated_at`.
+    // Avoid false-lifting normal-clock upserts merely because SQLite trigger `changed_at` is truncated to whole seconds,
+    // and strip synthetic `.999Z` second-ceiling padding on Deletes when advancing the persisted HLC floor.
+    const lwwEffectiveMs = updatedAtMs !== null ? Number(updatedAtMs) : (changedAtMs !== null ? Number(changedAtMs) : null);
+    const needsLift = lwwEffectiveMs !== null && lwwEffectiveMs <= baseFloorMs;
+    const floorCandidateMs = (
+      lwwEffectiveMs !== null
+      && updatedAtMs === null
+      && change.operation === 'Delete'
+      && change.changed_at.trim().endsWith('.999Z')
+    )
+      ? Math.floor(lwwEffectiveMs / 1000) * 1000
+      : lwwEffectiveMs;
+
+    if (needsLift) {
+      const nextMs = advanceMonotonicPhysicalMs(wallClockMs, liftedFloorMs);
+      liftedFloorMs = nextMs;
+      if (nextMs > maxObservedMs) maxObservedMs = nextMs;
+      advanced = true;
+      let nextData: DbJson = change.data;
+      if (dataObj !== null && updatedAtMs !== null) {
+        nextData = {
+          ...dataObj,
+          updated_at: formatMonotonicTimestampLike(updatedAtRaw, nextMs) as DbJson,
+        };
+      }
+      const nextChangedAt = changedAtMs !== null && Number(changedAtMs) <= nextMs - 1
+        ? String(formatMonotonicTimestampLike(change.changed_at, nextMs))
+        : change.changed_at;
+      output.push({
+        ...change,
+        changed_at: nextChangedAt,
+        data: nextData,
+      });
+    } else {
+      output.push(change);
+      if (floorCandidateMs !== null && Number.isFinite(floorCandidateMs) && floorCandidateMs > maxObservedMs) {
+        maxObservedMs = Math.trunc(floorCandidateMs);
+        advanced = true;
+      }
+    }
+  }
+  return { changes: output, nextFloorMs: maxObservedMs, advanced };
+}
+
 export async function uploadEnrichedChanges(
-  storage: CloudStorage, changes: readonly EngineChange[], options: ValidateRemoteFormatOptions,
+  storage: CloudStorage, changes: readonly EngineChange[], options: UploadChangesOptions,
   openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
 ): Promise<void> {
   if (changes.length === 0) { options.logger?.debug('[sync] 没有变更需要上传'); return; }
@@ -80,9 +162,16 @@ export async function uploadEnrichedChanges(
   const key = (useV4 ? buildChangeKeyV4 : buildChangeKeyV3)(options.deviceId, seq, version);
   const parsed = parseChangeKey(key);
   const operation = parsed?.kind === 'v4Shard' ? parsed.operationId : null;
+  const persistedFloorMs = options.localStorage ? readMaxPersistedHlcFloorMs(options.localStorage) : 0;
+  const initialFloorMs = Math.max(options.hlcFloorMs ?? 0, persistedFloorMs);
+  const { changes: outgoingChanges, nextFloorMs, advanced } = applyMonotonicHlcFloorToChanges(
+    changes,
+    initialFloorMs,
+    (options.now ?? Date.now)(),
+  );
   let json: Uint8Array;
   try {
-    json = encodeUtf8(`{"changes":[${changes.map(serializeSyncChange).join(',')}],"total_count":${changes.length},"device_id":${JSON.stringify(options.deviceId)},"format_version":${useV4 ? 4 : 3},"source_seq":${seq},"source_device_id":${JSON.stringify(options.deviceId)},"operation_id":${JSON.stringify(operation)}}`);
+    json = encodeUtf8(`{"changes":[${outgoingChanges.map(serializeSyncChange).join(',')}],"total_count":${outgoingChanges.length},"device_id":${JSON.stringify(options.deviceId)},"format_version":${useV4 ? 4 : 3},"source_seq":${seq},"source_device_id":${JSON.stringify(options.deviceId)},"operation_id":${JSON.stringify(operation)}}`);
   } catch (error) { throw new SyncError(`Database error: 序列化变更数据失败: ${message(error)}`); }
   let compressed;
   try { compressed = await compression.zstdEncode(json, 0); }
@@ -110,5 +199,11 @@ export async function uploadEnrichedChanges(
     }
   } else await putVerified(storage, key, bytes, options);
   state.markPublishedSeq(instanceId, options.deviceId, seq);
-  options.logger?.info(`[sync] 带完整数据的变更已上传: device=${options.deviceId}, count=${changes.length}, key=${key}, compressed_size=${compressed.length}, uploaded_size=${bytes.length}, encrypted=${options.codec.encrypted}`);
+  if (advanced && options.localStorage && nextFloorMs > persistedFloorMs) {
+    const affectedDbs = [...new Set(outgoingChanges
+      .map(change => change.database_name)
+      .filter((name): name is string => typeof name === 'string' && name !== ''))];
+    persistHlcFloorAcrossDatabases(options.localStorage, nextFloorMs, affectedDbs);
+  }
+  options.logger?.info(`[sync] 带完整数据的变更已上传: device=${options.deviceId}, count=${outgoingChanges.length}, key=${key}, compressed_size=${compressed.length}, uploaded_size=${bytes.length}, encrypted=${options.codec.encrypted}`);
 }

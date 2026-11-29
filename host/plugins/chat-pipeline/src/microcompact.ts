@@ -189,22 +189,35 @@ export function microcompactOldToolOutputs(history: LegacyChatMessage[],
     const tokens = estimateTokens(message.content);
     if (tokens < MICROCOMPACT_MIN_TOKENS) continue;
     const toolName = toolNames.get(result.call_id) ?? 'unknown';
+    const existingMeta = message.metadata !== null && typeof message.metadata === 'object' && !Array.isArray(message.metadata)
+      ? (message.metadata as Record<string, unknown>)
+      : null;
+    const sourceBlockId = typeof existingMeta?.sourceBlockId === 'string' && existingMeta.sourceBlockId !== ''
+      ? existingMeta.sourceBlockId
+      : typeof existingMeta?.source_block_id === 'string' && existingMeta.source_block_id !== ''
+        ? existingMeta.source_block_id
+        : typeof message.persistent_stable_id === 'string' && message.persistent_stable_id !== ''
+          ? message.persistent_stable_id
+          : null;
     const placeholder = `[旧工具输出已省略：${toolName}，原约 ${tokens} tokens；原文保留在会话记录中]`;
     message.content = placeholder;
     result.data_json = placeholder;
+    message.metadata = {
+      ...(existingMeta ?? {}),
+      microcompacted: true,
+      call_id: result.call_id,
+      ...(sourceBlockId !== null ? { sourceBlockId } : {}),
+      microcompact: {
+        call_id: result.call_id,
+        sourceBlockId,
+        toolName,
+        originalTokens: tokens,
+      },
+    };
     replaced++;
   }
   return replaced;
 }
 
-/** Tool call/result pairing check (validate_tool_chain). */
-export function validateToolChain(history: readonly LegacyChatMessage[]): boolean {
-  const pending = new Set<string>();
-  for (const message of history) {
-    const call = message.tool_call;
-    if (call !== undefined && call !== null) pending.add(call.id);
-    const result = message.tool_result;
-    if (result !== undefined && result !== null) pending.delete(result.call_id);
-  }
-  return pending.size === 0;
-}
+/** Unified strict bidirectional tool call/result pairing & ordering check. */
+export { validateToolChain } from './history-replay.ts';

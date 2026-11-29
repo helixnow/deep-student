@@ -94,10 +94,55 @@ const FILE_WRITE_TOOLS = new Set([
   'delete_file',
 ]);
 
+const MUTATING_OR_EXEC_TOOLS = new Set([
+  'bash',
+  'shell',
+  'sh',
+  'zsh',
+  'cmd',
+  'powershell',
+  'terminal',
+  'exec',
+  'execute',
+  'run',
+  'run_command',
+  'exec_command',
+  'commandexecution',
+  'command_execution',
+  'filechange',
+  'file_change',
+  'apply_diff',
+  'str_replace',
+  'insert',
+  'append',
+  'mkdir',
+  'rmdir',
+  'rm',
+  'mv',
+  'cp',
+  'chmod',
+  'chown',
+  'git_commit',
+  'git_push',
+  'mesh_claim_files',
+]);
+
+const LEASE_RENEWAL_INTERVAL_MS = 45_000;
+
 function isFileMutatingTool(toolName: string): boolean {
   const lower = toolName.trim().toLowerCase();
   if (FILE_WRITE_TOOLS.has(lower)) return true;
   return /(?:^|[._:/-])(edit|write|patch|create_file|delete_file|replace)(?:$|[._:/-])/.test(lower);
+}
+
+function isMutatingOrExecTool(toolName: string, command?: string | null): boolean {
+  if (typeof command === 'string' && command.trim().length > 0) return true;
+  if (isFileMutatingTool(toolName)) return true;
+  const lower = toolName.trim().toLowerCase();
+  if (MUTATING_OR_EXEC_TOOLS.has(lower)) return true;
+  return /(?:^|[._:/-])(bash|shell|exec|command|file_?change|write|edit|patch|delete|remove|mkdir|mv|cp|rm|chmod|chown|commit|push)(?:$|[._:/-])/.test(
+    lower,
+  );
 }
 
 function isFilesystemRootPath(candidate: string): boolean {
@@ -153,6 +198,7 @@ interface ThreadActorState {
   processing: boolean;
   activeTurnAbort: AbortController | null;
   activeAdapter: ExternalCodingAdapter | null;
+  activeTurnReadOnly: boolean;
   mainTurnSettled: boolean;
   lastTurnError: string | null;
   quiescenceResolvers: Array<() => void>;
@@ -741,14 +787,23 @@ export class MeshOrchestrator implements AgentMeshService {
 
     const approval = targetActor.pendingApproval;
     const thread = this.storage.getThread(targetActor.threadId);
-    if (input.approved && input.scope === 'session' && thread) {
+    const readOnlyBlocked =
+      targetActor.activeTurnReadOnly &&
+      input.approved &&
+      isMutatingOrExecTool(approval.toolName, approval.command);
+    const effectiveApproved = readOnlyBlocked ? false : input.approved;
+    const effectiveReason = readOnlyBlocked
+      ? `Tool "${approval.toolName}" is blocked because this turn is running in read-only mode (readOnly: true).`
+      : input.reason;
+
+    if (effectiveApproved && input.scope === 'session' && thread) {
       const set = this.sessionApprovedTools.get(thread.chatSessionId) ?? new Set<string>();
       set.add(approval.toolName);
       this.sessionApprovedTools.set(thread.chatSessionId, set);
     }
 
     // If approving a file-mutating tool with a target path, acquire FileLease before releasing CLI!
-    if (input.approved && thread && approval.targetPath && isFileMutatingTool(approval.toolName)) {
+    if (effectiveApproved && thread && approval.targetPath && isFileMutatingTool(approval.toolName)) {
       const leaseRes = await this.fileLeases.acquireLease({
         rootPath: thread.rootPath,
         patterns: [approval.targetPath],
@@ -772,8 +827,8 @@ export class MeshOrchestrator implements AgentMeshService {
 
     const delivered =
       (await targetActor.activeAdapter?.respondApproval?.(targetActor.threadId, input.requestId, {
-        approved: input.approved,
-        reason: input.reason,
+        approved: effectiveApproved,
+        reason: effectiveReason,
       })) ?? false;
 
     targetActor.pendingApproval = null;
@@ -784,7 +839,7 @@ export class MeshOrchestrator implements AgentMeshService {
         chatSessionId: thread.chatSessionId,
         threadId: thread.threadId,
         requestId: input.requestId,
-        approved: input.approved,
+        approved: effectiveApproved,
       });
     }
     return { delivered, threadId: targetActor.threadId };
@@ -1347,6 +1402,7 @@ export class MeshOrchestrator implements AgentMeshService {
         processing: false,
         activeTurnAbort: null,
         activeAdapter: null,
+        activeTurnReadOnly: false,
         mainTurnSettled: false,
         lastTurnError: null,
         quiescenceResolvers: [],
@@ -1438,6 +1494,7 @@ export class MeshOrchestrator implements AgentMeshService {
     const abortController = new AbortController();
     actor.activeTurnAbort = abortController;
     actor.activeAdapter = adapter;
+    actor.activeTurnReadOnly = task.readOnly;
 
     const onExternalAbort = () => abortController.abort();
     task.signal?.addEventListener('abort', onExternalAbort, { once: true });
@@ -1447,6 +1504,7 @@ export class MeshOrchestrator implements AgentMeshService {
     let diff: MeshDiffReport | null = null;
     let terminalStatus: MeshThreadStatus = 'idle';
     let turnFailureError: string | null = null;
+    let leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
 
     try {
       // Pre-acquire declared ownedGlobs leases if provided.
@@ -1459,6 +1517,31 @@ export class MeshOrchestrator implements AgentMeshService {
           waitMs: 2_000,
         });
         this.emitLeasesUpdated(record.rootPath);
+      }
+
+      if (!task.readOnly) {
+        leaseRenewTimer = setInterval(() => {
+          if (abortController.signal.aborted || this.disposed) return;
+          const heldPatterns = this.fileLeases
+            .listActiveLeases(record.rootPath)
+            .filter(
+              (lease) =>
+                lease.holderAgentId === record.rosterName &&
+                lease.holderThreadId === record.threadId,
+            )
+            .map((lease) => lease.pattern);
+          if (heldPatterns.length === 0) return;
+          void this.fileLeases
+            .acquireLease({
+              rootPath: record.rootPath,
+              patterns: heldPatterns,
+              holderAgentId: record.rosterName,
+              threadId: record.threadId,
+              waitMs: 0,
+            })
+            .catch(() => undefined);
+        }, LEASE_RENEWAL_INTERVAL_MS);
+        leaseRenewTimer.unref?.();
       }
 
       this.storage.updateThreadPatch(actor.threadId, { status: 'running' });
@@ -1494,6 +1577,7 @@ export class MeshOrchestrator implements AgentMeshService {
         rosterName: record.rosterName,
         threadId: record.threadId,
         rootPath: record.rootPath,
+        readOnly: task.readOnly,
       });
 
       const fullPrompt = task.contextText
@@ -1562,6 +1646,10 @@ export class MeshOrchestrator implements AgentMeshService {
           turnFailureError = error instanceof Error ? error.message : String(error);
         }
       } finally {
+        if (leaseRenewTimer !== null) {
+          clearInterval(leaseRenewTimer);
+          leaseRenewTimer = null;
+        }
         await this.bridgeServer.revokeAgentSession(record.threadId);
         // Release file leases ONLY AFTER full quiescence!
         await this.fileLeases.releaseAgentLeases(record.rosterName, record.threadId);
@@ -1604,9 +1692,14 @@ export class MeshOrchestrator implements AgentMeshService {
           ? setupOrCheckpointErr.message
           : String(setupOrCheckpointErr));
     } finally {
+      if (leaseRenewTimer !== null) {
+        clearInterval(leaseRenewTimer);
+        leaseRenewTimer = null;
+      }
       task.signal?.removeEventListener('abort', onExternalAbort);
       actor.activeTurnAbort = null;
       actor.activeAdapter = null;
+      actor.activeTurnReadOnly = false;
     }
 
     this.storage.updateThreadPatch(actor.threadId, {
@@ -1784,6 +1877,16 @@ export class MeshOrchestrator implements AgentMeshService {
     record: MeshThreadRecord,
     event: Extract<NormalizedRuntimeEvent, { type: 'approval_requested' }>,
   ): Promise<void> {
+    // Hard-reject any write/mutating or command execution tool during a read-only turn,
+    // regardless of remembered session approvals.
+    if (actor.activeTurnReadOnly && isMutatingOrExecTool(event.toolName, event.command)) {
+      await actor.activeAdapter?.respondApproval?.(record.threadId, event.requestId, {
+        approved: false,
+        reason: `Tool "${event.toolName}" is blocked because this turn is running in read-only mode (readOnly: true).`,
+      });
+      return;
+    }
+
     // Auto-check FileLeaseTable for file-mutating tools when session approval is remembered!
     const remembered = this.sessionApprovedTools
       .get(record.chatSessionId)
@@ -2026,6 +2129,11 @@ export class MeshOrchestrator implements AgentMeshService {
         });
       },
       meshClaimFiles: async (scope, args) => {
+        if (scope.readOnly === true || this.actors.get(scope.threadId)?.activeTurnReadOnly === true) {
+          throw new Error(
+            'AGENT_MESH_READ_ONLY_VIOLATION: mesh_claim_files is forbidden during a read-only turn (readOnly: true)',
+          );
+        }
         const res = await this.fileLeases.acquireLease({
           rootPath: scope.rootPath,
           patterns: args.paths,

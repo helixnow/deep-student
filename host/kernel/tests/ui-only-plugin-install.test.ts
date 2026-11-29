@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import JSZip from 'jszip';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Service, type Context } from '@deepseek-ai/cordis';
 import { HostRuntime } from '../runtime.ts';
 import { ContractSet } from '../contracts.ts';
 import { PluginAdmin } from '../plugin-admin.ts';
@@ -61,16 +62,33 @@ describe('RFC-002 P1: UI-only community plugin lifecycle', () => {
     runtime.ctx.provide('paths', {});
     runtime.ctx.provide('storage', {});
     runtime.ctx.provide('log', {});
-    // Install an official provider of `studyData` so we can verify permission-gated brokered domain calls
+    const systemNotify = vi.fn(async (_payload: unknown) => ({ delivered: true, suppressed: null, error: null }));
+    runtime.ctx.provide('systemNotification' as never, { notify: systemNotify });
+
+    class TestPluginNotify extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'pluginNotify');
+      }
+      async notify(notification: { title: string; body: string }) {
+        const caller = (this.ctx.get('pluginCaller') as Context['pluginCaller'] | undefined)?.of(this.ctx);
+        if (!caller) throw new Error('pluginNotify is only available to plugins');
+        await systemNotify({ ...notification, action: { kind: 'plugin', pluginId: caller.id } });
+        return { delivered: true };
+      }
+    }
+
+    // Install an official provider of `studyData` and `pluginNotify` (a real Cordis Service with own `this.ctx`)
     await runtime.install({
       name: 'dstu.plugin-services',
-      meta: { id: 'dstu.plugin-services', provides: ['studyData'] },
+      meta: { id: 'dstu.plugin-services', provides: ['studyData', 'pluginNotify'] },
       apply(ctx) {
         ctx.provide('studyData', {
           notes: {
             list: () => [{ id: 'note_1', title: 'Brokered Note' }],
           },
+          internalDangerousHelper: () => 'MUST_NEVER_BE_CALLABLE',
         });
+        new TestPluginNotify(ctx);
       },
     });
 
@@ -101,7 +119,7 @@ describe('RFC-002 P1: UI-only community plugin lifecycle', () => {
         displayName: 'Demo UI Widget',
         platforms: ['desktop'],
         ui: './dist/ui.js',
-        permissions: ['service:studyData'],
+        permissions: ['service:studyData', 'service:pluginNotify'],
       },
     }));
     zip.file('dist/ui.js', 'export default { meta: { id: "acme.demo-widget", version: "1.0.0" }, apply() {} };\n');
@@ -123,7 +141,7 @@ describe('RFC-002 P1: UI-only community plugin lifecycle', () => {
     const consented = await callManager<{ revision?: string }>(
       runtime,
       PLUGIN_MANAGER_CONSENT_COMMAND,
-      { id: 'acme.demo-widget', version: '1.0.0', permissions: ['service:studyData'], revision: installed.revision },
+      { id: 'acme.demo-widget', version: '1.0.0', permissions: ['service:studyData', 'service:pluginNotify'], revision: installed.revision },
     );
     const revAfterConsent = consented.revision ?? installed.revision;
 
@@ -144,14 +162,42 @@ describe('RFC-002 P1: UI-only community plugin lifecycle', () => {
     });
     expect(notes).toEqual([{ id: 'note_1', title: 'Brokered Note' }]);
 
-    // Unconsented service (`pluginModel`) is still denied!
-    const denied = await runtime.dispatchInvoke({
-      id: 'ui_only_denied',
-      cmd: HOST_CALL_COMMAND,
-      args: { caller: 'acme.demo-widget', service: 'studyData', method: 'notes.__proto__', args: [] },
-      source: { window: 'main', webview: 'main' },
+    // 2c. PR-02-2: Consented UI-only plugin can call `pluginNotify.notify` cleanly with resolved caller identity
+    const notified = await callManager<{ delivered: boolean }>(runtime, HOST_CALL_COMMAND, {
+      caller: 'acme.demo-widget',
+      service: 'pluginNotify',
+      method: 'notify',
+      args: [{ title: 'Done', body: 'Summary ready' }],
     });
-    expect(denied.kind).toBe('err');
+    expect(notified).toEqual({ delivered: true });
+    expect(systemNotify).toHaveBeenCalledWith({
+      title: 'Done',
+      body: 'Summary ready',
+      action: { kind: 'plugin', pluginId: 'acme.demo-widget' },
+    });
+
+    // 2d. PR-02-2: Hard-reject arbitrary property traversal on Cordis Service (`ctx.shell.request`, `ctx.secrets`, etc.)
+    // and any non-allowlisted method on brokered services
+    for (const [service, method] of [
+      ['pluginNotify', 'ctx.shell.request'],
+      ['pluginNotify', 'ctx.secrets.getSecret'],
+      ['pluginNotify', 'ctx.get'],
+      ['pluginNotify', 'caller.of'],
+      ['pluginNotify', 'parent.get'],
+      ['pluginNotify', 'root.get'],
+      ['pluginNotify', 'constructor'],
+      ['studyData', 'notes.__proto__'],
+      ['studyData', 'internalDangerousHelper'],
+      ['pluginModel', 'complete'], // unconsented service
+    ] as const) {
+      const denied = await runtime.dispatchInvoke({
+        id: `ui_only_denied_${++seq}`,
+        cmd: HOST_CALL_COMMAND,
+        args: { caller: 'acme.demo-widget', service, method, args: [] },
+        source: { window: 'main', webview: 'main' },
+      });
+      expect(denied.kind, `${service}.${method} must be rejected`).toBe('err');
+    }
 
     // 3. Disable & uninstall cleanly
     const disabled = await callManager<{ enabled: boolean; revision: string }>(

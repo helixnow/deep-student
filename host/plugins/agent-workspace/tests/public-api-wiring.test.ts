@@ -42,13 +42,12 @@ it('publishes L04 workspace managers and events through the production service c
 
 it('publishes L03 guard and L19 read-only authorization without broadening headless access', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'l19-upload-'));
   try {
     expect(immutableShellCommandGuard('', null, [])).toEqual({ effect: ShellCommandGuardEffect.Deny, reason: 'empty_command' });
     expect(immutableShellCommandGuard('git status --short', null, []).effect).toBe(ShellCommandGuardEffect.Allow);
     expect(HEADLESS_ALLOWED_TOOLS).toContain('builtin-resource_read');
     expect(HEADLESS_ALLOWED_TOOLS.filter(name => name.startsWith('builtin-browser_'))).toEqual([]);
-    const rootPath = path.join(host.app.dataDir, 'upload');
-    fs.mkdirSync(rootPath);
     const outcome = authorizeRuntimeRootPath(host.ctx.settings, rootPath, 'Upload', host.ctx.get('nativeWindowsFiles'));
     const root = runtimeRootById({ settings: host.ctx.settings, dataDir: host.app.dataDir, windowsFiles: host.ctx.get('nativeWindowsFiles') }, 'session', null, outcome.rootId, false);
     expect(root.access).toBe('read_only');
@@ -58,6 +57,7 @@ it('publishes L03 guard and L19 read-only authorization without broadening headl
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(rootPath, { recursive: true, force: true });
   }
 });
 

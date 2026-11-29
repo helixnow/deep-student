@@ -140,6 +140,16 @@ export function chunksToLanceRows(chunks: readonly ChunkWithEmbedding[], resourc
     created_at: now, index_profile_id: profileId, generation, embedding: embedding.map(Math.fround),
   }));
 }
+type PrecheckableEmbeddingStore = EmbeddingPipelineStore & {
+  checkModelProfileCompatibility?(
+    modality: string,
+    modelConfigId: string,
+    modelName: string | null | undefined,
+    expectedFingerprint: string,
+    dim?: number | null,
+  ): void;
+};
+
 export class VfsEmbeddingPipeline {
   private embeddings: VfsEmbeddingService;
   private store: EmbeddingPipelineStore;
@@ -159,6 +169,14 @@ export class VfsEmbeddingPipeline {
     if (!chunks.length) return empty();
     throwIfAborted(signal);
     if (modality !== MODALITY_TEXT) throw new Error('VFS 只支持文本模态，多模态内容请使用 crate::multimodal 模块');
+    // Pre-check model fingerprint compatibility BEFORE calling the paid embedding API
+    // so a same-dimension model switch spends zero tokens when reindexing is required.
+    const precheckStore = this.store as PrecheckableEmbeddingStore;
+    if (typeof precheckStore.checkModelProfileCompatibility === 'function') {
+      const [modelConfigId, modelName, fingerprint] = await this.embeddings.getEmbeddingModelInfo();
+      throwIfAborted(signal);
+      precheckStore.checkModelProfileCompatibility(modality, modelConfigId, modelName, fingerprint);
+    }
     const result = await this.embeddings.generateEmbeddingsForChunks(chunks, progress, signal);
     if (!result.chunks.length) return empty();
     throwIfAborted(signal);

@@ -104,4 +104,90 @@ describe('symbolic links inside a denied directory', () => {
     expect(scope.isAllowed(join(appData, 'profile-source.json'))).toBe(true);
     expect(scope.isAllowed(join(root, 'docs', 'rel.md'))).toBe(true);
   });
+
+  it('denies 2-hop dangling symlinks and intermediate-directory chains targeting protected directories across all platforms', () => {
+    for (const [platform, lib, appData] of PLATFORMS) {
+      const userData = lib.join(lib.dirname(appData), 'UserData');
+      const notes = lib.join(appData, 'notes');
+      const link1 = lib.join(notes, 'hop1');
+      const link2 = lib.join(notes, 'hop2');
+      const dirLink1 = lib.join(notes, 'dir1');
+      const dirLink2 = lib.join(notes, 'dir2');
+      const throughForbidden = lib.join(notes, 'via-plugins');
+      const midInForbidden = lib.join(appData, 'plugins', 'mid');
+      const cycleA = lib.join(notes, 'cycle-a');
+      const cycleB = lib.join(notes, 'cycle-b');
+      const okTarget = lib.join(notes, 'ok.md');
+      const okHop1 = lib.join(notes, 'ok-hop1');
+      const okHop2 = lib.join(notes, 'ok-hop2');
+
+      const fs = fakeScopeFs({
+        platform,
+        entries: [okTarget, lib.join(appData, 'plugins'), userData],
+        links: {
+          [link1]: link2,
+          [link2]: lib.join(userData, 'Cookies-new'),
+          [dirLink1]: dirLink2,
+          [dirLink2]: lib.join(appData, 'plugins', 'missing-sub'),
+          [throughForbidden]: midInForbidden,
+          [midInForbidden]: okTarget,
+          [cycleA]: cycleB,
+          [cycleB]: cycleA,
+          [okHop1]: okHop2,
+          [okHop2]: okTarget,
+        },
+      });
+      const scope = appDataScope(platform, appData, fs);
+      scope.forbidDirectory(userData, true);
+
+      // 2-hop dangling leaf symlink into $ELECTRON_USERDATA must be denied
+      expect(scope.isForbidden(link1), `${platform} 2-hop dangling leaf`).toBe(true);
+      expect(scope.isAllowed(link1), `${platform} 2-hop dangling leaf`).toBe(false);
+
+      // 2-hop dangling intermediate directory symlink into plugins must be denied
+      const viaDanglingDir = lib.join(dirLink1, 'evil.mjs');
+      expect(scope.isForbidden(viaDanglingDir), `${platform} 2-hop dangling dir`).toBe(true);
+      expect(scope.isAllowed(viaDanglingDir), `${platform} 2-hop dangling dir`).toBe(false);
+
+      // Multi-hop chain traversing a forbidden directory before landing in allowed must be denied
+      expect(scope.isForbidden(throughForbidden), `${platform} through forbidden`).toBe(true);
+      expect(scope.isAllowed(throughForbidden), `${platform} through forbidden`).toBe(false);
+
+      // Symlink cycle (>40 hops) must fail closed (ELOOP)
+      expect(scope.isForbidden(cycleA), `${platform} cycle`).toBe(true);
+      expect(scope.isAllowed(cycleA), `${platform} cycle`).toBe(false);
+
+      // Legitimate 2-hop symlink staying inside allowed stays allowed
+      expect(scope.isAllowed(okHop1), `${platform} legitimate 2-hop`).toBe(true);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('on the real filesystem, a 2-hop dangling symlink to a protected userData directory and symlink loops are denied', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'w23-2hop-')));
+    roots.push(root);
+    const appData = join(root, 'appdata');
+    const userData = join(root, 'userdata');
+    const notes = join(appData, 'notes');
+    mkdirSync(notes, { recursive: true });
+    mkdirSync(userData, { recursive: true });
+
+    const hop2 = join(notes, 'hop2');
+    const hop1 = join(notes, 'hop1');
+    symlinkSync(join(userData, 'nonexistent-secret.txt'), hop2);
+    symlinkSync(hop2, hop1);
+
+    const loopA = join(notes, 'loop-a');
+    const loopB = join(notes, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+
+    const platform: ShellPlatform = process.platform === 'darwin' ? 'darwin' : 'linux';
+    const scope = appDataScope(platform, appData);
+    scope.forbidDirectory(userData, true);
+
+    expect(scope.isForbidden(hop1)).toBe(true);
+    expect(scope.isAllowed(hop1)).toBe(false);
+    expect(scope.isForbidden(loopA)).toBe(true);
+    expect(scope.isAllowed(loopA)).toBe(false);
+  });
 });

@@ -7,6 +7,7 @@ import { resolveStagedFileInTempRoot } from '../api.ts';
 
 it('L13 runtimeRoots resolves session-managed upload roots without creating them', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const selected = fs.mkdtempSync(path.join(os.tmpdir(), 'l13-selected-'));
   try {
     const roots = host.ctx.runtimeRoots;
     const first = roots.rootById('artifacts', { session_id: 'upload-a' });
@@ -20,8 +21,6 @@ it('L13 runtimeRoots resolves session-managed upload roots without creating them
     expect(() => roots.rootById('artifacts', {})).toThrow('requires a session_id');
     expect(() => roots.rootById('workspace', { session_id: 'upload-a' })).toThrow('Workspace root is not configured');
 
-    const selected = path.join(host.app.dataDir, 'selected');
-    fs.mkdirSync(selected);
     const authorized = await host.invoke('chat_v2_authorize_runtime_root', { path: selected }) as Array<{ id: string; path: string }>;
     const id = authorized.find(root => root.path === fs.realpathSync.native(selected))!.id;
     const root = roots.rootById(id, { session_id: 'upload-a' });
@@ -32,6 +31,7 @@ it('L13 runtimeRoots resolves session-managed upload roots without creating them
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(selected, { recursive: true, force: true });
   }
 });
 

@@ -56,6 +56,7 @@ export interface OpenSessionOptions {
   width?: number | null; height?: number | null; focused?: boolean | null;
   reuseExisting?: boolean | null; fromAgent?: boolean | null;
   headless?: boolean | null;
+  ephemeral?: boolean | null;
 }
 
 /**
@@ -72,6 +73,7 @@ export interface BrowserSurfaceCreateOptions {
   profileDir: string;
   initializationScript: string;
   headless?: boolean;
+  ephemeral?: boolean;
 }
 
 export interface SurfaceEventCallbacks {

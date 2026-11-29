@@ -21,8 +21,9 @@ const SYNC_CONFLICTS_OPTIONAL_COLUMNS: ReadonlyArray<readonly [string, string]> 
   ['resolution', 'TEXT'],
 ];
 
+const SYNC_CONFLICTS_UPGRADE_TMP_TABLE = '__sync_conflicts__upgrade_tmp';
 const CREATE_SYNC_CONFLICTS_TEMP_SQL = `
-  CREATE TABLE __sync_conflicts__upgrade_tmp (
+  CREATE TABLE ${SYNC_CONFLICTS_UPGRADE_TMP_TABLE} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     table_name TEXT NOT NULL,
     record_id TEXT NOT NULL,
@@ -309,11 +310,11 @@ export class RepairHelpers<C extends RepairConnection = Connection> {
 
         this.conn.exec('SAVEPOINT __sync_conflicts_upgrade');
         try {
-          this.conn.exec('DROP TABLE IF EXISTS __sync_conflicts__upgrade_tmp');
+          this.conn.exec(`DROP TABLE IF EXISTS ${SYNC_CONFLICTS_UPGRADE_TMP_TABLE}`);
           this.conn.exec(CREATE_SYNC_CONFLICTS_TEMP_SQL);
           for (const entry of deduped.values()) {
             this.conn.run(
-              `INSERT INTO __sync_conflicts__upgrade_tmp
+              `INSERT INTO ${SYNC_CONFLICTS_UPGRADE_TMP_TABLE}
                  (table_name, record_id, side, data_json, data_hash, winning_device_id, losing_device_id, detected_at, resolved_at, resolution)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)`,
               [
@@ -329,7 +330,7 @@ export class RepairHelpers<C extends RepairConnection = Connection> {
             );
           }
           this.conn.exec('DROP TABLE __sync_conflicts');
-          this.conn.exec('ALTER TABLE __sync_conflicts__upgrade_tmp RENAME TO __sync_conflicts');
+          this.conn.exec(`ALTER TABLE ${SYNC_CONFLICTS_UPGRADE_TMP_TABLE} RENAME TO __sync_conflicts`);
           this.conn.exec('RELEASE SAVEPOINT __sync_conflicts_upgrade');
         } catch (error) {
           try {

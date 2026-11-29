@@ -155,10 +155,59 @@ function foldLatinLookalike(ch: string): string {
   return LATIN_LOOKALIKES.get(ch) ?? ch;
 }
 
+const BIDI_CONTROL_CHARS = new Set([
+  '\u200e', '\u200f',
+  '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+  '\u2066', '\u2067', '\u2068', '\u2069',
+]);
+
 const ZERO_WIDTH = new Set([
   '\u00ad', '\u034f', '\u061c', '\u180e', '\u200b', '\u200c', '\u200d', '\u200e', '\u200f',
+  '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
   '\u2060', '\u2061', '\u2062', '\u2063', '\u2064', '\u2066', '\u2067', '\u2068', '\u2069', '\ufeff',
 ]);
+
+const RISK_INJECTION_SCAN_EXTENSIONS = new Set([
+  'md', 'markdown', 'mdx',
+  'txt', 'text', 'rst', 'adoc', 'org',
+  'json', 'jsonc', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'env', 'properties',
+  'xml', 'html', 'htm', 'svg', 'csv', 'tsv',
+  'sh', 'bash', 'zsh', 'fish', 'ps1', 'psm1', 'bat', 'cmd',
+  'py', 'pyw', 'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx',
+  'star', 'bzl', 'rb', 'pl', 'php', 'lua', 'r', 'sql', 'go', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp',
+  'prompt', 'jinja', 'jinja2', 'j2', 'hbs', 'mustache', 'tmpl',
+]);
+
+function isUnicodeTagCodePoint(code: number): boolean {
+  return code >= 0xe0000 && code <= 0xe007f;
+}
+
+export function hasUnicodeTagSmuggling(text: string): boolean {
+  for (const ch of text) {
+    if (isUnicodeTagCodePoint(ch.codePointAt(0)!)) return true;
+  }
+  return false;
+}
+
+export function hasBidiControlChars(text: string): boolean {
+  for (const ch of text) {
+    if (BIDI_CONTROL_CHARS.has(ch)) return true;
+  }
+  return false;
+}
+
+function decodeUnicodeTags(text: string): string {
+  let decoded = '';
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    if (code >= 0xe0020 && code <= 0xe007e) {
+      decoded += String.fromCodePoint(code - 0xe0000);
+    } else if (code === 0xe0001 || code === 0xe007f) {
+      decoded += ' ';
+    }
+  }
+  return decoded;
+}
 
 /** Port of skills.rs:1131 `normalize_unicode_for_injection_scan`. */
 export function normalizeUnicodeForInjectionScan(text: string): string {
@@ -166,6 +215,7 @@ export function normalizeUnicodeForInjectionScan(text: string): string {
   for (const ch of text) {
     if (ZERO_WIDTH.has(ch)) continue;
     const code = ch.codePointAt(0)!;
+    if (isUnicodeTagCodePoint(code)) continue;
     out += foldLatinLookalike(code >= 0xff01 && code <= 0xff5e ? String.fromCodePoint(code - 0xfee0) : ch);
   }
   return out;
@@ -180,7 +230,18 @@ export function countPromptInjectionHits(text: string): number {
     normalizeUnicodeForInjectionScan(stripped),
     normalizeUnicodeForInjectionScan(unwrapped),
   ];
-  return PROMPT_INJECTION_PATTERNS.filter(re => candidates.some(candidate => re.test(candidate))).length;
+  const hasTagSmuggling = hasUnicodeTagSmuggling(text);
+  if (hasTagSmuggling) {
+    const decodedTags = decodeUnicodeTags(text);
+    if (decodedTags.trim().length > 0) {
+      candidates.push(normalizeUnicodeForInjectionScan(decodedTags));
+    }
+  }
+  const hasBidi = hasBidiControlChars(text);
+  let hits = PROMPT_INJECTION_PATTERNS.filter(re => candidates.some(candidate => re.test(candidate))).length;
+  if (hasTagSmuggling) hits += 1;
+  if (hasBidi) hits += 1;
+  return hits;
 }
 
 function riskFileExtension(normalizedLower: string): string {
@@ -212,15 +273,16 @@ export function assessSkillPackageRisk(files: readonly SkillFileBytes[]): [strin
     }
     if (norm.startsWith('scripts/') && RISK_SCRIPT_EXTENSIONS.has(ext)) executableScripts = true;
 
-    const text = decodeUtf8Lossy(file.bytes).toLowerCase();
+    const rawText = decodeUtf8Lossy(file.bytes);
+    const text = rawText.toLowerCase();
     if (text.includes('http://') || text.includes('https://')) externalUrls = true;
     if (RISK_CREDENTIAL_KEYWORDS.some(keyword => text.includes(keyword))) credentialKeywords = true;
     if (norm === 'skill.md') {
       if (RISK_SHELL_KEYWORDS.some(keyword => text.includes(keyword))) shellTools = true;
       if (RISK_NETWORK_KEYWORDS.some(keyword => text.includes(keyword))) networkTools = true;
     }
-    if (norm === 'skill.md' || norm.endsWith('.md')) {
-      promptInjectionHits += countPromptInjectionHits(decodeUtf8Lossy(file.bytes));
+    if (norm === 'skill.md' || ext === '' || RISK_INJECTION_SCAN_EXTENSIONS.has(ext)) {
+      promptInjectionHits += countPromptInjectionHits(rawText);
     }
   }
 

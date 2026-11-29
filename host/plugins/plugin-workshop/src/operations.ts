@@ -41,6 +41,9 @@ export function exportFileName(title: string, version: string, kind?: 'plugin' |
 }
 const isOpenProposal = (state: WorkshopCard['state']) => OPEN_PROPOSAL_STATES.includes(state);
 
+/** Hard cap on compile/self-check attempts per generation run and automatic delegated repair cycles (PR-25-3). */
+export const MAX_DELEGATED_REPAIR_ATTEMPTS = 3;
+
 export interface WorkshopAdmin {
   inventory(): Promise<PluginManagerInventory>;
   installManagedDirectory(request: { id: string; directory: string; revision: string; version: string; permissions: readonly string[]; confirmed: true }): Promise<PluginManagerInstallResult>;
@@ -77,6 +80,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
   private readonly jobs = new Map<string, AbortController>();
   private readonly candidates = new Map<string, WorkshopBuild>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly delegatedRepairAttempts = new Map<string, number>();
   private disposed = false;
   private unobserve: (() => void) | null = null;
   private unobserveFaults: (() => void) | null = null;
@@ -269,6 +273,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       if (card.state === 'generating') throw new Error('WORKSHOP_STATE: cannot act in generating');
       this.jobs.get(id)?.abort();
       this.candidates.delete(id);
+      this.delegatedRepairAttempts.delete(id);
       await rename(this.store.directory(id), join(tmpdir(), `dstu-workshop-discarded-${id}-${randomUUID()}`));
       return { id, discarded: true as const };
     });
@@ -340,6 +345,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
         return this.store.update(id, revision, { state: 'failed', generationApproved: true,
           execution: { ...execution, stage: 'blocked', reason: String(error) }, error: String(error) });
       }
+      if (!resume) this.delegatedRepairAttempts.delete(id);
       if (!resume && current.state !== 'failed') await this.startFromInstalled(current);
       const card = await this.store.update(id, revision, { state: 'generating', check: null, error: null, generationApproved: true,
         ...(execution ? { execution } : {}), validation: null,
@@ -488,7 +494,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
         await checkSettingLinks(card.settings, this.linkReader, controller.signal);
         if (controller.signal.aborted) return;
       }
-      for (let attempt = 1; card.execution?.mode === 'delegated' || attempt <= 3; attempt++) {
+      for (let attempt = 1; attempt <= MAX_DELEGATED_REPAIR_ATTEMPTS; attempt++) {
         try {
           await this.progressOf(card.id, controller, { buildStage: 'making', buildStep: null, buildFiles: [] });
           let reported = '';
@@ -559,6 +565,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       const card = await this.expected(id, revision, ['draft', 'generating', 'pending-confirmation', 'installed', 'failed']);
       if (card.state === 'installed' && card.validation?.status !== 'pending') throw new Error('WORKSHOP_STATE: no active task to cancel');
       this.jobs.get(id)?.abort(); this.jobs.delete(id);
+      this.delegatedRepairAttempts.delete(id);
       return this.store.update(id, revision, { state: 'cancelled', execution: null, agentEditing: null, buildStage: null, buildStep: null, buildFiles: null });
     });
     // An activated candidate may not become the usable release merely because its verification was cancelled.
@@ -734,7 +741,11 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       } : { validation, error: effectiveOutcome.detail ?? 'Runtime verification failed' });
     });
     if (!validated) return this.status(id);
-    return effectiveOutcome.ok ? validated : this.reportFault(id, effectiveOutcome.detail ?? 'Runtime verification failed', version);
+    if (effectiveOutcome.ok) {
+      this.delegatedRepairAttempts.delete(id);
+      return validated;
+    }
+    return this.reportFault(id, effectiveOutcome.detail ?? 'Runtime verification failed', version);
   }
   async reportFault(id: string, error: string, version?: string): Promise<WorkshopCard> {
     const failed = await this.serial(id, async () => {
@@ -771,6 +782,12 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       }
     }
     if (recovered.execution?.mode === 'delegated' && this.generation && !this.disposed && !['cancelled', 'revoked'].includes(recovered.state)) {
+      // PR-25-3: bound automatic delegated repair cycles to prevent infinite recoverAndRepair -> startGeneration loops.
+      const priorRepairs = this.delegatedRepairAttempts.get(id) ?? 0;
+      if (priorRepairs >= MAX_DELEGATED_REPAIR_ATTEMPTS) {
+        const capReason = `WORKSHOP_REPAIR_LIMIT: exceeded maximum delegated repair attempts (${MAX_DELEGATED_REPAIR_ATTEMPTS}); last error: ${error}`;
+        return this.blockExecution(id, capReason);
+      }
       // Keep the original goal and failed source. Recovery must not silently replace the requested change with the old version.
       const repair = await this.serial(id, async () => {
         const current = await this.status(id);
@@ -779,6 +796,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
           execution: { ...current.execution, stage: 'repairing', reason: error } });
       });
       if (repair) {
+        this.delegatedRepairAttempts.set(id, priorRepairs + 1);
         try { return await this.startGeneration(id, repair.revision, undefined, undefined, true); }
         catch (cause) { return this.blockExecution(id, String(cause)); }
       }
@@ -875,6 +893,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       const installed = installationOf(card);
       if (!(installed && installed.state !== 'revoked') && card.state !== 'failed') throw new Error(`WORKSHOP_STATE: cannot act in ${installed?.state ?? card.state}`);
       this.jobs.get(id)?.abort(); this.jobs.delete(id);
+      this.delegatedRepairAttempts.delete(id);
       const owner = this.owner(), inventory = await owner.inventory();
       if (inventory.plugins.some(entry => entry.id === card.pluginId)) {
         if (!inventory.revision) throw new Error('WORKSHOP_INSTALL_UNAVAILABLE: profile is read-only');
@@ -885,6 +904,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
     });
   }
   restore(id: string, revision: number): Promise<WorkshopCard> {
+    this.delegatedRepairAttempts.delete(id);
     return this.restoreVersion(id, revision, false);
   }
   private restoreVersion(id: string, revision: number, repair: boolean): Promise<WorkshopCard> {

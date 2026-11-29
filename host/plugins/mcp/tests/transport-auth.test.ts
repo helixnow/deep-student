@@ -66,6 +66,10 @@ describe('crates/dstu-mcp/src/mcp/http_transport.rs::tests', () => {
 
   it('streams text/event-stream HTTP responses through the shared SSE buffer', async () => {
     const server: Server = createServer((request, response) => {
+      if (request.method === 'DELETE') {
+        response.writeHead(200).end();
+        return;
+      }
       let body = '';
       request.on('data', chunk => { body += String(chunk); });
       request.on('end', () => {

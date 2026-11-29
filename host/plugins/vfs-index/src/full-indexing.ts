@@ -12,10 +12,11 @@
  */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
-import type { ChunkingConfig, EmbeddingProgressCallback, IndexingConfig, SearchConfig, TextChunk } from '../api.ts';
+import type { ChunkingConfig, EmbeddingProgressCallback, IndexingConfig, SearchConfig, TextChunk, VfsLanceRow } from '../api.ts';
 import { chunkText, chunkTextWithPages, shouldDisableIndexForMissingNote } from './indexing.ts';
 import type { LaneLogger } from './logger.ts';
 import { isInvalidState, other } from './lance-types.ts';
+import { isModelFingerprintMismatchError } from './lance-store.ts';
 import {
   INDEX_STATE_INDEXED, claimPendingResources, getPendingResources,
   markFailed, markIndexed, markIndexing, markPending, markDisabledWithReason,
@@ -35,7 +36,8 @@ import {
   type CreateSegmentInput,
 } from '../repository/index-units.ts';
 import { deleteLanceOrphan } from '../repository/index-segment.ts';
-import type { VfsEmbeddingPipeline } from './embedding.ts';
+import { vfsTableOwners } from '../repository/owners.ts';
+import { chunksToLanceRows, type VfsEmbeddingPipeline } from './embedding.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
 import {
   checkNeedsReindex, emptyContentReason, getIndexingConfig, getSearchConfig, PDF_TEXT_THRESHOLD,
@@ -49,6 +51,27 @@ import * as questions from './question-indexing.ts';
 export type {
   IndexEventSink, IndexingLanceStore, IndexUnitSync, OcrRecovery, VfsFullIndexingDeps,
 } from './full-indexing-types.ts';
+
+type BatchCapableLanceStore = IndexingLanceStore & {
+  checkModelProfileCompatibility?(
+    modality: string,
+    modelConfigId: string,
+    modelName: string | null | undefined,
+    expectedFingerprint: string,
+    dim?: number | null,
+  ): void;
+  deleteByResourceExceptIds?(
+    modality: string,
+    resourceId: string,
+    keepIds: readonly string[],
+  ): Promise<number>;
+};
+
+function isRetryableIndexingInvalidState(error: unknown): boolean {
+  // Model-fingerprint mismatch is a persistent configuration/reindex-required error;
+  // never re-mark as pending (which bypasses backoff and hammers paid embedding APIs every 5s).
+  return isInvalidState(error) && !isModelFingerprintMismatchError(error);
+}
 
 export class UnsupportedIndexResourceTypeError extends Error {
   readonly param = 'resource_type';
@@ -319,7 +342,7 @@ export class VfsFullIndexingService {
       // Rust's Err arm belongs only to index_chunks, not to the later Ok arm
       // (including additional units whose errors have their own recovery).
       this.logger?.error(`[VfsFullIndexingService] Failed to index resource ${resourceId}: ${messageOf(error)}`);
-      const retryable = isInvalidState(error);
+      const retryable = isRetryableIndexingInvalidState(error);
       try {
         if (retryable) markTextUnitsState(db, resourceId, 'pending', null, { requiredOnly: true });
         else markTextUnitsFailedWithoutDim(db, resourceId, messageOf(error), true);
@@ -349,7 +372,7 @@ export class VfsFullIndexingService {
         );
       } catch (error) {
         const syncError = messageOf(error);
-        const retryable = isInvalidState(error);
+        const retryable = isRetryableIndexingInvalidState(error);
         try {
           if (retryable) {
             markTextUnitsState(db, resourceId, 'pending', null, { requiredOnly: true });
@@ -377,18 +400,27 @@ export class VfsFullIndexingService {
         throw error;
       }
 
-      try {
-        await this.lanceStore.deleteByUnitExceptIds?.(
-          MODALITY_TEXT, resourceId, primaryUnitId, embeddingIds,
-        );
-      } catch (cleanupError) {
-        this.logger?.warn(`[VfsFullIndexingService] Deferred unit cleanup failed: ${messageOf(cleanupError)}`);
+      const batchStore = this.lanceStore as BatchCapableLanceStore;
+      const hasPendingAdditionalText = requirePendingUnits(db, resourceId).some(
+        (unit) => unit.textContent !== null && rustTrim(unit.textContent) !== '',
+      );
+      const deferCleanupToAdditionalBatch = hasPendingAdditionalText
+        && typeof batchStore.deleteByResourceExceptIds === 'function';
+
+      if (!deferCleanupToAdditionalBatch) {
+        try {
+          await this.lanceStore.deleteByUnitExceptIds?.(
+            MODALITY_TEXT, resourceId, primaryUnitId, embeddingIds,
+          );
+        } catch (cleanupError) {
+          this.logger?.warn(`[VfsFullIndexingService] Deferred unit cleanup failed: ${messageOf(cleanupError)}`);
+        }
       }
 
       try {
         await this.indexAdditionalPendingTextUnits(resourceId, resource.resourceType, resolvedFolderId);
       } catch (error) {
-        if (isInvalidState(error)) {
+        if (isRetryableIndexingInvalidState(error)) {
           markPending(db, resourceId);
         } else {
           markFailed(db, resourceId, messageOf(error));
@@ -500,6 +532,46 @@ export class VfsFullIndexingService {
     }
   }
 
+  private activeTextSegmentRowIds(resourceId: string): string[] {
+    const owners = vfsTableOwners(this.db);
+    if (owners === undefined) return [];
+    const ids: string[] = [];
+    for (const unit of getUnitsByResource(this.db, resourceId)) {
+      ids.push(...owners.embeddingSegments.listLanceRowIdsByUnitAndModality(this.db, unit.id, MODALITY_TEXT));
+    }
+    return ids;
+  }
+
+  private unitTextSegmentRowIds(unitId: string): string[] {
+    const owners = vfsTableOwners(this.db);
+    if (owners === undefined) return [];
+    return owners.embeddingSegments.listLanceRowIdsByUnitAndModality(this.db, unitId, MODALITY_TEXT);
+  }
+
+  private async cleanupStaleResourceRowsOnce(
+    resourceId: string,
+    staleIds: readonly string[],
+    newKeepIds: ReadonlySet<string>,
+  ): Promise<void> {
+    const batchStore = this.lanceStore as BatchCapableLanceStore;
+    if (typeof batchStore.deleteByResourceExceptIds === 'function') {
+      try {
+        const keepIds = this.activeTextSegmentRowIds(resourceId);
+        await batchStore.deleteByResourceExceptIds(MODALITY_TEXT, resourceId, keepIds);
+      } catch (cleanupError) {
+        this.logger?.warn(`[VfsFullIndexingService] Deferred resource cleanup for ${resourceId} failed: ${messageOf(cleanupError)}`);
+      }
+      return;
+    }
+    const toDelete = staleIds.filter((id) => !newKeepIds.has(id));
+    if (toDelete.length === 0) return;
+    try {
+      await this.lanceStore.deleteByEmbeddingIds(MODALITY_TEXT, toDelete);
+    } catch (cleanupError) {
+      this.logger?.warn(`[VfsFullIndexingService] Deferred batch stale-row cleanup for ${resourceId} failed: ${messageOf(cleanupError)}`);
+    }
+  }
+
   private async indexAdditionalPendingTextUnits(
     resourceId: string,
     resourceType: string,
@@ -507,6 +579,15 @@ export class VfsFullIndexingService {
   ): Promise<void> {
     const units = requirePendingUnits(this.db, resourceId);
     let transcriptRanges: import('../api.ts').MediaTimeRange[] | undefined;
+
+    interface PreparedAdditionalUnit {
+      readonly unit: (typeof units)[number];
+      readonly chunks: TextChunk[];
+      readonly transcriptMetadata: string | null;
+      readonly staleRowIds: string[];
+    }
+
+    const prepared: PreparedAdditionalUnit[] = [];
     for (const unit of units) {
       const text = unit.textContent;
       if (text === null || rustTrim(text) === '') continue;
@@ -524,63 +605,254 @@ export class VfsFullIndexingService {
       }
       const source = unit.textSource === null ? 'None' : `Some(${JSON.stringify(unit.textSource)})`;
       this.logger?.info(`[VfsFullIndexingService] Indexing additional text unit ${unit.id} (source=${source}) for resource ${resourceId}`);
-      let result;
+      prepared.push({
+        unit,
+        chunks,
+        transcriptMetadata,
+        staleRowIds: this.unitTextSegmentRowIds(unit.id),
+      });
+    }
+
+    if (prepared.length === 0) return;
+
+    const embeddings = this.pipeline.embeddingService();
+    const batchStore = this.lanceStore as BatchCapableLanceStore;
+
+    // Pre-check PR-19-2 model fingerprint compatibility BEFORE calling the paid embedding API.
+    if (typeof batchStore.checkModelProfileCompatibility === 'function') {
       try {
-        result = await this.pipeline.indexChunks(
-          resourceId, unit.id, resourceType, folderId, chunks, MODALITY_TEXT, null,
-        );
+        const [modelConfigId, modelName, fingerprint] = await embeddings.getEmbeddingModelInfo();
+        batchStore.checkModelProfileCompatibility(MODALITY_TEXT, modelConfigId, modelName, fingerprint);
       } catch (error) {
-        if (isInvalidState(error)) {
-          this.setAdditionalUnitStateBestEffort(unit.id, 'pending', null);
-          throw error;
-        }
-        this.setAdditionalUnitStateBestEffort(unit.id, 'failed', messageOf(error));
-        this.logger?.warn(`[VfsFullIndexingService] Failed to index additional unit ${unit.id} for resource ${resourceId}: ${messageOf(error)}`);
-        continue;
-      }
-      if (result.index_profile_id === null || result.generation === null) {
-        throw new Error(`additional Unit ${unit.id} missing index profile identity`);
-      }
-      if (result.embedding_ids.length !== chunks.length) {
-        // Rust indexing.rs:3100-3107 uses let _ for this discard, with no diagnostic.
-        await this.lanceStore.discardUncommittedRows?.(
-          MODALITY_TEXT, resourceId, result.embedding_ids,
-        ).catch(() => undefined);
-        this.setAdditionalUnitStateBestEffort(
-          unit.id, 'failed',
-          `additional unit embedding_id mismatch: unit=${unit.id}, embeddings=${result.embedding_ids.length}, chunks=${chunks.length}`,
-        );
-        continue;
-      }
-      try {
-        this.syncSegmentMetadata(
-          resourceId, unit.id, chunks, result.embedding_ids, result.dim,
-          result.index_profile_id, result.generation,
-          transcriptMetadata, 'additional',
-        );
-      } catch (error) {
-        try {
-          await this.lanceStore.discardUncommittedRows?.(
-            MODALITY_TEXT, resourceId, result.embedding_ids,
+        for (const item of prepared) {
+          this.setAdditionalUnitStateBestEffort(
+            item.unit.id,
+            isRetryableIndexingInvalidState(error) ? 'pending' : 'failed',
+            isRetryableIndexingInvalidState(error) ? null : messageOf(error),
           );
-        } catch (discardError) {
-          this.logger?.warn(`[VfsFullIndexingService] Failed to rollback additional unit vectors ${unit.id}: ${messageOf(discardError)}`);
         }
-        if (isInvalidState(error)) {
-          this.setAdditionalUnitStateBestEffort(unit.id, 'pending', null);
+        if (isRetryableIndexingInvalidState(error) || isModelFingerprintMismatchError(error)) {
           throw error;
         }
-        this.setAdditionalUnitStateBestEffort(unit.id, 'failed', messageOf(error));
+        this.logger?.warn(`[VfsFullIndexingService] Model compatibility pre-check failed for resource ${resourceId}: ${messageOf(error)}`);
+        return;
+      }
+    }
+
+    const allChunks = prepared.flatMap((item) => item.chunks);
+    let embeddingResult;
+    try {
+      embeddingResult = await embeddings.generateEmbeddingsForChunks(allChunks, null);
+      if (embeddingResult.chunks.length === 0) return;
+      await embeddings.ensureModelAssignmentUnchanged(
+        embeddingResult.model_config_id,
+        embeddingResult.model_name,
+        embeddingResult.model_fingerprint,
+      );
+    } catch (error) {
+      const retryable = isRetryableIndexingInvalidState(error);
+      for (const item of prepared) {
+        this.setAdditionalUnitStateBestEffort(
+          item.unit.id,
+          retryable ? 'pending' : 'failed',
+          retryable ? null : messageOf(error),
+        );
+      }
+      if (retryable || isModelFingerprintMismatchError(error)) {
+        throw error;
+      }
+      this.logger?.warn(`[VfsFullIndexingService] Failed to generate embeddings for additional units of resource ${resourceId}: ${messageOf(error)}`);
+      return;
+    }
+
+    let profile: { id: string };
+    try {
+      profile = this.lanceStore.ensureModelProfileWithFingerprint(
+        MODALITY_TEXT,
+        embeddingResult.embedding_dim,
+        embeddingResult.model_config_id,
+        embeddingResult.model_name,
+        embeddingResult.model_fingerprint,
+      );
+    } catch (error) {
+      const retryable = isRetryableIndexingInvalidState(error);
+      for (const item of prepared) {
+        this.setAdditionalUnitStateBestEffort(
+          item.unit.id,
+          retryable ? 'pending' : 'failed',
+          retryable ? null : messageOf(error),
+        );
+      }
+      if (retryable || isModelFingerprintMismatchError(error)) {
+        throw error;
+      }
+      this.logger?.warn(`[VfsFullIndexingService] Failed to resolve index profile for additional units of resource ${resourceId}: ${messageOf(error)}`);
+      return;
+    }
+
+    interface BuiltUnitBatch {
+      readonly prepared: PreparedAdditionalUnit;
+      readonly generation: number | bigint;
+      readonly rows: VfsLanceRow[];
+      readonly embeddingIds: string[];
+    }
+
+    const builtUnits: BuiltUnitBatch[] = [];
+    const allRows: VfsLanceRow[] = [];
+    let offset = 0;
+    for (const item of prepared) {
+      const unitEmbedded = embeddingResult.chunks.slice(offset, offset + item.chunks.length);
+      offset += item.chunks.length;
+      if (unitEmbedded.length !== item.chunks.length) {
+        this.setAdditionalUnitStateBestEffort(
+          item.unit.id,
+          'failed',
+          `additional unit embedding_id mismatch: unit=${item.unit.id}, embeddings=${unitEmbedded.length}, chunks=${item.chunks.length}`,
+        );
         continue;
       }
-      try {
-        await this.lanceStore.deleteByUnitExceptIds?.(
-          MODALITY_TEXT, resourceId, unit.id, result.embedding_ids,
+      const generation = this.lanceStore.nextUnitGeneration(item.unit.id, MODALITY_TEXT);
+      const rows = chunksToLanceRows(
+        unitEmbedded,
+        resourceId,
+        item.unit.id,
+        resourceType,
+        folderId,
+        profile.id,
+        generation,
+      );
+      builtUnits.push({
+        prepared: item,
+        generation,
+        rows,
+        embeddingIds: rows.map((row) => row.embedding_id),
+      });
+      allRows.push(...rows);
+    }
+
+    if (builtUnits.length === 0) return;
+
+    try {
+      await embeddings.ensureModelAssignmentUnchanged(
+        embeddingResult.model_config_id,
+        embeddingResult.model_name,
+        embeddingResult.model_fingerprint,
+      );
+    } catch (error) {
+      const retryable = isRetryableIndexingInvalidState(error);
+      for (const built of builtUnits) {
+        this.setAdditionalUnitStateBestEffort(
+          built.prepared.unit.id,
+          retryable ? 'pending' : 'failed',
+          retryable ? null : messageOf(error),
         );
-      } catch (cleanupError) {
-        this.logger?.warn(`[VfsFullIndexingService] Deferred cleanup for additional Unit ${unit.id} failed: ${messageOf(cleanupError)}`);
       }
-      this.logger?.info(`[VfsFullIndexingService] Additional unit ${unit.id} indexed: ${result.count} chunks, dim=${result.dim}`);
+      if (retryable || isModelFingerprintMismatchError(error)) {
+        throw error;
+      }
+      return;
+    }
+
+    const commitUnitsMetadata = async (unitsToCommit: readonly BuiltUnitBatch[]): Promise<BuiltUnitBatch[]> => {
+      const committed: BuiltUnitBatch[] = [];
+      for (const built of unitsToCommit) {
+        try {
+          this.syncSegmentMetadata(
+            resourceId,
+            built.prepared.unit.id,
+            built.prepared.chunks,
+            built.embeddingIds,
+            embeddingResult.embedding_dim,
+            profile.id,
+            built.generation,
+            built.prepared.transcriptMetadata,
+            'additional',
+          );
+          committed.push(built);
+          this.logger?.info(
+            `[VfsFullIndexingService] Additional unit ${built.prepared.unit.id} indexed: ${built.rows.length} chunks, dim=${embeddingResult.embedding_dim}`,
+          );
+        } catch (error) {
+          try {
+            await this.lanceStore.discardUncommittedRows?.(
+              MODALITY_TEXT, resourceId, built.embeddingIds,
+            );
+          } catch (discardError) {
+            this.logger?.warn(`[VfsFullIndexingService] Failed to rollback additional unit vectors ${built.prepared.unit.id}: ${messageOf(discardError)}`);
+          }
+          if (isRetryableIndexingInvalidState(error)) {
+            this.setAdditionalUnitStateBestEffort(built.prepared.unit.id, 'pending', null);
+            throw error;
+          }
+          this.setAdditionalUnitStateBestEffort(built.prepared.unit.id, 'failed', messageOf(error));
+          if (isModelFingerprintMismatchError(error)) {
+            throw error;
+          }
+        }
+      }
+      return committed;
+    };
+
+    // Single resource-level Lance write commit for all additional units.
+    let batchSucceeded = false;
+    let batchWriteError: unknown = null;
+    try {
+      await this.lanceStore.writeChunks(MODALITY_TEXT, allRows);
+      batchSucceeded = true;
+    } catch (error) {
+      batchWriteError = error;
+    }
+
+    if (batchSucceeded) {
+      const committed = await commitUnitsMetadata(builtUnits);
+      const staleIds = committed.flatMap((built) => built.prepared.staleRowIds);
+      const keepSet = new Set(committed.flatMap((built) => built.embeddingIds));
+      await this.cleanupStaleResourceRowsOnce(resourceId, staleIds, keepSet);
+      return;
+    }
+
+    if (isModelFingerprintMismatchError(batchWriteError)) {
+      for (const built of builtUnits) {
+        this.setAdditionalUnitStateBestEffort(built.prepared.unit.id, 'failed', messageOf(batchWriteError));
+      }
+      throw batchWriteError;
+    }
+
+    if (builtUnits.length === 1) {
+      const only = builtUnits[0]!;
+      if (isRetryableIndexingInvalidState(batchWriteError)) {
+        this.setAdditionalUnitStateBestEffort(only.prepared.unit.id, 'pending', null);
+        throw batchWriteError;
+      }
+      this.setAdditionalUnitStateBestEffort(only.prepared.unit.id, 'failed', messageOf(batchWriteError));
+      this.logger?.warn(`[VfsFullIndexingService] Failed to index additional unit ${only.prepared.unit.id} for resource ${resourceId}: ${messageOf(batchWriteError)}`);
+      return;
+    }
+
+    // Multi-unit fallback: isolate any single faulty unit using already-computed rows (zero extra API calls).
+    const fallbackCommitted: BuiltUnitBatch[] = [];
+    for (const built of builtUnits) {
+      try {
+        await this.lanceStore.writeChunks(MODALITY_TEXT, built.rows);
+      } catch (unitError) {
+        if (isRetryableIndexingInvalidState(unitError)) {
+          this.setAdditionalUnitStateBestEffort(built.prepared.unit.id, 'pending', null);
+          throw unitError;
+        }
+        this.setAdditionalUnitStateBestEffort(built.prepared.unit.id, 'failed', messageOf(unitError));
+        if (isModelFingerprintMismatchError(unitError)) {
+          throw unitError;
+        }
+        this.logger?.warn(`[VfsFullIndexingService] Failed to index additional unit ${built.prepared.unit.id} for resource ${resourceId}: ${messageOf(unitError)}`);
+        continue;
+      }
+      const committed = await commitUnitsMetadata([built]);
+      fallbackCommitted.push(...committed);
+    }
+    if (fallbackCommitted.length > 0) {
+      const staleIds = fallbackCommitted.flatMap((built) => built.prepared.staleRowIds);
+      const keepSet = new Set(fallbackCommitted.flatMap((built) => built.embeddingIds));
+      await this.cleanupStaleResourceRowsOnce(resourceId, staleIds, keepSet);
     }
   }
 

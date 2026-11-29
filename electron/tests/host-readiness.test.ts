@@ -290,3 +290,78 @@ describe('automatic user plugin crash isolation', () => {
     expect(forkOptions?.stdio).toEqual(['ignore', 'pipe', 'pipe']);
   });
 });
+
+describe('PR-01-3: prevent ghost replay of already-failed queued commands across Host restarts', () => {
+  it('prunes failed invoke and protocol frames from the queue on exit so restarted Host never replays them', async () => {
+    const supervisor = new HostSupervisor({
+      entry: '/isolated/host.ts', args: [],
+      handshake: { appDataDir: '/isolated/data', appVersion: '0.11.0', platform: 'linux', debug: true },
+      onEvent: vi.fn(), onShellRequest: async () => null, onUnavailable: vi.fn(), log: vi.fn(),
+    });
+    supervisor.start();
+
+    const firstChild = vi.mocked(utilityProcess.fork).mock.results[0]!.value;
+    const firstPort = vi.mocked(MessageChannelMain).mock.results[0]!.value.port1;
+
+    // Enqueue a write invoke and a protocol request while Host is not yet ready
+    const invokeResult = new Promise<unknown>((resolve) => {
+      supervisor.invoke(
+        { cmd: 'create_flashcard', args: { front: 'Q', back: 'A' }, source: { window: 'main', webview: 'main' } },
+        { resolve, webview: 'main' },
+      );
+    });
+    const protocolFailures: string[] = [];
+    supervisor.protocol(
+      { scheme: 'filestream', url: 'filestream://localhost/doc.pdf', method: 'GET', headers: {} },
+      { head: vi.fn(), chunk: vi.fn(), fail: (msg) => protocolFailures.push(msg) },
+    );
+
+    // Neither was sent before ready (only handshake was sent)
+    expect(posted(firstPort).map((m) => m.kind)).toEqual(['handshake']);
+
+    // Host crashes before becoming ready -> callers receive failure immediately
+    firstChild.emit('exit', 1);
+    await expect(invokeResult).resolves.toMatchObject({ ok: false, error: 'Desktop Host exited (code 1)' });
+    expect(protocolFailures).toEqual(['Desktop Host exited (code 1)']);
+
+    // Queue a fresh window lifecycle message while restarted Host boots
+    supervisor.sendMessage(pageLoad);
+
+    const secondPort = vi.mocked(MessageChannelMain).mock.results[1]!.value.port1;
+    secondPort.emit('message', { data: { kind: 'ready', protocol: HOST_PROTOCOL_VERSION } });
+
+    // Restarted Host receives ONLY handshake + post-exit window message; ZERO ghost invoke/protocol replay!
+    expect(posted(secondPort)).toEqual([
+      expect.objectContaining({ kind: 'handshake' }),
+      pageLoad,
+    ]);
+  });
+
+  it('drops late shell-request responses from an exited Host so they never reach the restarted Host', async () => {
+    let resolveShellRequest!: (value: unknown) => void;
+    const supervisor = new HostSupervisor({
+      entry: '/isolated/host.ts', args: [],
+      handshake: { appDataDir: '/isolated/data', appVersion: '0.11.0', platform: 'linux', debug: true },
+      onEvent: vi.fn(),
+      onShellRequest: () => new Promise<unknown>((resolve) => { resolveShellRequest = resolve; }),
+      onUnavailable: vi.fn(),
+      log: vi.fn(),
+    });
+    supervisor.start();
+
+    const firstChild = vi.mocked(utilityProcess.fork).mock.results[0]!.value;
+    const firstPort = vi.mocked(MessageChannelMain).mock.results[0]!.value.port1;
+    firstPort.emit('message', { data: { kind: 'ready', protocol: HOST_PROTOCOL_VERSION } });
+    firstPort.emit('message', { data: { kind: 'shell-request', id: 'req-1', op: 'dialog.open', args: {} } });
+
+    // Host crashes before onShellRequest resolves
+    firstChild.emit('exit', 1);
+    resolveShellRequest({ canceled: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const secondPort = vi.mocked(MessageChannelMain).mock.results[1]!.value.port1;
+    secondPort.emit('message', { data: { kind: 'ready', protocol: HOST_PROTOCOL_VERSION } });
+    expect(posted(secondPort).map((m) => m.kind)).toEqual(['handshake']);
+  });
+});

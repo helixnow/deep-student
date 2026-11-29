@@ -10,7 +10,16 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { installTauriBridge, type BridgeTransport } from '../../electron/preload/bridge.ts';
 import type { MainToRenderer, RendererToMain } from '../../electron/shell/bridge-messages.ts';
 import { buildReconnectListenMessage, webConvertFileSrc } from '../client/bootstrap.ts';
-import { AuthRateLimiter, constantTimeEquals, isSameOriginRequest } from '../server/auth.ts';
+import {
+  AuthRateLimiter,
+  constantTimeEquals,
+  createSessionToken,
+  createWebAuth,
+  isSameOriginRequest,
+  revokeAllSessions,
+  revokeSessionToken,
+  verifySessionToken,
+} from '../server/auth.ts';
 import { createWebHostGateway } from '../server/gateway.ts';
 import { startWebServer, type RunningWebServer } from '../server/main.ts';
 import { decodeMainMessage, decodeRendererMessage, encodeRendererMessage } from '../shared/wire.ts';
@@ -352,7 +361,20 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(setCookie).toContain('ds_web_session=');
     expect(setCookie).toContain('HttpOnly');
     expect(setCookie).toContain('SameSite=Strict');
+    // 会话 Cookie 必须是独立签名的 HMAC 令牌，绝不能直接明文存放根访问令牌
+    expect(setCookie).not.toContain(running.token!);
     sessionCookie = setCookie.split(';')[0]!;
+
+    // 拿着根访问令牌冒充 Cookie 必须被拒绝（401），但 Authorization: Bearer 仍正常放行
+    const rawTokenAsCookie = await fetch(`${baseOrigin}/api/health`, {
+      headers: { Cookie: `ds_web_session=${encodeURIComponent(running.token!)}` },
+    });
+    expect(rawTokenAsCookie.status).toBe(401);
+
+    const authedWithBearer = await fetch(`${baseOrigin}/api/health`, {
+      headers: { Authorization: `Bearer ${running.token!}` },
+    });
+    expect(authedWithBearer.status).toBe(200);
 
     const authedWithCookie = await fetch(`${baseOrigin}/api/health`, {
       headers: { Cookie: sessionCookie },
@@ -1152,13 +1174,18 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
   });
 
   it('returns 429 after repeated wrong tokens on POST /api/auth/session', async () => {
+    const clientIp = '198.51.100.11';
     let retryAfter = '';
     let unauthorized = 0;
     let sawTooMany = false;
     for (let i = 0; i < 25; i++) {
       const res = await fetch(`${baseOrigin}/api/auth/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: baseOrigin },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: baseOrigin,
+          'X-Forwarded-For': clientIp,
+        },
         body: new URLSearchParams({ token: `brute-force-${i}` }).toString(),
         redirect: 'manual',
       });
@@ -1177,15 +1204,114 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     // 封禁期间即使提交正确令牌也不放行（否则撞对一次就立刻解封）
     const blocked = await fetch(`${baseOrigin}/api/auth/session`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: baseOrigin },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: baseOrigin,
+        'X-Forwarded-For': clientIp,
+      },
       body: new URLSearchParams({ token: running.token! }).toString(),
       redirect: 'manual',
     });
     expect(blocked.status).toBe(429);
 
     // 带错误 `?token=` 的普通请求同样在封禁期内 429
-    const blockedQuery = await fetch(`${baseOrigin}/api/health?token=nope`);
+    const blockedQuery = await fetch(`${baseOrigin}/api/health?token=nope`, {
+      headers: { 'X-Forwarded-For': clientIp },
+    });
     expect(blockedQuery.status).toBe(429);
+  });
+
+  it('ignores client WebSocket drag-drop frames and never allowlists arbitrary host paths', async () => {
+    const cookie = await freshCookie();
+    const outsideSecret =
+      process.platform === 'win32'
+        ? join(process.env.SystemRoot ?? 'C:\\Windows', 'win.ini')
+        : '/etc/hosts';
+
+    // 先确认资产协议拒绝作用域外文件
+    const beforeAsset = await fetch(webConvertFileSrc(outsideSecret, 'asset', baseOrigin), {
+      headers: { Cookie: cookie },
+    });
+    expect(beforeAsset.status).toBe(403);
+
+    const rawWs = await openRawWebSocketSession(running.port, { cookie, offerDeflate: false });
+    try {
+      const dropFrame = encodeRendererMessage({
+        type: 'drag-drop',
+        phase: 'drop',
+        paths: [outsideSecret],
+        position: { x: 10, y: 20 },
+      });
+      rawWs.send(dropFrame as string, false);
+      // 发送一次合法 RPC 确认前面的 drag-drop 帧已经被服务端处理完
+      rawWs.send(encodeRendererMessage(rendererInvoke('get_app_version', {}, 5101, 5102)) as string, false);
+      const reply = await rawWs.nextMessage();
+      expect(JSON.parse(reply.payload.toString('utf8'))).toMatchObject({ type: 'result', callbackId: 5101 });
+    } finally {
+      rawWs.close();
+    }
+
+    // 客户端 WS drag-drop 帧绝不能把任意宿主机路径加入 assetScope 或 fsRuntime 白名单
+    const afterAsset = await fetch(webConvertFileSrc(outsideSecret, 'asset', baseOrigin), {
+      headers: { Cookie: cookie },
+    });
+    expect(afterAsset.status).toBe(403);
+
+    const tab = await openSimulatedTab(`ws://127.0.0.1:${running.port}/api/ws`, cookie, baseOrigin);
+    try {
+      await expect(tab.invoke('plugin:fs|read_file', { path: outsideSecret })).rejects.toThrow();
+    } finally {
+      await tab.close();
+    }
+  });
+
+  it('rate-limits repeated failed /api/ws authentication upgrades with 429', async () => {
+    const wsClientIp = '198.51.100.22';
+    let sawUnauthorized = 0;
+    let sawTooMany = false;
+
+    for (let i = 0; i < 25; i++) {
+      const response = await rawHttpExchange(
+        running.port,
+        'GET',
+        `/api/ws?token=bad-ws-token-${i}`,
+        {
+          Origin: baseOrigin,
+          'X-Forwarded-For': wsClientIp,
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        },
+        [],
+      );
+      if (response.status === 429) {
+        sawTooMany = true;
+        break;
+      }
+      expect(response.status).toBe(401);
+      sawUnauthorized += 1;
+    }
+
+    expect(sawTooMany).toBe(true);
+    expect(sawUnauthorized).toBeGreaterThanOrEqual(10);
+
+    // 封禁期间即使提交正确的 `?token=` 也不允许升级 WebSocket
+    const blockedValid = await rawHttpExchange(
+      running.port,
+      'GET',
+      `/api/ws?token=${encodeURIComponent(running.token!)}`,
+      {
+        Origin: baseOrigin,
+        'X-Forwarded-For': wsClientIp,
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+      },
+      [],
+    );
+    expect(blockedValid.status).toBe(429);
   });
 
   describe('auth 原语', () => {
@@ -1291,6 +1417,43 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       } finally {
         clock.mockRestore();
       }
+    });
+
+    it('issues signed revocable HMAC session tokens instead of exposing the root token', () => {
+      const auth = createWebAuth({ token: 'root-secret-token-for-hmac-test' });
+      const otherAuth = createWebAuth({ token: 'root-secret-token-for-hmac-test' });
+      const nowMs = 1_750_000_000_000;
+
+      const sessionA = createSessionToken(auth, { ttlSec: 600, nowMs });
+      const sessionB = createSessionToken(auth, { ttlSec: 600, nowMs });
+
+      expect(sessionA).not.toBe(auth.token);
+      expect(sessionA).not.toContain(auth.token!);
+      expect(sessionA).not.toBe(sessionB);
+
+      expect(verifySessionToken(sessionA, auth, nowMs + 1000)).toBe(true);
+      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(true);
+      // 原始根令牌不能作为会话 Cookie 通过验证
+      expect(verifySessionToken(auth.token!, auth, nowMs + 1000)).toBe(false);
+      // 不同实例的密钥不能互认
+      expect(verifySessionToken(sessionA, otherAuth, nowMs + 1000)).toBe(false);
+      // 篡改任意载荷或签名必须失败
+      const parts = sessionA.split('.');
+      parts[4] = String(Number(parts[4]) + 3600);
+      expect(verifySessionToken(parts.join('.'), auth, nowMs + 1000)).toBe(false);
+      // 过期必须失败
+      expect(verifySessionToken(sessionA, auth, nowMs + 601_000)).toBe(false);
+
+      // 单会话吊销仅作废目标会话
+      expect(revokeSessionToken(sessionA, auth)).toBe(true);
+      expect(verifySessionToken(sessionA, auth, nowMs + 1000)).toBe(false);
+      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(true);
+
+      // 全量吊销作废之前所有会话，且之后新签发的会话继续可用
+      revokeAllSessions(auth);
+      expect(verifySessionToken(sessionB, auth, nowMs + 1000)).toBe(false);
+      const sessionC = createSessionToken(auth, { ttlSec: 600, nowMs });
+      expect(verifySessionToken(sessionC, auth, nowMs + 1000)).toBe(true);
     });
   });
 

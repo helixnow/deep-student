@@ -3,6 +3,9 @@ import {
   advanceMicrocompactAnchor, microcompactBatchEligibleTurns, microcompactOldToolOutputs,
   validateToolChain, type LegacyChatMessage, type MicrocompactAnchor,
 } from '../src/microcompact.ts';
+import {
+  repairToolChain, validateToolChain as historyValidateToolChain,
+} from '../src/history-replay.ts';
 
 const bigOutput = 'tool output data '.repeat(200);
 
@@ -139,5 +142,95 @@ describe('microcompact anchor type', () => {
   it('anchor is a plain structural value', () => {
     const anchor: MicrocompactAnchor = { lineage: null, eligible_user_turns: 0 };
     expect(anchor.eligible_user_turns).toBe(0);
+  });
+
+  it('PR-09-2: preserves sourceBlockId and call_id reference anchors in compacted stub metadata', () => {
+    const history: LegacyChatMessage[] = [];
+    for (let index = 0; index < 5; index++) {
+      const round = toolRound(`call-${index}`, `turn ${index}`);
+      round[2]!.metadata = { sourceBlockId: `blk_tool_${index}`, customFlag: true };
+      history.push(...round);
+    }
+    expect(microcompactOldToolOutputs(history, 2)).toBe(2);
+    const compactedTools = history.filter(entry => entry.tool_result != null);
+    expect(compactedTools[0]!.metadata).toMatchObject({
+      customFlag: true,
+      microcompacted: true,
+      call_id: 'call-0',
+      sourceBlockId: 'blk_tool_0',
+      microcompact: {
+        call_id: 'call-0',
+        sourceBlockId: 'blk_tool_0',
+        toolName: 'web_search',
+      },
+    });
+    expect(compactedTools[1]!.metadata).toMatchObject({
+      microcompacted: true,
+      call_id: 'call-1',
+      sourceBlockId: 'blk_tool_1',
+    });
+    // Recent uncompacted tool keeps its original metadata untouched.
+    expect(compactedTools[2]!.metadata).toEqual({ sourceBlockId: 'blk_tool_2', customFlag: true });
+  });
+});
+
+describe('PR-09-2: unified bidirectional validateToolChain and repairToolChain', () => {
+  const mkCall = (id: string): LegacyChatMessage => ({
+    role: 'assistant',
+    content: '',
+    tool_call: { id, tool_name: 'lookup', args_json: {} },
+  });
+  const mkResult = (id: string, text = 'ok'): LegacyChatMessage => ({
+    role: 'tool',
+    content: text,
+    tool_result: { call_id: id, ok: true, data_json: text },
+  });
+
+  it('unifies validateToolChain between history-replay and microcompact', () => {
+    expect(validateToolChain).toBe(historyValidateToolChain);
+  });
+
+  it('rejects orphan, out-of-order, duplicate, and dangling tool results and repairs every malformed chain', () => {
+    const warnings: string[] = [];
+    const logger = { warn: (msg: string) => warnings.push(msg) };
+
+    // 1. Orphan tool_result without matching call
+    const orphan = [message('user', 'hi'), mkResult('orphan-1')];
+    expect(validateToolChain(orphan, logger)).toBe(false);
+    repairToolChain(orphan, logger);
+    expect(validateToolChain(orphan, logger)).toBe(true);
+    expect(orphan.filter(m => m.tool_result != null)).toHaveLength(0);
+
+    // 2. Out-of-order: tool_result appears BEFORE its tool_call
+    const outOfOrder = [message('user', 'hi'), mkResult('c1', 'premature'), mkCall('c1')];
+    expect(validateToolChain(outOfOrder, logger)).toBe(false);
+    repairToolChain(outOfOrder, logger);
+    expect(validateToolChain(outOfOrder, logger)).toBe(true);
+    expect(outOfOrder.map(m => m.tool_call?.id ?? m.tool_result?.call_id ?? m.role)).toEqual(['user', 'c1', 'c1']);
+    expect(outOfOrder[2]!.tool_result?.ok).toBe(false);
+
+    // 3. Duplicate tool_result for the same call_id
+    const duplicate = [message('user', 'hi'), mkCall('c2'), mkResult('c2', 'first'), mkResult('c2', 'dup')];
+    expect(validateToolChain(duplicate, logger)).toBe(false);
+    repairToolChain(duplicate, logger);
+    expect(validateToolChain(duplicate, logger)).toBe(true);
+    expect(duplicate.filter(m => m.tool_result != null)).toHaveLength(1);
+    expect(duplicate[2]!.content).toBe('first');
+
+    // 4. Combined malformed chain: orphan + out-of-order + duplicate + dangling + repeated call_id
+    const chaotic: LegacyChatMessage[] = [
+      message('user', 'start'),
+      mkResult('ghost'),
+      mkResult('c3', 'too-early'),
+      mkCall('c3'),
+      mkCall('c4'),
+      mkResult('c3', 'valid-c3'),
+      mkResult('c3', 'dup-c3'),
+      mkCall('c3'), // repeated call id without a second result
+    ];
+    expect(validateToolChain(chaotic, logger)).toBe(false);
+    repairToolChain(chaotic, logger);
+    expect(validateToolChain(chaotic, logger)).toBe(true);
+    expect(warnings.length).toBeGreaterThan(0);
   });
 });

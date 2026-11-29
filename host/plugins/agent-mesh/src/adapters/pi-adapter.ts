@@ -222,6 +222,9 @@ export class PiAdapter implements ExternalCodingAdapter {
       if (input.reasoningEffort) {
         args.push('--thinking', input.reasoningEffort);
       }
+      if (input.readOnly) {
+        args.push('--tools', 'read,grep,find,ls');
+      }
       args.push(...this.extraArgs);
 
       const mcpExtraEnv: Record<string, string> = {};
@@ -232,6 +235,9 @@ export class PiAdapter implements ExternalCodingAdapter {
             headers: { Authorization: `Bearer ${input.mcp.bearerToken}` },
           },
         });
+      }
+      if (input.readOnly) {
+        mcpExtraEnv.DSTU_MESH_READ_ONLY = '1';
       }
 
       const env = buildInjectedSubprocessEnv({
@@ -266,9 +272,12 @@ export class PiAdapter implements ExternalCodingAdapter {
         await tree.writeStdin(`${JSON.stringify({ id: stateCmdId, type: 'get_state' })}\n`);
       }
 
+      const effectivePrompt = input.readOnly
+        ? `[READ-ONLY MODE: Inspect and analyze only. Do NOT modify, create, or delete files, and do NOT run mutating commands.]\n\n${input.prompt}`
+        : input.prompt;
       const promptCmdId = `prompt_${turn.nextCmdSeq++}`;
       await tree.writeStdin(
-        `${JSON.stringify({ id: promptCmdId, type: 'prompt', message: input.prompt })}\n`,
+        `${JSON.stringify({ id: promptCmdId, type: 'prompt', message: effectivePrompt })}\n`,
       );
 
       const outcome = await tree.exited;

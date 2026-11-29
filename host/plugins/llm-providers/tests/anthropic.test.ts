@@ -1246,4 +1246,90 @@ describe('anthropic caching modes, host gating, thinking hygiene, and granular u
     expect(request.messages[0].content[0].cache_control).toBeUndefined();
     expect(request.messages[0].content[2].cache_control).toEqual(ephemeral());
   });
+
+  it('PR-15-2: preserves raw truncated non-empty tool JSON instead of replacing with {} while empty buffer yields {}', () => {
+    const adapter = new AnthropicAdapter();
+    adapter.parseStream('data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_trunc","name":"qbank_batch_import","input":{}}}');
+    adapter.parseStream('data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"questions\\":[{\\"stem\\":\\"incomplete"}}');
+    const truncatedEvents = adapter.parseStream('data: {"type":"content_block_stop","index":0}');
+    expect(truncatedEvents).toEqual([
+      {
+        type: 'ToolCall',
+        value: {
+          id: 'toolu_trunc',
+          type: 'function',
+          function: {
+            name: 'qbank_batch_import',
+            arguments: '{"questions":[{"stem":"incomplete',
+          },
+          index: 0,
+        },
+      },
+    ]);
+
+    // Truly empty buffer (no partial_json and no baseInput) still yields '{}' for zero-arg tools.
+    adapter.parseStream('data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_zero","name":"list_notebooks"}}');
+    const zeroArgEvents = adapter.parseStream('data: {"type":"content_block_stop","index":1}');
+    expect(zeroArgEvents).toEqual([
+      {
+        type: 'ToolCall',
+        value: {
+          id: 'toolu_zero',
+          type: 'function',
+          function: {
+            name: 'list_notebooks',
+            arguments: '{}',
+          },
+          index: 1,
+        },
+      },
+    ]);
+  });
+
+  it('PR-15-1: parses streaming redacted_thinking preserving data, replays it via response_reasoning_item, and extracts non-streaming thinking signature + redacted_thinking', () => {
+    const adapter = new AnthropicAdapter();
+    expect(adapter.parseStream('data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"EmwKAhgB"}}')).toEqual([]);
+    expect(adapter.parseStream('data: {"type":"content_block_delta","index":0,"delta":{"type":"redacted_thinking_delta","data":"XYZ999"}}')).toEqual([]);
+    const stopEvents = adapter.parseStream('data: {"type":"content_block_stop","index":0}');
+    expect(stopEvents).toEqual([
+      { type: 'ResponseReasoningItem', value: { type: 'redacted_thinking', data: 'EmwKAhgBXYZ999' } },
+    ]);
+
+    // Replay redacted_thinking through response_reasoning_item and never leak un-unwrapped internal scoped signature prefix.
+    const convertedRequest = convert(adapter, 'claude-sonnet-4-6', {
+      messages: [
+        { role: 'user', content: 'hi' },
+        {
+          role: 'assistant',
+          content: 'done',
+          response_reasoning_item: { type: 'redacted_thinking', data: 'EmwKAhgBXYZ999' },
+          thought_signature: '__ds_sig_v1__:["google","00000000","gemini-2.5-pro","gemini"]\nforeign_gem_sig',
+        },
+      ],
+    });
+    expect(convertedRequest.messages[1].content).toEqual([
+      { type: 'redacted_thinking', data: 'EmwKAhgBXYZ999' },
+      { type: 'text', text: 'done', cache_control: { type: 'ephemeral' } },
+    ]);
+
+    // Non-streaming Anthropic response preserves thinking text, thinking signature, and redacted_thinking data.
+    const nonstream = wire(convertAnthropicResponseToOpenai({
+      type: 'message',
+      id: 'msg_think_1',
+      content: [
+        { type: 'thinking', thinking: 'step by step', signature: 'sig_nonstream_1' },
+        { type: 'redacted_thinking', data: 'opaque_nonstream_data' },
+        { type: 'text', text: 'final answer' },
+      ],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }, 'claude-sonnet-4-6')!);
+    expect(nonstream.choices[0].message).toMatchObject({
+      role: 'assistant',
+      content: 'final answer',
+      reasoning_content: 'step by step',
+      thought_signature: 'sig_nonstream_1',
+      response_reasoning_item: { type: 'redacted_thinking', data: 'opaque_nonstream_data' },
+    });
+  });
 });

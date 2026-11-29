@@ -1,6 +1,6 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnkiLibraryCard, AnkiLibraryListResponse, ListAnkiCardsParams } from '@/types';
 
 const { listAnkiLibraryCardsMock, rowRenderSpy } = vi.hoisted(() => ({
@@ -99,11 +99,18 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     });
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('jumps directly to a valid page via Jump button and Enter key, and clamps out-of-range values', async () => {
     render(<LibraryScreen />);
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const jumpInput = screen.getByTestId('library-page-jump-input') as HTMLInputElement;
@@ -152,6 +159,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
     expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, page_size: 20 }),
@@ -164,6 +174,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const firstBtn = screen.getByTestId('library-page-first-btn');
@@ -196,6 +209,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     fireEvent.click(firstBtn);
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
     expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, page_size: 20 }),
@@ -212,6 +228,9 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
     const pageSizeSelect = screen.getByTestId('library-page-size-select') as HTMLSelectElement;
@@ -264,25 +283,44 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
 
     await waitFor(() => {
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
+      // Wait for React's useDeferredValue(items) transition to finish committing all 20 initial rows
+      // before clearing rowRenderSpy, so slow CI runners never flush the mount transition during typing.
+      expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
-    rowRenderSpy.mockClear();
-    const initialCalls = listAnkiLibraryCardsMock.mock.calls.length;
-    const searchInput = screen.getByLabelText('搜索卡片') as HTMLInputElement;
+    vi.useFakeTimers();
+    try {
+      rowRenderSpy.mockClear();
+      const initialCalls = listAnkiLibraryCardsMock.mock.calls.length;
+      const searchInput = screen.getByLabelText('搜索卡片') as HTMLInputElement;
 
-    for (const value of ['F', 'Fr', 'Fro', 'Fron', 'Front']) {
-      fireEvent.change(searchInput, { target: { value } });
-    }
+      for (const value of ['F', 'Fr', 'Fro', 'Fron', 'Front']) {
+        fireEvent.change(searchInput, { target: { value } });
+        await act(async () => {
+          vi.advanceTimersByTime(50);
+        });
+      }
 
-    // Keystrokes stay isolated inside LibrarySearchBar: zero row renders & zero eager API fetches
-    expect(rowRenderSpy).not.toHaveBeenCalled();
-    expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
+      // Keystrokes stay isolated inside LibrarySearchBar: zero row renders & zero eager API fetches
+      expect(rowRenderSpy).not.toHaveBeenCalled();
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
 
-    await waitFor(() => {
+      // Still inside the 180ms debounce window (50 + 129 = 179ms since final keystroke)
+      await act(async () => {
+        vi.advanceTimersByTime(129);
+      });
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
+
+      // Cross the 180ms debounce boundary -> exactly one debounced search request fires
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls + 1);
-    });
-    expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ search: 'Front', page: 1 }),
-    );
+      expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: 'Front', page: 1 }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

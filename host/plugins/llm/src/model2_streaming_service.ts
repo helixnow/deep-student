@@ -14,7 +14,9 @@ import { chatMessagesRequireMultimodal } from './input_guard.ts';
 import { applyRuntimeReasoningOverrides } from './runtime_reasoning.ts';
 import { buildModel2Request, readModel2Setting, type WebSearchFallback } from './model2_request.ts';
 import { establishModel2, readModel2, emitModel2, model2Timestamp } from './model2_transport.ts';
+import { delay } from './delay.ts';
 import { extractReasoningSections } from './model2_reasoning.ts';
+import { computeReasoningStateScope } from './reasoning_state_scope.ts';
 import { logAndEmitLlmRequest } from './audit_log.ts';
 import { logDebug, logInfo } from './logging.ts';
 import { extractUsageTokens, type UsageTokens } from './usage.ts';
@@ -45,7 +47,7 @@ export interface Model2StreamingRuntime {
 
 export function createModel2StreamingService(runtime: Model2StreamingRuntime): LlmModel2Streaming {
   const { manager } = runtime;
-  async function attempt(config: ApiConfig, retries: number, input: UnifiedModel2StreamInput) {
+  async function attemptOnce(config: ApiConfig, retries: number, input: UnifiedModel2StreamInput, cancel: AbortSignal) {
     logDebug(`[model2_stream] 单次尝试: model=${config.model}, establish_max_retries=${retries}`);
     // Ordinary chat usage is recorded by L03's tool loop; variants/legacy require the F3 owner port.
     const usage = runtime.usage();
@@ -55,10 +57,10 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
     const requestBytes = utf8ByteLength(JSON.stringify(body));
     const started = performance.now();
     const requestId = randomUUID();
-    const cancel = await manager.subscribeCancelStream(input.streamEvent);
+    const stateScope = computeReasoningStateScope(config);
     let close: (() => void) | undefined;
     try {
-      if (await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
+      if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
       const requestAdapter = requestAdapterForConfig(config);
       if (body.tools !== undefined && requestAdapter.shouldDisableThinkingForTools(config, body)) {
         const savedCacheRetention = Object.prototype.hasOwnProperty.call(body, 'cache_retention')
@@ -82,7 +84,7 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       await runtime.log?.structured.logLlmUsage('start', config.name, config.model, config.modelAdapter, requestBytes, 0, 0, 0, null, null);
       const collector = runtime.events.create({ streamEvent: input.streamEvent, requestId, sink: input.sink,
         requireTerminalSuccess: prepared.requiresExplicitStreamCompletion, isCodex: prepared.request.codex });
-      const read = await readModel2(established.response, prepared, input, requestId, manager, cancel, collector);
+      const read = await readModel2(established.response, prepared, input, requestId, manager, cancel, collector, stateScope);
       const state = collector.snapshot();
       logDebug('流式响应完成统计（脱敏）:');
       for (const [label, text] of [['主内容', state.content], ['思维链', state.reasoning]] as const) {
@@ -111,22 +113,36 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       }
       return { assistant_message: read.cancelled ? '' : state.content, raw_response: 'stream_response',
         chain_of_thought_details: reasoning, cancelled: read.cancelled };
-    } finally { close?.(); await manager.clearCancelArtifacts(input.streamEvent); }
+    } finally { close?.(); }
   }
   return {
-    callUnifiedModel2StreamWithConfig: attempt,
+    async callUnifiedModel2StreamWithConfig(config, retries, input) {
+      const cancel = await manager.subscribeCancelStream(input.streamEvent);
+      try {
+        return await attemptOnce(config, retries, input, cancel);
+      } finally { await manager.clearCancelArtifacts(input.streamEvent); }
+    },
     async callUnifiedModel2Stream(input) {
       logInfo(`调用统一模型二接口(流式): 科目=${input.subject}, 思维链=${input.enableChainOfThought}, override_model=${input.modelOverrideId ?? 'None'}`);
       const task = input.taskContext?.includes('review') ? 'review' : input.taskContext === 'tag_generation' ? 'tag_generation' : 'default';
+      const cancel = await manager.subscribeCancelStream(input.streamEvent);
       try {
         const [primary] = await manager.selectModelFor(task, input.modelOverrideId, input.paramOverrides);
         return await runWithFailover({ getFailoverPolicy: () => manager.getFailoverPolicy(), getApiConfigs: () => manager.getApiConfigs(),
-          candidateApiKeysFor: runtime.candidateApiKeysFor, emit: (name, payload) => input.sink.emit(name, payload) },
+          candidateApiKeysFor: runtime.candidateApiKeysFor, emit: (name, payload) => input.sink.emit(name, payload),
+          sleep: async (ms: number) => {
+            const deadline = performance.now() + ms;
+            while (performance.now() < deadline) {
+              if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
+              await delay(Math.min(25, Math.max(0, deadline - performance.now())));
+            }
+            if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
+          } },
         { task, scenario: 'ChatMain', userPinned: input.modelOverrideId != null, attemptsHandle429Internally: true,
           requiredIsMultimodal: chatMessagesRequireMultimodal(input.chatHistory), paramOverrides: input.paramOverrides }, primary,
         async (config, retries) => {
           applyRuntimeReasoningOverrides(config, input.enableThinking, input.reasoningEffortOverride, input.thinkingBudgetOverride);
-          return attempt(config, retries, input);
+          return attemptOnce(config, retries, input, cancel);
         });
       } finally { await manager.clearCancelArtifacts(input.streamEvent); }
     },

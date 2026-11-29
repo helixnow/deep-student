@@ -7,10 +7,12 @@ import { syncGovernance } from '../../../backup/api.ts';
 import {
   acquireSyncTargetLease,
   providerKey,
+  type AcquireLeaseOptions,
   type CloudStorage,
   type RuntimeCloudStorageConfig,
   type SyncTargetLeaseGuard,
 } from '../../../sync-providers/api.ts';
+import { decodeUtf8Strict, encodeUtf8 } from '../../../../platform/util/portable.ts';
 import { countQuarantineRows } from '../../repository/conflict-note-sync.ts';
 import { validateSyncRegistryDrift } from '../../repository/registry-preflight.ts';
 import { clearSyncCancelSlot, installSyncCancelSlot } from '../cancellation.ts';
@@ -134,6 +136,121 @@ function assertLeaseHeartbeatHealthy(lease: SyncTargetLeaseGuard | null): void {
   throw new Error(`同步租约心跳已失效，已中止本轮远端写入以防盲写云端: ${message(failure)}`);
 }
 
+const LOCAL_SYNC_LEASE_LOCK_FILE = '.sync-target-lease.lock.json';
+
+interface RuntimeProcessLike {
+  pid?: unknown;
+  kill?: (pid: number, signal: number) => boolean;
+}
+
+function runtimeDesktopProcess(): RuntimeProcessLike | null {
+  const candidate = Reflect.get(globalThis, 'process');
+  if (candidate === null || typeof candidate !== 'object') return null;
+  return candidate as RuntimeProcessLike;
+}
+
+function probeDesktopPid(pid: number): 'alive' | 'dead' | 'unknown' {
+  if (!Number.isInteger(pid) || pid <= 0) return 'unknown';
+  const proc = runtimeDesktopProcess();
+  if (proc === null || typeof proc.kill !== 'function') return 'unknown';
+  try {
+    proc.kill(pid, 0);
+    return 'alive';
+  } catch (error) {
+    const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    if (code === 'ESRCH') return 'dead';
+    if (code === 'EPERM') return 'alive';
+    return 'unknown';
+  }
+}
+
+function readLocalLeaseLock(dataDir: string): { operation_id?: string; pid?: number } | null {
+  if (!dataDir) return null;
+  const lockPath = join(dataDir, LOCAL_SYNC_LEASE_LOCK_FILE);
+  try {
+    if (!fs.existsSync(lockPath)) return null;
+    const raw = JSON.parse(decodeUtf8Strict(fs.readFileSync(lockPath))) as unknown;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const record = raw as Record<string, unknown>;
+    return {
+      ...(typeof record.operation_id === 'string' ? { operation_id: record.operation_id } : {}),
+      ...(typeof record.pid === 'number' && Number.isInteger(record.pid) && record.pid > 0 ? { pid: record.pid } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildSyncLeaseOptions(dataDir: string, mobile: boolean): AcquireLeaseOptions {
+  if (mobile) {
+    return { reclaimSelfResidual: false };
+  }
+  const proc = runtimeDesktopProcess();
+  const currentPid = proc !== null && typeof proc.pid === 'number' && Number.isInteger(proc.pid) && proc.pid > 0
+    ? proc.pid
+    : null;
+  if (currentPid === null) {
+    return { reclaimSelfResidual: false };
+  }
+  return {
+    reclaimSelfResidual: true,
+    holderPid: currentPid,
+    liveness: {
+      currentPid: () => currentPid,
+      checkHolderLiveness(lease) {
+        const localLock = readLocalLeaseLock(dataDir);
+        if (localLock?.pid !== undefined) {
+          const lockState = probeDesktopPid(localLock.pid);
+          if (localLock.operation_id === lease.operation_id) {
+            return lockState;
+          }
+          if (lockState === 'alive') {
+            return 'alive';
+          }
+        }
+        if (lease.holder_pid !== undefined && Number.isInteger(lease.holder_pid) && lease.holder_pid > 0) {
+          return probeDesktopPid(lease.holder_pid);
+        }
+        return 'unknown';
+      },
+    },
+  };
+}
+
+function recordLocalLeaseLock(dataDir: string, lease: SyncTargetLeaseGuard | null, mobile: boolean): void {
+  if (mobile || lease === null || !dataDir) return;
+  const lockPath = join(dataDir, LOCAL_SYNC_LEASE_LOCK_FILE);
+  try {
+    const payload = encodeUtf8(JSON.stringify({
+      operation_id: lease.lease.operation_id,
+      holder_device_id: lease.lease.holder_device_id,
+      ...(lease.lease.holder_pid === undefined ? {} : { pid: lease.lease.holder_pid }),
+    }));
+    const fd = fs.openSync(lockPath, 'w');
+    try {
+      fs.writeSync(fd, payload, 0, payload.byteLength);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (_err) {
+    void _err;
+  }
+}
+
+function clearLocalLeaseLock(dataDir: string, lease: SyncTargetLeaseGuard | null, mobile: boolean): void {
+  if (mobile || lease === null || !dataDir) return;
+  const lockPath = join(dataDir, LOCAL_SYNC_LEASE_LOCK_FILE);
+  try {
+    const existing = readLocalLeaseLock(dataDir);
+    if (existing !== null && existing.operation_id !== undefined && existing.operation_id !== lease.lease.operation_id) {
+      return;
+    }
+    fs.rmSync(lockPath, { force: true });
+  } catch (_err) {
+    void _err;
+  }
+}
+
 export function parseSyncDirection(direction: string): FileSyncDirection {
   switch (direction.toLowerCase()) {
     case 'upload': return 'Upload';
@@ -201,7 +318,9 @@ export async function runSyncV5(
       contentEpoch: number;
     };
     const storage = storageWithV5Ranges(await ctx.syncProvider.createStorage(config));
-    lease = await acquireSyncTargetLease(storage, deviceId, { reclaimSelfResidual: true });
+    const appDataDir = ctx.app?.dataDir ?? '';
+    lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(appDataDir, false));
+    recordLocalLeaseLock(appDataDir, lease, false);
     checkCancelled();
     const names: CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
     const databases = new Map(names.map(name => [name, ctx.storage.database(name)]));
@@ -278,6 +397,8 @@ export async function runSyncV5(
       await lease?.release();
     } catch (error) {
       ctx.logger('sync').warn(`[sync-v5] 释放同步租约失败: ${message(error)}`);
+    } finally {
+      clearLocalLeaseLock(ctx.app?.dataDir ?? '', lease, false);
     }
     permit.release();
   }
@@ -407,7 +528,8 @@ export async function runSync(
     } catch (error) {
       throw new Error(`同步格式协商失败: ${message(error)}`);
     }
-    lease = await acquireSyncTargetLease(storage, deviceId, { reclaimSelfResidual: true });
+    lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
+    recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
     if (parsed !== 'Download') {
       await enforceRecordUploadEncryptionPolicyForConfig(ctx.syncProvider, config, deviceId, {
         backup: ctx.secrets.backup,
@@ -470,6 +592,8 @@ export async function runSync(
         await lease.release();
       } catch (error) {
         logger.warn(`[data_governance] 释放同步目标租约失败，将等待 TTL 回收: ${message(error)}`);
+      } finally {
+        clearLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
       }
     }
     codec?.dispose();
@@ -615,7 +739,8 @@ export async function runSyncWithProgress(
       return fail(new Error(`同步格式协商失败: ${message(error)}`));
     }
     try {
-      lease = await acquireSyncTargetLease(storage, deviceId, { reclaimSelfResidual: true });
+      lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
+      recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
     } catch (error) {
       return fail(error);
     }
@@ -753,6 +878,8 @@ export async function runSyncWithProgress(
         await lease.release();
       } catch (error) {
         logger.warn(`[data_governance] 释放带进度同步目标租约失败，将等待 TTL 回收: ${message(error)}`);
+      } finally {
+        clearLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
       }
     }
     codec?.dispose();
