@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.16](https://github.com/helixnow/deep-student/compare/v0.20.15...v0.20.16) (2026-11-29)
+
+
+### Bug Fixes
+
+* Base64 image token budget, Milkdown LaTeX/save integrity, mid-stream continue, EPUB clip & 360px mobile UI ([#592](https://github.com/helixnow/deep-student/issues/592)) ([6ce2457](https://github.com/helixnow/deep-student/commit/6ce2457a4ca488158cc74ec29a1edcccb0bcb051))
+* **hardening:** security, runtime stability, sync/backup & storage P0 hardening ([#589](https://github.com/helixnow/deep-student/issues/589)) ([caaec8c](https://github.com/helixnow/deep-student/commit/caaec8c5b74ed8733254c15813c6a7592deae4de))
+
 ## [0.20.15](https://github.com/helixnow/deep-student/compare/v0.20.14...v0.20.15) (2026-11-29)
 
 
