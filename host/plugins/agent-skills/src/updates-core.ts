@@ -14,12 +14,14 @@ import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import type { HttpService } from '../../../platform/http/api.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import { now } from '../../../platform/time/index.ts';
-import type { SkillImportZipResult, SkillUpdateApplyResult, SkillUpdateCheckResult } from '../api.ts';
+import type {
+  SkillImportZipResult, SkillMarketVerifyResult, SkillUpdateApplyResult, SkillUpdateCheckResult,
+} from '../api.ts';
 import { fail } from './errors-core.ts';
 import { downloadHttpsBytes, skillDownloadHttp } from './http.ts';
 import {
-  decodeSkillMarketProvenance, encodeSkillMarketProvenance, PROVENANCE_SETTINGS_PREFIX,
-  skillMarketVersionOutdated, type SkillMarketClient,
+  decodeSkillMarketProvenance, encodeSkillMarketProvenance, enforceInstallVerdict, marketFailure,
+  normalizeExpectedSha256, PROVENANCE_SETTINGS_PREFIX, skillMarketVersionOutdated, type SkillMarketClient,
 } from './market-core.ts';
 import { MAX_SKILL_PACKAGE_ZIP_BYTES } from './package-core.ts';
 import { decodeTapSourceDetail, fetchRepoZip, repoNameFromZipUrl } from './taps-core.ts';
@@ -30,10 +32,64 @@ export interface StoredProvenance {
   sourceDetail: string;
   packageSha256: string;
   riskLevel: string;
+  riskSignals?: string[];
   installedAt: string;
   sessionId: string;
   marketSlug?: string;
   marketVersion?: string;
+}
+
+export interface SkillUpdateConfirmOptions {
+  /** Explicit user re-confirmation required when risk level escalates or new dangerous capabilities appear. */
+  confirmRiskEscalation?: boolean;
+  /** Optional SHA-256 hash binding the confirmed update package. */
+  expectedPackageSha256?: string;
+  /** Optional risk level acknowledged by the user (`low` | `medium` | `high`). */
+  declaredRiskLevel?: string;
+}
+
+const RISK_LEVEL_RANK: Readonly<Record<string, number>> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+};
+
+const DANGEROUS_CAPABILITY_SIGNALS: ReadonlySet<string> = new Set([
+  'shell_tools',
+  'network_tools',
+  'executable_scripts',
+  'binary_files',
+  'prompt_injection',
+]);
+
+const ALWAYS_CONFIRM_SIGNALS: ReadonlySet<string> = new Set([
+  'binary_files',
+  'prompt_injection',
+]);
+
+function normalizeRiskLevel(level: string | undefined): string {
+  return (level ?? '').trim().toLowerCase();
+}
+
+function detectUpdateRiskEscalation(
+  provenance: StoredProvenance,
+  nextRiskLevel: string,
+  nextSignals: readonly string[],
+): { escalated: boolean; previousRisk: string; nextRisk: string; newDangerousSignals: string[] } {
+  const previousRisk = normalizeRiskLevel(provenance.riskLevel) || 'low';
+  const nextRisk = normalizeRiskLevel(nextRiskLevel) || 'high';
+  const previousRank = RISK_LEVEL_RANK[previousRisk] ?? 0;
+  const nextRank = RISK_LEVEL_RANK[nextRisk] ?? 2;
+  const previousSignals = provenance.riskSignals;
+  const newDangerousSignals = previousSignals !== undefined
+    ? nextSignals.filter(signal => DANGEROUS_CAPABILITY_SIGNALS.has(signal) && !previousSignals.includes(signal))
+    : nextSignals.filter(signal => ALWAYS_CONFIRM_SIGNALS.has(signal));
+  return {
+    escalated: nextRank > previousRank || newDangerousSignals.length > 0,
+    previousRisk,
+    nextRisk,
+    newDangerousSignals,
+  };
 }
 
 export function isValidSkillId(skillId: string): boolean {
@@ -64,11 +120,21 @@ export function parseStoredProvenance(raw: string): StoredProvenance {
     if (typeof value !== 'string') throw new Error(`field \`${key}\` must be a string`);
     return value;
   };
+  const optionalStringArray = (key: string): string[] | undefined => {
+    const value = record[key];
+    if (value === undefined || value === null) return undefined;
+    if (!Array.isArray(value) || value.some(entry => typeof entry !== 'string')) {
+      throw new Error(`field \`${key}\` must be a string array`);
+    }
+    return value as string[];
+  };
+  const riskSignals = optionalStringArray('riskSignals');
   return {
     sourceKind: required('sourceKind'),
     sourceDetail: required('sourceDetail'),
     packageSha256: required('packageSha256'),
     riskLevel: optional('riskLevel'),
+    ...(riskSignals !== undefined ? { riskSignals } : {}),
     installedAt: optional('installedAt'),
     sessionId: optional('sessionId'),
     ...(optionalNullable('marketSlug') !== undefined ? { marketSlug: optionalNullable('marketSlug') } : {}),
@@ -344,7 +410,10 @@ export class SkillUpdates {
     return results;
   }
 
-  async updateFromSource(skillIdInput: string): Promise<SkillUpdateApplyResult> {
+  async updateFromSource(
+    skillIdInput: string,
+    options: SkillUpdateConfirmOptions = {},
+  ): Promise<SkillUpdateApplyResult> {
     const settings = this._settings();
     const skillId = skillIdInput.trim();
     if (!isValidSkillId(skillId)) {
@@ -385,24 +454,72 @@ export class SkillUpdates {
       };
     }
 
+    let verifiedMarketSlug: string | undefined;
+    let verifiedMarketVersion: string | undefined;
+    if (provenance.sourceKind === 'skill_market') {
+      try { [verifiedMarketSlug] = resolveSkillMarketIdentity(provenance, this._logger); }
+      catch (error) { return fail('INVALID_INPUT', error instanceof Error ? error.message : String(error)); }
+      const targetVersion = marketRemoteVersion?.trim() || undefined;
+      let verdict: SkillMarketVerifyResult;
+      try { verdict = await this._deps.marketClient().verify(verifiedMarketSlug, targetVersion); }
+      catch (error) { return marketFailure(error); }
+      verifiedMarketVersion = targetVersion ?? verdict.version.trim();
+      if (!verifiedMarketVersion) {
+        fail('INVALID_INPUT',
+          `Community marketplace version could not be verified for '${verifiedMarketSlug}' before updating`);
+      }
+      try { enforceInstallVerdict(verdict, verifiedMarketSlug, verifiedMarketVersion); }
+      catch (error) { return fail('INVALID_INPUT', error instanceof Error ? error.message : String(error)); }
+    }
+
     const scan = await this._deps.packages.install(bytes, DEFAULT_AGENT_SKILLS_BASE, true, true);
     if (scan.skill_id !== skillId) {
       fail('INVALID_INPUT',
         `Upstream package now installs '${scan.skill_id}' instead of '${skillId}'; refusing to update. Reinstall it as a new skill if intended.`);
     }
 
+    const escalation = detectUpdateRiskEscalation(provenance, scan.risk_level, scan.risk_signals);
+    if (escalation.escalated) {
+      if (options.confirmRiskEscalation !== true) {
+        const detailParts = [`risk ${escalation.previousRisk} -> ${escalation.nextRisk}`];
+        if (escalation.newDangerousSignals.length > 0) {
+          detailParts.push(`new capabilities: ${escalation.newDangerousSignals.join(', ')}`);
+        }
+        fail(
+          'INVALID_INPUT',
+          `Skill '${skillId}' update requires explicit re-confirmation due to risk escalation (${detailParts.join('; ')}); packageSha256=${scan.package_sha256}`,
+        );
+      }
+      if (options.expectedPackageSha256 !== undefined) {
+        let expected: string;
+        try { expected = normalizeExpectedSha256(options.expectedPackageSha256); }
+        catch (error) { return fail('INVALID_INPUT', error instanceof Error ? error.message : String(error)); }
+        if (scan.package_sha256 !== expected) {
+          fail('INVALID_INPUT',
+            `Skill '${skillId}' update package changed after confirmation: expected ${expected}, got ${scan.package_sha256}`);
+        }
+      }
+      if (options.declaredRiskLevel !== undefined) {
+        const declared = normalizeRiskLevel(options.declaredRiskLevel);
+        if (declared !== normalizeRiskLevel(scan.risk_level)) {
+          fail('INVALID_INPUT',
+            `Skill '${skillId}' update risk changed after confirmation: declared ${declared}, detected ${scan.risk_level}`);
+        }
+      }
+    }
+
     const prepared = await this._deps.packages.prepare(bytes, DEFAULT_AGENT_SKILLS_BASE, true);
     try {
+      if (prepared.result.package_sha256 !== scan.package_sha256 || prepared.result.risk_level !== scan.risk_level) {
+        fail('INVALID_INPUT', `Skill '${skillId}' package changed between scan and staging; aborting update`);
+      }
       let sourceDetail = provenance.sourceDetail;
       let marketSlug: string | undefined;
       let marketVersion: string | undefined;
       if (provenance.sourceKind === 'skill_market') {
-        try { [marketSlug] = resolveSkillMarketIdentity(provenance, this._logger); }
-        catch (error) { return fail('INVALID_INPUT', error instanceof Error ? error.message : String(error)); }
-        marketVersion = marketRemoteVersion !== undefined && marketRemoteVersion.trim().length > 0
-          ? marketRemoteVersion
-          : (provenance.marketVersion ?? 'unknown');
-        sourceDetail = encodeSkillMarketProvenance(marketSlug, marketVersion);
+        marketSlug = verifiedMarketSlug;
+        marketVersion = verifiedMarketVersion ?? (provenance.marketVersion ?? 'unknown');
+        sourceDetail = encodeSkillMarketProvenance(marketSlug!, marketVersion);
       }
 
       const newProvenance: Record<string, unknown> = {
@@ -410,6 +527,7 @@ export class SkillUpdates {
         sourceDetail,
         packageSha256: prepared.result.package_sha256,
         riskLevel: prepared.result.risk_level,
+        riskSignals: prepared.result.risk_signals,
         installedAt: now().rfc3339,
         sessionId: provenance.sessionId,
         updatedFromSha256: provenance.packageSha256,

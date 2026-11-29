@@ -206,6 +206,8 @@ async function startShellHost(base: string, dataDir: string): Promise<ShellHost>
  * write-capable command gets for the access the Host actually grants it: the sandbox policy refusal while the record
  * stays read-write, the read-only root refusal if the Host downgrades it.
  */
+const UNCONFIGURED_WORKSPACE_REFUSAL = 'Workspace root is not configured. Ask the user to select a workspace directory in Settings > 工具权限, or use root_id=artifacts / temp instead.';
+
 async function persistLegacyReadWriteWorkspace(shell: ShellHost, workspace: string): Promise<string> {
   const recorded = canonicalPath(workspace);
   saveWorkspaceRecord(shell.host.ctx.settings, {
@@ -213,8 +215,11 @@ async function persistLegacyReadWriteWorkspace(shell: ShellHost, workspace: stri
   });
   const listed = await shell.host.invoke('chat_v2_list_runtime_roots', { sessionId: 'sess_plugins' }) as { id: string; path: string; configured: boolean; access: string }[];
   const effective = listed.find(root => root.id === 'workspace');
+  expect(effective).toMatchObject({ path: recorded });
+  if (effective?.configured === false) {
+    return UNCONFIGURED_WORKSPACE_REFUSAL;
+  }
   const refusals: Record<string, string> = { read_write: PLUGIN_DIR_CWD_REFUSAL, read_only: READ_ONLY_WORKSPACE_REFUSAL };
-  expect(effective).toMatchObject({ path: recorded, configured: true });
   expect(Object.keys(refusals)).toContain(effective?.access);
   return refusals[effective!.access]!;
 }

@@ -1246,4 +1246,43 @@ describe('anthropic caching modes, host gating, thinking hygiene, and granular u
     expect(request.messages[0].content[0].cache_control).toBeUndefined();
     expect(request.messages[0].content[2].cache_control).toEqual(ephemeral());
   });
+
+  it('PR-15-2: preserves raw truncated non-empty tool JSON instead of replacing with {} while empty buffer yields {}', () => {
+    const adapter = new AnthropicAdapter();
+    adapter.parseStream('data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_trunc","name":"qbank_batch_import","input":{}}}');
+    adapter.parseStream('data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"questions\\":[{\\"stem\\":\\"incomplete"}}');
+    const truncatedEvents = adapter.parseStream('data: {"type":"content_block_stop","index":0}');
+    expect(truncatedEvents).toEqual([
+      {
+        type: 'ToolCall',
+        value: {
+          id: 'toolu_trunc',
+          type: 'function',
+          function: {
+            name: 'qbank_batch_import',
+            arguments: '{"questions":[{"stem":"incomplete',
+          },
+          index: 0,
+        },
+      },
+    ]);
+
+    // Truly empty buffer (no partial_json and no baseInput) still yields '{}' for zero-arg tools.
+    adapter.parseStream('data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_zero","name":"list_notebooks"}}');
+    const zeroArgEvents = adapter.parseStream('data: {"type":"content_block_stop","index":1}');
+    expect(zeroArgEvents).toEqual([
+      {
+        type: 'ToolCall',
+        value: {
+          id: 'toolu_zero',
+          type: 'function',
+          function: {
+            name: 'list_notebooks',
+            arguments: '{}',
+          },
+          index: 1,
+        },
+      },
+    ]);
+  });
 });

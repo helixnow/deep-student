@@ -40,6 +40,7 @@ export interface MeshAgentTokenScope {
   rosterName: string;
   threadId: string;
   rootPath: string;
+  readOnly?: boolean;
 }
 
 export interface MeshPostBoardInput {
@@ -832,6 +833,11 @@ export class MeshMcpServer {
       }
 
       case 'mesh_claim_files': {
+        if (scope.readOnly === true) {
+          throw new Error(
+            'AGENT_MESH_READ_ONLY_VIOLATION: mesh_claim_files is forbidden during a read-only turn (readOnly: true)',
+          );
+        }
         const paths = optionalStringArray(args, 'paths', true)!;
         const waitMs = optionalNumber(args, 'waitMs');
         const input: MeshClaimFilesInput = {
@@ -969,12 +975,15 @@ export class MeshMcpServer {
       }
 
       case 'tools/list': {
+        const tools = scope.readOnly === true
+          ? MESH_MCP_TOOLS.filter((tool) => tool.name !== 'mesh_claim_files')
+          : MESH_MCP_TOOLS;
         return {
           response: {
             jsonrpc: '2.0',
             id,
             result: {
-              tools: MESH_MCP_TOOLS,
+              tools,
             },
           },
         };

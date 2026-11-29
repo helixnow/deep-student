@@ -23,6 +23,9 @@ import type { ShellPlatform } from './tauri-config.ts';
 // RUST-FIX(RF-W23-fs-deny-webview-data-user-data): Rust 的 deny-default 不 deny 任何目录；Electron 的 WebView 数据在 userData，用此变量 deny。
 export const ELECTRON_USER_DATA_VARIABLE = '$ELECTRON_USERDATA';
 
+/** POSIX `SYMLOOP_MAX` / Linux `MAXSYMLINKS` upper bound for iterative symlink expansion. */
+const MAX_SYMLINK_HOPS = 40;
+
 /** 以 {@link ELECTRON_USER_DATA_VARIABLE} 开头的条目返回 true；写法不受支持时抛错（deny 条目不能被静默丢弃）。 */
 function isUserDataPattern(pattern: string, platform: ShellPlatform): boolean {
   const [first, ...rest] = pattern.split(platform === 'win32' ? /[\\/]/ : /\//);
@@ -283,30 +286,134 @@ export class FsScope {
     return collectComponents(this.platform === 'win32' ? win32.normalize(path) : path, this.platform);
   }
 
+  private splitRootAndSegments(rawPath: string): { root: string; segments: string[] } {
+    if (this.platform === 'win32') {
+      const normalizedSlashes = rawPath.startsWith('\\\\?\\') ? rawPath : rawPath.replace(/\//g, '\\');
+      if (normalizedSlashes.startsWith('\\\\?\\')) {
+        const match = /^\\\\\?\\(?:UNC\\[^\\]+\\[^\\]+|[A-Za-z]:|[^\\]+)(?:\\|$)/.exec(normalizedSlashes);
+        const root = match ? match[0] : '\\\\?\\';
+        const rest = normalizedSlashes.slice(root.length);
+        return { root, segments: rest === '' ? [] : rest.split('\\') };
+      }
+      if (/^\\\\\.\\+/.test(normalizedSlashes)) {
+        const compact = normalizedSlashes.replace(/^\\\\\.\\+/, '\\\\.\\');
+        const match = /^\\\\\.\\(?:UNC\\[^\\]+\\[^\\]+|[A-Za-z]:|[^\\]+)(?:\\|$)/.exec(compact);
+        const root = match ? match[0] : '\\\\.\\';
+        const rest = compact.slice(root.length);
+        return { root, segments: rest === '' ? [] : rest.split('\\') };
+      }
+      const unc = /^\\\\([^\\]+)\\+([^\\]+)(?:\\+|$)/.exec(normalizedSlashes);
+      if (unc) {
+        const root = `\\\\${unc[1]}\\${unc[2]}\\`;
+        const rest = normalizedSlashes.slice(unc[0].length);
+        return { root, segments: rest === '' ? [] : rest.split('\\') };
+      }
+      if (/^[A-Za-z]:\\/.test(normalizedSlashes)) {
+        return { root: normalizedSlashes.slice(0, 3), segments: normalizedSlashes.slice(3).split('\\') };
+      }
+      if (/^[A-Za-z]:/.test(normalizedSlashes)) {
+        return { root: normalizedSlashes.slice(0, 2), segments: normalizedSlashes.slice(2).split('\\') };
+      }
+      if (normalizedSlashes.startsWith('\\')) {
+        return { root: '\\', segments: normalizedSlashes.slice(1).split('\\') };
+      }
+      return { root: '', segments: normalizedSlashes === '' ? [] : normalizedSlashes.split('\\') };
+    }
+    if (rawPath.startsWith('/')) {
+      return { root: '/', segments: rawPath.slice(1).split('/') };
+    }
+    return { root: '', segments: rawPath === '' ? [] : rawPath.split('/') };
+  }
+
   /**
    * `canonical` 用于 allow 与 deny。`denyOnly` 只用于 deny：请求的字面形态、目录项本身的位置（父目录规范化后拼回最后一个
-   * 组件；请求路径是符号链接时它与 `canonical` 不同），以及目标不存在时目标的字面形态。
+   * 组件；请求路径是符号链接时它与 `canonical` 不同）、每一跳符号链接的中间形态，以及目标不存在时目标的字面形态。
+   * 符号链接按路径组件迭代展开（最多 {@link MAX_SYMLINK_HOPS} 跳），避免多跳悬空符号链接绕过受保护边界，超限按 ELOOP 拒绝。
    */
   private resolveForMatch(path: string): { canonical: string; denyOnly: string[] } | null {
     const lib = this.platform === 'win32' ? win32 : posix;
-    const request = this.literalForm(path);
+    const sep = this.sep();
     // RUST-FIX(RF-W23-fs-deny-symlink-entry): Tauri 只用链接目标判定；受保护目录里指向 allow 区的链接能被改名覆盖、删除或经它写入。
-    const denyOnly = [request];
-    const parent = lib.dirname(request);
-    if (parent !== request) {
-      const parentCanonical = canonicalizeParent(parent, this.platform, this.fs);
-      if (parentCanonical !== null) denyOnly.push(collectComponents(lib.join(parentCanonical, lib.basename(request)), this.platform));
-    }
-    let target = path;
-    try {
-      if (this.fs.isSymbolicLink(path)) {
-        const link = this.fs.readlink(path);
-        // RUST-FIX(RF-W23-fs-deny-symlink-entry): Rust 把相对链接目标交给 canonicalize，按进程 cwd 解析；系统按链接所在目录解析。
-        target = lib.isAbsolute(link) ? link : lib.join(lib.dirname(path), link);
+    const denyOnly: string[] = [];
+    const recordDeny = (candidate: string) => {
+      const literal = this.literalForm(candidate);
+      denyOnly.push(literal);
+      const parent = lib.dirname(literal);
+      if (parent !== literal) {
+        const parentCanonical = canonicalizeParent(parent, this.platform, this.fs);
+        if (parentCanonical !== null) {
+          denyOnly.push(collectComponents(lib.join(parentCanonical, lib.basename(literal)), this.platform));
+        }
       }
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error)) throw error;
+    };
+
+    recordDeny(path);
+
+    let { root, segments: remaining } = this.splitRootAndSegments(path);
+    let current = root;
+    let hops = 0;
+
+    while (remaining.length > 0) {
+      const segment = remaining.shift()!;
+      if (segment === '' || segment === '.') continue;
+      if (segment === '..') {
+        if (current === '' || current === '.') {
+          current = current === '' ? '..' : lib.join(current, '..');
+        } else {
+          const atRoot = current === root || (root.endsWith(sep) && current === root.slice(0, -1));
+          if (!atRoot) current = lib.dirname(current);
+        }
+        continue;
+      }
+
+      const candidate = current === '' ? segment : lib.join(current, segment);
+      let isLink = false;
+      try {
+        isLink = this.fs.isSymbolicLink(candidate);
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error)) throw error;
+        if ((error as NodeJS.ErrnoException).code === 'ELOOP') return null;
+      }
+      if (!isLink) {
+        current = candidate;
+        continue;
+      }
+
+      const hopPath = remaining.length === 0 ? candidate : lib.join(candidate, ...remaining);
+      recordDeny(hopPath);
+
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) return null;
+
+      let linkTarget: string;
+      try {
+        linkTarget = this.fs.readlink(candidate);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error) return null;
+        throw error;
+      }
+
+      // RUST-FIX(RF-W23-fs-deny-symlink-entry): Rust 把相对链接目标交给 canonicalize，按进程 cwd 解析；系统按链接所在目录解析。
+      const resolvedTarget = lib.isAbsolute(linkTarget)
+        ? linkTarget
+        : current === ''
+          ? linkTarget
+          : lib.join(current, linkTarget);
+      const expandedAtHop = remaining.length === 0 ? resolvedTarget : lib.join(resolvedTarget, ...remaining);
+      recordDeny(expandedAtHop);
+
+      if (lib.isAbsolute(linkTarget)) {
+        const split = this.splitRootAndSegments(linkTarget);
+        root = split.root;
+        current = split.root;
+        remaining = [...split.segments, ...remaining];
+      } else {
+        const split = this.splitRootAndSegments(linkTarget);
+        remaining = [...split.segments, ...remaining];
+      }
     }
+
+    const target = hops === 0 ? path : current;
     if (!this.fs.exists(target)) {
       const literal = this.literalForm(target);
       // RUST-FIX(RF-W23-fs-scope-missing-path-canonical-ancestor): Rust 对不存在的路径按字面匹配，大小写不敏感的文件系统上换个大小写、或经符号链接 / junction 的父目录，就能在 deny 目录里或作用域外新建文件。

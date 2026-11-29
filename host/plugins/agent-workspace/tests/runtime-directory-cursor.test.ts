@@ -1,13 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { createWorkspaceHost } from './host-support.ts';
 
 it('R2-W5 runtime_directory_cursor_past_end_terminates_empty across the full 64-bit usize range', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r2-w5-cursor-'));
   try {
-    const root = path.join(host.app.dataDir, 'cursor');
-    fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'one.txt'), 'one');
     await host.invoke('chat_v2_set_workspace_root', { path: root });
     for (const cursor of ['9007199254740992', '9007199254740993', '18446744073709551615', '+18446744073709551615', '000000000000000000000000000002']) {
@@ -23,5 +23,6 @@ it('R2-W5 runtime_directory_cursor_past_end_terminates_empty across the full 64-
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

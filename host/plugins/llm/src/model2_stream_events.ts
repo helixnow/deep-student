@@ -18,6 +18,8 @@ class Collector implements Model2EventCollector {
   private readonly options: Model2EventOptions;
   private readonly registry: StreamHookRegistry;
   private readonly pending = new Map<number, { id: string; name: string; args: string }>();
+  private readonly toolSlotById = new Map<string, number>();
+  private lastToolSlot: number | null = null;
   private readonly state: Model2EventSnapshot = { content: '', reasoning: '', chunkCount: 0, usage: null,
     toolCalls: [], terminalSuccess: false, terminalFailure: null, ended: false };
   constructor(options: Model2EventOptions, registry: StreamHookRegistry) { this.options = options; this.registry = registry; }
@@ -76,19 +78,55 @@ class Collector implements Model2EventCollector {
     }
   }
 
+  private allocateToolSlot(): number {
+    let slot = 0;
+    while (this.pending.has(slot)) slot += 1;
+    return slot;
+  }
+
   private toolDelta(value: JsonValue): void {
-    const call = object(value), rawIndex = call?.index;
-    if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < -0x8000_0000_0000_0000 || rawIndex >= 0x8000_0000_0000_0000) return;
-    const index = rawIndex | 0;
-    const fn = object(call?.function);
-    const id = rustTrim(text(call?.id) ?? ''), name = rustTrim(text(fn?.name) ?? '');
+    const call = object(value);
+    if (call === null) return;
+    const rawIndex = call.index;
+    const fn = object(call.function);
+    const id = rustTrim(text(call.id) ?? ''), name = rustTrim(text(fn?.name) ?? '');
     const rawArgs = fn?.arguments;
     const args = typeof rawArgs === 'string' ? rawArgs : rawArgs == null ? null : JSON.stringify(rawArgs);
+
+    let index: number;
+    let indexWasOmitted = false;
+    if (rawIndex === undefined || rawIndex === null) {
+      indexWasOmitted = true;
+      if (id !== '') {
+        const mapped = this.toolSlotById.get(id);
+        index = mapped !== undefined ? mapped : this.allocateToolSlot();
+      } else if (this.lastToolSlot !== null && this.pending.has(this.lastToolSlot)) {
+        index = this.lastToolSlot;
+      } else if (name !== '') {
+        index = this.allocateToolSlot();
+      } else {
+        return;
+      }
+    } else {
+      if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < -0x8000_0000_0000_0000 || rawIndex >= 0x8000_0000_0000_0000) return;
+      index = rawIndex | 0;
+    }
+
+    this.lastToolSlot = index;
     if (id !== '') {
+      this.toolSlotById.set(id, index);
+      const existing = this.pending.get(index);
+      if (indexWasOmitted && existing !== undefined && existing.id === id && name === '') {
+        if (args === null) return;
+        existing.args += args;
+        this.hook()?.onToolCallArgsDelta?.(existing.id, args);
+        if (utf8ByteLength(existing.args) % 200 < utf8ByteLength(args)) logInfo('/');
+        return;
+      }
       if (rawArgs != null && typeof rawArgs !== 'string') logWarn(`[llm_manager] 工具调用 arguments 不是字符串而是 JSON 值 (tool=${name || 'unknown'}), 自动序列化`);
       this.pending.set(index, { id, name: name || 'unknown', args: args ?? '' });
       this.hook()?.onToolCallStart?.(id, name || 'unknown');
-      logInfo('🔧');
+      logInfo('[tool_call]');
     } else {
       const previous = this.pending.get(index);
       if (previous !== undefined) {
@@ -99,6 +137,7 @@ class Collector implements Model2EventCollector {
         if (utf8ByteLength(previous.args) % 200 < utf8ByteLength(args)) logInfo('/');
       } else if (name !== '') {
         const syntheticId = `stream_call_${index}`;
+        this.toolSlotById.set(syntheticId, index);
         this.pending.set(index, { id: syntheticId, name, args: args ?? '' });
         this.hook()?.onToolCallStart?.(syntheticId, name);
       }
@@ -146,6 +185,8 @@ class Collector implements Model2EventCollector {
       ? `[llm_manager] Fallback tool call finalize completed: ${JSON.stringify(this.state.toolCalls.map(call => call.tool_name))}`
       : `工具调用聚合完成: ${JSON.stringify(this.state.toolCalls.map(call => call.tool_name))}`);
     this.pending.clear();
+    this.toolSlotById.clear();
+    this.lastToolSlot = null;
   }
 }
 

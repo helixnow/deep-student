@@ -318,10 +318,14 @@ export class CodexAdapter implements ExternalCodingAdapter {
     input: ExternalTurnStartInput,
   ): Promise<void> {
     const mcpArgs = buildCodexMcpConfigArgs(input.mcp);
-    const args = [...mcpArgs, 'app-server', ...this.extraArgs];
+    const sandboxArgs = input.readOnly ? ['--sandbox', 'read-only'] : [];
+    const args = [...mcpArgs, ...sandboxArgs, 'app-server', ...this.extraArgs];
     const env = buildInjectedSubprocessEnv({
       baseEnv: process.env,
-      extraEnv: input.env,
+      extraEnv: {
+        ...(input.readOnly ? { DSTU_MESH_READ_ONLY: '1' } : {}),
+        ...input.env,
+      },
       mcp: input.mcp,
     });
 
@@ -409,10 +413,12 @@ export class CodexAdapter implements ExternalCodingAdapter {
           threadId: input.resumeSessionId,
           cwd: input.cwd,
           ...(input.model ? { model: input.model } : {}),
+          ...(input.readOnly ? { sandbox: 'read-only' } : {}),
         })
       : await this.sendRpcRequest(turn, 'thread/start', {
           cwd: input.cwd,
           ...(input.model ? { model: input.model } : {}),
+          ...(input.readOnly ? { sandbox: 'read-only' } : {}),
         });
 
     const threadObj = asRecord(threadResponse.thread);
@@ -430,6 +436,7 @@ export class CodexAdapter implements ExternalCodingAdapter {
       input: [{ type: 'text', text: input.prompt }],
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
+      ...(input.readOnly ? { sandbox: 'read-only' } : {}),
     });
 
     const turnObj = asRecord(turnStartResponse.turn);
@@ -469,6 +476,9 @@ export class CodexAdapter implements ExternalCodingAdapter {
   ): Promise<void> {
     const mcpArgs = buildCodexMcpConfigArgs(input.mcp);
     const args: string[] = [...mcpArgs, 'exec', '--json'];
+    if (input.readOnly) {
+      args.push('--sandbox', 'read-only');
+    }
     if (input.model) {
       args.push('--model', input.model);
     }
@@ -488,7 +498,10 @@ export class CodexAdapter implements ExternalCodingAdapter {
 
     const env = buildInjectedSubprocessEnv({
       baseEnv: process.env,
-      extraEnv: input.env,
+      extraEnv: {
+        ...(input.readOnly ? { DSTU_MESH_READ_ONLY: '1' } : {}),
+        ...input.env,
+      },
       mcp: input.mcp,
     });
 

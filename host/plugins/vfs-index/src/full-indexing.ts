@@ -16,6 +16,7 @@ import type { ChunkingConfig, EmbeddingProgressCallback, IndexingConfig, SearchC
 import { chunkText, chunkTextWithPages, shouldDisableIndexForMissingNote } from './indexing.ts';
 import type { LaneLogger } from './logger.ts';
 import { isInvalidState, other } from './lance-types.ts';
+import { isModelFingerprintMismatchError } from './lance-store.ts';
 import {
   INDEX_STATE_INDEXED, claimPendingResources, getPendingResources,
   markFailed, markIndexed, markIndexing, markPending, markDisabledWithReason,
@@ -49,6 +50,12 @@ import * as questions from './question-indexing.ts';
 export type {
   IndexEventSink, IndexingLanceStore, IndexUnitSync, OcrRecovery, VfsFullIndexingDeps,
 } from './full-indexing-types.ts';
+
+function isRetryableIndexingInvalidState(error: unknown): boolean {
+  // Model-fingerprint mismatch is a persistent configuration/reindex-required error;
+  // never re-mark as pending (which bypasses backoff and hammers paid embedding APIs every 5s).
+  return isInvalidState(error) && !isModelFingerprintMismatchError(error);
+}
 
 export class UnsupportedIndexResourceTypeError extends Error {
   readonly param = 'resource_type';
@@ -319,7 +326,7 @@ export class VfsFullIndexingService {
       // Rust's Err arm belongs only to index_chunks, not to the later Ok arm
       // (including additional units whose errors have their own recovery).
       this.logger?.error(`[VfsFullIndexingService] Failed to index resource ${resourceId}: ${messageOf(error)}`);
-      const retryable = isInvalidState(error);
+      const retryable = isRetryableIndexingInvalidState(error);
       try {
         if (retryable) markTextUnitsState(db, resourceId, 'pending', null, { requiredOnly: true });
         else markTextUnitsFailedWithoutDim(db, resourceId, messageOf(error), true);
@@ -349,7 +356,7 @@ export class VfsFullIndexingService {
         );
       } catch (error) {
         const syncError = messageOf(error);
-        const retryable = isInvalidState(error);
+        const retryable = isRetryableIndexingInvalidState(error);
         try {
           if (retryable) {
             markTextUnitsState(db, resourceId, 'pending', null, { requiredOnly: true });
@@ -388,7 +395,7 @@ export class VfsFullIndexingService {
       try {
         await this.indexAdditionalPendingTextUnits(resourceId, resource.resourceType, resolvedFolderId);
       } catch (error) {
-        if (isInvalidState(error)) {
+        if (isRetryableIndexingInvalidState(error)) {
           markPending(db, resourceId);
         } else {
           markFailed(db, resourceId, messageOf(error));
@@ -530,11 +537,14 @@ export class VfsFullIndexingService {
           resourceId, unit.id, resourceType, folderId, chunks, MODALITY_TEXT, null,
         );
       } catch (error) {
-        if (isInvalidState(error)) {
+        if (isRetryableIndexingInvalidState(error)) {
           this.setAdditionalUnitStateBestEffort(unit.id, 'pending', null);
           throw error;
         }
         this.setAdditionalUnitStateBestEffort(unit.id, 'failed', messageOf(error));
+        if (isModelFingerprintMismatchError(error)) {
+          throw error;
+        }
         this.logger?.warn(`[VfsFullIndexingService] Failed to index additional unit ${unit.id} for resource ${resourceId}: ${messageOf(error)}`);
         continue;
       }
@@ -566,11 +576,14 @@ export class VfsFullIndexingService {
         } catch (discardError) {
           this.logger?.warn(`[VfsFullIndexingService] Failed to rollback additional unit vectors ${unit.id}: ${messageOf(discardError)}`);
         }
-        if (isInvalidState(error)) {
+        if (isRetryableIndexingInvalidState(error)) {
           this.setAdditionalUnitStateBestEffort(unit.id, 'pending', null);
           throw error;
         }
         this.setAdditionalUnitStateBestEffort(unit.id, 'failed', messageOf(error));
+        if (isModelFingerprintMismatchError(error)) {
+          throw error;
+        }
         continue;
       }
       try {

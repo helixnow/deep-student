@@ -166,17 +166,57 @@ function safeJsonArray(value: string): string[] {
   }
 }
 
-/** Rust `build_fts_match_query`: quoted phrase, <3 characters falls back to LIKE. */
-export function buildFtsMatchQuery(keyword: string): string | null {
+const FTS_TERM_PATTERN = /(?:\p{Script=Han}+|[A-Za-z0-9_]+|[\p{L}\p{N}_]+)/gu;
+const FTS_MAX_TERMS = 12;
+const FTS_EN_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'are', 'was', 'were',
+  'have', 'has', 'had', 'not', 'but', 'you', 'your', 'can', 'will', 'just',
+  'into', 'about', 'what', 'when', 'where', 'which', 'how', 'why', 'who',
+  'all', 'any', 'some', 'its', 'our', 'out', 'use', 'using',
+]);
+
+function extractFtsTerms(keyword: string): string[] {
   const trimmed = keyword.trim();
-  if (Array.from(trimmed).length < 3) return null;
-  return `"${trimmed.replaceAll('"', '""')}"`;
+  if (trimmed === '') return [];
+  const rawMatches = trimmed.match(FTS_TERM_PATTERN) ?? [];
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const token of rawMatches) {
+    if (Array.from(token).length < 3) continue;
+    const key = token.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(token);
+  }
+  if (unique.length === 0) return [];
+  const meaningful = unique.filter(term => !FTS_EN_STOPWORDS.has(term.toLowerCase()));
+  const selected = meaningful.length > 0 ? meaningful : unique;
+  return selected.slice(0, FTS_MAX_TERMS);
 }
 
-/** Rust `bm25_to_confidence`: bm25 is negative, map into (0, 1]. */
-export function bm25ToConfidence(rank: number): number {
-  return 1 / (1 + Math.abs(rank));
+/**
+ * Build a trigram FTS5 MATCH query from `>=3`-character terms joined with `OR`
+ * so multi-word queries match cards even when terms are non-contiguous.
+ * Queries with no `>=3`-character term return `null` and fall back to `recallLike`.
+ */
+export function buildFtsMatchQuery(keyword: string): string | null {
+  const terms = extractFtsTerms(keyword);
+  if (terms.length === 0) return null;
+  return terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
 }
+
+/**
+ * SQLite FTS5 `bm25()` returns more negative values for stronger matches
+ * (e.g. -12.0 is a strong hit, -0.04 is weak noise). Map monotonically into [0, 1).
+ */
+export function bm25ToConfidence(rank: number): number {
+  const magnitude = Math.max(0, -rank);
+  return magnitude / (2.5 + magnitude);
+}
+
+const activeInsightCountQuery = defineQuery<[], { cnt: number }>(
+  `SELECT COUNT(*) AS cnt FROM insights WHERE deleted_at IS NULL AND status = 'active'`,
+  { name: 'memory.insight.recall.active_count' });
 
 interface FtsRow { id: string; rank: number }
 
@@ -228,19 +268,31 @@ export function recallLike(db: SqlExecutor, query: string, limit: number): Recal
   return out;
 }
 
-/** Rust `recall_fts_with_conn` (trigram phrase search, discount applied). */
+/** Trigram FTS5 search with monotonically increasing BM25 confidence and internalization discount. */
 export function recallFts(db: SqlExecutor, query: string, limit: number): RecallCandidate[] {
   const matchQuery = buildFtsMatchQuery(query);
   if (matchQuery === null) return recallLike(db, query, limit);
   const rows = db.all(recallFtsQuery, [matchQuery, limit]);
+  if (rows.length === 0) return [];
+  const totalActive = db.get(activeInsightCountQuery, [])?.cnt ?? rows.length;
+  const terms = totalActive <= 2 ? extractFtsTerms(query).map(term => term.toLowerCase()) : null;
   const out: RecallCandidate[] = [];
   for (const row of rows) {
     const card = getInsightCard(db, row.id);
     if (card === null) continue;
     const discount = internalizationDiscount(
       card.recallCount, card.shownCount, card.usefulCount);
+    let baseConfidence = bm25ToConfidence(row.rank);
+    // SQLite FTS5 clamps IDF to 1e-6 whenever n(q) >= N/2 (always true for 1-2 card corpora),
+    // collapsing bm25() to ~ -1e-6 even on an exact match. Use LIKE-equivalent floor only for
+    // 1-2 card corpora; >=3 cards use pure bm25ToConfidence so weak noise is filtered cleanly.
+    if (totalActive <= 2 && row.rank < 0 && baseConfidence < 0.4) {
+      const normalizedTitle = card.title.toLowerCase();
+      const titleHit = terms !== null && terms.some(term => normalizedTitle.includes(term));
+      baseConfidence = titleHit ? 0.6 : 0.45;
+    }
     out.push({
-      card, confidence: bm25ToConfidence(row.rank) * discount, matchedVia: 'fts',
+      card, confidence: baseConfidence * discount, matchedVia: 'fts',
     });
   }
   return out;

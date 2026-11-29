@@ -21,6 +21,7 @@ import {
   AuthRateLimiter,
   clientAddressForRequest,
   constantTimeEquals,
+  createSessionToken,
   createWebAuth,
   extractBearerToken,
   isRequestAuthenticated,
@@ -815,7 +816,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
         }
         rateLimiter.reset(clientAddress);
         if (auth.token !== null) {
-          setSessionCookie(res, auth.token, isSecureRequest(req, trustProxy));
+          setSessionCookie(res, createSessionToken(auth), isSecureRequest(req, trustProxy));
         }
         if (isJsonRequest) {
           res.writeHead(200, {
@@ -875,7 +876,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
       }
 
       if (authCheck.viaQueryToken && auth.token !== null) {
-        setSessionCookie(res, auth.token, isSecureRequest(req, trustProxy));
+        setSessionCookie(res, createSessionToken(auth), isSecureRequest(req, trustProxy));
       }
 
       if (pathname === '/api/health') {
@@ -1038,10 +1039,39 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
       rejectUpgrade(socket, 403, 'Forbidden', 'Cross-origin WebSocket rejected');
       return;
     }
+    const clientAddress = clientAddressForRequest(req, proxyOptions);
+    if (auth.token !== null) {
+      const blockedStatus = rateLimiter.isBlocked(clientAddress);
+      if (blockedStatus.blocked) {
+        rejectUpgrade(
+          socket,
+          429,
+          'Too Many Requests',
+          `Too many failed authentication attempts (retry after ${blockedStatus.retryAfterSec}s)`,
+        );
+        return;
+      }
+    }
     const authCheck = isRequestAuthenticated(req, url, auth);
     if (!authCheck.authenticated) {
+      if (auth.token !== null) {
+        rateLimiter.recordFailure(clientAddress);
+        const blockedStatus = rateLimiter.isBlocked(clientAddress);
+        if (blockedStatus.blocked) {
+          rejectUpgrade(
+            socket,
+            429,
+            'Too Many Requests',
+            `Too many failed authentication attempts (retry after ${blockedStatus.retryAfterSec}s)`,
+          );
+          return;
+        }
+      }
       rejectUpgrade(socket, 401, 'Unauthorized', 'Invalid or missing access token');
       return;
+    }
+    if (auth.token !== null) {
+      rateLimiter.reset(clientAddress);
     }
     const ws = acceptWebSocketUpgrade(req, socket, head);
     if (ws) {

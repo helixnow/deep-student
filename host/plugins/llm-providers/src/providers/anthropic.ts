@@ -937,10 +937,18 @@ export class AnthropicAdapter implements ProviderAdapter {
       const toolCall = this._pendingToolCalls.get(index);
       if (toolCall) {
         this._pendingToolCalls.delete(index);
-        let argsValue: DbJson;
-        if (rustTrim(toolCall.buffer) === '' && toolCall.baseInput !== undefined) argsValue = toolCall.baseInput;
-        else argsValue = parseJson(toolCall.buffer) === undefined ? {} : parseJsonLossless(toolCall.buffer);
-        const argumentsText = stringifyJsonLossless(argsValue);
+        const trimmedBuffer = rustTrim(toolCall.buffer);
+        let argumentsText: string;
+        if (trimmedBuffer === '') {
+          argumentsText = toolCall.baseInput !== undefined ? stringifyJsonLossless(toolCall.baseInput) : '{}';
+        } else if (parseJson(toolCall.buffer) !== undefined) {
+          argumentsText = stringifyJsonLossless(parseJsonLossless(toolCall.buffer));
+        } else {
+          // Preserve raw truncated/malformed JSON so downstream write-guards
+          // (`_truncation_error` / `INCOMPLETE_TOOL_ARGUMENTS`) catch it instead of
+          // executing a zero-arg `{}` call.
+          argumentsText = toolCall.buffer;
+        }
         events.push({
           type: 'ToolCall',
           value: {

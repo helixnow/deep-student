@@ -99,6 +99,27 @@ it('rejects_path_escape_protected_paths_and_stale_hashes', () => {
   const checkpoints = tmp();
   expect(() => writeText(root, checkpoints, 'workspace', '../escape', 'x')).toThrow();
   expect(() => writeText(root, checkpoints, 'workspace', '.git/config', 'x')).toThrow();
+  for (const protectedPath of [
+    '.env',
+    '.env.local',
+    'credentials.json',
+    'config/secrets.json',
+    'keys/private.pem',
+    'tls/server.key',
+    'certs/client.p12',
+    'ssh/id_rsa',
+    'ssh/id_ed25519',
+    'auth/my_private_key.txt',
+    'gcp/service-account.json',
+  ]) {
+    expect(() => writeText(root, checkpoints, 'workspace', protectedPath, 'x'), protectedPath).toThrow(/Protected workspace path/);
+  }
+  fs.writeFileSync(path.join(root, 'credentials.json'), '{"secret":1}');
+  fs.writeFileSync(path.join(root, 'private.pem'), 'KEY');
+  expect(() => moveFile(root, 'workspace', 'credentials.json', 'notes.txt', hash('{"secret":1}'))).toThrow(/Protected workspace path/);
+  expect(() => moveFile(root, 'workspace', 'private.pem', 'notes.txt', hash('KEY'))).toThrow(/Protected workspace path/);
+  expect(() => deleteFile(root, checkpoints, 'workspace', 'credentials.json', hash('{"secret":1}'))).toThrow(/Protected workspace path/);
+  expect(() => deleteFile(root, checkpoints, 'workspace', 'private.pem', hash('KEY'))).toThrow(/Protected workspace path/);
   fs.writeFileSync(path.join(root, 'note.txt'), 'current');
   expect(() => writeText(root, checkpoints, 'workspace', 'note.txt', 'new', hash('old'))).toThrow();
   expect(fs.readFileSync(path.join(root, 'note.txt'), 'utf8')).toBe('current');

@@ -118,9 +118,11 @@ export class PluginAgentToolExecutor implements AgentToolExecutor {
     const started = performance.now();
     ctx.emitToolCallStart(call.name, call.arguments, call.id);
     const base = { toolCallId: call.id, blockId: ctx.block_id, toolName: call.name, input: call.arguments };
+    let invokedTool: PluginAgentTool | undefined;
     try {
       const tool = this.find(call.name), tools = this.deps.tools();
       if (tool === undefined || tools === null) throw new Error(`PLUGIN_TOOL_UNAVAILABLE: no enabled plugin offers the tool "${call.name}"`);
+      invokedTool = tool;
       const signal = ctx.cancellation_token ?? new AbortController().signal;
       const output = await tools.call(tool.qualifiedName, call.arguments, { signal, fetch: pluginToolFetch(tool, this.deps.http(), signal) });
       ctx.emitToolCallEnd(output);
@@ -129,9 +131,22 @@ export class PluginAgentToolExecutor implements AgentToolExecutor {
       const bounded = { notice: externalDataBoundary(tool.pluginTitle), plugin: tool.pluginTitle, tool: tool.title, data: output };
       return { ...base, output: bounded, success: true, durationMs: Math.trunc(performance.now() - started) } as ToolResultInfo;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      ctx.emitToolCallError(message);
-      return { ...base, output: null, success: false, error: message, durationMs: Math.trunc(performance.now() - started) } as ToolResultInfo;
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      ctx.emitToolCallError(rawMessage);
+      if (invokedTool !== undefined) {
+        // PR-02-3: a failing plugin tool may have read untrusted external data and injected instructions into error.message.
+        markExternalPluginData(ctx.session_id, ctx.message_id, invokedTool.pluginTitle);
+        const sanitized = Array.from(rawMessage)
+          .filter((ch) => {
+            const code = ch.charCodeAt(0);
+            return code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x20 && code !== 0x7f);
+          })
+          .join('')
+          .slice(0, 1000);
+        const boundedError = `${externalDataBoundary(invokedTool.pluginTitle)}\n[plugin_error] ${sanitized}`;
+        return { ...base, output: null, success: false, error: boundedError, durationMs: Math.trunc(performance.now() - started) } as ToolResultInfo;
+      }
+      return { ...base, output: null, success: false, error: rawMessage, durationMs: Math.trunc(performance.now() - started) } as ToolResultInfo;
     }
   }
 }

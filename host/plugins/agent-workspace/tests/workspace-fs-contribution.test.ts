@@ -62,7 +62,7 @@ it('W02 official profile registers one scoped WorkspaceFs executor with real L04
       defaultRuntimeRootId: ' temp ', sortOrder: 0, persistStatus: 'active', createdAt: stamp, updatedAt: stamp });
     chat.createSession({ id: 'sess_w02', mode: 'chat', titleLocked: false, persistStatus: 'active',
       groupId: 'group_w02', createdAt: stamp, updatedAt: stamp });
-    const root = path.join(host.app.dataDir, 'workspace');
+    const root = path.join(base, 'workspace');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'read.txt'), 'workspace bytes');
     const temp = tempRoot(host.app.dataDir, 'sess_w02', true).path;

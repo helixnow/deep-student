@@ -293,6 +293,14 @@ export class ClaudeAdapter implements ExternalCodingAdapter {
       if (input.reasoningEffort) {
         args.push('--effort', input.reasoningEffort);
       }
+      if (input.readOnly) {
+        args.push(
+          '--permission-mode',
+          'plan',
+          '--disallowedTools',
+          'Edit,Write,MultiEdit,NotebookEdit,Bash',
+        );
+      }
 
       if (input.mcp) {
         const ephemeral = await writeEphemeralJsonFile('claude-mcp', {
@@ -314,7 +322,10 @@ export class ClaudeAdapter implements ExternalCodingAdapter {
 
       const env = buildInjectedSubprocessEnv({
         baseEnv: process.env,
-        extraEnv: input.env,
+        extraEnv: {
+          ...(input.readOnly ? { DSTU_MESH_READ_ONLY: '1' } : {}),
+          ...input.env,
+        },
         mcp: input.mcp,
       });
 

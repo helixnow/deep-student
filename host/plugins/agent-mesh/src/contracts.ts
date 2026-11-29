@@ -315,6 +315,7 @@ export interface MeshBridgeTokenScope {
   rosterName: string;
   threadId: string;
   rootPath: string;
+  readOnly?: boolean;
 }
 
 export interface MeshBridgeHostCallbacks {

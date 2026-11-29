@@ -68,15 +68,15 @@ function tableAdapter(table: lance.Table): VectorTable {
       if (options.columns !== undefined) query.select(options.columns);
       return rows(await query.toArray());
     },
-    async createIndex(columns, kind) {
+    async createIndex(columns, kind, options?: { replace?: boolean }) {
       if (!['bitmap', 'btree', 'cosine-ivf-pq', 'fts-ngram'].includes(kind)) throw new Error(`Unknown Lance index kind: ${kind}`);
       const config = kind === 'bitmap' ? lance.Index.bitmap() : kind === 'btree' ? lance.Index.btree()
         : kind === 'cosine-ivf-pq' ? lance.Index.ivfPq({ distanceType: 'cosine' })
           : lance.Index.fts({ baseTokenizer: 'ngram', ngramMinLength: 2, ngramMaxLength: 4, prefixOnly: false,
             maxTokenLength: 64, lowercase: true, stem: false, removeStopWords: false, asciiFolding: true });
-      // Rust calls create_index with one column at each call site, replace(false).
+      // Default to replace=false unless caller explicitly requests replacing an existing index.
       if (columns.length !== 1) throw new Error('Lance index requires exactly one column');
-      await table.createIndex(columns[0]!, { config, replace: false });
+      await table.createIndex(columns[0]!, { config, replace: options?.replace ?? false });
     },
     async optimizeAll(options) {
       await table.optimize({

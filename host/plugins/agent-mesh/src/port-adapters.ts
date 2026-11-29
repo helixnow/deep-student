@@ -216,6 +216,7 @@ function wrapConcreteAdapter(inner: AdapterExternalCodingAdapter): ContractExter
         cwd: input.cwd,
         prompt: input.prompt,
         resumeSessionId: input.resumeSessionId ?? undefined,
+        readOnly: Boolean(input.readOnly),
         mcp: input.mcp,
         env: input.env,
         signal: input.signal,
@@ -668,6 +669,7 @@ export class ConcreteMeshBridgeServerPort implements MeshBridgeServerPort {
       DSTU_MESH_MCP_URL: started.mcpUrl,
       DSTU_MESH_API_URL: started.apiCallUrl,
       DSTU_MESH_TOKEN: token,
+      ...(scope.readOnly === true ? { DSTU_MESH_READ_ONLY: '1' } : {}),
       ...(shimEnv.PATH ? { PATH: shimEnv.PATH } : {}),
       ...(injection.cliArgs.length > 0
         ? { DSTU_MESH_CLI_ARGS_JSON: JSON.stringify(injection.cliArgs) }

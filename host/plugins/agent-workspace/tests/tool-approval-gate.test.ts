@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createWorkspaceHost } from './host-support.ts';
@@ -43,8 +44,8 @@ it('vfs existence uses the real L11 owner and preserves missing/failed VFS check
 
 it('approval binding uses owner authority/group callbacks, clones args and rejects windowless local shell', async () => {
   const { host, storage } = await createWorkspaceHost();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-approval-gate-'));
   try {
-    const workspace = path.join(host.app.dataDir, 'selected'); fs.mkdirSync(workspace);
     await host.invoke('chat_v2_set_workspace_root', { path: workspace });
     const authorityState = vi.fn(() => ({ authorityMode: 'craft' as const, permissionPreset: 'relaxed' as const }));
     const preferredRuntimeRootId = vi.fn(() => 'temp');
@@ -71,7 +72,7 @@ it('approval binding uses owner authority/group callbacks, clones args and rejec
     const denied = resolveLocalShellApprovalArguments(call, { tryWindow: () => ({}) }, 's', null,
       { ...deps, authorityState: () => { throw new Error('authority failed'); } });
     expect(denied).toEqual({ ok: false, error: 'Failed to resolve shell authority: authority failed' });
-  } finally { storage.dispose(); await host.dispose(); }
+  } finally { storage.dispose(); await host.dispose(); fs.rmSync(workspace, { recursive: true, force: true }); }
 });
 
 it('full-access absolute cwd wins over explicit/group roots without mutating execution arguments', async () => {

@@ -1301,4 +1301,57 @@ describe('responses dialects, caching guards, state reset, and nonstream normali
     expect(dsEvents.some(event => event.type === 'Usage')).toBe(false);
     expect(dsEvents.some(event => event.type === 'SafetyBlocked')).toBe(true);
   });
+
+  it('PR-15-2: assigns stable distinct slots to parallel tool calls when output_index is omitted', () => {
+    const adapter = new OpenAIResponsesAdapter();
+    const startA = adapter.parseStream(
+      'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"search_notes","arguments":""}}',
+    );
+    const startB = adapter.parseStream(
+      'data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"read_file","arguments":""}}',
+    );
+    const deltaA1 = adapter.parseStream(
+      'data: {"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"{\\"q\\":"}',
+    );
+    const deltaB1 = adapter.parseStream(
+      'data: {"type":"response.function_call_arguments.delta","item_id":"fc_b","delta":"{\\"path\\":"}',
+    );
+    const deltaA2 = adapter.parseStream(
+      'data: {"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"\\"calculus\\"}"}',
+    );
+    const deltaB2 = adapter.parseStream(
+      'data: {"type":"response.function_call_arguments.delta","call_id":"call_b","delta":"\\"a.md\\"}"}',
+    );
+    const doneB = adapter.parseStream(
+      'data: {"type":"response.function_call_arguments.done","item_id":"fc_b","arguments":"{\\"path\\":\\"a.md\\"}"}',
+    );
+    const doneA = adapter.parseStream(
+      'data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"search_notes"}}',
+    );
+
+    expect(startA).toEqual([
+      { type: 'ToolCall', value: { index: 0, id: 'call_a', type: 'function', function: { name: 'search_notes', arguments: '' } } },
+    ]);
+    expect(startB).toEqual([
+      { type: 'ToolCall', value: { index: 1, id: 'call_b', type: 'function', function: { name: 'read_file', arguments: '' } } },
+    ]);
+    expect(deltaA1).toEqual([
+      { type: 'ToolCall', value: { index: 0, type: 'function', function: { arguments: '{"q":' } } },
+    ]);
+    expect(deltaB1).toEqual([
+      { type: 'ToolCall', value: { index: 1, type: 'function', function: { arguments: '{"path":' } } },
+    ]);
+    expect(deltaA2).toEqual([
+      { type: 'ToolCall', value: { index: 0, type: 'function', function: { arguments: '"calculus"}' } } },
+    ]);
+    expect(deltaB2).toEqual([
+      { type: 'ToolCall', value: { index: 1, type: 'function', function: { arguments: '"a.md"}' } } },
+    ]);
+    expect(doneB).toEqual([
+      { type: 'ToolCall', value: { index: 1, id: 'call_b', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.md"}' } } },
+    ]);
+    expect(doneA).toEqual([
+      { type: 'ToolCall', value: { index: 0, id: 'call_a', type: 'function', function: { name: 'search_notes', arguments: '{"q":"calculus"}' } } },
+    ]);
+  });
 });

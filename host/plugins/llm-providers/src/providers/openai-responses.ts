@@ -584,6 +584,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
   _emittedWebSearchIds = new Set<string>();
   _emittedWebSearchWithSourcesIds = new Set<string>();
   _pendingFunctionCalls = new Map<string, PendingFunctionCall>();
+  _toolCallSlotByKey = new Map<string, number>();
+  _usedToolCallSlots = new Set<number>();
   _emittedReasoningItemIds = new Set<string>();
 
   constructor(logger?: PluginLogger) { this._logger = logger; }
@@ -605,6 +607,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     this._emittedWebSearchIds.clear();
     this._emittedWebSearchWithSourcesIds.clear();
     this._pendingFunctionCalls.clear();
+    this._toolCallSlotByKey.clear();
+    this._usedToolCallSlots.clear();
     this._emittedReasoningItemIds.clear();
   }
 
@@ -988,6 +992,27 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     }
   }
 
+  private _resolveToolCallSlot(explicitIndex: number | undefined, ...keys: (string | undefined)[]): number {
+    const validKeys = keys.filter((key): key is string => key !== undefined && key !== '');
+    if (explicitIndex !== undefined) {
+      this._usedToolCallSlots.add(explicitIndex);
+      for (const key of validKeys) this._toolCallSlotByKey.set(key, explicitIndex);
+      return explicitIndex;
+    }
+    for (const key of validKeys) {
+      const mapped = this._toolCallSlotByKey.get(key);
+      if (mapped !== undefined) {
+        for (const alias of validKeys) this._toolCallSlotByKey.set(alias, mapped);
+        return mapped;
+      }
+    }
+    let nextSlot = 0;
+    while (this._usedToolCallSlots.has(nextSlot)) nextSlot += 1;
+    this._usedToolCallSlots.add(nextSlot);
+    for (const key of validKeys) this._toolCallSlotByKey.set(key, nextSlot);
+    return nextSlot;
+  }
+
   _beginStreamingFunctionCall(item: JsonValue, outputIndex: number, events: StreamEvent[]): void {
     const itemId = string(field(item, 'id'));
     if (itemId === undefined) return;
@@ -1008,15 +1033,24 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
   _appendFunctionCallArgumentsDelta(parsed: JsonValue, events: StreamEvent[]): void {
     const delta = string(field(parsed, 'delta'));
     if (delta === undefined || delta === '') return;
-    const itemId = string(field(parsed, 'item_id')) ?? string(field(parsed, 'call_id'));
-    if (itemId === undefined) return;
-    const existing = this._pendingFunctionCalls.get(itemId);
+    const itemId = string(field(parsed, 'item_id'));
+    const callId = string(field(parsed, 'call_id'));
+    const lookupKey = itemId ?? callId;
+    if (lookupKey === undefined) return;
+    const existing = this._pendingFunctionCalls.get(lookupKey)
+      ?? (callId !== undefined ? Array.from(this._pendingFunctionCalls.values()).find(pending => pending.callId === callId) : undefined);
+    const outputIndex = this._resolveToolCallSlot(
+      i64At(parsed, 'output_index') ?? existing?.outputIndex,
+      itemId,
+      callId,
+      existing?.callId,
+    );
     if (!existing) {
-      this._pendingFunctionCalls.set(itemId, { callId: '', name: '', outputIndex: i64At(parsed, 'output_index') ?? 0, arguments: delta });
+      this._pendingFunctionCalls.set(lookupKey, { callId: callId ?? '', name: '', outputIndex, arguments: delta });
       return;
     }
+    existing.outputIndex = outputIndex;
     existing.arguments += delta;
-    const outputIndex = i64At(parsed, 'output_index') ?? existing.outputIndex;
     events.push({ type: 'ToolCall', value: { index: outputIndex, type: 'function', function: { arguments: delta } } });
   }
 
@@ -1146,8 +1180,11 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       case 'response.output_item.added': {
         const item = field(parsed, 'item');
         if (item !== undefined) {
-          const outputIndex = i64At(parsed, 'output_index') ?? i64At(item, 'index') ?? 0;
-          if (!this.deepseekModerated && field(item, 'type') === 'function_call') this._beginStreamingFunctionCall(item, outputIndex, events);
+          const explicitIndex = i64At(parsed, 'output_index') ?? i64At(item, 'index');
+          if (!this.deepseekModerated && field(item, 'type') === 'function_call') {
+            const outputIndex = this._resolveToolCallSlot(explicitIndex, string(field(item, 'id')), string(field(item, 'call_id')));
+            this._beginStreamingFunctionCall(item, outputIndex, events);
+          }
           if (field(item, 'type') === 'web_search_call') this._emitWebSearchItem(item, string(field(item, 'status')) ?? 'in_progress', events);
         }
         break;
@@ -1156,10 +1193,14 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         const item = field(parsed, 'item');
         if (item !== undefined) {
           if (!this.deepseekModerated) this._tryEmitReasoningItem(item, true, events);
-          const outputIndex = i64At(parsed, 'output_index') ?? i64At(item, 'index') ?? 0;
+          const explicitIndex = i64At(parsed, 'output_index') ?? i64At(item, 'index');
           const itemId = string(field(item, 'id'));
+          const callId = string(field(item, 'call_id'));
           const pending = itemId === undefined ? undefined : this._pendingFunctionCalls.get(itemId);
           if (itemId !== undefined) this._pendingFunctionCalls.delete(itemId);
+          const outputIndex = field(item, 'type') === 'function_call'
+            ? this._resolveToolCallSlot(explicitIndex ?? pending?.outputIndex, itemId, callId, pending?.callId)
+            : (explicitIndex ?? 0);
           const rawItemArgs = field(item, 'arguments');
           const hasArguments = (typeof rawItemArgs === 'string' && rawItemArgs !== '')
             || (rawItemArgs !== undefined && rawItemArgs !== null && typeof rawItemArgs !== 'string');
@@ -1201,7 +1242,12 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         const callId = string(field(parsed, 'call_id')) ?? (pending && pending.callId !== '' ? pending.callId : undefined) ?? itemId;
         if (name !== undefined && callId !== undefined) {
           const item = { type: 'function_call', call_id: callId, name, arguments: argumentsValue ?? '{}' };
-          const outputIndex = i64At(parsed, 'output_index') ?? pending?.outputIndex ?? 0;
+          const outputIndex = this._resolveToolCallSlot(
+            i64At(parsed, 'output_index') ?? pending?.outputIndex,
+            itemId,
+            callId,
+            pending?.callId,
+          );
           this._emitResponseToolCall(item, outputIndex, events);
         }
         break;

@@ -24,11 +24,75 @@ it('normalization_rejects_absolute_escape_and_hidden_paths', () => {
     '../secret',
     '/tmp/file',
     '.env',
+    '.env.local',
     'a/.hidden/file',
     'a\\..\\secret',
+    'credentials.json',
+    'config/credentials.json',
+    'keys/private.pem',
+    'tls/server.key',
+    'ssh/id_rsa',
+    'ssh/id_ed25519',
+    'auth/my_private_key.txt',
+    'gcp/service-account-prod.json',
+    'node_modules/pkg/index.js',
   ]) {
-    expect(() => normalizeFilePath(unsafePath, 'source')).toThrow();
+    expect(() => normalizeFilePath(unsafePath, 'source'), unsafePath).toThrow();
   }
+});
+
+it('validate_requested_item_rejects_renaming_moving_or_deleting_sensitive_credentials', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'keys'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'public'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'credentials.json'), '{"token":"secret"}');
+  fs.writeFileSync(path.join(dir, 'keys', 'private.pem'), '-----BEGIN PRIVATE KEY-----');
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'safe note');
+
+  // Cannot rename credentials.json -> notes2.txt to bypass read protections
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'rename-cred',
+    operation: 'rename',
+    source_path: 'credentials.json',
+    destination_path: 'notes2.txt',
+  }), dir)).toThrow(/protected credential/i);
+
+  // Cannot move keys/private.pem -> public/key.txt
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'move-pem',
+    operation: 'move',
+    source_path: 'keys/private.pem',
+    destination_path: 'public/key.txt',
+  }), dir)).toThrow(/protected credential/i);
+
+  // Cannot delete credentials.json or keys/private.pem
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'del-cred',
+    operation: 'delete',
+    source_path: 'credentials.json',
+  }), dir)).toThrow(/protected credential/i);
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'del-pem',
+    operation: 'delete',
+    source_path: 'keys/private.pem',
+  }), dir)).toThrow(/protected credential/i);
+
+  // Cannot format-convert credentials.json into a readable filename
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'convert-cred',
+    operation: 'format_convert',
+    source_path: 'credentials.json',
+    destination_path: 'dump.json',
+    format: 'json_pretty',
+  }), dir)).toThrow(/protected credential/i);
+
+  // Cannot rename a normal file onto a protected credential filename
+  expect(() => validateRequestedItem(parseRequestedItem({
+    item_id: 'dest-pem',
+    operation: 'rename',
+    source_path: 'notes.txt',
+    destination_path: 'server.pem',
+  }), dir)).toThrow(/protected credential/i);
 });
 
 it('preview_hash_binds_expected_hashes_and_destination', () => {

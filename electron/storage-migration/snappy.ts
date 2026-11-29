@@ -26,8 +26,15 @@ function readLengthPrefix(input: Uint8Array): { length: number; offset: number }
   return { length, offset };
 }
 
-export function snappyDecompress(input: Uint8Array): Uint8Array {
+/** 解压目标缓冲默认上限（64 MiB），防止损坏的 5 字节 varint 头触发最高 4 GiB 分配 OOM。 */
+export const MAX_SNAPPY_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+export function snappyDecompress(input: Uint8Array, maxBytes = MAX_SNAPPY_DECOMPRESSED_BYTES): Uint8Array {
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) throw new SnappyError('invalid max decompressed length');
   const prefix = readLengthPrefix(input);
+  if (prefix.length > maxBytes) {
+    throw new SnappyError(`declared length ${prefix.length} exceeds limit ${maxBytes}`);
+  }
   const out = new Uint8Array(prefix.length);
   let pos = prefix.offset;
   let op = 0;

@@ -1,14 +1,13 @@
-// RUST-FIX(RF-P3-workshop-compiler): built-in compilation and real lifecycle self-check.
+// RUST-FIX(RF-P3-workshop-compiler): built-in compilation and isolated lifecycle self-check.
 import { mkdir, readFile, writeFile, readdir, lstat, realpath, stat, copyFile } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { Worker } from 'node:worker_threads';
 import { checkManifest, checkPluginModule, type PluginManifest } from '../../../kernel/manifest.ts';
 import { declaredCapabilities, detectPlaces } from './declared.ts';
 import { detectUse, SHARED_UI_MODULES } from './detect.ts';
-import { HostRuntime } from '../../../kernel/runtime.ts';
-import { mountDeclarativeAssets } from '../../../kernel/declarative-loader.ts';
-import { ContractSet } from '../../../kernel/contract-set.ts';
+import { DeclarativeAssetRegistry, mountDeclarativeAssets } from '../../../kernel/declarative-loader.ts';
 import type { AppInfo, HostPlugin } from '../../../kernel/api.ts';
 import type { WorkshopCheck, WorkshopPlace } from '../api.ts';
 import type { Plugin } from 'esbuild';
@@ -31,7 +30,7 @@ async function sourceBoundary(source: string, ui: boolean, sealed = false): Prom
     api.onResolve({ filter: /.*/ }, async args => {
       const bare = !args.path.startsWith('.') && !isAbsolute(args.path);
       if (args.kind !== 'entry-point' && bare) {
-        if (sealed) throw new Error(`WORKSHOP_INVALID: a plugin that declares agentTools cannot import modules ("${args.path}"); network access is tool.fetch (net:<host> permission), the model is ctx.pluginModel (service:pluginModel)`);
+        if (sealed) throw new Error(`WORKSHOP_INVALID: workshop Host plugins cannot import modules ("${args.path}"); network access is tool.fetch (net:<host> permission), the model is ctx.pluginModel (service:pluginModel)`);
         if (!ui || (uiExternals as readonly string[]).includes(args.path)) return { path: args.path, external: true };
         throw new Error(`Unsupported shared UI module: ${args.path}`);
       }
@@ -313,9 +312,9 @@ export function forbiddenCommunityApiProblems(code: string): string[] {
 function sealedGlobalProblems(code: string): string[] {
   const used = new Set<string>();
   for (const match of code.matchAll(new RegExp(`${SEALED_MARK}([A-Za-z]+)`, 'g'))) used.add(match[1]!);
-  const problems = [...used].map(name => `WORKSHOP_INVALID: a plugin that declares agentTools cannot use the global "${name}"; use tool.fetch for declared hosts and injected services for everything else`);
+  const problems = [...used].map(name => `WORKSHOP_INVALID: workshop Host plugins cannot use the global "${name}"; use tool.fetch for declared hosts and injected services for everything else`);
   if (/\bimport\s*\(/.test(code) || code.includes('import.meta')) {
-    problems.push('WORKSHOP_INVALID: a plugin that declares agentTools cannot use dynamic import() or import.meta');
+    problems.push('WORKSHOP_INVALID: workshop Host plugins cannot use dynamic import() or import.meta');
   }
   return problems;
 }
@@ -369,7 +368,8 @@ export async function compileWorkshop(
     } else {
       await mkdir(directory, { recursive: true });
     }
-    const sealed = (manifest.agentTools?.length ?? 0) > 0;
+    // PR-25-3: ALL workshop Host plugins are compiled sealed (no Node built-ins or ambient globals).
+    const sealed = true;
     if (manifest.host) {
       await build({ entryPoints: [managedRelative(source, manifest.host)], outfile: join(directory, 'dist/host.js'),
         bundle: true, format: 'esm', platform: 'node', target: 'node24', packages: 'external', logLevel: 'silent',
@@ -432,7 +432,6 @@ export async function compileWorkshop(
   } catch (error) { check.errors.push(error instanceof Error ? error.message : String(error)); }
   return { check, directory, sourceDirectory: source, manifest };
 }
-/** Detached, read-only service facades: validation never calls live service methods. */
 /**
  * Registration calls a plugin makes in apply that only record intent (a scheduled job): during validation they get a
  * no-op disposer, so a plugin that schedules itself passes the self-check without anything being scheduled.
@@ -443,53 +442,406 @@ const SELF_CHECK_REGISTRATIONS: Readonly<Record<string, readonly string[]>> = {
   gradingRubrics: ['register'],
   reviewSchedulers: ['register'],
 };
-function selfCheckServices(services: Record<string, unknown>): Record<string, unknown> {
-  const seen = new WeakMap<object, object>();
-  const registered = (): (() => void) => () => {};
-  const denied = (): never => { throw new Error('WORKSHOP_SELF_CHECK_READ_ONLY: live service operations are disabled during validation'); };
-  const isolate = (value: unknown): unknown => {
-    if (typeof value === 'function') return denied;
-    if (value === null || typeof value !== 'object') return value;
-    const existing = seen.get(value);
-    if (existing) return existing;
-    // The proxy target is detached so prototype/descriptor access cannot expose
-    // the original service. Never invoke live methods or accessors.
-    const facade: object = new Proxy({}, {
-      get: (_, key) => {
-        for (let owner: object | null = value; owner !== null; owner = Object.getPrototypeOf(owner)) {
-          const descriptor = Object.getOwnPropertyDescriptor(owner, key);
-          if (descriptor) return 'value' in descriptor ? isolate(descriptor.value) : denied();
-        }
-        return undefined;
-      },
-      set: denied,
-      defineProperty: denied,
-      deleteProperty: denied,
-      setPrototypeOf: denied,
-    });
-    seen.set(value, facade);
-    return facade;
-  };
-  return Object.fromEntries(Object.entries(services).map(([name, service]) => {
-    const registrations = SELF_CHECK_REGISTRATIONS[name];
-    if (!registrations || service === null || typeof service !== 'object') return [name, isolate(service)];
-    const facade = isolate(service) as object;
-    return [name, new Proxy(facade, { get: (target, key) => typeof key === 'string' && registrations.includes(key)
-      && typeof (service as Record<string, unknown>)[key] === 'function' ? registered : Reflect.get(target, key) })];
-  }));
+
+const SELF_CHECK_TIMEOUT_MS = 5_000;
+const SKIP_SNAPSHOT_KEYS = new Set([
+  'constructor', '__proto__', 'prototype', 'ctx', 'fiber', 'kernel', 'root', 'parent', 'registry', 'runtime', 'scope',
+]);
+
+type ServiceSnapshot =
+  | { kind: 'primitive'; value: string | number | boolean | null | undefined }
+  | { kind: 'function' }
+  | { kind: 'denied' }
+  | { kind: 'array'; items: ServiceSnapshot[] }
+  | { kind: 'object'; entries: Array<[string, ServiceSnapshot]> };
+
+/**
+ * Snapshot live Host services into pure data descriptors without ever invoking live getters or methods,
+ * so the isolated self-check worker never receives live Host object references.
+ */
+function snapshotSelfCheckValue(value: unknown, seen = new WeakSet<object>(), depth = 0): ServiceSnapshot {
+  if (typeof value === 'function') return { kind: 'function' };
+  if (value === null || value === undefined || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return { kind: 'primitive', value };
+  }
+  if (typeof value !== 'object') return { kind: 'denied' };
+  if (depth > 4 || seen.has(value)) return { kind: 'object', entries: [] };
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return { kind: 'array', items: value.slice(0, 64).map(item => snapshotSelfCheckValue(item, seen, depth + 1)) };
+  }
+  const entries: Array<[string, ServiceSnapshot]> = [];
+  const recorded = new Set<string>();
+  for (let owner: object | null = value; owner !== null && owner !== Object.prototype; owner = Object.getPrototypeOf(owner)) {
+    for (const key of Object.getOwnPropertyNames(owner)) {
+      if (recorded.has(key) || SKIP_SNAPSHOT_KEYS.has(key) || key.startsWith('_')) continue;
+      recorded.add(key);
+      const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+      if (!descriptor) continue;
+      if ('value' in descriptor) {
+        entries.push([key, snapshotSelfCheckValue(descriptor.value, seen, depth + 1)]);
+      } else {
+        entries.push([key, { kind: 'denied' }]);
+      }
+    }
+  }
+  return { kind: 'object', entries };
 }
 
-/** Real kernel lifecycle with read-only service facades. Not a code sandbox. */
+function snapshotSelfCheckServices(services: Record<string, unknown>): Record<string, ServiceSnapshot> {
+  return Object.fromEntries(
+    Object.entries(services).map(([name, service]) => [name, snapshotSelfCheckValue(service)]),
+  );
+}
+
+interface WorkerInspectedMessage {
+  phase: 'inspected';
+  name?: string;
+  meta: HostPlugin['meta'];
+  inject: string[];
+}
+interface WorkerDoneMessage {
+  phase: 'done';
+  providedNames: string[];
+  primaryServiceMethods: string[];
+}
+interface WorkerErrorMessage {
+  phase: 'error';
+  message: string;
+}
+type WorkerMessage = WorkerInspectedMessage | WorkerDoneMessage | WorkerErrorMessage;
+
+/**
+ * Isolated worker script (PR-25-3): evaluates compiled candidate Host code inside a throwaway V8 isolate
+ * (`worker_threads` with empty `env` + `resourceLimits`) and a `vm` context with string/wasm codegen disabled.
+ * Never loads candidate modules via `require()` in the main Host process.
+ */
+const SELF_CHECK_WORKER_SCRIPT = `'use strict';
+const { parentPort, workerData } = require('node:worker_threads');
+const vm = require('node:vm');
+
+const errorMessage = (error) => {
+  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;
+  return String(error);
+};
+
+const toPlainJson = (value) => {
+  try { return JSON.parse(JSON.stringify(value)); } catch { return undefined; }
+};
+
+const sandbox = vm.createContext(Object.create(null), {
+  codeGeneration: { strings: false, wasm: false },
+});
+
+const HARNESS_SRC = \`(function() {
+  const require = (specifier) => {
+    throw new Error('WORKSHOP_INVALID: workshop Host plugins cannot import modules ("' + String(specifier) + '")');
+  };
+  const console = Object.freeze({ log() {}, info() {}, warn() {}, error() {}, debug() {} });
+  const setTimeout = () => 0;
+  const clearTimeout = () => {};
+  const setInterval = () => 0;
+  const clearInterval = () => {};
+  const exports = {};
+  const module = { exports };
+  const denied = () => {
+    throw new Error('WORKSHOP_SELF_CHECK_READ_ONLY: live service operations are disabled during validation');
+  };
+  const registered = () => () => {};
+  const hydrate = (node, regList) => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (node.kind === 'primitive') return node.value;
+    if (node.kind === 'function') return denied;
+    if (node.kind === 'denied') return denied;
+    if (node.kind === 'array') return Object.freeze(node.items.map((item) => hydrate(item, null)));
+    if (node.kind === 'object') {
+      const map = new Map();
+      for (const pair of node.entries) map.set(pair[0], pair[1]);
+      return new Proxy(Object.create(null), {
+        get(_target, key) {
+          if (typeof key !== 'string') return undefined;
+          const entry = map.get(key);
+          if (!entry) return undefined;
+          if (entry.kind === 'denied') return denied();
+          if (entry.kind === 'function') {
+            return Array.isArray(regList) && regList.includes(key) ? registered : denied;
+          }
+          return hydrate(entry, null);
+        },
+        set: denied,
+        defineProperty: denied,
+        deleteProperty: denied,
+        setPrototypeOf: denied,
+      });
+    }
+    return undefined;
+  };
+  let loadedPlugin = null;
+  return {
+    exports,
+    module,
+    require,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    setPlugin(p) { loadedPlugin = p; },
+    async runApply(payloadJson) {
+      const msg = JSON.parse(payloadJson);
+      const provided = new Map();
+      const facades = Object.create(null);
+      for (const [serviceName, snapshot] of Object.entries(msg.serviceSnapshots || {})) {
+        const regs = (msg.registrations && msg.registrations[serviceName]) || null;
+        facades[serviceName] = hydrate(snapshot, regs);
+      }
+      const noopLogger = Object.freeze({ info() {}, warn() {}, error() {}, debug() {} });
+      const getService = (name) => {
+        if (provided.has(name)) return provided.get(name);
+        if (Object.prototype.hasOwnProperty.call(facades, name)) return facades[name];
+        return undefined;
+      };
+      const ctxTarget = Object.create(null);
+      ctxTarget.app = Object.freeze({ ...(msg.app || {}) });
+      ctxTarget.provide = (name, value) => {
+        if (typeof name !== 'string' || !name) throw new Error('ctx.provide requires a non-empty service name');
+        provided.set(name, value);
+      };
+      ctxTarget.get = getService;
+      ctxTarget.reflect = Object.freeze({ get: getService });
+      ctxTarget.logger = () => noopLogger;
+      ctxTarget.log = noopLogger;
+      ctxTarget.on = () => () => {};
+      ctxTarget.once = () => () => {};
+      ctxTarget.effect = () => () => {};
+      ctxTarget.uiEvents = Object.freeze({ emit() {} });
+      const ctxProxy = new Proxy(ctxTarget, {
+        get(target, key) {
+          if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(target, key)) return target[key];
+          if (typeof key === 'string') return getService(key);
+          return undefined;
+        },
+        set() { return false; },
+      });
+      await loadedPlugin.apply(ctxProxy, msg.config || {});
+      const providedNames = [...provided.keys()];
+      const primary = provided.get(msg.primaryServiceName);
+      const primaryServiceMethods = [];
+      if (primary && (typeof primary === 'object' || typeof primary === 'function')) {
+        const seenKeys = new Set();
+        for (let owner = primary; owner && owner !== Object.prototype; owner = Object.getPrototypeOf(owner)) {
+          for (const key of Object.getOwnPropertyNames(owner)) {
+            if (seenKeys.has(key) || key === 'constructor') continue;
+            seenKeys.add(key);
+            const desc = Object.getOwnPropertyDescriptor(owner, key);
+            if (desc && 'value' in desc && typeof desc.value === 'function') primaryServiceMethods.push(key);
+          }
+        }
+      }
+      return JSON.stringify({ providedNames, primaryServiceMethods });
+    },
+  };
+})()\`;
+
+let harness;
+try {
+  harness = new vm.Script(HARNESS_SRC, { filename: 'workshop-harness.cjs' }).runInContext(sandbox, { timeout: workerData.timeoutMs });
+  const wrapped = '(function(exports, require, module, console, setTimeout, clearTimeout, setInterval, clearInterval) {\\n' + workerData.code + '\\n})';
+  const factory = new vm.Script(wrapped, { filename: 'workshop-candidate.cjs' }).runInContext(sandbox, { timeout: workerData.timeoutMs });
+  factory(harness.exports, harness.require, harness.module, harness.console, harness.setTimeout, harness.clearTimeout, harness.setInterval, harness.clearInterval);
+  const exported = harness.module.exports;
+  const plugin = exported && typeof exported === 'object' && 'default' in exported ? exported.default : exported;
+  if (typeof plugin !== 'object' || plugin === null) {
+    throw new Error('plugin must be an object created by definePlugin()');
+  }
+  if (typeof plugin.apply !== 'function') {
+    throw new Error('plugin.apply must be a function');
+  }
+  if (typeof plugin.meta !== 'object' || plugin.meta === null || typeof plugin.meta.id !== 'string' || !plugin.meta.id) {
+    throw new Error('plugin.meta.id must be a non-empty string');
+  }
+  harness.setPlugin(plugin);
+  const rawInject = plugin.inject;
+  const inject = Array.isArray(rawInject)
+    ? rawInject.map(String)
+    : rawInject && typeof rawInject === 'object'
+      ? Object.keys(rawInject)
+      : [];
+  const meta = toPlainJson({
+    id: plugin.meta.id,
+    version: plugin.meta.version,
+    ui: plugin.meta.ui,
+    platforms: plugin.meta.platforms,
+    provides: plugin.meta.provides,
+    commands: plugin.meta.commands,
+    remote: plugin.meta.remote,
+  });
+  parentPort.postMessage({
+    phase: 'inspected',
+    name: typeof plugin.name === 'string' ? plugin.name : undefined,
+    meta,
+    inject,
+  });
+} catch (error) {
+  parentPort.postMessage({ phase: 'error', message: errorMessage(error) });
+  process.exit(0);
+}
+
+parentPort.on('message', async (msg) => {
+  if (!msg || msg.phase !== 'run-apply') return;
+  try {
+    const rawResult = await Promise.race([
+      harness.runApply(JSON.stringify(msg)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('WORKSHOP_SELF_CHECK_TIMEOUT: plugin apply timed out during validation')), workerData.timeoutMs)),
+    ]);
+    const parsed = JSON.parse(rawResult);
+    parentPort.postMessage({ phase: 'done', providedNames: parsed.providedNames, primaryServiceMethods: parsed.primaryServiceMethods });
+  } catch (error) {
+    parentPort.postMessage({ phase: 'error', message: errorMessage(error) });
+  } finally {
+    process.exit(0);
+  }
+});
+`;
+
+interface IsolatedHostSelfCheckResult {
+  names: string[];
+  unavailableMissing?: string[];
+}
+
+async function verifyHostBundleInIsolatedWorker(
+  hostBundle: string,
+  manifest: PluginManifest,
+  app: AppInfo,
+  context?: (names: readonly string[]) => Promise<WorkshopSelfCheckContext>,
+): Promise<IsolatedHostSelfCheckResult> {
+  const { transform } = await compilerEngine();
+  const transformed = await transform(hostBundle, {
+    format: 'cjs',
+    loader: 'js',
+    target: 'node24',
+  });
+  const worker = new Worker(SELF_CHECK_WORKER_SCRIPT, {
+    eval: true,
+    env: {},
+    workerData: { code: transformed.code, timeoutMs: SELF_CHECK_TIMEOUT_MS },
+    resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16, codeRangeSizeMb: 16 },
+  });
+
+  const nextMessage = (): Promise<WorkerMessage> => new Promise<WorkerMessage>((resolveMsg, rejectMsg) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('error', onError);
+      worker.off('exit', onExit);
+    };
+    const onMessage = (msg: WorkerMessage) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveMsg(msg);
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectMsg(err);
+    };
+    const onExit = (code: number) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectMsg(new Error(`WORKSHOP_SELF_CHECK_FAILED: isolated validation worker exited unexpectedly (code ${code})`));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void worker.terminate();
+      rejectMsg(new Error('WORKSHOP_SELF_CHECK_TIMEOUT: plugin validation timed out'));
+    }, SELF_CHECK_TIMEOUT_MS + 1_000);
+    worker.on('message', onMessage);
+    worker.on('error', onError);
+    worker.on('exit', onExit);
+  });
+
+  try {
+    const inspected = await nextMessage();
+    if (inspected.phase === 'error') throw new Error(inspected.message);
+    if (inspected.phase !== 'inspected') throw new Error('WORKSHOP_SELF_CHECK_FAILED: unexpected validation worker phase');
+
+    const names = [...inspected.inject];
+    const environment = context ? await context(names) : { trust: 'restricted' as const, safeMode: false, services: {} };
+    if (environment.safeMode) throw new Error('SAFE_MODE_ACTIVE: workshop lifecycle is disabled');
+
+    const effectiveManifest = { ...manifest, trust: environment.trust };
+    const metadataPlugin: HostPlugin = {
+      name: inspected.name ?? manifest.id,
+      meta: inspected.meta,
+      inject: names,
+      apply() {},
+    };
+    const problem = checkPluginModule(effectiveManifest, metadataPlugin);
+    if (problem) throw problem;
+
+    const missing = names.filter(name => environment.services[name] === undefined);
+    if (missing.length) {
+      return { names, unavailableMissing: missing };
+    }
+
+    const defaultConfig: Record<string, unknown> = {};
+    for (const setting of manifest.settings ?? []) {
+      if ('default' in setting && setting.default !== undefined) defaultConfig[setting.key] = setting.default;
+    }
+
+    const donePromise = nextMessage();
+    worker.postMessage({
+      phase: 'run-apply',
+      serviceSnapshots: snapshotSelfCheckServices(environment.services),
+      registrations: SELF_CHECK_REGISTRATIONS,
+      app: { version: app.version, platform: app.platform, debug: app.debug },
+      config: defaultConfig,
+      primaryServiceName: pluginServiceName(manifest.id),
+    });
+    const done = await donePromise;
+    if (done.phase === 'error') throw new Error(done.message);
+    if (done.phase !== 'done') throw new Error('WORKSHOP_SELF_CHECK_FAILED: unexpected validation completion phase');
+
+    const declaredProvides = [...(inspected.meta.provides ?? [])];
+    const missingProvides = declaredProvides.filter(name => !done.providedNames.includes(name));
+    if (missingProvides.length) {
+      throw new Error(`plugin "${manifest.id}" declares meta.provides ${missingProvides.map(n => `"${n}"`).join(', ')} but did not provide ${missingProvides.length > 1 ? 'them' : 'it'}`);
+    }
+    const undeclaredProvides = done.providedNames.filter(name => !declaredProvides.includes(name));
+    if (undeclaredProvides.length) {
+      throw new Error(`plugin "${manifest.id}" provides ${undeclaredProvides.map(n => `"${n}"`).join(', ')} without declaring ${undeclaredProvides.length > 1 ? 'them' : 'it'} in meta.provides`);
+    }
+
+    const declaredTools = manifest.agentTools ?? [];
+    if (declaredTools.length) {
+      const offered = new Set(done.primaryServiceMethods);
+      const missingTools = declaredTools.filter(tool => !offered.has(tool.name)).map(tool => tool.name);
+      if (missingTools.length) {
+        throw new Error(`WORKSHOP_INVALID: agentTools ${missingTools.map(name => `"${name}"`).join(', ')} need a method of the same name on the primary service "${pluginServiceName(manifest.id)}" (listed in meta.provides)`);
+      }
+    }
+
+    return { names };
+  } finally {
+    await worker.terminate().catch(() => undefined);
+  }
+}
+
+/** Pre-confirmation lifecycle validation: never runs untrusted candidate code in the main Host Node process. */
 export async function checkWorkshopLifecycle(result: WorkshopBuild, app: AppInfo,
   context?: (names: readonly string[]) => Promise<WorkshopSelfCheckContext>): Promise<WorkshopCheck> {
   const { check, manifest, directory } = result;
   check.ok = false;
   if (check.compile !== 'passed' || !manifest || (!manifest.host && !manifest.ui && !manifest.declarative)) return check;
-  // Check authoritative safe mode before require(), including module top-level effects.
+  // Check authoritative safe mode before starting any validation worker.
   const initial = await context?.([]);
   if (initial?.safeMode) throw new Error('SAFE_MODE_ACTIVE: workshop lifecycle is disabled');
-  const runtime = new HostRuntime({ app, contracts: new ContractSet([]) });
-  runtime.setDeclarativeLoader(mountDeclarativeAssets);
   try {
     const pkg = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'));
     const screened = checkManifest(pkg, { appVersion: app.version, context: 'community-install', platform: 'desktop', expectedId: manifest.id });
@@ -498,52 +850,40 @@ export async function checkWorkshopLifecycle(result: WorkshopBuild, app: AppInfo
       || JSON.stringify(screened.manifest.agentTools ?? []) !== JSON.stringify(manifest.agentTools ?? [])) {
       throw new Error('WORKSHOP_INVALID: candidate subject changed after confirmation');
     }
-    const plugin: HostPlugin = manifest.host
-      // Node 24 require(ESM) loads the actual built file, not Vite's development module graph.
-      ? createRequire(import.meta.url)(managedRelative(directory, manifest.host)).default as HostPlugin
-      : {
-          name: manifest.id,
-          meta: {
-            id: manifest.id,
-            version: manifest.version,
-            platforms: [...manifest.platforms],
-          },
-          apply() {},
-        };
-    const names = [...(plugin.inject ?? [])];
-    const environment = context ? await context(names) : { trust: 'restricted' as const, safeMode: false, services: {} };
-    if (environment.safeMode) throw new Error('SAFE_MODE_ACTIVE: workshop lifecycle is disabled');
-    const effectiveManifest = { ...manifest, trust: environment.trust };
-    const problem = checkPluginModule(effectiveManifest, plugin);
-    if (problem) throw problem;
-    const missing = names.filter(name => environment.services[name] === undefined);
-    if (missing.length) {
-      check.lifecycle = 'not-run';
-      check.errors.push(`WORKSHOP_SELF_CHECK_UNAVAILABLE: application services unavailable: ${missing.join(', ')}`);
-      return check;
-    }
-    const services = selfCheckServices(environment.services);
-    for (const name of names) runtime.ctx.provide(name, services[name]);
-    await runtime.installEntry({ plugin, packageRoot: directory, manifest: effectiveManifest });
-    // Every declared agent tool needs its handler on the primary service; the handlers themselves are not called.
-    const declaredTools = manifest.agentTools ?? [];
-    if (declaredTools.length) {
-      const offered = new Set((runtime.ctx.get('pluginAgentTools')?.list() ?? []).map(tool => tool.name));
-      const missingTools = declaredTools.filter(tool => !offered.has(tool.name)).map(tool => tool.name);
-      if (missingTools.length) {
-        throw new Error(`WORKSHOP_INVALID: agentTools ${missingTools.map(name => `"${name}"`).join(', ')} need a method of the same name on the primary service "${pluginServiceName(manifest.id)}" (listed in meta.provides)`);
-      }
-    }
-    await runtime.unload(manifest.id);
+
     let uiBundle: string | undefined;
     if (manifest.ui) { try { uiBundle = await readFile(managedRelative(directory, manifest.ui), 'utf8'); } catch { uiBundle = undefined; } }
-    // The card's lines: the manifest and inject list, plus what the built code itself uses (information only).
     const hostBundle = manifest.host ? await readFile(managedRelative(directory, manifest.host), 'utf8') : undefined;
     for (const bundle of [hostBundle, uiBundle]) {
       if (!bundle) continue;
       const apiProblems = forbiddenCommunityApiProblems(bundle);
       if (apiProblems.length) throw new Error(apiProblems.join('\n'));
     }
+
+    let names: string[] = [];
+    if (hostBundle !== undefined) {
+      const sealedProblems = sealedGlobalProblems(hostBundle);
+      if (sealedProblems.length) throw new Error(sealedProblems.join('\n'));
+      const isolated = await verifyHostBundleInIsolatedWorker(hostBundle, manifest, app, context);
+      if (isolated.unavailableMissing?.length) {
+        check.lifecycle = 'not-run';
+        check.errors.push(`WORKSHOP_SELF_CHECK_UNAVAILABLE: application services unavailable: ${isolated.unavailableMissing.join(', ')}`);
+        return check;
+      }
+      names = isolated.names;
+    } else {
+      const environment = context ? await context([]) : { trust: 'restricted' as const, safeMode: false, services: {} };
+      if (environment.safeMode) throw new Error('SAFE_MODE_ACTIVE: workshop lifecycle is disabled');
+    }
+
+    if (manifest.declarative) {
+      const disposeDeclarative = await mountDeclarativeAssets(manifest, directory, {
+        registry: new DeclarativeAssetRegistry(),
+      });
+      disposeDeclarative();
+    }
+
+    // The card's lines: the manifest and inject list, plus what the built code itself uses (information only).
     result.declared = declaredCapabilities(manifest, names, detectUse({ host: hostBundle, ui: uiBundle }, names));
     result.places = detectPlaces(manifest, uiBundle);
     check.lifecycle = 'passed';
@@ -551,6 +891,6 @@ export async function checkWorkshopLifecycle(result: WorkshopBuild, app: AppInfo
   } catch (error) {
     check.lifecycle = 'failed';
     check.errors.push(error instanceof Error ? error.message : String(error));
-  } finally { await runtime.dispose(); }
+  }
   return check;
 }

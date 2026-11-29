@@ -139,12 +139,14 @@ await test('manual activation stays unverified until behavior evidence and a blo
 
 await test('an activation-only failure restores the verified version and repairs in the same delegated task', async () => {
   const f = await fixture(); const { ops } = f;
+  const activationGate = { fail: false };
+  f.runtime.ctx.provide('activationGate' as never, activationGate);
   let repaired = false;
   ops.bindAdmin({ ...f.installer, async activateManaged(id, revision) {
     // Inject only while the real installed package activates; compile/lifecycle checks see the normal environment.
-    (globalThis as Record<string, unknown>).__workshopActivationOnlyFailure = true;
+    activationGate.fail = true;
     try { return await f.installer.activateManaged(id, revision); }
-    finally { (globalThis as Record<string, unknown>).__workshopActivationOnlyFailure = undefined; }
+    finally { activationGate.fail = false; }
   } });
   ops.bindGeneration({ generate: async (card, source) => {
     await f.generate(card, source);
@@ -153,10 +155,12 @@ await test('an activation-only failure restores the verified version and repairs
       assert.equal((await f.installer.inventory()).plugins.find(item => item.id === card.pluginId)?.version, '1.0.0');
       repaired = true;
       const code = await readFile(join(source, 'index.ts'), 'utf8');
-      await writeFile(join(source, 'index.ts'), code.replace("if (globalThis.__workshopActivationOnlyFailure) throw new Error('actual-activation-failed'); ", ''));
+      await writeFile(join(source, 'index.ts'), code.replace("if (ctx.activationGate?.fail) throw new Error('actual-activation-failed'); ", ''));
     } else if (card.previousVersion) {
       const code = await readFile(join(source, 'index.ts'), 'utf8');
-      await writeFile(join(source, 'index.ts'), code.replace('ctx.provide(', "if (globalThis.__workshopActivationOnlyFailure) throw new Error('actual-activation-failed'); ctx.provide("));
+      await writeFile(join(source, 'index.ts'), code
+        .replace('  name:', "  inject: ['activationGate'],\n  name:")
+        .replace('ctx.provide(', "if (ctx.activationGate?.fail) throw new Error('actual-activation-failed'); ctx.provide("));
     }
   }, verify: f.verify });
   try {
@@ -165,7 +169,7 @@ await test('an activation-only failure restores the verified version and repairs
     card = await settled(ops, card.id, 'complete');
     assert.equal(repaired, true); assert.equal(card.usableVersion, '1.0.2');
     assert.equal((await f.packages.verify(card.pluginId)).version, '1.0.2');
-  } finally { (globalThis as Record<string, unknown>).__workshopActivationOnlyFailure = undefined; ops.dispose(); await f.runtime.dispose(); }
+  } finally { activationGate.fail = false; ops.dispose(); await f.runtime.dispose(); }
 });
 
 await test('resumes pending verification, then resumes a durable rollback before the repair task was started', async () => {

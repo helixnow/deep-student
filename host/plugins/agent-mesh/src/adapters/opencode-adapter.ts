@@ -57,10 +57,14 @@ interface ActiveOpenCodeTurn {
   interrupted: boolean;
 }
 
-function buildOpenCodeInlineConfig(mcp: McpInjectionSpec | undefined): Record<string, string> {
-  if (!mcp) return {};
-  const inlineConfig = {
-    mcp: {
+function buildOpenCodeInlineConfig(
+  mcp: McpInjectionSpec | undefined,
+  readOnly = false,
+): Record<string, string> {
+  if (!mcp && !readOnly) return {};
+  const inlineConfig: Record<string, unknown> = {};
+  if (mcp) {
+    inlineConfig.mcp = {
       dstu_mesh: {
         type: 'remote',
         url: mcp.httpUrl,
@@ -69,8 +73,15 @@ function buildOpenCodeInlineConfig(mcp: McpInjectionSpec | undefined): Record<st
           Authorization: `Bearer ${mcp.bearerToken}`,
         },
       },
-    },
-  };
+    };
+  }
+  if (readOnly) {
+    inlineConfig.permission = {
+      edit: 'deny',
+      write: 'deny',
+      bash: 'deny',
+    };
+  }
   return {
     OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
   };
@@ -277,12 +288,16 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
       if (input.model) {
         args.push('--model', input.model);
       }
+      if (input.readOnly) {
+        args.push('--agent', 'plan');
+      }
       args.push(...this.extraArgs, input.prompt);
 
       const env = buildInjectedSubprocessEnv({
         baseEnv: process.env,
         extraEnv: {
-          ...buildOpenCodeInlineConfig(input.mcp),
+          ...buildOpenCodeInlineConfig(input.mcp, Boolean(input.readOnly)),
+          ...(input.readOnly ? { DSTU_MESH_READ_ONLY: '1' } : {}),
           ...input.env,
         },
         mcp: input.mcp,
@@ -366,6 +381,15 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             directory: input.cwd,
+            ...(input.readOnly
+              ? {
+                  permission: {
+                    edit: 'deny',
+                    write: 'deny',
+                    bash: 'deny',
+                  },
+                }
+              : {}),
             ...(input.mcp
               ? {
                   mcp: {
@@ -403,6 +427,7 @@ export class OpenCodeAdapter implements ExternalCodingAdapter {
           body: JSON.stringify({
             parts: [{ type: 'text', text: input.prompt }],
             ...(input.model ? { model: input.model } : {}),
+            ...(input.readOnly ? { agent: 'plan' } : {}),
           }),
           signal: turn.sseAbort?.signal,
         },
