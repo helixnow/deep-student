@@ -764,7 +764,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           <span
             ref={runtimeModelTriggerRef}
             className={cn(
-              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
+              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center overflow-hidden rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
               // coarse 下外壳随内部触发器抬到 44 高，避免子元素纵向溢出行盒
               coarseSolidTouchHeightClass,
               'text-[color:var(--text-primary)]'
@@ -777,7 +777,11 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             }
           >
             {hasThinkingRuntimeMenu ? (
-              <AppMenu open={isModelMenuOpen} onOpenChange={handleThinkingRuntimeMenuOpenChange}>
+              <AppMenu
+                open={isModelMenuOpen}
+                onOpenChange={handleThinkingRuntimeMenuOpenChange}
+                className="min-w-0 max-w-full"
+              >
                 <AppMenuTrigger asChild>
                   <button
                     type="button"

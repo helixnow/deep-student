@@ -11,7 +11,7 @@ import type { Crepe } from '@milkdown/crepe';
 import { parserCtx, serializerCtx } from '@milkdown/kit/core';
 import { replaceAll } from '@milkdown/kit/utils';
 import { Slice } from '@milkdown/prose/model';
-import { TextSelection } from '@milkdown/prose/state';
+import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import i18next from 'i18next';
 import { readCssTimeMs } from '@/shared/utils/cssTime';
 import { debugLog } from '../../debug-panel/debugMasterSwitch';
@@ -80,11 +80,73 @@ export interface CrepeApiBuilderDeps {
   clearDebugGlobals: (crepe: unknown, view: unknown) => void;
 }
 
+export type CrepeMarkdownReadResult =
+  | { ok: true; markdown: string; error?: undefined }
+  | { ok: false; markdown?: undefined; error: unknown };
+
+export type CrepeEditorApiWithSafeRead = CrepeEditorApi & {
+  /** 非吞错 Markdown 读取：序列化失败或视图已销毁时返回 `{ ok: false, error }`，绝不静默返回空串。 */
+  getMarkdownSafe?: () => CrepeMarkdownReadResult;
+};
+
+/**
+ * 统一安全读取 Markdown：优先调用 `api.getMarkdownSafe()`，兼容未实现该方法的测试替身或外部包装。
+ */
+export function readCrepeMarkdownSafe(
+  api: CrepeEditorApi | null | undefined,
+): CrepeMarkdownReadResult {
+  if (!api) {
+    return { ok: false, error: new Error('Editor API is not available.') };
+  }
+  const safeReader = (api as CrepeEditorApiWithSafeRead).getMarkdownSafe;
+  if (typeof safeReader === 'function') {
+    return safeReader();
+  }
+  try {
+    const crepe = api.getCrepe?.();
+    if (crepe && typeof crepe.getMarkdown === 'function') {
+      const markdown = crepe.getMarkdown();
+      if (typeof markdown === 'string') {
+        return { ok: true, markdown };
+      }
+    }
+    const markdown = api.getMarkdown();
+    return { ok: true, markdown };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+/**
+ * 在切换只读或整篇替换前，收起任何活跃的 NodeSelection（如行内公式 `math_inline` 选中态），
+ * 令 `LatexInlineTooltip` 等浮层立即卸载其内部编辑器，避免过期闭包或 rAF 派发越界 `textFrom`。
+ */
+export function collapseNodeSelectionIfNeeded(
+  crepe: Crepe | null,
+  viewRef: EditorViewRef,
+): void {
+  const view = resolveCrepeEditorView(crepe, viewRef);
+  if (!view || view.isDestroyed) return;
+  const { selection, doc } = view.state;
+  if (!(selection instanceof NodeSelection)) return;
+  try {
+    const clampedPos = Math.max(0, Math.min(selection.from, doc.content.size));
+    const collapsed = TextSelection.near(doc.resolve(clampedPos));
+    view.dispatch(
+      view.state.tr
+        .setSelection(collapsed)
+        .setMeta('addToHistory', false),
+    );
+  } catch {
+    // 忽略视图销毁过渡期的选区收起异常
+  }
+}
+
 /**
  * 创建 CrepeEditorApi 实例。
  * 注意：不要在构造期捕获 crepeRef.current / viewRef.current，而是在每个方法调用时动态读取。
  */
-export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi {
+export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiWithSafeRead {
   const {
     crepeRef,
     viewRef,
@@ -118,6 +180,27 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
 
   const run = (id: CrepeCommandId, request?: CrepeCommandRequest) => {
     void execute(id, request).catch((error) => showGlobalNotification('error', String(error)));
+  };
+
+  const readMarkdownSafe = (): CrepeMarkdownReadResult => {
+    const crepe = crepeRef.current;
+    if (!crepe) {
+      return { ok: false, error: new Error('Editor is not ready.') };
+    }
+    if (viewRef.current?.isDestroyed) {
+      return { ok: false, error: new Error('Editor view is destroyed.') };
+    }
+    try {
+      const raw = crepe.getMarkdown();
+      const markdown = typeof raw === 'string' ? raw : '';
+      return {
+        ok: true,
+        markdown: imePlaceholderLiveRef.current ? stripImePlaceholder(markdown) : markdown,
+      };
+    } catch (error) {
+      debugLog.error('[CrepeEditor] getMarkdown failed:', error);
+      return { ok: false, error };
+    }
   };
 
   return {
@@ -200,16 +283,11 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
       return Boolean(view && !view.isDestroyed && focusBlockId(view, id));
     },
 
+    getMarkdownSafe: readMarkdownSafe,
+
     getMarkdown: () => {
-      const crepe = crepeRef.current;
-      if (!crepe) return '';
-      try {
-        const markdown = crepe.getMarkdown() || '';
-        return imePlaceholderLiveRef.current ? stripImePlaceholder(markdown) : markdown;
-      } catch (e) {
-        debugLog.error('[CrepeEditor] getMarkdown failed:', e);
-        return '';
-      }
+      const result = readMarkdownSafe();
+      return result.ok ? result.markdown : '';
     },
 
     normalizeMarkdown: (markdown: string) => {
@@ -221,16 +299,18 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
     setMarkdown: (markdown: string) => {
       const crepe = crepeRef.current;
       if (!crepe) return false;
+      if (viewRef.current?.isDestroyed) return false;
       try {
         closeBlockMenu();
         uploadsRef.current?.cancelAll();
+        collapseNodeSelectionIfNeeded(crepe, viewRef);
         const normalizedInput = normalizeSingleLineDisplayMath(markdown);
         // 最小差异替换：只重建真正变化的区间（结果与 replaceAll 同一文档），
         // 未变化的段落/图片/代码块 NodeView 保留，选区与滚动按映射保持，不再整篇闪烁
         let applied = false;
         try {
           withCrepeEditorView(crepe, viewRef, (view, ctx) => {
-            if (!ctx) return;
+            if (!ctx || view.isDestroyed) return;
             const next = ctx.get(parserCtx)(normalizedInput);
             if (!next) return;
             const tr = minimalReplace(view.state, next);
@@ -241,7 +321,10 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
           debugLog.warn('[CrepeEditor] minimal setMarkdown failed, falling back to replaceAll:', diffError);
         }
         // Milkdown 版本类型差异，运行时兼容
-        if (!applied) (crepe.editor as any).action(replaceAll(normalizedInput));
+        if (!applied) {
+          if (viewRef.current?.isDestroyed) return false;
+          (crepe.editor as any).action(replaceAll(normalizedInput));
+        }
         identityOriginalRef.current = markdown;
         // 文档已整体对齐到传入内容，残留的 IME 占位随之消失
         imePlaceholderLiveRef.current = false;
@@ -334,8 +417,13 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
     isReadonly: () => crepeRef.current?.readonly ?? false,
 
     setReadonly: (value: boolean) => {
-      if (value) closeBlockMenu();
-      if (value) uploadsRef.current?.cancelAll();
+      if (viewRef.current?.isDestroyed) return;
+      if (value) {
+        closeBlockMenu();
+        uploadsRef.current?.cancelAll();
+        collapseNodeSelectionIfNeeded(crepeRef.current, viewRef);
+      }
+      if (viewRef.current?.isDestroyed) return;
       crepeRef.current?.setReadonly(value);
     },
 
@@ -473,6 +561,7 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApi 
 
           // 额外兜底：若编辑器未自动滚动，则手动滚动 DOM
           requestAnimationFrame(() => {
+            if (view.isDestroyed) return;
             let headingElement: Element | null = null;
 
             // 方式1: 使用 ProseMirror nodeDOM 获取精确节点

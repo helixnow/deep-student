@@ -192,6 +192,31 @@ function normalizePersistedWorkspaceState(state: PersistedWorkspaceState): Persi
   };
 }
 
+export function shouldReloadWorkspacePaneTab(params: {
+  tab: WorkspaceTab | null;
+  hasResource: boolean;
+  saveState: SaveState;
+  syncHydrationPending: boolean;
+  hadLoadedBefore: boolean;
+  previousUpdatedAt: number | undefined;
+  nextUpdatedAt: number;
+}): boolean {
+  const {
+    tab,
+    hasResource,
+    saveState,
+    syncHydrationPending,
+    hadLoadedBefore,
+    previousUpdatedAt,
+    nextUpdatedAt,
+  } = params;
+  if (!tab || !hasResource) return false;
+  if (saveState !== 'saved') return false;
+  if (syncHydrationPending) return true;
+  if (!hadLoadedBefore) return false;
+  return previousUpdatedAt !== undefined && nextUpdatedAt > previousUpdatedAt;
+}
+
 export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   windowId,
   instanceKey,
@@ -480,15 +505,15 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       const syncHydrationPending = syncHydrationPendingRef.current;
       syncHydrationPendingRef.current = false;
       const previousUpdatedAt = resourceUpdatedAtRef.current;
-      const shouldReloadPaneTab = (tab: WorkspaceTab | null): boolean => {
-        if (!tab || !byId.has(tab.id)) return false;
-        if (getTabSaveState(tab, windowId) !== 'saved') return false;
-        if (syncHydrationPending) return true;
-        if (!hadLoadedBefore) return false;
-        const prevTs = previousUpdatedAt.get(tab.id);
-        const nextTs = byId.get(tab.id)?.updatedAt ?? 0;
-        return prevTs === undefined || nextTs > prevTs;
-      };
+      const shouldReloadPaneTab = (tab: WorkspaceTab | null): boolean => shouldReloadWorkspacePaneTab({
+        tab,
+        hasResource: Boolean(tab && byId.has(tab.id)),
+        saveState: tab ? getTabSaveState(tab, windowId) : 'saved',
+        syncHydrationPending,
+        hadLoadedBefore,
+        previousUpdatedAt: tab ? previousUpdatedAt.get(tab.id) : undefined,
+        nextUpdatedAt: tab ? (byId.get(tab.id)?.updatedAt ?? 0) : 0,
+      });
       const reloadMain = shouldReloadPaneTab(mainActiveTabRef.current);
       const reloadRight = shouldReloadPaneTab(splitTabRef.current);
 
@@ -614,10 +639,14 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     const ref = normalizeWorkspaceResourceRef(rawRef);
     if (!ref) return Promise.resolve();
     setHasInteractiveTabOpen(true);
+    const knownNode = resourcesRef.current.find((item) => item.id === ref.id);
+    if (knownNode && !resourceUpdatedAtRef.current.has(ref.id)) {
+      resourceUpdatedAtRef.current.set(ref.id, knownNode.updatedAt ?? 0);
+    }
     const key = `${ref.type}:${ref.id}`;
     setTabs((current) => {
       if (current.some((tab) => tab.type === ref.type && tab.id === ref.id)) return current;
-      const node = resourcesRef.current.find((item) => item.id === ref.id);
+      const node = knownNode ?? resourcesRef.current.find((item) => item.id === ref.id);
       return [...current, {
         ...ref,
         key,
@@ -985,6 +1014,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setStatus(result.error.toUserMessage());
       return;
     }
+    resourceUpdatedAtRef.current.set(result.value.id, result.value.updatedAt ?? Date.now());
     await loadResources({ blocking: false });
     await openResource({ type, id: result.value.id }, result.value.name);
   }, [contextualFolderId, loadResources, openResource, t]);
@@ -1003,6 +1033,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setStatus(result.error.toUserMessage());
       throw new Error(result.error.toUserMessage());
     }
+    resourceUpdatedAtRef.current.set(result.value.id, result.value.updatedAt ?? Date.now());
     await loadResources({ blocking: false });
     await openResource({ type: 'note', id: result.value.id }, trimmed);
   }, [contextualFolderId, loadResources, openResource, t]);
@@ -2119,6 +2150,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
             folderId={learningCreateFolderId !== undefined ? learningCreateFolderId : contextualFolderId}
             onClose={() => { setLearningCreateOpen(false); setLearningCreateFolderId(undefined); }}
             onCreated={async (node) => {
+              resourceUpdatedAtRef.current.set(node.id, node.updatedAt ?? Date.now());
               await loadResources({ blocking: false });
               await openResource({ type: 'note', id: node.id }, node.name);
             }}

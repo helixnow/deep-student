@@ -42,6 +42,7 @@ const DANGLING_SUFFIX_RE = /(?:[：:，,、([（【+\-×÷=→⇒]|于是|因此
 function isResumableAssistantMessage(message: ChatMessage, variantId: string | null, blocks: readonly StoredBlock[]): boolean {
   if (message.role !== 'assistant' || blocks.length === 0) return false;
   if (message._meta?.stoppedByUser === true) return true;
+  if (typeof message._meta?.terminalError === 'string' && message._meta.terminalError.trim() !== '') return true;
 
   const targetVariantId = variantId ?? message.activeVariantId ?? null;
   if (targetVariantId !== null) {

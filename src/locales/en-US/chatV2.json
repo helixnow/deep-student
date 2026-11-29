@@ -297,6 +297,7 @@
     "truncation": {
       "banner": "This response may have been cut off before finishing",
       "stoppedBanner": "Generation stopped — you can continue from here",
+      "interruptedBanner": "Connection interrupted before the reply finished — you can continue from here",
       "continue": "Continue generating",
       "continuing": "Continuing…"
     },

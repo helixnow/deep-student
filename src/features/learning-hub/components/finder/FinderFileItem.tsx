@@ -471,7 +471,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               size="icon"
               iconOnly
               className={cn(
-                'shrink-0 hover:bg-[var(--interactive-hover)] transition-opacity duration-150',
+                'shrink-0 transition-opacity duration-150',
+                isSelected
+                  ? '!text-primary-foreground hover:!bg-primary-foreground/15 hover:!text-primary-foreground'
+                  : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
                 isTouchPrimary
                   ? '!h-11 !w-11 !p-2.5 opacity-100'
                   : useComfortableList
@@ -481,7 +484,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
               aria-label={t('common:more')}
             >
-              <DotsThree size={isTouchPrimary ? 20 : 16} className={isSelected ? 'text-primary-foreground/80' : 'text-muted-foreground/60'} />
+              <DotsThree size={isTouchPrimary ? 20 : 16} />
             </DsButton>
           </div>
         )}
@@ -499,8 +502,8 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       className={cn(
         "group relative flex flex-col items-center cursor-default select-none",
         isTrashView
-          ? "p-1.5 box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
-          : "p-2 box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[104px] shrink-0",
+          ? "p-[6px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
+          : "p-[8px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] min-h-[104px] h-[116px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -568,7 +571,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       {/* 自定义 SVG 图标或程序化封面：固定盒，防止被网格单元横向拉伸 */}
       <div className={cn(
         'flex shrink-0 items-center justify-center overflow-hidden rounded-lg',
-        isTrashView ? 'mb-1 h-9 w-9' : 'mb-1.5 h-12 w-12',
+        isTrashView ? 'mb-[4px] h-[36px] w-[36px]' : 'mb-[6px] h-[48px] w-[48px]',
         isActive && !isSelected && 'bg-[var(--interactive-selected)]'
       )}>
         {item.metadata?.coverMode === 'procedural' && item.type !== 'folder' ? (
@@ -585,7 +588,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         ) : (
           <CustomIcon
             size={isTrashView ? 36 : 48}
-            className={isTrashView ? 'h-9 w-9 max-w-full shrink-0' : 'h-12 w-12 max-w-full shrink-0'}
+            className={isTrashView ? 'h-[36px] w-[36px] max-w-full shrink-0' : 'h-[48px] w-[48px] max-w-full shrink-0'}
           />
         )}
       </div>

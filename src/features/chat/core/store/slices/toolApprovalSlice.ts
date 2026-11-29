@@ -305,8 +305,18 @@ export function createToolApprovalSlice(
         targetId: string;
         hadStoppedByUser: boolean;
         previousStoppedByUser: boolean | undefined;
-        variantStatuses: Map<string, 'cancelled' | 'interrupted'>;
+        hadTerminalError: boolean;
+        previousTerminalError: string | undefined;
+        variantSnapshots: Map<
+          string,
+          {
+            status: 'cancelled' | 'interrupted' | 'error';
+            hadError: boolean;
+            error: string | undefined;
+          }
+        >;
         abortedBlockIds: string[];
+        erroredBlocks: Map<string, { hadError: boolean; error: string | undefined }>;
       }
 
       const clearStoppedMarkers = (targetId: string, targetVariantId?: string): StoppedMarkersRollback | null => {
@@ -316,20 +326,40 @@ export function createToolApprovalSlice(
 
         const hadStoppedByUser = Boolean(targetMsg._meta && 'stoppedByUser' in targetMsg._meta);
         const previousStoppedByUser = targetMsg._meta?.stoppedByUser;
-        const variantStatuses = new Map<string, 'cancelled' | 'interrupted'>();
+        const hadTerminalError = Boolean(targetMsg._meta && 'terminalError' in targetMsg._meta);
+        const previousTerminalError = targetMsg._meta?.terminalError;
+        const variantSnapshots = new Map<
+          string,
+          {
+            status: 'cancelled' | 'interrupted' | 'error';
+            hadError: boolean;
+            error: string | undefined;
+          }
+        >();
         const abortedBlockIds: string[] = [];
+        const erroredBlocks = new Map<string, { hadError: boolean; error: string | undefined }>();
 
         const nextMessages = new Map(currentState.messageMap);
         const nextMeta = targetMsg._meta ? { ...targetMsg._meta } : undefined;
         if (nextMeta) {
           delete nextMeta.stoppedByUser;
+          delete nextMeta.terminalError;
         }
         const nextVariants = targetMsg.variants?.map((variant) => {
           const matchesTarget =
             !targetVariantId || variant.id === targetVariantId || variant.id === targetMsg.activeVariantId;
-          if (matchesTarget && (variant.status === 'cancelled' || variant.status === 'interrupted')) {
-            variantStatuses.set(variant.id, variant.status);
-            return { ...variant, status: 'success' as const };
+          if (
+            matchesTarget &&
+            (variant.status === 'cancelled' || variant.status === 'interrupted' || variant.status === 'error')
+          ) {
+            variantSnapshots.set(variant.id, {
+              status: variant.status,
+              hadError: 'error' in variant,
+              error: variant.error,
+            });
+            const { error: _variantError, ...restVariant } = variant;
+            void _variantError;
+            return { ...restVariant, status: 'success' as const };
           }
           return variant;
         });
@@ -343,11 +373,38 @@ export function createToolApprovalSlice(
         if (nextBlocks) {
           for (const blockId of targetMsg.blockIds ?? []) {
             const block = nextBlocks.get(blockId);
-            if (block && block.aborted) {
+            if (!block) continue;
+            let updatedBlock = block;
+            let blockChanged = false;
+            if (updatedBlock.aborted) {
               abortedBlockIds.push(blockId);
-              nextBlocks.set(blockId, { ...block, aborted: false });
+              updatedBlock = { ...updatedBlock, aborted: false };
+              blockChanged = true;
+            }
+            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
+              erroredBlocks.set(blockId, {
+                hadError: 'error' in updatedBlock,
+                error: updatedBlock.error,
+              });
+              const { error: _blockError, ...restBlock } = updatedBlock;
+              void _blockError;
+              updatedBlock = { ...restBlock, status: 'success' };
+              blockChanged = true;
+            }
+            if (blockChanged) {
+              nextBlocks.set(blockId, updatedBlock);
             }
           }
+        }
+
+        if (
+          !hadStoppedByUser &&
+          !hadTerminalError &&
+          variantSnapshots.size === 0 &&
+          abortedBlockIds.length === 0 &&
+          erroredBlocks.size === 0
+        ) {
+          return null;
         }
 
         set({
@@ -355,15 +412,15 @@ export function createToolApprovalSlice(
           ...(nextBlocks ? { blocks: nextBlocks } : {}),
         });
 
-        if (!hadStoppedByUser && variantStatuses.size === 0 && abortedBlockIds.length === 0) {
-          return null;
-        }
         return {
           targetId,
           hadStoppedByUser,
           previousStoppedByUser,
-          variantStatuses,
+          hadTerminalError,
+          previousTerminalError,
+          variantSnapshots,
           abortedBlockIds,
+          erroredBlocks,
         };
       };
 
@@ -376,19 +433,28 @@ export function createToolApprovalSlice(
 
         const nextMessages = latestState.messageMap ? new Map(latestState.messageMap) : undefined;
         if (latestMsg && nextMessages) {
-          const nextMeta = rollback.hadStoppedByUser
-            ? { ...(latestMsg._meta ?? {}), stoppedByUser: rollback.previousStoppedByUser }
+          const metaChanged = rollback.hadStoppedByUser || rollback.hadTerminalError;
+          const nextMeta = metaChanged
+            ? {
+                ...(latestMsg._meta ?? {}),
+                ...(rollback.hadStoppedByUser ? { stoppedByUser: rollback.previousStoppedByUser } : {}),
+                ...(rollback.hadTerminalError ? { terminalError: rollback.previousTerminalError } : {}),
+              }
             : latestMsg._meta;
           let variantsChanged = false;
           const nextVariants = latestMsg.variants?.map((variant) => {
-            const prevStatus = rollback.variantStatuses.get(variant.id);
-            if (prevStatus && variant.status === 'success') {
+            const prev = rollback.variantSnapshots.get(variant.id);
+            if (prev && variant.status === 'success') {
               variantsChanged = true;
-              return { ...variant, status: prevStatus };
+              return {
+                ...variant,
+                status: prev.status,
+                ...(prev.hadError ? { error: prev.error } : {}),
+              };
             }
             return variant;
           });
-          if (rollback.hadStoppedByUser || variantsChanged) {
+          if (metaChanged || variantsChanged) {
             nextMessages.set(rollback.targetId, {
               ...latestMsg,
               _meta: nextMeta,
@@ -399,11 +465,28 @@ export function createToolApprovalSlice(
         }
 
         const nextBlocks = latestState.blocks ? new Map(latestState.blocks) : undefined;
-        if (nextBlocks && rollback.abortedBlockIds.length > 0) {
-          for (const blockId of rollback.abortedBlockIds) {
+        if (nextBlocks && (rollback.abortedBlockIds.length > 0 || rollback.erroredBlocks.size > 0)) {
+          const affectedIds = new Set([...rollback.abortedBlockIds, ...rollback.erroredBlocks.keys()]);
+          for (const blockId of affectedIds) {
             const block = nextBlocks.get(blockId);
-            if (block && !block.aborted) {
-              nextBlocks.set(blockId, { ...block, aborted: true });
+            if (!block) continue;
+            let updatedBlock = block;
+            let blockChanged = false;
+            if (rollback.abortedBlockIds.includes(blockId) && !updatedBlock.aborted) {
+              updatedBlock = { ...updatedBlock, aborted: true };
+              blockChanged = true;
+            }
+            const prevError = rollback.erroredBlocks.get(blockId);
+            if (prevError && updatedBlock.status === 'success') {
+              updatedBlock = {
+                ...updatedBlock,
+                status: 'error',
+                ...(prevError.hadError ? { error: prevError.error } : {}),
+              };
+              blockChanged = true;
+            }
+            if (blockChanged) {
+              nextBlocks.set(blockId, updatedBlock);
               blocksChanged = true;
             }
           }

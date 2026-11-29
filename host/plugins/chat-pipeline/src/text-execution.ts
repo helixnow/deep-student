@@ -89,7 +89,9 @@ export class TextTurnExecution {
         ctx.aborted = true;
         this.log.info(`[ChatV2::pipeline] Pipeline cancelled for session=${ctx.sessionId}, attempting to save partial results...`);
       } else {
-        this.log.error(`[ChatV2::pipeline] Pipeline error for session=${ctx.sessionId}: ${message(error)}, attempting to save partial results...`);
+        ctx.failed = true;
+        ctx.terminalError = message(error);
+        this.log.error(`[ChatV2::pipeline] Pipeline error for session=${ctx.sessionId}: ${ctx.terminalError}, attempting to save partial results...`);
       }
       this.collectPartial(ctx);
       const reason = cancelled ? 'cancel' : 'error';
@@ -120,13 +122,7 @@ export class TextTurnExecution {
     if (ctx.finalReasoning === null || ctx.finalReasoning === '') ctx.finalReasoning = adapter.getAccumulatedReasoning();
     ctx.streamingThinkingBlockId ??= adapter.getThinkingBlockId();
     ctx.streamingContentBlockId ??= adapter.getContentBlockId();
-    for (const segment of adapter.getTextSegments()) {
-      if (segment.content === '') continue;
-      const endedAt = segment.endedAt ?? Date.now();
-      ctx.addInterleavedBlock({ id: segment.blockId, messageId: ctx.assistantMessageId, type: segment.blockType,
-        status: 'success', content: segment.content, startedAt: segment.startedAt, endedAt,
-        firstChunkAt: segment.startedAt });
-    }
+    ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
   }
 
   private usage(adapter: ChatV2StreamingAdapter, messages: readonly LegacyChatMessage[], turn: PreparedTextTurn): TokenUsage {

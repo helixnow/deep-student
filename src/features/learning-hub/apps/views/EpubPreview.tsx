@@ -1088,7 +1088,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
           </div>
         </aside>
 
-        <main className="epub-preview-reader">
+        <div className="epub-preview-reader">
           {loading && <div className="epub-preview-loading"><CircleNotch className="animate-spin motion-reduce:animate-none" size={28} /></div>}
           <iframe
             key={frameGeneration}
@@ -1116,7 +1116,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
               <CaretRight size={16} />
             </DsButton>
           </footer>
-        </main>
+        </div>
       </div>
       <PdfSelectionActions
         containerRef={rootRef}

@@ -431,8 +431,8 @@ const TouchRowMoreMenu: React.FC<{
             size="icon"
             iconOnly
             data-testid={`todo-row-more-${item.id}`}
-            title={t('todo:actions.more', { defaultValue: '更多操作' })}
-            aria-label={t('todo:actions.more', { defaultValue: '更多操作' })}
+            title={t('todo:actions.more')}
+            aria-label={t('todo:actions.more')}
             className={cn(
               'flex-shrink-0 opacity-70 transition-opacity duration-100 aria-expanded:opacity-100',
               compact
@@ -447,7 +447,7 @@ const TouchRowMoreMenu: React.FC<{
           align="end"
           className="w-52 rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
-          aria-label={t('todo:actions.more', { defaultValue: '更多操作' })}
+          aria-label={t('todo:actions.more')}
         >
           {isUnder440 && onOpenLinks && linksCount > 0 && (
             <DsButton

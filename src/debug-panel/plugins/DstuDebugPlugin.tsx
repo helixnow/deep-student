@@ -9,6 +9,7 @@ import { Copy, Trash, Funnel, Download, CheckCircle, XCircle, Clock } from '@pho
 import { Button } from '@/components/ui/shad/Button';
 import { cn } from '@/lib/utils';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { serveDebugChannel } from '@/shared/debug/bus';
 import { DSTU_DEBUG_CHANNEL } from '@/shared/debug/channels/dstu';
 
@@ -63,6 +64,39 @@ function addLog(entry: Omit<DstuLogEntry, 'id' | 'timestamp'>) {
 // 控制台拦截器 - 捕获所有 [DSTU] 和 [LearningHub] 日志
 // ============================================================================
 
+function safeJsonStringify(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    const serialized = JSON.stringify(value, (_key, item: unknown) => {
+      if (item instanceof Error) {
+        return { name: item.name, message: getErrorMessage(item), stack: item.stack };
+      }
+      if (typeof item === 'bigint') {
+        return item.toString();
+      }
+      if (item && typeof item === 'object') {
+        if (seen.has(item)) return '[Circular]';
+        seen.add(item);
+      }
+      return item;
+    });
+    return serialized ?? getErrorMessage(value);
+  } catch {
+    return getErrorMessage(value);
+  }
+}
+
+export function formatConsoleErrorArgs(args: unknown[]): string {
+  return args
+    .map((arg) => {
+      if (typeof arg === 'string') return arg;
+      if (arg instanceof Error) return getErrorMessage(arg);
+      if (arg === null || arg === undefined || typeof arg !== 'object') return String(arg);
+      return safeJsonStringify(arg);
+    })
+    .join(' ');
+}
+
 let isConsoleHooked = false;
 const originalConsoleLog = console.log;
 const originalConsoleWarn = console.warn;
@@ -106,7 +140,7 @@ function hookConsole() {
       addLog({
         type: 'error',
         method: 'console.error',
-        error: args.map(a => String(a)).join(' '),
+        error: formatConsoleErrorArgs(args),
       });
     }
   };

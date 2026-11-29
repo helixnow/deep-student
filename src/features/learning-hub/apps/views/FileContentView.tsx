@@ -1004,7 +1004,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
     if (isEpub && base64Content) {
       return (
-        <div className="h-full ui-rise-in">
+        <div className="h-full min-h-0 overflow-hidden ui-rise-in">
           <EpubPreview
             base64Content={base64Content}
             fileName={node.name}

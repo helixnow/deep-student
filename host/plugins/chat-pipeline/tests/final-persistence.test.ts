@@ -260,4 +260,67 @@ describe('persistence.rs:860–1549 final save production orchestration', () => 
       meta: { versioned: true },
     });
   });
+
+  it('P19 persists terminalError and marks final partial text block as error on mid-stream failure', async () => {
+    const { ctx, save } = setup();
+    const { ChatV2StreamingAdapter } = await import('../src/llm-adapter.ts');
+    const adapter = new ChatV2StreamingAdapter(
+      {
+        emitStart: () => {},
+        emitChunk: () => {},
+        emitEnd: () => {},
+        emitError: () => {},
+        emitToolCallPreparingStart: () => {},
+      },
+      ctx.assistantMessageId,
+      { enableThinking: true },
+    );
+    adapter.onReasoningChunk('reasoning before cut');
+    adapter.onContentChunk('partial answer before TCP reset');
+    adapter.flushBuffersSilently();
+
+    ctx.failed = true;
+    ctx.terminalError = 'upstream TCP connection reset';
+    ctx.finalReasoning = adapter.getAccumulatedReasoning();
+    ctx.finalContent = adapter.getAccumulatedContent();
+    ctx.streamingThinkingBlockId = adapter.getThinkingBlockId();
+    ctx.streamingContentBlockId = adapter.getContentBlockId();
+    ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
+
+    await save.saveResults(ctx, { skipAutoMemoryExtraction: true });
+
+    const restoredMsg = host.ctx.chatSession.getMessage(ctx.assistantMessageId)!;
+    const restoredBlocks = host.ctx.chatSession.getMessageBlocks(ctx.assistantMessageId);
+    expect(restoredMsg._meta?.terminalError).toBe('upstream TCP connection reset');
+    expect(restoredBlocks).toMatchObject([
+      { type: 'thinking', status: 'success', content: 'reasoning before cut' },
+      { type: 'content', status: 'error', error: 'upstream TCP connection reset', content: 'partial answer before TCP reset' },
+    ]);
+  });
+
+  it('P19 marks priority-3 fallback partial content/thinking block as error when ctx.failed is true', async () => {
+    const first = setup();
+    first.ctx.failed = true;
+    first.ctx.terminalError = 'socket hang up';
+    first.ctx.finalReasoning = 'partial thought';
+    first.ctx.finalContent = 'partial body';
+    await first.save.saveResults(first.ctx, { skipAutoMemoryExtraction: true });
+
+    expect(host.ctx.chatSession.getMessage(first.ctx.assistantMessageId)!._meta?.terminalError).toBe('socket hang up');
+    expect(host.ctx.chatSession.getMessageBlocks(first.ctx.assistantMessageId)).toMatchObject([
+      { type: 'thinking', status: 'success', content: 'partial thought' },
+      { type: 'content', status: 'error', error: 'socket hang up', content: 'partial body' },
+    ]);
+
+    const second = setup();
+    second.ctx.failed = true;
+    second.ctx.terminalError = 'cut during thinking';
+    second.ctx.finalReasoning = 'unfinished reasoning';
+    await second.save.saveResults(second.ctx, { skipAutoMemoryExtraction: true });
+
+    expect(host.ctx.chatSession.getMessage(second.ctx.assistantMessageId)!._meta?.terminalError).toBe('cut during thinking');
+    expect(host.ctx.chatSession.getMessageBlocks(second.ctx.assistantMessageId)).toMatchObject([
+      { type: 'thinking', status: 'error', error: 'cut during thinking', content: 'unfinished reasoning' },
+    ]);
+  });
 });

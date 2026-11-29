@@ -455,7 +455,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                 onValueChange={(nextMode) => { void handleThemeModeChange(nextMode); }}
                 stretch
                 className="w-full min-w-0 flex-nowrap md:w-auto"
-                itemClassName="min-w-0 gap-1 px-2 text-xs sm:gap-1.5 sm:px-3.5 sm:text-sm whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
+                itemClassName="!flex-auto sm:!flex-none min-w-0 gap-1 px-2 text-xs sm:gap-1.5 sm:px-3.5 sm:text-sm whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
                 options={themeModeOptions.map(({ mode, label, icon: Icon, title }) => ({
                   value: mode,
                   title,
