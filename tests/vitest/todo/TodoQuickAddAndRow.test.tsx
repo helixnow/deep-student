@@ -120,6 +120,7 @@ describe('TodoQuickAdd & TodoItemRow polish', () => {
   });
 
   it('auto-collapses options row on blur when empty, and stays expanded when draft text exists', () => {
+    vi.useFakeTimers();
     render(<TodoQuickAdd />);
     const input = document.querySelector('[data-todo-quick-add]') as HTMLInputElement;
 
@@ -127,14 +128,20 @@ describe('TodoQuickAdd & TodoItemRow polish', () => {
     fireEvent.focus(input);
     expect(screen.getByText('todo:quickAdd.continuousHint')).toBeInTheDocument();
 
-    // Blur while empty collapses options row automatically
+    // Blur while empty collapses options row automatically after deferred pointer-click grace window
     fireEvent.blur(input, { relatedTarget: document.body });
+    act(() => {
+      vi.advanceTimersByTime(160);
+    });
     expect(screen.queryByText('todo:quickAdd.continuousHint')).toBeNull();
 
     // Focus + enter text + blur keeps options row open so in-progress draft isn't lost
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: '未提交草稿' } });
     fireEvent.blur(input, { relatedTarget: document.body });
+    act(() => {
+      vi.advanceTimersByTime(160);
+    });
     expect(screen.getByText('todo:quickAdd.continuousHint')).toBeInTheDocument();
   });
 

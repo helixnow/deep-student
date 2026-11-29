@@ -236,7 +236,7 @@ describe("cloud sync Phase 0 frontend guarantees", () => {
 
   it("passes the user-selected merge strategy instead of hardcoding keep_latest", () => {
     expect(syncSettingsSection).toContain(
-      "useState<MergeStrategy>('keep_latest')",
+      "useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest')",
     );
     expect(syncSettingsSection).toContain(
       "runSyncWithProgress(direction, cloudConfig, syncStrategy)",

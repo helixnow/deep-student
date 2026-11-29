@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
+import { resourceTypeLabelKey } from '@/shared/resource-types/lookup';
 import {
   Archive,
   ArrowSquareOut,
@@ -231,25 +232,12 @@ function getLocalizedResourceTypeLabel(
   t: (key: string, options?: { defaultValue?: string }) => string,
 ): string {
   const normalized = itemType.trim().toLowerCase();
-  switch (normalized) {
-    case 'folder':
-      return t('learningHub:folder.label', { defaultValue: 'Folder' });
-    case 'exam':
-    case 'exam_sheet':
-      return t('learningHub:resourceType.exam', { defaultValue: 'Exam' });
-    case 'note':
-    case 'textbook':
-    case 'mistake':
-    case 'translation':
-    case 'essay':
-    case 'image':
-    case 'file':
-    case 'mindmap':
-    case 'todo':
-      return t(`learningHub:resourceType.${normalized}`, { defaultValue: normalized });
-    default:
-      return t('learningHub:resourceType.file', { defaultValue: 'Document' });
+  if (normalized === 'folder') {
+    return t('learningHub:folder.label', { defaultValue: 'Folder' });
   }
+  const canonicalType = normalized === 'exam_sheet' ? 'exam' : normalized;
+  const labelKey = resourceTypeLabelKey(canonicalType, 'learningHub:resourceType.file');
+  return t(labelKey, { defaultValue: 'Document' });
 }
 
 export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
