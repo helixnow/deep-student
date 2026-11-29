@@ -6,6 +6,7 @@ import { spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
 import os from 'node:os';
 import type { Readable, Writable } from 'node:stream';
 import path from 'node:path';
+import { attachProcessToKillOnCloseJob } from '../../../platform/native/windows/sandbox.ts';
 import type { McpInjectionSpec } from './adapter-types.ts';
 import { augmentPosixUserPath } from './probe.ts';
 
@@ -37,6 +38,13 @@ export type ProcessSignalSender = (pid: number, signal: NodeJS.Signals | number)
 
 export type WindowsTreeKiller = (pid: number, env: NodeJS.ProcessEnv) => Promise<void>;
 
+export interface WindowsJobHandleLike {
+  terminate(exitCode?: number): boolean;
+  close(): void;
+}
+
+export type WindowsJobAttacher = (pid: number) => WindowsJobHandleLike | null;
+
 export interface CascadeKillTimings {
   readonly sigintGraceMs?: number;
   readonly sigtermGraceMs?: number;
@@ -47,6 +55,7 @@ export interface ProcessTreeSupervisorOptions {
   readonly spawnPort?: ProcessSpawnPort;
   readonly sendSignal?: ProcessSignalSender;
   readonly windowsTreeKiller?: WindowsTreeKiller;
+  readonly windowsJobAttacher?: WindowsJobAttacher;
   readonly platform?: NodeJS.Platform;
   readonly timings?: CascadeKillTimings;
   readonly registerExitHook?: boolean;
@@ -241,6 +250,13 @@ async function defaultWindowsTreeKiller(pid: number, env: NodeJS.ProcessEnv): Pr
   });
 }
 
+function defaultWindowsJobAttacher(pid: number): WindowsJobHandleLike | null {
+  if (process.platform !== 'win32' || process.arch !== 'x64') {
+    return null;
+  }
+  return attachProcessToKillOnCloseJob(pid);
+}
+
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, Math.max(0, ms));
@@ -252,6 +268,7 @@ export class ProcessTreeSupervisor {
   private readonly spawnPort: ProcessSpawnPort;
   private readonly sendSignal: ProcessSignalSender;
   private readonly windowsTreeKiller: WindowsTreeKiller;
+  private readonly windowsJobAttacher: WindowsJobAttacher;
   private readonly platform: NodeJS.Platform;
   private readonly timings: Required<CascadeKillTimings>;
   private readonly activeTrees = new Set<ManagedProcessTreeImpl>();
@@ -261,6 +278,7 @@ export class ProcessTreeSupervisor {
     this.spawnPort = options.spawnPort ?? defaultSpawnPort;
     this.sendSignal = options.sendSignal ?? defaultSignalSender;
     this.windowsTreeKiller = options.windowsTreeKiller ?? defaultWindowsTreeKiller;
+    this.windowsJobAttacher = options.windowsJobAttacher ?? defaultWindowsJobAttacher;
     this.platform = options.platform ?? process.platform;
     this.timings = {
       sigintGraceMs: options.timings?.sigintGraceMs ?? DEFAULT_SIGINT_GRACE_MS,
@@ -302,6 +320,7 @@ export class ProcessTreeSupervisor {
       platform: this.platform,
       sendSignal: this.sendSignal,
       windowsTreeKiller: this.windowsTreeKiller,
+      windowsJobAttacher: this.windowsJobAttacher,
       defaultTimings: this.timings,
       onSettled: (tree) => {
         this.activeTrees.delete(tree);
@@ -356,6 +375,7 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
   private readonly sendSignal: ProcessSignalSender;
   private readonly windowsTreeKiller: WindowsTreeKiller;
   private readonly defaultTimings: Required<CascadeKillTimings>;
+  private windowsJob: WindowsJobHandleLike | null = null;
   private running = true;
   private terminatePromise: Promise<void> | null = null;
 
@@ -365,6 +385,7 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
     platform: NodeJS.Platform;
     sendSignal: ProcessSignalSender;
     windowsTreeKiller: WindowsTreeKiller;
+    windowsJobAttacher: WindowsJobAttacher;
     defaultTimings: Required<CascadeKillTimings>;
     onSettled: (self: ManagedProcessTreeImpl) => void;
   }) {
@@ -375,12 +396,21 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
     this.windowsTreeKiller = params.windowsTreeKiller;
     this.defaultTimings = params.defaultTimings;
 
+    if (this.platform === 'win32' && typeof this.child.pid === 'number' && this.child.pid > 0) {
+      try {
+        this.windowsJob = params.windowsJobAttacher(this.child.pid);
+      } catch (err) {
+        this.windowsJob = err instanceof Error ? null : null;
+      }
+    }
+
     this.exited = new Promise<ProcessExitOutcome>((resolve) => {
       let done = false;
       const finish = (outcome: ProcessExitOutcome): void => {
         if (done) return;
         done = true;
         this.running = false;
+        this.closeWindowsJob();
         params.onSettled(this);
         resolve(outcome);
       };
@@ -462,7 +492,10 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
       }
       return;
     }
-    this.tryDirectChildKill('SIGKILL');
+    const terminatedJob = this.terminateWindowsJob();
+    if (!terminatedJob) {
+      this.tryDirectChildKill('SIGKILL');
+    }
   }
 
   terminate(timingsOverride?: CascadeKillTimings): Promise<void> {
@@ -471,6 +504,36 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
     }
     this.terminatePromise = this.runCascadeTermination(timingsOverride);
     return this.terminatePromise;
+  }
+
+  private terminateWindowsJob(): boolean {
+    const job = this.windowsJob;
+    if (!job) return false;
+    this.windowsJob = null;
+    let terminated = false;
+    try {
+      terminated = job.terminate(1);
+    } catch (err) {
+      terminated = err instanceof Error ? false : false;
+    } finally {
+      try {
+        job.close();
+      } catch (closeErr) {
+        if (closeErr instanceof Error) terminated = terminated && true;
+      }
+    }
+    return terminated;
+  }
+
+  private closeWindowsJob(): void {
+    const job = this.windowsJob;
+    if (!job) return;
+    this.windowsJob = null;
+    try {
+      job.close();
+    } catch (err) {
+      if (err instanceof Error) this.windowsJob = null;
+    }
   }
 
   private async runCascadeTermination(timingsOverride?: CascadeKillTimings): Promise<void> {
@@ -482,6 +545,7 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
 
     const pid = this.child.pid;
     if (pid === undefined) {
+      this.closeWindowsJob();
       this.tryDirectChildKill('SIGKILL');
       return;
     }
@@ -490,13 +554,22 @@ class ManagedProcessTreeImpl implements ManagedProcessTree {
       if (this.isRunning()) {
         this.tryDirectChildKill('SIGINT');
         const exitedGracefully = await this.waitForChildExit(sigintGraceMs);
-        if (exitedGracefully) return;
+        if (exitedGracefully) {
+          this.closeWindowsJob();
+          return;
+        }
+      }
+      const terminatedJob = this.terminateWindowsJob();
+      if (terminatedJob) {
+        const exitedAfterJob = await this.waitForChildExit(sigtermGraceMs);
+        if (exitedAfterJob) return;
       }
       await this.windowsTreeKiller(pid, this.env);
       if (this.isRunning()) {
         this.tryDirectChildKill('SIGKILL');
         await this.waitForChildExit(sigtermGraceMs);
       }
+      this.closeWindowsJob();
       return;
     }
 

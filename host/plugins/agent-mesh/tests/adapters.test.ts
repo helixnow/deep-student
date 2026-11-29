@@ -21,6 +21,7 @@ import {
   type ProcessSpawnPort,
   type SpawnedProcessLike,
 } from '../src/process-tree.ts';
+import { attachProcessToKillOnCloseJob } from '../../../platform/native/windows/sandbox.ts';
 import { QuiescenceTracker } from '../src/quiescence.ts';
 
 class SimulatedChildProcess extends EventEmitter implements SpawnedProcessLike {
@@ -287,6 +288,109 @@ describe('ProcessTreeSupervisor & buildInjectedSubprocessEnv', () => {
 
     // Verify grandchild was killed along with the process group (zero orphans!)
     expect(() => process.kill(grandchildPid, 0)).toThrow();
+  });
+
+  it('PR-13-1: attaches Win32 KILL_ON_JOB_CLOSE Job Object for Windows child PIDs, terminates grandchildren cleanly, and falls back to taskkill when unavailable', async () => {
+    if (process.platform !== 'win32' || process.arch !== 'x64') {
+      expect(attachProcessToKillOnCloseJob(12_345)).toBeNull();
+    }
+
+    const attachedPids: number[] = [];
+    const jobEvents: string[] = [];
+    const taskkilledPids: number[] = [];
+    let procRef: SimulatedChildProcess | null = null;
+
+    const supervisor = new ProcessTreeSupervisor({
+      platform: 'win32',
+      registerExitHook: false,
+      timings: { sigintGraceMs: 20, sigtermGraceMs: 20, pollIntervalMs: 5 },
+      spawnPort: () => {
+        procRef = new SimulatedChildProcess({
+          pid: 61_001,
+          onKillSignal: () => {
+            // Ignore SIGINT so Job Object termination runs
+          },
+        });
+        return procRef;
+      },
+      windowsJobAttacher: (pid) => {
+        attachedPids.push(pid);
+        return {
+          terminate(exitCode?: number) {
+            jobEvents.push(`terminate:${exitCode ?? 1}`);
+            procRef?.finishProcess(exitCode ?? 1, null);
+            return true;
+          },
+          close() {
+            jobEvents.push('close');
+          },
+        };
+      },
+      windowsTreeKiller: async (pid) => {
+        taskkilledPids.push(pid);
+      },
+    });
+
+    const tree = supervisor.spawn({
+      command: 'C:\\npm\\codex.cmd',
+      args: ['app-server'],
+      cwd: 'C:\\proj',
+      env: { SystemRoot: 'C:\\Windows', Path: 'C:\\Windows\\System32' },
+    });
+
+    expect(attachedPids).toEqual([61_001]);
+    await tree.terminate();
+    expect(jobEvents).toEqual(['terminate:1', 'close']);
+    expect(taskkilledPids).toEqual([]);
+
+    // Synchronous exit hook uses Job Object termination when attached
+    const syncJobEvents: string[] = [];
+    const syncSupervisor = new ProcessTreeSupervisor({
+      platform: 'win32',
+      registerExitHook: false,
+      spawnPort: () => new SimulatedChildProcess({ pid: 61_002 }),
+      windowsJobAttacher: () => ({
+        terminate(exitCode?: number) {
+          syncJobEvents.push(`terminate:${exitCode ?? 1}`);
+          return true;
+        },
+        close() {
+          syncJobEvents.push('close');
+        },
+      }),
+    });
+    syncSupervisor.spawn({
+      command: 'C:\\npm\\claude.cmd',
+      args: ['-p'],
+      cwd: 'C:\\proj',
+    });
+    syncSupervisor.forceKillAllSync();
+    expect(syncJobEvents).toEqual(['terminate:1', 'close']);
+
+    // When Job attachment returns null (ARM64/non-x64), cleanly falls back to taskkill /T /F
+    let fallbackProc: SimulatedChildProcess | null = null;
+    const fallbackKills: number[] = [];
+    const fallbackSupervisor = new ProcessTreeSupervisor({
+      platform: 'win32',
+      registerExitHook: false,
+      timings: { sigintGraceMs: 15, sigtermGraceMs: 15, pollIntervalMs: 5 },
+      spawnPort: () => {
+        fallbackProc = new SimulatedChildProcess({ pid: 61_003, onKillSignal: () => undefined });
+        return fallbackProc;
+      },
+      windowsJobAttacher: () => null,
+      windowsTreeKiller: async (pid) => {
+        fallbackKills.push(pid);
+        fallbackProc?.finishProcess(1, null);
+      },
+    });
+    const fallbackTree = fallbackSupervisor.spawn({
+      command: 'C:\\npm\\codex.cmd',
+      args: ['app-server'],
+      cwd: 'C:\\proj',
+    });
+    await fallbackTree.terminate();
+    expect(fallbackKills).toEqual([61_003]);
   });
 });
 

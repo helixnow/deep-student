@@ -21,18 +21,46 @@ import {
   ANKI_DEFAULT_EASE,
   type CardSchedState,
   type FsrsImportedSchedule,
-  type ParsedCard,
 } from './apkg-import-types.ts';
+
+declare module './apkg-import-types.ts' {
+  interface CardSchedState {
+    /** `cards.data` 的 `dr`（`desired_retention`，有效范围 `(0, 1)`）。 */
+    desiredRetention?: number | null;
+    /** `cards.data` 的 `decay`（遗忘曲线衰减系数，有效范围 `(0, 1]`）。 */
+    decay?: number | null;
+    /** 来自该卡最新 `revlog` 条目的复习时间戳（毫秒）。 */
+    latestRevlogMs?: number | null;
+  }
+}
+
+/** 携带可选 `desiredRetention` / `decay` 的导入 FSRS 调度快照（完全兼容 `FsrsImportedSchedule`）。 */
+export interface AnkiFsrsImportedSchedule extends FsrsImportedSchedule {
+  /** 从 Anki `cards.data.dr` 恢复的目标保持率（有效范围 `(0, 1)`，未提供时为 null）。 */
+  desiredRetention?: number | null;
+  /** 从 Anki `cards.data.decay` 恢复的遗忘曲线衰减系数（有效范围 `(0, 1]`，未提供时为 null）。 */
+  decay?: number | null;
+}
 
 // ============================================================================
 // FSRS 换算（`anki_sched_to_fsrs` / `sm2_to_fsrs_memory`）
 // ============================================================================
 
 /** `fsrs::FSRS::default().memory_state_from_sm2(ease, interval, 0.9)`（fsrs-rs 6.6.2）。 */
-export function sm2ToFsrsMemory(factor: number, intervalDays: number): [number, number] {
+export function sm2ToFsrsMemory(
+  factor: number,
+  intervalDays: number,
+  decayOverride?: number | null,
+): [number, number] {
   const ease = factor > 0 ? Math.fround(factor / 1000) : Math.fround(ANKI_DEFAULT_EASE);
   const interval = Math.fround(Math.max(intervalDays, 1));
-  const decay = -FSRS_DECAY;
+  const effectiveDecay = decayOverride != null
+    && Number.isFinite(decayOverride)
+    && decayOverride > 0
+    && decayOverride <= 1
+    ? decayOverride
+    : FSRS_DECAY;
+  const decay = -effectiveDecay;
   const factorTerm = Math.pow(0.9, 1 / decay) - 1;
   const stability = (interval * factorTerm) / (Math.pow(SM2_HISTORICAL_RETENTION, 1 / decay) - 1);
   const difficulty = 11 - (ease - 1)
@@ -64,6 +92,18 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
+function validDesiredRetention(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1
+    ? value
+    : null;
+}
+
+function validDecay(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
+    ? value
+    : null;
+}
+
 /**
  * 把 Anki 调度列换算为 FSRS 初始状态（`anki_sched_to_fsrs`）。
  *
@@ -75,8 +115,11 @@ export function ankiSchedToFsrs(
   sched: CardSchedState,
   collectionCrtSecs: number | null,
   nowMs: number,
-): FsrsImportedSchedule {
+  revlogs?: readonly FsrsImportedReviewLog[],
+): AnkiFsrsImportedSchedule {
   const suspended = sched.queue === -1;
+  const desiredRetention = validDesiredRetention(sched.desiredRetention);
+  const decay = validDecay(sched.decay);
   const state = sched.cardType === 1
     ? FSRS_STATE_LEARNING
     : sched.cardType === 2
@@ -84,7 +127,13 @@ export function ankiSchedToFsrs(
       : sched.cardType === 3
         ? FSRS_STATE_RELEARNING
         : FSRS_STATE_NEW;
-  if (state === FSRS_STATE_NEW) return newImportedSchedule(nowMs, suspended);
+  if (state === FSRS_STATE_NEW) {
+    return {
+      ...newImportedSchedule(nowMs, suspended),
+      desiredRetention,
+      decay,
+    };
+  }
 
   const dueMs = sched.due > ANKI_DUE_TIMESTAMP_THRESHOLD
     ? sched.due * 1000
@@ -92,22 +141,38 @@ export function ankiSchedToFsrs(
       ? collectionCrtSecs * 1000 + sched.due * MS_PER_DAY
       : nowMs;
   const ivlDays = Math.max(sched.ivl, 0);
-  const [stability, difficulty] = sched.fsrsMemory ?? sm2ToFsrsMemory(sched.factor, ivlDays);
-  const lastReviewMs = Math.min(
-    sched.lastReviewSecs !== null ? sched.lastReviewSecs * 1000 : dueMs - ivlDays * MS_PER_DAY,
-    nowMs,
-  );
+  const [stability, difficulty] = sched.fsrsMemory ?? sm2ToFsrsMemory(sched.factor, ivlDays, decay);
+
+  const revlogTailMs = revlogs && revlogs.length > 0
+    ? revlogs[revlogs.length - 1]!.reviewMs
+    : sched.latestRevlogMs ?? null;
+  const latestRevlogMs = revlogTailMs !== null && Number.isFinite(revlogTailMs) && revlogTailMs > 0
+    ? Math.trunc(revlogTailMs)
+    : null;
+  const lrtMs = sched.lastReviewSecs !== null && Number.isFinite(sched.lastReviewSecs)
+    ? sched.lastReviewSecs * 1000
+    : null;
+  const rawLastReviewMs = latestRevlogMs !== null && lrtMs !== null
+    ? Math.max(latestRevlogMs, lrtMs)
+    : lrtMs ?? latestRevlogMs ?? (dueMs - ivlDays * MS_PER_DAY);
+  const lastReviewMs = Math.min(rawLastReviewMs, nowMs);
+  const elapsedDays = Number.isFinite(lastReviewMs) && nowMs > lastReviewMs
+    ? Math.max(0, (nowMs - lastReviewMs) / MS_PER_DAY)
+    : 0;
+
   return {
     state,
     stability,
     difficulty,
-    elapsedDays: 0,
+    elapsedDays,
     scheduledDays: ivlDays,
     reps: clampInt(sched.reps, 0, 2_147_483_647),
     lapses: clampInt(sched.lapses, 0, 2_147_483_647),
     dueMs,
     lastReviewMs,
     suspended,
+    desiredRetention,
+    decay,
   };
 }
 

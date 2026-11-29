@@ -4,7 +4,7 @@
  * 只由桌面入口 `host/plugins/vfs-repos/index.ts` 注入；移动端入口（`mobile.ts`）不导入本文件。
  */
 import fs, {
-  closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   realpathSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { Worker } from 'node:worker_threads';
@@ -59,7 +59,18 @@ export const nodeVfsReposLocalRuntime: VfsReposLocalRuntime = {
       close: () => {
         if (closed) return;
         closed = true;
-        closeSync(fd);
+        let syncError: unknown = null;
+        try {
+          fsyncSync(fd);
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code;
+          if (code !== 'EINVAL' && code !== 'EROFS' && code !== 'ENOTSUP') {
+            syncError = error;
+          }
+        } finally {
+          closeSync(fd);
+        }
+        if (syncError !== null) throw syncError;
       },
     };
   },

@@ -34,7 +34,7 @@ const CASES: readonly SplitCase[] = [{
     'ANN_INDEX_VERSION', 'MIN_ROWS_FOR_ANN_INDEX', 'OPTIMIZE_MIN_INTERVAL_SECS', 'VFS_FTS_VERSION', 'VFS_LANCE_TABLE_PREFIX',
     'VFS_MUTATION_LOCK', 'VfsLanceStore', 'VfsStoreError', 'invalidArgument', 'invalidState', 'notFound', 'other',
   ],
-  addedSince: [],
+  addedSince: ['VFS_EMBEDDING_MODEL_MISMATCH_CODE', 'isModelFingerprintMismatchError'],
   load: () => import('../src/lance-store.ts'),
 }];
 

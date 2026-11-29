@@ -15,6 +15,7 @@ import {
 import {
   buildCliShimEnv,
   createCliShim,
+  isStandaloneNodeExecPath,
   removeCliShim,
   type CreatedCliShim,
 } from '../src/cli-shim.ts';
@@ -452,5 +453,192 @@ describe('Dual-Channel Bidirectional Agent Mesh Bridge (Loopback MCP + CLI Shim)
     const piCfg = buildMcpInjectionConfig('pi', endpoint, token, tempDir);
     expect(piCfg.configFilePath).toBeDefined();
     expect(piCfg.envVars.DSTU_MESH_TOKEN).toBe(token);
+  });
+
+  it('PR-13-1: never depends on ELECTRON_RUN_AS_NODE when execPath is packaged Electron and handles multi-line UTF-8 args across /api/cli-argv, python3, and curl fallbacks', async () => {
+    expect(isStandaloneNodeExecPath('/opt/homebrew/bin/node')).toBe(true);
+    expect(isStandaloneNodeExecPath('C:\\Program Files\\nodejs\\node.exe')).toBe(true);
+    expect(isStandaloneNodeExecPath('/Applications/Deep Student.app/Contents/MacOS/Deep Student')).toBe(false);
+    expect(isStandaloneNodeExecPath('C:\\Program Files\\Deep Student\\Deep Student.exe')).toBe(false);
+
+    const workspaceRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-pr13-ws-'));
+    tempDirs.push(workspaceRoot);
+
+    const postedTexts: string[] = [];
+    const callbacks: MeshBridgeHostCallbacks = {
+      postBoard(scope, input) {
+        postedTexts.push(input.text);
+        return {
+          seq: postedTexts.length,
+          sender: scope.rosterName,
+          text: input.text,
+          ...(input.mentions ? { mentions: input.mentions } : {}),
+        };
+      },
+      readBoard() {
+        return { messages: postedTexts.map((text, i) => ({ seq: i + 1, text })), headSeq: postedTexts.length };
+      },
+      askPeer(_scope, input) {
+        return { to: input.targetAgent, question: input.question };
+      },
+      handoff(_scope, input) {
+        return { handedOffTo: input.targetAgent, summary: input.summary, nextTask: input.nextTask };
+      },
+      park(_scope, input) {
+        return { status: 'parked', summary: input.summary ?? null };
+      },
+      readStudyContext(_scope, input) {
+        return { query: input.query };
+      },
+    };
+
+    const server = new MeshMcpServer({ callbacks });
+    servers.push(server);
+    const listening = await server.start();
+    const token = server.issueAgentToken({
+      chatSessionId: 'chat-pr13',
+      agentId: 'codex',
+      rosterName: 'impl-codex',
+      threadId: 'thread-pr13',
+      rootPath: workspaceRoot,
+    });
+
+    // Simulate packaged Electron executable (RunAsNode: false Fuse)
+    const electronExecPath = '/Applications/Deep Student.app/Contents/MacOS/Deep Student';
+    const shim = await createCliShim({ nodeExecPath: electronExecPath });
+    shims.push(shim);
+
+    const posixScript = fs.readFileSync(shim.posixScriptPath, 'utf8');
+    const windowsScript = fs.readFileSync(shim.windowsCmdPath, 'utf8');
+    expect(posixScript).not.toContain('ELECTRON_RUN_AS_NODE');
+    expect(posixScript).not.toContain(electronExecPath);
+    expect(windowsScript).not.toContain('ELECTRON_RUN_AS_NODE');
+    expect(windowsScript).not.toContain(electronExecPath);
+    expect(windowsScript).toContain('powershell.exe');
+
+    const multilineUtf8 = '第一行：中文测试\nLine 2 with "double quotes", \'single quotes\', \\backslash\\, and $LITERAL';
+
+    // 1. Direct POST /api/cli-argv with JSON { argv } and NUL-delimited application/x-dstu-argv0
+    const unauthArgv = await fetch(server.apiCliArgvUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ argv: ['read'] }),
+    });
+    expect(unauthArgv.status).toBe(401);
+
+    const jsonArgvRes = await fetch(server.apiCliArgvUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ argv: ['post', multilineUtf8, '--mention', 'reviewer'] }),
+    });
+    expect(jsonArgvRes.status).toBe(200);
+    const jsonArgvBody = (await jsonArgvRes.json()) as { ok: boolean; result: { text: string; mentions: string[] } };
+    expect(jsonArgvBody.ok).toBe(true);
+    expect(jsonArgvBody.result.text).toBe(multilineUtf8);
+    expect(jsonArgvBody.result.mentions).toEqual(['reviewer']);
+
+    const nulBuf = Buffer.concat([
+      Buffer.from('post', 'utf8'),
+      Buffer.from([0]),
+      Buffer.from(multilineUtf8, 'utf8'),
+      Buffer.from([0]),
+    ]);
+    const nulArgvRes = await fetch(`${server.apiCliArgvUrl}?format=cli`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-dstu-argv0',
+        Authorization: `Bearer ${token}`,
+      },
+      body: nulBuf,
+    });
+    expect(nulArgvRes.status).toBe(200);
+    expect(JSON.parse(await nulArgvRes.text())).toMatchObject({ seq: 2, text: multilineUtf8 });
+
+    if (process.platform === 'win32') return;
+
+    const resolveToolPath = (name: string): string | null => {
+      const dirs = (process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter);
+      for (const dir of dirs) {
+        const candidate = path.join(dir, name);
+        try {
+          fs.accessSync(candidate, fs.constants.X_OK);
+          return candidate;
+        } catch (err) {
+          if (err instanceof Error) continue;
+        }
+      }
+      return null;
+    };
+
+    // 2. Force python3 fallback (Electron execPath + PATH without node)
+    const python3Bin = resolveToolPath('python3');
+    if (python3Bin) {
+      const pyOnlyDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-py-only-'));
+      tempDirs.push(pyOnlyDir);
+      fs.symlinkSync(python3Bin, path.join(pyOnlyDir, 'python3'));
+
+      const pyEnv = buildCliShimEnv({
+        shimBinDir: shim.binDir,
+        endpointUrl: listening.baseUrl,
+        token,
+        baseEnv: { PATH: pyOnlyDir },
+      });
+      const pyRes = await runCommand(shim.posixScriptPath, ['post', multilineUtf8, '--mention', 'arch'], pyEnv);
+      expect(pyRes.code).toBe(0);
+      expect(JSON.parse(pyRes.stdout)).toMatchObject({
+        text: multilineUtf8,
+        mentions: ['arch'],
+      });
+
+      const pyBadEnv = buildCliShimEnv({
+        shimBinDir: shim.binDir,
+        endpointUrl: listening.baseUrl,
+        token: 'invalid-token-0000000000000000',
+        baseEnv: { PATH: pyOnlyDir },
+      });
+      const pyBadRes = await runCommand(shim.posixScriptPath, ['read'], pyBadEnv);
+      expect(pyBadRes.code).toBe(2);
+      expect(pyBadRes.stderr).toContain('401');
+    }
+
+    // 3. Force curl NUL-delimited fallback (Electron execPath + PATH without node or python3)
+    const curlBin = resolveToolPath('curl');
+    const mktempBin = resolveToolPath('mktemp');
+    const catBin = resolveToolPath('cat');
+    const rmBin = resolveToolPath('rm');
+    if (curlBin && mktempBin && catBin && rmBin) {
+      const curlOnlyDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dstu-curl-only-'));
+      tempDirs.push(curlOnlyDir);
+      fs.symlinkSync(curlBin, path.join(curlOnlyDir, 'curl'));
+      fs.symlinkSync(mktempBin, path.join(curlOnlyDir, 'mktemp'));
+      fs.symlinkSync(catBin, path.join(curlOnlyDir, 'cat'));
+      fs.symlinkSync(rmBin, path.join(curlOnlyDir, 'rm'));
+
+      const curlEnv = buildCliShimEnv({
+        shimBinDir: shim.binDir,
+        endpointUrl: listening.baseUrl,
+        token,
+        baseEnv: { PATH: curlOnlyDir, TMPDIR: os.tmpdir() },
+      });
+      const curlRes = await runCommand(shim.posixScriptPath, ['post', multilineUtf8, '--mention', 'qa'], curlEnv);
+      expect(curlRes.code).toBe(0);
+      expect(JSON.parse(curlRes.stdout)).toMatchObject({
+        text: multilineUtf8,
+        mentions: ['qa'],
+      });
+
+      const curlBadEnv = buildCliShimEnv({
+        shimBinDir: shim.binDir,
+        endpointUrl: listening.baseUrl,
+        token: 'invalid-token-0000000000000000',
+        baseEnv: { PATH: curlOnlyDir, TMPDIR: os.tmpdir() },
+      });
+      const curlBadRes = await runCommand(shim.posixScriptPath, ['read'], curlBadEnv);
+      expect(curlBadRes.code).toBe(2);
+      expect(curlBadRes.stderr).toContain('401');
+    }
   });
 });

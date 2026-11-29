@@ -273,4 +273,35 @@ describe('database worker execution seam (L13b R13-02)', () => {
       setStorageLogger(null);
     }
   });
+
+  it('PR-03-1: failSlot rejects only the crashed task, keeps innocent queued waiters alive, and spawns a replacement worker', async () => {
+    const worker = createPool(['echo', 'crash_worker']);
+    const initial = await worker.run<{ threadId: number; value: string }>('echo', { value: 'before-crash' }, { database: 'vfs' });
+
+    const crashing = worker.run('crash_worker', null, { database: 'vfs' });
+    const waiter1 = worker.run<{ threadId: number; value: string }>('echo', { value: 'waiter-1' }, { database: 'vfs' });
+    const waiter2 = worker.run<{ threadId: number; value: string }>('echo', { value: 'waiter-2' }, { database: 'vfs' });
+
+    await expect(crashing).rejects.toMatchObject({ code: 'TX_CLOSED' });
+
+    // Innocent waiters must NOT be killed by the dead slot's error and must complete on a fresh replacement worker!
+    const [res1, res2] = await Promise.all([waiter1, waiter2]);
+    expect(res1.value).toBe('waiter-1');
+    expect(res2.value).toBe('waiter-2');
+    expect(res1.threadId).not.toBe(initial.threadId);
+    expect(res1.threadId).not.toBe(threadId);
+  });
+
+  it('PR-03-1: aborting an in-flight task does not deadlock queued waiters behind it', async () => {
+    const worker = createPool(['delay', 'echo']);
+    const controller = new AbortController();
+    const abortedTask = worker.run('delay', { ms: 5_000 }, { database: 'vfs', signal: controller.signal });
+    const queuedTask = worker.run<{ threadId: number; value: string }>('echo', { value: 'after-abort' }, { database: 'vfs' });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    controller.abort();
+
+    await expect(abortedTask).rejects.toMatchObject({ code: 'ABORTED' });
+    await expect(queuedTask).resolves.toMatchObject({ value: 'after-abort' });
+  });
 });

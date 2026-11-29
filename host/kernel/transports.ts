@@ -9,8 +9,24 @@ export interface PortLike {
   postMessage(message: unknown): void;
   on(event: 'message', listener: (event: unknown) => void): unknown;
   on(event: 'close', listener: () => void): unknown;
+  off?(event: 'message', listener: (event: unknown) => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
+  removeListener?(event: 'message', listener: (event: unknown) => void): unknown;
+  removeListener?(event: 'close', listener: () => void): unknown;
   start?(): void;
   close(): void;
+}
+
+function detachPortListener(
+  port: PortLike,
+  event: 'message' | 'close',
+  listener: ((event: unknown) => void) | (() => void),
+): void {
+  if (typeof port.off === 'function') {
+    port.off(event as 'message', listener as (event: unknown) => void);
+  } else if (typeof port.removeListener === 'function') {
+    port.removeListener(event as 'message', listener as (event: unknown) => void);
+  }
 }
 
 /**
@@ -19,23 +35,46 @@ export interface PortLike {
  */
 export function messagePortTransport(port: PortLike, unwrap: (event: unknown) => unknown = (event) => event): HostTransport {
   let closed = false;
+  const messageListeners: Array<(event: unknown) => void> = [];
+  const closeListeners: Array<() => void> = [];
+
+  const unbindAll = (): void => {
+    for (const listener of messageListeners.splice(0)) {
+      detachPortListener(port, 'message', listener);
+    }
+    for (const listener of closeListeners.splice(0)) {
+      detachPortListener(port, 'close', listener);
+    }
+  };
+
   return {
     send(message: HostToMain) {
       if (!closed) port.postMessage(message);
     },
     onMessage(listener) {
-      port.on('message', (event: unknown) => listener(unwrap(event)));
+      if (closed) return;
+      const wrapped = (event: unknown): void => {
+        if (!closed) listener(unwrap(event));
+      };
+      messageListeners.push(wrapped);
+      port.on('message', wrapped);
       port.start?.();
     },
     onClose(listener) {
-      port.on('close', () => {
+      if (closed) return;
+      const wrapped = (): void => {
+        if (closed) return;
         closed = true;
+        unbindAll();
         listener();
-      });
+      };
+      closeListeners.push(wrapped);
+      port.on('close', wrapped);
     },
     close() {
       if (closed) return;
       closed = true;
+      unbindAll();
       port.close();
     },
   };
@@ -45,6 +84,7 @@ export function messagePortTransport(port: PortLike, unwrap: (event: unknown) =>
 export interface WebPortLike {
   postMessage(message: unknown): void;
   addEventListener(type: 'message' | 'close', listener: (event: unknown) => void): void;
+  removeEventListener?(type: 'message' | 'close', listener: (event: unknown) => void): void;
   start(): void;
   close(): void;
 }
@@ -57,6 +97,7 @@ export function webMessagePortTransport(port: WebPortLike): HostTransport {
   return messagePortTransport({
     postMessage: message => port.postMessage(message),
     on: (event: 'message' | 'close', listener: (event: unknown) => void) => port.addEventListener(event, listener),
+    off: (event: 'message' | 'close', listener: (event: unknown) => void) => port.removeEventListener?.(event, listener),
     start: () => port.start(),
     close: () => port.close(),
   }, event => (event as { data?: unknown }).data);
@@ -67,6 +108,18 @@ export interface ParentPortLike {
   postMessage(message: unknown): void;
   on(event: 'message', listener: (event: { data: unknown; ports: PortLike[] }) => void): unknown;
   off?(event: 'message', listener: (event: { data: unknown; ports: PortLike[] }) => void): unknown;
+  removeListener?(event: 'message', listener: (event: { data: unknown; ports: PortLike[] }) => void): unknown;
+}
+
+function detachParentPortListener(
+  parentPort: ParentPortLike,
+  listener: (event: { data: unknown; ports: PortLike[] }) => void,
+): void {
+  if (typeof parentPort.off === 'function') {
+    parentPort.off('message', listener);
+  } else if (typeof parentPort.removeListener === 'function') {
+    parentPort.removeListener('message', listener);
+  }
 }
 
 /**
@@ -80,7 +133,7 @@ export interface ParentPortLike {
 export function electronParentPortTransport(parentPort: ParentPortLike): Promise<HostTransport> {
   return new Promise((resolve) => {
     const first = (event: { data: unknown; ports: PortLike[] }) => {
-      parentPort.off?.('message', first);
+      detachParentPortListener(parentPort, first);
       const port = event.ports?.[0];
       const data = event.data as { kind?: unknown } | null;
       const initial = data && typeof data === 'object' && typeof data.kind === 'string' && data.kind !== 'connect' ? event.data : undefined;
@@ -89,15 +142,21 @@ export function electronParentPortTransport(parentPort: ParentPortLike): Promise
         resolve(withInitial(transport, initial));
         return;
       }
+      let closed = false;
       let listener: ((message: unknown) => void) | null = null;
       const pending: unknown[] = initial === undefined ? [] : [initial];
-      parentPort.on('message', (e) => {
+      const onParentMessage = (e: { data: unknown; ports: PortLike[] }): void => {
+        if (closed) return;
         if (listener) listener(e.data);
         else pending.push(e.data);
-      });
+      };
+      parentPort.on('message', onParentMessage);
       resolve({
-        send: (message) => parentPort.postMessage(message),
+        send: (message) => {
+          if (!closed) parentPort.postMessage(message);
+        },
         onMessage(l) {
+          if (closed) return;
           listener = l;
           for (const message of pending.splice(0)) l(message);
         },
@@ -105,7 +164,11 @@ export function electronParentPortTransport(parentPort: ParentPortLike): Promise
           // parentPort 不会单独关闭；父进程退出时本进程被终止。
         },
         close() {
-          // 同上：没有可关闭的对象，退出由 exit 回调完成。
+          if (closed) return;
+          closed = true;
+          listener = null;
+          pending.length = 0;
+          detachParentPortListener(parentPort, onParentMessage);
         },
       });
     };
@@ -129,24 +192,69 @@ export interface NodeProcessLike {
   send?(message: unknown): boolean;
   on(event: 'message', listener: (message: unknown) => void): unknown;
   on(event: 'disconnect', listener: () => void): unknown;
+  off?(event: 'message', listener: (message: unknown) => void): unknown;
+  off?(event: 'disconnect', listener: () => void): unknown;
+  removeListener?(event: 'message', listener: (message: unknown) => void): unknown;
+  removeListener?(event: 'disconnect', listener: () => void): unknown;
   disconnect?(): void;
   connected?: boolean;
+}
+
+function detachProcessListener(
+  proc: NodeProcessLike,
+  event: 'message' | 'disconnect',
+  listener: ((message: unknown) => void) | (() => void),
+): void {
+  if (typeof proc.off === 'function') {
+    proc.off(event as 'message', listener as (message: unknown) => void);
+  } else if (typeof proc.removeListener === 'function') {
+    proc.removeListener(event as 'message', listener as (message: unknown) => void);
+  }
 }
 
 export function nodeIpcTransport(proc: NodeProcessLike): HostTransport {
   if (typeof proc.send !== 'function') throw new Error('nodeIpcTransport: process has no IPC channel (not started with child_process.fork)');
   const sendFn = proc.send.bind(proc);
+  let closed = false;
+  const messageListeners: Array<(message: unknown) => void> = [];
+  const disconnectListeners: Array<() => void> = [];
+
+  const unbindAll = (): void => {
+    for (const listener of messageListeners.splice(0)) {
+      detachProcessListener(proc, 'message', listener);
+    }
+    for (const listener of disconnectListeners.splice(0)) {
+      detachProcessListener(proc, 'disconnect', listener);
+    }
+  };
+
   return {
     send(message: HostToMain) {
-      if (proc.connected !== false) sendFn(message);
+      if (!closed && proc.connected !== false) sendFn(message);
     },
     onMessage(listener) {
-      proc.on('message', listener);
+      if (closed) return;
+      const wrapped = (message: unknown): void => {
+        if (!closed) listener(message);
+      };
+      messageListeners.push(wrapped);
+      proc.on('message', wrapped);
     },
     onClose(listener) {
-      proc.on('disconnect', listener);
+      if (closed) return;
+      const wrapped = (): void => {
+        if (closed) return;
+        closed = true;
+        unbindAll();
+        listener();
+      };
+      disconnectListeners.push(wrapped);
+      proc.on('disconnect', wrapped);
     },
     close() {
+      if (closed) return;
+      closed = true;
+      unbindAll();
       if (proc.connected) proc.disconnect?.();
     },
   };

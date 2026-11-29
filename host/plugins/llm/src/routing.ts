@@ -4,6 +4,7 @@ import type { ApiConfig, FailoverPolicy, ParamOverrides } from '../api.ts';
 import { AUTH_MODE_NONE, AUTH_MODE_OPENAI_CODEX_OAUTH } from './protocol.ts';
 import { logWarn } from './logging.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
+import { createWebCrypto } from '../../../platform/crypto/web.ts';
 
 export const LLM_ERROR_CODE_KEY = 'llm_error_code';
 export const LLM_ERROR_CODE_EMPTY_RESPONSE = 'EMPTY_RESPONSE';
@@ -148,8 +149,15 @@ export const FAILOVER_POLICY_SETTING_KEY = 'llm_failover_policy';
 export const FAILOVER_EVENT_NAME = 'llm-failover';
 /** 无 fallback 候选时，建立阶段的最大内部重试次数。 */
 export const ESTABLISH_RETRIES_WITHOUT_FALLBACK = 5;
-/** 有 fallback 候选时只做一次短退避重试。 */
-export const ESTABLISH_RETRIES_WITH_FALLBACK = 1;
+/** 有 fallback 候选时不在原地重试，避免 429 Retry-After >= 120s 阻塞切换。 */
+export const ESTABLISH_RETRIES_WITH_FALLBACK = 0;
+/** 429 切换至健康备选前的极小突峰抖动窗口（毫秒）。 */
+export const RATE_LIMIT_FAILOVER_JITTER_MIN_MS = 50;
+export const RATE_LIMIT_FAILOVER_JITTER_MAX_MS = 150;
+
+function rateLimitFailoverJitterMs(): number {
+  return createWebCrypto().randomInt(RATE_LIMIT_FAILOVER_JITTER_MIN_MS, RATE_LIMIT_FAILOVER_JITTER_MAX_MS + 1);
+}
 
 /** 一次带 failover 的调用运行参数。 */
 export interface FailoverRun {
@@ -337,14 +345,20 @@ export async function runWithFailover<T>(
     if (cls === 'RateLimited' || cls === 'AuthFailed') {
       cooldowns.setFor(planned.cooldownKey, policy.keyCooldownSecs * 1_000);
     }
-    // 429：同候选先做一次短退避重试（attempt 内部已自带退避的出口跳过）
-    if (cls === 'RateLimited' && !run.attemptsHandle429Internally && !retried429OnCurrent) {
+    const next = plan[index + 1];
+    const canFailoverToNext = next !== undefined && failoverToNextAllowed(cls, planned, next);
+    const hasDistinctHealthyBackup = canFailoverToNext && next.cooldownKey !== planned.cooldownKey;
+    // 429：无可用健康备选时，同候选先做一次短退避重试（attempt 内部已自带退避的出口跳过）；
+    // 有可用健康备选时跳过 1.5s 原地等待，直接加极小抖动（50–150ms）切换至下一个候选。
+    if (cls === 'RateLimited' && !hasDistinctHealthyBackup && !run.attemptsHandle429Internally && !retried429OnCurrent) {
       retried429OnCurrent = true;
       await (runtime.sleep ?? defaultSleep)(policy.rateLimitBackoffMs);
       continue;
     }
-    const next = plan[index + 1];
-    if (next === undefined || !failoverToNextAllowed(cls, planned, next)) throw error;
+    if (!canFailoverToNext) throw error;
+    if (cls === 'RateLimited') {
+      await (runtime.sleep ?? defaultSleep)(rateLimitFailoverJitterMs());
+    }
     pendingSwitch = { modelIdx: planned.modelIdx, reason: shortReason(error, cls) };
     index += 1;
     retried429OnCurrent = false;

@@ -414,7 +414,26 @@ function convertAssistantMessage(message: JsonValue): { role: 'assistant'; conte
     const input = parsedArguments === undefined ? {} : parsedArguments;
     blocks.push({ type: 'tool_use', id, name, input });
   }
-  const signature = string(field(message, 'thought_signature'));
+  const rawSignature = string(field(message, 'thought_signature'));
+  // Never forward an un-unwrapped internal scoped thought_signature envelope to Anthropic.
+  const signature = rawSignature !== undefined && !rawSignature.startsWith('__ds_sig_v1__:')
+    ? rawSignature
+    : undefined;
+  const replayRedactedItems: JsonObject[] = [];
+  const collectRedacted = (candidate: JsonValue | undefined): void => {
+    const item = object(candidate);
+    if (!item || string(item.type) !== 'redacted_thinking') return;
+    const data = string(item.data);
+    if (data !== undefined && data !== '') replayRedactedItems.push({ type: 'redacted_thinking', data });
+  };
+  for (const item of array(field(message, 'response_reasoning_items')) ?? []) collectRedacted(item);
+  if (replayRedactedItems.length === 0) collectRedacted(field(message, 'response_reasoning_item'));
+  for (let i = replayRedactedItems.length - 1; i >= 0; i -= 1) {
+    const redacted = replayRedactedItems[i]!;
+    if (!blocks.some(block => block.type === 'redacted_thinking' && block.data === redacted.data)) {
+      blocks.unshift(redacted);
+    }
+  }
   if (signature !== undefined && signature !== '') {
     let attached = false;
     for (const block of blocks) {
@@ -570,12 +589,23 @@ export function convertAnthropicResponseToOpenai(response: JsonValue, model: str
   const content = array(field(response, 'content'));
   if (!content) return undefined;
   const textSegments: string[] = [];
+  const thinkingSegments: string[] = [];
+  const redactedThinkingBlocks: JsonObject[] = [];
+  let thoughtSignature: string | undefined;
   const toolCalls: JsonValue[] = [];
   content.forEach((block, index) => {
     const blockType = string(field(block, 'type')) ?? '';
     if (blockType === 'text') {
       const text = string(field(block, 'text'));
       if (text !== undefined && text !== '') textSegments.push(text);
+    } else if (blockType === 'thinking') {
+      const thinking = string(field(block, 'thinking'));
+      if (thinking !== undefined && thinking !== '') thinkingSegments.push(thinking);
+      const sig = string(field(block, 'signature'));
+      if (sig !== undefined && sig !== '' && thoughtSignature === undefined) thoughtSignature = sig;
+    } else if (blockType === 'redacted_thinking') {
+      const data = string(field(block, 'data'));
+      if (data !== undefined && data !== '') redactedThinkingBlocks.push({ type: 'redacted_thinking', data });
     } else if (blockType === 'tool_use') {
       const id = string(field(block, 'id')) ?? `tool_call_${crypto.randomUUID()}`;
       const name = restoreToolNameFromAnthropic(string(field(block, 'name')) ?? '');
@@ -587,6 +617,12 @@ export function convertAnthropicResponseToOpenai(response: JsonValue, model: str
     }
   });
   const message: JsonObject = { role: 'assistant', content: textSegments.join('') };
+  if (thinkingSegments.length) message.reasoning_content = thinkingSegments.join('');
+  if (thoughtSignature !== undefined) message.thought_signature = thoughtSignature;
+  if (redactedThinkingBlocks.length) {
+    message.response_reasoning_item = structuredClone(redactedThinkingBlocks[0]!);
+    if (redactedThinkingBlocks.length > 1) message.response_reasoning_items = structuredClone(redactedThinkingBlocks);
+  }
   if (toolCalls.length) message.tool_calls = toolCalls;
   const stopReason = string(field(response, 'stop_reason'));
   const finishReason = stopReason === 'tool_use' ? 'tool_calls'
@@ -641,6 +677,7 @@ export class AnthropicAdapter implements ProviderAdapter {
   _logger?: PluginLogger;
   _pendingToolCalls = new Map<number, { id: string; name: string; buffer: string; baseInput?: DbJson }>();
   _pendingSignatures = new Map<number, string>();
+  _pendingRedactedThinking = new Map<number, string>();
   _usageFromStart: JsonValue | undefined;
 
   constructor(logger?: PluginLogger) { this._logger = logger; }
@@ -813,6 +850,7 @@ export class AnthropicAdapter implements ProviderAdapter {
   buildRequest(baseUrl: string, apiKey: string, model: string, body: JsonValue): ProviderRequest {
     this._pendingToolCalls.clear();
     this._pendingSignatures.clear();
+    this._pendingRedactedThinking.clear();
     this._usageFromStart = undefined;
 
     const trimmed = baseUrl.replace(/\/+$/, '');
@@ -906,6 +944,12 @@ export class AnthropicAdapter implements ProviderAdapter {
           const index = (i32At(parsed, 'index') ?? 0);
           const fragment = string(field(delta, 'signature'));
           if (fragment !== undefined) this._pendingSignatures.set(index, (this._pendingSignatures.get(index) ?? '') + fragment);
+        } else if (deltaType === 'redacted_thinking_delta') {
+          const index = (i32At(parsed, 'index') ?? 0);
+          const fragment = string(field(delta, 'data'));
+          if (fragment !== undefined) {
+            this._pendingRedactedThinking.set(index, (this._pendingRedactedThinking.get(index) ?? '') + fragment);
+          }
         } else {
           const text = string(field(delta, 'text'));
           if (text !== undefined) {
@@ -926,6 +970,10 @@ export class AnthropicAdapter implements ProviderAdapter {
         const name = string(contentBlock.name) ?? '';
         const baseInput = losslessJsonField(contentBlock, 'input');
         this._pendingToolCalls.set(index, { id, name, buffer: '', baseInput });
+      } else if (contentBlock && contentBlock.type === 'redacted_thinking') {
+        const index = (i32At(parsed, 'index') ?? 0);
+        const redactedData = string(contentBlock.data) ?? '';
+        this._pendingRedactedThinking.set(index, redactedData);
       }
     } else if (eventType === 'content_block_stop') {
       const index = (i32At(parsed, 'index') ?? 0);
@@ -933,6 +981,13 @@ export class AnthropicAdapter implements ProviderAdapter {
       if (signature !== undefined) {
         this._pendingSignatures.delete(index);
         if (signature !== '') events.push({ type: 'ThoughtSignature', value: signature });
+      }
+      const redactedData = this._pendingRedactedThinking.get(index);
+      if (redactedData !== undefined) {
+        this._pendingRedactedThinking.delete(index);
+        if (redactedData !== '') {
+          events.push({ type: 'ResponseReasoningItem', value: { type: 'redacted_thinking', data: redactedData } });
+        }
       }
       const toolCall = this._pendingToolCalls.get(index);
       if (toolCall) {
@@ -996,6 +1051,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     } else if (eventType === 'message_stop') {
       this._pendingToolCalls.clear();
       this._pendingSignatures.clear();
+      this._pendingRedactedThinking.clear();
       this._usageFromStart = undefined;
       events.push({ type: 'Done' });
     }

@@ -2,8 +2,14 @@
  * `webMessagePortTransport`：浏览器 / Web Worker 的 `MessagePort`（EventTarget 形状，消息在 `event.data`）。
  * Node 的全局 `MessageChannel` 同样是 EventTarget，这里用它代替浏览器端口。
  */
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
-import { webMessagePortTransport } from '../transports.ts';
+import {
+  electronParentPortTransport,
+  messagePortTransport,
+  nodeIpcTransport,
+  webMessagePortTransport,
+} from '../transports.ts';
 import { HOST_PROTOCOL_VERSION } from '../protocol.ts';
 
 describe('webMessagePortTransport', () => {
@@ -55,5 +61,69 @@ describe('webMessagePortTransport', () => {
     listeners.get('close')!({});
     transport.send({ kind: 'ready', protocol: HOST_PROTOCOL_VERSION });
     expect(closed).toBe(1);
+  });
+
+  it('PR-01-3: unbinds message and close listeners on close across all transport implementations', async () => {
+    // 1. webMessagePortTransport removes addEventListener handlers via removeEventListener
+    const webAdded: Array<{ type: string; listener: (event: unknown) => void }> = [];
+    const webRemoved: Array<{ type: string; listener: (event: unknown) => void }> = [];
+    const webPort = {
+      postMessage: () => undefined,
+      addEventListener: (type: 'message' | 'close', listener: (event: unknown) => void) => {
+        webAdded.push({ type, listener });
+      },
+      removeEventListener: (type: 'message' | 'close', listener: (event: unknown) => void) => {
+        webRemoved.push({ type, listener });
+      },
+      start: () => undefined,
+      close: () => undefined,
+    };
+    const webTransport = webMessagePortTransport(webPort);
+    webTransport.onMessage(() => undefined);
+    webTransport.onClose(() => undefined);
+    expect(webAdded.length).toBe(2);
+    webTransport.close();
+    expect(webRemoved).toEqual(webAdded);
+
+    // 2. messagePortTransport unbinds Node/Electron EventEmitter listeners
+    const emitterPort = Object.assign(new EventEmitter(), {
+      postMessage: () => undefined,
+      start: () => undefined,
+      close: () => undefined,
+    });
+    const mpTransport = messagePortTransport(emitterPort);
+    mpTransport.onMessage(() => undefined);
+    mpTransport.onClose(() => undefined);
+    expect(emitterPort.listenerCount('message')).toBe(1);
+    expect(emitterPort.listenerCount('close')).toBe(1);
+    mpTransport.close();
+    expect(emitterPort.listenerCount('message')).toBe(0);
+    expect(emitterPort.listenerCount('close')).toBe(0);
+
+    // 3. electronParentPortTransport (direct parentPort mode) unbinds message listener on close
+    const parentPort = Object.assign(new EventEmitter(), {
+      postMessage: () => undefined,
+    });
+    const parentTransportPromise = electronParentPortTransport(parentPort);
+    parentPort.emit('message', { data: { kind: 'handshake', protocol: HOST_PROTOCOL_VERSION }, ports: [] });
+    const parentTransport = await parentTransportPromise;
+    expect(parentPort.listenerCount('message')).toBe(1);
+    parentTransport.close();
+    expect(parentPort.listenerCount('message')).toBe(0);
+
+    // 4. nodeIpcTransport unbinds message and disconnect listeners on close
+    const proc = Object.assign(new EventEmitter(), {
+      connected: true,
+      send: () => true,
+      disconnect: () => undefined,
+    });
+    const ipcTransport = nodeIpcTransport(proc);
+    ipcTransport.onMessage(() => undefined);
+    ipcTransport.onClose(() => undefined);
+    expect(proc.listenerCount('message')).toBe(1);
+    expect(proc.listenerCount('disconnect')).toBe(1);
+    ipcTransport.close();
+    expect(proc.listenerCount('message')).toBe(0);
+    expect(proc.listenerCount('disconnect')).toBe(0);
   });
 });

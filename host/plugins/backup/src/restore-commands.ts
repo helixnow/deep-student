@@ -38,7 +38,13 @@ import {
 import { assetRequiresExplicitTrust, restoreAssetsWithProgress } from './assets.ts';
 import { restoreCryptoKeysFromManifestTransactional } from './crypto-restore.ts';
 import {
-  assertNoUnconsumedCompleteDomains, consumeCompleteDomains, type DomainRestoreReport,
+  RESTORE_AUDIT_STAGING_DIR_NAME,
+  assertNoUnconsumedCompleteDomains,
+  commitStagedAuditDb,
+  consumeCompleteDomains,
+  discardStagedAuditDb,
+  type DomainRestoreReport,
+  type StagedAuditRestore,
 } from './restore-plan.ts';
 import { databasePath } from './paths.ts';
 import { DATABASE_IDS, type CoordinatedId } from './migrations.ts';
@@ -687,16 +693,86 @@ export class RestoreCommands {
         }
       }
 
+      const auditStagingDir = join(inactiveDir, RESTORE_AUDIT_STAGING_DIR_NAME);
+      let stagedAudit: StagedAuditRestore | null = null;
+      const cleanupPreCutoverArtifacts = (): void => {
+        discardStagedAuditDb(stagedAudit, auditStagingDir);
+        stagedAudit = null;
+        try {
+          if (existsSync(restoreActivationMarkerPath(inactiveDir))) {
+            unlinkSync(restoreActivationMarkerPath(inactiveDir));
+          }
+        } catch (cleanupError) {
+          this.ctx.logger('backup').warn(`清理恢复激活标记失败: ${ioMessage(cleanupError)}`);
+        }
+      };
+
+      // Phase A: Consume and validate ALL auxiliary domains BEFORE irreversible key
+      // publication or slot cutover. Shared `appDataRoot/databases/audit.db` is staged
+      // under `inactiveDir/.restore_audit_staging` so any validation failure leaves
+      // the active slot, crypto keys, and live `databases/audit.db` completely untouched.
+      job.markRunning('cleanup', 93, formatBackupProgressMessage(locale, 'restore.restoring_auxiliary_domains'), totalItems, totalItems);
+      let domainOutcomes: DomainRestoreReport[];
+      try {
+        domainOutcomes = await consumeCompleteDomains(
+          this.ctx,
+          manifest,
+          backupSubdir,
+          inactiveDir,
+          this.ctx.app.dataDir,
+          {
+            auditStagingDir,
+            onAuditStaged: staged => { stagedAudit = staged; },
+          },
+        );
+      } catch (error) {
+        cleanupPreCutoverArtifacts();
+        failJob(`消费域恢复计划失败（当前数据、密钥与审计库均未改动）: ${ioMessage(error)}`);
+        return;
+      }
+      const failedDomains = domainOutcomes
+        .filter(outcome => outcome.state === 'failed')
+        .map(outcome => `${outcome.domain_id}: ${outcome.detail ?? ''}`);
+      if (failedDomains.length > 0) {
+        cleanupPreCutoverArtifacts();
+        failJob(`域恢复计划执行失败（当前数据、密钥与审计库均未改动）: ${failedDomains.join('; ')}`, {
+          domains: domainOutcomes,
+          cutover_committed: false,
+        });
+        return;
+      }
+      const isolatedSummary = domainOutcomes
+        .filter(outcome => outcome.state === 'isolated_pending_trust')
+        .map(outcome => outcome.code ? `${outcome.domain_id}[${outcome.code}]` : outcome.domain_id);
+
+      const consumedDomainIds = [
+        ...databasesRestored.map(id => `database:${id}`),
+        'workspaces-root',
+        ...DATABASE_IDS.map(id => `asset-root:${id}`),
+        'crypto',
+        ...domainOutcomes.map(outcome => outcome.domain_id),
+      ];
+      try { assertNoUnconsumedCompleteDomains(manifest, consumedDomainIds); }
+      catch (error) {
+        cleanupPreCutoverArtifacts();
+        failJob(`[E_RESTORE_DOMAIN_UNCONSUMED] 存在未被恢复编排消费的 Complete 域（当前数据、密钥与审计库均未改动）: ${ioMessage(error)}`, {
+          domains: domainOutcomes,
+          cutover_committed: false,
+        });
+        return;
+      }
+
       try { writeRestoreActivationMarker(inactiveDir, backupId, manifest.snapshot_epoch); }
-      catch (error) { failJob(ioMessage(error)); return; }
+      catch (error) {
+        cleanupPreCutoverArtifacts();
+        failJob(ioMessage(error));
+        return;
+      }
 
       let maintenance: RestoreCutoverBarrier;
       try { maintenance = await setRestoreCutoverMaintenance(this.ctx); }
       catch (error) {
-        try { unlinkSync(restoreActivationMarkerPath(inactiveDir)); }
-        catch (cleanupError) {
-          this.ctx.logger('backup').warn(`清理恢复激活标记失败: ${ioMessage(cleanupError)}`);
-        }
+        cleanupPreCutoverArtifacts();
         failJob(ioMessage(error));
         return;
       }
@@ -735,10 +811,7 @@ export class RestoreCommands {
           try { maintenance.release(); }
           catch { // boundary-allow empty-catch: preserve pre-restore safety snapshot creation error.
           }
-          try { unlinkSync(restoreActivationMarkerPath(inactiveDir)); }
-          catch (cleanupError) {
-            this.ctx.logger('backup').warn(`清理恢复激活标记失败: ${ioMessage(cleanupError)}`);
-          }
+          cleanupPreCutoverArtifacts();
           failJob(`创建恢复前安全快照失败，已中止恢复（当前数据未改动）: ${ioMessage(error)}`);
           return;
         }
@@ -748,6 +821,8 @@ export class RestoreCommands {
         );
       }
 
+      // Phase B: Irreversible commit/cutover — publish restored crypto keys, commit slot
+      // cutover pending lease, and atomically swap staged `audit.db` into appDataRoot.
       let restoredCryptoKeys: number;
       try {
         restoredCryptoKeys = await publishRestoreKeysAndCommitCutover(
@@ -762,10 +837,7 @@ export class RestoreCommands {
         try { maintenance.release(); }
         catch { // boundary-allow empty-catch: Rust 忽略退出结果，任务仍以提交失败原因终止。
         }
-        try { unlinkSync(restoreActivationMarkerPath(inactiveDir)); }
-        catch (cleanupError) {
-          this.ctx.logger('backup').warn(`清理恢复激活标记失败: ${ioMessage(cleanupError)}`);
-        }
+        cleanupPreCutoverArtifacts();
         failJob(`提交恢复密钥与切槽失败: ${ioMessage(error)}`);
         return;
       }
@@ -776,48 +848,20 @@ export class RestoreCommands {
       }
       this.ctx.logger('backup').info(`[data_governance] 已原子登记下次启动切换到 ${inactiveSlot}`);
 
-      job.markRunning('cleanup', 95, formatBackupProgressMessage(locale, 'restore.restoring_auxiliary_domains'), totalItems, totalItems);
-      let domainOutcomes: DomainRestoreReport[];
-      try {
-        domainOutcomes = await consumeCompleteDomains(
-          this.ctx, manifest, backupSubdir, inactiveDir, this.ctx.app.dataDir,
-        );
-      } catch (error) {
-        failRestoreAfterCommittedCutover(
-          this.ctx, this.governance, job, backupId, inactiveSlot,
-          `消费域恢复计划失败: ${ioMessage(error)}`, null, Math.round(performance.now() - start),
-        );
-        return;
-      }
-      const failedDomains = domainOutcomes
-        .filter(outcome => outcome.state === 'failed')
-        .map(outcome => `${outcome.domain_id}: ${outcome.detail ?? ''}`);
-      if (failedDomains.length > 0) {
-        failRestoreAfterCommittedCutover(
-          this.ctx, this.governance, job, backupId, inactiveSlot,
-          `域恢复计划执行失败: ${failedDomains.join('; ')}`, domainOutcomes, Math.round(performance.now() - start),
-        );
-        return;
-      }
-      const isolatedSummary = domainOutcomes
-        .filter(outcome => outcome.state === 'isolated_pending_trust')
-        .map(outcome => outcome.code ? `${outcome.domain_id}[${outcome.code}]` : outcome.domain_id);
-
-      const consumedDomainIds = [
-        ...databasesRestored.map(id => `database:${id}`),
-        'workspaces-root',
-        ...DATABASE_IDS.map(id => `asset-root:${id}`),
-        'crypto',
-        ...domainOutcomes.map(outcome => outcome.domain_id),
-      ];
-      try { assertNoUnconsumedCompleteDomains(manifest, consumedDomainIds); }
-      catch (error) {
-        failRestoreAfterCommittedCutover(
-          this.ctx, this.governance, job, backupId, inactiveSlot,
-          `[E_RESTORE_DOMAIN_UNCONSUMED] 存在未被恢复编排消费的 Complete 域: ${ioMessage(error)}`,
-          domainOutcomes, Math.round(performance.now() - start),
-        );
-        return;
+      if (stagedAudit !== null) {
+        try {
+          await commitStagedAuditDb(stagedAudit);
+          stagedAudit = null;
+        } catch (error) {
+          discardStagedAuditDb(stagedAudit, auditStagingDir);
+          stagedAudit = null;
+          failRestoreAfterCommittedCutover(
+            this.ctx, this.governance, job, backupId, inactiveSlot,
+            `提交已暂存审计数据库失败: ${ioMessage(error)}`,
+            domainOutcomes, Math.round(performance.now() - start),
+          );
+          return;
+        }
       }
 
       job.markRunning('cleanup', 97, formatBackupProgressMessage(locale, 'restore.recording_audit_log'), totalItems, totalItems);

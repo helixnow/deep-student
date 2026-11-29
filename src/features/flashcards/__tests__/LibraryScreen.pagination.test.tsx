@@ -1,6 +1,6 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnkiLibraryCard, AnkiLibraryListResponse, ListAnkiCardsParams } from '@/types';
 
 const { listAnkiLibraryCardsMock, rowRenderSpy } = vi.hoisted(() => ({
@@ -97,6 +97,10 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
       const pageSize = params.page_size ?? FLASHCARDS_LIBRARY_PAGE_SIZE;
       return makePageResponse(page, pageSize);
     });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('jumps directly to a valid page via Jump button and Enter key, and clamps out-of-range values', async () => {
@@ -266,23 +270,39 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
       expect(screen.getByText('第 1 / 60 页')).toBeInTheDocument();
     });
 
-    rowRenderSpy.mockClear();
-    const initialCalls = listAnkiLibraryCardsMock.mock.calls.length;
-    const searchInput = screen.getByLabelText('搜索卡片') as HTMLInputElement;
+    vi.useFakeTimers();
+    try {
+      rowRenderSpy.mockClear();
+      const initialCalls = listAnkiLibraryCardsMock.mock.calls.length;
+      const searchInput = screen.getByLabelText('搜索卡片') as HTMLInputElement;
 
-    for (const value of ['F', 'Fr', 'Fro', 'Fron', 'Front']) {
-      fireEvent.change(searchInput, { target: { value } });
-    }
+      for (const value of ['F', 'Fr', 'Fro', 'Fron', 'Front']) {
+        fireEvent.change(searchInput, { target: { value } });
+        await act(async () => {
+          vi.advanceTimersByTime(50);
+        });
+      }
 
-    // Keystrokes stay isolated inside LibrarySearchBar: zero row renders & zero eager API fetches
-    expect(rowRenderSpy).not.toHaveBeenCalled();
-    expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
+      // Keystrokes stay isolated inside LibrarySearchBar: zero row renders & zero eager API fetches
+      expect(rowRenderSpy).not.toHaveBeenCalled();
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
 
-    await waitFor(() => {
+      // Still inside the 180ms debounce window (50 + 129 = 179ms since final keystroke)
+      await act(async () => {
+        vi.advanceTimersByTime(129);
+      });
+      expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls);
+
+      // Cross the 180ms debounce boundary -> exactly one debounced search request fires
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(listAnkiLibraryCardsMock).toHaveBeenCalledTimes(initialCalls + 1);
-    });
-    expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ search: 'Front', page: 1 }),
-    );
+      expect(listAnkiLibraryCardsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: 'Front', page: 1 }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

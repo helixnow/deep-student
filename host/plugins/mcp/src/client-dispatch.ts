@@ -29,6 +29,8 @@ export type McpNotificationHandler = (
   method: string, params: JsonValue | null,
 ) => void | Promise<void>;
 
+export type McpServerRequestResponder = (responseJson: string) => void | Promise<void>;
+
 export class McpEventEmitter {
   private readonly handlers: ((event: McpEvent) => void)[] = [];
 
@@ -182,6 +184,28 @@ async function handleNotification(
   }
 }
 
+async function handleServerRequest(
+  method: string,
+  id: JsonValue,
+  respond: McpServerRequestResponder,
+): Promise<void> {
+  switch (method) {
+    case 'ping':
+      await respond(JSON.stringify({ jsonrpc: '2.0', id, result: {} }));
+      return;
+    case 'roots/list':
+      await respond(JSON.stringify({ jsonrpc: '2.0', id, result: { roots: [] } }));
+      return;
+    default:
+      await respond(JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      }));
+      return;
+  }
+}
+
 /** Envelope dispatch: method+id = server request, method = notification, else response. */
 export async function handleMcpMessage(
   message: string,
@@ -189,6 +213,7 @@ export async function handleMcpMessage(
   notificationHandler: McpNotificationHandler,
   eventEmitter: McpEventEmitter,
   streamManager: McpStreamManager,
+  respond?: McpServerRequestResponder,
 ): Promise<void> {
   let envelope: unknown;
   try {
@@ -202,7 +227,12 @@ export async function handleMcpMessage(
   const hasId = Object.hasOwn(envelope, 'id') && envelope.id !== null;
 
   if (hasMethod) {
-    if (hasId) return; // Unsupported server request (roots/list, sampling/...)
+    if (hasId) {
+      if (respond !== undefined) {
+        await handleServerRequest(envelope.method as string, envelope.id!, respond);
+      }
+      return;
+    }
     const notification = parseNotification(envelope);
     if (notification === null) return;
     await handleNotification(notification, notificationHandler, eventEmitter, streamManager);

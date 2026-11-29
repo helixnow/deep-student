@@ -215,4 +215,72 @@ describe('production unified model-2 stream', () => {
     await expect(call(input('chat_v2_event_incomplete'))).rejects.toMatchObject({ error_type: 'LLM', message: expect.stringContaining('未收到完整结束标记') });
     expect(calls).toBe(1);
   });
+
+  it('PR-14-2: 429 with Retry-After>=120 fails over immediately to backup, user cancel is preserved across failover, and 401 never cross-vendor fails over', async () => {
+    await host.ctx.llm.saveApiConfigurations([
+      makeConfig({ id: 'pr14-primary', name: 'primary', vendorId: 'vendor-p', enabled: true, baseUrl, model: 'model-primary',
+        apiKey: 'key-primary', apiProtocol: 'openai_chat_completions', supportsTools: true }),
+      makeConfig({ id: 'pr14-backup', name: 'backup', vendorId: 'vendor-b', enabled: true, baseUrl, model: 'model-backup',
+        apiKey: 'key-backup', apiProtocol: 'openai_chat_completions', supportsTools: true }),
+    ]);
+    await host.ctx.llm.saveModelAssignments({ model2_config_id: 'pr14-primary' });
+    const prevPolicy = await host.ctx.llm.getFailoverPolicy();
+    await host.ctx.llm.saveFailoverPolicy({
+      ...prevPolicy, enabled: true, autoDegradeChat: true, defaultFallbacks: ['pr14-backup'],
+      taskFallbacks: {}, keyCooldownSecs: 0, rateLimitBackoffMs: 1500,
+    });
+    try {
+      // 1. 429 with Retry-After: 120 must fail over immediately (well under 1s, never sleeping 120s!).
+      const seen429: string[] = [];
+      handle = (body, response) => {
+        const model = (body as { model: string }).model;
+        seen429.push(model);
+        if (model === 'model-primary') {
+          response.writeHead(429, { 'Retry-After': '120' });
+          response.end('rate limit exceeded');
+          return;
+        }
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(data({ choices: [{ delta: { content: 'backup-success' } }] }) + 'data: [DONE]\n\n');
+      };
+      const start = performance.now();
+      const failoverResult = await host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input('chat_v2_event_pr14_429'));
+      expect(performance.now() - start).toBeLessThan(1000);
+      expect(failoverResult.assistant_message).toBe('backup-success');
+      expect(seen429).toEqual(['model-primary', 'model-backup']);
+
+      // 2. Cancel issued during primary's 429 must NOT be cleared before backup attempt; backup must NOT be called!
+      const seenCancel: string[] = [];
+      const cancelEvent = 'chat_v2_event_pr14_cancel_failover';
+      handle = (body, response) => {
+        const model = (body as { model: string }).model;
+        seenCancel.push(model);
+        if (model === 'model-primary') {
+          void host.ctx.llm.requestCancelStream(cancelEvent);
+          response.writeHead(429, { 'Retry-After': '120' });
+          response.end('rate limited');
+          return;
+        }
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(data({ choices: [{ delta: { content: 'should-not-run' } }] }) + 'data: [DONE]\n\n');
+      };
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input(cancelEvent)))
+        .rejects.toMatchObject({ message: expect.stringContaining('取消') });
+      expect(seenCancel).toEqual(['model-primary']);
+
+      // 3. 401 on primary must NOT silently cross-vendor failover to backup!
+      const seen401: string[] = [];
+      handle = (body, response) => {
+        const model = (body as { model: string }).model;
+        seen401.push(model);
+        response.writeHead(401);
+        response.end('invalid api key');
+      };
+      await expect(host.ctx.llmModel2Streaming.callUnifiedModel2Stream(input('chat_v2_event_pr14_401')))
+        .rejects.toMatchObject({ error_type: 'Configuration', message: expect.stringContaining('401') });
+      expect(seen401).toEqual(['model-primary']);
+    } finally {
+      await host.ctx.llm.saveFailoverPolicy(prevPolicy);
+    }
+  });
 });

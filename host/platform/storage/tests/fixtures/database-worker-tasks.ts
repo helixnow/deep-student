@@ -31,6 +31,13 @@ export const workerTasks: DatabaseWorkerTasks = {
   string_error() {
     throw 'PomodoroRecord not found: pd_missing';
   },
+  crash_worker() {
+    // Terminates only the worker thread with non-zero exit code to simulate a sudden worker crash.
+    process.exit(1);
+  },
+  echo({ payload, threadId }) {
+    return { threadId, value: (payload as { value?: string })?.value ?? null };
+  },
 };
 
 let retained: DatabaseHandle | undefined;
