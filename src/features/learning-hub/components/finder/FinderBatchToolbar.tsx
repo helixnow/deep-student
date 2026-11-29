@@ -304,14 +304,14 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 onClick={onOpenSelected}
                 disabled={isProcessing}
                 className={cn(
-                  'h-7 px-2 gap-1 text-xs text-primary hover:bg-primary/10',
-                  isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
+                  'h-7 px-2 gap-1 text-xs text-primary hover:bg-primary/10 max-md:!h-[var(--touch-target-size)] max-md:!w-[var(--touch-target-size)] max-md:px-0',
+                  isTouchPrimary && '!h-[var(--touch-target-size)] md:px-3',
                 )}
                 title={t('contextMenu.open')}
                 aria-label={t('contextMenu.open')}
               >
                 <ArrowSquareOut size={14} aria-hidden="true" />
-                <span>{t('contextMenu.open')}</span>
+                <span className="max-md:hidden">{t('contextMenu.open')}</span>
               </DsButton>
             )}
             {!isTrashView && selectedCount === 1 && onQuickLookSelected && (
@@ -335,14 +335,14 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 disabled={isProcessing}
                 data-testid="finder-toolbar-rename"
                 className={cn(
-                  'h-7 px-2 gap-1 text-xs text-accent-foreground hover:bg-[var(--interactive-hover)]',
-                  isTouchPrimary && '!h-[var(--touch-target-size)] px-3',
+                  'h-7 px-2 gap-1 text-xs text-accent-foreground hover:bg-[var(--interactive-hover)] max-md:!h-[var(--touch-target-size)] max-md:!w-[var(--touch-target-size)] max-md:px-0',
+                  isTouchPrimary && '!h-[var(--touch-target-size)] md:px-3',
                 )}
                 title={t('contextMenu.rename')}
                 aria-label={t('contextMenu.rename')}
               >
                 <PencilSimple size={14} aria-hidden="true" />
-                <span>{t('contextMenu.rename')}</span>
+                <span className="max-md:hidden">{t('contextMenu.rename')}</span>
               </DsButton>
             )}
             {onBatchAddToChat && (

@@ -833,7 +833,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const knownNotes = getWikilinkNotesCache().map((entry) => ({ id: entry.id, title: entry.title }));
     beginMetadataSave(savedNoteId);
     try {
-      const { result } = await setNoteMetadataWithOcc(
+      const { result, retried } = await setNoteMetadataWithOcc(
         node.path,
         { title: newTitle },
         lastKnownUpdatedAtRef.current,
@@ -847,10 +847,20 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       // ★ R4：await 期间可能已切换笔记，禁止把旧笔记标题回写进当前视图
       if (loadingNoteIdRef.current !== savedNoteId) return;
       setTitle(newTitle);
-      // C13：元数据写回（包含 OCC 重试成功）都会推进 updated_at，必须刷新基线避免自身 watch 回声或后续正文保存冲突
+      // C13：未发生重试时直接推进基线；发生 OCC 重试时仅在磁盘正文未发生外部变更时才推进基线，
+      // 既防止自触发标题连击导致后续正文保存冲突，也绝不吞掉别处并发写入的正文冲突。
       const refreshed = await dstu.get(node.path);
       if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
-        updateKnownBaseline(refreshed.value.updatedAt ?? null);
+        let safeToAdvanceBaseline = !retried;
+        if (retried) {
+          const latestBody = await dstu.getContent(node.path);
+          safeToAdvanceBaseline = latestBody.ok
+            && typeof latestBody.value === 'string'
+            && latestBody.value === persistedContentRef.current;
+        }
+        if (safeToAdvanceBaseline && loadingNoteIdRef.current === savedNoteId) {
+          updateKnownBaseline(refreshed.value.updatedAt ?? null);
+        }
       }
     } finally {
       endMetadataSave(savedNoteId);
@@ -894,7 +904,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     const previousTags = tagsRef.current;
     beginMetadataSave(savedNoteId);
     try {
-      const { result } = await setNoteMetadataWithOcc(
+      const { result, retried } = await setNoteMetadataWithOcc(
         node.path,
         { tags: newTags },
         lastKnownUpdatedAtRef.current,
@@ -909,7 +919,16 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       setTags(newTags);
       const refreshed = await dstu.get(node.path);
       if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
-        updateKnownBaseline(refreshed.value.updatedAt ?? null);
+        let safeToAdvanceBaseline = !retried;
+        if (retried) {
+          const latestBody = await dstu.getContent(node.path);
+          safeToAdvanceBaseline = latestBody.ok
+            && typeof latestBody.value === 'string'
+            && latestBody.value === persistedContentRef.current;
+        }
+        if (safeToAdvanceBaseline && loadingNoteIdRef.current === savedNoteId) {
+          updateKnownBaseline(refreshed.value.updatedAt ?? null);
+        }
       }
     } finally {
       endMetadataSave(savedNoteId);

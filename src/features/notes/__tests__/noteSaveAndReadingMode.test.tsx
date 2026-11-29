@@ -367,8 +367,8 @@ describe('P17: flushNoteDraft, reading mode toggle, getMarkdownSafe, and NoteCon
         await mocks.headerOnTitleChange?.('Renamed Title');
       });
 
-      // Watch self-echo was suppressed (no extra getContent / no notes:external-updated)
-      expect(mocks.dstuGetContent.mock.calls.length).toBe(contentReadsAfterInitialLoad);
+      // Watch self-echo was suppressed (only the single retry body-unchanged check ran, no notes:external-updated)
+      expect(mocks.dstuGetContent.mock.calls.length).toBe(contentReadsAfterInitialLoad + 1);
       expect(externalUpdatedEvents).toHaveLength(0);
 
       // 2. Body save now sends updated baseline (2000) and survives 3 metadata-only OCC conflicts

@@ -84,7 +84,7 @@
     --md-meta-size: clamp(14px, 4.3cqi, 16px);
     --md-row-height: clamp(48px, 14.5cqi, 54px);
     --md-dock-icon: clamp(25px, 7.6cqi, 29px);
-    --md-dock-label: clamp(11px, 3.6cqi, 13px);
+    --md-dock-label: clamp(14px, 4.3cqi, 16px);
     --md-dock-tile-height: clamp(64px, 19.5cqi, 74px);
     background: var(--shell-navigation-surface) !important;
     color: var(--shell-navigation-foreground) !important;
