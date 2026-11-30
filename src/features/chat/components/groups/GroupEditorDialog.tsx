@@ -252,6 +252,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   embeddedInDialog = false,
 }) => {
   const { t } = useTranslation(['chatV2', 'common', 'skills', 'learningHub']);
+  const tRef = useRef(t);
+  tRef.current = t;
   const [activeTab, setActiveTab] = useState<EditorTabId>('general');
 
   // General & Prompt state
@@ -602,7 +604,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
               sourceId: id,
               resourceHash: '',
               type: 'file' as const,
-              name: t('learningHub:resourceType.file', { defaultValue: 'Document' }),
+              name: tRef.current('learningHub:resourceType.file', { defaultValue: 'Document' }),
             })),
           );
         }
@@ -614,7 +616,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pinnedResourceIds, t]);
+  }, [pinnedResourceIds]);
 
   useEffect(() => {
     const unsubscribe = subscribeToSkillRegistry(() => {
