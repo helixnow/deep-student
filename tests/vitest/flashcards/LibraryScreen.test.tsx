@@ -226,8 +226,9 @@ describe('LibraryScreen', () => {
 
     render(<LibraryScreen />);
     expect(await screen.findByText('front any-deck')).toBeInTheDocument();
-    const select = screen.getByLabelText('牌组') as HTMLSelectElement;
-    expect(Array.from(select.options).map((option) => option.textContent)).toEqual([
+    const select = screen.getByTestId('fc-lib-deck-select');
+    fireEvent.click(select);
+    expect(screen.getAllByRole('menuitem').map((option) => option.textContent)).toEqual([
       '全部牌组',
       '数学 (5)',
       '\u3000导数 (2)',
@@ -235,15 +236,17 @@ describe('LibraryScreen', () => {
       '未分组 (1)',
     ]);
 
-    fireEvent.change(select, { target: { value: '数学' } });
+    fireEvent.click(screen.getByRole('menuitem', { name: '数学 (5)' }));
     expect(await screen.findByText('front deck-数学')).toBeInTheDocument();
     expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, deck: '数学' }));
 
-    fireEvent.change(select, { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('fc-lib-deck-select'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '未分组 (1)' }));
     expect(await screen.findByText('front deck-none')).toBeInTheDocument();
     expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ deck: '' }));
 
-    fireEvent.change(select, { target: { value: '::all' } });
+    fireEvent.click(screen.getByTestId('fc-lib-deck-select'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部牌组' }));
     expect(await screen.findByText('front any-deck')).toBeInTheDocument();
     expect(useFlashcardsLibraryStore.getState().deckFilter).toBeNull();
   });

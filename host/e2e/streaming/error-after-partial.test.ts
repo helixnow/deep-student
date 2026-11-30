@@ -90,9 +90,10 @@ it('error after partial: missing-terminal EOF fails the real send, flushes parti
       expect(saved.assistant!._meta?.usage).toEqual({ promptTokens: 0, completionTokens: 0, totalTokens: 0, source: 'tiktoken' });
       expect(saved.blocks).toHaveLength(1);
       const partial = saved.blocks[0]!;
-      // Rust context.rs:790–817 deliberately persists collected text as SUCCESS, even on a failed turn.
-      expect(partial).toMatchObject({ messageId: assistantId, type: 'content', status: 'success', content: '部分回答' });
-      expect(partial.error ?? null).toBeNull();
+      // Interrupted partial text is persisted with status='error' (and terminalError in message _meta)
+      // so reloads surface the interruption banner and in-place Continue action rather than a falsely complete turn.
+      expect(partial).toMatchObject({ messageId: assistantId, type: 'content', status: 'error', content: '部分回答' });
+      expect(partial.error).toBe(pipelineError);
       expect(partial.startedAt).toEqual(expect.any(Number));
       expect(partial.endedAt).toEqual(expect.any(Number));
       expect(partial.startedAt!).toBeLessThanOrEqual(partial.endedAt!);
