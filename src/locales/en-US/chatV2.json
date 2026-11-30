@@ -221,6 +221,7 @@
     "actions": {
       "notePageRef": "p. {{page}}",
       "noteSourceBacklink": "Source: {{link}}",
+      "noteSourcesHeading": "References",
       "copy": "Copy",
       "copySuccess": "Copied to clipboard",
       "copyFailed": "Copy failed",
@@ -296,6 +297,7 @@
     "truncation": {
       "banner": "This response may have been cut off before finishing",
       "stoppedBanner": "Generation stopped — you can continue from here",
+      "interruptedBanner": "Connection interrupted before the reply finished — you can continue from here",
       "continue": "Continue generating",
       "continuing": "Continuing…"
     },
@@ -357,6 +359,9 @@
     "modesNotReady": "Not ready: {{modes}}",
     "useReadyModes": "Use ready mode ({{modes}})",
     "streamStopped": "Generation stopped",
+    "pastedSnippetSummary": "Pasted {{charCount}} chars · {{lineCount}} lines",
+    "pastedSnippetExpand": "Expand",
+    "pastedSnippetRemove": "Remove {{summary}}",
     "uploadStage": {
       "reading": "Reading file",
       "uploading": "Uploading",
@@ -473,6 +478,7 @@
       "webSearch": "Web search",
       "webSearchHint": "Allow the model to search the web for up-to-date information",
       "kbScopePick": "Choose retrieval scope (course / folder)",
+      "kbScopeConfirm": "Confirm scope",
       "kbScopeSet": "Knowledge base now searches only the selected folder",
       "kbScopeCleared": "Knowledge base searches all materials",
       "kbScopeOnly": "Only search: {{name}}",
@@ -1472,6 +1478,8 @@
     "total": "Total",
     "reasoning": "Reasoning",
     "cached": "Cached",
+    "cacheHitRate": "Cache hit rate",
+    "cacheWrite": "Cache write",
     "contextWindow": "Context Window",
     "contextUsedPercent": "{{percent}}% used",
     "contextRemainingPercent": "{{percent}}% remaining",
@@ -2263,18 +2271,18 @@
       "description": "[Image] - User uploaded image, passed as visual content to the model",
       "deleted": "[Image deleted or not found]",
       "invalid": "[Invalid image content]",
-      "vfsError": "[VFS reference resolution failed, please re-upload the image]"
+      "vfsError": "[Library reference failed to load, please re-upload the image]"
     },
     "note": {
       "label": "Note",
       "description": "<canvas_note title=\"...\" note-id=\"...\" path=\"...\">Note content</canvas_note> - User referenced Canvas note content",
       "deleted": "[Note deleted or not found]",
-      "vfsError": "[VFS reference resolution failed, please re-add note: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add note: {{name}}]"
     },
     "essay": {
       "label": "Essay",
       "deleted": "[Essay deleted or not found]",
-      "vfsError": "[VFS reference resolution failed, please re-add essay: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add essay: {{name}}]"
     },
     "systemPrompt": {
       "label": "System Prompt"
@@ -2288,28 +2296,28 @@
     "translation": {
       "label": "Translation",
       "deleted": "[Translation deleted or not found]",
-      "vfsError": "[VFS reference resolution failed, please re-add translation: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add translation: {{name}}]"
     },
     "file": {
       "label": "Attachment",
       "deleted": "[File deleted or not found]",
       "invalid": "[Invalid file content]",
-      "vfsError": "[VFS reference resolution failed, please re-upload the file]"
+      "vfsError": "[Library reference failed to load, please re-upload the file]"
     },
     "folder": {
       "label": "Folder",
       "empty": "<!-- Empty folder -->",
-      "vfsError": "[VFS reference resolution failed, please re-add folder: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add folder: {{name}}]"
     },
     "textbook": {
       "label": "Textbook",
       "deleted": "[Textbook deleted or not found]",
-      "vfsError": "[VFS reference resolution failed, please re-add textbook: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add textbook: {{name}}]"
     },
     "exam": {
       "label": "Question Set",
       "deleted": "[Question set deleted or not found]",
-      "vfsError": "[VFS reference resolution failed, please re-add question set: {{name}}]"
+      "vfsError": "[Library reference failed to load, please re-add question set: {{name}}]"
     }
   },
   "modelRetry": {

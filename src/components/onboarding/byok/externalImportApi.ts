@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { dispatchTypedEvent } from '@/events';
 import type { ModelProfile, VendorConfig } from '@/types';
+import { normalizeConfigFromWire } from '@/utils/configApi';
 import { isWebUiShell } from '@/utils/platform';
 import type {
   ExternalCandidateModelDto,
@@ -82,10 +83,11 @@ export async function importExternalLlmConfigs(options: {
 
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     try {
-      const [vendors, modelProfiles] = await Promise.all([
+      const [vendorsRaw, modelProfiles] = await Promise.all([
         invoke<VendorConfig[]>('get_vendor_configs'),
         invoke<ModelProfile[]>('get_model_profiles'),
       ]);
+      const vendors = Array.isArray(vendorsRaw) ? vendorsRaw.map(normalizeConfigFromWire) : vendorsRaw;
       dispatchTypedEvent('api_configurations_changed', { vendors, modelProfiles });
       dispatchTypedEvent('model_assignments_changed');
     } catch {

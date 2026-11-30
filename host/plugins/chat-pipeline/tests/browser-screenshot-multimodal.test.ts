@@ -6,8 +6,11 @@ import {
   MAX_BROWSER_SCREENSHOT_IMAGE_BYTES,
   buildBrowserScreenshotImageInjection,
   collectBrowserScreenshotCandidate,
+  countRequestImages,
   insertOrReplaceBrowserScreenshotMessage,
   isBrowserScreenshotImageMessage,
+  planBrowserScreenshotBudget,
+  retainBrowserScreenshotBatches,
 } from '../src/retrieval-images.ts';
 import type { LegacyChatMessage } from '../src/microcompact.ts';
 import { ToolRounds, type ToolExecutionPorts } from '../src/tool-round.ts';
@@ -157,16 +160,13 @@ describe('browser_screenshot multimodal vision injection', () => {
     expect(unavailable).toBeNull();
   });
 
-  it('replaces older transient browser screenshot messages so at most 1 stays active', async () => {
+  it('retains up to 3 browser screenshots append-only and batch-evicts down to 1 on the 4th for prefix stability', async () => {
     const logger = { warn: vi.fn(), info: vi.fn() };
-    const shot1 = (await buildBrowserScreenshotImageInjection(
-      [screenshotToolResult('call_1', { url: 'https://example.com/1' })],
-      { imageBudget: 4, imagesInRequest: 0, readArtifactBytes: async () => PNG_BYTES, logger },
+    const makeShot = async (n: number) => (await buildBrowserScreenshotImageInjection(
+      [screenshotToolResult(`call_${n}`, { url: `https://example.com/${n}` })],
+      { imageBudget: 4, imagesInRequest: 0, readArtifactBytes: async () => (n % 2 === 1 ? PNG_BYTES : JPEG_BYTES), logger },
     ))!;
-    const shot2 = (await buildBrowserScreenshotImageInjection(
-      [screenshotToolResult('call_2', { url: 'https://example.com/2' })],
-      { imageBudget: 4, imagesInRequest: 0, readArtifactBytes: async () => JPEG_BYTES, logger },
-    ))!;
+    const [shot1, shot2, shot3, shot4] = await Promise.all([makeShot(1), makeShot(2), makeShot(3), makeShot(4)]);
 
     const messages: LegacyChatMessage[] = [
       { role: 'user', content: 'Inspect page' },
@@ -174,15 +174,32 @@ describe('browser_screenshot multimodal vision injection', () => {
     ];
     expect(insertOrReplaceBrowserScreenshotMessage(messages, 'call_1', shot1)).toBe(true);
     expect(messages.filter(isBrowserScreenshotImageMessage)).toHaveLength(1);
-    expect(messages[2]!.content).toContain('https://example.com/1');
+    const prefixAfter1 = messages.slice();
 
+    // 2nd and 3rd screenshots append in place without mutating earlier messages.
     messages.push({ role: 'tool', content: '{}', tool_result: { call_id: 'call_2', ok: true } });
     expect(insertOrReplaceBrowserScreenshotMessage(messages, 'call_2', shot2)).toBe(true);
+    expect(messages.slice(0, prefixAfter1.length)).toEqual(prefixAfter1);
+    expect(messages.filter(isBrowserScreenshotImageMessage)).toHaveLength(2);
 
+    messages.push({ role: 'tool', content: '{}', tool_result: { call_id: 'call_3', ok: true } });
+    expect(insertOrReplaceBrowserScreenshotMessage(messages, 'call_3', shot3)).toBe(true);
+    expect(messages.filter(isBrowserScreenshotImageMessage)).toHaveLength(3);
+
+    // 4th screenshot crosses high-water (3) -> batch-evicts the 3 older screenshots down to 1.
+    messages.push({ role: 'tool', content: '{}', tool_result: { call_id: 'call_4', ok: true } });
+    expect(insertOrReplaceBrowserScreenshotMessage(messages, 'call_4', shot4)).toBe(true);
     const activeScreenshots = messages.filter(isBrowserScreenshotImageMessage);
     expect(activeScreenshots).toHaveLength(1);
-    expect(activeScreenshots[0]!.content).toContain('https://example.com/2');
-    expect(messages.at(-1)).toBe(shot2);
+    expect(activeScreenshots[0]!.content).toContain('https://example.com/4');
+    expect(messages.at(-1)).toBe(shot4);
+
+    // Explicit maxBeforeEvict=1 preserves immediate single-slot replacement.
+    messages.push({ role: 'tool', content: '{}', tool_result: { call_id: 'call_5', ok: true } });
+    const shot5 = await makeShot(5);
+    expect(insertOrReplaceBrowserScreenshotMessage(messages, 'call_5', shot5, { maxBeforeEvict: 1, keepRecent: 1 })).toBe(true);
+    expect(messages.filter(isBrowserScreenshotImageMessage)).toHaveLength(1);
+    expect(messages.at(-1)).toBe(shot5);
   });
 
   it('ToolRounds injects screenshot only for multimodal models and replaces previous round batch', async () => {
@@ -336,5 +353,185 @@ describe('browser_screenshot multimodal vision injection', () => {
     expect(candidate!.toolCallId).toBe('call_budgeted');
     expect(candidate!.artifactPath).toBe('/artifacts/browser-screenshots/full-shot.png');
     expect(candidate!.url).toBe('https://example.com/very-long-screenshot-url');
+  });
+
+  it('prevents Round 4 hysteresis budget deadlock (baseImages=5, imageBudget=8) and enforces cap (baseImages=7, imageBudget=8)', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    let callCounter = 0;
+
+    const makePorts = (): ToolExecutionPorts => ({
+      gate: {
+        killSwitchError: () => null,
+        executionPolicyAllows: () => true,
+        trustedAutomationError: () => null,
+        trustedAutomationPreauthorized: () => false,
+        isLocalShell: () => false,
+        isExternalMcp: () => false,
+        immutableGuard: () => null,
+        shellCommandDecision: () => null,
+        resolveLocalShellApprovalArguments: () => ({ ok: true, value: null }),
+        runtimeRootBinding: () => null,
+        runtimeScopeKey: () => '',
+        baseSensitivity: () => 'low',
+        effectiveSensitivity: () => 'low',
+        authorityState: () => ({ authorityMode: 'craft', permissionPreset: 'full_access', plan: null }) as never,
+        consumePlanBinding: () => false,
+        newPendingPlan: () => ({}) as never,
+        setPlanState: () => {},
+        isPrivilegeEscalation: () => false,
+        neverRememberApproval: () => false,
+        redactForDisplay: (_name, args) => args,
+        runtimeApprovalScope: () => ({}),
+        approvalManager: null,
+        planGates: {} as never,
+      },
+      concurrencyClass: () => 'read_only',
+      execute: async (call) => {
+        callCounter += 1;
+        return screenshotToolResult(call.id, {
+          url: `https://example.com/round-${callCounter}`,
+          artifact_path: `/artifacts/round-${callCounter}.png`,
+        });
+      },
+      vfsFileExists: () => null,
+      persistTodoList: () => undefined,
+      resolveToolAuthoringConfig: async () => null,
+      finalizeTaskCompletion: () => undefined,
+      onTaskFinalized: () => undefined,
+      saveIntermediateResultsWithRetry: async () => false,
+      buildRetrievalPageImageInjection: () => null,
+      buildBrowserScreenshotImageInjection: (results, budget) => buildBrowserScreenshotImageInjection(results, {
+        imageBudget: budget.imageBudget,
+        imagesInRequest: budget.imagesInRequest,
+        readArtifactBytes: async () => PNG_BYTES,
+        logger,
+      }),
+      resolveActiveApiConfig: async () => null,
+      log: logger,
+    });
+
+    const adapter = {
+      getAccumulatedReasoning: () => null,
+      getAccumulatedContent: () => '',
+      getTextSegments: () => [],
+      finalizeAll: () => undefined,
+      getThoughtSignature: () => null,
+      getResponseReasoningItems: () => [],
+    } as unknown as ChatV2StreamingAdapter;
+
+    const emitter = {
+      registerBlockEventMeta: () => undefined,
+      emitStartWithMeta: () => undefined,
+      emitEndWithMeta: () => undefined,
+      emitErrorWithMeta: () => undefined,
+    } as unknown as Parameters<ToolRounds['run']>[0]['emitter'];
+
+    const makeBaseImagesHistory = (count: number): LegacyChatMessage[] => [{
+      role: 'user',
+      content: 'base images',
+      image_base64: Array.from({ length: count }, (_, i) => `BASE_IMG_${i}`),
+    }];
+
+    const rounds = new ToolRounds(makePorts());
+
+    // Case 1: Deadlock regression — baseImages = 5, imageBudget = 8.
+    // Rounds 1..3 accumulate 3 screenshots (5+3=8); Round 4 MUST inject and batch-evict down to 1 (5+1=6 <= 8).
+    const ctx5 = new PipelineContext({
+      sessionId: 'sess-budget-5', content: 'browse', userContextRefs: null, pathMap: null,
+      workspaceId: null, options: null, assistantMessageId: 'asst-5', userMessageId: 'user-5',
+    });
+    ctx5.chatHistory = makeBaseImagesHistory(5);
+    ctx5.executionSnapshot = {
+      resolvedModelId: 'vision-model',
+      resolvedModelIsMultimodal: true,
+      generationPlan: { route: 'multimodal', imageBudget: 8 },
+    } as unknown as PipelineContext['executionSnapshot'];
+    const state5: ToolRoundState = {
+      injectedSkillIds: new Set(), inLoopSkillBatches: [], retrievalPageImageBatches: [],
+      browserScreenshotBatch: null, browserScreenshotBatches: [], retrievalPageImageBudget: null,
+      cumulativeSkillAudit: { injectedSkillIds: [], droppedSkillIds: [], missingSkillIds: [], estimatedTokens: 0, skillStateVersion: 0 },
+      previousEmptyRequiredTools: new Set(),
+    };
+
+    for (let r = 1; r <= 4; r += 1) {
+      await rounds.run({
+        ctx: ctx5, emitter, adapter,
+        toolCalls: [{ id: `tc_r${r}`, name: 'builtin-browser_screenshot', arguments: {} }],
+        recursionDepth: r - 1, frozenToolSchemas: new Map(), mcpToolNameMapping: new Map(),
+        state: state5, injectWorkspaceMessages: () => undefined,
+      });
+    }
+    expect(state5.browserScreenshotBatches).toHaveLength(4);
+    expect(state5.browserScreenshotBatch![0]).toBe('tc_r4');
+    const retainedAfter4 = retainBrowserScreenshotBatches(state5.browserScreenshotBatches!, {
+      maxBeforeEvict: state5.browserScreenshotMaxBeforeEvict,
+    });
+    expect(retainedAfter4).toHaveLength(1);
+    expect(retainedAfter4[0]![0]).toBe('tc_r4');
+    expect(5 + countRequestImages(retainedAfter4.map(([, msg]) => msg))).toBe(6);
+
+    // Case 2: Budget cap regression — baseImages = 7, imageBudget = 8.
+    // Across 3 screenshot rounds, active screenshots MUST stay <= 1 so total images never exceed 8!
+    const ctx7 = new PipelineContext({
+      sessionId: 'sess-budget-7', content: 'browse', userContextRefs: null, pathMap: null,
+      workspaceId: null, options: null, assistantMessageId: 'asst-7', userMessageId: 'user-7',
+    });
+    ctx7.chatHistory = makeBaseImagesHistory(7);
+    ctx7.executionSnapshot = {
+      resolvedModelId: 'vision-model',
+      resolvedModelIsMultimodal: true,
+      generationPlan: { route: 'multimodal', imageBudget: 8 },
+    } as unknown as PipelineContext['executionSnapshot'];
+    const state7: ToolRoundState = {
+      injectedSkillIds: new Set(), inLoopSkillBatches: [], retrievalPageImageBatches: [],
+      browserScreenshotBatch: null, browserScreenshotBatches: [], retrievalPageImageBudget: null,
+      cumulativeSkillAudit: { injectedSkillIds: [], droppedSkillIds: [], missingSkillIds: [], estimatedTokens: 0, skillStateVersion: 0 },
+      previousEmptyRequiredTools: new Set(),
+    };
+
+    for (let r = 1; r <= 3; r += 1) {
+      await rounds.run({
+        ctx: ctx7, emitter, adapter,
+        toolCalls: [{ id: `tc7_r${r}`, name: 'builtin-browser_screenshot', arguments: {} }],
+        recursionDepth: r - 1, frozenToolSchemas: new Map(), mcpToolNameMapping: new Map(),
+        state: state7, injectWorkspaceMessages: () => undefined,
+      });
+      expect(state7.browserScreenshotMaxBeforeEvict).toBe(1);
+      const retained = retainBrowserScreenshotBatches(state7.browserScreenshotBatches!, {
+        maxBeforeEvict: state7.browserScreenshotMaxBeforeEvict,
+      });
+      expect(retained).toHaveLength(1);
+      expect(7 + countRequestImages(retained.map(([, msg]) => msg))).toBeLessThanOrEqual(8);
+    }
+
+    // Variant path equivalence: planBrowserScreenshotBudget + insertOrReplaceBrowserScreenshotMessage
+    // with baseImages = 7, imageBudget = 8 never exceeds 8 across 3 rounds.
+    const variantMessages: LegacyChatMessage[] = [...makeBaseImagesHistory(7)];
+    for (let r = 1; r <= 3; r += 1) {
+      variantMessages.push({ role: 'tool', content: '{}', tool_result: { call_id: `v_r${r}`, ok: true } });
+      const nonScreenshots = countRequestImages(variantMessages.filter(m => !isBrowserScreenshotImageMessage(m)));
+      const existingShots = variantMessages.filter(isBrowserScreenshotImageMessage);
+      const plan = planBrowserScreenshotBudget(8, nonScreenshots, existingShots);
+      expect(plan.maxBeforeEvict).toBe(1);
+      const shot = (await buildBrowserScreenshotImageInjection(
+        [screenshotToolResult(`v_r${r}`, { url: `https://variant.example/${r}` })],
+        { imageBudget: 8, imagesInRequest: plan.imagesInRequest, readArtifactBytes: async () => PNG_BYTES, logger },
+      ))!;
+      expect(shot).not.toBeNull();
+      insertOrReplaceBrowserScreenshotMessage(variantMessages, `v_r${r}`, shot, {
+        maxBeforeEvict: plan.maxBeforeEvict,
+      });
+      expect(countRequestImages(variantMessages)).toBeLessThanOrEqual(8);
+      expect(variantMessages.filter(isBrowserScreenshotImageMessage)).toHaveLength(1);
+    }
+
+    // Clamps keepRecent to available slots and handles non-finite numeric options safely.
+    const tightPlan = planBrowserScreenshotBudget(4, 3, [], { keepRecent: 3, maxBeforeEvict: 5 });
+    expect(tightPlan.maxBeforeEvict).toBe(1);
+    expect(tightPlan.imagesInRequest).toBe(3);
+
+    const nanPlan = planBrowserScreenshotBudget(Number.NaN, 0, [], { keepRecent: Number.NaN, maxBeforeEvict: Number.POSITIVE_INFINITY });
+    expect(nanPlan.maxBeforeEvict).toBe(0);
+    expect(retainBrowserScreenshotBatches([1, 2, 3, 4], { keepRecent: Number.NaN, maxBeforeEvict: Number.NaN })).toEqual([4]);
   });
 });

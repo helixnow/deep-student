@@ -15,21 +15,39 @@ import { toHex } from '../../../platform/crypto/encoding.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { DEFAULT_PDF_PREVIEW_CONFIG, type AttachmentProcessingAdapter, type PdfPreviewJson, type VfsFile,
+import { DEFAULT_PDF_PREVIEW_CONFIG, type AttachmentProcessingAdapter, type PdfPreviewJson, type StagedBlob, type VfsFile,
   type VfsReposService } from '../../vfs-repos/api.ts';
 import type { PdfProcessingService, ProcessingStage, UnitBuilderService } from '../../vfs-index/api.ts';
 import type { AttachmentConfig } from './attachment-config.ts';
 import { VfsError } from './error.ts';
+import { fs } from './local-runtime.ts';
 import type { ResourceCreatedHooks } from './resource-created-hooks.ts';
 import type { UploadSaga } from './upload-saga.ts';
 import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression,
   type MediaKindFn } from './upload-attachment.ts';
 
+type StagedFile = ReturnType<typeof fs.takeStagedUpload>;
+
+function* stagedFileChunks(staged: StagedFile): Generator<Uint8Array> {
+  let fd: number;
+  try { fd = fs.openSync(staged.path(), 'r'); }
+  catch (error) { throw new Error(`Failed to open staged upload: ${message(error)}`); }
+  try {
+    const buffer = new Uint8Array(256 * 1024);
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) return;
+      yield buffer.subarray(0, read);
+    }
+  } finally { fs.closeSync(fd); }
+}
+
 /** handlers.rs:1985-1995. */
 export interface VfsUploadFileParams {
   name: string;
   mimeType: string;
-  base64Content: string;
+  base64Content?: string;
+  stagedUploadId?: string | null;
   fileType?: string | null;
   folderId?: string | null;
 }
@@ -190,32 +208,68 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   log.info('[VFS::handlers] vfs_upload_file: name=%s, mime_type=%s, folder_id=%s', params.name, params.mimeType,
     folderIdParam === null ? 'None' : `Some(${JSON.stringify(folderIdParam)})`);
 
-  let content: Uint8Array;
-  try { content = decodeStandardBase64(params.base64Content); }
-  catch (error) { throw new Error(message(error)); }
-
-  if (!repos.attachments.isSupportedUploadType(params.name, params.mimeType)) {
-    const ext = extensionOf(params.name);
-    const extDisplay = ext === null ? '(无扩展名)' : `.${ext.toLowerCase()}`;
-    throw new Error(new VfsError('InvalidArgument', { param: 'mime_type',
-      reason: `UNSUPPORTED_FILE_TYPE: 不支持的文件类型 ${extDisplay} (文件: ${params.name}, MIME: ${params.mimeType})` }).message);
-  }
-  const maxSize = repos.attachments.maxUploadSizeBytes(params.mimeType);
-  if (content.length > maxSize) {
-    throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
-      reason: `File too large: max ${Math.floor(maxSize / MIB)}MB, got ${mb2(content.length)}MB` }).message);
-  }
-  const sha256 = toHex(await createWebCrypto().digest('SHA-256', content));
-  const fileType = params.fileType ?? inferFileType(params.mimeType);
-  const size = content.length;
+  const uploadId = params.stagedUploadId ?? null;
+  const staged = uploadId !== null && uploadId !== '' ? fs.takeStagedUpload(uploadId) : undefined;
   const blobsDir = deps.blobsDir();
+  const mediaKind = deps.mediaKind ?? ownerMediaKind();
+  const kind = mediaKind(params.mimeType, params.name);
+  const isMedia = kind !== null && kind !== undefined;
+
+  let content: Uint8Array | null = null;
+  let stagedBlob: StagedBlob | null = null;
+  let sha256: string;
+  let size: number;
+
+  try {
+    if (staged === undefined) {
+      try { content = decodeStandardBase64(params.base64Content ?? ''); }
+      catch (error) { throw new Error(message(error)); }
+    }
+
+    if (!repos.attachments.isSupportedUploadType(params.name, params.mimeType)) {
+      const ext = extensionOf(params.name);
+      const extDisplay = ext === null ? '(无扩展名)' : `.${ext.toLowerCase()}`;
+      throw new Error(new VfsError('InvalidArgument', { param: 'mime_type',
+        reason: `UNSUPPORTED_FILE_TYPE: 不支持的文件类型 ${extDisplay} (文件: ${params.name}, MIME: ${params.mimeType})` }).message);
+    }
+
+    const maxSize = repos.attachments.maxUploadSizeBytes(params.mimeType);
+    if (staged !== undefined && isMedia) {
+      // Stream large audio/video staged uploads directly into a staged blob without buffering >2 GiB in RAM.
+      stagedBlob = repos.blobs.stageStream(blobsDir, stagedFileChunks(staged), maxSize);
+      sha256 = stagedBlob.hash;
+      size = stagedBlob.size;
+    } else {
+      if (staged !== undefined) {
+        content = staged.readBounded(maxSize);
+      }
+      const bytes = content!;
+      if (bytes.length > maxSize) {
+        throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
+          reason: `File too large: max ${Math.floor(maxSize / MIB)}MB, got ${mb2(bytes.length)}MB` }).message);
+      }
+      sha256 = toHex(await createWebCrypto().digest('SHA-256', bytes));
+      size = bytes.length;
+    }
+  } finally {
+    staged?.dispose();
+  }
+
+  const fileType = params.fileType ?? inferFileType(params.mimeType);
   const isImage = params.mimeType.startsWith('image/');
   const blobExtension = extensionForMime(params.name, params.mimeType);
 
   let conn = deps.conn();
+  try {
   const existing = repos.files.getBySha256(conn, sha256);
   if (existing !== null && existing.status === 'active') {
-    if (existing.blobHash) await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension, existing.blobHash);
+    if (existing.blobHash) {
+      if (stagedBlob !== null) {
+        await repos.blobs.persistStagedBlob(conn, blobsDir, stagedBlob, blobExtension);
+      } else if (content !== null) {
+        await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension, existing.blobHash);
+      }
+    }
     log.info('[VFS::handlers] File reused: %s', existing.id);
     const reusedPdf = existing.mimeType === 'application/pdf' || existing.fileName.toLowerCase().endsWith('.pdf');
     const reusedImage = existing.mimeType?.startsWith('image/') ?? false;
@@ -245,7 +299,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   let previewJson: string | null = null;
   let extractedText: string | null = null;
   let pageCount: number | null = null;
-  if (isPdf) {
+  if (content !== null && isPdf) {
     log.info('[VFS::handlers] PDF detected, triggering preview render: %s', params.name);
     const rendered = await renderPreview(deps, processing, conn, blobsDir, content, saga, '[VFS::handlers]');
     ({ previewJson, extractedText, pageCount } = rendered);
@@ -253,7 +307,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       log.info('[VFS::handlers] PDF preview rendered: %d pages, text_len=%d, has_preview=%s',
         rendered.rendered.pageCount, utf8ByteLength(rendered.extractedText ?? ''), previewJson !== null);
     }
-  } else {
+  } else if (content !== null) {
     const extension = extensionOf(params.name)?.toLowerCase() ?? null;
     const isZipArchive = extension === 'zip'
       || ['application/zip', 'application/x-zip-compressed'].includes(params.mimeType.trim().toLowerCase());
@@ -295,9 +349,13 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   // content, so neither read_file_bytes nor vfs_get_file_content could recover it.
   let saved: [string | null, VfsFile, boolean];
   try {
-    const persistedPath = await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension);
+    const persistedPath = stagedBlob !== null
+      ? await repos.blobs.persistStagedBlob(conn, blobsDir, stagedBlob, blobExtension)
+      : await repos.blobs.persistBlob(conn, blobsDir, content!, blobExtension);
     saved = deps.withSavepoint(conn, 'vfs_upload_file_saga', () => {
-      const blobHash = repos.blobs.storeBlob(conn, blobsDir, content, params.mimeType, blobExtension, persistedPath).hash;
+      const blobHash = stagedBlob !== null
+        ? repos.blobs.storeStagedBlob(conn, blobsDir, stagedBlob, params.mimeType, blobExtension, persistedPath).hash
+        : repos.blobs.storeBlob(conn, blobsDir, content!, params.mimeType, blobExtension, persistedPath).hash;
       const [file, created] = repos.files.createFileWithDocDataInFolderOutcome(conn, sha256, params.name, size, fileType,
         params.mimeType, blobHash, null, targetFolderId, previewJson, extractedText, pageCount);
       return [blobHash, file, created] as [string | null, VfsFile, boolean];
@@ -380,10 +438,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     indexStatus = { queued: indexQueued, unitsCreated: indexUnitsCreated, message: msg };
   }
 
-  const mediaKind = deps.mediaKind ?? ownerMediaKind();
-  if (created) {
-    const kind = mediaKind(params.mimeType, params.name);
-    if (kind !== null && kind !== undefined) deps.hooks.notify(file.id);
+  if (created && isMedia) {
+    deps.hooks.notify(file.id);
   }
 
   if (isPdf || isImage) {
@@ -396,6 +452,9 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   if (ocrStatus !== undefined) out.ocrStatus = ocrStatus;
   if (indexStatus !== undefined) out.indexStatus = indexStatus;
   return out;
+  } finally {
+    stagedBlob?.dispose();
+  }
 }
 
 /** tokio::spawn(start_pipeline): detached, failure logged at error. */

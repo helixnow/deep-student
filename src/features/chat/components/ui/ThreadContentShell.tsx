@@ -20,7 +20,7 @@ export const ThreadContentShell: React.FC<ThreadContentShellProps> = ({
   return (
     <div
       data-slot="thread-content-shell"
-      className={cn('mx-auto w-full', width === 'full' ? 'max-w-full' : 'max-w-thread', className)}
+      className={cn('mx-auto w-full', 'min-w-0', width === 'full' ? 'max-w-full' : 'max-w-thread', className)}
       {...props}
     >
       {children}

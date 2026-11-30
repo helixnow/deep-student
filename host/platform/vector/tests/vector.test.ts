@@ -58,6 +58,14 @@ describe('LanceDB 0.22.1 real native provider', () => {
       const result = await table.fullTextSearch!('学习', { columns: ['id'], limit: 5 });
       expect(result.map(r => r.id)).toEqual(['cjk']);
       expect(typeof result[0]?._score).toBe('number');
+      // PR-19-2: createIndex forwards options.replace=true instead of hardcoding replace=false.
+      const createIndexWithOptions = table.createIndex as unknown as (
+        columns: readonly string[],
+        kind: string,
+        options?: { replace?: boolean },
+      ) => Promise<void>;
+      await expect(createIndexWithOptions(['id'], 'btree', { replace: false })).rejects.toThrow(/already exists/i);
+      await expect(createIndexWithOptions(['id'], 'btree', { replace: true })).resolves.toBeUndefined();
       await table.optimizeAll!({ olderThanDays: 7, deleteUnverified: false });
       expect(await table.countRows()).toBe(2);
     } finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }

@@ -20,7 +20,7 @@ import { isConfigIdFormat } from './constants.ts';
 import { ToolLoop, errorMessage, type ToolLoopDependencies } from './tool-loop.ts';
 import type { CompactionOutcome } from './compaction-outcome.ts';
 import { compactionDidCompact, compactionIsFailed, compactionReasonCode, compactionTokenEstimates } from './compaction-outcome.ts';
-import { hasTokens } from './token-usage.ts';
+import { hasTokens, toWireTokenUsage } from './token-usage.ts';
 import type { CanonicalContentPart } from '../../chat/api.ts';
 import type { CanonicalVfsImage } from './images.ts';
 import { InjectionThrottle } from '../../agent-workspace/portable.ts';
@@ -235,7 +235,8 @@ export class PipelineExecution {
         log.info(`[ChatV2::pipeline] Pipeline cancelled for session=${sessionId}, attempting to save partial results...`);
       } else {
         ctx.failed = true;
-        log.error(`[ChatV2::pipeline] Pipeline error for session=${sessionId}: ${errorMessage(error)}, attempting to save partial results...`);
+        ctx.terminalError = errorMessage(error);
+        log.error(`[ChatV2::pipeline] Pipeline error for session=${sessionId}: ${ctx.terminalError}, attempting to save partial results...`);
       }
       const adapter = ctx.currentAdapter;
       if (adapter !== null) {
@@ -260,7 +261,7 @@ export class PipelineExecution {
       } else emitter.emitStreamError(assistantId, errorMessage(error));
       throw error;
     }
-    emitter.emitStreamCompleteWithUsage(assistantId, ctx.elapsedMs(), hasTokens(ctx.tokenUsage) ? ctx.tokenUsage : null);
+    emitter.emitStreamCompleteWithUsage(assistantId, ctx.elapsedMs(), hasTokens(ctx.tokenUsage) ? toWireTokenUsage(ctx.tokenUsage) : null);
     this.deps.effects.accumulateGoalUsage(sessionId, emitter, ctx.tokenUsage.totalTokens, ctx.elapsedMs());
     this.deps.effects.emitAnswerFinished?.({
       sessionId,

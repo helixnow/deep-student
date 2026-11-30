@@ -339,5 +339,11 @@
     "applyingChanges": "应用变更",
     "applyingDownloadedChanges": "应用下载变更",
     "uploadBatch": "上传批次 {{batch}}"
+  },
+  "manifestDivergence": {
+    "title": "检测到本地与云端存在待合并差异",
+    "summary": "共 {{count}} 个数据库存在版本差异，目前有 0 条未解决的记录级冲突。",
+    "hint": "直接执行一次双向同步即可按当前合并策略自动合并两边变更；仅当同步过程中发现同一条记录在两端同时修改时，才会在下方「记录级冲突」面板出现待人工处理的条目。",
+    "runBidirectionalNow": "立即执行双向同步"
   }
 }

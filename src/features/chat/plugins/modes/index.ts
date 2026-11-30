@@ -6,11 +6,10 @@
 
 // 导入即注册
 import './chat';
-import './analysis';
 
 // 导出模式名称
 export { CHAT_MODE } from './chat';
-export { ANALYSIS_MODE } from './analysis';
+export { ANALYSIS_MODE } from '../../types/analysis';
 
 // 导出 analysis 模式类型和辅助函数
 export type {
@@ -18,13 +17,13 @@ export type {
   OcrMeta,
   AnalysisModeState,
   AnalysisInitConfig,
-} from './analysis';
+} from '../../types/analysis';
 export {
   createInitialAnalysisModeState,
   canSendInAnalysisMode,
   getAnalysisOcrStatus,
   retryOcr,
-} from './analysis';
+} from '../../types/analysis';
 
 // textbook 相关类型和函数保留导出，供教材功能使用
 // 注意：textbook 不再作为独立模式，而是通过 TextbookContext 控制侧栏

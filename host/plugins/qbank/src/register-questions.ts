@@ -2,6 +2,14 @@ import type {
   CreateQuestionParams, QuestionFilters, QuestionSearchFilters, UpdateQuestionParams,
 } from '../api.ts';
 import type { MistakeListFilters } from '../repository/questions.ts';
+import {
+  assertNonEmptyString,
+  assertPlainObject,
+  assertString,
+  assertStringList,
+  invalidArgumentError,
+  validateCommandArgs,
+} from '../../../platform/errors/api.ts';
 import * as questions from './question-service.ts';
 import { serviceCall, type QbankPluginDeps } from './plugin-deps.ts';
 
@@ -32,31 +40,75 @@ export function registerQuestions(deps: QbankPluginDeps): void {
     serviceCall(() => qbank.getQuestion(questionId)));
   ctx.commands.register<{ examId: string; cardId: string }>('qbank_get_question_by_card_id', ({ examId, cardId }) =>
     serviceCall(() => qbank.getQuestionByCardId(examId, cardId)));
-  ctx.commands.register<{ params: CreateQuestionParams }>('qbank_create_question', ({ params }) =>
-    serviceCall(() => qbank.createQuestion(params)));
-  ctx.commands.register<{ paramsList: CreateQuestionParams[] }>('qbank_batch_create_questions', ({ paramsList }) =>
-    serviceCall(() => qbank.batchCreateQuestions(paramsList)));
-  ctx.commands.register<{ request: UpdateQuestionRequest }>('qbank_update_question', ({ request }) =>
-    serviceCall(() => qbank.updateQuestion(request.question_id, request.params, request.record_history ?? false)));
-  ctx.commands.register<{ request: BatchUpdateQuestionsRequest }>('qbank_batch_update_questions', ({ request }) =>
-    serviceCall(() => qbank.batchUpdateQuestions(request.question_ids, request.params)));
-  ctx.commands.register<{ questionId: string }>('qbank_delete_question', ({ questionId }) =>
-    serviceCall(() => { qbank.deleteQuestion(questionId); return null; }));
-  ctx.commands.register<{ questionIds: string[] }>('qbank_batch_delete_questions', ({ questionIds }) =>
-    serviceCall(() => qbank.batchDeleteQuestions(questionIds)));
-  ctx.commands.register<{ request: SubmitAnswerRequest }>('qbank_submit_answer', ({ request }) => serviceCall(() => {
-    const submissionId = request.regrade_submission_id?.trim();
-    if (submissionId && request.is_correct_override != null) {
-      return qbank.regradeSubmission(request.question_id, submissionId, request.is_correct_override);
-    }
-    if (request.is_correct_override != null) {
-      log.warn(`[qbank_submit_answer] Received is_correct_override for question_id=${request.question_id}`);
-    }
-    return qbank.submitAnswer(request.question_id, request.user_answer,
-      request.is_correct_override ?? null, request.client_request_id ?? null);
-  }));
-  ctx.commands.register<{ questionId: string }>('qbank_toggle_favorite', ({ questionId }) =>
-    serviceCall(() => qbank.toggleFavorite(questionId)));
+  ctx.commands.register<{ params: CreateQuestionParams }>('qbank_create_question', (rawArgs) => {
+    validateCommandArgs('qbank_create_question', rawArgs, (a) => {
+      assertPlainObject('qbank_create_question', a.params, 'params');
+    });
+    return serviceCall(() => qbank.createQuestion(rawArgs.params));
+  });
+  ctx.commands.register<{ paramsList: CreateQuestionParams[] }>('qbank_batch_create_questions', (rawArgs) => {
+    validateCommandArgs('qbank_batch_create_questions', rawArgs, (a) => {
+      if (!Array.isArray(a.paramsList)) {
+        throw invalidArgumentError('qbank_batch_create_questions', "'paramsList' must be an array");
+      }
+    });
+    return serviceCall(() => qbank.batchCreateQuestions(rawArgs.paramsList));
+  });
+  ctx.commands.register<{ request: UpdateQuestionRequest }>('qbank_update_question', (rawArgs) => {
+    validateCommandArgs('qbank_update_question', rawArgs, (a) => {
+      const req = assertPlainObject('qbank_update_question', a.request, 'request');
+      assertNonEmptyString('qbank_update_question', req.question_id, 'request.question_id');
+      assertPlainObject('qbank_update_question', req.params, 'request.params');
+    });
+    const { request } = rawArgs;
+    return serviceCall(() => qbank.updateQuestion(request.question_id, request.params, request.record_history ?? false));
+  });
+  ctx.commands.register<{ request: BatchUpdateQuestionsRequest }>('qbank_batch_update_questions', (rawArgs) => {
+    validateCommandArgs('qbank_batch_update_questions', rawArgs, (a) => {
+      const req = assertPlainObject('qbank_batch_update_questions', a.request, 'request');
+      assertStringList('qbank_batch_update_questions', req.question_ids, 'request.question_ids');
+      assertPlainObject('qbank_batch_update_questions', req.params, 'request.params');
+    });
+    const { request } = rawArgs;
+    return serviceCall(() => qbank.batchUpdateQuestions(request.question_ids, request.params));
+  });
+  ctx.commands.register<{ questionId: string }>('qbank_delete_question', (rawArgs) => {
+    validateCommandArgs('qbank_delete_question', rawArgs, (a) => {
+      assertNonEmptyString('qbank_delete_question', a.questionId, 'questionId');
+    });
+    return serviceCall(() => { qbank.deleteQuestion(rawArgs.questionId); return null; });
+  });
+  ctx.commands.register<{ questionIds: string[] }>('qbank_batch_delete_questions', (rawArgs) => {
+    validateCommandArgs('qbank_batch_delete_questions', rawArgs, (a) => {
+      assertStringList('qbank_batch_delete_questions', a.questionIds, 'questionIds');
+    });
+    return serviceCall(() => qbank.batchDeleteQuestions(rawArgs.questionIds));
+  });
+  ctx.commands.register<{ request: SubmitAnswerRequest }>('qbank_submit_answer', (rawArgs) => {
+    validateCommandArgs('qbank_submit_answer', rawArgs, (a) => {
+      const req = assertPlainObject('qbank_submit_answer', a.request, 'request');
+      assertNonEmptyString('qbank_submit_answer', req.question_id, 'request.question_id');
+      assertString('qbank_submit_answer', req.user_answer, 'request.user_answer');
+    });
+    const { request } = rawArgs;
+    return serviceCall(() => {
+      const submissionId = request.regrade_submission_id?.trim();
+      if (submissionId && request.is_correct_override != null) {
+        return qbank.regradeSubmission(request.question_id, submissionId, request.is_correct_override);
+      }
+      if (request.is_correct_override != null) {
+        log.warn(`[qbank_submit_answer] Received is_correct_override for question_id=${request.question_id}`);
+      }
+      return qbank.submitAnswer(request.question_id, request.user_answer,
+        request.is_correct_override ?? null, request.client_request_id ?? null);
+    });
+  });
+  ctx.commands.register<{ questionId: string }>('qbank_toggle_favorite', (rawArgs) => {
+    validateCommandArgs('qbank_toggle_favorite', rawArgs, (a) => {
+      assertNonEmptyString('qbank_toggle_favorite', a.questionId, 'questionId');
+    });
+    return serviceCall(() => qbank.toggleFavorite(rawArgs.questionId));
+  });
   ctx.commands.register<{ examId: string }>('qbank_get_stats', ({ examId }) =>
     serviceCall(() => qbank.getStats(examId)));
   ctx.commands.register<{ examId: string }>('qbank_count_by_type', ({ examId }) =>
@@ -67,13 +119,27 @@ export function registerQuestions(deps: QbankPluginDeps): void {
     serviceCall(() => qbank.getHistory(questionId, limit)));
   ctx.commands.register<{ questionId: string; limit: number | null }>('qbank_get_submissions', ({ questionId, limit }) =>
     serviceCall(() => qbank.getSubmissions(questionId, limit ?? 20)));
-  ctx.commands.register<{ examId: string }>('qbank_reset_progress', ({ examId }) =>
-    serviceCall(() => qbank.resetProgress(examId)));
-  ctx.commands.register<{ questionIds: string[] }>('qbank_reset_questions_progress', ({ questionIds }) =>
-    serviceCall(() => qbank.resetQuestionsProgress(questionIds)));
+  ctx.commands.register<{ examId: string }>('qbank_reset_progress', (rawArgs) => {
+    validateCommandArgs('qbank_reset_progress', rawArgs, (a) => {
+      assertNonEmptyString('qbank_reset_progress', a.examId, 'examId');
+    });
+    return serviceCall(() => qbank.resetProgress(rawArgs.examId));
+  });
+  ctx.commands.register<{ questionIds: string[] }>('qbank_reset_questions_progress', (rawArgs) => {
+    validateCommandArgs('qbank_reset_questions_progress', rawArgs, (a) => {
+      assertStringList('qbank_reset_questions_progress', a.questionIds, 'questionIds');
+    });
+    return serviceCall(() => qbank.resetQuestionsProgress(rawArgs.questionIds));
+  });
   ctx.commands.register<{ questionId: string; imageId: string }>('qbank_remove_question_image',
-    ({ questionId, imageId }) => serviceCall(() => {
-      questions.removeQuestionImage(deps.questionHost(), questionId, imageId);
-      return null;
-    }));
+    (rawArgs) => {
+      validateCommandArgs('qbank_remove_question_image', rawArgs, (a) => {
+        assertNonEmptyString('qbank_remove_question_image', a.questionId, 'questionId');
+        assertNonEmptyString('qbank_remove_question_image', a.imageId, 'imageId');
+      });
+      return serviceCall(() => {
+        questions.removeQuestionImage(deps.questionHost(), rawArgs.questionId, rawArgs.imageId);
+        return null;
+      });
+    });
 }

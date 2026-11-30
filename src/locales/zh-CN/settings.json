@@ -180,10 +180,10 @@
         "reasoning": "推理"
       },
       "subtitle": "配置您的AI模型接口连接与基础信息",
-      "protocol_label": "OpenAI 协议",
+      "protocol_label": "API 协议",
       "protocol_hint": "可以跟随供应商，也可以为这个模型单独选择协议。",
       "protocol_inherit": "跟随供应商（{{protocol}}）",
-      "responses_unavailable": "当前供应商或模型暂不支持 OpenAI Responses（如 DeepSeek 仅官方端点的 V4 列名型号支持：v4-flash / v4-pro / v4-flash-vision-exp；V3.x 与反代/中转端点会回落 OpenAI Chat）。",
+      "responses_unavailable": "当前供应商或模型暂不支持 OpenAI Responses（如硅基流动、NVIDIA 仅支持 Chat Completions；DeepSeek V3.x、豆包旧版机型、百炼语音/非白名单机型与 Mistral Magistral 会自动使用 OpenAI Chat）。",
       "protocols": {
         "openai_chat_completions": {
           "label": "OpenAI Chat",
@@ -191,7 +191,7 @@
         },
         "openai_responses": {
           "label": "OpenAI Responses",
-          "description": "使用 /responses，适合 OpenAI 新接口与原生 Responses 语义。"
+          "description": "使用 /responses，支持 OpenAI、DeepSeek、豆包、Grok、Mistral 等及兼容 Responses 的平台。"
         },
         "google_generate_content": {
           "label": "Google GenerateContent",
@@ -199,7 +199,7 @@
         },
         "anthropic_messages": {
           "label": "Anthropic Messages",
-          "description": "Claude 原生 Messages 接口。"
+          "description": "原生 Messages 协议，适用于 Claude，以及 MiniMax（官方默认）、智谱、Moonshot、小米 MiMo 等兼容端点。"
         }
       },
       "model_name_hint": "请输入准确的模型名称，这将用于API调用",
@@ -338,24 +338,24 @@
       },
       "zhipu": {
         "title": "智谱 GLM 思维配置",
-        "description": "GLM-4.7 默认启用 thinking，支持 clear_thinking 参数",
+        "description": "GLM-4.7 / GLM-5 系列支持思维模式，并可通过 clear_thinking 控制是否保留历史思考内容",
         "enable_thinking": "启用思维模式",
-        "enable_thinking_hint": "GLM-4.7 默认启用，可显式禁用",
+        "enable_thinking_hint": "支持思维模式的 GLM 模型默认开启，可按需显式关闭",
         "preserve_thinking": "保留历史思维链",
         "preserve_thinking_hint": "设置 clear_thinking=false，保留多轮对话的思维链"
       },
       "moonshot": {
         "title": "Kimi 思维配置",
-        "description": "Kimi K2 Thinking 模型强制 temperature=1.0，max_tokens≥16000",
-        "auto_config": "Kimi Thinking 模型会自动调整参数：temperature=1.0，max_tokens≥16000",
+        "description": "Kimi 思考模型会自动匹配官方采样与输出限制（K3 不使用 K2.x 的 thinking 对象，K2.6 采样参数固定）",
+        "auto_config": "Kimi 思考模型会自动匹配所需的温度与输出长度参数",
         "reasoning_content": "思维链通过 reasoning_content 字段自动返回，无需额外配置"
       },
       "minimax": {
         "title": "MiniMax 配置",
-        "description": "MiniMax 不支持 enable_thinking，使用 reasoning_split 控制思维链分离",
+        "description": "官方端点默认使用 Anthropic Messages 协议；使用 OpenAI 兼容接口时可通过 reasoning_split 分离思考内容",
         "reasoning_split": "Reasoning Split",
         "reasoning_split_hint": "将思维内容分离到 reasoning_details 字段",
-        "no_enable_thinking": "MiniMax API 不支持 enable_thinking 参数"
+        "no_enable_thinking": "MiniMax OpenAI 兼容接口不使用 enable_thinking 参数，请使用上方思考拆分或 Anthropic 协议"
       },
       "mimo": {
         "title": "小米 MiMo",
@@ -421,6 +421,7 @@
     "pinned_label": "推荐",
     "model_count_badge": "{{count}}",
     "provider_type": "提供商",
+    "api_protocol": "API 协议",
     "builtin_siliconflow_notes": "SiliconFlow（硅基流动）内置模板，填入您的 API 密钥即可开始使用。",
     "builtin_codex_notes": "通过 ChatGPT OAuth 使用 OpenAI Codex 订阅访问，请直接登录 ChatGPT 而无需填写 API 密钥。",
     "builtin_vendor_names": {
@@ -442,15 +443,15 @@
     },
     "builtin_notes": {
       "qwen": "阿里云百炼 API（兼容 OpenAI Chat；平台亦支持 Responses / DashScope 原生）。推荐模型: qwen3.7-max(旗舰), qwen3.7-plus(官方默认推荐/多模态), qwen3.6-flash, qwen3.5-plus, qwen3.5-flash, qwen3-max, qwen3.5-397b-a17b, qwen3.5-122b-a10b",
-      "zhipu": "智谱AI 开放平台。可用模型: glm-5.2(当前旗舰, 1M 上下文, 支持 reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash(免费)",
-      "doubao": "火山方舟大模型平台。推荐模型: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 旗舰, 256K 上下文), doubao-seed-evolving (滚动更新 ID), Seed 2.0 全系, Seed 1.8 (doubao-seed-1-8-251228)。可直接用模型名或 ep-* 接入点调用。",
-      "minimax": "MiniMax API。可用模型: MiniMax-M3(最新旗舰, 1M 上下文/多模态), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1",
-      "moonshot": "Kimi API。可用模型: kimi-k3(1M/多模态/强制最高推理), kimi-k2.6(多模态), kimi-k2.7-code(编程/强制思考), kimi-k2.5(多模态), moonshot-v1 系列。kimi-k2 全系与 kimi-k2-thinking 已于 2026-05-25 停服、kimi-latest 已于 2026-01-28 停服。注意: K3 不接受 K2.x thinking 对象；K2.5/K2.6 采样参数锁定。",
+      "zhipu": "智谱AI 开放平台。可用模型：glm-5.4、glm-5.3、glm-5.3-flash、glm-5.2（1M 上下文，支持 reasoning_effort）、glm-5.1、glm-5、glm-4.7、glm-4.6、glm-4.7-flash（免费）。",
+      "doubao": "火山方舟大模型平台（Seed 1.6+/2.x 默认使用 Responses 接口）。推荐模型：doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628（2.1 旗舰，256K 上下文）、doubao-seed-evolving（滚动更新 ID）、Seed 2.0 全系、Seed 1.8（doubao-seed-1-8-251228）。可直接用模型名或 ep-* 接入点调用。",
+      "minimax": "MiniMax API（官方地址默认使用 Anthropic Messages 协议，也支持在 /v1 使用 Chat Completions 与 Responses）。可用模型：MiniMax-M3.1-Flash、MiniMax-M3（1M 上下文/多模态）、MiniMax-M2.7、MiniMax-M2.5、M2.5-highspeed、M2.1。",
+      "moonshot": "Kimi API。可用模型：kimi-k3.1-pro（当前旗舰/1M/多模态）、kimi-k3（1M/多模态/最高推理）、kimi-k2.6（多模态）、kimi-k2.7-code（编程/开启思考）、moonshot-v1 系列。kimi-k2 全系与 kimi-k2.5 已停服。注意：K3 不接受 K2.x thinking 对象；K2.6 采样参数锁定。",
       "openai": "OpenAI 官方 API。当前主线包括 gpt-5.6、gpt-5.5/pro、gpt-5.4/pro/mini/nano；全部模型页仍列出 gpt-5.2/pro、gpt-5.1、gpt-5/pro/mini/nano，以及 o3-pro/o3/o4-mini。o 系列已进入退役期: o1/o3-mini/o4-mini 于 2026-10-23 关停，o3/o3-pro 于 2026-12-11 关停。默认协议建议使用 Responses。",
       "anthropic": "Anthropic 官方 Claude API（Messages 协议）。可用模型: claude-opus-5(旗舰), claude-sonnet-5(均衡), claude-fable-5(思考 always-on), claude-haiku-4-5(轻量, 官方最新 Haiku 仍为 4.5)。注意: 5 系/4.6+ 新代际思考仅接受 thinking:{type:\"adaptive\"}+output_config.effort，非默认采样参数会 400；Haiku 4.5 走 manual extended thinking(budget_tokens)。",
       "nvidia": "NVIDIA NIM hosted API。OpenAI-compatible Chat Completions；模型可通过 /models 拉取。默认不注入 thinking/reasoning 专用参数，避免不同 NIM 模型参数格式不一致。",
-      "mimo": "Xiaomi MiMo API。优先内置 MiMo V2.5-Pro 与 MiMo V2.5（1M context，OpenAI-compatible Chat Completions）；Token Plan 可将 Base URL 改为 token-plan-*.xiaomimimo.com/v1。支持 thinking: { type } 与 reasoning_content 回传。V2.5 TTS/ASR 属语音专项能力，当前不放入聊天模型默认列表。",
-      "gemini": "Google Gemini API (原生模式)。推荐模型: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 于 2026-10-16 关停前仍可用。3.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。"
+      "mimo": "小米 MiMo API。内置默认优先提供 MiMo V2.6-Pro、MiMo V2.6-Flash、MiMo V2.5-Pro 与 MiMo V2.5（1M 上下文，默认兼容 OpenAI Chat Completions，同时支持 Responses 与 Anthropic 协议）；Token Plan 可将接口地址设为 token-plan-*.xiaomimimo.com/v1。支持 thinking: { type } 与 reasoning_content 输出。V2.5 TTS/ASR 为专用语音模型，不列入默认对话列表。",
+      "gemini": "Google Gemini API (原生模式)。推荐模型: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 已关停。3.x/4.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。"
     },
     "builtin_model_tags": {
       "flagship_hybrid_thinking": "旗舰/混合思考",
@@ -500,7 +501,18 @@
       "lightweight_latest_haiku": "轻量/官方最新 Haiku",
       "multimodal": "多模态",
       "latest_stable": "最新稳定",
-      "latest_lightweight": "最新轻量"
+      "latest_lightweight": "最新轻量",
+      "official": "官方",
+      "flagship_reasoning": "旗舰推理",
+      "fast_multimodal": "高速/多模态",
+      "fast_reasoning": "高速推理",
+      "current_flagship_1m_multimodal": "当前旗舰/1M/多模态",
+      "deep_reasoning": "深度推理",
+      "high_compute_reasoning": "高算力推理",
+      "high_speed_multimodal": "高速多模态",
+      "thinking_retired_2026_10": "思考模型, 2026-10 关停",
+      "fast_retired_2026_10": "高速, 2026-10 关停",
+      "lightweight_retired_2026_10": "轻量, 2026-10 关停"
     },
     "welcome_ai_ready_title": "AI 服务已就绪",
     "welcome_ai_ready_desc": "已检测到可用模型（{{model}}），现在即可开始学习；你也可以随时在「模型服务」中调整或添加更多模型。",
@@ -701,8 +713,27 @@
     "name_placeholder": "请输入供应商名称",
     "provider_label": "供应商类型",
     "protocol_label": "API 协议",
-    "protocol_hint": "这里直接二选一：OpenAI Chat 使用 /chat/completions，OpenAI Responses 使用 /responses。",
+    "protocol_hint": "选择该供应商默认使用的接口协议；具体模型仍可在模型设置中单独覆盖。",
     "default_protocol_hint": "未单独选择协议的模型使用此设置。",
+    "official_auto_path_hint": "官方接口在切换协议时会自动适配路径（如 /v1、/anthropic、/api/v1），无需手动修改地址。",
+    "detect_protocols_button": "探测支持协议",
+    "detect_protocols_busy": "探测中...",
+    "detect_protocols_auth_required_hint": "需要有效 API 密钥后才能探测支持的协议。",
+    "detect_protocols_unreachable_hint": "未能连接到该接口或检测到受支持的协议。",
+    "detect_protocols_error_invalid_url": "接口地址格式无效",
+    "detect_protocols_error_unsupported_protocol": "接口地址必须以 http:// 或 https:// 开头",
+    "detect_protocols_short": {
+      "openai_chat_completions": "OpenAI Chat",
+      "openai_responses": "OpenAI Responses",
+      "anthropic_messages": "Anthropic Messages"
+    },
+    "prompt_cache_key_label": "会话缓存路由",
+    "prompt_cache_key_hint": "向支持多轮缓存的接口发送稳定会话标识以提高命中率；若第三方中转站报 400 可设为关闭，或设为始终开启以启用中转缓存亲和。",
+    "prompt_cache_key_options": {
+      "auto": "自动（推荐）",
+      "on": "始终开启",
+      "off": "关闭"
+    },
     "protocols": {
       "openai_chat_completions": "OpenAI Chat Completions",
       "openai_responses": "OpenAI Responses",
@@ -1134,6 +1165,9 @@
       "browser": "浏览器专员"
     },
     "builtin_descriptions": {
+      "default": "通用子代理：完成委派任务，并向主助手返回简洁、有依据的结果摘要。",
+      "worker": "执行型子代理：独立推进并完成委派任务，核验产出结果后向主助手汇报。",
+      "explorer": "调研型子代理：以只读方式检索和查阅资料，整理带出处引用的调研结论。",
       "browser": "最小权限沙箱浏览器子代理，仅启用网页浏览、交互、阅读与内容提取工具。"
     },
     "actions": {
@@ -1546,9 +1580,9 @@
     "reembedding": "重嵌中…",
     "backfilling": "回填中…",
     "rebuilding_fts": "重建中...",
-    "lance_auto_maintain": "LanceDB 自动维护",
-    "lance_auto_maintain_hint": "LanceDB 会为各科目自动维护聊天全文/向量索引。",
-    "lance_auto_maintain_info": "当前使用 LanceDB，聊天索引由系统自动维护。",
+    "lance_auto_maintain": "索引自动维护",
+    "lance_auto_maintain_hint": "知识库索引引擎会为各科目自动维护聊天全文与向量索引。",
+    "lance_auto_maintain_info": "当前启用了自动索引引擎，聊天索引由系统自动维护。",
     "success_reembed": "已强制重嵌科目\"{{subject}}\"的用户消息：{{count}} 条",
     "success_backfill": "已回填科目\"{{subject}}\"的用户消息嵌入：{{count}} 条",
     "no_missing": "科目\"{{subject}}\"没有缺失的用户嵌入任务。",
@@ -1576,9 +1610,9 @@
     "backfilling": "回填中…",
     "limit_label": "回填上限",
     "limit_placeholder": "可空",
-    "lance_auto": "LanceDB 自动维护",
-    "lance_auto_hint": "LanceDB 已自动维护全文与向量索引，无需手动重建。",
-    "lance_auto_maintain_info": "当前使用 LanceDB，聊天索引由系统自动维护。",
+    "lance_auto": "索引自动维护",
+    "lance_auto_hint": "知识库索引引擎已自动维护全文与向量索引，无需手动重建。",
+    "lance_auto_maintain_info": "当前启用了自动索引引擎，聊天索引由系统自动维护。",
     "maintain_all": "维护所有索引",
     "maintaining": "维护中…",
     "success_rebuild_fts": "FTS 重建完成：{{count}} 条",
@@ -2601,7 +2635,9 @@
     "content_required": "内容不能为空",
     "environment_not_supported": "当前环境不支持保存设置",
     "enter_tool_name": "请输入工具名称",
-    "enter_command": "请输入启动命令"
+    "enter_command": "请输入启动命令",
+    "invalid_http_url": "请输入以 http:// 或 https:// 开头的有效地址",
+    "invalid_ws_url": "请输入以 ws:// 或 wss:// 开头的有效地址"
   },
   "mcp_form": {
     "form_mode": "图形表单",
@@ -3478,7 +3514,7 @@
       "vision_parse": "视觉与拍题解析",
       "document_ocr": "文档 OCR 识别",
       "text_embedding": "知识库文本向量",
-      "rag_reranker": "检索重排序"
+      "rag_reranker": "搜索结果精选"
     },
     "roleUnassigned": "未分配",
     "result": {
@@ -3500,16 +3536,16 @@
   },
   "external_import": {
     "entry_short": "从工具导入",
-    "entry_button": "从 Magpie / CC Switch 导入",
+    "entry_button": "从其他 AI 工具导入",
     "sidebar_button_tooltip": "从外部工具导入或增量同步模型配置",
-    "quick_input_placeholder": "粘贴 API 密钥（sk-... / AIzaSy...）或 ccswitch:// 导入链接",
+    "quick_input_placeholder": "粘贴 API 密钥（sk-... / AIzaSy...）或配置导入链接",
     "title": "从外部 AI 工具导入模型配置",
-    "description": "自动扫描本机 Magpie、CC Switch、OpenCode、Claude Code、Codex 配置，或粘贴 ccswitch:// 链接与备份文件一键导入真实上游服务商。",
+    "description": "自动检测本机已安装的其他 AI 工具配置，或粘贴配置链接、选择配置文件一键导入模型服务商。",
     "mode_switch_aria": "导入方式切换",
-    "pick_file_title": "选择外部工具配置文件或备份 (.db / .sql / .json / .toml / .env)",
-    "paste_placeholder": "粘贴 ccswitch://v1/import?... 链接、.env 环境变量块、providers.json 或 SQL 备份片段",
+    "pick_file_title": "选择配置文件或备份文件",
+    "paste_placeholder": "粘贴配置导入链接、环境变量文本或配置文件内容",
     "paste_aria_label": "外部工具配置内容",
-    "paste_hint": "粘贴后将自动识别；支持 ccswitch:// 深链、export/$env: 环境变量、JSON/JSONC 与 SQL 备份",
+    "paste_hint": "粘贴后将自动识别；支持导入链接、环境变量文本及常见配置文件格式",
     "paste_empty_title": "在上方粘贴导入链接或配置片段即可自动解析",
     "source_count_badge": "{{count}} 项",
     "scan_summary_found": "已从 {{sources}} 检出配置（共扫描 {{total}} 类工具）",
@@ -3521,7 +3557,7 @@
     "vendor_selection_summary": "已勾选 {{selected}} / {{total}} 个服务商",
     "scanning": "正在扫描并解析外部配置...",
     "empty_title": "未发现可导入的外部供应商配置",
-    "empty_desc": "若配置保存在自定义目录，可点击「选择配置文件」手动导入 cc-switch.db / providers.json / .sql 备份，或切换到「粘贴链接或配置」直接解析。",
+    "empty_desc": "如果配置保存在其他位置，可点击「选择配置文件」手动导入，或切换到「粘贴链接或配置」直接粘贴内容解析。",
     "extra_keys_badge": "+{{count}} 个备用密钥",
     "selected_models_count": "{{selected}}/{{total}} 个模型",
     "auto_probe_on_import_hint": "该供应商未显式列出模型，导入时将自动探测并精选核心模型（也可先点击「探测模型」手动勾选）。",
@@ -3537,8 +3573,8 @@
       "paste": "粘贴链接或配置"
     },
     "sources": {
-      "magpie": "Magpie",
-      "cc_switch": "CC Switch",
+      "magpie": "本地工具配置",
+      "cc_switch": "本地配置库",
       "opencode": "OpenCode",
       "claude_code": "Claude Code",
       "codex": "Codex",

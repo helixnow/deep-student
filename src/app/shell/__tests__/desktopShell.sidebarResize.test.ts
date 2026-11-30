@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   DESKTOP_SHELL,
   getShellSidebarDragLayout,
+  getShellSidebarMaxWidth,
   resolveShellSidebarResize,
+  shouldAutoCollapseSidebarForViewport,
 } from '../desktopShell';
 
 describe('desktop sidebar resize rules', () => {
@@ -14,6 +16,7 @@ describe('desktop sidebar resize rules', () => {
   it('uses a larger practical free-resize range', () => {
     expect(DESKTOP_SHELL.navigationMinWidth).toBe(260);
     expect(DESKTOP_SHELL.navigationMaxWidth).toBe(480);
+    expect(DESKTOP_SHELL.minMainWorkspaceWidth).toBe(480);
     expect(DESKTOP_SHELL.navigationCloseSnapWidth).toBe(180);
   });
 
@@ -41,15 +44,20 @@ describe('desktop sidebar resize rules', () => {
     });
   });
 
-  it('keeps a custom width and clamps it to the supported range', () => {
+  it('keeps a custom width and clamps it to the viewport-aware range so main workspace retains >= 480px', () => {
     expect(resolveShellSidebarResize(356, 272, 1440)).toEqual({
       collapsed: false,
       width: 356,
     });
 
-    expect(resolveShellSidebarResize(900, 272, 1000)).toEqual({
+    expect(resolveShellSidebarResize(900, 272, 1440)).toEqual({
       collapsed: false,
       width: 480,
+    });
+
+    expect(resolveShellSidebarResize(900, 272, 1000)).toEqual({
+      collapsed: false,
+      width: 340,
     });
   });
 
@@ -67,8 +75,18 @@ describe('desktop sidebar resize rules', () => {
     });
   });
 
-  it('caps the free width at a roomy narrow-screen panel size', () => {
+  it('caps sidebar width by min(480, floor(viewport * 0.34), viewport - 480) and flags narrow viewports for auto-collapse', () => {
+    expect(getShellSidebarMaxWidth(1440)).toBe(480);
+    expect(getShellSidebarMaxWidth(1200)).toBe(408);
+    expect(getShellSidebarMaxWidth(1000)).toBe(340);
+    expect(getShellSidebarMaxWidth(800)).toBe(272);
+    expect(getShellSidebarMaxWidth(700)).toBe(260);
+
     expect(getShellSidebarDragLayout(600, 272, 1440).trackWidth).toBe(480);
-    expect(getShellSidebarDragLayout(600, 272, 800).trackWidth).toBe(480);
+    expect(getShellSidebarDragLayout(600, 272, 800).trackWidth).toBe(272);
+
+    expect(shouldAutoCollapseSidebarForViewport(960)).toBe(false);
+    expect(shouldAutoCollapseSidebarForViewport(740)).toBe(false);
+    expect(shouldAutoCollapseSidebarForViewport(739)).toBe(true);
   });
 });

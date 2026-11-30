@@ -120,8 +120,14 @@ describe('布局', () => {
     expect(p.slot.mainDatabase('/d/app/slots/slotA')).toBe('/d/app/slots/slotA/mistakes.db');
     expect(p.slot.vfsDatabase('/s')).toBe('/s/databases/vfs.db');
     expect(p.slot.masterKeyFile('/s')).toBe('/s/.master_key');
-    expect(p.legacyDeviceIdFiles).toEqual([
-      '/d/app/device_id',
+    expect(p.legacyDeviceIdFiles).toEqual(['/d/app/device_id']);
+    const defaultPaths = createPaths({
+      dataDir: '/h/.local/share/com.deepstudent.app',
+      platform: 'linux',
+      env: { HOME: '/h' },
+    });
+    expect(defaultPaths.legacyDeviceIdFiles).toEqual([
+      '/h/.local/share/com.deepstudent.app/device_id',
       '/h/.local/share/deep-student/.device_id',
       '/h/.config/deep-student/.device_id',
       '/h/deep-student/.device_id',
@@ -296,5 +302,27 @@ describe('device_identity_tests', () => {
       expect(readFileSync(join(dir, '.device_id'), 'utf8').trim()).toBe(id);
     }
     expect(await probe(a)).toBe(idA);
+  });
+
+  it('custom_data_dir_instances_do_not_inherit_global_legacy_device_id', async () => {
+    const home = tempDir();
+    const xdgData = join(home, 'xdg-data');
+    const xdgConfig = join(home, 'xdg-config');
+    const globalLegacyFile = join(xdgData, 'deep-student', '.device_id');
+    write(globalLegacyFile, 'global-shared-device-id');
+
+    const env = { HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig };
+    const customA = tempDir();
+    const customB = tempDir();
+    const defaultDir = join(xdgData, 'com.deepstudent.app');
+
+    const idA = await createPaths({ dataDir: customA, platform: 'linux', env, log: silent }).deviceId();
+    const idB = await createPaths({ dataDir: customB, platform: 'linux', env, log: silent }).deviceId();
+    const idDefault = await createPaths({ dataDir: defaultDir, platform: 'linux', env, log: silent }).deviceId();
+
+    expect(idA).not.toBe('global-shared-device-id');
+    expect(idB).not.toBe('global-shared-device-id');
+    expect(idA).not.toBe(idB);
+    expect(idDefault).toBe('global-shared-device-id');
   });
 });

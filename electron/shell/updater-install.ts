@@ -54,6 +54,29 @@ function moveMacApp(source: string, target: string): void {
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * 构造 macOS 提权替换 `.app` 的 `osascript` 参数数组：
+ * 路径一律经 `--` 后的 `argv` 传入并由 AppleScript `quoted form of` 转义，
+ * 杜绝在 AppleScript 或 shell 引号内做原始字符串插值。
+ */
+export function buildMacElevatedMoveOsascriptArgs(appPath: string, extractPath: string): string[] {
+  return [
+    '-e',
+    'on run argv',
+    '-e',
+    'set appPath to quoted form of (item 1 of argv)',
+    '-e',
+    'set extractPath to quoted form of (item 2 of argv)',
+    '-e',
+    'do shell script "rm -rf -- " & appPath & " && mv -f -- " & extractPath & " " & appPath with administrator privileges',
+    '-e',
+    'end run',
+    '--',
+    appPath,
+    extractPath,
+  ];
+}
+
 async function installMac(bytes: Uint8Array, execPath: string): Promise<void> {
   const appPath = macAppPath(execPath);
   const backup = mkdtempSync(join(tmpdir(), 'tauri_current_app'));
@@ -87,9 +110,8 @@ async function installMac(bytes: Uint8Array, execPath: string): Promise<void> {
       rmSync(backup, { recursive: true, force: true });
       throw new ShellCommandError(ioText(error));
     }
-    const script = `do shell script "rm -rf '${appPath}' && mv -f '${extract}' '${appPath}'" with administrator privileges`;
     try {
-      execFileSync('osascript', ['-e', script], { stdio: 'ignore' });
+      execFileSync('osascript', buildMacElevatedMoveOsascriptArgs(appPath, extract), { stdio: 'ignore' });
     } catch {
       if (!existsSync(appPath) && existsSync(backupApp)) moveMacApp(backupApp, appPath);
       rmSync(extract, { recursive: true, force: true });

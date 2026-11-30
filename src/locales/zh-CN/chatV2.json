@@ -221,6 +221,7 @@
     "actions": {
       "notePageRef": "第 {{page}} 页",
       "noteSourceBacklink": "原文溯源：{{link}}",
+      "noteSourcesHeading": "参考来源",
       "copy": "复制",
       "copySuccess": "已复制到剪贴板",
       "copyFailed": "复制失败",
@@ -296,6 +297,7 @@
     "truncation": {
       "banner": "回复可能因长度限制未完整输出",
       "stoppedBanner": "已暂停生成，可继续补充后续内容",
+      "interruptedBanner": "连接中途中断，回复尚未完整生成，可从当前位置继续",
       "continue": "继续生成",
       "continuing": "正在继续…"
     },
@@ -357,6 +359,9 @@
     "modesNotReady": "未就绪：{{modes}}",
     "useReadyModes": "仅用已就绪模式（{{modes}}）",
     "streamStopped": "已停止生成",
+    "pastedSnippetSummary": "已粘贴 {{charCount}} 字符 · {{lineCount}} 行",
+    "pastedSnippetExpand": "展开",
+    "pastedSnippetRemove": "移除 {{summary}}",
     "uploadStage": {
       "reading": "读取文件",
       "uploading": "上传中",
@@ -473,6 +478,7 @@
       "webSearch": "联网搜索",
       "webSearchHint": "允许模型通过网络搜索获取最新信息",
       "kbScopePick": "选择检索范围（课程 / 文件夹）",
+      "kbScopeConfirm": "确认范围",
       "kbScopeSet": "知识库只检索所选文件夹",
       "kbScopeCleared": "知识库检索全部资料",
       "kbScopeOnly": "只检索：{{name}}",
@@ -1472,6 +1478,8 @@
     "total": "总计",
     "reasoning": "思维链",
     "cached": "缓存命中",
+    "cacheHitRate": "缓存命中率",
+    "cacheWrite": "缓存写入",
     "contextWindow": "上下文窗口",
     "contextUsedPercent": "已用 {{percent}}%",
     "contextRemainingPercent": "剩余 {{percent}}%",
@@ -2263,18 +2271,18 @@
       "description": "[图片] - 用户上传的图片，已作为视觉内容传递给模型",
       "deleted": "[图片已删除或不存在]",
       "invalid": "[图片内容无效]",
-      "vfsError": "[VFS 引用解析失败，请重新上传图片]"
+      "vfsError": "[资料库引用解析失败，请重新上传图片]"
     },
     "note": {
       "label": "笔记",
       "description": "<canvas_note title=\"...\" note-id=\"...\" path=\"...\">笔记内容</canvas_note> - 用户引用的 Canvas 笔记内容",
       "deleted": "[笔记已删除或不存在]",
-      "vfsError": "[VFS 引用解析失败，请重新添加笔记: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加笔记: {{name}}]"
     },
     "essay": {
       "label": "作文",
       "deleted": "[作文已删除或不存在]",
-      "vfsError": "[VFS 引用解析失败，请重新添加作文: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加作文: {{name}}]"
     },
     "systemPrompt": {
       "label": "系统提示"
@@ -2288,28 +2296,28 @@
     "translation": {
       "label": "翻译",
       "deleted": "[翻译已删除或不存在]",
-      "vfsError": "[VFS 引用解析失败，请重新添加翻译: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加翻译: {{name}}]"
     },
     "file": {
       "label": "附件",
       "deleted": "[文件已删除或不存在]",
       "invalid": "[文件内容无效]",
-      "vfsError": "[VFS 引用解析失败，请重新上传文件]"
+      "vfsError": "[资料库引用解析失败，请重新上传文件]"
     },
     "folder": {
       "label": "文件夹",
       "empty": "<!-- 空文件夹 -->",
-      "vfsError": "[VFS 引用解析失败，请重新添加文件夹: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加文件夹: {{name}}]"
     },
     "textbook": {
       "label": "教材",
       "deleted": "[教材已删除或不存在]",
-      "vfsError": "[VFS 引用解析失败，请重新添加教材: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加教材: {{name}}]"
     },
     "exam": {
       "label": "题目集",
       "deleted": "[题目集已删除或不存在]",
-      "vfsError": "[VFS 引用解析失败，请重新添加题目集: {{name}}]"
+      "vfsError": "[资料库引用解析失败，请重新添加题目集: {{name}}]"
     }
   },
   "modelRetry": {

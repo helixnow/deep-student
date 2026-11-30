@@ -132,6 +132,7 @@ export function migrateMobileDatabase(
       }
       if (baselineReady) helpers.markMigrationComplete(runner, first.refineryVersion);
     }
+    helpers.ensureSyncConflictsUpgradeSafety(id);
     try {
       runner.run({
         all: (sql, params) => conn.all(sql, params),

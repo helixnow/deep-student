@@ -7,7 +7,9 @@ import { validateHeaderValue } from './header-value.ts';
 import type { JsonValue, PluginLogger, ProviderAdapter } from '../../api.ts';
 import { AppError } from '../../../../platform/errors/api.ts';
 import { rustTrim } from '../../../../platform/util/portable.ts';
-import { object } from '../json.ts';
+import { field, object } from '../json.ts';
+import { removeKey } from '../json_map.ts';
+import { clampPromptCacheKey, normalizeCacheRetention } from '../providers/provider-utils.ts';
 import { prepareRemoteImages } from '../media/remote-image.ts';
 import { CodexAuthError } from './error.ts';
 import type { CodexAuthManager } from './manager.ts';
@@ -66,7 +68,8 @@ export function isCodexOAuthConfig(config: { authMode?: string | null }): boolea
 /** model2_pipeline.rs:4764 `stable_prompt_cache_key`. */
 export function stablePromptCacheKey(sessionId: string | null | undefined): string {
   const trimmed = rustTrim(sessionId ?? '');
-  return trimmed === '' ? FALLBACK_PROMPT_CACHE_KEY : trimmed;
+  if (trimmed === '') return FALLBACK_PROMPT_CACHE_KEY;
+  return clampPromptCacheKey(trimmed);
 }
 
 function normalizeProtocolValue(value: string | null | undefined): string {
@@ -198,6 +201,9 @@ export async function prepareProviderRequest(
   logger?: PluginLogger,
   version = '0.11.0',
 ): Promise<PreparedProviderRequest> {
+  const cacheRetention = normalizeCacheRetention(
+    field(requestBody, 'cache_retention') ?? field(requestBody, 'cacheRetention'),
+  );
   const preparedBody = await prepareRemoteImages(requestBody);
   const apiKey = options.apiKeyOverride ?? config.apiKey;
   let providerRequest: ReturnType<ProviderAdapter['buildRequest']>;
@@ -233,7 +239,13 @@ export async function prepareProviderRequest(
     throw codexConfigurationError('准备 Responses 请求', error, logger);
   }
   const body = object(prepared.body);
-  if (body !== undefined && !Object.hasOwn(body, 'prompt_cache_key')) body.prompt_cache_key = sessionId;
+  if (body !== undefined) {
+    if (cacheRetention === 'none') {
+      removeKey(body, 'prompt_cache_key');
+    } else if (!Object.hasOwn(body, 'prompt_cache_key')) {
+      body.prompt_cache_key = sessionId;
+    }
+  }
   installCodexHeaders(prepared, auth, sessionId, version, logger);
   prepared.codex = { generation: auth.generation(), sessionId };
   return prepared;

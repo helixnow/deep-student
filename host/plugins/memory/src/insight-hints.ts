@@ -36,8 +36,12 @@ const SILENCE_EVENTS: Record<SilenceReason, string> = {
   user_disabled: 'silence_user_disabled',
 };
 
-function ignoreFailure(write: () => unknown): void {
-  try { write(); } catch { /* boundary-allow empty-catch: Rust `let _ = ...` 显式忽略被动记账失败 */ }
+function ignoreFailure(deps: InsightHintsDeps, context: string, write: () => unknown): void {
+  try {
+    write();
+  } catch (error) {
+    deps.warn(`[ChatV2::pipeline] insight passive bookkeeping failed (${context}): ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export function existenceHints(deps: InsightHintsDeps, request: InsightHintRequest): string | null {
@@ -47,7 +51,7 @@ export function existenceHints(deps: InsightHintsDeps, request: InsightHintReque
     recordInsightEventIdempotent(vfs, request.sessionId, request.userMessageId, insightId, eventType, level);
 
   if (!policy.enabled) {
-    ignoreFailure(() => record(null, 'silence_user_disabled', 'hidden'));
+    ignoreFailure(deps, 'silence_user_disabled', () => record(null, 'silence_user_disabled', 'hidden'));
     return null;
   }
 
@@ -63,7 +67,7 @@ export function existenceHints(deps: InsightHintsDeps, request: InsightHintReque
   }
 
   if (candidates.length === 0) {
-    ignoreFailure(() => record(null, 'silence_no_match', 'hidden'));
+    ignoreFailure(deps, 'silence_no_match', () => record(null, 'silence_no_match', 'hidden'));
     return null;
   }
 
@@ -75,10 +79,10 @@ export function existenceHints(deps: InsightHintsDeps, request: InsightHintReque
       const [title] = filterContent(outcome.level, candidate.card.title, '', '');
       let inserted = false;
       try { inserted = record(candidate.card.id, 'shown_existence', outcome.level); } catch { inserted = false; }
-      if (inserted) ignoreFailure(() => bumpInsightStat(vfs, candidate.card.id, 'shown_count'));
+      if (inserted) ignoreFailure(deps, 'shown_count', () => bumpInsightStat(vfs, candidate.card.id, 'shown_count'));
       lines.push(`- [灵感] ${title}`);
     } else {
-      ignoreFailure(() => record(candidate.card.id, SILENCE_EVENTS[outcome.reason], 'hidden'));
+      ignoreFailure(deps, SILENCE_EVENTS[outcome.reason], () => record(candidate.card.id, SILENCE_EVENTS[outcome.reason], 'hidden'));
     }
   });
   return lines.length === 0 ? null : lines.join('\n');

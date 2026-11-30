@@ -59,7 +59,7 @@ it('the paths plugin used by createTestHost never resolves the real user home un
 });
 
 it('an explicitly injected env is kept as-is', () => {
-  const paths = createPaths({ dataDir: '/d/app', platform: 'linux', env: { HOME: '/h' }, log: () => {} });
+  const paths = createPaths({ dataDir: '/h/.local/share/com.deepstudent.app', platform: 'linux', env: { HOME: '/h' }, log: () => {} });
   expect(paths.os.home).toBe('/h');
   expect(paths.legacyDeviceIdFiles).toContain('/h/deep-student/.device_id');
 });

@@ -125,8 +125,7 @@ it('async textSearch handles multi-line chunked regex, anchors, literal pre-filt
 
   const { host, storage } = await createWorkspaceHost();
   try {
-    const wsRoot = path.join(host.app.dataDir, 'ws');
-    fs.mkdirSync(wsRoot);
+    const wsRoot = tmp();
     fs.writeFileSync(path.join(wsRoot, 'a.ts'), `${filler}\nexport const needle_42 = 1;\n`);
     await host.invoke('chat_v2_set_workspace_root', { path: wsRoot });
     const executor = new CodeNavigationExecutor(() => nativeRegex, () => host.ctx.nativeWindowsFiles);

@@ -16,8 +16,11 @@ import { randomHex } from './random.ts';
 import { bytesEqual } from './bytes.ts';
 
 export const VERIFIED_PUBLISH_UNCONDITIONAL_WRITE_CODE = 'E_VERIFIED_PUBLISH_UNCONDITIONAL_WRITE';
+export const VERIFIED_PUBLISH_CONFLICT_CODE = 'E_VERIFIED_PUBLISH_CONFLICT';
 export const VERIFIED_PUBLISH_MISMATCH_CODE = 'E_VERIFIED_PUBLISH_MISMATCH';
 export const VERIFIED_PUBLISH_OVERSIZE_CODE = 'E_VERIFIED_PUBLISH_OVERSIZE';
+/** Sentinel `expectedGeneration` requiring the target key not to exist (`If-None-Match: *`). */
+export const EXPECTED_GENERATION_ABSENT = '';
 
 export type PublishRecovery = 'KeepTmp' | 'IsolateBad';
 
@@ -26,10 +29,67 @@ export interface PublishSpec {
   maxBytes: number;
   expectedGeneration?: string | null;
   recovery: PublishRecovery;
+  /**
+   * When the caller already holds a repository/sync lease and explicitly opts in,
+   * providers that ignore conditional headers or only return weak ETags gracefully
+   * fall back to pre-write `stat` verification + verified write + read-back instead
+   * of throwing `E_VERIFIED_PUBLISH_UNCONDITIONAL_WRITE`.
+   */
+  allowLeaseReadBackFallback?: boolean;
+  /**
+   * Force a mismatch `If-Match` probe against the temporary staging object before
+   * trusting conditional writes (automatically enabled for WebDAV providers).
+   */
+  probeConditionalHeaders?: boolean;
+}
+
+/** Optional atomic conditional-write extension supported by CAS-capable providers. */
+export interface ConditionalCasStorage extends CloudStorage {
+  /**
+   * Atomic conditional PUT matching an existing strong ETag/generation (`If-Match`).
+   * Returns `true` if written, or `false` if the server rejected with 412 / generation mismatch.
+   */
+  putIfMatch?(key: string, data: Uint8Array, expectedGeneration: string): Promise<boolean>;
+  /**
+   * Optional provider-specific capability probe confirming mismatch `If-Match` fails closed.
+   */
+  verifyConditionalPutSupport?(probeKey?: string): Promise<boolean>;
+}
+
+/** Per-storage cache for WebDAV/probed conditional `If-Match` enforcement results. */
+const conditionalIfMatchProbeCache = new WeakMap<CloudStorage, boolean>();
+
+export function isWeakEtag(etag: string | null | undefined): boolean {
+  return etag != null && /^\s*w\//i.test(etag);
+}
+
+export function normalizeStrongEtag(etag: string): string {
+  const trimmed = etag.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
 }
 
 export function unconditionalSpec(key: string, maxBytes: number, recovery: PublishRecovery): PublishSpec {
   return { key, maxBytes, expectedGeneration: null, recovery };
+}
+
+export function conditionalSpec(
+  key: string,
+  maxBytes: number,
+  expectedGeneration: string,
+  recovery: PublishRecovery,
+  options?: { allowLeaseReadBackFallback?: boolean; probeConditionalHeaders?: boolean },
+): PublishSpec {
+  return {
+    key,
+    maxBytes,
+    expectedGeneration,
+    recovery,
+    ...(options?.allowLeaseReadBackFallback === undefined ? {} : { allowLeaseReadBackFallback: options.allowLeaseReadBackFallback }),
+    ...(options?.probeConditionalHeaders === undefined ? {} : { probeConditionalHeaders: options.probeConditionalHeaders }),
+  };
 }
 
 function publishError(code: string, message: string): CloudStorageError {
@@ -131,20 +191,128 @@ async function applyRecovery(
   }
 }
 
+const MISMATCH_IF_MATCH_PROBE_ETAG = '"__ds_cas_mismatch_probe__00000000"';
+
+function unconditionalWriteError(
+  storage: CloudStorage,
+  key: string,
+  expectedGeneration: string,
+  reason?: string,
+): CloudStorageError {
+  const detail = reason ? `（${reason}）` : '';
+  return new CloudStorageError('Configuration',
+    `[${VERIFIED_PUBLISH_UNCONDITIONAL_WRITE_CODE}] 后端 ${storage.providerName()} 只支持无条件写${detail}：`
+    + `没有 conditional PUT / If-Match / generation，无法按期望版本 ${JSON.stringify(expectedGeneration)} 条件发布 ${key}。`
+    + '请上层先经租约（sync_lease / backup-v2 仓库租约）串行化，再以无条件规格重试；本原语拒绝假装完成 CAS');
+}
+
+async function deleteTmpBestEffort(storage: CloudStorage, tmpKey: string): Promise<void> {
+  try {
+    await storage.delete(tmpKey);
+  } catch (error) {
+    defaultLogSink().warn(
+      `[VerifiedPublish] 清理暂存对象失败（不影响结果）: ${tmpKey}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function verifyIfMatchEnforcement(
+  storage: ConditionalCasStorage,
+  tmpKey: string,
+  data: Uint8Array,
+): Promise<boolean> {
+  const cached = conditionalIfMatchProbeCache.get(storage);
+  if (cached !== undefined) return cached;
+  let enforced = false;
+  try {
+    if (typeof storage.verifyConditionalPutSupport === 'function') {
+      enforced = await storage.verifyConditionalPutSupport(tmpKey);
+    } else if (typeof storage.putIfMatch === 'function') {
+      // Probe against the temporary staging object we just wrote: a compliant server
+      // MUST reject the bogus If-Match ETag (returning false / 412).
+      const overwritten = await storage.putIfMatch(tmpKey, data, MISMATCH_IF_MATCH_PROBE_ETAG);
+      enforced = !overwritten;
+    }
+  } catch {
+    enforced = false;
+  }
+  conditionalIfMatchProbeCache.set(storage, enforced);
+  return enforced;
+}
+
+async function verifyStatGenerationMatches(
+  storage: CloudStorage,
+  key: string,
+  expectedGeneration: string,
+  tmpKey: string,
+): Promise<void> {
+  const current = await storage.stat(key);
+  if (expectedGeneration === EXPECTED_GENERATION_ABSENT) {
+    if (current !== null) {
+      await deleteTmpBestEffort(storage, tmpKey);
+      throw new CloudStorageError('Conflict',
+        `[${VERIFIED_PUBLISH_CONFLICT_CODE}] 条件发布冲突：目标对象 ${key} 已存在（期望不存在）`);
+    }
+    return;
+  }
+  if (current === null) {
+    await deleteTmpBestEffort(storage, tmpKey);
+    throw new CloudStorageError('Conflict',
+      `[${VERIFIED_PUBLISH_CONFLICT_CODE}] 条件发布冲突：远端对象 ${key} 不存在（期望 ${JSON.stringify(expectedGeneration)}）`);
+  }
+  if (
+    current.etag != null
+    && !isWeakEtag(current.etag)
+    && !isWeakEtag(expectedGeneration)
+    && normalizeStrongEtag(current.etag) !== normalizeStrongEtag(expectedGeneration)
+  ) {
+    await deleteTmpBestEffort(storage, tmpKey);
+    throw new CloudStorageError('Conflict',
+      `[${VERIFIED_PUBLISH_CONFLICT_CODE}] 条件发布冲突：远端对象 ${key} 版本已变更（期望 ${JSON.stringify(expectedGeneration)}，实际 ${JSON.stringify(current.etag)}）`);
+  }
+}
+
 /**
  * Verified publication. Succeeds only when the final key's remote bytes equal `data`.
- * `expectedGeneration` fails closed with the stable unconditional-write code, because
- * none of the transports implement conditional PUT.
+ *
+ * When `expectedGeneration` is specified:
+ * - Uses atomic conditional writes (`putIfAbsent` for `''`, or `putIfMatch` for strong ETags)
+ *   when the provider supports CAS (WebDAV/probed providers are verified via a mismatch
+ *   `If-Match` probe against the temporary staging key);
+ * - Fails closed with `E_VERIFIED_PUBLISH_CONFLICT` on ETag/generation mismatch;
+ * - For providers that lack CAS, ignore conditional headers, or return weak ETags, gracefully
+ *   falls back to lease + pre-write stat + verified read-back when `allowLeaseReadBackFallback`
+ *   is enabled, otherwise fails closed with `E_VERIFIED_PUBLISH_UNCONDITIONAL_WRITE`.
  */
 export async function verifiedPublish(storage: CloudStorage, spec: PublishSpec, data: Uint8Array): Promise<void> {
   validateSpec(spec, data.byteLength);
   const key = spec.key.trim();
+  const casStorage = storage as ConditionalCasStorage;
 
-  if (spec.expectedGeneration != null) {
-    throw new CloudStorageError('Configuration',
-      `[${VERIFIED_PUBLISH_UNCONDITIONAL_WRITE_CODE}] 后端 ${storage.providerName()} 只支持无条件写：`
-      + `没有 conditional PUT / If-Match / generation，无法按期望版本 ${JSON.stringify(spec.expectedGeneration)} 条件发布 ${key}。`
-      + '请上层先经租约（sync_lease / backup-v2 仓库租约）串行化，再以无条件规格重试；本原语拒绝假装完成 CAS');
+  type PublishMode = 'unconditional' | 'put-if-absent' | 'put-if-match' | 'lease-readback-fallback';
+  let mode: PublishMode = 'unconditional';
+  const expectedGen = spec.expectedGeneration;
+  if (expectedGen != null) {
+    const isCreateIfAbsent = expectedGen === EXPECTED_GENERATION_ABSENT;
+    if (!storage.supportsConditionalPut()) {
+      if (!spec.allowLeaseReadBackFallback) {
+        throw unconditionalWriteError(storage, key, expectedGen);
+      }
+      mode = 'lease-readback-fallback';
+    } else if (isCreateIfAbsent) {
+      mode = 'put-if-absent';
+    } else if (isWeakEtag(expectedGen)) {
+      if (!spec.allowLeaseReadBackFallback) {
+        throw unconditionalWriteError(storage, key, expectedGen, '弱 ETag 不支持强 If-Match CAS');
+      }
+      mode = 'lease-readback-fallback';
+    } else if (typeof casStorage.putIfMatch === 'function') {
+      mode = 'put-if-match';
+    } else if (spec.allowLeaseReadBackFallback) {
+      mode = 'lease-readback-fallback';
+    } else {
+      throw unconditionalWriteError(storage, key, expectedGen);
+    }
   }
 
   const tmpKey = `${key}.tmp-${randomHex(6)}`;
@@ -158,11 +326,83 @@ export async function verifiedPublish(storage: CloudStorage, spec: PublishSpec, 
       `${error instanceof Error ? error.message : String(error)}；最终键 ${key} 未被触碰。${disposition}`);
   }
 
-  try { await storage.put(key, data); }
-  catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new CloudStorageError('Unknown', `${detail}；发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+  if (mode === 'put-if-match') {
+    const needsProbe = spec.probeConditionalHeaders === true
+      || storage.providerName().toLowerCase().includes('webdav')
+      || typeof casStorage.verifyConditionalPutSupport === 'function';
+    if (needsProbe) {
+      const enforced = await verifyIfMatchEnforcement(casStorage, tmpKey, data);
+      if (!enforced) {
+        if (spec.allowLeaseReadBackFallback) {
+          defaultLogSink().warn(
+            `[VerifiedPublish] 后端 ${storage.providerName()} 忽略了 If-Match 条件头，已降级为租约+回读校验发布: ${key}`,
+          );
+          mode = 'lease-readback-fallback';
+        } else {
+          await deleteTmpBestEffort(storage, tmpKey);
+          throw unconditionalWriteError(storage, key, expectedGen!, '远端服务端忽略了 If-Match 条件头');
+        }
+      }
+    }
   }
+
+  if (mode === 'unconditional') {
+    try { await storage.put(key, data); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CloudStorageError('Unknown', `${detail}；发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+    }
+  } else if (mode === 'put-if-absent') {
+    let created: boolean;
+    try { created = await storage.putIfAbsent(key, data); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CloudStorageError('Unknown', `${detail}；条件发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+    }
+    if (!created) {
+      await deleteTmpBestEffort(storage, tmpKey);
+      throw new CloudStorageError('Conflict',
+        `[${VERIFIED_PUBLISH_CONFLICT_CODE}] 条件发布冲突：目标对象 ${key} 已存在（期望不存在）`);
+    }
+  } else if (mode === 'put-if-match') {
+    let written: boolean;
+    try { written = await casStorage.putIfMatch!(key, data, expectedGen!); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CloudStorageError('Unknown', `${detail}；条件发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+    }
+    if (!written) {
+      const current = spec.allowLeaseReadBackFallback
+        ? await storage.stat(key).catch(() => null)
+        : null;
+      if (spec.allowLeaseReadBackFallback && current !== null && isWeakEtag(current.etag)) {
+        defaultLogSink().warn(
+          `[VerifiedPublish] 远端对象 ${key} 返回弱 ETag（${current.etag}），已降级为租约+回读校验发布`,
+        );
+        try { await storage.put(key, data); }
+        catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new CloudStorageError('Unknown', `${detail}；发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+        }
+      } else {
+        await deleteTmpBestEffort(storage, tmpKey);
+        throw new CloudStorageError('Conflict',
+          `[${VERIFIED_PUBLISH_CONFLICT_CODE}] 条件发布冲突：远端对象 ${key} 版本已变更（期望 ${JSON.stringify(expectedGen)}）`);
+      }
+    }
+  } else {
+    // lease-readback-fallback: verify expected generation via stat, then perform verified put + read-back.
+    await verifyStatGenerationMatches(storage, key, expectedGen!, tmpKey);
+    defaultLogSink().warn(
+      `[VerifiedPublish] 后端 ${storage.providerName()} 使用租约+回读校验降级发布: ${key}`,
+    );
+    try { await storage.put(key, data); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CloudStorageError('Unknown', `${detail}；发布最终键 ${key} 失败，已保留验证过的暂存对象 ${tmpKey} 供恢复`);
+    }
+  }
+
   try {
     await readBackAndCompare(storage, key, data, spec.maxBytes, '发布后');
   } catch (error) {
@@ -170,10 +410,5 @@ export async function verifiedPublish(storage: CloudStorage, spec: PublishSpec, 
     throw new CloudStorageError('Unknown', `${error instanceof Error ? error.message : String(error)}。${disposition}`);
   }
 
-  try { await storage.delete(tmpKey); }
-  catch (error) {
-    defaultLogSink().warn(
-      `[VerifiedPublish] 发布成功但清理暂存对象失败（不影响结果）: ${tmpKey}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  await deleteTmpBestEffort(storage, tmpKey);
 }

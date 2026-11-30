@@ -15,6 +15,7 @@ import { editorViewCtx } from '@milkdown/kit/core';
 import type { EditorState } from '@milkdown/prose/state';
 import type { CrepeFormattingState } from '@/components/crepe/formattingState';
 import { CrepeEditor, type CrepeEditorApi } from '@/components/crepe';
+import { readCrepeMarkdownSafe } from '@/components/crepe/crepeApiBuilder';
 import { isSelectionClozed, isSelectionHighlighted, toggleClozeSelection, toggleHighlightSelection } from '@/components/crepe/plugins/highlight';
 import type { CrepeSelectionAction } from '@/components/crepe/types';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
@@ -278,6 +279,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const sourceEditorRef = useRef<NoteSourceEditorHandle | null>(null);
   const pendingSourceFocusRef = useRef(false);
   const togglingSourceModeRef = useRef(false);
+  const togglingReadingModeRef = useRef(false);
   const [movingToTrash, setMovingToTrash] = useState(false);
   const [liveTocMarkdown, setLiveTocMarkdown] = useState(initialContent);
   const tocSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -350,6 +352,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     sourceModeRef.current = false;
     pendingSourceFocusRef.current = false;
     togglingSourceModeRef.current = false;
+    togglingReadingModeRef.current = false;
     setMovingToTrash(false);
     setSourceMode(false);
     setIsReviewDue(false);
@@ -1610,6 +1613,43 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   }, [cancelPendingScrollRestore, captureViewportMetrics, editorApi, save.noteIdRef]);
 
   // ── 页面级操作栏与菜单 ──
+  const handleToggleReadingMode = useCallback(async () => {
+    if (readOnly || togglingReadingModeRef.current) return;
+    if (readingMode) {
+      setReadingMode(false);
+      return;
+    }
+    const targetNoteId = save.noteIdRef.current;
+    let needsFlush = save.isCurrentNoteDirty();
+    if (!needsFlush && targetNoteId && !sourceModeRef.current && editorNoteIdRef.current === targetNoteId) {
+      const liveApi = lifecycleApiRef.current;
+      if (liveApi?.getCrepe()) {
+        const readResult = readCrepeMarkdownSafe(liveApi);
+        const lastSavedSnapshot = save.lastSavedMapRef.current.get(targetNoteId) ?? '';
+        if (!readResult.ok || readResult.markdown !== lastSavedSnapshot) {
+          needsFlush = true;
+        }
+      }
+    }
+    if (!needsFlush) {
+      save.cancelDebounce();
+      setReadingMode(true);
+      return;
+    }
+    togglingReadingModeRef.current = true;
+    try {
+      await save.flushNoteDraft(targetNoteId);
+      if (save.isUnmountedRef.current || save.noteIdRef.current !== targetNoteId) return;
+      setReadingMode(true);
+    } catch (error) {
+      if (!save.isUnmountedRef.current) {
+        showGlobalNotification('error', getErrorMessage(error));
+      }
+    } finally {
+      togglingReadingModeRef.current = false;
+    }
+  }, [readOnly, readingMode, save]);
+
   const readingModeLabel = readingMode ? t('notes:toolbar.editing_mode') : t('notes:toolbar.reading_mode');
   const readingModeAction = !readOnly && (
     <DsButton variant="ghost" size="sm" className="notes-chrome-text-button"
@@ -1617,7 +1657,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       aria-label={readingModeLabel}
       title={readingModeLabel}
       aria-pressed={readingMode}
-      onClick={() => { if (!readingMode) void save.flushNoteDraft().catch(() => {}); setReadingMode((prev) => !prev); }}>
+      onClick={() => { void handleToggleReadingMode(); }}>
       {readingMode ? <PencilLine size={15} /> : <BookOpen size={15} />}
       <span>{readingMode ? t('notes:chrome.edit') : t('notes:chrome.read')}</span>
     </DsButton>

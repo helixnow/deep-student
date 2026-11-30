@@ -294,6 +294,17 @@ export class SessionManagerImpl implements ISessionManager {
       console.error(`[SessionManager] Failed to clear skills for session ${sessionId}:`, err);
     }
 
+    try {
+      const { invalidateFrozenSessionSystemPrefix } = await import('../../adapters/tauri/sendOptions');
+      if (operation.cancelled) return;
+      invalidateFrozenSessionSystemPrefix(sessionId);
+    } catch (err: unknown) {
+      console.error(
+        `[SessionManager] Failed to clear frozen system prefix for session ${sessionId}:`,
+        err
+      );
+    }
+
     if (operation.cancelled || this.sessions.get(sessionId) !== store) return;
 
     // 🔧 P0 定时器竞态修复：摘除 store 前统一取消运行时定时器。
@@ -610,6 +621,27 @@ export class SessionManagerImpl implements ISessionManager {
     } catch (err: unknown) {
       console.error(
         `[SessionManager] Failed to clear skills for session ${sessionId}:`,
+        err
+      );
+    }
+
+    // 清理会话冻结的系统提示词前缀缓存
+    try {
+      import('../../adapters/tauri/sendOptions')
+        .then(({ invalidateFrozenSessionSystemPrefix }) => {
+          if (!this.sessions.has(sessionId)) {
+            invalidateFrozenSessionSystemPrefix(sessionId);
+          }
+        })
+        .catch((err: unknown) => {
+          console.error(
+            `[SessionManager] Failed to clear frozen system prefix for session ${sessionId}:`,
+            err
+          );
+        });
+    } catch (err: unknown) {
+      console.error(
+        `[SessionManager] Failed to clear frozen system prefix for session ${sessionId}:`,
         err
       );
     }

@@ -429,10 +429,12 @@ describe('mutual exclusion with manual sync', () => {
     useGlobalSyncStore.getState().endSync();
   });
 
-  const rustCommandsSyncSource = readFileSync(
-    resolve(process.cwd(), 'host/plugins/sync/src/run-sync.ts'),
-    'utf-8',
-  );
+  const rustCommandsSyncSource = [
+    'host/plugins/sync/src/run-sync.ts',
+    'host/plugins/sync/src/sync/orchestrator.ts',
+  ]
+    .map((p) => readFileSync(resolve(process.cwd(), p), 'utf-8'))
+    .join('\n');
   const rustBackupCommonSource = readFileSync(
     resolve(process.cwd(), 'host/plugins/backup/src/operations.ts'),
     'utf-8',

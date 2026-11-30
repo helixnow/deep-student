@@ -2,6 +2,8 @@ export const DESKTOP_SHELL = {
   navigationWidth: 320,
   navigationMinWidth: 260,
   navigationMaxWidth: 480,
+  minMainWorkspaceWidth: 480,
+  maxSidebarViewportRatio: 0.34,
   navigationCloseSnapWidth: 180,
   navigationDefaultSnapDistance: 24,
   titlebarBaseHeight: 40,
@@ -19,8 +21,23 @@ export interface ShellSidebarDragLayout {
   translateX: number;
 }
 
-export function getShellSidebarMaxWidth(_viewportWidth?: number) {
-  return DESKTOP_SHELL.navigationMaxWidth;
+export function shouldAutoCollapseSidebarForViewport(viewportWidth?: number): boolean {
+  if (viewportWidth === undefined || !Number.isFinite(viewportWidth) || viewportWidth <= 0) {
+    return false;
+  }
+  return viewportWidth < DESKTOP_SHELL.navigationMinWidth + DESKTOP_SHELL.minMainWorkspaceWidth;
+}
+
+export function getShellSidebarMaxWidth(viewportWidth?: number) {
+  if (viewportWidth === undefined || !Number.isFinite(viewportWidth) || viewportWidth <= 0) {
+    return DESKTOP_SHELL.navigationMaxWidth;
+  }
+  const ratioCap = Math.floor(viewportWidth * DESKTOP_SHELL.maxSidebarViewportRatio);
+  const workspaceBudgetCap = Math.floor(viewportWidth - DESKTOP_SHELL.minMainWorkspaceWidth);
+  return Math.min(
+    DESKTOP_SHELL.navigationMaxWidth,
+    Math.max(DESKTOP_SHELL.navigationMinWidth, Math.min(ratioCap, workspaceBudgetCap))
+  );
 }
 
 export function clampShellSidebarWidth(width: number, viewportWidth?: number) {
@@ -43,10 +60,13 @@ export function resolveShellSidebarResize(
   }
 
   const width = clampShellSidebarWidth(requestedWidth, viewportWidth);
-  if (Math.abs(width - DESKTOP_SHELL.navigationWidth) <= DESKTOP_SHELL.navigationDefaultSnapDistance) {
+  if (
+    Math.abs(Math.round(requestedWidth) - DESKTOP_SHELL.navigationWidth) <=
+    DESKTOP_SHELL.navigationDefaultSnapDistance
+  ) {
     return {
       collapsed: false,
-      width: DESKTOP_SHELL.navigationWidth,
+      width: clampShellSidebarWidth(DESKTOP_SHELL.navigationWidth, viewportWidth),
     };
   }
 

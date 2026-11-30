@@ -1,14 +1,84 @@
 /**
  * Access-token authentication, HttpOnly session cookie exchange, and Same-Origin CSRF check for WebUI.
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export const SESSION_COOKIE_NAME = 'ds_web_session';
+export const SESSION_COOKIE_MAX_AGE_SEC = 2_592_000;
+
+const SESSION_TOKEN_VERSION = 'v1';
+const MAX_REVOKED_SESSIONS = 4096;
+
+interface SessionState {
+  readonly secret: Buffer;
+  epoch: number;
+  readonly revokedIds: Set<string>;
+}
+
+const sessionStates = new WeakMap<WebAuthConfig, SessionState>();
 
 export interface WebAuthConfig {
   /** Required token; `null` disables token auth (`DS_WEB_NO_AUTH=1`). */
   token: string | null;
+}
+
+function getSessionState(auth: WebAuthConfig): SessionState {
+  let state = sessionStates.get(auth);
+  if (!state) {
+    state = {
+      secret: randomBytes(32),
+      epoch: 1,
+      revokedIds: new Set<string>(),
+    };
+    sessionStates.set(auth, state);
+  }
+  return state;
+}
+
+function deriveSessionSigningKey(rootToken: string, state: SessionState): Buffer {
+  return createHmac('sha256', state.secret).update(rootToken, 'utf8').digest();
+}
+
+interface ParsedSessionToken {
+  readonly epoch: number;
+  readonly sessionId: string;
+  readonly issuedAtSec: number;
+  readonly expiresAtSec: number;
+  readonly signingInput: string;
+  readonly mac: string;
+}
+
+function parseSessionToken(raw: string): ParsedSessionToken | null {
+  const parts = raw.split('.');
+  if (parts.length !== 6) return null;
+  const [version, epochStr, sessionId, issuedAtStr, expiresAtStr, mac] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  if (version !== SESSION_TOKEN_VERSION) return null;
+  if (!/^\d+$/.test(epochStr) || !/^\d+$/.test(issuedAtStr) || !/^\d+$/.test(expiresAtStr)) return null;
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(sessionId)) return null;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(mac)) return null;
+  const epoch = Number(epochStr);
+  const issuedAtSec = Number(issuedAtStr);
+  const expiresAtSec = Number(expiresAtStr);
+  if (!Number.isSafeInteger(epoch) || epoch < 1) return null;
+  if (!Number.isSafeInteger(issuedAtSec) || !Number.isSafeInteger(expiresAtSec) || expiresAtSec < issuedAtSec) {
+    return null;
+  }
+  return {
+    epoch,
+    sessionId,
+    issuedAtSec,
+    expiresAtSec,
+    signingInput: `${version}.${epochStr}.${sessionId}.${issuedAtStr}.${expiresAtStr}`,
+    mac,
+  };
 }
 
 export function createWebAuth(options: { token?: string | null; disableAuth?: boolean } = {}): WebAuthConfig {
@@ -16,10 +86,76 @@ export function createWebAuth(options: { token?: string | null; disableAuth?: bo
     return { token: null };
   }
   const configured = options.token?.trim();
-  if (configured && configured.length > 0) {
-    return { token: configured };
+  const auth: WebAuthConfig =
+    configured && configured.length > 0
+      ? { token: configured }
+      : { token: randomBytes(24).toString('hex') };
+  getSessionState(auth);
+  return auth;
+}
+
+/**
+ * 签发独立、可吊销的 HMAC 会话令牌：Cookie 中绝不直接存放根访问令牌原文。
+ *
+ * 格式：`v1.<epoch>.<sessionId>.<issuedAtSec>.<expiresAtSec>.<hmacSha256Base64Url>`
+ */
+export function createSessionToken(
+  auth: WebAuthConfig,
+  options: { ttlSec?: number; nowMs?: number } = {},
+): string {
+  if (auth.token === null) {
+    throw new Error('Cannot issue a session token when authentication is disabled');
   }
-  return { token: randomBytes(24).toString('hex') };
+  const state = getSessionState(auth);
+  const sessionId = randomBytes(16).toString('base64url');
+  const issuedAtSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
+  const ttlSec = Math.max(1, Math.floor(options.ttlSec ?? SESSION_COOKIE_MAX_AGE_SEC));
+  const expiresAtSec = issuedAtSec + ttlSec;
+  const signingInput = `${SESSION_TOKEN_VERSION}.${state.epoch}.${sessionId}.${issuedAtSec}.${expiresAtSec}`;
+  const signingKey = deriveSessionSigningKey(auth.token, state);
+  const mac = createHmac('sha256', signingKey).update(signingInput, 'utf8').digest('base64url');
+  return `${signingInput}.${mac}`;
+}
+
+export function verifySessionToken(cookieValue: string, auth: WebAuthConfig, nowMs = Date.now()): boolean {
+  if (auth.token === null) return false;
+  const parsed = parseSessionToken(cookieValue);
+  if (!parsed) return false;
+  const state = getSessionState(auth);
+  const signingKey = deriveSessionSigningKey(auth.token, state);
+  const expectedMac = createHmac('sha256', signingKey).update(parsed.signingInput, 'utf8').digest('base64url');
+  if (!constantTimeEquals(parsed.mac, expectedMac)) return false;
+  if (parsed.epoch !== state.epoch) return false;
+  if (state.revokedIds.has(parsed.sessionId)) return false;
+  const nowSec = Math.floor(nowMs / 1000);
+  if (nowSec > parsed.expiresAtSec) return false;
+  return true;
+}
+
+/** 吊销单个会话令牌（例如登出或令牌泄露）；返回是否识别到属于当前实例的合法签名令牌。 */
+export function revokeSessionToken(cookieValue: string, auth: WebAuthConfig): boolean {
+  if (auth.token === null) return false;
+  const parsed = parseSessionToken(cookieValue);
+  if (!parsed) return false;
+  const state = getSessionState(auth);
+  const signingKey = deriveSessionSigningKey(auth.token, state);
+  const expectedMac = createHmac('sha256', signingKey).update(parsed.signingInput, 'utf8').digest('base64url');
+  if (!constantTimeEquals(parsed.mac, expectedMac)) return false;
+  if (parsed.epoch !== state.epoch) return true;
+  while (state.revokedIds.size >= MAX_REVOKED_SESSIONS) {
+    const oldest = state.revokedIds.values().next().value;
+    if (oldest === undefined) break;
+    state.revokedIds.delete(oldest);
+  }
+  state.revokedIds.add(parsed.sessionId);
+  return true;
+}
+
+/** 递增会话世代，立即作废此前签发的所有浏览器会话 Cookie（不影响根访问令牌）。 */
+export function revokeAllSessions(auth: WebAuthConfig): void {
+  const state = getSessionState(auth);
+  state.epoch += 1;
+  state.revokedIds.clear();
 }
 
 /**
@@ -75,19 +211,19 @@ export function isRequestAuthenticated(req: IncomingMessage, url: URL, auth: Web
   }
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = cookies[SESSION_COOKIE_NAME];
-  if (cookieToken && constantTimeEquals(cookieToken, auth.token)) {
+  if (cookieToken && verifySessionToken(cookieToken, auth)) {
     return { authenticated: true, viaQueryToken: false };
   }
   return { authenticated: false, viaQueryToken: false };
 }
 
-export function setSessionCookie(res: ServerResponse, token: string, isSecure = false): void {
+export function setSessionCookie(res: ServerResponse, sessionToken: string, isSecure = false): void {
   const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Strict',
-    'Max-Age=2592000',
+    `Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}`,
   ];
   if (isSecure) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));

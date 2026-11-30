@@ -47,6 +47,23 @@
       "notes": "Astra 不接受 none/minimal：官方后端错误文本列出 low,medium,high,xhigh,max。"
     },
     {
+      "id": "openai-gpt57",
+      "family": "openai",
+      "model_contains": ["gpt-5.7"],
+      "levels": ["low", "medium", "high", "xhigh", "max"],
+      "default": "medium",
+      "can_disable": true,
+      "protocol_caps": {
+        "openai_chat_completions": {
+          "max_level": "xhigh",
+          "reason": "官方 Chat Completions 拒绝 max；仅 Responses API 接受。"
+        }
+      },
+      "source_url": "https://developers.openai.com/api/docs/guides/reasoning",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
       "id": "openai-gpt56",
       "family": "openai",
       "model_contains": ["gpt-5.6"],
@@ -122,14 +139,26 @@
     {
       "id": "openai-o-series",
       "family": "openai",
-      "model_contains": ["-o3"],
+      "model_contains": ["o3"],
       "levels": ["low", "medium", "high"],
       "default": "medium",
       "can_disable": false,
       "source_url": "https://developers.openai.com/api/docs/models/o3",
-      "verified_at": "2026-10-03",
+      "verified_at": "2026-11-28",
       "verification": "third-party",
-      "notes": "o 系列官方页已标 Deprecated 且不再列档位；low/medium/high 来自 OpenRouter/models.dev 交叉验证。"
+      "notes": "o3 系列（o3 / o3-mini / o3-pro / openai/o3）按词元边界匹配；low/medium/high 来自 OpenRouter/models.dev 交叉验证。"
+    },
+    {
+      "id": "openai-o4-series",
+      "family": "openai",
+      "model_contains": ["o4"],
+      "levels": ["low", "medium", "high"],
+      "default": "medium",
+      "can_disable": false,
+      "source_url": "https://developers.openai.com/api/docs/models/o4-mini",
+      "verified_at": "2026-11-28",
+      "verification": "third-party",
+      "notes": "o4 系列（o4-mini 等）按词元边界匹配，强制思考不可关闭。"
     },
     {
       "id": "openai-gpt-oss",
@@ -166,6 +195,17 @@
       "verification": "official"
     },
     {
+      "id": "anthropic-always-on-opus-5-5",
+      "family": "claude",
+      "model_contains": ["opus-5-5"],
+      "levels": ["low", "medium", "high", "xhigh", "max"],
+      "default": "medium",
+      "can_disable": false,
+      "source_url": "https://platform.claude.com/docs/en/docs/build-with-claude/effort",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
       "id": "anthropic-always-on-fable-mythos",
       "family": "claude",
       "model_contains": ["fable"],
@@ -174,6 +214,79 @@
       "can_disable": false,
       "source_url": "https://platform.claude.com/docs/en/docs/build-with-claude/thinking-troubleshooting",
       "verified_at": "2026-10-03",
+      "verification": "official"
+    },
+    {
+      "id": "anthropic-always-on-mythos",
+      "family": "claude",
+      "model_contains": ["mythos"],
+      "levels": ["low", "medium", "high", "xhigh", "max"],
+      "default": "high",
+      "can_disable": false,
+      "source_url": "https://platform.claude.com/docs/en/docs/build-with-claude/thinking-troubleshooting",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
+      "id": "gemini-4-carbon",
+      "family": "gemini",
+      "model_contains": ["gemini-4", "carbon"],
+      "levels": ["low", "medium", "high"],
+      "level_aliases": {
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high"
+      },
+      "default": "high",
+      "can_disable": false,
+      "source_url": "https://ai.google.dev/gemini-api/docs/thinking",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
+      "id": "gemini-4-argon",
+      "family": "gemini",
+      "model_contains": ["gemini-4", "argon"],
+      "levels": ["low", "medium", "high"],
+      "level_aliases": {
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high"
+      },
+      "default": "medium",
+      "can_disable": false,
+      "source_url": "https://ai.google.dev/gemini-api/docs/thinking",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
+      "id": "gemini-4-neon",
+      "family": "gemini",
+      "model_contains": ["gemini-4", "neon"],
+      "levels": ["low", "medium", "high", "xhigh"],
+      "level_aliases": {
+        "minimal": "low",
+        "max": "xhigh"
+      },
+      "default": "high",
+      "can_disable": false,
+      "source_url": "https://ai.google.dev/gemini-api/docs/thinking",
+      "verified_at": "2026-11-28",
+      "verification": "official"
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "family": "gemini",
+      "model_contains": ["gemini-4", "hydrogen"],
+      "levels": ["low", "medium", "high", "xhigh"],
+      "level_aliases": {
+        "minimal": "low",
+        "max": "xhigh"
+      },
+      "default": "high",
+      "can_disable": false,
+      "source_url": "https://ai.google.dev/gemini-api/docs/thinking",
+      "verified_at": "2026-11-28",
       "verification": "official"
     },
     {
@@ -249,6 +362,23 @@
       "verified_at": "2026-10-03",
       "verification": "official-partial",
       "notes": "官方文档为 qwen3.8-max 列出 low/medium/xhigh（默认 xhigh）；max 档按用户裁定纳入（系列支持，待官方逐模型复核）。effort 与 thinking_budget 互斥。"
+    },
+    {
+      "id": "glm-5.4",
+      "family": "zhipu",
+      "model_contains": ["glm-5.4"],
+      "levels": ["low", "high", "max"],
+      "level_aliases": {
+        "minimal": "low",
+        "medium": "high",
+        "xhigh": "high"
+      },
+      "default": "max",
+      "can_disable": false,
+      "source_url": "https://docs.bigmodel.cn/cn/guide/capabilities/thinking.md",
+      "verified_at": "2026-11-28",
+      "verification": "official",
+      "notes": "GLM-5.4 系沿用 GLM-5.3 强制思考规则（传 disabled 报错），effort 仅 low/high/max。"
     },
     {
       "id": "glm-5.3",
@@ -400,6 +530,21 @@
       "verified_at": "2026-10-03",
       "verification": "official",
       "notes": "M3.1-Flash-Preview 为 always-think；none 与 thinking.type=disabled 均报 400。"
+    },
+    {
+      "id": "minimax-m3.1-flash",
+      "family": "minimax",
+      "model_contains": ["minimax-m3.1-flash"],
+      "levels": ["low", "medium", "high"],
+      "level_aliases": {
+        "xhigh": "high",
+        "max": "high"
+      },
+      "default": "high",
+      "can_disable": false,
+      "source_url": "https://platform.minimax.io/docs/api-reference/text-chat-openai.md",
+      "verified_at": "2026-11-28",
+      "verification": "official"
     },
     {
       "id": "doubao-seed",

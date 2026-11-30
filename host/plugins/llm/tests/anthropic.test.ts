@@ -141,7 +141,7 @@ describe('adapters/anthropic.rs', () => {
   it('test_extended_thinking_format', () => {
     const body: Body = {};
     adapter.applyReasoningConfig(body, makeConfig({
-      thinkingEnabled: true, thinkingBudget: 8192, model: 'claude-sonnet-4',
+      thinkingEnabled: true, thinkingBudget: 8192, maxOutputTokens: 16384, model: 'claude-sonnet-4',
     }), null);
     expect((body.thinking as Body).type).toBe('enabled');
     expect((body.thinking as Body).budget_tokens).toBe(8192);
@@ -158,7 +158,7 @@ describe('adapters/anthropic.rs', () => {
   it('test_default_budget_tokens', () => {
     const body: Body = {};
     adapter.applyReasoningConfig(body, makeConfig({
-      thinkingEnabled: true, thinkingBudget: null, model: 'claude-sonnet-4',
+      thinkingEnabled: true, thinkingBudget: null, maxOutputTokens: 16384, model: 'claude-sonnet-4',
     }), null);
     expect((body.thinking as Body).budget_tokens).toBe(10240);
   });
@@ -307,5 +307,18 @@ describe('adapters/anthropic.rs', () => {
     expect(mapBudgetTokensToEffort(8192)).toBe('medium');
     expect(mapBudgetTokensToEffort(16384)).toBe('high');
     expect(mapBudgetTokensToEffort(32768)).toBe('max');
+  });
+
+  it('test_claude_haiku_5_generation_is_adaptive', () => {
+    expect(claudeGeneration('claude-haiku-5-5')).toBe('adaptive');
+    expect(claudeGeneration('claude-haiku-5')).toBe('adaptive');
+    const body: Body = { temperature: 0.7 };
+    const handled = adapter.applyReasoningConfig(body, makeConfig({
+      model: 'claude-haiku-5-5', thinkingEnabled: true, reasoningEffort: 'high',
+    }), null);
+    expect(handled).toBe(true);
+    expect(body.thinking).toEqual({ type: 'adaptive' });
+    expect(body.effort).toBe('high');
+    expect(body.temperature).toBeUndefined();
   });
 });

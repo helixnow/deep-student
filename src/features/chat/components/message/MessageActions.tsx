@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CopySimple, Check, ArrowCounterClockwise, Trash, PencilSimple, BookmarkSimple, Cards, CheckSquare, GitBranch, DotsThree, FileArrowDown, SpeakerHigh, Stop } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { computeCacheHitPercent, sanitizePositiveTokens } from '@/utils/promptCacheMetrics';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
 import { IconSwap } from '@/components/ui/IconSwap';
@@ -406,26 +407,58 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
           {deleteArmed ? t('messageItem.actions.deleteConfirmTitle') : t('messageItem.actions.delete')}
         </AppMenuItem>
         {/* M-1: 移动端 Token 用量只读入口（桌面在操作行有内联展示，无需重复） */}
-        {compactMobile && tokenUsage && tokenUsage.totalTokens > 0 && (
-          <>
-            <AppMenuSeparator />
-            <div
-              className="px-2.5 py-1.5 text-[11px] font-mono text-muted-foreground select-none"
-              aria-label={t('tokenUsage.title')}
-            >
-              <span className="font-medium text-foreground/70">{formatTokenCount(tokenUsage.totalTokens)}</span>
-              <span className="text-primary/80"> ↑{formatTokenCount(tokenUsage.promptTokens)}</span>
-              <span className="text-info/80"> ↓{formatTokenCount(tokenUsage.completionTokens)}</span>
-            </div>
-          </>
-        )}
+        {compactMobile && tokenUsage && tokenUsage.totalTokens > 0 && (() => {
+          const cachedTokens = sanitizePositiveTokens(tokenUsage.cachedTokens);
+          const cacheWriteTokens = sanitizePositiveTokens(tokenUsage.cacheWriteTokens);
+          const cacheHitPercent =
+            cachedTokens !== undefined
+              ? computeCacheHitPercent(tokenUsage.promptTokens, cachedTokens, cacheWriteTokens)
+              : null;
+
+          return (
+            <>
+              <AppMenuSeparator />
+              <div
+                className="px-2.5 py-1.5 font-mono text-2xs tabular-nums text-[color:var(--text-muted)] select-none"
+                aria-label={t('tokenUsage.title')}
+              >
+                <div>
+                  <span className="font-medium text-[color:var(--text-primary)] opacity-80">
+                    {formatTokenCount(tokenUsage.totalTokens)}
+                  </span>
+                  <span className="text-[color:var(--accent-primary)]">
+                    {' '}↑{formatTokenCount(tokenUsage.promptTokens)}
+                  </span>
+                  <span className="text-[color:var(--brand-secondary)]">
+                    {' '}↓{formatTokenCount(tokenUsage.completionTokens)}
+                  </span>
+                </div>
+                {(cachedTokens !== undefined || cacheWriteTokens !== undefined) && (
+                  <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[color:var(--text-muted)]">
+                    {cachedTokens !== undefined && (
+                      <span className="whitespace-nowrap">
+                        {t('tokenUsage.cached')} {formatTokenCount(cachedTokens)}
+                        {cacheHitPercent !== null && ` (${cacheHitPercent.toFixed(0)}%)`}
+                      </span>
+                    )}
+                    {cacheWriteTokens !== undefined && (
+                      <span className="whitespace-nowrap">
+                        {t('tokenUsage.cacheWrite')} {formatTokenCount(cacheWriteTokens)}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
       </AppMenuContent>
     </AppMenu>
   );
 
   if (compactMobile) {
     return (
-      <div className={cn('flex items-center gap-0.5', className)}>
+      <div className={cn('flex shrink-0 items-center gap-0.5 whitespace-nowrap', className)}>
         <DsButton
           variant="ghost"
           size="icon"
@@ -462,7 +495,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   }
 
   return (
-    <div className={cn('flex items-center gap-0.5', className)}>
+    <div className={cn('flex shrink-0 items-center gap-0.5 whitespace-nowrap', className)}>
       {!anchorCopyToEnd && desktopCopyButton}
 
       <div className={desktopSecondaryActionsClassName}>

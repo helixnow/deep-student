@@ -2,6 +2,7 @@
 import type { ChatMessage } from '../../chat/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { BlockReplayData } from '../api.ts';
+import type { MicrocompactAnchor } from './microcompact.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 
 export interface HistoryCompactionRecord {
@@ -20,4 +21,6 @@ export interface PipelineHistoryStore {
   /** Requested IDs-only compaction-artifact lookup, compaction.rs:1504–1514. */
   getCompactionSummaryMessageIdsWithConn(conn: SqlExecutor, sessionId: string): string[];
   markAvailableSkillsSnapshotStaleWithConn(conn: SqlExecutor, sessionId: string): number | bigint | null;
+  getMicrocompactAnchor?(sessionId: string): Promise<MicrocompactAnchor | null> | MicrocompactAnchor | null;
+  setMicrocompactAnchor?(sessionId: string, anchor: MicrocompactAnchor): Promise<void> | void;
 }

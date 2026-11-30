@@ -25,6 +25,7 @@ import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { isImeComposing } from '@/utils/keyboard';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 // 刻意深路径导入：workbench 公共出口（index.ts）聚合了 chat/系统应用等重量级
 // re-export，settings 页只需要 bus / 材质 / 壁纸预设三个轻量模块，
@@ -51,7 +52,12 @@ import { OPEN_WALLPAPER_MANAGER_EVENT } from '@/features/workbench/components/Wa
 import { importWallpaperToLibrary } from './wallpaperLibrary';
 import { logWallpaperDiag } from '@/features/workbench/core/wallpaperDiagnostics';
 import { resolveWorkbenchModeEnabled } from './workbenchMode';
-import { interpretBrowserChildGateEnabled } from '@/features/browser/gates';
+import {
+  interpretBrowserChildGateEnabled,
+  WORKBENCH_BROWSER_FEATURE_FLAG,
+} from '@/features/browser/gates';
+import { isWebUiShell } from '@/utils/platform';
+import { useRegisterSettingsDirtyCheck } from '@/stores/settingsShellStore';
 import { runWorkbenchDeactivationTransaction } from '@/features/workbench/core/deactivationTransaction';
 // 接缝三 handoff（r5 边界审阅接线）：与 workbenchMode.persistWorkbenchModeEnabled
 // 同一调用点契约——持久化成功后、setEnabled(false)/mode-changed 之前交接焦点窗。
@@ -216,6 +222,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
   const [titleBarDoubleClick, setTitleBarDoubleClick] = useState<TitleBarDoubleClickAction>('zoom');
   const [devPanel, setDevPanel] = useState(false);
   const [browserEnabled, setBrowserEnabled] = useState(false);
+  const [browserFeatureFlagEnabled, setBrowserFeatureFlagEnabled] = useState(() => !isWebUiShell());
   const [browserNetworkMode, setBrowserNetworkMode] = useState<BrowserNetworkMode>('local_whitelist');
   const [browserNetworkModeSaving, setBrowserNetworkModeSaving] = useState(false);
   const [browserAgentControl, setBrowserAgentControl] = useState(false);
@@ -256,6 +263,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         browserCdpUrlVal,
         agentControlVal,
         agentPacingVal,
+        browserFeatureFlagVal,
       ] = await Promise.all([
         resolveWorkbenchModeEnabled(),
         read(WORKBENCH_SETTING_KEYS.performanceProfile),
@@ -278,6 +286,14 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         read(WORKBENCH_SETTING_KEYS.browserCdpUrl),
         read(WORKBENCH_SETTING_KEYS.agentControl),
         read(WORKBENCH_SETTING_KEYS.agentPacing),
+        isWebUiShell()
+          ? tauriInvoke<boolean>('is_feature_enabled', {
+              featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
+              userId: null,
+            })
+              .then((enabled) => enabled === true)
+              .catch(() => false)
+          : Promise.resolve(true),
       ]);
       if (cancelled) return;
       setMode(modeResult.enabled);
@@ -296,6 +312,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       setMenuBarAutohide(String(menuBarAutohideVal ?? '') === 'true');
       setTitleBarDoubleClick(parseTitleBarDoubleClickAction(titleBarDoubleClickVal));
       setDevPanel(String(devPanelVal ?? '') === 'true');
+      setBrowserFeatureFlagEnabled(browserFeatureFlagVal);
       setBrowserEnabled(interpretBrowserChildGateEnabled(browserEnabledVal));
       setBrowserNetworkMode(parseBrowserNetworkMode(browserNetworkModeVal));
       setBrowserAgentControl(String(browserAgentControlVal ?? '') === 'true');
@@ -463,10 +480,20 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
     label: t(preset.nameKey, preset.id),
   }));
 
-  const browserControlsDisabled = !mode;
+  const workbenchControlsDisabled = !mode;
+  const browserUnavailableInWebUi = isWebUiShell() && !browserFeatureFlagEnabled;
+  const browserControlsDisabled = workbenchControlsDisabled || browserUnavailableInWebUi;
+  const browserDisabledReason = browserUnavailableInWebUi
+    ? t('workbench:settings.browserEnabled.webUiUnavailable')
+    : t('workbench:settings.browserEnabled.needWorkbench');
   const browserEnabledDescription = browserControlsDisabled
-    ? t('workbench:settings.browserEnabled.needWorkbench')
+    ? browserDisabledReason
     : t('workbench:settings.browserEnabled.desc');
+
+  useRegisterSettingsDirtyCheck(
+    'workbench-browser-cdp-url',
+    loaded && !browserControlsDisabled && browserCdpUrlDraft.trim() !== browserCdpUrl,
+  );
 
   const saveBrowserNetworkMode = useCallback(
     async (next: BrowserNetworkMode) => {
@@ -942,7 +969,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SwitchRow
         title={t('workbench:settings.browserEnabled.title')}
         description={browserEnabledDescription}
-        checked={browserEnabled}
+        checked={browserUnavailableInWebUi ? false : browserEnabled}
         loading={!loaded}
         disabled={browserControlsDisabled}
         onCheckedChange={(next) => {
@@ -959,7 +986,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         title={t('workbench:settings.browserNetworkMode.title')}
         description={
           browserControlsDisabled
-            ? t('workbench:settings.browserEnabled.needWorkbench')
+            ? browserDisabledReason
             : t('workbench:settings.browserNetworkMode.desc')
         }
         className="items-center"
@@ -990,10 +1017,10 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         title={t('workbench:settings.browserAgentControl.title')}
         description={
           browserControlsDisabled
-            ? t('workbench:settings.browserEnabled.needWorkbench')
+            ? browserDisabledReason
             : t('workbench:settings.browserAgentControl.desc')
         }
-        checked={browserAgentControl}
+        checked={browserUnavailableInWebUi ? false : browserAgentControl}
         loading={!loaded}
         disabled={browserControlsDisabled}
         onCheckedChange={(next) => {
@@ -1006,7 +1033,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SettingRow
         title={t('workbench:settings.agentControl.title')}
         description={
-          browserControlsDisabled
+          workbenchControlsDisabled
             ? t('workbench:settings.browserEnabled.needWorkbench')
             : t('workbench:settings.agentControl.desc')
         }
@@ -1017,7 +1044,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
             ariaLabel={t('workbench:settings.agentControl.title')}
             value={agentControl}
             onValueChange={(next) => {
-              if (!loaded || browserControlsDisabled) return;
+              if (!loaded || workbenchControlsDisabled) return;
               const value = next as WorkbenchAgentControl;
               setAgentControl(value);
               void persist(WORKBENCH_SETTING_KEYS.agentControl, value, value);
@@ -1027,21 +1054,21 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
               {
                 value: 'off',
                 label: t('workbench:settings.agentControl.off'),
-                disabled: browserControlsDisabled,
+                disabled: workbenchControlsDisabled,
               },
               {
                 value: 'background',
                 label: t('workbench:settings.agentControl.background'),
-                disabled: browserControlsDisabled,
+                disabled: workbenchControlsDisabled,
               },
               {
                 value: 'follow',
                 label: t('workbench:settings.agentControl.follow'),
-                disabled: browserControlsDisabled,
+                disabled: workbenchControlsDisabled,
               },
             ]}
           />
-          {!browserControlsDisabled && (
+          {!workbenchControlsDisabled && (
             <p className="max-w-[22rem] text-right text-xs leading-snug text-muted-foreground/80">
               {agentControl === 'off'
                 ? t('workbench:settings.agentControl.offDesc')
@@ -1064,7 +1091,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SettingRow
         title={t('workbench:settings.agentPacing.title')}
         description={
-          browserControlsDisabled
+          workbenchControlsDisabled
             ? t('workbench:settings.browserEnabled.needWorkbench')
             : t('workbench:settings.agentPacing.desc')
         }
@@ -1074,7 +1101,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
           ariaLabel={t('workbench:settings.agentPacing.title')}
           value={agentPacing}
           onValueChange={(next) => {
-            if (!loaded || browserControlsDisabled) return;
+            if (!loaded || workbenchControlsDisabled) return;
             const value = next as WorkbenchAgentPacing;
             setAgentPacing(value);
             void persist(WORKBENCH_SETTING_KEYS.agentPacing, value, value);
@@ -1084,17 +1111,17 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
             {
               value: 'fast',
               label: t('workbench:settings.agentPacing.fast'),
-              disabled: browserControlsDisabled,
+              disabled: workbenchControlsDisabled,
             },
             {
               value: 'normal',
               label: t('workbench:settings.agentPacing.normal'),
-              disabled: browserControlsDisabled,
+              disabled: workbenchControlsDisabled,
             },
             {
               value: 'demo',
               label: t('workbench:settings.agentPacing.demo'),
-              disabled: browserControlsDisabled,
+              disabled: workbenchControlsDisabled,
             },
           ]}
         />
@@ -1156,6 +1183,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
                     }}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter') {
+                        if (isImeComposing(event)) return;
                         event.preventDefault();
                         void handleSaveBrowserCdpUrl();
                       }

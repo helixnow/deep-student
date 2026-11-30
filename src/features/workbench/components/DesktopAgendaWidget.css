@@ -18,8 +18,10 @@
 
   display: flex;
   width: 100%;
-  height: 416px;
-  flex: 0 0 auto;
+  height: auto;
+  min-height: 416px;
+  max-height: min(520px, calc(100vh - 280px));
+  flex: 0 1 auto;
   flex-direction: column;
   padding: 15px 16px 16px;
   overflow: hidden;
@@ -418,18 +420,14 @@
 
 .wb-agenda-list {
   display: flex;
-  min-height: 0;
+  min-height: 92px;
+  max-height: 184px;
   flex: 1 1 auto;
   flex-direction: column;
   margin-top: 4px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: none;
   padding-bottom: 4px;
-}
-
-.wb-agenda-list::-webkit-scrollbar {
-  display: none;
 }
 
 .wb-agenda-item {
@@ -606,7 +604,9 @@
 
 @media (height <= 720px) {
   .wb-agenda-widget {
-    height: 398px;
+    height: auto;
+    min-height: 360px;
+    max-height: min(440px, calc(100vh - 240px));
   }
 
   .wb-agenda-days {
@@ -682,6 +682,7 @@
 /* 手动折叠：只留标题行（月份 + 待办数 + 新建 / 展开），月历与列表收起 */
 .wb-agenda-widget[data-collapsed] {
   height: auto;
+  min-height: 0;
   padding-block: 10px;
 }
 

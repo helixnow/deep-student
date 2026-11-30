@@ -264,6 +264,16 @@ export class HostSupervisor {
     this.pendingInvokes.clear();
     for (const sink of this.pendingProtocols.values()) sink.fail(reason);
     this.pendingProtocols.clear();
+    // Prune process-scoped frames whose callers already received failure (or targeted
+    // the exited Host) so a restarted Host never ghost-replays failed writes/protocols.
+    this.queue = this.queue.filter(
+      (item) =>
+        item.kind !== 'invoke' &&
+        item.kind !== 'protocol' &&
+        item.kind !== 'abandon' &&
+        item.kind !== 'shell-result' &&
+        item.kind !== 'shutdown',
+    );
   }
 
   private send(message: Outgoing): void {
@@ -312,17 +322,26 @@ export class HostSupervisor {
       case 'event':
         this.options.onEvent(message);
         return;
-      case 'shell-request':
+      case 'shell-request': {
+        const originChild = this.child;
         this.options.onShellRequest(message).then(
-          (value) => this.send({ kind: 'shell-result', id: message.id, ok: true, value: value ?? null }),
-          (error: unknown) =>
-            this.send({
-              kind: 'shell-result', id: message.id, ok: false,
-              error: error instanceof Error ? error.message : String(error),
-              ...(error instanceof BrowserBridgeError ? { errorData: error.data } : {}),
-            }),
+          (value) => {
+            if (this.child === originChild) {
+              this.send({ kind: 'shell-result', id: message.id, ok: true, value: value ?? null });
+            }
+          },
+          (error: unknown) => {
+            if (this.child === originChild) {
+              this.send({
+                kind: 'shell-result', id: message.id, ok: false,
+                error: error instanceof Error ? error.message : String(error),
+                ...(error instanceof BrowserBridgeError ? { errorData: error.data } : {}),
+              });
+            }
+          },
         );
         return;
+      }
       case 'protocol-result': {
         const sink = this.pendingProtocols.get(message.id);
         if (!sink) return;

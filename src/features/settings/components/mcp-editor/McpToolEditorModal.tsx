@@ -1,6 +1,9 @@
-import { useRef, useState, type Dispatch, type ReactElement, type SetStateAction } from 'react';
+import { useCallback, useRef, useState, type Dispatch, type ReactElement, type RefObject, type SetStateAction } from 'react';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { cn } from '@/utils/cn';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { DsButton } from '@/components/ui/DsButton';
 import { DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogFooter } from '@/components/ui/DsDialog';
 import UnifiedModal from '@/components/UnifiedModal';
@@ -52,12 +55,92 @@ export function renderMcpToolEditorModal(ctx: McpToolEditorModalContext) {
   return <McpToolEditorModalView {...ctx} />;
 }
 
+type McpFormFieldErrors = {
+  name?: string;
+  url?: string;
+  endpoint?: string;
+  command?: string;
+};
+
+function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidWsUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+  } catch {
+    return false;
+  }
+}
+
+function getEffectiveZIndex(el: Element): number {
+  let current: Element | null = el;
+  let best = 0;
+  while (current && current instanceof HTMLElement) {
+    const z = Number.parseInt(window.getComputedStyle(current).zIndex, 10);
+    if (Number.isFinite(z) && z > best) {
+      best = z;
+    }
+    current = current.parentElement;
+  }
+  return best;
+}
+
+function hasOpenInnerOverlay(ownDialog: Element | null): boolean {
+  if (typeof document === 'undefined') return false;
+  if (
+    document.querySelector(
+      '[data-radix-popper-content-wrapper], [data-state="open"][role="menu"], [data-state="open"][role="listbox"], [role="alertdialog"]:not([data-state="closed"]), [data-wb-apps-open="true"], .cm-tooltip-autocomplete',
+    )
+  ) {
+    return true;
+  }
+  const ownZ = ownDialog ? getEffectiveZIndex(ownDialog) : 0;
+  const dialogs = document.querySelectorAll('[role="dialog"]:not([data-state="closed"])');
+  for (const candidate of dialogs) {
+    if (ownDialog && (candidate === ownDialog || candidate.contains(ownDialog))) {
+      continue;
+    }
+    if (!ownDialog) {
+      if (candidate.getAttribute('aria-modal') !== 'true') return true;
+      continue;
+    }
+    if (ownDialog.contains(candidate)) return true;
+    const candidateZ = getEffectiveZIndex(candidate);
+    if (candidateZ > ownZ) return true;
+    if (
+      candidateZ === ownZ &&
+      Boolean(ownDialog.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function McpToolEditorModalView({
   config, setConfig, t, mcpToolModal, setMcpToolModal, showMcpApiKey, setShowMcpApiKey,
   describeToolCount, handleMcpTestResult, handleMcpTestError, renderInfoPopover, refreshSnapshots,
 }: McpToolEditorModalContext) {
   const [saving, setSaving] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<McpFormFieldErrors>({});
   const savingRef = useRef(false);
+  const modalBodyRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const wsUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const endpointInputRef = useRef<HTMLInputElement | null>(null);
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
 
   const isEditing = mcpToolModal.index != null;
   const draft = mcpToolModal.draft;
@@ -71,9 +154,46 @@ function McpToolEditorModalView({
         ? String(draft.args)
         : '';
 
-  const handleClose = () => {
+  const handleClose = useCallback(() => {
     if (savingRef.current) return;
+    setFieldErrors({});
     setMcpToolModal(prev => ({ ...prev, open: false, error: null }));
+  }, [setMcpToolModal]);
+
+  // 捕获阶段处理 Escape：确保在 Workbench SettingsAppWindow、输入框或 CodeMirror 聚焦时仍能可靠关闭弹窗，
+  // 同时让位给弹窗内已展开的下拉菜单 / Popover / AlertDialog / 应用启动台 / 更高层级模态框 / 代码补全浮层。
+  useEventRegistry(
+    [
+      {
+        target: 'window',
+        type: 'keydown',
+        options: true,
+        listener: (event) => {
+          const e = event as KeyboardEvent;
+          if (e.key !== 'Escape' || e.defaultPrevented || isComposingKeyEvent(e)) return;
+          if (savingRef.current) return;
+          const ownDialog =
+            modalBodyRef.current?.closest('[role="dialog"], [role="alertdialog"]') ?? null;
+          if (hasOpenInnerOverlay(ownDialog)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          handleClose();
+        },
+      },
+    ],
+    [handleClose],
+  );
+
+  const clearFieldError = (field: keyof McpFormFieldErrors) => {
+    setFieldErrors(prev => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+    if (mcpToolModal.error) {
+      setMcpToolModal(prev => (prev.error ? { ...prev, error: null } : prev));
+    }
   };
 
   const updateDraft = (patch: Partial<typeof draft>) => {
@@ -114,7 +234,8 @@ function McpToolEditorModalView({
     if (value === 'json' && mcpToolModal.mode !== 'json') {
       convertDraftToJson();
     }
-    setMcpToolModal(prev => ({ ...prev, mode: value as 'json' | 'form' }));
+    setFieldErrors({});
+    setMcpToolModal(prev => ({ ...prev, mode: value as 'json' | 'form', error: null }));
   };
 
   const handleEnvKeyChange = (key: string, nextKey: string) => {
@@ -268,28 +389,45 @@ function McpToolEditorModalView({
           return;
         }
       } else {
+        const nextErrors: McpFormFieldErrors = {};
+        let firstInvalidRef: RefObject<HTMLInputElement | null> | null = null;
+
         if (!draft.name.trim()) {
-          showGlobalNotification('error', t('settings:validations.enter_tool_name'));
-          return;
+          nextErrors.name = t('settings:validations.enter_tool_name');
+          firstInvalidRef ??= nameInputRef;
         }
         if (transport === 'websocket') {
           const wsUrl = (draft.url || '').trim();
-          if (!wsUrl || !/^wss?:\/\//i.test(wsUrl)) {
-            showGlobalNotification('error', t('settings:mcp_descriptions.websocket_url_required'));
-            return;
+          if (!isValidWsUrl(wsUrl)) {
+            nextErrors.url = t('settings:validations.invalid_ws_url');
+            firstInvalidRef ??= wsUrlInputRef;
           }
         }
         if (transport === 'sse' || transport === 'streamable_http') {
           const endpointUrl = (draft.endpoint || draft.fetch?.url || '').trim();
-          if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
-            showGlobalNotification('error', transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *'));
-            return;
+          if (!isValidHttpUrl(endpointUrl)) {
+            nextErrors.endpoint = t('settings:validations.invalid_http_url');
+            firstInvalidRef ??= endpointInputRef;
           }
         }
         if (transport === 'stdio' && !draft.command?.trim()) {
-          showGlobalNotification('error', t('settings:validations.enter_command'));
+          nextErrors.command = t('settings:validations.enter_command');
+          firstInvalidRef ??= commandInputRef;
+        }
+
+        if (Object.keys(nextErrors).length > 0) {
+          const firstError =
+            nextErrors.name ?? nextErrors.url ?? nextErrors.endpoint ?? nextErrors.command ?? '';
+          setFieldErrors(nextErrors);
+          setMcpToolModal(prev => ({ ...prev, error: firstError }));
+          showGlobalNotification('error', firstError);
+          firstInvalidRef?.current?.focus();
+          firstInvalidRef?.current?.scrollIntoView?.({ block: 'nearest' });
           return;
         }
+
+        setFieldErrors({});
+        setMcpToolModal(prev => (prev.error ? { ...prev, error: null } : prev));
 
         const normalizedDraft: Record<string, unknown> = { ...draft };
         if (transport === 'sse' || transport === 'streamable_http') {
@@ -363,7 +501,7 @@ function McpToolEditorModalView({
 
   return (
     <UnifiedModal isOpen={true} onClose={handleClose} closeOnOverlayClick={false} contentClassName={modalContentClassName}>
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div ref={modalBodyRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <DsDialogHeader>
           <DsDialogTitle>{isEditing ? t('settings:mcp_descriptions.edit_tool_title') : t('settings:mcp_descriptions.add_tool_title')}</DsDialogTitle>
           <DsDialogDescription>{t('settings:mcp_descriptions.tool_modal_hint')}</DsDialogDescription>
@@ -385,7 +523,22 @@ function McpToolEditorModalView({
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">{t('settings:placeholders.server_name')} *</label>
-              <Input value={draft.name} onChange={e => updateDraft({ name: e.target.value })} placeholder={t('settings:placeholders.server_name')} />
+              <Input
+                ref={nameInputRef}
+                value={draft.name}
+                onChange={e => {
+                  clearFieldError('name');
+                  updateDraft({ name: e.target.value });
+                }}
+                placeholder={t('settings:placeholders.server_name')}
+                aria-invalid={Boolean(fieldErrors.name)}
+                className={cn(fieldErrors.name && 'border-destructive focus-visible:ring-destructive')}
+              />
+              {fieldErrors.name && (
+                <p role="alert" data-testid="mcp-modal-error-name" className="text-xs text-destructive">
+                  {fieldErrors.name}
+                </p>
+              )}
             </div>
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">ID</label>
@@ -397,6 +550,10 @@ function McpToolEditorModalView({
               <label className="text-sm font-medium text-foreground">{t('settings:mcp_descriptions.transport_type')}</label>
               <AppSelect value={transport} onValueChange={value => {
                 const nextTransport = value as 'stdio' | 'websocket' | 'sse' | 'streamable_http';
+                setFieldErrors(prev => (prev.name ? { name: prev.name } : {}));
+                if (mcpToolModal.error) {
+                  setMcpToolModal(prev => (prev.error ? { ...prev, error: null } : prev));
+                }
                 if (nextTransport === 'sse' || nextTransport === 'streamable_http') {
                   updateDraft({ transportType: nextTransport, fetch: { type: nextTransport, url: draft.fetch?.url || draft.endpoint || '' } });
                 } else {
@@ -423,7 +580,23 @@ function McpToolEditorModalView({
           {transport === 'websocket' && (
             <div className="space-y-2">
               <label className="text-sm font-medium text-foreground">{t('settings:mcp.websocket_url')}</label>
-              <Input {...TECHNICAL_INPUT_PROPS} value={draft.url || ''} onChange={e => updateDraft({ url: e.target.value })} placeholder="ws://localhost:8000" />
+              <Input
+                ref={wsUrlInputRef}
+                {...TECHNICAL_INPUT_PROPS}
+                value={draft.url || ''}
+                onChange={e => {
+                  clearFieldError('url');
+                  updateDraft({ url: e.target.value });
+                }}
+                placeholder="ws://localhost:8000"
+                aria-invalid={Boolean(fieldErrors.url)}
+                className={cn(fieldErrors.url && 'border-destructive focus-visible:ring-destructive')}
+              />
+              {fieldErrors.url && (
+                <p role="alert" data-testid="mcp-modal-error-url" className="text-xs text-destructive">
+                  {fieldErrors.url}
+                </p>
+              )}
             </div>
           )}
 
@@ -432,11 +605,22 @@ function McpToolEditorModalView({
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">{transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *')}</label>
                 <Input
+                  ref={endpointInputRef}
                   {...TECHNICAL_INPUT_PROPS}
                   value={draft.endpoint || draft.fetch?.url || ''}
-                  onChange={e => updateDraft({ endpoint: e.target.value, fetch: { type: transport, url: e.target.value } })}
+                  onChange={e => {
+                    clearFieldError('endpoint');
+                    updateDraft({ endpoint: e.target.value, fetch: { type: transport, url: e.target.value } });
+                  }}
                   placeholder={transport === 'streamable_http' ? 'https://api.example.com/mcp/http' : 'https://api.example.com/mcp/sse'}
+                  aria-invalid={Boolean(fieldErrors.endpoint)}
+                  className={cn(fieldErrors.endpoint && 'border-destructive focus-visible:ring-destructive')}
                 />
+                {fieldErrors.endpoint && (
+                  <p role="alert" data-testid="mcp-modal-error-endpoint" className="text-xs text-destructive">
+                    {fieldErrors.endpoint}
+                  </p>
+                )}
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">{t('settings:mcp.api_key')}</label>
@@ -484,11 +668,22 @@ function McpToolEditorModalView({
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">{t('settings:mcp_descriptions.command_label')}</label>
                 <Input
+                  ref={commandInputRef}
                   {...TECHNICAL_INPUT_PROPS}
                   value={draft.command || ''}
-                  onChange={e => updateDraft({ command: e.target.value })}
+                  onChange={e => {
+                    clearFieldError('command');
+                    updateDraft({ command: e.target.value });
+                  }}
                   placeholder={t('settings:mcp_descriptions.command_placeholder', 'npx')}
+                  aria-invalid={Boolean(fieldErrors.command)}
+                  className={cn(fieldErrors.command && 'border-destructive focus-visible:ring-destructive')}
                 />
+                {fieldErrors.command && (
+                  <p role="alert" data-testid="mcp-modal-error-command" className="text-xs text-destructive">
+                    {fieldErrors.command}
+                  </p>
+                )}
                 <p className="text-xs text-muted-foreground">
                   {t('settings:mcp_descriptions.command_hint')}
                 </p>

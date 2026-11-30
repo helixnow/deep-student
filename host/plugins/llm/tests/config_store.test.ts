@@ -257,8 +257,10 @@ describe('llm_manager/mod.rs configuration', () => {
   it('registry_level_responses_support_only_unlocks_option_without_switching_default', () => {
     for (const [provider, baseUrl] of [
       ['qwen', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
-      ['doubao', 'https://ark.cn-beijing.volces.com/api/v3'],
       ['ernie', 'https://qianfan.baidubce.com/v2'],
+      ['zhipu', 'https://open.bigmodel.cn/api/paas/v4'],
+      ['moonshot', 'https://api.moonshot.cn/v1'],
+      ['mimo', 'https://api.xiaomimimo.com/v1'],
     ]) {
       const record = getProviderProtocolRecord(provider);
       expect(record, `${provider} provider`).not.toBeNull();
@@ -268,11 +270,27 @@ describe('llm_manager/mod.rs configuration', () => {
         resolvePreferredProtocolForProvider(provider, 'general', baseUrl!, null),
         `${provider} default routing`,
       ).toBe('openai_chat_completions');
+      // supportsOpenaiResponses=true must NOT invert default_protocol.
       expect(
         resolvePreferredProtocolForProvider(provider, 'general', baseUrl!, true),
-        `${provider} explicit opt-in`,
+        `${provider} supports flag must not flip default`,
+      ).toBe('openai_chat_completions');
+      // Explicit apiProtocol='openai_responses' unlocks Responses.
+      expect(
+        effectiveApiProtocolForConfig(protocolOf(apiDefaults({
+          providerType: provider, baseUrl: baseUrl!, apiProtocol: 'openai_responses',
+          supportsOpenaiResponses: true, model: '',
+        }))),
+        `${provider} explicit responses`,
       ).toBe('openai_responses');
     }
+
+    expect(
+      resolvePreferredProtocolForProvider('doubao', 'general', 'https://ark.cn-beijing.volces.com/api/v3', null),
+    ).toBe('openai_responses');
+    expect(
+      resolvePreferredProtocolForProvider('doubao', 'general', 'https://proxy.example.com/v1', null),
+    ).toBe('openai_chat_completions');
 
     for (const provider of ['grok', 'xai']) {
       expect(
@@ -294,7 +312,7 @@ describe('llm_manager/mod.rs configuration', () => {
       expect(shouldUseOpenaiResponsesForConfig(protocolOf(explicit)), `${adapter} explicit`).toBe(true);
 
       const defaulted = apiDefaults({ ...explicit, apiProtocol: null });
-      expect(shouldUseOpenaiResponsesForConfig(protocolOf(defaulted)), `${adapter} default`).toBe(true);
+      expect(shouldUseOpenaiResponsesForConfig(protocolOf(defaulted)), `${adapter} default stays chat completions`).toBe(false);
     }
 
     const official = apiDefaults({
@@ -365,6 +383,9 @@ describe('llm_manager/mod.rs configuration', () => {
     expect(effectiveApiProtocolForConfig(protocolOf(proxy))).toBe('openai_chat_completions');
     expect(
       effectiveApiProtocolForConfig(protocolOf({ ...proxy, supportsOpenaiResponses: true })),
+    ).toBe('openai_chat_completions');
+    expect(
+      effectiveApiProtocolForConfig(protocolOf({ ...proxy, apiProtocol: 'openai_responses', supportsOpenaiResponses: true })),
     ).toBe('openai_responses');
   });
 

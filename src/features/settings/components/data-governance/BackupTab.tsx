@@ -6,6 +6,7 @@
  */
 
 import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { cn } from '@/utils/cn';
 import { isWebUiShell } from '@/utils/platform';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -588,6 +589,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
   /** 与后端 MIN_ENCRYPTION_PASSWORD_CHARS / `chars().count()` 对齐（按 Unicode 标量，不是 UTF-16）。 */
   const MIN_E2EE_PASSWORD_CHARS = 8;
+  const hasPasswordInput = encryptionPassword.length > 0;
+  const isValidEncryptionPassword = [...encryptionPassword.trim()].length >= MIN_E2EE_PASSWORD_CHARS;
 
   /** 校验可选 E2EE 密码：为空视为不加密；非空则必须满足最小长度 */
   const validateOptionalPassword = (password: string): boolean => {
@@ -897,12 +900,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           description={t('data:governance.export_backup_desc')}
         />
         <div className="rounded-2xl bg-muted p-4 space-y-4">
-          {encryptionPassword ? (
+          {isValidEncryptionPassword ? (
             <p className="text-xs text-success">
               {t('data:governance.e2ee_export_note', {
                 defaultValue:
                   '已设置备份密码：整个备份归档（数据库、笔记、附件与设置）将封装并由 AES-256-GCM 加密的 portable_secrets.dsbk 保护；输入同一密码后可整槽恢复。请妥善保管密码，丢失密码将无法解密或完成整槽恢复。',
               })}
+            </p>
+          ) : hasPasswordInput ? (
+            <p role="alert" className="text-xs text-destructive">
+              {t('data:governance.e2ee_password_too_short', { min: MIN_E2EE_PASSWORD_CHARS })}
             </p>
           ) : (
             <p className="text-xs text-warning">
@@ -940,27 +947,33 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             </Label>
           </div>
 
-          {!encryptionPassword && (
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
-                <Checkbox
-                  id="exclude-trash-backup"
-                  className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
-                  checked={excludeTrash}
-                  onCheckedChange={(checked) => setExcludeTrash(checked === true)}
-                  disabled={loading || isBackupRunning}
-                />
-                <Label htmlFor="exclude-trash-backup" className="flex items-center text-sm cursor-pointer [@media(pointer:coarse)]:min-h-11">
-                  {t('data:governance.exclude_trash_label')}
-                </Label>
-              </div>
-              <p className="pl-6 text-xs text-muted-foreground">
-                {excludeTrash
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 [@media(pointer:coarse)]:min-h-11">
+              <Checkbox
+                id="exclude-trash-backup"
+                className="relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3.5"
+                checked={hasPasswordInput ? false : excludeTrash}
+                onCheckedChange={(checked) => setExcludeTrash(checked === true)}
+                disabled={loading || isBackupRunning || hasPasswordInput}
+              />
+              <Label
+                htmlFor="exclude-trash-backup"
+                className={cn(
+                  'flex items-center text-sm [@media(pointer:coarse)]:min-h-11',
+                  hasPasswordInput ? 'cursor-not-allowed text-muted-foreground' : 'cursor-pointer',
+                )}
+              >
+                {t('data:governance.exclude_trash_label')}
+              </Label>
+            </div>
+            <p className="pl-6 text-xs text-muted-foreground">
+              {hasPasswordInput
+                ? t('data:governance.exclude_trash_disabled_encrypted_hint')
+                : excludeTrash
                   ? t('data:governance.exclude_trash_desc')
                   : t('data:governance.exclude_trash_unencrypted_hint')}
-              </p>
-            </div>
-          )}
+            </p>
+          </div>
 
           {/* E2EE 备份密码（可选）：非空时导出加密全保真换机包 */}
           <div className="space-y-1.5">
@@ -971,6 +984,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               id="e2ee-export-password"
               type="password"
               autoComplete="new-password"
+              aria-invalid={hasPasswordInput && !isValidEncryptionPassword}
               className="max-w-sm h-8 text-sm"
               value={encryptionPassword}
               placeholder={t('data:governance.e2ee_password_placeholder')}
@@ -1267,14 +1281,14 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       </section>}
 
       {/* 备份列表 */}
-      <section className="min-w-0">
+      <section className="min-w-0 [container-type:inline-size]">
         <GroupTitle
           title={t('data:governance.backup_list')}
           description={t('data:governance.backup_list_desc')}
         />
 
-        {/* ≥md：原宽表；<md：下方卡片列表（同 DimensionManagement 的响应式模式，仅展示层） */}
-        <div className="hidden md:block">
+        {/* 容器宽 >= 700px：宽表；< 700px（含窄设置窗与移动端）：下方卡片列表，确保「恢复」「删除」列永不溢出裁切 */}
+        <div className="hidden [@container_(min-width:700px)]:block">
         <CustomScrollArea
           orientation="horizontal"
           fullHeight={false}
@@ -1409,8 +1423,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
         </CustomScrollArea>
         </div>
 
-        {/* <md：卡片列表（信息与动作同上表；动作按钮走 DsButton icon 契约，<lg 天然 44px） */}
-        <div className="space-y-2 rounded-2xl bg-muted p-4 md:hidden">
+        {/* 容器宽 < 700px：卡片列表（信息与动作同上表；动作按钮走 DsButton icon 契约） */}
+        <div className="space-y-2 rounded-2xl bg-muted p-4 [@container_(min-width:700px)]:hidden">
           {backups.map((backup) => (
             <div
               key={backup.path}

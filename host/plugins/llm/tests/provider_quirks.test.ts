@@ -51,6 +51,26 @@ describe('provider_quirks.rs', () => {
     expect(resolveQuirks(modern).runtime_reasoning).toEqual({
       force_enabled: false, disabled_effort: 'none',
     });
+
+    for (const model of ['gpt-6', 'gpt-6-luna', 'openai/gpt-6.1']) {
+      const gpt6 = config('custom', 'general', model);
+      gpt6.apiProtocol = 'openai_responses';
+      expect(resolveQuirks(gpt6).runtime_reasoning, model).toEqual({
+        force_enabled: false, disabled_effort: 'none',
+      });
+    }
+    for (const model of ['gpt-6-pro', 'gpt-6-astra']) {
+      const forcedGpt6 = config('custom', 'general', model);
+      forcedGpt6.apiProtocol = 'openai_responses';
+      expect(resolveQuirks(forcedGpt6).runtime_reasoning, model).toEqual({
+        force_enabled: true, disabled_effort: null,
+      });
+    }
+    const gpt60 = config('custom', 'general', 'gpt-60');
+    gpt60.apiProtocol = 'openai_responses';
+    expect(resolveQuirks(gpt60).runtime_reasoning).toEqual({
+      force_enabled: false, disabled_effort: null,
+    });
   });
 
   it('endpoint_matrix_keeps_mimo_test_payload_detection', () => {

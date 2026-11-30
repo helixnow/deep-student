@@ -31,6 +31,7 @@ import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 import { formatSpaceCountdown, stripEmojiText } from '@/shared/study-space/spaceCountdown';
 import { useActiveStudySpace } from '@/components/study-space/useActiveStudySpace';
 import { useSpaceAutoScope } from '@/components/study-space/useSpaceAutoScope';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { DsButton } from '@/components/ui/DsButton';
 import { DeepStudentMark } from '@/components/ui/DeepStudentLogo';
 import { Input } from '@/components/ui/shad/Input';
@@ -101,6 +102,10 @@ export interface UseSessionSidebarContentDeps {
   isInitialLoading: boolean;
   sessions: ChatSession[];
   visibleGroups: SessionGroup[];
+  /** Unfiltered active groups for Study Space state hydration and space sync */
+  allGroups?: SessionGroup[];
+  /** Whether `allGroups` has finished loading from storage */
+  groupsLoaded?: boolean;
   sessionsByGroup: Map<string, ChatSession[]>;
   ungroupedSessions: ChatSession[];
   currentSessionId: string | null;
@@ -184,7 +189,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const {
     searchQuery, setSearchQuery, viewMode, setViewMode, setSessionSheetOpen,
     editableGroupIds, onCreateGroup, onRenameGroup, onEditGroup, onArchiveGroup,
-    isInitialLoading, sessions, visibleGroups, sessionsByGroup, ungroupedSessions,
+    isInitialLoading, sessions, visibleGroups, allGroups, groupsLoaded, sessionsByGroup, ungroupedSessions,
     currentSessionId,
     hasMoreSessions, isLoadingMore,
     t,
@@ -354,12 +359,14 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     [currentSessionId, sessions]
   );
 
+  const authoritativeGroups = allGroups ?? visibleGroups;
+
   const {
     activeSpaceId,
     spaces,
     viewFilter,
     setActiveSpace,
-  } = useActiveStudySpace(visibleGroups);
+  } = useActiveStudySpace(authoritativeGroups);
 
   const spacesById = React.useMemo(
     () => new Map(spaces.map((space) => [space.spaceId, space])),
@@ -369,7 +376,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const { createScopedSession } = useSpaceAutoScope({
     currentSessionId,
     currentSession,
-    groups: visibleGroups,
+    groups: authoritativeGroups,
+    groupsLoaded: groupsLoaded === true,
     sessions,
     createSession,
   });
@@ -377,16 +385,28 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const prevSessionSelectionRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (!currentSession) return;
+    const hasActiveGroup = Boolean(
+      currentSession.groupId &&
+      authoritativeGroups.some(
+        (g) => g.id === currentSession.groupId && g.persistStatus === 'active',
+      ),
+    );
+    if (currentSession.groupId && !hasActiveGroup) return;
     const selection = `${currentSessionId}:${currentSession.groupId ?? ''}`;
     if (prevSessionSelectionRef.current === selection) return;
-    if (currentSession.groupId && !visibleGroups.some((g) => g.id === currentSession.groupId)) return;
-    prevSessionSelectionRef.current = selection;
-    if (currentSession.groupId && visibleGroups.some((g) => g.id === currentSession.groupId)) {
-      setActiveSpace(currentSession.groupId);
-    } else if (!currentSession.groupId) {
-      setActiveSpace(INBOX_SPACE_ID);
+    if (prevSessionSelectionRef.current === null) {
+      // Initial mount hydration: record baseline selection without firing setActiveSpace.
+      prevSessionSelectionRef.current = selection;
+      return;
     }
-  }, [currentSession, currentSessionId, setActiveSpace, visibleGroups]);
+    prevSessionSelectionRef.current = selection;
+    const targetSpaceId = hasActiveGroup && currentSession.groupId
+      ? currentSession.groupId
+      : INBOX_SPACE_ID;
+    if (useStudySpaceStore.getState().activeSpaceId !== targetSpaceId) {
+      setActiveSpace(targetSpaceId);
+    }
+  }, [authoritativeGroups, currentSession, currentSessionId, setActiveSpace]);
 
   const ungroupedTotalCount = React.useMemo(
     () => sessions.filter((session) => !session.groupId && isListedAsRegularSession(session)).length,

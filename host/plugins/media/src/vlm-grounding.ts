@@ -37,6 +37,7 @@ export function buildVlmRequestBody(
     messages,
     temperature: 0.1,
     max_tokens: effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit),
+    cache_retention: 'none',
   };
   if (stream) body.stream = true;
   return body;

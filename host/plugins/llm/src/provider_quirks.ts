@@ -24,12 +24,16 @@ export interface EndpointQuirks {
   use_mimo_test_payload: boolean;
 }
 
-const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro'];
+const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro', 'gpt-6-astra'];
 const OPENAI_O_FAMILIES = ['o1', 'o3', 'o4'];
-const MODERN_GPT5_NONE_PREFIXES = [
-  'gpt-5.1', 'gpt-5.2', 'gpt-5.3', 'gpt-5.4', 'gpt-5.5', 'gpt-5.6',
-];
+const MODERN_GPT5_NONE_PATTERN = /gpt-5\.[1-9]\d*(?:$|[^0-9])/;
 const INITIAL_GPT5_VARIANTS = ['gpt-5-mini', 'gpt-5-nano'];
+const GPT6_SLUG_PATTERN = /^gpt-6\b/i;
+
+function isGpt6Model(model: string): boolean {
+  const slug = model.split('/').at(-1) ?? model;
+  return GPT6_SLUG_PATTERN.test(slug) && !slug.includes('gpt-6-chat');
+}
 
 function providerFieldMatches(value: string | null | undefined, expected: string): boolean {
   return value !== null && value !== undefined && value.toLowerCase() === expected;
@@ -53,17 +57,20 @@ function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
   const isCodex = providerType.toLowerCase() === 'openai_codex'
     || providerScope.toLowerCase() === 'openai_codex';
   const isOpenaiOFamily = OPENAI_O_FAMILIES.some((family) => modelMatchesFamily(model, family));
+  const isGpt6 = isGpt6Model(model);
   const isOpenaiReasoningModel = (model.includes('gpt-5') && !model.includes('gpt-5-chat'))
+    || isGpt6
     || model.includes('codex')
     || model.includes('gpt-oss')
     || isOpenaiOFamily;
 
   const isOpenaiProtocol = hasExplicitOpenaiProtocol
     || (protocol === '' && (isCodex || isOpenaiReasoningModel));
-  const modernGpt5SupportsNone = MODERN_GPT5_NONE_PREFIXES.some((prefix) => model.includes(prefix))
+  const modernGptSupportsNone = (MODERN_GPT5_NONE_PATTERN.test(model) || isGpt6)
     && !model.includes('-pro')
     && !model.includes('codex')
-    && !model.includes('-chat');
+    && !model.includes('-chat')
+    && !model.includes('gpt-6-astra');
   const initialGpt5 = (model === 'gpt-5'
     || model.endsWith('/gpt-5')
     || INITIAL_GPT5_VARIANTS.some((variant) => model.includes(variant)))
@@ -74,7 +81,7 @@ function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
 
   return {
     force_enabled: isOpenaiProtocol && forcedOpenaiReasoning,
-    disabled_effort: isOpenaiProtocol && modernGpt5SupportsNone ? 'none' : null,
+    disabled_effort: isOpenaiProtocol && modernGptSupportsNone ? 'none' : null,
   };
 }
 

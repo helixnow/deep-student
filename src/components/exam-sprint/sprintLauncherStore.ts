@@ -159,16 +159,22 @@ export async function updateSprintHorizonSettings(
 export function openDailySprint(options: OpenDailySprintOptions = {}): void {
   const spaceId =
     options.spaceId !== undefined ? normalizeSpaceId(options.spaceId) : state.spaceId;
+  const explicitRootFolderId =
+    options.rootFolderId !== undefined ? options.rootFolderId : state.rootFolderId;
+  const explicitDefaultDeckId =
+    options.defaultDeckIdOverride !== undefined
+      ? options.defaultDeckIdOverride
+      : state.defaultDeckId;
   setState({
     isOpen: true,
     launchSeq: state.launchSeq + 1,
     launchOptions: {
       source: options.source ?? 'programmatic',
       spaceId,
-      rootFolderId: options.rootFolderId ?? state.rootFolderId,
+      rootFolderId: explicitRootFolderId,
       examDateOverride: options.examDateOverride ?? null,
       sprintBudgetMinutesOverride: options.sprintBudgetMinutesOverride ?? null,
-      defaultDeckIdOverride: options.defaultDeckIdOverride ?? state.defaultDeckId,
+      defaultDeckIdOverride: explicitDefaultDeckId,
       preloadedPlan: options.preloadedPlan ?? null,
     },
   });

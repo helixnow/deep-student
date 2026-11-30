@@ -25,20 +25,30 @@ export function thinkingDetailWithSignature(text: string, signature: string): Re
 
 export function isGeminiThinkingModel(config: ApiConfig): boolean {
   const model = config.model.toLowerCase();
-  return model.includes('gemini-2.5') || model.includes('gemini-3') || model.includes('gemini3');
+  return model.includes('gemini-2.5')
+    || model.includes('gemini-3')
+    || model.includes('gemini3')
+    || model.includes('gemini-4')
+    || model.includes('gemini4');
 }
 
 export function getPassbackPolicy(config: ApiConfig): ReasoningPassbackPolicy {
   const provider = (config.providerType ?? '').toLowerCase();
   const model = config.model.toLowerCase();
+  const modelSlug = model.split('/').at(-1) ?? model;
 
   if (provider === 'openrouter') {
-    if (model.includes('gemini-3') || model.includes('gemini-2.5')) return 'reasoning_details';
+    if (
+      model.includes('gemini-4') || model.includes('gemini4')
+      || model.includes('gemini-3') || model.includes('gemini-2.5')
+    ) return 'reasoning_details';
     if (
       model.includes('/o1') || model.includes('/o3') || model.includes('/o4')
       || model.includes('o1-') || model.includes('o3-') || model.includes('o4-')
     ) return 'reasoning_details';
-    if (model.includes('/gpt-5') || model.includes('gpt-5.')) return 'reasoning_details';
+    if (model.includes('/gpt-5') || model.includes('gpt-5.') || /^gpt-6\b/.test(modelSlug)) {
+      return 'reasoning_details';
+    }
     if ((model.includes('kimi') || model.includes('moonshot')) && model.includes('thinking')) {
       return 'reasoning_details';
     }
@@ -46,6 +56,10 @@ export function getPassbackPolicy(config: ApiConfig): ReasoningPassbackPolicy {
 
   if ((provider === 'google' || provider === 'gemini') && isGeminiThinkingModel(config)) {
     return 'reasoning_details';
+  }
+
+  if (provider === 'minimax') {
+    return config.isReasoning ? 'reasoning_details' : 'no_passback';
   }
 
   if (provider === 'perplexity' && model.includes('sonar') && model.includes('reasoning')) {

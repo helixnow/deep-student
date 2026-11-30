@@ -874,7 +874,14 @@
     "browserEnabled": {
       "title": "内置浏览器",
       "desc": "在学习桌面中打开独立浏览器窗口（网页在安全隔离环境中运行）。需先启用学习桌面。",
-      "needWorkbench": "请先启用学习桌面，才能打开内置浏览器相关选项。"
+      "needWorkbench": "请先启用学习桌面，才能打开内置浏览器相关选项。",
+      "webUiUnavailable": "内置浏览器仅在桌面客户端中可用，当前网页版不支持内嵌浏览器窗口。"
+    },
+    "unsavedTabGuard": {
+      "title": "有未保存的更改，确定要切换吗？",
+      "desc": "当前设置页还有尚未保存的修改，切换标签页将放弃这些未保存内容。",
+      "confirm": "放弃并切换",
+      "cancel": "留在此页"
     },
     "browserNetworkMode": {
       "title": "助手 HTTP 范围",
@@ -1413,7 +1420,11 @@
   },
   "desktopWidgets": {
     "collapse": "折叠",
-    "expand": "展开"
+    "expand": "展开",
+    "briefingNotesDue": "待复习笔记",
+    "briefingNotesTotal": "知识库笔记",
+    "briefingNotesTotalShort": "共 {{count}} 篇",
+    "briefingNoDueShort": "0 待复习"
   },
   "stagePresets": {
     "groupLabel": "学习流阶段预设",
@@ -1433,5 +1444,11 @@
     "title": "安全模式已启用",
     "description": "社区插件已暂停加载；如需清理问题插件，可前往插件管理停用或卸载。",
     "openManager": "前往插件管理"
+  },
+  "aiDashboard": {
+    "cacheHitRateLabel": "上下文缓存命中",
+    "cacheHitSummary": "已复用 {{cached}} / {{prompt}} 输入 token",
+    "cacheHitSummaryWithWrite": "已复用 {{cached}} / {{prompt}} 输入 token · 写入 {{write}}",
+    "cacheHitSummaryEmpty": "当前周期暂无输入记录"
   }
 }

@@ -500,7 +500,19 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     || appTypeId === 'exam'
     || appTypeId === 'translation'
     || appTypeId === 'essay';
-  const suppressCenteredTitle = seamlessChat || hostsAppTabs || appTypeId === 'todo' || appTypeId === 'skills';
+  // 普通空白新对话维持无缝透明无标题顶栏；插件工坊会话与已命名会话在居中区呈现清晰标题文本
+  const normalizedTitle = title.trim();
+  const untitledChatTitle = t('apps.chat.untitledSession', { defaultValue: '新对话' }).trim();
+  const isDefaultUntitledChatTitle =
+    normalizedTitle === '' ||
+    normalizedTitle === untitledChatTitle ||
+    normalizedTitle === '新对话' ||
+    normalizedTitle.toLowerCase() === 'new chat';
+  const suppressCenteredTitle =
+    (seamlessChat && isDefaultUntitledChatTitle) ||
+    hostsAppTabs ||
+    appTypeId === 'todo' ||
+    appTypeId === 'skills';
   /** 长标题被渐隐截断时，悬停标题栏空白区可见完整标题（三键自带 title 优先） */
   const barTooltip = titleOverflow ? title : undefined;
 

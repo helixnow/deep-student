@@ -7,7 +7,8 @@ import { MigrationCoordinator } from '../../../platform/storage/migration/coordi
 import { InjectionBudgetManager, defaultBudgetConfig, newInjectionItem } from '../../../platform/storage/injection-budget.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { goalGetWithConn, goalInsertWithConn, getSessionWithConn } from '../../chat/api.ts';
-import { composeExecution, composeVariants, MissingCapabilityLog, SessionToolFaceBaselines } from '../src/execution-runtime.ts';
+import { composeExecution, composeMemoryFlushRecovery, composeVariants, MissingCapabilityLog, SessionToolFaceBaselines } from '../src/execution-runtime.ts';
+import { enqueueMemoryFlushWithConn } from '../repository/memory-flush.ts';
 import type { PipelinePostCommitEffects } from '../src/persistence-port.ts';
 import type { PipelineContext } from '../src/pipeline-context.ts';
 
@@ -129,5 +130,57 @@ describe('composeExecution wires the pipeline.rs owner capabilities', () => {
     cancelled.abort();
     post.triggerAutoMemoryExtraction(execution({ cancellationToken: () => cancelled.signal } as never));
     expect(memory.extractAndStoreMemory).toHaveBeenCalledTimes(2);
+  });
+
+  it('memory flush drainClaimable gates spawnPostWriteMaintenance on actual stored writes', async () => {
+    const logger = { warn: vi.fn(), debug: vi.fn(), info: vi.fn(), error: vi.fn() };
+    const spawnPostWriteMaintenance = vi.fn(async () => undefined);
+    let nextReport = { facts_extracted: 0, facts_stored: 0, activities_extracted: 0, activities_stored: 0 };
+    const memory = {
+      isPrivacyMode: () => false,
+      getAutoExtractFrequency: () => 'balanced',
+      extractCompactionSegment: vi.fn(async () => ({ facts: [], activities: [] })),
+      applyFlushExtraction: vi.fn(async () => ({
+        report: nextReport,
+        factsCompleted: 0,
+        activitiesCompleted: 0,
+        facts: [],
+        activities: [],
+      })),
+      cleanupFlushReceipts: vi.fn(() => 0),
+      spawnPostWriteMaintenance,
+    };
+    const ctx = {
+      get: (name: string) => (name === 'memory' ? memory : name === 'vfs' ? {} : undefined),
+      logger,
+      chatSession: { database: { getConnSafe: () => db } },
+    } as never;
+    const recovery = composeMemoryFlushRecovery(ctx, new MissingCapabilityLog(logger));
+
+    const enqueue = (segmentId: string) => {
+      db.exec('PRAGMA foreign_keys = OFF');
+      enqueueMemoryFlushWithConn(db, {
+        segmentId,
+        compactionId: `cmp_${segmentId}`,
+        sessionId: 'sess',
+        segmentOrdinal: 0,
+        segmentText: 'segment body',
+        extractionJson: null,
+        factsCompleted: 0,
+        activitiesCompleted: 0,
+      }, Date.now());
+    };
+
+    // Zero stored writes -> must NOT trigger post-write maintenance.
+    enqueue('seg_noop');
+    await recovery.flushPendingSegments('sess');
+    expect(memory.applyFlushExtraction).toHaveBeenCalledTimes(1);
+    expect(spawnPostWriteMaintenance).not.toHaveBeenCalled();
+
+    // Non-zero stored writes -> triggers post-write maintenance.
+    nextReport = { facts_extracted: 1, facts_stored: 1, activities_extracted: 0, activities_stored: 0 };
+    enqueue('seg_write');
+    await recovery.flushPendingSegments('sess');
+    await vi.waitFor(() => expect(spawnPostWriteMaintenance).toHaveBeenCalledTimes(1));
   });
 });

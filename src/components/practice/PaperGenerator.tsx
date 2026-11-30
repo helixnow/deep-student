@@ -11,6 +11,7 @@ import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { cn } from '@/lib/utils';
 import { usePracticeRequestScope } from './usePracticeRequestScope';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
+import { LatexText } from '@/components/LatexText';
 import { DsButton } from '@/components/ui/DsButton';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/shad/Card';
@@ -47,6 +48,8 @@ import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { findTypeShortages } from './paperValidation';
+import { paperAnswer } from './paperDocument';
+import { formatAnswerMathMarkdown } from './practiceAnswerText';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 
 interface PaperGeneratorProps {
@@ -298,7 +301,9 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                       {idx + 1}.
                     </span>
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm text-foreground/85 line-clamp-2">{question.content}</p>
+                      <div className="text-sm text-foreground/85 line-clamp-2">
+                        <LatexText content={formatAnswerMathMarkdown(question.content)} />
+                      </div>
                     </div>
                     {expandedQuestions.has(question.id) ? (
                       <CaretUp size={16} className="text-muted-foreground flex-shrink-0" />
@@ -317,20 +322,22 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                         {question.options.map((opt) => (
                           <div key={opt.key} className="flex items-start gap-2 text-sm">
                             <span className="font-mono text-xs font-medium text-muted-foreground pt-0.5">{opt.key}.</span>
-                            <span>{opt.content}</span>
+                            <LatexText content={formatAnswerMathMarkdown(opt.content)} className="min-w-0 flex-1" />
                           </div>
                         ))}
                       </div>
                     )}
                     
                     {/* 答案：扁平化无边框浅色块，避免卡片内套描边卡片 */}
-                    {includeAnswers && question.answer && (
+                    {includeAnswers && paperAnswer(question).trim() && (
                       <div className="ml-0 rounded-lg bg-success/[0.06] px-3 py-2.5 sm:ml-6">
                         <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-success">
                           <CheckCircle size={15} />
                           {t('paper.answer')}
                         </div>
-                        <div className="text-sm"><MarkdownRenderer content={question.answer} /></div>
+                        <div className="text-sm">
+                          <MarkdownRenderer content={formatAnswerMathMarkdown(paperAnswer(question))} />
+                        </div>
                       </div>
                     )}
                     

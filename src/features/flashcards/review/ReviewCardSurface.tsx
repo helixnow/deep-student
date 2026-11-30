@@ -157,7 +157,11 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
         ? displayCard.extraFields!.Text
         : null;
   const isCloze = clozeSource !== null;
-  const revealedClozeText = isCloze ? renderClozeText(clozeSource, flipped) : '';
+  const rawClozeOrd = displayCard.extraFields?.AnkiCardOrd?.trim();
+  const activeClozeIndex = rawClozeOrd && /^\d+$/.test(rawClozeOrd)
+    ? Number.parseInt(rawClozeOrd, 10) + 1
+    : null;
+  const revealedClozeText = isCloze ? renderClozeText(clozeSource, flipped, activeClozeIndex) : '';
   const clozeExtraText = isCloze && flipped
     ? (displayCard.extraFields?.Extra ?? displayCard.back ?? '').trim()
     : '';
@@ -298,8 +302,13 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
         >
           <div
             ref={contentRef}
-            className={cn('wb-fc-card-content relative flex min-h-full flex-col', !templateMode && 'px-6 py-8 sm:px-10 sm:py-10')}
+            className={cn(
+              'wb-fc-card-content relative flex min-h-full flex-col',
+              !templateMode && 'px-6 py-8 sm:px-10 sm:py-10',
+              flipped && 'pb-16 sm:pb-20',
+            )}
             data-template-mode={templateMode ? 'true' : undefined}
+            data-flipped={flipped ? 'true' : undefined}
           >
             {/* 正/背面由内容本身表达；仅保留给读屏与 DOM 文本可达性，定位在卡面内部避免 -1px 越出顶边 */}
             <span className="sr-only left-1 top-1 !m-0">

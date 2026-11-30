@@ -21,8 +21,10 @@ const files = createNodeFiles({ roots: [{ name: 'appData', path: dataDir }] });
 const packages = new PluginPackages(files.scope(join(dataDir, 'plugins')));
 const profile = new UserProfileStore(join(dataDir, 'plugins/user.profile.json'), official);
 let runtime, ops, installer;
+const activationGate = { fail: false };
 async function start() {
   runtime = new HostRuntime({ app, contracts: new ContractSet([]) });
+  runtime.ctx.provide('activationGate', activationGate);
   new PluginAdmin({ runtime, store: profile, official, consent: new CommunityConsentLedger(dataDir), files, packages }).register();
   installer = await injectedInstaller(runtime);
   ops = new WorkshopOperations(app); ops.bindAdmin(installer); await ops.ready();
@@ -37,10 +39,15 @@ async function generate(card, version) {
   ops.bindGeneration({ generate: async (work, source) => {
     if (version === '1.0.0') await seedTemplate(source, work);
     else {
-      const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8')); pkg.version = version;
+      const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
+      pkg.version = version;
+      pkg.deepStudent.permissions = ['service:activationGate'];
       await writeFile(join(source, 'package.json'), JSON.stringify(pkg));
       let code = await readFile(join(source, 'index.ts'), 'utf8');
-      code = code.replace("version: '1.0.0'", `version: '${version}'`).replace('ctx.provide(', "if (globalThis.__workshopActivationFail) throw new Error('v2-activation-failed'); ctx.provide(");
+      code = code
+        .replace('  name:', "  inject: ['activationGate'],\n  name:")
+        .replace("version: '1.0.0'", `version: '${version}'`)
+        .replace('ctx.provide(', "if (ctx.activationGate?.fail) throw new Error('v2-activation-failed'); ctx.provide(");
       await writeFile(join(source, 'index.ts'), code);
     }
     done();
@@ -53,6 +60,7 @@ async function generate(card, version) {
   }
   const ready = await ops.status(card.id); assert.equal(ready.state, 'pending-confirmation', ready.error);
   ops.bindAdmin({ inventory: () => installer.inventory(), onActivation: listener => installer.onActivation(listener), uninstall: (id, revision) => installer.uninstall(id, revision),
+    selfCheckContext: (id, names) => installer.selfCheckContext(id, names),
     installManagedDirectory: async request => {
       await access(join(ops.store.directory(card.id), 'versions', version, 'source/index.ts'));
       return installer.installManagedDirectory(request);
@@ -70,7 +78,7 @@ try {
   card = await generate(card, '2.0.0');
   ops.dispose(); await runtime.dispose();
   await start();
-  globalThis.__workshopActivationFail = true;
+  activationGate.fail = true;
   const failed = await enable(card.pluginId); assert.equal(failed.kind, 'err');
   card = await ops.status(card.id); assert.equal(card.state, 'failed'); assert.equal(card.previousVersion, '1.0.0');
   card = await ops.restore(card.id, card.revision);
@@ -78,4 +86,4 @@ try {
   assert.equal((await packages.verify(card.pluginId)).version, '1.0.0');
   assert(runtime.get(card.pluginId));
   console.log(JSON.stringify({ restored: '1.0.0', running: true, dataDir }));
-} finally { ops.dispose(); await runtime.dispose(); delete globalThis.__workshopActivationFail; }
+} finally { ops.dispose(); await runtime.dispose(); activationGate.fail = false; }

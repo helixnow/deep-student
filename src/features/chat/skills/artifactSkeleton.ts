@@ -13,9 +13,10 @@
  */
 
 import type { GenerativeUIIntent } from '@/features/generative-ui/types';
-import { generativeUIRegistry } from '@/features/generative-ui/registry';
-// Validation needs schema metadata, not React renderers/charting libraries.
-import '@/features/generative-ui/blockSchemas';
+import {
+  BUILTIN_GENERATIVE_BLOCK_TYPE_SET,
+  generativeUIRegistry,
+} from '@/features/generative-ui/registry';
 import type { SkillArtifactDeclaration, SkillDefinition } from './types';
 
 /** 骨架注入段的包裹标签（prompt 内可识别、审计可过滤） */
@@ -135,7 +136,11 @@ export function validateArtifactSkeletonTypes(
   for (const block of blocks) {
     if (!block || typeof block !== 'object') continue;
     const type = (block as { type?: unknown }).type;
-    if (typeof type === 'string' && !generativeUIRegistry.has(type)) {
+    if (
+      typeof type === 'string' &&
+      !BUILTIN_GENERATIVE_BLOCK_TYPE_SET.has(type) &&
+      !generativeUIRegistry.has(type)
+    ) {
       unknownTypes.push(type);
     }
   }

@@ -20,6 +20,7 @@ import {
 } from './config_recovery.ts';
 import { estimateTokens, estimateTokensForRequest } from './tokens.ts';
 import { OpenCodeGoUsageError, VENDOR_ID, fetchUsage } from './opencode_go.ts';
+import { getDeepSeekBalance, type DeepSeekBalanceResult } from './deepseek_balance.ts';
 import { fetchVendorModels } from './vendor_models.ts';
 import { createLlmService } from './service.ts';
 import { createLlmStreamingService } from './streaming_service.ts';
@@ -55,7 +56,7 @@ import { createRawPromptService } from './raw_prompt_service.ts';
 import { createPluginModelService } from './plugin_model.ts';
 import { buildDebugPersistConfig, setDebugLogFiles } from './audit_log.ts';
 import { runQuestionJson } from './question_authoring.ts';
-import { testApiConnection } from './connection_test.ts';
+import { probeGatewayProtocolsHost, testApiConnection } from './connection_test.ts';
 import { testDeepseekCapability } from './deepseek_capability_test.ts';
 import { setLlmLogger, logDebug, logError, logInfo } from './logging.ts';
 import type { LogService } from '../../../platform/log/api.ts';
@@ -71,8 +72,10 @@ import type {
   ExternalCandidateModelDto,
   ExternalLlmImportResult,
   ExternalLlmScanReport,
+  GatewayProtocolProbeResult,
   ImportExternalLlmConfigsCommandArgs,
   ProbeExternalLlmCandidateModelsCommandArgs,
+  ProbeGatewayProtocolsCommandArgs,
   ScanExternalLlmConfigsCommandArgs,
   TestApiConnectionCommandArgs,
   TestDeepseekCapabilityCommandArgs,
@@ -132,8 +135,9 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         'get_api_configurations', 'save_api_configurations', 'get_vendor_configs', 'save_vendor_configs',
         'get_model_profiles', 'save_model_profiles', 'get_model_assignments', 'save_model_assignments',
         'get_injection_budget_config', 'simulate_budget_allocation', 'estimate_tokens',
-        'opencode_go_get_usage', 'check_api_config_status', 'restore_default_api_configs',
+        'opencode_go_get_usage', 'deepseek_get_balance', 'check_api_config_status', 'restore_default_api_configs',
         'fetch_vendor_models', 'call_llm_for_boundary', 'test_api_connection', 'test_deepseek_capability',
+        'probe_gateway_protocols',
         'scan_external_llm_configs', 'probe_external_llm_candidate_models', 'import_external_llm_configs',
       ],
       provides: ['llm', 'embedding@1', 'llmReranker', 'essayGrading', 'gradingRubrics', 'llmStreaming', 'llmAdapterInfos', 'llmEmbeddingModels', 'llmOcrModels', 'llmRag', 'llmOcrRegions', 'llmOcrHedge', 'llmQuestionParsing', 'llmModel2Messages', 'llmProviderRequests', 'llmStreamEvents', 'llmAnkiRouting', 'llmMcpTools', 'llmModel2Streaming', 'llmHttp', 'llmRawPrompt', 'pluginModel', 'llmQuestionAuthoring', 'llmOcrPages', 'llmFileOcr', 'llmContextCompiler'],
@@ -175,7 +179,12 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         candidateApiKeysFor: config => store.candidateApiKeysFor(config), adapters: ctx.llmAdapters,
         codex: ctx.llmCodexAuth, fetch: http.fetch,
         debugPersistConfig: () => buildDebugPersistConfig(ctx.settings, logService, ctx.app.dataDir) }) });
-      const streaming = createLlmStreamingService(ctx.llmAdapters, http.fetch, ctx.llmCodexAuth);
+      const streaming = createLlmStreamingService(
+        ctx.llmAdapters,
+        http.fetch,
+        ctx.llmCodexAuth,
+        () => ctx.reflect.get('llmUsage', false) as LlmUsageRecorder | undefined,
+      );
       ctx.provide('llmStreaming', streaming);
       ctx.provide('llmQuestionParsing', createQuestionParsingService(service, streaming));
       ctx.provide('llmModel2Messages', { build: buildModel2Messages });
@@ -237,7 +246,17 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
       }));
       const ocrModels = createOcrModelsService(ctx.settings, service);
       ctx.provide('llmOcrModels', ocrModels);
-      const hedge = createOcrHedgeService({ fetch: http.fetch, adapters: ctx.llmAdapters, codex: ctx.llmCodexAuth }, streaming, service, ocrModels);
+      const hedge = createOcrHedgeService(
+        {
+          fetch: http.fetch,
+          adapters: ctx.llmAdapters,
+          codex: ctx.llmCodexAuth,
+          usage: () => ctx.reflect.get('llmUsage', false) as LlmUsageRecorder | undefined,
+        },
+        streaming,
+        service,
+        ocrModels,
+      );
       ctx.provide('llmOcrHedge', hedge);
       const ocrRegions = createOcrRegionsService(nativeImage, ocrModels,
         (name, payload) => ctx.backendEvents.emit(name, payload));
@@ -464,6 +483,16 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
+      ctx.commands.register<{ vendorId?: string | null }, DeepSeekBalanceResult>(
+        'deepseek_get_balance',
+        async (args) =>
+          asCommandError(() =>
+            getDeepSeekBalance(args ?? {}, {
+              store,
+              fetch: http.fetch,
+            })),
+      );
+
       ctx.commands.register<{ vendorId: string }>('fetch_vendor_models', async ({ vendorId }) => {
         try {
           const vendor = await store.vendorConfigForRuntime(vendorId.trim());
@@ -521,6 +550,17 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
             throwAppError(error);
           }
         },
+      );
+
+      ctx.commands.register<ProbeGatewayProtocolsCommandArgs, GatewayProtocolProbeResult>(
+        'probe_gateway_protocols',
+        async (args) =>
+          asCommandError(() =>
+            probeGatewayProtocolsHost(args, {
+              store,
+              fetch: directFetch,
+              getSecret: (key) => ctx.settings.getSecret(key),
+            })),
       );
 
       ctx.commands.register<{ prompt: string }>('call_llm_for_boundary', async ({ prompt }) => {

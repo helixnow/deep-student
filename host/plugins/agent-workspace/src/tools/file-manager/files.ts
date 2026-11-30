@@ -8,6 +8,7 @@ import type { FileManagerContext, FileOperation, ConvertFormat, RequestedItem, P
   PlanPreview, RestoreReceipt } from '../file-manager.ts';
 import { ioMessage, isWithin, normalizeRuntimeRelativePath, sha256Hex } from '../../runtime-paths.ts';
 import { revalidateRuntimeRoot, runtimeRootById } from '../../runtime-roots.ts';
+import { isProtectedCredentialPathComponent } from '../../workspace-change-set.ts';
 import { rustTrim } from '../../../../../platform/util/index.ts';
 
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
@@ -49,7 +50,11 @@ export function normalizeFilePath(raw: string, field: string): string {
   const normalized = normalizeRuntimeRelativePath(raw);
   if (normalized === '') throw new Error(`${field} must be a non-empty relative path`);
   for (const part of pathComponents(normalized)) {
-    if (part.startsWith('.')) throw new Error(`${field} cannot address hidden workspace paths`);
+    const lower = rustTrim(part).toLowerCase();
+    if (lower.startsWith('.')) throw new Error(`${field} cannot address hidden workspace paths`);
+    if (lower === 'node_modules' || isProtectedCredentialPathComponent(part)) {
+      throw new Error(`${field} cannot address protected credential or workspace paths: ${lower}`);
+    }
   }
   return normalized;
 }

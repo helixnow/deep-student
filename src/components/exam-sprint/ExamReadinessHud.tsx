@@ -13,8 +13,10 @@ import {
   SPRINT_BUDGET_PRESETS,
   clampSprintBudgetMinutes,
   formatReadinessPercent,
+  type DailySprintLaunchSource,
   type ExamReadinessSnapshot,
 } from './sprintContracts';
+import { fetchExamReadiness } from './sprintBridge';
 import {
   openDailySprint,
   updateSprintHorizonSettings,
@@ -51,9 +53,36 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
   const [draftExamDate, setDraftExamDate] = useState('');
   const [draftBudget, setDraftBudget] = useState(15);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [globalReadiness, setGlobalReadiness] = useState<ExamReadinessSnapshot | null>(null);
   const savingRef = useRef(false);
   const configSessionRef = useRef(0);
   const prevConfigOpenRef = useRef(false);
+
+  const shouldProbeGlobal = Boolean(
+    readiness && readiness.spaceId !== null && readiness.selectedSprintCount === 0,
+  );
+
+  useEffect(() => {
+    if (!shouldProbeGlobal) {
+      setGlobalReadiness(null);
+      return undefined;
+    }
+    let cancelled = false;
+    fetchExamReadiness({
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    })
+      .then((snap) => {
+        if (!cancelled) setGlobalReadiness(snap);
+      })
+      .catch(() => {
+        if (!cancelled) setGlobalReadiness(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldProbeGlobal, readiness?.spaceId, readiness?.computedAtMs]);
 
   useEffect(() => {
     configSessionRef.current += 1;
@@ -98,6 +127,9 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
 
   const hasExamDate = readiness.examDate !== null;
   const hasSprintItems = readiness.selectedSprintCount > 0;
+  const globalHasSprintItems = Boolean(
+    !hasSprintItems && globalReadiness && globalReadiness.selectedSprintCount > 0,
+  );
 
   if (variant === 'study-space-header' || variant === 'agenda-strip') {
     if (!hasExamDate && !hasSprintItems) return null;
@@ -113,10 +145,34 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       : hasSprintItems
         ? Math.max(1, Math.ceil(readiness.estimatedSprintSeconds / 60))
         : 0;
-  const ctaText =
-    displayMinutes > 0
+  const globalDisplayMinutes =
+    globalReadiness && globalReadiness.estimatedSprintMinutes > 0
+      ? globalReadiness.estimatedSprintMinutes
+      : globalReadiness && globalReadiness.selectedSprintCount > 0
+        ? Math.max(1, Math.ceil(globalReadiness.estimatedSprintSeconds / 60))
+        : 0;
+  const sprintButtonDisabled = !hasSprintItems && !globalHasSprintItems;
+  const ctaText = hasSprintItems
+    ? displayMinutes > 0
       ? t('examSprint.hud.startCta', { minutes: displayMinutes })
-      : t('examSprint.hud.startCtaIdle');
+      : t('examSprint.hud.startCtaIdle')
+    : globalHasSprintItems
+      ? t('examSprint.hud.startGlobalCta', { minutes: Math.max(1, globalDisplayMinutes) })
+      : t('examSprint.hud.caughtUpCta');
+
+  const handleStartSprint = (source: DailySprintLaunchSource) => {
+    if (sprintButtonDisabled) return;
+    if (hasSprintItems) {
+      openDailySprint({ source });
+      return;
+    }
+    openDailySprint({
+      source,
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    });
+  };
 
   const forecastLabel =
     readinessPct !== null
@@ -287,11 +343,12 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
 
           <button
             type="button"
+            disabled={sprintButtonDisabled}
             data-testid="hud-header-sprint-cta"
-            onClick={() => openDailySprint({ source: 'study-space-header' })}
-            className="inline-flex h-5 items-center gap-1 rounded-md bg-primary/12 px-2 font-mono text-2xs font-medium tabular-nums text-primary transition-colors hover:bg-primary/20 active:scale-95 active:opacity-80"
+            onClick={() => handleStartSprint('study-space-header')}
+            className="inline-flex h-5 items-center gap-1 rounded-md bg-primary/12 px-2 font-mono text-2xs font-medium tabular-nums text-primary transition-colors hover:bg-primary/20 active:scale-95 active:opacity-80 disabled:cursor-default disabled:bg-muted/60 disabled:text-muted-foreground disabled:hover:bg-muted/60 disabled:active:scale-100"
           >
-            <Play size={12} weight="fill" aria-hidden="true" />
+            {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
           </button>
         </div>
@@ -329,11 +386,12 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
 
           <button
             type="button"
+            disabled={sprintButtonDisabled}
             data-testid="wb-agenda-sprint-cta"
-            onClick={() => openDailySprint({ source: 'desktop-agenda' })}
-            className="wb-agenda-sprint-cta inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium tabular-nums transition-colors active:scale-95 active:opacity-80"
+            onClick={() => handleStartSprint('desktop-agenda')}
+            className="wb-agenda-sprint-cta inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium tabular-nums transition-colors active:scale-95 active:opacity-80 disabled:cursor-default disabled:opacity-60 disabled:active:scale-100"
           >
-            <Play size={10} weight="fill" aria-hidden="true" />
+            {!sprintButtonDisabled ? <Play size={10} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
           </button>
         </div>
@@ -346,7 +404,10 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
   const breakdownParts = [
     cardsBreakdownCount > 0 ? t('examSprint.hud.breakdownCards', { count: cardsBreakdownCount }) : null,
     readiness.breakdown.mistakeDueCount > 0 ? t('examSprint.hud.breakdownMistakes', { count: readiness.breakdown.mistakeDueCount }) : null,
-    readiness.breakdown.mindmapWeakCount > 0 ? t('examSprint.hud.breakdownMindmap', { count: readiness.breakdown.mindmapWeakCount }) : null,
+    // mindmapWeakCount 统计的是待复习导图挖空节点数而非导图份数，使用「导图节点 N」避免把 1 张导图内的 6 个挖空误显为「导图 6」
+    readiness.breakdown.mindmapWeakCount > 0
+      ? `${t('examSprint.player.provenance.mindmapNode')} ${readiness.breakdown.mindmapWeakCount}`
+      : null,
   ].filter((part): part is string => Boolean(part));
 
   return (
@@ -410,11 +471,12 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             type="button"
             variant="ghost"
             size="sm"
+            disabled={sprintButtonDisabled}
             data-testid="hud-mobile-sprint-cta"
-            onClick={() => openDailySprint({ source: 'mobile-banner' })}
-            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/40 bg-primary/15 px-3.5 text-xs font-medium tabular-nums text-primary hover:bg-primary/25 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
+            onClick={() => handleStartSprint('mobile-banner')}
+            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/40 bg-primary/15 px-3.5 text-xs font-medium tabular-nums text-primary hover:bg-primary/25 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
           >
-            <Play size={13} weight="fill" aria-hidden="true" />
+            {!sprintButtonDisabled ? <Play size={13} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
           </DsButton>
         </div>

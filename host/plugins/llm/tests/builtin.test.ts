@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   BUILTIN_MODELS, BUILTIN_VENDORS, OPENCODE_GO_BUILTIN_MODELS, OPENCODE_GO_VENDOR_ID,
@@ -5,6 +6,7 @@ import {
 import { loadBuiltinModels, loadBuiltinVendors, loadAllBuiltins } from '../src/config_store.ts';
 import type { ModelProfile, VendorConfig } from '../api.ts';
 import { GEMINI_MODEL_REGISTRY_DOCUMENT } from '../src/data/gemini_model_registry.ts';
+import { PROVIDER_PROTOCOL_REGISTRY_DOCUMENT } from '../src/data/provider_protocol_registry.ts';
 
 const allVendors = (): VendorConfig[] => loadBuiltinVendors([]);
 const allProfiles = (): ModelProfile[] => loadBuiltinModels([]);
@@ -324,7 +326,7 @@ describe('builtin_vendors.rs', () => {
       models: { model: string; temperature?: number | null }[];
     };
     for (const model of doc.models) {
-      if (model.model.startsWith('gemini-3')) {
+      if (model.model.startsWith('gemini-3') || model.model.startsWith('gemini-4')) {
         expect(model.temperature ?? null, `${model.model} should not carry a default temperature`).toBeNull();
       } else {
         expect(model.temperature, `${model.model} (2.5 series) should keep its default temperature`).not.toBeNull();
@@ -381,5 +383,36 @@ describe('builtin_vendors.rs', () => {
     for (const model of BUILTIN_MODELS) {
       expect(cjk.test(model.label), `${model.id}.label should be English`).toBe(false);
     }
+  });
+
+  it('registries_json_and_ts_mirrors_are_in_sync_with_2026_models', () => {
+    const protoJson = JSON.parse(readFileSync('resources/registries/provider-protocol-registry.json', 'utf8'));
+    expect(PROVIDER_PROTOCOL_REGISTRY_DOCUMENT).toEqual(protoJson);
+
+    const geminiJson = JSON.parse(readFileSync('resources/registries/gemini-model-registry.json', 'utf8'));
+    expect(GEMINI_MODEL_REGISTRY_DOCUMENT).toEqual(geminiJson);
+
+    for (const modelId of [
+      'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash',
+    ]) {
+      const profile = allProfiles().find((item) => item.model === modelId && item.vendorId === 'builtin-gemini');
+      expect(profile, `missing gemini model ${modelId}`).toBeDefined();
+      expect(profile?.reasoningEffort).not.toBe('minimal');
+    }
+
+    for (const [id, model] of [
+      ['builtin-glm-5.4', 'glm-5.4'],
+      ['builtin-glm-5.3', 'glm-5.3'],
+      ['builtin-glm-5.3-flash', 'glm-5.3-flash'],
+      ['builtin-kimi-k3.1-pro', 'kimi-k3.1-pro'],
+      ['builtin-minimax-m3.1-flash', 'MiniMax-M3.1-Flash'],
+      ['builtin-mimo-v2.6-pro', 'mimo-v2.6-pro'],
+      ['builtin-mimo-v2.6-flash', 'mimo-v2.6-flash'],
+    ] as const) {
+      expect(profileById(id).model).toBe(model);
+    }
+    expect(vendorById('builtin-minimax').baseUrl).toBe('https://api.minimax.io/anthropic');
+    expect(vendorById('builtin-minimax').apiProtocol).toBe('anthropic_messages');
+    expect(vendorById('builtin-doubao').apiProtocol).toBe('openai_responses');
   });
 });

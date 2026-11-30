@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ErnieAdapter } from '../src/adapters/ernie.ts';
+import { ErnieAdapter, normalizeErnieChatRequest } from '../src/adapters/ernie.ts';
 import { makeConfig, type Body } from './support.ts';
 
 const adapter = new ErnieAdapter();
@@ -105,5 +105,52 @@ describe('adapters/ernie.rs', () => {
     adapter.applyCommonParams(body, makeConfig({ repetitionPenalty: 1.2 }));
     expect(body.penalty_score).toBe(1.2);
     expect(body.repetition_penalty).toBeUndefined();
+  });
+
+  it('test_2026_ernie_thinking_models_recognized', () => {
+    for (const model of ['ernie-5.5-flash', 'ernie-5.5', 'ernie-5.1-thinking', 'ernie-light-dt']) {
+      expect(ErnieAdapter.isThinkingModel(model), model).toBe(true);
+      const body: Body = {};
+      adapter.applyReasoningConfig(body, makeConfig({ model, thinkingEnabled: true }), null);
+      expect(body.thinking, model).toEqual({ type: 'enabled' });
+    }
+  });
+
+  it('test_normalize_ernie_chat_request_strips_incompatible_fields_and_flattens_system', () => {
+    const config = makeConfig({
+      providerType: 'ernie', modelAdapter: 'ernie', apiProtocol: 'openai_chat_completions',
+      baseUrl: 'https://qianfan.baidubce.com/v2', model: 'ernie-5.5-flash',
+    });
+    const body: Body = {
+      cache_control: { type: 'ephemeral' },
+      prompt_cache_key: 'k',
+      prompt_cache_retention: '24h',
+      prompt_cache_options: { mode: 'implicit' },
+      enable_thinking: true,
+      reasoning_split: true,
+      messages: [
+        {
+          role: 'system',
+          cache_control: { type: 'ephemeral' },
+          content: [
+            { type: 'text', text: 'line1', cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: 'line2' },
+          ],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }],
+        },
+      ],
+    };
+    normalizeErnieChatRequest(body, config);
+    expect(body.cache_control).toBeUndefined();
+    expect(body.prompt_cache_key).toBeUndefined();
+    expect(body.prompt_cache_retention).toBeUndefined();
+    expect(body.prompt_cache_options).toBeUndefined();
+    expect(body.enable_thinking).toBeUndefined();
+    expect(body.reasoning_split).toBeUndefined();
+    expect((body.messages as Body[])[0]).toEqual({ role: 'system', content: 'line1\nline2' });
+    expect((body.messages as Body[])[1]).toEqual({ role: 'user', content: [{ type: 'text', text: 'hi' }] });
   });
 });

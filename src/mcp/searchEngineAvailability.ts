@@ -1,12 +1,71 @@
 /**
- * 搜索引擎可用性服务
- * 
- * 用于在非 React 上下文中（如 TauriAdapter）获取可用的搜索引擎列表。
- * DialogControlContext 在加载可用引擎时会更新此缓存。
+ * 搜索引擎可用性服务与内置 MCP 轻量常量
+ *
+ * 用于在非 React 上下文及首屏冷启动阶段使用内置 MCP 标识与搜索引擎状态，
+ * 避免在首屏阶段静态拉入 50 个内置技能 Schema 文件。
  */
 
-import { ALL_SEARCH_ENGINE_IDS, type SearchEngineId } from './builtinMcpServer';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
+
+export const BUILTIN_SERVER_ID = '__builtin__tools';
+export const BUILTIN_NAMESPACE = 'builtin-';
+export const BUILTIN_SERVER_NAME = '内置工具';
+export const BUILTIN_SERVER_NAME_EN = 'Built-in Tools';
+
+export interface McpTool {
+  id: string;
+  name: string;
+  description?: string;
+  isOnline?: boolean;
+  serverId?: string;
+  serverName?: string;
+}
+
+export interface McpServer {
+  id: string;
+  name: string;
+  connected: boolean;
+  toolsCount: number;
+  tools: McpTool[];
+}
+
+export function isBuiltinServer(serverId: string): boolean {
+  return serverId === BUILTIN_SERVER_ID;
+}
+
+export function isBuiltinTool(toolName: string): boolean {
+  return toolName.startsWith(BUILTIN_NAMESPACE);
+}
+
+export function stripBuiltinNamespace(toolName: string): string {
+  return toolName.replace(BUILTIN_NAMESPACE, '');
+}
+
+export function getToolDisplayNameKey(toolName: string): string | undefined {
+  if (toolName.startsWith(BUILTIN_NAMESPACE)) {
+    const shortName = toolName.replace(BUILTIN_NAMESPACE, '');
+    return `tools.${shortName}`;
+  }
+  return undefined;
+}
+
+export function hasToolDisplayName(toolName: string): boolean {
+  return toolName.startsWith(BUILTIN_NAMESPACE);
+}
+
+export const ALL_SEARCH_ENGINE_IDS = [
+  'bing_rss',
+  'google_cse',
+  'serpapi',
+  'tavily',
+  'brave',
+  'searxng',
+  'zhipu',
+  'bocha',
+  'deepseek',
+] as const;
+
+export type SearchEngineId = typeof ALL_SEARCH_ENGINE_IDS[number];
 
 // 模块级缓存
 let cachedAvailableEngines: string[] = [];
@@ -20,7 +79,6 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
  * 由 DialogControlContext 在加载引擎配置后调用
  */
 export function setAvailableSearchEngines(engines: string[]): void {
-  // 过滤出有效的引擎 ID
   cachedAvailableEngines = engines.filter(
     (e): e is SearchEngineId => ALL_SEARCH_ENGINE_IDS.includes(e as SearchEngineId)
   );
@@ -33,12 +91,9 @@ export function setAvailableSearchEngines(engines: string[]): void {
  * 内置 Bing RSS 无需配置，其他搜索引擎需要用户提供凭据或端点。
  */
 export function getAvailableSearchEngines(): string[] {
-  // 检查缓存是否有效
   if (cacheTimestamp > 0 && Date.now() - cacheTimestamp < CACHE_TTL_MS) {
     return cachedAvailableEngines;
   }
-  
-  // 缓存过期或尚未初始化时，内置免费源仍然可用。
   return ['bing_rss'];
 }
 

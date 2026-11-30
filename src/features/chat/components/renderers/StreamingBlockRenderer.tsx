@@ -27,7 +27,7 @@ interface StreamingBlockRendererProps {
   highlightSpans?: Array<{ start: number; end: number; reason?: string }>;
   extraRemarkPlugins?: any[];
   onCitationClick?: (type: string, index: number) => void;
-  resolveCitationImage?: (type: RetrievalSourceType, index: number) => { url: string; title?: string } | null | undefined;
+  resolveCitationImage?: (type: RetrievalSourceType, index: number) => { url?: string; title?: string; resourceId?: string; pageIndex?: number; canLoadPdfPage?: boolean; label?: string } | null | undefined;
   blockId?: string;
   messageId?: string;
 }
@@ -40,7 +40,7 @@ interface MemoizedBlockProps {
   onLinkClick?: (url: string) => void;
   extraRemarkPlugins?: any[];
   onCitationClick?: (type: string, index: number) => void;
-  resolveCitationImage?: (type: RetrievalSourceType, index: number) => { url: string; title?: string } | null | undefined;
+  resolveCitationImage?: (type: RetrievalSourceType, index: number) => { url?: string; title?: string; resourceId?: string; pageIndex?: number; canLoadPdfPage?: boolean; label?: string } | null | undefined;
 }
 
 // ─── MemoizedBlock ───────────────────────────────────────────────────────────

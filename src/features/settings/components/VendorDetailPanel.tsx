@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowSquareOut, CaretDown, CaretUp, Check, DotsThree, DownloadSimple, Key, LinkSimple, NotePencil, PencilSimple, Plus, Prohibit, Pulse, Spinner, Star, Trash } from '@phosphor-icons/react';
+import { ArrowSquareOut, CaretDown, CaretUp, Check, DotsThree, DownloadSimple, Key, LinkSimple, MagnifyingGlass, NotePencil, PencilSimple, Plus, Prohibit, Pulse, Spinner, Star, Trash } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -14,8 +14,13 @@ import { Label } from '@/components/ui/shad/Label';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Switch } from '@/components/ui/shad/Switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/shad/Select';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import {
+  probeGatewayProtocols,
+  type GatewayProbeProtocol,
+  type GatewayProtocolProbeResult,
+} from '@/components/onboarding/byok/endpointProber';
 import { ProviderIcon } from '@/components/ui/ProviderIcon';
 import { openUrl } from '@/utils/urlOpener';
 import { SiliconFlowLogo } from '@/components/ui/SiliconFlowLogo';
@@ -38,6 +43,12 @@ import { ShadApiEditModal } from './ShadApiEditModal';
 import { OpenAICodexAccountSection } from './OpenAICodexAccountSection';
 import { useVendorSettings } from './VendorSettingsContext';
 import { convertProfileToApiConfig, getAllowedApiProtocolsForProviderType, normalizeApiProtocolForProviderType } from './modelConverters';
+import {
+  isOfficialHostForProvider,
+  isOfficialMultiProtocolHost,
+  PROVIDER_DEFAULT_BASE_URL,
+  resolveOfficialNativeProtocol,
+} from '@/utils/providerProtocolRegistry';
 import { groupByModelFamily } from './modelFamily';
 import type { ApiProtocol, VendorConfig } from '@/types';
 import { isOpenAICodexOAuthVendor } from '@/utils/vendorAuth';
@@ -53,6 +64,15 @@ import {
   getVendorDisplayName,
   getVendorNotesDisplay,
 } from './builtinVendorDisplay';
+import {
+  fromPromptCacheRoutingMode,
+  GatewayProtocolProbeStatusRow,
+  localizeProtocolProbeError,
+  resolveNextSupportsOpenAIResponsesFromProbe,
+  resolveVendorSupportsOpenAIResponses,
+  safeParseOrigin,
+  toPromptCacheRoutingMode,
+} from './vendorProtocolFormUtils';
 
 // --- Save Status Indicator ---
 type SaveStatus = 'idle' | 'saving' | 'saved';
@@ -311,6 +331,16 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   const [baseUrlSaveStatus, setBaseUrlSaveStatus] = useState<SaveStatus>('idle');
   const [connectionExpanded, setConnectionExpanded] = useState(false);
   const [collapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(new Set());
+  const [probingProtocols, setProbingProtocols] = useState(false);
+  const [protocolProbeResult, setProtocolProbeResult] = useState<GatewayProtocolProbeResult | null>(null);
+  const [, setEditProtocolManuallySelected] = useState(false);
+  const editProtocolManuallySelectedRef = useRef(false);
+  const updateEditProtocolManuallySelected = (next: boolean) => {
+    editProtocolManuallySelectedRef.current = next;
+    setEditProtocolManuallySelected(next);
+  };
+  const editLastValidOriginRef = useRef<string | null>(safeParseOrigin(selectedVendor?.baseUrl));
+  const probeAbortRef = useRef<AbortController | null>(null);
   // 获取模型列表：桌面/移动端统一为模型列表上方的内联卡片（不使用弹层）
   const [isModelFetcherOpen, setIsModelFetcherOpen] = useState(false);
   // P0-5 移动端删除行内二次确认：记录当前处于「再点一次确认」态的目标（供应商 / 模型）
@@ -413,12 +443,30 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
     setBaseUrlDraft(selectedVendor?.baseUrl || '');
   }, [selectedVendor?.baseUrl]);
 
-  // 清理 timer
+  // 清理 timer 与进行中的协议探测
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (probeAbortRef.current) {
+        probeAbortRef.current.abort();
+        probeAbortRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (probeAbortRef.current) {
+      probeAbortRef.current.abort();
+      probeAbortRef.current = null;
+    }
+    setProbingProtocols(false);
+    setProtocolProbeResult(null);
+  }, [selectedVendor?.id, selectedVendor?.providerType, isEditingVendor, vendorFormData.baseUrl]);
+
+  useEffect(() => {
+    updateEditProtocolManuallySelected(Boolean(selectedVendor?.apiProtocol));
+    editLastValidOriginRef.current = safeParseOrigin(selectedVendor?.baseUrl);
+  }, [selectedVendor?.id, selectedVendor?.baseUrl, selectedVendor?.apiProtocol, isEditingVendor]);
 
   const handleBaseUrlSave = useCallback(async () => {
     if (!selectedVendor) return;
@@ -453,7 +501,152 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
   const providerLabel = getProviderDisplayName(selectedVendor.providerType, t);
   const vendorDisplayName = getVendorDisplayName(selectedVendor, providerLabel, t);
   const vendorNotesDisplay = getVendorNotesDisplay(selectedVendor, t);
-  const vendorProtocolOptions = getAllowedApiProtocolsForProviderType(selectedVendor.providerType);
+  const baseUrlPlaceholder =
+    PROVIDER_DEFAULT_BASE_URL[selectedVendor.providerType] ?? 'https://api.openai.com/v1';
+  const activeVendorProtocol = normalizeApiProtocolForProviderType(
+    selectedVendor.apiProtocol,
+    selectedVendor.providerType,
+    {
+      baseUrl: selectedVendor.baseUrl,
+      supportsOpenAIResponses: selectedVendor.supportsOpenAIResponses,
+    },
+  );
+  const editBaseUrl = vendorFormData.baseUrl ?? '';
+  const editOfficialNativeProtocol = isEditingVendor
+    ? resolveOfficialNativeProtocol(editBaseUrl)
+    : undefined;
+  const vendorProtocolOptions = editOfficialNativeProtocol
+    ? [editOfficialNativeProtocol]
+    : getAllowedApiProtocolsForProviderType(selectedVendor.providerType);
+  const editEffectiveProtocol = normalizeApiProtocolForProviderType(
+    vendorFormData.apiProtocol ?? selectedVendor.apiProtocol,
+    selectedVendor.providerType,
+    {
+      baseUrl: editBaseUrl,
+      supportsOpenAIResponses:
+        vendorFormData.supportsOpenAIResponses ?? selectedVendor.supportsOpenAIResponses,
+    },
+  );
+  const normalizedEditProvider = (selectedVendor.providerType ?? '').trim().toLowerCase();
+  const trimmedEditBaseUrl = editBaseUrl.trim();
+  const showEditProtocolProbe =
+    !editOfficialNativeProtocol &&
+    vendorProtocolOptions.length > 1 &&
+    (normalizedEditProvider === 'custom' ||
+      normalizedEditProvider === 'general' ||
+      (trimmedEditBaseUrl !== '' &&
+        !isOfficialHostForProvider(selectedVendor.providerType, trimmedEditBaseUrl)));
+  const showEditOfficialAutoPathHint = isOfficialMultiProtocolHost(
+    selectedVendor.providerType,
+    editBaseUrl || selectedVendor.baseUrl,
+  );
+  const showEditPromptCacheKeyControl =
+    editEffectiveProtocol === 'openai_chat_completions' ||
+    editEffectiveProtocol === 'openai_responses';
+
+  const handleSaveEditVendorWithProbeAbort = () => {
+    if (probeAbortRef.current) {
+      probeAbortRef.current.abort();
+      probeAbortRef.current = null;
+    }
+    setProbingProtocols(false);
+    void handleSaveEditVendor();
+  };
+
+  const handleProbeEditProtocols = async () => {
+    if (!trimmedEditBaseUrl) return;
+    if (probeAbortRef.current) {
+      probeAbortRef.current.abort();
+      probeAbortRef.current = null;
+    }
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    setProbingProtocols(true);
+    try {
+      const isTauriRuntime =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+      const targetOrigin = safeParseOrigin(trimmedEditBaseUrl);
+      const savedOrigin = safeParseOrigin(selectedVendor.baseUrl);
+      const isSameOriginAsSavedVendor =
+        targetOrigin !== null && targetOrigin === savedOrigin;
+      const savedPlainApiKey =
+        [selectedVendor.apiKey, ...(selectedVendor.apiKeys ?? [])]
+          .map(key => key?.trim() ?? '')
+          .find(key => key && key !== '***' && !key.split('').every(ch => ch === '*')) ?? '';
+      const probeApiKey =
+        usesNoApiKey || !isSameOriginAsSavedVendor || isTauriRuntime
+          ? ''
+          : savedPlainApiKey;
+      const probeVendorId =
+        !usesNoApiKey && isSameOriginAsSavedVendor && probeApiKey === '' && selectedVendor.id
+          ? selectedVendor.id
+          : undefined;
+      const result = await probeGatewayProtocols(trimmedEditBaseUrl, probeApiKey, {
+        signal: controller.signal,
+        ...(probeVendorId ? { vendorId: probeVendorId } : {}),
+      });
+      if (controller.signal.aborted || probeAbortRef.current !== controller) return;
+      setProtocolProbeResult(result);
+      setVendorFormData(prev => {
+        const prevBaseUrl = prev.baseUrl ?? selectedVendor.baseUrl;
+        const nextSupportsOpenAIResponses = resolveNextSupportsOpenAIResponsesFromProbe(
+          result,
+          prev.supportsOpenAIResponses ?? selectedVendor.supportsOpenAIResponses,
+        );
+        const shouldApplyRecommended =
+          !editProtocolManuallySelectedRef.current && result.supportedProtocols.length > 0;
+        const nextProtocol = shouldApplyRecommended
+          ? normalizeApiProtocolForProviderType(
+              result.recommendedProtocol,
+              selectedVendor.providerType,
+              {
+                baseUrl: prevBaseUrl,
+                supportsOpenAIResponses: nextSupportsOpenAIResponses,
+              },
+            )
+          : prev.apiProtocol;
+        return {
+          ...prev,
+          apiProtocol: nextProtocol,
+          supportsOpenAIResponses: nextSupportsOpenAIResponses,
+        };
+      });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      showGlobalNotification('error', localizeProtocolProbeError(err, t));
+    } finally {
+      if (probeAbortRef.current === controller) {
+        probeAbortRef.current = null;
+        setProbingProtocols(false);
+      }
+    }
+  };
+
+  const handleSelectEditProbedProtocol = (protocol: GatewayProbeProtocol) => {
+    updateEditProtocolManuallySelected(true);
+    setVendorFormData(prev => {
+      const nextBaseUrl = prev.baseUrl ?? selectedVendor.baseUrl;
+      const nextSupports =
+        protocol === 'openai_responses'
+          ? true
+          : (protocolProbeResult
+              ? resolveNextSupportsOpenAIResponsesFromProbe(
+                  protocolProbeResult,
+                  prev.supportsOpenAIResponses ?? selectedVendor.supportsOpenAIResponses,
+                )
+              : (prev.supportsOpenAIResponses ?? selectedVendor.supportsOpenAIResponses));
+      const nextProtocol = normalizeApiProtocolForProviderType(protocol, selectedVendor.providerType, {
+        baseUrl: nextBaseUrl,
+        supportsOpenAIResponses: nextSupports,
+      });
+      return {
+        ...prev,
+        apiProtocol: nextProtocol,
+        supportsOpenAIResponses: nextSupports,
+      };
+    });
+  };
 
   const renderModelCard = ({ profile, api }: (typeof selectedVendorModels)[number]) => {
     const isEditing = !isAddingNewModel && inlineEditState?.profileId === profile.id;
@@ -807,7 +1000,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 <>
                   <DsButton size="sm" variant="ghost" className="min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11" onClick={handleCancelEditVendor}>{t('common:actions.cancel')}</DsButton>
                   {/* 移动端去纯色大按钮：描边+主色文字，桌面保持实心 primary */}
-                  <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11', isSmallScreen && 'text-primary')} onClick={handleSaveEditVendor} disabled={vendorSaving}>{t('common:actions.save')}</DsButton>
+                  <DsButton size="sm" variant={isSmallScreen ? 'outline' : 'primary'} className={cn('min-h-11 flex-1 sm:min-h-0 sm:flex-none [@media(pointer:coarse)]:!min-h-11', isSmallScreen && 'text-primary')} onClick={handleSaveEditVendorWithProbeAbort} disabled={vendorSaving}>{t('common:actions.save')}</DsButton>
                 </>
               ) : (
                 <>
@@ -849,7 +1042,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           <OpenAICodexAccountSection />
         ) : isEditingVendor ? (
           /* 编辑模式：始终展开完整表单 */
-          <div className="flex flex-col gap-6 text-sm md:grid md:grid-cols-2 rounded-2xl bg-muted p-4">
+          <div className="[container-type:inline-size] flex flex-col gap-6 text-sm md:grid md:grid-cols-2 rounded-2xl bg-muted p-4">
             <div className="md:col-span-2 space-y-2">
               <Label className="text-xs font-medium text-muted-foreground">{t('settings:vendor_modal.name_label')}</Label>
               <Input value={vendorFormData.name || ''} onChange={e => setVendorFormData(prev => ({ ...prev, name: e.target.value }))} placeholder={t('settings:vendor_modal.name_placeholder')} />
@@ -859,21 +1052,85 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                 <LinkSimple className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('settings:vendor_modal.base_url_label')}</span>
               </Label>
-              <Input {...TECHNICAL_INPUT_PROPS} value={vendorFormData.baseUrl || ''} onChange={e => setVendorFormData(prev => ({ ...prev, baseUrl: e.target.value }))} placeholder="https://api.openai.com/v1" className="font-mono" />
+              <div className="flex flex-col gap-2 [@container_(min-width:420px)]:flex-row [@container_(min-width:420px)]:items-center">
+                <Input
+                  {...TECHNICAL_INPUT_PROPS}
+                  value={vendorFormData.baseUrl || ''}
+                  onChange={e => {
+                    const nextBaseUrl = e.target.value;
+                    const nextOrigin = safeParseOrigin(nextBaseUrl);
+                    const originChanged =
+                      nextOrigin !== null &&
+                      editLastValidOriginRef.current !== null &&
+                      nextOrigin !== editLastValidOriginRef.current;
+                    if (nextOrigin !== null) {
+                      editLastValidOriginRef.current = nextOrigin;
+                    }
+                    if (originChanged) {
+                      updateEditProtocolManuallySelected(false);
+                    }
+                    setVendorFormData(prev => {
+                      const officialNative = resolveOfficialNativeProtocol(nextBaseUrl);
+                      const isCustomOrGeneral =
+                        !normalizedEditProvider ||
+                        normalizedEditProvider === 'custom' ||
+                        normalizedEditProvider === 'general';
+                      const effectivePrevProtocol = prev.apiProtocol ?? selectedVendor.apiProtocol;
+                      return {
+                        ...prev,
+                        baseUrl: nextBaseUrl,
+                        ...(officialNative ? { apiProtocol: officialNative } : {}),
+                        ...(originChanged && isCustomOrGeneral && effectivePrevProtocol !== 'openai_responses'
+                          ? { supportsOpenAIResponses: false }
+                          : {}),
+                      };
+                    });
+                  }}
+                  placeholder={baseUrlPlaceholder}
+                  className="min-w-0 flex-1 font-mono"
+                />
+                {showEditProtocolProbe && (
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={!trimmedEditBaseUrl || probingProtocols}
+                    onClick={() => void handleProbeEditProtocols()}
+                    className="shrink-0 self-start [@container_(min-width:420px)]:self-auto"
+                  >
+                    {probingProtocols ? (
+                      <Spinner className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    ) : (
+                      <MagnifyingGlass className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {probingProtocols
+                        ? t('settings:vendor_modal.detect_protocols_busy', { defaultValue: 'Detecting...' })
+                        : t('settings:vendor_modal.detect_protocols_button', { defaultValue: 'Detect protocols' })}
+                    </span>
+                  </DsButton>
+                )}
+              </div>
             </div>
             {vendorProtocolOptions.length > 1 && (
               <div className="md:col-span-2 space-y-2">
                 <Label htmlFor={`vendor-default-protocol-${selectedVendor.id}`}>{t('settings:vendor_modal.protocol_label')}</Label>
                 <Select
-                  value={normalizeApiProtocolForProviderType(vendorFormData.apiProtocol, selectedVendor.providerType, {
-                    baseUrl: vendorFormData.baseUrl,
-                    supportsOpenAIResponses: vendorFormData.supportsOpenAIResponses,
-                  })}
-                  onValueChange={(value: ApiProtocol) => setVendorFormData(prev => ({
-                    ...prev,
-                    apiProtocol: value,
-                    supportsOpenAIResponses: value === 'openai_responses' ? true : prev.supportsOpenAIResponses,
-                  }))}
+                  value={editEffectiveProtocol}
+                  onValueChange={(value: ApiProtocol) => {
+                    updateEditProtocolManuallySelected(true);
+                    setVendorFormData(prev => ({
+                      ...prev,
+                      apiProtocol: value,
+                      supportsOpenAIResponses: resolveVendorSupportsOpenAIResponses({
+                        providerType: selectedVendor.providerType,
+                        baseUrl: prev.baseUrl ?? selectedVendor.baseUrl,
+                        apiProtocol: value,
+                        existingSupport: prev.supportsOpenAIResponses ?? selectedVendor.supportsOpenAIResponses,
+                        protocolExplicitlySwitched: true,
+                      }),
+                    }));
+                  }}
                 >
                   <SelectTrigger id={`vendor-default-protocol-${selectedVendor.id}`}><SelectValue /></SelectTrigger>
                   <SelectContent>
@@ -883,6 +1140,66 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                   </SelectContent>
                 </Select>
                 <p className="text-xs text-muted-foreground">{t('settings:vendor_modal.default_protocol_hint')}</p>
+                {showEditOfficialAutoPathHint && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('settings:vendor_modal.official_auto_path_hint', {
+                      defaultValue:
+                        'Official endpoints automatically adapt their path (/v1, /anthropic, /api/v1, etc.) when switching protocols.',
+                    })}
+                  </p>
+                )}
+                {protocolProbeResult && (
+                  <GatewayProtocolProbeStatusRow
+                    result={protocolProbeResult}
+                    selectedProtocol={editEffectiveProtocol}
+                    allowedProtocols={vendorProtocolOptions}
+                    onSelectProtocol={handleSelectEditProbedProtocol}
+                  />
+                )}
+              </div>
+            )}
+            {showEditPromptCacheKeyControl && (
+              <div className="md:col-span-2 space-y-2">
+                <Label htmlFor={`vendor-prompt-cache-key-${selectedVendor.id}`}>
+                  {t('settings:vendor_modal.prompt_cache_key_label', { defaultValue: 'Session Cache Routing' })}
+                </Label>
+                <Select
+                  value={toPromptCacheRoutingMode(
+                    vendorFormData.enablePromptCacheKey !== undefined
+                      ? vendorFormData.enablePromptCacheKey
+                      : selectedVendor.enablePromptCacheKey,
+                  )}
+                  onValueChange={(value) =>
+                    setVendorFormData(prev => ({
+                      ...prev,
+                      enablePromptCacheKey: fromPromptCacheRoutingMode(value),
+                    }))
+                  }
+                >
+                  <SelectTrigger
+                    id={`vendor-prompt-cache-key-${selectedVendor.id}`}
+                    aria-label={t('settings:vendor_modal.prompt_cache_key_label', { defaultValue: 'Session Cache Routing' })}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      {t('settings:vendor_modal.prompt_cache_key_options.auto', { defaultValue: 'Auto (Recommended)' })}
+                    </SelectItem>
+                    <SelectItem value="on">
+                      {t('settings:vendor_modal.prompt_cache_key_options.on', { defaultValue: 'Always On' })}
+                    </SelectItem>
+                    <SelectItem value="off">
+                      {t('settings:vendor_modal.prompt_cache_key_options.off', { defaultValue: 'Off' })}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {t('settings:vendor_modal.prompt_cache_key_hint', {
+                    defaultValue:
+                      'Sends a stable session routing hint to improve multi-turn cache hits. Set to Always On for compatible relays, or Off if a relay rejects it with HTTP 400.',
+                  })}
+                </p>
               </div>
             )}
             <div className="md:col-span-2 space-y-2">
@@ -965,10 +1282,25 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                         }
                       }}
                       onBlur={handleBaseUrlSave}
-                      placeholder="https://api.openai.com/v1"
+                      placeholder={baseUrlPlaceholder}
                       className="font-mono bg-muted/30 border-transparent focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors"
                       disabled={vendorBusy}
                     />
+                  </div>
+
+                  {/* Active API Protocol */}
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="shrink-0 font-medium text-muted-foreground">
+                      {t('settings:vendor_panel.api_protocol', { defaultValue: 'API Protocol' })}
+                    </span>
+                    <span
+                      className="min-w-0 truncate text-right text-foreground"
+                      data-testid="vendor-view-active-protocol"
+                    >
+                      {t(`settings:vendor_modal.protocols.${activeVendorProtocol}`, {
+                        defaultValue: activeVendorProtocol,
+                      })}
+                    </span>
                   </div>
 
                   {/* API Key */}
@@ -980,6 +1312,9 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
                       {selectedVendorIsSiliconflow ? (
                         <SiliconFlowSection
                           variant="inline"
+                          vendor={selectedVendor}
+                          onSave={(apiKey) => handleSaveVendorApiKey(selectedVendor.id, apiKey)}
+                          onClear={() => handleClearVendorApiKey(selectedVendor.id)}
                           onCreateConfig={handleSiliconFlowConfig}
                           onBatchCreateConfigs={handleBatchCreateConfigs}
                           onBatchConfigsCreated={handleBatchConfigsCreated}
@@ -1045,7 +1380,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
       </div>
 
       {deepseekCapabilities && selectedVendor.id === 'builtin-deepseek'
-        && URL.parse(selectedVendor.baseUrl)?.origin === 'https://api.deepseek.com' && (
+        && safeParseOrigin(selectedVendor.baseUrl) === 'https://api.deepseek.com' && (
         <DeepSeekCapabilities key={`${selectedVendor.id}:${selectedVendor.baseUrl}`} vendor={selectedVendor}
           models={selectedVendorModels} settings={deepseekCapabilities} />
       )}
@@ -1098,7 +1433,14 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           <div>
             {selectedVendorIsSiliconflow && (
               <div className="mb-6">
-                <SiliconFlowSection variant="models" onCreateConfig={handleSiliconFlowConfig} onBatchCreateConfigs={handleBatchCreateConfigs} onBatchConfigsCreated={handleBatchConfigsCreated} showMessage={showGlobalNotification} />
+                <SiliconFlowSection
+                  variant="models"
+                  vendor={selectedVendor}
+                  onCreateConfig={handleSiliconFlowConfig}
+                  onBatchCreateConfigs={handleBatchCreateConfigs}
+                  onBatchConfigsCreated={handleBatchConfigsCreated}
+                  showMessage={showGlobalNotification}
+                />
               </div>
             )}
             {/* 获取模型列表内联卡片（桌面/移动端统一内联展开，不使用 Dialog） */}

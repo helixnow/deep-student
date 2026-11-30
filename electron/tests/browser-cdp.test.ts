@@ -571,6 +571,96 @@ describe('browser-cdp::BrowserCdpSession', () => {
     )).toBe(true);
   });
 
+  it('PR-06-1: blocks coordinate click(x, y) on password/OTP fields and pressKey when password/OTP field is focused', async () => {
+    let focusedNode: { nodeName: string; attributes: string[] } | null = null;
+    let pointBackendNodeId = 501;
+    let pointHitNodes: Array<{ nodeName: string; attributes: string[] }> = [];
+    const describeByBackendId: Record<number, { nodeName: string; attributes: string[] }> = {
+      501: { nodeName: 'INPUT', attributes: ['type', 'password', 'name', 'passwd'] },
+      502: { nodeName: 'BUTTON', attributes: ['type', 'button'] },
+    };
+
+    const { dbg, session } = createHarness((method, params) => {
+      if (method === 'DOM.getNodeForLocation') {
+        return { backendNodeId: pointBackendNodeId };
+      }
+      if (method === 'DOM.describeNode') {
+        const id = Number(params?.backendNodeId ?? 0);
+        return { node: describeByBackendId[id] ?? { nodeName: 'DIV', attributes: [] } };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('elementFromPoint')) {
+          return { result: { value: pointHitNodes } };
+        }
+        if (expr.includes('document.activeElement')) {
+          return { result: { value: focusedNode } };
+        }
+      }
+      return {};
+    });
+
+    // 1) Coordinate click hitting a password input via DOM.getNodeForLocation -> BLOCKED, zero mouse events
+    dbg.commands.length = 0;
+    let coordErr: unknown;
+    try {
+      await session.click({ x: 120, y: 240 });
+    } catch (err) {
+      coordErr = err;
+    }
+    expect(coordErr).toBeInstanceOf(BrowserBridgeError);
+    expect((coordErr as BrowserBridgeError).data).toMatchObject({
+      code: 'BLOCKED',
+      details: { reason: 'password_field', point: { x: 120, y: 240 } },
+    });
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    // 2) Coordinate click hitting a label / shadow OTP field via elementFromPoint -> BLOCKED, zero mouse events
+    pointBackendNodeId = 502;
+    pointHitNodes = [
+      { nodeName: 'LABEL', attributes: ['for', 'otp-code'] },
+      { nodeName: 'INPUT', attributes: ['type', 'text', 'id', 'otp-code', 'autocomplete', 'one-time-code'] },
+    ];
+    dbg.commands.length = 0;
+    await expect(session.click({ x: 150, y: 300 })).rejects.toThrow(/password\/OTP fields cannot be interacted/);
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+
+    // 3) Coordinate click on a safe button succeeds
+    pointHitNodes = [{ nodeName: 'BUTTON', attributes: ['type', 'button'] }];
+    dbg.commands.length = 0;
+    const okClick = await session.click({ x: 50, y: 60 });
+    expect(okClick).toMatchObject({ mode: 'xy', point: { x: 50, y: 60 } });
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(true);
+
+    // 4) pressKey while password field is focused -> BLOCKED, zero key events
+    focusedNode = { nodeName: 'INPUT', attributes: ['type', 'password'] };
+    dbg.commands.length = 0;
+    let keyErr: unknown;
+    try {
+      await session.pressKey({ key: 'a' });
+    } catch (err) {
+      keyErr = err;
+    }
+    expect(keyErr).toBeInstanceOf(BrowserBridgeError);
+    expect((keyErr as BrowserBridgeError).data).toMatchObject({
+      code: 'BLOCKED',
+      details: { reason: 'password_field', key: 'a' },
+    });
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+    // 5) pressKey while OTP field is focused -> BLOCKED, zero key events
+    focusedNode = { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'totp_code'] };
+    dbg.commands.length = 0;
+    await expect(session.pressKey({ key: 'Enter' })).rejects.toThrow(/password\/OTP fields cannot receive key presses/);
+    expect(dbg.commands.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+    // 6) pressKey while normal search textbox is focused -> allowed
+    focusedNode = { nodeName: 'INPUT', attributes: ['type', 'search', 'name', 'q'] };
+    dbg.commands.length = 0;
+    await session.pressKey({ key: 'Enter' });
+    expect(dbg.commands.filter((c) => c.method === 'Input.dispatchKeyEvent')).toHaveLength(2);
+  });
+
   it('dispatches trusted click, hover, pressKey, selectOption, setInputFiles, scroll, and remoteInput commands', async () => {
     const { dbg, session } = createHarness((method) => {
       if (method === 'Accessibility.getFullAXTree') {
@@ -613,8 +703,9 @@ describe('browser-cdp::BrowserCdpSession', () => {
 
     dbg.commands.length = 0;
     await session.pressKey({ key: 'Control+k' });
-    expect(dbg.commands.map((c) => c.params?.type)).toEqual(['rawKeyDown', 'keyUp']);
-    expect(dbg.commands[0]?.params?.modifiers).toBe(CDP_MODIFIER_CONTROL);
+    const keyEvents = dbg.commands.filter((c) => c.method === 'Input.dispatchKeyEvent');
+    expect(keyEvents.map((c) => c.params?.type)).toEqual(['rawKeyDown', 'keyUp']);
+    expect(keyEvents[0]?.params?.modifiers).toBe(CDP_MODIFIER_CONTROL);
 
     const selected = await session.selectOption({ ref: 'e2', values: ['zh'] });
     expect(selected).toMatchObject({ ref: 'e2', selectedValues: ['zh'], selectedLabels: ['Chinese'] });

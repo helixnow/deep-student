@@ -25,20 +25,32 @@ import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { SettingsGroup, SwitchRow } from './settingsTabPrimitives';
 import {
   QrCodeSvg,
   renderQrCodeSvgString,
 } from '../utils/qrCodeSvg';
-import {
-  applyPairingCode,
-  createPairingCode,
-  type PairingSettings as PairingSettingsStore,
-  type PairingSummary as Summary,
-} from '../../../../host/plugins/sync/src/device-pairing';
 
 const PAIRING_CODE_EXPIRED_TOKEN = 'E_PAIRING_CODE_EXPIRED';
+
+interface PairingSummary {
+  cloudProvider: string | null;
+  llmProviders: number;
+  includeSkills: boolean | null;
+  includePlugins: boolean | null;
+}
+
+interface CreatePairingCodeResult {
+  pairingCode: string;
+  summary: PairingSummary;
+  expiresAt?: number | null;
+}
+
+interface ApplyPairingCodeResult {
+  summary: PairingSummary;
+  expiresAt?: number | null;
+}
 
 import { decodePairingFrame, decodePairingImage } from '../utils/decodePairingQr';
 import * as cloudApi from '@/utils/cloudStorageApi';
@@ -49,116 +61,8 @@ import {
 } from './data-governance/localizeCloudError';
 import { probeStoredCloudConfigured } from './QuickSyncNowButton';
 
-export const ipcPairingSettings: PairingSettingsStore = {
-  get: async (key) => {
-    if (key === 'cloud_storage.config.safe_v1') {
-      let resolved: cloudApi.CloudStorageConfig | null = null;
-      try {
-        resolved = await cloudApi.resolveCloudStorageConfig();
-      } catch {
-        // Fallback only when IPC is unavailable in isolated unit tests;
-        // never resurrect localStorage cache when backend explicitly returns null.
-        try {
-          resolved = cloudApi.loadStoredCloudStorageConfigSafe();
-        } catch {
-          resolved = null;
-        }
-      }
-      return resolved ? JSON.stringify(cloudApi.toSafeCloudStorageConfig(resolved)) : null;
-    }
-    return invoke<string | null>('get_setting', { key });
-  },
-  save: async (key, value) => {
-    if (key === 'cloud_storage.config.safe_v1') {
-      await invoke('cloud_config_ssot_save', { config: JSON.parse(value) });
-      return;
-    }
-    await invoke('save_setting', { key, value });
-  },
-  getSecret: async (key) => {
-    if (key === 'cloud_storage_credentials') {
-      try {
-        const creds = await invoke<string | Record<string, unknown> | null>(
-          'data_governance_pairing_get_cloud_credentials',
-        );
-        if (typeof creds === 'string') {
-          return creds.trim() ? creds : null;
-        }
-        if (creds && typeof creds === 'object' && !Array.isArray(creds)) {
-          return Object.keys(creds).length > 0 ? JSON.stringify(creds) : null;
-        }
-        // Authoritative <appDataDir>/.secure/ explicitly returned null: do not resurrect
-        // stale/deleted passwords from slot-scoped `get_setting('cloud_storage_credentials')`.
-        if (creds === null) {
-          return null;
-        }
-      } catch {
-        // Fallback only when pairing credential IPC is unavailable (e.g. legacy test mocks)
-      }
-    }
-    return invoke<string | null>('get_setting', { key });
-  },
-  saveSecret: async (key, value) => {
-    if (key === 'cloud_storage_credentials') {
-      const parsed = JSON.parse(value) as Record<string, unknown>;
-      const credentials = {
-        ...(typeof parsed.webdavPassword === 'string' && parsed.webdavPassword.trim() ? { webdavPassword: parsed.webdavPassword } : {}),
-        ...(typeof parsed.s3SecretAccessKey === 'string' && parsed.s3SecretAccessKey.trim() ? { s3SecretAccessKey: parsed.s3SecretAccessKey } : {}),
-        ...(typeof parsed.ftpPassword === 'string' && parsed.ftpPassword.trim() ? { ftpPassword: parsed.ftpPassword } : {}),
-        ...(typeof parsed.encryptionPassword === 'string' && parsed.encryptionPassword.trim() ? { encryptionPassword: parsed.encryptionPassword } : {}),
-      };
-      let savedAuthoritatively = false;
-      try {
-        const saved = await invoke<boolean>('data_governance_pairing_save_cloud_credentials', {
-          credentials: Object.keys(credentials).length > 0 ? credentials : null,
-        });
-        if (saved === true) {
-          savedAuthoritatively = true;
-        }
-      } catch {
-        // Fall through to legacy secure credential command
-      }
-      if (!savedAuthoritatively) {
-        try {
-          if (Object.keys(credentials).length > 0) {
-            const res = await invoke('secure_save_cloud_credentials', {
-              credentials,
-              encryptionPasswordIsPreexisting: true,
-            });
-            if (res !== undefined) savedAuthoritatively = true;
-          } else {
-            const res = await invoke('secure_delete_cloud_credentials');
-            if (res !== undefined) savedAuthoritatively = true;
-          }
-        } catch {
-          // Fallback for isolated unit-test invoke mocks without secure credential commands
-        }
-      }
-      if (savedAuthoritatively) {
-        try {
-          await invoke('delete_setting', { key: 'cloud_storage_credentials' });
-        } catch {
-          // Best-effort cleanup of legacy slot-scoped mirror
-        }
-        return;
-      }
-    }
-    await invoke('save_setting', { key, value });
-  },
-  listByPrefix: async (prefix) => {
-    const rows = await invoke<
-      Array<[string, string] | { key: string; value: string; updatedAt?: string }>
-    >('get_settings_by_prefix', { prefix });
-    return (rows ?? []).map((row) =>
-      Array.isArray(row)
-        ? { key: row[0], value: row[1], updatedAt: '' }
-        : { key: row.key, value: row.value, updatedAt: row.updatedAt ?? '' },
-    );
-  },
-};
-
 function describeSummary(
-  summary: Summary,
+  summary: PairingSummary,
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
   const notIncluded = t('sync:pairing.summaryNotIncluded', { defaultValue: '未包含' });
@@ -377,6 +281,11 @@ export function DevicePairingSection({
       },
       {
         target: 'window',
+        type: 'data-governance:local-change',
+        listener: () => { setError(''); },
+      },
+      {
+        target: 'window',
         type: 'storage',
         listener: () => { void refreshStoredCloudConfig(true); },
       },
@@ -555,6 +464,9 @@ export function DevicePairingSection({
 
   const handleGenerateQr = (alsoPushSnapshot = false, forceRandomPin = false) =>
     void work(async () => {
+      setCode('');
+      setGeneratedPinDisplay('');
+      setGeneratedExpiresAt(null);
       await refreshStoredCloudConfig();
       const targetPin =
         !forceRandomPin && /^\d{6}$/.test(pin) ? pin : generateRandomSixDigitPin();
@@ -614,7 +526,7 @@ export function DevicePairingSection({
           }
         }
       }
-      const result = await createPairingCode(ipcPairingSettings, {
+      const result = await invoke<CreatePairingCodeResult>('data_governance_create_pairing_code', {
         pin: targetPin,
         includeCloudConfig: cloud,
         includeLlmKeys: llm,
@@ -792,12 +704,13 @@ export function DevicePairingSection({
   const handleApplyPairing = (triggerPullAfter = false) =>
     void work(async () => {
       const normalizedIncoming = incoming.trim();
-      const result = await applyPairingCode(ipcPairingSettings, {
+      const result = await invoke<ApplyPairingCodeResult>('data_governance_apply_pairing_code', {
         pairingCode: normalizedIncoming,
         pin: applyPin.trim(),
       });
       await load();
-      await refreshStoredCloudConfig();
+      const refreshedCloudConfigured = await refreshStoredCloudConfig(true);
+      const hasEffectiveCloud = Boolean(cloudConfigured || refreshedCloudConfigured);
       window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed'));
       onApplied?.();
       setIncoming('');
@@ -810,7 +723,7 @@ export function DevicePairingSection({
           defaultValue: `配置已接入。${summary}`,
         }),
       );
-      if (triggerPullAfter && onRunSync) {
+      if (triggerPullAfter && onRunSync && hasEffectiveCloud) {
         let pulled: void | boolean;
         try {
           pulled = await onRunSync('download');
@@ -901,6 +814,7 @@ export function DevicePairingSection({
     <div className="space-y-6" data-testid="device-pairing-section">
       {/* 1. 同步内容扩展（技能与插件） */}
       <SettingsGroup
+        className="[content-visibility:visible]"
         title={t('sync:pairing.extensionsTitle', { defaultValue: '同步内容扩展（技能与插件）' })}
         description={t('sync:pairing.extensionsDesc', {
           defaultValue: '随云同步传输可移植文件；不会自动授予插件信任，移动端自动跳过桌面专用插件。',
@@ -928,6 +842,7 @@ export function DevicePairingSection({
 
       {/* 2. 扫码同步 & 局域网/跨端一键配对中心 */}
       <SettingsGroup
+        className="[content-visibility:visible]"
         title={t('sync:pairing.cardTitle', { defaultValue: '扫码同步与跨设备一键配对' })}
         description={t('sync:pairing.cardDesc', {
           defaultValue:
@@ -949,6 +864,8 @@ export function DevicePairingSection({
                 stopCamera();
                 setQrImportError(false);
                 setHighlightPasteBox(false);
+                setError('');
+                setStatus('');
                 setActiveMode('send');
               }}
               className={cn(
@@ -967,7 +884,11 @@ export function DevicePairingSection({
               size="sm"
               role="tab"
               aria-selected={activeMode === 'receive'}
-              onClick={() => setActiveMode('receive')}
+              onClick={() => {
+                setError('');
+                setStatus('');
+                setActiveMode('receive');
+              }}
               className={cn(
                 '!h-auto gap-1.5 rounded-md !border-0 px-2.5 py-1 text-xs font-medium transition-colors',
                 activeMode === 'receive'
@@ -1467,7 +1388,7 @@ export function DevicePairingSection({
                   </DsButton>
                 )}
 
-                {appliedSuccess && onRunSync && (
+                {appliedSuccess && onRunSync && effectiveCloudConfigured && (
                   <DsButton
                     variant="outline"
                     size="sm"

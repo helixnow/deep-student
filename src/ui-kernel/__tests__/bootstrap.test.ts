@@ -61,23 +61,24 @@ describe('production UI kernel assembly (createAppUiKernel)', () => {
   it('guards official i18n namespaces and restores an official bundle after a builtin plugin unloads', async () => {
     // 社区插件只有在兼容模式下才能走到“官方保留命名空间”这道检查（严格模式先报“非派生命名空间”）。
     await assemble({ strictCommunityNamespaces: false });
-    const original = JSON.parse(JSON.stringify(i18n.getResourceBundle('en-US', 'common')));
+    const lang = 'zh-CN';
+    const original = JSON.parse(JSON.stringify(i18n.getResourceBundle(lang, 'common')));
     expect(Object.keys(original).length).toBeGreaterThan(0);
 
     const community = await plugin('community.words');
-    expect(() => community.ui.i18n.addBundle('en-US', 'common', { w17Probe: 'x' })).toThrow('namespace "common" is reserved for official texts');
-    community.ui.i18n.addBundle('en-US', 'w17Words', { title: 'Words' });
-    expect(i18n.getResource('en-US', 'w17Words', 'title')).toBe('Words');
+    expect(() => community.ui.i18n.addBundle(lang, 'common', { w17Probe: 'x' })).toThrow('namespace "common" is reserved for official texts');
+    community.ui.i18n.addBundle(lang, 'w17Words', { title: 'Words' });
+    expect(i18n.getResource(lang, 'w17Words', 'title')).toBe('Words');
 
     const official = await plugin('dstu.ui.w17probe', 'builtin');
-    official.ui.i18n.addBundle('en-US', 'common', { w17Probe: 'probe' });
-    expect(i18n.getResource('en-US', 'common', 'w17Probe')).toBe('probe');
+    official.ui.i18n.addBundle(lang, 'common', { w17Probe: 'probe' });
+    expect(i18n.getResource(lang, 'common', 'w17Probe')).toBe('probe');
     await kernel.unload('dstu.ui.w17probe');
-    expect(i18n.getResource('en-US', 'common', 'w17Probe')).toBeUndefined();
-    expect(i18n.getResourceBundle('en-US', 'common')).toEqual(original);
+    expect(i18n.getResource(lang, 'common', 'w17Probe')).toBeUndefined();
+    expect(i18n.getResourceBundle(lang, 'common')).toEqual(original);
 
     await kernel.unload('community.words');
-    expect(i18n.hasResourceBundle('en-US', 'w17Words')).toBe(false);
+    expect(i18n.hasResourceBundle(lang, 'w17Words')).toBe(false);
   });
 
   it('exposes subscribable views of the legacy registries with kernel conflict semantics', async () => {

@@ -949,6 +949,17 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
   }
 }
 
+@media (pointer: coarse) {
+  .wb-dock .wb-dock-item,
+  .wb-dock .wb-dock-min-card,
+  .wb-dock .wb-dock-min-overflow,
+  .wb-dock-min-popover-item,
+  .wb-dock-hotzone[data-collapsed='true'][data-mobile-handle='true'] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 /* ==========================================================================
  * 降级：reduced-motion / minimal → 关动效与扫光
  * ========================================================================== */

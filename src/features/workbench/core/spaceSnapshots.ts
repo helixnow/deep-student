@@ -444,6 +444,76 @@ export function installSpaceSnapshotMirror(): () => void {
   };
 }
 
+function preserveLiveSingletonWindowIds(
+  snapshotWindows: WorkbenchWindow[],
+  snapshotTilingRatios: Record<string, number>,
+  liveWindows: Record<string, WorkbenchWindow>,
+): {
+  windows: WorkbenchWindow[];
+  tilingRatios: Record<string, number>;
+} {
+  const liveSingletonsByTypeId = new Map<string, WorkbenchWindow>();
+  for (const liveWin of Object.values(liveWindows)) {
+    if (appRegistry.get(liveWin.typeId)?.instanceMode !== 'single') continue;
+    const prev = liveSingletonsByTypeId.get(liveWin.typeId);
+    if (!prev || liveWin.lastFocusedAt > prev.lastFocusedAt || liveWin.zIndex > prev.zIndex) {
+      liveSingletonsByTypeId.set(liveWin.typeId, liveWin);
+    }
+  }
+  if (liveSingletonsByTypeId.size === 0) {
+    return { windows: snapshotWindows, tilingRatios: snapshotTilingRatios };
+  }
+
+  const usedIds = new Set<string>();
+  for (const win of snapshotWindows) {
+    if (appRegistry.get(win.typeId)?.instanceMode !== 'single') {
+      usedIds.add(win.id);
+    }
+  }
+
+  const idRemap = new Map<string, string>();
+  const remappedWindows = snapshotWindows.map((win) => {
+    if (appRegistry.get(win.typeId)?.instanceMode !== 'single') {
+      return win;
+    }
+    const liveSingleton = liveSingletonsByTypeId.get(win.typeId);
+    if (!liveSingleton || usedIds.has(liveSingleton.id)) {
+      usedIds.add(win.id);
+      return win;
+    }
+    liveSingletonsByTypeId.delete(win.typeId);
+    usedIds.add(liveSingleton.id);
+    if (liveSingleton.id === win.id) {
+      return win;
+    }
+    idRemap.set(win.id, liveSingleton.id);
+    return { ...win, id: liveSingleton.id };
+  });
+
+  if (idRemap.size === 0) {
+    return { windows: remappedWindows, tilingRatios: snapshotTilingRatios };
+  }
+
+  const remappedTilingRatios: Record<string, number> = {};
+  for (const [key, ratio] of Object.entries(snapshotTilingRatios)) {
+    const separator = key.indexOf(':');
+    if (separator >= 0) {
+      const leftId = key.slice(0, separator);
+      const rightId = key.slice(separator + 1);
+      const nextLeftId = idRemap.get(leftId) ?? leftId;
+      const nextRightId = idRemap.get(rightId) ?? rightId;
+      remappedTilingRatios[`${nextLeftId}:${nextRightId}`] = ratio;
+    } else {
+      remappedTilingRatios[key] = ratio;
+    }
+  }
+
+  return {
+    windows: remappedWindows,
+    tilingRatios: remappedTilingRatios,
+  };
+}
+
 function collectDirtyMinimizedSurvivors(windows: Record<string, WorkbenchWindow>): WorkbenchWindow[] {
   const survivors: WorkbenchWindow[] = [];
   for (const win of Object.values(windows)) {
@@ -561,13 +631,20 @@ export function handleStudySpaceChanged(
           : targetEntry.snapshot.windows;
         if (generation !== spaceSwitchGeneration || options?.isDisposed?.()) return;
 
-        const dirtySurvivors = collectDirtyMinimizedSurvivors(useWindowStore.getState().windows).filter(
-          (dirty) => !prunedWindows.some((w) => w.id === dirty.id),
+        const liveWindows = useWindowStore.getState().windows;
+        const { windows: hydratedWindows, tilingRatios: hydratedTilingRatios } =
+          preserveLiveSingletonWindowIds(
+            prunedWindows,
+            targetEntry.snapshot.tilingRatios,
+            liveWindows,
+          );
+        const dirtySurvivors = collectDirtyMinimizedSurvivors(liveWindows).filter(
+          (dirty) => !hydratedWindows.some((w) => w.id === dirty.id),
         );
         setPendingRestoreDesktopSize(targetEntry.snapshot.desktopSize ?? null);
         useWindowStore
           .getState()
-          .hydrate([...prunedWindows, ...dirtySurvivors], targetEntry.snapshot.tilingRatios);
+          .hydrate([...hydratedWindows, ...dirtySurvivors], hydratedTilingRatios);
         setStagePresetState(targetEntry.activeStagePreset, targetEntry.sidecarMode ?? null);
         options?.setDockPinned?.(targetEntry.snapshot.dockPinned);
         spaceSwitchPending = false;

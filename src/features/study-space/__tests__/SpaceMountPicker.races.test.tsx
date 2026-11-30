@@ -47,4 +47,46 @@ describe('Space mount picker submission', () => {
     await act(async () => resolve({ id: 'mnt_once', spaceId: 'grp_target', targetFolderId: 'fld_target', itemType: 'note', itemId: 'note_once', createdAt: '2026-11-11' }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it('never leaks raw internal folder or entity IDs (fld_*, grp_*, note_*) in the picker UI (DEFECT-7)', async () => {
+    useStudySpaceStore.getState().upsertGroupInState({
+      id: 'grp_meta',
+      name: '线性代数',
+      description: '矩阵与特征值冲刺',
+      rootFolderId: 'fld_linear_algebra_999',
+      defaultSkillIds: [],
+      pinnedResourceIds: [],
+      sortOrder: 1,
+      persistStatus: 'active',
+      createdAt: '2026-11-11',
+      updatedAt: '2026-11-11',
+    });
+    useStudySpaceStore.getState().upsertGroupInState({
+      id: 'grp_blank',
+      name: '   ',
+      rootFolderId: 'fld_blank_888',
+      defaultSkillIds: [],
+      pinnedResourceIds: [],
+      sortOrder: 2,
+      persistStatus: 'active',
+      createdAt: '2026-11-11',
+      updatedAt: '2026-11-11',
+    });
+
+    render(
+      <SpaceMountPickerDialog
+        open
+        onOpenChange={vi.fn()}
+        item={{ itemId: 'note_secret_id', itemType: 'note', title: '   ' }}
+      />,
+    );
+
+    await screen.findByText('线性代数');
+    expect(screen.getByText('矩阵与特征值冲刺')).toBeInTheDocument();
+    expect(screen.getByText('learningHub:spaceMount.untitledSpace')).toBeInTheDocument();
+    expect(screen.getByText('learningHub:spaceMount.untitledItem')).toBeInTheDocument();
+    expect(screen.queryByText(/fld_/)).toBeNull();
+    expect(screen.queryByText(/grp_/)).toBeNull();
+    expect(screen.queryByText(/note_secret_id/)).toBeNull();
+  });
 });

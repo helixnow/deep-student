@@ -28,6 +28,7 @@ import { prepareProviderRequest } from './prepared_request.ts';
 import { normalizeNonstreamResponseToOpenaiForConfig } from './mod_compat.ts';
 import { sanitizeRequestBodyForAudit, sanitizeUrlForLog } from './audit.ts';
 import { estimateTokens } from './tokens.ts';
+import { extractUsageTokens } from './usage.ts';
 import { logDebug, logError, logInfo, logWarn } from './logging.ts';
 import { isOfficialDeepseekOcr, recognizeDeepseekPage } from './deepseek_ocr_api.ts';
 
@@ -165,6 +166,7 @@ export function createOcrPagesService(runtime: OcrPagesRuntime): LlmOcrPages {
     ] }];
     debug('debug', 'request', pageIndex, `使用的 prompt (${engineName})`, { prompt: promptText, engine: adapter.engineType() });
     const body = buildOcrRequestBody(config, messages, adapter.recommendedTemperature()) as JsonObject;
+    body.cache_retention = 'none';
     applyReasoningConfig(body, config, null);
     if (ZhipuAdapter.supportsThinkingStatic(config.model)) {
       body.thinking = { type: runtime.models.isOcrThinkingEnabled() ? 'enabled' : 'disabled' };
@@ -177,7 +179,7 @@ export function createOcrPagesService(runtime: OcrPagesRuntime): LlmOcrPages {
     const penalty = adapter.recommendedRepetitionPenalty();
     if (penalty !== null) body.repetition_penalty = penalty;
     logInfo(`[DeepSeek-OCR] 页面 ${pageIndex} 发送请求 (streaming): base_url=${sanitizeUrlForLog(config.baseUrl)}, body_size≈${Math.floor(utf8ByteLength(JSON.stringify(body)) / 1024)}KB`);
-    const opts = { ...defaultSingleShotOptions(`${engineName}-OCR(page ${pageIndex})`), maxRetries: 1 };
+    const opts = { ...defaultSingleShotOptions(`${engineName}-OCR(page ${pageIndex})`), maxRetries: 1, recordUsage: false };
     const completion = await runtime.streaming.singleShotCompletion(config, body as JsonValue, null, null,
       'DeepSeek-OCR 请求构建失败', opts, null);
     const content = completion.content;
@@ -195,18 +197,17 @@ export function createOcrPagesService(runtime: OcrPagesRuntime): LlmOcrPages {
       for (const key of keys) if (object !== null && key in object) return object[key];
       return undefined;
     };
-    const measuredPrompt = u64(field('prompt_tokens', 'input_tokens'));
-    const measuredCompletion = u64(field('completion_tokens', 'output_tokens'));
-    const details = field('prompt_tokens_details', 'input_tokens_details');
-    const detailCached = details !== null && typeof details === 'object' && !Array.isArray(details) && 'cached_tokens' in details
-      ? details.cached_tokens : undefined;
-    const cachedRaw = detailCached !== undefined ? detailCached : field('prompt_cache_hit_tokens', 'cached_tokens');
-    const cached = u64(cachedRaw);
+    const measuredPrompt = u64(field('prompt_tokens', 'input_tokens', 'promptTokenCount', 'prompt_eval_count'));
+    const measuredCompletion = u64(field('completion_tokens', 'output_tokens', 'candidatesTokenCount', 'eval_count'));
+    const extracted = extractUsageTokens(usage, estimateTokens(content), 0);
     const tokenSource = measuredPrompt !== null && measuredCompletion !== null ? 'api'
       : measuredPrompt === null && measuredCompletion === null ? 'heuristic' : 'mixed';
     const record = {
-      promptTokens: (measuredPrompt ?? 0) >>> 0, completionTokens: (measuredCompletion ?? estimateTokens(content)) >>> 0,
-      reasoningTokens: null, cachedTokens: cached === null ? null : cached >>> 0, cacheWriteTokens: null,
+      promptTokens: extracted.promptTokens >>> 0,
+      completionTokens: extracted.completionTokens >>> 0,
+      reasoningTokens: extracted.reasoningTokens,
+      cachedTokens: extracted.cachedTokens === null ? null : extracted.cachedTokens >>> 0,
+      cacheWriteTokens: extracted.cacheWriteTokens === null ? null : extracted.cacheWriteTokens >>> 0,
       callerType: 'exam_sheet' as const, model: config.model, sessionId: null, variantId: null, runId: null, durationMs: null,
       success: true, errorMessage: null, adapter: effectiveApiProtocolForConfig(config), tokenSource,
     } as const;
@@ -358,7 +359,9 @@ export function createOcrPagesService(runtime: OcrPagesRuntime): LlmOcrPages {
         temperature: adapter.recommendedTemperature(),
         max_tokens: (buildOcrRequestBody(config, [], 0) as { max_tokens: JsonValue }).max_tokens,
         stream: false,
+        cache_retention: 'none',
       };
+      applyReasoningConfig(body, config, null);
       const extra = adapter.getExtraRequestParams();
       if (extra !== null) {
         if (typeof extra === 'object' && !Array.isArray(extra)) Object.assign(body, extra);

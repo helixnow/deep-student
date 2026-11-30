@@ -166,29 +166,23 @@
 }
 
 /* ===== Lists & Task Lists ===== */
+.crepe-editor-wrapper .milkdown ul,
+.crepe-editor-wrapper .milkdown ol,
 .crepe-editor-wrapper .ProseMirror ul,
 .crepe-editor-wrapper .ProseMirror ol {
-  padding-left: 1.5rem;
+  list-style: none;
+  padding-left: 0;
   color: hsl(var(--foreground) / 60%);
 }
 
-.crepe-editor-wrapper ul {
-  list-style-type: disc;
-}
-
-.crepe-editor-wrapper ul ul {
-  list-style-type: circle;
-}
-
-.crepe-editor-wrapper ul ul ul {
-  list-style-type: square;
-}
-
-.crepe-editor-wrapper ol {
-  list-style-type: decimal;
+.crepe-editor-wrapper .milkdown ul ul,
+.crepe-editor-wrapper .milkdown ul ul ul,
+.crepe-editor-wrapper .milkdown ol ol {
+  list-style: none;
 }
 
 .crepe-editor-wrapper li {
+  list-style: none;
   margin-top: var(--notes-list-item-gap, 0.125em);
   margin-bottom: var(--notes-list-item-gap, 0.125em);
   color: hsl(var(--foreground) / 60%);
@@ -202,12 +196,49 @@
   margin-bottom: 0;
 }
 
-.crepe-editor-wrapper ul > li::marker {
-  color: hsl(var(--foreground) / 60%);
+/* Unlayered override of Tailwind `@layer utilities` `.list-item { display: list-item }` so
+   Milkdown's flex list-item layout stays intact without double markers or wrapped text. */
+.crepe-editor-wrapper .milkdown .milkdown-list-item-block,
+.crepe-editor-wrapper .milkdown .milkdown-list-item-block > .list-item {
+  list-style: none;
 }
 
-.crepe-editor-wrapper ol > li::marker {
-  color: hsl(var(--foreground) / 70%);
+.crepe-editor-wrapper .milkdown .milkdown-list-item-block > .list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.milkdown .milkdown-list-item-block > .list-item > .label-wrapper {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5rem;
+  width: auto;
+  height: 1.75em;
+  margin-top: 0;
+  padding: 0;
+}
+
+.milkdown .milkdown-list-item-block .label-wrapper > .label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-width: 1.25rem;
+  height: auto;
+  padding: 0;
+  line-height: 1.75;
+}
+
+.milkdown .milkdown-list-item-block > .list-item > .children {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.milkdown-list-item-block > .list-item > .children > p:first-child {
+  margin-top: 0;
 }
 
 /* Restore normal body ink inside list items while markers stay softly muted */

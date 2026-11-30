@@ -10,13 +10,16 @@
 const randomUUID = () => globalThis.crypto.randomUUID();
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { CryptoService } from '../../../platform/secrets/api.ts';
+import { safeParseUrl } from '../../llm-providers/api.ts';
 import type {
   ApiConfig, ApiConfig__De, ModelAssignments, ModelAssignments__De,
   ModelProfile, VendorConfig,
 } from '../api.ts';
 import {
-  AUTH_MODE_NONE, normalizeModelProfileProtocolConfig,
-  normalizeVendorProtocolConfig, providerSupportsOpenaiResponses, resolvePreferredProtocolForProvider,
+  AUTH_MODE_NONE, isOfficialHostForProvider, normalizeBaseUrlForRegistry,
+  normalizeModelProfileProtocolConfig, normalizeVendorProtocolConfig,
+  providerSupportsOpenaiResponses, resolvePreferredProtocolForProvider,
+  rewriteVendorBaseUrlForProtocol,
 } from './protocol.ts';
 import { loadAllBuiltins } from './config_builtins.ts';
 import { defaultVendorConfig, modelProfileFromDe, apiConfigFromDe, modelAssignmentsFromDe,
@@ -24,7 +27,7 @@ import { defaultVendorConfig, modelProfileFromDe, apiConfigFromDe, modelAssignme
 import { isMaskedSecret, isSensitiveVendorHeader, apiOriginsMatch, isValidHeaderName,
   isValidHeaderValue, mergeVendorProfile } from './config_resolution.ts';
 import { configurationError, databaseError, validationError, messageOf } from './config_errors.ts';
-import { ModelProfileStore } from './config_profiles.ts';
+import { ModelProfileStore, stringifyProfileArray } from './config_profiles.ts';
 import { resolveCapabilityOverrides, looksLikeImageGenerationModelId } from './capabilities.ts';
 import { logInfo, logWarn } from './logging.ts';
 
@@ -43,6 +46,71 @@ const VENDOR_CONFIGS_KEY = 'vendor_configs';
 const MODEL_PROFILES_KEY = 'model_profiles';
 const MODEL_ASSIGNMENTS_KEY = 'model_assignments';
 const API_CONFIGS_KEY = 'api_configs';
+const BUILTIN_VENDORS_SNAPSHOT_KEY = 'builtin_vendors_snapshot';
+
+interface BuiltinVendorSnapshotEntry {
+  id: string;
+  providerType: string;
+  apiProtocol: string | null;
+  supportsOpenaiResponses: boolean | null;
+  baseUrl: string;
+}
+
+const LEGACY_BUILTIN_VENDOR_DEFAULTS: Readonly<Record<string, {
+  apiProtocol: string;
+  baseUrls: readonly string[];
+  supportsOpenaiResponses: boolean;
+}>> = {
+  'builtin-doubao': {
+    apiProtocol: 'openai_chat_completions',
+    baseUrls: [
+      'https://ark.cn-beijing.volces.com/api/v3',
+      'https://ark.cn-shanghai.volces.com/api/v3',
+      'https://ark.ap-southeast.bytepluses.com/api/v3',
+    ],
+    supportsOpenaiResponses: true,
+  },
+  'builtin-minimax': {
+    apiProtocol: 'openai_chat_completions',
+    baseUrls: ['https://api.minimax.io/v1', 'https://api.minimaxi.com/v1'],
+    supportsOpenaiResponses: false,
+  },
+  'builtin-zhipu': {
+    apiProtocol: 'openai_chat_completions',
+    baseUrls: [
+      'https://open.bigmodel.cn/api/paas/v4',
+      'https://api.z.ai/api/paas/v4',
+      'https://open.bigmodel.cn/api/coding/paas/v4',
+      'https://api.z.ai/api/coding/paas/v4',
+    ],
+    supportsOpenaiResponses: false,
+  },
+  'builtin-moonshot': {
+    apiProtocol: 'openai_chat_completions',
+    baseUrls: ['https://api.moonshot.cn/v1', 'https://api.moonshot.ai/v1'],
+    supportsOpenaiResponses: false,
+  },
+  'builtin-mimo': {
+    apiProtocol: 'openai_chat_completions',
+    baseUrls: [
+      'https://api.xiaomimimo.com/v1',
+      'https://token-plan-cn.xiaomimimo.com/v1',
+      'https://token-plan-sgp.xiaomimimo.com/v1',
+      'https://token-plan-ams.xiaomimimo.com/v1',
+    ],
+    supportsOpenaiResponses: false,
+  },
+};
+
+function toBuiltinVendorSnapshot(vendors: readonly VendorConfig[]): BuiltinVendorSnapshotEntry[] {
+  return vendors.map((vendor) => ({
+    id: vendor.id,
+    providerType: vendor.providerType,
+    apiProtocol: vendor.apiProtocol,
+    supportsOpenaiResponses: vendor.supportsOpenaiResponses,
+    baseUrl: vendor.baseUrl,
+  }));
+}
 
 const DEFAULT_MODEL_ADAPTER = 'general';
 const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
@@ -158,6 +226,7 @@ export class LlmConfigStore {
 
     if (legacyConfigs.length === 0) {
       await this.saveVendorModelConfigs([], []);
+      this.saveBuiltinVendorsSnapshot(this.loadBuiltinVendorProfiles().vendors);
       return;
     }
 
@@ -167,9 +236,44 @@ export class LlmConfigStore {
       vendors.filter((vendor) => !vendor.isBuiltin),
       profiles.filter((profile) => !profile.isBuiltin),
     );
+    this.saveBuiltinVendorsSnapshot(this.loadBuiltinVendorProfiles().vendors);
   }
 
-  /** `repair_vendor_model_protocol_settings` */
+  private readBuiltinVendorsSnapshot(): Map<string, BuiltinVendorSnapshotEntry> | null {
+    const raw = this.getSetting(BUILTIN_VENDORS_SNAPSHOT_KEY, '读取内置供应商快照失败');
+    if (raw === null || raw.trim() === '') return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      const map = new Map<string, BuiltinVendorSnapshotEntry>();
+      for (const item of parsed) {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+        const record = item as Record<string, unknown>;
+        if (typeof record.id !== 'string' || typeof record.baseUrl !== 'string') continue;
+        map.set(record.id, {
+          id: record.id,
+          providerType: typeof record.providerType === 'string' ? record.providerType : '',
+          apiProtocol: typeof record.apiProtocol === 'string' ? record.apiProtocol : null,
+          supportsOpenaiResponses: typeof record.supportsOpenaiResponses === 'boolean'
+            ? record.supportsOpenaiResponses : null,
+          baseUrl: record.baseUrl,
+        });
+      }
+      return map.size > 0 ? map : null;
+    } catch (error) {
+      logWarn(`[VendorModel] 内置供应商快照损坏，回退至旧版基线修复: ${messageOf(error)}`);
+      return null;
+    }
+  }
+
+  private saveBuiltinVendorsSnapshot(builtinVendors: readonly VendorConfig[]): void {
+    const serialized = JSON.stringify(toBuiltinVendorSnapshot(builtinVendors));
+    const current = this.getSetting(BUILTIN_VENDORS_SNAPSHOT_KEY, '读取内置供应商快照失败');
+    if (current === serialized) return;
+    this.saveSetting(BUILTIN_VENDORS_SNAPSHOT_KEY, serialized, '保存内置供应商快照失败');
+  }
+
+  /** `repair_vendor_model_protocol_settings` with safe 3-way built-in vendor migration. */
   async repairVendorModelProtocolSettings(): Promise<void> {
     const rawVendors = this.getSetting(VENDOR_CONFIGS_KEY, '读取供应商配置失败') ?? '[]';
     const rawProfiles = this.getSetting(MODEL_PROFILES_KEY, '读取模型条目失败') ?? '[]';
@@ -189,21 +293,120 @@ export class LlmConfigStore {
       throw configurationError(`解析模型条目失败: ${messageOf(error)}`);
     }
 
-    let changed = false;
+    const builtins = this.loadBuiltinVendorProfiles();
+    const builtinVendorMap = new Map(builtins.vendors.map((vendor) => [vendor.id, vendor]));
+    const previousSnapshot = this.readBuiltinVendorsSnapshot();
+
+    let vendorsChanged = false;
     for (const vendor of vendors) {
-      changed = normalizeVendorProtocolConfig(vendor) || changed;
+      const builtin = builtinVendorMap.get(vendor.id);
+      if (builtin !== undefined) {
+        if (previousSnapshot !== null) {
+          const prev = previousSnapshot.get(vendor.id);
+          if (prev !== undefined) {
+            const officialHost = isOfficialHostForProvider(vendor.providerType, vendor.baseUrl);
+            const prevUrl = normalizeBaseUrlForRegistry(prev.baseUrl);
+            const storedUrl = normalizeBaseUrlForRegistry(vendor.baseUrl);
+            const builtinUrl = normalizeBaseUrlForRegistry(builtin.baseUrl);
+            let protocolMigrated = false;
+            if (officialHost && vendor.apiProtocol === prev.apiProtocol && builtin.apiProtocol !== prev.apiProtocol) {
+              vendor.apiProtocol = builtin.apiProtocol;
+              protocolMigrated = true;
+              vendorsChanged = true;
+            }
+            if (
+              officialHost
+              && (protocolMigrated || builtin.apiProtocol === prev.apiProtocol)
+              && storedUrl === prevUrl
+              && builtinUrl !== prevUrl
+            ) {
+              vendor.baseUrl = builtin.baseUrl;
+              vendorsChanged = true;
+            } else if (officialHost && protocolMigrated && builtin.apiProtocol !== null) {
+              const rewritten = rewriteVendorBaseUrlForProtocol(vendor.providerType, vendor.baseUrl, builtin.apiProtocol);
+              if (rewritten !== vendor.baseUrl) {
+                vendor.baseUrl = rewritten;
+                vendorsChanged = true;
+              }
+            }
+            if (
+              officialHost
+              && vendor.supportsOpenaiResponses === prev.supportsOpenaiResponses
+              && builtin.supportsOpenaiResponses !== prev.supportsOpenaiResponses
+            ) {
+              vendor.supportsOpenaiResponses = builtin.supportsOpenaiResponses;
+              vendorsChanged = true;
+            }
+          }
+        } else {
+          const legacy = LEGACY_BUILTIN_VENDOR_DEFAULTS[vendor.id];
+          if (legacy !== undefined) {
+            const normalizedUrl = normalizeBaseUrlForRegistry(vendor.baseUrl);
+            let isLegacyOfficialUrl = legacy.baseUrls.includes(normalizedUrl);
+            if (!isLegacyOfficialUrl && vendor.id === 'builtin-doubao' && isOfficialHostForProvider('doubao', vendor.baseUrl)) {
+              const parsed = safeParseUrl(vendor.baseUrl);
+              const trimmedPath = parsed ? parsed.pathname.replace(/\/+$/, '').toLowerCase() : '';
+              if (parsed !== null && (trimmedPath === '' || trimmedPath === '/api/v3')) {
+                isLegacyOfficialUrl = true;
+              }
+            }
+            if (!isLegacyOfficialUrl && vendor.id === 'builtin-mimo' && isOfficialHostForProvider('mimo', vendor.baseUrl)) {
+              const parsed = safeParseUrl(vendor.baseUrl);
+              const trimmedPath = parsed ? parsed.pathname.replace(/\/+$/, '').toLowerCase() : '';
+              if (parsed !== null && trimmedPath === '/v1') {
+                isLegacyOfficialUrl = true;
+              }
+            }
+            if (isLegacyOfficialUrl && isOfficialHostForProvider(vendor.providerType, vendor.baseUrl)) {
+              let legacyProtocolMigrated = false;
+              if (
+                (vendor.apiProtocol === null || vendor.apiProtocol === legacy.apiProtocol)
+                && builtin.apiProtocol !== null
+                && builtin.apiProtocol !== legacy.apiProtocol
+              ) {
+                vendor.apiProtocol = builtin.apiProtocol;
+                vendor.baseUrl = rewriteVendorBaseUrlForProtocol(
+                  vendor.providerType,
+                  vendor.baseUrl,
+                  builtin.apiProtocol,
+                );
+                legacyProtocolMigrated = true;
+                vendorsChanged = true;
+              }
+              if (
+                (vendor.supportsOpenaiResponses === legacy.supportsOpenaiResponses
+                  && builtin.supportsOpenaiResponses !== legacy.supportsOpenaiResponses)
+                || ((legacyProtocolMigrated || vendor.apiProtocol === 'openai_responses')
+                  && builtin.apiProtocol === 'openai_responses'
+                  && builtin.supportsOpenaiResponses === true
+                  && vendor.supportsOpenaiResponses === false)
+              ) {
+                vendor.supportsOpenaiResponses = builtin.supportsOpenaiResponses;
+                vendorsChanged = true;
+              }
+            }
+          }
+        }
+      }
+      vendorsChanged = normalizeVendorProtocolConfig(vendor) || vendorsChanged;
     }
     const vendorMap = new Map(vendors.map((vendor) => [vendor.id, vendor]));
-    const builtins = this.loadBuiltinVendorProfiles();
     for (const vendor of builtins.vendors) {
       if (!vendorMap.has(vendor.id)) vendorMap.set(vendor.id, vendor);
     }
+    let profilesChanged = false;
     for (const profile of profiles) {
       const vendor = vendorMap.get(profile.vendorId);
-      changed = normalizeModelProfileProtocolConfig(profile, vendor) || changed;
+      profilesChanged = normalizeModelProfileProtocolConfig(profile, vendor) || profilesChanged;
     }
 
-    if (changed) await this.saveVendorModelConfigs(vendors, profiles);
+    if (vendorsChanged) {
+      this.saveSetting(VENDOR_CONFIGS_KEY, JSON.stringify(vendors), '保存供应商配置失败');
+    }
+    if (profilesChanged) {
+      this.saveSetting(MODEL_PROFILES_KEY, stringifyProfileArray(profiles), '保存模型条目失败');
+    }
+    this.saveBuiltinVendorsSnapshot(builtins.vendors);
   }
 
   private loadBuiltinVendorProfiles(): { vendors: VendorConfig[]; profiles: ModelProfile[] } {
@@ -225,7 +428,7 @@ export class LlmConfigStore {
         try {
           vendor.headers[name] = await this.decryptApiKeyIfNeeded(value);
         } catch (error) {
-          logWarn(`⚠️ 供应商 ${vendor.id} 的敏感请求头 ${name} 解密失败，将移除该请求头: ${messageOf(error)}`);
+          logWarn(`供应商 ${vendor.id} 的敏感请求头 ${name} 解密失败，将移除该请求头: ${messageOf(error)}`);
           vendor.headers[name] = '';
         }
       }
@@ -239,7 +442,8 @@ export class LlmConfigStore {
           const decrypted = await this.decryptApiKeyIfNeeded(key);
           const trimmed = decrypted.trim();
           if (trimmed !== '') decryptedKeys.push(trimmed);
-        } catch { // boundary-allow empty-catch: Rust `filter_map(|k| decrypt_api_key_if_needed(k).ok())` 丢弃解密失败条目
+        } catch (error) {
+          logWarn(`供应商 ${vendor.id} 的备用 API 密钥解密失败，已跳过该条目: ${messageOf(error)}`);
         }
       }
       vendor.apiKeys = decryptedKeys;
@@ -250,9 +454,9 @@ export class LlmConfigStore {
         if (isBuiltinVendor && decrypted !== '') {
           try {
             await this.settings.saveSecret(`${vendor.id}.api_key`, decrypted);
-            logInfo(`✅ 已迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储`);
+            logInfo(`已迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储`);
           } catch (error) {
-            logWarn(`⚠️ 迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储失败: ${messageOf(error)}`);
+            logWarn(`迁移内置供应商 ${vendor.id} 的 API 密钥到安全存储失败: ${messageOf(error)}`);
           }
           vendor.apiKey = '';
           vendor.isBuiltin = true;
@@ -260,7 +464,7 @@ export class LlmConfigStore {
         }
         vendor.apiKey = decrypted;
       } catch (error) {
-        logWarn(`⚠️ 供应商 ${vendor.id} 的 API 密钥解密失败，将清空密钥: ${messageOf(error)}`);
+        logWarn(`供应商 ${vendor.id} 的 API 密钥解密失败，将清空密钥: ${messageOf(error)}`);
         vendor.apiKey = '';
       }
       normalizeVendorProtocolConfig(vendor);
@@ -291,13 +495,15 @@ export class LlmConfigStore {
         try {
           const key = await this.settings.getSecret(`${vendor.id}.api_key`);
           if (key !== null && key !== '') vendor.apiKey = key;
-        } catch { // boundary-allow empty-catch: Rust `if let Ok(Some(key))` 忽略安全存储读取错误
+        } catch (error) {
+          logWarn(`[VendorModel] 读取内置供应商 ${vendor.id} 安全存储密钥失败: ${messageOf(error)}`);
         }
         if (vendor.id === 'builtin-siliconflow' && vendor.apiKey === '') {
           try {
             const legacy = await this.settings.getSecret('siliconflow.api_key');
             if (legacy !== null && legacy !== '') vendor.apiKey = legacy;
-          } catch { // boundary-allow empty-catch: Rust `if let Ok(Some(sf_key))` 忽略安全存储读取错误
+          } catch (error) {
+            logWarn(`[VendorModel] 读取硅基流动兼容密钥失败: ${messageOf(error)}`);
           }
         }
       }
@@ -350,13 +556,15 @@ export class LlmConfigStore {
         try {
           const key = await this.settings.getSecret(`${vendor.id}.api_key`);
           if (key !== null && key !== '') hasApiKey = true;
-        } catch { // boundary-allow empty-catch: Rust `if let Ok(Some(key))` 忽略安全存储读取错误
+        } catch (error) {
+          logWarn(`[VendorModel] 检查内置供应商 ${vendor.id} 安全存储密钥失败: ${messageOf(error)}`);
         }
         if (vendor.id === 'builtin-siliconflow' && !hasApiKey) {
           try {
             const sfKey = await this.settings.getSecret('siliconflow.api_key');
             if (sfKey !== null && sfKey !== '') hasApiKey = true;
-          } catch { // boundary-allow empty-catch: Rust `if let Ok(Some(sf_key))` 忽略安全存储读取错误
+          } catch (error) {
+            logWarn(`[VendorModel] 检查硅基流动兼容密钥失败: ${messageOf(error)}`);
           }
         }
       }
@@ -575,7 +783,8 @@ export class LlmConfigStore {
       let vendors: VendorConfig[] = [];
       try {
         vendors = await this.vendorConfigsForRuntime();
-      } catch { // boundary-allow empty-catch: Rust `if let Ok(vendors)` 读取失败时只用主 key，不记录日志
+      } catch (error) {
+        logWarn(`[VendorModel] 读取供应商备用密钥池失败，仅使用主密钥: ${messageOf(error)}`);
       }
       const vendor = vendors.find((item) => item.id === config.vendorId);
       if (vendor !== undefined) {
@@ -636,6 +845,7 @@ export class LlmConfigStore {
           sortOrder: null,
           maxTokensLimit: cfg.maxTokensLimit,
           websiteUrl: null,
+          ...(cfg.enablePromptCacheKey !== undefined ? { enablePromptCacheKey: cfg.enablePromptCacheKey } : {}),
         };
         vendorsMap.set(key, vendorEntry);
       }

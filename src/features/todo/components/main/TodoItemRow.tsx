@@ -369,19 +369,43 @@ const TOUCH_PRIORITY_ORDER: TodoPriority[] = ['urgent', 'high', 'medium', 'low',
 const TouchRowMoreMenu: React.FC<{
   item: TodoItem;
   isCompleted: boolean;
+  compact?: boolean;
+  className?: string;
+  linksCount?: number;
+  onOpenLinks?: () => void;
+  onOpenDetail?: () => void;
   onStartRename?: () => void;
   onReschedule: () => void;
   onDelete: (id: string) => void;
-}> = ({ item, isCompleted, onStartRename, onReschedule, onDelete }) => {
+  /** 读取行容器实时宽度：>=440px 时行内已外露 CaretRight 与 Paperclip，菜单内不再重复渲染 */
+  getContainerWidth?: () => number;
+}> = ({
+  item,
+  isCompleted,
+  compact = false,
+  className,
+  linksCount = 0,
+  onOpenLinks,
+  onOpenDetail,
+  onStartRename,
+  onReschedule,
+  onDelete,
+  getContainerWidth,
+}) => {
   const { t } = useTranslation(['todo', 'common']);
   const updateItem = useTodoStore((s) => s.updateItem);
   const [open, setOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [isUnder440, setIsUnder440] = useState(true);
 
   const handleOpenChange = useCallback((next: boolean) => {
+    if (next) {
+      const width = getContainerWidth?.() ?? 0;
+      setIsUnder440(width === 0 || width < 440);
+    }
     setOpen(next);
     if (!next) setConfirmDelete(false);
-  }, []);
+  }, [getContainerWidth]);
 
   const handlePickPriority = useCallback(
     (priority: TodoPriority) => {
@@ -396,7 +420,7 @@ const TouchRowMoreMenu: React.FC<{
 
   return (
     <span
-      className="flex-shrink-0"
+      className={cn('flex-shrink-0', className)}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
@@ -407,19 +431,60 @@ const TouchRowMoreMenu: React.FC<{
             size="icon"
             iconOnly
             data-testid={`todo-row-more-${item.id}`}
-            title={t('todo:actions.more', { defaultValue: '更多操作' })}
-            aria-label={t('todo:actions.more', { defaultValue: '更多操作' })}
-            className="flex-shrink-0 opacity-70 transition-opacity duration-100 !p-0 !h-11 !w-11 !min-h-11 !min-w-11 aria-expanded:opacity-100"
+            title={t('todo:actions.more')}
+            aria-label={t('todo:actions.more')}
+            className={cn(
+              'flex-shrink-0 opacity-70 transition-opacity duration-100 aria-expanded:opacity-100',
+              compact
+                ? '!h-7 !w-7 !p-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                : '!p-0 !h-11 !w-11 !min-h-11 !min-w-11',
+            )}
           >
-            <DotsThree size={18} weight="bold" />
+            <DotsThree size={compact ? 16 : 18} weight="bold" />
           </DsButton>
         </PopoverTrigger>
         <PopoverContent
           align="end"
           className="w-52 rounded-[var(--radius-shell-control)] p-1.5"
           role="menu"
-          aria-label={t('todo:actions.more', { defaultValue: '更多操作' })}
+          aria-label={t('todo:actions.more')}
         >
+          {isUnder440 && onOpenLinks && linksCount > 0 && (
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              data-testid={`todo-row-more-links-${item.id}`}
+              onClick={() => {
+                setOpen(false);
+                setConfirmDelete(false);
+                onOpenLinks();
+              }}
+              className="min-h-9 w-full justify-start gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-normal text-foreground"
+            >
+              <Paperclip size={15} className="text-muted-foreground" aria-hidden="true" />
+              <span>{t('todo:links.openFromRow', { count: linksCount })}</span>
+            </DsButton>
+          )}
+          {isUnder440 && onOpenDetail && (
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              data-testid={`todo-row-more-detail-${item.id}`}
+              onClick={() => {
+                setOpen(false);
+                setConfirmDelete(false);
+                onOpenDetail();
+              }}
+              className="min-h-9 w-full justify-start gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-normal text-foreground"
+            >
+              <CaretRight size={15} className="text-muted-foreground" aria-hidden="true" />
+              <span>{t('todo:actions.openDetail')}</span>
+            </DsButton>
+          )}
           {!isCompleted && (
             <>
               <div className="px-2 py-1 text-2xs font-medium text-muted-foreground">
@@ -818,14 +883,22 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
     [confirmingDelete, closeActions, onDelete, item.id],
   );
 
+  const handleOpenLinks = useCallback(() => {
+    // 只挂了一份就直接打开；多份进详情挑
+    if (links.length === 1) openLinkedResource(links[0]);
+    else onSelect(item.id);
+  }, [links, onSelect, item.id]);
+
+  const getRowContainerWidth = useCallback(() => wrapRef.current?.clientWidth ?? 0, []);
+
   const swipeRevealLeft = dragX > 0;
   const swipeRevealRight = dragX < 0;
   const completeArmed = dragX < -SWIPE_COMPLETE_THRESHOLD;
 
   return (
-    // 外层：滑动舞台（动作块 + 可平移的行内容 + 行下方内联改期条）。
+    // 外层：滑动舞台 + 容器查询宿主（保证详情抽屉/四象限/390px 窄屏下右侧次要按钮收进「更多」，主标题永不挤压消失）。
     // data-no-screen-swipe：豁免 MobileSlidingLayout 页级三屏手势（非边缘起手）。
-    <div ref={wrapRef} data-no-screen-swipe className="relative" onClickCapture={handleClickCapture}>
+    <div ref={wrapRef} data-no-screen-swipe className="@container/todo-row relative" onClickCapture={handleClickCapture}>
       {/* 左滑完成背景（绿色勾）：过阈值时整块转实色示意「松手即完成」；
           首次使用提示播放期间同样露出，暗示行可左滑 */}
       {(swipeRevealRight || swipeHintPlaying) && (
@@ -898,7 +971,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         data-checked={isChecked || undefined}
         data-agent-entity={`todo:${item.id}`}
         className={cn(
-          'group relative flex cursor-pointer items-center gap-3 px-4 py-2.5 sm:px-6 [@media(pointer:coarse)]:min-h-11',
+          'group relative flex min-w-0 cursor-pointer items-center gap-2 px-2.5 py-2.5 @[460px]/todo-row:gap-3 @[460px]/todo-row:px-4 @[600px]/todo-row:px-6 [@media(pointer:coarse)]:min-h-11',
           dragging
             ? 'transition-none'
             : 'transition-[background-color,opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
@@ -1173,18 +1246,21 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
         )}
       </div>
 
-      {/* 行尾操作按钮：消除触屏负 margin 导致的热区重叠；
-          触屏下将高危「删除」与优先级/改期收纳进「更多」菜单（含删除二次确认），
-          与「开始番茄」物理隔离，杜绝 390px 窄屏点番茄误删待办 */}
+      {/* 行尾操作按钮：窄容器（详情抽屉展开/四象限双列/390px 移动屏）下将次要按钮收进单一「更多」入口，
+          保证中间 min-w-0 flex-1 的任务主标题永远清晰可读；触屏与窄容器均消除热区重叠 */}
       <div
-        className="flex flex-shrink-0 items-center gap-1 [@media(pointer:coarse)]:gap-1.5"
+        className="flex flex-shrink-0 items-center gap-1 [@media(pointer:coarse)]:gap-1"
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
-        {!isTouchPrimary && !isCompleted && <RowPriorityMenu item={item} />}
+        {!isTouchPrimary && !isCompleted && (
+          <span className="hidden @[500px]/todo-row:contents">
+            <RowPriorityMenu item={item} />
+          </span>
+        )}
 
         {!isTouchPrimary && !isCompleted && (
-          <span className="flex-shrink-0 [@media(pointer:coarse)]:hidden">
+          <span className="hidden flex-shrink-0 @[500px]/todo-row:inline-flex [@media(pointer:coarse)]:hidden">
             <RescheduleMenu item={item} />
           </span>
         )}
@@ -1196,13 +1272,11 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             iconOnly
             onClick={(e) => {
               e.stopPropagation();
-              // 只挂了一份就直接打开；多份进详情挑
-              if (links.length === 1) openLinkedResource(links[0]);
-              else onSelect(item.id);
+              handleOpenLinks();
             }}
             title={t('todo:links.openFromRow', { count: links.length })}
             aria-label={t('todo:links.openFromRow', { count: links.length })}
-            className="flex-shrink-0 opacity-40 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="hidden @[440px]/todo-row:inline-flex flex-shrink-0 opacity-40 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <Paperclip size={16} />
           </DsButton>
@@ -1222,7 +1296,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             }}
             title={t('todo:actions.renameTitle')}
             aria-label={t('todo:actions.renameTitle')}
-            className="flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 !p-1.5"
+            className="hidden @[500px]/todo-row:inline-flex flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 !p-1.5"
           >
             <PencilSimple size={15} />
           </DsButton>
@@ -1241,7 +1315,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           aria-label={t('todo:actions.openDetail')}
           aria-pressed={isSelected}
           className={cn(
-            'flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
+            'hidden @[440px]/todo-row:inline-flex flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
             isSelected
               ? 'text-primary opacity-100'
               : 'opacity-65 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-85',
@@ -1279,25 +1353,44 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           <TouchRowMoreMenu
             item={item}
             isCompleted={isCompleted}
+            linksCount={links.length}
+            onOpenLinks={links.length > 0 ? handleOpenLinks : undefined}
+            onOpenDetail={() => onSelect(item.id)}
             onStartRename={onRename && !isCompleted ? () => setIsEditing(true) : undefined}
             onReschedule={() => setRescheduleOpen(true)}
             onDelete={onDelete}
+            getContainerWidth={getRowContainerWidth}
           />
         ) : (
-          <DsButton
-            variant="utility"
-            size="icon"
-            iconOnly
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete(item.id);
-            }}
-            title={t('todo:actions.deleteItem')}
-            aria-label={t('todo:actions.deleteItem')}
-            className="flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 !p-1.5 hover:!bg-[color:var(--button-danger-surface)] hover:!text-[color:hsl(var(--destructive))]"
-          >
-            <Trash size={16} />
-          </DsButton>
+          <>
+            <TouchRowMoreMenu
+              item={item}
+              isCompleted={isCompleted}
+              compact
+              className="inline-flex @[500px]/todo-row:hidden"
+              linksCount={links.length}
+              onOpenLinks={links.length > 0 ? handleOpenLinks : undefined}
+              onOpenDetail={() => onSelect(item.id)}
+              onStartRename={onRename && !isCompleted ? () => setIsEditing(true) : undefined}
+              onReschedule={() => setRescheduleOpen(true)}
+              onDelete={onDelete}
+              getContainerWidth={getRowContainerWidth}
+            />
+            <DsButton
+              variant="utility"
+              size="icon"
+              iconOnly
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(item.id);
+              }}
+              title={t('todo:actions.deleteItem')}
+              aria-label={t('todo:actions.deleteItem')}
+              className="hidden @[500px]/todo-row:inline-flex flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 !p-1.5 hover:!bg-[color:var(--button-danger-surface)] hover:!text-[color:hsl(var(--destructive))]"
+            >
+              <Trash size={16} />
+            </DsButton>
+          </>
         )}
       </div>
       </div>

@@ -17,7 +17,10 @@ import {
 } from '@/ui-plugins/official/editor/editorSlots';
 
 // 插件导入
-import { automd } from '@milkdown/plugin-automd';
+import * as automdPlugin from '@milkdown/plugin-automd';
+import type { InlineSyncConfig, ShouldSyncNode } from '@milkdown/plugin-automd';
+import type { Node as ProseNode } from '@milkdown/prose/model';
+import { NodeSelection } from '@milkdown/prose/state';
 import { searchHighlightPlugin } from './searchHighlight';
 import { agentHighlightPlugin } from './agentHighlight';
 import { calloutPlugin } from './callout';
@@ -83,7 +86,7 @@ const enabled = (flag: boolean | undefined) => flag ?? true;
  */
 export const officialEditorExtensionEntries: readonly SlotEntry<EditorExtensionContribution>[] = [
   // 自动 Markdown 格式化：输入 **text** 自动应用粗体，输入 `code` 自动应用代码等
-  officialEntry('editor:automd', 10, ({ options }) => (enabled(options.automd) ? automd : null)),
+  officialEntry('editor:automd', 10, ({ options }) => (enabled(options.automd) ? automdPlugin.automd : null)),
   // 查找高亮（FindReplacePanel 通过 transaction meta 驱动）
   officialEntry('editor:search-highlight', 20, () => searchHighlightPlugin),
   // ACR AI 光标 / 插入高亮（noteDriver 经 agentInsert / agentSignal 驱动）— R1-12
@@ -147,6 +150,69 @@ for (const entry of officialEditorExtensionEntries) editorContributions.announce
 
 const ignoreErrors: EditorContributionError = () => {};
 
+const AUTOMD_UNSAFE_INLINE_NODES = new Set(['math_inline', 'wikilink']);
+
+function nodeContainsUnsafeAutomdTarget(
+  node: ProseNode,
+  placeholders: readonly string[],
+): boolean {
+  let unsafe = false;
+  node.descendants((child) => {
+    if (unsafe) return false;
+    if (AUTOMD_UNSAFE_INLINE_NODES.has(child.type.name)) {
+      unsafe = true;
+      return false;
+    }
+    if (child.isAtom && !child.isText && child.attrs) {
+      for (const value of Object.values(child.attrs)) {
+        if (typeof value === 'string' && placeholders.some((p) => value.includes(p))) {
+          unsafe = true;
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+  return unsafe;
+}
+
+/**
+ * 包装 `@milkdown/plugin-automd` 的 `shouldSyncNode` 判定：
+ * 当段落包含 `$`（LaTeX 行内/块级数学语法）、`math_inline` / `wikilink` 原子节点、
+ * 处于 `NodeSelection` 或原子节点属性吞没占位符时跳过 automd 重写，
+ * 避免 `calcOffset` 越界抛出 `RangeError`、占位符残留或破坏已有格式标记。
+ */
+export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): ShouldSyncNode {
+  const baseShouldSync = prevCfg.shouldSyncNode;
+  const placeholders = [
+    prevCfg.placeholderConfig?.hole,
+    prevCfg.placeholderConfig?.punctuation,
+    prevCfg.placeholderConfig?.char,
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+
+  return (context) => {
+    if (!baseShouldSync(context)) return false;
+    const { prevNode, nextNode, tr, text } = context;
+    if (tr?.selection instanceof NodeSelection) return false;
+    if (
+      text.includes('$') ||
+      prevNode.textContent.includes('$') ||
+      nextNode.textContent.includes('$') ||
+      text.includes('[[') ||
+      prevNode.textContent.includes('[[')
+    ) {
+      return false;
+    }
+    if (
+      nodeContainsUnsafeAutomdTarget(prevNode, placeholders) ||
+      nodeContainsUnsafeAutomdTarget(nextNode, placeholders)
+    ) {
+      return false;
+    }
+    return true;
+  };
+}
+
 /**
  * 应用编辑器插件到 Crepe 实例（每个实例调用一次，须在 crepe.create() 之前）。
  * `entries` 缺省为官方插件栈；CrepeEditor 有 UI 内核时传入 `editor.extensions` 槽位。
@@ -164,6 +230,28 @@ export const applyCrepePlugins = (
   );
   installMilkdownCtxCompat(crepe.editor?.ctx);
   for (const group of groups) crepe.editor.use(group);
+  const inlineSyncConfigSlice = (() => {
+    try {
+      return 'inlineSyncConfig' in automdPlugin ? automdPlugin.inlineSyncConfig : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (
+    enabled(options.automd) &&
+    inlineSyncConfigSlice?.key &&
+    typeof crepe.editor?.config === 'function'
+  ) {
+    crepe.editor.config((ctx) => {
+      if (typeof ctx.isInjected === 'function' && !ctx.isInjected(inlineSyncConfigSlice.key)) {
+        return;
+      }
+      ctx.update(inlineSyncConfigSlice.key, (prevCfg) => ({
+        ...prevCfg,
+        shouldSyncNode: createSafeAutomdShouldSyncNode(prevCfg),
+      }));
+    });
+  }
 };
 
 /**

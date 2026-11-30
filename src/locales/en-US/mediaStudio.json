@@ -88,6 +88,8 @@
     "mutedAutoplay": "Autoplay with audio was blocked by browser policy; playing muted",
     "unmute": "Unmute",
     "playbackFailed": "Playback failed: {{message}}",
+    "backgroundPlaybackEnabled": "Background listening enabled: audio keeps playing when you switch views",
+    "backgroundPlaybackDisabled": "Background listening off: playback pauses when you leave this view",
     "tabsAria": "Study panel",
     "tab": {
       "handout": "Handout",
@@ -243,7 +245,21 @@
     "focusDerive": "Derivation steps around this moment: ",
     "focusVariant": "Transfer and practice pointers for this moment: ",
     "excerptSeparator": "; ",
-    "replyBody": "{{header}} · {{focus}}{{excerpts}}. Click \"Promote to main chat\" in the top-right for full derivations, variant problems, or multi-turn discussion."
+    "replyBody": "{{header}} · {{focus}}{{excerpts}}. Click \"Promote to main chat\" in the top-right for full derivations, variant problems, or multi-turn discussion.",
+    "presets": {
+      "explain_segment": {
+        "label": "Explain this segment",
+        "prompt": "Based on the transcript around the current playback timestamp, explain clearly what the instructor just taught and cite the relevant timestamps."
+      },
+      "summarize_key_points": {
+        "label": "Summarize key points",
+        "prompt": "Summarize the key takeaways, core conclusions, and common pitfalls around the current segment and chapter with timestamp citations."
+      },
+      "generate_quiz": {
+        "label": "Quiz me on this segment",
+        "prompt": "Create a quick self-check question based on the concept taught in this segment, along with the answer, explanation, and timestamp citation."
+      }
+    }
   },
   "interop": {
     "auto_excerpt": "Auto-Excerpt",

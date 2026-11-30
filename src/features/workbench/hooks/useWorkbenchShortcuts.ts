@@ -505,6 +505,7 @@ export function useWorkbenchShortcuts(options?: UseWorkbenchShortcutsOptions): v
           cancelHold();
           paletteEvent.__dsCommandPaletteHandled = true;
           e.preventDefault();
+          e.stopPropagation();
           toggleAppsPanel();
           return;
         }

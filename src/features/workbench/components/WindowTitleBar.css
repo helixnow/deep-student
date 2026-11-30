@@ -519,9 +519,10 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
     left: 140px;
   }
 
-  /* 窄屏 / 触屏标题栏已增至 44px：槽内「切换边栏」按钮直接给足 44×44 真实命中区，不再依赖负边距外扩 */
+  /* 窄屏 / 触屏标题栏已增至 44px：槽内「切换边栏」按钮与右侧操作按钮给足 44×44 真实命中区 */
   .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-resource-sidebar-toggle],
-  .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-chat-sidebar-toggle] {
+  .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-chat-sidebar-toggle],
+  .wb-titlebar.wb-title-bar .wb-title-accessory button {
     width: 44px;
     height: 44px;
     min-width: 44px;

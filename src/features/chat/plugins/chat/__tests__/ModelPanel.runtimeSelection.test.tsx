@@ -11,15 +11,19 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }));
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (_key: string, options?: Record<string, unknown> | string) => {
-      if (typeof options === 'string') return options;
-      if (typeof options?.model === 'string') return options.model;
-      return _key;
-    },
-  }),
-}));
+vi.mock('react-i18next', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-i18next')>();
+  return {
+    ...actual,
+    useTranslation: () => ({
+      t: (_key: string, options?: Record<string, unknown> | string) => {
+        if (typeof options === 'string') return options;
+        if (typeof options?.model === 'string') return options.model;
+        return _key;
+      },
+    }),
+  };
+});
 
 vi.mock('@/components/layout/MobileLayoutContext', () => ({
   useMobileLayoutSafe: () => ({ isMobile: false }),

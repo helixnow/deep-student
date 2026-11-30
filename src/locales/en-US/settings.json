@@ -180,10 +180,10 @@
         "reasoning": "Reasoning"
       },
       "subtitle": "Configure your AI model endpoints and base settings",
-      "protocol_label": "OpenAI Protocol",
+      "protocol_label": "API Protocol",
       "protocol_hint": "Use the provider setting or choose a protocol for this model.",
       "protocol_inherit": "Use provider setting ({{protocol}})",
-      "responses_unavailable": "OpenAI Responses is not available for this provider or model (e.g. DeepSeek only supports it for the official endpoint's listed V4 models: v4-flash / v4-pro / v4-flash-vision-exp; V3.x and reverse-proxy endpoints fall back to OpenAI Chat).",
+      "responses_unavailable": "OpenAI Responses is not available for this provider or model (for example, SiliconFlow and NVIDIA only support Chat Completions, while DeepSeek V3.x, legacy Doubao models, Qwen audio/non-listed models, and Mistral Magistral use OpenAI Chat).",
       "protocols": {
         "openai_chat_completions": {
           "label": "OpenAI Chat",
@@ -191,7 +191,7 @@
         },
         "openai_responses": {
           "label": "OpenAI Responses",
-          "description": "Uses /responses for newer OpenAI response semantics and native Responses behavior."
+          "description": "Uses /responses; supported by OpenAI, DeepSeek, Doubao, Grok, Mistral, and other Responses-compatible providers."
         },
         "google_generate_content": {
           "label": "Google GenerateContent",
@@ -199,7 +199,7 @@
         },
         "anthropic_messages": {
           "label": "Anthropic Messages",
-          "description": "Native Claude Messages endpoint."
+          "description": "Native Messages protocol for Claude, as well as MiniMax (official default), Zhipu, Moonshot, Xiaomi MiMo, and compatible gateways."
         }
       },
       "model_name_hint": "Provide the exact model identifier used for API calls",
@@ -338,24 +338,24 @@
       },
       "zhipu": {
         "title": "Zhipu GLM Thinking Configuration",
-        "description": "GLM-4.7 enables thinking by default, supports clear_thinking parameter",
+        "description": "GLM-4.7 / GLM-5 series support thinking mode and clear_thinking history control",
         "enable_thinking": "Enable Thinking Mode",
-        "enable_thinking_hint": "GLM-4.7 enabled by default, can be explicitly disabled",
+        "enable_thinking_hint": "Enabled by default on thinking-capable GLM models; can be explicitly disabled",
         "preserve_thinking": "Preserve Thinking History",
         "preserve_thinking_hint": "Set clear_thinking=false to preserve thinking chain across turns"
       },
       "moonshot": {
         "title": "Kimi Thinking Configuration",
-        "description": "Kimi K2 Thinking models enforce temperature=1.0, max_tokens≥16000",
-        "auto_config": "Kimi Thinking models automatically adjust parameters: temperature=1.0, max_tokens≥16000",
+        "description": "Kimi thinking models automatically apply official sampling and output limits (K3 does not use K2.x thinking objects; K2.6 locks sampling parameters)",
+        "auto_config": "Kimi thinking models automatically apply required temperature and output length settings",
         "reasoning_content": "Thinking chain is automatically returned via reasoning_content field, no extra configuration needed"
       },
       "minimax": {
         "title": "MiniMax Configuration",
-        "description": "MiniMax does not support enable_thinking, uses reasoning_split to control thinking separation",
+        "description": "Official endpoints default to Anthropic Messages; when using OpenAI-compatible endpoints, reasoning_split separates thinking output",
         "reasoning_split": "Reasoning Split",
         "reasoning_split_hint": "Separate thinking content to reasoning_details field",
-        "no_enable_thinking": "MiniMax API does not support enable_thinking parameter"
+        "no_enable_thinking": "MiniMax OpenAI-compatible endpoints do not use enable_thinking; use reasoning split above or the Anthropic protocol"
       },
       "mimo": {
         "title": "Xiaomi MiMo",
@@ -421,6 +421,7 @@
     "pinned_label": "Recommended",
     "model_count_badge": "{{count}}",
     "provider_type": "Vendor",
+    "api_protocol": "API Protocol",
     "builtin_siliconflow_notes": "Built-in template for SiliconFlow. Please enter your API Key.",
     "builtin_codex_notes": "OpenAI Codex subscription access via ChatGPT OAuth. Sign in with ChatGPT instead of entering an API key.",
     "builtin_vendor_names": {
@@ -442,15 +443,15 @@
     },
     "builtin_notes": {
       "qwen": "Alibaba Cloud Model Studio (Bailian) API (OpenAI Chat compatible; also supports Responses and native DashScope). Recommended models: qwen3.7-max (flagship), qwen3.7-plus (default recommended / multimodal), qwen3.6-flash, qwen3.5-plus, qwen3.5-flash, qwen3-max, qwen3.5-397b-a17b, qwen3.5-122b-a10b.",
-      "zhipu": "Zhipu AI Open Platform. Available models: glm-5.2 (current flagship, 1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).",
-      "doubao": "Volcengine Ark LLM Platform. Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.",
-      "minimax": "MiniMax API. Available models: MiniMax-M3 (latest flagship, 1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.",
-      "moonshot": "Kimi API. Available models: kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), kimi-k2.5 (multimodal), moonshot-v1 series. kimi-k2 series and kimi-k2-thinking retired on 2026-05-25; kimi-latest retired on 2026-01-28. Note: K3 does not accept K2.x thinking objects; K2.5/K2.6 sampling parameters are locked.",
+      "zhipu": "Zhipu AI Open Platform. Available models: glm-5.4, glm-5.3, glm-5.3-flash, glm-5.2 (1M context, supports reasoning_effort), glm-5.1, glm-5, glm-4.7, glm-4.6, glm-4.7-flash (free).",
+      "doubao": "Volcengine Ark LLM Platform (Responses API default for Seed 1.6+/2.x). Recommended models: doubao-seed-2-1-pro-260628 / doubao-seed-2-1-turbo-260628 (2.1 flagship, 256K context), doubao-seed-evolving (rolling ID), Seed 2.0 family, Seed 1.8 (doubao-seed-1-8-251228). Call directly by model name or ep-* endpoint.",
+      "minimax": "MiniMax API (Anthropic Messages default on official endpoints; Chat Completions and Responses also supported on /v1). Available models: MiniMax-M3.1-Flash, MiniMax-M3 (1M context / multimodal), MiniMax-M2.7, MiniMax-M2.5, M2.5-highspeed, M2.1.",
+      "moonshot": "Kimi API. Available models: kimi-k3.1-pro (current flagship / 1M / multimodal), kimi-k3 (1M / multimodal / max reasoning), kimi-k2.6 (multimodal), kimi-k2.7-code (coding / thinking enabled), moonshot-v1 series. kimi-k2 series and kimi-k2.5 retired. Note: K3 does not accept K2.x thinking objects; K2.6 sampling parameters are locked.",
       "openai": "Official OpenAI API. Current mainlines include gpt-5.6, gpt-5.5/pro, gpt-5.4/pro/mini/nano; full catalog also lists gpt-5.2/pro, gpt-5.1, gpt-5/pro/mini/nano, and o3-pro/o3/o4-mini. The o-series is being retired: o1/o3-mini/o4-mini on 2026-10-23, and o3/o3-pro on 2026-12-11. Responses is recommended as the default protocol.",
       "anthropic": "Official Anthropic Claude API (Messages protocol). Available models: claude-opus-5 (flagship), claude-sonnet-5 (balanced), claude-fable-5 (always-on thinking), claude-haiku-4-5 (lightweight, latest official Haiku). Note: 5-series / 4.6+ thinking only accepts thinking:{type:\"adaptive\"} + output_config.effort and rejects non-default sampling parameters with 400; Haiku 4.5 uses manual extended thinking (budget_tokens).",
       "nvidia": "NVIDIA NIM hosted API (OpenAI-compatible Chat Completions; fetch models via /models). Thinking/reasoning-specific parameters are not injected by default to avoid schema mismatches across NIM models.",
-      "mimo": "Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.",
-      "gemini": "Google Gemini API (native mode). Recommended models: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite remain available until 2026-10-16. Custom sampling parameters are not recommended for 3.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features."
+      "mimo": "Xiaomi MiMo API. Built-in defaults prioritize MiMo V2.6-Pro, MiMo V2.6-Flash, MiMo V2.5-Pro and MiMo V2.5 (1M context, OpenAI-compatible Chat Completions; Responses and Anthropic also supported); for Token Plan, set Base URL to token-plan-*.xiaomimimo.com/v1. Supports thinking: { type } and reasoning_content output. V2.5 TTS/ASR are dedicated speech models and are excluded from the default chat list.",
+      "gemini": "Google Gemini API (native mode). Recommended models: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite; gemini-2.5-pro/flash/flash-lite have been retired. Custom sampling parameters are not recommended for 3.x/4.x models. Use v1beta for thinking / systemInstruction / thoughtSignature features."
     },
     "builtin_model_tags": {
       "flagship_hybrid_thinking": "Flagship / Hybrid Thinking",
@@ -500,7 +501,18 @@
       "lightweight_latest_haiku": "Lightweight / Latest Official Haiku",
       "multimodal": "Multimodal",
       "latest_stable": "Latest Stable",
-      "latest_lightweight": "Latest Lightweight"
+      "latest_lightweight": "Latest Lightweight",
+      "official": "Official",
+      "flagship_reasoning": "Flagship Reasoning",
+      "fast_multimodal": "Fast / Multimodal",
+      "fast_reasoning": "Fast Reasoning",
+      "current_flagship_1m_multimodal": "Current Flagship / 1M / Multimodal",
+      "deep_reasoning": "Deep Reasoning",
+      "high_compute_reasoning": "High-Compute Reasoning",
+      "high_speed_multimodal": "High-Speed Multimodal",
+      "thinking_retired_2026_10": "Thinking, Retired 2026-10",
+      "fast_retired_2026_10": "Fast, Retired 2026-10",
+      "lightweight_retired_2026_10": "Lightweight, Retired 2026-10"
     },
     "welcome_ai_ready_title": "AI service is ready",
     "welcome_ai_ready_desc": "A configured model ({{model}}) is ready to use. You can start right away or manage providers anytime in Settings.",
@@ -701,8 +713,27 @@
     "name_placeholder": "Enter provider name",
     "provider_label": "Provider Type",
     "protocol_label": "API Protocol",
-    "protocol_hint": "Pick one directly: OpenAI Chat uses /chat/completions, while OpenAI Responses uses /responses.",
+    "protocol_hint": "Choose the default API protocol for this provider; individual models can still override it.",
     "default_protocol_hint": "Models without a protocol override use this setting.",
+    "official_auto_path_hint": "Official endpoints automatically adapt their path (/v1, /anthropic, /api/v1, etc.) when switching protocols.",
+    "detect_protocols_button": "Detect protocols",
+    "detect_protocols_busy": "Detecting...",
+    "detect_protocols_auth_required_hint": "Authentication required — enter a valid API key to detect supported protocols.",
+    "detect_protocols_unreachable_hint": "Could not reach this endpoint or detect any supported protocol.",
+    "detect_protocols_error_invalid_url": "Invalid base URL",
+    "detect_protocols_error_unsupported_protocol": "Base URL must start with http:// or https://",
+    "detect_protocols_short": {
+      "openai_chat_completions": "OpenAI Chat",
+      "openai_responses": "OpenAI Responses",
+      "anthropic_messages": "Anthropic Messages"
+    },
+    "prompt_cache_key_label": "Session Cache Routing",
+    "prompt_cache_key_hint": "Sends a stable session routing hint to improve multi-turn cache hits. Set to Always On for compatible relays, or Off if a relay rejects it with HTTP 400.",
+    "prompt_cache_key_options": {
+      "auto": "Auto (Recommended)",
+      "on": "Always On",
+      "off": "Off"
+    },
     "protocols": {
       "openai_chat_completions": "OpenAI Chat Completions",
       "openai_responses": "OpenAI Responses",
@@ -1134,6 +1165,9 @@
       "browser": "Browser Specialist"
     },
     "builtin_descriptions": {
+      "default": "General subagent: completes delegated tasks and returns a concise, evidence-backed summary to the parent agent.",
+      "worker": "Worker subagent: autonomously completes delegated tasks, verifies results, and reports back.",
+      "explorer": "Explorer subagent: read-only exploration and search returning cited research findings.",
       "browser": "Least-privilege sandboxed browser subagent for isolated web browsing, reading, interaction, and content extraction."
     },
     "actions": {
@@ -1546,9 +1580,9 @@
     "reembedding": "Re-embedding…",
     "backfilling": "Backfilling…",
     "rebuilding_fts": "Rebuilding...",
-    "lance_auto_maintain": "LanceDB Auto Maintain",
-    "lance_auto_maintain_hint": "LanceDB will automatically maintain chat full-text/vector indexes for all subjects.",
-    "lance_auto_maintain_info": "Currently using LanceDB, chat indexes are automatically maintained by the system.",
+    "lance_auto_maintain": "Automatic Index Maintenance",
+    "lance_auto_maintain_hint": "The search index engine automatically maintains chat full-text and vector indexes across all subjects.",
+    "lance_auto_maintain_info": "Chat search indexes are automatically maintained by the system.",
     "success_reembed": "Force re-embedded user messages for subject \"{{subject}}\": {{count}} entries",
     "success_backfill": "Backfilled user message embeddings for subject \"{{subject}}\": {{count}} entries",
     "no_missing": "No missing user embeddings detected for \"{{subject}}\".",
@@ -1576,9 +1610,9 @@
     "backfilling": "Backfilling…",
     "limit_label": "Backfill Limit",
     "limit_placeholder": "Optional",
-    "lance_auto": "LanceDB Auto Maintain",
-    "lance_auto_hint": "LanceDB has automatically maintained full-text and vector indexes, no manual rebuild needed.",
-    "lance_auto_maintain_info": "Chat indexes are automatically maintained when LanceDB is in use.",
+    "lance_auto": "Automatic Index Maintenance",
+    "lance_auto_hint": "Full-text and vector indexes are maintained automatically; no manual rebuild is needed.",
+    "lance_auto_maintain_info": "Chat search indexes are automatically maintained by the system.",
     "maintain_all": "Maintain All Indexes",
     "maintaining": "Maintaining…",
     "success_rebuild_fts": "FTS rebuild completed: {{count}} entries",
@@ -2601,7 +2635,9 @@
     "content_required": "Content is required",
     "environment_not_supported": "Current environment does not support saving settings",
     "enter_tool_name": "Please enter tool name",
-    "enter_command": "Please enter startup command"
+    "enter_command": "Please enter startup command",
+    "invalid_http_url": "Please enter a valid URL starting with http:// or https://",
+    "invalid_ws_url": "Please enter a valid URL starting with ws:// or wss://"
   },
   "mcp_form": {
     "form_mode": "Form Mode",
@@ -3478,7 +3514,7 @@
       "vision_parse": "Vision & Grading",
       "document_ocr": "Document OCR",
       "text_embedding": "Text Embedding",
-      "rag_reranker": "RAG Reranker"
+      "rag_reranker": "Search Result Ranking"
     },
     "roleUnassigned": "Unassigned",
     "result": {
@@ -3500,16 +3536,16 @@
   },
   "external_import": {
     "entry_short": "Import Tools",
-    "entry_button": "Import from Magpie / CC Switch",
+    "entry_button": "Import from Other AI Tools",
     "sidebar_button_tooltip": "Import or sync model providers from external tools",
-    "quick_input_placeholder": "Paste API key (sk-... / AIzaSy...) or ccswitch:// import link",
+    "quick_input_placeholder": "Paste API key (sk-... / AIzaSy...) or config import link",
     "title": "Import Models from External AI Tools",
-    "description": "Automatically scan local Magpie, CC Switch, OpenCode, Claude Code, and Codex configs, or paste a ccswitch:// link or backup file to import upstream providers.",
+    "description": "Automatically detect AI tool configurations on this computer, or paste a config link or pick a config file to import your model providers.",
     "mode_switch_aria": "Switch import mode",
-    "pick_file_title": "Select external tool config or backup (.db / .sql / .json / .toml / .env)",
-    "paste_placeholder": "Paste ccswitch://v1/import?... link, .env block, providers.json, or SQL backup snippet",
+    "pick_file_title": "Select a configuration or backup file",
+    "paste_placeholder": "Paste an import link, environment variables, or configuration file content",
     "paste_aria_label": "External tool configuration content",
-    "paste_hint": "Auto-detected on paste; supports ccswitch:// links, export/$env: blocks, JSON/JSONC, and SQL backups",
+    "paste_hint": "Auto-detected on paste; supports import links, environment variables, and common config file formats",
     "paste_empty_title": "Paste an import link or configuration snippet above to parse automatically",
     "source_count_badge": "{{count}} found",
     "scan_summary_found": "Found configs in {{sources}} ({{total}} tool sources scanned)",
@@ -3521,7 +3557,7 @@
     "vendor_selection_summary": "{{selected}} of {{total}} providers selected",
     "scanning": "Scanning and parsing external configurations...",
     "empty_title": "No importable external providers found",
-    "empty_desc": "If your config is stored in a custom directory, click 'Select Config File' to pick cc-switch.db / providers.json / .sql backup, or switch to 'Paste Link or Config'.",
+    "empty_desc": "If your configuration is stored elsewhere, click 'Select Config File' to import it manually, or switch to 'Paste Link or Config'.",
     "extra_keys_badge": "+{{count}} backup keys",
     "selected_models_count": "{{selected}}/{{total}} models",
     "auto_probe_on_import_hint": "No explicit models listed; core models will be probed automatically on import (or click 'Probe Models' first).",
@@ -3537,8 +3573,8 @@
       "paste": "Paste Link or Config"
     },
     "sources": {
-      "magpie": "Magpie",
-      "cc_switch": "CC Switch",
+      "magpie": "Local Tool Config",
+      "cc_switch": "Local Config Store",
       "opencode": "OpenCode",
       "claude_code": "Claude Code",
       "codex": "Codex",

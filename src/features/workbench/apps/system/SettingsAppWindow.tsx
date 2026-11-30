@@ -11,6 +11,9 @@ import type { SettingsSection } from '@/ui-kernel/contracts/settings';
 import { resolveSettingsBreadcrumbLabel } from '@/ui-kernel/settingsBreadcrumb';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import type { AppWindowProps } from '../../core/types';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { isEditableTarget } from '../../core/shortcuts';
 import { WbSysFade, WorkbenchSidebarLayout, WbSysSkeleton } from './SystemWindowShared';
 import { useWbSysSize } from './useWbSysSize';
 import './SettingsAppWindow.css';
@@ -48,29 +51,53 @@ const SettingsAppWindow: React.FC<AppWindowProps> = ({
     onTitleChange(activeBreadcrumb ? `${baseTitle} / ${activeBreadcrumb}` : baseTitle);
   }, [activeBreadcrumb, onTitleChange, t]);
 
-  // ⌘/Ctrl+F → 聚焦侧栏设置搜索。门禁：本窗聚焦（data-focused）且事件发生在窗内；
-  // capture 阶段消费，抢在 WebView 原生查找 / 其他全局监听之前。
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() !== 'f') return;
-      const host = ref.current;
-      if (!host) return;
-      const windowShell = host.closest<HTMLElement>('[data-wb-window]');
-      if (windowShell && !windowShell.hasAttribute('data-focused')) return;
-      const scope = windowShell ?? host;
-      const target = e.target as HTMLElement | null;
-      if (!target || !scope.contains(target)) return;
-      const input = host.querySelector<HTMLInputElement>('[data-settings-search]');
-      if (!input) return;
-      e.preventDefault();
-      e.stopPropagation();
-      input.focus();
-      input.select();
-    };
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => document.removeEventListener('keydown', handleKeyDown, true);
-  }, [ref]);
+  // ⌘/Ctrl+F → 聚焦侧栏设置搜索；Escape → 关闭设置窗口（有内层弹窗/菜单/抽屉或输入框聚焦时让位）。
+  // 门禁：本窗聚焦（data-focused）且事件发生在窗内；capture 阶段消费。
+  useEventRegistry(
+    [
+      {
+        target: 'document' as const,
+        type: 'keydown',
+        options: { capture: true },
+        listener: (event) => {
+          const e = event as KeyboardEvent;
+          const host = ref.current;
+          if (!host) return;
+          const windowShell = host.closest<HTMLElement>('[data-wb-window]');
+          if (windowShell && !windowShell.hasAttribute('data-focused')) return;
+
+          if (e.key === 'Escape' && !e.defaultPrevented && !isComposingKeyEvent(e)) {
+            if (isEditableTarget(e.target)) return;
+            const openInnerOverlay = host.querySelector(
+              '[data-wb-sys-drawer][data-open="true"], [data-mcp-inline-editor="true"]',
+            );
+            if (openInnerOverlay) return;
+            const openPortalOverlay = document.querySelector(
+              '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="dialog"][aria-modal="true"]:not([aria-hidden="true"]):not([data-open="false"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"]):not([data-open="false"]), [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]',
+            );
+            if (openPortalOverlay) return;
+            e.preventDefault();
+            e.stopPropagation();
+            void requestClose();
+            return;
+          }
+
+          if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+          if (e.key.toLowerCase() !== 'f') return;
+          const scope = windowShell ?? host;
+          const target = e.target as HTMLElement | null;
+          if (!target || !scope.contains(target)) return;
+          const input = host.querySelector<HTMLInputElement>('[data-settings-search]');
+          if (!input) return;
+          e.preventDefault();
+          e.stopPropagation();
+          input.focus();
+          input.select();
+        },
+      },
+    ],
+    [ref, requestClose],
+  );
 
   return (
     <div

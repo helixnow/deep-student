@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { definePlugin } from '../../../kernel/api.ts';
@@ -8,13 +9,12 @@ import { createWorkspaceHost } from './host-support.ts';
 
 it('X4 W08 code navigation uses the current Context regex provider, including replacement', async () => {
   const { host, storage } = await createWorkspaceHost({ native: false });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'x4-native-regex-'));
   try {
     await host.install(nativePlugin);
     const real = host.ctx.nativeRegex;
     const windowsFiles = host.ctx.nativeWindowsFiles;
     const executor = host.ctx.agentWorkspaceTools.createCodeNavigation();
-    const root = path.join(host.app.dataDir, 'code');
-    fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'unicode.rs'), '😀 中文１２\nAlpha\n');
     await host.invoke('chat_v2_set_workspace_root', { path: root });
     const context = { sessionId: 'search-session', settings: host.ctx.settings, dataDir: host.app.dataDir };
@@ -49,5 +49,6 @@ it('X4 W08 code navigation uses the current Context regex provider, including re
   } finally {
     storage.dispose();
     await host.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

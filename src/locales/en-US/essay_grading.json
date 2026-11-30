@@ -121,6 +121,7 @@
     "delete": "Delete",
     "view_history": "View History",
     "retry": "Retry",
+    "open_model_settings": "Open Model Settings",
     "cancel_confirm_title": "Cancel Grading",
     "cancel_confirm_message": "Are you sure you want to cancel? Generated content will not be saved.",
     "grade_shortcut_hint": "Start grading (Ctrl/Cmd + Enter)"

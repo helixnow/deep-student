@@ -163,6 +163,7 @@ export const VFS_ALL_TABLE_NAMES: readonly string[] = [
   '__asset_deletion_queue',
   '__file_deletion_journal',
   '__lance_orphan_queue',
+  '__sync_conflicts',
   'questions_fts',
   'notes_fts',
 ];
@@ -784,6 +785,20 @@ export const V20261125_MASTERY_STATES_LIFECYCLE: MigrationDefSpec = {
   ],
 };
 
+export const V20261129_SYNC_CONFLICTS: MigrationDefSpec = {
+  refineryVersion: 20261129,
+  name: 'sync_conflicts',
+  file: 'vfs/V20261129__sync_conflicts.sql',
+  expectedTables: ['__sync_conflicts'],
+  expectedColumns: [['__sync_conflicts', 'data_hash']],
+  expectedIndexes: [
+    'idx__sync_conflicts_unresolved',
+    'idx__sync_conflicts_record',
+    'idx__sync_conflicts_dedup',
+  ],
+  idempotent: true,
+};
+
 export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -860,11 +875,12 @@ export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20261115_REVIEW_PLANS_FSRS,
   V20261116_REVIEW_PLAN_FSRS_REVISION,
   V20261125_MASTERY_STATES_LIFECYCLE,
+  V20261129_SYNC_CONFLICTS,
 ];
 
 export const VFS_SCHEMA_VERSION: number = VFS_MIGRATIONS[VFS_MIGRATIONS.length - 1]!.refineryVersion;
 
-export const VFS_TABLE_COUNT = 70;
+export const VFS_TABLE_COUNT = 71;
 
 export const VFS_VIEW_COUNT = 1;
 

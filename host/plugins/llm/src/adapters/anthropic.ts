@@ -1,7 +1,8 @@
 /** Anthropic/Claude 适配器（adapters/anthropic.rs）。 */
 import type { ApiConfig } from '../../api.ts';
 import {
-  BaseAdapter, getTrimmedEffort, resolveEnableThinking, type JsonObject, type PassbackPolicy,
+  BaseAdapter, effectiveMaxTokens, getTrimmedEffort, mergeExtraBody, resolveEnableThinking,
+  type JsonObject, type PassbackPolicy,
 } from './base.ts';
 import { removeKey } from '../json_map.ts';
 
@@ -77,16 +78,19 @@ export function claudeGeneration(model: string): ClaudeGeneration {
   }
   if (family === 'haiku') {
     if (major === 0) return 'unsupported';
+    if (major >= 5) return 'adaptive';
     if (major === 4) return 'manual';
     return 'unsupported';
   }
   return 'unsupported';
 }
 
-/** Fable 5 / restricted Mythos 5 的 thinking 为 always-on。 */
+/** Fable 5 / restricted Mythos 5 / Opus 5.5 的 thinking 为 always-on。 */
 export function claudeThinkingAlwaysOn(model: string): boolean {
   const parsed = parseClaudeModel(model);
-  return parsed !== null && (parsed.family === 'fable' || parsed.family === 'mythos');
+  if (parsed === null) return false;
+  if (parsed.family === 'fable' || parsed.family === 'mythos') return true;
+  return parsed.family === 'opus' && parsed.major === 5 && parsed.minor === 5;
 }
 
 /** reasoning_effort → Anthropic effort（新代际）。 */
@@ -182,6 +186,7 @@ export class AnthropicAdapter extends BaseAdapter {
       body.thinking = { type: 'disabled' };
       removeKey(body, 'effort');
     }
+    mergeExtraBody(body, config);
   }
 
   private applyManualGeneration(
@@ -200,8 +205,10 @@ export class AnthropicAdapter extends BaseAdapter {
       void generation;
 
       const maxTokensRaw = body.max_tokens ?? body.max_completion_tokens;
-      const maxTokens = numericBodyValue(maxTokensRaw) === null
-        ? null : Math.trunc(numericBodyValue(maxTokensRaw) as number);
+      const bodyMaxTokens = numericBodyValue(maxTokensRaw);
+      const maxTokens = bodyMaxTokens !== null
+        ? Math.trunc(bodyMaxTokens)
+        : effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit);
       const budgetTokens = AnthropicAdapter.validateBudgetTokens(
         config.thinkingBudget, maxTokens, MAX_BUDGET_TOKENS,
       );

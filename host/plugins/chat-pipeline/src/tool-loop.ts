@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type ChatV2Emitter, type TokenUsage } from '../../chat/api.ts';
 import {
+  effectiveApiProtocolForConfig,
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, llmErrorCode,
   type ApiConfig, type LLMManager, type LlmModel2Streaming, type LlmStreamEvents, type LlmStreamHooks,
   type StandardModel2Output, type StreamEventSink as LlmStreamEventSink,
@@ -10,7 +11,7 @@ import type { JsonValue } from '../../../platform/errors/api.ts';
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import type { PipelineContext } from './pipeline-context.ts';
-import type { LegacyChatMessage } from './microcompact.ts';
+import { isTransientSkillMessage, type LegacyChatMessage } from './microcompact.ts';
 import { ChatV2StreamingAdapter, type StreamingToolCall } from './llm-adapter.ts';
 import { bindStreamingSink } from './stream-sink.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
@@ -31,7 +32,10 @@ import {
   type ToolFacePrefixSnapshot,
 } from './tool-face.ts';
 import { shouldCompact } from './compaction-budget.ts';
-import { insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage } from './retrieval-images.ts';
+import {
+  insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage,
+  isBrowserScreenshotImageMessage, isRetrievalPageImageMessage, retainBrowserScreenshotBatches,
+} from './retrieval-images.ts';
 import { foldHistoricalBrowserSnapshots } from './browser-snapshot-folding.ts';
 import { messageForModel2 } from './unified-text-stream.ts';
 import type { CompactionOutcome } from './compaction-outcome.ts';
@@ -61,6 +65,8 @@ const LLM_RETRY_DELAY_MS = 1000;
 export interface ToolFaceBaselineStore {
   load(sessionId: string): ToolFacePrefixSnapshot;
   storeOrder(sessionId: string, baseline: readonly string[]): void;
+  loadSchemas?(sessionId: string): unknown[];
+  storeSchemas?(sessionId: string, schemas: readonly unknown[], digest?: string | null): void;
 }
 
 /** Owner-provided pieces of one round. Each one is a real owner call; none is replaced by L03 logic. */
@@ -106,7 +112,12 @@ export interface ToolRoundState {
   injectedSkillIds: Set<string>;
   inLoopSkillBatches: [string, string | null, LegacyChatMessage[]][];
   retrievalPageImageBatches: [string, LegacyChatMessage][];
+  /** Latest browser screenshot batch (retained for legacy callers/inspectors). */
   browserScreenshotBatch?: [string, LegacyChatMessage] | null;
+  /** Append-only browser screenshot history folded with hysteresis batch retention for prefix stability. */
+  browserScreenshotBatches?: [string, LegacyChatMessage][];
+  /** Effective hysteresis high-water mark clamped to remaining imageBudget (`0` disables screenshot slots). */
+  browserScreenshotMaxBeforeEvict?: number;
   retrievalPageImageBudget: unknown;
   cumulativeSkillAudit: SkillInjectionAudit;
   previousEmptyRequiredTools: Set<string>;
@@ -191,10 +202,17 @@ function sleepCancellable(ms: number, signal: AbortSignal | null): Promise<boole
 }
 
 /** Rust protocol attribution for usage rows; resolved from the active config or null. */
-function protocolOf(config: ApiConfig | null): string | null {
+export function protocolOf(config: ApiConfig | null): string | null {
   if (config === null) return null;
-  const value = (config as { apiProtocol?: string | null }).apiProtocol;
-  return value ?? 'openai_chat_completions';
+  return effectiveApiProtocolForConfig({
+    apiProtocol: config.apiProtocol ?? null,
+    providerType: config.providerType ?? null,
+    providerScope: (config as { providerScope?: string | null }).providerScope ?? null,
+    supportsOpenaiResponses: config.supportsOpenaiResponses ?? null,
+    modelAdapter: config.modelAdapter ?? '',
+    baseUrl: config.baseUrl ?? '',
+    model: config.model ?? '',
+  });
 }
 
 /** compaction.rs:1419 resolve_active_api_config: select_model_for(default, override) .ok(). */
@@ -233,7 +251,7 @@ export class ToolLoop {
     const frozenToolSchemas = new Map<string, unknown>();
     const state: ToolRoundState = {
       injectedSkillIds: new Set(), inLoopSkillBatches: [], retrievalPageImageBatches: [],
-      browserScreenshotBatch: null, retrievalPageImageBudget: null,
+      browserScreenshotBatch: null, browserScreenshotBatches: [], retrievalPageImageBudget: null,
       cumulativeSkillAudit: { injectedSkillIds: [], droppedSkillIds: [], missingSkillIds: [], estimatedTokens: 0, skillStateVersion: 0 },
       previousEmptyRequiredTools: new Set(),
     };
@@ -245,7 +263,7 @@ export class ToolLoop {
       const maxRecursion = effectiveMaxToolRounds(ctx.options.maxToolRecursion);
       if (maxRecursion !== null && !ctx.lastRoundHeartbeat && recursionDepth > maxRecursion) {
         log.warn(`[ChatV2::pipeline] Tool recursion limit reached: depth=${recursionDepth}, max=${maxRecursion}`);
-        const limitMessage = `⚠️ 已达到工具调用限制（${maxRecursion} 轮）\n\nAI 已执行了 ${maxRecursion} 轮工具调用。为防止无限循环，已暂停自动执行。\n\n如果任务尚未完成，您可以：\n• 发送「继续」让 AI 继续执行\n• 发送新的指令调整方向\n• 手动完成剩余步骤`;
+        const limitMessage = `已达到工具调用限制（${maxRecursion} 轮）\n\nAI 已执行了 ${maxRecursion} 轮工具调用。为防止无限循环，已暂停自动执行。\n\n如果任务尚未完成，您可以：\n• 发送「继续」让 AI 继续执行\n• 发送新的指令调整方向\n• 手动完成剩余步骤`;
         pushToolLimitBlock(ctx, emitter, limitMessage,
           { content: limitMessage, recursionDepth, maxRecursion }, log);
         return;
@@ -320,6 +338,7 @@ export class ToolLoop {
         }
         messages.push(structuredClone(ctx.compiledCurrentUserMessage));
       }
+      const afterCurrentUserIndex = messages.length;
       log.debug(`[ChatV2::pipeline] Built LLM messages: history=${ctx.chatHistory.length}, transient_skills=${audit.injectedSkillIds.length}, current_user=${ctx.options.isContinue !== true}, content_len=${utf8ByteLength(ctx.userContent)}, has_images=${ctx.attachments.some(a => a.mimeType.startsWith('image/'))}, has_docs=${ctx.attachments.some(a => !a.mimeType.startsWith('image/'))}`);
       if (ctx.toolResults.length > 0) {
         const toolMessages = ctx.allToolResultsToMessages();
@@ -330,11 +349,27 @@ export class ToolLoop {
         for (const [roundLast, page] of state.retrievalPageImageBatches) {
           insertRetrievalPageImageMessage(messages, roundLast, structuredClone(page));
         }
-        if (state.browserScreenshotBatch != null) {
+        if (state.browserScreenshotBatches != null && state.browserScreenshotBatches.length > 0) {
+          const maxBeforeEvict = state.browserScreenshotMaxBeforeEvict;
+          if (maxBeforeEvict !== 0) {
+            const retained = maxBeforeEvict === undefined
+              ? retainBrowserScreenshotBatches(state.browserScreenshotBatches)
+              : retainBrowserScreenshotBatches(state.browserScreenshotBatches, { maxBeforeEvict });
+            for (const [roundLast, screenshot] of retained) {
+              insertRetrievalPageImageMessage(messages, roundLast, screenshot);
+            }
+          }
+        } else if (state.browserScreenshotBatch != null && state.browserScreenshotMaxBeforeEvict !== 0) {
           const [roundLast, screenshot] = state.browserScreenshotBatch;
-          insertOrReplaceBrowserScreenshotMessage(messages, roundLast, structuredClone(screenshot));
+          const retentionOptions = state.browserScreenshotMaxBeforeEvict === undefined
+            ? undefined
+            : { maxBeforeEvict: state.browserScreenshotMaxBeforeEvict };
+          insertOrReplaceBrowserScreenshotMessage(messages, roundLast, screenshot, retentionOptions);
         }
         log.debug(`[ChatV2::pipeline] Added ALL ${toolMessages.length} tool result messages to chat history (tool_results count: ${ctx.toolResults.length})`);
+      }
+      if (ctx.tailWorkspaceInjections.length > 0) {
+        insertTailWorkspaceInjections(messages, afterCurrentUserIndex, ctx.tailWorkspaceInjections);
       }
 
       const llmContext = new Map<string, unknown>();
@@ -347,7 +382,11 @@ export class ToolLoop {
       llmContext.set('web_search_enabled', ctx.options.webSearchEnabled ?? true);
       llmContext.set('vision_quality', resolveVisionQuality(ctx, log));
 
-      const ids = ctx.options.schemaToolIds;
+      const toolsDisabled = ctx.options.disableTools === true;
+      const hasFrozenToolFace = baseline.order.length > 0 || frozenToolSchemaOrder.length > 0;
+      const shouldPopulateTools = !toolsDisabled || hasFrozenToolFace;
+
+      const ids = shouldPopulateTools ? ctx.options.schemaToolIds : null;
       let effectiveIds: string[] | null = null;
       if (ids != null && ids.length > 0) {
         effectiveIds = [...ids];
@@ -367,7 +406,7 @@ export class ToolLoop {
         log.debug('[ChatV2::pipeline] Workspace session detected, tools should come from builtin MCP server');
       }
       const mapping = new Map<string, { rawToolName: string; preferredServerId: string | null }>();
-      const schemas = ctx.options.mcpToolSchemas as McpToolSchema[] | null | undefined;
+      const schemas = shouldPopulateTools ? (ctx.options.mcpToolSchemas as McpToolSchema[] | null | undefined) : null;
       log.info(`[ChatV2::pipeline] 🔍 MCP tool schemas check: count=${schemas?.length ?? 0}, is_some=${schemas != null}`);
       if (schemas != null && schemas.length > 0) {
         log.info(`[ChatV2::pipeline] Processing ${schemas.length} MCP tool schemas from frontend`);
@@ -413,14 +452,32 @@ export class ToolLoop {
         }
         log.debug(`[ChatV2::pipeline] MCP tools (before filter): ${JSON.stringify(schemas.map(tool => tool.name))}`);
       }
+      let loadedFromSavedSchemas = false;
+      if (toolsDisabled && hasFrozenToolFace) {
+        const existingTools = llmContext.get('custom_tools');
+        if (!Array.isArray(existingTools) || existingTools.length === 0) {
+          const savedSchemas = this.deps.toolFace.loadSchemas?.(ctx.sessionId) ?? [];
+          if (savedSchemas.length > 0) {
+            llmContext.set('custom_tools', savedSchemas);
+            loadedFromSavedSchemas = true;
+          }
+        }
+      }
       const customTools = llmContext.get('custom_tools');
-      if (Array.isArray(customTools)) {
+      if (Array.isArray(customTools) && customTools.length > 0) {
         const digest = freezeToolFaceForPromptCache(customTools, frozenToolSchemaOrder, frozenToolSchemas);
-        if (digest !== null && digest !== baselineSchemaDigest) {
+        const digestChanged = digest !== null && digest !== baselineSchemaDigest;
+        if (digestChanged) {
           log.info(`[ChatV2::pipeline] Tool schema digest changed (session_id=${ctx.sessionId}, generation=${prefixGeneration}, ${baselineSchemaDigest === null ? 'None' : `Some(${JSON.stringify(baselineSchemaDigest.slice(0, 12))})`} -> Some(${JSON.stringify(digest.slice(0, 12))})); single-variant path keeps generation unchanged — 变更随下一稳定窗口/多变体 converge 评估`);
           baselineSchemaDigest = digest;
         }
         this.deps.toolFace.storeOrder(ctx.sessionId, frozenToolSchemaOrder);
+        if (!loadedFromSavedSchemas) {
+          this.deps.toolFace.storeSchemas?.(ctx.sessionId, customTools, digest);
+        }
+      }
+      if (toolsDisabled) {
+        llmContext.set('allow_tool_calls', false);
       }
 
       const streamEvent = buildRunScopedStreamEvent(ctx.sessionId, ctx.assistantMessageId,
@@ -648,7 +705,11 @@ export class ToolLoop {
         log.debug(`[ChatV2::pipeline] Collected ${webItems.length} server-side web_search_call item(s) for replay (session=${ctx.sessionId})`);
         ctx.mergeResponseWebSearchItems(webItems);
       }
-      if (toolCalls.length > 0) {
+      if (toolCalls.length > 0 && toolsDisabled) {
+        log.warn(`[ChatV2::pipeline] Ignoring ${toolCalls.length} model-emitted tool call(s) because disableTools=true (session=${ctx.sessionId}, names=${JSON.stringify(toolCalls.map(call => call.name))})`);
+        adapter.discardPreparingBlocks();
+        adapter.finalizeAll();
+      } else if (toolCalls.length > 0) {
         log.info(`[ChatV2::pipeline] LLM returned ${toolCalls.length} tool calls, executing (parallel-safe calls run concurrently)...`);
         if (this.deps.toolRounds === null) {
           const missingServiceMsg = 'tool round execution requires the chatToolRuntime owner service, which is not installed';
@@ -683,6 +744,57 @@ export class ToolLoop {
       log.info(`[ChatV2::pipeline] LLM call completed without tool calls, recursion_depth=${recursionDepth}, total interleaved_blocks=${ctx.interleavedBlockIds.length}`);
       return;
     }
+  }
+}
+
+function isWorkspaceInjectionMessage(message: LegacyChatMessage): boolean {
+  const metadata = message.metadata;
+  return metadata !== null && typeof metadata === 'object' && !Array.isArray(metadata)
+    && (metadata as Record<string, unknown>).workspace_injection === true;
+}
+
+/**
+ * Inserts mid-loop / idle workspace injections at their chronological tail anchors
+ * (after `compiledCurrentUserMessage` or after the triggering tool round's last result)
+ * so earlier messages in `chatHistory`, current user content, and prior tool rounds
+ * stay byte-identical for KV-cache reuse.
+ */
+function insertTailWorkspaceInjections(
+  messages: LegacyChatMessage[],
+  afterCurrentUserIndex: number,
+  injections: readonly { afterToolCallId: string | null; message: LegacyChatMessage }[],
+): void {
+  let userTailCursor = Math.min(afterCurrentUserIndex, messages.length);
+  for (const entry of injections) {
+    const cloned = structuredClone(entry.message);
+    if (entry.afterToolCallId === null) {
+      messages.splice(userTailCursor, 0, cloned);
+      userTailCursor += 1;
+      continue;
+    }
+    let anchor = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]!.tool_result?.call_id === entry.afterToolCallId) {
+        anchor = index;
+        break;
+      }
+    }
+    if (anchor < 0) {
+      messages.push(cloned);
+      continue;
+    }
+    let insertAt = anchor + 1;
+    while (insertAt < messages.length) {
+      const current = messages[insertAt]!;
+      if (
+        !isTransientSkillMessage(current)
+        && !isRetrievalPageImageMessage(current)
+        && !isBrowserScreenshotImageMessage(current)
+        && !isWorkspaceInjectionMessage(current)
+      ) break;
+      insertAt += 1;
+    }
+    messages.splice(insertAt, 0, cloned);
   }
 }
 

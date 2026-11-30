@@ -916,6 +916,10 @@
     padding: 16px;
   }
 
+  .wb-fc-card-content[data-flipped='true'] {
+    padding-bottom: 4.5rem;
+  }
+
   .wb-fc-card [data-render-mode='plain'] > div > .text-sm {
     font-size: var(--font-size-lg, 1.125rem);
     font-weight: 400;

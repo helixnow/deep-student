@@ -8,6 +8,7 @@ import { effectiveApiProtocolForConfig } from './protocol.ts';
 import { prepareProviderRequest } from './prepared_request.ts';
 import { normalizeNonstreamResponseToOpenaiForConfig } from './mod_compat.ts';
 import { ragTranslationRequestBody } from './rag_extension.ts';
+import { applyReasoningConfig } from './question_authoring.ts';
 import { logError, logInfo } from './logging.ts';
 
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -24,6 +25,8 @@ export function createLlmRagService(llm: LLMManager, adapters: LlmAdapterService
         { role: 'system', content: buildSystemPrompt(request) },
         { role: 'user', content: buildUserPrompt(request, text) },
       ]);
+      applyReasoningConfig(body, config, null);
+      body.cache_retention = 'none';
       const protocol = effectiveApiProtocolForConfig(config);
       const adapter = adapters.createAdapter(protocol === 'anthropic_messages' ? 'anthropic'
         : protocol === 'google_generate_content' ? 'gemini'

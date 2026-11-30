@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ANTHROPIC_BASE_URL, BUILTIN_MODELS, GOOGLE_BASE_URL, OPENAI_BASE_URL, OpenCodeGoUsageError,
   SESSION_HEADER, baseUrlForProtocol, identityHeaders, isKeyExpiredBody, isOpencodeGoConfig,
-  parseUsage, sessionHeaderValue, userAgent,
+  parseUsage, protocolForGoModel, sessionHeaderValue, userAgent,
 } from '../src/opencode_go.ts';
 
 describe('opencode_go.rs', () => {
@@ -104,5 +104,25 @@ describe('opencode_go.rs', () => {
   it('recognizes_expired_key_body', () => {
     expect(isKeyExpiredBody({ error: { code: 'api_key_expired' } })).toBe(true);
     expect(isKeyExpiredBody({ error: { code: 'invalid' } })).toBe(false);
+  });
+
+  it('protocol_for_go_model_matches_all_official_plans_models_and_grok_builtin', () => {
+    const plans = JSON.parse(readFileSync('resources/registries/opencode-go-plans.json', 'utf8')) as {
+      models: { id: string; protocol: string }[];
+    };
+    for (const model of plans.models) {
+      expect(protocolForGoModel(model.id), model.id).toBe(model.protocol);
+    }
+    expect(protocolForGoModel('gpt-5.6-luna')).toBe('openai_responses');
+    expect(protocolForGoModel('gpt-6-luna')).toBe('openai_responses');
+    expect(protocolForGoModel('claude-haiku-5-5')).toBe('anthropic_messages');
+    expect(protocolForGoModel('grok-4.7')).toBe('openai_responses');
+    const grok = BUILTIN_MODELS.find((model) => model.model === 'grok-4.7');
+    expect(grok).toBeDefined();
+    expect(grok?.protocol).toBe('openai_responses');
+    expect(grok?.isReasoning).toBe(true);
+    for (const builtin of BUILTIN_MODELS) {
+      expect(builtin.isReasoning, builtin.model).toBe(true);
+    }
   });
 });

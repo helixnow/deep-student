@@ -13,7 +13,6 @@ import type {
   SettleSprintSessionRequest,
 } from './src/examHorizonScheduler.ts';
 import { registerFsrsCommands } from './src/commands.ts';
-import { initializeFsrs7 } from './src/fsrs7.ts';
 import { registerReviewPlanCommands } from './src/review-plan-commands.ts';
 import { ReviewPlanService, defaultReviewPlanConfig } from './src/review-plan.ts';
 import { registerEssayGradingCommands } from './src/essay-grading-commands.ts';
@@ -253,7 +252,6 @@ export function createReviewTrialPlugin(): typeof reviewPlugin {
 }
 
 function applyReview(ctx: Context, trialV7 = false): void {
-  if (trialV7) initializeFsrs7(ctx.storage.database('mistakes'));
   const mastery = new Mastery(ctx);
   new Review(ctx, trialV7);
   new ReviewPlan(ctx);

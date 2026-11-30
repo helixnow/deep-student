@@ -662,3 +662,116 @@ describe('chat_v2 / llm_usage pre-repair', () => {
     expect(recorded(conn, 20260824)).toBe(true);
   });
 });
+
+describe('__sync_conflicts legacy upgrade pre-repair', () => {
+  it('adds missing data_hash and deduplicates unresolved rows before VFS & mistakes unique index migration', () => {
+    for (const [id, sqlFile, version] of [
+      ['vfs', 'vfs/V20261129__sync_conflicts.sql', 20261129],
+      ['mistakes', 'mistakes/V20261130__sync_conflicts.sql', 20261130],
+    ] as const) {
+      const conn = tempDb(`legacy-conflicts-${id}.db`);
+      conn.exec(`
+        CREATE TABLE __sync_conflicts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          table_name TEXT NOT NULL,
+          record_id TEXT NOT NULL,
+          side TEXT NOT NULL,
+          data_json TEXT NOT NULL,
+          winning_device_id TEXT,
+          losing_device_id TEXT,
+          detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+          resolved_at TEXT,
+          resolution TEXT
+        );
+        INSERT INTO __sync_conflicts (table_name, record_id, side, data_json, resolved_at, resolution) VALUES
+          ('notes', 'n1', 'local', '{"v":1}', NULL, NULL),
+          ('notes', 'n1', 'local', '{"v":2}', NULL, NULL),
+          ('notes', 'n1', 'local', '{"v":0}', '2026-01-01T00:00:00Z', 'keep_local'),
+          ('notes', 'n1', 'cloud', '{"v":3}', NULL, NULL);
+      `);
+      const ctx = ctxFor(conn, id);
+      preRepairSchema(ctx);
+      expect(ctx.h.columnExists('__sync_conflicts', 'data_hash')).toBe(true);
+      // Applying the formal migration SQL must succeed without unique index collision.
+      conn.exec(readSql(sqlFile));
+      const spec = ctx.set.get(version)!;
+      MigrationVerifier.verify(conn, spec);
+
+      const unresolved = conn.all<{ id: number; side: string; data_json: string }>(
+        'SELECT id, side, data_json FROM __sync_conflicts WHERE resolved_at IS NULL ORDER BY id ASC',
+      );
+      expect(unresolved).toEqual([
+        { id: 2, side: 'local', data_json: '{"v":2}' },
+        { id: 4, side: 'cloud', data_json: '{"v":3}' },
+      ]);
+      expect(
+        conn.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NOT NULL'),
+      ).toBe(1);
+    }
+  });
+
+  it('rebuilds incompatible pre-side legacy __sync_conflicts with local_data/remote_data and deduplicates unresolved rows', () => {
+    for (const [id, sqlFile, version] of [
+      ['vfs', 'vfs/V20261129__sync_conflicts.sql', 20261129],
+      ['mistakes', 'mistakes/V20261130__sync_conflicts.sql', 20261130],
+    ] as const) {
+      const conn = tempDb(`legacy-preside-conflicts-${id}.db`);
+      conn.exec(`
+        CREATE TABLE __sync_conflicts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          table_name TEXT NOT NULL,
+          record_id TEXT NOT NULL,
+          local_data TEXT,
+          remote_data TEXT,
+          resolved_at TEXT
+        );
+        INSERT INTO __sync_conflicts (table_name, record_id, local_data, remote_data, resolved_at) VALUES
+          ('notes', 'n1', '{"title":"local-v1"}', '{"title":"cloud-v1"}', NULL),
+          ('notes', 'n1', '{"title":"local-v1"}', '{"title":"cloud-v1"}', NULL),
+          ('notes', 'n2', '{"title":"resolved"}', '{"title":"resolved-cloud"}', '2026-01-01T00:00:00Z');
+      `);
+      const ctx = ctxFor(conn, id);
+      preRepairSchema(ctx);
+      conn.exec(readSql(sqlFile));
+      const spec = ctx.set.get(version)!;
+      MigrationVerifier.verify(conn, spec);
+
+      const columns = conn.all<{ name: string }>("PRAGMA table_info('__sync_conflicts')").map((r) => r.name);
+      expect(columns).toEqual(
+        expect.arrayContaining([
+          'id', 'table_name', 'record_id', 'side', 'data_json', 'data_hash',
+          'winning_device_id', 'losing_device_id', 'detected_at', 'resolved_at', 'resolution',
+        ]),
+      );
+
+      const rows = conn.all<{ table_name: string; record_id: string; side: string; data_json: string; data_hash: string; detected_at: string }>(
+        'SELECT table_name, record_id, side, data_json, data_hash, detected_at FROM __sync_conflicts ORDER BY side ASC',
+      );
+      expect(rows).toHaveLength(2);
+      expect(rows.map((r) => ({ table_name: r.table_name, record_id: r.record_id, side: r.side, data_json: r.data_json }))).toEqual([
+        { table_name: 'notes', record_id: 'n1', side: 'cloud', data_json: '{"title":"cloud-v1"}' },
+        { table_name: 'notes', record_id: 'n1', side: 'local', data_json: '{"title":"local-v1"}' },
+      ]);
+      for (const row of rows) {
+        expect(row.data_hash.length).toBeGreaterThan(0);
+        expect(row.detected_at.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('rebuilds minimal empty legacy __sync_conflicts without side or data_hash cleanly', () => {
+    for (const [id, sqlFile, version] of [
+      ['vfs', 'vfs/V20261129__sync_conflicts.sql', 20261129],
+      ['mistakes', 'mistakes/V20261130__sync_conflicts.sql', 20261130],
+    ] as const) {
+      const conn = tempDb(`legacy-empty-conflicts-${id}.db`);
+      conn.exec('CREATE TABLE __sync_conflicts (id INTEGER PRIMARY KEY, table_name TEXT, record_id TEXT);');
+      const ctx = ctxFor(conn, id);
+      preRepairSchema(ctx);
+      conn.exec(readSql(sqlFile));
+      const spec = ctx.set.get(version)!;
+      MigrationVerifier.verify(conn, spec);
+      expect(conn.pluck<number>('SELECT COUNT(*) FROM __sync_conflicts')).toBe(0);
+    }
+  });
+});

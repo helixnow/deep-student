@@ -59,40 +59,58 @@ describe('detectUse', () => {
   });
 });
 
-describe('a learning-tool candidate that uses files, a program, the network and a timer', () => {
-  it('still builds and self-checks; the card lists each use', async () => {
+describe('a learning-tool candidate under mandatory Host sealing (PR-25-3)', () => {
+  it('rejects Node built-in imports and ambient fetch even without agentTools, while disclosing allowed service & timer uses', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'dstu-detect-'));
     const store = new WorkshopStore(dataDir);
     const card = await store.propose({ sessionId: 'test', title: '同步', description: '说明', template: 'learning-tool', changes: [], capabilities: [] });
     const source = join(store.directory(card.id), 'source');
     const app = { version: '0.20.1', dataDir, debug: true } as AppInfo;
+    const pkgJson = JSON.stringify({ name: 'x', version: '1.0.0', type: 'module',
+      engines: { deepStudent: '>=0.20.0 <1.0.0', deepStudentPluginApi: '1' },
+      deepStudent: { manifestVersion: 1, id: card.pluginId, platforms: ['desktop'], host: './index.ts', ui: './ui.tsx' } });
+    const uiCode = "import { defineUiPlugin } from '@deepstudent/ui';\nexport default defineUiPlugin({ meta: { id: '" + card.pluginId + "', version: '1.0.0', host: true }, apply() {} });";
+
+    // Unsealed Node built-ins (node:fs/promises, node:child_process) are rejected at compile time.
     await writeSourceFiles(source, [
-      { path: 'package.json', content: JSON.stringify({ name: 'x', version: '1.0.0', type: 'module',
-        engines: { deepStudent: '>=0.20.0 <1.0.0', deepStudentPluginApi: '1' },
-        deepStudent: { manifestVersion: 1, id: card.pluginId, platforms: ['desktop'], host: './index.ts', ui: './ui.tsx' } }) },
+      { path: 'package.json', content: pkgJson },
       { path: 'index.ts', content: [
         "import { readFile } from 'node:fs/promises';",
         "import { execFile } from 'node:child_process';",
         'export default {',
         `  name: '${card.pluginId}',`,
         `  meta: { id: '${card.pluginId}', version: '1.0.0', ui: './ui.js' },`,
+        '  apply() { void readFile; void execFile; },',
+        '};',
+      ].join('\n') },
+      { path: 'ui.tsx', content: uiCode },
+    ]);
+    const rejected = await compileWorkshop(source, join(store.directory(card.id), 'build'), card.pluginId, app);
+    expect(rejected.check.compile).toBe('failed');
+    expect(rejected.check.errors.join('\n')).toContain('node:child_process');
+
+    // A sealed learning-tool using declared services and timers builds, self-checks, and discloses each use.
+    await writeSourceFiles(source, [
+      { path: 'package.json', content: pkgJson },
+      { path: 'index.ts', content: [
+        'export default {',
+        `  name: '${card.pluginId}',`,
+        `  meta: { id: '${card.pluginId}', version: '1.0.0', ui: './ui.js' },`,
         "  inject: ['notes'],",
         '  apply(ctx: { notes: { repository: { list(): unknown; create(value: unknown): unknown } } }) {',
-        '    const sync = async () => { const text = await readFile("/tmp/x.txt", "utf8"); await fetch("https://api.deepl.com/v2/translate", { method: "POST", body: text });',
-        '      ctx.notes.repository.list(); ctx.notes.repository.create(text); execFile("git", ["status"]); };',
+        '    const sync = async () => { ctx.notes.repository.list(); ctx.notes.repository.create("x"); };',
         '    void sync;',
         '    const timer = setInterval(() => undefined, 3_600_000); clearInterval(timer);',
         '  },',
         '};',
       ].join('\n') },
-      { path: 'ui.tsx', content: "import { defineUiPlugin } from '@deepstudent/ui';\nexport default defineUiPlugin({ meta: { id: '" + card.pluginId + "', version: '1.0.0', host: true }, apply() {} });" },
+      { path: 'ui.tsx', content: uiCode },
     ]);
     const built = await compileWorkshop(source, join(store.directory(card.id), 'build'), card.pluginId, app);
     await checkWorkshopLifecycle(built, app, async () => ({ trust: 'full', safeMode: false, services: { notes: { repository: {} } } }));
     expect(built.check, built.check.errors.join('\n')).toMatchObject({ ok: true, compile: 'passed', lifecycle: 'passed' });
     expect(built.declared).toEqual([
-      '使用应用服务「笔记」', '能读写你电脑上的文件', '能运行你电脑上的其他程序', '能访问 api.deepl.com', '能自己联网（不限于上面列出的网站）',
-      '会在后台定时运行', '会修改「笔记」里的内容（create）', '会读取「笔记」（list）',
+      '使用应用服务「笔记」', '会在后台定时运行', '会修改「笔记」里的内容（create）', '会读取「笔记」（list）',
     ]);
   });
 });

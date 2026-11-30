@@ -211,8 +211,16 @@ export function useMindMapClipboard(): void {
   useEffect(() => {
     if (!isActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       // IME 组字期间短路，避免组字确认键误触发剪贴板操作
       if (e.isComposing) return;
+      // 全局应用面板或模态弹窗开启时，不拦截剪贴板快捷键
+      if (
+        typeof globalThis.document !== 'undefined' &&
+        globalThis.document.querySelector('[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
       // 画布编辑态 textarea 内仍让系统默认复制/粘贴
       if (editingNodeId) return;
 

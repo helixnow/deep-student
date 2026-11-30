@@ -224,13 +224,56 @@ function dataDirPathEntries(dataDir: string): string[] {
   return entries;
 }
 
-export function validateWorkspaceAccess(canonical: string, access: RuntimeRootAccessValue, dataDir?: string): void {
-  if (access !== 'read_write') return;
-  if (assessAuthorizedRootRiskCanonical(canonical) === 'critical') {
-    throw new Error('Critical filesystem locations cannot be configured as a read-write agent workspace');
+export function isCriticalRuntimeRootPath(canonical: string): boolean {
+  if (assessAuthorizedRootRiskCanonical(canonical) === 'critical') return true;
+  const normalized = stripWindowsVerbatimPrefix(canonical).replaceAll('\\', '/');
+  const drive = /^[a-zA-Z]:/.test(normalized);
+  const rooted = drive || normalized.startsWith('/');
+  if (!rooted) return false;
+  const segments = (drive ? normalized.slice(2) : normalized)
+    .split('/')
+    .filter(s => s && s !== '.')
+    .map(s => s.toLowerCase());
+  if (segments.length === 0) return true;
+  if (drive) {
+    const first = segments[0]!;
+    return first === 'windows'
+      || first === 'program files'
+      || first === 'program files (x86)'
+      || first === 'programdata'
+      || first === 'system volume information'
+      || first === '$recycle.bin';
+  }
+  const first = segments[0]!;
+  if (first === 'etc'
+    || first === 'system'
+    || first === 'bin'
+    || first === 'sbin'
+    || first === 'usr'
+    || first === 'boot'
+    || first === 'proc'
+    || first === 'sys'
+    || first === 'dev'
+    || first === 'lib'
+    || first === 'lib64'
+    || first === 'root') {
+    return true;
+  }
+  if (first === 'private' && (segments[1] === 'etc' || (segments[1] === 'var' && (segments[2] === 'db' || segments[2] === 'root')))) {
+    return true;
+  }
+  if (first === 'var' && (segments[1] === 'db' || segments[1] === 'root')) {
+    return true;
+  }
+  return false;
+}
+
+export function validateWorkspaceAccess(canonical: string, _access: RuntimeRootAccessValue, dataDir?: string): void {
+  if (isCriticalRuntimeRootPath(canonical)) {
+    throw new Error('Critical filesystem locations cannot be configured as an agent workspace');
   }
   if (dataDir !== undefined && workspaceOverlapsDataDir(canonical, dataDir)) {
-    throw new Error('A read-write agent workspace cannot contain or be inside the application data directory');
+    throw new Error('An agent workspace cannot contain or be inside the application data directory');
   }
 }
 
@@ -242,16 +285,16 @@ export function workspaceRoot(
 ): RuntimeRoot {
   const record = loadWorkspaceRecord(settings);
   if (record) {
-    try { validateWorkspaceAccess(record.path, record.access); } catch {
-      logger?.error(`[RuntimeRoots] Downgrading persisted critical workspace '${record.path}' to read-only`);
+    let blocked = false;
+    try { validateWorkspaceAccess(record.path, record.access, dataDir); } catch {
+      logger?.error(`[RuntimeRoots] Blocking persisted workspace '${record.path}' because it is a critical location or overlaps the application data directory`);
       record.access = 'read_only';
-    }
-    if (record.access === 'read_write' && dataDir !== undefined && workspaceOverlapsDataDir(record.path, dataDir)) {
-      logger?.error(`[RuntimeRoots] Downgrading persisted workspace '${record.path}' that overlaps the application data directory to read-only`);
-      record.access = 'read_only';
+      blocked = true;
     }
     let valid = false;
-    try { validatePersistedRootBinding(record.path, record.identity, 'workspace runtime root', windowsFiles); valid = true; } catch { valid = false; }
+    if (!blocked) {
+      try { validatePersistedRootBinding(record.path, record.identity, 'workspace runtime root', windowsFiles); valid = true; } catch { valid = false; }
+    }
     return workspaceRuntimeRoot(record, valid);
   }
   let cwd: string;
@@ -356,10 +399,16 @@ export function authorizedRuntimeRoot(record: AuthorizedRootRecord, configured: 
   };
 }
 
-export function validateAuthorizedRecord(record: AuthorizedRootRecord, windowsFiles?: NativeWindowsFiles): void {
+export function validateAuthorizedRecord(record: AuthorizedRootRecord, windowsFiles?: NativeWindowsFiles, dataDir?: string): void {
   const canonical = validatePersistedRootBinding(record.path, record.identity, 'authorized runtime root', windowsFiles);
   if (authorizedRootId(canonical) !== record.id) {
     throw new Error('Authorized runtime root identity does not match its stored id');
+  }
+  if (isCriticalRuntimeRootPath(canonical)) {
+    throw new Error('Critical filesystem locations cannot be authorized as a runtime root');
+  }
+  if (dataDir !== undefined && workspaceOverlapsDataDir(canonical, dataDir)) {
+    throw new Error('An authorized runtime root cannot contain or be inside the application data directory');
   }
 }
 
@@ -368,8 +417,15 @@ export function authorizeRuntimeRootPath(
   rawPath: string,
   label: string | null | undefined,
   windowsFiles?: NativeWindowsFiles,
+  dataDir?: string,
 ): AuthorizeRuntimeRootOutcome {
   const canonical = canonicalizeExistingDir(rawPath, 'authorized runtime root');
+  if (isCriticalRuntimeRootPath(canonical)) {
+    throw new Error('Critical filesystem locations cannot be authorized as a runtime root');
+  }
+  if (dataDir !== undefined && workspaceOverlapsDataDir(canonical, dataDir)) {
+    throw new Error('An authorized runtime root cannot contain or be inside the application data directory');
+  }
   const identity = runtimeRootIdentity(canonical, windowsFiles);
   const id = authorizedRootId(canonical);
   const trimmedLabel = label == null ? undefined : rustTrim(label);
@@ -390,35 +446,37 @@ export function authorizeRuntimeRootPath(
   return { rootId: id, path: canonical, label: derivedLabel, newlyGranted: true };
 }
 
-export function authorizedRoots(settings: SettingsLike, windowsFiles?: NativeWindowsFiles): RuntimeRoot[] {
+export function authorizedRoots(settings: SettingsLike, windowsFiles?: NativeWindowsFiles, dataDir?: string): RuntimeRoot[] {
   return loadAuthorizedRecords(settings).map(record => {
     let configured = true;
-    try { validateAuthorizedRecord(record, windowsFiles); } catch { configured = false; }
+    try { validateAuthorizedRecord(record, windowsFiles, dataDir); } catch { configured = false; }
     return authorizedRuntimeRoot(record, configured);
   });
 }
 
-export function authorizedRootById(settings: SettingsLike, rootId: string, windowsFiles?: NativeWindowsFiles): RuntimeRoot | null {
+export function authorizedRootById(settings: SettingsLike, rootId: string, windowsFiles?: NativeWindowsFiles, dataDir?: string): RuntimeRoot | null {
   const record = loadAuthorizedRecords(settings).find(item => item.id === rootId);
   if (!record) return null;
-  try { validateAuthorizedRecord(record, windowsFiles); } catch (error) {
+  try { validateAuthorizedRecord(record, windowsFiles, dataDir); } catch (error) {
     throw new Error(`Authorized runtime root '${rootId}' is no longer valid: ${(error as Error).message}`);
   }
   return authorizedRuntimeRoot(record, true);
 }
 
-export function revalidateRuntimeRoot(settings: SettingsLike, root: RuntimeRoot, windowsFiles?: NativeWindowsFiles): string {
+export function revalidateRuntimeRoot(settings: SettingsLike, root: RuntimeRoot, windowsFiles?: NativeWindowsFiles, dataDir?: string): string {
   if (root.kind === 'workspace') {
     const record = loadWorkspaceRecord(settings);
     if (!record) throw new Error('Workspace root is no longer configured');
     if (record.path !== root.path) throw new Error('Workspace root changed while resolving the request');
-    return validatePersistedRootBinding(record.path, record.identity, 'workspace runtime root', windowsFiles);
+    const canonical = validatePersistedRootBinding(record.path, record.identity, 'workspace runtime root', windowsFiles);
+    validateWorkspaceAccess(canonical, record.access, dataDir);
+    return canonical;
   }
   if (root.kind === 'authorized') {
     const record = loadAuthorizedRecords(settings).find(item => item.id === root.id);
     if (!record) throw new Error('Authorized runtime root was revoked');
     if (record.path !== root.path) throw new Error('Authorized runtime root changed while resolving the request');
-    validateAuthorizedRecord(record, windowsFiles);
+    validateAuthorizedRecord(record, windowsFiles, dataDir);
     return record.path;
   }
   try { return fs.realpathSync.native(root.path); } catch (error) {
@@ -444,7 +502,7 @@ export function runtimeRootById(
   if (id === 'artifact' || id === 'artifacts') return artifactRoot(deps.dataDir, sessionId, createSessionRoots);
   if (id === 'temp') return tempRoot(deps.dataDir, sessionId, createSessionRoots);
   if (id.startsWith('authorized_')) {
-    const root = authorizedRootById(deps.settings, id, deps.windowsFiles);
+    const root = authorizedRootById(deps.settings, id, deps.windowsFiles, deps.dataDir);
     if (!root) throw new Error(`Unsupported runtime root '${id}'. It is not in the authorized roots list.`);
     return root;
   }
@@ -460,7 +518,7 @@ export function runtimeRootById(
 export function runtimeRootsForSession(deps: RuntimeRootDeps, sessionId: string, createArtifactRoot: boolean): RuntimeRoot[] {
   return [
     workspaceRoot(deps.settings, deps.logger, deps.windowsFiles, deps.dataDir),
-    ...authorizedRoots(deps.settings, deps.windowsFiles),
+    ...authorizedRoots(deps.settings, deps.windowsFiles, deps.dataDir),
     artifactRoot(deps.dataDir, sessionId, createArtifactRoot),
     tempRoot(deps.dataDir, sessionId, createArtifactRoot),
   ];
@@ -647,7 +705,7 @@ export function resolveRuntimeTarget(
   const relative = normalizeRuntimeRelativePath(relativePath);
   const root = runtimeRootById(deps, sessionId, null, rootId, createSessionRoots);
   if (!fs.existsSync(root.path)) throw new Error('runtime root does not exist');
-  const rootCanon = revalidateRuntimeRoot(deps.settings, root, deps.windowsFiles);
+  const rootCanon = revalidateRuntimeRoot(deps.settings, root, deps.windowsFiles, deps.dataDir);
   const target = path.join(rootCanon, relative);
   let targetCanon: string;
   try { targetCanon = fs.realpathSync.native(target); } catch (error) {

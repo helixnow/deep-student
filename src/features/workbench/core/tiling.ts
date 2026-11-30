@@ -15,6 +15,7 @@
 import type {
   DisplayMode,
   Frame,
+  Size,
   SnapZone,
   TilingContext,
   WorkbenchWindow,
@@ -213,10 +214,24 @@ export function zoneToDisplayMode(zone: SnapZone): DisplayMode | null {
   }
 }
 
-export function computeTiledFrame(mode: DisplayMode, ctx: TilingContext): Frame | null {
+export type TilingFrameContext = TilingContext & {
+  /** 可选窗口最小尺寸保护：左右平铺时受单侧上限约束（不超过对侧预留后的可用宽度），避免双窗重叠 */
+  minSize?: Size;
+  /** 可选对侧窗口最小尺寸：传入时按统一切分点分配双侧宽度，严格维持 left.x + left.w + m === right.x */
+  peerMinSize?: Size;
+  /** 可选底部 Dock 安全预留高度（px，默认 0） */
+  bottomClearance?: number;
+};
+
+export function computeTiledFrame(mode: DisplayMode, ctx: TilingFrameContext): Frame | null {
   const { desktopSize } = ctx;
   const W = desktopSize.w;
-  const H = desktopSize.h;
+  const rawBottomClearance = ctx.bottomClearance ?? 0;
+  const bottomClearance =
+    Number.isFinite(rawBottomClearance) && rawBottomClearance > 0
+      ? Math.round(rawBottomClearance)
+      : 0;
+  const H = Math.max(0, desktopSize.h - bottomClearance);
   const m = Math.max(0, ctx.margin);
   const ratio = clampTilingRatio(ctx.ratio ?? 0.5);
 
@@ -229,10 +244,41 @@ export function computeTiledFrame(mode: DisplayMode, ctx: TilingContext): Frame 
   const fullH = Math.max(0, H - m * 2);
   const fullW = Math.max(0, W - m * 2);
 
-  // 左右平铺对：ratio 分配
-  const leftW = Math.round(availW * ratio);
-  const rightW = availW - leftW;
-  const rightX = m * 2 + leftW;
+  // 左右平铺对：按 ratio 分配，同时对单侧 minSize.w 施加上限约束（availW - MIN_OTHER_W，
+  // 其中 MIN_OTHER_W 至少为半宽），防止单侧撑宽越过中缝造成左右两窗重叠；
+  // 显式传入 peerMinSize 时以统一切分点同步约束双侧，严格满足 left.x + left.w + m === right.x。
+  const baseLeftW = Math.round(availW * ratio);
+  const baseRightW = availW - baseLeftW;
+  const minOtherW = Math.ceil(availW / 2);
+  const maxSingleSideMinW = Math.max(0, availW - minOtherW);
+  const rawMinW = ctx.minSize?.w ?? 0;
+  const safeMinW =
+    Number.isFinite(rawMinW) && rawMinW > 0
+      ? Math.min(Math.round(rawMinW), maxSingleSideMinW)
+      : 0;
+  const rawPeerMinW = ctx.peerMinSize?.w ?? 0;
+  const safePeerMinW =
+    Number.isFinite(rawPeerMinW) && rawPeerMinW > 0
+      ? Math.min(Math.round(rawPeerMinW), maxSingleSideMinW)
+      : 0;
+
+  let leftW: number;
+  let rightW: number;
+  let rightX: number;
+  if (safePeerMinW > 0 && (mode === 'tiled-left' || mode === 'tiled-right')) {
+    const leftFloor = mode === 'tiled-left' ? safeMinW : safePeerMinW;
+    const rightFloor = mode === 'tiled-right' ? safeMinW : safePeerMinW;
+    const splitLeftW = Math.min(availW - rightFloor, Math.max(leftFloor, baseLeftW));
+    leftW = splitLeftW;
+    rightW = availW - splitLeftW;
+    rightX = m * 2 + splitLeftW;
+  } else {
+    leftW = Math.max(baseLeftW, safeMinW);
+    rightW = Math.max(baseRightW, safeMinW);
+    rightX = safeMinW > 0 && rightW > baseRightW
+      ? Math.max(m, W - m - rightW)
+      : m * 2 + baseLeftW;
+  }
 
   // 四分屏：固定 0.5 二分（ratio 仅作用于 tiled-left/right 对）
   const colW = Math.round(availW * 0.5);

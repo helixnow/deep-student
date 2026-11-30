@@ -19,7 +19,7 @@ import {
 } from '@/utils/chatApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { requestFlashcardsDueRefresh } from '../events';
-import { hasValidCloze } from '../cloze';
+import { extractClozeIndices, focusClozeForIndex, hasValidCloze } from '../cloze';
 import type { ReviewEditTemplate } from '../reviewCardEditFields';
 
 export const FLASHCARDS_LIBRARY_PAGE_SIZE = 20;
@@ -481,53 +481,95 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       set({ creating: true, actionError: null });
       try {
         const { ankiApiAdapter } = await import('@/services/ankiApiAdapter');
-        const cardPayload = isCloze
-          ? {
-              front: trimmedFront,
-              back: trimmedBack,
-              text: trimmedFront,
-              extra_fields: {
-                Text: trimmedFront,
-                ...(trimmedBack ? { Extra: trimmedBack } : {}),
-                ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
+        const clozeIndices = isCloze ? extractClozeIndices(trimmedFront) : [];
+        const createNoteKey = () =>
+          typeof globalThis.crypto?.randomUUID === 'function'
+            ? `cloze_${globalThis.crypto.randomUUID()}`
+            : `cloze_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+        const cardsPayload = isCloze
+          ? clozeIndices.length >= 2
+            ? (() => {
+                const noteKey = createNoteKey();
+                return clozeIndices.map((clozeIndex) => {
+                  const focused = focusClozeForIndex(trimmedFront, clozeIndex);
+                  return {
+                    front: focused,
+                    back: trimmedBack,
+                    text: focused,
+                    extra_fields: {
+                      Text: trimmedFront,
+                      ...(trimmedBack ? { Extra: trimmedBack } : {}),
+                      AnkiCardOrd: String(clozeIndex - 1),
+                      _note_key: noteKey,
+                      _source_origin: 'manual',
+                      ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
+                    },
+                    tags,
+                    images: [] as string[],
+                    ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
+                  };
+                });
+              })()
+            : [
+                {
+                  front: trimmedFront,
+                  back: trimmedBack,
+                  text: trimmedFront,
+                  extra_fields: {
+                    Text: trimmedFront,
+                    ...(trimmedBack ? { Extra: trimmedBack } : {}),
+                    _source_origin: 'manual',
+                    ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
+                  },
+                  tags,
+                  images: [] as string[],
+                  ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
+                },
+              ]
+          : [
+              {
+                front: trimmedFront,
+                back: trimmedBack,
+                tags,
+                images: [] as string[],
+                extra_fields: {
+                  _source_origin: 'manual',
+                  ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
+                },
+                ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
               },
-              tags,
-              images: [] as string[],
-              ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
-            }
-          : {
-              front: trimmedFront,
-              back: trimmedBack,
-              tags,
-              images: [] as string[],
-              ...(trimmedDeck ? { extra_fields: { _deck: trimmedDeck } } : {}),
-              ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
-            };
+            ];
+
         const response = await ankiApiAdapter.saveAnkiCards({
-          cards: [cardPayload],
-          ...((trimmedDeck || trimmedTemplateId)
+          cards: cardsPayload,
+          ...((trimmedDeck || trimmedTemplateId || isCloze)
             ? {
                 options: {
                   deck_name: trimmedDeck || 'Default',
                   note_type: isCloze ? 'Cloze' : 'Basic',
                   enable_images: false,
-                  max_cards_per_source: 1,
-                  max_cards_per_mistake: 1,
+                  max_cards_per_source: cardsPayload.length,
+                  max_cards_per_mistake: cardsPayload.length,
                   ...(trimmedTemplateId ? { template_id: trimmedTemplateId } : {}),
                 },
               }
             : {}),
         });
-        const savedId = response.savedIds?.[0]
-          ?? response.cardIdMappings?.[0]?.persistedId
-          ?? null;
-        if (!savedId) {
+        const savedIds = (
+          response.savedIds?.length
+            ? response.savedIds
+            : response.cardIdMappings?.map((mapping) => mapping.persistedId) ?? []
+        ).filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+        if (savedIds.length === 0) {
           const failure = response.failed?.[0]?.error;
           throw new Error(failure || i18n.t('flashcards:library.create.failed'));
         }
         if (enqueue) {
           // 入队失败不吞：卡已落库，但用户需要知道它还没进复习队列
-          await enqueueAnkiLibraryCard(savedId);
+          for (const savedId of savedIds) {
+            await enqueueAnkiLibraryCard(savedId);
+          }
         }
         requestFlashcardsDueRefresh();
         await get().refresh();
@@ -725,6 +767,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                   extra_fields: {
                     Text: card.front,
                     ...(card.back ? { Extra: card.back } : {}),
+                    _source_origin: 'csv_import',
                   },
                   tags: card.tags,
                   images: [] as string[],
@@ -732,6 +775,9 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
               : {
                   front: card.front,
                   back: card.back,
+                  extra_fields: {
+                    _source_origin: 'csv_import',
+                  },
                   tags: card.tags,
                   images: [] as string[],
                 },

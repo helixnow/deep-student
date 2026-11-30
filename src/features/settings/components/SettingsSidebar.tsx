@@ -41,7 +41,7 @@ export interface SettingsSidebarProps {
   /** 一级分类；省略时保留旧的平铺导航，便于嵌入方和旧测试渐进迁移。 */
   sidebarCategories?: SettingsSidebarCategory[];
   activeTab: string;
-  setActiveTab: (tab: string) => void;
+  setActiveTab: (tab: string) => void | boolean;
   setSidebarOpen: (v: boolean) => void;
   onBack?: () => void;
 }
@@ -106,10 +106,11 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   }, [sidebarNavItems, sidebarCategories]);
 
   const activateSearchResult = (item: SettingsSearchIndexItem) => {
+    const allowed = setActiveTab(item.tab);
+    if (allowed === false) return;
     if (item.tab === 'data-governance' && item.subTab) {
       useSettingsShellStore.getState().requestDataGovernanceTab(item.subTab);
     }
-    setActiveTab(item.tab);
     // tab 内容 lazy 加载：交给 reveal 轮询定位 + 高亮命中行
     revealSettingsSection(item.label);
     setSidebarSearchQuery('');
@@ -312,8 +313,8 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
                       aria-label={item.label}
                       aria-current={isActive ? 'page' : undefined}
                       onClick={isActive ? undefined : () => {
-                        setActiveTab(targetTab);
-                        if (isSmallScreen) setSidebarOpen(false);
+                        const allowed = setActiveTab(targetTab);
+                        if (allowed !== false && isSmallScreen) setSidebarOpen(false);
                       }}
                       className={isActive ? 'cursor-default' : undefined}
                       title={undefined}
@@ -336,8 +337,8 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
         <SettingsAboutFooter
           active={activeTab === 'about'}
           onOpen={() => {
-            setActiveTab('about');
-            if (isSmallScreen) setSidebarOpen(false);
+            const allowed = setActiveTab('about');
+            if (allowed !== false && isSmallScreen) setSidebarOpen(false);
           }}
         />
       )}

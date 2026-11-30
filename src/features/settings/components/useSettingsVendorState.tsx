@@ -8,9 +8,11 @@ import {
   convertProfileToApiConfig,
   convertApiConfigToProfile,
   defaultApiProtocolForProvider,
+  normalizeApiProtocolForProviderType,
   normalizeBaseUrl,
   providerTypeFromConfig,
 } from './modelConverters';
+import { resolveOfficialNativeProtocol } from '@/utils/providerProtocolRegistry';
 import { inferCapabilities, getModelDefaultParameters, applyProviderSpecificAdjustments } from '@/utils/modelCapabilities';
 import { inferApiCapabilities } from '@/utils/apiCapabilityEngine';
 import type { VendorModelAddPayload } from './vendorModelService';
@@ -349,11 +351,30 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         return;
       }
 
-      const saved = await upsertVendor({
+      const mergedVendor: VendorConfig = {
         ...selectedVendor!,
         ...vendorFormData,
         id: selectedVendor!.id,
-      } as VendorConfig);
+      } as VendorConfig;
+      const normalizedProtocol = normalizeApiProtocolForProviderType(
+        mergedVendor.apiProtocol,
+        mergedVendor.providerType,
+        {
+          baseUrl: mergedVendor.baseUrl,
+          supportsOpenAIResponses: mergedVendor.supportsOpenAIResponses,
+        },
+      );
+      const saved = await upsertVendor({
+        ...mergedVendor,
+        apiProtocol: normalizedProtocol,
+        supportsOpenAIResponses:
+          normalizedProtocol === 'openai_responses'
+            ? true
+            : mergedVendor.supportsOpenAIResponses,
+        ...(mergedVendor.enablePromptCacheKey !== undefined
+          ? { enablePromptCacheKey: mergedVendor.enablePromptCacheKey }
+          : {}),
+      });
       setIsEditingVendor(false);
       setVendorFormData({});
       setSelectedVendorId(saved.id);
@@ -437,7 +458,21 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       if (!vendor) {
         throw new Error(t('settings:mcp.vendor_not_found'));
       }
-      const updated = { ...vendor, baseUrl };
+      const officialNativeProtocol = resolveOfficialNativeProtocol(baseUrl);
+      const updated: VendorConfig = {
+        ...vendor,
+        baseUrl,
+        ...(officialNativeProtocol
+          ? { apiProtocol: officialNativeProtocol }
+          : vendor.apiProtocol
+            ? {
+                apiProtocol: normalizeApiProtocolForProviderType(vendor.apiProtocol, vendor.providerType, {
+                  baseUrl,
+                  supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+                }),
+              }
+            : {}),
+      };
       await upsertVendor(updated);
       return true;
     } catch (error) {
@@ -562,6 +597,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
           vendorName: vendor.name,
           providerType: vendor.providerType,
           supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+          enablePromptCacheKey: vendor.enablePromptCacheKey,
           apiKey: vendor.apiKey ?? '',
           baseUrl: vendor.baseUrl,
           model: '',
@@ -720,6 +756,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
       vendorName: vendor.name,
       providerType: vendor.providerType,
       supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+      enablePromptCacheKey: vendor.enablePromptCacheKey,
       apiKey: vendor.apiKey ?? '',
       baseUrl: vendor.baseUrl,
       model: '',

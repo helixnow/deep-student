@@ -232,12 +232,17 @@ export class GenericCliAdapter implements ExternalCodingAdapter {
         ? this.template.resumeArgsTemplate!
         : this.template.argsTemplate;
 
+      const effectivePrompt = input.readOnly
+        ? `[READ-ONLY MODE: Inspect and analyze only. Do NOT modify, create, or delete files, and do NOT execute mutating commands.]\n\n${input.prompt}`
+        : input.prompt;
+
       const { args: renderedArgs, usedPromptToken } = renderTemplateTokens(rawTokens, {
-        prompt: input.prompt,
+        prompt: effectivePrompt,
         sessionId: input.resumeSessionId ?? '',
         cwd: input.cwd,
         threadId: input.threadId,
         model: input.model ?? '',
+        readOnly: input.readOnly ? 'true' : 'false',
       });
 
       const prefixFlags: string[] = [...this.extraArgs];
@@ -256,6 +261,7 @@ export class GenericCliAdapter implements ExternalCodingAdapter {
         baseEnv: process.env,
         extraEnv: {
           ...this.template.env,
+          ...(input.readOnly ? { DSTU_MESH_READ_ONLY: '1' } : {}),
           ...input.env,
         },
         mcp: input.mcp,
@@ -280,7 +286,7 @@ export class GenericCliAdapter implements ExternalCodingAdapter {
       });
 
       if (deliverViaStdin) {
-        await tree.writeStdin(`${input.prompt}\n`);
+        await tree.writeStdin(`${effectivePrompt}\n`);
       }
       tree.endStdin();
 

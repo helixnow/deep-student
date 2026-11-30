@@ -25,7 +25,7 @@ import type {
   AnkiPreferenceMemory,
   AnkiSettingsStore,
 } from '../api.ts';
-import { exportMultiTemplateApkgReport } from './apkg-exporter.ts';
+import { exportMultiTemplateApkgReport, FSRS_EXPORT_METADATA_KEY } from './apkg-exporter.ts';
 import { ApkgImporterService } from './apkg-importer.ts';
 import { sanitizeFilenameWithExtension } from './files.ts';
 import type { ApkgImportResult } from './apkg-types.ts';
@@ -40,6 +40,7 @@ import {
   getCardsForDocumentForSession as getCardRowsForDocumentForSession,
   listCardsForDocument,
   listTasksForDocument,
+  loadExportProgress,
   setDocumentSessionSource as setDocumentSessionSourceRow,
 } from '../repository/anki-cards.ts';
 import { insertDocumentTask as insertDocumentTaskRow } from '../repository/document-processing.ts';
@@ -289,16 +290,41 @@ export function createAnkiApkgImporter(options: AnkiHostAdaptersOptions): AnkiAp
   };
 }
 
-/** L16 `export_multi_template_apkg_report` bound to the host temp dir and storage handles. */
+/** L16 `export_multi_template_apkg_report` bound to the host temp dir, media root, FSRS progress, and storage handles. */
 export function createAnkiApkgExporter(options: AnkiHostAdaptersOptions): AnkiApkgExporter {
   return {
-    exportMultiTemplateReport: (cards, deckName, outputPath, templateMap) => exportMultiTemplateApkgReport({
-      logger: options.logger,
-      openDatabase: (filePath) => options.openDatabase(filePath),
-      closeDatabase: (handle) => options.closeDatabase(handle),
-      tempDir: options.tempDir,
-      now: () => (options.now?.() ?? new Date()).getTime(),
-    }, cards, deckName, outputPath, templateMap),
+    exportMultiTemplateReport: (cards, deckName, outputPath, templateMap) => {
+      const exportCards = cards.map((card) => ({
+        ...card,
+        extra_fields: { ...card.extra_fields },
+      }));
+      const idsNeedingFsrs = exportCards
+        .filter((card) => card.id.trim() !== '' && card.extra_fields[FSRS_EXPORT_METADATA_KEY] === undefined)
+        .map((card) => card.id);
+      if (idsNeedingFsrs.length > 0) {
+        try {
+          const progress = loadExportProgress(options.db(), idsNeedingFsrs);
+          for (const card of exportCards) {
+            const value = progress.get(card.id);
+            if (value !== undefined && card.extra_fields[FSRS_EXPORT_METADATA_KEY] === undefined) {
+              card.extra_fields[FSRS_EXPORT_METADATA_KEY] = JSON.stringify(value);
+            }
+          }
+        } catch (error) {
+          options.logger.warn(
+            `[apkg export] failed to load FSRS progress: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      return exportMultiTemplateApkgReport({
+        ...(options.mediaDir !== null ? { mediaRoot: options.mediaDir } : {}),
+        logger: options.logger,
+        openDatabase: (filePath) => options.openDatabase(filePath),
+        closeDatabase: (handle) => options.closeDatabase(handle),
+        tempDir: options.tempDir,
+        now: () => (options.now?.() ?? new Date()).getTime(),
+      }, exportCards, deckName, outputPath, templateMap);
+    },
     sanitizeFilenameWithExtension,
   };
 }

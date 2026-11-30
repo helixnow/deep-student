@@ -26,6 +26,7 @@ async function resolveErrorMessage(error: unknown): Promise<string> {
   }
 }
 import { cn } from '@/lib/utils';
+import { isImeComposing } from '@/utils/keyboard';
 import type { MeshAgentInfo, MeshCustomCliTemplate } from '../workbench-types';
 import { useAgentMeshWorkbenchStore } from '../workbenchBridge';
 
@@ -680,6 +681,7 @@ export const MeshSettingsSection: React.FC<MeshSettingsSectionProps> = () => {
                   onBlur={commitMaxHopsDraft}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
+                      if (isImeComposing(e)) return;
                       e.preventDefault();
                       commitMaxHopsDraft();
                     }

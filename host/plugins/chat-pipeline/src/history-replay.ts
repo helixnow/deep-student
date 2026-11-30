@@ -21,17 +21,48 @@ export function filterBlocksForActiveVariant(message: ChatMessage, blocks: Messa
   return blocks.filter(block => !owned.has(block.id) || active.has(block.id));
 }
 
-export function restoreWorkspaceInjections(blocks: readonly MessageBlock[], messages: LegacyChatMessage[],
-  lastUser: number | null): number | null {
+export interface PartitionedWorkspaceInjections {
+  /** Legacy blocks without an explicit `afterToolCallId` anchor (restored before turn user). */
+  legacy: LegacyChatMessage[];
+  /** Idle tail injections persisted with `afterToolCallId: null` (restored right after turn user). */
+  afterUser: LegacyChatMessage[];
+  /** Mid-loop injections anchored to a specific `toolCallId` (restored right after that tool result). */
+  byToolCallId: Map<string, LegacyChatMessage[]>;
+}
+
+function buildWorkspaceInjectionMessage(block: MessageBlock): LegacyChatMessage {
+  const message = historyMessage('user', block.content!);
+  const meta = block.toolOutput as Record<string, unknown> | null | undefined;
+  message.metadata = { workspace_injection: true, workspace_id: meta?.workspace_id ?? null };
+  return message;
+}
+
+export function partitionWorkspaceInjections(blocks: readonly MessageBlock[]): PartitionedWorkspaceInjections {
+  const legacy: LegacyChatMessage[] = [];
+  const afterUser: LegacyChatMessage[] = [];
+  const byToolCallId = new Map<string, LegacyChatMessage[]>();
   for (const block of blocks) {
     if (block.type !== 'workspace_injection' || block.content == null || block.content === '') continue;
-    const message = historyMessage('user', block.content);
-    const meta = block.toolOutput as Record<string, unknown> | null | undefined;
-    message.metadata = { workspace_injection: true, workspace_id: meta?.workspace_id ?? null };
-    messages.splice(Math.min(lastUser ?? messages.length, messages.length), 0, message);
-    if (lastUser !== null) lastUser++;
+    const message = buildWorkspaceInjectionMessage(block);
+    const meta = block.toolOutput !== null && typeof block.toolOutput === 'object' && !Array.isArray(block.toolOutput)
+      ? block.toolOutput as Record<string, unknown>
+      : null;
+    const hasAnchor = meta !== null
+      && (Object.hasOwn(meta, 'afterToolCallId') || Object.hasOwn(meta, 'after_tool_call_id'));
+    if (!hasAnchor) {
+      legacy.push(message);
+      continue;
+    }
+    const rawAnchor = Object.hasOwn(meta, 'afterToolCallId') ? meta.afterToolCallId : meta.after_tool_call_id;
+    if (typeof rawAnchor === 'string' && rawAnchor !== '') {
+      const bucket = byToolCallId.get(rawAnchor);
+      if (bucket !== undefined) bucket.push(message);
+      else byToolCallId.set(rawAnchor, [message]);
+    } else {
+      afterUser.push(message);
+    }
   }
-  return lastUser;
+  return { legacy, afterUser, byToolCallId };
 }
 
 export function isToolCallBlock(block: MessageBlock): boolean {
@@ -41,7 +72,7 @@ export function isToolCallBlock(block: MessageBlock): boolean {
 
 function toolPair(id: string, name: string, input: unknown, output: unknown, success: boolean,
   error: string | null, roundText: string, reasoning: string | null, signature: string | null,
-  reasoningItem: unknown): [LegacyChatMessage, LegacyChatMessage] {
+  reasoningItem: unknown, sourceBlockId?: string | null): [LegacyChatMessage, LegacyChatMessage] {
   const assistant = historyMessage('assistant', roundText);
   assistant.thinking_content = reasoning;
   assistant.thought_signature = signature;
@@ -52,6 +83,9 @@ function toolPair(id: string, name: string, input: unknown, output: unknown, suc
   const tool = historyMessage('tool', content);
   tool.tool_result = { call_id: id, ok: success, error, error_details: null,
     data_json: cloneAgentJson(output), usage: null, citations: null };
+  if (sourceBlockId != null && sourceBlockId !== '') {
+    tool.metadata = { sourceBlockId };
+  }
   return [assistant, tool];
 }
 
@@ -61,7 +95,7 @@ export function buildToolRoundMessages(meta: MessageMeta | null | undefined, rep
   const result = meta?.toolResults?.find(value => value.blockId === block.id || value.toolCallId === id);
   return toolPair(id, block.toolName ?? '', block.toolInput ?? null, block.toolOutput ?? null,
     block.status === 'success', block.error ?? null, replay?.roundText ?? '',
-    result?.reasoningContent ?? entryThinking, result?.thoughtSignature ?? null, meta?.responseReasoningItems?.[id]);
+    result?.reasoningContent ?? entryThinking, result?.thoughtSignature ?? null, meta?.responseReasoningItems?.[id], block.id);
 }
 
 export function allToolResultsToMessages(results: readonly ToolResultInfo[], roundTexts: ReadonlyMap<string, string>,
@@ -69,7 +103,7 @@ export function allToolResultsToMessages(results: readonly ToolResultInfo[], rou
   return results.flatMap(result => toolPair(result.toolCallId ?? '', result.toolName, result.input, result.output,
     result.success, result.error ?? null, result.toolCallId == null ? '' : roundTexts.get(result.toolCallId) ?? '',
     result.reasoningContent ?? null, result.thoughtSignature ?? null,
-    result.toolCallId == null ? undefined : reasoningItems.get(result.toolCallId)));
+    result.toolCallId == null ? undefined : reasoningItems.get(result.toolCallId), result.blockId ?? null));
 }
 
 export function activeVariantArtifactsByUser(messages: readonly ChatMessage[]): Map<string, CanonicalContentPart[]> {
@@ -90,33 +124,59 @@ export function canonicalContentForHistory(message: ChatMessage, artifacts?: Can
 }
 
 type Log = { warn(message: string): void };
-export function validateToolChain(messages: readonly LegacyChatMessage[], logger: Log): boolean {
+export function validateToolChain(messages: readonly LegacyChatMessage[], logger?: Log): boolean {
   const pending = new Set<string>();
   for (const message of messages) {
     if (message.tool_call != null) pending.add(message.tool_call.id);
-    if (message.tool_result != null) pending.delete(message.tool_result.call_id);
+    if (message.tool_result != null) {
+      if (!pending.delete(message.tool_result.call_id)) {
+        logger?.warn(`[ChatV2::pipeline] Invalid tool chain detected: unexpected, out-of-order, or duplicate tool result for call_id ${JSON.stringify(message.tool_result.call_id)}`);
+        return false;
+      }
+    }
   }
-  if (pending.size) logger.warn(`[ChatV2::pipeline] Incomplete tool chain detected: ${pending.size} pending call(s): ${JSON.stringify([...pending])}`);
+  if (pending.size) {
+    logger?.warn(`[ChatV2::pipeline] Incomplete tool chain detected: ${pending.size} pending call(s): ${JSON.stringify([...pending])}`);
+  }
   return pending.size === 0;
 }
 
-export function repairToolChain(messages: LegacyChatMessage[], logger: Log): void {
-  const calls = new Set(messages.flatMap(m => m.tool_call == null ? [] : [m.tool_call.id]));
-  const results = new Set(messages.flatMap(m => m.tool_result == null ? [] : [m.tool_result.call_id]));
-  const kept = messages.filter(m => m.tool_result == null || calls.has(m.tool_result.call_id));
-  const dropped = messages.length - kept.length;
+export function repairToolChain(messages: LegacyChatMessage[], logger?: Log): LegacyChatMessage[] {
+  const pendingCalls = new Map<string, LegacyChatMessage>();
+  const kept: LegacyChatMessage[] = [];
+  let dropped = 0;
+  for (const message of messages) {
+    if (message.tool_call != null) {
+      pendingCalls.set(message.tool_call.id, message);
+    }
+    if (message.tool_result != null) {
+      if (!pendingCalls.delete(message.tool_result.call_id)) {
+        if (message.tool_call == null) {
+          dropped++;
+          continue;
+        }
+        message.tool_result = null;
+        dropped++;
+      }
+    }
+    kept.push(message);
+  }
   messages.splice(0, messages.length, ...kept);
-  const dangling = [...calls].filter(id => !results.has(id));
+  const dangling = [...pendingCalls.keys()];
   let synthesized = 0;
-  for (const id of dangling) {
-    const index = messages.findIndex(m => m.tool_call?.id === id);
+  for (const [id, callMessage] of pendingCalls) {
+    const index = messages.indexOf(callMessage);
     if (index < 0) continue;
     let at = index + 1;
     while (at < messages.length && messages[at]!.tool_result != null) at++;
     const placeholder = 'Error: tool result unavailable (execution was interrupted before a result was recorded)';
     const message = historyMessage('tool', placeholder);
     message.tool_result = { call_id: id, ok: false, error: placeholder, error_details: null, data_json: null, usage: null, citations: null };
-    messages.splice(at, 0, message); synthesized++;
+    messages.splice(at, 0, message);
+    synthesized++;
   }
-  if (dropped || synthesized) logger.warn(`[ChatV2::pipeline] Repaired broken tool chain: dropped ${dropped} orphan tool result(s), synthesized ${synthesized} placeholder result(s) for dangling call(s): ${JSON.stringify(dangling)}`);
+  if (dropped || synthesized) {
+    logger?.warn(`[ChatV2::pipeline] Repaired broken tool chain: dropped ${dropped} orphan/out-of-order/duplicate tool result(s), synthesized ${synthesized} placeholder result(s) for dangling call(s): ${JSON.stringify(dangling)}`);
+  }
+  return messages;
 }

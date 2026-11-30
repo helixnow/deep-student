@@ -431,14 +431,21 @@ export function createHeadlessRunner(deps: HeadlessRunnerDeps): HeadlessRunner {
         ? rustTrim(request.modelId)
         : null;
       const appendExtra = request.systemPromptAppend != null ? rustTrim(request.systemPromptAppend) : '';
-      const systemPromptAppend = appendExtra !== ''
-        ? `${headlessSystemPromptNote()}\n\n${appendExtra}`
-        : headlessSystemPromptNote();
+      // Wake turns pass `systemPromptAppend: null` (or omit it) to keep the existing session's
+      // frozen `stableSystem` KV-cache prefix byte-identical: attach `<headless_mode>` to the
+      // trailing user message instead of mutating `<user_preferences>` in `stableSystem`.
+      const preserveSystemPrefix = appendExtra === '';
+      const content = preserveSystemPrefix
+        ? `${prompt}\n\n${headlessSystemPromptNote()}`
+        : prompt;
+      const systemPromptAppend = preserveSystemPrefix
+        ? null
+        : `${headlessSystemPromptNote()}\n\n${appendExtra}`;
       const timeoutSecs = clampSessionTurnTimeout(Math.ceil(request.timeoutMs / 1000));
 
       const sendRequest: PipelineSendRequest = {
         sessionId,
-        content: prompt,
+        content,
         userMessageId,
         assistantMessageId,
         userContextRefs: null,

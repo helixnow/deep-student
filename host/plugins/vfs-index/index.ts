@@ -266,6 +266,8 @@ export default definePlugin<VfsIndexPluginConfig>({
         if (disposed) return;
         const run = () => runStartupLanceMaintenance({
           db: ctx.storage.database('mistakes'),
+          vfsDb,
+          vfsLanceStore: indexLance,
           engine: lanceEngine,
           files: filesService(),
           lanceEnabled,

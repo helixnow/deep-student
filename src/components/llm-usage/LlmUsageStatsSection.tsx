@@ -29,7 +29,9 @@ import {
   Cpu,
   ArrowsClockwise,
 } from '@phosphor-icons/react';
-import { cn } from '../../lib/utils';
+import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { formatLocalDateYmd } from '@/hooks/useLearningHeatmap';
 import { Skeleton } from '../ui/shad/Skeleton';
 import { DsButton } from '@/components/ui/DsButton';
 import { LlmUsageApi, UsageSummary, UsageTrendPoint, ModelSummary, CallerTypeSummary } from '../../api/llmUsageApi';
@@ -160,7 +162,7 @@ const CombinedTrend: React.FC<CombinedTrendProps> = ({ tokenData, sessionData })
     if (Number.isNaN(parsed.getTime())) {
       return null;
     }
-    return parsed.toISOString().slice(0, 10);
+    return formatLocalDateYmd(parsed);
   };
 
   const sessionMap = new Map<string, number>();
@@ -510,10 +512,10 @@ export const LlmUsageStatsSection: React.FC<LlmUsageStatsSectionProps> = ({
       setLoading(true);
       setError(null);
 
-      const today = new Date().toISOString().split('T')[0];
-      const startDate = new Date();
-      startDate.setDate(startDate.getDate() - days);
-      const start = startDate.toISOString().split('T')[0];
+      const now = new Date();
+      const today = formatLocalDateYmd(now);
+      const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+      const start = formatLocalDateYmd(startDate);
 
       const [summaryData, trendsData, modelData, callerData] = await Promise.all([
         LlmUsageApi.getSummary(start, today),
@@ -527,8 +529,8 @@ export const LlmUsageStatsSection: React.FC<LlmUsageStatsSectionProps> = ({
       setByModel(modelData);
       setByCaller(callerData);
     } catch (err) {
-      console.error('[LlmUsageStatsSection] Load error:', err);
-      const errorMsg = err instanceof Error ? err.message : (typeof err === 'string' ? err : JSON.stringify(err));
+      const errorMsg = getErrorMessage(err);
+      console.error('[LlmUsageStatsSection] Load error:', errorMsg);
       setError(errorMsg);
     } finally {
       setLoading(false);

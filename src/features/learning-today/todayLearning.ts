@@ -18,39 +18,53 @@ export interface TodayLearning {
   mistakes: number;
   notes: number;
   dueNotes: Array<{ id: string; name: string; reviewDate: string }>;
-  /** 卡片 / 错题复习计划总数；读取失败时缺省（不能据此判断「新用户」） */
+  /** 卡片 / 错题复习计划 / 笔记总数；读取失败时缺省（不能据此判断「新用户」） */
   cardsTotal?: number;
   plansTotal?: number;
+  notesTotal?: number;
 }
 
-async function countDueNotes(now: Date): Promise<TodayLearning['dueNotes']> {
+async function countNotesStatus(now: Date): Promise<{
+  dueNotes: TodayLearning['dueNotes'];
+  notesTotal?: number;
+}> {
   const today = localCalendarDate(now);
   const due: TodayLearning['dueNotes'] = [];
+  let total = 0;
+  let listedAnyPage = false;
   for (let offset = 0; offset < 10_000; offset += 500) {
     const page = await dstu.list('/', { typeFilter: 'note', offset, limit: 500 });
     if (!page.ok) break;
+    listedAnyPage = true;
+    total += page.value.length;
     for (const node of page.value as DstuNode[]) {
       const { reviewDate } = readNoteLearningProps(learningPropsFromMetadata(node.metadata));
       if (reviewDate && reviewDate <= today) due.push({ id: node.id, name: node.name, reviewDate });
     }
     if (page.value.length < 500) break;
   }
-  return due.sort((a, b) => a.reviewDate.localeCompare(b.reviewDate));
+  return {
+    dueNotes: due.sort((a, b) => a.reviewDate.localeCompare(b.reviewDate)),
+    ...(listedAnyPage ? { notesTotal: total } : {}),
+  };
 }
 
 export async function loadTodayLearning(now = new Date()): Promise<TodayLearning> {
-  const [cardStats, planStats, dueNotes] = await Promise.all([
+  const [cardStats, planStats, notesStatus] = await Promise.all([
     invoke<{ due?: number; total?: number }>('fsrs_get_stats').catch(() => null),
     invoke<{ due_today?: number; total_plans?: number }>('review_plan_get_stats', { examId: null }).catch(() => null),
-    countDueNotes(now).catch(() => []),
+    countNotesStatus(now).catch(() => ({ dueNotes: [] as TodayLearning['dueNotes'] })),
   ]);
   return {
     cards: cardStats?.due ?? 0,
     mistakes: planStats?.due_today ?? 0,
-    notes: dueNotes.length,
-    dueNotes,
+    notes: notesStatus.dueNotes.length,
+    dueNotes: notesStatus.dueNotes,
     ...(typeof cardStats?.total === 'number' ? { cardsTotal: cardStats.total } : {}),
     ...(typeof planStats?.total_plans === 'number' ? { plansTotal: planStats.total_plans } : {}),
+    ...('notesTotal' in notesStatus && typeof notesStatus.notesTotal === 'number'
+      ? { notesTotal: notesStatus.notesTotal }
+      : {}),
   };
 }
 

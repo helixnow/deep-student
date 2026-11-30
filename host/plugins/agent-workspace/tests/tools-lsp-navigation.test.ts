@@ -148,8 +148,7 @@ it('aborting ctx.signal cancels LSP cold start and in-flight requests immediatel
   const prevMode = process.env.TEST_LSP_MODE;
   process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ''}`;
   const { host, storage } = await createWorkspaceHost();
-  const wsRoot = path.join(host.app.dataDir, 'ws');
-  fs.mkdirSync(wsRoot);
+  const wsRoot = tmp();
   fs.writeFileSync(path.join(wsRoot, 'index.ts'), 'export const answer = 42;\n');
   await host.invoke('chat_v2_set_workspace_root', { path: wsRoot });
   const executor = new LspNavigationExecutor(() => host.ctx.nativeWindowsFiles);

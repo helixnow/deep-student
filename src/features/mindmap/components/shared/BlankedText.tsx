@@ -6,22 +6,42 @@ import type { BlankRange } from '../../types';
 import { BlankActionPopup } from './BlankActionPopup';
 
 function getSelectionOffsets(container: HTMLElement, range: Range): { start: number; end: number } | null {
-  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
-    return null;
+  const fullLength = (container.textContent ?? '').length;
+  if (fullLength === 0) return null;
+
+  const startInside = container.contains(range.startContainer);
+  const endInside = container.contains(range.endContainer);
+  if (!startInside && !endInside) {
+    // 仅当选区完全跨越整个容器时才允许；否则与本节点无关
+    const fullRange = document.createRange();
+    fullRange.selectNodeContents(container);
+    const startsBefore =
+      range.compareBoundaryPoints(Range.START_TO_START, fullRange) <= 0;
+    const endsAfter =
+      range.compareBoundaryPoints(Range.END_TO_END, fullRange) >= 0;
+    return startsBefore && endsAfter ? { start: 0, end: fullLength } : null;
   }
 
-  // WebKit may expose element-boundary containers for a visual text selection.
-  // Measuring the prefix ranges works for both element and text-node boundaries.
-  const startRange = document.createRange();
-  startRange.selectNodeContents(container);
-  startRange.setEnd(range.startContainer, range.startOffset);
+  let start = 0;
+  if (startInside) {
+    // WebKit may expose element-boundary containers for a visual text selection.
+    // Measuring the prefix ranges works for both element and text-node boundaries.
+    const startRange = document.createRange();
+    startRange.selectNodeContents(container);
+    startRange.setEnd(range.startContainer, range.startOffset);
+    start = startRange.toString().length;
+  }
 
-  const endRange = document.createRange();
-  endRange.selectNodeContents(container);
-  endRange.setEnd(range.endContainer, range.endOffset);
+  let end = fullLength;
+  if (endInside) {
+    const endRange = document.createRange();
+    endRange.selectNodeContents(container);
+    endRange.setEnd(range.endContainer, range.endOffset);
+    end = endRange.toString().length;
+  }
 
-  const start = startRange.toString().length;
-  const end = endRange.toString().length;
+  start = Math.max(0, Math.min(start, fullLength));
+  end = Math.max(0, Math.min(end, fullLength));
   return start < end ? { start, end } : null;
 }
 
@@ -159,15 +179,20 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
     return true;
   }, [selectionEnabled, onAddBlank, blankedRanges, segments]);
 
-  const scheduleSelectionPopup = useCallback(() => {
+  const scheduleSelectionPopup = useCallback((e?: React.MouseEvent | React.PointerEvent) => {
     if (!selectionEnabled) return;
+    // 非背诵态下双击用于进入节点编辑，不弹选区气泡抢夺焦点
+    if (!reciteMode && e && 'detail' in e && e.detail >= 2) {
+      setPopup(null);
+      return;
+    }
     if (selectionFrameRef.current != null) {
       window.cancelAnimationFrame(selectionFrameRef.current);
     }
     selectionFrameRef.current = window.requestAnimationFrame(() => {
       openPopupForCurrentSelection();
     });
-  }, [selectionEnabled, openPopupForCurrentSelection]);
+  }, [selectionEnabled, reciteMode, openPopupForCurrentSelection]);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     if (!selectionEnabled) return;
@@ -211,18 +236,19 @@ export const BlankedText: React.FC<BlankedTextProps> = ({
     setPopup(null);
   }, []);
 
-  // 选区模式下阻止 mousedown 冒泡，防止 ReactFlow 将文本选择拦截为节点拖拽
+  // 选区模式下阻止 mousedown 冒泡，防止 ReactFlow 将文本选择拦截为节点拖拽；
+  // 非背诵态双击（detail >= 2）放行，保证双击挖空节点能正常触发进入编辑。
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    if (selectionEnabled) {
+    if (selectionEnabled && (reciteMode || e.detail < 2)) {
       e.stopPropagation();
     }
-  }, [selectionEnabled]);
+  }, [selectionEnabled, reciteMode]);
 
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
-    if (selectionEnabled) {
+    if (selectionEnabled && (reciteMode || e.detail < 2)) {
       e.stopPropagation();
     }
-  }, [selectionEnabled]);
+  }, [selectionEnabled, reciteMode]);
 
   return (
     <>

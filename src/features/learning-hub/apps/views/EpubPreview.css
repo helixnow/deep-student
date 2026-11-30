@@ -4,16 +4,20 @@
  * epubReaderModel.ts; everything else uses semantic tokens.
  */
 .epub-preview {
-  --epub-paper: #ffffff;
+  --epub-paper: #fff;
+
   /* 划词结果面板（共用 PDF 的 .ds-pdf__selection-panel）避让底部章节栏 */
   --ds-pdf-toolbar-h: 44px;
-  position: relative;
 
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
   height: 100%;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  overflow: clip;
   color: hsl(var(--foreground));
   background: hsl(var(--background));
 }
@@ -86,11 +90,11 @@
 
 /* Paper tone swatches: product colors matching READER_PALETTES. */
 .epub-preview-theme-dot-app {
-  background: linear-gradient(135deg, #ffffff 50%, #18191b 50%);
+  background: linear-gradient(135deg, #fff 50%, #18191b 50%);
 }
 
 .epub-preview-theme-dot-light {
-  background: #ffffff;
+  background: #fff;
 }
 
 .epub-preview-theme-dot-sepia {
@@ -189,6 +193,7 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 .epub-preview-sidebar-scrim {
@@ -408,8 +413,11 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  height: 100%;
+  max-height: 100%;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--epub-paper);
   transition: background-color var(--dropdown-open-dur, 250ms) var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
@@ -510,12 +518,13 @@
   }
 
   .epub-preview-sidebar-inner {
-    padding-bottom: var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px));
+    padding-bottom: var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0));
   }
 }
 
 @media (pointer: coarse) {
-  .epub-preview button {
+  .epub-preview button,
+  .epub-preview-settings button {
     min-width: 44px;
     min-height: 44px;
   }
@@ -527,6 +536,7 @@
 
   .epub-preview-search-input input {
     min-height: 44px;
+
     /* iOS 聚焦输入框 <16px 会触发页面自动放大 */
     font-size: 16px;
   }

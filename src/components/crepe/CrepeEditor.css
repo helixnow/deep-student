@@ -29,6 +29,28 @@
   overscroll-behavior-x: contain;
 }
 
+/* Guard Milkdown list items against Tailwind's `@layer utilities` `.list-item { display: list-item }`.
+   Unlayered rules deterministically override `@layer utilities` without `!important`. */
+.crepe-editor-wrapper .milkdown ul,
+.crepe-editor-wrapper .milkdown ol {
+  list-style: none;
+}
+
+.crepe-editor-wrapper .milkdown .milkdown-list-item-block > .list-item {
+  display: flex;
+  align-items: flex-start;
+  list-style: none;
+}
+
+/* Center display-mode KaTeX blocks (including promoted standalone single-line $$...$$). */
+.milkdown .milkdown-code-block .preview .katex-display,
+.crepe-editor-wrapper .milkdown .katex-display {
+  display: block;
+  margin: 0.75em 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
 /* stylelint-disable media-feature-range-notation */
 
 /* Touch/narrow viewports: notes pane chrome actions expand to >=44px hit targets,

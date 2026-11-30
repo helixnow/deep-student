@@ -360,13 +360,18 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
           .map(decodeAnkiCardRow)
           .filter((card) => !card.is_error_card);
         if (cards.length === 0) validationFailure('没有有效的卡片可以导出');
+        attachFsrsProgress(cards);
         attachCardDeckNames(cards);
 
         let templateConfig: TemplateConfigTuple | null = null;
+        let fullTemplate: CustomAnkiTemplate | null = null;
         const templateId = options.template_id;
         if (templateId !== undefined && templateId !== null) {
           const loaded = loadApkgTemplate(templateId);
-          if (loaded !== null) templateConfig = loaded.config;
+          if (loaded !== null) {
+            templateConfig = loaded.config;
+            fullTemplate = loaded.full;
+          }
         }
 
         const outputPath = path.join(
@@ -381,7 +386,7 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
             options.note_type,
             outputPath,
             templateConfig,
-            null,
+            fullTemplate,
           );
         } catch (error) {
           throwApp('FileSystem', `导出APKG失败: ${messages(error)}`);

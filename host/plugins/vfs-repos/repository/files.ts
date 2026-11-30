@@ -912,6 +912,32 @@ export class FileRepo implements FileRepository {
         this.blobs.decrementRef(conn, previousBlobHash);
       }
 
+      if (current.compressedBlobHash !== undefined && current.compressedBlobHash !== current.blobHash) {
+        try { this.blobs.decrementRef(conn, current.compressedBlobHash); }
+        catch (error) {
+          logWarn(`[VFS::FileRepo] Failed to decrement old compressed blob ref ${current.compressedBlobHash}:`, error);
+        }
+      }
+
+      if (current.previewJson !== undefined) {
+        const preview = parsePdfPreviewJson(current.previewJson);
+        if (preview !== null) {
+          for (const page of preview.pages) {
+            try { this.blobs.decrementRef(conn, page.blobHash); }
+            catch (error) {
+              logWarn(`[VFS::FileRepo] Failed to decrement old PDF page blob ${page.blobHash}:`, error);
+            }
+            if (page.compressedBlobHash !== undefined && page.compressedBlobHash !== page.blobHash) {
+              try { this.blobs.decrementRef(conn, page.compressedBlobHash); }
+              catch (error) {
+                logWarn(
+                  `[VFS::FileRepo] Failed to decrement old PDF compressed page blob ${page.compressedBlobHash}:`, error);
+              }
+            }
+          }
+        }
+      }
+
       const shaTaken = conn.get('SELECT 1 FROM files WHERE sha256 = ?1 AND id != ?2',
         [params.sha256, fileId]) !== undefined;
       const effectiveSha256 = shaTaken ? `${params.sha256}_edit_${nanoid(8)}` : params.sha256;
@@ -944,7 +970,8 @@ export class FileRepo implements FileRepository {
 
       conn.run(`UPDATE files SET blob_hash = ?1, sha256 = ?2, size = ?3,
           page_count = ?4, extracted_text = ?5, ocr_pages_json = ?6,
-          content_hash = ?7, updated_at = ?8
+          content_hash = ?7, preview_json = NULL, compressed_blob_hash = NULL,
+          updated_at = ?8
         WHERE id = ?9`, [
         params.blobHash,
         effectiveSha256,

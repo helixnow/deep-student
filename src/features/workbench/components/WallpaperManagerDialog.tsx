@@ -16,6 +16,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { Trash, UploadSimple, X } from '@phosphor-icons/react';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { isImeComposing } from '@/utils/keyboard';
 
 import {
   CUSTOM_WALLPAPER_LIBRARY_LIMIT,
@@ -165,11 +166,14 @@ export const WallpaperManagerDialog: React.FC<WallpaperManagerDialogProps> = ({
     setAdjust(adjustFromConfig(wallpaper));
   }, [wallpaper]);
 
-  // Esc 关闭
+  // Esc 关闭（忽略输入法候选态与已拦截事件）
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented && !isImeComposing(e)) {
+        e.preventDefault();
+        onClose();
+      }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -293,6 +297,9 @@ export const WallpaperManagerDialog: React.FC<WallpaperManagerDialogProps> = ({
       className="wb-wpm-overlay"
       data-testid="wpm-overlay"
       onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      onTouchEnd={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >

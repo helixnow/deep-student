@@ -243,31 +243,74 @@ function readRowOptionalText(row: Record<string, unknown>, key: string): string 
   return typeof value === 'string' ? value : String(value);
 }
 
-/** 解析 Anki `cards.data`（JSON）里的 FSRS 记忆状态与上次复习时间。 */
-export function parseCardFsrsData(raw: string): [[number, number] | null, number | null] {
+/** Anki `cards.data`（JSON）里的完整 FSRS 状态解析结果。 */
+export interface ParsedCardFsrsData {
+  readonly memory: [number, number] | null;
+  readonly lastReviewSecs: number | null;
+  readonly desiredRetention: number | null;
+  readonly decay: number | null;
+}
+
+/** 解析 Anki `cards.data`（JSON）里的 FSRS 记忆状态、`dr`、`decay` 与上次复习时间。 */
+export function parseCardFsrsDataFull(raw: string): ParsedCardFsrsData {
+  const empty: ParsedCardFsrsData = {
+    memory: null,
+    lastReviewSecs: null,
+    desiredRetention: null,
+    decay: null,
+  };
   let value: unknown;
   try {
     value = JSON.parse(raw) as unknown;
   } catch {
-    return [null, null];
+    return empty;
   }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return [null, null];
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return empty;
   const record = value as Record<string, unknown>;
-  const rawStability = record.s;
+  const nestedMemory = typeof record.memory_state === 'object'
+    && record.memory_state !== null
+    && !Array.isArray(record.memory_state)
+    ? (record.memory_state as Record<string, unknown>)
+    : null;
+
+  const rawStability = record.s ?? nestedMemory?.stability ?? nestedMemory?.s;
   const stability = typeof rawStability === 'number' && Number.isFinite(rawStability) && rawStability > 0
     ? rawStability
     : null;
-  const rawDifficulty = record.d;
+  const rawDifficulty = record.d ?? nestedMemory?.difficulty ?? nestedMemory?.d;
   const difficulty = typeof rawDifficulty === 'number' && Number.isFinite(rawDifficulty)
     && rawDifficulty >= 1 && rawDifficulty <= 10
     ? rawDifficulty
     : null;
   const rawLastReview = record.lrt;
-  const lastReview = typeof rawLastReview === 'number' && Number.isInteger(rawLastReview)
+  const lastReviewSecs = typeof rawLastReview === 'number' && Number.isInteger(rawLastReview)
     && rawLastReview > ANKI_DUE_TIMESTAMP_THRESHOLD
     ? rawLastReview
     : null;
-  return [stability !== null && difficulty !== null ? [stability, difficulty] : null, lastReview];
+  const rawDr = record.dr ?? record.desired_retention ?? record.desiredRetention
+    ?? nestedMemory?.dr ?? nestedMemory?.desired_retention;
+  const desiredRetention = typeof rawDr === 'number' && Number.isFinite(rawDr)
+    && rawDr > 0 && rawDr < 1
+    ? rawDr
+    : null;
+  const rawDecay = record.decay ?? nestedMemory?.decay;
+  const decay = typeof rawDecay === 'number' && Number.isFinite(rawDecay)
+    && rawDecay > 0 && rawDecay <= 1
+    ? rawDecay
+    : null;
+
+  return {
+    memory: stability !== null && difficulty !== null ? [stability, difficulty] : null,
+    lastReviewSecs,
+    desiredRetention,
+    decay,
+  };
+}
+
+/** 解析 Anki `cards.data`（JSON）里的 FSRS 记忆状态与上次复习时间（兼容旧 2-tuple 签名）。 */
+export function parseCardFsrsData(raw: string): [[number, number] | null, number | null] {
+  const parsed = parseCardFsrsDataFull(raw);
+  return [parsed.memory, parsed.lastReviewSecs];
 }
 
 /** 是否携带真实复习进度：全新卡不注入元数据，保持 extraFields 干净。 */
@@ -405,12 +448,16 @@ export function parseCollectionDatabase(
           if (hasSchedColumns) {
             let fsrsMemory: readonly [number, number] | null = null;
             let lastReviewSecs: number | null = null;
+            let desiredRetention: number | null = null;
+            let decay: number | null = null;
             if (hasCardData) {
               const cardData = readRowOptionalText(row, 'card_data');
               if (cardData !== null) {
-                const parsed = parseCardFsrsData(cardData);
-                fsrsMemory = parsed[0];
-                lastReviewSecs = parsed[1];
+                const parsed = parseCardFsrsDataFull(cardData);
+                fsrsMemory = parsed.memory;
+                lastReviewSecs = parsed.lastReviewSecs;
+                desiredRetention = parsed.desiredRetention;
+                decay = parsed.decay;
               }
             }
             sched = {
@@ -423,6 +470,8 @@ export function parseCollectionDatabase(
               lapses: readRowNumber(row, 'sched_lapses'),
               fsrsMemory,
               lastReviewSecs,
+              desiredRetention,
+              decay,
             };
           }
 
@@ -574,11 +623,14 @@ function flushNoteGroup(
       card.front = card.back;
       card.back = front;
     }
-    card.ankiSched = row.sched;
     const revlogs = revlogsByCardId.get(row.cardId);
     if (revlogs && revlogs.length > 0) {
       card.ankiRevlog = revlogs;
+      if (row.sched !== null) {
+        row.sched.latestRevlogMs = revlogs[revlogs.length - 1]!.reviewMs;
+      }
     }
+    card.ankiSched = row.sched;
     if (row.sched !== null && hasReviewProgress(row.sched)) {
       // 键名与 ANKI_SCHED_METADATA_KEYS / 导出端 card_sched_restore 保持一致
       const sched = row.sched;

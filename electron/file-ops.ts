@@ -6,8 +6,8 @@
  * 以便桌面端收到移动端路径时得到同样的错误。
  */
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, open, readFile, type FileHandle } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
+import { mkdir, open, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join, normalize, sep } from 'node:path';
 import { CommandError } from '../host/kernel/api.ts';
 import { rustTrim, rustTrimStart } from '../host/platform/util/index.ts';
@@ -123,21 +123,29 @@ function sanitizeUnicode(input: string): string {
 }
 
 function sanitizeForLegacy(input: string): string {
-  const sanitized = sanitizeUnicode(input);
+  const sanitized = sanitizeUnicode(trimPath(input));
   if (isSpecialScheme(sanitized)) return sanitized;
   return decodePath(normalizeLocalPath(sanitized));
 }
 
-/** `canonicalize_lenient`：存在时 realpath；否则词法归一化后尽量真实化父目录。 */
+/** `canonicalize_lenient`：存在时 realpath；否则词法归一化后逐级上溯尽量真实化最近存在的祖先目录。 */
 export function canonicalizeLenient(path: string): string {
   try {
     return realpathSync.native(path);
   } catch {
     const normalized = normalize(path);
-    try {
-      return join(realpathSync.native(dirname(normalized)), basename(normalized));
-    } catch {
-      return normalized;
+    let current = normalized;
+    let tail: string | null = null;
+    for (;;) {
+      const parent = dirname(current);
+      if (parent === current) return normalized;
+      const base = basename(current);
+      tail = tail === null ? base : join(base, tail);
+      try {
+        return join(realpathSync.native(parent), tail);
+      } catch {
+        current = parent;
+      }
     }
   }
 }
@@ -153,13 +161,7 @@ function hasHiddenComponent(path: string): boolean {
     .some((component) => component.startsWith('.'));
 }
 
-/**
- * `deny_hidden_local_path`：拒绝本地路径中的隐藏段；应用数据目录内的路径始终放行。
- * 判定前先做 Unicode 归一化、URL 解码与尽力 realpath，避免 `%2E` 和 `..` 绕过。
- */
-export async function denyHiddenLocalPath(raw: string, deps: FileOperationDeps): Promise<void> {
-  if (isVirtualUri(raw)) return;
-  const resolved = canonicalizeLenient(sanitizeForLegacy(raw));
+async function assertResolvedNotHidden(resolved: string, raw: string, deps: FileOperationDeps): Promise<void> {
   let appDirs: readonly string[] = [];
   try {
     appDirs = await deps.appDirs();
@@ -173,16 +175,162 @@ export async function denyHiddenLocalPath(raw: string, deps: FileOperationDeps):
   if (hasHiddenComponent(resolved)) throw validation(`拒绝读取隐藏路径: ${raw}`);
 }
 
-async function readAllBytes(path: PathKind, deps: FileOperationDeps): Promise<Uint8Array> {
-  if (path.kind === 'virtual') throw fileSystem(`读取文件失败: ${path.uri} (URL is not a valid path)`);
+/**
+ * `deny_hidden_local_path`：拒绝本地路径中的隐藏段；应用数据目录内的路径始终放行。
+ * 判定前先做 Unicode 归一化、URL 解码与尽力 realpath，避免 `%2E` 和 `..` 绕过。
+ */
+export async function denyHiddenLocalPath(raw: string, deps: FileOperationDeps): Promise<void> {
+  if (isVirtualUri(raw)) return;
+  const resolved = canonicalizeLenient(sanitizeForLegacy(raw));
+  await assertResolvedNotHidden(resolved, raw, deps);
+}
+
+/** POSIX 上打开已规范化的路径时追加 `O_NOFOLLOW`，拦截 canonicalize 后符号链接替换（TOCTOU）；Windows 不支持此标志。 */
+function noFollowFlag(platform: ShellPlatform): number {
+  if (platform === 'win32') return 0;
+  return fsConstants.O_NOFOLLOW ?? 0;
+}
+
+function sameFileIdentity(expected: BigIntStats, actual: BigIntStats): boolean {
+  if (expected.ino === 0n || actual.ino === 0n) return true;
+  return expected.dev === actual.dev && expected.ino === actual.ino;
+}
+
+interface VerifiedReadHandle {
+  readonly handle: FileHandle;
+  readonly stat: BigIntStats;
+  readonly canonical: string;
+}
+
+/**
+ * 规范化读路径后以 `O_RDONLY | O_NOFOLLOW` 打开，并用 `fstat(dev, ino)` 核对句柄与规范路径指向同一文件。
+ * 允许合法目录内的符号链接先被规范化到真实目标，同时阻断规范化之后的符号链接/文件替换竞争。
+ */
+async function openReadNoFollow(
+  filePath: string,
+  raw: string,
+  deps: FileOperationDeps,
+  errorPrefix = '读取文件失败',
+): Promise<VerifiedReadHandle> {
+  let canonical: string;
   try {
-    return new Uint8Array(await readFile(path.path));
+    canonical = realpathSync.native(filePath);
+  } catch (error) {
+    throw fileSystem(`${errorPrefix}: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  await assertResolvedNotHidden(canonical, raw, deps);
+  let expectedStat: BigIntStats;
+  try {
+    expectedStat = statSync(canonical, { bigint: true });
+  } catch (error) {
+    throw fileSystem(`${errorPrefix}: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(canonical, fsConstants.O_RDONLY | noFollowFlag(deps.platform));
+  } catch (error) {
+    throw fileSystem(`${errorPrefix}: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  let openedStat: BigIntStats;
+  try {
+    openedStat = await handle.stat({ bigint: true });
+  } catch (error) {
+    await closeQuietly(handle);
+    throw fileSystem(`${errorPrefix}: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  if (!sameFileIdentity(expectedStat, openedStat)) {
+    await closeQuietly(handle);
+    throw fileSystem(`${errorPrefix}: ${filePath} (文件在打开期间发生变化)`);
+  }
+  return { handle, stat: openedStat, canonical };
+}
+
+interface VerifiedWriteHandle {
+  readonly handle: FileHandle;
+  readonly canonical: string;
+}
+
+/**
+ * 规范化写路径后以 `O_NOFOLLOW` 打开：已存在文件走 `O_WRONLY | O_TRUNC | O_NOFOLLOW` 并核对 `fstat(dev, ino)`，
+ * 新建文件规范化父目录后走 `O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW`（悬空符号链接会被 POSIX `ELOOP` 直接拒绝）。
+ */
+async function openWriteNoFollow(
+  filePath: string,
+  raw: string,
+  deps: FileOperationDeps,
+): Promise<VerifiedWriteHandle> {
+  await ensureParent(filePath, deps);
+  let existingCanonical: string | null = null;
+  try {
+    existingCanonical = realpathSync.native(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+    }
+  }
+
+  if (existingCanonical !== null) {
+    await assertResolvedNotHidden(existingCanonical, raw, deps);
+    let expectedStat: BigIntStats;
+    try {
+      expectedStat = statSync(existingCanonical, { bigint: true });
+    } catch (error) {
+      throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(existingCanonical, fsConstants.O_WRONLY | fsConstants.O_TRUNC | noFollowFlag(deps.platform));
+    } catch (error) {
+      throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+    }
+    let openedStat: BigIntStats;
+    try {
+      openedStat = await handle.stat({ bigint: true });
+    } catch (error) {
+      await closeQuietly(handle);
+      throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+    }
+    if (!sameFileIdentity(expectedStat, openedStat)) {
+      await closeQuietly(handle);
+      throw fileSystem(`写入文件失败: ${filePath} (文件在打开期间发生变化)`);
+    }
+    return { handle, canonical: existingCanonical };
+  }
+
+  let canonicalParent: string;
+  try {
+    canonicalParent = realpathSync.native(dirname(filePath));
+  } catch (error) {
+    throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  const canonicalTarget = join(canonicalParent, basename(filePath));
+  await assertResolvedNotHidden(canonicalTarget, raw, deps);
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      canonicalTarget,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollowFlag(deps.platform),
+      0o666,
+    );
+  } catch (error) {
+    throw fileSystem(`写入文件失败: ${filePath} (${formatIoError(error, deps.platform)})`);
+  }
+  return { handle, canonical: canonicalTarget };
+}
+
+async function readAllBytes(path: PathKind, raw: string, deps: FileOperationDeps): Promise<Uint8Array> {
+  if (path.kind === 'virtual') throw fileSystem(`读取文件失败: ${path.uri} (URL is not a valid path)`);
+  const { handle } = await openReadNoFollow(path.path, raw, deps);
+  try {
+    return new Uint8Array(await handle.readFile());
   } catch (error) {
     throw fileSystem(`读取文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
+  } finally {
+    await closeQuietly(handle);
   }
 }
 
-async function readBounded(path: PathKind, limit: number, deps: FileOperationDeps): Promise<Uint8Array> {
+async function readBounded(path: PathKind, raw: string, limit: number, deps: FileOperationDeps): Promise<Uint8Array> {
   if (path.kind === 'virtual') throw fileSystem(`读取文件失败: ${path.uri} (URL is not a valid path)`);
   let size: number;
   try {
@@ -191,25 +339,33 @@ async function readBounded(path: PathKind, limit: number, deps: FileOperationDep
     throw fileSystem(`获取文件信息失败: ${path.path} (${formatIoError(error, deps.platform)})`);
   }
   if (size > limit) throw validation(`文件过大: ${size} 字节，超过读取上限 ${limit} 字节: ${path.path}`);
+  const { handle, stat: openedStat } = await openReadNoFollow(path.path, raw, deps);
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    for await (const chunk of createReadStream(path.path, { highWaterMark: COPY_BUFFER_BYTES })) {
-      const bytes = chunk as Buffer;
-      total += bytes.length;
+    if (openedStat.size > BigInt(limit)) {
+      throw validation(`文件过大: ${openedStat.size.toString()} 字节，超过读取上限 ${limit} 字节: ${path.path}`);
+    }
+    const buffer = Buffer.alloc(COPY_BUFFER_BYTES);
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
       if (total > limit) throw validation(`文件过大: 超过读取上限 ${limit} 字节: ${path.path}`);
-      chunks.push(new Uint8Array(bytes));
+      chunks.push(new Uint8Array(buffer.subarray(0, bytesRead)));
     }
   } catch (error) {
     if (error instanceof CommandError) throw error;
     throw fileSystem(`读取文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
+  } finally {
+    await closeQuietly(handle);
   }
   return Buffer.concat(chunks, total);
 }
 
 export async function readFileText(raw: string, deps: FileOperationDeps): Promise<string> {
   await denyHiddenLocalPath(raw, deps);
-  const bytes = await readAllBytes(classifyPath(raw), deps);
+  const bytes = await readAllBytes(classifyPath(raw), raw, deps);
   try {
     // String::from_utf8 keeps a leading U+FEFF; TextDecoder strips it unless ignoreBOM is set.
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -221,7 +377,7 @@ export async function readFileText(raw: string, deps: FileOperationDeps): Promis
 export async function readFileBytes(raw: string, maxBytes: number | null, deps: FileOperationDeps): Promise<Uint8Array> {
   await denyHiddenLocalPath(raw, deps);
   const limit = Math.min(maxBytes ?? MAX_READ_FILE_BYTES, MAX_READ_FILE_BYTES);
-  return readBounded(classifyPath(raw), limit, deps);
+  return readBounded(classifyPath(raw), raw, limit, deps);
 }
 
 /** u64 `metadata().len()`: kept exact as bigint; the kernel serialises it as a JSON number (D3). */
@@ -237,13 +393,22 @@ export async function getFileSize(raw: string, deps: FileOperationDeps): Promise
 }
 
 export async function hashFile(raw: string, deps: FileOperationDeps): Promise<string> {
+  await denyHiddenLocalPath(raw, deps);
   const path = classifyPath(raw);
   if (path.kind === 'virtual') throw fileSystem(`读取文件失败: ${path.uri} (URL is not a valid path)`);
+  const { handle } = await openReadNoFollow(path.path, raw, deps);
   const hasher = createHash('sha256');
+  const buffer = Buffer.alloc(COPY_BUFFER_BYTES);
   try {
-    for await (const chunk of createReadStream(path.path, { highWaterMark: COPY_BUFFER_BYTES })) hasher.update(chunk as Buffer);
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hasher.update(buffer.subarray(0, bytesRead));
+    }
   } catch (error) {
     throw fileSystem(`读取文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
+  } finally {
+    await closeQuietly(handle);
   }
   return hasher.digest('hex');
 }
@@ -264,15 +429,10 @@ async function closeQuietly(handle: FileHandle): Promise<void> {
 }
 
 export async function saveTextToFile(raw: string, content: string, deps: FileOperationDeps): Promise<void> {
+  await denyHiddenLocalPath(raw, deps);
   const path = classifyPath(raw);
   if (path.kind === 'virtual') throw fileSystem(`写入文件失败: ${path.uri} (URL is not a valid path)`);
-  await ensureParent(path.path, deps);
-  let handle: FileHandle;
-  try {
-    handle = await open(path.path, 'w');
-  } catch (error) {
-    throw fileSystem(`写入文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
-  }
+  const { handle } = await openWriteNoFollow(path.path, raw, deps);
   try {
     await handle.writeFile(new TextEncoder().encode(content));
   } catch (error) {
@@ -286,38 +446,31 @@ export async function saveTextToFile(raw: string, content: string, deps: FileOpe
   }
 }
 
-async function openSource(path: PathKind, deps: FileOperationDeps): Promise<FileHandle> {
+async function openSource(path: PathKind, raw: string, deps: FileOperationDeps): Promise<VerifiedReadHandle> {
   if (path.kind === 'virtual') throw fileSystem(`读取文件失败: ${path.uri} (URL is not a valid path)`);
-  try {
-    return await open(path.path, 'r');
-  } catch (error) {
-    throw fileSystem(`读取文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
-  }
+  return openReadNoFollow(path.path, raw, deps);
 }
 
-async function openTarget(path: PathKind, deps: FileOperationDeps): Promise<FileHandle> {
+async function openTarget(path: PathKind, raw: string, deps: FileOperationDeps): Promise<VerifiedWriteHandle> {
   if (path.kind === 'virtual') throw fileSystem(`写入文件失败: ${path.uri} (URL is not a valid path)`);
-  await ensureParent(path.path, deps);
-  try {
-    return await open(path.path, 'w');
-  } catch (error) {
-    throw fileSystem(`写入文件失败: ${path.path} (${formatIoError(error, deps.platform)})`);
-  }
+  return openWriteNoFollow(path.path, raw, deps);
 }
 
 /** `copy_file`：复制 → 回读目标并比较长度与 SHA-256，不一致时 fail-closed。 */
 export async function copyFile(sourceRaw: string, targetRaw: string, deps: FileOperationDeps): Promise<void> {
+  await denyHiddenLocalPath(sourceRaw, deps);
+  await denyHiddenLocalPath(targetRaw, deps);
   const source = classifyPath(sourceRaw);
   const target = classifyPath(targetRaw);
   if (source.kind === 'virtual' && source.uri === '') throw validation('源文件路径无效');
   if (target.kind === 'virtual' && target.uri === '') throw validation('目标路径无效');
 
   const label = `${displayOf(source)} -> ${displayOf(target)}`;
-  const reader = await openSource(source, deps);
+  const { handle: reader, stat: sourceStat } = await openSource(source, sourceRaw, deps);
   let writer: FileHandle;
+  let writtenCanonical: string;
   try {
     if (target.kind === 'local') {
-      const sourceStat = await reader.stat({ bigint: true });
       let targetStat;
       try {
         targetStat = statSync(target.path, { bigint: true });
@@ -331,7 +484,9 @@ export async function copyFile(sourceRaw: string, targetRaw: string, deps: FileO
         throw validation('源文件和目标文件不能相同');
       }
     }
-    writer = await openTarget(target, deps);
+    const openedTarget = await openTarget(target, targetRaw, deps);
+    writer = openedTarget.handle;
+    writtenCanonical = openedTarget.canonical;
   } catch (error) {
     // Rust drops the already-opened reader when `open_writer` returns Err.
     await closeQuietly(reader);
@@ -340,6 +495,7 @@ export async function copyFile(sourceRaw: string, targetRaw: string, deps: FileO
   const sourceHash = createHash('sha256');
   const buffer = Buffer.alloc(COPY_BUFFER_BYTES);
   let copied = 0;
+  let writtenStat: BigIntStats;
   try {
     for (;;) {
       let read: number;
@@ -358,6 +514,7 @@ export async function copyFile(sourceRaw: string, targetRaw: string, deps: FileO
       }
       copied += read;
     }
+    writtenStat = await writer.stat({ bigint: true });
   } catch (error) {
     await closeQuietly(writer);
     await closeQuietly(reader);
@@ -374,13 +531,17 @@ export async function copyFile(sourceRaw: string, targetRaw: string, deps: FileO
   if (target.kind === 'virtual') throw fileSystem(`目标回读失败，已停止并不得报成功: ${target.uri} (URL is not a valid path)`);
   let verifier: FileHandle;
   try {
-    verifier = await open(target.path, 'r');
+    verifier = await open(writtenCanonical, fsConstants.O_RDONLY | noFollowFlag(deps.platform));
   } catch (error) {
     throw fileSystem(`目标回读失败，已停止并不得报成功: ${target.path} (${formatIoError(error, deps.platform)})`);
   }
   const targetHash = createHash('sha256');
   let verified = 0;
   try {
+    const verifierStat = await verifier.stat({ bigint: true });
+    if (!sameFileIdentity(writtenStat, verifierStat)) {
+      throw fileSystem(`目标回读失败，已停止并不得报成功: ${target.path} (目标文件在回读前发生变化)`);
+    }
     for (;;) {
       let read: number;
       try {

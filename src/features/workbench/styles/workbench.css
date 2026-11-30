@@ -63,6 +63,11 @@
   color: rgb(255 255 255 / 94%);
 }
 
+/* 亮色模式下若小组件落入暗壁纸切为白字，叠加柔和暗玻璃背底确保日历数字与待办文字始终高对比可读 */
+.wb-glass-widget[data-wb-glass-tone='dark'] {
+  background-color: rgb(16 24 34 / 42%);
+}
+
 html[data-wb-material='reduced'] .wb-glass,
 html[data-wb-material='minimal'] .wb-glass {
   border-color: var(--wb-glass-border);
@@ -194,8 +199,9 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   border-radius: var(--wb-window-radius);
   background: var(--wb-window-bg);
   border: 1px solid var(--wb-window-border);
-  /* clip 而非 hidden：窗壳是结构边界，不允许被 WebKit reveal-selection 滚动 */
-  overflow: clip;
+  /* visible（非 hidden / clip）：既不可被 WebKit reveal-selection 滚动，又允许外探 8 向 .wb-shell-rz-* 缩放柄完整命中；
+     圆角裁切由 .wb-titlebar 与 [data-wb-window-content] 各自承担 */
+  overflow: visible;
   /* 壳可程序聚焦（tabIndex=-1 / bringDomFocusToShell）；焦点态用阴影档，勿画浏览器默认蓝框 */
   outline: none;
   /* 阴影档位切换过渡（40ms）；开/关窗动画走 wb-anim-* 类 */
@@ -274,6 +280,8 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   padding: 0 12px;
   gap: 8px;
   box-sizing: border-box;
+  border-top-left-radius: calc(var(--wb-window-radius) - 1px);
+  border-top-right-radius: calc(var(--wb-window-radius) - 1px);
   background-color: var(--wb-titlebar-bg);
   background-image: var(--wb-glass-sheen);
   border-bottom: 1px solid var(--wb-titlebar-border);

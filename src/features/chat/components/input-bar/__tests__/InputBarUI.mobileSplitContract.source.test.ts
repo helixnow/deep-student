@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -17,9 +17,9 @@ describe('split input bar mobile contract', () => {
     resolve(process.cwd(), 'src/features/chat/components/ChatContainer.tsx'),
     'utf-8'
   );
-  const legacyInputBarSource = readFileSync(
-    resolve(process.cwd(), 'src/features/chat/components/InputBar.tsx'),
-    'utf-8'
+  const legacyInputBarPath = resolve(
+    process.cwd(),
+    'src/features/chat/components/InputBar.tsx',
   );
 
   it('keeps split components as the owners of toolbar and attachment rendering', () => {
@@ -29,10 +29,10 @@ describe('split input bar mobile contract', () => {
     expect(toolbarSource).toContain('function ContextWindowUsageRing');
   });
 
-  it('keeps the active chat surface on InputBarV2 instead of the legacy InputBar', () => {
+  it('keeps the active chat surface on InputBarV2 with the legacy InputBar removed', () => {
     expect(chatContainerSource).toContain('<InputBarV2');
     expect(chatContainerSource).not.toMatch(/<InputBar(?:\s|>)/);
-    expect(legacyInputBarSource).toContain('@deprecated Legacy');
+    expect(existsSync(legacyInputBarPath)).toBe(false);
   });
 
   it('keeps coarse-pointer toolbar controls and search at mobile-safe sizes', () => {

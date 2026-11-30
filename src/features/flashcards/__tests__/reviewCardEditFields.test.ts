@@ -8,6 +8,7 @@ import {
   toRenderableReviewCard,
   type EditableReviewCard,
 } from '../reviewCardEditFields';
+import { cardDisplayBack, cardDisplayFront } from '../cardDisplay';
 
 function builtinTemplate(id: string): CustomAnkiTemplate {
   const raw = builtinTemplates.find((candidate) => candidate.id === id);
@@ -213,5 +214,77 @@ describe('review card template-aware editing', () => {
     }, template);
     expect(edited.extraFields.Extra).toBe('');
     expect(edited.back).toBe('');
+  });
+
+  it('Bug 1: strips legacy Front/Back mirrors on Cloze edit and updates cardDisplayFront/cardDisplayBack', () => {
+    const legacyClozeCard: EditableReviewCard = {
+      front: '旧正面 {{c1::旧答案}}',
+      back: '旧补充',
+      text: '旧正面 {{c1::旧答案}}',
+      extraFields: {
+        Text: '旧正面 {{c1::旧答案}}',
+        Extra: '旧补充',
+        Front: '旧正面 {{c1::旧答案}}',
+        Back: '旧补充',
+      },
+    };
+    const edited = applyReviewCardEdit(legacyClozeCard, {
+      front: '新正面 {{c1::新答案}}',
+      back: '新补充说明',
+    });
+    expect(edited.extraFields.Text).toBe('新正面 {{c1::新答案}}');
+    expect(edited.extraFields.Extra).toBe('新补充说明');
+    expect(edited.extraFields.Front).toBeUndefined();
+    expect(edited.extraFields.Back).toBeUndefined();
+
+    const updatedCard = {
+      front: edited.front,
+      back: edited.back,
+      text: edited.text,
+      extra_fields: edited.extraFields,
+    };
+    expect(cardDisplayFront(updatedCard)).toBe('新正面 […]');
+    expect(cardDisplayBack(updatedCard)).toBe('新补充说明');
+  });
+
+  it('re-focuses front/text by AnkiCardOrd when editing multi-ordinal Cloze siblings to prevent unique constraint collisions', () => {
+    const editedFullNote = '{{c1::Mitochondria}} generates {{c2::ATP}} via oxidative phosphorylation.';
+    const sibling0: EditableReviewCard = {
+      ankiCardId: 'cloze-sib-0',
+      front: '{{c1::Mitochondria}} produces ATP.',
+      back: 'Old extra',
+      text: '{{c1::Mitochondria}} produces ATP.',
+      extraFields: {
+        Text: '{{c1::Mitochondria}} produces {{c2::ATP}}.',
+        Extra: 'Old extra',
+        AnkiCardOrd: '0',
+        _note_key: 'cloze_note_1',
+      },
+    };
+    const sibling1: EditableReviewCard = {
+      ankiCardId: 'cloze-sib-1',
+      front: 'Mitochondria produces {{c2::ATP}}.',
+      back: 'Old extra',
+      text: 'Mitochondria produces {{c2::ATP}}.',
+      extraFields: {
+        Text: '{{c1::Mitochondria}} produces {{c2::ATP}}.',
+        Extra: 'Old extra',
+        AnkiCardOrd: '1',
+        _note_key: 'cloze_note_1',
+      },
+    };
+
+    const edit0 = applyReviewCardEdit(sibling0, { front: editedFullNote, back: 'Updated extra' });
+    const edit1 = applyReviewCardEdit(sibling1, { front: editedFullNote, back: 'Updated extra' });
+
+    expect(edit0.front).toBe('{{c1::Mitochondria}} generates ATP via oxidative phosphorylation.');
+    expect(edit0.text).toBe(edit0.front);
+    expect(edit0.extraFields.Text).toBe(editedFullNote);
+
+    expect(edit1.front).toBe('Mitochondria generates {{c2::ATP}} via oxidative phosphorylation.');
+    expect(edit1.text).toBe(edit1.front);
+    expect(edit1.extraFields.Text).toBe(editedFullNote);
+
+    expect(edit0.front).not.toBe(edit1.front);
   });
 });

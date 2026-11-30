@@ -1,9 +1,12 @@
 /** 月之暗面 Kimi 适配器（adapters/moonshot.rs），含 MFJS 工具 schema 规范化。 */
 import type { ApiConfig } from '../../api.ts';
 import {
-  BaseAdapter, getTrimmedEffort, type JsonObject, type PassbackPolicy,
+  BaseAdapter, defaultApplyCommonParams, effectiveMaxTokens, getTrimmedEffort, mergeExtraBody,
+  type JsonObject, type PassbackPolicy,
 } from './base.ts';
+import { AnthropicAdapter } from './anthropic.ts';
 import { removeKey } from '../json_map.ts';
+import { baseUrlHost, effectiveApiProtocolForConfig, isOfficialMoonshotHost } from '../protocol.ts';
 
 type JsonValue = unknown;
 
@@ -42,8 +45,7 @@ export function shouldApplyMfjsToolSchemaDialect(config: ApiConfig): boolean {
   if (adapter === 'moonshot' || adapter === 'kimi') return true;
   const provider = config.providerType?.toLowerCase();
   if (provider === 'moonshot' || provider === 'kimi') return true;
-  const baseUrl = config.baseUrl.toLowerCase();
-  if (baseUrl.includes('moonshot.cn') || baseUrl.includes('api.kimi.com')) return true;
+  if (isOfficialMoonshotHost(baseUrlHost(config.baseUrl))) return true;
   const model = config.model.toLowerCase();
   return model.includes('kimi') || model.includes('moonshot');
 }
@@ -266,6 +268,14 @@ const MIN_MAX_TOKENS_FOR_THINKING = 16_000;
 const RECOMMENDED_MAX_TOKENS = 32_000;
 const K25_DEFAULT_MAX_TOKENS = 32_768;
 
+export function buildMoonshotPromptCacheOptions(
+  model: string,
+  retention: 'none' | 'short' | 'long',
+): JsonObject | null {
+  if (retention === 'none' || !isK3OrLater(model)) return null;
+  return { mode: 'implicit', ttl: retention === 'long' ? '1h' : '5m' };
+}
+
 export class MoonshotAdapter extends BaseAdapter {
   override readonly id: string = 'moonshot';
   override get label(): string { return 'Kimi/Moonshot'; }
@@ -293,8 +303,22 @@ export class MoonshotAdapter extends BaseAdapter {
       removeKey(body, 'enable_thinking');
       removeKey(body, 'thinking_budget');
       removeKey(body, 'include_thoughts');
-      const requested = getTrimmedEffort(config);
-      body.reasoning_effort = normalizeK3Effort(requested);
+      const requested = getTrimmedEffort(config) ?? (config.effort?.trim() || null);
+      const thinkingDisabled = enableThinking === false
+        || (enableThinking === null && config.enableThinking === false);
+      const normalized = thinkingDisabled ? 'low' : normalizeK3Effort(requested);
+      const protocol = effectiveApiProtocolForConfig(config);
+      if (protocol === 'anthropic_messages') {
+        body.effort = normalized;
+        removeKey(body, 'reasoning_effort');
+      } else {
+        body.reasoning_effort = normalized;
+        removeKey(body, 'effort');
+      }
+      mergeExtraBody(body, config);
+      if (protocol === 'anthropic_messages') {
+        removeKey(body, 'prompt_cache_options');
+      }
       return true;
     }
 
@@ -302,18 +326,11 @@ export class MoonshotAdapter extends BaseAdapter {
     const isThinking = isThinkingModel(config.model);
 
     if (isNewGen) {
+      const protocol = effectiveApiProtocolForConfig(config);
       const forcedThinking = isForcedThinkingCodeModel(config.model);
       const thinkingEnabled = forcedThinking
         ? true
         : enableThinking ?? config.enableThinking ?? true;
-
-      const thinkingMap: JsonObject = { type: thinkingEnabled ? 'enabled' : 'disabled' };
-      if (supportsThinkingKeep(config.model)
-        && thinkingEnabled
-        && (forcedThinking || config.includeThoughts)) {
-        thinkingMap.keep = 'all';
-      }
-      body.thinking = thinkingMap;
 
       removeKey(body, 'temperature');
       removeKey(body, 'top_p');
@@ -328,14 +345,38 @@ export class MoonshotAdapter extends BaseAdapter {
       const existingCompletion = typeof body.max_completion_tokens === 'number'
         && Number.isInteger(body.max_completion_tokens) && body.max_completion_tokens > 0
         ? body.max_completion_tokens as number : null;
-      const resolvedMax = existingCompletion ?? legacyMaxTokens ?? K25_DEFAULT_MAX_TOKENS;
+      const resolvedMax = existingCompletion ?? legacyMaxTokens
+        ?? (protocol === 'anthropic_messages'
+          ? effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit)
+          : K25_DEFAULT_MAX_TOKENS);
       body.max_completion_tokens = resolvedMax;
+
+      if (protocol === 'anthropic_messages') {
+        if (thinkingEnabled) {
+          const budgetTokens = AnthropicAdapter.validateBudgetTokens(
+            config.thinkingBudget, resolvedMax, 32_768,
+          );
+          body.thinking = { type: 'enabled', budget_tokens: budgetTokens };
+        } else {
+          body.thinking = { type: 'disabled' };
+        }
+      } else {
+        const thinkingMap: JsonObject = { type: thinkingEnabled ? 'enabled' : 'disabled' };
+        if (supportsThinkingKeep(config.model)
+          && thinkingEnabled
+          && (forcedThinking || config.includeThoughts)) {
+          thinkingMap.keep = 'all';
+        }
+        body.thinking = thinkingMap;
+      }
 
       if (thinkingEnabled && Object.prototype.hasOwnProperty.call(body, 'tool_choice')) {
         const choice = typeof body.tool_choice === 'string' ? body.tool_choice : '';
         if (choice !== 'auto' && choice !== 'none') body.tool_choice = 'auto';
       }
 
+      mergeExtraBody(body, config);
+      removeKey(body, 'prompt_cache_options');
       return true;
     }
 
@@ -354,6 +395,14 @@ export class MoonshotAdapter extends BaseAdapter {
 
   override shouldRemoveSamplingParams(config: ApiConfig): boolean {
     return isK25OrLater(config.model) || isK3OrLater(config.model);
+  }
+
+  override applyCommonParams(body: JsonObject, config: ApiConfig): void {
+    defaultApplyCommonParams(body, config);
+    const protocol = effectiveApiProtocolForConfig(config);
+    if (protocol === 'anthropic_messages' || !isK3OrLater(config.model)) {
+      removeKey(body, 'prompt_cache_options');
+    }
   }
 
   override getPassbackPolicy(config: ApiConfig): PassbackPolicy {

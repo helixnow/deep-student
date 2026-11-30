@@ -248,6 +248,16 @@ describe('storage-mobile commands', () => {
       expect(unified.version).toBe('3.0');
       expect(unified.traditional_data.settings.system_settings['ui.lang']).toBe('"zh"');
       expect(unified.traditional_data.settings.api_configurations).toEqual([{ id: 'cfg-1', provider: 'deepseek' }]);
+
+      // 4. Async export/import ZIP commands wrap rejections cleanly via guardAsync
+      await expect(host.invoke('data_governance_export_zip', {
+        backupId: 'missing-backup',
+        useStoredCloudEncryptionPassword: true,
+      })).rejects.toContain('未找到已保存的云端加密密码');
+      await expect(host.invoke('data_governance_import_zip', {
+        zipPath: '/deep-student/missing.zip',
+        useStoredCloudEncryptionPassword: true,
+      })).rejects.toContain('未找到已保存的云端加密密码');
     } finally {
       await host.dispose();
       rmSync(tmpDir, { recursive: true, force: true });

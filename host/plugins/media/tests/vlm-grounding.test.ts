@@ -10,6 +10,7 @@ it('test_vlm_request_payload_honors_only_configured_limits', () => {
   const body = buildVlmRequestBody(config, [], true);
   expect(body.max_tokens).toBe(12_000);
   expect(body.stream).toBe(true);
+  expect(body.cache_retention).toBe('none');
 
   const body2 = buildVlmRequestBody({ ...config, maxOutputTokens: 40_000 }, [], false);
   expect(body2.max_tokens).toBe(40_000);

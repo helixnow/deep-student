@@ -276,8 +276,21 @@ export function useInputBarV2(
     if (!isDirectSingleExternalTurn && !isQueueForRunningExternal) {
       const readiness = await resolveChatReadiness();
       if (!readiness.ok && !keepsTurnsWithoutChatModel()) {
-        showGlobalNotification('warning', readiness.message || i18n.t('chatV2:readiness.not_ready'));
-        if (readiness.cta === 'OPEN_SETTINGS_MODELS') triggerOpenSettingsModels();
+        const shouldOpenModels = readiness.cta === 'OPEN_SETTINGS_MODELS';
+        showGlobalNotification(
+          'warning',
+          readiness.message || i18n.t('chatV2:readiness.not_ready'),
+          undefined,
+          shouldOpenModels
+            ? {
+                action: {
+                  label: i18n.t('chatV2:modelPicker.goToSettings'),
+                  onClick: triggerOpenSettingsModels,
+                },
+              }
+            : undefined,
+        );
+        if (shouldOpenModels) triggerOpenSettingsModels();
         return;
       }
 

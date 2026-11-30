@@ -32,10 +32,37 @@ export function parseClozeDeletions(text: string): ClozeDeletion[] {
   return deletions;
 }
 
-export function renderClozeText(text: string, revealed: boolean): string {
-  return text.replace(CLOZE_PATTERN, (match, _index: string, body: string) => {
+export function extractClozeIndices(text: string | null | undefined): number[] {
+  if (typeof text !== 'string' || !text.includes('{{')) return [];
+  const indices = new Set<number>();
+  for (const deletion of parseClozeDeletions(text)) {
+    indices.add(deletion.index);
+  }
+  return Array.from(indices).sort((a, b) => a - b);
+}
+
+/**
+ * 仅保留指定编号 `activeIndex` 的挖空语法，其余编号展开为普通答案文本。
+ */
+export function focusClozeForIndex(text: string, activeIndex: number): string {
+  if (!text || !text.includes('{{')) return text;
+  return text.replace(CLOZE_PATTERN, (match, indexStr: string, body: string) => {
+    const { answer } = splitClozeBody(body);
+    if (!answer.trim()) return match;
+    return Number(indexStr) === activeIndex ? match : answer;
+  });
+}
+
+export function renderClozeText(
+  text: string,
+  revealed: boolean,
+  activeIndex?: number | null,
+): string {
+  const hasActiveTarget = typeof activeIndex === 'number' && Number.isInteger(activeIndex) && activeIndex >= 1;
+  return text.replace(CLOZE_PATTERN, (match, indexStr: string, body: string) => {
     const { answer, hint } = splitClozeBody(body);
     if (!answer.trim()) return match;
+    if (hasActiveTarget && Number(indexStr) !== activeIndex) return answer;
     if (revealed) return answer;
     return hint ? `[${hint}]` : '[...]';
   });

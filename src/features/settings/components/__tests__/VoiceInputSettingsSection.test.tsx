@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { VoiceInputSettingsSection } from '../VoiceInputSettingsSection';
+import { formatShortcut } from '@/command-palette';
 
 const {
   loadVoiceInputConfigMock,
@@ -21,6 +22,7 @@ const {
 }));
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: () => undefined },
   useTranslation: () => ({
     t: (_key: string, options?: Record<string, unknown> | string) => {
       if (typeof options === 'string') {
@@ -87,7 +89,8 @@ describe('VoiceInputSettingsSection', () => {
     );
 
     expect(await screen.findByText('SiliconFlow - TeleAI/TeleSpeechASR')).toBeInTheDocument();
-    expect(screen.getByDisplayValue('mod+shift+space')).toBeInTheDocument();
+    expect(screen.getByDisplayValue(formatShortcut('mod+shift+space'))).toBeInTheDocument();
+    expect(screen.queryByDisplayValue('mod+shift+space')).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue('TeleAI/TeleSpeechASR')).not.toBeInTheDocument();
   });
 
@@ -127,7 +130,7 @@ describe('VoiceInputSettingsSection', () => {
       />
     );
 
-    const hotkeyInput = await screen.findByDisplayValue('mod+shift+space');
+    const hotkeyInput = await screen.findByDisplayValue(formatShortcut('mod+shift+space'));
     fireEvent.change(hotkeyInput, { target: { value: 'alt+space' } });
     fireEvent.blur(hotkeyInput);
 

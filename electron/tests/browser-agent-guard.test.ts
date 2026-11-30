@@ -142,8 +142,64 @@ describe('Rust deviations of the agent private-network guard', () => {
     // Chromium 随后在被拦 URL 上提交 ERR_BLOCKED_BY_CLIENT 错误页（真实 Electron：browser-agent-guard-host.test.ts）。
     expect(await call(hooks.beforeRequest, { url: 'http://internal.test/secret', resourceType: 'mainFrame' })).toEqual({ cancel: true });
     expect(blocked).toEqual([['http://internal.test/secret', 'DNS resolved to private/internal address 10.0.0.5']]);
-    // 子资源与 Rust 一样不判。
-    expect(await call(hooks.beforeRequest, { url: 'http://internal.test/a.png', resourceType: 'image' })).toEqual({});
+    // Subresources to private-resolving hosts are also blocked to prevent SSRF (PR-06-1).
+    expect(await call(hooks.beforeRequest, { url: 'http://internal.test/a.png', resourceType: 'image' })).toEqual({ cancel: true });
+    expect(blocked).toEqual([
+      ['http://internal.test/secret', 'DNS resolved to private/internal address 10.0.0.5'],
+      ['http://internal.test/a.png', 'DNS resolved to private/internal address 10.0.0.5'],
+    ]);
+  });
+
+  it('PR-06-1: blocks private/loopback subresources including ws/wss while exempting ONLY data: and blob:', async () => {
+    const answers: Record<string, string[]> = {
+      'internal.test': ['10.0.0.5'],
+      'public.test': ['93.184.216.34'],
+    };
+    let nowMs = 1_000;
+    const lookups: string[] = [];
+    const blocked: Array<[string, string]> = [];
+    const g = new AgentNavigationGuard({
+      lookup: async (host) => {
+        lookups.push(host);
+        return answers[host] ?? ['93.184.216.34'];
+      },
+      dnsCacheTtlMs: 10_000,
+      now: () => nowMs,
+      onBlocked: (url, reason) => blocked.push([url, reason]),
+    });
+    const { session, hooks, call } = fakeSession();
+    g.installSession(session);
+    g.setPolicy({ agentPrivateNetworkGuard: true, agentAllowInsecureHttp: false });
+
+    // Exempt ONLY data: and blob:
+    expect(await call(hooks.beforeRequest, { url: 'data:image/png;base64,iVBORw0KGgo=', resourceType: 'image' })).toEqual({});
+    expect(await call(hooks.beforeRequest, { url: 'blob:https://public.test/550e8400-e29b-41d4-a716-446655440000', resourceType: 'media' })).toEqual({});
+
+    // Block loopback / private literals across subresources AND ws:/wss: (NEVER exempt ws:/wss:)
+    expect(await call(hooks.beforeRequest, { url: 'http://127.0.0.1:8080/api', resourceType: 'xhr' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'http://169.254.169.254/latest/meta-data', resourceType: 'subFrame' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'https://localhost/app.js', resourceType: 'script' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'ws://127.0.0.1:9222/devtools/browser', resourceType: 'webSocket' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'wss://127.0.0.1:9443/socket', resourceType: 'webSocket' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'wss://[::1]/socket', resourceType: 'webSocket' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'wss://internal.test/socket', resourceType: 'webSocket' })).toEqual({ cancel: true });
+    expect(await call(hooks.beforeRequest, { url: 'file:///etc/passwd', resourceType: 'stylesheet' })).toEqual({ cancel: true });
+
+    // Public subresources & public WebSockets are allowed, with short-TTL DNS caching
+    expect(await call(hooks.beforeRequest, { url: 'https://public.test/app.js', resourceType: 'script' })).toEqual({});
+    expect(await call(hooks.beforeRequest, { url: 'wss://public.test/live', resourceType: 'webSocket' })).toEqual({});
+    expect(await call(hooks.beforeRequest, { url: 'https://public.test/style.css', resourceType: 'stylesheet' })).toEqual({});
+    expect(lookups.filter((h) => h === 'public.test')).toHaveLength(1);
+
+    // After TTL expires, DNS is re-resolved
+    nowMs += 10_001;
+    expect(await call(hooks.beforeRequest, { url: 'https://public.test/after-ttl.js', resourceType: 'script' })).toEqual({});
+    expect(lookups.filter((h) => h === 'public.test')).toHaveLength(2);
+
+    // DNS rebinding check in onHeadersReceived also applies to subresources
+    expect(await call(hooks.headersReceived, { url: 'https://public.test/rebind-xhr', resourceType: 'xhr', ip: '127.0.0.1' })).toEqual({ cancel: true });
+    expect(blocked.some(([url]) => url === 'wss://127.0.0.1:9443/socket')).toBe(true);
+    expect(blocked.some(([url]) => url === 'http://127.0.0.1:8080/api')).toBe(true);
   });
 
   it('RF-W06-agent-dns-rebinding-recheck: a response from a private address the browser connected to directly is dropped even though DNS looked public', async () => {

@@ -421,6 +421,22 @@ export async function executeEditAndResend(
 
 export async function continueMessage(host: TauriAdapterHost, messageId: string, variantId?: string): Promise<void> {
   console.log(LOG_PREFIX, 'Continue message:', messageId, 'variant:', variantId);
+  let clearedStoppedRollback: {
+    hadStoppedByUser: boolean;
+    previousStoppedByUser: boolean | undefined;
+    hadTerminalError: boolean;
+    previousTerminalError: string | undefined;
+    variantSnapshots: Map<
+      string,
+      {
+        status: 'cancelled' | 'interrupted' | 'error';
+        hadError: boolean;
+        error: string | undefined;
+      }
+    >;
+    abortedBlockIds: string[];
+    erroredBlocks: Map<string, { hadError: boolean; error: string | undefined }>;
+  } | null = null;
 
   try {
     host.beginStreamExpectation(messageId);
@@ -437,12 +453,141 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
     );
     await host.applyRuntimeModelSelection(options);
 
-    // 🔧 竞态修复：invoke 前立即设置 streaming 状态，防止窗口期内重复点击
-    // 与 sendMessageWithIds / retryVariant 保持一致
+    // 🔧 竞态修复：invoke 前立即设置 streaming 状态，防止窗口期内重复点击，
+    // 同时清除原停止消息的 stoppedByUser / block.aborted 标记（异步 import 后重读最新状态，失败时回滚）
     host.store.setCurrentStreamingMessage(messageId);
     const storeApi = host.storeApi ?? sessionManager.get(host.sessionId);
+    let inheritedSourceBundle: unknown = null;
     if (storeApi) {
-      storeApi.setState({ sessionStatus: 'streaming' as const });
+      const preImportMsg = storeApi.getState().messageMap.get(messageId);
+      if (preImportMsg) {
+        try {
+          const { extractSourcesFromMessageBlocks, extractSourcesFromSharedContext } = await import(
+            '../../components/panels/sourceAdapter'
+          );
+          const afterImportState = storeApi.getState();
+          const afterImportMsg = afterImportState.messageMap.get(messageId) ?? preImportMsg;
+          const origBlocks = afterImportMsg.blockIds
+            .map((id) => afterImportState.blocks.get(id))
+            .filter((block): block is NonNullable<typeof block> => Boolean(block));
+          const fromBlocks = extractSourcesFromMessageBlocks(origBlocks);
+          if (fromBlocks && fromBlocks.total > 0) {
+            inheritedSourceBundle = fromBlocks;
+          } else if (afterImportMsg.sharedContext) {
+            const fromShared = extractSourcesFromSharedContext(afterImportMsg.sharedContext);
+            if (fromShared && fromShared.total > 0) {
+              inheritedSourceBundle = fromShared;
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        // 重新读取 await import 之后的最新 store 状态，消除陈旧快照覆写竞态
+        const latestState = storeApi.getState();
+        const latestMsg = latestState.messageMap.get(messageId);
+        if (latestMsg) {
+          if (!inheritedSourceBundle && latestMsg._meta?.inheritedSourceBundle) {
+            inheritedSourceBundle = latestMsg._meta.inheritedSourceBundle;
+          }
+
+          const hadStoppedByUser = Boolean(latestMsg._meta && 'stoppedByUser' in latestMsg._meta);
+          const previousStoppedByUser = latestMsg._meta?.stoppedByUser;
+          const hadTerminalError = Boolean(latestMsg._meta && 'terminalError' in latestMsg._meta);
+          const previousTerminalError = latestMsg._meta?.terminalError;
+          const variantSnapshots = new Map<
+            string,
+            {
+              status: 'cancelled' | 'interrupted' | 'error';
+              hadError: boolean;
+              error: string | undefined;
+            }
+          >();
+          const abortedBlockIds: string[] = [];
+          const erroredBlocks = new Map<string, { hadError: boolean; error: string | undefined }>();
+
+          const nextMessages = new Map(latestState.messageMap);
+          const nextMeta = latestMsg._meta ? { ...latestMsg._meta } : undefined;
+          if (nextMeta) {
+            delete nextMeta.stoppedByUser;
+            delete nextMeta.terminalError;
+          }
+          const nextVariants = latestMsg.variants?.map((variant) => {
+            const matchesTarget =
+              !variantId || variant.id === variantId || variant.id === latestMsg.activeVariantId;
+            if (
+              matchesTarget &&
+              (variant.status === 'cancelled' || variant.status === 'interrupted' || variant.status === 'error')
+            ) {
+              variantSnapshots.set(variant.id, {
+                status: variant.status,
+                hadError: 'error' in variant,
+                error: variant.error,
+              });
+              const { error: _variantError, ...restVariant } = variant;
+              void _variantError;
+              return { ...restVariant, status: 'success' as const };
+            }
+            return variant;
+          });
+          nextMessages.set(messageId, {
+            ...latestMsg,
+            _meta: nextMeta,
+            ...(nextVariants ? { variants: nextVariants } : {}),
+          });
+          const nextBlocks = new Map(latestState.blocks);
+          for (const blockId of latestMsg.blockIds) {
+            const block = nextBlocks.get(blockId);
+            if (!block) continue;
+            let updatedBlock = block;
+            let blockChanged = false;
+            if (updatedBlock.aborted) {
+              abortedBlockIds.push(blockId);
+              updatedBlock = { ...updatedBlock, aborted: false };
+              blockChanged = true;
+            }
+            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
+              erroredBlocks.set(blockId, {
+                hadError: 'error' in updatedBlock,
+                error: updatedBlock.error,
+              });
+              const { error: _blockError, ...restBlock } = updatedBlock;
+              void _blockError;
+              updatedBlock = { ...restBlock, status: 'success' };
+              blockChanged = true;
+            }
+            if (blockChanged) {
+              nextBlocks.set(blockId, updatedBlock);
+            }
+          }
+          if (
+            hadStoppedByUser ||
+            hadTerminalError ||
+            variantSnapshots.size > 0 ||
+            abortedBlockIds.length > 0 ||
+            erroredBlocks.size > 0
+          ) {
+            clearedStoppedRollback = {
+              hadStoppedByUser,
+              previousStoppedByUser,
+              hadTerminalError,
+              previousTerminalError,
+              variantSnapshots,
+              abortedBlockIds,
+              erroredBlocks,
+            };
+          }
+          storeApi.setState({
+            sessionStatus: 'streaming' as const,
+            messageMap: nextMessages,
+            blocks: nextBlocks,
+          });
+        } else {
+          storeApi.setState({ sessionStatus: 'streaming' as const });
+        }
+      } else {
+        storeApi.setState({ sessionStatus: 'streaming' as const });
+      }
     }
 
     const resultMessageId = await invoke<string>('chat_v2_continue_message', {
@@ -453,16 +598,105 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
     });
 
     console.log(LOG_PREFIX, 'Continue message initiated:', resultMessageId);
-    
-    // 更新流式消息 ID
+
+    // 更新流式消息 ID，并在后端新建续写消息时继承原消息来源束
     if (resultMessageId && resultMessageId !== messageId) {
       host.setStreamExpectationMessageId(resultMessageId);
       host.store.setCurrentStreamingMessage(resultMessageId);
+      if (storeApi && inheritedSourceBundle) {
+        const latest = storeApi.getState();
+        const target = latest.messageMap.get(resultMessageId);
+        if (target) {
+          const nextMessages = new Map(latest.messageMap);
+          nextMessages.set(resultMessageId, {
+            ...target,
+            _meta: { ...target._meta, inheritedSourceBundle },
+          });
+          storeApi.setState({ messageMap: nextMessages });
+        }
+      }
     }
   } catch (error) {
     host.clearStreamExpectation(messageId);
     const errorMsg = getErrorMessage(error);
     const isTodoFallback = errorMsg.includes('No incomplete TODO list found');
+    const storeApiForRollback = host.storeApi ?? sessionManager.get(host.sessionId);
+    if (!isTodoFallback && storeApiForRollback && clearedStoppedRollback) {
+      const latestState = storeApiForRollback.getState();
+      const latestMsg = latestState.messageMap.get(messageId);
+      let messagesChanged = false;
+      let blocksChanged = false;
+      const nextMessages = new Map(latestState.messageMap);
+      if (latestMsg) {
+        const metaChanged = clearedStoppedRollback.hadStoppedByUser || clearedStoppedRollback.hadTerminalError;
+        const nextMeta = metaChanged
+          ? {
+              ...(latestMsg._meta ?? {}),
+              ...(clearedStoppedRollback.hadStoppedByUser
+                ? { stoppedByUser: clearedStoppedRollback.previousStoppedByUser }
+                : {}),
+              ...(clearedStoppedRollback.hadTerminalError
+                ? { terminalError: clearedStoppedRollback.previousTerminalError }
+                : {}),
+            }
+          : latestMsg._meta;
+        let variantsChanged = false;
+        const nextVariants = latestMsg.variants?.map((variant) => {
+          const prev = clearedStoppedRollback!.variantSnapshots.get(variant.id);
+          if (prev && variant.status === 'success') {
+            variantsChanged = true;
+            return {
+              ...variant,
+              status: prev.status,
+              ...(prev.hadError ? { error: prev.error } : {}),
+            };
+          }
+          return variant;
+        });
+        if (metaChanged || variantsChanged) {
+          nextMessages.set(messageId, {
+            ...latestMsg,
+            _meta: nextMeta,
+            ...(nextVariants ? { variants: nextVariants } : {}),
+          });
+          messagesChanged = true;
+        }
+      }
+      const nextBlocks = new Map(latestState.blocks);
+      const affectedBlockIds = new Set([
+        ...clearedStoppedRollback.abortedBlockIds,
+        ...clearedStoppedRollback.erroredBlocks.keys(),
+      ]);
+      for (const blockId of affectedBlockIds) {
+        const block = nextBlocks.get(blockId);
+        if (!block) continue;
+        let updatedBlock = block;
+        let blockChanged = false;
+        if (clearedStoppedRollback.abortedBlockIds.includes(blockId) && !updatedBlock.aborted) {
+          updatedBlock = { ...updatedBlock, aborted: true };
+          blockChanged = true;
+        }
+        const prevError = clearedStoppedRollback.erroredBlocks.get(blockId);
+        if (prevError && updatedBlock.status === 'success') {
+          updatedBlock = {
+            ...updatedBlock,
+            status: 'error',
+            ...(prevError.hadError ? { error: prevError.error } : {}),
+          };
+          blockChanged = true;
+        }
+        if (blockChanged) {
+          nextBlocks.set(blockId, updatedBlock);
+          blocksChanged = true;
+        }
+      }
+      if (messagesChanged || blocksChanged) {
+        storeApiForRollback.setState({
+          ...(messagesChanged ? { messageMap: nextMessages } : {}),
+          ...(blocksChanged ? { blocks: nextBlocks } : {}),
+        });
+      }
+    }
     if (isTodoFallback) {
       // 无可续跑的 TODO 列表时仅记录 debug 日志，交由 store.continueMessage 决定兜底策略，不触发 console.error
       console.debug(LOG_PREFIX, 'Continue message fallback (no incomplete TODO list):', errorMsg);

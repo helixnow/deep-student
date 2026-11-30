@@ -235,4 +235,12 @@ describe('llmRawPrompt.callMemoryDecisionRawPrompt (model2_pipeline.rs:8842)', (
     expect(host.eventsNamed('llm-failover').slice(before)).toEqual([expect.objectContaining({ task: 'utility' })]);
     expect(usage).toEqual([expect.objectContaining({ callerType: 'analysis', model: 'gpt-4o-mini' })]);
   });
+
+  it('honors optional forceJson=false and disableThinking=true on callMemoryDecisionRawPrompt', async () => {
+    await raw.callMemoryDecisionRawPrompt('plain text prompt', undefined, { forceJson: false, disableThinking: true });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.body.response_format).toBeUndefined();
+    expect(requests[0]!.body.cache_retention).toBeUndefined();
+    expect(requests[0]!.body.prompt_cache_key).toBeUndefined();
+  });
 });

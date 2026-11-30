@@ -14,6 +14,7 @@ import {
 } from './manifest.ts';
 import { resolveExistingBackupFile } from './backup-manager.ts';
 import { copyVerified, prepareBackupRestoreDestination, sha256FileExactAsync } from './restore-files.ts';
+import { integrityCheck } from '../repository/backup-verify.ts';
 import {
   RESTORE_DOMAIN_FAILED_CODE, RESTORE_DOMAIN_UNCONSUMED_CODE, RESTORE_UNTRUSTED_ISOLATED_CODE,
   taggedMessage,
@@ -21,6 +22,23 @@ import {
 import { ioMessage } from './io.ts';
 
 export const RESTORE_PENDING_TRUST_DIR_NAME = '.restore_pending_trust';
+export const RESTORE_AUDIT_STAGING_DIR_NAME = '.restore_audit_staging';
+
+export interface StagedAuditRestore {
+  readonly stagingDir: string;
+  readonly stagedDbPath: string;
+  readonly liveDbPath: string;
+}
+
+export interface ConsumeCompleteDomainsOptions {
+  /**
+   * When set, stage shared `databases/audit.db` into this directory instead of
+   * mutating live `appDataRoot/databases/audit.db` during pre-cutover validation.
+   */
+  auditStagingDir?: string;
+  /** Invoked when the `audit` domain is staged into `auditStagingDir`. */
+  onAuditStaged?: (staged: StagedAuditRestore) => void;
+}
 
 export type DomainRestoreOutcomeState =
   | 'restored' | 'merged' | 'isolated_pending_trust' | 'failed' | 'skipped_absent' | 'skipped_excluded';
@@ -109,14 +127,12 @@ async function restoreDataDomain(
 }
 
 /** `restore_audit_db`（mod.rs:4098-4124）：经目标连接的 SQLite Backup API 写入，目标残留的 `-wal` 由目标连接接管。 */
-async function restoreAuditDb(
-  appDataRoot: string,
-  backupSubdir: string,
+async function restoreAuditDbToDestination(
+  source: string,
+  destination: string,
 ): Promise<boolean> {
-  const source = join(backupSubdir, 'databases', 'audit.db');
   if (!existsSync(source)) return false;
-  const destination = join(appDataRoot, 'databases', 'audit.db');
-  mkdirSync(join(appDataRoot, 'databases'), { recursive: true });
+  mkdirSync(join(destination, '..'), { recursive: true });
   const src = new Connection(source, { label: 'restore-audit-source', profile: PROFILES.plain, mustExist: true });
   try {
     await src.backupTo(destination);
@@ -126,12 +142,47 @@ async function restoreAuditDb(
   return true;
 }
 
+async function restoreAuditDb(
+  appDataRoot: string,
+  backupSubdir: string,
+): Promise<boolean> {
+  const source = join(backupSubdir, 'databases', 'audit.db');
+  const destination = join(appDataRoot, 'databases', 'audit.db');
+  return restoreAuditDbToDestination(source, destination);
+}
+
+/** Atomically swap a previously staged `audit.db` into `appDataRoot/databases/audit.db` during cutover commit. */
+export async function commitStagedAuditDb(staged: StagedAuditRestore): Promise<void> {
+  if (!existsSync(staged.stagedDbPath)) {
+    throw new Error(`暂存审计数据库不存在: ${staged.stagedDbPath}`);
+  }
+  await restoreAuditDbToDestination(staged.stagedDbPath, staged.liveDbPath);
+  try {
+    if (existsSync(staged.stagingDir)) rmSync(staged.stagingDir, { recursive: true, force: true });
+  } catch { // boundary-allow empty-catch: staged audit.db is already committed to live path; temp cleanup is best-effort.
+  }
+}
+
+/** Discard staged `audit.db` artifacts when pre-cutover validation or cutover fails. */
+export function discardStagedAuditDb(
+  staged: StagedAuditRestore | null,
+  fallbackStagingDir?: string,
+): void {
+  const dir = staged?.stagingDir ?? fallbackStagingDir;
+  if (!dir) return;
+  try {
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  } catch { // boundary-allow empty-catch: best-effort staging cleanup on failure path.
+  }
+}
+
 async function restoreAuditDomain(
   spec: PersistentDomainSpec,
   plan: DomainRestorePlan,
   manifest: BackupManifest,
   backupSubdir: string,
   appDataRoot: string,
+  options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport> {
   if (plan.status !== 'complete') {
     throw new Error(`audit restore plan 不可执行: ${statusText(plan.status)}`);
@@ -147,6 +198,41 @@ async function restoreAuditDomain(
   const hash = await sha256FileExactAsync(source, file.size);
   if (size !== file.size || hash.toLowerCase() !== file.sha256.toLowerCase()) {
     throw new Error('audit restore plan 的文件大小或 SHA-256 不匹配');
+  }
+  if (options?.auditStagingDir) {
+    const liveDbPath = join(appDataRoot, 'databases', 'audit.db');
+    if (existsSync(liveDbPath) && lstatSync(liveDbPath).isDirectory()) {
+      throw new Error('audit 目标路径是目录，无法替换审计数据库');
+    }
+    const stagingDir = options.auditStagingDir;
+    const stagedDbPath = join(stagingDir, 'audit.db');
+    if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true });
+    mkdirSync(stagingDir, { recursive: true });
+    if (!await restoreAuditDbToDestination(source, stagedDbPath)) {
+      throw new Error('audit 域声明 Complete 但暂存入口未落盘任何文件');
+    }
+    const verify = new Connection(stagedDbPath, {
+      label: 'restore-audit-staged-verify',
+      profile: PROFILES.plain,
+      mustExist: true,
+    });
+    try {
+      const check = integrityCheck(verify as never);
+      if (check !== 'ok') {
+        throw new Error(`暂存审计数据库完整性检查失败: ${check}`);
+      }
+    } finally {
+      verify.close();
+    }
+    options.onAuditStaged?.({ stagingDir, stagedDbPath, liveDbPath });
+    return {
+      domain_id: spec.id,
+      state: 'restored',
+      restored_files: plan.files.length,
+      restored_bytes: plan.total_size,
+      target: spec.restore_target,
+      detail: '已暂存并校验审计数据库，待切槽提交阶段原子替换到应用数据目录',
+    };
   }
   if (!await restoreAuditDb(appDataRoot, backupSubdir)) {
     throw new Error('audit 域声明 Complete 但恢复入口未落盘任何文件');
@@ -241,6 +327,7 @@ async function consumeOneCompleteDomain(
   backupSubdir: string,
   targetDir: string,
   appDataRoot: string,
+  options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport> {
   if (plan.files.length !== plan.archive_paths.length) {
     throw new Error(
@@ -260,7 +347,7 @@ async function consumeOneCompleteDomain(
     };
   }
   if (spec.id === 'audit') {
-    return restoreAuditDomain(spec, plan, manifest, backupSubdir, appDataRoot);
+    return restoreAuditDomain(spec, plan, manifest, backupSubdir, appDataRoot, options);
   }
   if (isPrimaryOrchestration(spec)) {
     return verifyPrimaryOrchestrationDomain(spec, plan, manifest, targetDir);
@@ -285,6 +372,7 @@ export async function consumeCompleteDomains(
   backupSubdir: string,
   targetDir: string,
   appDataRoot: string,
+  options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport[]> {
   const reports: DomainRestoreReport[] = [];
   for (const spec of persistentDomainRegistry()) {
@@ -303,7 +391,7 @@ export async function consumeCompleteDomains(
       );
     } else {
       try {
-        report = await consumeOneCompleteDomain(spec, plan, manifest, backupSubdir, targetDir, appDataRoot);
+        report = await consumeOneCompleteDomain(spec, plan, manifest, backupSubdir, targetDir, appDataRoot, options);
       } catch (error) {
         report = failed(
           spec.id,

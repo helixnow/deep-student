@@ -38,6 +38,10 @@ import {
 } from '@/components/LearningHeatmap/studyTimeReconciliation';
 import { formatLocalDateYmd, useLearningHeatmap } from '@/hooks/useLearningHeatmap';
 import { LlmUsageApi, type UsageSummary } from '@/api/llmUsageApi';
+import {
+  computePromptCacheMetrics,
+  sanitizeNonNegativeTokens,
+} from '@/utils/promptCacheMetrics';
 import { getTodoStatsOverview, type TodoStatsOverview } from '@/features/todo/api';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
@@ -329,6 +333,45 @@ const AiDashboardAppWindow: React.FC<AppWindowProps> = ({ onTitleChange }) => {
     return { completed, total, rate };
   }, [agenda.items.length, numericDays, todoStats]);
 
+  const cacheInsights = useMemo(() => {
+    const promptTokens = sanitizeNonNegativeTokens(usageSummary?.totalPromptTokens);
+    if (promptTokens === undefined) {
+      return {
+        hasPromptUsage: false,
+        rateDisplay: '—',
+        detailText: t('workbench:aiDashboard.cacheHitSummaryEmpty'),
+      };
+    }
+    const safeRawCached = sanitizeNonNegativeTokens(usageSummary?.totalCachedTokens) ?? 0;
+    const reuse = computePromptCacheMetrics(
+      promptTokens,
+      safeRawCached,
+      usageSummary?.totalCacheWriteTokens,
+    );
+    if (!reuse) {
+      return {
+        hasPromptUsage: false,
+        rateDisplay: '—',
+        detailText: t('workbench:aiDashboard.cacheHitSummaryEmpty'),
+      };
+    }
+    return {
+      hasPromptUsage: true,
+      rateDisplay: `${Math.round(reuse.hitPercent)}%`,
+      detailText:
+        reuse.cacheWriteTokens > 0
+          ? t('workbench:aiDashboard.cacheHitSummaryWithWrite', {
+              cached: formatCompactTokens(reuse.cachedTokens),
+              prompt: formatCompactTokens(reuse.effectivePromptTokens),
+              write: formatCompactTokens(reuse.cacheWriteTokens),
+            })
+          : t('workbench:aiDashboard.cacheHitSummary', {
+              cached: formatCompactTokens(reuse.cachedTokens),
+              prompt: formatCompactTokens(reuse.effectivePromptTokens),
+            }),
+    };
+  }, [usageSummary, t]);
+
   return (
     <div
       ref={ref}
@@ -422,6 +465,31 @@ const AiDashboardAppWindow: React.FC<AppWindowProps> = ({ onTitleChange }) => {
               </div>
               <span className="wb-ai-dashboard-insight-value">
                 {formatCompactTokens(usageSummary?.totalTokens ?? 0)}
+              </span>
+            </div>
+
+            <div
+              className="wb-ai-dashboard-cache-summary col-span-full flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-border/45 text-xs text-muted-foreground"
+              data-testid="wb-ai-dashboard-cache-summary"
+              data-has-prompt-usage={cacheInsights.hasPromptUsage ? 'true' : 'false'}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-medium text-muted-foreground">
+                  {t('workbench:aiDashboard.cacheHitRateLabel')}
+                </span>
+                <span
+                  className="shrink-0 font-semibold tabular-nums text-foreground"
+                  data-testid="wb-ai-dashboard-cache-hit-rate"
+                >
+                  {cacheInsights.rateDisplay}
+                </span>
+              </div>
+              <span
+                className="min-w-0 truncate tabular-nums text-muted-foreground"
+                data-testid="wb-ai-dashboard-cache-tokens"
+                title={cacheInsights.detailText}
+              >
+                {cacheInsights.detailText}
               </span>
             </div>
           </div>

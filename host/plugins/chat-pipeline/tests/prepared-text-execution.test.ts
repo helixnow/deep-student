@@ -84,7 +84,13 @@ describe('pipeline.rs prepared text stage calls provider and commits before term
     try {
       await expect(t.execute()).rejects.toThrow('LLM error: connection failed');
       expect(provider.call).toHaveBeenCalledTimes(1);
-      expect(host.ctx.chatSession.getMessageBlocks(t.ctx.assistantMessageId)[0]!.content).toBe('partial answer');
+      expect(host.ctx.chatSession.getMessage(t.ctx.assistantMessageId)!._meta?.terminalError).toBe('LLM error: connection failed');
+      expect(host.ctx.chatSession.getMessageBlocks(t.ctx.assistantMessageId)[0]).toMatchObject({
+        type: 'content',
+        status: 'error',
+        error: 'LLM error: connection failed',
+        content: 'partial answer',
+      });
       expect(t.events.filter(e => e.eventType).map(e => e.eventType)).toEqual(['stream_start', 'stream_error']);
       expect(t.states).toEqual([false, true]);
     } finally { t.emitter.dispose(); }

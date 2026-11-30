@@ -15,6 +15,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import { NOISE_TYPES, type NoiseType } from '@/features/pomodoro/noiseEngine';
 import { setAndroidBackgroundCompletion } from '@/features/pomodoro';
+import { isImeComposing } from '@/utils/keyboard';
 import { isAndroidMobileShell } from '@/utils/platform';
 
 // ============================================================================
@@ -90,6 +91,7 @@ const SliderRow: React.FC<{
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
+                if (isImeComposing(e)) return;
                 e.preventDefault();
                 commitDraft(draft);
               } else if (e.key === 'Escape') {

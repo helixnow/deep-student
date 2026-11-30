@@ -52,6 +52,7 @@ export type ApiConfig = {
   contextWindow: number | null;
   extraBody: { [key: string]: unknown } | null;
   resolvedAdapterId: string | null;
+  enablePromptCacheKey?: boolean | null;
 };
 /** dstu_core::llm_config::ApiConfig */
 export type ApiConfig__De = {
@@ -103,6 +104,7 @@ export type ApiConfig__De = {
   context_window?: number | null;
   contextWindow?: number | null;
   extraBody?: { [key: string]: unknown } | null;
+  enablePromptCacheKey?: boolean | null;
 };
 /** dstu_tutor::translation::chat_popover::ChatTranslationEvent */
 export type ChatTranslationEvent = {
@@ -460,6 +462,7 @@ export type VendorConfig = {
   sortOrder: number | null;
   maxTokensLimit: number | null;
   websiteUrl: string | null;
+  enablePromptCacheKey?: boolean | null;
 };
 /** dstu_llm::llm_manager::VendorConfig */
 export type VendorConfig__De = {
@@ -481,6 +484,7 @@ export type VendorConfig__De = {
   sortOrder?: number | null;
   maxTokensLimit?: number | null;
   websiteUrl?: string | null;
+  enablePromptCacheKey?: boolean | null;
 };
 /** ExternalScannedSourceInfo */
 export type ExternalScannedSourceInfo = {
@@ -538,6 +542,33 @@ export type ExternalLlmImportResult = {
   assignedSlotCount: number;
   warnings: string[];
   vendorIds: string[];
+};
+/** GatewayProtocolProbeOutcome */
+export type GatewayProtocolProbeOutcome = {
+  supported: boolean;
+  status: number | null;
+  reason: string;
+};
+/** GatewayProtocolProbeProtocols */
+export type GatewayProtocolProbeProtocols = {
+  openai_chat_completions: GatewayProtocolProbeOutcome;
+  openai_responses: GatewayProtocolProbeOutcome;
+  anthropic_messages: GatewayProtocolProbeOutcome;
+};
+/** GatewayProtocolProbeResult */
+export type GatewayProtocolProbeResult = {
+  baseUrl: string;
+  supportedProtocols: string[];
+  recommendedProtocol: string;
+  supportsOpenAIResponses: boolean;
+  supportsAnthropicMessages: boolean;
+  protocols: GatewayProtocolProbeProtocols;
+};
+/** DeepSeekBalanceResult */
+export type DeepSeekBalanceResult = {
+  balance: string;
+  currency: string;
+  fetchedAt: number;
 };
 
 export interface Commands {
@@ -797,6 +828,25 @@ export interface Commands {
     result: ExternalLlmImportResult;
     error: Shared.AppError;
   };
+  /** host/plugins/llm/src/plugin.ts */
+  probe_gateway_protocols: {
+    args: {
+      baseUrl: string;
+      apiKey?: string | null;
+      vendorId?: string | null;
+      timeoutMs?: number | null;
+    };
+    result: GatewayProtocolProbeResult;
+    error: Shared.AppError;
+  };
+  /** host/plugins/llm/src/plugin.ts */
+  deepseek_get_balance: {
+    args: {
+      vendorId?: string | null;
+    };
+    result: DeepSeekBalanceResult;
+    error: Shared.AppError;
+  };
 }
 
 export interface Events {
@@ -987,3 +1037,7 @@ export type ProbeExternalLlmCandidateModelsCommandArgs = Commands['probe_externa
 export type ProbeExternalLlmCandidateModelsCommandResult = Commands['probe_external_llm_candidate_models']['result'];
 export type ImportExternalLlmConfigsCommandArgs = Commands['import_external_llm_configs']['args'];
 export type ImportExternalLlmConfigsCommandResult = Commands['import_external_llm_configs']['result'];
+export type ProbeGatewayProtocolsCommandArgs = Commands['probe_gateway_protocols']['args'];
+export type ProbeGatewayProtocolsCommandResult = Commands['probe_gateway_protocols']['result'];
+export type DeepseekGetBalanceCommandArgs = Commands['deepseek_get_balance']['args'];
+export type DeepseekGetBalanceCommandResult = Commands['deepseek_get_balance']['result'];

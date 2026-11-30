@@ -86,7 +86,8 @@
     "translate": "Translate",
     "clear": "Clear",
     "translating": "Translating...",
-    "swap_languages": "Swap Languages"
+    "swap_languages": "Swap Languages",
+    "open_model_settings": "Open Model Settings"
   },
   "stats": {
     "characters": "Characters",
@@ -179,7 +180,7 @@
     "ocr_failed": "OCR recognition failed",
     "parse_failed": "Document parsing failed",
     "translate_failed": "Translation failed",
-    "model_not_configured": "Translation model or Model2 not configured",
+    "model_not_configured": "No translation model is configured yet. Please add an available model in Settings.",
     "file_too_large_dynamic": "File too large. Each file must be no larger than {{size}}MB",
     "unsupported_format": "Unsupported file format",
     "empty_text": "Please enter text to translate",

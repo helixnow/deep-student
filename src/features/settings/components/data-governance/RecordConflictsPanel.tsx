@@ -415,6 +415,8 @@ export const RecordConflictsPanel: React.FC<{
   const sectionRef = useRef<HTMLElement | null>(null);
   const onCountChangeRef = useRef(onCountChange);
   onCountChangeRef.current = onCountChange;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     if (!focusSignal) return;
@@ -577,13 +579,13 @@ export const RecordConflictsPanel: React.FC<{
         }
       }
     } catch (e: unknown) {
-      showGlobalNotification('error', t('data:governance.conflict_load_failed', { error: formatConflictError(e, t) }));
+      showGlobalNotification('error', tRef.current('data:governance.conflict_load_failed', { error: formatConflictError(e, tRef.current) }));
     } finally {
       if (requestGeneration.current === generation) {
         setLoading(false);
       }
     }
-  }, [t]);
+  }, []);
 
   const loadMore = useCallback(async () => {
     const generation = ++requestGeneration.current;
@@ -811,9 +813,9 @@ export const RecordConflictsPanel: React.FC<{
       const batches = await DataGovernanceApi.listSyncSnapshotBatches(20);
       setSnapshotBatches(batches);
     } catch (e: unknown) {
-      showGlobalNotification('error', t('data:governance.snapshot_load_failed', { error: formatConflictError(e, t) }));
+      showGlobalNotification('error', tRef.current('data:governance.snapshot_load_failed', { error: formatConflictError(e, tRef.current) }));
     }
-  }, [t]);
+  }, []);
 
   useRefreshOnReturn(() => { void refresh(); void refreshSnapshots(); });
 

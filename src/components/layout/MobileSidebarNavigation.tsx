@@ -18,6 +18,23 @@ import { useViewStore } from '@/stores/viewStore';
 import { isNavEntryActive, resolveNavEntryClick } from '@/app/navigation/cardsHub';
 import { useIsUILabEnabled } from '@/utils/uiLabToggle';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { isWorkbenchHostEnabled, useFocusedWorkbenchAppTypeId } from '@/shared/workbenchHost';
+
+const WORKBENCH_TYPE_ID_TO_VIEW: Record<string, CurrentView> = {
+  chat: 'chat-v2',
+  'chat-session': 'chat-v2',
+  files: 'learning-hub',
+  notes: 'learning-hub',
+  flashcards: 'flashcards',
+  taskDashboard: 'task-dashboard',
+  todo: 'todo',
+  settings: 'settings',
+  skills: 'skills-management',
+  templates: 'template-management',
+  sandbox: 'sandbox-workbench',
+  aiDashboard: 'dashboard',
+  media: 'media',
+};
 
 /** @deprecated 请优先使用 APP_EVENTS.MOBILE_APP_NAVIGATE；保留导出以兼容既有 import */
 export const MOBILE_APP_NAVIGATE_EVENT = APP_EVENTS.MOBILE_APP_NAVIGATE;
@@ -63,13 +80,18 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
 }) => {
   const { t, i18n } = useTranslation(['sidebar', 'common']);
   const currentView = useViewStore((state) => state.currentView);
+  const workbenchEnabled = isWorkbenchHostEnabled();
+  const focusedWorkbenchTypeId = useFocusedWorkbenchAppTypeId(workbenchEnabled);
+  const effectiveView: CurrentView =
+    (workbenchEnabled && focusedWorkbenchTypeId && WORKBENCH_TYPE_ID_TO_VIEW[focusedWorkbenchTypeId])
+    || currentView;
   const uiLabEnabled = useIsUILabEnabled();
   const navEntries = useSlot<ShellNavItem>('nav');
   const viewEntries = useSlot<ShellView>('views');
   const navItems = useMemo(() => shellNavigationItems(navEntries, { dev: import.meta.env.DEV, uiLabEnabled }, 'mobile'), [navEntries, uiLabEnabled]);
   const navigateDirect = useContext(MobileAppNavigationContext);
 
-  const currentCanonicalView = resolveShellView(currentView, viewEntries);
+  const currentCanonicalView = resolveShellView(effectiveView, viewEntries);
   const settingsItem = useMemo(
     () => navItems.find((item) => item.mobile?.placement === 'settings'),
     [navItems],
@@ -149,7 +171,7 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
       data-mobile-shell="sidebar-nav"
       data-mobile-app-launcher=""
       aria-label={t('common:navigation_label')}
-      className={cn('grid gap-1', includeSettingsTile ? 'grid-cols-4' : 'grid-cols-3', className)}
+      className={cn('grid gap-[2px]', includeSettingsTile ? 'grid-cols-4' : 'grid-cols-3', className)}
     >
       {launcherItems.map(({ id, owner, origin, view, icon: Icon, name, ariaLabel }) => {
         const isActive = isNavEntryActive(resolveShellView(view, viewEntries), currentCanonicalView);

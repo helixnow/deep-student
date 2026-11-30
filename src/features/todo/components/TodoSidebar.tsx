@@ -27,6 +27,7 @@ import {
   Calendar,
   Warning,
   Clock,
+  Check,
   CheckSquare,
   Plus,
   MagnifyingGlass,
@@ -67,6 +68,7 @@ import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
 import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useTouchFriendlyDndSensors';
 import { cn } from '@/lib/utils';
 import { WorkbenchSidebarRow, WorkbenchSidebarRowLabel } from '@/features/workbench/components/sidebar';
+import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import {
   AppMenu,
@@ -604,6 +606,9 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
 
   const [isCreating, setIsCreating] = useState(false);
   const [newListTitle, setNewListTitle] = useState('');
+  const newListInputRef = useRef<HTMLInputElement>(null);
+  const createRowRef = useRef<HTMLDivElement>(null);
+  const createOpenedAtRef = useRef(0);
   const [searchQuery, setSearchQuery] = useState('');
   // 行内重命名状态
   const [renamingListId, setRenamingListId] = useState<string | null>(null);
@@ -700,6 +705,24 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
   }, [dragActive]);
 
   // ===== 回调 =====
+  useEffect(() => {
+    if (!isCreating) return;
+    createOpenedAtRef.current = Date.now();
+    const raf = window.requestAnimationFrame(() => {
+      newListInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isCreating]);
+
+  const openCreateListInput = useCallback(() => {
+    expandSection('lists');
+    createOpenedAtRef.current = Date.now();
+    setIsCreating(true);
+    window.requestAnimationFrame(() => {
+      newListInputRef.current?.focus();
+    });
+  }, [expandSection]);
+
   // Enter 提交后输入框失焦仍会触发 blur 提交，用 in-flight 守卫防止重复创建
   const creatingListRef = useRef(false);
   const handleCreateList = useCallback(async () => {
@@ -1035,24 +1058,65 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
 
   const listSectionContent = (
     <>
-      {/* 新建列表输入（有内容时失焦即提交，避免丢输入） */}
+      {/* 新建列表输入（支持显式确认/取消按钮，防止点击触发按钮瞬间失焦销毁输入框） */}
       {isCreating && (
-        <div className="px-0.5 pb-1">
+        <div ref={createRowRef} className="flex items-center gap-1 px-0.5 pb-1">
           <Input
+            ref={newListInputRef}
             autoFocus
+            data-testid="todo-sidebar-new-list-input"
             value={newListTitle}
             onChange={(e) => setNewListTitle(e.target.value)}
             onKeyDown={handleCreateKeyDown}
-            onBlur={() => void handleCreateList()}
+            onBlur={(e) => {
+              if (createRowRef.current?.contains(e.relatedTarget as Node | null)) return;
+              if (Date.now() - createOpenedAtRef.current < 150) {
+                window.requestAnimationFrame(() => newListInputRef.current?.focus());
+                return;
+              }
+              void handleCreateList();
+            }}
             placeholder={t('todo:actions.newListPlaceholder')}
             className={cn(
-              'h-8 w-full rounded-[var(--radius-shell-control)] border [@media(pointer:coarse)]:h-11',
+              'h-8 min-w-0 flex-1 rounded-[var(--radius-shell-control)] border [@media(pointer:coarse)]:h-11',
               'border-[color:var(--shell-navigation-border)]',
               'bg-[color:var(--interactive-hover)] px-2.5 text-ui',
               'text-[color:var(--shell-navigation-foreground)]',
               'outline-none placeholder:text-[color:var(--shell-navigation-muted)]',
             )}
           />
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            iconOnly
+            data-testid="todo-sidebar-new-list-confirm"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleCreateList()}
+            disabled={!newListTitle.trim()}
+            aria-label={t('common:actions.confirm', '确认')}
+            title={t('common:actions.confirm', '确认')}
+            className="shrink-0 text-primary"
+          >
+            <Check size={14} weight="bold" />
+          </DsButton>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            iconOnly
+            data-testid="todo-sidebar-new-list-cancel"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setIsCreating(false);
+              setNewListTitle('');
+            }}
+            aria-label={t('common:actions.cancel', '取消')}
+            title={t('common:actions.cancel', '取消')}
+            className="shrink-0 text-[color:var(--shell-navigation-muted)] hover:text-[color:var(--shell-navigation-foreground)]"
+          >
+            <X size={14} />
+          </DsButton>
         </div>
       )}
 
@@ -1233,18 +1297,17 @@ export const TodoSidebar: React.FC<TodoSidebarProps> = ({ onItemSelect, onOpenTr
           action={
             <button
               type="button"
-              onClick={() => {
-                expandSection('lists');
-                setIsCreating(true);
-              }}
+              data-testid="todo-sidebar-new-list-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={openCreateListInput}
               aria-label={t('todo:actions.newList', '新建列表')}
               title={t('todo:actions.newList', '新建列表')}
               className={cn(
-                'flex h-5 w-5 items-center justify-center rounded-md',
-                'text-[color:var(--shell-navigation-muted)] opacity-0 transition-opacity duration-150',
-                'hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--shell-navigation-foreground)]',
-                'group-hover/todo-section:opacity-100 focus-visible:opacity-100',
-                // 触屏无 hover：常显 + ≥44px 命中区，否则新建入口不可发现/难点中
+                'flex h-6 w-6 items-center justify-center rounded-md',
+                'text-[color:var(--shell-navigation-muted)] opacity-75 transition-opacity duration-150',
+                'hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--shell-navigation-foreground)] hover:opacity-100',
+                'focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                // 触屏扩大至 ≥44px 命中区
                 '[@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11',
               )}
             >

@@ -12,9 +12,59 @@ import { attachResponseReasoningReplayItem, attachWebSearchReplayItems } from '.
 import { appendInjectionToCurrentUserMessage, mergeConsecutiveUserMessagesRespectingTransients, transientUserContentsForMerge } from './injection.ts';
 import { logDebug, logInfo } from './logging.ts';
 import { detectImageFormatFromBase64 as imageFormat } from './image_format.ts';
-import { sanitizeHistoryReasoningForTarget } from './reasoning_state_scope.ts';
+import { canReplayReasoningState, sanitizeHistoryReasoningForTarget } from './reasoning_state_scope.ts';
+import { effectiveApiProtocolForConfig } from './protocol.ts';
 
 type JsonObject = { [key: string]: JsonValue };
+
+export const SCOPED_THOUGHT_SIGNATURE_PREFIX = '__ds_sig_v1__:';
+
+/** Bind a raw thought_signature to a provider/endpoint/model/protocol stateScope. */
+export function scopeThoughtSignature(signature: string, stateScope: string): string {
+  if (signature === '' || signature.startsWith(SCOPED_THOUGHT_SIGNATURE_PREFIX)) return signature;
+  return `${SCOPED_THOUGHT_SIGNATURE_PREFIX}${stateScope}\n${signature}`;
+}
+
+/**
+ * Unwrap a scoped thought_signature ONLY when its stateScope matches the target config.
+ * Returns null for cross-provider/cross-protocol signatures so Gemini <-> Claude switches
+ * never forward foreign raw signatures. Unscoped legacy signatures pass through unchanged.
+ */
+export function unwrapThoughtSignatureForTarget(
+  signature: string | null | undefined,
+  config: ApiConfig,
+): string | null {
+  if (signature == null || signature === '') return null;
+  if (!signature.startsWith(SCOPED_THOUGHT_SIGNATURE_PREFIX)) return signature;
+  const newline = signature.indexOf('\n');
+  if (newline < 0) return null;
+  const savedScope = signature.slice(SCOPED_THOUGHT_SIGNATURE_PREFIX.length, newline);
+  const raw = signature.slice(newline + 1);
+  if (raw === '' || !canReplayReasoningState(savedScope, config)) return null;
+  return raw;
+}
+
+function sanitizeReplayReasoningItemForTarget(
+  item: unknown,
+  config: ApiConfig,
+): JsonValue | undefined {
+  if (item === undefined || item === null || typeof item !== 'object' || Array.isArray(item)) {
+    return item as JsonValue | undefined;
+  }
+  const record = item as Record<string, unknown>;
+  if (record.stateScope !== undefined && !canReplayReasoningState(record.stateScope, config)) {
+    return undefined;
+  }
+  if (record.type === 'redacted_thinking' && effectiveApiProtocolForConfig(config) !== 'anthropic_messages') {
+    return undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'stateScope')) {
+    const cleaned = structuredClone(record);
+    delete cleaned.stateScope;
+    return cleaned as JsonValue;
+  }
+  return structuredClone(item) as JsonValue;
+}
 
 /** mod.rs:8549; intentionally concatenates without inserting separators. */
 function coalesce(texts: readonly string[]): string | null {
@@ -43,20 +93,39 @@ function coalesce(texts: readonly string[]): string | null {
 export function buildModel2Messages(config: ApiConfig, history: readonly Model2HistoryMessage[],
   systemPrompt: string | null, requestHasTools: boolean, injectionTexts: readonly string[], deepseekFiles = false): JsonValue[] {
   const messages: JsonObject[] = [{ role: 'system', content: [{ type: 'text',
-    text: systemPrompt ?? `你是一个教学专家。请仔细分析这道错题，提供详细的解题思路和知识点讲解。\n\n${LATEX_OUTPUT_BRIEF}`,
-    cache_control: { type: 'ephemeral' } }] }];
+    text: systemPrompt ?? `你是一个教学专家。请仔细分析这道错题，提供详细的解题思路和知识点讲解。\n\n${LATEX_OUTPUT_BRIEF}` }] }];
   const originals = new Map<ToolCallMessage, Model2HistoryMessage>();
   const normalized = history.map(original => {
     // Legacy unscoped history keeps its existing replay policy. Scoped state may
     // only be replayed against the exact provider/endpoint/model/protocol target.
     let message = original;
-    if (original.stateScope != null) {
-      message = sanitizeHistoryReasoningForTarget([original], config)[0]!;
-      if (message !== original && message.metadata?.openai_responses_reasoning_item !== undefined) {
-        const metadata = { ...message.metadata };
-        delete metadata.openai_responses_reasoning_item;
-        message = { ...message, metadata };
+    const metadataScope = original.metadata !== null && typeof original.metadata === 'object' && !Array.isArray(original.metadata)
+      && typeof original.metadata.stateScope === 'string'
+      ? original.metadata.stateScope
+      : null;
+    const effectiveScope = original.stateScope ?? metadataScope;
+    if (effectiveScope != null) {
+      const candidate = original.stateScope != null ? original : { ...original, stateScope: effectiveScope };
+      const sanitized = sanitizeHistoryReasoningForTarget([candidate], config)[0]!;
+      if (sanitized !== candidate) {
+        message = sanitized;
+        if (message.metadata?.openai_responses_reasoning_item !== undefined) {
+          const metadata = { ...message.metadata };
+          delete metadata.openai_responses_reasoning_item;
+          message = { ...message, metadata };
+        }
       }
+    }
+    const unwrappedSignature = unwrapThoughtSignatureForTarget(message.thought_signature, config);
+    if (unwrappedSignature !== (message.thought_signature ?? null)) {
+      message = { ...message, thought_signature: unwrappedSignature };
+    }
+    if (message.metadata?.openai_responses_reasoning_item !== undefined) {
+      const sanitizedItem = sanitizeReplayReasoningItemForTarget(message.metadata.openai_responses_reasoning_item, config);
+      const metadata = { ...message.metadata };
+      if (sanitizedItem === undefined) delete metadata.openai_responses_reasoning_item;
+      else metadata.openai_responses_reasoning_item = sanitizedItem;
+      message = { ...message, metadata };
     }
     const value: ToolCallMessage = { role: message.role, content: message.content, metadata: message.metadata,
       thinkingContent: message.thinking_content, thoughtSignature: message.thought_signature,
@@ -125,20 +194,42 @@ export function buildModel2Messages(config: ApiConfig, history: readonly Model2H
       }
     } else if (message.role === 'assistant') {
       const thinking = message.thinking_content;
+      const signature = message.thought_signature != null && message.thought_signature !== ''
+        ? message.thought_signature : null;
       let assistant: JsonObject = { role: 'assistant', content: message.content };
       if (thinking != null && thinking !== '' && adapter.requiresThinkingInHistory(config)) {
         const formatted = adapter.formatToolCallMessage([], thinking);
-        const blocks: JsonValue[] = formatted === null ? [{ type: 'thinking', thinking }]
+        const blocks: JsonValue[] = formatted === null
+          ? [{ type: 'thinking', thinking, ...(signature === null ? {} : { signature }) }]
           : Array.isArray(formatted) ? structuredClone(formatted) as JsonValue[] : [formatted as JsonValue];
+        if (signature !== null) {
+          for (const block of blocks) {
+            if (block !== null && typeof block === 'object' && !Array.isArray(block)
+              && (block as JsonObject).type === 'thinking'
+              && !Object.prototype.hasOwnProperty.call(block, 'signature')) {
+              (block as JsonObject).signature = signature;
+              break;
+            }
+          }
+        }
         if (message.content !== '') blocks.push({ type: 'text', text: message.content });
         assistant = { role: 'assistant', content: blocks };
       } else if (thinking != null && thinking !== '' && shouldPassbackPlainAssistantReasoningForRequest(config, requestHasTools)) {
         if (policy === 'deep_seek_style') assistant.reasoning_content = thinking;
         else if (policy === 'reasoning_details') assistant.reasoning_details = [{ type: 'thinking', text: thinking,
-          ...(message.thought_signature == null ? {} : { signature: message.thought_signature }) }];
+          ...(signature === null ? {} : { signature }) }];
       }
+      if (signature !== null) assistant.thought_signature = signature;
       attachWebSearchReplayItems(message.metadata, assistant);
       attachResponseReasoningReplayItem(message.metadata, assistant);
+      if (assistant.response_reasoning_item === undefined && effectiveApiProtocolForConfig(config) === 'anthropic_messages') {
+        const item = message.metadata?.openai_responses_reasoning_item;
+        if (item !== null && item !== undefined && typeof item === 'object' && !Array.isArray(item)
+          && (item as Record<string, unknown>).type === 'redacted_thinking'
+          && typeof (item as Record<string, unknown>).data === 'string') {
+          assistant.response_reasoning_item = structuredClone(item) as JsonValue;
+        }
+      }
       messages.push(assistant);
     } else if (message.role === 'tool') {
       messages.push(message.tool_result == null ? { role: 'assistant', content: message.content }

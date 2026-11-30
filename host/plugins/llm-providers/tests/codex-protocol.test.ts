@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { CodexAuthError } from '../src/openai-codex/error.ts';
 import { CodexRequestAuth, StoredCodexSession } from '../src/openai-codex/types.ts';
 import { CodexEndpointConfig, buildCodexRequestHeaders, prepareCodexResponsesBody, codexSseToResponsesJson, CODEX_ORIGINATOR, CODEX_RESPONSES_BETA } from '../src/openai-codex/protocol.ts';
+import { stablePromptCacheKey } from '../src/openai-codex/prepare.ts';
 import type { JsonObject, JsonValue } from '../api.ts';
 
 const session = (accountId = 'account-123456789') => new StoredCodexSession({ schemaVersion: 1, accessToken: 'access-secret', refreshToken: 'refresh-secret', idToken: 'id-secret', expiresAtUnixMs: 42n, accountId, email: 'user@example.com', planType: 'plus', isFedramp: false, lastRefreshAt: null });
@@ -63,9 +64,59 @@ it('responses_body_key_order_follows_serde_json_preserve_order_swap_remove', () 
   const prepared = prepareCodexResponsesBody({ model: 'gpt-5.4', input: [], store: true, stream: false, include: ['file_search_call.results'],
     max_output_tokens: 100, max_completion_tokens: 101, max_tokens: 102, max_total_tokens: 103, temperature: 0.2, top_p: 0.8,
     reasoning: { effort: 'xhigh' } });
-  expect(Object.keys(prepared)).toEqual(['model', 'input', 'store', 'stream', 'reasoning', 'include']);
+  expect(Object.keys(prepared)).toEqual(['model', 'input', 'store', 'stream', 'reasoning', 'include', 'instructions']);
   expect(Object.keys(prepareCodexResponsesBody({ model: 'gpt-5.4', include: [], input: [], text: {} })))
-    .toEqual(['model', 'stream', 'input', 'text', 'store', 'include']);
+    .toEqual(['model', 'stream', 'input', 'text', 'store', 'include', 'instructions']);
+});
+
+it('codex_body_strips_cache_options_ensures_instructions_and_clamps_prompt_cache_key', () => {
+  const longKey = 'session-' + 'a'.repeat(100);
+  const prepared = prepareCodexResponsesBody({
+    model: 'gpt-5.6',
+    input: [{ role: 'developer', content: [{ type: 'input_text', text: 'sys', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+    cache_retention: 'long',
+    cacheRetention: 'short',
+    prompt_cache_retention: '24h',
+    prompt_cache_options: { mode: 'automatic', retention: '12h' },
+    prompt_cache_breakpoint: { mode: 'explicit' },
+    prompt_cache_key: longKey,
+  });
+  expect(prepared).not.toHaveProperty('cache_retention');
+  expect(prepared).not.toHaveProperty('cacheRetention');
+  expect(prepared).not.toHaveProperty('prompt_cache_retention');
+  expect(prepared).not.toHaveProperty('prompt_cache_options');
+  expect(prepared).not.toHaveProperty('prompt_cache_breakpoint');
+  expect(((prepared.input as JsonObject[])[0]!.content as JsonObject[])[0]).not.toHaveProperty('prompt_cache_breakpoint');
+  expect(prepared.instructions).toBe('');
+  expect(typeof prepared.prompt_cache_key).toBe('string');
+  expect((prepared.prompt_cache_key as string).length).toBeLessThanOrEqual(64);
+  expect(stablePromptCacheKey(longKey)).toBe(prepared.prompt_cache_key);
+  expect(stablePromptCacheKey('short-sess')).toBe('short-sess');
+
+  const blankKey = prepareCodexResponsesBody({
+    model: 'gpt-5.6',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+    prompt_cache_key: '   ',
+  });
+  expect(blankKey).not.toHaveProperty('prompt_cache_key');
+
+  const snakeNone = prepareCodexResponsesBody({
+    model: 'gpt-5.6',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+    cache_retention: 'none',
+    prompt_cache_key: 'session-should-be-stripped',
+  });
+  expect(snakeNone).not.toHaveProperty('cache_retention');
+  expect(snakeNone).not.toHaveProperty('prompt_cache_key');
+
+  const camelNone = prepareCodexResponsesBody({
+    model: 'gpt-5.6',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+    cacheRetention: 'none',
+    prompt_cache_key: 'session-should-be-stripped',
+  });
+  expect(camelNone).not.toHaveProperty('cacheRetention');
+  expect(camelNone).not.toHaveProperty('prompt_cache_key');
 });
 it('sse_bridge_aggregates_text_reasoning_tools_and_usage', () => {
   const events = [

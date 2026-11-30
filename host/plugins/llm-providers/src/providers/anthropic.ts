@@ -5,6 +5,7 @@ import { array, cloneExact, field, fieldI64, i32At, i64At, losslessJsonField, ob
 import { parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
 import { remoteImageBase64Payload } from '../media/remote-image.ts';
 import { removeKey } from '../json_map.ts';
+import { extractHost, isMoonshotHost, normalizeCacheRetention, type CacheRetention } from './provider-utils.ts';
 
 /** providers/mod.rs:3042. Anthropic hard limit: 4 cache_control breakpoints per request. */
 export const ANTHROPIC_CACHE_BREAKPOINT_BUDGET = 4;
@@ -55,6 +56,7 @@ export function claudeGeneration(model: string): ClaudeGeneration {
   }
   if (family === 'haiku') {
     if (major === 0) return 'unsupported';
+    if (major >= 5) return 'adaptive';
     return major === 4 ? 'manual' : 'unsupported';
   }
   return 'unsupported';
@@ -80,7 +82,25 @@ function f32Shortest(value: number): number {
 
 function asI32(value: number): number { return value | 0; }
 
-function ephemeral(): JsonObject { return { type: 'ephemeral' }; }
+function ephemeral(ttl?: '1h'): JsonObject {
+  return ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' };
+}
+
+function isOfficialAnthropicHost(host: string): boolean {
+  return host === 'api.anthropic.com';
+}
+
+function endpointSupportsLongTtl(host: string): boolean {
+  return host === '' || isOfficialAnthropicHost(host) || host === 'openrouter.ai';
+}
+
+function sanitizeCacheControlForHost(marker: JsonValue, allowLongTtl: boolean): JsonObject | undefined {
+  const obj = object(marker);
+  if (!obj || string(obj.type) !== 'ephemeral') return undefined;
+  const cloned = structuredClone(obj);
+  if (!allowLongTtl && Object.hasOwn(cloned, 'ttl')) delete cloned.ttl;
+  return cloned;
+}
 
 export interface AnthropicTool {
   name: string;
@@ -89,12 +109,32 @@ export interface AnthropicTool {
   cache_control?: JsonValue;
 }
 
-/** providers/mod.rs:3049 `enforce_anthropic_cache_breakpoint_budget`. */
-export function enforceAnthropicCacheBreakpointBudget(tools: AnthropicTool[] | undefined, systemBlocks: JsonObject[]): void {
-  const blockBudget = ANTHROPIC_CACHE_BREAKPOINT_BUDGET - 1;
+type AnthropicMessage = { role: 'user' | 'assistant'; content: JsonObject[] };
+
+/**
+ * Enforce Anthropic's 4 cache_control breakpoint hard limit across tools, system, and messages.
+ * Strips earliest markers first (tools -> system -> earliest message blocks).
+ */
+export function enforceAnthropicCacheBreakpointBudget(
+  tools: AnthropicTool[] | undefined,
+  systemBlocks: JsonObject[],
+  messages?: AnthropicMessage[],
+  reserveTopLevel = false,
+): void {
+  const blockBudget = reserveTopLevel
+    ? ANTHROPIC_CACHE_BREAKPOINT_BUDGET - 1
+    : ANTHROPIC_CACHE_BREAKPOINT_BUDGET;
   const toolMarkerCount = tools?.filter(tool => Object.hasOwn(tool, 'cache_control')).length ?? 0;
   const systemMarkerCount = systemBlocks.filter(block => Object.hasOwn(block, 'cache_control')).length;
-  let overflow = Math.max(0, toolMarkerCount + systemMarkerCount - blockBudget);
+  let messageMarkerCount = 0;
+  if (messages) {
+    for (const message of messages) {
+      for (const block of message.content) {
+        if (Object.hasOwn(block, 'cache_control')) messageMarkerCount += 1;
+      }
+    }
+  }
+  let overflow = Math.max(0, toolMarkerCount + systemMarkerCount + messageMarkerCount - blockBudget);
   if (overflow === 0) return;
   if (tools) {
     for (const tool of tools) {
@@ -106,23 +146,79 @@ export function enforceAnthropicCacheBreakpointBudget(tools: AnthropicTool[] | u
     if (overflow === 0) break;
     if (Object.hasOwn(block, 'cache_control')) { removeKey(block, 'cache_control'); overflow -= 1; }
   }
+  if (messages) {
+    for (const message of messages) {
+      for (const block of message.content) {
+        if (overflow === 0) break;
+        if (Object.hasOwn(block, 'cache_control')) { removeKey(block, 'cache_control'); overflow -= 1; }
+      }
+    }
+  }
+}
+
+function stripAllBlockCacheControls(
+  tools: AnthropicTool[] | undefined,
+  systemBlocks: JsonObject[],
+  messages: AnthropicMessage[],
+): void {
+  if (tools) {
+    for (const tool of tools) {
+      if (Object.hasOwn(tool, 'cache_control')) delete tool.cache_control;
+    }
+  }
+  for (const block of systemBlocks) {
+    if (Object.hasOwn(block, 'cache_control')) removeKey(block, 'cache_control');
+  }
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (Object.hasOwn(block, 'cache_control')) removeKey(block, 'cache_control');
+    }
+  }
+}
+
+function isCacheableMessageBlock(block: JsonObject): boolean {
+  const blockType = string(block.type) ?? '';
+  return blockType !== 'thinking' && blockType !== 'redacted_thinking';
+}
+
+function findLastCacheableMessageBlock(messages: AnthropicMessage[]): JsonObject | undefined {
+  for (let m = messages.length - 1; m >= 0; m -= 1) {
+    const content = messages[m]!.content;
+    for (let b = content.length - 1; b >= 0; b -= 1) {
+      const block = content[b]!;
+      if (isCacheableMessageBlock(block)) return block;
+    }
+  }
+  return undefined;
 }
 
 /** providers/mod.rs:3094 `extract_system_text_blocks`. */
-function extractSystemTextBlocks(message: JsonValue): JsonObject[] {
+function extractSystemTextBlocks(message: JsonValue, allowCacheControl: boolean, allowLongTtl: boolean): JsonObject[] {
   const content = field(message, 'content');
   if (content === undefined) return [];
-  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  const msgObj = object(message);
+  if (typeof content === 'string') {
+    if (content === '') return [];
+    const block: JsonObject = { type: 'text', text: content };
+    if (allowCacheControl && msgObj && Object.hasOwn(msgObj, 'cache_control')) {
+      const sanitized = sanitizeCacheControlForHost(msgObj.cache_control!, allowLongTtl);
+      if (sanitized !== undefined) block.cache_control = sanitized;
+    }
+    return [block];
+  }
   const parts = array(content);
   if (!parts) return [];
   const blocks: JsonObject[] = [];
   for (const part of parts) {
     if (string(field(part, 'type')) !== 'text') continue;
     const text = string(field(part, 'text'));
-    if (text === undefined) continue;
+    if (text === undefined || text === '') continue;
     const block: JsonObject = { type: 'text', text };
     const partObject = object(part);
-    if (partObject && Object.hasOwn(partObject, 'cache_control')) block.cache_control = structuredClone(partObject.cache_control!);
+    if (allowCacheControl && partObject && Object.hasOwn(partObject, 'cache_control')) {
+      const sanitized = sanitizeCacheControlForHost(partObject.cache_control!, allowLongTtl);
+      if (sanitized !== undefined) block.cache_control = sanitized;
+    }
     blocks.push(block);
   }
   return blocks;
@@ -190,7 +286,11 @@ function convertToolChoice(choice: JsonValue | undefined): JsonValue | undefined
 }
 
 /** providers/mod.rs:3421 `convert_tool_definition`. */
-function convertToolDefinition(value: JsonValue): AnthropicTool | undefined {
+function convertToolDefinition(
+  value: JsonValue,
+  allowCacheControl: boolean,
+  allowLongTtl: boolean,
+): AnthropicTool | undefined {
   if ((string(field(value, 'type')) ?? 'function') !== 'function') return undefined;
   const fn = object(field(value, 'function'));
   if (!fn) return undefined;
@@ -203,35 +303,66 @@ function convertToolDefinition(value: JsonValue): AnthropicTool | undefined {
   const schemaObject = object(inputSchema);
   if (schemaObject && !Object.hasOwn(schemaObject, 'type')) schemaObject.type = 'object';
   const valueObject = object(value);
-  const hasCacheControl = valueObject !== undefined && Object.hasOwn(valueObject, 'cache_control');
+  const cacheControl = allowCacheControl && valueObject !== undefined && Object.hasOwn(valueObject, 'cache_control')
+    ? sanitizeCacheControlForHost(valueObject.cache_control!, allowLongTtl)
+    : undefined;
   const tool = {
     name: sanitizeToolName(rawName),
     ...(description !== undefined ? { description } : {}),
     input_schema: inputSchema,
-    ...(hasCacheControl ? { cache_control: structuredClone(valueObject.cache_control!) } : {}),
+    ...(cacheControl !== undefined ? { cache_control: cacheControl } : {}),
   } as AnthropicTool;
   return tool;
 }
 
 /** providers/mod.rs:3119 `convert_user_message`. */
-function convertUserMessage(message: JsonValue): { role: 'user'; content: JsonObject[] } | undefined {
+function convertUserMessage(
+  message: JsonValue,
+  allowCacheControl: boolean,
+  allowLongTtl: boolean,
+): { role: 'user'; content: JsonObject[] } | undefined {
   const content = field(message, 'content');
   if (content === undefined) return undefined;
+  const msgObj = object(message);
   const blocks: JsonObject[] = [];
   if (typeof content === 'string') {
-    if (content !== '') blocks.push({ type: 'text', text: content });
+    if (content !== '') {
+      const block: JsonObject = { type: 'text', text: content };
+      if (allowCacheControl && msgObj && Object.hasOwn(msgObj, 'cache_control')) {
+        const sanitized = sanitizeCacheControlForHost(msgObj.cache_control!, allowLongTtl);
+        if (sanitized !== undefined) block.cache_control = sanitized;
+      }
+      blocks.push(block);
+    }
   } else {
     for (const part of array(content) ?? []) {
+      const partObj = object(part);
       const partType = string(field(part, 'type'));
+      const partCache = allowCacheControl && partObj && Object.hasOwn(partObj, 'cache_control')
+        ? sanitizeCacheControlForHost(partObj.cache_control!, allowLongTtl)
+        : undefined;
       if (partType === 'text') {
         const text = string(field(part, 'text'));
-        if (text !== undefined && text !== '') blocks.push({ type: 'text', text });
+        if (text !== undefined && text !== '') {
+          const block: JsonObject = { type: 'text', text };
+          if (partCache !== undefined) block.cache_control = partCache;
+          blocks.push(block);
+        }
       } else if (partType === 'image_url') {
         const url = string(field(field(part, 'image_url'), 'url'));
         if (url === undefined) continue;
         const payload = createBase64Payload(url);
-        if (payload) blocks.push({ type: 'image', source: { type: 'base64', media_type: payload[0], data: payload[1] } });
+        if (payload) {
+          const block: JsonObject = { type: 'image', source: { type: 'base64', media_type: payload[0], data: payload[1] } };
+          if (partCache !== undefined) block.cache_control = partCache;
+          blocks.push(block);
+        }
       }
+    }
+    if (allowCacheControl && msgObj && Object.hasOwn(msgObj, 'cache_control')
+      && blocks.length > 0 && !blocks.some(block => Object.hasOwn(block, 'cache_control'))) {
+      const sanitized = sanitizeCacheControlForHost(msgObj.cache_control!, allowLongTtl);
+      if (sanitized !== undefined) blocks[blocks.length - 1]!.cache_control = sanitized;
     }
   }
   return blocks.length ? { role: 'user', content: blocks } : undefined;
@@ -268,7 +399,7 @@ function convertAssistantMessage(message: JsonValue): { role: 'assistant'; conte
           const name = string(field(part, 'name')) ?? '';
           const partObject = object(part);
           const input = partObject && Object.hasOwn(partObject, 'input') ? structuredClone(partObject.input!) : {};
-          blocks.push({ type: 'tool_use', id, name, input: structuredClone(input) });
+          blocks.push({ type: 'tool_use', id, name, input });
         }
       }
     }
@@ -280,11 +411,29 @@ function convertAssistantMessage(message: JsonValue): { role: 'assistant'; conte
     const id = string(field(toolCall, 'id')) ?? `tool_call_${crypto.randomUUID()}`;
     const rawArguments = string(field(fn, 'arguments')) ?? '{}';
     const parsedArguments = parseJson(rawArguments);
-    // serde_json parses `null` to Value::Null and only a parse error yields {}.
     const input = parsedArguments === undefined ? {} : parsedArguments;
     blocks.push({ type: 'tool_use', id, name, input });
   }
-  const signature = string(field(message, 'thought_signature'));
+  const rawSignature = string(field(message, 'thought_signature'));
+  // Never forward an un-unwrapped internal scoped thought_signature envelope to Anthropic.
+  const signature = rawSignature !== undefined && !rawSignature.startsWith('__ds_sig_v1__:')
+    ? rawSignature
+    : undefined;
+  const replayRedactedItems: JsonObject[] = [];
+  const collectRedacted = (candidate: JsonValue | undefined): void => {
+    const item = object(candidate);
+    if (!item || string(item.type) !== 'redacted_thinking') return;
+    const data = string(item.data);
+    if (data !== undefined && data !== '') replayRedactedItems.push({ type: 'redacted_thinking', data });
+  };
+  for (const item of array(field(message, 'response_reasoning_items')) ?? []) collectRedacted(item);
+  if (replayRedactedItems.length === 0) collectRedacted(field(message, 'response_reasoning_item'));
+  for (let i = replayRedactedItems.length - 1; i >= 0; i -= 1) {
+    const redacted = replayRedactedItems[i]!;
+    if (!blocks.some(block => block.type === 'redacted_thinking' && block.data === redacted.data)) {
+      blocks.unshift(redacted);
+    }
+  }
   if (signature !== undefined && signature !== '') {
     let attached = false;
     for (const block of blocks) {
@@ -293,15 +442,24 @@ function convertAssistantMessage(message: JsonValue): { role: 'assistant'; conte
       attached = true;
       break;
     }
-    if (!attached && blocks.some(block => block.type === 'tool_use')) {
+    // Preserve thought_signature on BOTH tool-call and plain assistant messages.
+    if (!attached && blocks.length > 0) {
       blocks.unshift(thinkingBlock('', signature));
     }
   }
-  return blocks.length ? { role: 'assistant', content: blocks } : undefined;
+  // Strip any thinking block lacking a valid non-empty signature to prevent HTTP 400.
+  const validBlocks = blocks.filter(block =>
+    block.type !== 'thinking' || (typeof block.signature === 'string' && block.signature !== ''),
+  );
+  return validBlocks.length ? { role: 'assistant', content: validBlocks } : undefined;
 }
 
 /** providers/mod.rs:3322 `convert_tool_result_message`. */
-function convertToolResultMessage(message: JsonValue): { role: 'user'; content: JsonObject[] } | undefined {
+function convertToolResultMessage(
+  message: JsonValue,
+  allowCacheControl: boolean,
+  allowLongTtl: boolean,
+): { role: 'user'; content: JsonObject[] } | undefined {
   const toolUseId = string(field(message, 'tool_call_id')) ?? '';
   if (toolUseId === '') return undefined;
   const parts: JsonObject[] = [];
@@ -319,6 +477,11 @@ function convertToolResultMessage(message: JsonValue): { role: 'user'; content: 
   if (parts.length) block.content = parts;
   const isError = field(message, 'is_error');
   if (typeof isError === 'boolean') block.is_error = isError;
+  const msgObj = object(message);
+  if (allowCacheControl && msgObj && Object.hasOwn(msgObj, 'cache_control')) {
+    const sanitized = sanitizeCacheControlForHost(msgObj.cache_control!, allowLongTtl);
+    if (sanitized !== undefined) block.cache_control = sanitized;
+  }
   return { role: 'user', content: [block] };
 }
 
@@ -327,20 +490,32 @@ function mergeTextContent(existing: JsonObject[], incoming: JsonObject[]): void 
   for (const block of incoming) {
     if (block.type === 'text') {
       const target = existing.find(candidate => candidate.type === 'text');
-      if (target) target.text = `${String(target.text ?? '')}\n\n${String(block.text ?? '')}`;
-      else existing.push(block);
+      if (target) {
+        target.text = `${String(target.text ?? '')}\n\n${String(block.text ?? '')}`;
+        if (Object.hasOwn(block, 'cache_control')) target.cache_control = block.cache_control!;
+      } else existing.push(block);
     } else existing.push(block);
   }
+}
+
+function extractAnthropicCacheCreationGranular(usageObject: JsonObject | undefined): JsonObject | undefined {
+  const detail = object(usageObject?.cache_creation);
+  if (!detail) return undefined;
+  const result: JsonObject = {};
+  const ephemeral5m = i64At(detail, 'ephemeral_5m_input_tokens');
+  if (ephemeral5m !== undefined && ephemeral5m >= 0) result.ephemeral_5m_input_tokens = ephemeral5m;
+  const ephemeral1h = i64At(detail, 'ephemeral_1h_input_tokens');
+  if (ephemeral1h !== undefined && ephemeral1h >= 0) result.ephemeral_1h_input_tokens = ephemeral1h;
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /** providers/mod.rs:3562 `build_usage_event`. */
 export function buildUsageEvent(usage: JsonValue): JsonValue {
   const usageObject = object(usage);
-  // `get(a).or_else(|| get(b))` picks the first present key (even a non-integer one).
   const firstPresent = (...keys: string[]): string => keys.find(key => usageObject?.[key] !== undefined) ?? keys[0]!;
-  const inputTokens = i32At(usageObject, firstPresent('input_tokens', 'prompt_tokens')) ?? 0;
+  const rawInputTokens = i32At(usageObject, firstPresent('input_tokens', 'prompt_tokens')) ?? 0;
   const outputTokens = i32At(usageObject, firstPresent('output_tokens', 'completion_tokens')) ?? 0;
-  const totalTokens = i32At(usageObject, 'total_tokens') ?? asI32(inputTokens + outputTokens);
+
   const cachedCandidates: number[] = [];
   const cacheRead = i64At(usageObject, 'cache_read_input_tokens');
   if (cacheRead !== undefined && cacheRead >= 0) cachedCandidates.push(cacheRead);
@@ -354,14 +529,34 @@ export function buildUsageEvent(usage: JsonValue): JsonValue {
   if (geminiCached !== undefined && geminiCached >= 0) cachedCandidates.push(geminiCached);
   const cachedTokens = cachedCandidates.length ? Math.max(...cachedCandidates) : undefined;
 
+  const cacheCreationDetail = extractAnthropicCacheCreationGranular(usageObject);
+  const granularSum = cacheCreationDetail
+    ? (i64At(cacheCreationDetail, 'ephemeral_5m_input_tokens') ?? 0)
+      + (i64At(cacheCreationDetail, 'ephemeral_1h_input_tokens') ?? 0)
+    : undefined;
+
   const writeCandidates: number[] = [];
-  const cacheCreation = i64At(usageObject, 'cache_creation_input_tokens');
+  const rawCacheCreation = i64At(usageObject, 'cache_creation_input_tokens');
+  const cacheCreation = rawCacheCreation ?? granularSum;
   if (cacheCreation !== undefined && cacheCreation >= 0) writeCandidates.push(cacheCreation);
   const responsesWrite = i64At(field(usage, 'input_tokens_details'), 'cache_write_tokens');
   if (responsesWrite !== undefined && responsesWrite >= 0) writeCandidates.push(responsesWrite);
   const gatewayWrite = i64At(usageObject, 'cache_write_tokens');
   if (gatewayWrite !== undefined && gatewayWrite >= 0) writeCandidates.push(gatewayWrite);
+  const topLevelCreation = i64At(usageObject, 'cache_creation_tokens');
+  if (topLevelCreation !== undefined && topLevelCreation >= 0) writeCandidates.push(topLevelCreation);
   const cacheWriteTokens = writeCandidates.length ? Math.max(...writeCandidates) : undefined;
+
+  // Anthropic's input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.
+  const isAnthropicAdditive = usageObject !== undefined
+    && !Object.hasOwn(usageObject, 'prompt_tokens')
+    && !Object.hasOwn(usageObject, 'input_tokens_details')
+    && (cacheRead !== undefined || cacheCreation !== undefined || cacheCreationDetail !== undefined);
+
+  const canonicalInputTokens = isAnthropicAdditive
+    ? asI32(rawInputTokens + (cacheRead ?? 0) + (cacheCreation ?? 0))
+    : rawInputTokens;
+  const totalTokens = i32At(usageObject, 'total_tokens') ?? asI32(canonicalInputTokens + outputTokens);
 
   const reasoningHolder = usageObject && Object.hasOwn(usageObject, 'reasoning_tokens')
     ? usageObject
@@ -370,11 +565,11 @@ export function buildUsageEvent(usage: JsonValue): JsonValue {
       : field(usage, 'output_tokens_details');
   const reasoningTokens = i64At(reasoningHolder, 'reasoning_tokens');
 
-  return {
-    input_tokens: inputTokens,
+  const event: JsonObject = {
+    input_tokens: canonicalInputTokens,
     output_tokens: outputTokens,
     total_tokens: totalTokens,
-    prompt_tokens: inputTokens,
+    prompt_tokens: canonicalInputTokens,
     completion_tokens: outputTokens,
     cached_tokens: cachedTokens ?? null,
     cache_write_tokens: cacheWriteTokens ?? null,
@@ -382,6 +577,10 @@ export function buildUsageEvent(usage: JsonValue): JsonValue {
     total_tokens_openai: totalTokens,
     original: structuredClone(usage),
   };
+  if (cacheRead !== undefined && cacheRead >= 0) event.cache_read_input_tokens = cacheRead;
+  if (cacheCreation !== undefined && cacheCreation >= 0) event.cache_creation_input_tokens = cacheCreation;
+  if (cacheCreationDetail !== undefined) event.cache_creation = cacheCreationDetail;
+  return event;
 }
 
 /** providers/mod.rs:3667 `convert_anthropic_response_to_openai`. */
@@ -390,12 +589,23 @@ export function convertAnthropicResponseToOpenai(response: JsonValue, model: str
   const content = array(field(response, 'content'));
   if (!content) return undefined;
   const textSegments: string[] = [];
+  const thinkingSegments: string[] = [];
+  const redactedThinkingBlocks: JsonObject[] = [];
+  let thoughtSignature: string | undefined;
   const toolCalls: JsonValue[] = [];
   content.forEach((block, index) => {
     const blockType = string(field(block, 'type')) ?? '';
     if (blockType === 'text') {
       const text = string(field(block, 'text'));
       if (text !== undefined && text !== '') textSegments.push(text);
+    } else if (blockType === 'thinking') {
+      const thinking = string(field(block, 'thinking'));
+      if (thinking !== undefined && thinking !== '') thinkingSegments.push(thinking);
+      const sig = string(field(block, 'signature'));
+      if (sig !== undefined && sig !== '' && thoughtSignature === undefined) thoughtSignature = sig;
+    } else if (blockType === 'redacted_thinking') {
+      const data = string(field(block, 'data'));
+      if (data !== undefined && data !== '') redactedThinkingBlocks.push({ type: 'redacted_thinking', data });
     } else if (blockType === 'tool_use') {
       const id = string(field(block, 'id')) ?? `tool_call_${crypto.randomUUID()}`;
       const name = restoreToolNameFromAnthropic(string(field(block, 'name')) ?? '');
@@ -407,6 +617,12 @@ export function convertAnthropicResponseToOpenai(response: JsonValue, model: str
     }
   });
   const message: JsonObject = { role: 'assistant', content: textSegments.join('') };
+  if (thinkingSegments.length) message.reasoning_content = thinkingSegments.join('');
+  if (thoughtSignature !== undefined) message.thought_signature = thoughtSignature;
+  if (redactedThinkingBlocks.length) {
+    message.response_reasoning_item = structuredClone(redactedThinkingBlocks[0]!);
+    if (redactedThinkingBlocks.length > 1) message.response_reasoning_items = structuredClone(redactedThinkingBlocks);
+  }
   if (toolCalls.length) message.tool_calls = toolCalls;
   const stopReason = string(field(response, 'stop_reason'));
   const finishReason = stopReason === 'tool_use' ? 'tool_calls'
@@ -417,19 +633,31 @@ export function convertAnthropicResponseToOpenai(response: JsonValue, model: str
   const usageSource = Object.hasOwn(responseObject, 'usage') ? responseObject.usage : responseObject.usage_metadata;
   let usageValue: JsonObject | undefined;
   if (usageSource !== undefined) {
-    // Rust `or_else` stops at a present key even when it is not an i64, so
-    // presence decides the branch and only the cast failure yields 0.
     const usageObject = object(usageSource);
-    const promptKey = usageObject && Object.hasOwn(usageObject, 'input_tokens') ? 'input_tokens' : 'prompt_tokens';
+    const hasInputTokens = usageObject !== undefined && Object.hasOwn(usageObject, 'input_tokens');
+    const promptKey = hasInputTokens ? 'input_tokens' : 'prompt_tokens';
     const completionKey = usageObject && Object.hasOwn(usageObject, 'output_tokens') ? 'output_tokens' : 'completion_tokens';
-    const promptTokens = i32At(usageSource, promptKey) ?? 0;
+    const rawPromptTokens = i32At(usageSource, promptKey) ?? 0;
     const completionTokens = i32At(usageSource, completionKey) ?? 0;
+    const cacheRead = i64At(usageSource, 'cache_read_input_tokens');
+    const cacheCreationDetail = extractAnthropicCacheCreationGranular(usageObject);
+    const granularSum = cacheCreationDetail
+      ? (i64At(cacheCreationDetail, 'ephemeral_5m_input_tokens') ?? 0)
+        + (i64At(cacheCreationDetail, 'ephemeral_1h_input_tokens') ?? 0)
+      : undefined;
+    const cacheCreation = i64At(usageSource, 'cache_creation_input_tokens') ?? granularSum;
+    const isAnthropicAdditive = usageObject !== undefined
+      && !Object.hasOwn(usageObject, 'prompt_tokens')
+      && !Object.hasOwn(usageObject, 'input_tokens_details')
+      && (hasInputTokens || cacheRead !== undefined || cacheCreation !== undefined || cacheCreationDetail !== undefined);
+    const promptTokens = isAnthropicAdditive
+      ? asI32(rawPromptTokens + (cacheRead ?? 0) + (cacheCreation ?? 0))
+      : rawPromptTokens;
     const totalTokens = i32At(usageSource, 'total_tokens') ?? asI32(promptTokens + completionTokens);
     usageValue = { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens };
-    const cacheRead = i64At(usageSource, 'cache_read_input_tokens');
     if (cacheRead !== undefined) usageValue.cache_read_input_tokens = cacheRead;
-    const cacheCreation = i64At(usageSource, 'cache_creation_input_tokens');
     if (cacheCreation !== undefined) usageValue.cache_creation_input_tokens = cacheCreation;
+    if (cacheCreationDetail !== undefined) usageValue.cache_creation = cacheCreationDetail;
   }
   const created = Math.floor(Date.now() / 1000);
   const id = string(field(response, 'id')) ?? `anthropic-msg-${crypto.randomUUID()}`;
@@ -449,6 +677,7 @@ export class AnthropicAdapter implements ProviderAdapter {
   _logger?: PluginLogger;
   _pendingToolCalls = new Map<number, { id: string; name: string; buffer: string; baseInput?: DbJson }>();
   _pendingSignatures = new Map<number, string>();
+  _pendingRedactedThinking = new Map<number, string>();
   _usageFromStart: JsonValue | undefined;
 
   constructor(logger?: PluginLogger) { this._logger = logger; }
@@ -456,27 +685,42 @@ export class AnthropicAdapter implements ProviderAdapter {
   requiresExplicitStreamCompletion(): boolean { return true; }
 
   /** providers/mod.rs:2375 `convert_openai_to_anthropic`. */
-  convertOpenaiToAnthropic(model: string, body: JsonValue): JsonObject {
+  convertOpenaiToAnthropic(model: string, body: JsonValue, baseUrl = ''): JsonObject {
     const bodyObject = object(body) ?? {};
     const stream = typeof bodyObject.stream === 'boolean' ? bodyObject.stream : false;
-    // Rust's `or_else` chain stops at a present key even when its value cannot be
-    // cast to i64 (falling back to the 1024 default), so probe presence first.
     const maxKey = ['max_tokens', 'max_completion_tokens', 'max_total_tokens']
       .find(key => Object.hasOwn(bodyObject, key));
-    const maxTokens = (maxKey === undefined ? undefined : i32At(bodyObject, maxKey)) ?? 1024;
+    let maxTokens = (maxKey === undefined ? undefined : i32At(bodyObject, maxKey)) ?? 1024;
     const generation = claudeGeneration(model);
     const isAdaptiveGeneration = generation === 'adaptive';
+
+    const cacheRetention: CacheRetention = normalizeCacheRetention(
+      field(bodyObject, 'cache_retention') ?? field(bodyObject, 'cacheRetention'),
+    ) ?? 'short';
+    const host = extractHost(baseUrl);
+    const isMoonshot = isMoonshotHost(host);
+    const allowLongTtl = endpointSupportsLongTtl(host);
+    const allowCacheControl = cacheRetention !== 'none';
+    const autoMarker = ephemeral(cacheRetention === 'long' && allowLongTtl ? '1h' : undefined);
 
     let thinking: JsonValue | undefined = bodyObject.thinking === undefined ? undefined : structuredClone(bodyObject.thinking);
     let derivedEffort: string | undefined;
     if (isAdaptiveGeneration) {
       const thinkingObject = object(thinking);
       if (thinkingObject && thinkingObject.type === 'enabled') {
-        // mod.rs:2401-2403 `budget as i32`.
         const budget = i32At(thinkingObject, 'budget_tokens');
         if (budget !== undefined) derivedEffort = mapBudgetTokensToEffort(budget);
         thinking = { type: 'adaptive' };
       }
+    }
+    const thinkingObject = object(thinking);
+    if (thinkingObject && thinkingObject.type === 'adaptive') {
+      removeKey(thinkingObject, 'budget_tokens');
+    } else if (thinkingObject && thinkingObject.type === 'enabled'
+      && typeof thinkingObject.budget_tokens === 'number' && Number.isFinite(thinkingObject.budget_tokens)) {
+      const budgetTokens = Math.max(1024, Math.trunc(thinkingObject.budget_tokens));
+      thinkingObject.budget_tokens = budgetTokens;
+      maxTokens = Math.max(maxTokens, budgetTokens + 1);
     }
     const thinkingType = string(field(thinking, 'type'));
     const hasThinking = thinkingType === 'enabled' || thinkingType === 'adaptive';
@@ -492,13 +736,13 @@ export class AnthropicAdapter implements ProviderAdapter {
     const topK = hasThinking || isAdaptiveGeneration ? undefined : i32At(bodyObject, 'top_k');
 
     const systemBlocks: JsonObject[] = [];
-    const messages: { role: 'user' | 'assistant'; content: JsonObject[] }[] = [];
+    const messages: AnthropicMessage[] = [];
     for (const item of array(bodyObject.messages) ?? []) {
       const role = string(field(item, 'role')) ?? '';
       if (role === 'system' || role === 'developer') {
-        systemBlocks.push(...extractSystemTextBlocks(item));
+        systemBlocks.push(...extractSystemTextBlocks(item, allowCacheControl && !isMoonshot, allowLongTtl));
       } else if (role === 'user') {
-        const converted = convertUserMessage(item);
+        const converted = convertUserMessage(item, allowCacheControl && !isMoonshot, allowLongTtl);
         if (!converted) continue;
         const last = messages[messages.length - 1];
         if (last && last.role === 'user') { mergeTextContent(last.content, converted.content); continue; }
@@ -510,24 +754,51 @@ export class AnthropicAdapter implements ProviderAdapter {
         if (last && last.role === 'assistant') { mergeTextContent(last.content, converted.content); continue; }
         messages.push(converted);
       } else if (role === 'tool' || role === 'function') {
-        const converted = convertToolResultMessage(item);
-        if (converted) messages.push(converted);
+        const converted = convertToolResultMessage(item, allowCacheControl && !isMoonshot, allowLongTtl);
+        if (!converted) continue;
+        const last = messages[messages.length - 1];
+        if (last && last.role === 'user') {
+          const firstNonToolResult = last.content.findIndex(block => block.type !== 'tool_result');
+          if (firstNonToolResult === -1) last.content.push(...converted.content);
+          else last.content.splice(firstNonToolResult, 0, ...converted.content);
+          continue;
+        }
+        messages.push(converted);
       }
     }
-
-    const hasBlockLevelMarker = systemBlocks.some(block => Object.hasOwn(block, 'cache_control'));
-    if (!hasBlockLevelMarker && systemBlocks.length) systemBlocks[systemBlocks.length - 1]!.cache_control = ephemeral();
 
     let tools: AnthropicTool[] | undefined;
     const rawTools = array(bodyObject.tools);
     if (rawTools) {
-      const converted = rawTools.map(convertToolDefinition).filter((tool): tool is AnthropicTool => tool !== undefined);
-      if (!converted.some(tool => Object.hasOwn(tool, 'cache_control')) && converted.length) {
-        converted[converted.length - 1]!.cache_control = ephemeral();
-      }
+      const converted = rawTools
+        .map(tool => convertToolDefinition(tool, allowCacheControl && !isMoonshot, allowLongTtl))
+        .filter((tool): tool is AnthropicTool => tool !== undefined);
       if (converted.length) tools = converted;
     }
-    enforceAnthropicCacheBreakpointBudget(tools, systemBlocks);
+
+    let topLevelCacheControl: JsonObject | undefined;
+    if (cacheRetention === 'none') {
+      stripAllBlockCacheControls(tools, systemBlocks, messages);
+    } else if (isMoonshot) {
+      // Moonshot /anthropic ignores block-level markers and only honors top-level cache_control.
+      stripAllBlockCacheControls(tools, systemBlocks, messages);
+      topLevelCacheControl = ephemeral();
+    } else {
+      // Block-level 3-slot breakpoints (tools[last], system[last], messages[last] skipping thinking).
+      if (tools && tools.length > 0 && !tools.some(tool => Object.hasOwn(tool, 'cache_control'))) {
+        tools[tools.length - 1]!.cache_control = structuredClone(autoMarker);
+      }
+      if (systemBlocks.length > 0 && !systemBlocks.some(block => Object.hasOwn(block, 'cache_control'))) {
+        systemBlocks[systemBlocks.length - 1]!.cache_control = structuredClone(autoMarker);
+      }
+      const hasMessageMarker = messages.some(message =>
+        message.content.some(block => Object.hasOwn(block, 'cache_control')));
+      if (!hasMessageMarker) {
+        const lastCacheable = findLastCacheableMessageBlock(messages);
+        if (lastCacheable) lastCacheable.cache_control = structuredClone(autoMarker);
+      }
+      enforceAnthropicCacheBreakpointBudget(tools, systemBlocks, messages, false);
+    }
 
     const system = systemBlocks.length ? systemBlocks : undefined;
 
@@ -571,31 +842,39 @@ export class AnthropicAdapter implements ProviderAdapter {
     if (stream) request.stream = true;
     if (thinking !== undefined) request.thinking = thinking;
     if (outputConfig !== undefined) request.output_config = outputConfig;
-    request.cache_control = ephemeral();
+    if (topLevelCacheControl !== undefined) request.cache_control = topLevelCacheControl;
     return request;
   }
 
   /** providers/mod.rs:2623 `build_request`. */
   buildRequest(baseUrl: string, apiKey: string, model: string, body: JsonValue): ProviderRequest {
+    this._pendingToolCalls.clear();
+    this._pendingSignatures.clear();
+    this._pendingRedactedThinking.clear();
+    this._usageFromStart = undefined;
+
     const trimmed = baseUrl.replace(/\/+$/, '');
     let url: string;
     if (trimmed.endsWith('/v1/messages') || trimmed.endsWith('/messages')) url = trimmed;
     else if (trimmed.endsWith('/v1')) url = `${trimmed}/messages`;
     else url = `${trimmed}/v1/messages`;
 
-    const request = this.convertOpenaiToAnthropic(model, body);
+    const request = this.convertOpenaiToAnthropic(model, body, baseUrl);
 
     const bodyObject = object(body) ?? {};
     const hasTools = (array(bodyObject.tools)?.length ?? 0) > 0;
     const generation = claudeGeneration(model);
     const manualThinkingEnabled = string(field(field(bodyObject, 'thinking'), 'type')) === 'enabled';
     const betaFeatures: string[] = [];
-    if (manualThinkingEnabled && hasTools && generation === 'manual') {
-      if (model.includes('claude-4') || model.includes('claude-opus-4') || model.includes('claude-sonnet-4')) {
-        betaFeatures.push('interleaved-thinking-2025-05-14');
+    // Only attach Anthropic-specific beta headers on official api.anthropic.com.
+    if (isOfficialAnthropicHost(extractHost(baseUrl))) {
+      if (manualThinkingEnabled && hasTools && generation === 'manual') {
+        if (model.includes('claude-4') || model.includes('claude-opus-4') || model.includes('claude-sonnet-4')) {
+          betaFeatures.push('interleaved-thinking-2025-05-14');
+        }
       }
+      if (string(bodyObject.effort) !== undefined && generation !== 'adaptive') betaFeatures.push('effort-2025-11-24');
     }
-    if (bodyObject.effort !== undefined && generation !== 'adaptive') betaFeatures.push('effort-2025-11-24');
 
     const headers: [string, string][] = [
       ['x-api-key', apiKey],
@@ -614,10 +893,28 @@ export class AnthropicAdapter implements ProviderAdapter {
     if (usageObject && startObject) {
       const merged = cloneExact(usageObject);
       for (const key of ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) {
-        const current = fieldI64(merged, key) ?? 0n;
-        if (current !== 0n) continue;
+        const current = fieldI64(merged, key);
+        if (current !== undefined && current !== 0n) continue;
         const startValue = fieldI64(startObject, key);
-        if (startValue !== undefined && startValue !== 0n) setExactInteger(merged, key, startValue);
+        if (startValue !== undefined && (current === undefined || startValue !== 0n)) {
+          setExactInteger(merged, key, startValue);
+        }
+      }
+      const startDetail = object(startObject.cache_creation);
+      if (startDetail) {
+        const existingDetail = object(merged.cache_creation);
+        if (!existingDetail) {
+          merged.cache_creation = cloneExact(startDetail);
+        } else {
+          for (const subKey of ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']) {
+            const current = fieldI64(existingDetail, subKey);
+            if (current !== undefined && current !== 0n) continue;
+            const startValue = fieldI64(startDetail, subKey);
+            if (startValue !== undefined && (current === undefined || startValue !== 0n)) {
+              setExactInteger(existingDetail, subKey, startValue);
+            }
+          }
+        }
       }
       return buildUsageEvent(merged);
     }
@@ -647,9 +944,13 @@ export class AnthropicAdapter implements ProviderAdapter {
           const index = (i32At(parsed, 'index') ?? 0);
           const fragment = string(field(delta, 'signature'));
           if (fragment !== undefined) this._pendingSignatures.set(index, (this._pendingSignatures.get(index) ?? '') + fragment);
+        } else if (deltaType === 'redacted_thinking_delta') {
+          const index = (i32At(parsed, 'index') ?? 0);
+          const fragment = string(field(delta, 'data'));
+          if (fragment !== undefined) {
+            this._pendingRedactedThinking.set(index, (this._pendingRedactedThinking.get(index) ?? '') + fragment);
+          }
         } else {
-          // Rust's else-if chain: any string `text` field terminates the branch,
-          // even an empty one, so input_json_delta is only reached without it.
           const text = string(field(delta, 'text'));
           if (text !== undefined) {
             if (text !== '') events.push({ type: 'ContentChunk', value: text });
@@ -669,6 +970,10 @@ export class AnthropicAdapter implements ProviderAdapter {
         const name = string(contentBlock.name) ?? '';
         const baseInput = losslessJsonField(contentBlock, 'input');
         this._pendingToolCalls.set(index, { id, name, buffer: '', baseInput });
+      } else if (contentBlock && contentBlock.type === 'redacted_thinking') {
+        const index = (i32At(parsed, 'index') ?? 0);
+        const redactedData = string(contentBlock.data) ?? '';
+        this._pendingRedactedThinking.set(index, redactedData);
       }
     } else if (eventType === 'content_block_stop') {
       const index = (i32At(parsed, 'index') ?? 0);
@@ -677,16 +982,28 @@ export class AnthropicAdapter implements ProviderAdapter {
         this._pendingSignatures.delete(index);
         if (signature !== '') events.push({ type: 'ThoughtSignature', value: signature });
       }
+      const redactedData = this._pendingRedactedThinking.get(index);
+      if (redactedData !== undefined) {
+        this._pendingRedactedThinking.delete(index);
+        if (redactedData !== '') {
+          events.push({ type: 'ResponseReasoningItem', value: { type: 'redacted_thinking', data: redactedData } });
+        }
+      }
       const toolCall = this._pendingToolCalls.get(index);
       if (toolCall) {
         this._pendingToolCalls.delete(index);
-        let argsValue: DbJson;
-        if (rustTrim(toolCall.buffer) === '' && toolCall.baseInput !== undefined) argsValue = toolCall.baseInput;
-        // Keep serde Value acceptance/error fallback, then reuse the shared
-        // lossless representation/serializer rather than printing rounded Numbers.
-        // JSON null is valid, not a missing/invalid parse.
-        else argsValue = parseJson(toolCall.buffer) === undefined ? {} : parseJsonLossless(toolCall.buffer);
-        const argumentsText = stringifyJsonLossless(argsValue);
+        const trimmedBuffer = rustTrim(toolCall.buffer);
+        let argumentsText: string;
+        if (trimmedBuffer === '') {
+          argumentsText = toolCall.baseInput !== undefined ? stringifyJsonLossless(toolCall.baseInput) : '{}';
+        } else if (parseJson(toolCall.buffer) !== undefined) {
+          argumentsText = stringifyJsonLossless(parseJsonLossless(toolCall.buffer));
+        } else {
+          // Preserve raw truncated/malformed JSON so downstream write-guards
+          // (`_truncation_error` / `INCOMPLETE_TOOL_ARGUMENTS`) catch it instead of
+          // executing a zero-arg `{}` call.
+          argumentsText = toolCall.buffer;
+        }
         events.push({
           type: 'ToolCall',
           value: {
@@ -734,6 +1051,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     } else if (eventType === 'message_stop') {
       this._pendingToolCalls.clear();
       this._pendingSignatures.clear();
+      this._pendingRedactedThinking.clear();
       this._usageFromStart = undefined;
       events.push({ type: 'Done' });
     }

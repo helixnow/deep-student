@@ -21,7 +21,7 @@ import { rustTrim } from '../../../platform/util/portable.ts';
 import type { CloudStorage, FileInfo } from '../api.ts';
 import { CloudStorageError } from './errors.ts';
 import { defaultLogSink } from './logging.ts';
-import { decodeBool, decodeString, decodeStruct, decodeU32, fromSlice } from './serde_struct.ts';
+import { decodeBool, decodeOption, decodeString, decodeStruct, decodeU32, fromSlice } from './serde_struct.ts';
 import { millisecondsToNanos } from './time.ts';
 import { randomUuid } from './random.ts';
 import { utf8Encode } from './bytes.ts';
@@ -35,6 +35,8 @@ export interface LeaseRecord {
   created_at: string;
   expires_at: string;
   activation_committed: boolean;
+  /** Optional OS process ID of the desktop holder for safe cross-process liveness checks. */
+  holder_pid?: number;
 }
 
 /** A lease observed while scanning, plus the provider fallback expiry. */
@@ -88,15 +90,89 @@ export interface LeaseMessages {
   commitUnconfirmed: string;
 }
 
+/** Liveness verdict for a same-device lease not owned by this in-process guard set. */
+export type LeaseHolderLiveness = 'alive' | 'dead' | 'unknown';
+
+/** Portable liveness probe used before reclaiming a non-expired same-device lease. */
+export interface LeaseLivenessHook {
+  /** Current process PID on desktop runtimes, or `null` on mobile/non-Node runtimes. */
+  currentPid?(): number | null;
+  /**
+   * Determine whether a same-device lease held outside this process is still live:
+   * - `'alive'`: live process holds it -> fail closed, wait for TTL;
+   * - `'dead'`: proven dead (e.g. holder PID exited / ESRCH, dead lockfile) -> safe to reclaim;
+   * - `'unknown'`: cannot prove dead (e.g. mobile runtime, missing PID) -> fail closed, wait for TTL.
+   */
+  checkHolderLiveness(lease: LeaseRecord): LeaseHolderLiveness | Promise<LeaseHolderLiveness>;
+}
+
+interface RuntimeProcessLike {
+  pid?: unknown;
+  kill?: (pid: number, signal: number) => boolean;
+}
+
+function runtimeProcess(): RuntimeProcessLike | null {
+  const candidate = Reflect.get(globalThis, 'process');
+  if (candidate === null || typeof candidate !== 'object') return null;
+  return candidate as RuntimeProcessLike;
+}
+
+/** Portable PID liveness probe (zero Node imports; returns `'unknown'` on non-Node mobile). */
+export function probeLocalProcessLiveness(pid: number): LeaseHolderLiveness {
+  if (!Number.isInteger(pid) || pid <= 0) return 'unknown';
+  const proc = runtimeProcess();
+  if (proc === null || typeof proc.kill !== 'function') return 'unknown';
+  try {
+    proc.kill(pid, 0);
+    return 'alive';
+  } catch (error) {
+    const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    if (code === 'ESRCH') return 'dead';
+    if (code === 'EPERM') return 'alive';
+    return 'unknown';
+  }
+}
+
+export const DEFAULT_LEASE_LIVENESS_HOOK: LeaseLivenessHook = {
+  currentPid(): number | null {
+    const proc = runtimeProcess();
+    if (proc !== null && typeof proc.pid === 'number' && Number.isInteger(proc.pid) && proc.pid > 0) {
+      return proc.pid;
+    }
+    return null;
+  },
+  checkHolderLiveness(lease: LeaseRecord): LeaseHolderLiveness {
+    if (lease.holder_pid === undefined || !Number.isInteger(lease.holder_pid) || lease.holder_pid <= 0) {
+      return 'unknown';
+    }
+    return probeLocalProcessLiveness(lease.holder_pid);
+  },
+};
+
+let activeLeaseLivenessHook: LeaseLivenessHook = DEFAULT_LEASE_LIVENESS_HOOK;
+
+/** Override the default lease liveness hook (pass `null` to restore runtime default). */
+export function setLeaseLivenessHook(hook: LeaseLivenessHook | null): void {
+  activeLeaseLivenessHook = hook ?? DEFAULT_LEASE_LIVENESS_HOOK;
+}
+
+export function getLeaseLivenessHook(): LeaseLivenessHook {
+  return activeLeaseLivenessHook;
+}
+
 /** Options controlling lease acquisition behavior. */
 export interface AcquireLeaseOptions {
   /**
    * Reclaim residual/stranded leases held by this same device when no active
-   * in-process `LeaseGuard` owns that `operation_id` (e.g. after a 503/network-drop
-   * release failure, abort, or app crash/restart). Callers must already hold their
-   * single-instance local operation permit before enabling this.
+   * in-process `LeaseGuard` owns that `operation_id` AND liveness proves the
+   * holder process is dead (or the operation was orphaned by this process).
+   * Never kills a non-expired lease held by a live peer process or unknown holder.
    */
   reclaimSelfResidual?: boolean;
+  /** Optional portable liveness hook override for cross-process / mobile lease safety. */
+  liveness?: LeaseLivenessHook | null;
+  /** Optional explicit holder PID to embed in newly acquired leases. */
+  holderPid?: number | null;
 }
 
 const MAX_CHRONO_DURATION_MS = Number(9_223_372_036_854_775n);
@@ -149,12 +225,16 @@ export function createLeaseRecord(
   holderDeviceId: string,
   ttlMs: number,
   nowNanos: bigint,
+  holderPid?: number | null,
 ): LeaseRecord {
   if (rustTrim(holderDeviceId) === '') {
     throw new CloudStorageError('Validation', spec.messages.missingDeviceId);
   }
   validateTtl(spec, ttlMs);
-  return {
+  const resolvedPid = holderPid === undefined
+    ? (activeLeaseLivenessHook.currentPid?.() ?? null)
+    : holderPid;
+  const record: LeaseRecord = {
     format_version: spec.formatVersion,
     target: spec.target,
     holder_device_id: rustTrim(holderDeviceId),
@@ -163,6 +243,10 @@ export function createLeaseRecord(
     expires_at: toRfc3339(nowNanos + millisecondsToNanos(ttlMs)),
     activation_committed: false,
   };
+  if (resolvedPid !== null && Number.isInteger(resolvedPid) && resolvedPid > 0) {
+    record.holder_pid = resolvedPid;
+  }
+  return record;
 }
 
 export function leaseKey(spec: LeaseSpec, operationId: string): string {
@@ -171,7 +255,7 @@ export function leaseKey(spec: LeaseSpec, operationId: string): string {
 
 /** sync_lease.rs:49-59 / backup_lease.rs:56-66: ordinary snake_case derive structs. */
 function decodeLease(spec: LeaseSpec, data: Uint8Array): LeaseRecord {
-  return fromSlice(data, de => decodeStruct(de, spec.serdeName, {
+  const decoded = fromSlice(data, de => decodeStruct(de, spec.serdeName, {
     format_version: { decode: decodeU32 },
     target: { decode: decodeString },
     holder_device_id: { decode: decodeString },
@@ -179,7 +263,10 @@ function decodeLease(spec: LeaseSpec, data: Uint8Array): LeaseRecord {
     created_at: { decode: decodeString },
     expires_at: { decode: decodeString },
     activation_committed: { decode: decodeBool, default: () => false },
+    holder_pid: { decode: d => decodeOption(d, decodeU32), default: () => undefined },
   }));
+  if (decoded.holder_pid === undefined) delete decoded.holder_pid;
+  return decoded;
 }
 
 function tryDecodeLease(spec: LeaseSpec, data: Uint8Array): LeaseRecord | null {
@@ -197,7 +284,8 @@ function structurallyValid(spec: LeaseSpec, lease: LeaseRecord): boolean {
     && rustTrim(lease.holder_device_id) !== ''
     && isUuid(lease.operation_id)
     && parseRfc3339(lease.created_at) !== null
-    && parseRfc3339(lease.expires_at) !== null;
+    && parseRfc3339(lease.expires_at) !== null
+    && (lease.holder_pid === undefined || (Number.isInteger(lease.holder_pid) && lease.holder_pid > 0));
 }
 
 function leaseCreatedAt(lease: LeaseRecord): bigint | null {
@@ -215,7 +303,8 @@ function sameLease(left: LeaseRecord, right: LeaseRecord): boolean {
     && left.operation_id === right.operation_id
     && left.created_at === right.created_at
     && left.expires_at === right.expires_at
-    && left.activation_committed === right.activation_committed;
+    && left.activation_committed === right.activation_committed
+    && (left.holder_pid ?? undefined) === (right.holder_pid ?? undefined);
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
@@ -297,7 +386,7 @@ export async function scanActiveLeases(
   storage: CloudStorage,
   ttlMs: number,
   nowNanos: bigint,
-  reclaimContext?: { holderDeviceId: string; reclaimSelfResidual: boolean },
+  reclaimContext?: { holderDeviceId: string; reclaimSelfResidual: boolean; liveness?: LeaseLivenessHook | null },
 ): Promise<ActiveLease[]> {
   if (!Number.isFinite(ttlMs) || ttlMs > MAX_CHRONO_DURATION_MS) {
     throw new CloudStorageError('Validation', spec.messages.ttlOverflow);
@@ -323,11 +412,27 @@ export async function scanActiveLeases(
     const expiresAt = lease === null ? fallbackExpiresAt : leaseExpiresAt(lease) ?? fallbackExpiresAt;
     const opId = lease?.operation_id ?? null;
     const isOrphanedSelf = opId !== null && orphanedLocalOperations.has(opId);
-    const isSelfResidual = reclaimContext !== undefined
+    let isSelfResidual = false;
+    if (
+      expiresAt > nowNanos
+      && !isOrphanedSelf
+      && reclaimContext !== undefined
       && reclaimContext.reclaimSelfResidual
       && isSelfDevice(lease, reclaimContext.holderDeviceId)
       && opId !== null
-      && !activeInProcessOperations.has(opId);
+      && !activeInProcessOperations.has(opId)
+      && lease !== null
+    ) {
+      const hook = reclaimContext.liveness === undefined
+        ? activeLeaseLivenessHook
+        : reclaimContext.liveness;
+      if (hook !== null) {
+        const liveness = await hook.checkHolderLiveness(lease);
+        if (liveness === 'dead') {
+          isSelfResidual = true;
+        }
+      }
+    }
     if (expiresAt <= nowNanos || isOrphanedSelf || isSelfResidual) {
       if (isOrphanedSelf || isSelfResidual) {
         defaultLogSink().warn(
@@ -570,12 +675,18 @@ export async function acquireLease(
   const reclaimContext = {
     holderDeviceId,
     reclaimSelfResidual: options?.reclaimSelfResidual === true,
+    ...(options?.liveness === undefined ? {} : { liveness: options.liveness }),
   };
   let active = await scanActiveLeases(spec, storage, ttlMs, nowEpochNanos(), reclaimContext);
   const existing = active[0];
   if (existing !== undefined) throw spec.heldError(existing, holderDeviceId);
 
-  const lease = createLeaseRecord(spec, holderDeviceId, ttlMs, nowEpochNanos());
+  const resolvedHolderPid = options?.holderPid !== undefined
+    ? options.holderPid
+    : (options?.liveness === null
+      ? null
+      : (options?.liveness?.currentPid?.() ?? activeLeaseLivenessHook.currentPid?.() ?? null));
+  const lease = createLeaseRecord(spec, holderDeviceId, ttlMs, nowEpochNanos(), resolvedHolderPid);
   const key = leaseKey(spec, lease.operation_id);
   activeInProcessOperations.add(lease.operation_id);
   let contenderWriteStarted = false;

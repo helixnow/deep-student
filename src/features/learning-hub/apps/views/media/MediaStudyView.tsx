@@ -857,12 +857,20 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
 
   const [backgroundPlayback, setBackgroundPlaybackState] = useState(readBackgroundPlayback);
   const toggleBackgroundPlayback = useCallback(() => {
-    setBackgroundPlaybackState((prev) => {
-      const next = !prev;
-      writeBackgroundPlayback(next);
-      return next;
-    });
-  }, []);
+    const next = !backgroundPlayback;
+    setBackgroundPlaybackState(next);
+    writeBackgroundPlayback(next);
+    showGlobalNotification(
+      'info',
+      next
+        ? t('mediaStudio:study.backgroundPlaybackEnabled', {
+            defaultValue: '已开启后台听课：切换页面后音频将继续播放',
+          })
+        : t('mediaStudio:study.backgroundPlaybackDisabled', {
+            defaultValue: '已关闭后台听课：离开页面时将自动暂停',
+          }),
+    );
+  }, [backgroundPlayback, t]);
   const allowBackgroundPlayback = !isVideo || backgroundPlayback;
 
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'media-transcript' });

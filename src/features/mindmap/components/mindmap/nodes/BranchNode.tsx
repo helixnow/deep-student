@@ -58,6 +58,7 @@ export interface BranchNodeData extends Record<string, unknown> {
 }
 
 const branchIndexCache = new WeakMap<MindMapNode, ReadonlyMap<string, number>>();
+const nodeCheckboxCache = new WeakMap<MindMapNode, ReadonlySet<string>>();
 
 /** O(1) 查询节点所属的一级分支序号（按文档根引用缓存，整棵树仅遍历一次） */
 function selectNodeBranchIndex(root: MindMapNode, nodeId: string): number {
@@ -76,6 +77,35 @@ function selectNodeBranchIndex(root: MindMapNode, nodeId: string): number {
     map = built;
   }
   return map.get(nodeId) ?? -1;
+}
+
+/**
+ * O(1) 查询画布节点是否应显示待办勾选框：与大纲视图（SortableOutlineNode）保持一致，
+ * 支持 `style.showCheckbox`、节点顶层 `showCheckbox` 以及带布尔 `completed` 状态的任务节点
+ * （若 `style.showCheckbox === false` 则显式隐藏）。
+ */
+function selectNodeShowCheckbox(root: MindMapNode, nodeId: string): boolean {
+  let set = nodeCheckboxCache.get(root);
+  if (!set) {
+    const built = new Set<string>();
+    const stack: MindMapNode[] = [root];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      const topLevelFlag = (current as MindMapNode & { showCheckbox?: unknown }).showCheckbox === true;
+      const styleFlag = current.style?.showCheckbox;
+      const shouldShow =
+        styleFlag === false
+          ? false
+          : Boolean(styleFlag) || topLevelFlag || typeof current.completed === 'boolean';
+      if (shouldShow) built.add(current.id);
+      if (current.children?.length) {
+        for (const child of current.children) stack.push(child);
+      }
+    }
+    nodeCheckboxCache.set(root, built);
+    set = built;
+  }
+  return set.has(nodeId);
 }
 
 function getPosition(pos: string): Position {
@@ -173,6 +203,14 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   const excerpt = useMindMapStore(
     useCallback((state) => selectNodeExcerptMeta(state.document.root, nodeId), [nodeId]),
   );
+  // 待办勾选框：与大纲视图保持同一判定（布局引擎会把 completed 归一化为 boolean，需直读文档树）
+  const storeShowCheckbox = useMindMapStore(
+    useCallback((state) => selectNodeShowCheckbox(state.document.root, nodeId), [nodeId]),
+  );
+  const effectiveShowCheckbox =
+    data.style?.showCheckbox === false
+      ? false
+      : Boolean(data.style?.showCheckbox) || storeShowCheckbox;
 
   const themeCtx = useContext(MindMapThemeContext);
   const hasEmbedStyle = Boolean(data.embedStyleId);
@@ -271,7 +309,11 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   }, [nodeId, storeApi]);
 
   const handleStartEdit = useCallback(() => {
-    storeApi.getState().setEditingNodeId(nodeId);
+    const state = storeApi.getState();
+    if (state.editingNodeId === nodeId) return;
+    state.setSelection([nodeId]);
+    state.setFocusedNodeId(nodeId);
+    state.setEditingNodeId(nodeId);
   }, [nodeId, storeApi]);
 
   // 按 nodeId 守卫：连续建点时旧 textarea blur 不得清掉新节点的 editingNodeId
@@ -536,8 +578,9 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         if (!isEmbed) storeApi.getState().setFocusedNodeId(nodeId);
       }}
       onDoubleClick={(e) => {
+        if (isEditing || reciteMode || isEmbed) return;
         e.stopPropagation();
-        if (!reciteMode && !isEmbed) handleStartEdit();
+        handleStartEdit();
       }}
     >
       {activeMasteryStatus && (
@@ -615,7 +658,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
           onCardNoteChange={isEmbed ? undefined : (cardNote) => storeApi.getState().setNodeCardNote(nodeId, cardNote)}
           onToggleExpandedCard={isEmbed ? undefined : () => storeApi.getState().toggleNodeExpandedCard(nodeId)}
           onToggleFlashcard={isEmbed ? undefined : () => storeApi.getState().toggleNodeFlashcard(nodeId)}
-          showCheckbox={data.style?.showCheckbox}
+          showCheckbox={effectiveShowCheckbox}
           onToggleCompleted={() => storeApi.getState().updateNode(nodeId, { completed: !data.completed })}
           onEmptyCommit={handleEmptyCommit}
           onTextChange={handleTextChange}

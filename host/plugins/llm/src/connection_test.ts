@@ -1,22 +1,31 @@
 /** 设置页「测试连接」探测基础设施（commands.rs:2225–2920 / 3321–3730）。 */
-import { AppError } from '../../../platform/errors/api.ts';
-import { canonicalReason } from '../../../platform/util/portable.ts';
+import { AppError, type JsonValue } from '../../../platform/errors/api.ts';
+import { SseEventBuffer, canonicalReason, extractStreamDataPayload } from '../../../platform/util/portable.ts';
 import { redactSensitiveText } from '../../../platform/log/redact.ts';
 import type { ApiConfig, VendorConfig } from '../api.ts';
-import type { ConnectionTestOutcome, TestApiConnectionCommandArgs } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
+import type {
+  ConnectionTestOutcome,
+  GatewayProtocolProbeOutcome,
+  GatewayProtocolProbeResult,
+  ProbeGatewayProtocolsCommandArgs,
+  TestApiConnectionCommandArgs,
+} from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import {
   AUTH_MODE_NONE, AUTH_MODE_OPENAI_CODEX_OAUTH, effectiveApiProtocolForConfig,
 } from './protocol.ts';
 import { apiOriginsMatch, type LlmConfigStore } from './config_store.ts';
 import { resolveQuirks } from './provider_quirks.ts';
 import { applyGenerationParams } from './generation.ts';
-import { requestAdapterForConfig } from './adapters/registry.ts';
+import { applyReasoningConfig } from './question_authoring.ts';
+import { applyRuntimeReasoningOverrides } from './runtime_reasoning.ts';
 import { looksLikeImageGenerationModelId } from './capabilities.ts';
 import {
   vendorModelHeaders, vendorModelsEndpoint, type VendorModelsKind,
 } from './vendor_models.ts';
+import { preparePlainProviderRequest } from './prepared_request.ts';
+import { providerAdapterForConfig } from './provider_adapter.ts';
 import {
-  AnthropicAdapter, OpenAIAdapter, OpenAIResponsesAdapter, buildGeminiRequest,
+  OpenAIResponsesAdapter,
   type LlmCodexAuthService,
 } from '../../llm-providers/api.ts';
 import { logError, logInfo } from './logging.ts';
@@ -110,6 +119,13 @@ function errorDetail(value: unknown): string {
   return JSON.stringify(value);
 }
 
+const NON_SUBSTANTIVE_SSE_TYPES = new Set([
+  'response.created',
+  'response.in_progress',
+  'response.queued',
+  'ping',
+]);
+
 export function judgeSsePayload(payload: string): ProbeVerdict | null {
   const trimmed = payload.trim();
   if (trimmed === '') return null;
@@ -119,12 +135,40 @@ export function judgeSsePayload(payload: string): ProbeVerdict | null {
     return null;
   }
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    const errorValue = (value as { error?: unknown }).error;
-    if (errorValue !== undefined && errorValue !== null) {
+    const obj = value as { type?: unknown; error?: unknown; response?: unknown };
+    if (obj.error !== undefined && obj.error !== null) {
       return {
         kind: 'failure', category: 'provider_error',
-        message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(errorValue))}`,
+        message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(obj.error))}`,
       };
+    }
+    const nestedResponse = typeof obj.response === 'object' && obj.response !== null && !Array.isArray(obj.response)
+      ? obj.response as { error?: unknown; status?: unknown }
+      : null;
+    if (nestedResponse !== null && nestedResponse.error !== undefined && nestedResponse.error !== null) {
+      return {
+        kind: 'failure', category: 'provider_error',
+        message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(nestedResponse.error))}`,
+      };
+    }
+    const eventType = typeof obj.type === 'string' ? obj.type : '';
+    if (eventType === 'response.failed' || eventType === 'error') {
+      return {
+        kind: 'failure', category: 'provider_error',
+        message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(nestedResponse?.error ?? obj))}`,
+      };
+    }
+    const nestedStatus = typeof nestedResponse?.status === 'string' ? nestedResponse.status : null;
+    if (nestedStatus === 'failed' || nestedStatus === 'cancelled' || nestedStatus === 'canceled') {
+      return {
+        kind: 'failure', category: 'provider_error',
+        message: `供应商返回失败状态：${nestedStatus}`,
+      };
+    }
+    // Never declare success on `response.created` / `response.in_progress` / `ping` alone;
+    // wait for an actual output delta, completed event, or failure.
+    if (NON_SUBSTANTIVE_SSE_TYPES.has(eventType)) {
+      return null;
     }
   }
   return { kind: 'success' };
@@ -132,12 +176,29 @@ export function judgeSsePayload(payload: string): ProbeVerdict | null {
 
 function jsonFailure(value: unknown): { kind: 'failure'; category: string; message: string } | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const errorValue = (value as { error?: unknown }).error;
-  if (errorValue === undefined || errorValue === null) return null;
-  return {
-    kind: 'failure', category: 'provider_error',
-    message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(errorValue))}`,
-  };
+  const obj = value as { error?: unknown; status?: unknown; response?: unknown };
+  const nestedResponse = typeof obj.response === 'object' && obj.response !== null && !Array.isArray(obj.response)
+    ? obj.response as { error?: unknown; status?: unknown }
+    : null;
+  const errorValue = obj.error ?? nestedResponse?.error;
+  if (errorValue !== undefined && errorValue !== null) {
+    return {
+      kind: 'failure', category: 'provider_error',
+      message: `供应商返回错误：${truncateProviderErrorDetail(errorDetail(errorValue))}`,
+    };
+  }
+  const status = typeof obj.status === 'string'
+    ? obj.status
+    : typeof nestedResponse?.status === 'string'
+      ? nestedResponse.status
+      : null;
+  if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+    return {
+      kind: 'failure', category: 'provider_error',
+      message: `供应商返回失败状态：${status}`,
+    };
+  }
+  return null;
 }
 
 export function inspectProbeBuffer(buffer: Uint8Array, eof: boolean): ProbeVerdict {
@@ -164,32 +225,41 @@ export function inspectProbeBuffer(buffer: Uint8Array, eof: boolean): ProbeVerdi
     };
   }
 
-  let rest = text;
-  for (;;) {
-    const end = rest.indexOf('\n\n');
-    if (end === -1) {
-      if (eof) {
-        for (const line of rest.split('\n')) {
-          if (line.startsWith('data:')) {
-            const verdict = judgeSsePayload(line.slice('data:'.length));
-            if (verdict !== null) return verdict;
-          }
+  const sseBuffer = new SseEventBuffer();
+  const blocks = sseBuffer.processBytes(buffer);
+  if (eof) blocks.push(...sseBuffer.flush());
+
+  for (const block of blocks) {
+    const payload = extractStreamDataPayload(block);
+    if (payload === null) continue;
+    const eventMatch = block.match(/(?:^|\n)event:\s*([^\r\n]+)/);
+    const sseEventName = eventMatch?.[1]?.trim();
+    if (sseEventName === 'error' || sseEventName === 'response.failed') {
+      let detail = payload;
+      try {
+        const parsed: unknown = JSON.parse(payload);
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          const parsedObj = parsed as { error?: unknown; response?: unknown };
+          const nestedResp = typeof parsedObj.response === 'object' && parsedObj.response !== null && !Array.isArray(parsedObj.response)
+            ? parsedObj.response as { error?: unknown }
+            : null;
+          detail = errorDetail(parsedObj.error ?? nestedResp?.error ?? parsed);
         }
-        return { kind: 'failure', category: 'format', message: '流式响应结束但未收到任何数据事件' };
+      } catch { // boundary-allow empty-catch: fallback to raw SSE payload text
       }
-      return { kind: 'pending' };
-    }
-    const block = rest.slice(0, end);
-    rest = rest.slice(end + 2);
-    let payload = '';
-    for (const line of block.split('\n')) {
-      if (!line.startsWith('data:')) continue;
-      if (payload !== '') payload += '\n';
-      payload += line.slice('data:'.length).replace(/^ +/, '');
+      return {
+        kind: 'failure', category: 'provider_error',
+        message: `供应商返回错误：${truncateProviderErrorDetail(detail)}`,
+      };
     }
     const verdict = judgeSsePayload(payload);
     if (verdict !== null) return verdict;
   }
+
+  if (eof) {
+    return { kind: 'failure', category: 'format', message: '流式响应结束但未收到任何数据事件' };
+  }
+  return { kind: 'pending' };
 }
 
 export function looksLikeAsrModelId(model: string): boolean {
@@ -287,13 +357,15 @@ export function buildAsrProbeWav(): Uint8Array {
 
 export function buildChatProbeBody(config: ApiConfig): { [key: string]: unknown } {
   const probe: ApiConfig = { ...config, maxOutputTokens: 32 };
+  applyRuntimeReasoningOverrides(probe, false, null, null);
   const quirks = resolveQuirks(probe);
-  const body: { [key: string]: unknown } = {
+  const body: { [key: string]: JsonValue } = {
     model: probe.model,
     messages: [{ role: 'user', content: 'Hi' }],
     stream: true,
+    cache_retention: 'none',
   };
-  requestAdapterForConfig(probe).applyReasoningConfig(body, probe, false);
+  applyReasoningConfig(body, probe, probe.enableThinking ?? false);
   applyGenerationParams(body, probe, quirks);
   return body;
 }
@@ -327,6 +399,38 @@ function isProbeError(error: unknown): error is Error & { probeCategory: string 
   return error instanceof Error && typeof (error as { probeCategory?: unknown }).probeCategory === 'string';
 }
 
+async function inspectProbeResponse(response: Response): Promise<ProbeVerdict> {
+  if (response.body === null) {
+    const text = await response.text().catch(() => '');
+    return inspectProbeBuffer(new TextEncoder().encode(text), true);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    length += value.length;
+    const buffer = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
+    const verdict = inspectProbeBuffer(buffer, false);
+    if (verdict.kind === 'success' || verdict.kind === 'failure') {
+      await reader.cancel().catch(() => undefined);
+      return verdict;
+    }
+    if (length > 64 * 1024) {
+      await reader.cancel().catch(() => undefined);
+      return { kind: 'failure', category: 'format', message: '响应过长且无可解析的数据事件' };
+    }
+  }
+  const buffer = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
+  return inspectProbeBuffer(buffer, true);
+}
+
 export async function runChatProbe(
   deps: Pick<ProbeDeps, 'fetch'>, url: string,
   headers: readonly [string, string][], body: unknown, timeoutMs: number,
@@ -350,39 +454,7 @@ export async function runChatProbe(
       const classified = classifyProbeHttpFailure(response.status, text);
       throw probeError(classified.category, classified.message);
     }
-    if (response.body === null) {
-      const text = await response.text();
-      const verdict = inspectProbeBuffer(new TextEncoder().encode(text), true);
-      if (verdict.kind === 'failure') throw probeError(verdict.category, verdict.message);
-      if (verdict.kind === 'pending') {
-        throw probeError('format', '流式响应结束但未收到有效事件');
-      }
-      return;
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let length = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      length += value.length;
-      const buffer = new Uint8Array(length);
-      let offset = 0;
-      for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
-      const verdict = inspectProbeBuffer(buffer, false);
-      if (verdict.kind === 'success') { await reader.cancel().catch(() => undefined); return; }
-      if (verdict.kind === 'failure') { await reader.cancel().catch(() => undefined);
-        throw probeError(verdict.category, verdict.message); }
-      if (length > 64 * 1024) {
-        await reader.cancel().catch(() => undefined);
-        throw probeError('format', '响应过长且无可解析的数据事件');
-      }
-    }
-    const buffer = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
-    const verdict = inspectProbeBuffer(buffer, true);
+    const verdict = await inspectProbeResponse(response);
     if (verdict.kind === 'success') return;
     if (verdict.kind === 'failure') throw probeError(verdict.category, verdict.message);
     throw probeError('format', '流式响应结束但未收到有效事件');
@@ -663,7 +735,30 @@ export async function testApiConnection(
       { ...config, effectiveApiProtocol: effectiveApiProtocolForConfig(config) }, buildChatProbeBody(config) as import('../../llm-providers/api.ts').JsonValue,
       { buildErrorContext: 'Codex 连接测试请求构建失败' });
     const response = await deps.codex.sendWithSingleRefresh(prepared, { timeoutMs: 60_000, fetch: deps.fetch });
-    if (response.ok) { logInfo('[API测试] Codex OAuth 连接成功'); return { ok: true, latencyMs: latency() }; }
+    if (response.ok) {
+      const verdict = await inspectProbeResponse(response);
+      if (verdict.kind === 'failure') {
+        logError(`[API测试] Codex OAuth 响应报错: ${verdict.message}`);
+        return {
+          ok: false,
+          latencyMs: latency(),
+          category: verdict.category,
+          message: `Codex 连接测试失败 - ${verdict.message}`,
+        };
+      }
+      if (verdict.kind === 'pending') {
+        const message = '流式响应结束但未收到有效事件';
+        logError(`[API测试] Codex OAuth 响应报错: ${message}`);
+        return {
+          ok: false,
+          latencyMs: latency(),
+          category: 'format',
+          message: `Codex 连接测试失败 - ${message}`,
+        };
+      }
+      logInfo('[API测试] Codex OAuth 连接成功');
+      return { ok: true, latencyMs: latency() };
+    }
     const errorText = await response.text().catch(() => '');
     logError(`[API测试] Codex OAuth 连接失败: ${httpStatusDisplay(response.status)} - ${errorText}`);
     const failure = classifyProbeHttpFailure(response.status, errorText);
@@ -732,27 +827,231 @@ interface BuiltProbeRequest {
   body: unknown;
 }
 
-/** Request shaping equivalent to `prepare_provider_request` for probe purposes. */
+/** Request shaping routed through `preparePlainProviderRequest` for probe parity. */
 export function buildProbeRequest(
   config: ApiConfig, body: { [key: string]: unknown },
 ): BuiltProbeRequest {
-  const protocol = effectiveApiProtocolForConfig(config);
+  const probeBody: JsonValue = { ...body, cache_retention: 'none' } as JsonValue;
+  const prepared = preparePlainProviderRequest(
+    providerAdapterForConfig(config),
+    config,
+    probeBody,
+    config.apiKey,
+    null,
+    '连接测试请求构建失败',
+  );
+  return {
+    url: prepared.url,
+    headers: prepared.headers,
+    body: prepared.body,
+  };
+}
+
+export type GatewayProbeProtocol =
+  | 'openai_chat_completions'
+  | 'openai_responses'
+  | 'anthropic_messages';
+
+export interface GatewayProtocolProbeDeps {
+  fetch: typeof fetch;
+  store: Pick<LlmConfigStore, 'vendorConfigForRuntime'>;
+  getSecret?: (key: string) => Promise<string | null>;
+}
+
+const GATEWAY_PROTOCOL_PROBE_TIMEOUT_MS = 4_000;
+const GATEWAY_PROTOCOL_ORDER: readonly GatewayProbeProtocol[] = [
+  'openai_chat_completions',
+  'openai_responses',
+  'anthropic_messages',
+];
+const UNSUPPORTED_ROUTE_STATUSES = new Set([404, 405, 501]);
+const DEFINITE_ROUTE_STATUSES = new Set([200, 201, 202, 204, 400, 409, 415, 422, 429]);
+const AUTH_REJECTION_STATUSES = new Set([401, 403]);
+
+export function buildGatewayProtocolEndpointUrl(
+  baseUrl: string,
+  protocol: GatewayProbeProtocol,
+): string {
+  const url = new URL(baseUrl.trim());
+  const pathWithoutTrailingSlash = url.pathname.replace(/\/+$/u, '');
+  const endpointRoot = pathWithoutTrailingSlash.replace(
+    /\/(?:chat\/completions|responses|messages|models|embeddings)$/iu,
+    '',
+  );
+  const cleanRoot = endpointRoot.replace(/\/+$/u, '');
   if (protocol === 'anthropic_messages') {
-    return new AnthropicAdapter().buildRequest(
-      config.baseUrl, config.apiKey, config.model, body as never,
-    ) as BuiltProbeRequest;
+    const suffix = /\/v1$/iu.test(cleanRoot) ? '/messages' : '/v1/messages';
+    url.pathname = `${cleanRoot}${suffix}`;
+  } else {
+    const isOllamaRoot = url.port === '11434' && cleanRoot === '' && !url.search;
+    const openaiRoot = isOllamaRoot ? '/v1' : cleanRoot;
+    const suffix = protocol === 'openai_responses' ? '/responses' : '/chat/completions';
+    url.pathname = `${openaiRoot}${suffix}`;
   }
-  if (protocol === 'google_generate_content') {
-    return buildGeminiRequest(
-      config.baseUrl, config.apiKey, config.model, body as never,
-    ) as BuiltProbeRequest;
+  url.hash = '';
+  return url.toString();
+}
+
+function classifyGatewayProbeStatus(status: number): 'supported' | 'auth_required' | 'not_supported' {
+  if (UNSUPPORTED_ROUTE_STATUSES.has(status)) return 'not_supported';
+  if (DEFINITE_ROUTE_STATUSES.has(status)) return 'supported';
+  if (AUTH_REJECTION_STATUSES.has(status)) return 'auth_required';
+  return 'not_supported';
+}
+
+async function resolveGatewayProbeApiKey(
+  request: ProbeGatewayProtocolsCommandArgs,
+  cleanBase: string,
+  deps: Pick<GatewayProtocolProbeDeps, 'store' | 'getSecret'>,
+): Promise<string> {
+  const rawKey = (request.apiKey ?? '').trim();
+  if (!isPlaceholderKey(rawKey)) return rawKey;
+
+  const vendorId = (request.vendorId ?? '').trim();
+  if (vendorId === '') return '';
+
+  let persistedVendor: VendorConfig | null = null;
+  try {
+    persistedVendor = await deps.store.vendorConfigForRuntime(vendorId);
+  } catch { // boundary-allow empty-catch: unknown/unsaved vendorId falls back to unauthenticated probe
+    return '';
   }
-  if (protocol === 'openai_responses') {
-    return new OpenAIResponsesAdapter().buildRequest(
-      config.baseUrl, config.apiKey, config.model, body as never,
-    ) as BuiltProbeRequest;
+  if (persistedVendor === null) return '';
+  if (!apiOriginsMatch(persistedVendor.baseUrl, cleanBase)) return '';
+  if ((persistedVendor.authMode ?? '').toLowerCase() === AUTH_MODE_NONE) return '';
+
+  const candidates = [persistedVendor.apiKey, ...persistedVendor.apiKeys];
+  const found = candidates.map((value) => value.trim()).find((value) => !isPlaceholderKey(value));
+  if (found !== undefined) return found;
+
+  if (deps.getSecret !== undefined) {
+    const secret = await deps.getSecret(`${vendorId}.api_key`).catch(() => null);
+    if (secret !== null && secret.trim() !== '') return secret.trim();
+    if (vendorId.includes('siliconflow')) {
+      const legacy = await deps.getSecret('siliconflow.api_key').catch(() => null);
+      if (legacy !== null && legacy.trim() !== '') return legacy.trim();
+    }
   }
-  return new OpenAIAdapter().buildRequest(
-    config.baseUrl, config.apiKey, config.model, body as never,
-  ) as BuiltProbeRequest;
+  return '';
+}
+
+/**
+ * Host-side zero-token concurrent protocol capability probe for custom gateways/relays.
+ * Resolves saved vendor credentials strictly on same-origin match so secrets never leave
+ * the host process or leak across origins.
+ */
+export async function probeGatewayProtocolsHost(
+  request: ProbeGatewayProtocolsCommandArgs,
+  deps: GatewayProtocolProbeDeps,
+): Promise<GatewayProtocolProbeResult> {
+  const cleanBase = request.baseUrl.trim().replace(/\/+$/u, '');
+  if (cleanBase === '') {
+    throw AppError.validation('Base URL 不能为空');
+  }
+  let parsedBaseUrl: URL;
+  try {
+    parsedBaseUrl = new URL(cleanBase);
+  } catch { // boundary-allow empty-catch: invalid URL surfaced as AppError.validation below
+    throw AppError.validation('无效的 Base URL');
+  }
+  if (parsedBaseUrl.protocol !== 'http:' && parsedBaseUrl.protocol !== 'https:') {
+    throw AppError.validation('仅支持 http/https 协议的 Base URL');
+  }
+
+  const effectiveApiKey = await resolveGatewayProbeApiKey(request, cleanBase, deps);
+  const timeoutMs = clampTimeout(request.timeoutMs ?? null, GATEWAY_PROTOCOL_PROBE_TIMEOUT_MS, 50, 30_000);
+
+  const probeOne = async (
+    protocol: GatewayProbeProtocol,
+  ): Promise<{ protocol: GatewayProbeProtocol; outcome: GatewayProtocolProbeOutcome }> => {
+    const url = buildGatewayProtocolEndpointUrl(cleanBase, protocol);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (protocol === 'anthropic_messages') {
+      headers['anthropic-version'] = '2023-06-01';
+      if (effectiveApiKey !== '') {
+        headers['x-api-key'] = effectiveApiKey;
+        headers.Authorization = `Bearer ${effectiveApiKey}`;
+      }
+    } else if (effectiveApiKey !== '') {
+      headers.Authorization = `Bearer ${effectiveApiKey}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+    try {
+      const response = await deps.fetch(url, {
+        method: 'POST',
+        headers,
+        body: '{}',
+        signal: controller.signal,
+      });
+      if (response.body !== null && typeof response.body.cancel === 'function') {
+        void response.body.cancel().catch(() => undefined);
+      }
+      const classification = classifyGatewayProbeStatus(response.status);
+      return {
+        protocol,
+        outcome: {
+          supported: classification === 'supported',
+          status: response.status,
+          reason: classification,
+        },
+      };
+    } catch (error) {
+      const isTimeout = controller.signal.aborted
+        || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'));
+      return {
+        protocol,
+        outcome: {
+          supported: false,
+          status: null,
+          reason: isTimeout ? 'timeout' : 'network_error',
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const rawResults = await Promise.all(GATEWAY_PROTOCOL_ORDER.map(probeOne));
+  const allAuthRejected = rawResults.every(
+    (item) => item.outcome.status !== null && AUTH_REJECTION_STATUSES.has(item.outcome.status),
+  );
+  const resolved = new Map<GatewayProbeProtocol, GatewayProtocolProbeOutcome>();
+  for (const { protocol, outcome } of rawResults) {
+    if (outcome.reason !== 'auth_required') {
+      resolved.set(protocol, outcome);
+      continue;
+    }
+    if (effectiveApiKey === '' || allAuthRejected) {
+      resolved.set(protocol, { ...outcome, supported: false, reason: 'auth_required' });
+    } else {
+      resolved.set(protocol, { ...outcome, supported: true, reason: 'supported' });
+    }
+  }
+
+  const protocols = {
+    openai_chat_completions: resolved.get('openai_chat_completions')!,
+    openai_responses: resolved.get('openai_responses')!,
+    anthropic_messages: resolved.get('anthropic_messages')!,
+  };
+  const supportedProtocols = GATEWAY_PROTOCOL_ORDER.filter(
+    (protocol) => protocols[protocol].supported,
+  );
+  const recommendedProtocol: GatewayProbeProtocol = protocols.openai_chat_completions.supported
+    ? 'openai_chat_completions'
+    : protocols.openai_responses.supported
+      ? 'openai_responses'
+      : protocols.anthropic_messages.supported
+        ? 'anthropic_messages'
+        : 'openai_chat_completions';
+
+  return {
+    baseUrl: cleanBase,
+    supportedProtocols,
+    recommendedProtocol,
+    supportsOpenAIResponses: protocols.openai_responses.supported,
+    supportsAnthropicMessages: protocols.anthropic_messages.supported,
+    protocols,
+  };
 }

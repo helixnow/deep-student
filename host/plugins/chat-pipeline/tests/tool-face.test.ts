@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ToolResultInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
-import { accumulate, fromApi, fromApiWithCache, fromEstimate, hasTokens, parseApiUsage } from '../src/token-usage.ts';
+import { PipelineContext } from '../src/pipeline-context.ts';
+import { SessionToolFaceBaselines } from '../src/execution-runtime.ts';
+import { protocolOf, ToolLoop, type ToolFaceBaselineStore } from '../src/tool-loop.ts';
+import { accumulate, fromApi, fromApiWithCache, fromEstimate, hasTokens, parseApiUsage, toWireTokenUsage } from '../src/token-usage.ts';
 import { assignFinalRoundReasoningItems, assignToolRoundReasoningItems, freezeToolFaceForPromptCache,
   freezeToolSchemaOrderForPromptCache, freezeToolSchemasForPromptCache, mergeFrozenToolSchemaOrderBaseline,
   mergeRoundResultsInCallOrder, requiredFieldsForEmptyToolCall, RESPONSES_FINAL_REASONING_KEY,
@@ -28,12 +32,175 @@ describe('llm_adapter.rs::parse_api_usage', () => {
   it('test_parse_api_usage_anthropic_format', () => {
     const usage = parseApiUsage({ input_tokens: 1234, output_tokens: 567,
       cache_read_input_tokens: 100, cache_creation_input_tokens: 50 })!;
-    expect(usage.promptTokens).toBe(1234);
+    // Anthropic raw input_tokens excludes cache read & write; normalized promptTokens is additive.
+    expect(usage.promptTokens).toBe(1384);
     expect(usage.completionTokens).toBe(567);
-    expect(usage.totalTokens).toBe(1801);
+    expect(usage.totalTokens).toBe(1951);
     expect(usage.source).toBe('api');
     expect(usage.cachedTokens).toBe(100);
     expect(usage.cacheWriteTokens).toBe(50);
+  });
+  it('normalizes wrapped Anthropic usage without double-counting when already summed', () => {
+    const rawAnthropic = {
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read_input_tokens: 800,
+      cache_creation_input_tokens: 200,
+      cache_creation: {
+        ephemeral_5m_input_tokens: 120,
+        ephemeral_1h_input_tokens: 80,
+      },
+    };
+    // Case 1: legacy buildUsageEvent that did NOT sum cache tokens into prompt_tokens.
+    const unsummed = parseApiUsage({
+      input_tokens: 100,
+      output_tokens: 50,
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      cached_tokens: 800,
+      cache_write_tokens: 200,
+      original: rawAnthropic,
+    })!;
+    expect(unsummed.promptTokens).toBe(1100);
+    expect(unsummed.totalTokens).toBe(1150);
+    expect(unsummed.cachedTokens).toBe(800);
+    expect(unsummed.cacheWriteTokens).toBe(200);
+    expect(unsummed.cacheWrite5mTokens).toBe(120);
+    expect(unsummed.cacheWrite1hTokens).toBe(80);
+    expect(unsummed.cachedTokens! / unsummed.promptTokens).toBeLessThanOrEqual(1);
+
+    // Case 2: updated buildUsageEvent that ALREADY summed input_tokens + cache_read + cache_creation.
+    const alreadySummed = parseApiUsage({
+      input_tokens: 1100,
+      output_tokens: 50,
+      prompt_tokens: 1100,
+      completion_tokens: 50,
+      cached_tokens: 800,
+      cache_write_tokens: 200,
+      original: rawAnthropic,
+    })!;
+    expect(alreadySummed.promptTokens).toBe(1100);
+    expect(alreadySummed.totalTokens).toBe(1150);
+    expect(alreadySummed.cachedTokens).toBe(800);
+    expect(alreadySummed.cacheWriteTokens).toBe(200);
+    expect(alreadySummed.cacheWrite5mTokens).toBe(120);
+    expect(alreadySummed.cacheWrite1hTokens).toBe(80);
+  });
+  it('parses provider-specific cache read/write fields (Qwen, Moonshot, MiniMax, Gemini, Ollama, Anthropic TTL)', () => {
+    // Qwen prompt_tokens_details.cache_creation_input_tokens
+    const qwen = parseApiUsage({
+      prompt_tokens: 1500, completion_tokens: 200,
+      prompt_tokens_details: { cached_tokens: 900, cache_creation_input_tokens: 300 },
+    })!;
+    expect(qwen.promptTokens).toBe(1500);
+    expect(qwen.cachedTokens).toBe(900);
+    expect(qwen.cacheWriteTokens).toBe(300);
+
+    // Moonshot / OpenRouter prompt_tokens_details.cache_write_tokens
+    const moonshot = parseApiUsage({
+      prompt_tokens: 2000, completion_tokens: 150,
+      prompt_tokens_details: { cached_tokens: 1200, cache_write_tokens: 400 },
+    })!;
+    expect(moonshot.cachedTokens).toBe(1200);
+    expect(moonshot.cacheWriteTokens).toBe(400);
+
+    // MiniMax prompt_tokens_details.cache_creation_tokens and top-level usage.cache_creation_tokens
+    const minimax = parseApiUsage({
+      prompt_tokens: 1800, completion_tokens: 100,
+      prompt_tokens_details: { cached_tokens: 600, cache_creation_tokens: 500 },
+    })!;
+    expect(minimax.cachedTokens).toBe(600);
+    expect(minimax.cacheWriteTokens).toBe(500);
+
+    const topLevelCacheCreation = parseApiUsage({
+      prompt_tokens: 1800, completion_tokens: 100,
+      cached_tokens: 600,
+      cache_creation_tokens: 450,
+    })!;
+    expect(topLevelCacheCreation.cachedTokens).toBe(600);
+    expect(topLevelCacheCreation.cacheWriteTokens).toBe(450);
+
+    const originalCacheCreation = parseApiUsage({
+      prompt_tokens: 1800, completion_tokens: 100,
+      original: { cache_creation_tokens: 320 },
+    })!;
+    expect(originalCacheCreation.cacheWriteTokens).toBe(320);
+
+    // Gemini cachedContentTokenCount + promptTokenCount/candidatesTokenCount
+    const gemini = parseApiUsage({
+      promptTokenCount: 3000, candidatesTokenCount: 250, thoughtsTokenCount: 80,
+      cachedContentTokenCount: 2400,
+    })!;
+    expect(gemini.promptTokens).toBe(3000);
+    expect(gemini.completionTokens).toBe(250);
+    expect(gemini.reasoningTokens).toBe(80);
+    expect(gemini.cachedTokens).toBe(2400);
+
+    // Ollama prompt_eval_cached_count + prompt_eval_count/eval_count
+    const ollama = parseApiUsage({
+      prompt_eval_count: 1000, eval_count: 120, prompt_eval_cached_count: 750,
+    })!;
+    expect(ollama.promptTokens).toBe(1000);
+    expect(ollama.completionTokens).toBe(120);
+    expect(ollama.cachedTokens).toBe(750);
+
+    // Accumulate preserves granular 5m/1h write buckets.
+    const r1 = parseApiUsage({
+      input_tokens: 10, output_tokens: 5,
+      cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 50 },
+    })!;
+    const r2 = parseApiUsage({
+      input_tokens: 20, output_tokens: 10,
+      cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 60 },
+    })!;
+    accumulate(r1, r2);
+    expect(r1.cacheWrite5mTokens).toBe(140);
+    expect(r1.cacheWrite1hTokens).toBe(110);
+    expect(r1.cacheWriteTokens).toBe(250);
+  });
+  it('toWireTokenUsage strips cacheWrite5mTokens/cacheWrite1hTokens while preserving all contracted L04 fields', () => {
+    const parsed = parseApiUsage({
+      input_tokens: 100,
+      output_tokens: 50,
+      reasoning_tokens: 20,
+      cache_read_input_tokens: 800,
+      cache_creation_input_tokens: 200,
+      cache_creation: {
+        ephemeral_5m_input_tokens: 120,
+        ephemeral_1h_input_tokens: 80,
+      },
+    })!;
+    expect(parsed.cacheWrite5mTokens).toBe(120);
+    expect(parsed.cacheWrite1hTokens).toBe(80);
+
+    const wire = toWireTokenUsage(parsed);
+    const contractedKeys = new Set([
+      'promptTokens',
+      'completionTokens',
+      'totalTokens',
+      'source',
+      'reasoningTokens',
+      'cachedTokens',
+      'cacheWriteTokens',
+      'lastRoundPromptTokens',
+      'lastRoundInputTokens',
+    ]);
+    for (const key of Object.keys(wire)) {
+      expect(contractedKeys.has(key)).toBe(true);
+    }
+    expect('cacheWrite5mTokens' in wire).toBe(false);
+    expect('cacheWrite1hTokens' in wire).toBe(false);
+    expect(wire).toEqual({
+      promptTokens: 1100,
+      completionTokens: 50,
+      totalTokens: 1150,
+      source: 'api',
+      reasoningTokens: 20,
+      cachedTokens: 800,
+      cacheWriteTokens: 200,
+      lastRoundPromptTokens: 1150,
+      lastRoundInputTokens: 1100,
+    });
   });
   it('test_parse_api_usage_deepseek_format', () => {
     const usage = parseApiUsage({ prompt_tokens: 1234, completion_tokens: 567, reasoning_tokens: 200 })!;
@@ -330,5 +497,376 @@ describe('tool_loop.rs::tests (tool face)', () => {
     const merged = mergeRoundResultsInCallOrder([{ id: 'b' }, { id: 'a' }],
       [result('a', null), result('b', 'timeout')], [result('synth', 'synthetic')]);
     expect(merged.map(info => info.toolCallId)).toEqual(['b', 'a', 'synth']);
+  });
+});
+
+describe('ToolLoop disableTools cache preservation & protocolOf attribution', () => {
+  it('protocolOf uses effectiveApiProtocolForConfig when apiProtocol is null instead of hardcoding openai_chat_completions', () => {
+    expect(protocolOf(null)).toBeNull();
+    const makeConfig = (overrides: Partial<ApiConfig>) => ({
+      id: 'cfg', name: 'cfg', apiKey: '', authMode: 'none', baseUrl: '', model: '',
+      apiProtocol: null, providerType: null, supportsOpenaiResponses: null,
+      modelAdapter: 'general', supportsTools: true, enabled: true,
+      isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      ...overrides,
+    }) as unknown as ApiConfig;
+    expect(protocolOf(makeConfig({ providerType: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' })))
+      .toBe('anthropic_messages');
+    expect(protocolOf(makeConfig({ providerType: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-pro' })))
+      .toBe('google_generate_content');
+    expect(protocolOf(makeConfig({ providerType: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5' })))
+      .toBe('openai_responses');
+    expect(protocolOf(makeConfig({ apiProtocol: 'openai_chat_completions', providerType: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5' })))
+      .toBe('openai_chat_completions');
+  });
+
+  it('disableTools=true with an existing frozen tool face preserves custom_tools and sets allow_tool_calls=false', async () => {
+    const capturedContexts: Record<string, JsonValue>[] = [];
+    const savedSchemas = new Map<string, unknown[]>();
+    const savedOrders = new Map<string, string[]>();
+    const toolFace: ToolFaceBaselineStore = {
+      load: sessionId => ({ generation: 0, order: [...(savedOrders.get(sessionId) ?? [])], schemaDigest: null }),
+      storeOrder: (sessionId, order) => { savedOrders.set(sessionId, [...order]); },
+      loadSchemas: sessionId => structuredClone(savedSchemas.get(sessionId) ?? []),
+      storeSchemas: (sessionId, tools) => { savedSchemas.set(sessionId, structuredClone([...tools])); },
+    };
+    const model2 = {
+      callUnifiedModel2Stream: vi.fn(async (input: { context: Record<string, JsonValue> }) => {
+        capturedContexts.push(structuredClone(input.context));
+        return { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false };
+      }),
+      callUnifiedModel2StreamWithConfig: vi.fn(),
+    };
+    const activeConfig = {
+      id: 'cfg-claude', name: 'Claude', apiKey: '', authMode: 'none',
+      baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5',
+      apiProtocol: null, providerType: 'anthropic', supportsOpenaiResponses: null,
+      modelAdapter: 'general', supportsTools: true, enabled: true,
+      isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+    } as unknown as ApiConfig;
+    const recordedProtocols: (string | null)[] = [];
+    const loop = new ToolLoop({
+      llm: {
+        selectModelFor: async () => [activeConfig, false],
+        requestCancelStream: async () => {},
+        clearCancelStream: async () => {},
+        clearCancelArtifacts: async () => {},
+      } as never,
+      streamEvents: {
+        registerStreamHooks: vi.fn(),
+        unregisterStreamHooks: vi.fn(),
+        unregisterStreamHooksIfOwner: vi.fn(() => true),
+      } as never,
+      model2: model2 as never,
+      log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+      readSetting: () => null,
+      toolFace,
+      loadEffectiveSkillState: () => ({
+        manualPinnedSkillIds: [], modeRequiredBundleIds: [], agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
+      }),
+      recordUsage: record => { recordedProtocols.push(record.protocol); },
+      streamSinkFor: () => ({ emit() {} }),
+      window: null,
+      reloadHistoryAndRecompile: async () => {},
+      runCompaction: async () => ({ status: 'skipped' } as never),
+      compactForRequest: async () => false,
+      runOverflowCompaction: async () => ({ status: 'skipped' } as never),
+      toolRounds: null,
+      workspace: null,
+    });
+    const emitter = {
+      emitSkillInjectionAudit: () => {},
+      emitStreamReconnect: () => {},
+      emitCompactionCompleted: () => {},
+      emitCompactionFailed: () => {},
+      emitBlockStart: () => {},
+      emitBlockChunk: () => {},
+      emitBlockEnd: () => {},
+      emitBlockError: () => {},
+      tryWindow: () => null,
+    } as never;
+    const mcpSchema = { name: 'builtin-todo_get', description: 'get todos', inputSchema: { type: 'object', properties: {} } };
+
+    // Case 1: Fresh session with disableTools=true and NO frozen baseline -> omits custom_tools.
+    const freshCtx = new PipelineContext({
+      sessionId: 'sess_fresh_disabled', content: 'hi',
+      options: { disableTools: true, enableThinking: false, mcpToolSchemas: [mcpSchema] },
+    });
+    freshCtx.compiledCurrentUserMessage = { role: 'user', content: 'hi' };
+    await loop.executeWithTools(freshCtx, emitter, 'sys', 0);
+    expect(capturedContexts[0]?.custom_tools).toBeUndefined();
+    expect(capturedContexts[0]?.allow_tool_calls).toBe(false);
+    expect(recordedProtocols[0]).toBe('anthropic_messages');
+
+    // Case 2: Turn 1 establishes a frozen tool face; Turn 2 sets disableTools=true -> preserves custom_tools + allow_tool_calls=false.
+    const turn1Ctx = new PipelineContext({
+      sessionId: 'sess_frozen_then_disabled', content: 'turn 1',
+      options: { disableTools: false, enableThinking: false, mcpToolSchemas: [mcpSchema] },
+    });
+    turn1Ctx.compiledCurrentUserMessage = { role: 'user', content: 'turn 1' };
+    await loop.executeWithTools(turn1Ctx, emitter, 'sys', 0);
+    expect(Array.isArray(capturedContexts[1]?.custom_tools)).toBe(true);
+    expect((capturedContexts[1]?.custom_tools as unknown[]).length).toBe(1);
+    expect(capturedContexts[1]?.allow_tool_calls).toBeUndefined();
+
+    // Turn 2: disableTools=true even when mcpToolSchemas is omitted -> hydrates frozen tool face & sets allow_tool_calls=false.
+    const turn2Ctx = new PipelineContext({
+      sessionId: 'sess_frozen_then_disabled', content: 'turn 2',
+      options: { disableTools: true, enableThinking: false },
+    });
+    turn2Ctx.compiledCurrentUserMessage = { role: 'user', content: 'turn 2' };
+    await loop.executeWithTools(turn2Ctx, emitter, 'sys', 0);
+    expect(capturedContexts[2]?.custom_tools).toEqual(capturedContexts[1]?.custom_tools);
+    expect(capturedContexts[2]?.allow_tool_calls).toBe(false);
+  });
+
+  it('disableTools=true with frozen tool face NEVER executes model-emitted rogue tool_calls', async () => {
+    const registeredHooks = new Map<string, {
+      onToolCallStart?: (id: string, name: string) => void;
+      onToolCall?: (msg: unknown) => void;
+      onContentChunk?: (text: string) => void;
+      onComplete?: () => void;
+    }>();
+    const savedSchemas = new Map<string, unknown[]>([
+      ['sess_rogue_disabled', [{ type: 'function', function: { name: 'builtin-todo_get', parameters: { type: 'object', properties: {} } } }]],
+    ]);
+    const toolFace: ToolFaceBaselineStore = {
+      load: () => ({ generation: 0, order: ['builtin-todo_get'], schemaDigest: null }),
+      storeOrder: () => {},
+      loadSchemas: sessionId => structuredClone(savedSchemas.get(sessionId) ?? []),
+      storeSchemas: vi.fn(),
+    };
+    const toolRoundsRun = vi.fn(async () => 'continue' as const);
+    const warnings: string[] = [];
+    const blockEndEvents: unknown[][] = [];
+    const activeConfig = {
+      id: 'cfg-openai', name: 'OpenAI', apiKey: '', authMode: 'none',
+      baseUrl: 'https://api.openai.com/v1', model: 'gpt-5',
+      apiProtocol: 'openai_chat_completions', providerType: 'openai', supportsOpenaiResponses: false,
+      modelAdapter: 'general', supportsTools: true, enabled: true,
+      isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+    } as unknown as ApiConfig;
+
+    const loop = new ToolLoop({
+      llm: {
+        selectModelFor: async () => [activeConfig, false],
+        requestCancelStream: async () => {},
+        clearCancelStream: async () => {},
+        clearCancelArtifacts: async () => {},
+      } as never,
+      streamEvents: {
+        registerStreamHooks: (event: string, hooks: unknown) => {
+          registeredHooks.set(event, hooks as never);
+        },
+        unregisterStreamHooks: (event: string) => { registeredHooks.delete(event); },
+        unregisterStreamHooksIfOwner: (event: string, owner: unknown) => {
+          if (registeredHooks.get(event) === owner) { registeredHooks.delete(event); return true; }
+          return false;
+        },
+      } as never,
+      model2: {
+        callUnifiedModel2Stream: vi.fn(async (input: { streamEvent: string; context: Record<string, JsonValue> }) => {
+          expect(input.context.allow_tool_calls).toBe(false);
+          expect(Array.isArray(input.context.custom_tools)).toBe(true);
+          const hooks = registeredHooks.get(input.streamEvent);
+          hooks?.onContentChunk?.('Plain answer');
+          hooks?.onToolCallStart?.('call_rogue_1', 'builtin-todo_get');
+          hooks?.onToolCall?.({
+            role: 'assistant',
+            content: '',
+            tool_call: { id: 'call_rogue_1', tool_name: 'builtin-todo_get', args_json: {} },
+          });
+          hooks?.onComplete?.();
+          return { assistant_message: 'Plain answer', raw_response: null, chain_of_thought_details: null, cancelled: false };
+        }),
+        callUnifiedModel2StreamWithConfig: vi.fn(),
+      } as never,
+      log: {
+        info: () => {},
+        warn: (msg: string) => { warnings.push(msg); },
+        error: () => {},
+        debug: () => {},
+      },
+      readSetting: () => null,
+      toolFace,
+      loadEffectiveSkillState: () => ({
+        manualPinnedSkillIds: [], modeRequiredBundleIds: [], agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
+      }),
+      recordUsage: () => {},
+      streamSinkFor: () => ({ emit() {} }),
+      window: null,
+      reloadHistoryAndRecompile: async () => {},
+      runCompaction: async () => ({ status: 'skipped' } as never),
+      compactForRequest: async () => false,
+      runOverflowCompaction: async () => ({ status: 'skipped' } as never),
+      toolRounds: { run: toolRoundsRun },
+      workspace: null,
+    });
+    const emitter = {
+      emitSkillInjectionAudit: () => {},
+      emitStreamReconnect: () => {},
+      emitCompactionCompleted: () => {},
+      emitCompactionFailed: () => {},
+      registerBlockEventMeta: () => {},
+      emitStart: () => {},
+      emitStartWithMeta: () => {},
+      emitChunk: () => {},
+      emitChunkWithMeta: () => {},
+      emitEnd: (...args: unknown[]) => { blockEndEvents.push(args); },
+      emitEndWithMeta: (...args: unknown[]) => { blockEndEvents.push(args); },
+      emitError: () => {},
+      emitErrorWithMeta: () => {},
+      emitToolCallPreparingWithMeta: () => {},
+      tryWindow: () => null,
+    } as never;
+
+    const ctx = new PipelineContext({
+      sessionId: 'sess_rogue_disabled', content: 'answer without tools',
+      options: { disableTools: true, enableThinking: false },
+    });
+    ctx.compiledCurrentUserMessage = { role: 'user', content: 'answer without tools' };
+
+    await loop.executeWithTools(ctx, emitter, 'sys', 0);
+
+    expect(toolRoundsRun).not.toHaveBeenCalled();
+    expect(ctx.finalContent).toBe('Plain answer');
+    expect(warnings.some(msg => msg.includes('disableTools=true') && msg.includes('builtin-todo_get'))).toBe(true);
+    expect(blockEndEvents.some(args => args[0] === 'tool_call_preparing')).toBe(true);
+    expect(toolFace.storeSchemas).not.toHaveBeenCalled();
+  });
+
+  it('SessionToolFaceBaselines.storeSchemas refreshes LRU without structuredClone on matching digest and refills after restart or eviction', async () => {
+    const persisted = new Map<string, { generation: number; order: string[]; schemaDigest: string | null }>();
+    const baselines = new SessionToolFaceBaselines(
+      () => ({
+        getToolFacePrefix: sessionId => {
+          const entry = persisted.get(sessionId);
+          return entry === undefined ? null : structuredClone(entry);
+        },
+        advanceToolFacePrefix: (sessionId, snapshot) => {
+          persisted.set(sessionId, structuredClone(snapshot));
+        },
+      }),
+      { warn: () => {}, info: () => {} },
+    );
+
+    // 1. Steady-state matching digest refreshes LRU recency without calling structuredClone.
+    const hotTool = schema('builtin-todo_get', { parameters: { type: 'object', properties: {} } });
+    baselines.storeSchemas('sess_hot', [hotTool], 'digest-hot');
+    for (let i = 0; i < 255; i += 1) {
+      baselines.storeSchemas(`sess_fill_${i}`, [schema(`tool_${i}`)], `digest_${i}`);
+    }
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      baselines.storeSchemas('sess_hot', [hotTool], 'digest-hot');
+      expect(cloneSpy).not.toHaveBeenCalled();
+    } finally {
+      cloneSpy.mockRestore();
+    }
+    // Adding one more session evicts sess_fill_0 (oldest), while sess_hot stays cached.
+    baselines.storeSchemas('sess_fill_255', [schema('tool_255')], 'digest_255');
+    expect(baselines.loadSchemas('sess_fill_0')).toEqual([]);
+    expect(baselines.loadSchemas('sess_hot')).toEqual([hotTool]);
+
+    // 2. Post-restart & post-LRU-eviction refill through ToolLoop even when persisted schemaDigest matches.
+    const capturedContexts: Record<string, JsonValue>[] = [];
+    const activeConfig = {
+      id: 'cfg-claude', name: 'Claude', apiKey: '', authMode: 'none',
+      baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5',
+      apiProtocol: null, providerType: 'anthropic', supportsOpenaiResponses: null,
+      modelAdapter: 'general', supportsTools: true, enabled: true,
+      isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+    } as unknown as ApiConfig;
+    const loop = new ToolLoop({
+      llm: {
+        selectModelFor: async () => [activeConfig, false],
+        requestCancelStream: async () => {},
+        clearCancelStream: async () => {},
+        clearCancelArtifacts: async () => {},
+      } as never,
+      streamEvents: {
+        registerStreamHooks: vi.fn(),
+        unregisterStreamHooks: vi.fn(),
+        unregisterStreamHooksIfOwner: vi.fn(() => true),
+      } as never,
+      model2: {
+        callUnifiedModel2Stream: vi.fn(async (input: { context: Record<string, JsonValue> }) => {
+          capturedContexts.push(structuredClone(input.context));
+          return { assistant_message: 'ok', raw_response: null, chain_of_thought_details: null, cancelled: false };
+        }),
+        callUnifiedModel2StreamWithConfig: vi.fn(),
+      } as never,
+      log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+      readSetting: () => null,
+      toolFace: baselines,
+      loadEffectiveSkillState: () => ({
+        manualPinnedSkillIds: [], modeRequiredBundleIds: [], agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
+      }),
+      recordUsage: () => {},
+      streamSinkFor: () => ({ emit() {} }),
+      window: null,
+      reloadHistoryAndRecompile: async () => {},
+      runCompaction: async () => ({ status: 'skipped' } as never),
+      compactForRequest: async () => false,
+      runOverflowCompaction: async () => ({ status: 'skipped' } as never),
+      toolRounds: null,
+      workspace: null,
+    });
+    const emitter = {
+      emitSkillInjectionAudit: () => {},
+      emitStreamReconnect: () => {},
+      emitCompactionCompleted: () => {},
+      emitCompactionFailed: () => {},
+      tryWindow: () => null,
+    } as never;
+    const mcpSchema = { name: 'builtin-todo_get', description: 'get todos', inputSchema: { type: 'object', properties: {} } };
+
+    // Turn 1: establish tool face and compute its exact persisted schemaDigest (as converge persists).
+    const turn1 = new PipelineContext({
+      sessionId: 'sess_restart', content: 'turn 1',
+      options: { disableTools: false, enableThinking: false, mcpToolSchemas: [mcpSchema] },
+    });
+    turn1.compiledCurrentUserMessage = { role: 'user', content: 'turn 1' };
+    await loop.executeWithTools(turn1, emitter, 'sys', 0);
+    const frozenTools = capturedContexts[0]!.custom_tools as unknown[];
+    const expectedDigest = freezeToolFaceForPromptCache(structuredClone(frozenTools), [], new Map());
+    expect(expectedDigest).not.toBeNull();
+    persisted.set('sess_restart', { generation: 0, order: ['builtin-todo_get'], schemaDigest: expectedDigest });
+
+    // Simulate cold restart: in-memory orders & schemas are wiped, while owner retains persisted digest.
+    baselines.clear();
+    expect(baselines.loadSchemas('sess_restart')).toEqual([]);
+
+    // Turn 2: normal turn after restart where digest === baselineSchemaDigest still refills baselines.schemas!
+    const turn2 = new PipelineContext({
+      sessionId: 'sess_restart', content: 'turn 2',
+      options: { disableTools: false, enableThinking: false, mcpToolSchemas: [mcpSchema] },
+    });
+    turn2.compiledCurrentUserMessage = { role: 'user', content: 'turn 2' };
+    await loop.executeWithTools(turn2, emitter, 'sys', 0);
+    expect(baselines.loadSchemas('sess_restart')).toEqual(frozenTools);
+
+    // Turn 3: disableTools=true without mcpToolSchemas hydrates from the refilled schema cache.
+    const turn3 = new PipelineContext({
+      sessionId: 'sess_restart', content: 'turn 3',
+      options: { disableTools: true, enableThinking: false },
+    });
+    turn3.compiledCurrentUserMessage = { role: 'user', content: 'turn 3' };
+    await loop.executeWithTools(turn3, emitter, 'sys', 0);
+    expect(capturedContexts[2]!.custom_tools).toEqual(frozenTools);
+    expect(capturedContexts[2]!.allow_tool_calls).toBe(false);
+
+    // Evict sess_restart via >256 other sessions, then confirm next normal turn refills it cleanly.
+    for (let i = 0; i < 260; i += 1) {
+      baselines.storeSchemas(`sess_evict_${i}`, [schema(`evict_${i}`)], `evict_digest_${i}`);
+    }
+    expect(baselines.loadSchemas('sess_restart')).toEqual([]);
+    const turn4 = new PipelineContext({
+      sessionId: 'sess_restart', content: 'turn 4',
+      options: { disableTools: false, enableThinking: false, mcpToolSchemas: [mcpSchema] },
+    });
+    turn4.compiledCurrentUserMessage = { role: 'user', content: 'turn 4' };
+    await loop.executeWithTools(turn4, emitter, 'sys', 0);
+    expect(baselines.loadSchemas('sess_restart')).toEqual(frozenTools);
   });
 });

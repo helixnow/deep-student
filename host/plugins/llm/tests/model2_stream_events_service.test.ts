@@ -49,4 +49,56 @@ describe('model2 stream event production service', () => {
       expect(events).toContainEqual(['events_error', { type: 'provider_error', message: 'LLM provider reported a stream failure', details: { type: 'provider_error', message: 'quota' } }]);
     } finally { await host.dispose(); }
   });
+
+  it('PR-15-2: infers tool slots when OpenAI Chat tool_call deltas omit index and preserves parallel calls', async () => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const collector = host.ctx.llmStreamEvents.create({
+        streamEvent: 'no_index',
+        requestId: 'r',
+        sink: { emit: () => undefined },
+        requireTerminalSuccess: false,
+        isCodex: false,
+      });
+      collector.dispatch([
+        { type: 'ToolCall', value: { id: 'call_first', type: 'function', function: { name: 'search', arguments: '{"q":' } } },
+        { type: 'ToolCall', value: { type: 'function', function: { arguments: '"alpha"}' } } },
+        { type: 'ToolCall', value: { id: 'call_second', type: 'function', function: { name: 'lookup', arguments: '{"id":' } } },
+        { type: 'ToolCall', value: { id: 'call_second', type: 'function', function: { arguments: '42}' } } },
+        { type: 'Done' },
+      ]);
+      expect(collector.snapshot().toolCalls).toEqual([
+        { id: 'call_first', tool_name: 'search', args_json: { q: 'alpha' } },
+        { id: 'call_second', tool_name: 'lookup', args_json: { id: 42 } },
+      ]);
+    } finally { await host.dispose(); }
+  });
+
+  it('PR-15-2: raw truncated Anthropic authoring tool JSON triggers _truncation_error instead of executing {}', async () => {
+    const host = await createTestHost({ plugins: [plugin], provide: { settings: {}, secrets: {} } });
+    try {
+      const collector = host.ctx.llmStreamEvents.create({
+        streamEvent: 'anthropic_trunc',
+        requestId: 'r',
+        sink: { emit: () => undefined },
+        requireTerminalSuccess: false,
+        isCodex: false,
+      });
+      collector.dispatch([
+        {
+          type: 'ToolCall',
+          value: {
+            index: 0,
+            id: 'toolu_trunc',
+            type: 'function',
+            function: { name: 'qbank_batch_import', arguments: '{"questions":[{"stem":"half-written' },
+          },
+        },
+        { type: 'Done' },
+      ]);
+      expect(collector.snapshot().toolCalls).toMatchObject([
+        { id: 'toolu_trunc', tool_name: 'qbank_batch_import', args_json: { _truncation_error: true } },
+      ]);
+    } finally { await host.dispose(); }
+  });
 });

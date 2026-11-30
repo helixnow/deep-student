@@ -79,6 +79,7 @@ export interface ExternalTurnStartInput {
   readonly prompt: string;
   readonly resumeSessionId?: string;
   readonly forkSession?: boolean;
+  readonly readOnly?: boolean;
   readonly mcp?: McpInjectionSpec;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly signal?: AbortSignal;

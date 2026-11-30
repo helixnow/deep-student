@@ -178,10 +178,11 @@ function markFencedLines(lines: string[]): boolean[] {
   return fenced;
 }
 
-/** 节点标题去行内 Markdown 标记；`$…$` 公式段原样保留 */
+/** 节点标题去行内 Markdown 标记与 HTML 换行标签；`$…$` 公式段原样保留 */
 export function stripInlineMarkdown(text: string): { text: string; bold: boolean } {
-  const wholeBold = text.match(/^(\*\*|__)(?=\S)(.+?)(?<=\S)\1$/);
-  const source = wholeBold && !/(\*\*|__)/.test(wholeBold[2]) ? wholeBold[2] : text;
+  const normalized = text.replace(/<br\s*\/?>/gi, ' ').trim();
+  const wholeBold = normalized.match(/^(\*\*|__)(?=\S)(.+?)(?<=\S)\1$/);
+  const source = wholeBold && !/(\*\*|__)/.test(wholeBold[2]) ? wholeBold[2] : normalized;
   // 粗体可能包住公式（**$k|A|$**），对整串处理；LaTeX 里不会出现 ** / __
   const stripped = source
     .replace(/(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g, '$2')
@@ -193,7 +194,31 @@ export function stripInlineMarkdown(text: string): { text: string; bold: boolean
           .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')))
     .join('')
     .trim();
-  return { text: stripped || text, bold: Boolean(wholeBold) && source !== text };
+  return { text: stripped || normalized || text, bold: Boolean(wholeBold) && source !== normalized };
+}
+
+/** 清理节点备注行中的 `<br />` 与行内 Markdown 标记，同时完整保留代码围栏与 `$…$` 公式 */
+function cleanNoteLines(lines: string[]): string | undefined {
+  let inFence = false;
+  const cleaned: string[] = [];
+  for (const rawLine of lines) {
+    if (FENCE_RE.test(rawLine)) {
+      inFence = !inFence;
+      cleaned.push(rawLine);
+      continue;
+    }
+    if (inFence) {
+      cleaned.push(rawLine);
+      continue;
+    }
+    const expanded = rawLine.replace(/<br\s*\/?>/gi, '\n').replace(/\\$/, '');
+    for (const seg of expanded.split('\n')) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      cleaned.push(stripInlineMarkdown(trimmed).text);
+    }
+  }
+  return cleaned.length > 0 ? cleaned.join('\n') : undefined;
 }
 
 function parseMarkdownLines(markdown: string): ParsedLine[] {
@@ -289,7 +314,7 @@ function createNodeFromLine(line: ParsedLine): MindMapNode {
   return {
     id: `node_${nanoid(10)}`,
     text: title.text,
-    note: parts.length > 1 ? parts.slice(1).join('\n') : undefined,
+    note: parts.length > 1 ? cleanNoteLines(parts.slice(1)) : undefined,
     children: [],
     ...(title.bold ? { style: { fontWeight: 'bold' as const } } : {}),
     ...(line.completed !== undefined ? { completed: line.completed } : {}),

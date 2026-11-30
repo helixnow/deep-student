@@ -86,6 +86,8 @@
     "mutedAutoplay": "浏览器限制非静音自动播放，已切换为静音播放",
     "unmute": "取消静音",
     "playbackFailed": "播放失败：{{message}}",
+    "backgroundPlaybackEnabled": "已开启后台听课：切换页面后音频将继续播放",
+    "backgroundPlaybackDisabled": "已关闭后台听课：离开页面时将自动暂停",
     "tabsAria": "学习面板",
     "tab": {
       "handout": "讲义",
@@ -243,7 +245,21 @@
     "focusDerive": "结合当前时刻讲解的推导脉络梳理：",
     "focusVariant": "紧扣当前时间点考查要点的迁移提示：",
     "excerptSeparator": "；",
-    "replyBody": "{{header}} · {{focus}}{{excerpts}}。如需展开完整公式推导、变式演练或多轮深入探讨，可点击右上角「迁入主会话」发起完整深度追问。"
+    "replyBody": "{{header}} · {{focus}}{{excerpts}}。如需展开完整公式推导、变式演练或多轮深入探讨，可点击右上角「迁入主会话」发起完整深度追问。",
+    "presets": {
+      "explain_segment": {
+        "label": "解释当前片段",
+        "prompt": "请结合当前播放时间点附近的课程字幕，用通俗清晰的方式解释老师刚才讲解的核心内容，并附上对应的时间引用。"
+      },
+      "summarize_key_points": {
+        "label": "总结本段要点",
+        "prompt": "请梳理当前片段及所在章节的核心要点、关键结论与易错点，按要点列出并标注对应的时间戳。"
+      },
+      "generate_quiz": {
+        "label": "出题自测本段",
+        "prompt": "请围绕当前播放片段讲解的知识点，出一道随堂自测题并给出参考答案、解析与对应时间戳。"
+      }
+    }
   },
   "interop": {
     "auto_excerpt": "划选即入图",

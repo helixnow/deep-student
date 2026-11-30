@@ -112,6 +112,7 @@ describe('today learning against the Rust command shapes', () => {
       ],
       cardsTotal: 40,
       plansTotal: 12,
+      notesTotal: 4,
     });
     expect(h.calls).toEqual([
       ['fsrs_get_stats', undefined],
@@ -124,7 +125,15 @@ describe('today learning against the Rust command shapes', () => {
     h.replies.set('fsrs_get_stats', () => rustResult('fsrs_get_stats'));
     h.replies.set('review_plan_get_stats', () => rustResult('review_plan_get_stats'));
     h.replies.set('dstu_list', () => rustResult('dstu_list', []));
-    expect(await loadTodayLearning(NOW)).toEqual({ cards: 0, mistakes: 0, notes: 0, dueNotes: [], cardsTotal: 0, plansTotal: 0 });
+    expect(await loadTodayLearning(NOW)).toEqual({
+      cards: 0,
+      mistakes: 0,
+      notes: 0,
+      dueNotes: [],
+      cardsTotal: 0,
+      plansTotal: 0,
+      notesTotal: 0,
+    });
   });
 });
 

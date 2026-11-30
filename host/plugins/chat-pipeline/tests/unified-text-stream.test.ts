@@ -87,8 +87,7 @@ describe('L03 → real L02 unified stream → real L01 HTTP/SSE → save before 
       expect(await t.execute()).toBe(t.ctx.assistantMessageId);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toMatchObject({ model: 'test-model', stream: true, temperature: 0.25, max_tokens: 128,
-        // Rust model2_pipeline.rs:5378–5383 uses a cacheable content array for the system role.
-        messages: [{ role: 'system', content: [{ type: 'text', text: 'exact frozen system', cache_control: { type: 'ephemeral' } }] },
+        messages: [{ role: 'system', content: [{ type: 'text', text: 'exact frozen system' }] },
           { role: 'user', content: '<user_query>ping</user_query>' }] });
       expect(requests[0]).not.toHaveProperty('tools');
       expect(host.ctx.chatSession.getMessageBlocks(t.ctx.assistantMessageId).map(block => block.content)).toEqual(['network answer']);

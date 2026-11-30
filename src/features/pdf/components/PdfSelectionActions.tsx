@@ -603,9 +603,9 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   }, [normalizeText, selectionSourceId, handleAddAsContext, documentTitle, resolveSelectionPage]);
 
   // 解释/翻译结果面板的「添加到输入框」：内容是 AI 生成文本而非原文选区，
-  // 不适用 locator 引用语义，固定走 PREFILL 文本注入（此时选区已清，无页码）
-  const handleAddDerivedTextToChat = useCallback((text: string) => {
-    sendSelectionToChatInput({ text, sourceName: documentTitle });
+  // 仍透传 1-based 页码引用，方便回到原文对应页核查
+  const handleAddDerivedTextToChat = useCallback((text: string, page?: number) => {
+    sendSelectionToChatInput({ text, sourceName: documentTitle, page });
   }, [documentTitle]);
 
   // ---------------------------------------------------------------- 跨插件摘录（拖拽 / 划选即入图）
@@ -883,7 +883,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                   contextBefore={explainState.contextBefore}
                   contextAfter={explainState.contextAfter}
                   onClose={closePanel}
-                  onAddToInput={handleAddDerivedTextToChat}
+                  onAddToInput={(text) => handleAddDerivedTextToChat(text, explainState.page)}
                   onSaveToAnnotation={
                     onPinToAnnotation
                       ? (noteText) =>
@@ -903,7 +903,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                   contextBefore={translateState.contextBefore}
                   contextAfter={translateState.contextAfter}
                   onClose={closePanel}
-                  onAddToInput={handleAddDerivedTextToChat}
+                  onAddToInput={(text) => handleAddDerivedTextToChat(text, translateState.page)}
                   onSaveToAnnotation={
                     onPinToAnnotation
                       ? (noteText) =>

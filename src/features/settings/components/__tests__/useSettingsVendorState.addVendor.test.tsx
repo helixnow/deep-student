@@ -323,4 +323,48 @@ describe('useSettingsVendorState model validation and deduplication (G22)', () =
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ model: 'gpt-5', label: 'gpt-5' });
   });
+
+  it('normalizes apiProtocol when saving official native URLs in handleSaveEditVendor and handleSaveVendorBaseUrl', async () => {
+    const vendor: VendorConfig = {
+      id: 'vendor-custom-native',
+      name: 'Custom Gateway',
+      providerType: 'custom',
+      apiProtocol: 'openai_chat_completions',
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'sk-test',
+    };
+    const deps = createDeps({ vendors: [vendor], modelProfiles: [] });
+    const { result } = renderHook(() => useSettingsVendorState(deps));
+
+    // handleSaveEditVendor with api.anthropic.com normalizes protocol to anthropic_messages
+    act(() => {
+      result.current.handleStartEditVendor(vendor);
+      result.current.setVendorFormData(prev => ({
+        ...prev,
+        baseUrl: 'https://api.anthropic.com',
+      }));
+    });
+    await act(async () => {
+      await result.current.handleSaveEditVendor();
+    });
+    expect(deps.upsertVendor).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: vendor.id,
+        baseUrl: 'https://api.anthropic.com',
+        apiProtocol: 'anthropic_messages',
+      }),
+    );
+
+    // handleSaveVendorBaseUrl with generativelanguage.googleapis.com normalizes protocol to google_generate_content
+    await act(async () => {
+      await result.current.handleSaveVendorBaseUrl(vendor.id, 'https://generativelanguage.googleapis.com');
+    });
+    expect(deps.upsertVendor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: vendor.id,
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        apiProtocol: 'google_generate_content',
+      }),
+    );
+  });
 });

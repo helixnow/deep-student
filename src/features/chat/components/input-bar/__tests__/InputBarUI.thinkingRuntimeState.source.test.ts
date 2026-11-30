@@ -91,7 +91,11 @@ describe('InputBarUI T3 Code model & thinking runtime selector source contract',
     expect(toolbarSource).toContain('function ResizingThinkingLabel');
     expect(triggerSource).toContain('<ResizingThinkingLabel');
     expect(triggerSource).toContain('text={thinkingRuntimeTriggerLabel}');
-    expect(toolbarSource).toContain('className="t-resize inline-block whitespace-nowrap"');
+    const resizingStart = toolbarSource.indexOf('function ResizingThinkingLabel');
+    const resizingEnd = toolbarSource.indexOf('function ContextWindowUsageRing', resizingStart);
+    const resizingSource = toolbarSource.slice(resizingStart, resizingEnd);
+    expect(resizingSource).toContain('t-resize inline-block');
+    expect(resizingSource).toContain('whitespace-nowrap');
     expect(toolbarSource).toContain('style={labelWidth ? { width: labelWidth } : undefined}');
   });
 
@@ -114,8 +118,8 @@ describe('InputBarUI T3 Code model & thinking runtime selector source contract',
   });
 
   it('places attachment on the left and model/reasoning pill in the right action cluster before send', () => {
-    const leftStart = toolbarSource.indexOf('{/* 左侧按钮 - 窄屏时可横向滚动 */}');
-    const rightStart = toolbarSource.indexOf('{/* 右侧按钮 - 固定不滚动 */}');
+    const leftStart = toolbarSource.indexOf('{/* 左侧按钮');
+    const rightStart = toolbarSource.indexOf('{/* 右侧按钮');
     const leftToolbar = toolbarSource.slice(leftStart, rightStart);
     const rightToolbar = toolbarSource.slice(rightStart);
 
@@ -132,9 +136,10 @@ describe('InputBarUI T3 Code model & thinking runtime selector source contract',
   });
 
   it('places the context window usage ring immediately before the thinking runtime control', () => {
-    const rightStart = toolbarSource.indexOf('{/* 右侧按钮 - 固定不滚动 */}');
+    const rightStart = toolbarSource.indexOf('{/* 右侧按钮');
     const rightToolbar = toolbarSource.slice(rightStart);
 
+    expect(rightStart).toBeGreaterThan(-1);
     expect(toolbarSource).toContain('data-testid="context-window-usage-control"');
     expect(rightToolbar).toContain('<ContextWindowUsageRing');
     expect(rightToolbar.indexOf('<ContextWindowUsageRing')).toBeLessThan(
@@ -175,7 +180,7 @@ describe('InputBarUI T3 Code model & thinking runtime selector source contract',
   });
 
   it('does not mount the input token estimate badge in the right action rail', () => {
-    const rightStart = toolbarSource.indexOf('{/* 右侧按钮 - 固定不滚动 */}');
+    const rightStart = toolbarSource.indexOf('{/* 右侧按钮');
     const rightToolbar = toolbarSource.slice(rightStart);
 
     expect(rightStart).toBeGreaterThan(-1);

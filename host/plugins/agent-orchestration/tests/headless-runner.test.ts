@@ -349,6 +349,61 @@ describe('B2 headless runner & Run Now composition', () => {
     expect(wake.content).toBe('Reply to: Wake check');
     expect(chatState.hasActiveStream(first.sessionId)).toBe(false);
   });
+
+  it('preserves stableSystem prefix on wake turns with systemPromptAppend: null by appending <headless_mode> to user content', async () => {
+    const chatState = new ChatV2State();
+    const sessions = new Map<string, ChatSession>();
+    const blocks = new Map<string, MessageBlock[]>();
+    const captured: PipelineSendRequest[] = [];
+
+    sessions.set('sess_existing', {
+      id: 'sess_existing',
+      mode: 'chat',
+      title: 'Interactive Session',
+      titleLocked: false,
+      persistStatus: 'active',
+      metadata: {},
+      createdAt: '2026-11-28T00:00:00Z',
+      updatedAt: '2026-11-28T00:00:00Z',
+    });
+
+    const runner = createHeadlessRunner({
+      chatSession: {
+        getSession: (id) => sessions.get(id) ?? null,
+        createSession: (session) => { sessions.set(session.id, session); },
+        getMessageBlocks: (id) => blocks.get(id) ?? [],
+      },
+      chatState,
+      chatPipeline: {
+        executeWithEmitter: async (_emitter, request) => {
+          captured.push(request);
+          const assistantId = request.assistantMessageId ?? 'msg_wake';
+          blocks.set(assistantId, [{
+            id: `blk_${assistantId}`,
+            messageId: assistantId,
+            type: 'content',
+            status: 'success',
+            content: 'Wake handled',
+            startedAt: Date.now(),
+          }]);
+          return assistantId;
+        },
+      },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    const outcome = await runner.runHeadlessAgentTurn({
+      sessionId: 'sess_existing',
+      prompt: '[子代理完成通知] worker done',
+      systemPromptAppend: null,
+      timeoutMs: 10_000,
+    });
+    expect(outcome.content).toBe('Wake handled');
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.options?.systemPromptAppend).toBeNull();
+    expect(captured[0]!.content).toContain('[子代理完成通知] worker done');
+    expect(captured[0]!.content).toContain('<headless_mode>');
+  });
 });
 
 describe('Official desktop profile Run Now end-to-end', () => {

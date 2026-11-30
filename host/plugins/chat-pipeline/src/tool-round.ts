@@ -18,7 +18,9 @@ import { orderToolCallsForExecution } from './tool-order.ts';
 import { assignToolRoundReasoningItems, requiredFieldsForEmptyToolCall } from './tool-face.ts';
 import { buildInLoopSkillMessages, skillBodyDigest } from './skill-injection.ts';
 import { isLoadSkillsToolName } from './canonical-tools.ts';
-import { canonicalImageBlobHashes, countRequestImages, RetrievalPageImageBudget } from './retrieval-images.ts';
+import {
+  canonicalImageBlobHashes, countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
+} from './retrieval-images.ts';
 import { estimateJsonTokens, shouldCompactAfterTool } from './compaction-budget.ts';
 import { pushToolLimitBlock, type ToolRoundInput, type ToolRoundOutcome, type ToolRoundRunner } from './tool-loop.ts';
 
@@ -265,12 +267,23 @@ export class ToolRounds implements ToolRoundRunner {
           const retrievalImages = state.retrievalPageImageBatches.reduce(
             (sum, [, message]) => sum + countRequestImages([message]), 0,
           );
-          const screenshot = await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
-            imageBudget: snapshot.generationPlan.imageBudget,
-            imagesInRequest: baseImages + retrievalImages,
-          });
+          const existingBatches = state.browserScreenshotBatches
+            ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
+          const plan = planBrowserScreenshotBudget(
+            snapshot.generationPlan.imageBudget,
+            baseImages + retrievalImages,
+            existingBatches.map(([, message]) => message),
+          );
+          state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
+          const screenshot = plan.maxBeforeEvict <= 0
+            ? null
+            : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
+              imageBudget: snapshot.generationPlan.imageBudget,
+              imagesInRequest: plan.imagesInRequest,
+            });
           if (screenshot !== null) {
             state.browserScreenshotBatch = [lastId, screenshot];
+            (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
           }
         }
       }

@@ -18,7 +18,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useTranslation } from 'react-i18next';
 import { LearningHubSidebar } from '@/features/learning-hub';
 import type { ResourceListItem } from '@/features/learning-hub/types';
-import { FINDER_HOST_IDS } from '@/features/learning-hub/stores/finderStore';
+import { FINDER_HOST_IDS, useFinderStore } from '@/features/learning-hub/stores/finderStore';
 import { workbenchBus } from '../../core/workbenchBus';
 import { shouldPauseHeavyContent } from '../../core/shellGestureFlags';
 import type { AppWindowProps } from '../../core/types';
@@ -59,7 +59,9 @@ export function launchResourceItem(item: Pick<ResourceListItem, 'id' | 'type'>):
 
 const FilesAppWindow: React.FC<AppWindowProps> = ({
   windowId,
+  launchPayload,
   isActive,
+  isVisible,
   requestClose,
   onTitleChange,
   renderThrottleMs = 0,
@@ -75,6 +77,31 @@ const FilesAppWindow: React.FC<AppWindowProps> = ({
   const [titlebarTarget, setTitlebarTarget] = useState<HTMLElement | null>(null);
   const interactionEnabled = renderThrottleMs <= 0 && !gesturePaused;
   const desktopPointerEffectsEnabled = interactionEnabled && !isTouchPrimary;
+
+  const lastAppliedPayloadRef = useRef<unknown>(undefined);
+
+  useEffect(() => {
+    if (!launchPayload || launchPayload === lastAppliedPayloadRef.current) return;
+    if (typeof launchPayload !== 'object' || Array.isArray(launchPayload)) return;
+    const rawFolderId = (launchPayload as Record<string, unknown>).folderId;
+    const folderId = typeof rawFolderId === 'string' ? rawFolderId.trim() : '';
+    if (!folderId) return;
+    lastAppliedPayloadRef.current = launchPayload;
+    let cancelled = false;
+    const syncLaunchFolder = async () => {
+      const store = useFinderStore.getState();
+      if (store.currentPath.folderId !== folderId || store.currentPath.viewKind !== 'folder') {
+        await store.enterFolder(folderId);
+      }
+      if (!cancelled) {
+        await useFinderStore.getState().loadItems();
+      }
+    };
+    void syncLaunchFolder();
+    return () => {
+      cancelled = true;
+    };
+  }, [launchPayload]);
 
   useEffect(() => {
     onTitleChange(t('workbench:apps.files'));
@@ -163,7 +190,7 @@ const FilesAppWindow: React.FC<AppWindowProps> = ({
         <LearningHubSidebar
           mode="fullscreen"
           hostId={FINDER_HOST_IDS.files}
-          sessionActive={isActive}
+          sessionActive={isVisible}
           onOpenApp={handleOpenApp}
           onOpenPreview={handleOpenApp}
           commandsEnabled={isActive}

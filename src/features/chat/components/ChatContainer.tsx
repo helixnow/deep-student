@@ -85,7 +85,7 @@ const ChatSkeleton: React.FC = () => (
     data-slot="chat-loading-shell"
     className="flex h-full flex-col px-4 py-4 md:px-8"
   >
-    <div className="flex h-full flex-col animate-pulse">
+    <div className="flex h-full flex-col animate-pulse motion-reduce:animate-none">
       {/* 模拟消息列表 */}
       <div data-slot="chat-loading-messages" className="flex-1 space-y-4">
         {/* 用户消息骨架 */}

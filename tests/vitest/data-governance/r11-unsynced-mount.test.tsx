@@ -118,8 +118,8 @@ describe('SyncTab 未同步清单面板挂载', () => {
 
     expect(screen.getByTestId('unsynced-items-stub')).toBeInTheDocument();
     expect(unsyncedPanelProps.length).toBeGreaterThan(0);
-    // refreshSignal 与冲突面板同源（pending:synced 计数），同步后自动刷新
-    expect(unsyncedPanelProps[0]).toEqual({ refreshSignal: '0:0' });
+    // refreshSignal 与冲突面板同源（pending:synced:cloudConfigured），同步或配置变更后自动刷新
+    expect(unsyncedPanelProps[0]).toEqual({ refreshSignal: '0:0:0' });
   });
 
   it('refreshSignal 跟随同步计数变化（同步完成后面板自动重查）', () => {
@@ -137,6 +137,6 @@ describe('SyncTab 未同步清单面板挂载', () => {
       />,
     );
     const last = unsyncedPanelProps[unsyncedPanelProps.length - 1];
-    expect(last.refreshSignal).toBe('3:7');
+    expect(last.refreshSignal).toBe('3:7:0');
   });
 });

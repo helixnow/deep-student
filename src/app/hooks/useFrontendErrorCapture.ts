@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 import { emitDebug } from '@/utils/emitDebug';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 
@@ -39,7 +40,9 @@ export function useFrontendErrorCapture() {
         tagName?: string;
         baseURI?: string;
       }) | null;
-      const isResourceError = Boolean(errorEvent && target && target !== window);
+      const isResourceError = Boolean(
+        errorEvent && target && target !== window && target !== errorEvent.currentTarget,
+      );
       if (isResourceError) {
         const src = target?.currentSrc || target?.src || target?.href || '';
         if (typeof src === 'string' && src.includes('/sse-proxy/')) {
@@ -59,7 +62,11 @@ export function useFrontendErrorCapture() {
           return;
         }
       }
-      const message = errorEvent?.message || String((errorEvent as ErrorEvent)?.error || 'Unknown error');
+      const message =
+        errorEvent?.message ||
+        (errorEvent?.error !== undefined && errorEvent?.error !== null
+          ? getErrorMessage(errorEvent.error)
+          : 'Unknown error');
       // W3C ResizeObserver 规范允许的良性帧延后告警，不中断渲染也不应污染控制台/错误上报
       if (
         !isResourceError &&
@@ -83,15 +90,25 @@ export function useFrontendErrorCapture() {
           colno: errorEvent?.colno,
         };
       dispatchFrontendErrorDebug(payload);
-      console.error('[DSTU][FRONTEND_ERROR]', payload);
+      const summaryMessage =
+        'message' in payload && typeof payload.message === 'string' && payload.message
+          ? payload.message
+          : [payload.tagName, payload.src].filter(Boolean).join(' ') || 'Resource load error';
+      let serializedPayload: string;
+      try {
+        serializedPayload = JSON.stringify(payload);
+      } catch {
+        serializedPayload = getErrorMessage(payload);
+      }
+      console.error(`[DSTU][FRONTEND_ERROR] ${payload.type}: ${summaryMessage}`, serializedPayload);
     } catch (e) { debugLog.warn('[App] onError handler failed:', e); }
   }, []);
 
   const onUnhandledRejection = useCallback((ev: Event) => {
     try {
       const rejection = ev as PromiseRejectionEvent;
-      const reason = rejection?.reason || 'Unknown rejection';
-      const message = typeof reason === 'string' ? reason : (reason?.message || String(reason));
+      const reason = rejection?.reason ?? 'Unknown rejection';
+      const message = typeof reason === 'string' ? reason : getErrorMessage(reason);
 
       if (message.includes('fetch_cancel_body') || message.includes('http.fetch_cancel_body')) {
         return;

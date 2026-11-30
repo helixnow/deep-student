@@ -315,6 +315,8 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   useEffect(() => {
     if (!isEscaped || !isFocused || reciteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (globalThis.document.querySelector('[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -437,10 +439,15 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
   }, [node.id, setFocusedNodeId, requestOutlineCaret, takeOutlineCaret]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.defaultPrevented) return;
     // IME 组字期间 Enter/Backspace/方向键等必须完全交给输入法。
     if (composingRef.current || isOutlineCompositionActive(e.nativeEvent)) return;
 
     const isMod = e.metaKey || e.ctrlKey;
+    // Cmd/Ctrl+K 留给全局命令面板，大纲输入态不消费、不改动任何节点
+    if (isMod && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.code === 'KeyK')) {
+      return;
+    }
     const undoKey = e.key.toLowerCase() === 'z';
     const redoKey = (undoKey && e.shiftKey) || e.key.toLowerCase() === 'y';
     if (isMod && (undoKey || redoKey)) {
@@ -965,7 +972,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
 
   const indentLevel = isRoot ? 0 : level;
   const paddingLeft = BASE_PADDING + indentLevel * LEVEL_INDENT;
-  const isTaskNode = node.completed !== undefined;
+  const isTaskNode = Boolean(node.style?.showCheckbox) || node.completed !== undefined;
   const collapsedDescendantCount =
     !isRoot && hasChildren && isCollapsed ? countDescendants(node) : 0;
 

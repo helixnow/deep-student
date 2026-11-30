@@ -1,6 +1,7 @@
 /** 通用 OpenAI 兼容适配器（adapters/generic_openai.rs）。 */
 import type { ApiConfig } from '../../api.ts';
-import { shouldUseOpenaiResponsesForConfig } from '../protocol.ts';
+import { baseUrlHost, resolvesToOfficialOpenai, shouldUseOpenaiResponsesForConfig } from '../protocol.ts';
+import { resolveAlwaysThinkingFallback } from '../reasoning_level_map.ts';
 import {
   BaseAdapter, getTrimmedEffort, mergeExtraBody, resolveEnableThinking, type JsonObject,
 } from './base.ts';
@@ -72,15 +73,13 @@ function requestedEffort(config: ApiConfig): string | null {
 function isMaxCapableGptFamily(config: ApiConfig): boolean {
   const model = config.model.trim().toLowerCase();
   const segment = model.split('/').at(-1) ?? '';
-  let rest: string;
-  if (segment.startsWith('gpt-5.6')) rest = segment.slice('gpt-5.6'.length);
-  else if (segment.startsWith('gpt-6')) rest = segment.slice('gpt-6'.length);
-  else return false;
-  return rest === '' || /^[._-]/.test(rest);
+  return /^gpt-(?:5\.[6-9]|[6-9])(?:$|[._-])/.test(segment);
 }
 
 function isRelayHost(config: ApiConfig): boolean {
-  if (isSiliconflow(config) || isOpenrouter(config)) return false;
+  if (isSiliconflow(config) || isOpenrouter(config) || resolvesToOfficialOpenai(config.providerType, config.baseUrl)) {
+    return false;
+  }
   const host = (config.providerType ?? config.providerScope ?? '').trim().toLowerCase();
   return RELAY_HOSTS.has(host);
 }
@@ -119,7 +118,35 @@ function insertReasoningEffort(body: JsonObject, config: ApiConfig, effort: stri
   }
 }
 
+function isForcedThinkingGeneric(config: ApiConfig): boolean {
+  if (config.providerType?.trim().toLowerCase() === 'openai_codex'
+    || config.providerScope?.trim().toLowerCase() === 'openai_codex') {
+    return true;
+  }
+  return resolveAlwaysThinkingFallback({ ...config, reasoningEffort: 'none' }) !== null;
+}
+
+function isOpenaiForcedReasoning(config: ApiConfig): boolean {
+  if (!isForcedThinkingGeneric(config)) return false;
+  if (config.providerType?.trim().toLowerCase() === 'openai_codex'
+    || config.providerScope?.trim().toLowerCase() === 'openai_codex') {
+    return true;
+  }
+  const leaf = config.model.trim().toLowerCase().split('/').pop() ?? '';
+  if (leaf === '') return false;
+  return /^o[134](?:-|$)/.test(leaf)
+    || (!leaf.includes('-chat') && /^gpt-[56](?:$|[._-])/.test(leaf))
+    || leaf.includes('codex')
+    || leaf.includes('gpt-oss');
+}
+
 function shouldRemoveSamplingForReasoning(config: ApiConfig): boolean {
+  if (isOpenaiForcedReasoning(config)) {
+    return true;
+  }
+  if (config.enableThinking === false && !isForcedThinkingGeneric(config)) {
+    return false;
+  }
   const effort = requestedEffort(config);
   if (effort !== null) {
     const trimmed = effort.trim().toLowerCase();
@@ -146,8 +173,6 @@ export class GenericOpenAIAdapter extends BaseAdapter {
   override applyReasoningConfig(
     body: JsonObject, config: ApiConfig, enableThinking: boolean | null,
   ): boolean {
-    let earlyReturn = false;
-
     if (isSiliconflow(config) && (config.supportsReasoning || config.isReasoning)) {
       const enableThinkingValue = resolveEnableThinking(config, enableThinking);
       body.enable_thinking = enableThinkingValue;
@@ -175,7 +200,21 @@ export class GenericOpenAIAdapter extends BaseAdapter {
       return false;
     }
 
-    if (shouldRemoveSamplingForReasoning(config)) {
+    const thinkingDisabled = enableThinking === false
+      || (enableThinking === null && config.enableThinking === false);
+    const forcedFallback = thinkingDisabled
+      ? resolveAlwaysThinkingFallback({ ...config, reasoningEffort: 'none' })
+      : null;
+    const isForced = thinkingDisabled && (
+      forcedFallback !== null
+      || config.providerType?.trim().toLowerCase() === 'openai_codex'
+      || config.providerScope?.trim().toLowerCase() === 'openai_codex'
+    );
+    const isNvidia = config.providerType?.trim().toLowerCase() === 'nvidia'
+      || config.providerScope?.trim().toLowerCase() === 'nvidia'
+      || urlHost(config.baseUrl) === 'integrate.api.nvidia.com';
+
+    if (shouldRemoveSamplingForReasoning(config) && !(thinkingDisabled && !isForced)) {
       removeKey(body, 'temperature');
       removeKey(body, 'top_p');
       removeKey(body, 'logprobs');
@@ -195,21 +234,27 @@ export class GenericOpenAIAdapter extends BaseAdapter {
     removeKey(body, 'thinking');
     removeKey(body, 'output_config');
 
-    if (hasReasoningEffort && effort !== null) {
+    if (thinkingDisabled && !isForced) {
+      if (hasReasoningEffort || config.supportsReasoning || config.isReasoning) {
+        if (!(isNvidia && config.reasoningEffort === null)) {
+          insertReasoningEffort(body, config, 'none');
+        }
+      }
+      if (hasReasoningEffort && config.verbosity !== null && config.verbosity !== undefined) {
+        const verbosity = config.verbosity.trim().toLowerCase();
+        if (verbosity === 'low' || verbosity === 'medium' || verbosity === 'high') {
+          body.verbosity = verbosity;
+        }
+      }
+    } else if (hasReasoningEffort && effort !== null) {
       const requested = effort.toLowerCase();
       if (requested === 'unset') {
         removeKey(body, 'reasoning_effort');
         removeKey(body, 'reasoning');
-        earlyReturn = true;
       } else {
         const normalized = normalizeEffortForModel(config, effort);
         if (normalized !== null) {
-          if (normalized === 'none') {
-            insertReasoningEffort(body, config, 'none');
-            earlyReturn = true;
-          } else {
-            insertReasoningEffort(body, config, normalized);
-          }
+          insertReasoningEffort(body, config, normalized);
         } else {
           removeKey(body, 'reasoning_effort');
           removeKey(body, 'reasoning');
@@ -227,8 +272,10 @@ export class GenericOpenAIAdapter extends BaseAdapter {
       const normalized = enableThinkingValue
         ? (config.thinkingBudget !== null && config.thinkingBudget !== undefined
           ? effortFromBudget(config.thinkingBudget) : 'medium')
-        : 'none';
-      insertReasoningEffort(body, config, normalized);
+        : (forcedFallback?.reasoningEffort ?? 'none');
+      if (!(isNvidia && normalized === 'none' && config.reasoningEffort === null)) {
+        insertReasoningEffort(body, config, normalized);
+      }
     }
 
     if (hasResponsesReasoningMode) {
@@ -243,7 +290,7 @@ export class GenericOpenAIAdapter extends BaseAdapter {
       }
     }
 
-    return earlyReturn;
+    return false;
   }
 
   override shouldRemoveSamplingParams(config: ApiConfig): boolean {
@@ -251,13 +298,17 @@ export class GenericOpenAIAdapter extends BaseAdapter {
   }
 
   override applyCommonParams(body: JsonObject, config: ApiConfig): void {
-    if (config.minP !== null && config.minP !== undefined) body.min_p = config.minP;
-    if (config.topK !== null && config.topK !== undefined) body.top_k = config.topK;
-    if (config.repetitionPenalty !== null && config.repetitionPenalty !== undefined) {
-      body.repetition_penalty = config.repetitionPenalty;
-    }
-    if (config.reasoningSplit !== null && config.reasoningSplit !== undefined) {
-      body.reasoning_split = config.reasoningSplit;
+    const strictStandard = resolvesToOfficialOpenai(config.providerType, config.baseUrl)
+      || baseUrlHost(config.baseUrl) === 'api.mistral.ai';
+    if (!strictStandard) {
+      if (config.minP !== null && config.minP !== undefined) body.min_p = config.minP;
+      if (config.topK !== null && config.topK !== undefined) body.top_k = config.topK;
+      if (config.repetitionPenalty !== null && config.repetitionPenalty !== undefined) {
+        body.repetition_penalty = config.repetitionPenalty;
+      }
+      if (config.reasoningSplit !== null && config.reasoningSplit !== undefined) {
+        body.reasoning_split = config.reasoningSplit;
+      }
     }
     if (config.verbosity !== null && config.verbosity !== undefined) {
       const normalized = config.verbosity.trim().toLowerCase();

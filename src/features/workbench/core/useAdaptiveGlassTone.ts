@@ -10,7 +10,7 @@ import { getMaterialTier } from './materialTier';
 
 const SAMPLE_W = 96;
 const SAMPLE_H = 54;
-const DARK_LUMINANCE_THRESHOLD = 0.62;
+const DARK_LUMINANCE_THRESHOLD = 0.45;
 const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce)';
 /** 明亮主题下本身仍为深色基调的纯渐变壁纸预设 */
 const DARK_GRADIENT_PRESETS = new Set(['nebula']);

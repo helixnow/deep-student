@@ -267,6 +267,14 @@ describe('auto memory extraction (persistence.rs:1584)', () => {
     expect(memory.spawnPostWriteMaintenance).toHaveBeenCalledTimes(1);
     expect(l.info).toHaveBeenCalledWith('[AutoMemory] Auto-extracted 2 memories (frequency=balanced)');
   });
+  it('skips post-write maintenance when auto-extraction stores zero memories', async () => {
+    const memory = port({ extractAndStoreMemory: vi.fn(async () => 0) });
+    const l = log();
+    await triggerAutoMemoryExtractionForTurn(memory, l, null, '我在学习线性代数的特征值', '好的', [], 'AutoMemory');
+    expect(memory.extractAndStoreMemory).toHaveBeenCalledWith('我在学习线性代数的特征值', '好的');
+    expect(memory.spawnPostWriteMaintenance).not.toHaveBeenCalled();
+    expect(l.info).not.toHaveBeenCalled();
+  });
   it('honours session switch, off frequency, privacy and per-frequency length gates', () => {
     const run = (memory: ReturnType<typeof port>, enabled: boolean | null, user: string, assistant = '') =>
       triggerAutoMemoryExtractionForTurn(memory, log(), enabled, user, assistant, [], 'AutoMemory');

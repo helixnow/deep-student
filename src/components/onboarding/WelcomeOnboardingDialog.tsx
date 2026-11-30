@@ -218,10 +218,10 @@ export function launchOnboardingStarterApp(focus: OnboardingStarterFocus): void 
   if (focus === 'hub') {
     if (workbenchBus.isEnabled()) {
       void workbenchBus.activate({
-        typeId: 'notes',
+        typeId: 'files',
         instanceKey: '',
         action: 'openWorkspace',
-        fallbackLaunch: { typeId: 'notes', reason: 'api' },
+        fallbackLaunch: { typeId: 'files', reason: 'api' },
       });
     } else {
       dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'learning-hub' });
@@ -443,8 +443,11 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
     },
   ];
 
+  const [userPickedStarter, setUserPickedStarter] = useState(false);
+
   const handleSelectFeature = useCallback((id: OnboardingStarterFocus) => {
     setSelectedFeature(id);
+    setUserPickedStarter(true);
     try {
       localStorage.setItem(STARTER_FOCUS_KEY, id);
       localStorage.removeItem('onboarding_starter_cue_dismissed');
@@ -662,17 +665,17 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                 : (isZh ? '前往完整模型设置' : 'Open AI Settings')}
             </DsButton>
             <DsButton
-              variant={effectiveAiReady ? 'primary' : 'ghost'}
+              variant={effectiveAiReady || userPickedStarter ? 'primary' : 'ghost'}
               size="md"
               className={cn(
                 'text-[13px] [@media(pointer:coarse)]:!min-h-11',
-                !effectiveAiReady && 'text-foreground/55',
+                !effectiveAiReady && !userPickedStarter && 'text-foreground/55',
               )}
               onClick={handleCompleteOnboarding}
             >
-              {effectiveAiReady
+              {effectiveAiReady || userPickedStarter
                 ? t('settings:vendor_panel.welcome_ai_ready_cta_start', {
-                    defaultValue: t('welcome_onboarding.cta_skip'),
+                    defaultValue: isZh ? '开始使用' : 'Get started',
                   })
                 : t('welcome_onboarding.cta_skip')}
             </DsButton>

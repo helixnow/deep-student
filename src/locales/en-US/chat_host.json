@@ -96,7 +96,7 @@
       "topk_disabled_hint": "Adjust Top-K after document parsing completes or streaming stops",
       "rerank_helper": "When enabled, retrieved results are semantically re-ranked to improve relevance",
       "create_library": "Create Library",
-      "vfs_subtitle": "VFS-based library retrieval",
+      "vfs_subtitle": "Study library knowledge retrieval",
       "multimodal_label": "Multimodal Retrieval",
       "multimodal_helper": "When enabled, retrieval results include images and other multimodal content. Requires a multimodal model.",
       "topk_helper_short": "Number of documents returned per query"

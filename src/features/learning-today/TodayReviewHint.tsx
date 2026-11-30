@@ -151,13 +151,29 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
 
   const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
+  const activeSpaceHasSprintItems = Boolean(
+    sprintReadiness && sprintReadiness.selectedSprintCount > 0,
+  );
   const estimatedSprintMinutes =
-    sprintReadiness && sprintReadiness.estimatedSprintMinutes > 0
+    activeSpaceHasSprintItems && sprintReadiness && sprintReadiness.estimatedSprintMinutes > 0
       ? sprintReadiness.estimatedSprintMinutes
       : Math.max(
           1,
           Math.min(15, Math.ceil((today.cards * 15 + today.mistakes * 40) / 60)),
         );
+
+  const handleStartSprint = () => {
+    if (activeSpaceHasSprintItems) {
+      openDailySprint({ source: 'today-hint' });
+    } else {
+      openDailySprint({
+        source: 'today-hint',
+        spaceId: null,
+        rootFolderId: null,
+        defaultDeckIdOverride: null,
+      });
+    }
+  };
 
   const metricsGridClassName =
     items.length === 1
@@ -183,7 +199,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
             <button
               type="button"
               data-testid="today-sprint-cta"
-              onClick={() => openDailySprint({ source: 'today-hint' })}
+              onClick={handleStartSprint}
               className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary transition-colors hover:bg-primary/[0.18] active:opacity-80"
             >
               <Play size={12} weight="fill" aria-hidden="true" />

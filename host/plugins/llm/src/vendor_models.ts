@@ -8,7 +8,9 @@ import { AppError } from '../../../platform/errors/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { VendorConfig } from '../api.ts';
 import type { FetchedVendorModel } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
-import { AUTH_MODE_NONE } from './protocol.ts';
+import {
+  AUTH_MODE_NONE, isOfficialMimoHost, isOfficialMoonshotHost, rewriteVendorBaseUrlForProtocol,
+} from './protocol.ts';
 import { BUILTIN_MODELS, PROVIDER_TYPE, VENDOR_ID } from './opencode_go.ts';
 
 export const PROBE_CONTEXT_WINDOW_KEYS = [
@@ -96,6 +98,44 @@ export function vendorModelsEndpoint(
   }
   const provider = rustTrim(providerType).toLowerCase();
   const protocol = rustTrim(apiProtocol ?? '').toLowerCase();
+  const host = url.hostname.toLowerCase();
+  const isOfficialOpenaiModelsVendor =
+    host === 'api.minimax.io'
+    || host === 'api.minimaxi.com'
+    || host === 'open.bigmodel.cn'
+    || host === 'api.z.ai'
+    || isOfficialMoonshotHost(host)
+    || isOfficialMimoHost(host)
+    || host === 'openrouter.ai';
+
+  if (isOfficialOpenaiModelsVendor) {
+    if (host === 'open.bigmodel.cn' || host === 'api.z.ai') {
+      url.pathname = '/api/paas/v4/models';
+      url.search = '';
+      url.hash = '';
+      return { url, kind: 'openai' };
+    }
+    const rewritten = rewriteVendorBaseUrlForProtocol('', url.href, 'openai_chat_completions');
+    url = new URL(rewritten);
+    let path = url.pathname.replace(/\/+$/, '');
+    for (const suffix of ['/chat/completions', '/responses', '/messages', '/models']) {
+      if (path.toLowerCase().endsWith(suffix)) {
+        path = path.slice(0, path.length - suffix.length);
+        break;
+      }
+    }
+    const lowerPath = path.toLowerCase();
+    if (host === 'api.kimi.com' && lowerPath === '/coding') {
+      path = `${path}/v1`;
+    } else if (host === 'openrouter.ai' && (lowerPath === '' || lowerPath === '/api')) {
+      path = lowerPath === '/api' ? `${path}/v1` : '/api/v1';
+    }
+    url.pathname = `${path}/models`;
+    url.search = '';
+    url.hash = '';
+    return { url, kind: 'openai' };
+  }
+
   let path = url.pathname.replace(/\/+$/, '');
   const usesOpenaiProtocol = protocol === 'openai_chat_completions' || protocol === 'openai_responses';
   let kind: VendorModelsKind;
@@ -107,7 +147,7 @@ export function vendorModelsEndpoint(
       }
     }
     if (path === '') path = '/v1beta';
-    else if (!path.endsWith('/v1beta') && !path.endsWith('/v1')) path += '/v1beta';
+    else if (!path.toLowerCase().endsWith('/v1beta') && !path.toLowerCase().endsWith('/v1')) path += '/v1beta';
     path += '/models';
     kind = 'gemini';
   } else if (!usesOpenaiProtocol && (protocol === 'anthropic_messages' || provider === 'anthropic' || provider === 'claude')) {
@@ -117,7 +157,7 @@ export function vendorModelsEndpoint(
         break;
       }
     }
-    if (!path.endsWith('/v1')) path += '/v1';
+    if (!path.toLowerCase().endsWith('/v1')) path += '/v1';
     path += '/models';
     kind = 'anthropic';
   } else {

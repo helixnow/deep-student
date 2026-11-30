@@ -16,7 +16,7 @@
  * （even-odd 挖洞）+ 透明画布 + 背景层，主页面即可从洞中透出；输入遮挡由
  * `MacInputOcclusionHost` 负责。Windows/Linux 与 Rust 一样不应用遮挡。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
@@ -258,6 +258,8 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private visualLogical: LogicalRect[] = [];
   private inputLogical: LogicalRect[] = [];
   private readonly downloadSessions = new WeakSet<Session>();
+  private activeEphemeralPartition: string | null = null;
+  private activeEphemeralSession: Session | null = null;
   private downloadPolicy: BrowserDownloadPolicy = { agentOwned: false, artifactDir: null };
   private downloadSequence = 0;
 
@@ -419,9 +421,18 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
     });
   }
 
-  private prepareSession(profileDir: string, contextLabel: string): Session {
+  private prepareSession(profileDir: string, contextLabel: string, ephemeral = false): Session {
     try {
-      const browserSession = electronSession.fromPath(profileDir);
+      let browserSession: Session;
+      if (ephemeral) {
+        const partition = this.activeEphemeralPartition ?? `dstu-browser-ephemeral-${randomUUID()}`;
+        this.activeEphemeralPartition = partition;
+        // Partition names without a `persist:` prefix create an isolated in-memory Electron session.
+        browserSession = electronSession.fromPartition(partition);
+        this.activeEphemeralSession = browserSession;
+      } else {
+        browserSession = electronSession.fromPath(profileDir);
+      }
       this.options.agentGuard.installSession(browserSession);
       this.installDownloadBridge(browserSession);
       return browserSession;
@@ -441,10 +452,17 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   async createContentWindow(options: BrowserCreateOptions): Promise<void> {
     if (this.hasContentWindow()) return;
-    try {
-      mkdirSync(options.profileDir, { recursive: true });
-    } catch (error) {
-      throw new Error(`failed to create browser profile dir ${options.profileDir}: ${messageOf(error)}`);
+    if (options.ephemeral === true) {
+      this.activeEphemeralPartition = `dstu-browser-ephemeral-${randomUUID()}`;
+      this.activeEphemeralSession = null;
+    } else {
+      this.activeEphemeralPartition = null;
+      this.activeEphemeralSession = null;
+      try {
+        mkdirSync(options.profileDir, { recursive: true });
+      } catch (error) {
+        throw new Error(`failed to create browser profile dir ${options.profileDir}: ${messageOf(error)}`);
+      }
     }
     // RUST-FIX(RF-W06-browser-content-label-taken)：Rust 会把这个窗口当作已有的 browser-content 交给 Agent
     // （dstu-browser window.rs:413），这里按 Tauri 建 webview / 窗口撞 label 的报错拒绝（tauri-2.11.5 error.rs:38-42）。
@@ -467,7 +485,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   private createEmbeddedTab(options: BrowserCreateOptions, visible: boolean): TabState {
     const mainWindow = this.options.getMainWindow();
     if (mainWindow === null) throw new Error(`parent window ${MAIN_WINDOW_LABEL} not found`);
-    const browserSession = this.prepareSession(options.profileDir, 'embedded browser-content webview');
+    const browserSession = this.prepareSession(
+      options.profileDir,
+      'embedded browser-content webview',
+      options.ephemeral === true,
+    );
     let view: WebContentsView;
     try {
       view = new WebContentsView({
@@ -563,7 +585,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   private createDetachedTab(options: BrowserCreateOptions, showFocused: boolean, show = true): TabState {
-    const browserSession = this.prepareSession(options.profileDir, 'detached browser-content window');
+    const browserSession = this.prepareSession(
+      options.profileDir,
+      'detached browser-content window',
+      options.ephemeral === true,
+    );
     let window: BrowserWindow;
     try {
       window = new BrowserWindow({
@@ -635,7 +661,11 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
   }
 
   private createHeadlessTab(options: BrowserCreateOptions): TabState {
-    const browserSession = this.prepareSession(options.profileDir, 'headless browser-content window');
+    const browserSession = this.prepareSession(
+      options.profileDir,
+      'headless browser-content window',
+      options.ephemeral === true,
+    );
     let window: BrowserWindow;
     try {
       window = new BrowserWindow({
@@ -765,16 +795,24 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
   async destroyContentWindow(): Promise<boolean> {
     const existing = [...this.tabs.values()];
+    const ephemeralSession = this.activeEphemeralSession;
     this.tabs.clear();
     this.activeTabId = null;
     this.headless = false;
     this.contentVisible = false;
+    this.activeEphemeralPartition = null;
+    this.activeEphemeralSession = null;
     this.cleanupOcclusionHost();
     this.visualLogical = [];
     this.inputLogical = [];
 
     for (const tab of existing) {
       this.disposeTab(tab);
+    }
+    if (ephemeralSession !== null) {
+      void ephemeralSession.clearStorageData?.().catch((error: unknown) => {
+        this.options.log(`[browser] failed to clear ephemeral browser session storage: ${messageOf(error)}`);
+      });
     }
     this.options.log(`[browser] destroyed content host ${BROWSER_CONTENT_LABEL}`);
     return true;

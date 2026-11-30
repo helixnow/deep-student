@@ -10,6 +10,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.16](https://github.com/helixnow/deep-student/compare/v0.20.15...v0.20.16) (2026-11-29)
+
+
+### Bug Fixes
+
+* Base64 image token budget, Milkdown LaTeX/save integrity, mid-stream continue, EPUB clip & 360px mobile UI ([#592](https://github.com/helixnow/deep-student/issues/592)) ([6ce2457](https://github.com/helixnow/deep-student/commit/6ce2457a4ca488158cc74ec29a1edcccb0bcb051))
+* **hardening:** security, runtime stability, sync/backup & storage P0 hardening ([#589](https://github.com/helixnow/deep-student/issues/589)) ([caaec8c](https://github.com/helixnow/deep-student/commit/caaec8c5b74ed8733254c15813c6a7592deae4de))
+
+## [0.20.15](https://github.com/helixnow/deep-student/compare/v0.20.14...v0.20.15) (2026-11-29)
+
+
+### Bug Fixes
+
+* resolve builtin API key policy, pairing IPC, legacy migration, and study space stability ([#587](https://github.com/helixnow/deep-student/issues/587)) ([3169001](https://github.com/helixnow/deep-student/commit/316900188a9e47ec1196f2ac6f36497d1a768a23))
+
+## [0.20.14](https://github.com/helixnow/deep-student/compare/v0.20.13...v0.20.14) (2026-11-29)
+
+
+### Features
+
+* harden host migrations, LLM protocol/cache pipeline, and full-app UX ([#586](https://github.com/helixnow/deep-student/issues/586)) ([1e4a760](https://github.com/helixnow/deep-student/commit/1e4a760f0fb762935779872da126f073b8f31eae))
+
+
+### Bug Fixes
+
+* **ci:** disable AWS CLI v2.23+ default CRC32 checksums for Cloudflare R2 S3 calls ([#583](https://github.com/helixnow/deep-student/issues/583)) ([5849870](https://github.com/helixnow/deep-student/commit/58498703ddc0c169849916f8927bbdcd85e7a9cb))
+
 ## [0.20.13](https://github.com/helixnow/deep-student/compare/v0.20.12...v0.20.13) (2026-11-28)
 
 

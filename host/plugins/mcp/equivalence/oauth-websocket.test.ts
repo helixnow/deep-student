@@ -119,7 +119,7 @@ describe('WAVE0 MCP service: WebSocket endpoint', () => {
     expect(result).toMatchObject({ success: true, transport: 'websocket', tools_count: TOOLS.length, server: { name: 'mcp-test-server' } });
     expect(await mcp.whenIdle(15_000)).toBe(true);
     const { network } = mcp.records();
-    expect(methods(network)).toEqual(['initialize', 'initialized', 'tools/list', 'prompts/list', 'resources/list']);
+    expect(methods(network)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'prompts/list', 'resources/list']);
     expect(network.every(record => record.transport === 'websocket' && record.session === 'ws1')).toBe(true);
     expect(lifecycle(network)[0]).toBe('stream-open:');
     expect(lifecycle(network)).toHaveLength(2);

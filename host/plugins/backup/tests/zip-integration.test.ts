@@ -568,3 +568,31 @@ it('sealFullArchive encrypts all databases inside sealed payload leaving zero pl
     } finally { conn.close(); }
   }
 }, 120_000);
+
+it('exportBackupToZip fails closed when sealFullArchive is true without password or encryptionPassword is empty/whitespace', async () => {
+  const created = await createBackupHost({ secrets: true });
+  hosts.push(created);
+  const { host } = created;
+  const manifest = fullManifest('backup-empty-password-fail-closed');
+  const backupSubdir = join(hostBackupRoot(host), manifest.backup_id);
+  mkdirSync(backupSubdir, { recursive: true });
+  saveManifest(join(backupSubdir, 'manifest.json'), manifest);
+
+  const outMissing = join(host.app.dataDir, 'fail-seal-no-pw.zip');
+  await expect(exportBackupToZip(host.ctx, backupSubdir, {
+    compressionLevel: 6, includeChecksums: true, outputPath: outMissing, sealFullArchive: true,
+  }, () => undefined, () => false)).rejects.toThrow('E_CLOUD_ENCRYPTION_PASSWORD_REQUIRED');
+  expect(existsSync(outMissing)).toBe(false);
+
+  const outEmpty = join(host.app.dataDir, 'fail-empty-pw.zip');
+  await expect(exportBackupToZip(host.ctx, backupSubdir, {
+    compressionLevel: 6, includeChecksums: true, outputPath: outEmpty, encryptionPassword: '',
+  }, () => undefined, () => false)).rejects.toThrow('E_CLOUD_ENCRYPTION_PASSWORD_TOO_SHORT');
+  expect(existsSync(outEmpty)).toBe(false);
+
+  const outWhitespace = join(host.app.dataDir, 'fail-whitespace-pw.zip');
+  await expect(exportBackupToZip(host.ctx, backupSubdir, {
+    compressionLevel: 6, includeChecksums: true, outputPath: outWhitespace, encryptionPassword: '   ', sealFullArchive: true,
+  }, () => undefined, () => false)).rejects.toThrow('E_CLOUD_ENCRYPTION_PASSWORD_TOO_SHORT');
+  expect(existsSync(outWhitespace)).toBe(false);
+});

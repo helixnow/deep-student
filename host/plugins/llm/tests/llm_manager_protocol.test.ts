@@ -58,12 +58,14 @@ describe('llm_manager/mod.rs', () => {
   });
 
   it('registry_level_responses_support_only_unlocks_option_without_switching_default', () => {
-    // qwen/doubao：注册表 supports_openai_responses=true（白名单制端点），
-    // 默认路由必须保持 default_protocol = chat completions。
+    // qwen/ernie/zhipu/moonshot/mimo：注册表 supports_openai_responses=true，
+    // 默认路由必须保持 default_protocol = chat completions，supportsOpenaiResponses=true 不得覆盖默认协议。
     for (const [provider, baseUrl] of [
       ['qwen', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
-      ['doubao', 'https://ark.cn-beijing.volces.com/api/v3'],
       ['ernie', 'https://qianfan.baidubce.com/v2'],
+      ['zhipu', 'https://open.bigmodel.cn/api/paas/v4'],
+      ['moonshot', 'https://api.moonshot.cn/v1'],
+      ['mimo', 'https://api.xiaomimimo.com/v1'],
     ] as Array<[string, string]>) {
       const record = getProviderProtocolRecord(provider);
       expect(record, `${provider} provider should exist in registry`).not.toBeNull();
@@ -77,12 +79,20 @@ describe('llm_manager/mod.rs', () => {
         resolvePreferredProtocolForProvider(provider, 'general', baseUrl, null),
         `${provider} default routing should stay on chat completions`,
       ).toBe('openai_chat_completions');
-      // 供应商级显式声明仍可切换到 Responses。
       expect(
         resolvePreferredProtocolForProvider(provider, 'general', baseUrl, true),
-        `${provider} explicit opt-in should unlock responses`,
-      ).toBe('openai_responses');
+        `${provider} supports flag must not invert default protocol`,
+      ).toBe('openai_chat_completions');
     }
+
+    expect(
+      resolvePreferredProtocolForProvider('doubao', 'general', 'https://ark.cn-beijing.volces.com/api/v3', null),
+      'doubao official endpoint should default to responses',
+    ).toBe('openai_responses');
+    expect(
+      resolvePreferredProtocolForProvider('doubao', 'general', 'https://relay.example.com/v1', null),
+      'doubao non-official proxy should fall back to chat completions',
+    ).toBe('openai_chat_completions');
 
     for (const provider of ['grok', 'xai']) {
       expect(
@@ -117,8 +127,8 @@ describe('llm_manager/mod.rs', () => {
       const defaulted = { ...explicit, apiProtocol: null };
       expect(
         shouldUseOpenaiResponsesForConfig(defaulted),
-        `${adapter} should use the vendor-declared Responses default`,
-      ).toBe(true);
+        `${adapter} should keep default chat completions when apiProtocol is unset`,
+      ).toBe(false);
     }
 
     const officialOpenaiWithCompatibleAdapter = makeConfig({
@@ -419,7 +429,7 @@ describe('llm_manager/mod.rs', () => {
     const reasoning = asRecord(requestBody.reasoning);
 
     expect(reasoning.effort).toBe('high');
-    expect(reasoning.summary).toBe('auto');
+    expect(reasoning.summary).toBeUndefined();
     expect(requestBody.reasoning_effort).toBeUndefined();
     expect(reasoning.reasoning).toBeUndefined();
   });
@@ -458,14 +468,7 @@ describe('llm_manager/mod.rs', () => {
   });
 
   it('providers_without_responses_endpoint_no_longer_allow_openai_responses', () => {
-    for (const provider of [
-      'zhipu',
-      'moonshot',
-      'minimax',
-      'mimo',
-      'nvidia',
-      'siliconflow',
-    ]) {
+    for (const provider of ['nvidia', 'siliconflow']) {
       const allowed = providerAllowedProtocols(provider);
       expect(
         allowed.includes('openai_responses'),
@@ -475,5 +478,17 @@ describe('llm_manager/mod.rs', () => {
         resolvePreferredProtocolForProvider(provider, 'general', '', null),
       ).toBe('openai_chat_completions');
     }
+    for (const provider of ['zhipu', 'moonshot', 'mimo']) {
+      const allowed = providerAllowedProtocols(provider);
+      expect(allowed.includes('openai_responses'), `${provider} unlocks responses`).toBe(true);
+      expect(resolvePreferredProtocolForProvider(provider, 'general', '', null)).toBe('openai_chat_completions');
+    }
+    expect(providerAllowedProtocols('minimax')).toEqual(
+      expect.arrayContaining(['anthropic_messages', 'openai_chat_completions', 'openai_responses']),
+    );
+    expect(resolvePreferredProtocolForProvider('minimax', 'general', 'https://api.minimax.io/anthropic', null))
+      .toBe('anthropic_messages');
+    expect(resolvePreferredProtocolForProvider('minimax', 'general', 'https://relay.example.com/v1', null))
+      .toBe('openai_chat_completions');
   });
 });

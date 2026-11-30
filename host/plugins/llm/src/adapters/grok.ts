@@ -23,7 +23,7 @@ export class GrokAdapter extends GenericOpenAIAdapter {
     const afterMajor = rest.slice(majorMatch[0].length);
     let minor = 0;
     if (afterMajor.startsWith('.') || afterMajor.startsWith('-')) {
-      const minorMatch = /^\d{1,2}/.exec(afterMajor.slice(1));
+      const minorMatch = /^\d{1,2}(?!\d)/.exec(afterMajor.slice(1));
       if (minorMatch !== null) minor = Number.parseInt(minorMatch[0], 10);
     }
     return [major, minor];

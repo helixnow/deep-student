@@ -14,6 +14,20 @@ import {
 
 export const DEFAULT_IMAGE_BUDGET = 8;
 export const DEFAULT_HISTORY_IMAGE_BUDGET = 4;
+/** Batch stride for hysteresis eviction of historical images (keeps prefix stable across intermediate turns). */
+export const DEFAULT_HISTORY_IMAGE_EVICT_BATCH = 3;
+/** Default high-water mark before historical images batch-evict back down to `DEFAULT_HISTORY_IMAGE_BUDGET`. */
+export const DEFAULT_HISTORY_IMAGE_HIGH_WATER =
+  DEFAULT_HISTORY_IMAGE_BUDGET + DEFAULT_HISTORY_IMAGE_EVICT_BATCH - 1;
+
+export interface ImageBudgetOptions {
+  /**
+   * Hysteresis high-water mark for historical images. Defaults to
+   * `min(totalBudget, historyBudget + DEFAULT_HISTORY_IMAGE_EVICT_BATCH - 1)`.
+   * Pass `historyBudget` to disable hysteresis batching.
+   */
+  historyHighWater?: number;
+}
 
 export interface ImageBudgetCandidate {
   messageIndex: number;
@@ -40,20 +54,60 @@ function compareCandidates(a: ImageBudgetCandidate, b: ImageBudgetCandidate): nu
 
 /**
  * Select images deterministically. Current-turn and pinned images win, followed
- * by recent turns and retrieval hits. History has an independent ceiling so a
- * long conversation cannot crowd out the current turn.
+ * by recent turns and retrieval hits.
+ *
+ * Historical images use hysteresis batch eviction: when `totalBudget` has room
+ * above `historyBudget`, historical images accumulate up to `historyHighWater`
+ * (default `min(totalBudget, historyBudget + 2)`) before evicting the oldest
+ * batch in one step back down to `historyBudget`, preventing every new image
+ * turn from invalidating the KV-cache prefix.
  */
-export function selectImagesWithBudget(candidates: readonly ImageBudgetCandidate[],
-  totalBudget: number, historyBudget: number): Set<string> {
+export function selectImagesWithBudget(
+  candidates: readonly ImageBudgetCandidate[],
+  totalBudget: number,
+  historyBudget: number,
+  options?: ImageBudgetOptions,
+): Set<string> {
+  const safeTotalBudget = Number.isFinite(totalBudget) ? Math.max(0, Math.trunc(totalBudget)) : 0;
+  const safeHistoryBudget = Number.isFinite(historyBudget) ? Math.max(0, Math.trunc(historyBudget)) : 0;
   const ranked = [...candidates].sort(compareCandidates);
-  const selected = new Set<string>();
-  let historyCount = 0;
+  const currentSelected: ImageBudgetCandidate[] = [];
+  const historyCandidates: ImageBudgetCandidate[] = [];
   for (const candidate of ranked) {
-    if (selected.size >= totalBudget) break;
-    if (!candidate.isCurrentTurn) {
-      if (historyCount >= historyBudget) continue;
-      historyCount += 1;
+    if (candidate.isCurrentTurn) {
+      if (currentSelected.length < safeTotalBudget) currentSelected.push(candidate);
+    } else {
+      historyCandidates.push(candidate);
     }
+  }
+
+  const remainingForHistory = Math.max(0, safeTotalBudget - currentSelected.length);
+  const defaultHighWater = Math.min(
+    safeTotalBudget,
+    safeHistoryBudget + DEFAULT_HISTORY_IMAGE_EVICT_BATCH - 1,
+  );
+  const rawHighWater = options?.historyHighWater;
+  const resolvedHighWater = rawHighWater !== undefined && Number.isFinite(rawHighWater)
+    ? Math.trunc(rawHighWater)
+    : defaultHighWater;
+  const highWater = Math.max(safeHistoryBudget, Math.min(safeTotalBudget, resolvedHighWater));
+  const batchStride = Math.max(1, highWater - safeHistoryBudget + 1);
+
+  let effectiveHistoryBudget: number;
+  if (historyCandidates.length <= safeHistoryBudget || highWater <= safeHistoryBudget) {
+    effectiveHistoryBudget = Math.min(remainingForHistory, safeHistoryBudget);
+  } else {
+    const excess = historyCandidates.length - safeHistoryBudget;
+    const evictCount = Math.floor(excess / batchStride) * batchStride;
+    effectiveHistoryBudget = Math.min(remainingForHistory, historyCandidates.length - evictCount);
+  }
+
+  const selected = new Set<string>();
+  for (const candidate of currentSelected) {
+    selected.add(imageSlotKey(candidate.messageIndex, candidate.imageIndex));
+  }
+  for (let index = 0; index < historyCandidates.length && index < effectiveHistoryBudget; index += 1) {
+    const candidate = historyCandidates[index]!;
     selected.add(imageSlotKey(candidate.messageIndex, candidate.imageIndex));
   }
   return selected;
@@ -352,41 +406,52 @@ export function applyExistingDerivedArtifacts(messages: LegacyChatMessage[],
   return result;
 }
 
-/** Replaces preview payloads with canonical Blob bytes at matching image slots. */
+const hasNonEmptyBase64 = (value: string | null | undefined): boolean =>
+  typeof value === 'string' && value.trim() !== '';
+
+/** Replaces preview payloads with canonical Blob bytes at matching image slots, pruning empty slots. */
 export function overrideMessageImagesWithCanonical(message: LegacyChatMessage,
   canonical: readonly (ResolvedCanonicalImage | null)[]): number {
-  if (canonical.length === 0) return 0;
   let replaced = 0;
 
   if (message.multimodal_content !== undefined && message.multimodal_content !== null) {
     let imageIndex = 0;
+    const pruned: MultimodalContentPart[] = [];
     for (const part of message.multimodal_content) {
-      if (part.type !== 'image_url') continue;
+      if (part.type !== 'image_url') {
+        pruned.push(part);
+        continue;
+      }
       const payload = canonical[imageIndex];
-      if (payload !== null && payload !== undefined) {
+      if (payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64)) {
         part.mediaType = payload.mimeType;
         part.base64 = payload.base64;
         replaced += 1;
       }
       imageIndex += 1;
+      if (hasNonEmptyBase64(part.base64)) {
+        pruned.push(part);
+      }
     }
+    message.multimodal_content = pruned.some(part => part.type === 'image_url') ? pruned : null;
   } else if (message.image_base64 !== undefined && message.image_base64 !== null) {
+    if (canonical.length === 0) return 0;
     const legacyImages = message.image_base64;
     const parts: MultimodalContentPart[] = [textPart(message.content)];
     legacyImages.forEach((legacyBase64, imageIndex) => {
       const payload = canonical[imageIndex];
-      if (payload !== null && payload !== undefined) {
+      if (payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64)) {
         parts.push(imagePart(payload.mimeType, payload.base64));
         replaced += 1;
-      } else {
+      } else if (hasNonEmptyBase64(legacyBase64)) {
         parts.push(imagePart('image/jpeg', legacyBase64));
       }
     });
-    message.multimodal_content = parts;
+    message.multimodal_content = parts.some(part => part.type === 'image_url') ? parts : null;
     message.image_base64 = null;
   } else {
     const resolved = canonical.filter((payload): payload is ResolvedCanonicalImage =>
-      payload !== null && payload !== undefined);
+      payload !== null && payload !== undefined && hasNonEmptyBase64(payload.base64));
     if (resolved.length > 0) {
       const parts: MultimodalContentPart[] = [textPart(message.content)];
       for (const payload of resolved) {
@@ -408,10 +473,18 @@ export function retainSelectedImagesForMultimodal(messages: LegacyChatMessage[],
       const kept: MultimodalContentPart[] = [];
       let imageIndex = 0;
       let dropped = 0;
+      let validImages = 0;
       for (const part of message.multimodal_content) {
         if (part.type === 'image_url') {
-          if (selected.has(imageSlotKey(messageIndex, imageIndex))) kept.push(part);
-          else dropped += 1;
+          const isValid = hasNonEmptyBase64(part.base64);
+          if (isValid) {
+            if (selected.has(imageSlotKey(messageIndex, imageIndex))) {
+              kept.push(part);
+              validImages += 1;
+            } else {
+              dropped += 1;
+            }
+          }
           imageIndex += 1;
         } else {
           kept.push(part);
@@ -420,14 +493,17 @@ export function retainSelectedImagesForMultimodal(messages: LegacyChatMessage[],
       if (dropped > 0) {
         kept.push(textPart(`[${dropped} 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]`));
       }
-      message.multimodal_content = kept;
+      message.multimodal_content = validImages === 0 && dropped === 0 ? null : kept;
       message.image_base64 = null;
     } else if (message.image_base64 !== undefined && message.image_base64 !== null) {
       const parts: MultimodalContentPart[] = [textPart(message.content)];
       let dropped = 0;
+      let validImages = 0;
       message.image_base64.forEach((image, imageIndex) => {
+        if (!hasNonEmptyBase64(image)) return;
         if (selected.has(imageSlotKey(messageIndex, imageIndex))) {
           parts.push(imagePart('image/jpeg', image));
+          validImages += 1;
         } else {
           dropped += 1;
         }
@@ -435,7 +511,7 @@ export function retainSelectedImagesForMultimodal(messages: LegacyChatMessage[],
       if (dropped > 0) {
         parts.push(textPart(`[${dropped} 张较早图片因上下文图片预算未重复发送，原始引用仍保留。]`));
       }
-      message.multimodal_content = parts;
+      message.multimodal_content = validImages === 0 && dropped === 0 ? null : parts;
       message.image_base64 = null;
     }
   });

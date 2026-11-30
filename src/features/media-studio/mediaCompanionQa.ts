@@ -138,7 +138,7 @@ function findActiveChapter(
 function extractQueryTerms(question: string): string[] {
   const cleaned = question
     .replace(/【[^】]*】/g, ' ')
-    .replace(/\[媒体@[^\]]+\]/g, ' ')
+    .replace(/\[媒体\s*@\s*[^\]]+\]/g, ' ')
     .trim();
   if (!cleaned) return [];
 
@@ -441,12 +441,14 @@ export function buildCompanionQaPrompt(params: {
     }
   }
 
-  if (presetId === 'explain_paragraph') {
-    lines.push('', '【回答侧重】学生希望通俗直观地理解当前时间点正在讲解的核心概念与逻辑关系。');
+  if (presetId === 'explain_segment' || presetId === 'explain_paragraph') {
+    lines.push('', '【回答侧重】学生希望通俗直观地理解当前播放片段正在讲解的核心概念与逻辑关系，并附对应时间戳。');
+  } else if (presetId === 'summarize_key_points') {
+    lines.push('', '【回答侧重】学生希望梳理当前片段及所在章节的核心要点、关键结论与易错点，按条列出并附对应时间戳。');
   } else if (presetId === 'derive_formula') {
     lines.push('', '【回答侧重】学生希望看到当前讲解内容的分步推导脉络、前提假设与关键变形依据。');
-  } else if (presetId === 'generate_variant') {
-    lines.push('', '【回答侧重】学生希望围绕当前知识点获得一道高质量的变式自测题及简明解析。');
+  } else if (presetId === 'generate_quiz' || presetId === 'generate_variant') {
+    lines.push('', '【回答侧重】学生希望围绕当前播放片段的知识点获得一道高质量的随堂自测题及简明解析（含对应时间戳）。');
   }
 
   lines.push('', '【学生当前提问】', question.trim());
@@ -455,12 +457,12 @@ export function buildCompanionQaPrompt(params: {
 }
 
 // 匹配文本中的时间引用：
-// 1) [媒体@file_xxx:01:35]
+// 1) [媒体@file_xxx:01:35]（兼容 `媒体` 与 `@` 间可选空格）
 // 2) [01:35] / 【01:35】 / [01:35-01:50] / [01:35–01:50]
 // 3) ▶ 01:35 / ▶01:35
 // 4) (01:35) / （01:35）
 const TIMESTAMP_TOKEN_RE =
-  /\[媒体@[^\s:\]]+:(\d{1,3}:\d{2}(?::\d{2})?)\]|[【[](\d{1,3}:\d{2}(?::\d{2})?)(?:\s*[-–—~]\s*(\d{1,3}:\d{2}(?::\d{2})?))?[\]】]|▶\s*(\d{1,3}:\d{2}(?::\d{2})?)|[(（](\d{1,3}:\d{2}(?::\d{2})?)[)）]/g;
+  /\[媒体\s*@\s*[^\s:\]]+:(\d{1,3}:\d{2}(?::\d{2})?)\]|[【[](\d{1,3}:\d{2}(?::\d{2})?)(?:\s*[-–—~]\s*(\d{1,3}:\d{2}(?::\d{2})?))?[\]】]|▶\s*(\d{1,3}:\d{2}(?::\d{2})?)|[(（](\d{1,3}:\d{2}(?::\d{2})?)[)）]/g;
 
 /** 将 AI 回答文本拆分为普通文本与可点击的时间戳引用令牌 */
 export function tokenizeTimestampText(text: string): CompanionQaTextToken[] {

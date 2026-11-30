@@ -5,6 +5,7 @@ import { getGlobalDispatcher, MockAgent, setGlobalDispatcher, type Dispatcher } 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
+import { append, beginIn, STAGED_UPLOAD_MAX_BYTES, stagingDir } from '../../../platform/storage/staged-upload.ts';
 import { createHttpService } from '../../../platform/http/index.ts';
 import * as vfsReposApi from '../../vfs-repos/api.ts';
 import plugin from '../index.ts';
@@ -179,5 +180,43 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
     const again = await paper({ url: 'https://papers.test/p.pdf', title: 'x.PDF' });
     // reuse branch: fileName None, page_count from the existing row
     expect(again).toMatchObject({ success: true, fileId: saved.fileId, fileName: null, sizeBytes: pdf.length, error: null });
+  });
+
+  it('PR-18-2: vfs_upload_file accepts stagedUploadId for documents and streaming media uploads', async () => {
+    const dir = stagingDir(path.join(root, 'cache'));
+    const txtBytes = Buffer.from('staged document upload content');
+    const txtUploadId = beginIn(dir, 'staged-doc.txt', txtBytes.length, STAGED_UPLOAD_MAX_BYTES);
+    append(txtUploadId, 0, new Uint8Array(txtBytes));
+
+    const txtRes = await upload({
+      name: 'staged-doc.txt',
+      mimeType: 'text/plain',
+      base64Content: '',
+      stagedUploadId: txtUploadId,
+    });
+    expect(txtRes.isNew).toBe(true);
+    expect(txtRes.file.size).toBe(txtBytes.length);
+
+    const videoBytes = Buffer.from('00000018ftypmp4200000000mp42isom-staged-video-payload');
+    const videoUploadId = beginIn(dir, 'lecture.mp4', videoBytes.length, STAGED_UPLOAD_MAX_BYTES);
+    append(videoUploadId, 0, new Uint8Array(videoBytes));
+
+    const videoRes = await upload({
+      name: 'lecture.mp4',
+      mimeType: 'video/mp4',
+      base64Content: '',
+      stagedUploadId: videoUploadId,
+    });
+    expect(videoRes.isNew).toBe(true);
+    expect(videoRes.file.fileType).toBe('video');
+    expect(videoRes.file.size).toBe(videoBytes.length);
+
+    // Consumed staged upload must be disposed.
+    await expect(upload({
+      name: 'lecture.mp4',
+      mimeType: 'video/mp4',
+      base64Content: '',
+      stagedUploadId: videoUploadId,
+    })).rejects.toBeTruthy();
   });
 });

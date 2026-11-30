@@ -74,12 +74,54 @@ function displayRelative(value: string): string {
   return value.replaceAll('\\', '/');
 }
 
+const PROTECTED_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
+  'credential',
+  'credentials',
+  'credential.json',
+  'credentials.json',
+  'secret',
+  'secrets',
+  'secret.json',
+  'secrets.json',
+  'token',
+  'tokens',
+  'token.json',
+  'tokens.json',
+  'password',
+  'passwords',
+  'passwd',
+  'shadow',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+]);
+
+/**
+ * Matches hidden files/directories and the sensitive credential/key denylist
+ * enforced by `workspace-fs.ts` (`isPrivateComponent`) so file mutations and
+ * renames cannot bypass read-side credential protections.
+ */
+export function isProtectedCredentialPathComponent(component: string): boolean {
+  const lower = rustTrim(component).toLowerCase();
+  if (lower === '' || lower.startsWith('.')) return true;
+  return PROTECTED_CREDENTIAL_NAMES.has(lower)
+    || lower.endsWith('.pem')
+    || lower.endsWith('.key')
+    || lower.endsWith('.p12')
+    || lower.endsWith('.pfx')
+    || lower.includes('private_key')
+    || lower.includes('private-key')
+    || lower.startsWith('service-account')
+    || lower.startsWith('service_account');
+}
+
 function normalizeMutationPath(raw: string): string {
   const relative = normalizeRuntimeRelativePath(raw);
   if (relative === '') throw new Error('A relative workspace path is required');
   for (const part of relative.split(path.sep)) {
-    const value = part.toLowerCase();
-    if (value.startsWith('.') || ['credentials', 'secrets', 'tokens', 'node_modules'].includes(value)) {
+    const value = rustTrim(part).toLowerCase();
+    if (value === 'node_modules' || isProtectedCredentialPathComponent(part)) {
       throw new Error(`Protected workspace path component is not writable: ${value}`);
     }
   }

@@ -17,6 +17,8 @@ export interface TranslationStreamSnapshot {
   wordCount: number;
   detectedLang: string | null;
   isPartialResult: boolean;
+  /** 最近一次翻译错误信息（可选） */
+  error?: string | null;
   /**
    * 阶段语义（可选：旧调用方/测试未传时为 undefined）。
    * 「有快照」≠「有活跃流」——挂载即发布 idle 快照，订阅方需按 phase /

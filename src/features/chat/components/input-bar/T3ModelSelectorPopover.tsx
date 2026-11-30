@@ -52,6 +52,7 @@ import {
   type CliReasoningEffortLevel,
 } from '@/features/agent-mesh';
 import { cn } from '@/utils/cn';
+import { isImeComposing } from '@/utils/keyboard';
 import {
   detectProviderBrand,
   type ProviderBrand,
@@ -774,6 +775,7 @@ export const T3ModelSelectorPopover: React.FC<T3ModelSelectorPopoverProps> = ({
       }
 
       if (event.key === 'Enter' && document.activeElement === searchInputRef.current) {
+        if (isImeComposing(event)) return;
         if (drilledCliOption) {
           const target = cliSubModelRows[highlightedIndex];
           if (target) {

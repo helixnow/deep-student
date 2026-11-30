@@ -1137,8 +1137,13 @@ export function AppMenuSubContent({
       const left = Math.min(Math.max(viewportPadding, preferredLeft), maxLeft);
 
       const preferredTop = triggerRect.top - 4;
+      const fitsBelow = preferredTop + contentRect.height <= viewport.height - viewportPadding;
+      const flippedUpTop = triggerRect.bottom + 4 - contentRect.height;
+      const targetTop = fitsBelow
+        ? preferredTop
+        : (flippedUpTop >= viewportPadding ? flippedUpTop : viewport.height - contentRect.height - viewportPadding);
       const maxTop = Math.max(viewportPadding, viewport.height - contentRect.height - viewportPadding);
-      const top = Math.min(Math.max(viewportPadding, preferredTop), maxTop);
+      const top = Math.min(Math.max(viewportPadding, targetTop), maxTop);
       const availableHeight = Math.max(0, viewport.height - viewportPadding * 2);
 
       setPosition((prev) => (
@@ -1157,11 +1162,26 @@ export function AppMenuSubContent({
     window.addEventListener('scroll', updatePosition, { capture: true, passive: true });
     const removeVisualViewportListener = addVisualViewportChangeListener(updatePosition);
 
+    // 异步子面板（如「+ -> 技能」面板）内容撑高后重新计算定位并自动向上翻转，防止底部裁切
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(() => {
+        updatePosition();
+      });
+      if (subCtx.contentRef.current) {
+        resizeObserver.observe(subCtx.contentRef.current);
+      }
+      if (subCtx.triggerRef.current) {
+        resizeObserver.observe(subCtx.triggerRef.current);
+      }
+    }
+
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
       removeVisualViewportListener();
+      resizeObserver?.disconnect();
     };
   }, [presence.mounted, subCtx]);
 

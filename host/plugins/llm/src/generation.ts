@@ -3,19 +3,18 @@
  */
 import { f32ToJsonNumber } from '../../../platform/util/portable.ts';
 import type { ApiConfig } from '../api.ts';
+import { effectiveMaxTokens } from './adapters/base.ts';
 import { applyOfficialDeepseekGenerationParams } from './adapters/deepseek.ts';
+import { GrokAdapter } from './adapters/grok.ts';
+import { MoonshotAdapter } from './adapters/moonshot.ts';
+import { QwenAdapter } from './adapters/qwen.ts';
+import { requestAdapterForConfig } from './adapters/registry.ts';
 import { resolveEndpointQuirks, type MaxTokensField, type ProviderQuirks } from './provider_quirks.ts';
 import { removeKey } from './json_map.ts';
 
 type JsonObject = { [key: string]: unknown };
 
-export function effectiveMaxTokens(
-  maxOutputTokens: number, maxTokensLimit: number | null,
-): number {
-  const requested = maxOutputTokens > 0 ? maxOutputTokens : 8192;
-  return maxTokensLimit !== null && maxTokensLimit > 0
-    ? Math.min(requested, maxTokensLimit) : requested;
-}
+export { effectiveMaxTokens };
 
 function applyTokenLimit(body: JsonObject, field: MaxTokensField, maxTokens: number): void {
   if (field === 'max_tokens') {
@@ -49,15 +48,22 @@ export function applyGenerationParams(
   if (applyOfficialDeepseekGenerationParams(body, config)) return;
   const maxTokens = effectiveMaxTokens(config.maxOutputTokens, config.maxTokensLimit);
   applyGenerationTokenLimit(body, quirks, maxTokens);
-  if (quirks.sampling_params_allowed) {
+  const adapter = requestAdapterForConfig(config);
+  if (quirks.sampling_params_allowed && !adapter.shouldRemoveSamplingParams(config)) {
     body.temperature = f32ToJsonNumber(config.temperature);
     if (config.topPOverride !== null && config.topPOverride !== undefined) {
       body.top_p = f32ToJsonNumber(config.topPOverride);
     }
-    if (config.frequencyPenaltyOverride !== null && config.frequencyPenaltyOverride !== undefined) {
+    const stripPenalties = adapter.id === 'zhipu'
+      || adapter.id === 'anthropic'
+      || (adapter.id === 'grok' && GrokAdapter.isGrok4(config.model))
+      || (adapter.id === 'moonshot' && (MoonshotAdapter.isK25OrLater(config.model) || MoonshotAdapter.isK3OrLater(config.model)));
+    const stripFrequencyPenalty = stripPenalties
+      || (adapter.id === 'qwen' && QwenAdapter.isDashscope(config));
+    if (!stripFrequencyPenalty && config.frequencyPenaltyOverride !== null && config.frequencyPenaltyOverride !== undefined) {
       body.frequency_penalty = f32ToJsonNumber(config.frequencyPenaltyOverride);
     }
-    if (config.presencePenaltyOverride !== null && config.presencePenaltyOverride !== undefined) {
+    if (!stripPenalties && config.presencePenaltyOverride !== null && config.presencePenaltyOverride !== undefined) {
       body.presence_penalty = f32ToJsonNumber(config.presencePenaltyOverride);
     }
   }

@@ -28,6 +28,8 @@ import type { AppWindowProps } from '../../core/types';
 import { setWindowDirty } from '../../core/windowCloseGuard';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
 import {
+  activateWorkspaceResource,
+  consumePreferMindmap,
   forgetWorkspaceResource,
   registerWorkspaceHost,
   setWorkspaceActiveResource,
@@ -102,6 +104,7 @@ import {
   readPersistedWorkspaceState,
   reconcileTabsWithResources,
   reorderWorkspaceTabs,
+  resolveBacklinksOpenForInitialWidth,
   resolveCoherentPaneState,
   resolveExplorerDeleteTargets,
   resolveMoveDestinationFolderId,
@@ -189,6 +192,31 @@ function normalizePersistedWorkspaceState(state: PersistedWorkspaceState): Persi
   };
 }
 
+export function shouldReloadWorkspacePaneTab(params: {
+  tab: WorkspaceTab | null;
+  hasResource: boolean;
+  saveState: SaveState;
+  syncHydrationPending: boolean;
+  hadLoadedBefore: boolean;
+  previousUpdatedAt: number | undefined;
+  nextUpdatedAt: number;
+}): boolean {
+  const {
+    tab,
+    hasResource,
+    saveState,
+    syncHydrationPending,
+    hadLoadedBefore,
+    previousUpdatedAt,
+    nextUpdatedAt,
+  } = params;
+  if (!tab || !hasResource) return false;
+  if (saveState !== 'saved') return false;
+  if (syncHydrationPending) return true;
+  if (!hadLoadedBefore) return false;
+  return previousUpdatedAt !== undefined && nextUpdatedAt > previousUpdatedAt;
+}
+
 export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   windowId,
   instanceKey,
@@ -224,6 +252,12 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const [focusedPane, setFocusedPane] = useState<WorkspacePaneId>(() => persistedState.focusedPane);
   const [splitLayout, setSplitLayout] = useState<SplitLayout>(() => persistedState.splitLayout);
   const [backlinksOpen, setBacklinksOpen] = useState(() => persistedState.backlinksOpen);
+  const hasMeasuredInitialWidthRef = useRef(false);
+  const userToggledBacklinksRef = useRef(false);
+  const toggleBacklinks = useCallback(() => {
+    userToggledBacklinksRef.current = true;
+    setBacklinksOpen((open) => !open);
+  }, []);
   const [backlinksRequestedTab, setBacklinksRequestedTab] = useState<NotesBacklinksTabRequest | null>(null);
   // 命令处理器不随面板状态重建：经 ref 跟踪面板开关与真实激活页签（由面板通过 onActiveTabChange 回传）
   const backlinksStateRef = useRef<{ open: boolean; tab: PanelTab }>({
@@ -235,6 +269,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     backlinksStateRef.current.tab = tab;
   }, []);
   const closeBacklinks = useCallback(() => {
+    userToggledBacklinksRef.current = true;
     setBacklinksOpen(false);
   }, []);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -279,6 +314,8 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const navHistory = useNotesNavHistory();
   const initialRef = useRef(normalizeWorkspaceResourceRef(parseInitialResource(instanceKey, launchPayload)));
   const openResourceRef = useRef<(ref: NotesWorkspaceResourceRef, title?: string) => Promise<void>>(async () => undefined);
+  const activateTabRef = useRef<(key: string) => void>(() => undefined);
+  const createResourceRef = useRef<(type: ResourceType, folderId?: string | null) => Promise<void>>(async () => undefined);
   const closeTabRef = useRef<(key: string, options?: CloseTabOptions) => Promise<boolean>>(async () => false);
   const pendingTabCloseKeysRef = useRef(new Set<string>());
   const pendingConfirmedDeletionKeysRef = useRef(new Set<string>());
@@ -468,15 +505,15 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       const syncHydrationPending = syncHydrationPendingRef.current;
       syncHydrationPendingRef.current = false;
       const previousUpdatedAt = resourceUpdatedAtRef.current;
-      const shouldReloadPaneTab = (tab: WorkspaceTab | null): boolean => {
-        if (!tab || !byId.has(tab.id)) return false;
-        if (getTabSaveState(tab, windowId) !== 'saved') return false;
-        if (syncHydrationPending) return true;
-        if (!hadLoadedBefore) return false;
-        const prevTs = previousUpdatedAt.get(tab.id);
-        const nextTs = byId.get(tab.id)?.updatedAt ?? 0;
-        return prevTs === undefined || nextTs > prevTs;
-      };
+      const shouldReloadPaneTab = (tab: WorkspaceTab | null): boolean => shouldReloadWorkspacePaneTab({
+        tab,
+        hasResource: Boolean(tab && byId.has(tab.id)),
+        saveState: tab ? getTabSaveState(tab, windowId) : 'saved',
+        syncHydrationPending,
+        hadLoadedBefore,
+        previousUpdatedAt: tab ? previousUpdatedAt.get(tab.id) : undefined,
+        nextUpdatedAt: tab ? (byId.get(tab.id)?.updatedAt ?? 0) : 0,
+      });
       const reloadMain = shouldReloadPaneTab(mainActiveTabRef.current);
       const reloadRight = shouldReloadPaneTab(splitTabRef.current);
 
@@ -503,7 +540,33 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setLoadError(null);
       setStatus(t('notesWorkspace.status.fileCount', { defaultValue: '{{count}} files', count: nextResources.length }));
       setLoading(false);
-      if (
+      if (consumePreferMindmap()) {
+        const openMindmapTab = tabsRef.current.find((tab) => tab.type === 'mindmap');
+        if (openMindmapTab) {
+          activateTabRef.current(openMindmapTab.key);
+          void activateWorkspaceResource(
+            { type: 'mindmap', id: openMindmapTab.id },
+            'setView',
+            { view: 'mindmap' },
+            windowId,
+          );
+        } else {
+          const latestMindmap = [...nextResources]
+            .filter((node) => resourceType(node.type) === 'mindmap')
+            .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+          if (latestMindmap) {
+            void openResourceRef.current({ type: 'mindmap', id: latestMindmap.id }, latestMindmap.name)
+              .then(() => activateWorkspaceResource(
+                { type: 'mindmap', id: latestMindmap.id },
+                'setView',
+                { view: 'mindmap' },
+                windowId,
+              ));
+          } else {
+            void createResourceRef.current('mindmap');
+          }
+        }
+      } else if (
         pendingStageHydrationRef.current &&
         tabsRef.current.length === 0 &&
         !initialRef.current &&
@@ -576,10 +639,14 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     const ref = normalizeWorkspaceResourceRef(rawRef);
     if (!ref) return Promise.resolve();
     setHasInteractiveTabOpen(true);
+    const knownNode = resourcesRef.current.find((item) => item.id === ref.id);
+    if (knownNode && !resourceUpdatedAtRef.current.has(ref.id)) {
+      resourceUpdatedAtRef.current.set(ref.id, knownNode.updatedAt ?? 0);
+    }
     const key = `${ref.type}:${ref.id}`;
     setTabs((current) => {
       if (current.some((tab) => tab.type === ref.type && tab.id === ref.id)) return current;
-      const node = resourcesRef.current.find((item) => item.id === ref.id);
+      const node = knownNode ?? resourcesRef.current.find((item) => item.id === ref.id);
       return [...current, {
         ...ref,
         key,
@@ -718,6 +785,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   }, [t, windowId]);
   closeTabRef.current = closeTab;
   openResourceRef.current = openResource;
+  activateTabRef.current = activateTab;
 
   const updateTabTitle = useCallback((key: string, title: string) => {
     if (!title.trim()) return;
@@ -946,9 +1014,11 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setStatus(result.error.toUserMessage());
       return;
     }
+    resourceUpdatedAtRef.current.set(result.value.id, result.value.updatedAt ?? Date.now());
     await loadResources({ blocking: false });
     await openResource({ type, id: result.value.id }, result.value.name);
   }, [contextualFolderId, loadResources, openResource, t]);
+  createResourceRef.current = createResource;
 
   const createFromUnresolved = useCallback(async (title: string) => {
     const trimmed = title.trim();
@@ -963,6 +1033,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       setStatus(result.error.toUserMessage());
       throw new Error(result.error.toUserMessage());
     }
+    resourceUpdatedAtRef.current.set(result.value.id, result.value.updatedAt ?? Date.now());
     await loadResources({ blocking: false });
     await openResource({ type: 'note', id: result.value.id }, trimmed);
   }, [contextualFolderId, loadResources, openResource, t]);
@@ -1173,6 +1244,12 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     const observer = new ResizeObserver(([entry]) => {
       const width = entry.contentRect.width;
       setWorkspaceWidth(width);
+      if (width > 0 && !hasMeasuredInitialWidthRef.current) {
+        hasMeasuredInitialWidthRef.current = true;
+        if (!userToggledBacklinksRef.current) {
+          setBacklinksOpen((open) => resolveBacklinksOpenForInitialWidth(open, width));
+        }
+      }
       const nextSizeClass = classifyWbSysWidth(width);
       const prevSizeClass = sizeClassRef.current;
       setSizeClass(nextSizeClass);
@@ -1334,6 +1411,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         setExplorerOpen((open) => !open);
         break;
       case 'toggle-backlinks':
+        userToggledBacklinksRef.current = true;
         if (backlinksStateRef.current.open && backlinksStateRef.current.tab === 'links') {
           backlinksStateRef.current.open = false;
           setBacklinksOpen(false);
@@ -1347,6 +1425,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         setBacklinksOpen(true);
         break;
       case 'toggle-outline':
+        userToggledBacklinksRef.current = true;
         if (backlinksStateRef.current.open && backlinksStateRef.current.tab === 'outline') {
           backlinksStateRef.current.open = false;
           setBacklinksOpen(false);
@@ -1439,7 +1518,44 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     };
 
     const onPreferMindmap = (event: Event) => {
-      const detail = (event as CustomEvent<{ rootFolderId?: string | null }>).detail;
+      const detail = (
+        event as CustomEvent<{
+          rootFolderId?: string | null;
+          forceFocusMindmap?: boolean;
+          preferredView?: 'mindmap' | 'outline';
+        }>
+      ).detail;
+      if (detail?.forceFocusMindmap) {
+        if (!hasLoadedResourcesRef.current) return;
+        consumePreferMindmap();
+        const targetView = detail.preferredView ?? 'mindmap';
+        const openMindmapTab = tabsRef.current.find((tab) => tab.type === 'mindmap');
+        if (openMindmapTab) {
+          activateTabRef.current(openMindmapTab.key);
+          void activateWorkspaceResource(
+            { type: 'mindmap', id: openMindmapTab.id },
+            'setView',
+            { view: targetView },
+            windowId,
+          );
+          return;
+        }
+        const latestMindmap = [...resourcesRef.current]
+          .filter((node) => resourceType(node.type) === 'mindmap')
+          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+        if (latestMindmap) {
+          void openResourceRef.current({ type: 'mindmap', id: latestMindmap.id }, latestMindmap.name)
+            .then(() => activateWorkspaceResource(
+              { type: 'mindmap', id: latestMindmap.id },
+              'setView',
+              { view: targetView },
+              windowId,
+            ));
+        } else {
+          void createResourceRef.current('mindmap');
+        }
+        return;
+      }
       hydrateFromStage('mindmap', detail?.rootFolderId ?? null, false);
     };
     const onHydrateNotesStage = (event: Event) => {
@@ -1459,11 +1575,11 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
 
     window.addEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
     window.addEventListener('workbench:hydrate-notes-stage', onHydrateNotesStage);
-  return () => {
+    return () => {
       window.removeEventListener('workbench:prefer-mindmap-tab', onPreferMindmap);
       window.removeEventListener('workbench:hydrate-notes-stage', onHydrateNotesStage);
     };
-  }, [resourceFolderIds]);
+  }, [resourceFolderIds, windowId]);
 
   const toggleTreeExpand = useCallback((id: string) => {
     const item = findItemById(treeItems, id);
@@ -1749,7 +1865,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         setLearningCreateOpen(true);
       }}
       onOpenFullTextSearch={() => openSearchOverlay('full-text')}
-      onToggleBacklinks={() => setBacklinksOpen((open) => !open)}
+      onToggleBacklinks={toggleBacklinks}
       onOpenTrash={() => setTrashOpen(true)}
       onOpenLibrary={() => setLibraryDialog({ open: true, tab: 'export' })}
       onRetryLoad={() => { void loadResources({ blocking: true }); }}
@@ -1855,7 +1971,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           saveStates={saveStates}
           actionsSlotRef={setNotesChromeSlot}
           backlinksOpen={backlinksOpen}
-          onToggleBacklinks={focusMode ? undefined : () => setBacklinksOpen((open) => !open)}
+          onToggleBacklinks={focusMode ? undefined : toggleBacklinks}
         />,
         titlebarTarget,
       ) : null}
@@ -1956,7 +2072,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                   notes={resources}
                   onOpenResource={openWorkspaceSearchResult}
                   onClose={closeBacklinks}
-                  hideCloseButton
+                  hideCloseButton={!backlinksOverlay}
                   onCreateFromUnresolved={createFromUnresolved}
                   onRefresh={() => { void loadResources({ blocking: false }); }}
                   outlineContent={(
@@ -1995,7 +2111,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                       aria-pressed={backlinksOpen}
                       aria-label={t('notes:workspace.linksAndGraph', { defaultValue: '反向链接 / 图谱' })}
                       title={t('notes:workspace.linksAndGraph', { defaultValue: '反向链接 / 图谱' })}
-                      onClick={() => setBacklinksOpen((open) => !open)}
+                      onClick={toggleBacklinks}
                     >
                       <span>{t('notesWorkspace.backlinks.title', 'Links')}</span>
                     </button>
@@ -2034,6 +2150,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
             folderId={learningCreateFolderId !== undefined ? learningCreateFolderId : contextualFolderId}
             onClose={() => { setLearningCreateOpen(false); setLearningCreateFolderId(undefined); }}
             onCreated={async (node) => {
+              resourceUpdatedAtRef.current.set(node.id, node.updatedAt ?? Date.now());
               await loadResources({ blocking: false });
               await openResource({ type: 'note', id: node.id }, node.name);
             }}

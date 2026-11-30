@@ -15021,27 +15021,6 @@
             "renderMcpPanel": "<McpPanel>",
             "renderModelPanel": "<ModelPanel>"
           }
-        },
-        {
-          "id": "analysis",
-          "key": "analysis",
-          "order": 1,
-          "owner": "dstu.ui.chat",
-          "origin": "builtin",
-          "value": {
-            "buildSystemPrompt": "ƒ",
-            "config": {
-              "autoStartFirstMessage": true,
-              "ocrTiming": "before",
-              "requiresOcr": true
-            },
-            "extends": "chat",
-            "getEnabledTools": "ƒ",
-            "name": "analysis",
-            "onInit": "ƒ",
-            "onSendMessage": "ƒ",
-            "renderHeader": "<OcrResultHeader>"
-          }
         }
       ]
     }

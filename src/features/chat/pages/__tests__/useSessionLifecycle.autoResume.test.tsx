@@ -29,6 +29,7 @@ import {
   resetChatNavigationHandshakeForTest,
 } from '../../navigation/pendingChatNavigation';
 import { sessionManager } from '../../core/session/sessionManager';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import {
   useSessionLifecycle,
   type UseSessionLifecycleDeps,
@@ -239,6 +240,7 @@ describe('useSessionLifecycle auto-resume', () => {
 
   beforeEach(async () => {
     localStorage.clear();
+    useStudySpaceStore.getState().resetForTests();
     __resetSessionListStoreForTests();
     __resetHiddenDraftSessionTrackingForTests();
     resetChatNavigationHandshakeForTest();
@@ -584,5 +586,21 @@ describe('useSessionLifecycle auto-resume', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('prefers a resumable session in activeSpaceId on startup when stored lastActiveSessionId belongs to a different space', async () => {
+    const inboxSession = makeSession({ id: 'sess_inbox_old', title: 'Inbox Thread', groupId: undefined });
+    const spaceSession = makeSession({ id: 'sess_space_physics', title: 'Physics Thread', groupId: 'grp_physics' });
+    persistLastActiveSessionId('sess_inbox_old');
+    useStudySpaceStore.getState().setActiveSpace('grp_physics');
+    mockSessionListIpc([inboxSession], [spaceSession]);
+
+    const api = renderLifecycle();
+    await act(async () => {
+      await api.lifecycle.loadSessions();
+    });
+
+    expect(api.currentSessionIdRef.current).toBe('sess_space_physics');
+    expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
   });
 });

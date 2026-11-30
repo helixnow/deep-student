@@ -21,12 +21,6 @@ export type { BlockRendererProps, BlockRendererWithStoreProps } from './BlockRen
 export { InputBarV2, InputBarUI, useInputBarV2 } from './input-bar';
 export type { InputBarV2Props, InputBarUIProps, UseInputBarV2Return } from './input-bar';
 
-// Legacy 输入栏（已废弃，请使用 InputBarV2）
-/** @deprecated 使用 InputBarV2 替代 */
-export { InputBar } from './InputBar';
-/** @deprecated 使用 InputBarV2Props 替代 */
-export type { InputBarProps } from './InputBar';
-
 export { AttachmentUploader } from './AttachmentUploader';
 export type { AttachmentUploaderProps } from './AttachmentUploader';
 

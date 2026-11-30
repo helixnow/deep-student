@@ -11,7 +11,7 @@ import { useStore, type StoreApi } from 'zustand';
 import { cn } from '@/utils/cn';
 import { CircleNotch, Scan } from '@phosphor-icons/react';
 import type { ChatStore } from '../../../core/types';
-import type { AnalysisModeState } from '../analysis';
+import type { AnalysisModeState } from '../../../types/analysis';
 
 // ============================================================================
 // 类型定义

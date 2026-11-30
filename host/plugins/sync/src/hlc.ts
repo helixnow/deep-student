@@ -1,8 +1,47 @@
 import type { HlcValue } from '../api.ts';
+import { toRfc3339Opts } from '../../../platform/time/index.ts';
 
 export const MAX_DRIFT_MS = 60_000;
 export const MAX_HLC_MILLIS = (1n << 48n) - 1n;
 export const MAX_HLC_COUNTER = 0xffff;
+const EPOCH_MS_THRESHOLD = 100_000_000_000;
+const EPOCH_SEC_THRESHOLD = 1_000_000_000;
+
+/**
+ * Compute the next strictly monotonic physical millisecond timestamp above any
+ * observed remote HLC/LWW floor: `max(wallClockMs, observedFloorMs + 1)`.
+ */
+export function advanceMonotonicPhysicalMs(wallClockMs: number, observedFloorMs: number): number {
+  const safeWall = Number.isFinite(wallClockMs) && wallClockMs > 0 ? Math.trunc(wallClockMs) : 0;
+  const safeFloor = Number.isFinite(observedFloorMs) && observedFloorMs > 0 ? Math.trunc(observedFloorMs) : 0;
+  return safeFloor > 0 ? Math.max(safeWall, safeFloor + 1) : safeWall;
+}
+
+/**
+ * Format a monotonic physical millisecond timestamp matching the representation of
+ * `sampleValue` (RFC 3339 string, HLC string, epoch-ms integer, or epoch-sec integer).
+ */
+export function formatMonotonicTimestampLike(sampleValue: unknown, physicalMs: number): string | number {
+  const ms = Math.trunc(physicalMs);
+  if (typeof sampleValue === 'number' && Number.isFinite(sampleValue)) {
+    if (sampleValue >= EPOCH_MS_THRESHOLD) return ms;
+    if (sampleValue >= EPOCH_SEC_THRESHOLD) return Math.ceil(ms / 1000);
+    return sampleValue;
+  }
+  if (typeof sampleValue === 'string') {
+    const trimmed = sampleValue.trim();
+    if (Hlc.parse(trimmed) !== null) {
+      return new Hlc(BigInt(ms), 0).toString();
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (parsed >= EPOCH_MS_THRESHOLD) return String(ms);
+      if (parsed >= EPOCH_SEC_THRESHOLD) return String(Math.ceil(ms / 1000));
+      return sampleValue;
+    }
+  }
+  return toRfc3339Opts(BigInt(ms) * 1_000_000n, 'Millis', true);
+}
 
 /** sync/hlc.rs:25-61. This is a legacy parser, not a writable clock. */
 export class Hlc implements HlcValue {

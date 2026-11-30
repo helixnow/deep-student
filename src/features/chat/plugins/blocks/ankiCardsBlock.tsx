@@ -31,7 +31,7 @@ import {
   AnkiCardStackPreview,
   FullWidthCardWrapper,
 } from '../../anki';
-import type { AnkiCard, AnkiGenerationOptions } from '@/types';
+import type { AnkiCard } from '@/types';
 import type { SaveAnkiCardIdMapping } from '@/services/ankiApiAdapter';
 import { ChatAnkiProgressCompact } from './components/ChatAnkiProgressCompact';
 import {
@@ -61,6 +61,7 @@ import type {
   ZombieCompletionState,
 } from './components/ankiCardsBlockTypes';
 import {
+  buildAnkiGenerationOptions,
   hasRealCardId,
   isTemplateCompatibleWithCard,
   mapBlockStatusToPreviewStatus,
@@ -725,10 +726,7 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
       messageStableId: data?.messageStableId ?? null,
       blockId: block.id,
       templateId: data?.templateId ?? null,
-      options: {
-        ...(data?.options ?? {}),
-        deck_name: deckName,
-      } as AnkiGenerationOptions,
+      options: buildAnkiGenerationOptions(data?.options, deckName),
     }),
     [data, block.id, deckName]
   );

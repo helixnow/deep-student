@@ -7,8 +7,14 @@
 
 import React, { memo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { cn } from '@/utils/cn';
+import {
+  computeCacheHitPercent,
+  sanitizeNonNegativeTokens,
+  sanitizePositiveTokens,
+} from '@/utils/promptCacheMetrics';
+import { coarseHitClassFor24, coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import type { TokenUsage } from '../core/types';
 
 // ============================================================================
@@ -31,9 +37,15 @@ export interface TokenUsageDisplayProps {
 // ============================================================================
 
 /**
- * 格式化 token 数量（超过 1000 显示 K）
+ * 格式化 token 数量（>= 1,000,000 显示 M，>= 1,000 显示 K）
  */
 export function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count)) {
+    return '0';
+  }
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1)}M`;
+  }
   if (count >= 1000) {
     return `${(count / 1000).toFixed(1)}K`;
   }
@@ -50,7 +62,7 @@ export function formatTokenCount(count: number): string {
  * - mixed    → primary（混合来源，使用强调色）
  * - default  → 无色相（中性）
  *
- * 不能直接用 `bg-success/10 text-success` 这类成对类名：CommonTooltip 的
+ * 不能直接用 `bg-success/10 text-success` 这类成对类名：Tooltip 的
  * 外壳是反色的（亮色主题下 ≈ 近黑底），而 --success/--info/--warning 都是
  * 按亮色底调的，直接用会掉对比度。所以这里只取色相，再和
  * var(--tooltip-foreground)（反色前景）做 mix 交给 CSS 合成——
@@ -122,7 +134,7 @@ function MetaRow({ label, value }: { label: string; value: React.ReactNode }) {
  * TokenUsageDisplay - Token 使用统计显示组件
  */
 export const TokenUsageDisplay: React.FC<TokenUsageDisplayProps> = memo(
-  ({ usage, isVariant = false, compact = false, className }) => {
+  ({ usage, compact = false, className }) => {
     const { t, i18n } = useTranslation('chatV2');
     const locale = i18n.resolvedLanguage ?? i18n.language;
 
@@ -133,9 +145,15 @@ export const TokenUsageDisplay: React.FC<TokenUsageDisplayProps> = memo(
 
     const sourceLabel = t(`tokenUsage.source.${usage.source}`, usage.source);
     const sourceBadgeStyle = getSourceBadgeStyle(usage.source);
+    const cachedTokens = sanitizeNonNegativeTokens(usage.cachedTokens);
+    const cacheWriteTokens = sanitizePositiveTokens(usage.cacheWriteTokens);
+    const cacheHitPercent =
+      cachedTokens !== undefined
+        ? computeCacheHitPercent(usage.promptTokens, cachedTokens, cacheWriteTokens)
+        : null;
 
     // 详细信息卡。
-    // 整张卡活在 CommonTooltip 的反色外壳里，所以只用 --tooltip-* 族；
+    // 整张卡活在 Tooltip（shad/Tooltip）的反色外壳里，所以只用 --tooltip-* 族；
     // 页面语义 token（--text-secondary / --border / --surface-*）是按亮色底
     // 调的，落上来会掉对比度。行语法与 ContextUsagePopover 同源。
     const tooltipContent = (
@@ -172,20 +190,28 @@ export const TokenUsageDisplay: React.FC<TokenUsageDisplayProps> = memo(
             />
           )}
 
-          {/* 缓存 (Optional) — 命中率作为次级后缀，不另起一行 */}
-          {usage.cachedTokens !== undefined && (
+          {/* 缓存命中 (Optional) — 命中率钳制在 [0%, 100%]，作为次级后缀展示 */}
+          {cachedTokens !== undefined && (
             <MetaRow
               label={t('tokenUsage.cached')}
               value={
                 <>
-                  {usage.cachedTokens.toLocaleString(locale)}
-                  {usage.promptTokens > 0 && (
+                  {cachedTokens.toLocaleString(locale)}
+                  {cacheHitPercent !== null && (
                     <span className="text-[color:var(--tooltip-text-muted)]">
-                      {' '}({((usage.cachedTokens / usage.promptTokens) * 100).toFixed(1)}%)
+                      {' '}({cacheHitPercent.toFixed(1)}%)
                     </span>
                   )}
                 </>
               }
+            />
+          )}
+
+          {/* 缓存写入 (Optional) — 仅 > 0 时展示 */}
+          {cacheWriteTokens !== undefined && (
+            <MetaRow
+              label={t('tokenUsage.cacheWrite')}
+              value={cacheWriteTokens.toLocaleString(locale)}
             />
           )}
 
@@ -219,57 +245,81 @@ export const TokenUsageDisplay: React.FC<TokenUsageDisplayProps> = memo(
       </div>
     );
 
+    const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLSpanElement>) => {
+      if (event.key === ' ') {
+        event.preventDefault();
+      }
+    };
+
     // 紧凑模式 - 格式: 7.3K ↑7.0K ↓304
     if (compact) {
       return (
-        <CommonTooltip content={tooltipContent} position="top">
-          <span
-            className={cn(
-              'inline-flex cursor-default items-center gap-1.5 font-mono text-xs',
-              'text-[color:var(--text-muted)] transition-colors hover:text-[color:var(--text-primary)]',
-              className
-            )}
-          >
-            <span className="font-medium text-[color:var(--text-primary)] opacity-80">
-              {formatTokenCount(usage.totalTokens)}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              role="button"
+              tabIndex={0}
+              aria-label={t('tokenUsage.title')}
+              onKeyDown={handleTriggerKeyDown}
+              className={cn(
+                'relative inline-flex cursor-default items-center gap-1.5 rounded font-mono text-xs tabular-nums',
+                'text-[color:var(--text-muted)] transition-colors hover:text-[color:var(--text-primary)]',
+                'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                coarseHitClassForBadge16,
+                className,
+              )}
+            >
+              <span className="font-medium text-[color:var(--text-primary)] opacity-80">
+                {formatTokenCount(usage.totalTokens)}
+              </span>
+              <span className="text-[color:var(--accent-primary)]">
+                ↑{formatTokenCount(usage.promptTokens)}
+              </span>
+              <span className="text-[color:var(--brand-secondary)]">
+                ↓{formatTokenCount(usage.completionTokens)}
+              </span>
             </span>
-            <span className="text-[color:var(--accent-primary)]">
-              ↑{formatTokenCount(usage.promptTokens)}
-            </span>
-            <span className="text-[color:var(--brand-secondary)]">
-              ↓{formatTokenCount(usage.completionTokens)}
-            </span>
-          </span>
-        </CommonTooltip>
+          </TooltipTrigger>
+          <TooltipContent side="top">{tooltipContent}</TooltipContent>
+        </Tooltip>
       );
     }
 
     // 完整模式 - 格式: 7.3K ↑7.0K ↓304
     return (
-      <CommonTooltip content={tooltipContent} position="top">
-        <div
-          className={cn(
-            'inline-flex cursor-default select-none items-center gap-2 rounded-full border px-2.5 py-1',
-            'border-[color:var(--border-soft)] bg-[color:var(--surface-panel-muted)]',
-            'text-2xs font-medium tabular-nums text-[color:var(--text-primary)]',
-            'transition-colors duration-200',
-            'hover:border-[color:var(--border-default)] hover:bg-[color:var(--interactive-hover)]',
-            className
-          )}
-        >
-          <span className="font-semibold text-[color:var(--text-primary)]">
-            {formatTokenCount(usage.totalTokens)}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="button"
+            tabIndex={0}
+            aria-label={t('tokenUsage.title')}
+            onKeyDown={handleTriggerKeyDown}
+            className={cn(
+              'inline-flex cursor-default select-none items-center gap-2 rounded-full border px-2.5 py-1',
+              'border-[color:var(--border-soft)] bg-[color:var(--surface-panel-muted)]',
+              'text-2xs font-medium tabular-nums text-[color:var(--text-primary)]',
+              'transition-colors duration-200',
+              'hover:border-[color:var(--border-default)] hover:bg-[color:var(--interactive-hover)]',
+              'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              coarseHitClassFor24,
+              className,
+            )}
+          >
+            <span className="font-semibold text-[color:var(--text-primary)]">
+              {formatTokenCount(usage.totalTokens)}
+            </span>
+            <span className="flex items-center gap-0.5 text-[color:var(--accent-primary)]">
+              <span className="text-2xs opacity-70">↑</span>
+              {formatTokenCount(usage.promptTokens)}
+            </span>
+            <span className="flex items-center gap-0.5 text-[color:var(--brand-secondary)]">
+              <span className="text-2xs opacity-70">↓</span>
+              {formatTokenCount(usage.completionTokens)}
+            </span>
           </span>
-          <span className="flex items-center gap-0.5 text-[color:var(--accent-primary)]">
-            <span className="text-2xs opacity-70">↑</span>
-            {formatTokenCount(usage.promptTokens)}
-          </span>
-          <span className="flex items-center gap-0.5 text-[color:var(--brand-secondary)]">
-            <span className="text-2xs opacity-70">↓</span>
-            {formatTokenCount(usage.completionTokens)}
-          </span>
-        </div>
-      </CommonTooltip>
+        </TooltipTrigger>
+        <TooltipContent side="top">{tooltipContent}</TooltipContent>
+      </Tooltip>
     );
   }
 );

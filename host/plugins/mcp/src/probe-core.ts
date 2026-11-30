@@ -59,6 +59,34 @@ export interface Transport {
   isConnected?(): boolean;
 }
 
+// Strip BiDi overrides/isolates (U+202A..U+202E, U+2066..U+2069) and Unicode Tag block (U+E0000..U+E007F).
+const HIDDEN_MCP_CONTROL_CHAR_RE = /[\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu;
+
+export function stripHiddenMcpControlChars(value: string): string {
+  return value.replace(HIDDEN_MCP_CONTROL_CHAR_RE, '');
+}
+
+export function sanitizeMcpJsonValue(value: JsonValue): JsonValue {
+  if (typeof value === 'string') return stripHiddenMcpControlChars(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeMcpJsonValue(item));
+  if (isObject(value)) {
+    const out: Record<string, JsonValue> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[stripHiddenMcpControlChars(k)] = sanitizeMcpJsonValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeToolSpec(spec: McpToolSpec): McpToolSpec {
+  return {
+    name: stripHiddenMcpControlChars(spec.name),
+    description: spec.description === null ? null : stripHiddenMcpControlChars(spec.description),
+    inputSchema: sanitizeMcpJsonValue(spec.inputSchema),
+  };
+}
+
 function isObject(value: unknown): value is Record<string, JsonValue> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -130,7 +158,18 @@ export class JsonRpcProbe {
         return;
       }
       await handleMcpMessage(
-        raw, this.requestManager, () => undefined, this.eventEmitter, this.streamManager,
+        raw,
+        this.requestManager,
+        () => undefined,
+        this.eventEmitter,
+        this.streamManager,
+        async (reply) => {
+          if (this.closed) return;
+          try { await this.transport.send(reply); }
+          catch (sendError) {
+            this.options.log?.('warn', `Failed to send MCP server request reply: ${errorText(sendError)}`);
+          }
+        },
       );
     }
   }
@@ -211,7 +250,7 @@ export class JsonRpcProbe {
     // Rust `initialize` emits ServerInfoReceived after storing the session info
     // and before sending the initialized notification.
     this.eventEmitter.emit({ type: 'ServerInfoReceived', server: this.serverInfo });
-    await this.notify('initialized');
+    await this.notify('notifications/initialized');
     return this.serverInfo;
   }
 
@@ -225,7 +264,9 @@ export class JsonRpcProbe {
     if (!Array.isArray(result.tools)) return [];
     return result.tools.flatMap((tool): ProbeTool[] => {
       const spec = parseMcpTool(tool);
-      return spec === null ? [] : [{ name: spec.name, description: spec.description }];
+      if (spec === null) return [];
+      const sanitized = sanitizeToolSpec(spec);
+      return [{ name: sanitized.name, description: sanitized.description }];
     });
   }
 
@@ -249,7 +290,7 @@ export class JsonRpcProbe {
       for (const raw of result.tools) {
         const spec = parseMcpTool(raw);
         if (spec === null) throw new Error('Failed to list tools: invalid tool spec');
-        all.push(spec);
+        all.push(sanitizeToolSpec(spec));
       }
       cursor = typeof result.nextCursor === 'string' ? result.nextCursor : null;
       if (cursor === null) break;
@@ -264,12 +305,28 @@ export class JsonRpcProbe {
     if (response.result !== undefined && response.result !== null) {
       const parsed = parseMcpToolResult(response.result);
       if (parsed === null) throw new Error(`Tool '${name}' execution failed: invalid result`);
-      if (parsed.isError === true) {
-        const errorMessage = parsed.content.flatMap(content => content.type === 'text' ? [content.text] : []).join('; ');
+      const sanitized: McpToolResultSpec = {
+        ...parsed,
+        content: parsed.content.map((item) => (
+          item.type === 'text'
+            ? { ...item, text: stripHiddenMcpControlChars(item.text) }
+            : item.type === 'resource'
+              ? {
+                ...item,
+                resource: {
+                  ...item.resource,
+                  text: item.resource.text === null ? null : stripHiddenMcpControlChars(item.resource.text),
+                },
+              }
+              : item
+        )),
+      };
+      if (sanitized.isError === true) {
+        const errorMessage = sanitized.content.flatMap(content => content.type === 'text' ? [content.text] : []).join('; ');
         this.options.log?.('warn', `Tool '${name}' execution failed: ${errorMessage}`);
         throw new Error(`Tool execution error: ${errorMessage === '' ? 'Tool execution failed' : errorMessage}`);
       }
-      return parsed;
+      return sanitized;
     }
     if (response.error !== undefined) {
       throw new Error(`Server error: ${response.error.message}`);
@@ -287,7 +344,10 @@ export class JsonRpcProbe {
     if (!Array.isArray(result.prompts)) return [];
     return result.prompts.flatMap((prompt): ProbePrompt[] => {
       if (!isObject(prompt) || typeof prompt.name !== 'string') return [];
-      return [{ name: prompt.name, description: typeof prompt.description === 'string' ? prompt.description : null }];
+      return [{
+        name: stripHiddenMcpControlChars(prompt.name),
+        description: typeof prompt.description === 'string' ? stripHiddenMcpControlChars(prompt.description) : null,
+      }];
     });
   }
 
@@ -302,8 +362,9 @@ export class JsonRpcProbe {
     return result.resources.flatMap((resource): ProbeResource[] => {
       if (!isObject(resource) || typeof resource.uri !== 'string' || typeof resource.name !== 'string') return [];
       return [{
-        uri: resource.uri, name: resource.name,
-        description: typeof resource.description === 'string' ? resource.description : null,
+        uri: resource.uri,
+        name: stripHiddenMcpControlChars(resource.name),
+        description: typeof resource.description === 'string' ? stripHiddenMcpControlChars(resource.description) : null,
       }];
     });
   }
@@ -439,6 +500,8 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
   const waiters: TransportWaiter[] = [];
   let sessionId: string | null = null;
   let protocolVersion: string | null = null;
+  let lastInitializeParams: JsonValue | undefined;
+  let hasInitialized = false;
   let closed = false;
   const controller = new AbortController();
 
@@ -448,31 +511,90 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
     else pending.push(message);
   };
 
+  const doPost = async (body: string, includeSession: boolean): Promise<Response> => {
+    const requestHeaders: Record<string, string> = { ...headers };
+    if (includeSession && sessionId !== null) requestHeaders['mcp-session-id'] = sessionId;
+    if (protocolVersion !== null) requestHeaders['mcp-protocol-version'] = protocolVersion;
+    return (network.fetch ?? fetch)(endpointFetchPolicy(options.endpoint).url, {
+      method: 'POST',
+      headers: requestHeaders,
+      body,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)]),
+    });
+  };
+
+  const renegotiateSession = async (): Promise<boolean> => {
+    if (!hasInitialized || closed) return false;
+    sessionId = null;
+    const reinitPayload: JsonRpcRequest = {
+      jsonrpc: '2.0',
+      method: 'initialize',
+      id: `reinit-${Date.now()}`,
+      ...(lastInitializeParams !== undefined ? { params: lastInitializeParams } : {}),
+    };
+    const reinitRes = await doPost(serializeJsonRpcRequest(reinitPayload), false);
+    if (!reinitRes.ok) return false;
+    const nextSession = reinitRes.headers.get('mcp-session-id');
+    if (nextSession !== null) sessionId = nextSession;
+    const bodyText = await reinitRes.text();
+    const maybeParsed = parseMessage(bodyText) ?? (() => {
+      const buf = new SseEventBuffer();
+      const blocks = [
+        ...buf.processBytes(new TextEncoder().encode(bodyText)),
+        ...buf.flush(),
+      ];
+      for (const block of blocks) {
+        const data = sseBlockPayload(block);
+        const parsed = data === null ? null : parseMessage(data);
+        if (parsed !== null) return parsed;
+      }
+      return null;
+    })();
+    if (maybeParsed !== null && isObject(maybeParsed.result) && typeof maybeParsed.result.protocolVersion === 'string') {
+      protocolVersion = maybeParsed.result.protocolVersion;
+    }
+    const notifBody = serializeJsonRpcNotification({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    const notifRes = await doPost(notifBody, true);
+    if (!notifRes.ok) return false;
+    await notifRes.text().catch(() => '');
+    return true;
+  };
+
   return {
     label: options.label,
     async send(message: string): Promise<void> {
       if (closed) throw new Error('HTTP 连接已关闭');
       const parsedMessage: unknown = JSON.parse(message);
       const payload = isObject(parsedMessage) ? parsedMessage : null;
-      const requestHeaders: Record<string, string> = { ...headers };
-      if (sessionId !== null) requestHeaders['mcp-session-id'] = sessionId;
-      if (protocolVersion !== null) requestHeaders['mcp-protocol-version'] = protocolVersion;
-      const response = await (network.fetch ?? fetch)(endpointFetchPolicy(options.endpoint).url, {
-        method: 'POST', headers: requestHeaders, body: message,
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)]),
-      });
+      if (payload !== null && payload.method === 'initialize') {
+        hasInitialized = true;
+        lastInitializeParams = payload.params;
+      }
+      const hadSession = sessionId !== null;
+      let response = await doPost(message, true);
+      // MCP Streamable HTTP: 404 with a stale Mcp-Session-Id indicates session expiration;
+      // clear session state, renegotiate initialize + notifications/initialized, and retry once.
+      if (response.status === 404 && hadSession && payload?.method !== 'initialize') {
+        await response.text().catch(() => '');
+        const renegotiated = await renegotiateSession();
+        if (renegotiated) {
+          response = await doPost(message, true);
+        } else {
+          throw new Error('HTTP 404: MCP session expired and renegotiation failed');
+        }
+      }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${await response.text()}`);
       }
       const responseSession = response.headers.get('mcp-session-id');
       if (responseSession !== null) sessionId = responseSession;
-      const acceptMessage = (message: string): void => {
-        const parsed = parseMessage(message);
+      const acceptMessage = (msg: string): void => {
+        const parsed = parseMessage(msg);
         if (payload !== null && parsed !== null && payload.method === 'initialize' && parsed.id === payload.id && isObject(parsed.result)
           && typeof parsed.result.protocolVersion === 'string') {
           protocolVersion = parsed.result.protocolVersion;
         }
-        push(message);
+        push(msg);
       };
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType.includes('text/event-stream') && response.body !== null) {
@@ -514,9 +636,33 @@ function httpTransport(options: HttpTransportOptions, network: McpRemoteNetwork 
       return new Promise<string>((resolve, reject) => { waiters.push({ resolve, reject }); });
     },
     async close(): Promise<void> {
+      const activeSessionId = sessionId;
+      const activeProtocolVersion = protocolVersion;
       closed = true;
+      sessionId = null;
       controller.abort();
       for (const waiter of waiters.splice(0)) waiter.reject(new Error('HTTP 连接已关闭'));
+      // MCP Streamable HTTP: best-effort HTTP DELETE with Mcp-Session-Id to clean up server session.
+      if (activeSessionId !== null) {
+        const deleteHeaders: Record<string, string> = {
+          ...headers,
+          'mcp-session-id': activeSessionId,
+        };
+        delete deleteHeaders['content-type'];
+        if (activeProtocolVersion !== null) {
+          deleteHeaders['mcp-protocol-version'] = activeProtocolVersion;
+        }
+        try {
+          await (network.fetch ?? fetch)(endpointFetchPolicy(options.endpoint).url, {
+            method: 'DELETE',
+            headers: deleteHeaders,
+            signal: AbortSignal.timeout(5_000),
+          });
+        } catch (error) {
+          // Best-effort session termination; ignore transport/405 failures during close.
+          void error;
+        }
+      }
     },
     isConnected(): boolean { return !closed; },
   };

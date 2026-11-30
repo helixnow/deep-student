@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -116,15 +116,29 @@ const REUSE_CASES: readonly ReuseCase[] = [
   },
 ];
 
+function collectTsFiles(dirPath: string): string[] {
+  return readdirSync(dirPath, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap((entry) => {
+      if (entry.name.startsWith('__')) return [];
+      const fullPath = resolve(dirPath, entry.name);
+      if (entry.isDirectory()) return collectTsFiles(fullPath);
+      return /\.(?:ts|tsx)$/.test(entry.name) ? [fullPath] : [];
+    });
+}
+
 function readSource(relativePath: string): string {
-  return readFileSync(resolve(process.cwd(), relativePath), 'utf8');
+  const absolutePath = resolve(process.cwd(), relativePath);
+  if (statSync(absolutePath).isDirectory()) {
+    return collectTsFiles(absolutePath)
+      .map((file) => readFileSync(file, 'utf8'))
+      .join('\n');
+  }
+  return readFileSync(absolutePath, 'utf8');
 }
 
 function readCaseSource({ source, extraSourceDirs = [] }: ReuseCase): string {
-  const extraFiles = extraSourceDirs.flatMap((dir) =>
-    readdirSync(resolve(process.cwd(), dir)).sort().map((file) => `${dir}/${file}`),
-  );
-  return [source, ...extraFiles].map(readSource).join('\n');
+  return [source, ...extraSourceDirs].map(readSource).join('\n');
 }
 
 function readLocale(language: 'en-US' | 'zh-CN', namespace: string): Record<string, unknown> {

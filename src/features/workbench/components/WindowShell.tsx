@@ -441,6 +441,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
             win.displayMode === 'tiled-left' || win.displayMode === 'tiled-right'
               ? ratio
               : undefined,
+          minSize,
         })
       : null;
   const frame: Frame = tiledFrame ?? win?.frame ?? frameRef.current;
@@ -1006,6 +1007,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
               zoneMode === 'tiled-left' || zoneMode === 'tiled-right'
                 ? getTilingRatioForWindow(store.windows, store.tilingRatios, windowId)
                 : undefined,
+            minSize,
           });
           if (tiledTarget) {
             runRestoreSettle(final, tiledTarget);
@@ -1030,7 +1032,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
         recomputeLifecycles();
       });
     },
-    [windowId, tileMargin, onSnapZoneChange, settleShellFrame, runRestoreSettle],
+    [windowId, tileMargin, minSize, onSnapZoneChange, settleShellFrame, runRestoreSettle],
   );
 
   const callbacks: WindowPointerCallbacks = {

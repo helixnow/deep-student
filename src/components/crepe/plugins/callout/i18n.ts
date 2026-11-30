@@ -8,6 +8,8 @@ const TYPE_LABEL_KEYS: Record<CalloutType, string> = {
   warning: 'notes:callout.type.warning',
   danger: 'notes:callout.type.danger',
   info: 'notes:callout.type.info',
+  important: 'notes:callout.type.important',
+  caution: 'notes:callout.type.caution',
 };
 
 const TYPE_DEFAULT_LABELS: Record<CalloutType, string> = {
@@ -16,6 +18,8 @@ const TYPE_DEFAULT_LABELS: Record<CalloutType, string> = {
   warning: '警告',
   danger: '危险',
   info: '信息',
+  important: '重要',
+  caution: '注意',
 };
 
 function translate(key: string, defaultValue: string): string {

@@ -336,6 +336,46 @@ describe('llm_manager/model2_pipeline.rs', () => {
     expect((relay.messages as Body[])[0]!.reasoning_content).toBeUndefined();
   });
 
+  it('PR-15-1: heals missing reasoning_content for Kimi K2.6/K2.7 thinking+tools while leaving Mistral strictly untouched', () => {
+    const toolAssistant = (): Body => ({
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }],
+    });
+
+    for (const model of ['kimi-k2.6', 'kimi-k2.7', 'kimi-k2.7-code', 'moonshotai/kimi-k2.7']) {
+      const kimiConfig = makeConfig({
+        providerType: 'moonshot', modelAdapter: 'moonshot', model,
+        baseUrl: 'https://api.moonshot.cn/v1', apiProtocol: 'openai_chat_completions',
+        supportsReasoning: true, isReasoning: true,
+      });
+      const body: Body = { thinking: { type: 'enabled' }, tools: [{}], messages: [toolAssistant()] };
+      expect(ensureOfficialDeepseekV4ReasoningPassback(body, kimiConfig)).toBe(1);
+      expect((body.messages as Body[])[0]!.reasoning_content).toBe('');
+
+      // Disabled thinking must NOT heal.
+      const disabledBody: Body = { thinking: { type: 'disabled' }, tools: [{}], messages: [toolAssistant()] };
+      expect(ensureOfficialDeepseekV4ReasoningPassback(disabledBody, kimiConfig)).toBe(0);
+      expect((disabledBody.messages as Body[])[0]!.reasoning_content).toBeUndefined();
+
+      // Anthropic messages protocol must NOT inject OpenAI reasoning_content.
+      const anthropicBody: Body = { thinking: { type: 'enabled' }, tools: [{}], messages: [toolAssistant()] };
+      expect(ensureOfficialDeepseekV4ReasoningPassback(anthropicBody, { ...kimiConfig, apiProtocol: 'anthropic_messages' })).toBe(0);
+      expect((anthropicBody.messages as Body[])[0]!.reasoning_content).toBeUndefined();
+    }
+
+    // Mistral / Magistral must NEVER receive injected reasoning_content (avoids HTTP 422).
+    for (const mistralConfig of [
+      makeConfig({ providerType: 'mistral', modelAdapter: 'mistral', model: 'mistral-large-latest', baseUrl: 'https://api.mistral.ai/v1', isReasoning: true }),
+      makeConfig({ providerType: 'mistral', modelAdapter: 'mistral', model: 'magistral-medium-latest', baseUrl: 'https://api.mistral.ai/v1', isReasoning: true }),
+      makeConfig({ providerType: 'custom', modelAdapter: 'general', model: 'mistral-kimi-k2.7', baseUrl: 'https://api.mistral.ai/v1', isReasoning: true }),
+    ]) {
+      const body: Body = { thinking: { type: 'enabled' }, tools: [{}], messages: [toolAssistant()] };
+      expect(ensureOfficialDeepseekV4ReasoningPassback(body, mistralConfig)).toBe(0);
+      expect((body.messages as Body[])[0]!.reasoning_content).toBeUndefined();
+    }
+  });
+
   it('extract_usage_tokens_preserves_measured_zero_cache_values', () => {
     const measuredZero = {
       input_tokens: 10,

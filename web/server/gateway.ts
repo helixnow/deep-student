@@ -1227,11 +1227,10 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
           // Keep the canonical main capability identity, but give each connection its own
           // resource/pending-invoke domain and reply route (callback ids are tab-local).
           runtime.handleWebviewInvoke(virtualMainWindow as never, tab.id, msg, `${options.localOrigin}/`, 'main');
-        } else if (msg.type === 'drag-drop' && msg.phase === 'drop' && msg.paths) {
-          for (const p of msg.paths) {
-            fsRuntime.allowFile(p);
-            assetScope.allowFile(p);
-          }
+        } else if (msg.type === 'drag-drop') {
+          // WebUI files must be uploaded and allowlisted exclusively via POST /api/files/stage;
+          // client WebSocket drag-drop frames must never grant filesystem or asset scope access.
+          log(`[ws:${tab.id}] ignored client drag-drop frame`);
         }
       });
 

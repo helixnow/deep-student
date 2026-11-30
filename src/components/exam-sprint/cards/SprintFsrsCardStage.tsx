@@ -158,7 +158,21 @@ export function parseSprintOcclusionData(fields: Record<string, string>): Occlus
   return null;
 }
 
-function toAnkiCardModel(item: SprintCompoundFsrsCardItem): AnkiCard {
+const INTERNAL_TECHNICAL_TAGS = new Set([
+  'mindmap-card',
+  'mindmap_card',
+  'auto-generated',
+  'fsrs-internal',
+]);
+
+/** 过滤面向系统的内部技术标签，避免把 `mindmap-card` 等裸露给学生 */
+export function filterLearnerVisibleConceptTags(tags: readonly string[]): string[] {
+  return tags
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0 && !tag.startsWith('_') && !INTERNAL_TECHNICAL_TAGS.has(tag.toLowerCase()));
+}
+
+function toAnkiCardModel(item: SprintCompoundFsrsCardItem, visibleTags: string[]): AnkiCard {
   return {
     id: item.ankiCardId,
     front: item.front,
@@ -167,7 +181,7 @@ function toAnkiCardModel(item: SprintCompoundFsrsCardItem): AnkiCard {
     fields: item.fields,
     extra_fields: item.fields,
     template_id: item.templateId ?? undefined,
-    tags: item.triage.conceptTags,
+    tags: visibleTags,
     images: [],
   };
 }
@@ -214,7 +228,14 @@ export const SprintFsrsCardStage: React.FC<SprintFsrsCardStageProps> = ({
     [item.back, item.front, item.templateId, occlusionSpec, plainClozeTokens],
   );
 
-  const ankiCard = useMemo(() => toAnkiCardModel(item), [item]);
+  const visibleConceptTags = useMemo(
+    () => filterLearnerVisibleConceptTags(item.triage.conceptTags),
+    [item.triage.conceptTags],
+  );
+  const ankiCard = useMemo(
+    () => toAnkiCardModel(item, visibleConceptTags),
+    [item, visibleConceptTags],
+  );
   const rawClozeSource = item.fields.Text || item.front;
   const hasDistinctClozeProse =
     compound.proseBlocks.length > 0
@@ -227,8 +248,8 @@ export const SprintFsrsCardStage: React.FC<SprintFsrsCardStageProps> = ({
     || compound.childBullets.length > 0;
 
   const trailingMeta =
-    item.triage.conceptTags.length > 0
-      ? item.triage.conceptTags.slice(0, 2).join(' · ')
+    visibleConceptTags.length > 0
+      ? visibleConceptTags.slice(0, 2).join(' · ')
       : item.deckName;
 
   return (
@@ -255,9 +276,9 @@ export const SprintFsrsCardStage: React.FC<SprintFsrsCardStageProps> = ({
         ) : item.deckName ? (
           <div className="mb-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
             <span className="truncate">{item.deckName}</span>
-            {item.triage.conceptTags.length > 0 ? (
+            {visibleConceptTags.length > 0 ? (
               <span className="truncate font-mono text-2xs tabular-nums text-muted-foreground">
-                {item.triage.conceptTags.slice(0, 2).join(' · ')}
+                {visibleConceptTags.slice(0, 2).join(' · ')}
               </span>
             ) : null}
           </div>

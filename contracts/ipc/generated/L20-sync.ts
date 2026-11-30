@@ -220,6 +220,24 @@ export type ConflictPreviewEntry = {
   content?: string;
   resourceId?: string;
 };
+/** PairingSummary */
+export type PairingSummary = {
+  cloudProvider: string | null;
+  llmProviders: number;
+  includeSkills: boolean | null;
+  includePlugins: boolean | null;
+};
+/** CreatePairingCodeResponse */
+export type CreatePairingCodeResponse = {
+  pairingCode: string;
+  summary: PairingSummary;
+  expiresAt: number;
+};
+/** ApplyPairingCodeResponse */
+export type ApplyPairingCodeResponse = {
+  summary: PairingSummary;
+  expiresAt?: number | null;
+};
 /** deep_student_lib::data_governance::commands_sync::UnsyncedItem */
 export type UnsyncedItem = {
   kind: UnsyncedItemKind;
@@ -243,6 +261,15 @@ export type UnsyncedItemsReport = {
 };
 
 export interface Commands {
+  /** host/plugins/sync/src/plugin.ts */
+  data_governance_apply_pairing_code: {
+    args: {
+      pairingCode: string;
+      pin: string;
+    };
+    result: ApplyPairingCodeResponse;
+    error: string;
+  };
   /** src/data_governance/commands_sync.rs:2810 `data_governance_cancel_sync` */
   data_governance_cancel_sync: {
     args: Record<string, never>;
@@ -253,6 +280,18 @@ export interface Commands {
   data_governance_count_record_conflicts: {
     args: Record<string, never>;
     result: RecordConflictCounts;
+    error: string;
+  };
+  /** host/plugins/sync/src/plugin.ts */
+  data_governance_create_pairing_code: {
+    args: {
+      pin: string;
+      includeCloudConfig?: boolean | null;
+      includeLlmKeys?: boolean | null;
+      includeSyncPrefs?: boolean | null;
+      ttlMs?: number | null;
+    };
+    result: CreatePairingCodeResponse;
     error: string;
   };
   /** src/data_governance/commands_sync.rs:1280 `data_governance_detect_conflicts` */
@@ -484,10 +523,14 @@ export interface Events {
 }
 
 export type CommandName = keyof Commands;
+export type DataGovernanceApplyPairingCodeCommandArgs = Commands['data_governance_apply_pairing_code']['args'];
+export type DataGovernanceApplyPairingCodeCommandResult = Commands['data_governance_apply_pairing_code']['result'];
 export type DataGovernanceCancelSyncCommandArgs = Commands['data_governance_cancel_sync']['args'];
 export type DataGovernanceCancelSyncCommandResult = Commands['data_governance_cancel_sync']['result'];
 export type DataGovernanceCountRecordConflictsCommandArgs = Commands['data_governance_count_record_conflicts']['args'];
 export type DataGovernanceCountRecordConflictsCommandResult = Commands['data_governance_count_record_conflicts']['result'];
+export type DataGovernanceCreatePairingCodeCommandArgs = Commands['data_governance_create_pairing_code']['args'];
+export type DataGovernanceCreatePairingCodeCommandResult = Commands['data_governance_create_pairing_code']['result'];
 export type DataGovernanceDetectConflictsCommandArgs = Commands['data_governance_detect_conflicts']['args'];
 export type DataGovernanceDetectConflictsCommandResult = Commands['data_governance_detect_conflicts']['result'];
 export type DataGovernanceDetectPruneGapCommandArgs = Commands['data_governance_detect_prune_gap']['args'];

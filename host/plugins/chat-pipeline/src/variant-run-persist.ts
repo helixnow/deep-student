@@ -8,6 +8,7 @@ import type { PipelineContext } from './pipeline-context.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { errorMessage } from './tool-loop.ts';
+import { toWireTokenUsage } from './token-usage.ts';
 import type { VariantDependencies, VariantExecution } from './variant-run-ports.ts';
 
 type PersistDeps = Pick<VariantDependencies,
@@ -94,7 +95,7 @@ export function updateVariantAfterRetry(deps: PersistDeps, messageId: string, ct
     const meta = ctx.getMeta();
     if (meta === null) delete variant.meta; else variant.meta = meta;
     const usage = ctx.getUsage();
-    if (usage.totalTokens > 0) variant.usage = usage; else delete variant.usage;
+    if (usage.totalTokens > 0) variant.usage = toWireTokenUsage(usage); else delete variant.usage;
   }
   if (ctx.status() === 'success') {
     message.activeVariantId = ctx.variantId();

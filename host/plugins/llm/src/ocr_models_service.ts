@@ -81,8 +81,10 @@ export function createOcrModelsService(settings: SettingsStore, llm: LLMManager,
           config.model = model; config.name = name; apiChanged = true;
         }
         if (apiChanged) {
-          try { await llm.saveApiConfigurations(configs); }
-          catch { // boundary-allow empty-catch: mod.rs:7349 uses let _ = save_api_configurations without logging
+          try {
+            await llm.saveApiConfigurations(configs);
+          } catch (error) {
+            logWarn(`[OCR] 迁移同步保存 ApiConfig 失败: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       }
@@ -98,8 +100,10 @@ export function createOcrModelsService(settings: SettingsStore, llm: LLMManager,
       }
     }
     if (changed) {
-      try { settings.save('ocr.available_models', encodeOcrModels(models)); }
-      catch { // boundary-allow empty-catch: mod.rs:7382 uses let _ = save_setting without logging
+      try {
+        settings.save('ocr.available_models', encodeOcrModels(models));
+      } catch (error) {
+        logWarn(`[OCR] 保存迁移后的 ocr.available_models 失败: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     return models;

@@ -1,5 +1,5 @@
-/** compatible callout types supported by this plugin. */
-export const CALLOUT_TYPES = ['note', 'tip', 'warning', 'danger', 'info'] as const;
+/** compatible callout types supported by this plugin (GFM / Obsidian compatible). */
+export const CALLOUT_TYPES = ['note', 'tip', 'warning', 'danger', 'info', 'important', 'caution'] as const;
 
 export type CalloutType = (typeof CALLOUT_TYPES)[number];
 

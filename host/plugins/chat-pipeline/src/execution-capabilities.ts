@@ -389,8 +389,10 @@ export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort
   return (async () => {
     try {
       const count = await memory.extractAndStoreMemory(userContent, assistantContent);
-      if (count > 0) log.info(`[${logTag}] Auto-extracted ${count} memories (frequency=${frequency})`);
-      await memory.spawnPostWriteMaintenance();
+      if (count > 0) {
+        log.info(`[${logTag}] Auto-extracted ${count} memories (frequency=${frequency})`);
+        await memory.spawnPostWriteMaintenance();
+      }
     } catch (error) {
       log.warn(`[${logTag}] Auto-extraction failed (non-fatal): ${errorMessage(error)}`);
     }

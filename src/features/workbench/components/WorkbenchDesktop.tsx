@@ -48,11 +48,9 @@ import {
 import { resyncProjections } from '../core/projection';
 import { registerSystemProjections } from '../apps/system/projections';
 import { setMaterialTier, useMaterialTier, type MaterialTierSetting } from '../core/materialTier';
-import {
-  getActiveTilingPair,
-  hasDockObstructedWindow,
-  hasDockObstructedFloatingWindow,
-} from '../core/tiling';
+import { getActiveTilingPair } from '../core/tiling';
+import { FLOATING_DOCK_CLEARANCE } from '../core/metrics';
+import { useImmersiveWindowId } from '../core/immersiveMode';
 import { RESOURCE_APP_TYPE_IDS } from '../apps/content/typeMap';
 import { NOTES_APP_TYPE_ID } from '../apps/notes/register';
 import { normalizeSingletonAppWindows } from '../core/snapshotWindowPolicy';
@@ -307,6 +305,35 @@ export const WorkbenchDesktop: React.FC = () => {
     clearancePx: 0,
   });
 
+  // ---- 设置状态（启动回放 + workbench:settings-changed 热更新）----
+  const [wallpaper, setWallpaper] = useState<WallpaperConfig>(DEFAULT_WALLPAPER);
+  const [tileMargins, setTileMargins] = useState<PersistedTileMargins>(DEFAULT_TILE_MARGINS);
+  const [dockSize, setDockSize] = useState(DOCK_SIZE_DEFAULT);
+  const [dockAutohide, setDockAutohide] = useState(false);
+  const immersiveWindowId = useImmersiveWindowId();
+  /** 桌面端常驻 Dock（autohide=false 且非沉浸态）时底部预留高度，防止悬浮 Dock 永久遮挡最大化/平铺窗底部操作栏 */
+  const desktopDockClearancePx = useMemo(() => {
+    if (dockAutohide || Boolean(immersiveWindowId)) return 0;
+    return Math.ceil(FLOATING_DOCK_CLEARANCE * (dockSize / DOCK_SIZE_DEFAULT));
+  }, [dockAutohide, dockSize, immersiveWindowId]);
+  const desktopDockClearanceRef = useRef(desktopDockClearancePx);
+  desktopDockClearanceRef.current = desktopDockClearancePx;
+
+  const syncEffectiveDesktopSize = useCallback((rawW: number, rawH: number) => {
+    if (rawW <= 0 || rawH <= 0) return;
+    const clearance = rawW <= 767 ? mobileDockClearanceRef.current : desktopDockClearanceRef.current;
+    const nextH = clearance > 0 ? Math.max(200, rawH - clearance) : rawH;
+    const prev = useWindowStore.getState().desktopSize;
+    if (prev.w !== rawW || prev.h !== nextH) {
+      useWindowStore.getState().setDesktopSize({ w: rawW, h: nextH });
+    }
+  }, []);
+
+  useEffect(() => {
+    const raw = workAreaRectRef.current;
+    syncEffectiveDesktopSize(raw.w, raw.h);
+  }, [desktopDockClearancePx, syncEffectiveDesktopSize]);
+
   const handleMobileDockClearanceChange = useCallback((next: DockMobileClearanceState) => {
     const clearancePx = next.revealed && next.clearancePx > 0 ? Math.ceil(next.clearancePx) : 0;
     const revealed = clearancePx > 0;
@@ -317,20 +344,8 @@ export const WorkbenchDesktop: React.FC = () => {
         : { revealed, clearancePx },
     );
     const raw = workAreaRectRef.current;
-    if (raw.w > 0 && raw.h > 0) {
-      const nextH = clearancePx > 0 ? Math.max(200, raw.h - clearancePx) : raw.h;
-      const prev = useWindowStore.getState().desktopSize;
-      if (prev.w !== raw.w || prev.h !== nextH) {
-        useWindowStore.getState().setDesktopSize({ w: raw.w, h: nextH });
-      }
-    }
-  }, []);
-
-  // ---- 设置状态（启动回放 + workbench:settings-changed 热更新）----
-  const [wallpaper, setWallpaper] = useState<WallpaperConfig>(DEFAULT_WALLPAPER);
-  const [tileMargins, setTileMargins] = useState<PersistedTileMargins>(DEFAULT_TILE_MARGINS);
-  const [dockSize, setDockSize] = useState(DOCK_SIZE_DEFAULT);
-  const [dockAutohide, setDockAutohide] = useState(false);
+    syncEffectiveDesktopSize(raw.w, raw.h);
+  }, [syncEffectiveDesktopSize]);
   const [desktopWidgets, setDesktopWidgets] = useState(true);
   const [widgetAgenda, setWidgetAgenda] = useState(true);
   const [widgetBriefing, setWidgetBriefing] = useState(true);
@@ -462,7 +477,7 @@ export const WorkbenchDesktop: React.FC = () => {
           setTileMargins(parsePersistedTileMargins(value, DEFAULT_TILE_MARGINS));
           break;
         case SETTING_KEYS.dockAutohide:
-          setDockAutohide(value === true);
+          setDockAutohide(value === true || value === 'true');
           break;
         case SETTING_KEYS.dockSize:
           setDockSize(parseDockSize(value));
@@ -505,12 +520,7 @@ export const WorkbenchDesktop: React.FC = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         workAreaRectRef.current = { w: rect.width, h: rect.height };
-        const clearance = mobileDockClearanceRef.current;
-        const nextH = clearance > 0 ? Math.max(200, rect.height - clearance) : rect.height;
-        const prev = useWindowStore.getState().desktopSize;
-        if (prev.w !== rect.width || prev.h !== nextH) {
-          useWindowStore.getState().setDesktopSize({ w: rect.width, h: nextH });
-        }
+        syncEffectiveDesktopSize(rect.width, rect.height);
       }
       const nextOffset = { x: rect.left, y: rect.top };
       desktopOffsetRef.current = nextOffset;
@@ -543,7 +553,7 @@ export const WorkbenchDesktop: React.FC = () => {
       if (settleTimer) window.clearTimeout(settleTimer);
       setWorkbenchDesktopOffsetProvider(null);
     };
-  }, []);
+  }, [syncEffectiveDesktopSize]);
 
   // ---- 启动链路 + 持久化订阅 + 空间隔离协调 + 卸载清理 ----
   useEffect(() => {
@@ -779,17 +789,10 @@ export const WorkbenchDesktop: React.FC = () => {
     const pair = getActiveTilingPair(orderedWindows);
     return pair ? { leftId: pair.left.id, rightId: pair.right.id } : null;
   }, [orderedWindows]);
-
-  // 任一子应用铺到底缘（最大化 / 左右平铺 / 下半四分屏）时 Dock 强制默认收起，
-  // 否则悬浮 Dock 会遮住窗口底部内容却不让位；
-  // 弹出/收起走 Dock 自身的 autohide 热区机制，与用户设置项取或
-  // 浮动窗压到 Dock 带：布尔选择器，只在跨越阈值时重渲染（拖拽不逐帧刷桌面）
   const isNarrowDesktop = useWindowStore((s) => s.desktopSize.w > 0 && s.desktopSize.w <= 767);
-  const floatingDockObstructed = useWindowStore((s) => hasDockObstructedFloatingWindow(s.windows, s.desktopSize));
-  const dockForceAutohide = useMemo(
-    () => !isNarrowDesktop && (floatingDockObstructed || hasDockObstructedWindow(orderedWindows)),
-    [isNarrowDesktop, floatingDockObstructed, orderedWindows],
-  );
+  const windowLayerBottomStyle = isNarrowDesktop
+    ? 'var(--wb-mobile-dock-clearance, 0px)'
+    : `${desktopDockClearancePx}px`;
 
   return (
     <div
@@ -824,6 +827,7 @@ export const WorkbenchDesktop: React.FC = () => {
         style={{
           top: 'var(--wb-workarea-top)',
           ['--wb-mobile-dock-clearance' as string]: `${mobileDockClearance.clearancePx}px`,
+          ['--wb-desktop-dock-clearance' as string]: `${isNarrowDesktop ? 0 : desktopDockClearancePx}px`,
         }}
         tabIndex={0}
         aria-label={t('a11y.desktop')}
@@ -948,7 +952,7 @@ export const WorkbenchDesktop: React.FC = () => {
             isolation: 'isolate',
             zIndex: 'var(--wb-z-window-layer)',
             pointerEvents: 'none',
-            bottom: 'var(--wb-mobile-dock-clearance, 0px)',
+            bottom: windowLayerBottomStyle,
           }}
         >
           {orderedWindows.map((win) => (
@@ -973,7 +977,7 @@ export const WorkbenchDesktop: React.FC = () => {
         <ShortcutCheatsheet />
 
         <Dock
-          autohide={dockAutohide || dockForceAutohide}
+          autohide={dockAutohide}
           size={dockSize}
           onMobileClearanceChange={handleMobileDockClearanceChange}
         />

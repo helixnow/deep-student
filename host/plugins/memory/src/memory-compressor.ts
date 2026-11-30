@@ -7,6 +7,7 @@
  * original results, matching the Rust warning-only degradation.
  */
 import type { CompressedRetrievalMemory, MemoryDecisionCompletion, MemorySearchResult } from '../api.ts';
+import { callMemoryDecisionRawPromptWithOpts } from './llm-decision.ts';
 
 /** Rust `MAX_UNCOMPRESSED_CHARS`. */
 export const MEMORY_COMPRESSION_MAX_CHARS = 300;
@@ -73,7 +74,12 @@ export async function compressMemoryResults(
   const prompt = buildMemoryCompressionPrompt(query, results);
   let compressedText: string;
   try {
-    const output = await completion().callMemoryDecisionRawPrompt(prompt);
+    const output = await callMemoryDecisionRawPromptWithOpts(
+      completion(),
+      prompt,
+      undefined,
+      { forceJson: false, disableThinking: true },
+    );
     compressedText = output.assistant_message.trim();
   } catch (error) {
     warn(`[MemoryCompressor] LLM compression failed, using originals: ${error instanceof Error ? error.message : String(error)}`);

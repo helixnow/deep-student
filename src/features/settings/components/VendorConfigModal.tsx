@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, forwardRef, useImperativeHandle } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Key, LinkSimple, NotePencil, Trash, Prohibit } from '@phosphor-icons/react';
+import { Key, LinkSimple, MagnifyingGlass, NotePencil, Prohibit, Spinner, Trash } from '@phosphor-icons/react';
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogDescription, DsDialogBody, DsDialogFooter } from '@/components/ui/DsDialog';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -10,13 +10,35 @@ import { Label } from '@/components/ui/shad/Label';
 import { Switch } from '@/components/ui/shad/Switch';
 import { SecurePasswordInput } from '@/components/SecurePasswordInput';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import {
+  probeGatewayProtocols,
+  type GatewayProbeProtocol,
+  type GatewayProtocolProbeResult,
+} from '@/components/onboarding/byok/endpointProber';
 import type { ApiProtocol, VendorConfig } from '@/types';
 import {
   defaultApiProtocolForProvider,
   getAllowedApiProtocolsForProviderType,
   inferProviderTypeFromBaseUrl,
   normalizeApiProtocolForProviderType,
+  normalizeBaseUrl,
 } from './modelConverters';
+import {
+  fromPromptCacheRoutingMode,
+  GatewayProtocolProbeStatusRow,
+  localizeProtocolProbeError,
+  resolveNextSupportsOpenAIResponsesFromProbe,
+  resolveVendorSupportsOpenAIResponses,
+  safeParseOrigin,
+  toPromptCacheRoutingMode,
+} from './vendorProtocolFormUtils';
+import {
+  isOfficialHostForProvider,
+  isOfficialMultiProtocolHost,
+  PROVIDER_DEFAULT_BASE_URL,
+  resolveOfficialNativeProtocol,
+} from '@/utils/providerProtocolRegistry';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
 
 interface VendorConfigModalProps {
@@ -40,6 +62,7 @@ const defaultVendor: VendorConfig = {
   authMode: 'api_key',
   apiProtocol: 'openai_chat_completions',
   supportsOpenAIResponses: false,
+  enablePromptCacheKey: null,
   baseUrl: '',
   apiKey: '',
   headers: {},
@@ -49,6 +72,10 @@ const defaultVendor: VendorConfig = {
   isBuiltin: false,
   isReadOnly: false,
 };
+
+const KNOWN_DEFAULT_BASE_URLS = new Set(
+  Object.values(PROVIDER_DEFAULT_BASE_URL).map((url) => normalizeBaseUrl(url).toLowerCase()),
+);
 
 const providerTypeOptions = [
   { value: 'custom', labelKey: 'settings:vendor_modal.providers.custom', defaultLabel: 'Custom' },
@@ -72,8 +99,6 @@ const providerTypeOptions = [
   { value: 'ollama', labelKey: 'settings:vendor_modal.providers.ollama', defaultLabel: 'Ollama' },
 ];
 
-const protocolImpliesResponsesSupport = (protocol?: ApiProtocol | null) => protocol === 'openai_responses';
-
 const parseDefaultTimeoutMs = (raw: string): number | undefined => {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
@@ -90,11 +115,20 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
   const [defaultTimeoutMsDraft, setDefaultTimeoutMsDraft] = useState(
     vendor?.defaultTimeoutMs != null ? String(vendor.defaultTimeoutMs) : '',
   );
-  const [protocolManuallySelected, setProtocolManuallySelected] = useState(false);
+  const [, setProtocolManuallySelected] = useState(false);
+  const protocolManuallySelectedRef = useRef(false);
+  const updateProtocolManuallySelected = (next: boolean) => {
+    protocolManuallySelectedRef.current = next;
+    setProtocolManuallySelected(next);
+  };
+  const lastValidOriginRef = useRef<string | null>(safeParseOrigin(vendor?.baseUrl));
   const [error, setError] = useState<string | null>(null);
   const [forceClearApiKey, setForceClearApiKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const [probingProtocols, setProbingProtocols] = useState(false);
+  const [protocolProbeResult, setProtocolProbeResult] = useState<GatewayProtocolProbeResult | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
   const isEditing = Boolean(vendor && vendor.id);
   const usesNoApiKey = formData.authMode === 'none' || formData.noApiKey === true;
 
@@ -106,24 +140,71 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
     baseUrl: formData.baseUrl,
     supportsOpenAIResponses: formData.supportsOpenAIResponses,
   });
-  const protocolOptions = getAllowedApiProtocolsForProviderType(effectiveProviderType).map(protocol => ({
+  const officialNativeProtocol = resolveOfficialNativeProtocol(formData.baseUrl);
+  const allowedProtocols = officialNativeProtocol
+    ? [officialNativeProtocol]
+    : getAllowedApiProtocolsForProviderType(effectiveProviderType);
+  const protocolOptions = allowedProtocols.map(protocol => ({
     value: protocol,
     label: t(`settings:vendor_modal.protocols.${protocol}`, { defaultValue: protocol }),
   }));
+  const trimmedBaseUrl = formData.baseUrl.trim();
+  const showProtocolProbe =
+    !officialNativeProtocol &&
+    protocolOptions.length > 1 &&
+    (effectiveProviderType === 'custom' ||
+      effectiveProviderType === 'general' ||
+      (trimmedBaseUrl !== '' && !isOfficialHostForProvider(effectiveProviderType, trimmedBaseUrl)));
+  const showOfficialAutoPathHint = isOfficialMultiProtocolHost(effectiveProviderType, formData.baseUrl);
+  const showPromptCacheKeyControl =
+    selectedProtocol === 'openai_chat_completions' || selectedProtocol === 'openai_responses';
+  const baseUrlPlaceholder =
+    PROVIDER_DEFAULT_BASE_URL[formData.providerType] ??
+    PROVIDER_DEFAULT_BASE_URL[effectiveProviderType] ??
+    'https://api.openai.com/v1';
+
+  const cancelProtocolProbe = () => {
+    if (probeAbortRef.current) {
+      probeAbortRef.current.abort();
+      probeAbortRef.current = null;
+    }
+    setProbingProtocols(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (probeAbortRef.current) {
+        probeAbortRef.current.abort();
+        probeAbortRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    cancelProtocolProbe();
+    setProtocolProbeResult(null);
+  }, [formData.baseUrl, formData.providerType]);
 
   useEffect(() => {
     if (vendor) {
       // 如果是掩码的API密钥，清空它以便用户重新输入真实密钥
       const isMaskedKey = vendor.apiKey === '***' || /^\*+$/.test(vendor.apiKey);
+      const initialProtocol = normalizeApiProtocolForProviderType(vendor.apiProtocol, vendor.providerType, {
+        baseUrl: vendor.baseUrl,
+        supportsOpenAIResponses: vendor.supportsOpenAIResponses,
+      });
       setFormData({
         ...vendor,
         authMode: vendor.authMode ?? (vendor.noApiKey ? 'none' : 'api_key'),
         noApiKey: vendor.authMode === 'none' || vendor.noApiKey === true,
-        apiProtocol: normalizeApiProtocolForProviderType(vendor.apiProtocol, vendor.providerType, {
+        apiProtocol: initialProtocol,
+        supportsOpenAIResponses: resolveVendorSupportsOpenAIResponses({
+          providerType: vendor.providerType,
           baseUrl: vendor.baseUrl,
+          apiProtocol: initialProtocol,
+          existingSupport: vendor.supportsOpenAIResponses,
         }),
-        supportsOpenAIResponses:
-          vendor.supportsOpenAIResponses ?? protocolImpliesResponsesSupport(vendor.apiProtocol),
+        enablePromptCacheKey: vendor.enablePromptCacheKey ?? null,
         apiKey: isMaskedKey ? '' : vendor.apiKey,
       });
       setHeadersInput(
@@ -144,16 +225,123 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
       setApiKeysInput('');
       setDefaultTimeoutMsDraft('');
     }
+    lastValidOriginRef.current = safeParseOrigin(vendor?.baseUrl);
     setError(null);
     setForceClearApiKey(false);
     savingRef.current = false;
     setSaving(false);
+    cancelProtocolProbe();
+    setProtocolProbeResult(null);
     // 已持久化的协议属于用户选择；编辑 custom 网关 URL 时不得按推断默认值覆盖。
-    setProtocolManuallySelected(Boolean(vendor?.apiProtocol));
+    updateProtocolManuallySelected(Boolean(vendor?.apiProtocol));
   }, [vendor, open]);
+
+  const handleProbeProtocols = async () => {
+    const targetUrl = formData.baseUrl.trim();
+    if (!targetUrl) return;
+    cancelProtocolProbe();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    setProbingProtocols(true);
+    try {
+      const isTauriRuntime =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+      let probeApiKey = formData.apiKey.trim();
+      const targetOrigin = safeParseOrigin(targetUrl);
+      const savedOrigin = safeParseOrigin(vendor?.baseUrl);
+      const isSameOriginAsSavedVendor =
+        Boolean(vendor?.id) &&
+        targetOrigin !== null &&
+        targetOrigin === savedOrigin;
+      if (
+        !probeApiKey &&
+        !usesNoApiKey &&
+        !forceClearApiKey &&
+        isSameOriginAsSavedVendor &&
+        vendor &&
+        !isTauriRuntime
+      ) {
+        probeApiKey =
+          [vendor.apiKey, ...(vendor.apiKeys ?? [])]
+            .map(key => key?.trim() ?? '')
+            .find(key => key && key !== '***' && !key.split('').every(ch => ch === '*')) ?? '';
+      }
+      const probeVendorId =
+        !probeApiKey && !usesNoApiKey && !forceClearApiKey && isSameOriginAsSavedVendor && vendor?.id
+          ? vendor.id
+          : undefined;
+      const result = await probeGatewayProtocols(targetUrl, probeApiKey, {
+        signal: controller.signal,
+        ...(probeVendorId ? { vendorId: probeVendorId } : {}),
+      });
+      if (controller.signal.aborted || probeAbortRef.current !== controller) return;
+      setProtocolProbeResult(result);
+      setFormData(prev => {
+        const prevEffectiveProviderType =
+          ((!prev.providerType || prev.providerType === 'custom') && prev.baseUrl.trim()
+            ? inferProviderTypeFromBaseUrl(prev.baseUrl)
+            : prev.providerType) ?? prev.providerType;
+        const nextSupportsOpenAIResponses = resolveNextSupportsOpenAIResponsesFromProbe(
+          result,
+          prev.supportsOpenAIResponses,
+        );
+        const shouldApplyRecommended =
+          !protocolManuallySelectedRef.current && result.supportedProtocols.length > 0;
+        const nextProtocol = shouldApplyRecommended
+          ? normalizeApiProtocolForProviderType(result.recommendedProtocol, prevEffectiveProviderType, {
+              baseUrl: prev.baseUrl,
+              supportsOpenAIResponses: nextSupportsOpenAIResponses,
+            })
+          : prev.apiProtocol;
+        return {
+          ...prev,
+          apiProtocol: nextProtocol,
+          supportsOpenAIResponses: nextSupportsOpenAIResponses,
+        };
+      });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      showGlobalNotification('error', localizeProtocolProbeError(err, t));
+    } finally {
+      if (probeAbortRef.current === controller) {
+        probeAbortRef.current = null;
+        setProbingProtocols(false);
+      }
+    }
+  };
+
+  const handleSelectProbedProtocol = (protocol: GatewayProbeProtocol) => {
+    updateProtocolManuallySelected(true);
+    setFormData(prev => {
+      const prevEffectiveProviderType =
+        ((!prev.providerType || prev.providerType === 'custom') && prev.baseUrl.trim()
+          ? inferProviderTypeFromBaseUrl(prev.baseUrl)
+          : prev.providerType) ?? prev.providerType;
+      const nextSupports =
+        protocol === 'openai_responses'
+          ? true
+          : (protocolProbeResult
+              ? resolveNextSupportsOpenAIResponsesFromProbe(
+                  protocolProbeResult,
+                  prev.supportsOpenAIResponses,
+                )
+              : prev.supportsOpenAIResponses);
+      const nextProtocol = normalizeApiProtocolForProviderType(protocol, prevEffectiveProviderType, {
+        baseUrl: prev.baseUrl,
+        supportsOpenAIResponses: nextSupports,
+      });
+      return {
+        ...prev,
+        apiProtocol: nextProtocol,
+        supportsOpenAIResponses: nextSupports,
+      };
+    });
+  };
 
   const handleSave = async () => {
     if (savingRef.current) return;
+    cancelProtocolProbe();
     if (!formData.name.trim()) {
       setError(t('settings:vendor_modal.validation_name'));
       return;
@@ -193,7 +381,12 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
       baseUrl: formData.baseUrl,
       supportsOpenAIResponses: formData.supportsOpenAIResponses,
     });
-    const supportsOpenAIResponses = protocolImpliesResponsesSupport(normalizedProtocol);
+    const supportsOpenAIResponses = resolveVendorSupportsOpenAIResponses({
+      providerType,
+      baseUrl: formData.baseUrl,
+      apiProtocol: normalizedProtocol,
+      existingSupport: formData.supportsOpenAIResponses,
+    });
     const apiKeys = apiKeysInput
       .split(/[\n,]/)
       .map(key => key.trim());
@@ -209,6 +402,7 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
       noApiKey: usesNoApiKey,
       apiProtocol: normalizedProtocol,
       supportsOpenAIResponses,
+      enablePromptCacheKey: formData.enablePromptCacheKey ?? null,
       apiKey: usesNoApiKey ? '' : finalApiKey,
       apiKeys: usesNoApiKey ? [] : apiKeys,
       headers: parsedHeaders,
@@ -237,6 +431,7 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
   const nameInputId = 'vendor-config-name';
   const providerTypeSelectId = 'vendor-config-provider-type';
   const protocolSelectId = 'vendor-config-protocol';
+  const promptCacheKeySelectId = 'vendor-config-prompt-cache-key';
   const baseUrlInputId = 'vendor-config-base-url';
 
   useEffect(() => {
@@ -249,7 +444,12 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
         baseUrl: prev.baseUrl,
         supportsOpenAIResponses: prev.supportsOpenAIResponses,
       });
-      const nextSupportsOpenAIResponses = protocolImpliesResponsesSupport(nextProtocol);
+      const nextSupportsOpenAIResponses = resolveVendorSupportsOpenAIResponses({
+        providerType: nextProviderType,
+        baseUrl: prev.baseUrl,
+        apiProtocol: nextProtocol,
+        existingSupport: prev.supportsOpenAIResponses,
+      });
       if (nextProtocol === prev.apiProtocol && nextSupportsOpenAIResponses === !!prev.supportsOpenAIResponses) {
         return prev;
       }
@@ -284,17 +484,34 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
         <Select
           value={formData.providerType || 'custom'}
           onValueChange={(val) => {
-            const nextProtocol = defaultApiProtocolForProvider(val, { baseUrl: formData.baseUrl });
-            setProtocolManuallySelected(false);
-            setFormData(prev => ({
-              ...prev,
-              providerType: val,
-              apiProtocol: nextProtocol,
-              supportsOpenAIResponses: protocolImpliesResponsesSupport(nextProtocol),
-            }));
+            updateProtocolManuallySelected(false);
+            setFormData(prev => {
+              const nextDefaultUrl = PROVIDER_DEFAULT_BASE_URL[val];
+              const trimmedCurrent = prev.baseUrl.trim();
+              const shouldAutoFillUrl =
+                Boolean(nextDefaultUrl) &&
+                (!trimmedCurrent || KNOWN_DEFAULT_BASE_URLS.has(normalizeBaseUrl(trimmedCurrent).toLowerCase()));
+              const nextBaseUrl = shouldAutoFillUrl ? nextDefaultUrl! : prev.baseUrl;
+              const nextOrigin = safeParseOrigin(nextBaseUrl);
+              if (nextOrigin) {
+                lastValidOriginRef.current = nextOrigin;
+              }
+              const nextProtocol = defaultApiProtocolForProvider(val, { baseUrl: nextBaseUrl });
+              return {
+                ...prev,
+                providerType: val,
+                baseUrl: nextBaseUrl,
+                apiProtocol: nextProtocol,
+                supportsOpenAIResponses: resolveVendorSupportsOpenAIResponses({
+                  providerType: val,
+                  baseUrl: nextBaseUrl,
+                  apiProtocol: nextProtocol,
+                }),
+              };
+            });
           }}
         >
-          <SelectTrigger className="mt-2">
+          <SelectTrigger id={providerTypeSelectId} className="mt-2">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -311,19 +528,26 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
         <Select
           value={selectedProtocol ?? defaultApiProtocolForProvider(effectiveProviderType, { baseUrl: formData.baseUrl, supportsOpenAIResponses: formData.supportsOpenAIResponses })}
           onValueChange={(val) => {
-            setProtocolManuallySelected(true);
-            const nextProtocol = normalizeApiProtocolForProviderType(val as ApiProtocol, effectiveProviderType, {
+            updateProtocolManuallySelected(true);
+            const selected = val as ApiProtocol;
+            const nextProtocol = normalizeApiProtocolForProviderType(selected, effectiveProviderType, {
               baseUrl: formData.baseUrl,
-              supportsOpenAIResponses: protocolImpliesResponsesSupport(val as ApiProtocol),
+              supportsOpenAIResponses: selected === 'openai_responses',
             });
             setFormData(prev => ({
               ...prev,
               apiProtocol: nextProtocol,
-              supportsOpenAIResponses: protocolImpliesResponsesSupport(nextProtocol),
+              supportsOpenAIResponses: resolveVendorSupportsOpenAIResponses({
+                providerType: effectiveProviderType,
+                baseUrl: prev.baseUrl,
+                apiProtocol: nextProtocol,
+                existingSupport: prev.supportsOpenAIResponses,
+                protocolExplicitlySwitched: true,
+              }),
             }));
           }}
         >
-          <SelectTrigger className="mt-2">
+          <SelectTrigger id={protocolSelectId} className="mt-2">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -339,36 +563,141 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
             {t('settings:vendor_modal.protocol_hint')}
           </p>
         )}
+        {showOfficialAutoPathHint && (
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {t('settings:vendor_modal.official_auto_path_hint', {
+              defaultValue:
+                'Official endpoints automatically adapt their path (/v1, /anthropic, /api/v1, etc.) when switching protocols.',
+            })}
+          </p>
+        )}
+        {protocolProbeResult && (
+          <GatewayProtocolProbeStatusRow
+            result={protocolProbeResult}
+            selectedProtocol={selectedProtocol}
+            allowedProtocols={allowedProtocols}
+            onSelectProtocol={handleSelectProbedProtocol}
+            className="mt-2"
+          />
+        )}
       </div>
+      {showPromptCacheKeyControl && (
+        <div>
+          <Label htmlFor={promptCacheKeySelectId}>
+            {t('settings:vendor_modal.prompt_cache_key_label', { defaultValue: 'Session Cache Routing' })}
+          </Label>
+          <Select
+            value={toPromptCacheRoutingMode(formData.enablePromptCacheKey)}
+            onValueChange={(val) =>
+              setFormData(prev => ({
+                ...prev,
+                enablePromptCacheKey: fromPromptCacheRoutingMode(val),
+              }))
+            }
+          >
+            <SelectTrigger
+              id={promptCacheKeySelectId}
+              aria-label={t('settings:vendor_modal.prompt_cache_key_label', { defaultValue: 'Session Cache Routing' })}
+              className="mt-2"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">
+                {t('settings:vendor_modal.prompt_cache_key_options.auto', { defaultValue: 'Auto (Recommended)' })}
+              </SelectItem>
+              <SelectItem value="on">
+                {t('settings:vendor_modal.prompt_cache_key_options.on', { defaultValue: 'Always On' })}
+              </SelectItem>
+              <SelectItem value="off">
+                {t('settings:vendor_modal.prompt_cache_key_options.off', { defaultValue: 'Off' })}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {t('settings:vendor_modal.prompt_cache_key_hint', {
+              defaultValue:
+                'Sends a stable session routing hint to improve multi-turn cache hits. Set to Always On for compatible relays, or Off if a relay rejects it with HTTP 400.',
+            })}
+          </p>
+        </div>
+      )}
       <div>
         <Label htmlFor={baseUrlInputId} className="inline-flex items-center gap-1.5">
           <LinkSimple className="h-3.5 w-3.5" aria-hidden="true" />
           <span>{t('settings:vendor_modal.base_url_label')}</span>
         </Label>
-        <Input
-          {...TECHNICAL_INPUT_PROPS}
-          id={baseUrlInputId}
-          value={formData.baseUrl}
-          onChange={e => {
-            const baseUrl = e.target.value;
-            setFormData(prev => {
-              if (protocolManuallySelected) {
-                return { ...prev, baseUrl };
+        <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input
+            {...TECHNICAL_INPUT_PROPS}
+            id={baseUrlInputId}
+            value={formData.baseUrl}
+            onChange={e => {
+              const baseUrl = e.target.value;
+              const nextOrigin = safeParseOrigin(baseUrl);
+              const originChanged =
+                nextOrigin !== null &&
+                lastValidOriginRef.current !== null &&
+                nextOrigin !== lastValidOriginRef.current;
+              if (nextOrigin !== null) {
+                lastValidOriginRef.current = nextOrigin;
               }
-              const provider = prev.providerType && prev.providerType !== 'custom'
-                ? prev.providerType : inferProviderTypeFromBaseUrl(baseUrl) ?? prev.providerType;
-              const nextProtocol = defaultApiProtocolForProvider(provider, { baseUrl });
-              return {
-                ...prev,
-                baseUrl,
-                apiProtocol: nextProtocol,
-                supportsOpenAIResponses: protocolImpliesResponsesSupport(nextProtocol),
-              };
-            });
-          }}
-          placeholder="https://api.openai.com/v1"
-          className="mt-2 font-mono"
-        />
+              setFormData(prev => {
+                const prevProviderLower = (prev.providerType ?? '').trim().toLowerCase();
+                const isCustomOrGeneral =
+                  !prevProviderLower || prevProviderLower === 'custom' || prevProviderLower === 'general';
+                const resetResponsesSupport = originChanged && isCustomOrGeneral;
+
+                if (protocolManuallySelectedRef.current) {
+                  return {
+                    ...prev,
+                    baseUrl,
+                    ...(resetResponsesSupport && prev.apiProtocol !== 'openai_responses'
+                      ? { supportsOpenAIResponses: false }
+                      : {}),
+                  };
+                }
+                const provider = prev.providerType && prev.providerType !== 'custom'
+                  ? prev.providerType : inferProviderTypeFromBaseUrl(baseUrl) ?? prev.providerType;
+                const nextProtocol = defaultApiProtocolForProvider(provider, { baseUrl });
+                return {
+                  ...prev,
+                  baseUrl,
+                  apiProtocol: nextProtocol,
+                  supportsOpenAIResponses: resolveVendorSupportsOpenAIResponses({
+                    providerType: provider,
+                    baseUrl,
+                    apiProtocol: nextProtocol,
+                    existingSupport: resetResponsesSupport ? false : prev.supportsOpenAIResponses,
+                  }),
+                };
+              });
+            }}
+            placeholder={baseUrlPlaceholder}
+            className="min-w-0 flex-1 font-mono"
+          />
+          {showProtocolProbe && (
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={!trimmedBaseUrl || probingProtocols}
+              onClick={() => void handleProbeProtocols()}
+              className="shrink-0 self-start sm:self-auto"
+            >
+              {probingProtocols ? (
+                <Spinner className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : (
+                <MagnifyingGlass className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {probingProtocols
+                  ? t('settings:vendor_modal.detect_protocols_busy', { defaultValue: 'Detecting...' })
+                  : t('settings:vendor_modal.detect_protocols_button', { defaultValue: 'Detect protocols' })}
+              </span>
+            </DsButton>
+          )}
+        </div>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
@@ -550,7 +879,8 @@ export const VendorConfigModal = forwardRef<VendorConfigModalRef, VendorConfigMo
       }}
       showClose={!saving}
       closeOnOverlay={!saving}
-      maxWidth="max-w-lg"
+      maxWidth="max-w-[min(94vw,560px)]"
+      className="w-[min(94vw,560px)] max-h-[min(88dvh,780px)]"
     >
         <DsDialogHeader>
           <DsDialogTitle>

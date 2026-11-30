@@ -90,6 +90,17 @@ export const TodoQuickAdd: React.FC<{
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const flashTimerRef = useRef<number | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const blurCollapseTimerRef = useRef<number | null>(null);
+  const draftRef = useRef({ title, priority, dueDate });
+  draftRef.current = { title, priority, dueDate };
+
+  const cancelPendingBlurCollapse = useCallback(() => {
+    if (blurCollapseTimerRef.current !== null) {
+      window.clearTimeout(blurCollapseTimerRef.current);
+      blurCollapseTimerRef.current = null;
+    }
+  }, []);
 
   // 自然语言解析（如「明天交作业 !高」），结果以 chip 预览，提交时应用
   const parsed = useMemo(() => parseQuickAddInput(title), [title]);
@@ -104,15 +115,17 @@ export const TodoQuickAdd: React.FC<{
 
   useEffect(() => {
     if (!quickAddPreset) return;
+    cancelPendingBlurCollapse();
     setDueDate(quickAddPreset.dueDate ?? '');
     setIsExpanded(true);
     document.querySelector<HTMLInputElement>('[data-todo-quick-add]')?.focus();
     clearQuickAddPreset(quickAddPreset.requestId);
-  }, [clearQuickAddPreset, quickAddPreset]);
+  }, [cancelPendingBlurCollapse, clearQuickAddPreset, quickAddPreset]);
 
   useEffect(() => {
     return () => {
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      if (blurCollapseTimerRef.current !== null) window.clearTimeout(blurCollapseTimerRef.current);
     };
   }, []);
 
@@ -200,12 +213,13 @@ export const TodoQuickAdd: React.FC<{
         void handleSubmit();
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        cancelPendingBlurCollapse();
         setIsExpanded(false);
         setStreakAddedCount(0);
         e.currentTarget.blur();
       }
     },
-    [handleSubmit],
+    [cancelPendingBlurCollapse, handleSubmit],
   );
 
   if (!targetListId) return null;
@@ -220,12 +234,27 @@ export const TodoQuickAdd: React.FC<{
 
   return (
     <div
+      ref={containerRef}
+      onFocus={cancelPendingBlurCollapse}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setStreakAddedCount(0);
-          if (!title.trim() && priority === 'none' && !dueDate) {
-            setIsExpanded(false);
-          }
+          cancelPendingBlurCollapse();
+          // Defer collapsing so clicking controls directly below (e.g. TodayStudySummaryCard's
+          // sprint button) completes mouseup/click before this bar shrinks and shifts layout upward.
+          blurCollapseTimerRef.current = window.setTimeout(() => {
+            blurCollapseTimerRef.current = null;
+            if (containerRef.current?.contains(document.activeElement)) {
+              return;
+            }
+            setStreakAddedCount(0);
+            if (
+              !draftRef.current.title.trim() &&
+              draftRef.current.priority === 'none' &&
+              !draftRef.current.dueDate
+            ) {
+              setIsExpanded(false);
+            }
+          }, 150);
         }
       }}
     >

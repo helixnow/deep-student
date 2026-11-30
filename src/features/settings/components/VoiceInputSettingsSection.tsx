@@ -25,7 +25,8 @@ import {
 } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import { formatShortcut, buildShortcutString } from '@/command-palette';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { APP_EVENTS, addTypedEventListener, dispatchAppEvent } from '@/events';
@@ -337,6 +338,9 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
   const [support, setSupport] = useState<VoiceRecordingSupport | null>(null);
   const [historyEntries, setHistoryEntries] = useState<VoiceInputHistoryEntry[]>([]);
   const [vocabularyDraft, setVocabularyDraft] = useState('');
+  const [hotkeyEditing, setHotkeyEditing] = useState(false);
+  const [hotkeyDraft, setHotkeyDraft] = useState(DEFAULT_VOICE_INPUT_CONFIG.hotkey);
+  const [hotkeyDirty, setHotkeyDirty] = useState(false);
   const [maxDurationDraft, setMaxDurationDraft] = useState(
     () => String(DEFAULT_VOICE_INPUT_CONFIG.maxDurationMs),
   );
@@ -368,6 +372,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         if (disposed) return;
         savedConfigRef.current = loadedConfig;
         setConfig(loadedConfig);
+        setHotkeyDraft(loadedConfig.hotkey);
         setMaxDurationDraft(String(loadedConfig.maxDurationMs));
         setVocabularyDraft(serializeVocabularyDraft(loadedConfig.dictationVocabulary));
         setSupport(loadedSupport);
@@ -404,11 +409,13 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         const savedConfig = await saveVoiceInputConfig(nextConfig);
         savedConfigRef.current = savedConfig;
         setConfig(savedConfig);
+        setHotkeyDraft(savedConfig.hotkey);
         setMaxDurationDraft(String(savedConfig.maxDurationMs));
         setVocabularyDraft(serializeVocabularyDraft(savedConfig.dictationVocabulary));
       } catch {
         const fallbackConfig = savedConfigRef.current;
         setConfig(fallbackConfig);
+        setHotkeyDraft(fallbackConfig.hotkey);
         setMaxDurationDraft(String(fallbackConfig.maxDurationMs));
         setVocabularyDraft(serializeVocabularyDraft(fallbackConfig.dictationVocabulary));
         showGlobalNotification(
@@ -630,16 +637,56 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         <SettingRow title={t('settings:voice_input.hotkey', { defaultValue: 'Hotkey' })}>
           <Input
             disabled={saving}
-            value={config.hotkey}
+            aria-label={t('settings:voice_input.hotkey', { defaultValue: 'Hotkey' })}
+            value={hotkeyEditing ? hotkeyDraft : formatShortcut(config.hotkey)}
+            onFocus={() => {
+              setHotkeyEditing(true);
+              setHotkeyDraft(config.hotkey);
+              setHotkeyDirty(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setHotkeyEditing(false);
+                setHotkeyDirty(false);
+                setHotkeyDraft(savedConfigRef.current.hotkey);
+                setConfig((current) => ({ ...current, hotkey: savedConfigRef.current.hotkey }));
+                event.currentTarget.blur();
+                return;
+              }
+              const captured = buildShortcutString(event.nativeEvent);
+              if (captured) {
+                event.preventDefault();
+                const nextConfig = { ...config, hotkey: captured };
+                setConfig(nextConfig);
+                setHotkeyDraft(captured);
+                setHotkeyDirty(false);
+                setHotkeyEditing(false);
+                void persist(nextConfig);
+                event.currentTarget.blur();
+              }
+            }}
             onChange={(event) => {
-              setConfig((current) => ({ ...current, hotkey: event.target.value }));
+              const value = event.target.value;
+              setHotkeyEditing(true);
+              setHotkeyDirty(true);
+              setHotkeyDraft(value);
+              setConfig((current) => ({ ...current, hotkey: value }));
             }}
             onBlur={(event) => {
-              const nextConfig = { ...config, hotkey: event.currentTarget.value };
+              const shouldPersist = hotkeyDirty;
+              const rawValue = event.currentTarget.value;
+              setHotkeyEditing(false);
+              setHotkeyDirty(false);
+              if (!shouldPersist) {
+                setHotkeyDraft(config.hotkey);
+                return;
+              }
+              const nextConfig = { ...config, hotkey: rawValue };
               setConfig(nextConfig);
               void persist(nextConfig);
             }}
-            className="w-40 [@media(pointer:coarse)]:h-11"
+            className="w-40 font-mono [@media(pointer:coarse)]:h-11"
           />
         </SettingRow>
         </>

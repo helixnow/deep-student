@@ -260,4 +260,85 @@ describe('Unencrypted ZIP trash exclusion (S5-14)', () => {
       conn.close();
     }
   });
+
+  it('does not pollute __change_log when purging soft-deleted rows and orphan resources', async () => {
+    const created = await createBackupHost({ secrets: true });
+    hosts.push(created);
+    const { host } = created;
+    const manifest = fullManifest('backup-trash-changelog');
+    const dir = join(hostBackupRoot(host), manifest.backup_id);
+    mkdirSync(dir, { recursive: true });
+
+    for (const file of manifest.files) {
+      const dbPath = join(dir, file.path);
+      if (file.database_id === 'vfs') {
+        createDatabaseFile(
+          dbPath,
+          `
+          CREATE TABLE __change_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_name TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            changed_at TEXT NOT NULL DEFAULT (datetime('now')),
+            sync_version INTEGER DEFAULT 0
+          );
+          CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT, deleted_at TEXT);
+          CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT, resource_id TEXT, deleted_at TEXT);
+          CREATE TRIGGER trg_notes_delete AFTER DELETE ON notes BEGIN
+            INSERT INTO __change_log (table_name, record_id, operation) VALUES ('notes', OLD.id, 'DELETE');
+          END;
+          CREATE TRIGGER trg_resources_delete AFTER DELETE ON resources BEGIN
+            INSERT INTO __change_log (table_name, record_id, operation) VALUES ('resources', OLD.id, 'DELETE');
+          END;
+          INSERT INTO resources VALUES
+            ('res-keep', 'keep', NULL),
+            ('res-orphan', 'orphan', NULL);
+          INSERT INTO notes VALUES
+            ('note-keep', 'Keep', 'res-keep', NULL),
+            ('note-trash', 'Trash', 'res-orphan', '2026-11-24T00:00:00Z');
+          INSERT INTO __change_log (table_name, record_id, operation, sync_version) VALUES
+            ('notes', 'note-keep', 'INSERT', 1),
+            ('notes', 'note-trash', 'UPDATE', 1);
+          `,
+        );
+      } else {
+        createDatabaseFile(dbPath, 'CREATE TABLE items (id TEXT PRIMARY KEY);');
+      }
+      const bytes = readFileSync(dbPath);
+      file.size = bytes.length;
+      file.sha256 = sha256(bytes);
+      updateCoverage(manifest, `database:${file.database_id}`, 'complete', [file.path]);
+    }
+    saveManifest(join(dir, 'manifest.json'), manifest);
+
+    const outZip = join(host.app.dataDir, 'exports', 'clean-no-changelog-pollution.zip');
+    await exportBackupToZip(
+      host.ctx,
+      dir,
+      { compressionLevel: 6, outputPath: outZip, includeChecksums: true, excludeTrash: true },
+      () => undefined,
+      () => false,
+    );
+
+    const zip = await JSZip.loadAsync(readFileSync(outZip));
+    const vfsBytes = await zip.file('vfs.db')!.async('nodebuffer');
+    const inspectPath = join(host.app.dataDir, 'inspect-changelog-vfs.db');
+    writeFileSync(inspectPath, vfsBytes);
+    const conn = new Connection(inspectPath, { label: 'inspect-changelog', profile: PROFILES.plain });
+    try {
+      expect(conn.all<{ id: string }>('SELECT id FROM notes')).toEqual([{ id: 'note-keep' }]);
+      expect(conn.all<{ id: string }>('SELECT id FROM resources')).toEqual([{ id: 'res-keep' }]);
+      expect(
+        conn.all<{ id: number; table_name: string; record_id: string; operation: string }>(
+          'SELECT id, table_name, record_id, operation FROM __change_log ORDER BY id ASC',
+        ),
+      ).toEqual([
+        { id: 1, table_name: 'notes', record_id: 'note-keep', operation: 'INSERT' },
+        { id: 2, table_name: 'notes', record_id: 'note-trash', operation: 'UPDATE' },
+      ]);
+    } finally {
+      conn.close();
+    }
+  });
 });

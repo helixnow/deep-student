@@ -7,14 +7,69 @@
  * - 挂载时设置窗口标题
  */
 import React from 'react';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ResourceListItem } from '@/features/learning-hub/types';
 
 const sidebarProps: Array<Record<string, unknown>> = [];
 const requestWorkspaceResource = vi.hoisted(() => vi.fn(async () => 'win_notes'));
+const finderMocks = vi.hoisted(() => {
+  const state = {
+    currentPath: { viewKind: 'folder' as const, folderId: null as string | null, breadcrumbs: [], typeFilter: null },
+    items: [] as Array<{ id: string }>,
+    selectedIds: new Set<string>(),
+    error: null as string | null,
+    history: [] as unknown[],
+    historyIndex: 0,
+    searchQuery: '',
+    viewMode: 'grid' as const,
+    sortBy: 'updatedAt' as const,
+    sortOrder: 'desc' as const,
+  };
+  return {
+    state,
+    enterFolder: vi.fn(async (folderId: string) => {
+      state.currentPath = { ...state.currentPath, viewKind: 'folder', folderId };
+      state.items = [];
+    }),
+    setCurrentPathWithoutHistory: vi.fn(async (folderId: string | null) => {
+      state.currentPath = { ...state.currentPath, viewKind: 'folder', folderId };
+      state.items = [];
+    }),
+    loadItems: vi.fn(async () => {
+      state.items = [{ id: `loaded:${state.currentPath.folderId ?? 'root'}` }];
+    }),
+    setSelectedIds: vi.fn((ids: Set<string>) => {
+      state.selectedIds = ids;
+    }),
+  };
+});
 
 vi.mock('../../notes/workspaceRegistry', () => ({ requestWorkspaceResource }));
+vi.mock('@/dstu/api/pathApi', () => ({
+  pathApi: {
+    getResourceLocation: vi.fn(async () => ({ folderId: null })),
+  },
+}));
+vi.mock('@/features/learning-hub/stores/finderStore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/learning-hub/stores/finderStore')>();
+  const getState = () => ({
+    ...finderMocks.state,
+    enterFolder: finderMocks.enterFolder,
+    setCurrentPathWithoutHistory: finderMocks.setCurrentPathWithoutHistory,
+    loadItems: finderMocks.loadItems,
+    setSelectedIds: finderMocks.setSelectedIds,
+  });
+  const mockUseFinderStore = Object.assign(
+    (selector?: (s: ReturnType<typeof getState>) => unknown) =>
+      selector ? selector(getState()) : getState(),
+    { getState },
+  );
+  return {
+    ...actual,
+    useFinderStore: mockUseFinderStore,
+  };
+});
 
 // LearningHubSidebar 引用链很重（Tauri 插件/DSTU 适配器），单测只验证接线
 vi.mock('@/features/learning-hub', () => ({
@@ -25,6 +80,7 @@ vi.mock('@/features/learning-hub', () => ({
 }));
 
 import FilesAppWindow, { launchResourceItem } from '../FilesAppWindow';
+import { handleFilesActivation } from '../filesActivation';
 import '../../notes/register';
 import { workbenchBus } from '../../../core/workbenchBus';
 import { useWindowStore } from '../../../core/windowStore';
@@ -65,6 +121,14 @@ describe('FilesAppWindow', () => {
     sidebarProps.length = 0;
     workbenchBus.setEnabled(true);
     requestWorkspaceResource.mockClear();
+    finderMocks.state.currentPath = { viewKind: 'folder', folderId: null, breadcrumbs: [], typeFilter: null };
+    finderMocks.state.items = [];
+    finderMocks.state.selectedIds = new Set();
+    finderMocks.state.error = null;
+    finderMocks.enterFolder.mockClear();
+    finderMocks.setCurrentPathWithoutHistory.mockClear();
+    finderMocks.loadItems.mockClear();
+    finderMocks.setSelectedIds.mockClear();
     resetStore();
   });
 
@@ -117,5 +181,48 @@ describe('FilesAppWindow', () => {
   it('不可开窗类型不 launch', () => {
     expect(launchResourceItem({ id: 'x', type: 'all' })).toBeNull();
     expect(Object.keys(useWindowStore.getState().windows)).toHaveLength(0);
+  });
+
+  it('passes sessionActive={isVisible} while keeping commandsEnabled={isActive} and syncs launchPayload.folderId (DEFECT-6)', async () => {
+    const props: AppWindowProps = {
+      ...makeWindowProps(),
+      isActive: false,
+      isVisible: true,
+      launchPayload: { folderId: 'fld_space_math' },
+    };
+    render(<FilesAppWindow {...props} />);
+
+    const latestSidebarProps = sidebarProps.at(-1)!;
+    expect(latestSidebarProps.sessionActive).toBe(true);
+    expect(latestSidebarProps.commandsEnabled).toBe(false);
+
+    await waitFor(() => {
+      expect(finderMocks.enterFolder).toHaveBeenCalledWith('fld_space_math');
+      expect(finderMocks.loadItems).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('refreshes items explicitly on handleFilesActivation openFolder and reveal even when unfocused (DEFECT-6)', async () => {
+    const openResult = await handleFilesActivation({
+      windowId: 'win_files',
+      instanceKey: null,
+      action: 'openFolder',
+      payload: { folderId: 'fld_space_chem' },
+    });
+    expect(openResult).toEqual({ handled: true, acknowledged: true });
+    expect(finderMocks.enterFolder).toHaveBeenCalledWith('fld_space_chem');
+    expect(finderMocks.loadItems).toHaveBeenCalledTimes(1);
+    expect(finderMocks.state.items).toEqual([{ id: 'loaded:fld_space_chem' }]);
+
+    finderMocks.loadItems.mockClear();
+    await handleFilesActivation({
+      windowId: 'win_files',
+      instanceKey: null,
+      action: 'reveal',
+      payload: { resourceId: 'res_root_1' },
+    });
+    expect(finderMocks.setCurrentPathWithoutHistory).toHaveBeenCalledWith(null);
+    expect(finderMocks.loadItems).toHaveBeenCalledTimes(1);
+    expect(finderMocks.state.items).toEqual([{ id: 'loaded:root' }]);
   });
 });

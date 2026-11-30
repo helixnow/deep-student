@@ -526,6 +526,7 @@ export type MessageMeta = {
   openai_responses_web_search_items?: unknown[] | null;
   inboundOrigin?: unknown | null;
   stoppedByUser?: boolean | null;
+  terminalError?: string | null;
 };
 /** dstu_agent::chat_v2::types::MessageRole */
 export type MessageRole = "user" | "assistant";

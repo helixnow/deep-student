@@ -431,4 +431,94 @@ describe('useMindMapKeyboard flow upgrades', () => {
     expect(store.getState().document.root.children[0].style?.fontWeight).toBeUndefined();
     expect(store.getState().document.root.children[1].style?.fontWeight).toBeUndefined();
   });
+
+  it('preserves all child nodes when pressing Ctrl+K or Meta+K while MindMap is focused', () => {
+    const store = setupStore({
+      focusedNodeId: 'n1',
+      selection: ['n1', 'n2'],
+    });
+    render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <KeyboardCanvasHarness />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+
+    const ctrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      code: 'KeyK',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const metaK = new KeyboardEvent('keydown', {
+      key: 'k',
+      code: 'KeyK',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    act(() => {
+      document.body.dispatchEvent(ctrlK);
+      document.body.dispatchEvent(metaK);
+    });
+
+    expect(ctrlK.defaultPrevented).toBe(false);
+    expect(metaK.defaultPrevented).toBe(false);
+    expect(store.getState().editingNodeId).toBeNull();
+    expect(store.getState().document.root.children.map((c) => c.id)).toEqual(['n1', 'n2']);
+    expect(store.getState().document.root.children[0].children.map((c) => c.id)).toEqual(['n1_1']);
+  });
+
+  it('blocks destructive canvas shortcuts while AppsPanel or modal CommandPalette is open', () => {
+    const store = setupStore({
+      focusedNodeId: 'n1',
+      selection: ['n1', 'n2'],
+    });
+    const { rerender } = render(
+      <div>
+        <div data-wb-apps-open="true" data-testid="apps-panel-backdrop">
+          <button type="button">Result</button>
+        </div>
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+            <KeyboardCanvasHarness />
+          </MindMapActiveContext.Provider>
+        </MindMapStoreContext.Provider>
+      </div>,
+    );
+
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+
+    expect(store.getState().document.root.children.map((c) => c.id)).toEqual(['n1', 'n2']);
+    expect(store.getState().document.root.children[0].children.map((c) => c.id)).toEqual(['n1_1']);
+
+    rerender(
+      <div>
+        <div role="dialog" aria-modal="true" data-testid="command-palette-dialog">
+          <button type="button">Cmd</button>
+        </div>
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+            <KeyboardCanvasHarness />
+          </MindMapActiveContext.Provider>
+        </MindMapStoreContext.Provider>
+      </div>,
+    );
+
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    });
+
+    expect(store.getState().document.root.children.map((c) => c.id)).toEqual(['n1', 'n2']);
+  });
 });

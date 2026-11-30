@@ -12,12 +12,16 @@ vi.mock('@/utils/settingsApi', () => ({
   getSetting: vi.fn(async () => null),
   saveSetting: vi.fn(async () => undefined),
 }));
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string) => key,
-    i18n: { language: 'en-US' },
-  }),
-}));
+vi.mock('react-i18next', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-i18next')>();
+  return {
+    ...actual,
+    useTranslation: () => ({
+      t: (key: string) => key,
+      i18n: { language: 'en-US' },
+    }),
+  };
+});
 
 import { ModelPicker } from '../ModelPicker';
 import { __resetFavoriteChatModelsForTests } from '../../../hooks/useFavoriteChatModels';

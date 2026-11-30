@@ -200,6 +200,31 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(requests[0]!.request.options).toMatchObject({ isContinue: true });
   });
 
+  it('persists _meta.terminalError across SQLite round-trip and allows in-place continue without a TODO list', async () => {
+    message('msg_u1', 'user', 1, 'derive Maxwell equations');
+    message('msg_a1', 'assistant', 2, 'Starting from Gauss law', {
+      _meta: { terminalError: 'upstream TCP reset mid-stream' },
+    });
+    const reloaded = host.ctx.chatSession.getMessage('msg_a1');
+    expect(reloaded?._meta?.terminalError).toBe('upstream TCP reset mid-stream');
+
+    expect(await invoke('msg_a1', null, { modelId: 'cfg_vision' })).toBe('msg_a1');
+    await host.ctx.chatState.shutdownTasks(1000);
+    expect(getTodoList(SESSION)).toBeNull();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.request).toMatchObject({
+      sessionId: SESSION,
+      content: 'derive Maxwell equations',
+      assistantMessageId: 'msg_a1',
+      userMessageId: null,
+    });
+    expect(requests[0]!.request.options).toMatchObject({
+      modelId: 'cfg_vision',
+      isContinue: true,
+      continueVariantId: null,
+    });
+  });
+
   it('still rejects nonexistent, non-assistant, or empty messages when no TODO list exists', async () => {
     message('msg_u1', 'user', 1, 'hello');
     message('msg_empty', 'assistant', 2, undefined, { _meta: { stoppedByUser: true } });

@@ -3,7 +3,7 @@ import { createWebCrypto } from '../../../platform/crypto/web.ts';
 import { delay } from './delay.ts';
 const randomInt = (min: number, max: number): number => createWebCrypto().randomInt(min, max);
 import type { ApiConfig, LLMManager, LlmProviderRequests, Model2EventCollector, UnifiedModel2StreamInput } from '../api.ts';
-import type { LlmCodexAuthService } from '../../llm-providers/api.ts';
+import type { LlmCodexAuthService, StreamEvent } from '../../llm-providers/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import { SseEventBuffer } from '../../../platform/util/portable.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
@@ -11,6 +11,7 @@ import { redactSensitiveText } from '../../../platform/log/redact.ts';
 import { chatV2SessionScopeAndGeneration } from './stream_scope.ts';
 import { tagEstablishFailure, attachLlmErrorCode, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, providerBodyIndicatesContextWindow } from './routing.ts';
 import { responsesStreamInterruptionMessage, validateStreamTermination, validateStreamPayload } from './stream_validation.ts';
+import { scopeThoughtSignature } from './model2_messages.ts';
 import { logDebug, logError, logInfo, logWarn } from './logging.ts';
 import type { LlmRequestInit } from './http_proxy.ts';
 
@@ -66,7 +67,7 @@ export async function establishModel2(prepared: Model2Prepared, config: ApiConfi
     }
   };
   for (;;) {
-    if (cancel.aborted) cancelled();
+    if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) cancelled();
     const controller = new AbortController();
     const abort = (): void => controller.abort();
     cancel.addEventListener('abort', abort, { once: true });
@@ -121,9 +122,28 @@ export async function establishModel2(prepared: Model2Prepared, config: ApiConfi
   }
 }
 
+function stampStateScopeOnEvents(events: readonly StreamEvent[], stateScope: string | undefined): readonly StreamEvent[] {
+  if (stateScope === undefined || events.length === 0) return events;
+  let changed = false;
+  const stamped = events.map((event): StreamEvent => {
+    if (event.type === 'ThoughtSignature' && event.value !== '') {
+      changed = true;
+      return { type: 'ThoughtSignature', value: scopeThoughtSignature(event.value, stateScope) };
+    }
+    if (event.type === 'ResponseReasoningItem'
+      && event.value !== null && typeof event.value === 'object' && !Array.isArray(event.value)
+      && !Object.prototype.hasOwnProperty.call(event.value, 'stateScope')) {
+      changed = true;
+      return { type: 'ResponseReasoningItem', value: { ...event.value, stateScope } };
+    }
+    return event;
+  });
+  return changed ? stamped : events;
+}
+
 export async function readModel2(response: Response, prepared: Model2Prepared, input: UnifiedModel2StreamInput,
   requestId: string, manager: Pick<LLMManager, 'consumePendingCancel' | 'clearCancelStream'>,
-  cancel: AbortSignal, collector: Model2EventCollector,
+  cancel: AbortSignal, collector: Model2EventCollector, stateScope?: string,
 ): Promise<{ cancelled: boolean; responseBytes: number }> {
   const reader = response.body?.getReader();
   const buffer = new SseEventBuffer();
@@ -173,10 +193,12 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
       const blocks = next.done ? buffer.flush() : buffer.processBytes(next.value);
       for (const block of blocks) {
         const events = prepared.adapter.parseStream(block);
-        collector.dispatch(events.length === 0 && SseEventBuffer.checkDoneMarker(block) ? [{ type: 'Done' }] : events);
+        collector.dispatch(events.length === 0 && SseEventBuffer.checkDoneMarker(block)
+          ? [{ type: 'Done' }]
+          : stampStateScopeOnEvents(events, stateScope));
         if (collector.ended) break;
       }
-      if (next.done && !collector.ended) collector.dispatch(prepared.adapter.finishStream());
+      if (next.done && !collector.ended) collector.dispatch(stampStateScopeOnEvents(prepared.adapter.finishStream(), stateScope));
       if (collector.ended || next.done) break;
     }
     if (wasCancelled) {

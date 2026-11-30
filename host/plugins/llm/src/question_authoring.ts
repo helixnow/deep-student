@@ -9,7 +9,7 @@ import type { ApiConfig } from '../api.ts';
 import { AppError, type JsonValue } from '../../../platform/errors/api.ts';
 import { effectiveMaxTokens } from './generation.ts';
 import { requestAdapterForConfig } from './adapters/registry.ts';
-import { mapReasoningLevelForConfig } from './reasoning_level_map.ts';
+import { mapReasoningLevelForConfig, resolveAlwaysThinkingFallback } from './reasoning_level_map.ts';
 import type { LlmStreamingService } from '../api.ts';
 import { defaultSingleShotOptions, type SingleShotCompletion, type SingleShotOptions } from './single_shot_stream.ts';
 import { logInfo } from './logging.ts';
@@ -140,15 +140,40 @@ export function applyReasoningConfig(
   body: JsonObject, config: ApiConfig, enableThinking: boolean | null,
 ): void {
   const adapter = requestAdapterForConfig(config);
-  if (adapter.shouldRemoveSamplingParams(config)) {
+  const samplingConfig = enableThinking === null ? config : { ...config, enableThinking };
+  if (adapter.shouldRemoveSamplingParams(samplingConfig)) {
     removeKey(body, 'temperature');
     removeKey(body, 'top_p');
     removeKey(body, 'presence_penalty');
     removeKey(body, 'frequency_penalty');
     removeKey(body, 'logprobs');
   }
-  const mapped = mapReasoningLevelForConfig(config);
-  const effective = mapped ?? config;
+  const fallback = resolveAlwaysThinkingFallback(config);
+  const candidate = fallback ?? config;
+  const mapped = mapReasoningLevelForConfig(candidate);
+  const effective = mapped ?? candidate;
+  if (adapter.id === 'general' && fallback !== null) {
+    const savedTemp = Object.prototype.hasOwnProperty.call(body, 'temperature') ? body.temperature : undefined;
+    const savedTopP = Object.prototype.hasOwnProperty.call(body, 'top_p') ? body.top_p : undefined;
+    const savedLogprobs = Object.prototype.hasOwnProperty.call(body, 'logprobs') ? body.logprobs : undefined;
+    const done = adapter.applyReasoningConfig(body, effective, enableThinking);
+    const leaf = config.model.trim().toLowerCase().split('/').pop() ?? '';
+    const isOpenaiForced = /^o[134](?:-|$)/.test(leaf)
+      || /^gpt-[56](?:$|[._-])/.test(leaf)
+      || leaf.includes('codex')
+      || leaf.includes('gpt-oss');
+    if (isOpenaiForced) {
+      removeKey(body, 'presence_penalty');
+      removeKey(body, 'frequency_penalty');
+    } else {
+      if (savedTemp !== undefined) body.temperature = savedTemp;
+      if (savedTopP !== undefined) body.top_p = savedTopP;
+      if (savedLogprobs !== undefined) body.logprobs = savedLogprobs;
+    }
+    if (done) return;
+    adapter.applyCommonParams(body, effective);
+    return;
+  }
   if (adapter.applyReasoningConfig(body, effective, enableThinking)) return;
   adapter.applyCommonParams(body, effective);
 }
@@ -227,6 +252,7 @@ export async function runQuestionJson(
 
   for (;;) {
     const body = requestBody(config, systemPrompt, userContent, jsonMode);
+    body.cache_retention = 'none';
     let completion: SingleShotCompletion;
     try {
       completion = await deps.streaming.singleShotCompletion(config, body as JsonValue, apiKey, null,

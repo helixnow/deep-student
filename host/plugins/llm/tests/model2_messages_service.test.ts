@@ -20,7 +20,7 @@ describe('model2_pipeline.rs history construction service', () => {
       const snapshot = structuredClone(history);
       const config = makeConfig({ model: 'deepseek-chat', modelAdapter: 'deepseek', providerType: 'deepseek', isReasoning: true });
       const messages = host.ctx.llmModel2Messages.build(config, history, 'system', true, ['  <graph>&text  ']);
-      expect(messages[0]).toEqual({ role: 'system', content: [{ type: 'text', text: 'system', cache_control: { type: 'ephemeral' } }] });
+      expect(messages[0]).toEqual({ role: 'system', content: [{ type: 'text', text: 'system' }] });
       expect(messages[2]).toMatchObject({ role: 'assistant', reasoning_content: '', thought_signature: 'sig',
         response_reasoning_item: { type: 'reasoning', id: 'r1' }, tool_calls: [{ id: 'c1', function: { name: 'lookup', arguments: '{"q":"a"}' } }] });
       expect(messages[3]).toEqual({ role: 'tool', tool_call_id: 'c1', content: 'found' });

@@ -2,7 +2,8 @@ import { rustTrim } from '../../../platform/util/index.ts';
 import { vaultUnknownFields } from './unknown-fields.ts';
 export { rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import { getSafe } from './sqlite-values.ts';
-import type { DatabaseHandle, SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
+import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, SqlParam, StorageService } from '../../../platform/storage/api.ts';
+import { fs } from '../src/local-runtime.ts';
 import type { EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
 import { mergeField, fieldMergeColumnsForTable } from '../src/field-merge.ts';
@@ -73,6 +74,147 @@ export function ensureDeleteVersionsTable(db: SqlExecutor): void {
     `);
   } catch (error) {
     databaseError(`创建 __sync_delete_versions 失败: ${message(error)}`);
+  }
+}
+
+const COORDINATED_SYNC_DATABASES: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+
+/** Local-only persisted HLC physical-ms upper bound (never triggers `__change_log`). */
+export function ensureHlcFloorTable(db: SqlExecutor): void {
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS __sync_hlc_floor (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          max_physical_ms INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+      );
+    `);
+  } catch (error) {
+    databaseError(`创建 __sync_hlc_floor 失败: ${message(error)}`);
+  }
+}
+
+export function readPersistedHlcFloorMs(db: SqlExecutor): number {
+  if (!tableExists(db, '__sync_hlc_floor')) return 0;
+  try {
+    const row = getSafe(db, 'SELECT max_physical_ms FROM __sync_hlc_floor WHERE id = 1', []);
+    if (row === undefined) return 0;
+    const value = Number(row.max_physical_ms);
+    return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function advancePersistedHlcFloorMs(db: SqlExecutor, observedMs: number): number {
+  if (!Number.isFinite(observedMs) || observedMs <= 0) return readPersistedHlcFloorMs(db);
+  const candidate = Math.trunc(observedMs);
+  ensureHlcFloorTable(db);
+  const nowIso = toRfc3339();
+  try {
+    db.run(
+      `INSERT INTO __sync_hlc_floor (id, max_physical_ms, updated_at)
+       VALUES (1, ?1, ?2)
+       ON CONFLICT(id) DO UPDATE SET
+         max_physical_ms = MAX(__sync_hlc_floor.max_physical_ms, excluded.max_physical_ms),
+         updated_at = CASE
+           WHEN excluded.max_physical_ms > __sync_hlc_floor.max_physical_ms THEN excluded.updated_at
+           ELSE __sync_hlc_floor.updated_at
+         END`,
+      [candidate, nowIso],
+    );
+  } catch (error) {
+    databaseError(`推进 __sync_hlc_floor 失败: ${message(error)}`);
+  }
+  return readPersistedHlcFloorMs(db);
+}
+
+function observedRemoteTimestampMillis(change: EngineChange): number | null {
+  let maxMs: number | null = null;
+  const absorb = (raw: string | null, stripSyntheticDeleteCeiling = false): void => {
+    if (raw === null) return;
+    const parsed = lwwTimestampMillis(raw);
+    if (parsed === null || parsed <= 0n) return;
+    let asNum = Number(parsed);
+    if (!Number.isFinite(asNum) || asNum <= 0) return;
+    // `normalizeSqliteSecondDeleteTimestamp` pads second-precision SQLite DELETE timestamps
+    // to `.999Z` for same-second LWW tie-breaking; strip that synthetic up-to-999ms future
+    // ceiling so it does not push the HLC floor ahead of real wall-clock edits in the same second.
+    if (stripSyntheticDeleteCeiling && raw.trim().endsWith('.999Z')) {
+      asNum = Math.floor(asNum / 1000) * 1000;
+    }
+    if (maxMs === null || asNum > maxMs) maxMs = Math.trunc(asNum);
+  };
+  if (change.data !== null) {
+    absorb(cloudUpdatedAtString(change.data));
+  }
+  if (change.changed_at) {
+    const isDelete = change.operation === 'Delete';
+    absorb(change.changed_at, isDelete);
+  }
+  return maxMs;
+}
+
+function isRemoteChange(change: EngineChange, localDeviceId: string): boolean {
+  const src = change.source_device_id;
+  if (typeof src !== 'string') return false;
+  const trimmedSrc = rustTrim(src);
+  if (trimmedSrc === '') return false;
+  return trimmedSrc !== rustTrim(localDeviceId);
+}
+
+function observeRemoteChangeTimestamp(db: SqlExecutor, change: EngineChange, localDeviceId: string): number {
+  if (!isRemoteChange(change, localDeviceId)) return readPersistedHlcFloorMs(db);
+  const observedMs = observedRemoteTimestampMillis(change);
+  if (observedMs === null) return readPersistedHlcFloorMs(db);
+  return advancePersistedHlcFloorMs(db, observedMs);
+}
+
+/** Read the highest persisted HLC physical-ms floor across local coordinated databases. */
+export function readMaxPersistedHlcFloorMs(localStorage: StorageService): number {
+  if (typeof localStorage.pathOf !== 'function' || typeof localStorage.openFile !== 'function') return 0;
+  let maxFloor = 0;
+  for (const name of COORDINATED_SYNC_DATABASES) {
+    const dbPath = localStorage.pathOf(name);
+    if (!dbPath || !fs.existsSync(dbPath)) continue;
+    let db: DatabaseHandle;
+    try { db = localStorage.openFile(dbPath, { profile: 'plain' }); }
+    catch { continue; }
+    try {
+      const floor = readPersistedHlcFloorMs(db);
+      if (floor > maxFloor) maxFloor = floor;
+    } finally {
+      localStorage.close(db);
+    }
+  }
+  return maxFloor;
+}
+
+/** Persist an advanced HLC physical-ms floor without touching `__change_log`. */
+export function persistHlcFloorAcrossDatabases(
+  localStorage: StorageService,
+  floorMs: number,
+  dbNames?: readonly string[],
+): void {
+  if (!Number.isFinite(floorMs) || floorMs <= 0) return;
+  if (typeof localStorage.pathOf !== 'function' || typeof localStorage.openFile !== 'function') return;
+  const targets = dbNames && dbNames.length > 0
+    ? COORDINATED_SYNC_DATABASES.filter(name => dbNames.includes(name))
+    : COORDINATED_SYNC_DATABASES;
+  const effectiveTargets = targets.length > 0 ? targets : COORDINATED_SYNC_DATABASES;
+  for (const name of effectiveTargets) {
+    const dbPath = localStorage.pathOf(name);
+    if (!dbPath || !fs.existsSync(dbPath)) continue;
+    let db: DatabaseHandle;
+    try { db = localStorage.openFile(dbPath, { profile: 'plain' }); }
+    catch { continue; }
+    try {
+      advancePersistedHlcFloorMs(db, floorMs);
+    } catch (_err) {
+      void _err;
+    } finally {
+      localStorage.close(db);
+    }
   }
 }
 
@@ -276,7 +418,8 @@ function evaluateCloudUpsertFreshness(
 
   const cloudMillis = lwwTimestampMillis(cloudString);
   if (cloudMillis !== null) {
-    const drift = Number(cloudMillis) - Date.now();
+    const effectiveNowMs = Math.max(Date.now(), readPersistedHlcFloorMs(db));
+    const drift = Number(cloudMillis) - effectiveNowMs;
     if (drift > MAX_DRIFT_MS) return { kind: 'suspectDrift', driftMs: drift };
   }
 
@@ -747,7 +890,8 @@ export function applySingleChange(
           `DELETE changed_at 不可解析，fail-closed 拒绝删除: ${change.table_name}.${idColumn} = ${change.record_id}, changed_at="${change.changed_at}"`,
         );
       }
-      const drift = Number(cloudMillis) - Date.now();
+      const effectiveNowMs = Math.max(Date.now(), readPersistedHlcFloorMs(db));
+      const drift = Number(cloudMillis) - effectiveNowMs;
       if (drift > MAX_DRIFT_MS) {
         throw new ClockDriftSuspectedError(change.table_name, change.record_id, drift);
       }
@@ -834,6 +978,7 @@ export function applySingleChange(
       }
     }
     recordDeleteVersion(db, change, context.deviceId);
+    observeRemoteChangeTimestamp(db, change, context.deviceId);
     return true;
   }
 
@@ -887,10 +1032,14 @@ export function applySingleChange(
       && isJsonObject(change.data)
       && Object.hasOwn(change.data, 'updated_at')
       && localData.updated_at !== change.data.updated_at;
-    if (!updatedAtChanged) return false;
+    if (!updatedAtChanged) {
+      observeRemoteChangeTimestamp(db, change, context.deviceId);
+      return false;
+    }
   }
 
   applySingleRecord(db, change.table_name, change.record_id, change.data, allowFieldMerge, context, change.database_name);
   clearDeleteVersion(db, change.table_name, change.record_id);
+  observeRemoteChangeTimestamp(db, change, context.deviceId);
   return true;
 }

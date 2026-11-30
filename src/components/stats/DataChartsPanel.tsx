@@ -21,7 +21,12 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { ArrowsClockwise } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
+import {
+  computePromptCacheMetrics,
+  sanitizeNonNegativeTokens,
+  sanitizePositiveTokens,
+} from '@/utils/promptCacheMetrics';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl';
@@ -43,6 +48,13 @@ import {
 /** 与设置本体一致的分组容器：无描边、圆角灰填充（bg-muted） */
 const GROUP_BOX_CLASS =
   'overflow-hidden rounded-2xl bg-muted';
+
+const KPI_GRID_CLASS = cn(
+  'grid grid-cols-2 [@container_(min-width:560px)]:grid-cols-4',
+  '[&>*]:border-border/50',
+  '[@container_(max-width:559.98px)]:[&>*:nth-child(even)]:border-l [@container_(max-width:559.98px)]:[&>*:nth-child(n+3)]:border-t',
+  '[@container_(min-width:560px)]:[&>*:not(:first-child)]:border-l',
+);
 
 const TOOLTIP_CONTENT_STYLE: React.CSSProperties = {
   background: 'hsl(var(--popover))',
@@ -137,14 +149,14 @@ const Row: React.FC<{
   value: React.ReactNode;
   sub?: React.ReactNode;
 }> = ({ label, value, sub }) => (
-  <div className="flex min-h-[38px] items-center justify-between gap-4 px-4 py-1.5">
-    <span className="min-w-0 truncate text-[13px] text-foreground">{label}</span>
-    <span className="shrink-0 text-right text-[13px] tabular-nums text-muted-foreground">
-      {value}
+  <div className="flex min-h-[38px] flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 px-4 py-2">
+    <span className="min-w-0 text-sm text-foreground">{label}</span>
+    <span className="ml-auto flex min-w-0 max-w-full flex-wrap items-baseline justify-end gap-x-1.5 gap-y-0.5 text-right text-sm tabular-nums text-muted-foreground">
+      <span className="shrink-0">{value}</span>
       {sub != null && (
         <>
           {' '}
-          <span className="ml-1.5 text-xs text-muted-foreground/60">{sub}</span>
+          <span className="break-words text-xs text-muted-foreground/60">{sub}</span>
         </>
       )}
     </span>
@@ -157,18 +169,18 @@ const Metric: React.FC<{
   sub?: React.ReactNode;
 }> = ({ label, value, sub }) => (
   <div className="min-w-0 px-4 py-3.5">
-    <div className="truncate text-[11px] font-medium text-muted-foreground">{label}</div>
-    <div className="mt-1.5 text-[22px] font-semibold leading-none tracking-tight tabular-nums text-foreground">
+    <div className="truncate text-2xs font-medium text-muted-foreground">{label}</div>
+    <div className="mt-1.5 text-xl font-semibold leading-none tracking-tight tabular-nums text-foreground">
       {value}
     </div>
     {sub != null && (
-      <div className="mt-1.5 truncate text-[11px] text-muted-foreground/70">{sub}</div>
+      <div className="mt-1.5 truncate text-2xs text-muted-foreground/70">{sub}</div>
     )}
   </div>
 );
 
 const LegendChip: React.FC<{ color: string; label: string }> = ({ color, label }) => (
-  <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+  <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
     <span className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
     {label}
   </span>
@@ -308,9 +320,14 @@ interface BarListItem {
   name: string;
   value: number;
   percent: string | null;
+  cacheHitPercent?: number | null;
 }
 
-const BarList: React.FC<{ items: BarListItem[]; emptyLabel: string }> = ({ items, emptyLabel }) => {
+const BarList: React.FC<{
+  items: BarListItem[];
+  emptyLabel: string;
+  formatCacheRate?: (percent: number) => string;
+}> = ({ items, emptyLabel, formatCacheRate }) => {
   if (items.length === 0) {
     return <EmptyState label={emptyLabel} className="h-[120px]" />;
   }
@@ -322,13 +339,21 @@ const BarList: React.FC<{ items: BarListItem[]; emptyLabel: string }> = ({ items
       {items.map((item) => (
         <div key={item.name} className="px-4 py-2" title={item.name}>
           <div className="mb-1.5 flex items-baseline justify-between gap-3">
-            <span className="min-w-0 truncate text-[13px] text-foreground">{item.name}</span>
+            <span className="min-w-0 truncate text-sm text-foreground">{item.name}</span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
               {formatCompactNumber(item.value)}
               {item.percent != null && (
                 <>
                   {' '}
                   <span className="ml-1.5 text-muted-foreground/60">{item.percent}%</span>
+                </>
+              )}
+              {item.cacheHitPercent != null && formatCacheRate && (
+                <>
+                  {' '}
+                  <span className="ml-1.5 text-muted-foreground/70">
+                    {formatCacheRate(item.cacheHitPercent)}
+                  </span>
                 </>
               )}
             </span>
@@ -465,17 +490,56 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
   const tLlm = useCallback((key: string) => t(`llm_usage:${key}`), [t]);
 
   const modelItems = useMemo<BarListItem[]>(() => {
-    // 合并相同显示名称的模型
-    const merged = new Map<string, number>();
+    // 合并相同显示名称的模型（同步汇总调用数、prompt/cached/write token）
+    const merged = new Map<
+      string,
+      {
+        value: number;
+        promptTokens: number;
+        cachedTokens: number;
+        cacheWriteTokens: number;
+        hasPromptData: boolean;
+        hasCacheData: boolean;
+      }
+    >();
     byModel.forEach((m) => {
       const displayName = formatModelName(m.modelId, tLlm);
-      merged.set(displayName, (merged.get(displayName) ?? 0) + Number(m.requestCount));
+      const prev = merged.get(displayName) ?? {
+        value: 0,
+        promptTokens: 0,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+        hasPromptData: false,
+        hasCacheData: false,
+      };
+      const nextCached = sanitizeNonNegativeTokens(m.cachedTokens);
+      const nextWrite = sanitizePositiveTokens(m.cacheWriteTokens) ?? 0;
+      const nextPrompt = sanitizeNonNegativeTokens(m.promptTokens);
+      merged.set(displayName, {
+        value: prev.value + Number(m.requestCount),
+        promptTokens: prev.promptTokens + (nextPrompt ?? 0),
+        cachedTokens: prev.cachedTokens + (nextCached ?? 0),
+        cacheWriteTokens: prev.cacheWriteTokens + nextWrite,
+        hasPromptData: prev.hasPromptData || nextPrompt !== undefined,
+        hasCacheData: prev.hasCacheData || nextCached !== undefined,
+      });
     });
-    const total = Array.from(merged.values()).reduce((sum, v) => sum + v, 0);
+    const total = Array.from(merged.values()).reduce((sum, entry) => sum + entry.value, 0);
     return Array.from(merged.entries())
-      .sort((a, b) => b[1] - a[1])
+      .sort((a, b) => b[1].value - a[1].value)
       .slice(0, 6)
-      .map(([name, value]) => ({ name, value, percent: formatPercentage(value, total) }));
+      .map(([name, entry]) => {
+        const metrics =
+          entry.hasPromptData && entry.hasCacheData && entry.cachedTokens > 0
+            ? computePromptCacheMetrics(entry.promptTokens, entry.cachedTokens, entry.cacheWriteTokens)
+            : null;
+        return {
+          name,
+          value: entry.value,
+          percent: formatPercentage(entry.value, total),
+          cacheHitPercent: metrics ? metrics.hitPercent : null,
+        };
+      });
   }, [byModel, tLlm]);
 
   const callerItems = useMemo<BarListItem[]>(() => {
@@ -496,13 +560,34 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           : c.displayName === '文本嵌入'
             ? getCallerDisplayName('embedding', tLlm)
             : c.displayName || localized;
+        const cachedTokens = sanitizePositiveTokens(c.cachedTokens);
+        const promptTokens = sanitizeNonNegativeTokens(c.promptTokens);
+        const metrics =
+          cachedTokens !== undefined && promptTokens !== undefined
+            ? computePromptCacheMetrics(promptTokens, cachedTokens, c.cacheWriteTokens)
+            : null;
         return {
           name,
           value: Number(c.requestCount),
           percent: formatPercentage(Number(c.requestCount), total),
+          cacheHitPercent: metrics ? metrics.hitPercent : null,
         };
       });
   }, [byCaller, tLlm]);
+
+  const formatCacheRate = useCallback(
+    (percent: number) => t('llm_usage:summary.cacheRateInline', { percent: Math.round(percent) }),
+    [t],
+  );
+
+  const summaryCacheMetrics = useMemo(() => {
+    const rawPrompt = sanitizeNonNegativeTokens(summary?.totalPromptTokens);
+    if (rawPrompt === undefined) {
+      return null;
+    }
+    const safeCached = sanitizeNonNegativeTokens(summary?.totalCachedTokens) ?? 0;
+    return computePromptCacheMetrics(rawPrompt, safeCached, summary?.totalCacheWriteTokens);
+  }, [summary]);
 
   const successRate = formatPercentage(
     Number(summary?.successRequests || 0),
@@ -521,20 +606,21 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
   const initialLoading = loading && !summary;
 
   return (
-    <div className={cn('flex w-full flex-col gap-4 sm:gap-6', className)}>
-      {/* 工具栏：说明 + 时间范围 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
-        <p className="text-[13px] text-muted-foreground">
+    <div className={cn('w-full [container-type:inline-size]', className)}>
+      <div className="flex w-full flex-col gap-4 [@container_(min-width:560px)]:gap-6">
+        {/* 工具栏：说明 + 时间范围 */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 [@container_(min-width:560px)]:gap-3">
+        <p className="text-sm text-muted-foreground">
           {t('data:statistics_section_subtitle')}
         </p>
-        <div className="flex w-full items-center gap-1.5 sm:w-auto">
+        <div className="flex w-full items-center gap-1.5 [@container_(min-width:560px)]:w-auto">
           <SegmentedControl<RangeDays>
             ariaLabel={t('data:charts_panel.range_label')}
             value={rangeDays}
             onValueChange={setRangeDays}
             options={rangeOptions}
-            className="w-full sm:w-auto"
-            itemClassName="flex-1 justify-center sm:flex-initial [@media(pointer:coarse)]:!min-h-11"
+            className="w-full [@container_(max-width:559.98px)]:w-full [@container_(min-width:560px)]:w-auto"
+            itemClassName="flex-1 justify-center [@container_(min-width:560px)]:flex-initial"
           />
         </div>
       </div>
@@ -547,7 +633,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
             variant="outline"
             size="sm"
             onClick={loadLlmData}
-            className="mt-1 rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50 [@media(pointer:coarse)]:!min-h-11"
+            className="mt-1 rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-muted/50"
           >
             <ArrowsClockwise size={13} className="mr-1.5" />
             {t('llm_usage:actions.retry')}
@@ -555,21 +641,14 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
         </div>
       ) : initialLoading || chatStats.loading ? (
         <div
-          className="flex flex-col gap-4 sm:gap-6"
+          className="flex flex-col gap-4 [@container_(min-width:560px)]:gap-6"
           data-testid="stats-initial-skeleton"
           role="status"
           aria-busy="true"
         >
           {/* 首帧即渲染结构化指标卡框架与标题，杜绝白屏空帧 */}
           <Group>
-            <div
-              className={cn(
-                'grid grid-cols-2 sm:grid-cols-4',
-                '[&>*]:border-border/50',
-                '[&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t',
-                'sm:[&>*]:border-t-0 sm:[&>*+*]:border-l'
-              )}
-            >
+            <div className={KPI_GRID_CLASS}>
               {[
                 t('common:chat_stats.total_sessions'),
                 t('common:chat_stats.total_messages'),
@@ -585,7 +664,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
             </div>
           </Group>
 
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 [@container_(min-width:640px)]:grid-cols-2">
             {[t('data:charts_panel.sessions_group'), t('data:charts_panel.llm_group')].map((title) => (
               <Group key={title} title={title}>
                 <div className="divide-y divide-border/40">
@@ -616,14 +695,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
         <>
           {/* 概览指标条 */}
           <Group>
-            <div
-              className={cn(
-                'grid grid-cols-2 sm:grid-cols-4',
-                '[&>*]:border-border/50',
-                '[&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t',
-                'sm:[&>*]:border-t-0 sm:[&>*+*]:border-l'
-              )}
-            >
+            <div className={KPI_GRID_CLASS}>
               <Metric
                 label={t('common:chat_stats.total_sessions')}
                 value={chatStats.totalSessions.toLocaleString()}
@@ -657,7 +729,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           </Group>
 
           {/* 会话 / 模型调用 明细分组 */}
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 [@container_(min-width:640px)]:grid-cols-2">
             <Group title={t('data:charts_panel.sessions_group')}>
               <div className="divide-y divide-border/40">
                 <Row
@@ -699,6 +771,24 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
                   label={t('llm_usage:summary.completionTokens')}
                   value={formatCompactNumber(Number(summary?.totalCompletionTokens || 0))}
                 />
+                <Row
+                  label={t('llm_usage:summary.cacheHitRate')}
+                  value={summaryCacheMetrics ? `${Math.round(summaryCacheMetrics.hitPercent)}%` : '—'}
+                  sub={
+                    summaryCacheMetrics
+                      ? summaryCacheMetrics.cacheWriteTokens > 0
+                        ? t('llm_usage:summary.cacheReuseSubWithWrite', {
+                            cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
+                            prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
+                            write: formatCompactNumber(summaryCacheMetrics.cacheWriteTokens),
+                          })
+                        : t('llm_usage:summary.cacheReuseSub', {
+                            cached: formatCompactNumber(summaryCacheMetrics.cachedTokens),
+                            prompt: formatCompactNumber(summaryCacheMetrics.effectivePromptTokens),
+                          })
+                      : undefined
+                  }
+                />
               </div>
             </Group>
           </div>
@@ -707,7 +797,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           <Group
             title={t('llm_usage:activity_trend')}
             right={
-              <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3">
+              <div className="flex w-full flex-col gap-2 [@container_(min-width:560px)]:w-auto [@container_(min-width:560px)]:flex-row [@container_(min-width:560px)]:items-center [@container_(min-width:560px)]:gap-3">
                 <div className="flex items-center gap-3">
                   <LegendChip color="hsl(var(--primary))" label={t('llm_usage:tokens')} />
                   <LegendChip color="hsl(var(--success))" label={t('llm_usage:sessions')} />
@@ -718,8 +808,8 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
                   onValueChange={setTrendRange}
                   size="compact"
                   options={rangeOptions}
-                  className="w-full sm:w-auto"
-                  itemClassName="flex-1 justify-center sm:flex-initial [@media(pointer:coarse)]:!min-h-11"
+                  className="w-full [@container_(max-width:559.98px)]:w-full [@container_(min-width:560px)]:w-auto"
+                  itemClassName="flex-1 justify-center [@container_(min-width:560px)]:flex-initial"
                 />
               </div>
             }
@@ -734,7 +824,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
                   tokenData={trends}
                   sessionData={chatStats.dailyActivity}
                   emptyLabel={t('llm_usage:no_data')}
-                  tokensName="Tokens"
+                  tokensName={t('llm_usage:tokens')}
                   sessionsName={t('llm_usage:sessions')}
                 />
               </div>
@@ -742,12 +832,20 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           </Group>
 
           {/* 模型 / 模块分布 */}
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 [@container_(min-width:760px)]:grid-cols-2">
             <Group title={t('llm_usage:model_distribution')}>
-              <BarList items={modelItems} emptyLabel={t('llm_usage:no_data')} />
+              <BarList
+                items={modelItems}
+                emptyLabel={t('llm_usage:no_data')}
+                formatCacheRate={formatCacheRate}
+              />
             </Group>
             <Group title={t('llm_usage:module_stats')}>
-              <BarList items={callerItems} emptyLabel={t('llm_usage:no_data')} />
+              <BarList
+                items={callerItems}
+                emptyLabel={t('llm_usage:no_data')}
+                formatCacheRate={formatCacheRate}
+              />
             </Group>
           </div>
 
@@ -765,6 +863,7 @@ export const DataChartsPanel: React.FC<{ className?: string }> = ({ className })
           </Group>
         </>
       )}
+      </div>
     </div>
   );
 };

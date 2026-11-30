@@ -36,7 +36,16 @@ const MAX_ATTEMPTS = 50;
 const MAX_CONCURRENT_WAKES = 3;
 const WAKE_TURN_TIMEOUT_SECS = 300;
 const WAKE_SUMMARY_MAX_CHARS = 2000;
-const WAKE_TURN_SYSTEM_APPEND = '本回合由后端在无窗口值守模式下触发：一条子代理完成通知已作为当前输入注入。请消化该结果、视需要推进原任务，并给出简洁的进展汇总。不要重复派发已完成的子任务。';
+export const WAKE_TURN_VOLATILE_DIRECTIVE = '本回合由后端在无窗口值守模式下触发：一条子代理完成通知已作为当前输入注入。请消化该结果、视需要推进原任务，并给出简洁的进展汇总。不要重复派发已完成的子任务。';
+
+/**
+ * Tail volatile wrapper for headless wake turns. Placed in the trailing user
+ * message rather than `systemPromptAppend` so the session's frozen system
+ * prompt KV-cache prefix stays byte-identical across wake turns.
+ */
+export function formatWakeTurnPrompt(prompt: string): string {
+  return `${prompt}\n\n<wake_turn_context>\n${WAKE_TURN_VOLATILE_DIRECTIVE}\n</wake_turn_context>`;
+}
 /** Same 4000-char budget as the worker completion closure. */
 const ENVELOPE_SUMMARY_MAX_CHARS = 4000;
 
@@ -405,8 +414,8 @@ export class CompletionDispatcherRuntime {
     const wake = new HeadlessWakeScheduler(async request => {
       const run = deps.headlessTurn();
       if (run === undefined) throw new Error('headless agent turn runner is not available');
-      await run({ sessionId: request.sessionId, prompt: request.prompt, modelId: null,
-        systemPromptAppend: WAKE_TURN_SYSTEM_APPEND, timeoutMs: WAKE_TURN_TIMEOUT_SECS * 1000, cancellationToken: null });
+      await run({ sessionId: request.sessionId, prompt: formatWakeTurnPrompt(request.prompt), modelId: null,
+        systemPromptAppend: null, timeoutMs: WAKE_TURN_TIMEOUT_SECS * 1000, cancellationToken: null });
     }, deps.log, task => this.spawn(task));
     const worker = new DeliveryWorker({
       outbox, db: deps.db, storage: deps.storage, coordinator, state: deps.state,

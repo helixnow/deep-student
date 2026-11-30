@@ -1,6 +1,7 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { DsButton } from '@/components/ui/DsButton';
 import { EmbeddingReadinessBanner } from '../components/EmbeddingReadinessBanner';
+import { isVectorIndexUnavailable, openEmbeddingSettings, useEmbeddingReadiness } from '../embeddingReadiness';
 import { pLimit } from '@/utils/concurrency';
 import { Input } from '@/components/ui/shad/Input';
 import IndexDiagnosticPanel from './IndexDiagnosticPanel';
@@ -909,8 +910,31 @@ export const IndexStatusView: React.FC = () => {
     setInspectLoading(false);
   }, []);
 
+  const embeddingReadiness = useEmbeddingReadiness();
+  const isEmbeddingMissing = Boolean(
+    embeddingReadiness
+    && !embeddingReadiness.ready
+    && !isVectorIndexUnavailable(embeddingReadiness),
+  );
+
   // ========== 一键索引（执行 OCR 文本索引，多模态索引仅在启用时执行）==========
   const handleUnifiedIndex = useCallback(async () => {
+    if (isEmbeddingMissing) {
+      showGlobalNotification(
+        'error',
+        t('embeddingReadiness.title', { defaultValue: '知识库尚未启用：没有可用的嵌入模型' }),
+        t('embeddingReadiness.body', {
+          defaultValue: '资料可以上传和阅读，但无法被向量化，对话时检索不到。配置嵌入模型后，失败和待处理的资料会自动重新索引。',
+        }),
+        {
+          action: {
+            label: t('embeddingReadiness.action', { defaultValue: '配置嵌入模型' }),
+            onClick: openEmbeddingSettings,
+          },
+        },
+      );
+      return;
+    }
     if (!summary) return;
     if (batchIndexing || mmIndexing) {
       showGlobalNotification('warning', t('indexStatus.notification.pleaseWait'), t('indexStatus.notification.indexInProgress'));
@@ -1077,7 +1101,7 @@ export const IndexStatusView: React.FC = () => {
         loadData();
       }, 2000);
     }
-  }, [summary, batchIndexing, mmIndexing, computeMmBatchAggregate, loadData, t]);
+  }, [isEmbeddingMissing, summary, batchIndexing, mmIndexing, computeMmBatchAggregate, loadData, t]);
 
   // ★ 2026-07：删除死代码 handleReindexAll / handleMultimodalIndex。
   // 两者从未绑定 UI，且 handleMultimodalIndex 不过滤 mmIndexState==='indexed'，
@@ -2061,7 +2085,7 @@ export const IndexStatusView: React.FC = () => {
       {/* 顶部概览区 */}
       {useCompactHeader ? (
         /* ============ 紧凑布局（移动端 / 窄容器桌面窗口） ============ */
-        <div className="relative z-20 flex flex-col gap-2 px-3 py-2.5 border-b border-border/50 bg-background">
+        <div className="relative flex flex-col gap-2 px-3 py-2.5 border-b border-border/50 bg-background">
           {/* 第一行：进度环 + 关键数字 + 操作按钮 */}
           <div className="flex items-center gap-3">
             {/* 进度环 - 紧凑 */}
@@ -2597,33 +2621,31 @@ export const IndexStatusView: React.FC = () => {
 
       {/* 筛选栏 */}
       <div className="flex items-center gap-3 px-3 md:px-4 py-2 border-b border-border/50 bg-background">
-        <CustomScrollArea className="min-w-0 flex-1" orientation="horizontal" fullHeight={false}>
-          <div className="flex w-max min-w-full items-center gap-2">
-            <span className="text-xs font-medium text-muted-foreground/80 shrink-0">{t('indexStatus.filter.typeFilter')}</span>
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-muted/50 border border-border/40">
-              {['all', 'note', 'textbook', 'exam', 'translation', 'essay', 'mindmap', 'file', 'image'].map((type) => {
-                const isActive = selectedType === type;
-                const label = type === 'all' ? t('indexStatus.filter.all') : (RESOURCE_TYPE_CONFIG[type]?.labelKey ? t(RESOURCE_TYPE_CONFIG[type].labelKey) : type);
-                return (
-                  <DsButton
-                    key={type}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelectedType(type)}
-                    className={cn(
-                      '!h-7 !rounded-md !px-2.5 !py-0 text-xs font-medium border border-transparent [@media(pointer:coarse)]:!h-11',
-                      isActive
-                        ? 'bg-background text-foreground shadow-sm ring-1 ring-border/50'
-                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
-                    )}
-                  >
-                    {label}
-                  </DsButton>
-                );
-              })}
-            </div>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground/80 shrink-0">{t('indexStatus.filter.typeFilter')}</span>
+          <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-muted/50 border border-border/40">
+            {['all', 'note', 'textbook', 'exam', 'translation', 'essay', 'mindmap', 'file', 'image'].map((type) => {
+              const isActive = selectedType === type;
+              const label = type === 'all' ? t('indexStatus.filter.all') : (RESOURCE_TYPE_CONFIG[type]?.labelKey ? t(RESOURCE_TYPE_CONFIG[type].labelKey) : type);
+              return (
+                <DsButton
+                  key={type}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelectedType(type)}
+                  className={cn(
+                    '!h-7 !rounded-md !px-2.5 !py-0 text-xs font-medium border border-transparent [@media(pointer:coarse)]:!h-11',
+                    isActive
+                      ? 'bg-background text-foreground shadow-sm ring-1 ring-border/50'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                  )}
+                >
+                  {label}
+                </DsButton>
+              );
+            })}
           </div>
-        </CustomScrollArea>
+        </div>
         {!useCompactHeader && (
           <div className="text-xs tabular-nums text-muted-foreground shrink-0 pl-3 border-l border-border/50 whitespace-nowrap">
             <span className="font-semibold text-foreground/90">{summary.resources.length}</span>

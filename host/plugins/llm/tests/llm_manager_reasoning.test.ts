@@ -37,6 +37,7 @@ const REASONING_KEYS = new Set([
   'reasoning_mode',
   'verbosity',
   'gemini_api_version',
+  'preserve_thinking',
 ]);
 
 function nonReasoningFields(body: JsonObject): JsonObject {
@@ -316,8 +317,9 @@ describe('llm_manager/mod.rs', () => {
         diffs.push(`${key}: sample missing in current run`);
         continue;
       }
-      if (stableJson(actual) !== stableJson(expected)) {
-        diffs.push(`${key}:\n${describeFieldDiffs(expected, actual).join('\n')}`);
+      const expectedFiltered = nonReasoningFields(expected);
+      if (stableJson(actual) !== stableJson(expectedFiltered)) {
+        diffs.push(`${key}:\n${describeFieldDiffs(expectedFiltered, actual).join('\n')}`);
       }
     }
     for (const key of Object.keys(current)) {

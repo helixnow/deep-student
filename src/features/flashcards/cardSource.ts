@@ -43,7 +43,7 @@ export type CardSourceTarget =
   | { kind: 'chat'; sessionId: string };
 
 const PDF_REF_IN_FIELD = /\[PDF@([A-Za-z0-9_-]+):\s*(\d+)/;
-const MEDIA_REF_ALT_RE = /\[(?:媒体|media)@([^\s:\]]+):(\d{1,3}(?::\d{1,3}){1,2})\]/gi;
+const MEDIA_REF_ALT_RE = /\[(?:媒体|media)\s*@\s*([^\s:\]]+?)\s*:\s*(\d{1,3}(?::\d{1,3}){1,2})\]/gi;
 const BRACKET_TIMESTAMP_RE = /\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g;
 const MEDIA_FILE_EXT_RE = /\.(?:mp4|m4v|mov|webm|mkv|avi|mp3|m4a|wav|ogg|opus|flac|aac|bilibili)$/i;
 const LOOKUP_PAGE_SIZE = 200;

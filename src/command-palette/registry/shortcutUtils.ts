@@ -40,20 +40,73 @@ export function normalizeShortcut(shortcut: string): string {
 
 // ==================== 格式化 ====================
 
+const KEY_DISPLAY_MAP: Record<string, { mac: string; other: string }> = {
+  mod: { mac: '⌘', other: 'Ctrl' },
+  meta: { mac: '⌘', other: 'Win' },
+  cmd: { mac: '⌘', other: 'Ctrl' },
+  command: { mac: '⌘', other: 'Ctrl' },
+  ctrl: { mac: '⌃', other: 'Ctrl' },
+  control: { mac: '⌃', other: 'Ctrl' },
+  shift: { mac: '⇧', other: 'Shift' },
+  alt: { mac: '⌥', other: 'Alt' },
+  option: { mac: '⌥', other: 'Alt' },
+  space: { mac: 'Space', other: 'Space' },
+  enter: { mac: '↵', other: 'Enter' },
+  return: { mac: '↵', other: 'Enter' },
+  escape: { mac: 'Esc', other: 'Esc' },
+  esc: { mac: 'Esc', other: 'Esc' },
+  tab: { mac: '⇥', other: 'Tab' },
+  backspace: { mac: '⌫', other: 'Backspace' },
+  delete: { mac: '⌦', other: 'Delete' },
+  up: { mac: '↑', other: '↑' },
+  down: { mac: '↓', other: '↓' },
+  left: { mac: '←', other: '←' },
+  right: { mac: '→', other: '→' },
+  arrowup: { mac: '↑', other: '↑' },
+  arrowdown: { mac: '↓', other: '↓' },
+  arrowleft: { mac: '←', other: '←' },
+  arrowright: { mac: '→', other: '→' },
+  home: { mac: 'Home', other: 'Home' },
+  end: { mac: 'End', other: 'End' },
+  pageup: { mac: 'PageUp', other: 'PageUp' },
+  pagedown: { mac: 'PageDown', other: 'PageDown' },
+  insert: { mac: 'Insert', other: 'Insert' },
+  pause: { mac: 'Pause', other: 'Pause' },
+  comma: { mac: ',', other: ',' },
+  period: { mac: '.', other: '.' },
+};
+
 /**
  * 格式化快捷键为用户可读的显示格式
  *
- * macOS: `mod+shift+k` → `⌘⇧K`
- * Others: `mod+shift+k` → `Ctrl+Shift+K`
+ * macOS: `mod+shift+k` → `⌘⇧K`, `mod+shift+space` → `⌘⇧Space`, `f11` → `F11`
+ * Others: `mod+shift+k` → `Ctrl+Shift+K`, `mod+shift+space` → `Ctrl+Shift+Space`, `f11` → `F11`
  */
 export function formatShortcut(shortcut: string): string {
+  const trimmed = shortcut.trim();
+  if (!trimmed) return '';
   const isMac = isMacOS();
-  return shortcut
-    .replace(/mod/gi, isMac ? '⌘' : 'Ctrl')
-    .replace(/shift/gi, isMac ? '⇧' : 'Shift')
-    .replace(/alt/gi, isMac ? '⌥' : 'Alt')
-    .replace(/\+/g, isMac ? '' : '+')
-    .replace(/\b([a-z])\b/gi, (match) => match.toUpperCase());
+  const tokens = trimmed
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const formatted = tokens.map((token) => {
+    const lower = token.toLowerCase();
+    const mapped = KEY_DISPLAY_MAP[lower];
+    if (mapped) {
+      return isMac ? mapped.mac : mapped.other;
+    }
+    if (/^f([1-9]|1[0-2])$/i.test(lower)) {
+      return lower.toUpperCase();
+    }
+    if (token.length === 1 && /^[a-z]$/i.test(token)) {
+      return token.toUpperCase();
+    }
+    return token;
+  });
+
+  return formatted.join(isMac ? '' : '+');
 }
 
 // ==================== 事件解析 ====================

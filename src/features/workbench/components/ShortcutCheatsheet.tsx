@@ -30,6 +30,7 @@ import {
 import { WallpaperReplica } from '../core/liquidGlassLens';
 import { useFocusReturn } from '../hooks/useWorkbenchA11y';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { isImeComposing } from '@/utils/keyboard';
 import './ShortcutCheatsheet.css';
 
 /** 关闭后保留 DOM 播放退场动画的时长（与 CSS --wb-cheat-duration 对齐） */
@@ -153,6 +154,19 @@ const ShortcutCheatsheetComponent: React.FC = () => {
     };
   }, [rendered]);
 
+  // Esc 直接关闭速查表（兼容独立挂载及输入法候选态保护）
+  useEffect(() => {
+    if (!open) return undefined;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !isImeComposing(e)) {
+        e.preventDefault();
+        closeCheatsheet();
+      }
+    };
+    document.addEventListener('keydown', onEsc);
+    return () => document.removeEventListener('keydown', onEsc);
+  }, [open, closeCheatsheet]);
+
   // 打开时聚焦面板；Tab 在面板内循环（轻量焦点陷阱）
   useEffect(() => {
     if (!open) return undefined;
@@ -256,7 +270,7 @@ const ShortcutCheatsheetComponent: React.FC = () => {
           <h2 className="wb-cheat-title">{t('workbench:cheatsheet.title')}</h2>
           <button
             type="button"
-            className="wb-cheat-close wb-focus-ring"
+            className="wb-cheat-close wb-focus-ring [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
             onClick={closeCheatsheet}
             aria-label={t('workbench:cheatsheet.close')}
           >

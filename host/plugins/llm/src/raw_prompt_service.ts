@@ -16,6 +16,7 @@ import {
   providerBodyIndicatesContextWindow, runWithFailover, tagEstablishFailure,
 } from './routing.ts';
 import { applyReasoningConfig, type JsonObject } from './question_authoring.ts';
+import { applyRuntimeReasoningOverrides } from './runtime_reasoning.ts';
 import { applyGenerationParams } from './generation.ts';
 import { resolveQuirks } from './provider_quirks.ts';
 import { requestAdapterForConfig } from './adapters/registry.ts';
@@ -122,11 +123,16 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
       }
     }
     const body: JsonObject = { model: config.model, messages: [{ role: 'user', content: contentParts }],
-      stream: false, temperature: config.temperature };
+      stream: false, temperature: config.temperature, cache_retention: 'none' };
     const thinkingOverride = rawPromptThinkingOverride(opts);
-    if (thinkingOverride === null) requestAdapterForConfig(config).validateReasoningConfig(config);
-    applyReasoningConfig(body, config, thinkingOverride);
-    applyGenerationParams(body, config, quirks);
+    const effectiveConfig = thinkingOverride === false ? structuredClone(config) : config;
+    if (thinkingOverride === false) {
+      applyRuntimeReasoningOverrides(effectiveConfig, false, null, null);
+    } else if (thinkingOverride === null) {
+      requestAdapterForConfig(effectiveConfig).validateReasoningConfig(effectiveConfig);
+    }
+    applyReasoningConfig(body, effectiveConfig, thinkingOverride);
+    applyGenerationParams(body, effectiveConfig, quirks);
     const maximum = body.max_completion_tokens ?? body.max_tokens;
     if (maximum !== undefined) body.max_total_tokens = maximum;
     if (opts.forceJson && quirks.force_json_response_format) body.response_format = { type: 'json_object' };
@@ -203,9 +209,10 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
     const assistantMessage = typeof content === 'string' ? content : '';
     const usage = object !== null && typeof object === 'object' && !Array.isArray(object) && 'usage' in object
       ? object.usage : undefined;
-    const tokens = extractUsageTokens(usage ?? null, estimateTokens(assistantMessage),
+    const hasMeasuredUsage = usage !== undefined && usage !== null && typeof usage === 'object' && !Array.isArray(usage);
+    const tokens = extractUsageTokens(hasMeasuredUsage ? usage : null, estimateTokens(assistantMessage),
       Math.max(1, Math.floor(utf8ByteLength(prompt) / 4)));
-    record(callerType, config.model, true, null, usageProtocol, usage === undefined ? 'heuristic' : 'api', tokens, true);
+    record(callerType, config.model, true, null, usageProtocol, hasMeasuredUsage ? 'api' : 'heuristic', tokens, true);
     return { assistant_message: assistantMessage, raw_response: JSON.stringify(normalized),
       chain_of_thought_details: null, cancelled: false };
   }
@@ -255,7 +262,7 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
 
   /** model2_pipeline.rs:8702 call_with_config_id_raw_prompt_scoped, shared by both public exits. */
   async function withConfigIdScoped(configId: string, prompt: string, agentSessionId: string | null,
-    signal: AbortSignal | null = null): Promise<StandardModel2Output> {
+    signal: AbortSignal | null = null, disableThinking = false): Promise<StandardModel2Output> {
     checkVisualCancellation(signal);
     const configs = await runtime.manager.getApiConfigs();
     checkVisualCancellation(signal);
@@ -266,7 +273,7 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
       config = await runtime.manager.getModel2Config();
     }
     // CR-R2-01: force_json=false so gpt-* models keep Markdown summaries.
-    return withFailover(structuredClone(config), prompt, null, { forceJson: false, disableThinking: false }, 'chat_v2',
+    return withFailover(structuredClone(config), prompt, null, { forceJson: false, disableThinking }, 'chat_v2',
       'compaction', agentSessionId, signal);
   }
 
@@ -275,7 +282,7 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
     async callWithConfigIdRawPrompt(configId, prompt, signal) {
       if (signal?.aborted) throw signal.reason;
       try {
-        return await withConfigIdScoped(configId, prompt, null, signal ?? null);
+        return await withConfigIdScoped(configId, prompt, null, signal ?? null, false);
       } catch (error) {
         if (signal?.aborted) throw signal.reason;
         throw error;
@@ -283,7 +290,7 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
     },
     /** model2_pipeline.rs:8692, retaining the real agent session. */
     callAgentCompactionRawPrompt: (configId, prompt, agentSessionId) =>
-      withConfigIdScoped(configId, prompt, agentSessionId),
+      withConfigIdScoped(configId, prompt, agentSessionId, null, true),
     /** model2_pipeline.rs:8867 → :8876 call_chat_title_raw_prompt_scoped. */
     async callAgentChatTitleRawPrompt(prompt, agentSessionId) {
       const config = await runtime.manager.getChatTitleModelConfig();
@@ -329,13 +336,15 @@ export function createRawPromptService(runtime: RawPromptRuntime): LlmRawPrompt 
       }
     },
     /** model2_pipeline.rs:8842 call_memory_decision_raw_prompt → :8909 call_raw_prompt_with_config. */
-    async callMemoryDecisionRawPrompt(prompt, signal) {
+    async callMemoryDecisionRawPrompt(prompt, signal, opts) {
       // Rust consumers cancel by dropping this future (semantic_dedup.rs:335 tokio::time::timeout);
       // the cancellation outcome is the caller's, so reject with its own abort reason.
       if (signal?.aborted) throw signal.reason;
       try {
         const config = await runtime.manager.getMemoryDecisionModelConfig();
-        return await withFailover(config, prompt, null, { forceJson: true, disableThinking: false }, 'memory',
+        const forceJson = opts?.forceJson ?? true;
+        const disableThinking = opts?.disableThinking ?? true;
+        return await withFailover(config, prompt, null, { forceJson, disableThinking }, 'memory',
           'memory_decision', null, signal ?? null);
       } catch (error) {
         if (signal?.aborted) throw signal.reason;

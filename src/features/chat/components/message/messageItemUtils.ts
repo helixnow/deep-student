@@ -39,6 +39,9 @@ export function aggregateVariantUsage(
     cachedTokens: usages.some((u) => u.cachedTokens !== undefined)
       ? usages.reduce((sum, u) => sum + (u.cachedTokens ?? 0), 0)
       : undefined,
+    cacheWriteTokens: usages.some((u) => u.cacheWriteTokens !== undefined)
+      ? usages.reduce((sum, u) => sum + (u.cacheWriteTokens ?? 0), 0)
+      : undefined,
     source: usages.length > 1 ? 'mixed' : usages[0].source,
   };
 }
@@ -95,15 +98,26 @@ export function extractMessageContentFromBlocks(blocks: Block[]): string {
 }
 
 /**
- * 从内容中提取笔记标题（剥离 XML 标签，防止 <thinking> 作为标题）
+ * 从内容中提取笔记标题（剥离所有级别 Markdown `#` 前缀与 XML 标签，避免标题残留 `## ` 或 `<thinking>`）
  */
-export function extractNoteTitle(content: string): string {
-  const headingMatch = content.match(/^#\s+(.+)$/m);
-  if (headingMatch) return headingMatch[1].trim().slice(0, 100);
-  const firstLine = content.split('\n')[0].replace(/<\/?[^>]+>/g, '').trim();
-  if (firstLine.length > 0) return firstLine.slice(0, 60) + (firstLine.length > 60 ? '...' : '');
+export function extractNoteTitle(content: string, locale?: string): string {
+  const headingMatch = content.match(/^#{1,6}\s+(.+?)\s*#*$/m);
+  if (headingMatch) {
+    const cleanedHeading = headingMatch[1]
+      .replace(/<\/?[^>]+>/g, '')
+      .replace(/[*_`~]/g, '')
+      .trim();
+    if (cleanedHeading.length > 0) return cleanedHeading.slice(0, 100);
+  }
+  const firstNonEmptyLine = content
+    .split('\n')
+    .map((line) => line.replace(/<\/?[^>]+>/g, '').replace(/^#{1,6}\s*/, '').replace(/\s*#*$/, '').trim())
+    .find((line) => line.length > 0);
+  if (firstNonEmptyLine) {
+    return firstNonEmptyLine.slice(0, 60) + (firstNonEmptyLine.length > 60 ? '...' : '');
+  }
   return i18n.t('chatV2:messageItem.actions.noteDefaultTitle', {
-    date: new Date().toLocaleDateString(i18n.resolvedLanguage ?? i18n.language),
+    date: new Date().toLocaleDateString(locale ?? i18n.resolvedLanguage ?? i18n.language),
   });
 }
 

@@ -241,9 +241,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         data-spring-loading={activeSpringLoading ? 'true' : undefined}
         className={cn(
           // 触屏/移动壳行高 64px（LIST_ITEM_HEIGHT_TOUCH），用 px 而非 rem，避免根字号把 4rem 缩成 56px
-          "group relative flex h-full min-h-10 min-w-0 overflow-hidden items-center gap-2 px-3 py-1.5 cursor-default select-none",
-          "max-md:min-h-[64px] max-md:gap-2.5 max-md:px-3.5 max-md:py-2.5",
-          "[@media(pointer:coarse)]:min-h-[64px] [@media(pointer:coarse)]:gap-2.5 [@media(pointer:coarse)]:px-3.5 [@media(pointer:coarse)]:py-2.5",
+          "@container/finder-row group relative flex h-full min-h-10 min-w-0 overflow-hidden items-center gap-2 px-3 py-1.5 cursor-default select-none",
+          "max-md:min-h-[64px] max-md:gap-2.5 max-md:px-3.5 max-md:py-2",
+          "[@media(pointer:coarse)]:min-h-[64px] [@media(pointer:coarse)]:gap-2.5 [@media(pointer:coarse)]:px-3.5 [@media(pointer:coarse)]:py-2",
           "transition-[background-color,opacity] duration-100 ease-out",
           // 触屏按压即时反馈（无 hover 心智，点按瞬间需要可见响应）
           !isSelected && "hover:bg-[var(--interactive-hover)]/70 [@media(pointer:coarse)]:active:bg-[var(--interactive-hover)]",
@@ -300,68 +300,80 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           </div>
         )}
 
-        {/* 名称 + 收藏 */}
-        <div className="flex-1 min-w-0 flex items-center gap-1.5" title={isEditing ? undefined : rowTitle}>
-          <InlineEditText
-            value={item.name}
-            displayValue={shownName}
-            isEditing={isEditing}
-            onConfirm={handleEditConfirm}
-            onCancel={handleEditCancel}
-            selectNameOnly={item.type !== 'folder'}
-            ariaLabel={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : t('learningHub:contextMenu.rename')}
-            placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
-            textClassName={cn(
-              'min-w-0 flex-1 truncate block text-ui font-normal',
-              'max-md:!text-lg max-md:leading-5 [@media(pointer:coarse)]:!text-lg [@media(pointer:coarse)]:leading-5',
-              isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+        {/* 名称 + 收藏（窄屏/触屏下第二行紧凑展示类型与修改时间，避免右侧元数据挤压主标题） */}
+        <div className="flex-1 min-w-0 flex flex-col justify-center gap-0.5" title={isEditing ? undefined : rowTitle}>
+          <div className="min-w-0 flex items-center gap-1.5">
+            <InlineEditText
+              value={item.name}
+              displayValue={shownName}
+              isEditing={isEditing}
+              onConfirm={handleEditConfirm}
+              onCancel={handleEditCancel}
+              selectNameOnly={item.type !== 'folder'}
+              ariaLabel={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : t('learningHub:contextMenu.rename')}
+              placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
+              textClassName={cn(
+                'min-w-0 flex-1 truncate block text-ui font-normal',
+                'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
+                isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+              )}
+              // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
+              inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
+            />
+            {isFavorite && (
+              <Star size={useComfortableList ? 14 : 12} className="text-warning shrink-0" />
             )}
-            // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
-            inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
-          />
-          {isFavorite && (
-            <Star size={useComfortableList ? 14 : 12} className="text-warning shrink-0" />
-          )}
-          {/* ★ 记忆 badge */}
-          {memoryMeta && (
-            <>
-              <span className={cn('px-1 py-0 rounded text-2xs font-medium shrink-0', MEMORY_TYPE_STYLES[memoryMeta.memoryType] || 'bg-muted')}>
-                {t(`learningHub:finder.memoryMeta.type.${memoryMeta.memoryType}`, memoryMeta.memoryType)}
-              </span>
-              {memoryMeta.memoryPurpose !== 'memorized' && MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] && (
-                <span className={cn('px-1 py-0 rounded text-2xs shrink-0', MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] || 'bg-muted')}>
-                  {t(`learningHub:finder.memoryMeta.purpose.${memoryMeta.memoryPurpose}`, memoryMeta.memoryPurpose)}
+            {/* ★ 记忆 badge */}
+            {memoryMeta && (
+              <>
+                <span className={cn('px-1 py-0 rounded text-2xs font-medium shrink-0', MEMORY_TYPE_STYLES[memoryMeta.memoryType] || 'bg-muted')}>
+                  {t(`learningHub:finder.memoryMeta.type.${memoryMeta.memoryType}`, memoryMeta.memoryType)}
                 </span>
-              )}
-              {memoryMeta.isImportant && (
-                <Star size={10} className="text-warning shrink-0" />
-              )}
-            </>
+                {memoryMeta.memoryPurpose !== 'memorized' && MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] && (
+                  <span className={cn('px-1 py-0 rounded text-2xs shrink-0', MEMORY_PURPOSE_STYLES[memoryMeta.memoryPurpose] || 'bg-muted')}>
+                    {t(`learningHub:finder.memoryMeta.purpose.${memoryMeta.memoryPurpose}`, memoryMeta.memoryPurpose)}
+                  </span>
+                )}
+                {memoryMeta.isImportant && (
+                  <Star size={10} className="text-warning shrink-0" />
+                )}
+              </>
+            )}
+          </div>
+          {!compact && useComfortableList && (
+            <div className={cn(
+              'min-w-0 truncate text-caption leading-4 @[440px]/finder-row:hidden',
+              isSelected ? 'text-primary-foreground/80' : 'text-muted-foreground/70',
+            )}>
+              {[typeLabel, childCountLabel ?? (item.type !== 'folder' && item.size !== undefined ? formatSize(item.size) : undefined), relativeTime]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
           )}
         </div>
         
-        {/* 右侧元数据 - 始终可见 */}
-        {(!compact || isTouchPrimary) && (
+        {/* 右侧元数据 - 宽容器同行展示，窄容器退让给主标题 */}
+        {(!compact || useComfortableList) && (
           <div className="flex items-center gap-2.5 shrink-0">
             {!compact && (
-              <>
+              <div className="hidden @[440px]/finder-row:flex items-center gap-2.5 shrink-0">
                 {/* 子项数量（文件夹）或文件大小（文件类） */}
                 {(childCountLabel || (item.type !== 'folder' && item.size !== undefined)) && (
-                  <span className={cn('text-[11px] tabular-nums min-w-12 whitespace-nowrap text-right max-md:text-caption [@media(pointer:coarse)]:text-caption', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/50')}>
+                  <span className={cn('text-caption tabular-nums min-w-12 whitespace-nowrap text-right', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/50')}>
                     {childCountLabel ?? formatSize(item.size)}
                   </span>
                 )}
                 {/* 类型标签 */}
                 {typeLabel && (
-                  <span className={cn('text-2xs shrink-0 max-md:text-caption [@media(pointer:coarse)]:text-caption', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/50')}>
+                  <span className={cn('text-2xs shrink-0', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/50')}>
                     {typeLabel}
                   </span>
                 )}
                 {/* 修改时间 */}
-                <span className={cn('text-[11px] tabular-nums shrink-0 max-md:text-caption [@media(pointer:coarse)]:text-caption', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/55')}>
+                <span className={cn('text-caption tabular-nums shrink-0', isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/55')}>
                   {relativeTime}
                 </span>
-              </>
+              </div>
             )}
             {/* 回收站行内显式操作：恢复 / 彻底删除（含行内二次确认） */}
             {isTrashView && (
@@ -453,21 +465,26 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                 )}
               </div>
             )}
-            {/* 更多操作按钮 - 桌面悬停显示，触屏常显（N-4） */}
+            {/* 更多操作按钮 - 桌面悬停显示，触屏/窄屏常显（N-4） */}
             <DsButton
               variant="ghost"
               size="icon"
               iconOnly
               className={cn(
-                'shrink-0 hover:bg-[var(--interactive-hover)] transition-opacity duration-150',
+                'shrink-0 transition-opacity duration-150',
+                isSelected
+                  ? '!text-primary-foreground hover:!bg-primary-foreground/15 hover:!text-primary-foreground'
+                  : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
                 isTouchPrimary
                   ? '!h-11 !w-11 !p-2.5 opacity-100'
-                  : '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                  : useComfortableList
+                    ? '!h-8 !w-8 !p-1.5 opacity-100'
+                    : '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
               )}
               onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
               aria-label={t('common:more')}
             >
-              <DotsThree size={isTouchPrimary ? 20 : 16} className={isSelected ? 'text-primary-foreground/80' : 'text-muted-foreground/60'} />
+              <DotsThree size={isTouchPrimary ? 20 : 16} />
             </DsButton>
           </div>
         )}
@@ -485,8 +502,8 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       className={cn(
         "group relative flex flex-col items-center cursor-default select-none",
         isTrashView
-          ? "p-1.5 box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
-          : "p-2 box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[104px] shrink-0",
+          ? "p-[6px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
+          : "p-[8px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] min-h-[104px] h-[116px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -554,7 +571,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       {/* 自定义 SVG 图标或程序化封面：固定盒，防止被网格单元横向拉伸 */}
       <div className={cn(
         'flex shrink-0 items-center justify-center overflow-hidden rounded-lg',
-        isTrashView ? 'mb-1 h-9 w-9' : 'mb-1.5 h-12 w-12',
+        isTrashView ? 'mb-[4px] h-[36px] w-[36px]' : 'mb-[6px] h-[48px] w-[48px]',
         isActive && !isSelected && 'bg-[var(--interactive-selected)]'
       )}>
         {item.metadata?.coverMode === 'procedural' && item.type !== 'folder' ? (
@@ -571,7 +588,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         ) : (
           <CustomIcon
             size={isTrashView ? 36 : 48}
-            className={isTrashView ? 'h-9 w-9 max-w-full shrink-0' : 'h-12 w-12 max-w-full shrink-0'}
+            className={isTrashView ? 'h-[36px] w-[36px] max-w-full shrink-0' : 'h-[48px] w-[48px] max-w-full shrink-0'}
           />
         )}
       </div>

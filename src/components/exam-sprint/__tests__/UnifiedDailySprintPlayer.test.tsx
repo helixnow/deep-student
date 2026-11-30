@@ -849,4 +849,63 @@ describe('UnifiedDailySprintPlayer', () => {
       disposePdf();
     }
   });
+
+  it('offers a one-click Sprint across all spaces CTA on scoped empty phase and reloads with global scope (DEFECT-4)', async () => {
+    const emptyScopedPlan: DailySprintPlan = {
+      ...buildPlanFixture(),
+      planSessionId: 'sprint_empty_scoped',
+      items: [],
+      readinessBefore: buildReadinessFixture({ selectedSprintCount: 0, estimatedSprintMinutes: 0 }),
+    };
+    const globalPlan: DailySprintPlan = {
+      ...buildPlanFixture(),
+      planSessionId: 'sprint_global_fallback',
+      config: {
+        ...buildPlanFixture().config,
+        spaceId: null,
+        rootFolderId: null,
+        defaultDeckId: null,
+      },
+      items: [buildPlanFixture().items[0]],
+    };
+
+    const buildRequests: Array<Record<string, unknown>> = [];
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'getExamReadiness') {
+          return buildReadinessFixture({ spaceId: null, selectedSprintCount: 3, estimatedSprintMinutes: 2 });
+        }
+        if (payload?.method === 'buildDailySprintPlan') {
+          const req = (payload.args as Array<Record<string, unknown>>)[0];
+          buildRequests.push(req);
+          return globalPlan;
+        }
+        return null;
+      },
+    });
+
+    render(
+      <UnifiedDailySprintPlayer
+        spaceId="space_calc"
+        rootFolderId="fld_calc"
+        defaultDeckIdOverride="Calculus"
+        initialPlan={emptyScopedPlan}
+        usePortal={false}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const globalCta = await screen.findByTestId('sprint-empty-global-cta');
+    expect(globalCta.textContent).toContain('冲刺全部空间待复习');
+
+    fireEvent.click(globalCta);
+
+    await screen.findByTestId('sprint-reveal-button');
+    expect(buildRequests).toHaveLength(1);
+    expect(buildRequests[0]).toMatchObject({
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    });
+  });
 });

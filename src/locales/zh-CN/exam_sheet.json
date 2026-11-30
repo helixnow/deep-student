@@ -689,6 +689,7 @@
     "taskSubmitted": "任务已提交，将在后台生成；可以关闭本面板，完成后会通知你",
     "taskCompleted": "AI 出题完成：{{count}} 道题待确认",
     "taskFailed": "AI 出题失败：{{error}}",
+    "modelNotConfigured": "尚未配置对话或出题模型，请先前往设置添加可用模型",
     "backgroundHint": "出题在后台进行，关闭面板或切换页面都不会中断；完成后会通知你",
     "closeKeepRunning": "关闭并后台运行",
     "skippedReferences": "{{count}} 份参考资料未能送入模型：",

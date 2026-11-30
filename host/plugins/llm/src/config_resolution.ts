@@ -1,9 +1,8 @@
 /** Credential/header validation and vendor/profile runtime resolution. */
 import type { ApiConfig, ModelProfile, VendorConfig } from '../api.ts';
 import { AUTH_MODE_NONE, AUTH_MODE_OPENAI_CODEX_OAUTH, effectiveApiProtocolForConfig,
-  resolvePreferredProtocolForProvider } from './protocol.ts';
+  resolvePreferredProtocolForProvider, rewriteVendorBaseUrlForProtocol } from './protocol.ts';
 import { looksLikeImageGenerationModelId, looksLikeMultimodalEmbedding, resolveCapabilityOverrides } from './capabilities.ts';
-import { isOpencodeGoConfig, baseUrlForProtocol } from './opencode_go.ts';
 
 export function isMaskedSecret(value: string): boolean {
   const trimmed = value.trim();
@@ -79,8 +78,13 @@ export function mergeVendorProfile(vendor: VendorConfig, profile: ModelProfile, 
     repetitionPenalty: profile.repetitionPenalty, reasoningSplit: profile.reasoningSplit, effort: profile.effort,
     verbosity: profile.verbosity, isFavorite: profile.isFavorite, maxTokensLimit,
     contextWindow: profile.contextWindow ?? capabilityOverrides.contextWindow, extraBody: profile.extraBody,
+    ...(vendor.enablePromptCacheKey !== undefined ? { enablePromptCacheKey: vendor.enablePromptCacheKey } : {}),
   };
-  if (isOpencodeGoConfig(runtime)) runtime.baseUrl = baseUrlForProtocol(runtime.baseUrl, effectiveApiProtocolForConfig(runtime));
+  runtime.baseUrl = rewriteVendorBaseUrlForProtocol(
+    runtime.providerType,
+    runtime.baseUrl,
+    effectiveApiProtocolForConfig(runtime),
+  );
   return { vendor: { ...vendor }, profile: { ...profile }, runtime };
 }
 /** Preserve user changes while refreshing fields unchanged since the previous built-in snapshot. */

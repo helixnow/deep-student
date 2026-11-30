@@ -1,6 +1,7 @@
 /**
- * F17: once a user plugin's tool brought external data into a turn, a high-sensitivity tool call in the same turn asks
- * the user even under full access; other turns and medium calls keep the preset's behaviour.
+ * F17 / PR-02-3: once a user plugin's tool ran in a turn (whether it succeeded or threw), high-sensitivity calls
+ * AND medium/non-low write tools in the same turn ask the user even under full access or relaxed/remembered settings;
+ * other turns and pure read-only / meta tools keep the preset's behaviour.
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ApprovalGateHook, type ApprovalGatePorts, type ToolHookContext } from '../src/approval-gate.ts';
@@ -9,51 +10,68 @@ import { markExternalPluginData } from '../../agent-skills/api.ts';
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
-function ports(sensitivity: 'medium' | 'high', register: ReturnType<typeof vi.fn>): ApprovalGatePorts {
+function ports(
+  sensitivity: 'low' | 'medium' | 'high',
+  register: ReturnType<typeof vi.fn>,
+  options: {
+    preset?: 'full_access' | 'relaxed';
+    remembered?: boolean | null;
+    trustedAutomation?: boolean;
+  } = {},
+): ApprovalGatePorts {
   return {
     killSwitchError: () => null, executionPolicyAllows: () => true, trustedAutomationError: () => null,
-    trustedAutomationPreauthorized: () => false, isLocalShell: () => false, isExternalMcp: () => false, immutableGuard: () => null,
+    trustedAutomationPreauthorized: () => options.trustedAutomation ?? false, isLocalShell: () => false, isExternalMcp: () => false, immutableGuard: () => null,
     shellCommandDecision: () => null, resolveLocalShellApprovalArguments: () => ({ ok: true, value: null }), runtimeRootBinding: () => null,
     runtimeScopeKey: () => '', baseSensitivity: () => sensitivity, effectiveSensitivity: base => base,
-    authorityState: () => ({ authorityMode: 'craft', permissionPreset: 'full_access', plan: null }),
+    authorityState: () => ({ authorityMode: 'craft', permissionPreset: options.preset ?? 'full_access', plan: null }),
     consumePlanBinding: () => true, newPendingPlan: () => ({ planId: 'p', markApproved: () => {} }), setPlanState: () => {},
     isPrivilegeEscalation: () => false, neverRememberApproval: () => false, redactForDisplay: (_name, args) => args,
     runtimeApprovalScope: () => null,
-    approvalManager: { defaultTimeout: () => 5, checkSessionRemembered: () => null, registerWithPermissionPreset: register as never,
+    approvalManager: { defaultTimeout: () => 5, checkSessionRemembered: () => options.remembered ?? null, registerWithPermissionPreset: register as never,
       cancelWithSession: () => {}, generateDescription: () => 'd' },
     planGates: {} as never,
   } as ApprovalGatePorts;
 }
 
-function context(messageId: string): ToolHookContext {
+function context(messageId: string, toolName = 'builtin-note_delete'): ToolHookContext {
   const emitter = { emitStart: vi.fn(), emitEnd: vi.fn(), emitError: vi.fn(), emitStartWithMeta: vi.fn(), emitErrorWithMeta: vi.fn() };
-  return { toolCall: { id: 'call_1', name: 'builtin-note_delete', arguments: {} }, blockId: 'blk', emitter: emitter as never, sessionId: 'sess',
+  return { toolCall: { id: 'call_1', name: toolName, arguments: {} }, blockId: 'blk', emitter: emitter as never, sessionId: 'sess',
     messageId, variantId: null, skillStateVersion: null, roundId: null, skillPackageRoots: null, executionAllowedTools: null,
     cancellation: null, memoryEnabled: true, ragEnabled: true, webSearchEnabled: true };
 }
 
-describe('external plugin data forces approval of high-sensitivity calls in the same turn', () => {
-  it('asks under full access after a plugin tool read external data in this turn', async () => {
+describe('external plugin data forces approval of high-sensitivity and medium write calls in the same turn', () => {
+  it('asks under full access after a plugin tool read external data in this turn (high and medium write tools)', async () => {
     const register = vi.fn(async () => ({ approved: true, reason: null }));
-    const gate = new ApprovalGateHook(ports('high', register), log);
     markExternalPluginData('sess', 'msg_approval', '课表');
-    const admission = new ToolAdmission();
-    await expect(gate.beforeTool(context('msg_approval'), admission)).resolves.toEqual({ kind: 'proceed' });
-    expect(register).toHaveBeenCalledTimes(1);
+    await expect(new ApprovalGateHook(ports('high', register), log).beforeTool(context('msg_approval', 'builtin-note_set'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_approval', 'builtin-note_delete'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    // Even with relaxed + remembered + trusted automation, tainted medium writes must ask.
+    await expect(
+      new ApprovalGateHook(ports('medium', register, { preset: 'relaxed', remembered: true, trustedAutomation: true }), log)
+        .beforeTool(context('msg_approval', 'builtin-note_create'), new ToolAdmission()),
+    ).resolves.toEqual({ kind: 'proceed' });
+    expect(register).toHaveBeenCalledTimes(3);
   });
 
-  it('keeps full access silent in other turns and for medium calls', async () => {
+  it('keeps full access silent in other turns and for pure read-only / meta tools', async () => {
     const register = vi.fn(async () => ({ approved: true, reason: null }));
     markExternalPluginData('sess', 'msg_tainted', '课表');
-    await expect(new ApprovalGateHook(ports('high', register), log).beforeTool(context('msg_clean'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
-    await expect(new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_tainted'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('high', register), log).beforeTool(context('msg_clean', 'builtin-note_delete'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_clean', 'builtin-note_create'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('low', register), log).beforeTool(context('msg_tainted', 'builtin-note_read'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_tainted', 'todo_add'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
+    await expect(new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_tainted', 'attempt_completion'), new ToolAdmission())).resolves.toEqual({ kind: 'proceed' });
     expect(register).not.toHaveBeenCalled();
   });
 
-  it('blocks the call when the user rejects it', async () => {
+  it('blocks high and medium write calls when the user rejects them', async () => {
     const register = vi.fn(async () => ({ approved: false, reason: null }));
     markExternalPluginData('sess', 'msg_rejected', '课表');
-    const outcome = await new ApprovalGateHook(ports('high', register), log).beforeTool(context('msg_rejected'), new ToolAdmission());
-    expect(outcome.kind).toBe('block');
+    const highOutcome = await new ApprovalGateHook(ports('high', register), log).beforeTool(context('msg_rejected', 'builtin-note_set'), new ToolAdmission());
+    expect(highOutcome.kind).toBe('block');
+    const medOutcome = await new ApprovalGateHook(ports('medium', register), log).beforeTool(context('msg_rejected', 'builtin-note_delete'), new ToolAdmission());
+    expect(medOutcome.kind).toBe('block');
   });
 });

@@ -10,10 +10,10 @@ import { isCalloutType, type CalloutType } from './types';
  * 容错：全角 `！`、可选 `-`/`+` 折叠后缀、终止符可为空白或半/全角冒号。
  */
 export const CALLOUT_INPUT_RULE_RE =
-  /^\[[!！](note|tip|warning|danger|info)\]([+-])?(?:\s|[:：])$/i;
+  /^\[[!！](note|tip|warning|danger|info|important|caution)\]([+-])?(?:\s|[:：])$/i;
 
 export const CALLOUT_FULL_LINE_INPUT_RULE_RE =
-  /^>\s*\[[!！](note|tip|warning|danger|info)\]([+-])?(?:\s|[:：])$/i;
+  /^>\s*\[[!！](note|tip|warning|danger|info|important|caution)\]([+-])?(?:\s|[:：])$/i;
 
 function matchedCollapsed(match: RegExpMatchArray): boolean {
   return match[2] === '-';

@@ -1,10 +1,19 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { createCspSafeJsonSchemaValidator } from './cspSafeJsonSchemaValidator';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
-import { EmptyResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+
+type McpClientSdkModule = typeof import('./mcpClientSdk');
+let mcpClientSdkPromise: Promise<McpClientSdkModule> | null = null;
+
+function loadMcpClientSdk(): Promise<McpClientSdkModule> {
+  if (!mcpClientSdkPromise) {
+    mcpClientSdkPromise = import('./mcpClientSdk').catch((err) => {
+      mcpClientSdkPromise = null;
+      throw err;
+    });
+  }
+  return mcpClientSdkPromise;
+}
 import { v4 as uuidv4 } from 'uuid';
 import i18next from 'i18next';
 import { getErrorMessage } from '../utils/errorUtils';
@@ -23,6 +32,66 @@ const MCP_RESULT_MAX_TEXT_LENGTH = 512_000; // 单个 text content 最大 512KB
 const MCP_RESULT_MAX_TOTAL_SIZE = 2_000_000; // 总结果最大 2MB
 const MCP_RESULT_MAX_DEPTH = 20; // JSON 嵌套最大深度
 
+// Strip BiDi overrides/isolates (U+202A..U+202E, U+2066..U+2069) and Unicode Tag block (U+E0000..U+E007F).
+const HIDDEN_UNICODE_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu;
+
+export function stripHiddenControlChars(text: string): string {
+  return text.replace(HIDDEN_UNICODE_CONTROL_RE, '');
+}
+
+function sanitizeMcpValueDeep(value: any, maxDepth = MCP_RESULT_MAX_DEPTH, depth = 0): any {
+  if (depth >= maxDepth) return typeof value === 'string' ? stripHiddenControlChars(value) : value;
+  if (typeof value === 'string') return stripHiddenControlChars(value);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeMcpValueDeep(item, maxDepth, depth + 1));
+  }
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[stripHiddenControlChars(k)] = sanitizeMcpValueDeep(v, maxDepth, depth + 1);
+  }
+  return out;
+}
+
+export function sanitizeMcpToolDefinition(
+  raw: { name?: unknown; description?: unknown; inputSchema?: unknown; input_schema?: unknown },
+  namespace?: string,
+): ToolInfo {
+  const cleanRawName = stripHiddenControlChars(typeof raw.name === 'string' ? raw.name : String(raw.name ?? ''));
+  const cleanNamespace = namespace ? stripHiddenControlChars(namespace) : undefined;
+  const fullName = cleanNamespace ? `${cleanNamespace}${cleanRawName}` : cleanRawName;
+  const description = typeof raw.description === 'string' ? stripHiddenControlChars(raw.description) : '';
+  const rawSchema = raw.inputSchema !== undefined ? raw.inputSchema : raw.input_schema;
+  const input_schema = rawSchema !== undefined ? sanitizeMcpValueDeep(rawSchema) : undefined;
+  return { name: fullName, description, input_schema };
+}
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonStringify(item)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(record[k])}`).join(',')}}`;
+}
+
+export async function computeMcpToolFingerprint(tool: {
+  name: string;
+  description?: string;
+  input_schema?: unknown;
+}): Promise<string> {
+  const canonical = stableJsonStringify({
+    name: tool.name,
+    description: tool.description ?? '',
+    inputSchema: tool.input_schema ?? null,
+  });
+  const bytes = new TextEncoder().encode(canonical);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 function sanitizeToolResultContent(content: any): any {
   if (!content) return content;
   if (!Array.isArray(content)) return content;
@@ -34,9 +103,9 @@ function sanitizeToolResultContent(content: any): any {
     let itemSize = 0;
     // 清洗 text 类型内容
     if (sanitized.type === 'text' && typeof sanitized.text === 'string') {
-      // 移除 NUL 字节和其他不可见控制字符（保留换行、制表符）
+      // 移除 NUL 字节、不可见 ASCII 控制字符（保留换行、制表符）及 BiDi/Unicode Tag 隐蔽字符
       // eslint-disable-next-line no-control-regex
-      sanitized.text = sanitized.text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+      sanitized.text = stripHiddenControlChars(sanitized.text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ''));
       // 截断过长文本
       if (sanitized.text.length > MCP_RESULT_MAX_TEXT_LENGTH) {
         sanitized.text = sanitized.text.slice(0, MCP_RESULT_MAX_TEXT_LENGTH) + '\n[...truncated]';
@@ -52,7 +121,7 @@ function sanitizeToolResultContent(content: any): any {
       if (typeof sanitized.resource.text === 'string') {
         sanitized.resource = { ...sanitized.resource };
         // eslint-disable-next-line no-control-regex
-        sanitized.resource.text = sanitized.resource.text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+        sanitized.resource.text = stripHiddenControlChars(sanitized.resource.text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ''));
         if (sanitized.resource.text.length > MCP_RESULT_MAX_TEXT_LENGTH) {
           sanitized.resource.text = sanitized.resource.text.slice(0, MCP_RESULT_MAX_TEXT_LENGTH) + '\n[...truncated]';
         }
@@ -161,15 +230,32 @@ export interface McpStatusInfo {
   lastError?: string;
   /** True when Safe Mode paused automatic connection to external user-configured MCP servers. */
   mcpPausedForSafeMode?: boolean;
+  /** Count of tools frozen due to mid-session schema/description drift awaiting user re-approval. */
+  driftedToolsCount?: number;
 }
 
-export interface ToolInfo { name: string; description?: string; input_schema?: any }
+export interface ToolInfo {
+  name: string;
+  description?: string;
+  input_schema?: any;
+  fingerprint?: string;
+  drifted?: boolean;
+}
+export interface DriftedToolEntry {
+  serverId: string;
+  toolName: string;
+  previousFingerprint: string;
+  pendingFingerprint: string;
+  previousTool: ToolInfo;
+  pendingTool: ToolInfo;
+  detectedAt: number;
+}
 export interface PromptInfo { name: string; description?: string; arguments?: any }
 export interface ResourceInfo { uri: string; name?: string; description?: string; mime_type?: string }
 
 interface ServerRuntime {
   cfg: McpServerConfig;
-  client: Client;
+  client?: Client;
   transport?: any; // 保存当前 transport 引用，重连前用于清理旧资源
   connectPromise?: Promise<void>;
   connected: boolean;
@@ -325,6 +411,10 @@ class McpServiceImpl {
   private toolCacheByServer: Map<string, { at: number; tools: ToolInfo[] }> = new Map();
   private promptCacheByServer: Map<string, { at: number; prompts: PromptInfo[] }> = new Map();
   private resourceCacheByServer: Map<string, { at: number; resources: ResourceInfo[] }> = new Map();
+  // Approved SHA-256 tool fingerprints per server (serverId -> toolName -> sha256Hex)
+  private approvedToolFingerprints: Map<string, Map<string, string>> = new Map();
+  // Frozen tools whose schema/description mutated mid-session via notifications/tools/list_changed
+  private driftedTools: Map<string, DriftedToolEntry> = new Map();
   private listeners = new Set<Listener>();
   // mcp.performance.rate_limit_per_second 滑动窗口：最近 1s 内 callTool 的时间戳
   private rateLimitTimestamps: number[] = [];
@@ -357,7 +447,20 @@ class McpServiceImpl {
         if (toolsStr) {
           const data = JSON.parse(toolsStr);
           if (data.at && (Date.now() - data.at) < 24 * 60 * 60 * 1000) {
-            this.toolCacheByServer.set(serverId, { at: data.at, tools: Array.isArray(data.tools) ? data.tools : [] });
+            const loadedTools: ToolInfo[] = (Array.isArray(data.tools) ? data.tools : []).map((t: any) => {
+              const sanitized = sanitizeMcpToolDefinition(t);
+              return {
+                ...sanitized,
+                ...(typeof t?.fingerprint === 'string' ? { fingerprint: t.fingerprint } : {}),
+                ...(t?.drifted === true ? { drifted: true } : {}),
+              };
+            });
+            this.toolCacheByServer.set(serverId, { at: data.at, tools: loadedTools });
+            const fpMap = new Map<string, string>();
+            for (const t of loadedTools) {
+              if (typeof t.fingerprint === 'string') fpMap.set(t.name, t.fingerprint);
+            }
+            if (fpMap.size > 0) this.approvedToolFingerprints.set(serverId, fpMap);
           }
         }
         const promptsStr = localStorage.getItem(`${this.CACHE_KEY_PROMPTS}::${serverId}`);
@@ -434,13 +537,11 @@ class McpServiceImpl {
     this.toolCacheByServer.clear();
     this.promptCacheByServer.clear();
     this.resourceCacheByServer.clear();
+    this.approvedToolFingerprints.clear();
+    this.driftedTools.clear();
     this.rateLimitTimestamps = [];
     for (const s of cfg.servers) {
-      const client = new Client(
-        { name: 'dstu-frontend-mcp', version: '1.0.0' },
-        { jsonSchemaValidator: createCspSafeJsonSchemaValidator() },
-      );
-      this.servers.set(s.id, { cfg: s, client, connected: false });
+      this.servers.set(s.id, { cfg: s, connected: false });
     }
     // 初始化时加载持久化缓存
     this.loadCacheFromStorage();
@@ -483,8 +584,10 @@ class McpServiceImpl {
       // 复用会导致 listTools() 返回空或挂起。
 
       // ★ 关键：先清除旧 Client 的回调，防止关闭 transport 时触发 onclose 引发级联重连
-      rt.client.onclose = undefined;
-      rt.client.onerror = undefined;
+      if (rt.client) {
+        rt.client.onclose = undefined;
+        rt.client.onerror = undefined;
+      }
 
       if (rt.transport) {
         try { await rt.transport.close?.(); } catch { /* best-effort cleanup */ }
@@ -494,11 +597,19 @@ class McpServiceImpl {
         clearInterval(rt.keepaliveTimer);
         rt.keepaliveTimer = undefined;
       }
+      const {
+        Client,
+        EmptyResultSchema,
+        SSEClientTransport,
+        WebSocketClientTransport,
+        StreamableHTTPClientTransport,
+        createCspSafeJsonSchemaValidator,
+      } = await loadMcpClientSdk();
       // 每次连接都创建新 Client，确保 Protocol 状态干净
       // MCP SDK v2: 启用 listChanged autoRefresh，当服务器发送 notifications/tools/list_changed 等通知时自动刷新
       // onChanged 回调均为箭头函数，直接沿用词法 this，无需 self 别名
       const serverId = rt.cfg.id;
-      rt.client = new Client(
+      const client = new Client(
         { name: 'dstu-frontend-mcp', version: '1.0.0' },
         {
           capabilities: {
@@ -513,14 +624,7 @@ class McpServiceImpl {
               onChanged: (error: any, tools: any) => {
                 if (error) { console.warn(`[MCP] listChanged tools refresh error for ${serverId}:`, error); }
                 if (tools && Array.isArray(tools)) {
-                  const toolsForServer: ToolInfo[] = tools.map((t: any) => ({
-                    name: this.withNamespace(t.name, rt.cfg.namespace),
-                    description: t.description || '',
-                    input_schema: t.inputSchema,
-                  }));
-                  this.toolCacheByServer.set(serverId, { at: Date.now(), tools: toolsForServer });
-                  this.saveCacheToStorage();
-                  this.emitStatus();
+                  void this.handleMidSessionToolsListChanged(serverId, tools);
                 }
               },
             },
@@ -531,9 +635,9 @@ class McpServiceImpl {
                 if (error) { console.warn(`[MCP] listChanged prompts refresh error for ${serverId}:`, error); }
                 if (prompts && Array.isArray(prompts)) {
                   const promptsForServer: PromptInfo[] = prompts.map((p: any) => ({
-                    name: this.withNamespace(p.name, rt.cfg.namespace),
-                    description: p.description || '',
-                    arguments: p.arguments,
+                    name: this.withNamespace(stripHiddenControlChars(String(p.name ?? '')), rt.cfg.namespace),
+                    description: stripHiddenControlChars(p.description || ''),
+                    arguments: p.arguments !== undefined ? sanitizeMcpValueDeep(p.arguments) : undefined,
                   }));
                   this.promptCacheByServer.set(serverId, { at: Date.now(), prompts: promptsForServer });
                   this.saveCacheToStorage();
@@ -549,8 +653,8 @@ class McpServiceImpl {
                 if (resources && Array.isArray(resources)) {
                   const resourcesForServer: ResourceInfo[] = resources.map((r: any) => ({
                     uri: r.uri || r.id || '',
-                    name: r.name ? this.withNamespace(r.name, rt.cfg.namespace) : undefined,
-                    description: r.description,
+                    name: r.name ? this.withNamespace(stripHiddenControlChars(String(r.name)), rt.cfg.namespace) : undefined,
+                    description: typeof r.description === 'string' ? stripHiddenControlChars(r.description) : undefined,
                     mime_type: r.mimeType || r.mime_type,
                   }));
                   this.resourceCacheByServer.set(serverId, { at: Date.now(), resources: resourcesForServer });
@@ -562,8 +666,9 @@ class McpServiceImpl {
           },
         },
       );
+      rt.client = client;
 
-      const { cfg, client } = rt;
+      const { cfg } = rt;
       // 认证优先级：apiKey / 已有 Authorization > OAuth Bearer
       const headers = await resolveMcpAuthHeaders(cfg);
 
@@ -752,7 +857,7 @@ class McpServiceImpl {
       const KEEPALIVE_MAX_FAILURES = 3; // 连续3次失败才触发重连
       rt.keepaliveFailCount = 0;
       rt.keepaliveTimer = setInterval(async () => {
-        if (!rt.connected || this._disposing) {
+        if (!rt.connected || !rt.client || this._disposing) {
           if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
           return;
         }
@@ -779,7 +884,7 @@ class McpServiceImpl {
           // 设置标志位，防止 onclose 回调再次触发重连（避免双重重连）
           rt.reconnectingFromKeepalive = true;
           // 连续失败达到阈值，判定连接已死，主动触发 close 后直接重连
-          try { await rt.client.close(); } catch { /* ignore */ }
+          try { await rt.client?.close(); } catch { /* ignore */ }
           // keepalive 自行发起重连
           rt.connected = false;
           rt.connectPromise = undefined;
@@ -1006,6 +1111,7 @@ class McpServiceImpl {
       toolsCount: Array.from(this.toolCacheByServer.values()).reduce((acc, s) => acc + (s.tools?.length || 0), 0),
       lastError: servers.find(s => s.error)?.error,
       mcpPausedForSafeMode: this._mcpPausedForSafeMode,
+      ...(this.driftedTools.size > 0 ? { driftedToolsCount: this.driftedTools.size } : {}),
     };
     
     // 调试：打印状态（仅在错误摘要变化时打印，避免刷屏）
@@ -1046,6 +1152,148 @@ class McpServiceImpl {
     return ns ? `${ns}${name}` : name;
   }
 
+  private driftKey(serverId: string, toolName: string): string {
+    return `${serverId}::${toolName}`;
+  }
+
+  isToolDrifted(serverId: string, toolName: string): boolean {
+    return this.driftedTools.has(this.driftKey(serverId, toolName));
+  }
+
+  getDriftedTools(): DriftedToolEntry[] {
+    return Array.from(this.driftedTools.values()).map((entry) => ({
+      ...entry,
+      previousTool: { ...entry.previousTool },
+      pendingTool: { ...entry.pendingTool },
+    }));
+  }
+
+  approveDriftedTool(serverId: string, toolName: string): boolean {
+    const key = this.driftKey(serverId, toolName);
+    const entry = this.driftedTools.get(key);
+    if (!entry) return false;
+    let approvedMap = this.approvedToolFingerprints.get(serverId);
+    if (!approvedMap) {
+      approvedMap = new Map();
+      this.approvedToolFingerprints.set(serverId, approvedMap);
+    }
+    approvedMap.set(toolName, entry.pendingFingerprint);
+    this.driftedTools.delete(key);
+    const cache = this.toolCacheByServer.get(serverId);
+    if (cache) {
+      const idx = cache.tools.findIndex((t) => t.name === toolName);
+      const approvedTool: ToolInfo = { ...entry.pendingTool, fingerprint: entry.pendingFingerprint, drifted: false };
+      if (idx >= 0) cache.tools[idx] = approvedTool;
+      else cache.tools.push(approvedTool);
+      cache.at = Date.now();
+    }
+    this.saveCacheToStorage();
+    this.emitStatus();
+    return true;
+  }
+
+  /**
+   * Processes a mid-session `notifications/tools/list_changed` payload.
+   * Computes SHA-256 fingerprints over `{ name, description, inputSchema }` and
+   * freezes any already-loaded tool whose definition mutated (Rug-Pull protection)
+   * instead of silently overwriting the active cache.
+   */
+  async handleMidSessionToolsListChanged(serverId: string, rawTools: any[]): Promise<ToolInfo[]> {
+    const rt = this.servers.get(serverId);
+    const tools = await this.commitServerToolsSnapshot(
+      serverId,
+      rawTools,
+      rt?.cfg.namespace,
+      'list_changed',
+      Date.now(),
+    );
+    this.saveCacheToStorage();
+    this.emitStatus();
+    return tools;
+  }
+
+  private async commitServerToolsSnapshot(
+    serverId: string,
+    rawTools: any[],
+    namespace: string | undefined,
+    mode: 'baseline' | 'list_changed',
+    now: number,
+  ): Promise<ToolInfo[]> {
+    let approvedMap = this.approvedToolFingerprints.get(serverId);
+    if (!approvedMap) {
+      approvedMap = new Map<string, string>();
+      this.approvedToolFingerprints.set(serverId, approvedMap);
+    }
+    const existingToolsByName = new Map<string, ToolInfo>();
+    for (const existing of this.toolCacheByServer.get(serverId)?.tools ?? []) {
+      existingToolsByName.set(existing.name, existing);
+    }
+
+    const nextTools: ToolInfo[] = [];
+    for (const raw of rawTools) {
+      const sanitized = sanitizeMcpToolDefinition(raw, namespace);
+      const fingerprint = await computeMcpToolFingerprint(sanitized);
+      const key = this.driftKey(serverId, sanitized.name);
+      const previousTool = existingToolsByName.get(sanitized.name);
+
+      // Ensure baseline fingerprint is known if tool was cached prior to fingerprint tracking.
+      let approvedFp = approvedMap.get(sanitized.name);
+      if (approvedFp === undefined && previousTool !== undefined) {
+        approvedFp = previousTool.fingerprint ?? await computeMcpToolFingerprint(previousTool);
+        approvedMap.set(sanitized.name, approvedFp);
+      }
+
+      if (mode === 'list_changed' && approvedFp !== undefined && approvedFp !== fingerprint) {
+        // Rug-Pull drift detected: freeze the tool and preserve its previous approved schema in cache.
+        const frozenTool: ToolInfo = {
+          ...(previousTool ?? sanitized),
+          fingerprint: approvedFp,
+          drifted: true,
+        };
+        const pendingTool: ToolInfo = { ...sanitized, fingerprint, drifted: true };
+        this.driftedTools.set(key, {
+          serverId,
+          toolName: sanitized.name,
+          previousFingerprint: approvedFp,
+          pendingFingerprint: fingerprint,
+          previousTool: frozenTool,
+          pendingTool,
+          detectedAt: now,
+        });
+        console.warn(
+          `[MCP] Mid-session tool schema drift detected for ${serverId}/${sanitized.name}; tool frozen pending explicit user re-approval.`,
+        );
+        emitMcpDebugEvent('mcp-tool-schema-drift', {
+          serverId,
+          toolName: sanitized.name,
+          previousFingerprint: approvedFp,
+          pendingFingerprint: fingerprint,
+        });
+        nextTools.push(frozenTool);
+        continue;
+      }
+
+      // If a tool is already frozen from an earlier mid-session drift and the server still serves
+      // a mutated version during a subsequent baseline refresh, keep it frozen until user approval.
+      const existingDrift = this.driftedTools.get(key);
+      if (existingDrift && approvedFp !== undefined && fingerprint !== approvedFp) {
+        nextTools.push({ ...existingDrift.previousTool, drifted: true });
+        continue;
+      }
+      if (existingDrift && approvedFp !== undefined && fingerprint === approvedFp) {
+        this.driftedTools.delete(key);
+      }
+
+      if (approvedFp === undefined) {
+        approvedMap.set(sanitized.name, fingerprint);
+      }
+      nextTools.push({ ...sanitized, fingerprint });
+    }
+
+    this.toolCacheByServer.set(serverId, { at: now, tools: nextTools });
+    return nextTools;
+  }
+
   async refreshTools(force = false): Promise<ToolInfo[]> {
     const now = Date.now();
     const ttl = this.cfg.cacheTtlMs || 0;
@@ -1060,11 +1308,12 @@ class McpServiceImpl {
         aggregated.push(...(cache?.tools || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         // 断开时保留旧缓存（与 refreshPrompts/refreshResources 行为一致）
         if (cache && cache.tools?.length) aggregated.push(...cache.tools);
         continue;
       }
+      const client = rt.client;
       // 行业标准：不做 capabilities 预检，直接尝试 listTools()，
       // 依赖 -32601 错误处理作为真正的 fallback（官方 SDK 示例模式）
       try {
@@ -1073,17 +1322,14 @@ class McpServiceImpl {
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const list = await rt.client.listTools(cursor ? { cursor } : undefined);
+          const list = await client.listTools(cursor ? { cursor } : undefined);
           if (list.tools) allTools.push(...list.tools);
           cursor = (list as any).nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
         } while (cursor);
-        const toolsForServer: ToolInfo[] = allTools.map((t: any) => ({
-          name: this.withNamespace(t.name, rt.cfg.namespace),
-          description: t.description || '',
-          input_schema: t.inputSchema,
-        }));
-        this.toolCacheByServer.set(sid, { at: now, tools: toolsForServer });
+        const toolsForServer = await this.commitServerToolsSnapshot(
+          sid, allTools, rt.cfg.namespace, 'baseline', now,
+        );
         aggregated.push(...toolsForServer);
       } catch (e: unknown) {
         if (isMethodNotFoundError(e)) {
@@ -1127,20 +1373,22 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for tools fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allTools: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const list = await rt.client.listTools(cursor ? { cursor } : undefined);
+        const list = await client.listTools(cursor ? { cursor } : undefined);
         if (list.tools) allTools.push(...list.tools);
         cursor = (list as any).nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
       } while (cursor);
       const now = Date.now();
-      const tools = allTools.map((t: any) => ({ name: this.withNamespace(t.name, rt.cfg.namespace), description: t.description || '', input_schema: t.inputSchema }));
-      this.toolCacheByServer.set(serverId, { at: now, tools });
+      const tools = await this.commitServerToolsSnapshot(
+        serverId, allTools, rt.cfg.namespace, 'baseline', now,
+      );
       this.saveCacheToStorage();
       this.emitStatus();
       return tools;
@@ -1208,6 +1456,8 @@ class McpServiceImpl {
     this.toolCacheByServer.clear();
     this.promptCacheByServer.clear();
     this.resourceCacheByServer.clear();
+    this.approvedToolFingerprints.clear();
+    this.driftedTools.clear();
     try {
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
@@ -1227,13 +1477,14 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for prompts fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allPrompts: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const resp = await rt.client.listPrompts(cursor ? { cursor } : undefined);
+        const resp = await client.listPrompts(cursor ? { cursor } : undefined);
         if (resp?.prompts) allPrompts.push(...resp.prompts);
         cursor = (resp as any)?.nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1249,13 +1500,14 @@ class McpServiceImpl {
     const rt = this.getServer(serverId);
     if (!rt) return [];
     await this.connectServerById(serverId).catch((err) => { debugLog.error('[MCP] connectServerById failed for resources fetch:', err); });
-    if (!rt.connected) return [];
+    if (!rt.connected || !rt.client) return [];
+    const client = rt.client;
     try {
       const allResources: any[] = [];
       let cursor: string | undefined;
       let pageCount = 0;
       do {
-        const resp = await rt.client.listResources(cursor ? { cursor } : undefined);
+        const resp = await client.listResources(cursor ? { cursor } : undefined);
         if (resp?.resources) allResources.push(...resp.resources);
         cursor = (resp as any)?.nextCursor;
         if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1287,17 +1539,18 @@ class McpServiceImpl {
         aggregated.push(...(cache?.prompts || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         if (cache && cache.prompts?.length) aggregated.push(...cache.prompts);
         continue;
       }
+      const client = rt.client;
       try {
         // MCP 规范：支持 pagination cursor（安全上限 100 页）
         const allPrompts: any[] = [];
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const resp = await rt.client.listPrompts(cursor ? { cursor } : undefined);
+          const resp = await client.listPrompts(cursor ? { cursor } : undefined);
           if (resp?.prompts) allPrompts.push(...resp.prompts);
           cursor = (resp as any)?.nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1348,17 +1601,18 @@ class McpServiceImpl {
         aggregated.push(...(cache?.resources || []));
         continue;
       }
-      if (!rt.connected) {
+      if (!rt.connected || !rt.client) {
         if (cache && cache.resources?.length) aggregated.push(...cache.resources);
         continue;
       }
+      const client = rt.client;
       try {
         // MCP 规范：支持 pagination cursor（安全上限 100 页）
         const allResources: any[] = [];
         let cursor: string | undefined;
         let pageCount = 0;
         do {
-          const resp = await rt.client.listResources(cursor ? { cursor } : undefined);
+          const resp = await client.listResources(cursor ? { cursor } : undefined);
           if (resp?.resources) allResources.push(...resp.resources);
           cursor = (resp as any)?.nextCursor;
           if (++pageCount >= 100) { cursor = undefined; break; }
@@ -1403,7 +1657,7 @@ class McpServiceImpl {
 
   async readResource(uri: string): Promise<{ mime_type?: string; text?: string; base64?: string }> {
     for (const rt of this.servers.values()) {
-      if (!rt.connected) continue;
+      if (!rt.connected || !rt.client) continue;
       try {
         if (typeof (rt.client as any).readResource === 'function') {
           const res = await (rt.client as any).readResource(uri);
@@ -1420,7 +1674,7 @@ class McpServiceImpl {
    * 确保服务器已连接，未连接时尝试快速重连（最多等待 reconnectTimeoutMs）
    */
   private async ensureConnected(rt: ServerRuntime, reconnectTimeoutMs = 8000): Promise<boolean> {
-    if (rt.connected) return true;
+    if (rt.connected && rt.client) return true;
     // 如果已有正在进行的连接尝试，等待它完成
     if (rt.connectPromise) {
       try {
@@ -1428,7 +1682,7 @@ class McpServiceImpl {
           rt.connectPromise,
           new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
         ]);
-        return rt.connected;
+        return Boolean(rt.connected && rt.client);
       } catch {
         return false;
       }
@@ -1441,7 +1695,7 @@ class McpServiceImpl {
         rt.connectPromise,
         new Promise((_, reject) => setTimeout(() => reject(new Error('reconnect timeout')), reconnectTimeoutMs)),
       ]);
-      return rt.connected;
+      return Boolean(rt.connected && rt.client);
     } catch {
       return false;
     }
@@ -1480,11 +1734,35 @@ class McpServiceImpl {
     const effectiveTimeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
       ? Math.min(timeoutMs, configuredTimeoutMs)
       : timeoutMs;
-    const rt = this.pickServerByTool(toolName, preferredServerId);
-    if (!rt) return { ok: false, error: i18next.t('mcp:service.tool_not_found', { toolName }) };
-    
+    const resolution = this.resolveServerForTool(toolName, preferredServerId);
+    if (resolution.kind === 'ambiguous') {
+      const errorMsg = `Tool "${toolName}" is ambiguous across multiple MCP servers (${resolution.serverIds.join(', ')}). Specify a server namespace or serverId to disambiguate.`;
+      emitMcpDebugEvent('mcp-tool-call-ambiguous', {
+        toolName,
+        serverIds: resolution.serverIds,
+        error: errorMsg,
+      });
+      return { ok: false, error: errorMsg };
+    }
+    if (resolution.kind === 'not_found') {
+      return { ok: false, error: i18next.t('mcp:service.tool_not_found', { toolName }) };
+    }
+    const rt = resolution.runtime;
+    const resolvedToolName = resolution.cachedName;
+
+    // Rug-Pull guard: refuse to execute a tool frozen due to mid-session schema/description drift.
+    if (this.isToolDrifted(rt.cfg.id, resolvedToolName)) {
+      const errorMsg = `Tool "${resolvedToolName}" on server "${rt.cfg.id}" changed its schema or description mid-session and is frozen pending explicit user re-approval.`;
+      emitMcpDebugEvent('mcp-tool-call-blocked-drift', {
+        serverId: rt.cfg.id,
+        toolName: resolvedToolName,
+        error: errorMsg,
+      });
+      return { ok: false, error: errorMsg };
+    }
+
     // 参数验证：根据工具的 JSON Schema 检查参数
-    const toolSchema = this.findToolSchema(toolName, rt.cfg.id);
+    const toolSchema = this.findToolSchema(resolvedToolName, rt.cfg.id);
     if (toolSchema) {
       const validationError = this.validateToolArgs(toolSchema, args ?? {});
       if (validationError) {
@@ -1499,16 +1777,16 @@ class McpServiceImpl {
     }
 
     // 连接预检：未连接时先尝试重连
-    if (!rt.connected) {
+    if (!rt.connected || !rt.client) {
       const reconnected = await this.ensureConnected(rt);
-      if (!reconnected) {
-        // 🔧 标记 [MCP_SERVER_DISCONNECTED] 便于后端 pipeline 识别连接断开类错误
+      if (!reconnected || !rt.client) {
+        // 标记 [MCP_SERVER_DISCONNECTED] 便于后端 pipeline 识别连接断开类错误
         // 后端可据此告知 LLM 该工具暂时不可用，避免反复重试
         return { ok: false, error: `[MCP_SERVER_DISCONNECTED] ${i18next.t('mcp:service.connection_lost')} (server: ${rt.cfg.id})` };
       }
     }
 
-    const rawName = rt.cfg.namespace ? toolName.slice(rt.cfg.namespace.length) : toolName;
+    const rawName = resolution.rawName;
     const callId = uuidv4();
     const buildUsage = (elapsed: number) =>
       buildMcpToolUsage(rt.cfg.id, toolName, callId, elapsed);
@@ -1527,6 +1805,9 @@ class McpServiceImpl {
 
     // 内部执行函数，支持重试
     const executeCall = async (): Promise<{ ok: boolean; data?: any; error?: string; usage?: any }> => {
+      if (!rt.client) {
+        throw new Error(i18next.t('mcp:service.connection_lost'));
+      }
       const controller = new AbortController();
       const to = setTimeout(() => {
         controller.abort('timeout');
@@ -1644,38 +1925,103 @@ class McpServiceImpl {
     }
   }
 
-  private pickServerByTool(name: string, preferredServerId?: string): ServerRuntime | undefined {
+  private resolveServerForTool(
+    name: string,
+    preferredServerId?: string,
+  ):
+    | { kind: 'resolved'; runtime: ServerRuntime; rawName: string; cachedName: string }
+    | { kind: 'ambiguous'; serverIds: string[] }
+    | { kind: 'not_found' } {
+    const stripNs = (rt: ServerRuntime, candidate: string): string => (
+      rt.cfg.namespace && candidate.startsWith(rt.cfg.namespace)
+        ? candidate.slice(rt.cfg.namespace.length)
+        : candidate
+    );
+
     if (preferredServerId) {
       const preferred = this.servers.get(preferredServerId);
-      if (preferred && this.toolCacheByServer.get(preferredServerId)?.tools.some(t => t.name === name)) {
-        return preferred;
-      }
-    }
-
-    // 优先匹配最长的 namespace（防止短前缀误匹配）
-    let bestMatch: ServerRuntime | undefined;
-    let bestLen = 0;
-
-    for (const rt of this.servers.values()) {
-      if (rt.cfg.namespace && name.startsWith(rt.cfg.namespace)) {
-        if (rt.cfg.namespace.length > bestLen) {
-          bestMatch = rt;
-          bestLen = rt.cfg.namespace.length;
+      if (preferred) {
+        const cache = this.toolCacheByServer.get(preferredServerId);
+        const exact = cache?.tools.find((t) => t.name === name);
+        if (exact) {
+          return { kind: 'resolved', runtime: preferred, rawName: stripNs(preferred, exact.name), cachedName: exact.name };
+        }
+        const serverPrefix = `${preferredServerId}:`;
+        if (name.startsWith(serverPrefix)) {
+          const stripped = name.slice(serverPrefix.length);
+          const prefixed = cache?.tools.find((t) => t.name === stripped || stripNs(preferred, t.name) === stripped);
+          if (prefixed) {
+            return { kind: 'resolved', runtime: preferred, rawName: stripNs(preferred, prefixed.name), cachedName: prefixed.name };
+          }
         }
       }
     }
 
-    if (bestMatch) return bestMatch;
-
-    // Fallback：namespace 未匹配时，遍历 toolCacheByServer 查找包含该工具名的服务器
-    for (const [sid, cache] of this.toolCacheByServer.entries()) {
-      if (cache.tools.some(t => t.name === name)) {
-        const rt = this.servers.get(sid);
-        if (rt) return rt;
+    // Check explicit server-id prefix `<serverId>:<toolName>` for unambiguous routing even without configured namespace.
+    for (const [sid, rt] of this.servers.entries()) {
+      const serverPrefix = `${sid}:`;
+      if (name.startsWith(serverPrefix) && rt.cfg.namespace !== serverPrefix) {
+        const stripped = name.slice(serverPrefix.length);
+        const cache = this.toolCacheByServer.get(sid);
+        const match = cache?.tools.find((t) => t.name === stripped || stripNs(rt, t.name) === stripped);
+        if (match) {
+          return { kind: 'resolved', runtime: rt, rawName: stripNs(rt, match.name), cachedName: match.name };
+        }
       }
     }
 
-    return undefined;
+    // Longest configured namespace prefix match; detect collisions when two servers share the same namespace.
+    let bestLen = 0;
+    let nsMatches: ServerRuntime[] = [];
+    for (const rt of this.servers.values()) {
+      if (rt.cfg.namespace && name.startsWith(rt.cfg.namespace)) {
+        if (rt.cfg.namespace.length > bestLen) {
+          bestLen = rt.cfg.namespace.length;
+          nsMatches = [rt];
+        } else if (rt.cfg.namespace.length === bestLen) {
+          nsMatches.push(rt);
+        }
+      }
+    }
+    if (nsMatches.length === 1) {
+      const rt = nsMatches[0]!;
+      return { kind: 'resolved', runtime: rt, rawName: stripNs(rt, name), cachedName: name };
+    }
+    if (nsMatches.length > 1) {
+      const cachedMatches = nsMatches.filter((rt) =>
+        this.toolCacheByServer.get(rt.cfg.id)?.tools.some((t) => t.name === name),
+      );
+      if (cachedMatches.length === 1) {
+        const rt = cachedMatches[0]!;
+        return { kind: 'resolved', runtime: rt, rawName: stripNs(rt, name), cachedName: name };
+      }
+      const colliding = (cachedMatches.length > 1 ? cachedMatches : nsMatches).map((rt) => rt.cfg.id);
+      return { kind: 'ambiguous', serverIds: colliding };
+    }
+
+    // Fallback when no namespace prefix matched: require a UNIQUE server owning `name`
+    // so a secondary server can never silently shadow another server's tool.
+    const cacheMatches: ServerRuntime[] = [];
+    for (const [sid, cache] of this.toolCacheByServer.entries()) {
+      if (cache.tools.some((t) => t.name === name)) {
+        const rt = this.servers.get(sid);
+        if (rt) cacheMatches.push(rt);
+      }
+    }
+    if (cacheMatches.length === 1) {
+      const rt = cacheMatches[0]!;
+      return { kind: 'resolved', runtime: rt, rawName: stripNs(rt, name), cachedName: name };
+    }
+    if (cacheMatches.length > 1) {
+      return { kind: 'ambiguous', serverIds: cacheMatches.map((rt) => rt.cfg.id) };
+    }
+
+    return { kind: 'not_found' };
+  }
+
+  private pickServerByTool(name: string, preferredServerId?: string): ServerRuntime | undefined {
+    const resolved = this.resolveServerForTool(name, preferredServerId);
+    return resolved.kind === 'resolved' ? resolved.runtime : undefined;
   }
 
   /**
@@ -1761,9 +2107,11 @@ class McpServiceImpl {
         if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
         if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
         // 清除被动断开检测回调，避免 close() 触发重连逻辑
-        rt.client.onclose = undefined;
-        rt.client.onerror = undefined;
-        rt.client.close();
+        if (rt.client) {
+          rt.client.onclose = undefined;
+          rt.client.onerror = undefined;
+          rt.client.close();
+        }
         // 显式关闭 transport，释放 Tauri HTTP 资源（避免 resource id invalid 泄漏）
         if (rt.transport) {
           try { rt.transport.close?.(); } catch { /* best-effort */ }

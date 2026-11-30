@@ -224,6 +224,7 @@ describe('AnkiGenerationService::process_task_and_generate_cards_stream', () => 
 
     await service().processTaskAndGenerateCardsStream(task, windowPort());
 
+    expect((control.calls[0]!.body as Record<string, unknown>).cache_retention).toBe('none');
     const cards = listCardsForTask(db, task.id).map(decodeAnkiCardRow);
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ front: '流式问题', back: '流式答案', tags: ['t'] });
@@ -256,6 +257,7 @@ describe('AnkiGenerationService::process_task_and_generate_cards_stream', () => 
 
     await service().processTaskAndGenerateCardsStream(task, windowPort());
 
+    expect((control.calls[0]!.body as Record<string, unknown>).cache_retention).toBe('none');
     const cards = listCardsForTask(db, task.id).map(decodeAnkiCardRow);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.is_error_card).toBe(true);
@@ -533,6 +535,7 @@ describe('AnkiGenerationService::generate_anki_cards_from_document', () => {
     const content = '```json\n[{"question":"Q","back":"A","tags":[]}]\n```';
     control.handler = async () => ({ content, aborted: false, interrupted: null });
     const cards = await service().generateAnkiCardsFromDocument('doc', '通用', options());
+    expect((control.calls[0]!.body as Record<string, unknown>).cache_retention).toBe('none');
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ front: 'Q', back: 'A', images: [] });
     expect(cards[0]!.id).toEqual(expect.any(String));

@@ -21,6 +21,14 @@ export interface RequestAdapter {
   requiresThinkingInHistory(config: ApiConfig): boolean;
 }
 
+export function effectiveMaxTokens(
+  maxOutputTokens: number, maxTokensLimit: number | null,
+): number {
+  const requested = maxOutputTokens > 0 ? maxOutputTokens : 8192;
+  return maxTokensLimit !== null && maxTokensLimit > 0
+    ? Math.min(requested, maxTokensLimit) : requested;
+}
+
 export function resolveEnableThinking(config: ApiConfig, overrideValue?: boolean | null): boolean {
   if (overrideValue !== undefined && overrideValue !== null) return overrideValue;
   if (config.enableThinking !== undefined && config.enableThinking !== null) {

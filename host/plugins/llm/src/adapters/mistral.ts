@@ -4,6 +4,8 @@ import type { JsonValue } from '../../../../platform/errors/api.ts';
 import {
   BaseAdapter, getTrimmedEffort, mergeExtraBody, resolveEnableThinking, type JsonObject,
 } from './base.ts';
+import { removeKey } from '../json_map.ts';
+import { baseUrlHost, effectiveApiProtocolForConfig } from '../protocol.ts';
 
 function isMagistral(model: string): boolean {
   return model.toLowerCase().includes('magistral');
@@ -81,17 +83,45 @@ export class MistralAdapter extends BaseAdapter {
   }
 
   override applyCommonParams(body: JsonObject, config: ApiConfig): void {
-    if (config.minP !== null && config.minP !== undefined) body.min_p = config.minP;
-    if (config.topK !== null && config.topK !== undefined) body.top_k = config.topK;
-    if (config.repetitionPenalty !== null && config.repetitionPenalty !== undefined) {
-      body.repetition_penalty = config.repetitionPenalty;
+    const officialMistralChat = baseUrlHost(config.baseUrl) === 'api.mistral.ai'
+      && effectiveApiProtocolForConfig(config) === 'openai_chat_completions';
+    if (officialMistralChat) {
+      removeKey(body, 'min_p');
+      removeKey(body, 'top_k');
+      removeKey(body, 'repetition_penalty');
+    } else {
+      if (config.minP !== null && config.minP !== undefined) body.min_p = config.minP;
+      if (config.topK !== null && config.topK !== undefined) body.top_k = config.topK;
+      if (config.repetitionPenalty !== null && config.repetitionPenalty !== undefined) {
+        body.repetition_penalty = config.repetitionPenalty;
+      }
     }
     mergeExtraBody(body, config);
+    if (officialMistralChat) {
+      removeKey(body, 'min_p');
+      removeKey(body, 'top_k');
+      removeKey(body, 'repetition_penalty');
+    }
   }
 }
 
 export function normalizeMistralChatRequest(body: JsonValue): void {
-  if (body === null || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) return;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return;
+  delete body.min_p;
+  delete body.top_k;
+  delete body.repetition_penalty;
+  delete body.reasoning_split;
+  delete body.verbosity;
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (tool === null || typeof tool !== 'object' || Array.isArray(tool)) continue;
+      const fn = (tool as Record<string, unknown>).function;
+      if (fn !== null && typeof fn === 'object' && !Array.isArray(fn) && (fn as Record<string, unknown>).strict === false) {
+        delete (fn as Record<string, unknown>).strict;
+      }
+    }
+  }
+  if (!Array.isArray(body.messages)) return;
   for (const message of body.messages) {
     if (message === null || typeof message !== 'object' || Array.isArray(message)) continue;
     const { reasoning_content: reasoning, content } = message;

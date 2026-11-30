@@ -12,34 +12,39 @@ import {
 } from '../../utils/qrCodeSvg';
 import { DevicePairingSection } from '../DevicePairingSection';
 
-const mockInvoke = vi.fn(async (cmd: string) => {
+const mockCreatePairingCode = vi.fn(async (opts: { pin: string }) => ({
+  pairingCode: `DSPAIR1:mock_payload_for_${opts.pin}`,
+  summary: {
+    cloudProvider: 'webdav',
+    llmProviders: 2,
+    includeSkills: true,
+    includePlugins: true,
+  },
+  expiresAt: Date.now() + 15 * 60 * 1000,
+}));
+
+const mockApplyPairingCode = vi.fn(async () => ({
+  summary: {
+    cloudProvider: 'webdav',
+    llmProviders: 2,
+    includeSkills: true,
+    includePlugins: true,
+  },
+}));
+
+const mockInvoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
   if (cmd === 'get_setting') return null;
-  if (cmd === 'get_settings_by_prefix') return [];
+  if (cmd === 'data_governance_create_pairing_code') {
+    return mockCreatePairingCode(args as { pin: string });
+  }
+  if (cmd === 'data_governance_apply_pairing_code') {
+    return mockApplyPairingCode();
+  }
   return null;
 });
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: [string, unknown?]) => mockInvoke(...args),
-}));
-
-vi.mock('../../../../../host/plugins/sync/src/device-pairing', () => ({
-  createPairingCode: vi.fn(async (_store: unknown, opts: { pin: string }) => ({
-    pairingCode: `DSPAIR1:mock_payload_for_${opts.pin}`,
-    summary: {
-      cloudProvider: 'webdav',
-      llmProviders: 2,
-      includeSkills: true,
-      includePlugins: true,
-    },
-  })),
-  applyPairingCode: vi.fn(async () => ({
-    summary: {
-      cloudProvider: 'webdav',
-      llmProviders: 2,
-      includeSkills: true,
-      includePlugins: true,
-    },
-  })),
+  invoke: (...args: [string, Record<string, unknown>?]) => mockInvoke(...args),
 }));
 
 describe('QR Code encoder & DevicePairingSection workflow', () => {
@@ -109,10 +114,7 @@ describe('QR Code encoder & DevicePairingSection workflow', () => {
 
     unmount();
 
-    const { createPairingCode } = await import(
-      '../../../../../host/plugins/sync/src/device-pairing'
-    );
-    vi.mocked(createPairingCode).mockResolvedValueOnce({
+    mockCreatePairingCode.mockResolvedValueOnce({
       pairingCode: longPayload,
       summary: {
         cloudProvider: 'webdav',
@@ -120,6 +122,7 @@ describe('QR Code encoder & DevicePairingSection workflow', () => {
         includeSkills: true,
         includePlugins: true,
       },
+      expiresAt: Date.now() + 15 * 60 * 1000,
     });
 
     render(<DevicePairingSection cloudConfigured />);

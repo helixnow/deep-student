@@ -39,9 +39,11 @@ import {
 import {
   MINDMAP_RECITE_STATS_PREFIX,
   fetchDailySprintPlan,
+  fetchExamReadiness,
   recordMindmapClozeSprintOutcome,
   settleDailySprint,
 } from './sprintBridge';
+import { getSprintLauncherSnapshot } from './sprintLauncherStore';
 import {
   clearSprintCheckpoint,
   getLocalSprintDateKey,
@@ -239,7 +241,23 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 }) => {
   const { t } = useTranslation('review');
   const isMobileViewport = useMediaQuery('(max-width: 767px)');
-  const checkpointScopeKey = spaceId ?? null;
+  const [forceGlobalScope, setForceGlobalScope] = useState(false);
+  const [initialExplicitGlobal] = useState<boolean>(() => {
+    if (initialPlan) return false;
+    const snap = getSprintLauncherSnapshot();
+    return Boolean(
+      snap.isOpen
+      && snap.launchOptions
+      && snap.launchOptions.spaceId === null
+      && snap.spaceId !== null
+      && spaceId === snap.spaceId,
+    );
+  });
+  const isForcedGlobal = forceGlobalScope || initialExplicitGlobal;
+  const effectiveSpaceId = isForcedGlobal ? null : spaceId;
+  const effectiveRootFolderId = isForcedGlobal ? null : rootFolderId;
+  const effectiveDefaultDeckId = isForcedGlobal ? null : defaultDeckIdOverride;
+  const checkpointScopeKey = effectiveSpaceId ?? null;
 
   const [phase, setPhase] = useState<PlayerPhase>(() => {
     if (initialPlan) {
@@ -371,11 +389,11 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       try {
         const settled = await settleDailySprint({
           planSessionId: plan.planSessionId,
-          spaceId: plan.config.spaceId ?? spaceId,
-          rootFolderId: plan.config.rootFolderId ?? rootFolderId,
+          spaceId: plan.config.spaceId ?? effectiveSpaceId,
+          rootFolderId: plan.config.rootFolderId ?? effectiveRootFolderId,
           examDateOverride,
           sprintBudgetMinutesOverride: budgetOverrideState,
-          defaultDeckIdOverride,
+          defaultDeckIdOverride: effectiveDefaultDeckId,
           readinessBefore: plan.readinessBefore,
           totalElapsedSeconds: totalElapsed,
           completedItems: records,
@@ -396,11 +414,11 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     [
       budgetOverrideState,
       checkpointScopeKey,
-      defaultDeckIdOverride,
+      effectiveDefaultDeckId,
+      effectiveRootFolderId,
+      effectiveSpaceId,
       examDateOverride,
       onSettled,
-      rootFolderId,
-      spaceId,
       stopReadingAloud,
     ],
   );
@@ -459,11 +477,11 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         try {
           await settleDailySprint({
             planSessionId: savedCheckpoint.plan.planSessionId,
-            spaceId: savedCheckpoint.plan.config.spaceId ?? spaceId,
-            rootFolderId: savedCheckpoint.plan.config.rootFolderId ?? rootFolderId,
+            spaceId: savedCheckpoint.plan.config.spaceId ?? effectiveSpaceId,
+            rootFolderId: savedCheckpoint.plan.config.rootFolderId ?? effectiveRootFolderId,
             examDateOverride,
             sprintBudgetMinutesOverride: budgetOverrideState,
-            defaultDeckIdOverride,
+            defaultDeckIdOverride: effectiveDefaultDeckId,
             readinessBefore: savedCheckpoint.plan.readinessBefore,
             totalElapsedSeconds: Math.max(1, savedCheckpoint.elapsedSeconds),
             completedItems: savedCheckpoint.completedRecords,
@@ -474,11 +492,11 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         }
       }
       return fetchDailySprintPlan({
-        spaceId,
-        rootFolderId,
+        spaceId: effectiveSpaceId,
+        rootFolderId: effectiveRootFolderId,
         examDateOverride,
         sprintBudgetMinutesOverride: budgetOverrideState,
-        defaultDeckIdOverride,
+        defaultDeckIdOverride: effectiveDefaultDeckId,
         enableAiVariants: true,
         maxLiveVariants: 2,
       });
@@ -501,15 +519,59 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   }, [
     budgetOverrideState,
     checkpointScopeKey,
-    defaultDeckIdOverride,
+    effectiveDefaultDeckId,
+    effectiveRootFolderId,
+    effectiveSpaceId,
     examDateOverride,
     initialPlan,
     initializePlanSession,
     reloadNonce,
     restoreCheckpointSession,
-    rootFolderId,
-    spaceId,
   ]);
+
+  const isScopedEmpty =
+    phase.kind === 'empty'
+    && !isForcedGlobal
+    && (
+      effectiveSpaceId !== null
+      || effectiveRootFolderId !== null
+      || effectiveDefaultDeckId !== null
+      || phase.plan.config.spaceId !== null
+      || phase.plan.config.rootFolderId !== null
+    );
+  const [globalFallbackState, setGlobalFallbackState] = useState<'unknown' | 'has_items' | 'empty'>('unknown');
+
+  useEffect(() => {
+    if (!isScopedEmpty) {
+      setGlobalFallbackState('unknown');
+      return undefined;
+    }
+    let cancelled = false;
+    fetchExamReadiness({
+      spaceId: null,
+      rootFolderId: null,
+      defaultDeckIdOverride: null,
+    })
+      .then((snap) => {
+        if (cancelled) return;
+        if (!snap) {
+          setGlobalFallbackState('unknown');
+          return;
+        }
+        setGlobalFallbackState(snap.selectedSprintCount > 0 ? 'has_items' : 'empty');
+      })
+      .catch(() => {
+        if (!cancelled) setGlobalFallbackState('unknown');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isScopedEmpty, reloadNonce]);
+
+  const handleSprintAllSpaces = useCallback(() => {
+    setForceGlobalScope(true);
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (phase.kind !== 'active') return undefined;
@@ -1296,15 +1358,32 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
             <p className="text-sm font-medium text-foreground">
               {t('examSprint.player.emptyTitle')}
             </p>
-            <p className="text-xs text-muted-foreground">{t('examSprint.player.emptyHint')}</p>
-            <DsButton
-              type="button"
-              variant="default"
-              onClick={onClose}
-              className="mt-1 !h-auto min-h-[44px] rounded-lg px-4 py-2 text-xs font-medium active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
-            >
-              {t('examSprint.player.close')}
-            </DsButton>
+            <p className="text-xs text-muted-foreground">
+              {isScopedEmpty && globalFallbackState !== 'empty'
+                ? t('examSprint.player.emptyScopedHint')
+                : t('examSprint.player.emptyHint')}
+            </p>
+            <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+              {isScopedEmpty && globalFallbackState !== 'empty' ? (
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  data-testid="sprint-empty-global-cta"
+                  onClick={handleSprintAllSpaces}
+                  className="min-h-[44px] rounded-lg border border-primary/40 bg-primary/15 px-4 py-2 text-xs font-medium text-primary hover:bg-primary/25 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+                >
+                  {t('examSprint.player.sprintAllSpacesCta')}
+                </DsButton>
+              ) : null}
+              <DsButton
+                type="button"
+                variant="default"
+                onClick={onClose}
+                className="min-h-[44px] rounded-lg px-4 py-2 text-xs font-medium active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+              >
+                {t('examSprint.player.close')}
+              </DsButton>
+            </div>
           </div>
         ) : phase.kind === 'settled' ? (
           <SprintSettlementScreen

@@ -18,6 +18,11 @@ import { AppMenu, AppMenuContent, AppMenuTrigger } from '@/components/ui/app-men
 import { DsButton } from '@/components/ui/DsButton';
 import { Z_INDEX } from '@/config/zIndex';
 import type { SessionUsageSummary } from '@/api/llmUsageApi';
+import {
+  computeCacheHitPercent,
+  sanitizeNonNegativeTokens,
+  sanitizePositiveTokens,
+} from '@/utils/promptCacheMetrics';
 import type { ContextWindowUsage } from './contextWindowUsage';
 import { formatContextTokenAmount } from './contextWindowUsage';
 import type { ContextCompactionInfo } from './contextCompactionInfo';
@@ -82,6 +87,19 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
         : 'var(--text-primary)';
 
   const showCompaction = compactionInfo?.isActive === true;
+  const sessionCachedTokens = sanitizeNonNegativeTokens(sessionUsage?.cachedTokens);
+  const sessionCacheWriteTokens = sanitizePositiveTokens(sessionUsage?.cacheWriteTokens);
+  const showSessionCacheHit =
+    (sessionCachedTokens !== undefined && sessionCachedTokens > 0) ||
+    sessionCacheWriteTokens !== undefined;
+  const sessionCacheHitPercent =
+    sessionUsage && sessionCachedTokens !== undefined && showSessionCacheHit
+      ? computeCacheHitPercent(
+          sessionUsage.promptTokens,
+          sessionCachedTokens,
+          sessionCacheWriteTokens,
+        )
+      : null;
 
   return (
     <AppMenu open={open} onOpenChange={handleOpenChange}>
@@ -139,18 +157,30 @@ export const ContextUsagePopover: React.FC<ContextUsagePopoverProps> = ({
             />
           </div>
           {usage.usedPercent >= 75 && (
-            <p className="mt-2 border-t border-[color:var(--input-shell-border)] pt-2 text-[11px] leading-snug text-[color:var(--text-secondary)]">
+            <p className="mt-2 border-t border-[color:var(--input-shell-border)] pt-2 text-2xs leading-snug text-[color:var(--text-secondary)]">
               {t('chatV2:tokenUsage.contextHighWaterHint')}
             </p>
           )}
 
-          {/* 会话累计（token / 费用） */}
+          {/* 会话累计（token / 缓存 / 费用） */}
           {sessionUsage && sessionUsage.totalTokens > 0 && (
             <div className="mt-2 space-y-1.5 border-t border-[color:var(--input-shell-border)] pt-2">
               <UsageRow
                 label={t('chatV2:tokenUsage.sessionTotal')}
                 value={formatContextTokenAmount(sessionUsage.totalTokens)}
               />
+              {showSessionCacheHit && sessionCacheHitPercent !== null && sessionCachedTokens !== undefined && (
+                <UsageRow
+                  label={t('chatV2:tokenUsage.cacheHitRate')}
+                  value={`${sessionCacheHitPercent.toFixed(0)}% (${formatContextTokenAmount(sessionCachedTokens)})`}
+                />
+              )}
+              {sessionCacheWriteTokens !== undefined && (
+                <UsageRow
+                  label={t('chatV2:tokenUsage.cacheWrite')}
+                  value={formatContextTokenAmount(sessionCacheWriteTokens)}
+                />
+              )}
               {typeof sessionUsage.estimatedCostUsd === 'number' && sessionUsage.estimatedCostUsd > 0 && (
                 <UsageRow
                   label={t('chatV2:tokenUsage.sessionCost')}

@@ -19,6 +19,7 @@ import React, { useRef, useState, useCallback, useEffect, useLayoutEffect, useId
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
 import { useMobileLayoutSafe } from './MobileLayoutContext';
+import { useSetMobileDrawerOpen } from './MobileHeaderContext';
 import { MobileInFlowHeader } from './UnifiedMobileHeader';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { DeepStudentMark } from '@/components/ui/DeepStudentLogo';
@@ -264,6 +265,17 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
   const hasSidebar = sidebar !== null && sidebar !== undefined;
   const isDrawerOpen = screenPosition === 'left';
   const showDrawerChrome = isMobileLayout && hasSidebar && showSidebarAppNavigation;
+  const setMobileDrawerOpen = useSetMobileDrawerOpen();
+
+  // 将活跃视图的左抽屉展开状态实时同步至 MobileHeaderContext（供 GlobalPomodoroWidget 等悬浮层让位）
+  const shouldReportDrawerOpen = Boolean(hasSidebar && isActiveViewLayer && isDrawerOpen);
+  useEffect(() => {
+    if (!shouldReportDrawerOpen) return;
+    setMobileDrawerOpen(true);
+    return () => {
+      setMobileDrawerOpen(false);
+    };
+  }, [shouldReportDrawerOpen, setMobileDrawerOpen]);
 
   // 容器永不横向滚动：轨道平移只由 track 的 transform 表达，任何来源的 scrollLeft
   // 污染（焦点滚动 / scrollIntoView / 键盘导航）都会让三屏整体偏移一列。
@@ -939,9 +951,9 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
                   {showSidebarAppNavigation ? (
                     <div
                       data-mobile-drawer-launcher
-                      className="shrink-0 bg-[color:var(--shell-navigation-surface)] px-2.5 pt-1 pl-[calc(0.625rem+var(--mobile-safe-area-left,0px))] pb-[calc(0.5rem+var(--mobile-safe-area-bottom,0px))]"
+                      className="shrink-0 bg-[color:var(--shell-navigation-surface)] px-[10px] pt-1 pl-[calc(10px+var(--mobile-safe-area-left,0px))] pb-[calc(8px+var(--mobile-safe-area-bottom,0px))]"
                     >
-                      <div className="rounded-2xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--surface-elevated)] p-1.5">
+                      <div className="rounded-2xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--surface-elevated)] p-[6px]">
                         <MobileSidebarNavigation
                           includeSettingsTile
                           onNavigate={closeSidebarAfterAppNavigation}
@@ -975,13 +987,19 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
               onClick={() => closeSidebarAfterAppNavigation()}
               data-mobile-sidebar-mask
               className={cn(
-                'absolute inset-0 appearance-none border-0 bg-[color:var(--overlay)] p-0',
+                'absolute inset-y-0 left-0 appearance-none border-0 bg-[color:var(--overlay)] p-0',
                 // 拖拽/settle 期间 opacity 已按帧驱动，叠加 CSS 过渡会让遮罩滞后脱节
                 !isDragging && !isSettling &&
                   'transition-opacity duration-[var(--panel-close-dur,350ms)] ease-[var(--panel-ease,cubic-bezier(0.22,1,0.36,1))] motion-reduce:transition-none',
               )}
               style={{
                 // P1-4: 层级消费统一 token（同一 stacking context 内盖过内容即可）
+                // 侧栏展开时主内容区已向右平移 sidebarWidth，将遮罩宽度收束到主内容在视口内
+                // 实际露出的区域，避免遮罩矩形延伸出视口右缘导致居中点击落空。
+                width:
+                  screenPosition === 'left' && containerWidth > 0
+                    ? Math.max(mainContentPeekWidth, containerWidth - sidebarWidth)
+                    : '100%',
                 zIndex: Z_INDEX.overlay,
                 opacity: sidebarRevealProgress,
                 pointerEvents: isSidebarOverlayInteractive ? 'auto' : 'none',

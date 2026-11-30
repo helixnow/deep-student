@@ -133,8 +133,8 @@ describe('commands.rs::fetch_vendor_models', () => {
       fetch: async () => { calls += 1; throw new Error('network must not be used'); },
     });
     expect(calls).toBe(0);
-    expect(models.length).toBe(13);
-    expect(models[0]?.id).toBe('deepseek-v4.1-flash');
+    expect(models.length).toBe(14);
+    expect(models.map((model) => model.id)).toEqual(expect.arrayContaining(['grok-4.7', 'deepseek-v4.1-flash']));
     expect(models.every((model) => model.maxOutputTokens !== null)).toBe(true);
   });
 
@@ -256,6 +256,6 @@ describe('commands.rs::fetch_vendor_models', () => {
     });
     hosts.push(host);
     const models = await host.invoke<{ id: string }[]>('fetch_vendor_models', { vendorId: ' builtin-opencode-go ' });
-    expect(models.length).toBe(13);
+    expect(models.length).toBe(14);
   });
 });

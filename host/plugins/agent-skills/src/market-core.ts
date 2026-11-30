@@ -46,7 +46,10 @@ export interface SkillMarketTransport {
 
 export function isAllowedSkillMarketTransportUrl(value: URL): boolean {
   return value.protocol === 'https:'
-    && ['clawhub.ai', 'github.com', 'codeload.github.com', 'api.github.com'].includes(value.hostname);
+    && value.username === ''
+    && value.password === ''
+    && (value.port === '' || value.port === '443')
+    && ['clawhub.ai', 'github.com', 'codeload.github.com', 'api.github.com'].includes(value.hostname.toLowerCase());
 }
 
 function fetchFailureCause(error: unknown): string {
@@ -55,8 +58,10 @@ function fetchFailureCause(error: unknown): string {
 }
 
 /**
- * `ReqwestTransport` over the host's `ctx.http`: `destination: 'any'` like the Rust client (no address policy, system
- * proxy), redirects followed here so each hop gets the clawhub/GitHub allow-list.
+ * `ReqwestTransport` over the host's `ctx.http`: uses `destination: 'public'` with
+ * `allowLoopback: false` to block private/loopback/link-local/metadata IPs while
+ * preserving system proxy compatibility; redirects are followed here so every hop
+ * passes the clawhub/GitHub allow-list.
  */
 export class HttpSkillMarketTransport implements SkillMarketTransport {
   _http: () => HttpService | null;
@@ -73,7 +78,14 @@ export class HttpSkillMarketTransport implements SkillMarketTransport {
       throw new Error(`${UNSUPPORTED_ON_PLATFORM_PREFIX}the community skill marketplace needs the ctx.http service, which this host does not provide`);
     }
 
-    let current = url;
+    let initial: URL;
+    try { initial = new URL(url); }
+    catch { throw new Error(`Invalid community skill marketplace URL: ${url}`); }
+    if (!isAllowedSkillMarketTransportUrl(initial)) {
+      throw new Error(`Community skill marketplace URL is not allowed: ${initial.origin}`);
+    }
+
+    let current = initial.toString();
     let redirects = 0;
     let response: Response;
     // reqwest applies one client timeout to the whole request, including every
@@ -84,7 +96,8 @@ export class HttpSkillMarketTransport implements SkillMarketTransport {
       try {
         response = await http.fetch(current, {
           method: upper,
-          destination: 'any',
+          destination: 'public',
+          allowLoopback: false,
           redirect: 'manual',
           headers: upper === 'POST' && jsonBody !== undefined
             ? { 'user-agent': MARKET_USER_AGENT, 'content-type': 'application/json' }
@@ -99,14 +112,26 @@ export class HttpSkillMarketTransport implements SkillMarketTransport {
       }
       if (response.status >= 300 && response.status < 400) {
         if (redirects >= MARKET_REDIRECT_LIMIT) {
+          void response.body?.cancel().catch(() => undefined);
           throw new Error('Community skill marketplace request failed: too many redirects');
         }
         const location = response.headers.get('location');
         if (location === null) break;
+        if (upper !== 'GET') {
+          void response.body?.cancel().catch(() => undefined);
+          throw new Error('Community skill marketplace redirect is not allowed for non-GET requests');
+        }
         let next: URL;
         try { next = new URL(location, current); }
-        catch { break; }
-        if (!isAllowedSkillMarketTransportUrl(next)) break;
+        catch {
+          void response.body?.cancel().catch(() => undefined);
+          throw new Error('Community skill marketplace redirect target is invalid');
+        }
+        if (!isAllowedSkillMarketTransportUrl(next)) {
+          void response.body?.cancel().catch(() => undefined);
+          throw new Error('Community skill marketplace redirect target is not allowed');
+        }
+        void response.body?.cancel().catch(() => undefined);
         current = next.toString();
         redirects++;
         continue;

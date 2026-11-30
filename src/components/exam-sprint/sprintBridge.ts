@@ -405,6 +405,20 @@ export async function fetchDailySprintPlan(
   };
 }
 
+/** 统计导图冲刺条目的不重复导图数与挖空节点数，避免展示层把节点数误标为导图份数 */
+export function summarizeMindmapSprintCounts(
+  items: ReadonlyArray<{ kind: string; mindmapId?: string | null }>,
+): { mindmapCount: number; nodeCount: number } {
+  const mindmapIds = new Set<string>();
+  let nodeCount = 0;
+  for (const item of items) {
+    if (item.kind !== 'mindmap_cloze') continue;
+    nodeCount += 1;
+    if (item.mindmapId) mindmapIds.add(item.mindmapId);
+  }
+  return { mindmapCount: mindmapIds.size, nodeCount };
+}
+
 export function buildFallbackSettlement(
   request: SettleSprintSessionRequest,
 ): SprintSessionSettlement {

@@ -954,6 +954,18 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isActive === false || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      const isModKey = e.ctrlKey || e.metaKey;
+      if (isModKey && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.code === 'KeyK')) {
+        return;
+      }
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector(
+          '[data-wb-apps-open="true"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       const ui = shellUiRef.current;
       const inlineEditing = isInlineMindMapEditorActive(e.target);
 

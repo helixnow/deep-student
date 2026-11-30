@@ -47,10 +47,11 @@ import { loadQuestionImageUrls } from '@/components/questionImageLoader';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { formatTime } from '@/utils/formatUtils';
+import { isImeComposing } from '@/utils/keyboard';
 import { cn } from '@/lib/utils';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { setPracticeRuntime } from './practiceRuntime';
-import { practiceAnswerText } from './practiceAnswerText';
+import { formatAnswerMathMarkdown, practiceAnswerText } from './practiceAnswerText';
 import {
   normalizePracticeFeedbackMarkdown,
   parsePracticeManualOverride,
@@ -71,6 +72,28 @@ function hasAnswer(raw: string | undefined): boolean {
   if (!isAnswered(raw)) return false;
   const envelope = parseImageAnswerEnvelope(raw);
   return envelope ? envelope.images.length > 0 || isAnswered(envelope.text) : true;
+}
+
+export type ClassifiedAttemptStatus =
+  | 'correct'
+  | 'partial'
+  | 'wrong'
+  | 'unanswered'
+  | 'pending'
+  | 'failed';
+
+/** 统一判题结果口径：确保顶部统计、运行态摘要、答题卡角标、筛选下拉与判定横幅 100% 一致，绝不把 partial 误标为红 × 或重复计入错题 */
+export function classifyAttemptResult(
+  result?: Pick<PracticeResult, 'status' | 'is_correct'>,
+): ClassifiedAttemptStatus {
+  if (!result) return 'pending';
+  if (result.status === 'partial') return 'partial';
+  if (result.status === 'unanswered') return 'unanswered';
+  if (result.status === 'pending') return 'pending';
+  if (result.status === 'failed') return 'failed';
+  if (result.status === 'correct' || result.is_correct === true) return 'correct';
+  if (result.status === 'incorrect' || result.is_correct === false) return 'wrong';
+  return 'pending';
 }
 
 interface LocalOverrideMeta {
@@ -487,22 +510,15 @@ export default function BatchPracticeWorkspace({
   const answeredCount = questions.filter((q) => hasAnswer(answers[q.id])).length;
   const unansweredCount = questions.length - answeredCount;
   const firstUnansweredIndex = questions.findIndex((q) => !hasAnswer(answers[q.id]));
-  const correctCount = results.filter(
-    (r) => r.status === 'correct' || (r.status !== 'partial' && r.is_correct === true),
-  ).length;
-  const partialCount = results.filter((r) => r.status === 'partial').length;
-  const wrongCount = results.filter(
-    (r) =>
-      r.status === 'incorrect'
-      || (r.status !== 'partial'
-        && r.status !== 'unanswered'
-        && r.status !== 'pending'
-        && r.status !== 'failed'
-        && r.is_correct === false),
-  ).length;
-  const unansweredResultCount = results.filter((r) => r.status === 'unanswered').length;
-  const aiGradingCount = results.filter((r) => r.status === 'pending').length;
-  const pendingCount = results.filter((r) => r.status === 'pending' || r.status === 'failed').length;
+  const correctCount = results.filter((r) => classifyAttemptResult(r) === 'correct').length;
+  const partialCount = results.filter((r) => classifyAttemptResult(r) === 'partial').length;
+  const wrongCount = results.filter((r) => classifyAttemptResult(r) === 'wrong').length;
+  const unansweredResultCount = results.filter((r) => classifyAttemptResult(r) === 'unanswered').length;
+  const aiGradingCount = results.filter((r) => classifyAttemptResult(r) === 'pending').length;
+  const pendingCount = results.filter((r) => {
+    const cls = classifyAttemptResult(r);
+    return cls === 'pending' || cls === 'failed';
+  }).length;
   const hasPartialScores = partialCount > 0 || results.some(
     (r) => typeof r.score === 'number' && r.score > 0 && r.score < 100,
   );
@@ -605,14 +621,18 @@ export default function BatchPracticeWorkspace({
       clearInterval(pollId);
     };
   }, [attempt?.id, aiGradingCount]);
+  const matchesResultFilter = (r: PracticeResult | undefined, activeFilter: string): boolean => {
+    if (activeFilter === 'all') return true;
+    const cls = classifyAttemptResult(r);
+    if (activeFilter === 'wrong') return cls === 'wrong';
+    if (activeFilter === 'partial') return cls === 'partial';
+    if (activeFilter === 'unanswered') return cls === 'unanswered';
+    if (activeFilter === 'pending') return cls === 'pending' || cls === 'failed';
+    return true;
+  };
   const filteredIndices = questions.flatMap((q, i) => {
-    const r = results.find((r) => r.question_id === q.id);
-    return filter === 'all' ||
-      (filter === 'wrong' && (r?.status === 'incorrect' || r?.status === 'partial')) ||
-      (filter === 'unanswered' && r?.status === 'unanswered') ||
-      (filter === 'pending' && (r?.status === 'pending' || r?.status === 'failed'))
-      ? [i]
-      : [];
+    const r = results.find((item) => item.question_id === q.id);
+    return matchesResultFilter(r, filter) ? [i] : [];
   });
   const position = filteredIndices.indexOf(index);
   const previousIndex = filteredIndices[Math.max(0, position) - 1];
@@ -675,16 +695,15 @@ export default function BatchPracticeWorkspace({
       isSubmitted: Boolean(attempt),
       scoreSummary: attempt
         ? {
-            correctCount: results.filter((r) => r.is_correct === true).length,
-            wrongCount: results.filter((r) => r.is_correct === false).length,
-            unansweredCount: results.filter((r) => r.status === 'unanswered').length,
-            pendingCount: results.filter((r) => r.status === 'pending' || r.status === 'failed')
-              .length,
+            correctCount,
+            wrongCount,
+            unansweredCount: unansweredResultCount,
+            pendingCount,
           }
         : null,
     });
     return () => setPracticeRuntime(key, null);
-  }, [attempt, draft, questions, answers, current?.id, results]);
+  }, [attempt, draft, questions, answers, current?.id, results, correctCount, wrongCount, unansweredResultCount, pendingCount]);
   const elapsed = draft?.deadline
     ? Math.max(0, Math.ceil((Date.parse(draft.deadline) - tick) / 1000))
     : (draftRef.current?.elapsed_seconds ?? attempt?.elapsed_seconds ?? 0);
@@ -800,7 +819,8 @@ export default function BatchPracticeWorkspace({
       <div className="grid grid-cols-[repeat(auto-fill,minmax(40px,1fr))] gap-1.5">
         {filteredIndices.map((i) => {
           const q = questions[i];
-          const r = results.find((r) => r.question_id === q.id);
+          const r = results.find((item) => item.question_id === q.id);
+          const cls = r ? classifyAttemptResult(r) : null;
           return (
             <DsButton
               key={q.id}
@@ -815,9 +835,10 @@ export default function BatchPracticeWorkspace({
               className={cn(
                 'ui-press relative min-h-[var(--touch-target-size)] sm:min-h-9 !min-w-9 !px-0 !rounded-lg border border-border/45 bg-foreground/[0.02] font-mono text-xs tabular-nums text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-foreground/[0.05] hover:text-foreground',
                 hasAnswer(answers[q.id]) && !attempt && 'border-primary/40 bg-primary/[0.08] text-primary',
-                r?.is_correct === true && 'border-success/40 bg-success/[0.08] text-success',
-                r?.is_correct === false && 'border-destructive/35 bg-destructive/[0.06] text-destructive',
-                (r?.status === 'pending' || r?.status === 'failed') &&
+                cls === 'correct' && 'border-success/40 bg-success/[0.08] text-success',
+                cls === 'partial' && 'border-warning/45 bg-warning/[0.10] text-warning',
+                cls === 'wrong' && 'border-destructive/35 bg-destructive/[0.06] text-destructive',
+                (cls === 'pending' || cls === 'failed') &&
                   'border-warning/40 bg-warning/[0.08] text-warning',
                 index === i && 'ring-2 ring-primary bg-primary/[0.10] text-foreground font-semibold',
               )}
@@ -967,20 +988,14 @@ export default function BatchPracticeWorkspace({
                 onChange={(event) => {
                   const next = event.target.value;
                   setFilter(next);
-                  const first = results.findIndex(
-                    (r) =>
-                      next === 'all' ||
-                      (next === 'wrong' && (r.status === 'incorrect' || r.status === 'partial')) ||
-                      (next === 'pending' && (r.status === 'pending' || r.status === 'failed')) ||
-                      (next === 'unanswered' && r.status === 'unanswered'),
-                  );
+                  const first = results.findIndex((r) => matchesResultFilter(r, next));
                   if (first >= 0) setIndex(first);
                 }}
                 className="h-9 sm:h-7 rounded-md border border-border/50 bg-background px-2 text-xs text-foreground"
               >
-                {['all', 'wrong', 'unanswered', 'pending'].map((f) => (
+                {['all', ...(partialCount > 0 ? ['partial'] : []), 'wrong', 'unanswered', 'pending'].map((f) => (
                   <option key={f} value={f}>
-                    {t(`batch.filters.${f}`)}
+                    {f === 'partial' ? t('batch.result.partial') : t(`batch.filters.${f}`)}
                   </option>
                 ))}
               </select>
@@ -1309,26 +1324,34 @@ export default function BatchPracticeWorkspace({
                   const persistedOverride = parsePracticeManualOverride(result?.feedback);
                   const localOverride = attempt && current ? localOverrideMeta[`${attempt.id}:${current.id}`] : undefined;
                   const isQuestionManualOverride = Boolean(persistedOverride || localOverride);
+                  const verdictClass = classifyAttemptResult(result);
                   return (
                     <div
                       data-testid="practice-question-verdict-bar"
+                      data-verdict={verdictClass}
                       className={cn(
                         'flex flex-wrap items-center gap-2 rounded-xl border px-3.5 py-2.5 text-sm font-medium',
-                        result?.is_correct === true
+                        verdictClass === 'correct'
                           ? 'border-success/35 bg-success/[0.07] text-success'
-                          : result?.is_correct === false
-                            ? 'border-destructive/30 bg-destructive/[0.05] text-destructive'
-                            : result?.status === 'unanswered'
-                              ? 'border-border/50 bg-muted/40 text-muted-foreground'
-                              : 'border-warning/35 bg-warning/[0.07] text-warning',
+                          : verdictClass === 'partial'
+                            ? 'border-warning/40 bg-warning/[0.09] text-warning'
+                            : verdictClass === 'wrong'
+                              ? 'border-destructive/30 bg-destructive/[0.05] text-destructive'
+                              : verdictClass === 'unanswered'
+                                ? 'border-border/50 bg-muted/40 text-muted-foreground'
+                                : 'border-warning/35 bg-warning/[0.07] text-warning',
                       )}
                     >
-                      {result?.is_correct === true ? (
+                      {verdictClass === 'correct' ? (
                         <Check size={16} weight="bold" className="shrink-0" aria-hidden="true" />
-                      ) : result?.is_correct === false ? (
+                      ) : verdictClass === 'partial' ? (
+                        <WarningCircle size={16} weight="bold" className="shrink-0" aria-hidden="true" />
+                      ) : verdictClass === 'wrong' ? (
                         <X size={16} weight="bold" className="shrink-0" aria-hidden="true" />
-                      ) : result?.status === 'pending' ? (
+                      ) : verdictClass === 'pending' ? (
                         <CircleNotch size={15} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                      ) : verdictClass === 'failed' ? (
+                        <WarningCircle size={16} className="shrink-0" aria-hidden="true" />
                       ) : null}
                       <span>
                         {t(`batch.result.${result?.status ?? 'pending'}`)}
@@ -1350,16 +1373,26 @@ export default function BatchPracticeWorkspace({
                     <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">{t('batch.yourAnswer')}</h4>
                     {imageAnswer ? (
                       <ImageAnswerDisplay images={imageAnswer.images} text={imageAnswer.text} />
+                    ) : hasAnswer(answers[question.id]) ? (
+                      <div className="text-sm text-foreground">
+                        <MarkdownRenderer
+                          content={formatAnswerMathMarkdown(
+                            practiceAnswerText(question, answers[question.id] ?? ''),
+                          )}
+                        />
+                      </div>
                     ) : (
-                      <p className="whitespace-pre-wrap break-words text-sm text-foreground">
-                        {(hasAnswer(answers[question.id]) ? practiceAnswerText(question, answers[question.id] ?? '') : '') || t('batch.result.unanswered')}
+                      <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+                        {t('batch.result.unanswered')}
                       </p>
                     )}
                   </div>
                   <div className="min-w-0 rounded-xl border border-border/40 bg-card/40 p-3.5">
                     <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">{t('paper.answer')}</h4>
                     <div className="text-sm font-medium text-foreground">
-                      <MarkdownRenderer content={paperAnswer(current) || t('batch.noReference')} />
+                      <MarkdownRenderer
+                        content={formatAnswerMathMarkdown(paperAnswer(current)) || t('batch.noReference')}
+                      />
                     </div>
                   </div>
                 </div>
@@ -1589,6 +1622,7 @@ export default function BatchPracticeWorkspace({
                           onChange={(event) => setOverrideScoreInput(event.target.value)}
                           onKeyDown={(event) => {
                             if (event.key === 'Enter') {
+                              if (isImeComposing(event)) return;
                               event.preventDefault();
                               (
                                 event.currentTarget.parentElement?.querySelector(

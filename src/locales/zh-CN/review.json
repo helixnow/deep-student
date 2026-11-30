@@ -337,6 +337,8 @@
       "readyUnscheduled": "今日冲刺就绪",
       "startCta": "开始今日冲刺 · 预计 {{minutes}} 分钟",
       "startCtaIdle": "开始今日冲刺",
+      "startGlobalCta": "冲刺全部待复习 · 预计 {{minutes}} 分钟",
+      "caughtUpCta": "今日已清零",
       "setExamDate": "设置考期",
       "editConfigLabel": "调整考期与每日冲刺预算",
       "examDateField": "目标考期",
@@ -350,7 +352,7 @@
       "frozenIntake": "考前缓冲期 · 暂停普通新卡",
       "breakdownCards": "闪卡 {{count}}",
       "breakdownMistakes": "错题 {{count}}",
-      "breakdownMindmap": "导图 {{count}}"
+      "breakdownMindmap": "导图节点 {{count}}"
     },
     "player": {
       "dialogLabel": "今日冲刺复习",
@@ -365,6 +367,8 @@
       "retry": "重试",
       "emptyTitle": "当前没有待冲刺条目",
       "emptyHint": "今天的高优先级闪卡、错题与导图节点均已完成巩固。",
+      "emptyScopedHint": "当前学习空间今天没有待冲刺条目，可以切换冲刺全部空间的待复习内容。",
+      "sprintAllSpacesCta": "冲刺全部空间待复习",
       "close": "关闭",
       "remainingMinutes": "剩余约 {{minutes}} 分钟",
       "remainingLessThanMinute": "剩余不足 1 分钟",
@@ -437,7 +441,7 @@
       "durationMinutes": "{{minutes}} 分钟",
       "durationUnderOneMinute": "< 1 分钟",
       "metricCompleted": "完成条目",
-      "completedBreakdown": "闪卡 {{cards}} · 错题 {{mistakes}} · 导图 {{mindmaps}}",
+      "completedBreakdown": "闪卡 {{cards}} · 错题 {{mistakes}} · 导图节点 {{mindmaps}}",
       "variantsSolvedNote": "含 {{count}} 道 AI 变式",
       "metricFirstPass": "一次提取率",
       "firstPassDetail": "一次通过 {{passed}} / {{total}}",

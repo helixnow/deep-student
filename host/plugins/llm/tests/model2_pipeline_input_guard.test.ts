@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   checkRequestInputBudget, chatMessagesRequireMultimodal, deepseekV41ImageTokens,
   effectiveRequestInputLimit, estimateRequestInputTokens, inlineImageTokenBudget,
+  redactImagePayloadsForBudget, UNKNOWN_IMAGE_TOKEN_RESERVE,
   awaitVisualObservationOrCancel,
   type CancellableFuture, type LegacyChatMessageLike,
 } from '../src/input_guard.ts';
@@ -245,5 +246,122 @@ describe('llm_manager/model2_pipeline.rs', () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ message: expect.stringContaining('cancelled') });
     expect(droppedByCancel).toBe(true);
+  });
+
+  it('data_url_images_charge_single_image_budget_across_all_placements_without_mutation', () => {
+    const config = makeConfig({
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o',
+      isMultimodal: true,
+    });
+    const shortUrl = 'data:image/png;base64,AA==';
+    const longUrl = `data:image/png;base64,${'A'.repeat(120_000)}`;
+    const placements: Array<{ name: string; build: (url: string) => unknown }> = [
+      { name: 'root string', build: (url) => url },
+      { name: 'array element', build: (url) => ['context', url] },
+      {
+        name: 'OpenAI image_url.url',
+        build: (url) => ({
+          messages: [{
+            role: 'user',
+            content: [{ type: 'image_url', image_url: { url } }],
+          }],
+        }),
+      },
+      {
+        name: 'Responses input_image.image_url',
+        build: (url) => ({
+          input: [{
+            role: 'user',
+            content: [{ type: 'input_image', image_url: url }],
+          }],
+        }),
+      },
+    ];
+
+    for (const { name, build } of placements) {
+      const shortBody = build(shortUrl);
+      const longBody = build(longUrl);
+      const originalLong = structuredClone(longBody);
+
+      const shortEstimate = estimateRequestInputTokens(shortBody, config);
+      const longEstimate = estimateRequestInputTokens(longBody, config);
+
+      expect(longEstimate, name).toBe(shortEstimate);
+      expect(longEstimate, name).toBeGreaterThanOrEqual(UNKNOWN_IMAGE_TOKEN_RESERVE);
+      expect(longEstimate, name).toBeLessThan(UNKNOWN_IMAGE_TOKEN_RESERVE + 100);
+      expect(longBody, `${name} must not be mutated`).toEqual(originalLong);
+
+      const clone = structuredClone(longBody);
+      expect(redactImagePayloadsForBudget(clone), name).toBe(1);
+      if (typeof clone !== 'string') {
+        expect(JSON.stringify(clone), name).not.toContain('data:image/');
+        expect(JSON.stringify(clone), name).toContain('[image payload]');
+      }
+    }
+  });
+
+  it('non_image_data_urls_remain_in_text_budget', () => {
+    const config = baseConfig();
+    const textDataUrl = `data:text/plain;base64,${'A'.repeat(40_000)}`;
+    const request = {
+      messages: [{ role: 'user', content: textDataUrl }],
+    };
+    const original = structuredClone(request);
+
+    const clone = structuredClone(request);
+    expect(redactImagePayloadsForBudget(clone)).toBe(0);
+    expect(clone).toEqual(original);
+
+    const estimated = estimateRequestInputTokens(request, config);
+    expect(estimated).toBeGreaterThanOrEqual(10_000);
+    expect(request).toEqual(original);
+  });
+
+  it('large_4096x4096_png_data_url_does_not_prematurely_trigger_compaction', () => {
+    const header = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+    header.writeUInt32BE(13, 8);
+    header.write('IHDR', 12, 'ascii');
+    header.writeUInt32BE(4_096, 16);
+    header.writeUInt32BE(4_096, 20);
+    const largePngBytes = Buffer.concat([header, Buffer.alloc(90_000, 0x5a)]);
+    const largePngUrl = `data:image/png;base64,${largePngBytes.toString('base64')}`;
+    expect(largePngUrl.length).toBeGreaterThan(120_000);
+
+    const request = {
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'describe this diagram' },
+          { type: 'image_url', image_url: { url: largePngUrl } },
+        ],
+      }],
+    };
+    const original = structuredClone(request);
+
+    const genericConfig = makeConfig({
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o',
+      isMultimodal: true,
+    });
+    const genericTokens = estimateRequestInputTokens(request, genericConfig);
+    expect(genericTokens).toBeGreaterThanOrEqual(UNKNOWN_IMAGE_TOKEN_RESERVE);
+    expect(genericTokens).toBeLessThan(8_500);
+    expect(checkRequestInputBudget(request, 12_000, genericConfig, true)).toBeNull();
+
+    const deepseekConfig = makeConfig({
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash',
+      providerType: 'deepseek',
+      isMultimodal: true,
+    });
+    const expectedProjection = deepseekV41ImageTokens(4_096, 4_096);
+    const deepseekTokens = estimateRequestInputTokens(request, deepseekConfig);
+    expect(deepseekTokens).toBeGreaterThanOrEqual(expectedProjection);
+    expect(deepseekTokens).toBeLessThan(1_200);
+    expect(checkRequestInputBudget(request, 12_000, deepseekConfig, true)).toBeNull();
+
+    expect(request).toEqual(original);
   });
 });

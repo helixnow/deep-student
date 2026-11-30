@@ -6,6 +6,9 @@ import { localDate } from '../src/daily-log.ts';
 import { buildPromotionPrompt, promotionFingerprint, PROMOTION_LAST_FINGERPRINT_KEY } from '../src/evolution.ts';
 import { emptyProfile } from '../src/learner-profile.ts';
 import { getConfigValue } from '../repository/config.ts';
+import { compressMemoryResults } from '../src/memory-compressor.ts';
+import { recallInsights } from '../src/insight-recall.ts';
+import type { MemoryDecisionCallOptions } from '../src/llm-decision.ts';
 
 let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; });
@@ -217,5 +220,111 @@ describe('spawn_post_write_maintenance LLM passes (service.rs:726-790)', () => {
     await service.spawnPostWriteMaintenance();
     expect(promotionCalls).toBe(afterFirst + 1);
     expect(service.loadProfile()).toBeNull();
+  });
+
+  it('category_refresh_skips_unchanged_categories_via_dirty_fingerprint_and_refreshes_on_change', async () => {
+    const calls: Array<{ prompt: string; opts?: MemoryDecisionCallOptions }> = [];
+    current = await setupMemoryHost({
+      memoryDecision: prompt => { calls.push({ prompt }); return '- 偏好摘要'; },
+    });
+    const host = current;
+    const rawLlm = host.host.ctx.get('llmRawPrompt') as {
+      callMemoryDecisionRawPrompt: (
+        prompt: string,
+        signal?: AbortSignal,
+        opts?: MemoryDecisionCallOptions,
+      ) => Promise<{ assistant_message: string }>;
+    };
+    const orig = rawLlm.callMemoryDecisionRawPrompt.bind(rawLlm);
+    rawLlm.callMemoryDecisionRawPrompt = async (prompt, signal, opts) => {
+      calls.push({ prompt, opts });
+      return orig(prompt, signal);
+    };
+
+    const written = await host.host.invoke('memory_write', {
+      title: '作息', content: '喜欢早起学习', folderPath: '偏好',
+    }) as MemoryWriteOutput;
+    await serviceOf(host).spawnPostWriteMaintenance();
+
+    const categoryCallsAfterFirst = calls.filter(c => c.opts !== undefined && c.prompt.includes('## 分类: 偏好'));
+    expect(categoryCallsAfterFirst).toHaveLength(1);
+    expect(categoryCallsAfterFirst[0]!.opts).toEqual({ forceJson: false, disableThinking: true });
+
+    // Second maintenance run with zero changes must skip unchanged category (0 LLM calls).
+    await serviceOf(host).spawnPostWriteMaintenance();
+    const categoryCallsAfterSecond = calls.filter(c => c.opts !== undefined && c.prompt.includes('## 分类: 偏好'));
+    expect(categoryCallsAfterSecond).toHaveLength(1);
+
+    // Updating the member note changes updatedAt -> dirty fingerprint triggers refresh.
+    await host.host.invoke('memory_update_by_id', {
+      noteId: written.noteId, content: '喜欢晚上安静学习',
+    });
+    await serviceOf(host).spawnPostWriteMaintenance();
+    const categoryCallsAfterUpdate = calls.filter(c => c.opts !== undefined && c.prompt.includes('## 分类: 偏好'));
+    expect(categoryCallsAfterUpdate).toHaveLength(2);
+    expect(categoryCallsAfterUpdate[1]!.prompt).toContain('喜欢晚上安静学习');
+
+    // Clearing the category note body must self-heal on next maintenance even with matching fingerprint.
+    const catNote = host.db.get<{ id: string }>(
+      "SELECT id FROM notes WHERE title = '__cat_path:%E5%81%8F%E5%A5%BD__' AND deleted_at IS NULL",
+    );
+    expect(catNote).toBeDefined();
+    host.deps.notes.updateNote(catNote!.id, { content: '' });
+    await serviceOf(host).spawnPostWriteMaintenance();
+    const categoryCallsAfterClear = calls.filter(c => c.opts !== undefined && c.prompt.includes('## 分类: 偏好'));
+    expect(categoryCallsAfterClear).toHaveLength(3);
+    expect(serviceOf(host).listCategorySummariesWithMembers()).toEqual([
+      { category: '偏好', content: '- 偏好摘要', memberIds: [written.noteId] },
+    ]);
+
+    // Empty/whitespace LLM summary must warn, preserve the existing non-empty note, and skip writing the fingerprint.
+    let returnEmpty = true;
+    const prevRaw = rawLlm.callMemoryDecisionRawPrompt;
+    rawLlm.callMemoryDecisionRawPrompt = async (prompt, signal, opts) => {
+      if (returnEmpty && prompt.includes('## 分类: 偏好')) {
+        return { assistant_message: '   \n\t  ' };
+      }
+      return prevRaw(prompt, signal, opts);
+    };
+    await host.host.invoke('memory_update_by_id', {
+      noteId: written.noteId, content: '喜欢清晨阅读',
+    });
+    await serviceOf(host).spawnPostWriteMaintenance();
+    expect(host.warnings.some(msg => msg.includes("LLM returned empty summary for category '偏好'"))).toBe(true);
+    expect(serviceOf(host).listCategorySummariesWithMembers()).toEqual([
+      { category: '偏好', content: '- 偏好摘要', memberIds: [written.noteId] },
+    ]);
+
+    // Once LLM recovers, next maintenance retries (fingerprint was not written) and updates the summary.
+    returnEmpty = false;
+    await serviceOf(host).spawnPostWriteMaintenance();
+    expect(calls.filter(c => c.opts !== undefined && c.prompt.includes('## 分类: 偏好'))).toHaveLength(4);
+  });
+
+  it('plain_text_memory_callers_pass_forceJson_false_and_disableThinking_true', async () => {
+    const receivedOpts: Array<MemoryDecisionCallOptions | undefined> = [];
+    const completion = {
+      callMemoryDecisionRawPrompt: async (_prompt: string, _signal?: AbortSignal, opts?: MemoryDecisionCallOptions) => {
+        receivedOpts.push(opts);
+        return { assistant_message: '压缩后的摘要' };
+      },
+    };
+    const bigChunk = '这是一段足够长的记忆文本用于触发记忆压缩器调用。'.repeat(20);
+    const compressed = await compressMemoryResults(() => completion, '线性代数', [{
+      noteId: 'n1', noteTitle: '矩阵', folderPath: '学科', chunkText: bigChunk, score: 0.9,
+    }]);
+    expect(compressed[0]!.chunkText).toContain('压缩后的摘要');
+    expect(receivedOpts).toEqual([{ forceJson: false, disableThinking: true }]);
+
+    // Insight recall rewriteQuery passes { forceJson: false, disableThinking: true }.
+    const host = await setup();
+    const recallOpts: Array<MemoryDecisionCallOptions | undefined> = [];
+    await recallInsights(host.db, '如何系统性地掌握高等数学微积分求导技巧', {
+      callMemoryDecisionRawPrompt: async (_prompt, _signal, opts) => {
+        recallOpts.push(opts);
+        return { assistant_message: '微积分求导技巧' };
+      },
+    }, 5, () => {});
+    expect(recallOpts).toEqual([{ forceJson: false, disableThinking: true }]);
   });
 });

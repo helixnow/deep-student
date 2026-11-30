@@ -197,13 +197,13 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 /** 维度雷达图（纯 SVG，无外部依赖，≥3 维时使用） */
 const RadarChart: React.FC<{ dimensions: DimensionScore[]; mounted: boolean }> = ({ dimensions, mounted }) => {
-  // 画布宽于高：两侧留出双行英文标签的排版空间（viewBox 裁剪会吃掉超宽标签）
-  const width = 300;
-  const height = 220;
+  // 留足上下左右 viewBox 安全边距并开启 overflow-visible，确保顶部顶点与多行中英文维度标签永不裁切
+  const width = 360;
+  const height = 268;
   const cx = width / 2;
   const cy = height / 2;
-  const radius = 70;
-  const labelRadius = 82;
+  const radius = 68;
+  const labelRadius = 84;
   const n = dimensions.length;
 
   const angleAt = (i: number) => ((-90 + (360 / n) * i) * Math.PI) / 180;
@@ -224,85 +224,94 @@ const RadarChart: React.FC<{ dimensions: DimensionScore[]; mounted: boolean }> =
   const valuePolygon = valuePoints.map((p) => p.join(',')).join(' ');
 
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      className="w-full max-w-[300px] mx-auto"
-      aria-hidden="true"
-    >
-      {/* 网格 */}
-      {gridPolygons.map((points, i) => (
-        <polygon
-          key={i}
-          points={points}
-          className={cn('fill-none', i === gridPolygons.length - 1 ? 'stroke-border/60' : 'stroke-border/30')}
-          strokeWidth={1}
-        />
-      ))}
-      {/* 轴线 */}
-      {dimensions.map((_, i) => {
-        const [x, y] = pointAt(i, radius);
-        return (
-          <line
+    <div className="py-1">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full max-w-[360px] mx-auto overflow-visible"
+        aria-hidden="true"
+      >
+        {/* 网格 */}
+        {gridPolygons.map((points, i) => (
+          <polygon
             key={i}
-            x1={cx}
-            y1={cy}
-            x2={x}
-            y2={y}
-            className="stroke-border/30"
+            points={points}
+            className={cn('fill-none', i === gridPolygons.length - 1 ? 'stroke-border/60' : 'stroke-border/30')}
             strokeWidth={1}
           />
-        );
-      })}
-      {/* 数值多边形（挂载后缩放淡入） */}
-      <g
-        className="transition-[transform,opacity] duration-500 ease-out motion-reduce:transition-none"
-        style={{
-          transformOrigin: `${cx}px ${cy}px`,
-          transform: mounted ? 'scale(1)' : 'scale(0.6)',
-          opacity: mounted ? 1 : 0,
-        }}
-      >
-        <polygon
-          points={valuePolygon}
-          className="fill-primary/15 stroke-primary"
-          strokeWidth={1.5}
-          strokeLinejoin="round"
-        />
-        {valuePoints.map(([x, y], i) => (
-          <circle key={i} cx={x} cy={y} r={2.5} className="fill-primary" />
         ))}
-      </g>
-      {/* 维度标签（宽度感知换行，避免英文维度名被截断到不可读） */}
-      {dimensions.map((dim, i) => {
-        const [x, y] = pointAt(i, labelRadius);
-        const cos = Math.cos(angleAt(i));
-        const anchor = Math.abs(cos) < 0.3 ? 'middle' : cos > 0 ? 'start' : 'end';
-        const lines = wrapRadarLabel(dim.name);
-        return (
-          <text
-            key={i}
-            x={x}
-            y={y}
-            textAnchor={anchor}
-            dominantBaseline="middle"
-            className="fill-muted-foreground text-2xs"
-          >
-            {lines.map((line, li) => (
-              <React.Fragment key={li}>
-                <tspan
-                  x={x}
-                  // 多行整体以锚点垂直居中：首行上移 (行数-1)/2 个行高
-                  dy={li === 0 ? `${-((lines.length - 1) * 1.15) / 2}em` : '1.15em'}
-                >
-                  {line}
-                </tspan>
-                {li < lines.length - 1 ? ' ' : null}
-              </React.Fragment>
-            ))}
-          </text>
-        );
-      })}
-    </svg>
+        {/* 轴线 */}
+        {dimensions.map((_, i) => {
+          const [x, y] = pointAt(i, radius);
+          return (
+            <line
+              key={i}
+              x1={cx}
+              y1={cy}
+              x2={x}
+              y2={y}
+              className="stroke-border/30"
+              strokeWidth={1}
+            />
+          );
+        })}
+        {/* 数值多边形（挂载后缩放淡入） */}
+        <g
+          className="transition-[transform,opacity] duration-500 ease-out motion-reduce:transition-none"
+          style={{
+            transformOrigin: `${cx}px ${cy}px`,
+            transform: mounted ? 'scale(1)' : 'scale(0.6)',
+            opacity: mounted ? 1 : 0,
+          }}
+        >
+          <polygon
+            points={valuePolygon}
+            className="fill-primary/15 stroke-primary"
+            strokeWidth={1.5}
+            strokeLinejoin="round"
+          />
+          {valuePoints.map(([x, y], i) => (
+            <circle key={i} cx={x} cy={y} r={2.5} className="fill-primary" />
+          ))}
+        </g>
+        {/* 维度标签（宽度感知换行，避免英文维度名被截断到不可读） */}
+        {dimensions.map((dim, i) => {
+          const theta = angleAt(i);
+          const cos = Math.cos(theta);
+          const sin = Math.sin(theta);
+          const [rawX, rawY] = pointAt(i, labelRadius);
+          const anchor = Math.abs(cos) < 0.3 ? 'middle' : cos > 0 ? 'start' : 'end';
+          const lines = wrapRadarLabel(dim.name);
+          // 顶部 / 底部多行标签向远离圆心方向偏置，避免首行贴近或覆盖顶点圆点
+          const yOffset =
+            sin < -0.7 ? -((lines.length - 1) * 5) - 4 : sin > 0.7 ? ((lines.length - 1) * 5) + 4 : 0;
+          const x = rawX;
+          const y = rawY + yOffset;
+          return (
+            <text
+              key={i}
+              x={x}
+              y={y}
+              textAnchor={anchor}
+              dominantBaseline="middle"
+              className="fill-muted-foreground text-2xs"
+            >
+              {lines.map((line, li) => (
+                <React.Fragment key={li}>
+                  <tspan
+                    x={x}
+                    // 多行整体以锚点垂直居中：首行上移 (行数-1)/2 个行高
+                    dy={li === 0 ? `${-((lines.length - 1) * 1.15) / 2}em` : '1.15em'}
+                  >
+                    {line}
+                  </tspan>
+                  {li < lines.length - 1 ? ' ' : null}
+                </React.Fragment>
+              ))}
+            </text>
+          );
+        })}
+      </svg>
+    </div>
   );
 };
 

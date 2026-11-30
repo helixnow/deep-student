@@ -46,6 +46,7 @@ export class PipelineContext {
   finalReasoning: string | null = null;
   aborted = false;
   failed = false;
+  terminalError: string | null = null;
   activeBlocks = new Map<string, string>();
   generatedBlocks: MessageBlock[] = [];
   streamingThinkingBlockId: string | null = null;
@@ -73,6 +74,13 @@ export class PipelineContext {
   lastBlockEndedAt: number | null = null;
   workspaceId: string | null;
   workspaceInjectionCount = 0;
+  /**
+   * Mid-loop and idle workspace injections anchored at the tool call that preceded
+   * their arrival (`null` when injected before any tool call). Appended at the tail
+   * of the corresponding round rather than pushed into `chatHistory` ahead of the
+   * current user/tool rounds so the KV-cache prefix stays byte-stable.
+   */
+  tailWorkspaceInjections: { afterToolCallId: string | null; message: LegacyChatMessage }[] = [];
   private cancelSignal: AbortSignal | null = null;
   lastRoundHeartbeat = false;
   needsCompaction = false;
@@ -96,14 +104,18 @@ export class PipelineContext {
   cancellationToken(): AbortSignal | null { return this.cancelSignal; }
   elapsedMs(): number { return Math.floor(performance.now() - this.startTime); }
 
-  /** context.rs:1334–1382: append to history, before the current user's compiled message. */
+  /** Appends mid-loop / idle workspace messages at the current round's tail without mutating `chatHistory`. */
   injectWorkspaceMessages(formatted: string, log: { debug(message: string): void }): boolean {
     if (formatted === '') return false;
     const message = historyMessage('user', formatted);
     message.metadata = { workspace_injection: true, workspace_id: this.workspaceId };
-    this.chatHistory.push(message);
+    const lastToolCallId = this.toolResults.at(-1)?.toolCallId;
+    this.tailWorkspaceInjections.push({
+      afterToolCallId: lastToolCallId != null && lastToolCallId !== '' ? lastToolCallId : null,
+      message,
+    });
     this.workspaceInjectionCount++;
-    log.debug(`[ChatV2::context] Injected workspace messages, total injections: ${this.workspaceInjectionCount}`);
+    log.debug(`[ChatV2::context] Injected workspace messages at tail (afterToolCallId=${lastToolCallId ?? 'none'}), total injections: ${this.workspaceInjectionCount}`);
     return true;
   }
 
@@ -158,11 +170,27 @@ export class PipelineContext {
 
   /** context.rs:790 — empty segments are skipped; open segments end now. */
   collectStreamedTextSegments(segments: readonly StreamedTextSegment[], messageId: string): void {
-    for (const segment of segments) {
-      if (segment.content === '') continue;
+    const nonEmpty = segments.filter(segment => segment.content !== '');
+    const finalIndex = nonEmpty.length - 1;
+    for (let index = 0; index < nonEmpty.length; index++) {
+      const segment = nonEmpty[index]!;
       const endedAt = segment.endedAt ?? Date.now();
-      this.addInterleavedBlock({ id: segment.blockId, messageId, type: segment.blockType, status: 'success',
-        content: segment.content, startedAt: segment.startedAt, endedAt, firstChunkAt: segment.startedAt });
+      const isFinalFailedText =
+        this.failed &&
+        !this.aborted &&
+        index === finalIndex &&
+        (segment.blockType === 'content' || segment.blockType === 'thinking');
+      this.addInterleavedBlock({
+        id: segment.blockId,
+        messageId,
+        type: segment.blockType,
+        status: isFinalFailedText ? 'error' : 'success',
+        content: segment.content,
+        ...(isFinalFailedText && this.terminalError ? { error: this.terminalError } : {}),
+        startedAt: segment.startedAt,
+        endedAt,
+        firstChunkAt: segment.startedAt,
+      });
       this.lastBlockEndedAt = endedAt;
     }
   }

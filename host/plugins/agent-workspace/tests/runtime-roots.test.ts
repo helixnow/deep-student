@@ -12,7 +12,7 @@ import { assessAuthorizedRootRiskCanonical, authorizedRootId, canonicalizeExisti
 import {
   AUTHORIZED_ROOTS_KEY, WORKSPACE_ROOT_KEY, authorizedRootById, authorizedRoots,
   artifactRoot, authorizedRuntimeRoot, authorizeRuntimeRootPath, configuredWorkspaceRuntimeRoot,
-  hostCwdRuntimeRoot, loadAuthorizedRecords, loadWorkspaceRecord, revalidateRuntimeRoot,
+  hostCwdRuntimeRoot, isCriticalRuntimeRootPath, loadAuthorizedRecords, loadWorkspaceRecord, revalidateRuntimeRoot,
   runtimeRootBindingToken, runtimeRootById, runtimeRootIdentity, runtimeRootsForSession,
   setSkillTrust, shellApprovalBindingDigest, shellHostCwdApprovalBinding, skillPackageRuntimeRoot,
   skillTrustKey, tempRoot, validatePersistedRootBinding, validateSkillTrust, validateWorkspaceAccess,
@@ -105,14 +105,41 @@ it('configured_workspace_root_is_writable_only_when_explicitly_requested', () =>
   expect(root.description).toContain('explicit agent write access');
 });
 
-it('critical_workspace_locations_cannot_receive_write_access', () => {
+it('critical_workspace_locations_cannot_receive_write_or_read_only_access', () => {
   const home = fs.realpathSync.native(os.homedir());
   expect(assessAuthorizedRootRiskCanonical(home)).toBe('critical');
-  expect(() => validateWorkspaceAccess(home, 'read_write')).toThrow();
-  expect(() => validateWorkspaceAccess(home, 'read_only')).not.toThrow();
+  expect(() => validateWorkspaceAccess(home, 'read_write')).toThrow(/Critical filesystem locations/);
+  expect(() => validateWorkspaceAccess(home, 'read_only')).toThrow(/Critical filesystem locations/);
+  for (const criticalPath of ['/etc', '/private/etc', '/System', '/usr', 'C:\\Windows', '\\\\?\\C:\\Windows\\System32', 'C:\\Program Files']) {
+    expect(isCriticalRuntimeRootPath(criticalPath), criticalPath).toBe(true);
+    expect(() => validateWorkspaceAccess(criticalPath, 'read_only'), criticalPath).toThrow(/Critical filesystem locations/);
+    expect(() => validateWorkspaceAccess(criticalPath, 'read_write'), criticalPath).toThrow(/Critical filesystem locations/);
+  }
+  const appData = tmp();
+  expect(() => validateWorkspaceAccess(appData, 'read_only', appData)).toThrow(/application data directory/);
+  expect(() => validateWorkspaceAccess(appData, 'read_write', appData)).toThrow(/application data directory/);
 });
 
-it('tampered_persisted_critical_workspace_is_downgraded_to_read_only', () => {
+it('authorize_runtime_root_rejects_critical_system_paths_and_app_data_dir', () => {
+  const settings = memorySettings();
+  const home = fs.realpathSync.native(os.homedir());
+  expect(() => authorizeRuntimeRootPath(settings, home, null, windowsFiles)).toThrow(/Critical filesystem locations/);
+  if (process.platform !== 'win32' && fs.existsSync('/etc')) {
+    expect(() => authorizeRuntimeRootPath(settings, '/etc', null, windowsFiles)).toThrow(/Critical filesystem locations/);
+  }
+  if (process.platform === 'darwin' && fs.existsSync('/System')) {
+    expect(() => authorizeRuntimeRootPath(settings, '/System', null, windowsFiles)).toThrow(/Critical filesystem locations/);
+  }
+  const appData = tmp();
+  const child = path.join(appData, 'nested');
+  fs.mkdirSync(child);
+  expect(() => authorizeRuntimeRootPath(settings, appData, null, windowsFiles, appData)).toThrow(/application data directory/);
+  expect(() => authorizeRuntimeRootPath(settings, child, null, windowsFiles, appData)).toThrow(/application data directory/);
+  expect(() => authorizeRuntimeRootPath(settings, path.dirname(appData), null, windowsFiles, appData)).toThrow(/application data directory/);
+  expect(loadAuthorizedRecords(settings)).toEqual([]);
+});
+
+it('tampered_persisted_critical_workspace_is_blocked_and_marked_unconfigured', () => {
   const home = fs.realpathSync.native(os.homedir());
   const settings = memorySettings({
     [WORKSPACE_ROOT_KEY]: encodeRuntimeRootRecord({
@@ -120,7 +147,7 @@ it('tampered_persisted_critical_workspace_is_downgraded_to_read_only', () => {
     }),
   });
   const root = workspaceRoot(settings, undefined, windowsFiles);
-  expect(root.configured).toBe(true);
+  expect(root.configured).toBe(false);
   expect(root.access).toBe('read_only');
 });
 
@@ -434,6 +461,8 @@ it('backend_skill_trust_rejects_same_size_script_replacement', () => {
 
 it('runtime root helpers feed command-level lookups', () => {
   const base = tmp();
+  const dataDir = path.join(base, 'app-data');
+  fs.mkdirSync(dataDir);
   const settings = memorySettings();
   const workspace = path.join(base, 'workspace');
   fs.mkdirSync(workspace);
@@ -441,7 +470,7 @@ it('runtime root helpers feed command-level lookups', () => {
   settings.save(WORKSPACE_ROOT_KEY, encodeRuntimeRootRecord({
     path: canonical, label: 'WS', access: 'read_write', identity: runtimeRootIdentity(canonical, windowsFiles),
   }));
-  const value = deps(base, settings);
+  const value = deps(dataDir, settings);
   const roots = runtimeRootsForSession(value, 'sess', false);
   expect(roots[0]?.path).toBe(canonical);
   expect(runtimeRootById(value, 'sess', null, 'workspace', false).path).toBe(canonical);

@@ -1,17 +1,109 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-07-08",
-  "purpose": "Google Gemini 内置供应商与模型目录，后端读取后注入默认模型配置与静态默认参数。注意：3.x 模型官方不建议设置采样参数（temperature/topP/topK），故 3.x 条目不下发默认 temperature；2.5 系保留。",
+  "updated_at": "2026-11-28",
+  "purpose": "Google Gemini 内置供应商与模型目录，后端读取后注入默认模型配置与静态默认参数。注意：3.x 与 4.x 模型官方不建议设置采样参数（temperature/topP/topK），故 3.x/4.x 条目不下发默认 temperature；2.5 系保留。",
   "vendor": {
     "id": "builtin-gemini",
     "name": "Google Gemini",
     "provider_type": "gemini",
     "base_url": "https://generativelanguage.googleapis.com",
-    "notes": "Google Gemini API (原生模式)。推荐模型: gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 于 2026-10-16 关停前仍可用。3.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。",
+    "notes": "Google Gemini API (原生模式)。推荐模型: gemini-4-carbon, gemini-4-argon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-pro-preview, gemini-3.1-flash-lite；gemini-2.5-pro/flash/flash-lite 已关停。3.x/4.x 模型官方不建议自定义采样参数。启用 thinking / systemInstruction / thoughtSignature 相关能力时建议走 v1beta。",
     "max_tokens_limit": null,
     "website_url": "https://aistudio.google.com"
   },
   "models": [
+    {
+      "id": "builtin-gemini-4-carbon",
+      "label": "Gemini 4 Carbon (旗舰)",
+      "model": "gemini-4-carbon",
+      "is_multimodal": true,
+      "is_reasoning": true,
+      "supports_tools": true,
+      "max_output_tokens": 65536,
+      "reasoning_effort": "high",
+      "thinking_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "thinking_enabled": true,
+      "include_thoughts": true,
+      "gemini_api_version": "v1beta"
+    },
+    {
+      "id": "builtin-gemini-4-argon",
+      "label": "Gemini 4 Argon (均衡)",
+      "model": "gemini-4-argon",
+      "is_multimodal": true,
+      "is_reasoning": true,
+      "supports_tools": true,
+      "max_output_tokens": 65536,
+      "reasoning_effort": "medium",
+      "thinking_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "thinking_enabled": true,
+      "include_thoughts": true,
+      "gemini_api_version": "v1beta"
+    },
+    {
+      "id": "builtin-gemini-4-neon",
+      "label": "Gemini 4 Neon (深度推理)",
+      "model": "gemini-4-neon",
+      "is_multimodal": true,
+      "is_reasoning": true,
+      "supports_tools": true,
+      "max_output_tokens": 65536,
+      "reasoning_effort": "high",
+      "thinking_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "thinking_enabled": true,
+      "include_thoughts": true,
+      "gemini_api_version": "v1beta"
+    },
+    {
+      "id": "builtin-gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen (高算力推理)",
+      "model": "gemini-4-hydrogen",
+      "is_multimodal": true,
+      "is_reasoning": true,
+      "supports_tools": true,
+      "max_output_tokens": 65536,
+      "reasoning_effort": "high",
+      "thinking_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "thinking_enabled": true,
+      "include_thoughts": true,
+      "gemini_api_version": "v1beta"
+    },
+    {
+      "id": "builtin-gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash (高速多模态)",
+      "model": "gemini-3.8-flash",
+      "is_multimodal": true,
+      "is_reasoning": true,
+      "supports_tools": true,
+      "max_output_tokens": 65536,
+      "reasoning_effort": "medium",
+      "thinking_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "thinking_enabled": true,
+      "include_thoughts": true,
+      "gemini_api_version": "v1beta"
+    },
     {
       "id": "builtin-gemini-3-pro",
       "label": "Gemini 3.1 Pro Preview (旗舰)",

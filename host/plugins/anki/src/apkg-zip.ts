@@ -12,7 +12,7 @@
  */
 import { crc32 } from '../../../platform/util/crc32.ts';
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
-import { concatBytes, latin1Decode, readU16LE, readU32LE, writeU16LE, writeU32LE } from './bytes.ts';
+import { latin1Decode, readU16LE, readU32LE, writeU16LE, writeU32LE } from './bytes.ts';
 import { ankiLocalRuntime } from './local-runtime.ts';
 
 export { crc32 };
@@ -20,12 +20,15 @@ export { crc32 };
 export interface ZipEntry {
   name: string;
   data: Uint8Array;
+  /** 显式控制是否使用 STORE（不压缩）；未指定时对高熵已压缩媒体自动使用 STORE。 */
+  store?: boolean;
 }
 
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
 const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
 const EOCD_SIGNATURE = 0x06054b50;
 const VERSION_NEEDED = 20;
+const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 const FLAG_UTF8 = 0x0800;
 /** 1980-01-01 00:00:00（DOS 时间），与 `zip::DateTime::default()` 一致。 */
@@ -34,41 +37,138 @@ const DOS_DATE = (1 << 5) | 1;
 
 const UTF8_ENCODER = new TextEncoder();
 
-/** 打包为 zip（所有条目 deflate 压缩）。 */
-export function buildZip(entries: readonly ZipEntry[]): Uint8Array {
-  const chunks: Uint8Array[] = [];
+/** 已压缩高熵媒体扩展名：直接 STORE（method = 0），避免浪费 CPU 二次 deflate。 */
+const INCOMPRESSIBLE_MEDIA_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.mp3',
+  '.ogg',
+  '.mp4',
+  '.m4a',
+  '.zst',
+]);
+
+function hasIncompressibleExtension(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot === name.length - 1) return false;
+  return INCOMPRESSIBLE_MEDIA_EXTENSIONS.has(name.slice(dot).toLowerCase());
+}
+
+function hasCompressedFileMagic(data: Uint8Array): boolean {
+  if (data.length < 4) return false;
+  const b0 = data[0]!;
+  const b1 = data[1]!;
+  const b2 = data[2]!;
+  const b3 = data[3]!;
+  // Zstandard: 28 B5 2F FD
+  if (b0 === 0x28 && b1 === 0xb5 && b2 === 0x2f && b3 === 0xfd) return true;
+  // JPEG: FF D8 FF
+  if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) return true;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    data.length >= 8
+    && b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+  ) return true;
+  // WebP: RIFF....WEBP
+  if (
+    data.length >= 12
+    && b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46
+    && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
+  ) return true;
+  // OGG: OggS
+  if (b0 === 0x4f && b1 === 0x67 && b2 === 0x67 && b3 === 0x53) return true;
+  // MP3 (ID3 tag): "ID3"
+  if (b0 === 0x49 && b1 === 0x44 && b2 === 0x33) return true;
+  // MP4 / M4A (ISO BMFF): ....ftyp
+  if (
+    data.length >= 8
+    && data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70
+  ) return true;
+  return false;
+}
+
+function extractJsonMediaNameMap(entries: readonly ZipEntry[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const manifestEntry = entries.find((entry) => entry.name === 'media');
+  if (manifestEntry === undefined || manifestEntry.data.length === 0) return map;
+  // 跳过 zstd 帧或非 JSON 二进制清单。
+  if (manifestEntry.data[0] !== 0x7b) return map;
+  try {
+    const parsed = JSON.parse(decodeUtf8Lossy(manifestEntry.data)) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return map;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string') map.set(key, value);
+    }
+  } catch {
+    return map;
+  }
+  return map;
+}
+
+/** 判定 ZIP 条目是否应直接使用 STORE（method = 0）。 */
+export function shouldStoreZipEntry(entry: ZipEntry, mediaFilename?: string): boolean {
+  if (entry.store === true) return true;
+  if (entry.store === false) return false;
+  if (entry.data.length === 0) return true;
+  if (hasIncompressibleExtension(entry.name)) return true;
+  if (mediaFilename !== undefined && hasIncompressibleExtension(mediaFilename)) return true;
+  return hasCompressedFileMagic(entry.data);
+}
+
+/**
+ * 流式迭代生成 ZIP 二进制分块（local headers + payloads → central directory → EOCD）。
+ * 对已压缩高熵媒体自动使用 STORE（method = 0），避免无意义的 deflate 拷贝与 CPU 消耗。
+ */
+export function* iterateZipChunks(entries: readonly ZipEntry[]): IterableIterator<Uint8Array> {
+  const mediaNames = extractJsonMediaNameMap(entries);
   const centralEntries: Uint8Array[] = [];
+  let centralDirectoryLength = 0;
   let offset = 0;
 
   for (const entry of entries) {
     const name = UTF8_ENCODER.encode(entry.name);
-    const compressed = ankiLocalRuntime().deflateRaw(entry.data);
     const checksum = crc32(entry.data);
+
+    let method = METHOD_STORE;
+    let payload: Uint8Array = entry.data;
+    if (!shouldStoreZipEntry(entry, mediaNames.get(entry.name))) {
+      const deflated = ankiLocalRuntime().deflateRaw(entry.data);
+      if (deflated.length < entry.data.length) {
+        method = METHOD_DEFLATE;
+        payload = deflated;
+      }
+    }
 
     const local = new Uint8Array(30);
     writeU32LE(local, LOCAL_HEADER_SIGNATURE, 0);
     writeU16LE(local, VERSION_NEEDED, 4);
     writeU16LE(local, FLAG_UTF8, 6);
-    writeU16LE(local, METHOD_DEFLATE, 8);
+    writeU16LE(local, method, 8);
     writeU16LE(local, DOS_TIME, 10);
     writeU16LE(local, DOS_DATE, 12);
     writeU32LE(local, checksum, 14);
-    writeU32LE(local, compressed.length, 18);
+    writeU32LE(local, payload.length, 18);
     writeU32LE(local, entry.data.length, 22);
     writeU16LE(local, name.length, 26);
     writeU16LE(local, 0, 28);
-    chunks.push(local, name, compressed);
+
+    yield local;
+    yield name;
+    if (payload.length > 0) yield payload;
 
     const central = new Uint8Array(46);
     writeU32LE(central, CENTRAL_HEADER_SIGNATURE, 0);
     writeU16LE(central, VERSION_NEEDED, 4);
     writeU16LE(central, VERSION_NEEDED, 6);
     writeU16LE(central, FLAG_UTF8, 8);
-    writeU16LE(central, METHOD_DEFLATE, 10);
+    writeU16LE(central, method, 10);
     writeU16LE(central, DOS_TIME, 12);
     writeU16LE(central, DOS_DATE, 14);
     writeU32LE(central, checksum, 16);
-    writeU32LE(central, compressed.length, 20);
+    writeU32LE(central, payload.length, 20);
     writeU32LE(central, entry.data.length, 24);
     writeU16LE(central, name.length, 28);
     writeU16LE(central, 0, 30);
@@ -78,22 +178,40 @@ export function buildZip(entries: readonly ZipEntry[]): Uint8Array {
     writeU32LE(central, 0, 38);
     writeU32LE(central, offset, 42);
     centralEntries.push(central, name);
+    centralDirectoryLength += central.length + name.length;
 
-    offset += local.length + name.length + compressed.length;
+    offset += local.length + name.length + payload.length;
   }
 
-  const centralDirectory = concatBytes(centralEntries);
+  for (const part of centralEntries) yield part;
+
   const eocd = new Uint8Array(22);
   writeU32LE(eocd, EOCD_SIGNATURE, 0);
   writeU16LE(eocd, 0, 4);
   writeU16LE(eocd, 0, 6);
   writeU16LE(eocd, entries.length, 8);
   writeU16LE(eocd, entries.length, 10);
-  writeU32LE(eocd, centralDirectory.length, 12);
+  writeU32LE(eocd, centralDirectoryLength, 12);
   writeU32LE(eocd, offset, 16);
   writeU16LE(eocd, 0, 20);
+  yield eocd;
+}
 
-  return concatBytes([...chunks, centralDirectory, eocd]);
+/** 打包为 zip（文本/SQLite 自动 deflate，已压缩高熵媒体使用 STORE；单次定长拷贝避免双份大缓冲区）。 */
+export function buildZip(entries: readonly ZipEntry[]): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let totalLength = 0;
+  for (const chunk of iterateZipChunks(entries)) {
+    chunks.push(chunk);
+    totalLength += chunk.length;
+  }
+  const output = new Uint8Array(totalLength);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    output.set(chunk, cursor);
+    cursor += chunk.length;
+  }
+  return output;
 }
 
 // ============================================================================
@@ -124,8 +242,6 @@ export interface ZipArchiveEntry {
   readonly crc: number;
   readonly localHeaderOffset: number;
 }
-
-const METHOD_STORE = 0;
 
 /**
  * 只读 zip 归档：先完整扫描中央目录（条目数、名称、声明大小），

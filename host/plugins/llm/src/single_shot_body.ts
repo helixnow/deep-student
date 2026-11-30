@@ -5,12 +5,8 @@
 import { AppError } from '../../../platform/errors/api.ts';
 import type { AppError as AppErrorValue } from '../../../platform/errors/api.ts';
 import type { ApiConfig } from '../api.ts';
-import {
-  convertAnthropicResponseToOpenai, convertGeminiNonstreamResponseToOpenai,
-  normalizeOpenaiNonstreamResponse,
-  type JsonValue, type ProviderAdapter, type StreamEvent,
-} from '../../llm-providers/api.ts';
-import { effectiveApiProtocolForConfig } from './protocol.ts';
+import type { JsonValue, ProviderAdapter, StreamEvent } from '../../llm-providers/api.ts';
+import { normalizeNonstreamResponseToOpenaiForConfig } from './mod_compat.ts';
 import { SseEventBuffer, decodeUtf8Lossy, encodeUtf8, extractStreamDataPayload, utf8ByteLength } from '../../../platform/util/portable.ts';
 import type {
   AttemptFailure, DeltaCallback, SingleShotCompletion, SingleShotOptions, SingleShotResponse, TransportMode,
@@ -141,8 +137,14 @@ function handleEvents(
       case 'SafetyBlocked': {
         const info = asObject(event.value);
         const reason = typeof info?.reason === 'string' ? info.reason : '';
+        const detailReason = typeof asObject(info?.details)?.reason === 'string'
+          ? (asObject(info?.details)!.reason as string) : '';
         const isProviderError = info?.type === 'provider_error';
-        if (reason === 'length') {
+        if (
+          reason === 'length'
+          || reason === 'MAX_TOKENS'
+          || (reason === 'response.incomplete' && detailReason === 'max_output_tokens')
+        ) {
           // Output budget exhausted: hand back what we have.
           acc.finishReason = 'length';
           acc.done = true;
@@ -412,18 +414,9 @@ export async function readBodyLimited(
 // Non-streaming body
 // ---------------------------------------------------------------------------
 
-function normalizeNonstreamResponseToOpenai(config: ApiConfig, json: JsonValue): JsonValue {
-  switch (effectiveApiProtocolForConfig(config)) {
-    case 'anthropic_messages': {
-      const converted = convertAnthropicResponseToOpenai(json, config.model);
-      if (converted === undefined) throw AppError.llm('Anthropic 响应格式无法转换为 OpenAI 格式');
-      return converted;
-    }
-    case 'google_generate_content':
-      return convertGeminiNonstreamResponseToOpenai(json, config.model);
-    default:
-      return normalizeOpenaiNonstreamResponse(json);
-  }
+function nonEmptyObject(value: JsonValue | null | undefined): { [key: string]: JsonValue } | null {
+  const obj = asObject(value);
+  return obj !== null && Object.keys(obj).length > 0 ? obj : null;
 }
 
 export function parseCompleteBody(
@@ -467,7 +460,7 @@ export function parseCompleteBody(
 
   let openaiLike: JsonValue;
   try {
-    openaiLike = normalizeNonstreamResponseToOpenai(config, parsed);
+    openaiLike = normalizeNonstreamResponseToOpenaiForConfig(config, parsed);
   } catch (error) {
     return {
       acc: emptyAccumulated(),
@@ -479,10 +472,24 @@ export function parseCompleteBody(
   const choices = asObject(openaiLike)?.choices;
   const firstChoice = Array.isArray(choices) ? asObject(choices[0] ?? null) : null;
   const message = asObject(firstChoice?.message);
-  pushContent(acc, typeof message?.content === 'string' ? message.content : '', onDelta);
+  if (typeof message?.refusal === 'string' && message.refusal !== '') {
+    return {
+      acc: emptyAccumulated(),
+      failure: { kind: 'fatal', error: AppError.llm('模型拒绝了该请求') },
+    };
+  }
   const finishReason = firstChoice?.finish_reason;
+  if (finishReason === 'content_filter') {
+    return {
+      acc: emptyAccumulated(),
+      failure: { kind: 'fatal', error: AppError.llm('内容被安全策略拦截') },
+    };
+  }
+  pushContent(acc, typeof message?.content === 'string' ? message.content : '', onDelta);
   acc.finishReason = typeof finishReason === 'string' ? finishReason : null;
-  const usage = asObject(asObject(parsed)?.usage ?? null) ?? asObject(asObject(openaiLike)?.usage ?? null);
+  const usage = nonEmptyObject(asObject(parsed)?.usage)
+    ?? nonEmptyObject(asObject(openaiLike)?.usage)
+    ?? nonEmptyObject(firstChoice?.usage);
   acc.usage = usage === null ? null : structuredClone(usage);
   acc.done = true;
   return { acc, failure: null };

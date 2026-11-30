@@ -15,6 +15,11 @@ import { SidebarFrameIcon, SidebarFrameWithLeftRailIcon } from '@/app/shell/Desk
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { requestChatSessionNavigation } from '@/features/chat/navigation/pendingChatNavigation';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
+import {
+  getRememberedWorkshopSessionTitle,
+  WORKSHOP_SESSION_TITLE_READY_EVENT,
+} from '@/features/plugin-workshop';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { WorkbenchSidebarLayout } from '../system/SystemWindowShared';
 import { useWbSysSize } from '../system/useWbSysSize';
 import { useDeferredStreamPreset } from './useDeferredStreamPreset';
@@ -109,20 +114,59 @@ export const ChatAppWindow: React.FC<AppWindowProps> = ({
       return;
     }
 
+    const resolveEffectiveTitle = (rawTitle: unknown, metadata?: Record<string, unknown> | null): string => {
+      const remembered = getRememberedWorkshopSessionTitle(sessionId);
+      const fromMeta =
+        metadata && typeof metadata.dstuWorkshop === 'object' && metadata.dstuWorkshop !== null
+          ? (metadata.dstuWorkshop as Record<string, unknown>).title
+          : undefined;
+      const metaTitle = typeof fromMeta === 'string' && fromMeta.trim() ? fromMeta.trim() : '';
+      const rawStr = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+      const isGenericDefault =
+        !rawStr || rawStr === fallback || rawStr === '新对话' || rawStr === 'New Chat' || rawStr === 'Untitled Session';
+      if (!isGenericDefault) {
+        return getSessionTitleText(rawStr, fallback);
+      }
+      if (remembered) return remembered;
+      if (metaTitle) return metaTitle;
+      return getSessionTitleText(rawStr, fallback);
+    };
+
     const store = sessionManager.get(sessionId);
     if (!store) {
-      onTitleChange(fallback);
+      onTitleChange(resolveEffectiveTitle(''));
       return;
     }
 
     const applyTitle = () => {
-      onTitleChange(getSessionTitleText(store.getState().title, fallback));
+      const st = store.getState();
+      onTitleChange(resolveEffectiveTitle(st.title, st.sessionMetadata));
     };
     applyTitle();
     storeUnsubscribeRef.current = store.subscribe((state, previousState) => {
-      if (state.title !== previousState.title) applyTitle();
+      if (state.title !== previousState.title || state.sessionMetadata !== previousState.sessionMetadata) {
+        applyTitle();
+      }
     });
   }, [onTitleChange, t]);
+
+  useEventRegistry(
+    activeSessionId
+      ? [
+          {
+            target: 'window' as const,
+            type: WORKSHOP_SESSION_TITLE_READY_EVENT,
+            listener: (event) => {
+              const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+              if (!detail?.sessionId || detail.sessionId === activeSessionId) {
+                syncWindowTitle(activeSessionId);
+              }
+            },
+          },
+        ]
+      : [],
+    [activeSessionId, syncWindowTitle],
+  );
 
   useEffect(() => {
     syncWindowTitle(activeSessionId);

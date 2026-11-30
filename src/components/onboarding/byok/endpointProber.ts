@@ -1,4 +1,9 @@
+import { invoke } from '@tauri-apps/api/core';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
+import {
+  isOfficialHostForProvider,
+  resolveOpenAiCompatibleBaseUrl,
+} from '@/utils/providerProtocolRegistry';
 import { buildModelsUrl } from './providerConfig';
 import { AMBIGUOUS_SK_CANDIDATE_IDS, BYOK_PRESETS } from './keyDetector';
 import type {
@@ -6,13 +11,19 @@ import type {
   ByokErrorCode,
   ByokProviderPreset,
   EmbeddingDimensionProbeResult,
+  GatewayProbeProtocol,
+  GatewayProtocolProbeItem,
+  GatewayProtocolProbeResult,
   KeyDetectionResult,
   ProbedModelDescriptor,
 } from './types';
 
+export type { GatewayProbeProtocol, GatewayProtocolProbeItem, GatewayProtocolProbeResult } from './types';
+
 const MODELS_TIMEOUT_MS = 6_000;
 const RACE_MODELS_TIMEOUT_MS = 3_500;
 const EMBEDDINGS_TIMEOUT_MS = 3_500;
+const GATEWAY_PROTOCOL_PROBE_TIMEOUT_MS = 4_000;
 const MIN_EMBEDDING_DIMENSION = 64;
 const MAX_EMBEDDING_DIMENSION = 8_192;
 
@@ -171,13 +182,9 @@ async function executeFetch(
 }
 
 export function buildOpenAiEmbeddingsUrl(baseUrl: string): string {
-  const url = new URL(baseUrl.trim());
-  const pathWithoutTrailingSlash = url.pathname.replace(/\/+$/u, '');
-  const endpointRoot = pathWithoutTrailingSlash.replace(
-    /\/(?:chat\/completions|responses|models|embeddings)$/iu,
-    '',
-  );
-  url.pathname = `${endpointRoot.replace(/\/+$/u, '')}/embeddings`;
+  const url = new URL(resolveOpenAiCompatibleBaseUrl(baseUrl));
+  const root = url.pathname.replace(/\/+$/u, '');
+  url.pathname = `${root}/embeddings`;
   url.hash = '';
   return url.toString();
 }
@@ -623,6 +630,14 @@ export async function probeByokEndpoint(
       : 'provider_chat_only';
   }
 
+  const shouldProbeGatewayProtocols =
+    (resolvedPreset.id === 'custom' || detection.usedCustomBaseUrl) &&
+    !isOfficialHostForProvider(resolvedPreset.vendorProviderType, resolvedBaseUrl);
+
+  const gatewayProtocolProbe = shouldProbeGatewayProtocols
+    ? await probeGatewayProtocols(resolvedBaseUrl, apiKey, options).catch(() => undefined)
+    : undefined;
+
   const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const latencyMs = Math.max(1, Math.round(finishedAt - startedAt));
 
@@ -634,6 +649,390 @@ export async function probeByokEndpoint(
     rerankCandidates: catalog.rerankCandidates,
     embeddingResult,
     chatOnlyReason,
+    ...(gatewayProtocolProbe ? { gatewayProtocolProbe } : {}),
+    latencyMs,
+  };
+}
+
+export interface ProbeGatewayProtocolsOptions extends ProbeEndpointOptions {
+  timeoutMs?: number;
+  vendorId?: string | null;
+}
+
+const GATEWAY_PROTOCOL_ORDER: readonly GatewayProbeProtocol[] = [
+  'openai_chat_completions',
+  'openai_responses',
+  'anthropic_messages',
+];
+
+const UNSUPPORTED_ROUTE_STATUSES = new Set([404, 405, 501]);
+const DEFINITE_ROUTE_STATUSES = new Set([200, 201, 202, 204, 400, 409, 415, 422, 429]);
+const AUTH_REJECTION_STATUSES = new Set([401, 403]);
+
+function buildGatewayProtocolEndpointUrl(baseUrl: string, protocol: GatewayProbeProtocol): string {
+  const url = new URL(baseUrl.trim());
+  const pathWithoutTrailingSlash = url.pathname.replace(/\/+$/u, '');
+  const endpointRoot = pathWithoutTrailingSlash.replace(
+    /\/(?:chat\/completions|responses|messages|models|embeddings)$/iu,
+    '',
+  );
+  const cleanRoot = endpointRoot.replace(/\/+$/u, '');
+  if (protocol === 'anthropic_messages') {
+    const suffix = /\/v1$/iu.test(cleanRoot) ? '/messages' : '/v1/messages';
+    url.pathname = `${cleanRoot}${suffix}`;
+  } else {
+    const isOllamaRoot = url.port === '11434' && cleanRoot === '' && !url.search;
+    const openaiRoot = isOllamaRoot ? '/v1' : cleanRoot;
+    const suffix = protocol === 'openai_responses' ? '/responses' : '/chat/completions';
+    url.pathname = `${openaiRoot}${suffix}`;
+  }
+  url.hash = '';
+  return url.toString();
+}
+
+function classifyGatewayProbeStatus(status: number): 'supported' | 'auth_required' | 'not_supported' {
+  if (UNSUPPORTED_ROUTE_STATUSES.has(status)) {
+    return 'not_supported';
+  }
+  if (DEFINITE_ROUTE_STATUSES.has(status)) {
+    return 'supported';
+  }
+  if (AUTH_REJECTION_STATUSES.has(status)) {
+    return 'auth_required';
+  }
+  return 'not_supported';
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  return typeof DOMException !== 'undefined'
+    ? new DOMException('Request aborted', 'AbortError')
+    : new Error('Request aborted');
+}
+
+const GATEWAY_PROBE_REASONS: ReadonlySet<GatewayProtocolProbeItem['reason']> = new Set([
+  'supported',
+  'not_supported',
+  'auth_required',
+  'timeout',
+  'network_error',
+]);
+
+function isGatewayProbeProtocol(value: unknown): value is GatewayProbeProtocol {
+  return (
+    value === 'openai_chat_completions' ||
+    value === 'openai_responses' ||
+    value === 'anthropic_messages'
+  );
+}
+
+function normalizeGatewayProbeReason(
+  value: unknown,
+  supported: boolean,
+): GatewayProtocolProbeItem['reason'] {
+  if (typeof value === 'string' && GATEWAY_PROBE_REASONS.has(value as GatewayProtocolProbeItem['reason'])) {
+    return value as GatewayProtocolProbeItem['reason'];
+  }
+  return supported ? 'supported' : 'not_supported';
+}
+
+function normalizeHostGatewayProtocolProbeResult(
+  raw: unknown,
+  fallbackBaseUrl: string,
+  measuredLatencyMs: number,
+): GatewayProtocolProbeResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const rawProtocols = record.protocols;
+  if (!rawProtocols || typeof rawProtocols !== 'object') return null;
+
+  const baseUrl =
+    typeof record.baseUrl === 'string' && record.baseUrl.trim()
+      ? record.baseUrl.trim().replace(/\/+$/u, '')
+      : fallbackBaseUrl;
+
+  const normalizedEntries: Array<[GatewayProbeProtocol, GatewayProtocolProbeItem]> = [];
+  for (const protocol of GATEWAY_PROTOCOL_ORDER) {
+    const rawItem = (rawProtocols as Record<string, unknown>)[protocol];
+    if (!rawItem || typeof rawItem !== 'object') return null;
+    const item = rawItem as Record<string, unknown>;
+    const supported = Boolean(item.supported);
+    const rawStatus = item.httpStatus ?? item.status;
+    const httpStatus =
+      typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined;
+    const url =
+      typeof item.url === 'string' && item.url.trim()
+        ? item.url
+        : buildGatewayProtocolEndpointUrl(baseUrl, protocol);
+    const normalizedItem: GatewayProtocolProbeItem = {
+      protocol,
+      url,
+      supported,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      reason: normalizeGatewayProbeReason(item.reason, supported),
+    };
+    normalizedEntries.push([protocol, normalizedItem]);
+  }
+
+  const protocols = Object.fromEntries(normalizedEntries) as Record<
+    GatewayProbeProtocol,
+    GatewayProtocolProbeItem
+  >;
+  const supportedProtocols = GATEWAY_PROTOCOL_ORDER.filter(
+    (protocol) => protocols[protocol].supported,
+  );
+  const recommendedProtocol: GatewayProbeProtocol = isGatewayProbeProtocol(
+    record.recommendedProtocol,
+  )
+    ? record.recommendedProtocol
+    : protocols.openai_chat_completions.supported
+      ? 'openai_chat_completions'
+      : protocols.openai_responses.supported
+        ? 'openai_responses'
+        : protocols.anthropic_messages.supported
+          ? 'anthropic_messages'
+          : 'openai_chat_completions';
+
+  const latencyMs =
+    typeof record.latencyMs === 'number' &&
+    Number.isFinite(record.latencyMs) &&
+    record.latencyMs >= 0
+      ? record.latencyMs
+      : measuredLatencyMs;
+
+  return {
+    baseUrl,
+    supportedProtocols,
+    recommendedProtocol,
+    protocols,
+    supportsOpenAIChatCompletions:
+      typeof record.supportsOpenAIChatCompletions === 'boolean'
+        ? record.supportsOpenAIChatCompletions
+        : protocols.openai_chat_completions.supported,
+    supportsOpenAIResponses:
+      typeof record.supportsOpenAIResponses === 'boolean'
+        ? record.supportsOpenAIResponses
+        : protocols.openai_responses.supported,
+    supportsAnthropicMessages:
+      typeof record.supportsAnthropicMessages === 'boolean'
+        ? record.supportsAnthropicMessages
+        : protocols.anthropic_messages.supported,
+    latencyMs,
+  };
+}
+
+function normalizeGatewayProbeOptions(
+  signalOrOptions?: AbortSignal | ProbeGatewayProtocolsOptions,
+): ProbeGatewayProtocolsOptions {
+  if (!signalOrOptions) return {};
+  if (typeof AbortSignal !== 'undefined' && signalOrOptions instanceof AbortSignal) {
+    return { signal: signalOrOptions };
+  }
+  if ('aborted' in signalOrOptions && typeof (signalOrOptions as AbortSignal).aborted === 'boolean') {
+    return { signal: signalOrOptions as AbortSignal };
+  }
+  return signalOrOptions as ProbeGatewayProtocolsOptions;
+}
+
+/**
+ * Zero-token concurrent protocol capability probe for custom/general gateways & relays.
+ * Sends an empty JSON payload (`{}`) to `/chat/completions`, `/responses`, and `/[v1/]messages`
+ * so the gateway's router and schema validator respond (400/422/200/429 = definite route hit;
+ * 401/403 = auth rejection, only treated as route-present when authenticated and differentiated
+ * from auth-first middleware; 404/405/501/5xx = unsupported) without spending tokens.
+ */
+export async function probeGatewayProtocols(
+  baseUrl: string,
+  apiKey?: string | null,
+  signalOrOptions?: AbortSignal | ProbeGatewayProtocolsOptions,
+): Promise<GatewayProtocolProbeResult> {
+  const cleanBase = baseUrl.trim().replace(/\/+$/u, '');
+  if (!cleanBase) {
+    throw new ByokProbeError('probe_failed', 'Base URL is empty');
+  }
+  let parsedBaseUrl: URL;
+  try {
+    parsedBaseUrl = new URL(cleanBase);
+  } catch {
+    throw new ByokProbeError('probe_failed', 'Invalid base URL');
+  }
+  if (parsedBaseUrl.protocol !== 'http:' && parsedBaseUrl.protocol !== 'https:') {
+    throw new ByokProbeError('probe_failed', 'Unsupported base URL protocol');
+  }
+
+  const options = normalizeGatewayProbeOptions(signalOrOptions);
+  if (options.signal?.aborted) {
+    throw createAbortError(options.signal);
+  }
+
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const timeoutMs = options.timeoutMs ?? GATEWAY_PROTOCOL_PROBE_TIMEOUT_MS;
+  const trimmedKey = (apiKey ?? '').trim();
+  const trimmedVendorId = (options.vendorId ?? '').trim();
+  const hasTauriRuntime =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+  if (!options.fetcher && trimmedKey === '' && trimmedVendorId && hasTauriRuntime) {
+    try {
+      const ipcPromise = invoke<unknown>('probe_gateway_protocols', {
+        baseUrl: cleanBase,
+        apiKey: null,
+        vendorId: trimmedVendorId,
+        timeoutMs,
+      });
+      const hostResult = options.signal
+        ? await new Promise<unknown>((resolve, reject) => {
+            const onAbort = () => reject(createAbortError(options.signal));
+            if (options.signal!.aborted) {
+              onAbort();
+              return;
+            }
+            options.signal!.addEventListener('abort', onAbort, { once: true });
+            ipcPromise.then(
+              (value) => {
+                options.signal!.removeEventListener('abort', onAbort);
+                resolve(value);
+              },
+              (error) => {
+                options.signal!.removeEventListener('abort', onAbort);
+                reject(error);
+              },
+            );
+          })
+        : await ipcPromise;
+      if (options.signal?.aborted) {
+        throw createAbortError(options.signal);
+      }
+      const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const measuredLatencyMs = Math.max(1, Math.round(finishedAt - startedAt));
+      const normalized = normalizeHostGatewayProtocolProbeResult(
+        hostResult,
+        cleanBase,
+        measuredLatencyMs,
+      );
+      if (normalized) {
+        return normalized;
+      }
+    } catch {
+      if (options.signal?.aborted) {
+        throw createAbortError(options.signal);
+      }
+      // Fall back cleanly to direct fetch when the host command is unavailable or unmocked.
+    }
+  }
+
+  const probeOne = async (protocol: GatewayProbeProtocol): Promise<GatewayProtocolProbeItem> => {
+    const url = buildGatewayProtocolEndpointUrl(cleanBase, protocol);
+    const timed = createTimedSignal(timeoutMs, options.signal);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (protocol === 'anthropic_messages') {
+      headers['anthropic-version'] = '2023-06-01';
+      if (trimmedKey) {
+        headers['x-api-key'] = trimmedKey;
+        headers.Authorization = `Bearer ${trimmedKey}`;
+      }
+    } else if (trimmedKey) {
+      headers.Authorization = `Bearer ${trimmedKey}`;
+    }
+
+    try {
+      const response = await executeFetch(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: '{}',
+          signal: timed.signal,
+        },
+        options.fetcher,
+      );
+      if (response.body && typeof response.body.cancel === 'function') {
+        void response.body.cancel().catch(() => undefined);
+      }
+      const classification = classifyGatewayProbeStatus(response.status);
+      return {
+        protocol,
+        url,
+        supported: classification === 'supported',
+        httpStatus: response.status,
+        reason: classification,
+      };
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw createAbortError(options.signal);
+      }
+      return {
+        protocol,
+        url,
+        supported: false,
+        reason: isAbortOrTimeoutError(error) ? 'timeout' : 'network_error',
+      };
+    } finally {
+      timed.cleanup();
+    }
+  };
+
+  const rawResults = await Promise.all(GATEWAY_PROTOCOL_ORDER.map(probeOne));
+  if (options.signal?.aborted) {
+    throw createAbortError(options.signal);
+  }
+
+  // Auth-first gateways (e.g. SiliconFlow with empty/bad key) run auth middleware before
+  // route dispatch and return 401/403 uniformly for all paths. Only treat 401/403 as an
+  // existing route when the caller supplied a non-empty key AND not all 3 endpoints returned
+  // 401/403 uniformly.
+  const allAuthRejected = rawResults.every(
+    (item) => item.httpStatus !== undefined && AUTH_REJECTION_STATUSES.has(item.httpStatus),
+  );
+  const results = rawResults.map((item): GatewayProtocolProbeItem => {
+    if (item.reason !== 'auth_required') {
+      return item;
+    }
+    if (!trimmedKey || allAuthRejected) {
+      return {
+        ...item,
+        supported: false,
+        reason: 'auth_required',
+      };
+    }
+    return {
+      ...item,
+      supported: true,
+      reason: 'supported',
+    };
+  });
+
+  const protocols = Object.fromEntries(
+    results.map((item) => [item.protocol, item]),
+  ) as Record<GatewayProbeProtocol, GatewayProtocolProbeItem>;
+
+  const supportedProtocols = GATEWAY_PROTOCOL_ORDER.filter(
+    (protocol) => protocols[protocol].supported,
+  );
+  const recommendedProtocol: GatewayProbeProtocol = protocols.openai_chat_completions.supported
+    ? 'openai_chat_completions'
+    : protocols.openai_responses.supported
+      ? 'openai_responses'
+      : protocols.anthropic_messages.supported
+        ? 'anthropic_messages'
+        : 'openai_chat_completions';
+
+  const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const latencyMs = Math.max(1, Math.round(finishedAt - startedAt));
+
+  return {
+    baseUrl: cleanBase,
+    supportedProtocols,
+    recommendedProtocol,
+    protocols,
+    supportsOpenAIChatCompletions: protocols.openai_chat_completions.supported,
+    supportsOpenAIResponses: protocols.openai_responses.supported,
+    supportsAnthropicMessages: protocols.anthropic_messages.supported,
     latencyMs,
   };
 }

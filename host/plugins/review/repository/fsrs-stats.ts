@@ -1,14 +1,22 @@
 /** FSRS 统计与记忆曲线读取（`fsrs_card_states` / `fsrs_review_logs` 只读 SQL）。 */
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import { appError, errorText } from '../src/errors.ts';
-import type { FsrsMemoryCard } from '../src/fsrs-types.ts';
-import { parseJsonObject } from './fsrs-json.ts';
+import type { FsrsDueCard, FsrsMemoryCard } from '../src/fsrs-types.ts';
+import { parseJsonArray, parseJsonObject } from './fsrs-json.ts';
+
+const TRUNCATE_U32 = 4_294_967_295;
 
 export interface FsrsStatsCounts {
   total: number; newCount: number; learning: number; review: number; relearning: number;
   suspended: number; buried: number; leech: number; learningDue: number; reviewDue: number; newDue: number;
 }
-export function statsCounts(db: SqlExecutor, nowMs: number, nextDayStart: number): FsrsStatsCounts {
+export function statsCounts(
+  db: SqlExecutor,
+  nowMs: number,
+  nextDayStart: number,
+  learnAheadHorizonMs: number = nowMs,
+): FsrsStatsCounts {
+  const learningHorizon = Math.max(nowMs, learnAheadHorizonMs);
   try {
     const row = db.one<FsrsStatsCounts>(`SELECT COUNT(*) AS total,
       COALESCE(SUM(CASE WHEN s.state = 0 AND s.suspended = 0 THEN 1 ELSE 0 END), 0) AS newCount,
@@ -19,7 +27,7 @@ export function statsCounts(db: SqlExecutor, nowMs: number, nextDayStart: number
       COALESCE(SUM(CASE WHEN s.suspended = 0 AND COALESCE(s.buried_until_ms, 0) > ?1 THEN 1 ELSE 0 END), 0) AS buried,
       COALESCE(SUM(CASE WHEN COALESCE(s.leech, 0) = 1 THEN 1 ELSE 0 END), 0) AS leech,
       COALESCE(SUM(CASE WHEN s.suspended = 0 AND (s.buried_until_ms IS NULL OR s.buried_until_ms <= ?1)
-        AND s.state IN (1, 3) AND s.due_ms <= ?1 THEN 1 ELSE 0 END), 0) AS learningDue,
+        AND s.state IN (1, 3) AND s.due_ms <= ?3 THEN 1 ELSE 0 END), 0) AS learningDue,
       COALESCE(SUM(CASE WHEN s.suspended = 0 AND (s.buried_until_ms IS NULL OR s.buried_until_ms <= ?1)
         AND s.state = 2 AND s.due_ms < ?2 THEN 1 ELSE 0 END), 0) AS reviewDue,
       COALESCE(SUM(CASE WHEN s.suspended = 0 AND (s.buried_until_ms IS NULL OR s.buried_until_ms <= ?1)
@@ -28,9 +36,77 @@ export function statsCounts(db: SqlExecutor, nowMs: number, nextDayStart: number
       INNER JOIN anki_cards a ON a.id = s.anki_card_id
       INNER JOIN document_tasks dt ON dt.id = a.task_id
       WHERE s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
-        AND COALESCE(a.is_error_card, 0) = 0`, [nowMs, nextDayStart]);
+        AND COALESCE(a.is_error_card, 0) = 0`, [nowMs, nextDayStart, learningHorizon]);
     return Object.fromEntries(Object.entries(row).map(([key, value]) => [key, Number(value)])) as unknown as FsrsStatsCounts;
   } catch (e) { throw appError('Database', errorText(e)); }
+}
+
+/**
+ * Fetches intraday learning / relearning cards whose due time falls inside the
+ * scheduler's `learnAheadMinutes` window (`nowMs < due_ms <= learnAheadHorizonMs`).
+ */
+export function dueLearningAhead(
+  db: SqlExecutor,
+  nowMs: number,
+  learnAheadHorizonMs: number,
+  limit: number,
+): FsrsDueCard[] {
+  if (limit <= 0 || learnAheadHorizonMs <= nowMs) return [];
+  try {
+    return db.all<Row>(`SELECT
+      s.id AS id, s.anki_card_id AS ankiCardId, s.deck_id AS deckId,
+      s.state AS state, s.stability AS stability, s.difficulty AS difficulty,
+      s.elapsed_days AS elapsedDays, s.scheduled_days AS scheduledDays,
+      s.reps AS reps, s.lapses AS lapses, s.due_ms AS dueMs, s.last_review_ms AS lastReviewMs,
+      s.suspended AS suspended, s.fsrs_params_version AS fsrsParamsVersion,
+      s.desired_retention AS desiredRetention, s.created_at AS createdAt, s.updated_at AS updatedAt,
+      COALESCE(s.leech, 0) AS leech, s.buried_until_ms AS buriedUntilMs,
+      COALESCE(s.learning_step, 0) AS learningStep,
+      COALESCE(a.front, '') AS front, COALESCE(a.back, '') AS back, COALESCE(a.tags_json, '[]') AS tagsJson,
+      a.text AS text, a.template_id AS templateId, COALESCE(a.extra_fields_json, '{}') AS extraFieldsJson,
+      COALESCE(a.images_json, '[]') AS imagesJson, COALESCE(a.is_error_card, 0) AS isErrorCard, a.error_content AS errorContent
+      FROM fsrs_card_states s
+      INNER JOIN anki_cards a ON a.id = s.anki_card_id
+      INNER JOIN document_tasks dt ON dt.id = a.task_id
+      WHERE s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
+        AND COALESCE(a.is_error_card, 0) = 0 AND s.suspended = 0
+        AND (s.buried_until_ms IS NULL OR s.buried_until_ms <= ?1)
+        AND s.state IN (1, 3) AND s.due_ms > ?1 AND s.due_ms <= ?2
+      ORDER BY s.due_ms ASC LIMIT ?3`, [nowMs, learnAheadHorizonMs, limit]).map((row): FsrsDueCard => {
+      const card: FsrsDueCard = {
+        id: String(row.id),
+        ankiCardId: String(row.ankiCardId),
+        deckId: row.deckId === null || row.deckId === undefined ? null : String(row.deckId),
+        state: Number(row.state),
+        stability: row.stability === null || row.stability === undefined ? null : Number(row.stability),
+        difficulty: row.difficulty === null || row.difficulty === undefined ? null : Number(row.difficulty),
+        elapsedDays: Number(row.elapsedDays),
+        scheduledDays: Number(row.scheduledDays),
+        reps: Number(row.reps),
+        lapses: Number(row.lapses),
+        dueMs: Number(row.dueMs),
+        lastReviewMs: row.lastReviewMs === null || row.lastReviewMs === undefined ? null : Number(row.lastReviewMs),
+        suspended: Number(row.suspended) !== 0,
+        fsrsParamsVersion: String(row.fsrsParamsVersion),
+        desiredRetention: row.desiredRetention === null || row.desiredRetention === undefined ? null : Number(row.desiredRetention),
+        createdAt: String(row.createdAt),
+        updatedAt: String(row.updatedAt),
+        leech: Number(row.leech) !== 0,
+        buriedUntilMs: row.buriedUntilMs === null || row.buriedUntilMs === undefined ? null : Number(row.buriedUntilMs),
+        learningStep: Math.min(TRUNCATE_U32, Math.max(0, Math.trunc(Number(row.learningStep)))),
+        front: row.front === null ? '' : String(row.front),
+        back: row.back === null ? '' : String(row.back),
+        tags: parseJsonArray(row.tagsJson === null ? null : String(row.tagsJson)),
+        extraFields: parseJsonObject(row.extraFieldsJson === null ? null : String(row.extraFieldsJson)),
+        images: parseJsonArray(row.imagesJson === null ? null : String(row.imagesJson)),
+        isErrorCard: Number(row.isErrorCard) !== 0,
+      };
+      if (row.text !== null) card.text = String(row.text);
+      if (row.templateId !== null) card.templateId = String(row.templateId);
+      if (row.errorContent !== null) card.errorContent = String(row.errorContent);
+      return card;
+    });
+  } catch (e) { throw appError('Database', `查询提前学习卡片失败: ${errorText(e)}`); }
 }
 
 export function reviewsTodayCount(db: SqlExecutor, dayStart: number, nextDayStart: number): number {
@@ -105,14 +181,6 @@ const FAST_MEMORY = `(SELECT m.stability_fast FROM fsrs_review_logs l
   LEFT JOIN fsrs7_log_memory m ON m.log_id = l.id
   WHERE l.card_state_id = s.id AND l.deleted_at IS NULL AND l.review_ms = s.last_review_ms
   ORDER BY l.rowid DESC LIMIT 1)`;
-
-/** Created only by the trial plugin, after the standard storage migrations. */
-export function ensureFsrs7LogMemoryTable(db: SqlExecutor): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS fsrs7_log_memory (
-    log_id TEXT PRIMARY KEY REFERENCES fsrs_review_logs(id) ON DELETE CASCADE,
-    stability_fast REAL NOT NULL CHECK (stability_fast > 0)
-  )`);
-}
 
 export function currentFastStability(db: SqlExecutor, id: string): number | null {
   return db.pluck<number | null>(`SELECT ${FAST_MEMORY} FROM fsrs_card_states s WHERE s.id = ?1`, [id]) ?? null;

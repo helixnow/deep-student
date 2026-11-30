@@ -34,6 +34,56 @@ function nonEmpty(value: string | null | undefined): value is string {
   return value !== null && value !== undefined && value.trim() !== '';
 }
 
+const CLOZE_SYNTAX_RE = /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi;
+
+/**
+ * Extracts sorted distinct positive Cloze ordinals (`c1`, `c2`, ...) from raw text.
+ */
+export function extractClozeOrdinals(raw: string): number[] {
+  if (!raw || !raw.includes('{{')) return [];
+  const ordinals = new Set<number>();
+  CLOZE_SYNTAX_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLOZE_SYNTAX_RE.exec(raw)) !== null) {
+    const idx = Number.parseInt(match[1] ?? '', 10);
+    if (Number.isInteger(idx) && idx > 0) ordinals.add(idx);
+  }
+  return Array.from(ordinals).sort((a, b) => a - b);
+}
+
+/**
+ * Produces an ordinal-focused Cloze string where only `{{c<activeOrdinal>::...}}`
+ * stays wrapped as a cloze token and all other ordinals unwrap to their plain answer text.
+ * This keeps sibling rows distinct for content deduplication while `extra_fields.Text`
+ * retains the full multi-cloze note text.
+ */
+export function focusClozeTextForOrdinal(raw: string, activeOrdinal: number): string {
+  if (!raw || !raw.includes('{{')) return raw;
+  return raw.replace(CLOZE_SYNTAX_RE, (full, idxStr: string, answer: string) => {
+    const idx = Number.parseInt(idxStr, 10);
+    return idx === activeOrdinal ? full : answer;
+  });
+}
+
+function parseNonNegativeInt(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function isClozeSavePayload(
+  request: SaveAnkiCardsRequest,
+  fields: Record<string, string>,
+  candidateText: string,
+): boolean {
+  if (Object.hasOwn(fields, '_occlusion')) return false;
+  if ((request.options?.note_type ?? '').trim().toLowerCase() === 'cloze') return true;
+  if (Object.hasOwn(fields, 'Text') && !Object.hasOwn(fields, 'Front')) return true;
+  return extractClozeOrdinals(candidateText).length > 0;
+}
+
 export const DEFAULT_CHAT_CARDS_DOCUMENT_NAME = 'Default';
 
 /**
@@ -159,6 +209,12 @@ export function saveAnkiCardsInDatabase(
     throw new SaveCardsError('Validation', `无法序列化制卡配置: ${errorText(error)}`);
   }
 
+  const isUnattributedManualSave =
+    !nonEmpty(request.document_id)
+    && !nonEmpty(request.block_id)
+    && !nonEmpty(request.message_stable_id)
+    && !nonEmpty(request.business_session_id);
+
   const contentSegment = nonEmpty(request.document_id)
     ? `chat_document:${request.document_id}`
     : nonEmpty(request.block_id)
@@ -167,7 +223,7 @@ export function saveAnkiCardsInDatabase(
         ? `chat_message:${request.message_stable_id}`
         : nonEmpty(request.business_session_id)
           ? `chat_session:${request.business_session_id}`
-          : 'chat_session:anonymous';
+          : 'manual_card';
 
   const task: DocumentTask = {
     id: taskId,
@@ -183,12 +239,13 @@ export function saveAnkiCardsInDatabase(
   };
 
   const cards: AnkiCard[] = [];
-  const inputIds: (string | null)[] = [];
+  const cardInputMeta: { inputIndex: number; inputId: string | null }[] = [];
   const firstInputByCardId = new Map<string, number>();
   for (const [index, payload] of request.cards.entries()) {
     const fields = { ...(payload.fields ?? {}) };
-    const front = payload.front ?? fields.Front ?? `Chat card ${index + 1}`;
-    const back = payload.back ?? fields.Back ?? '';
+    if (isUnattributedManualSave && !Object.hasOwn(fields, '_source_origin')) {
+      fields._source_origin = 'manual';
+    }
     const inputId = payload.id ?? null;
     const cardId = durableAnkiCardId(inputId);
     const firstIndex = firstInputByCardId.get(cardId);
@@ -200,6 +257,83 @@ export function saveAnkiCardsInDatabase(
     }
     firstInputByCardId.set(cardId, index);
 
+    const candidateClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? '';
+    const isCloze = isClozeSavePayload(request, fields, candidateClozeText);
+
+    if (isCloze) {
+      const rawClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? `Chat card ${index + 1}`;
+      const clozeBack = payload.back ?? fields.Extra ?? fields.Back ?? '';
+      const ordinals = extractClozeOrdinals(rawClozeText);
+      const explicitOrd = parseNonNegativeInt(fields.AnkiCardOrd);
+      const templateId = payload.template_id ?? request.template_id ?? null;
+
+      if (explicitOrd === null && ordinals.length >= 2) {
+        const noteKey = nonEmpty(fields._note_key)
+          ? fields._note_key.trim()
+          : `cloze_${globalThis.crypto.randomUUID()}`;
+        for (const [siblingIdx, ordinal] of ordinals.entries()) {
+          const siblingId = siblingIdx === 0 ? cardId : globalThis.crypto.randomUUID();
+          const siblingFields: Record<string, string> = {
+            ...fields,
+            Text: rawClozeText,
+            AnkiCardOrd: String(ordinal - 1),
+            _note_key: noteKey,
+          };
+          if (!Object.hasOwn(siblingFields, 'Extra') && clozeBack.trim() !== '') {
+            siblingFields.Extra = clozeBack;
+          }
+          const focused = focusClozeTextForOrdinal(rawClozeText, ordinal);
+          cards.push({
+            front: focused,
+            back: clozeBack,
+            text: focused,
+            tags: [...(payload.tags ?? [])],
+            images: [...(payload.images ?? [])],
+            id: siblingId,
+            task_id: taskId,
+            is_error_card: false,
+            error_content: null,
+            created_at: now,
+            updated_at: now,
+            extra_fields: siblingFields,
+            template_id: templateId,
+          });
+          cardInputMeta.push({ inputIndex: index, inputId: siblingIdx === 0 ? inputId : null });
+        }
+        continue;
+      }
+
+      const clozeFields: Record<string, string> = {
+        ...fields,
+        Text: rawClozeText,
+      };
+      if (!Object.hasOwn(clozeFields, 'Extra') && clozeBack.trim() !== '') {
+        clozeFields.Extra = clozeBack;
+      }
+      const focused = explicitOrd !== null && ordinals.length >= 2
+        ? focusClozeTextForOrdinal(rawClozeText, explicitOrd + 1)
+        : rawClozeText;
+      cards.push({
+        front: focused,
+        back: clozeBack,
+        text: focused,
+        tags: [...(payload.tags ?? [])],
+        images: [...(payload.images ?? [])],
+        id: cardId,
+        task_id: taskId,
+        is_error_card: false,
+        error_content: null,
+        created_at: now,
+        updated_at: now,
+        extra_fields: clozeFields,
+        template_id: templateId,
+      });
+      cardInputMeta.push({ inputIndex: index, inputId });
+      continue;
+    }
+
+    const front = payload.front ?? fields.Front ?? `Chat card ${index + 1}`;
+    const back = payload.back ?? fields.Back ?? '';
     if (!Object.hasOwn(fields, 'Front')) fields.Front = front;
     if (!Object.hasOwn(fields, 'Back')) fields.Back = back;
 
@@ -221,7 +355,7 @@ export function saveAnkiCardsInDatabase(
     };
     if (card.text === null) card.text = card.extra_fields.Text ?? null;
     cards.push(card);
-    inputIds.push(inputId);
+    cardInputMeta.push({ inputIndex: index, inputId });
   }
 
   let savedIds: string[] = [];
@@ -251,9 +385,15 @@ export function saveAnkiCardsInDatabase(
   }
 
   const cardIdMappings = persistedIds
-    .map((persistedId, inputIndex) => persistedId === null
-      ? null
-      : { inputIndex, inputId: inputIds[inputIndex] ?? null, persistedId })
+    .map((persistedId, cardIdx) => {
+      if (persistedId === null) return null;
+      const meta = cardInputMeta[cardIdx];
+      return {
+        inputIndex: meta?.inputIndex ?? cardIdx,
+        inputId: meta?.inputId ?? null,
+        persistedId,
+      };
+    })
     .filter((mapping): mapping is NonNullable<typeof mapping> => mapping !== null);
 
   const response: SaveAnkiCardsResponse = {

@@ -16,7 +16,7 @@ import { createPortal } from 'react-dom';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { CaretRight } from '@phosphor-icons/react';
 import { Z_INDEX } from '@/config/zIndex';
@@ -71,80 +71,209 @@ export function persistLegalConsentRecord(now: Date = new Date()): LegalConsentR
   return record;
 }
 
+function formatSettingError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    if (typeof record.message === 'string' && record.message) return record.message;
+    if (typeof record.detail === 'string' && record.detail) return record.detail;
+    if (typeof record.code === 'string' && record.code) return record.code;
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return 'Unserializable error';
+    }
+  }
+  return String(error);
+}
+
+function isNonTransientSettingError(error: unknown): boolean {
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    const code =
+      typeof record.code === 'string'
+        ? record.code.toLowerCase()
+        : typeof record.kind === 'string'
+          ? record.kind.toLowerCase()
+          : typeof record.error_type === 'string'
+            ? record.error_type.toLowerCase()
+            : '';
+    if (
+      code === 'configuration' ||
+      code === 'permission' ||
+      code === 'forbidden' ||
+      code === 'unauthorized' ||
+      code === 'validation' ||
+      code === 'invalid_argument' ||
+      code === 'unsupported'
+    ) {
+      return true;
+    }
+    const status = typeof record.status === 'number' ? record.status : undefined;
+    if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422) {
+      return true;
+    }
+  }
+  const msg = formatSettingError(error);
+  return /白名单|allowlist|forbidden|unauthorized|内部凭据|configuration|disallowed|禁止访问|拒绝通过通用设置/i.test(
+    msg,
+  );
+}
+
 // ============================================================================
 // Hook: useUserAgreement
 // ============================================================================
 export function useUserAgreement() {
   const [needsAgreement, setNeedsAgreement] = useState<boolean | null>(null);
+  const mountedRef = useRef(true);
+  const generationRef = useRef(0);
+  const pendingTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = pendingTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const waitCancellable = useCallback((ms: number): Promise<void> => {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingTimersRef.current.delete(timer);
+        resolve();
+      }, ms);
+      pendingTimersRef.current.add(timer);
+    });
+  }, []);
 
   const checkAgreement = useCallback(async () => {
-    // 🔧 时序修复：版本更新时数据库可能正在执行迁移，get_setting 可能暂时失败。
-    // 如果首次检查失败，进行重试而非直接判定为"需要同意"，避免已有用户被误弹协议弹窗。
-    const tryCheck = async (): Promise<'agreed' | 'not_agreed' | 'error'> => {
+    const myGen = ++generationRef.current;
+    const isStale = () => !mountedRef.current || generationRef.current !== myGen;
+
+    // 时序修复：版本更新时数据库可能正在执行迁移，get_setting 可能暂时失败。
+    // 如果首次检查因瞬态错误失败，进行重试而非直接判定为"需要同意"；
+    // 若为明确的配置/白名单/权限拒绝，则立即停止重试避免无意义阻塞启动。
+    const tryCheck = async (): Promise<
+      { status: 'agreed' } | { status: 'not_agreed' } | { status: 'transient_error'; error: unknown } | { status: 'fatal_error'; error: unknown }
+    > => {
       try {
-        const accepted = await invoke('get_setting', { key: USER_AGREEMENT_ACCEPTED_KEY }) as string | null;
-        return accepted === USER_AGREEMENT_VERSION ? 'agreed' : 'not_agreed';
-      } catch {
-        return 'error';
+        const accepted = (await invoke('get_setting', {
+          key: USER_AGREEMENT_ACCEPTED_KEY,
+        })) as string | null;
+        return { status: accepted === USER_AGREEMENT_VERSION ? 'agreed' : 'not_agreed' };
+      } catch (error) {
+        return {
+          status: isNonTransientSettingError(error) ? 'fatal_error' : 'transient_error',
+          error,
+        };
       }
     };
 
     const firstResult = await tryCheck();
-    if (firstResult === 'agreed') {
+    if (isStale()) return;
+    if (firstResult.status === 'agreed') {
       setNeedsAgreement(false);
       return;
     }
-    if (firstResult === 'not_agreed') {
+    if (firstResult.status === 'not_agreed') {
       setNeedsAgreement(true);
       return;
     }
+    if (firstResult.status === 'fatal_error') {
+      console.warn(
+        '[Legal] Non-transient error checking user agreement; skipping retries:',
+        formatSettingError(firstResult.error),
+      );
+      setNeedsAgreement(readLegalConsentRecord() === null);
+      return;
+    }
 
-    // 首次检查出错（数据库可能正在迁移），后台重试
-    console.warn('[Legal] User agreement check failed; database may be migrating, retrying...');
+    // 首次检查遇到瞬态错误（数据库可能正在迁移），后台重试
+    console.warn(
+      '[Legal] User agreement check failed; database may be migrating, retrying:',
+      formatSettingError(firstResult.error),
+    );
     const retryDelays = [500, 1000, 2000, 3000, 5000];
     for (const delay of retryDelays) {
-      await new Promise(resolve => setTimeout(resolve, delay));
+      await waitCancellable(delay);
+      if (isStale()) return;
       const result = await tryCheck();
-      if (result === 'agreed') {
+      if (isStale()) return;
+      if (result.status === 'agreed') {
         console.log('[Legal] Retry succeeded: user has already accepted the agreement');
         setNeedsAgreement(false);
         return;
       }
-      if (result === 'not_agreed') {
+      if (result.status === 'not_agreed') {
         setNeedsAgreement(true);
+        return;
+      }
+      if (result.status === 'fatal_error') {
+        console.warn(
+          '[Legal] Non-transient error during agreement retry; stopping retries:',
+          formatSettingError(result.error),
+        );
+        setNeedsAgreement(readLegalConsentRecord() === null);
         return;
       }
     }
 
-    // 所有重试均失败：真正的数据库问题，视为需要同意（兜底保守策略）
-    console.error('[Legal] All retries failed; treating as agreement required');
-    setNeedsAgreement(true);
-  }, []);
+    // 所有重试均失败：优先尊重本地已落盘的同版本同意记录，避免瞬态故障误拦已同意用户
+    const hasLocalConsent = readLegalConsentRecord() !== null;
+    console.error(
+      '[Legal] All retries failed; falling back to local consent record:',
+      hasLocalConsent ? 'accepted' : 'required',
+    );
+    if (!isStale()) {
+      setNeedsAgreement(!hasLocalConsent);
+    }
+  }, [waitCancellable]);
 
   const acceptAgreement = useCallback(async () => {
+    const myGen = ++generationRef.current;
+    const isStale = () => !mountedRef.current || generationRef.current !== myGen;
     persistLegalConsentRecord();
     try {
       await invoke('save_setting', {
         key: USER_AGREEMENT_ACCEPTED_KEY,
         value: USER_AGREEMENT_VERSION,
       });
-      setNeedsAgreement(false);
+      if (!isStale()) setNeedsAgreement(false);
     } catch (err) {
-      // 保存失败：首先尝试重试一次
+      if (isNonTransientSettingError(err)) {
+        console.warn(
+          '[Legal] Non-transient error persisting agreement acceptance:',
+          formatSettingError(err),
+        );
+        if (!isStale()) setNeedsAgreement(false);
+        return;
+      }
+      // 瞬态保存失败：尝试重试一次
       try {
-        await new Promise(r => setTimeout(r, 500));
+        await waitCancellable(500);
+        if (isStale()) return;
         await invoke('save_setting', {
           key: USER_AGREEMENT_ACCEPTED_KEY,
           value: USER_AGREEMENT_VERSION,
         });
-        setNeedsAgreement(false);
-      } catch {
+        if (!isStale()) setNeedsAgreement(false);
+      } catch (retryErr) {
         // 重试仍失败：允许继续使用，但提示用户下次启动可能再次显示
-        console.warn('[Legal] Failed to persist agreement acceptance; dialog may show again on next launch', err);
-        setNeedsAgreement(false);
+        console.warn(
+          '[Legal] Failed to persist agreement acceptance; dialog may show again on next launch:',
+          formatSettingError(retryErr),
+        );
+        if (!isStale()) setNeedsAgreement(false);
       }
     }
-  }, []);
+  }, [waitCancellable]);
 
   return { needsAgreement, checkAgreement, acceptAgreement };
 }

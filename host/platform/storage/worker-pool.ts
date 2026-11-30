@@ -469,8 +469,12 @@ class DatabaseWorkerPoolImpl implements DatabaseWorkerPool {
     });
     slot.worker.on('error', (error) => this.failSlot(slot, error));
     slot.worker.on('exit', (code) => {
-      if (code !== 0 && !this.closing) this.failSlot(slot, new StorageError('TX_CLOSED', `database worker exited with code ${code}`));
-      else this.removeSlot(slot);
+      if (!this.closing && (code !== 0 || slot.pending.size > 0)) {
+        this.failSlot(slot, new StorageError('TX_CLOSED', `database worker exited with code ${code}`));
+      } else {
+        this.removeSlot(slot);
+        this.dispatchWaiters();
+      }
     });
     return slot;
   }
@@ -483,13 +487,7 @@ class DatabaseWorkerPoolImpl implements DatabaseWorkerPool {
       this.settle(slot, id, () => pending.reject(error));
     }
     this.removeSlot(slot);
-    const waiter = this.waiters.shift();
-    if (waiter !== undefined) {
-      if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
-        waiter.signal.removeEventListener('abort', waiter.onAbort);
-      }
-      waiter.reject(error);
-    }
+    this.dispatchWaiters();
   }
 
   private settle(slot: WorkerSlot, id: number, reject: () => void): void {
@@ -510,9 +508,14 @@ class DatabaseWorkerPoolImpl implements DatabaseWorkerPool {
   }
 
   private async kill(slot: WorkerSlot, error: unknown): Promise<void> {
+    if (slot.dead) return;
     slot.dead = true;
+    for (const [id, pending] of slot.pending) {
+      this.settle(slot, id, () => pending.reject(error));
+    }
     await slot.worker.terminate().catch(() => undefined);
-    this.failSlot(slot, error);
+    this.removeSlot(slot);
+    this.dispatchWaiters();
   }
 
   async close(): Promise<void> {

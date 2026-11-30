@@ -204,6 +204,10 @@
     display: none;
   }
 
+  .mm-format-pill-label {
+    display: none;
+  }
+
   .mm-toolbar {
     gap: 4px;
     padding-inline: 8px;
@@ -261,5 +265,15 @@
 
   .mm-view-switcher-icon {
     margin-right: 0;
+  }
+
+  .mm-format-bar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .mm-format-bar > [data-testid='mm-format-scroll-group'] {
+    flex-wrap: wrap;
+    overflow-x: visible;
   }
 }
