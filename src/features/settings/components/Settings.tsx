@@ -640,7 +640,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   // ===== 桌面端布局 =====
   return (
     <div
-      className="settings absolute inset-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
+      className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)] min-w-0 max-w-full"
       data-wb-settings-content-ready
       data-wb-settings-active-tab={activeTab}
       data-wb-settings-embedded={embeddedInWorkbench ? 'true' : undefined}

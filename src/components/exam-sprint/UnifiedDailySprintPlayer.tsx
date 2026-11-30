@@ -24,6 +24,7 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { resourceTypeAnchorKind } from '@/shared/resource-types/lookup';
 import { speak as speakTts, stop as stopTts } from '@/utils/tts';
 import SprintFsrsCardStage from './cards/SprintFsrsCardStage';
 import SprintMistakeCardStage, {
@@ -72,17 +73,16 @@ const LEADING_BRACKET_RE = /^\s*(?:\[|\u3010)/;
 
 function normalizeProjectedSourceKind(raw: string | null | undefined): StageProjectedSourceKind | null {
   const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return null;
+  const resourceAnchorKind = resourceTypeAnchorKind(normalized);
+  if (resourceAnchorKind) return resourceAnchorKind;
   switch (normalized) {
-    case 'note':
     case 'markdown':
     case 'note_inline':
       return 'note';
-    case 'mindmap':
     case 'mindmap_node':
       return 'mindmap';
     case 'pdf':
-    case 'textbook':
-    case 'file':
     case 'pdf_occlusion':
       return 'pdf';
     case 'epub':
@@ -94,7 +94,6 @@ function normalizeProjectedSourceKind(raw: string | null | undefined): StageProj
       return 'media';
     case 'qbank':
     case 'question':
-    case 'exam':
     case 'qbank_mistake':
       return 'qbank';
     case 'custom':

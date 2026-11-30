@@ -5,11 +5,13 @@
  * 一律走否定结果：没有定义、没有预览、不支持任何操作。调用方需要兜底文案时自己给
  * fallback key，不把未知类型悄悄伪装成 `file`。
  */
+import type { SemanticAnchorKind } from '@/ui-kernel/contracts/interop';
 import type { ResourceOperation, ResourceTypeDefinition } from './contracts';
 import {
   OFFICIAL_RESOURCE_TYPES,
   OFFICIAL_RESOURCE_TYPE_IDS,
   OFFICIAL_RESOURCE_TYPE_UI,
+  RESOURCE_TYPE_ANCHOR_KIND,
   RESOURCE_TYPE_APP_ID,
   RESOURCE_TYPE_SOURCE_DB,
   type OfficialResourceType,
@@ -61,6 +63,11 @@ export function resourceTypeAppId(type: string | null | undefined): string | nul
 /** 资源类型 → 来源数据库；未知类型 undefined。 */
 export function resourceTypeSourceDb(type: string | null | undefined): string | undefined {
   return own(RESOURCE_TYPE_SOURCE_DB, type);
+}
+
+/** 资源类型 → 语义锚点类型；无对应锚点或未知类型返回 null。 */
+export function resourceTypeAnchorKind(type: string | null | undefined): SemanticAnchorKind | null {
+  return own(RESOURCE_TYPE_ANCHOR_KIND, type) ?? null;
 }
 
 /** 资源类型 → 回收站资源组；没有回收站分组的类型 undefined。 */
