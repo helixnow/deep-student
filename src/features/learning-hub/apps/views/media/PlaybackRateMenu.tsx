@@ -10,7 +10,7 @@ import { useTranslation } from 'react-i18next';
 import { Check } from '@phosphor-icons/react';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/shad/Popover';
 import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { PLAYBACK_RATES } from './useMediaPlayback';
 
 export interface PlaybackRateMenuProps {
@@ -48,8 +48,7 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
           aria-label={label}
           title={label}
           className={cn(
-            'h-8 px-2 text-xs font-medium tabular-nums',
-            '[@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!min-w-11',
+            'min-w-[var(--touch-target-size)] shrink-0 px-1.5 text-xs font-medium tabular-nums sm:px-2 lg:min-w-0',
             overlay && 'text-white hover:bg-[var(--overlay-control-hover)]',
           )}
         >

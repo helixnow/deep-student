@@ -10,10 +10,17 @@ import {
   XCircle,
   ClockCounterClockwise,
   DotsSixVertical,
+  DotsThree,
+  Download,
+  ChatCircle,
 } from '@phosphor-icons/react';
 import { TauriAPI, type ExamSheetSessionDetail } from '@/utils/tauriApi';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogBody } from '@/components/ui/DsDialog';
+import { useMobileSubviewChrome } from '@/components/layout';
+import { dispatchTypedEvent } from '@/events';
+import { useVfsContextInject } from '../../hooks';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 import {
   getNextQuestionIndex,
@@ -137,15 +144,21 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   const setBatchFlush = useCallback((flush: (() => Promise<void>) | null) => { batchFlushRef.current = flush; }, []);
   const sm2DueCount = useExamDueReviewCount(sessionId);
 
+  const mistakeCount = useMemo(
+    () => (questions.length > 0 ? questions.filter((q) => q.status === 'review').length : (stats?.review ?? 0)),
+    [questions, stats?.review],
+  );
+  const effectiveMistakeCount = Math.max(stats?.review ?? 0, mistakeCount);
+
   // 二级视图（收纳进 Tab 栏「更多」菜单）：错题 / 复习 / 收藏 / 知识点 / 统计 / 管理
   const secondaryTabs = useMemo(() => ([
-    { mode: 'review' as ViewMode, label: t('learningHub:exam.tab.wrongAnswers'), icon: XCircle, badge: stats?.review ?? 0 },
+    { mode: 'review' as ViewMode, label: t('learningHub:exam.tab.wrongAnswers'), icon: XCircle, badge: effectiveMistakeCount },
     { mode: 'sm2' as ViewMode, label: t('review:title'), icon: ClockCounterClockwise, badge: sm2DueCount },
     { mode: 'favorites' as ViewMode, label: t('learningHub:exam.tab.favorites'), icon: Star, badge: 0 },
     { mode: 'tags' as ViewMode, label: t('learningHub:exam.tab.topics'), icon: Tag, badge: 0 },
     { mode: 'stats' as ViewMode, label: t('learningHub:exam.tab.stats'), icon: ChartBar, badge: 0 },
     { mode: 'manage' as ViewMode, label: t('learningHub:exam.tab.manage'), icon: GearSix, badge: 0 },
-  ]), [t, stats?.review, sm2DueCount]);
+  ]), [t, effectiveMistakeCount, sm2DueCount]);
 
   // 专注模式（从 Store 获取 — 全局 UI 偏好，不需要本地化）
   const focusMode = useQuestionBankStore(state => state.focusMode);
@@ -385,6 +398,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     emitExamSheetDebug('info', 'frontend:hook-state', `[ExamContentView] handleSessionUpdate 完成`, { sessionId });
   }, [loadQuestions, sessionId]);
 
+  const broadcastMistakesChanged = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('qbank:mistakes-changed', { detail: { examId: sessionId } }));
+  }, [sessionId]);
+
   // 使用 Hook 的 submitAnswer（已改名避免冲突）
   const handleSubmitAnswer = useCallback(async (questionId: string, answer: string, _questionType?: QuestionType) => {
     if (!sessionId) throw new Error('No session');
@@ -422,8 +439,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       }
     }
 
+    broadcastMistakesChanged();
     return result;
-  }, [sessionId, submitAnswer, practiceMode, setMockExamSession]);
+  }, [sessionId, submitAnswer, practiceMode, setMockExamSession, broadcastMistakesChanged]);
 
   // 使用 Hook 的 markCorrect
   const handleMarkCorrect = useCallback(async (questionId: string, isCorrect: boolean) => {
@@ -451,7 +469,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     if (result.dailyProgress) {
       useQuestionBankStore.getState().applyAuthoritativeDailyProgress(sessionId, result.dailyProgress);
     }
-  }, [sessionId, markCorrect, practiceMode, setMockExamSession]);
+    broadcastMistakesChanged();
+  }, [sessionId, markCorrect, practiceMode, setMockExamSession, broadcastMistakesChanged]);
 
   // AI 评判完成（主观题/填空题 verdict 已在后端落库）后的回写
   const handleGradingResolved = useCallback((questionId: string, isCorrect: boolean) => {
@@ -473,7 +492,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         });
       }
     }
-  }, [sessionId, practiceMode, setMockExamSession]);
+    void refreshStats().catch(() => {});
+    broadcastMistakesChanged();
+  }, [sessionId, practiceMode, setMockExamSession, refreshStats, broadcastMistakesChanged]);
 
   // 使用 Hook 的 navigate
   const handleNavigate = useCallback((index: number) => {
@@ -833,6 +854,16 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setShowExportDialog(true);
   }, []);
 
+  const prevMockSubmittedRef = useRef<boolean>(Boolean(activeMockExamSession?.is_submitted));
+  useEffect(() => {
+    const isSubmitted = Boolean(activeMockExamSession?.is_submitted);
+    if (!prevMockSubmittedRef.current && isSubmitted) {
+      void refreshQuestionsAndStats();
+      broadcastMistakesChanged();
+    }
+    prevMockSubmittedRef.current = isSubmitted;
+  }, [activeMockExamSession?.is_submitted, broadcastMistakesChanged, refreshQuestionsAndStats]);
+
   const executeMutation = useCallback(
     async (
       mutation: () => Promise<void>,
@@ -852,6 +883,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       try {
         if (refreshMode === 'all') {
           await refreshQuestionsAndStats();
+          broadcastMistakesChanged();
         } else {
           await loadQuestions();
         }
@@ -863,7 +895,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         );
       }
     },
-    [loadQuestions, refreshQuestionsAndStats, t]
+    [broadcastMistakesChanged, loadQuestions, refreshQuestionsAndStats, t]
   );
 
   const handleResetProgress = useCallback(
@@ -1211,10 +1243,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
   }, [activeDragQuestion, activeDragQuestionIndex, sessionId]);
 
-  const mistakeQuestions = useMemo(
-    () => questions.filter((q) => q.status === 'review'),
-    [questions],
-  );
+  const { injectToChat, canInject, isInjecting } = useVfsContextInject();
 
   const handleQuestionDragStart = useCallback(
     (event: React.DragEvent, question: Question, questionIndex?: number) => {
@@ -1271,6 +1300,125 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     [examTitle, node.path, sessionId],
   );
 
+  const handleMobileHeaderBack = useCallback(() => {
+    if (viewMode !== 'list') {
+      requestViewMode('list');
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
+  }, [requestViewMode, viewMode]);
+
+  const mobileHeaderRightActions = useMemo(() => {
+    const canShowInject = Boolean(sessionId) && canInject();
+    return (
+      <>
+        {canShowInject ? (
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="icon"
+            onClick={() => {
+              void injectToChat({
+                sourceId: sessionId,
+                sourceType: 'exam',
+                name: examTitle || t('common:untitled'),
+                metadata: { title: examTitle },
+              });
+            }}
+            disabled={isInjecting}
+            aria-label={t('learningHub:contextMenu.referenceToChat')}
+            title={t('learningHub:contextMenu.referenceToChat')}
+          >
+            <ChatCircle size={20} />
+          </DsButton>
+        ) : null}
+        <AppMenu>
+          <AppMenuTrigger asChild>
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t('common:more')}
+              title={t('common:more')}
+              data-testid="exam-mobile-header-more"
+            >
+              <DotsThree size={22} weight="bold" />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent align="end" width={196}>
+            {hasQuestions && (
+              <>
+                {secondaryTabs.map(({ mode, label, icon: Icon, badge }) => (
+                  <AppMenuItem
+                    key={mode}
+                    onClick={() => {
+                      requestViewMode(mode);
+                    }}
+                    icon={<Icon size={16} />}
+                    checked={viewMode === mode}
+                    suffix={badge > 0 ? (
+                      <span className="min-w-[18px] rounded-full bg-foreground/[0.06] px-1.5 py-px text-center font-mono text-2xs font-medium tabular-nums text-warning">
+                        {badge > 99 ? '99+' : badge}
+                      </span>
+                    ) : undefined}
+                  >
+                    {label}
+                  </AppMenuItem>
+                ))}
+                <AppMenuSeparator />
+                <AppMenuItem icon={<Download size={16} />} onClick={handleOpenExport}>
+                  {t('learningHub:exam.tab.export')}
+                </AppMenuItem>
+                <AppMenuSeparator />
+              </>
+            )}
+            <AppMenuItem
+              icon={<GearSix size={16} />}
+              onClick={() => dispatchTypedEvent('exam:openSettings', { targetResourceId: sessionId })}
+            >
+              {t('learningHub:toolbar.settings')}
+            </AppMenuItem>
+          </AppMenuContent>
+        </AppMenu>
+      </>
+    );
+  }, [
+    canInject,
+    examTitle,
+    handleOpenExport,
+    hasQuestions,
+    injectToChat,
+    isInjecting,
+    requestViewMode,
+    secondaryTabs,
+    sessionId,
+    t,
+    viewMode,
+  ]);
+
+  const hasChildMobileSubview =
+    showExportDialog
+    || showHistoryDialog
+    || (viewMode === 'practice'
+      && gradingMode === 'on_submit'
+      && (!readOnly || Boolean(batchRecord?.submitted))
+      && Boolean(batchRequest || batchRecord));
+  const mobileChromeEnabled =
+    isSmallScreen
+    && isActive !== false
+    && Boolean(sessionId)
+    && Boolean(sessionDetail)
+    && !hasChildMobileSubview;
+  const hasMobileSubviewHost = useMobileSubviewChrome(
+    {
+      title: examTitle || t('common:untitled'),
+      onBack: handleMobileHeaderBack,
+      rightActions: mobileHeaderRightActions,
+    },
+    mobileChromeEnabled,
+  );
+  const useShellMobileHeader = Boolean(isSmallScreen && hasMobileSubviewHost);
+
   // ========== 条件返回（早期退出） ==========
 
   if (!sessionId) {
@@ -1321,6 +1469,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         sessionId={sessionId}
         readOnly={readOnly}
         isSmallScreen={isSmallScreen}
+        useShellMobileHeader={useShellMobileHeader}
         isLoading={isLoading}
         hasQuestions={hasQuestions}
         questionsCount={questions.length}
@@ -1418,7 +1567,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                   onFlushReady={setBatchFlush}
                   onNavigateReady={setBatchNavigate}
                   onDirtyChange={handlePracticeDraftDirtyChange}
-                  onChanged={() => { void loadQuestions(); }}
+                  onChanged={() => {
+                    void refreshQuestionsAndStats();
+                    broadcastMistakesChanged();
+                  }}
                   isActive={isActive}
                 />
               ) : (

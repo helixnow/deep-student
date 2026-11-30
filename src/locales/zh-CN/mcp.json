@@ -436,6 +436,7 @@
     "stdio_missing_command": "Stdio MCP 未配置可执行命令",
     "unsupported_transport_type": "暂不支持的 MCP 传输类型: {{type}}",
     "connection_lost": "连接丢失（传输通道已关闭）",
+    "invalid_protocol_response": "服务器返回内容不符合 MCP 协议格式，请检查端点地址",
     "auth_failed": "认证失败，请检查 API 密钥配置。({{error}})",
     "auth_failed_for_server": "服务器 {{serverId}} 认证失败，请检查 API 密钥配置。({{error}})",
     "auth_failed_check_key": "认证失败，请检查 API 密钥。",

@@ -1,5 +1,9 @@
 import React, { Suspense } from 'react';
-import { requestFlashcardsDueRefresh } from '@/events/flashcards';
+import { dispatchTypedEvent } from '@/events';
+import {
+  FSRS_STATS_REFRESH_EVENT,
+  requestFlashcardsDueRefresh,
+} from '@/events/flashcards';
 import {
   closeDailySprint,
   refreshSprintReadiness,
@@ -28,6 +32,8 @@ export const DailySprintHost: React.FC = () => {
         onSettled={() => {
           void refreshSprintReadiness();
           requestFlashcardsDueRefresh();
+          dispatchTypedEvent(FSRS_STATS_REFRESH_EVENT);
+          dispatchTypedEvent('learning-today:refresh');
         }}
       />
     </Suspense>

@@ -1,5 +1,6 @@
 import { useEffect, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
   getPracticeStartIndex,
   type PracticeMode,
@@ -108,12 +109,17 @@ export function useExamQbankControlBridge({
       // 练习时面板意外弹出。toggle 仅在 practice 有效；非 practice 统一按「打开」
       // 处理，复用 open === true 的进练习守卫。
       const open = detail?.open ?? (viewMode === 'practice' ? undefined : true);
-      if (open === true && !hasQuestions) {
-        detail?.acknowledge?.({
-          handled: false,
-          code: 'QUESTION_NOT_FOUND',
-          hint: t('learningHub:exam.controlHints.noQuestionsForSettings'),
-        });
+      if (open !== false && !hasQuestions) {
+        const hint = t('learningHub:exam.controlHints.noQuestionsForSettings');
+        if (detail?.acknowledge) {
+          detail.acknowledge({
+            handled: false,
+            code: 'QUESTION_NOT_FOUND',
+            hint,
+          });
+        } else {
+          showGlobalNotification('info', hint);
+        }
         return;
       }
       if (open === true && !requestViewMode('practice')) {

@@ -281,7 +281,7 @@ const REPLACE_REGEX = /<replace\s+((?:(?!<replace\b)[\s\S])*?)\/>/gi;
 const REPLACE_MALFORMED_PAIRED_REGEX = /<replace\b([^>]*[^/\s])\s*>([^<]*)<\/replace>/gi;
 const REPLACE_MALFORMED_OPEN_REGEX = /<replace\b([^>]*)>/gi;
 const NOTE_REGEX = /<note\s+([\s\S]*?)>([\s\S]*?)<\/note>/gi;
-const GOOD_REGEX = /<good>([\s\S]*?)<\/good>/gi;
+const GOOD_REGEX = /<good(?:\s+([\s\S]*?))?>([\s\S]*?)<\/good>/gi;
 const ERR_REGEX = /<err\s+([\s\S]*?)>([\s\S]*?)<\/err>/gi;
 
 function buildReplaceMarker(attrs: string): StreamingMarker {
@@ -393,12 +393,19 @@ function parseCompleteMarkers(text: string): { markers: StreamingMarker[], remai
   // good
   GOOD_REGEX.lastIndex = 0;
   while ((match = GOOD_REGEX.exec(text)) !== null) {
+    const attrs = match[1] || '';
+    const comment =
+      extractAttributeValue(attrs, 'reason') ||
+      extractAttributeValue(attrs, 'comment') ||
+      extractAttributeValue(attrs, 'explanation') ||
+      extractAttributeValue(attrs, 'text');
     allMatches.push({
       index: match.index,
       length: match[0].length,
       marker: {
         type: 'good',
-        content: stripNestedMarkerTags(match[1]),
+        content: stripNestedMarkerTags(match[2]),
+        ...(comment ? { comment } : {}),
         isComplete: true,
       },
     });

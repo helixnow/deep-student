@@ -1156,6 +1156,15 @@ export function FinderFileList({
     }
   }, [viewMode, gridColumns, listVirtualizer, gridVirtualizer]);
 
+  // 触发内联重命名时（如底部工具栏「重命名」按钮），若目标项在虚拟列表屏外先滚动进视口再挂载输入框
+  useEffect(() => {
+    if (!editingId) return;
+    const idx = items.findIndex((item) => item.id === editingId);
+    if (idx >= 0) {
+      scrollItemIntoView(idx);
+    }
+  }, [editingId, items, scrollItemIntoView]);
+
   const handleKeyboardNavigation = useCallback((e: React.KeyboardEvent) => {
     // 编辑中或无数据时不拦截
     if (editingId || items.length === 0) return;

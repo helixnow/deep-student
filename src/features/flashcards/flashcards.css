@@ -974,6 +974,15 @@
   }
 }
 
+@media (width <= 767.98px), (pointer: coarse) {
+  [data-cards-hub-tabs] [role='radiogroup'] [role='radio'],
+  [data-flashcards-app] [role='radiogroup'] [role='radio'],
+  .wb-fc-nav .wb-fc-tab {
+    min-height: 44px;
+    height: auto;
+  }
+}
+
 /* ===== 复习会话：滑动评分手势层 ===== */
 
 /* 滑动评分：跟手期由内联样式接管（transition:none），回弹/飞出走这里的过渡 */

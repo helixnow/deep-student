@@ -974,6 +974,9 @@ export class DailySprintService {
 
     const mistakesDb = this.mistakesDb();
     const vfsDb = this.tryVfsDb();
+    const schedulerConfig = loadSchedulerConfig(mistakesDb, DEFAULT_DECK_ID, (msg) => log.warn(msg));
+    const learnAheadHorizonMs =
+      params.nowMs + Math.max(0, schedulerConfig.learnAheadMinutes) * 60_000;
     const rows = examSprintRepo.listActiveFsrsSprintRows(mistakesDb);
     const durations = examSprintRepo.readFsrsHistoricalDurations(
       mistakesDb,
@@ -1014,7 +1017,7 @@ export class DailySprintService {
       let isDue = false;
       if (!isBuried && state.state !== 0) {
         if (state.state === 1 || state.state === 3) {
-          isDue = state.dueMs <= params.nowMs;
+          isDue = state.dueMs <= learnAheadHorizonMs;
         } else if (state.state === 2) {
           isDue = state.dueMs < params.nextDayStartMs;
         }

@@ -395,14 +395,20 @@ export async function create(path: string, options: DstuCreateOptions): Promise<
       },
     });
 
-    if (result.name !== options.name) {
+    const isBlobDeduplicatedMedia =
+      (options.type === 'image' || options.type === 'file') &&
+      Boolean(result.resourceHash) &&
+      !result.name.startsWith('img_') &&
+      !result.name.startsWith('file_');
+
+    if (result.name !== options.name && !isBlobDeduplicatedMedia) {
       const isIdAsName = result.name.startsWith('note_') || result.name.startsWith('exam_') ||
                          result.name.startsWith('essay_') || result.name.startsWith('trans_');
       logger.error('create.NAME_MISMATCH',
         `输入名称="${options.name}" 但返回名称="${result.name}"${isIdAsName ? ' [疑似ID作为标题]' : ''}`,
         [{ inputName: options.name, outputName: result.name, nodeId: result.id }]
       );
-      console.error(LOG_PREFIX, '⚠️ 名称不匹配！', {
+      console.error(LOG_PREFIX, 'create() name mismatch', {
         inputName: options.name,
         outputName: result.name,
         nodeId: result.id,

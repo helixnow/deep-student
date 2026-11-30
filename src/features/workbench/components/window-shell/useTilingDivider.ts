@@ -20,8 +20,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import type React from 'react';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useWindowStore } from '../../core/windowStore';
+import { appRegistry } from '../../core/appRegistry';
+import type { Size, WorkbenchWindow } from '../../core/types';
 import {
   clampTilingRatio,
+  clampTilingRatioForPair,
   computeTiledFrame,
   DEFAULT_TILE_MARGIN,
   softClampTilingRatio,
@@ -90,6 +93,8 @@ interface SettleAnim {
   to: number;
   startMs: number;
   key: string;
+  leftId: string;
+  rightId: string;
   leftEl: HTMLElement | null;
   rightEl: HTMLElement | null;
   dividerEl: HTMLElement | null;
@@ -135,6 +140,25 @@ function queryWindowEl(id: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-wb-window-id="${esc}"]`);
 }
 
+const FALLBACK_MIN_SIZE: Size = { w: 320, h: 240 };
+
+function resolvePairMinSizes(
+  windows: Record<string, WorkbenchWindow>,
+  leftId: string,
+  rightId: string,
+): { leftMinSize?: Size; rightMinSize?: Size } {
+  const leftWin = windows[leftId];
+  const rightWin = windows[rightId];
+  return {
+    leftMinSize: leftWin
+      ? (appRegistry.get(leftWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+      : undefined,
+    rightMinSize: rightWin
+      ? (appRegistry.get(rightWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+      : undefined,
+  };
+}
+
 /** 按 ratio 直写左右窗与中缝自身 DOM（过程帧 0 React，中缝把手与百分比实时跟手） */
 function applyRatioToDom(
   leftEl: HTMLElement | null,
@@ -142,10 +166,29 @@ function applyRatioToDom(
   ratio: number,
   margin: number,
   dividerEl: HTMLElement | null = null,
+  leftId?: string,
+  rightId?: string,
 ): void {
-  const desktop = useWindowStore.getState().desktopSize;
-  const left = computeTiledFrame('tiled-left', { desktopSize: desktop, margin, ratio });
-  const right = computeTiledFrame('tiled-right', { desktopSize: desktop, margin, ratio });
+  const state = useWindowStore.getState();
+  const desktop = state.desktopSize;
+  const { leftMinSize, rightMinSize } =
+    leftId && rightId
+      ? resolvePairMinSizes(state.windows, leftId, rightId)
+      : { leftMinSize: undefined, rightMinSize: undefined };
+  const left = computeTiledFrame('tiled-left', {
+    desktopSize: desktop,
+    margin,
+    ratio,
+    minSize: leftMinSize,
+    peerMinSize: rightMinSize,
+  });
+  const right = computeTiledFrame('tiled-right', {
+    desktopSize: desktop,
+    margin,
+    ratio,
+    minSize: rightMinSize,
+    peerMinSize: leftMinSize,
+  });
   if (leftEl && left) {
     leftEl.style.left = `${left.x}px`;
     leftEl.style.width = `${left.w}px`;
@@ -155,15 +198,25 @@ function applyRatioToDom(
     rightEl.style.width = `${right.w}px`;
   }
   if (dividerEl && left) {
+    const availW = Math.max(0, desktop.w - Math.max(0, margin) * 3);
     const centerX = left.x + left.w + margin / 2;
-    const pct = Math.round(ratio * 100);
+    const pct = availW > 0
+      ? Math.round((left.w / availW) * 100)
+      : Math.round(ratio * 100);
     dividerEl.style.left = `${centerX - 4}px`;
     dividerEl.setAttribute('data-split-ratio', String(pct));
     dividerEl.setAttribute('aria-valuenow', String(pct));
     const badge = dividerEl.querySelector<HTMLElement>(
       '[data-testid="wb-tiling-split-indicator"] > span:last-child',
     );
-    if (badge) badge.textContent = `${pct}%`;
+    if (badge) {
+      const nextText = `${pct}%`;
+      if (badge.childNodes.length === 1 && badge.firstChild?.nodeType === 3) {
+        badge.firstChild.nodeValue = nextText;
+      } else {
+        badge.textContent = nextText;
+      }
+    }
   }
 }
 
@@ -213,6 +266,25 @@ export function useTilingDivider(
     const readRatio = (targetKey: string): number =>
       clampTilingRatio(useWindowStore.getState().tilingRatios[targetKey] ?? 0.5);
 
+    const clampForPair = (
+      rawRatio: number,
+      pair: Pick<DividerPairSnapshot, 'leftId' | 'rightId' | 'margin'>,
+    ): number => {
+      const s = useWindowStore.getState();
+      const { leftMinSize, rightMinSize } = resolvePairMinSizes(
+        s.windows,
+        pair.leftId,
+        pair.rightId,
+      );
+      return clampTilingRatioForPair(
+        rawRatio,
+        s.desktopSize.w,
+        pair.margin,
+        leftMinSize,
+        rightMinSize,
+      );
+    };
+
     const stopSettle = (restorePersisted = false) => {
       const settle = settleRef.current;
       if (!settle) return;
@@ -230,6 +302,8 @@ export function useTilingDivider(
           readRatio(settle.key),
           settle.margin,
           settle.dividerEl,
+          settle.leftId,
+          settle.rightId,
         );
       }
     };
@@ -256,11 +330,11 @@ export function useTilingDivider(
       pair: DividerPairSnapshot = currentPair(),
     ) => {
       stopSettle();
-      const to = clampTilingRatio(target);
-      const from = clampTilingRatio(fromRatio);
-      const { leftEl, rightEl, dividerEl, margin } = pair;
+      const to = clampForPair(target, pair);
+      const from = clampForPair(fromRatio, pair);
+      const { leftEl, rightEl, dividerEl, margin, leftId: pairLeftId, rightId: pairRightId } = pair;
       if (from === to || prefersReducedMotion()) {
-        applyRatioToDom(leftEl, rightEl, to, margin, dividerEl);
+        applyRatioToDom(leftEl, rightEl, to, margin, dividerEl, pairLeftId, pairRightId);
         writeRatio(pair.key, to);
         return;
       }
@@ -271,6 +345,8 @@ export function useTilingDivider(
         to,
         startMs: performance.now(),
         key: pair.key,
+        leftId: pairLeftId,
+        rightId: pairRightId,
         leftEl,
         rightEl,
         dividerEl,
@@ -279,12 +355,20 @@ export function useTilingDivider(
       };
       settleRef.current = anim;
       // settle 期继续锁内容命中，避免缓动中途点穿
-      applyRatioToDom(leftEl, rightEl, from, margin, dividerEl);
+      applyRatioToDom(leftEl, rightEl, from, margin, dividerEl, pairLeftId, pairRightId);
       const step = (now: number) => {
         if (settleRef.current !== anim) return;
         const t = Math.min(1, (now - anim.startMs) / SETTLE_DURATION_MS);
         const next = anim.from + (anim.to - anim.from) * easeOutCubic(t);
-        applyRatioToDom(leftEl, rightEl, t >= 1 ? anim.to : next, margin, dividerEl);
+        applyRatioToDom(
+          leftEl,
+          rightEl,
+          t >= 1 ? anim.to : next,
+          margin,
+          dividerEl,
+          pairLeftId,
+          pairRightId,
+        );
         if (t >= 1) {
           settleRef.current = null;
           restoreDomPointerEvents(leftEl, rightEl, pointerLock);
@@ -317,7 +401,15 @@ export function useTilingDivider(
       const next = softClampTilingRatio(raw);
       drag.lastSoftRatio = next;
       // 过程帧：直写左右窗与中缝 DOM，不进 store（避免两侧窗口整树重渲染）
-      applyRatioToDom(drag.leftEl, drag.rightEl, next, drag.margin, drag.dividerEl);
+      applyRatioToDom(
+        drag.leftEl,
+        drag.rightEl,
+        next,
+        drag.margin,
+        drag.dividerEl,
+        drag.leftId,
+        drag.rightId,
+      );
     };
 
     const processFrame = () => {
@@ -357,20 +449,20 @@ export function useTilingDivider(
       const drag = dragRef.current;
       if (!drag) return;
       const persisted = readRatio(drag.key);
-      const { leftEl, rightEl, dividerEl, margin } = drag;
+      const { leftEl, rightEl, dividerEl, margin, leftId: dragLeftId, rightId: dragRightId } = drag;
       teardown();
-      applyRatioToDom(leftEl, rightEl, persisted, margin, dividerEl);
+      applyRatioToDom(leftEl, rightEl, persisted, margin, dividerEl, dragLeftId, dragRightId);
     };
 
     const cancelDrag = () => {
       const drag = dragRef.current;
       if (!drag) return;
       const startRatio = drag.startRatio;
-      const { leftEl, rightEl, dividerEl, margin } = drag;
+      const { leftEl, rightEl, dividerEl, margin, leftId: dragLeftId, rightId: dragRightId } = drag;
       teardown();
       stopSettle();
       // 回退：先 DOM 回起始，再写 store（store 会驱动 React 与 DOM 对齐）
-      applyRatioToDom(leftEl, rightEl, startRatio, margin, dividerEl);
+      applyRatioToDom(leftEl, rightEl, startRatio, margin, dividerEl, dragLeftId, dragRightId);
       writeRatio(drag.key, startRatio);
     };
 
@@ -449,8 +541,8 @@ export function useTilingDivider(
       }
 
       lastClickRef.current = null;
-      // 松手：DOM settle 软区 → 硬约束，末帧才写 store
-      settleTo(softForCommit, clampTilingRatio(rawForSettle), pair);
+      // 松手：DOM settle 软区 → 硬约束（含双侧 minSize 可行边界），末帧才写 store
+      settleTo(softForCommit, clampForPair(rawForSettle, pair), pair);
     };
 
     const onCancel = (e: PointerEvent) => {
@@ -522,11 +614,10 @@ export function useTilingDivider(
       e.preventDefault();
       e.stopPropagation();
       stopSettle(true);
-      const cur = clampTilingRatio(
-        useWindowStore.getState().tilingRatios[keyRef.current] ?? 0.5,
-      );
+      const pair = currentPair();
+      const cur = clampForPair(readRatio(pair.key), pair);
       const delta = e.key === 'ArrowLeft' ? -KEYBOARD_RATIO_STEP : KEYBOARD_RATIO_STEP;
-      writeRatio(keyRef.current, clampTilingRatio(cur + delta));
+      writeRatio(pair.key, clampForPair(cur + delta, pair));
     };
 
     const rebindPair = () => {
@@ -535,7 +626,15 @@ export function useTilingDivider(
       lastClickRef.current = null;
 
       const pair = currentPair();
-      applyRatioToDom(pair.leftEl, pair.rightEl, readRatio(pair.key), pair.margin, pair.dividerEl);
+      applyRatioToDom(
+        pair.leftEl,
+        pair.rightEl,
+        readRatio(pair.key),
+        pair.margin,
+        pair.dividerEl,
+        pair.leftId,
+        pair.rightId,
+      );
     };
 
     return {

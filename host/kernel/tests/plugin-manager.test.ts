@@ -1012,3 +1012,53 @@ describe('consent is given once per approved content (id + version + permissions
     } finally { await h.runtime.dispose(); }
   });
 });
+
+describe('rapid builtin toggle serialization and metadata preservation', () => {
+  it('serializes plugin:manager|list behind in-flight set-enabled and preserves builtin lane/category when unloaded', async () => {
+    const h = await harness();
+    try {
+      await h.runtime.install({
+        name: 'dstu.plain',
+        meta: {
+          id: 'dstu.plain',
+          version: '1.0.0',
+          lane: 'L24-chatanki',
+          displayName: '对话制卡助手',
+        },
+        apply() {},
+      });
+
+      const initial = await ok<PluginManagerInventory>(h, PLUGIN_MANAGER_LIST_COMMAND);
+      const beforeEntry = initial.plugins.find((entry) => entry.id === 'dstu.plain');
+      expect(beforeEntry?.category).toBe('L24-chatanki');
+
+      // Fire set-enabled(false) and a concurrent list() at the same tick (simulating UI_MANIFEST_V2_EVENT mid-unload).
+      const disablePromise = ok<{ revision: string }>(h, PLUGIN_MANAGER_SET_ENABLED_COMMAND, {
+        id: 'dstu.plain',
+        enabled: false,
+        revision: initial.revision,
+      });
+      const concurrentListPromise = ok<PluginManagerInventory>(h, PLUGIN_MANAGER_LIST_COMMAND);
+
+      const [disabledResult, listedAfter] = await Promise.all([disablePromise, concurrentListPromise]);
+      expect(listedAfter.revision).toBe(disabledResult.revision);
+
+      const stoppedEntry = listedAfter.plugins.find((entry) => entry.id === 'dstu.plain');
+      expect(stoppedEntry).toMatchObject({
+        id: 'dstu.plain',
+        enabled: false,
+        state: 'disabled',
+        category: 'L24-chatanki',
+        displayName: '对话制卡助手',
+      });
+
+      // Immediately toggling back ON with the revision from concurrent list() must succeed without PROFILE_CONFLICT.
+      const reenabled = await ok<{ revision: string }>(h, PLUGIN_MANAGER_SET_ENABLED_COMMAND, {
+        id: 'dstu.plain',
+        enabled: true,
+        revision: listedAfter.revision,
+      });
+      expect(reenabled.revision).not.toBe(listedAfter.revision);
+    } finally { await h.runtime.dispose(); }
+  });
+});

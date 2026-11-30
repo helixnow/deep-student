@@ -4,6 +4,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { v4 as uuidv4 } from 'uuid';
+import { createPerRequestAbortFetch, formatMcpConnectionError } from './mcpConnectionUtils';
 
 type FrontendTestResult = { success: boolean; tools_count?: number; tools?: Array<{ name: string; description?: string }>; error?: string; trace_id?: string };
 
@@ -28,11 +29,11 @@ async function getTauriFetch(): Promise<typeof fetch | undefined> {
   _tauriFetchPromise = (async () => {
     try {
       const mod = await import('@tauri-apps/plugin-http');
-      const tauriFetch = (mod as any).fetch as typeof fetch;
+      const scopedTauriFetch = createPerRequestAbortFetch((mod as any).fetch as typeof fetch);
       const fallbackFetch = fetch;
       return (async (input: RequestInfo | URL, init?: RequestInit) => {
         try {
-          return await tauriFetch(input, init);
+          return await scopedTauriFetch(input, init);
         } catch (error: unknown) {
           if (isStreamChannelCompatError(error)) {
             return await fallbackFetch(input, init);
@@ -118,7 +119,7 @@ async function runClient(transport: any): Promise<FrontendTestResult> {
     return { success: true, tools_count: tools.length, tools, trace_id };
   } catch (e: any) {
     try { await client.close(); } catch { /* noop */ }
-    return { success: false, error: e?.message || String(e), trace_id };
+    return { success: false, error: formatMcpConnectionError(e), trace_id };
   }
 }
 

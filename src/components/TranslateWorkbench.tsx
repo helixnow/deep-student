@@ -1086,7 +1086,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       customPrompt: isPromptCustomized ? customPrompt : undefined,
       domain: domainRef.current,
       glossary,
-      quality: translationQuality ?? undefined,
+      quality: latestSourceText || latestTranslatedText ? (translationQuality ?? undefined) : undefined,
       lastTranslatedMeta: lastTranslatedMetaRef.current ?? undefined,
       createdAt: initialSession?.createdAt || now,
       updatedAt: now,
@@ -1094,15 +1094,22 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     currentSessionIdRef.current = sessionToSave.id;
     await dstuMode.onSessionSave(sessionToSave);
     markTranslationPersisted(sessionToSave);
-    persistLocalDraft({
-      srcLang: latestSrcLang,
-      tgtLang: latestTgtLang,
-      formality: latestFormality,
-      domain: domainRef.current,
-      sourceText: latestSourceText,
-      translatedText: latestTranslatedText,
-      lastTranslatedMeta: lastTranslatedMetaRef.current,
-    });
+    if (!latestSourceText.trim() && !latestTranslatedText.trim()) {
+      clearTranslationDraftSnapshot(draftResourceKey);
+      if (sessionToSave.id !== draftResourceKey) {
+        clearTranslationDraftSnapshot(sessionToSave.id);
+      }
+    } else {
+      persistLocalDraft({
+        srcLang: latestSrcLang,
+        tgtLang: latestTgtLang,
+        formality: latestFormality,
+        domain: domainRef.current,
+        sourceText: latestSourceText,
+        translatedText: latestTranslatedText,
+        lastTranslatedMeta: lastTranslatedMetaRef.current,
+      });
+    }
   };
 
   useEffect(() => {
@@ -2512,6 +2519,10 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   // 清空逻辑：内联确认由 SourcePanel 承载（单次确认），此处执行真正的清空
   // 清空同时重置错误/编辑/评分/自动翻译签名，避免「清空后粘贴相同文本不再自动翻译」
   const doClear = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
     const keysToClear = getVersionStorageKeys();
     latestStateForPersistRef.current.sourceText = '';
     latestTranslatedForPersistRef.current = '';
@@ -2520,6 +2531,15 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     undoBannerDismissedRef.current = false;
     lastTranslatedMetaRef.current = null;
     localLangOverrideRef.current = null;
+    currentDirtySnapshotRef.current = translationDirtySnapshot({
+      sourceText: '',
+      translatedText: '',
+      srcLang: latestStateForPersistRef.current.srcLang,
+      tgtLang: latestStateForPersistRef.current.tgtLang,
+      formality: latestStateForPersistRef.current.formality,
+      domain: domainRef.current,
+      glossary,
+    });
     setSourceText('');
     setTranslatedText('');
     setTranslationQuality(null);
@@ -2538,7 +2558,14 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     restoredSigPendingPromptRef.current = false;
     clearTranslationDraftSnapshot(draftResourceKey);
     clearPersistedWorkbenchState(keysToClear);
-  }, [setTranslatedText, draftResourceKey, getVersionStorageKeys]);
+    if (dstuMode.onSessionSave) {
+      void saveCurrentSessionRef.current().catch((err) => {
+        console.warn('[Translation] Failed to persist cleared session:', err);
+      });
+    } else {
+      persistedDirtySnapshotRef.current = currentDirtySnapshotRef.current;
+    }
+  }, [setTranslatedText, draftResourceKey, getVersionStorageKeys, glossary, dstuMode.onSessionSave]);
 
   // 取消残留的部分译文：清除文本（保留原文），或仅关闭提示
   const handleDiscardPartial = useCallback(() => {

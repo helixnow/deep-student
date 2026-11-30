@@ -67,7 +67,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   };
 
   componentDidCatch(error: any, info: any) {
-    console.error(`[ErrorBoundary:${this.props.name ?? 'unknown'}]`, error, info);
+    const summary =
+      error instanceof Error ? `${error.name}: ${error.message}` : getErrorMessage(error);
+    const stack = [
+      error instanceof Error ? error.stack : undefined,
+      typeof info?.componentStack === 'string' ? info.componentStack.trim() : undefined,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    console.error(`[ErrorBoundary:${this.props.name ?? 'unknown'}] ${summary}${stack ? `\n${stack}` : ''}`);
     try {
       this.setState({ componentStack: info?.componentStack ?? undefined });
     } catch (stateError) {

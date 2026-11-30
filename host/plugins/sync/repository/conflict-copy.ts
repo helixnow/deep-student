@@ -355,6 +355,7 @@ export function captureLocalNoteBodyBeforeOverwrite(
   localVirtualContentMd: string | null,
   localSnapshot: DbJson | null,
   cloudSnapshot: DbJson | null,
+  preferLiveResourceRow = false,
 ): { body: string | null; isRawResourceData: boolean } {
   if (tableName !== 'notes') return { body: null, isRawResourceData: false };
   if (localVirtualContentMd !== null) {
@@ -369,6 +370,15 @@ export function captureLocalNoteBodyBeforeOverwrite(
     : null;
   const currentNote = tx.get<{ resource_id: string | null }>('SELECT resource_id FROM notes WHERE id = ?1', [recordId]);
   const targetResId = typeof currentNote?.resource_id === 'string' ? currentNote.resource_id : null;
+  if (preferLiveResourceRow) {
+    const liveResId = targetResId ?? localResId;
+    if (liveResId) {
+      const resRow = tx.get<{ data: unknown }>('SELECT data FROM resources WHERE id = ?1', [liveResId]);
+      if (typeof resRow?.data === 'string') {
+        return { body: resRow.data, isRawResourceData: true };
+      }
+    }
+  }
   const candidates = [...new Set([localResId, targetResId, cloudResId].filter((id): id is string => Boolean(id)))];
   for (const candidateId of candidates) {
     const rawRes = latestConflictSideData(tx, 'resources', candidateId, 'local');

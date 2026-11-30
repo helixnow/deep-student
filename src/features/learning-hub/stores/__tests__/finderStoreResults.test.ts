@@ -120,4 +120,45 @@ describe('finderStore result handling', () => {
       isLoading: false,
     });
   });
+
+  it('filters out internal __*__ memory system nodes in Finder folders, search, and Trash while keeping legitimate user files', async () => {
+    const { trashApi } = await import('@/dstu');
+    const mixedNodes: DstuNode[] = [
+      node('normal-note', 100),
+      { ...node('py-init', 40), name: '__init__.py', path: '/代码/__init__.py' },
+      { ...node('sys-rules', 50), name: '__memory_hard_rules__', path: '/记忆/__memory_hard_rules__' },
+      { ...node('sys-profile', 60), name: '__learner_profile__.md', path: '/记忆/__learner_profile__.md' },
+      { ...node('sys-user', 60), name: '# __user_profile__', path: '/记忆/__user_profile__' },
+      { ...node('sys-folder', 0), name: '__system__', path: '/记忆/__system__', type: 'folder' },
+      { ...node('sys-cat', 30), name: '__cat_path:math__', path: '/记忆/__cat_path:math__' },
+      { ...node('nested-sys', 30), name: 'snapshot', path: '/记忆/__system__/snapshot' },
+    ];
+
+    apiMocks.list.mockResolvedValueOnce({ ok: true, value: mixedNodes });
+    await useFinderStore.getState().loadItems();
+    expect(useFinderStore.getState().items.map((item) => item.id).sort()).toEqual([
+      'normal-note',
+      'py-init',
+    ]);
+
+    apiMocks.search.mockResolvedValueOnce({ ok: true, value: mixedNodes });
+    useFinderStore.setState({ searchQuery: 'profile', isSearching: true });
+    await useFinderStore.getState().executeSearch();
+    expect(useFinderStore.getState().items.map((item) => item.id).sort()).toEqual([
+      'normal-note',
+      'py-init',
+    ]);
+
+    vi.mocked(trashApi.listTrash).mockResolvedValueOnce({ ok: true, value: mixedNodes });
+    useFinderStore.setState({
+      searchQuery: '',
+      isSearching: false,
+      currentPath: { folderId: null, folderName: 'Trash', folderPath: '/trash', viewKind: 'trash' },
+    });
+    await useFinderStore.getState().loadItems();
+    expect(useFinderStore.getState().items.map((item) => item.id).sort()).toEqual([
+      'normal-note',
+      'py-init',
+    ]);
+  });
 });

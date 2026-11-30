@@ -498,7 +498,14 @@
     "touchActions": "画布快捷操作",
     "wheelModeZoom": "滚轮缩放（默认）：滚轮/双指滑动直接缩放；点击切换为双指平移",
     "wheelModePan": "双指平移（已开启）：滚轮/双指滑动平移，捏合或 Cmd/Ctrl+滚轮缩放；点击切换为滚轮缩放",
-    "wheelZoom": "滚轮缩放"
+    "wheelZoom": "滚轮缩放",
+    "controlsAriaLabel": "画布控制",
+    "zoomInAriaLabel": "放大",
+    "zoomOutAriaLabel": "缩小",
+    "fitViewAriaLabel": "适应画布",
+    "toggleInteractivityAriaLabel": "切换交互锁定",
+    "minimapAriaLabel": "缩略导航图",
+    "handleAriaLabel": "连接锚点"
   },
   "canvasV2": {
     "zoomResetTooltip": "当前缩放；点击恢复 100%",

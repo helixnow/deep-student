@@ -510,13 +510,17 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
           </div>
 
           {currentTaskTitle && mode !== 'idle' && !(pendingTodos.length > 0 || Boolean(currentTaskId)) && (
-            <span className="wb-sys-pomo-task" title={currentTaskTitle}>
+            <span
+              data-testid="wb-pomo-active-task-badge"
+              className="wb-sys-pomo-task min-w-0 max-w-full truncate"
+              title={currentTaskTitle}
+            >
               {currentTaskTitle}
             </span>
           )}
 
           {(pendingTodos.length > 0 || Boolean(currentTaskId)) && (
-            <div className="mt-1 flex items-center justify-center">
+            <div className="mt-1 flex w-full min-w-0 max-w-full items-center justify-center px-2">
               <select
                 aria-label={t('pomodoro.controls.bindTodo', {
                   ns: 'todo',
@@ -536,7 +540,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                     bindTask(id, currentTaskTitle ?? id);
                   }
                 }}
-                className="h-7 max-w-[240px] rounded-md border border-border/55 bg-background/70 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                className="h-7 min-w-0 max-w-full truncate sm:max-w-[240px] rounded-md border border-border/55 bg-background/70 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
               >
                 <option value="">
                   {t('pomodoro.controls.bindTodoNone', {
@@ -666,7 +670,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
           </div>
 
           {/* 传输控制行 */}
-          <div className="wb-sys-pomo-controls">
+          <div className="wb-sys-pomo-controls flex-wrap gap-1.5 min-w-0">
             <div className="wb-sys-pomo-controls-side">
               <DsButton
                 ref={settingsBtnRef}
@@ -682,7 +686,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               </DsButton>
             </div>
 
-            <div className="wb-sys-pomo-controls-main">
+            <div className="wb-sys-pomo-controls-main flex-wrap gap-1.5 min-w-0">
               {mode !== 'idle' &&
                 (confirmingStop ? (
                   <span
@@ -813,10 +817,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                             defaultValue: '提前完成并记录',
                           })
                     }
-                    className="h-8 gap-1.5 !px-2.5 text-xs transition-colors duration-150 ease-standard"
+                    className="h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !px-2.5 text-xs transition-colors duration-150 ease-standard"
                   >
-                    <CheckCircle size={14} />
-                    <span>
+                    <CheckCircle size={14} className="shrink-0" />
+                    <span className="min-w-0 truncate">
                       {isShortFocusPreview
                         ? t('pomodoro.controls.finishEarlyShort', {
                             ns: 'todo',
@@ -840,10 +844,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                       ns: 'todo',
                       defaultValue: '跳过到休息',
                     })}
-                    className="h-8 gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
+                    className="h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
-                    <SkipForward size={14} />
-                    <span>
+                    <SkipForward size={14} className="shrink-0" />
+                    <span className="min-w-0 truncate">
                       {t('pomodoro.controls.skipPhase', {
                         ns: 'todo',
                         defaultValue: '跳过到休息',

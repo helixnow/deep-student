@@ -310,8 +310,10 @@
       "formatDesc": {
         "json": "Structured data, ideal for programmatic use and re-import",
         "txt": "Plain text format, suitable for reading and printing",
-        "csv": "Tabular format, suitable for Excel"
+        "csv": "Tabular format, suitable for Excel",
+        "zip": "Portable archive bundling questions, shared materials, and images into a ZIP for cross-device import"
       },
+      "zipOptionsHint": "The portable ZIP archive bundles question content, answers, explanations, shared materials, images, and progress automatically.",
       "defaultName": "Question Bank",
       "exportTime": "Export Time",
       "questionCount": "Question Count",

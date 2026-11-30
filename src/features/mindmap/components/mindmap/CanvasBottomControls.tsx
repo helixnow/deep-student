@@ -936,6 +936,7 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
       <Controls
         showInteractive={false}
         showFitView={false}
+        aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
         className="mm-canvas-controls"
       />
       {!presentationMode && isCoarsePointer && !reciteMode && !showMobileToolbar && (
@@ -979,6 +980,7 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
                 size="sm"
                 className={cn('mm-canvas-mode-button', dragMode === 'select' && 'is-active')}
                 onClick={() => setDragMode('select')}
+                aria-label={t('canvas.selectMode', { defaultValue: '框选' })}
                 aria-pressed={dragMode === 'select'}
               >
                 <Selection size={15} weight={dragMode === 'select' ? 'bold' : 'regular'} />
@@ -998,6 +1000,7 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
                 size="sm"
                 className={cn('mm-canvas-mode-button', dragMode === 'pan' && 'is-active')}
                 onClick={() => setDragMode('pan')}
+                aria-label={t('canvas.panMode', { defaultValue: '拖动画布' })}
                 aria-pressed={dragMode === 'pan'}
               >
                 <Hand size={15} weight={dragMode === 'pan' ? 'fill' : 'regular'} />
@@ -1021,6 +1024,7 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
                   wheelMode === 'zoom' && 'is-active',
                 )}
                 onClick={() => setWheelMode(wheelMode === 'zoom' ? 'pan' : 'zoom')}
+                aria-label={t('canvas.wheelZoom', { defaultValue: '滚轮缩放' })}
                 aria-pressed={wheelMode === 'zoom'}
               >
                 <MouseScroll size={15} weight={wheelMode === 'zoom' ? 'fill' : 'regular'} />

@@ -36,6 +36,7 @@ import {
   type MemoryHardRuleOrigin,
   type MemoryInspectionView,
 } from '@/api/memoryApi';
+import { localizeMemorySubjectLabel } from '../memoryFolderLabels';
 
 interface MemoryKernelPanelProps {
   /** External refresh counter bumped when `memory://changed` arrives. */
@@ -57,7 +58,7 @@ function formatKernelDisplayTitle(rawTitle: string | null | undefined, language?
   const trimmed = (rawTitle ?? '').trim();
   if (!trimmed) return '';
   const stripped = trimmed.replace(/^#{1,6}\s+/, '').trim();
-  return sanitizeKernelPreviewText(stripped, language).trim();
+  return sanitizeKernelDisplayCopy(stripped, language).trim();
 }
 
 function sanitizeKernelPreviewText(text: string | null | undefined, language?: string): string {
@@ -67,6 +68,14 @@ function sanitizeKernelPreviewText(text: string | null | undefined, language?: s
     .replace(/__learner_profile__/g, isEn ? 'Learner Profile' : '学习者画像')
     .replace(/__memory_hard_rules__/g, isEn ? 'Explicit Learning Rules' : '显式学习规则')
     .replace(/^(?:#{1,6}\s+)/gm, '');
+}
+
+function sanitizeKernelDisplayCopy(text: string | null | undefined, language?: string): string {
+  const base = sanitizeKernelPreviewText(text, language);
+  if (!base) return '';
+  return base.replace(/\b(?:subject|mode):([a-zA-Z0-9_-]+)\b/gi, (match) =>
+    localizeMemorySubjectLabel(match, language),
+  );
 }
 
 const SCOPE_OPTIONS = [
@@ -478,7 +487,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-foreground">
-                  {sanitizeKernelPreviewText(reflectionReport.summary, i18n.language)}
+                  {sanitizeKernelDisplayCopy(reflectionReport.summary, i18n.language)}
                 </span>
               </div>
               {reflectionReport.proposals.length > 0 && (
@@ -490,10 +499,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="font-medium text-foreground/90">
-                          {sanitizeKernelPreviewText(p.title, i18n.language)}
+                          {sanitizeKernelDisplayCopy(p.title, i18n.language)}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {sanitizeKernelPreviewText(p.rationale, i18n.language)}
+                          {sanitizeKernelDisplayCopy(p.rationale, i18n.language)}
                         </div>
                       </div>
                       {p.kind === 'promote_preference_to_rule' && typeof p.suggestedPayload?.instruction === 'string' && (
@@ -593,7 +602,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       )}
                       {rule.scope !== 'global' && (
                         <span className="mr-1.5 rounded bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
-                          {rule.scope}
+                          {localizeMemorySubjectLabel(rule.scope, i18n.language)}
                         </span>
                       )}
                       <span className="text-foreground">{rule.instruction}</span>
@@ -706,7 +715,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                     >
                       <div className="flex-1 min-w-0">
                         <span className="mr-1 rounded bg-warning/15 px-1 py-0.5 text-2xs font-medium text-warning">
-                          {wp.subject}
+                          {localizeMemorySubjectLabel(wp.subject, i18n.language)}
                         </span>
                         <span className="font-medium text-foreground">{wp.knowledge_point}</span>
                         <span className="ml-1 text-muted-foreground">×{wp.evidence_count}</span>
@@ -822,12 +831,12 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                               </span>
                               <span className="font-medium text-foreground truncate">
                                 {formatKernelDisplayTitle(entry.title, i18n.language)
-                                  || sanitizeKernelPreviewText(entry.operation, i18n.language)}
+                                  || sanitizeKernelDisplayCopy(entry.operation, i18n.language)}
                               </span>
                             </div>
                             {(entry.contentPreview || entry.reason) && (
                               <div className="text-2xs text-muted-foreground truncate">
-                                {sanitizeKernelPreviewText(entry.contentPreview || entry.reason, i18n.language)}
+                                {sanitizeKernelDisplayCopy(entry.contentPreview || entry.reason, i18n.language)}
                               </div>
                             )}
                           </div>

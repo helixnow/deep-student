@@ -66,8 +66,8 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
         <p className="font-mono text-xs tabular-nums text-muted-foreground">
           {new Date(record.updated_at).toLocaleString()} ·{' '}
           {t('batch.progress', { answered: record.answered_count, total: record.question_count })}
-          {submitted &&
-            ` · ${t('batch.correctCount', { count: record.correct_count })} · ${t('batch.pendingCount', { count: record.pending_count })}`}
+          {submitted && ` · ${t('batch.correctCount', { count: record.correct_count })}`}
+          {submitted && record.pending_count === 0 && ` · ${t('batch.pendingCount', { count: 0 })}`}
         </p>
         {submitted && record.pending_count > 0 && (
           <span

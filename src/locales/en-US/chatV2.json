@@ -1327,14 +1327,14 @@
     "groupColor": "Group color",
     "groupDescription": "Description",
     "groupDescriptionPlaceholder": "Optional, describe this group",
-    "groupSystemPrompt": "Group system prompt",
-    "groupSystemPromptPlaceholder": "Optional, default system prompt for this group",
-    "groupDefaultRuntimeRoot": "Default project folder",
-    "groupDefaultRuntimeRootHint": "Select or create a folder and bind it as this task's read-write workspace. File operations remain root-bounded and approval-controlled.",
+    "groupSystemPrompt": "Tutor instructions",
+    "groupSystemPromptPlaceholder": "Optional, set tutoring style, answer expectations, or study focus for this space",
+    "groupDefaultRuntimeRoot": "Linked study folder",
+    "groupDefaultRuntimeRootHint": "Choose or create a local folder for reading and saving study materials in this space. File operations remain bounded to this folder and require approval.",
     "groupDefaultRuntimeRootNone": "Not bound",
     "groupDefaultRuntimeRootBrowse": "Choose / create…",
-    "groupDefaultRuntimeRootBrowseTitle": "Select or create a task workspace",
-    "groupDefaultRuntimeRootAuthorizeFailed": "Failed to bind task workspace",
+    "groupDefaultRuntimeRootBrowseTitle": "Select or create a linked study folder",
+    "groupDefaultRuntimeRootAuthorizeFailed": "Failed to link study folder",
     "groupDefaultRuntimeRootLoadFailed": "Failed to load bindable folders",
     "groupDefaultSkills": "Default skills",
     "groupPinnedResources": "Pinned Resources",
@@ -2893,7 +2893,10 @@
       "defaultDeckGlobal": "Global Due Queue (All Decks)",
       "memoryScope": "Memory Scope",
       "workbenchPreset": "Workbench Layout Preset",
-      "nameRequired": "Enter a space name"
+      "nameRequired": "Enter a space name",
+      "runtimeRootWorkspaceLabel": "Default study folder",
+      "runtimeRootHostLabel": "Current working folder",
+      "runtimeRootReadOnlySuffix": " (read-only)"
     },
     "memoryScopes": {
       "space_and_global": "Space Priority + Global",
@@ -3184,14 +3187,14 @@
     },
     "remember": {
       "label": "Save Hard Rule",
-      "description": "Save an L1 interaction hard rule into Memory v2 (supports [math]/[english]/[essay] prefix)",
+      "description": "Save a persistent interaction rule into AI memory (supports [math]/[english]/[essay] prefix)",
       "argHint": "[scope:] <rule>",
       "emptyHint": "Enter a rule to remember, e.g. /remember math: give intuition before formal proof",
-      "savedToast": "Saved to Memory v2 hard rules (applies starting next turn)"
+      "savedToast": "Saved to persistent memory rules (applies starting next turn)"
     },
     "learn": {
       "label": "Distill Rule",
-      "description": "Distill a reusable L1 hard rule from your recent correction and save to Memory v2",
+      "description": "Distill a reusable persistent rule from your recent correction and save to AI memory",
       "argHint": "[optional hint]",
       "emptySession": "No recent conversation to distill from yet; try /remember <rule>",
       "cardTitle": "Distill Hard Rule from Recent Turn",

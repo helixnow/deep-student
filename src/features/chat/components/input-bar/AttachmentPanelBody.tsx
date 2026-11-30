@@ -174,37 +174,37 @@ export const AttachmentPanelBody: React.FC<AttachmentPanelBodyProps> = ({
           </div>
         </div>
       ) : (
-        <div className="mb-2 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm text-foreground">
-            <Paperclip size={16} weight="bold" />
-            <span>{t('chatV2:inputBar.plusMenu.attachmentsCount', { count: attachments.length })}</span>
+        <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-2 text-sm text-foreground">
+            <Paperclip size={16} weight="bold" className="shrink-0" />
+            <span className="truncate">{t('chatV2:inputBar.plusMenu.attachmentsCount', { count: attachments.length })}</span>
           </div>
-          <div className="flex items-center gap-2">
-            <DsButton variant="outline" size="sm" className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onPickFiles}>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <DsButton variant="outline" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onPickFiles}>
               + {t('analysis:input_bar.attachments.add')}
             </DsButton>
             {/* 资源库按钮 - 桌面端在右侧打开 Learning Hub 面板，移动端打开右侧滑屏 */}
             <DsButton
               variant="outline"
               size="sm"
-              className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+              className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
               onClick={onOpenResourceLibrary}
             >
               <FolderOpen size={12} weight="bold" />
               {t('chatV2:inputBar.resourceLibrary')}
             </DsButton>
             {isMobileEnv && (
-              <DsButton variant="outline" size="sm" className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onOpenCamera}>
+              <DsButton variant="outline" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onOpenCamera}>
                 <Camera size={12} weight="bold" />
                 {t('chatV2:inputBar.camera')}
               </DsButton>
             )}
             {attachments.length > 0 && (
-              <DsButton variant="danger" size="sm" className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onClearAttachments}>
+              <DsButton variant="danger" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onClearAttachments}>
                 {t('analysis:input_bar.attachments.clear_all')}
               </DsButton>
             )}
-            <DsButton variant="ghost" size="sm" className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onClose}>
+            <DsButton variant="ghost" size="sm" className="shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]" onClick={onClose}>
               {t('common:actions.close')}
             </DsButton>
           </div>

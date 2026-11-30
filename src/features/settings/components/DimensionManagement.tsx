@@ -356,7 +356,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
   };
 
   return (
-    <section className="min-w-0">
+    <section className="@container/dims min-w-0">
       <GroupTitle
         title={t('settings:dimension_management.title')}
         description={t('settings:dimension_management.description')}
@@ -385,7 +385,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
             </h4>
           </div>
           
-          <div className="space-y-2 md:space-y-0 md:grid md:grid-cols-3 md:gap-x-4 mb-3">
+          <div className="space-y-2 @[620px]/dims:space-y-0 @[620px]/dims:grid @[620px]/dims:grid-cols-3 @[620px]/dims:gap-x-4 mb-3">
             <div className="space-y-1.5">
               <Label className="text-2xs uppercase text-muted-foreground font-semibold">{t('settings:dimension_management.dimension_value')}</Label>
               <Input
@@ -398,7 +398,7 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
               />
             </div>
             
-            <div className="grid grid-cols-2 gap-2 md:contents">
+            <div className="grid grid-cols-2 gap-2 @[620px]/dims:contents">
               <div className="space-y-1.5">
                 <Label className="text-2xs uppercase text-muted-foreground font-semibold">{t('settings:dimension_management.modality')}</Label>
                 <AppSelect value={newModality} onValueChange={setNewModality}
@@ -519,27 +519,27 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
         ) : (
           <>
             {/* 桌面端表格 */}
-            <div className="hidden md:block border rounded-md overflow-hidden bg-background/50">
+            <div className="hidden @[620px]/dims:block border rounded-md overflow-hidden bg-background/50">
               <CustomScrollArea className="h-[min(400px,50dvh)]">
                 <Table>
                   <TableHeader className="bg-muted/30 sticky top-0 z-10">
                     <TableRow className="hover:bg-transparent border-b">
-                      <TableHead className="w-[80px] text-xs font-semibold uppercase tracking-wider py-2 h-9">
+                      <TableHead className="w-[80px] whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9">
                         {t('settings:dimension_management.column_dimension')}
                       </TableHead>
-                      <TableHead className="text-xs font-semibold uppercase tracking-wider py-2 h-9">
+                      <TableHead className="whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9">
                         {t('settings:dimension_management.column_model')}
                       </TableHead>
-                      <TableHead className="w-[90px] text-xs font-semibold uppercase tracking-wider py-2 h-9 text-right">
+                      <TableHead className="w-[90px] whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9 text-right">
                         {t('settings:dimension_management.column_count')}
                       </TableHead>
-                      <TableHead className="w-[80px] text-xs font-semibold uppercase tracking-wider py-2 h-9">
+                      <TableHead className="w-[80px] whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9">
                         {t('settings:dimension_management.column_type')}
                       </TableHead>
-                      <TableHead className="w-[100px] text-xs font-semibold uppercase tracking-wider py-2 h-9">
+                      <TableHead className="w-[100px] whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9">
                         {t('settings:dimension_management.column_status')}
                       </TableHead>
-                      <TableHead className="w-[120px] text-xs font-semibold uppercase tracking-wider py-2 h-9 text-right pr-4">
+                      <TableHead className="w-[120px] whitespace-nowrap text-xs font-semibold uppercase tracking-wider py-2 h-9 text-right pr-4">
                         {t('settings:dimension_management.column_actions')}
                       </TableHead>
                     </TableRow>
@@ -582,14 +582,14 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                             <TableCell className="text-right font-mono text-xs py-1">
                               {dim.recordCount.toLocaleString()}
                             </TableCell>
-                            <TableCell className="py-1">
+                            <TableCell className="py-1 whitespace-nowrap">
                               <span className="text-xs">
                                 {dim.isMultimodal
                                   ? <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">{t('settings:dimension_management.type_multimodal')}</span>
                                   : <span className="px-1.5 py-0.5 rounded bg-info/10 text-info border border-info/20">{t('settings:dimension_management.type_text')}</span>}
                               </span>
                             </TableCell>
-                            <TableCell className="py-1">
+                            <TableCell className="py-1 whitespace-nowrap">
                               <span className={cn("text-xs", dim.status === 'active' ? 'text-success' : 'text-muted-foreground')}>
                                 {getStatusText(dim.status)}
                               </span>
@@ -784,8 +784,8 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                 </Table>
               </CustomScrollArea>
             </div>
-            {/* 移动端卡片 */}
-            <div className="md:hidden space-y-2">
+            {/* 窄容器 / 移动端卡片 */}
+            <div className="@[620px]/dims:hidden space-y-2">
               {dimensions.map((dim) => {
                 const rowId = `${dim.dimension}-${dim.modality}`;
                 const isExpanded = expandedRow === rowId;

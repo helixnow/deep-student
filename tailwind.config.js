@@ -1,6 +1,105 @@
 // Tailwind CSS configuration
 // See https://tailwindcss.com/docs/configuration
 
+const plugin = require('tailwindcss/plugin');
+
+const DEFAULT_CONTAINER_SIZES = {
+	xs: '20rem',
+	sm: '24rem',
+	md: '28rem',
+	lg: '32rem',
+	xl: '36rem',
+	'2xl': '42rem',
+	'3xl': '48rem',
+	'4xl': '56rem',
+	'5xl': '64rem',
+	'6xl': '72rem',
+	'7xl': '80rem',
+};
+
+function parseContainerPixels(value = '') {
+	const match = String(value).trim().match(/^(\d+\.\d+|\d+|\.\d+)([a-z%]+)?$/i);
+	if (!match) return null;
+	const num = parseFloat(match[1]);
+	if (!Number.isFinite(num)) return null;
+	const unit = (match[2] || 'px').toLowerCase();
+	if (unit === 'rem' || unit === 'em') return num * 16;
+	return num;
+}
+
+const containerQueriesPlugin = plugin(
+	function ({ matchUtilities, matchVariant, theme }) {
+		const values = theme('containers') ?? DEFAULT_CONTAINER_SIZES;
+
+		matchUtilities(
+			{
+				'@container': (value, { modifier }) => ({
+					'container-type': value,
+					...(modifier ? { 'container-name': modifier } : {}),
+				}),
+			},
+			{
+				values: {
+					DEFAULT: 'inline-size',
+					normal: 'normal',
+				},
+				modifiers: 'any',
+			},
+		);
+
+		matchVariant(
+			'@',
+			(value = '', { modifier }) => {
+				const parsed = parseContainerPixels(value);
+				if (parsed === null) return [];
+				return `@container ${modifier ? `${modifier} ` : ''}(min-width: ${value})`;
+			},
+			{
+				values,
+				sort(aVariant, zVariant) {
+					const a = parseContainerPixels(aVariant.value);
+					const z = parseContainerPixels(zVariant.value);
+					if (a === null || z === null) return 0;
+					if (a - z !== 0) return a - z;
+					const aLabel = aVariant.modifier ?? '';
+					const zLabel = zVariant.modifier ?? '';
+					if (aLabel === '' && zLabel !== '') return 1;
+					if (aLabel !== '' && zLabel === '') return -1;
+					return aLabel.localeCompare(zLabel, 'en', { numeric: true });
+				},
+			},
+		);
+
+		matchVariant(
+			'@max',
+			(value = '', { modifier }) => {
+				const parsed = parseContainerPixels(value);
+				if (parsed === null) return [];
+				return `@container ${modifier ? `${modifier} ` : ''}(max-width: ${value})`;
+			},
+			{
+				values,
+				sort(aVariant, zVariant) {
+					const a = parseContainerPixels(aVariant.value);
+					const z = parseContainerPixels(zVariant.value);
+					if (a === null || z === null) return 0;
+					if (z - a !== 0) return z - a;
+					const aLabel = aVariant.modifier ?? '';
+					const zLabel = zVariant.modifier ?? '';
+					if (aLabel === '' && zLabel !== '') return 1;
+					if (aLabel !== '' && zLabel === '') return -1;
+					return aLabel.localeCompare(zLabel, 'en', { numeric: true });
+				},
+			},
+		);
+	},
+	{
+		theme: {
+			containers: DEFAULT_CONTAINER_SIZES,
+		},
+	},
+);
+
 /** @type {import('tailwindcss').Config} */
 module.exports = {
 	darkMode: 'class',
@@ -187,5 +286,5 @@ module.exports = {
 			},
 		},
 	},
-	plugins: [],
+	plugins: [containerQueriesPlugin],
 };

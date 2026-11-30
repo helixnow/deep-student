@@ -358,4 +358,60 @@ describe('TranslateWorkbench S3-11 fixes', () => {
       Object.defineProperty(URL, 'revokeObjectURL', { writable: true, value: originalRevokeObjectUrl });
     }
   });
+
+  it('persists cleared empty session on clear, clears local draft snapshot, and resets dirty checker to false', async () => {
+    mocks.registerContentDirtyChecker.mockClear();
+    const onSessionSave = vi.fn().mockResolvedValue(undefined);
+    saveTranslationDraftSnapshot({
+      id: 'tr-clear-1',
+      srcLang: 'en',
+      tgtLang: 'zh-CN',
+      sourceText: 'Eigenvalues reveal the principal directions.',
+      translatedText: '特征值揭示了主方向。',
+      updatedAt: Date.now(),
+    });
+
+    render(
+      <TranslateWorkbench
+        dstuMode={{
+          resourceId: 'tr-clear-1',
+          session: makeSession({
+            id: 'tr-clear-1',
+            srcLang: 'en',
+            tgtLang: 'zh-CN',
+            sourceText: 'Eigenvalues reveal the principal directions.',
+            translatedText: '特征值揭示了主方向。',
+          }),
+          onSessionSave,
+        }}
+      />,
+    );
+
+    const dirtyCheckerCall = mocks.registerContentDirtyChecker.mock.calls.find(
+      (call) => call[0] === 'translation' && call[1] === 'tr-clear-1',
+    );
+    expect(dirtyCheckerCall).toBeDefined();
+    const isDirty = dirtyCheckerCall![2] as () => boolean;
+    expect(isDirty()).toBe(false);
+
+    // Click Clear button (opens inline confirmation) then confirm Clear
+    const initialClearButtons = screen.getAllByRole('button', { name: 'translation:actions.clear' });
+    fireEvent.click(initialClearButtons[0]!);
+
+    await act(async () => {
+      const confirmButtons = screen.getAllByRole('button', { name: 'translation:actions.clear' });
+      fireEvent.click(confirmButtons[0]!);
+    });
+
+    expect(onSessionSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'tr-clear-1',
+        sourceText: '',
+        translatedText: '',
+      }),
+    );
+    expect(readTranslationDraftSnapshot('tr-clear-1')).toBeNull();
+    expect(isDirty()).toBe(false);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+  });
 });

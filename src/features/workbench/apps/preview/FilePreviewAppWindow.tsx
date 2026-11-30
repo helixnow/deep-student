@@ -18,7 +18,12 @@ import UnifiedAppPanel from '@/features/learning-hub/apps/UnifiedAppPanel';
 import { useReferenceToChat, type SourceType } from '@/features/learning-hub/useReferenceToChat';
 import type { DstuNode } from '@/dstu/types';
 import { DsButton } from '@/components/ui/DsButton';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import {
+  PreviewPortal,
+  PreviewToolbarSlotProvider,
+  usePreviewToolbarSlots,
+} from '@/components/shared/PreviewToolbarSlotContext';
 import {
   AppMenu,
   AppMenuContent,
@@ -270,38 +275,35 @@ const ToolbarAction: React.FC<ToolbarActionProps> = ({
   onClick,
   children,
 }) => (
-  <CommonTooltip
-    position="bottom"
-    content={
-      <>
-        {label}
-        {shortcut ? <span className="wb-file-preview-kbd">{shortcut}</span> : null}
-        {note ? <span className="wb-file-preview-tip-note">{note}</span> : null}
-      </>
-    }
-  >
-    <span className="wb-file-preview-tip-anchor">
-      <DsButton
-        variant="ghost"
-        size="icon"
-        iconOnly
-        onClick={onClick}
-        disabled={disabled}
-        aria-label={label}
-        aria-pressed={active}
-        className={active ? 'wb-file-preview-btn-active' : undefined}
-      >
-        {busy ? <span className="wb-file-preview-spinner" aria-hidden="true" /> : children}
-      </DsButton>
-    </span>
-  </CommonTooltip>
+  <Tooltip>
+    <TooltipTrigger asChild>
+      <span className="wb-file-preview-tip-anchor">
+        <DsButton
+          variant="ghost"
+          size="icon"
+          iconOnly
+          onClick={onClick}
+          disabled={disabled}
+          aria-label={label}
+          aria-pressed={active}
+          className={active ? 'wb-file-preview-btn-active' : undefined}
+        >
+          {busy ? <span className="wb-file-preview-spinner" aria-hidden="true" /> : children}
+        </DsButton>
+      </span>
+    </TooltipTrigger>
+    <TooltipContent side="bottom" shortcut={shortcut}>
+      <span>{label}</span>
+      {note ? <span className="wb-file-preview-tip-note">{note}</span> : null}
+    </TooltipContent>
+  </Tooltip>
 );
 
 const ToolbarSeparator: React.FC = () => (
   <span className="wb-file-preview-sep" role="separator" aria-orientation="vertical" />
 );
 
-const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
+const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   windowId,
   instanceKey,
   isActive,
@@ -333,6 +335,22 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const { referenceToChat, canReferenceToChat } = useReferenceToChat();
   const reducedMotion = useReducedMotion();
+  const toolbarSlots = usePreviewToolbarSlots();
+  const embeddedActionsHost = toolbarSlots?.embeddedActionsHost ?? null;
+  const shellTrailingHost = toolbarSlots?.shellTrailingHost ?? null;
+  const [hasTrailingSlot, setHasTrailingSlot] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!shellTrailingHost) {
+      setHasTrailingSlot(false);
+      return;
+    }
+    const syncTrailing = () => setHasTrailingSlot(shellTrailingHost.childNodes.length > 0);
+    syncTrailing();
+    const observer = new MutationObserver(syncTrailing);
+    observer.observe(shellTrailingHost, { childList: true });
+    return () => observer.disconnect();
+  }, [shellTrailingHost]);
 
   const previewMode = useMemo(() => resolvePreviewShellMode(node), [node]);
   // 节点未加载完成前先按可用处理，加载后再按类型收紧
@@ -409,7 +427,7 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
   }, [node]);
 
   useLayoutEffect(() => {
-    const element = toolbarRef.current;
+    const element = previewRootRef.current ?? toolbarRef.current;
     if (!element) return;
     setToolbarWidth(element.getBoundingClientRect().width);
     const observer = new ResizeObserver((entries) => {
@@ -547,6 +565,19 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
     if (!sourcePath) throw new Error(t('filePreview.downloadUnavailable'));
     await revealFileOrOpen(sourcePath);
   }), [runAction, sourcePath, t]);
+
+  useEffect(() => {
+    const root = previewRootRef.current;
+    if (!root) return;
+    const handleShellAction = (event: Event) => {
+      const action = (event as CustomEvent<{ action?: 'save' | 'open' | 'reveal' }>).detail?.action;
+      if (action === 'save') void handleSave();
+      else if (action === 'open') void handleOpen();
+      else if (action === 'reveal') void handleReveal();
+    };
+    root.addEventListener('file-preview-shell-action', handleShellAction);
+    return () => root.removeEventListener('file-preview-shell-action', handleShellAction);
+  }, [handleOpen, handleReveal, handleSave, resourceId]);
 
   const handlePrint = useCallback(() => {
     if (!canPrint) {
@@ -690,7 +721,22 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
   const allowRevealInFolder = canRevealInFolder();
   // 保存有 base64 回退通道，不依赖 blob 路径；打开/定位必须有真实文件路径
   const saveDisabled = !node || busyAction !== null;
-  const collapseActions = toolbarWidth < (searchOpen ? 560 : 300);
+  const collapseActions =
+    toolbarWidth > 0
+    && (toolbarWidth < 580 || ((searchOpen || hasTrailingSlot) && toolbarWidth < 680));
+  const useEmbeddedToolbar = Boolean(embeddedActionsHost) && !searchOpen;
+  const hasSystemFileMenu = allowOpenExternal || allowRevealInFolder;
+  // PDF 与音视频阅读器自带「更多」菜单：壳层不重复渲染第二个相邻 DotsThree，
+  // 窄分屏折叠的「另存为」及系统打开/定位入口合并进子阅读器的单一「更多」菜单。
+  const childOwnsOverflowMenu =
+    previewMode === 'pdf' || previewMode === 'audio' || previewMode === 'video';
+  const narrowEmbeddedToolbar = toolbarWidth > 0 && toolbarWidth < 580;
+  // 仅当折叠后能减少按钮数量（有打印或有系统菜单，或合并进子阅读器既有菜单）时才收起 SaveAs；
+  // 否则把 1 个 SaveAs 图标钮换成 1 个 More 图标钮省不出任何宽度，反而多一层点击。
+  const collapseEmbeddedActions =
+    narrowEmbeddedToolbar && (childOwnsOverflowMenu || canPrint || hasSystemFileMenu);
+  const showEmbeddedOverflowMenu =
+    !childOwnsOverflowMenu && (collapseEmbeddedActions || hasSystemFileMenu);
   const truncated = searchState.ranges.length >= MAX_SEARCH_MATCHES;
   const hasQuery = Boolean(searchQuery.trim());
   const countLabel = !hasQuery
@@ -704,25 +750,143 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
       ? t('filePreview.highlightUnsupported')
       : undefined;
 
+  const embeddedShellActions = (
+    <>
+      <ToolbarSeparator />
+      {previewMode === 'epub' && (
+        <ToolbarAction
+          label={t('filePreview.search')}
+          shortcut={shortcutLabel('F')}
+          onClick={toggleSearchPanel}
+        >
+          <MagnifyingGlass size={16} />
+        </ToolbarAction>
+      )}
+      {!collapseEmbeddedActions && (
+        <>
+          <ToolbarAction
+            label={t('filePreview.saveAs')}
+            shortcut={shortcutLabel('S')}
+            disabled={saveDisabled}
+            busy={busyAction === 'save'}
+            onClick={() => { void handleSave(); }}
+          >
+            <FloppyDisk size={16} />
+          </ToolbarAction>
+          {canPrint && (
+            <ToolbarAction
+              label={t('filePreview.print')}
+              shortcut={shortcutLabel('P')}
+              disabled={busyAction !== null}
+              onClick={handlePrint}
+            >
+              <Printer size={16} />
+            </ToolbarAction>
+          )}
+        </>
+      )}
+      <ToolbarAction
+        label={t('filePreview.referenceToChat')}
+        disabled={!node || !canReferenceToChat() || busyAction !== null}
+        busy={busyAction === 'reference'}
+        onClick={() => { void handleReference(); }}
+      >
+        <ChatCircleDots size={16} />
+      </ToolbarAction>
+      {showEmbeddedOverflowMenu && (
+        <AppMenu>
+          <AppMenuTrigger asChild>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              aria-label={t('filePreview.moreActions')}
+            >
+              <DotsThree size={16} weight="bold" />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent align="end" width={240}>
+            {collapseEmbeddedActions && (
+              <AppMenuItem
+                icon={<FloppyDisk size={16} />}
+                shortcut={shortcutLabel('S')}
+                disabled={saveDisabled}
+                onClick={() => { void handleSave(); }}
+              >
+                {t('filePreview.saveAs')}
+              </AppMenuItem>
+            )}
+            {allowOpenExternal && (
+              <AppMenuItem
+                icon={<ArrowSquareOut size={16} />}
+                disabled={actionsDisabled}
+                onClick={() => { void handleOpen(); }}
+              >
+                {t('filePreview.openExternal')}
+              </AppMenuItem>
+            )}
+            {allowRevealInFolder && (
+              <AppMenuItem
+                icon={<FolderOpen size={16} />}
+                disabled={actionsDisabled}
+                onClick={() => { void handleReveal(); }}
+              >
+                {t('filePreview.showInFolder')}
+              </AppMenuItem>
+            )}
+            {collapseEmbeddedActions && canPrint && (
+              <>
+                <AppMenuSeparator />
+                <AppMenuItem
+                  icon={<Printer size={16} />}
+                  shortcut={shortcutLabel('P')}
+                  disabled={busyAction !== null}
+                  onClick={handlePrint}
+                >
+                  {t('filePreview.print')}
+                </AppMenuItem>
+              </>
+            )}
+          </AppMenuContent>
+        </AppMenu>
+      )}
+    </>
+  );
+
   return (
-    <div ref={previewRootRef} className="wb-file-preview" data-file-preview-root tabIndex={-1}>
+    <div
+      ref={previewRootRef}
+      className="wb-file-preview"
+      data-file-preview-root
+      data-shell-save-collapsed={collapseEmbeddedActions ? 'true' : 'false'}
+      data-shell-can-save={!saveDisabled ? 'true' : 'false'}
+      data-shell-has-open-external={allowOpenExternal ? 'true' : 'false'}
+      data-shell-can-open-external={allowOpenExternal && !actionsDisabled ? 'true' : 'false'}
+      data-shell-has-reveal={allowRevealInFolder ? 'true' : 'false'}
+      data-shell-can-reveal={allowRevealInFolder && !actionsDisabled ? 'true' : 'false'}
+      tabIndex={-1}
+    >
       <style>{`
         ::highlight(${highlightNames.all}) { background-color: hsl(var(--warning) / 28%); }
         ::highlight(${highlightNames.current}) { background-color: hsl(var(--warning) / 90%); color: hsl(var(--warning-foreground)); }
       `}</style>
+      {useEmbeddedToolbar && (
+        <PreviewPortal container={embeddedActionsHost}>
+          {embeddedShellActions}
+        </PreviewPortal>
+      )}
       <div
         ref={toolbarRef}
-        className="wb-file-preview-toolbar"
+        className="@container/preview-toolbar wb-file-preview-toolbar flex-nowrap scrollbar-none"
         data-file-preview-toolbar
+        hidden={useEmbeddedToolbar}
         role="toolbar"
         aria-label={t('workbench:apps.filePreview')}
       >
-        {previewMode !== 'pdf' && (
+        {canSearch && previewMode !== 'pdf' && (
           <ToolbarAction
             label={t('filePreview.search')}
             shortcut={shortcutLabel('F')}
-            note={canSearch ? undefined : t('filePreview.searchUnavailable')}
-            disabled={!canSearch}
             active={searchOpen}
             onClick={toggleSearchPanel}
           >
@@ -731,7 +895,7 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
         )}
         {!collapseActions && (
           <>
-            {previewMode !== 'pdf' && <ToolbarSeparator />}
+            {canSearch && previewMode !== 'pdf' && <ToolbarSeparator />}
             <ToolbarAction
               label={t('filePreview.saveAs')}
               shortcut={shortcutLabel('S')}
@@ -761,16 +925,19 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
                 <FolderOpen size={16} />
               </ToolbarAction>
             )}
-            <ToolbarSeparator />
-            <ToolbarAction
-              label={t('filePreview.print')}
-              shortcut={shortcutLabel('P')}
-              note={canPrint ? undefined : t('filePreview.printUnsupported')}
-              disabled={!canPrint || busyAction !== null}
-              onClick={handlePrint}
-            >
-              <Printer size={16} />
-            </ToolbarAction>
+            {canPrint && (
+              <>
+                <ToolbarSeparator />
+                <ToolbarAction
+                  label={t('filePreview.print')}
+                  shortcut={shortcutLabel('P')}
+                  disabled={busyAction !== null}
+                  onClick={handlePrint}
+                >
+                  <Printer size={16} />
+                </ToolbarAction>
+              </>
+            )}
             <ToolbarSeparator />
           </>
         )}
@@ -782,6 +949,13 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
         >
           <ChatCircleDots size={16} />
         </ToolbarAction>
+        {toolbarSlots && (
+          <div
+            ref={toolbarSlots.setShellTrailingHost}
+            className="wb-file-preview-trailing-slot scrollbar-none"
+            hidden={searchOpen}
+          />
+        )}
         <AnimatePresence initial={false}>
           {searchOpen && (
             <motion.div
@@ -853,13 +1027,12 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
           )}
         </AnimatePresence>
         {collapseActions && (
-          <AppMenu className={searchOpen ? undefined : 'ml-auto'}>
+          <AppMenu className={searchOpen || hasTrailingSlot ? 'shrink-0' : 'ml-auto shrink-0'}>
             <AppMenuTrigger asChild>
               <DsButton
                 variant="ghost"
                 size="icon"
                 iconOnly
-                className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
                 aria-label={t('filePreview.moreActions')}
               >
                 <DotsThree size={16} weight="bold" />
@@ -892,15 +1065,19 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
                   {t('filePreview.showInFolder')}
                 </AppMenuItem>
               )}
-              <AppMenuSeparator />
-              <AppMenuItem
-                icon={<Printer size={16} />}
-                shortcut={shortcutLabel('P')}
-                disabled={!canPrint || busyAction !== null}
-                onClick={handlePrint}
-              >
-                {t('filePreview.print')}
-              </AppMenuItem>
+              {canPrint && (
+                <>
+                  <AppMenuSeparator />
+                  <AppMenuItem
+                    icon={<Printer size={16} />}
+                    shortcut={shortcutLabel('P')}
+                    disabled={busyAction !== null}
+                    onClick={handlePrint}
+                  >
+                    {t('filePreview.print')}
+                  </AppMenuItem>
+                </>
+              )}
             </AppMenuContent>
           </AppMenu>
         )}
@@ -922,5 +1099,11 @@ const FilePreviewAppWindow: React.FC<AppWindowProps> = ({
     </div>
   );
 };
+
+const FilePreviewAppWindow: React.FC<AppWindowProps> = (props) => (
+  <PreviewToolbarSlotProvider>
+    <FilePreviewAppWindowInner {...props} />
+  </PreviewToolbarSlotProvider>
+);
 
 export default FilePreviewAppWindow;

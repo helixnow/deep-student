@@ -2,10 +2,26 @@
  * mindmapStore slice：Undo / Redo（恢复文档与变更前 UI 快照）。
  */
 
+import type { MindMapNode } from '../../types';
 import type { MindMapHistoryEntry } from '../mindmapStoreTypes';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
 import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
+
+/** 若目标节点位于已折叠祖先子树内部，返回最外层已折叠祖先 ID（避免 Undo/Redo 后强行展开刚折叠的父节点） */
+function findCollapsedAncestorId(root: MindMapNode, targetId: string): string | null {
+  const walk = (node: MindMapNode, collapsedAncestor: string | null): string | null | undefined => {
+    if (node.id === targetId) return collapsedAncestor;
+    const nextCollapsed = collapsedAncestor ?? (node.collapsed ? node.id : null);
+    for (const child of node.children ?? []) {
+      const found = walk(child, nextCollapsed);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const result = walk(root, null);
+  return result ?? null;
+}
 
 export const createHistorySlice: MindMapSliceCreator<
   | 'undo'
@@ -56,7 +72,10 @@ export const createHistorySlice: MindMapSliceCreator<
 
       const nextState = get();
       if (restoredFocusId) {
-        nextState.expandToNode(restoredFocusId, { silent: true });
+        const collapsedAncestorId = findCollapsedAncestorId(nextState.document.root, restoredFocusId);
+        if (collapsedAncestorId) {
+          nextState.setFocusedNodeId(collapsedAncestorId);
+        }
       }
       if (nextState.mindmapId) {
         scheduleDraftPersist();
@@ -99,7 +118,10 @@ export const createHistorySlice: MindMapSliceCreator<
 
       const nextState = get();
       if (restoredFocusId) {
-        nextState.expandToNode(restoredFocusId, { silent: true });
+        const collapsedAncestorId = findCollapsedAncestorId(nextState.document.root, restoredFocusId);
+        if (collapsedAncestorId) {
+          nextState.setFocusedNodeId(collapsedAncestorId);
+        }
       }
       if (nextState.mindmapId) {
         scheduleDraftPersist();

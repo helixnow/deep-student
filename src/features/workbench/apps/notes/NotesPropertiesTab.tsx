@@ -16,6 +16,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FileText } from '@phosphor-icons/react';
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
+import { preserveSystemNoteTags } from '@/features/notes';
 import { NotesContextPanel } from '@/features/notes/NotesContextPanel';
 import { NoteLearningRelations } from '@/features/notes/components/NoteLearningRelations';
 import { NoteCustomPropsEditor } from './NoteCustomPropsEditor';
@@ -208,17 +209,18 @@ export const NotesPropertiesTab: React.FC<NotesPropertiesTabProps> = ({
 
   const handleTagsChange = useCallback(async (newTags: string[]) => {
     if (!note || readOnly) return;
-    const result = await dstu.setMetadata(note.path, { tags: newTags }, versionRef.current);
+    const mergedTags = preserveSystemNoteTags(tags, newTags);
+    const result = await dstu.setMetadata(note.path, { tags: mergedTags }, versionRef.current);
     if (!result.ok) {
       throw new Error(result.error.toUserMessage());
     }
-    setTags(newTags);
+    setTags(mergedTags);
     notifyNoteTagsChanged();
     // 后端已推进 updated_at：读取新版本刷新基线，避免连续写回自造冲突
     const refreshed = await dstu.get(note.path);
     if (refreshed.ok) versionRef.current = updatedAtToVersionToken(refreshed.value.updatedAt);
     onRefresh?.();
-  }, [note, readOnly, onRefresh]);
+  }, [note, readOnly, onRefresh, tags]);
 
   const handleCustomPropsChange = useCallback(async (next: Record<string, unknown>) => {
     if (!note || readOnly) return;

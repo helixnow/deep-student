@@ -132,6 +132,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
   commandsEnabled,
   onMultiSelectModeChange,
   multiSelectToggleRef,
+  attachOnClick = false,
 } = props;
   const { isActive: isLearningHubViewActive } = useViewVisibility('learning-hub');
   const commandEventsEnabled = commandsEnabled ?? isLearningHubViewActive;
@@ -560,14 +561,31 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     notifyMarkdownImportResult,
   }, folderId), [currentCreatableFolderId, ensureCreatableView, handleRefresh, importMarkdownPathNotes, importMarkdownFileObjects, notifyMarkdownImportResult, openImportedMarkdownNote, t]);
 
+  const handleReferenceToChat = useSidebarReferenceToChat({ canInject, injectToChat, onReferenceToChat, t });
+
   const handleQuickAccessNavigate = useQuickAccessNavigation({ enterFolder, quickAccessNavigate, t, mode, sessionActive });
+
+  const effectiveOnOpenApp = useCallback<NonNullable<LearningHubSidebarProps['onOpenApp']>>(
+    (resource) => {
+      if (attachOnClick) {
+        void handleReferenceToChat({ type: 'resource', resource }).then((ok) => {
+          if (ok && isSmallScreen) {
+            onClose?.();
+          }
+        });
+        return;
+      }
+      onOpenApp?.(resource);
+    },
+    [attachOnClick, handleReferenceToChat, isSmallScreen, onClose, onOpenApp],
+  );
 
   const { handleOpen, handleQuickLookOpen, handleOpenMany } = createOpenHandlers({
     currentPath,
     addRecent,
     handleQuickAccessNavigate,
     enterFolder,
-    onOpenApp,
+    onOpenApp: attachOnClick || onOpenApp ? effectiveOnOpenApp : undefined,
     onOpenPreview,
     setQuickLookItem,
     t,
@@ -1028,8 +1046,6 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     setDeleteConfirmOpen,
     setDeleteTarget,
   }), [deleteTarget, executePermanentDelete, executeEmptyTrash, items, t, clearSelection, handleRefresh]);
-
-  const handleReferenceToChat = useSidebarReferenceToChat({ canInject, injectToChat, onReferenceToChat, t });
 
   // 已作为资料导入的 Markdown → 笔记：新建同名笔记（当前文件夹）并打开，原文件移到回收站（可撤销）
   useEffect(() => {

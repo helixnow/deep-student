@@ -634,4 +634,21 @@ describe('WidgetStreamFrame', () => {
       applyHtmlSearchReplacePatch(base, { search: 'NOT_FOUND', replace: 'X' }),
     ).toThrow(/未在当前源码中找到/);
   });
+
+  it('uses :where(html) light contrast fallback for standalone HTML without host theme tokens while keeping host theme for .oc-*/.ds-* widgets', () => {
+    const standaloneDoc = buildInteractiveHtmlCanvasDocument({
+      html: '<!DOCTYPE html><html><head><style>body { padding: 16px; }</style></head><body><h1>Standalone</h1></body></html>',
+      canvasId: 'standalone-contrast',
+    });
+    expect(standaloneDoc).toContain(':where(html)');
+    expect(standaloneDoc).toContain('color-scheme: light;');
+    expect(standaloneDoc).toContain('background-color: #ffffff;');
+    expect(standaloneDoc).toContain('color: #111827;');
+
+    const themedWidgetDoc = buildInteractiveHtmlCanvasDocument({
+      html: '<div class="ds-box">Themed Widget</div>',
+      canvasId: 'themed-contrast',
+    });
+    expect(themedWidgetDoc).toContain('color: var(--foreground); background: transparent;');
+  });
 });

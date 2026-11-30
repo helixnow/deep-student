@@ -168,7 +168,7 @@ export const HtmlSandboxPreview: React.FC<HtmlSandboxPreviewProps> = ({
         border: 'none',
         overflow: 'auto',
         background: 'hsl(var(--background))',
-        colorScheme: 'light dark',
+        colorScheme: darkMode ? 'dark' : mode === 'chat-safe' ? 'light' : 'light dark',
         ...style,
       }}
       title={title}

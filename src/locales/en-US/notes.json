@@ -412,6 +412,7 @@
       "edit": "Edit saved",
       "metadata": "Title or properties updated",
       "before_restore": "Before restoring",
+      "restore_current": "Restore this version",
       "restore_copy": "Copy from history",
       "trash_restore": "Restored from trash"
     }
@@ -771,6 +772,7 @@
     "conflict_diff_retry": "Retry",
     "tag_too_long": "Tags can be at most {{max}} characters",
     "tag_invalid_chars": "Tags can't contain control characters",
+    "tag_reserved_prefix": "Tags can't start with an underscore",
     "tags_limit_reached": "You can add up to {{max}} tags"
   },
   "mentions": {
@@ -1674,7 +1676,8 @@
     "retry": "Retry",
     "truncated_outgoing": "Showing first 200 outgoing links",
     "truncated_external": "Showing first 200 external links",
-    "tag_remove": "Remove tag"
+    "tag_remove": "Remove tag",
+    "tag_remove_named": "Remove tag {{tag}}"
   },
   "outlineMindmap": {
     "empty": "Nothing here yet",

@@ -18,7 +18,8 @@
  */
 import { useMemo, useRef } from 'react';
 import { useWindowStore } from '../../core/windowStore';
-import type { Frame } from '../../core/types';
+import { appRegistry } from '../../core/appRegistry';
+import type { Frame, Size } from '../../core/types';
 import {
   collectEdgeSnapCandidates,
   type EdgeSnapCandidates,
@@ -26,8 +27,11 @@ import {
 import {
   computeTiledFrame,
   DEFAULT_TILE_MARGIN,
+  getTiledPeerWindow,
   getTilingRatioForWindow,
 } from '../../core/tiling';
+
+const FALLBACK_MIN_SIZE: Size = { w: 320, h: 240 };
 import { useWindowPointer } from './useWindowPointer';
 import type {
   WindowShellPointerArgs,
@@ -62,13 +66,20 @@ function snapshotEdgeSnapCandidates(excludeWindowId: string): EdgeSnapCandidates
       frames.push(w.frame);
       continue;
     }
+    const isLeftRight = w.displayMode === 'tiled-left' || w.displayMode === 'tiled-right';
+    const peerWin = isLeftRight ? getTiledPeerWindow(s.windows, w.id) : undefined;
+    const minSize = appRegistry.get(w.typeId)?.minSize ?? FALLBACK_MIN_SIZE;
+    const peerMinSize = peerWin
+      ? (appRegistry.get(peerWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+      : undefined;
     const tiled = computeTiledFrame(w.displayMode, {
       desktopSize: s.desktopSize,
       margin: w.displayMode === 'maximized' ? 0 : DEFAULT_TILE_MARGIN,
-      ratio:
-        w.displayMode === 'tiled-left' || w.displayMode === 'tiled-right'
-          ? getTilingRatioForWindow(s.windows, s.tilingRatios, w.id)
-          : undefined,
+      ratio: isLeftRight
+        ? getTilingRatioForWindow(s.windows, s.tilingRatios, w.id)
+        : undefined,
+      minSize,
+      peerMinSize,
     });
     if (tiled) frames.push(tiled);
   }

@@ -10,6 +10,7 @@
  * 因此不在表中；未知/聚合类型由 `lookup.ts` 统一按 fallback 处理。
  */
 import type { DstuNodeType } from '@/dstu/types';
+import type { SemanticAnchorKind } from '@/ui-kernel/contracts/interop';
 import type { ResourceOperation, ResourceTypeDefinition } from './contracts';
 
 /** 可打开的资源类型（与 `FolderItemType` 同集，不含 folder/retrieval/all）。 */
@@ -162,6 +163,15 @@ export const RESOURCE_TYPE_SOURCE_DB: Readonly<Record<OfficialResourceType, stri
   image: 'attachments',
   file: 'attachments',
   mindmap: 'mindmaps',
+};
+
+/** 资源类型 → 语义锚点类型（没有对应锚点的类型不列，查表返回 undefined）。 */
+export const RESOURCE_TYPE_ANCHOR_KIND: Readonly<Partial<Record<OfficialResourceType, SemanticAnchorKind>>> = {
+  note: 'note',
+  textbook: 'pdf',
+  exam: 'qbank',
+  file: 'pdf',
+  mindmap: 'mindmap',
 };
 
 export const OFFICIAL_RESOURCE_TYPE_UI: Readonly<Record<OfficialResourceType, ResourceTypeUi>> = {

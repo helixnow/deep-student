@@ -5,11 +5,14 @@ import zhLearningHub from '@/locales/zh-CN/learningHub.json';
 import {
   MEMORY_SYSTEM_FOLDER_TITLES,
   getMemoryFolderLabelKey,
+  isInternalMemoryVfsName,
+  isInternalMemoryVfsNode,
   isMemoryRootFolder,
   isPathInMemoryRoot,
   localizeMemoryBreadcrumbs,
   localizeMemoryFolderPath,
   localizeMemoryFolderTitle,
+  localizeMemorySubjectLabel,
 } from '../memoryFolderLabels';
 
 function makeT(catalog: Record<string, unknown>): TFunction {
@@ -83,5 +86,25 @@ describe('memoryFolderLabels', () => {
     // 非记忆路径保持引用不变
     const plain = [{ id: 'x', name: '经历' }];
     expect(localizeMemoryBreadcrumbs(plain, { id: 'fld_mem' }, tEn)).toBe(plain);
+  });
+
+  it('localizes subject: and mode: labels in zh-CN and en-US and detects internal __*__ VFS nodes', () => {
+    expect(localizeMemorySubjectLabel('subject:math', 'zh-CN')).toBe('数学');
+    expect(localizeMemorySubjectLabel('subject:math', 'en-US')).toBe('Math');
+    expect(localizeMemorySubjectLabel('subject:english', 'zh-CN')).toBe('英语');
+    expect(localizeMemorySubjectLabel('subject:cs', 'en-US')).toBe('Computer Science');
+    expect(localizeMemorySubjectLabel('mode:essay', 'zh-CN')).toBe('作文批改');
+    expect(localizeMemorySubjectLabel('subject:quantum_optics', 'en-US')).toBe('Quantum Optics');
+    expect(localizeMemoryFolderPath('学科状态/subject:math', tZh, 'zh-CN')).toBe('学科状态/数学');
+    expect(localizeMemoryFolderPath('学科状态/subject:math', tEn, 'en-US')).toBe('Subject status/Math');
+
+    expect(isInternalMemoryVfsName('__memory_hard_rules__')).toBe(true);
+    expect(isInternalMemoryVfsName('__learner_profile__.md')).toBe(true);
+    expect(isInternalMemoryVfsName('# __user_profile__')).toBe(true);
+    expect(isInternalMemoryVfsName('__system__')).toBe(true);
+    expect(isInternalMemoryVfsName('__cat_path:math__')).toBe(true);
+    expect(isInternalMemoryVfsName('__init__.py')).toBe(false);
+    expect(isInternalMemoryVfsNode({ name: 'snapshot', path: '/记忆/__system__/snapshot' })).toBe(true);
+    expect(isInternalMemoryVfsNode({ name: '__init__.py', path: '/代码/__init__.py' })).toBe(false);
   });
 });

@@ -192,6 +192,41 @@ export function captureHostThemeSnapshot(): InteractiveHtmlCanvasThemeSnapshot {
   };
 }
 
+const HOST_THEME_AWARE_HTML_RE =
+  /\b(?:oc|ds)-[a-z][a-z0-9-]*\b|var\(\s*--(?:background|foreground|muted|card|border|primary|destructive|warning|success|info|code-background|code-foreground|chart-)/i;
+
+/**
+ * 判断用户 HTML 是否主动使用了宿主 `.oc-*` / `.ds-*` 组件类或宿主语义颜色变量。
+ * 未接入宿主主题令牌的独立 HTML 文档默认回退到零特异度 `:where(html)` 浅色画布基调，
+ * 避免暗色模式下“用户只设浅底未设字色 → 白底白字”或“用户只设深字未设底色 → 黑底黑字”。
+ */
+export function usesHostThemeTokens(html: string): boolean {
+  return HOST_THEME_AWARE_HTML_RE.test(html);
+}
+
+const STANDALONE_HTML_BASE_CSS = `
+  *, *::before, *::after { box-sizing: border-box; }
+  :where(html) {
+    color-scheme: light;
+    background-color: #ffffff;
+    color: #111827;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  :where(body) {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    overflow-x: hidden;
+    overflow-wrap: break-word;
+  }
+  code, pre {
+    font-family: var(--font-mono);
+  }
+`;
+
 /**
  * 预置高定样式类（同时兼容 `.oc-*` 与 `.ds-*` 命名体系）
  */
@@ -515,6 +550,16 @@ export interface BuildInteractiveCanvasDocOptions {
  * 构建注入了实时主题变量、`.oc-*`/`.ds-*` 预置样式以及
  * `window.dstu` / `window.openchamber` / `window.__wbw` 桥接脚本的完整 HTML `srcdoc`。
  */
+export function resolveInteractiveCanvasPresetCss(html: string): string {
+  if (usesHostThemeTokens(html)) {
+    return INTERACTIVE_CANVAS_PRESET_CSS;
+  }
+  const sharedUtilityRules = INTERACTIVE_CANVAS_PRESET_CSS.slice(
+    INTERACTIVE_CANVAS_PRESET_CSS.indexOf('.oc-box, .ds-box'),
+  );
+  return `${STANDALONE_HTML_BASE_CSS}\n${sharedUtilityRules}`;
+}
+
 export function buildInteractiveHtmlCanvasDocument({
   html,
   canvasId = 'default',
@@ -526,7 +571,9 @@ export function buildInteractiveHtmlCanvasDocument({
   const themeVarsCss = Object.entries(theme)
     .map(([k, v]) => `${k}: ${String(v).replace(/[\r\n]+/g, ' ')};`)
     .join(' ');
-  const presetCssSingleLine = INTERACTIVE_CANVAS_PRESET_CSS.replace(/\s*[\r\n]+\s*/g, ' ').trim();
+  const presetCssSingleLine = resolveInteractiveCanvasPresetCss(html)
+    .replace(/\s*[\r\n]+\s*/g, ' ')
+    .trim();
 
   const safeCanvasId = JSON.stringify(canvasId);
   const safeAnswer = serializeForScript(answer);

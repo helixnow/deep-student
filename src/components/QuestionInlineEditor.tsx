@@ -255,6 +255,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
   // 内联放弃确认条（替代原 DsAlertDialog 模态确认）
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [contentTouched, setContentTouched] = useState(false);
+  const contentUserInteractedRef = useRef(false);
   // 仅对新增的选项行播放入场动效，避免整列表在编辑器展开时重复动画
   const [lastAddedOptionIndex, setLastAddedOptionIndex] = useState<number | null>(null);
   const [armedRemoveOptionIndex, setArmedRemoveOptionIndex] = useState<number | null>(null);
@@ -289,6 +290,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       setImagePreviewUrls({});
       setShowDiscardConfirm(false);
       setContentTouched(false);
+      contentUserInteractedRef.current = false;
       setLastAddedOptionIndex(null);
       setShowSourceViewer(false);
       setMarkAsMistake(false);
@@ -312,6 +314,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       loadImagePreviews(question.images || []);
       setShowDiscardConfirm(false);
       setContentTouched(false);
+      contentUserInteractedRef.current = false;
       setLastAddedOptionIndex(null);
       setShowSourceViewer(false);
       setMarkAsMistake(false);
@@ -669,14 +672,15 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
     const answerPayload = buildAnswerPayload();
 
     try {
+      if (!editData.content.trim()) {
+        setContentTouched(true);
+        setError(t('exam_sheet:questionBank.create.contentRequired'));
+        return;
+      }
+
       if (mode === 'create') {
         if (!examId) {
           setError(t('exam_sheet:questionBank.create.missingExamId'));
-          return;
-        }
-        if (!editData.content.trim()) {
-          setContentTouched(true);
-          setError(t('exam_sheet:questionBank.create.contentRequired'));
           return;
         }
         const isChoiceSave =
@@ -896,8 +900,15 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <Textarea
             id="inline-edit-content"
             value={editData.content}
-            onChange={(e) => handleFieldChange('content', e.target.value)}
-            onBlur={() => setContentTouched(true)}
+            onChange={(e) => {
+              contentUserInteractedRef.current = true;
+              handleFieldChange('content', e.target.value);
+            }}
+            onBlur={() => {
+              if (contentUserInteractedRef.current) {
+                setContentTouched(true);
+              }
+            }}
             rows={3}
             placeholder={t('exam_sheet:questionBank.edit.contentPlaceholder')}
             aria-invalid={showContentRequired}
@@ -921,16 +932,17 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
 
         {/* 题型 + 难度 横排 */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <Label className="text-xs">{t('exam_sheet:questionBank.edit.type')}</Label>
             <AppSelect
               value={editData.questionType}
               onValueChange={(v) => handleFieldChange('questionType', v as ExtendedQuestionType)}
               options={questionTypeKeys.map((opt) => ({ value: opt.value, label: t(opt.labelKey) }))}
               variant="outline"
-/>
+              className="w-full"
+            />
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <Label className="text-xs">{t('exam_sheet:questionBank.edit.difficulty')}</Label>
             <AppSelect
               value={editData.difficulty || 'none'}
@@ -941,7 +953,8 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
                 ...difficultyKeys.map((opt) => ({ value: opt.value, label: t(opt.labelKey) })),
               ]}
               variant="outline"
-/>
+              className="w-full"
+            />
           </div>
         </div>
 
@@ -1466,14 +1479,14 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         </div>
       )}
 
-      {/* 底部操作栏：左侧预览切换，右侧取消/保存（钉底，不随内容滚动） */}
-      <div className="flex-shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-t border-border/40 bg-muted/20">
-        <div className="flex min-w-0 items-center gap-1">
+      {/* 底部操作栏：左侧预览切换，右侧取消/保存（钉底，窄屏自动折行避免按钮重叠） */}
+      <div className="flex-shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-t border-border/40 bg-muted/20">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
           <DsButton
             variant="ghost"
             size="sm"
             onClick={() => setShowPreview((v) => !v)}
-            className={cn('h-6 text-xs [@media(pointer:coarse)]:!min-h-11', showPreview ? 'text-primary' : 'text-muted-foreground')}
+            className={cn('shrink-0 text-xs', showPreview ? 'text-primary' : 'text-muted-foreground')}
             aria-expanded={showPreview}
           >
             <Eye size={14} className="mr-1" />
@@ -1484,25 +1497,24 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => setShowSourceViewer(true)}
-              className="h-6 text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+              className="shrink-0 text-xs text-muted-foreground hover:text-foreground"
               aria-label={t('exam_sheet:questionBank.sourceViewer.open', { defaultValue: 'View original source' })}
               aria-haspopup="dialog"
             >
               <BookOpen size={14} className="mr-1" />
               {t('exam_sheet:questionBank.sourceViewer.openShort', { defaultValue: 'Source' })}
-              <span className="ml-1 rounded bg-muted/50 px-1 text-[10px] tabular-nums text-muted-foreground">
+              <span className="ml-1 rounded bg-muted/50 px-1 text-2xs tabular-nums text-muted-foreground">
                 {sourceRefCount}
               </span>
             </DsButton>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
           <DsButton
             variant="ghost"
             size="sm"
             onClick={handleCancelRequest}
             disabled={isSaving}
-            className="[@media(pointer:coarse)]:!min-h-11"
           >
             {t('common:actions.cancel')}
           </DsButton>
@@ -1510,7 +1522,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
             size="sm"
             onClick={handleSave}
             disabled={isSaving}
-            className="ui-press [@media(pointer:coarse)]:!min-h-11"
+            className="ui-press"
           >
             {isSaving ? (
               <CircleNotch size={14} className="mr-1.5 animate-spin" />

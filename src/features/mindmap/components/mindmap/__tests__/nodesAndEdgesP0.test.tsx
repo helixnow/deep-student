@@ -201,10 +201,10 @@ describe('Nodes & Edges P0 fixes', () => {
     expect(sourceHandle.style.transform).toBe('translateX(-50%)');
   });
 
-  it('offsets action buttons away from same-side collapse dot, docks left on left-growing nodes, and renders >=100 capsule pill', () => {
+  it('anchors BranchNode action buttons above node (flipping below for upward growth), keeps RootNode add button clear of children, and renders >=100 capsule pill', () => {
     const store = createMindMapStore();
 
-    // Case 1: right-side node with >=100 collapsed children
+    // Case 1: right-side node with >=100 collapsed children -> actions centered above node
     const { container, rerender } = render(
       <MindMapStoreContext.Provider value={store}>
         <BranchNode
@@ -227,27 +227,14 @@ describe('Nodes & Edges P0 fixes', () => {
     expect(collapseBtn.textContent).toBe('128');
 
     const actionsRight = container.querySelector('.mm-node-actions') as HTMLElement;
-    expect(actionsRight.style.left).toBe('100%');
-    expect(actionsRight.style.marginLeft).toBe('36px');
+    expect(actionsRight.style.bottom).toBe('100%');
+    expect(actionsRight.style.top).toBe('auto');
+    expect(actionsRight.style.left).toBe('50%');
+    expect(actionsRight.style.marginBottom).toBe('6px');
+    expect(actionsRight.style.transform).toBe('translateX(-50%)');
+    expect(actionsRight.style.zIndex).toBe('20');
 
-    // Case 2: right-side expanded node with children -> 28px clearance
-    rerender(
-      <MindMapStoreContext.Provider value={store}>
-        <BranchNode
-          {...makeBranchProps({
-            nodeId: 'right-expanded',
-            hasChildren: true,
-            collapsed: false,
-            childCount: 3,
-            sourcePosition: 'right',
-            targetPosition: 'left',
-          })}
-        />
-      </MindMapStoreContext.Provider>,
-    );
-    expect((container.querySelector('.mm-node-actions') as HTMLElement).style.marginLeft).toBe('28px');
-
-    // Case 3: left-growing node -> actions dock on left with 28px clearance
+    // Case 2: left-growing node -> still anchored cleanly above node (clear of left children & collapse dot)
     rerender(
       <MindMapStoreContext.Provider value={store}>
         <BranchNode
@@ -263,9 +250,49 @@ describe('Nodes & Edges P0 fixes', () => {
       </MindMapStoreContext.Provider>,
     );
     const actionsLeft = container.querySelector('.mm-node-actions') as HTMLElement;
-    expect(actionsLeft.style.right).toBe('100%');
-    expect(actionsLeft.style.left).toBe('auto');
-    expect(actionsLeft.style.marginRight).toBe('28px');
+    expect(actionsLeft.style.bottom).toBe('100%');
+    expect(actionsLeft.style.top).toBe('auto');
+    expect(actionsLeft.style.left).toBe('50%');
+    expect(actionsLeft.style.marginBottom).toBe('6px');
+
+    // Case 3: upward-growing node (sourcePosition === 'top') -> flips below node
+    rerender(
+      <MindMapStoreContext.Provider value={store}>
+        <BranchNode
+          {...makeBranchProps({
+            nodeId: 'top-branch',
+            hasChildren: true,
+            collapsed: false,
+            childCount: 3,
+            sourcePosition: 'top',
+            targetPosition: 'bottom',
+          })}
+        />
+      </MindMapStoreContext.Provider>,
+    );
+    const actionsBelow = container.querySelector('.mm-node-actions') as HTMLElement;
+    expect(actionsBelow.style.top).toBe('100%');
+    expect(actionsBelow.style.bottom).toBe('auto');
+    expect(actionsBelow.style.left).toBe('50%');
+    expect(actionsBelow.style.marginTop).toBe('6px');
+    expect(actionsBelow.style.transform).toBe('translateX(-50%)');
+
+    // Case 4: RootNode '+' button stays above-right clear of right-side children
+    rerender(
+      <MindMapStoreContext.Provider value={store}>
+        <RootNode
+          {...makeRootProps({
+            nodeId: 'root',
+            sourcePosition: 'both',
+          })}
+        />
+      </MindMapStoreContext.Provider>,
+    );
+    const rootAddBtn = screen.getByLabelText('actions.addChild');
+    const rootActionsWrap = rootAddBtn.parentElement as HTMLElement;
+    expect(rootActionsWrap.style.bottom).toBe('100%');
+    expect(rootActionsWrap.style.right).toBe('0px');
+    expect(rootActionsWrap.style.marginBottom).toBe('6px');
   });
 
   it('renders FSRS mastery micro-dot and data-mastery-status on BranchNode and RootNode when overlay is enabled', () => {

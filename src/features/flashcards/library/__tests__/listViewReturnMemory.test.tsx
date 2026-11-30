@@ -72,14 +72,19 @@ vi.mock('@/components/custom-scroll-area', () => ({
       }
       if (className?.includes('wb-fc-list')) {
         viewportElements.flashcards = el;
-      } else {
+      } else if (className?.includes('flex-1')) {
         viewportElements.qbank = el;
       }
     };
+    const testId = className?.includes('wb-fc-list')
+      ? 'fc-scroll-viewport'
+      : className?.includes('flex-1')
+        ? 'qbank-scroll-viewport'
+        : undefined;
     return (
       <div
         ref={attachRef}
-        data-testid={className?.includes('wb-fc-list') ? 'fc-scroll-viewport' : 'qbank-scroll-viewport'}
+        data-testid={testId}
         className={className}
       >
         {children}
@@ -347,15 +352,17 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
     });
 
     // Switch page size to 50
-    const pageSizeSelect = screen.getByTestId('library-page-size-select') as HTMLSelectElement;
-    fireEvent.change(pageSizeSelect, { target: { value: '50' } });
+    const pageSizeSelect = screen.getByTestId('library-page-size-select');
+    fireEvent.click(pageSizeSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: '50 cards' }));
     await waitFor(() => {
       expect(screen.getByText('第 1 / 100 页')).toBeInTheDocument();
     });
 
     // Select deck Biology::Genetics (filter bar is always visible on desktop)
-    const deckSelect = screen.getByLabelText('牌组') as HTMLSelectElement;
-    fireEvent.change(deckSelect, { target: { value: 'Biology::Genetics' } });
+    const deckSelect = screen.getByLabelText('牌组');
+    fireEvent.click(deckSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Genetics/ }));
     await waitFor(() => {
       expect(useFlashcardsLibraryStore.getState().deckFilter).toBe('Biology::Genetics');
     });
@@ -465,8 +472,9 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
     const view = render(<QBankHarness initial={initialQuestions} />);
 
     // Filter by tag "genetics" (130 questions -> 3 pages of 50)
-    const tagSelect = screen.getByTestId('qbank-tag-filter-select') as HTMLSelectElement;
-    fireEvent.change(tagSelect, { target: { value: 'genetics' } });
+    const tagSelect = screen.getByTestId('qbank-tag-filter-select');
+    fireEvent.click(tagSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'genetics' }));
     await waitFor(() => {
       expect(screen.getByTestId('qbank-page-indicator')).toHaveTextContent('1 / 3');
     });
@@ -479,8 +487,9 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
     });
 
     // Switch page size to 20 -> 90 / 20 = 5 pages
-    const pageSizeSelect = screen.getByTestId('qbank-page-size-select') as HTMLSelectElement;
-    fireEvent.change(pageSizeSelect, { target: { value: '20' } });
+    const pageSizeSelect = screen.getByTestId('qbank-page-size-select');
+    fireEvent.click(pageSizeSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: '20 题' }));
     await waitFor(() => {
       expect(screen.getByTestId('qbank-page-indicator')).toHaveTextContent('1 / 5');
     });
@@ -542,12 +551,13 @@ describe('U06 Flashcards Library (5,000 cards) & QBank filter/page/scroll return
       expect(screen.getByText(/#41$/)).toBeInTheDocument();
     });
     expect((screen.getByPlaceholderText('搜索题目...') as HTMLInputElement).value).toBe('CRISPR');
-    expect((screen.getByTestId('qbank-tag-filter-select') as HTMLSelectElement).value).toBe('genetics');
-    expect((screen.getByTestId('qbank-page-size-select') as HTMLSelectElement).value).toBe('20');
+    expect(screen.getByTestId('qbank-tag-filter-select')).toHaveAttribute('data-value', 'genetics');
+    expect(screen.getByTestId('qbank-page-size-select')).toHaveAttribute('data-value', '20');
     expect(screen.getByTestId('qbank-scroll-viewport').scrollTop).toBe(360);
 
     // Actively changing tag filter resets page back to 1 and scrollTop to 0
-    fireEvent.change(screen.getByTestId('qbank-tag-filter-select'), { target: { value: 'all' } });
+    fireEvent.click(screen.getByTestId('qbank-tag-filter-select'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部标签' }));
     await waitFor(() => {
       expect(screen.getByTestId('qbank-page-indicator')).toHaveTextContent('1 / 5');
     });

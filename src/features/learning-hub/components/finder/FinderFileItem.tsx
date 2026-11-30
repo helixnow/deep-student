@@ -34,7 +34,7 @@ export interface FinderFileItemProps {
   isActive?: boolean;
   onSelect: (mode: 'single' | 'toggle' | 'range') => void;
   onOpen: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   isDragOverlay?: boolean;
   isDragging?: boolean;
   /** 拖拽悬停在此项上（只对文件夹有效） */
@@ -310,7 +310,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               onConfirm={handleEditConfirm}
               onCancel={handleEditCancel}
               selectNameOnly={item.type !== 'folder'}
-              ariaLabel={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : t('learningHub:contextMenu.rename')}
+              ariaLabel={
+                item.type === 'folder' && !item.name.trim()
+                  ? t('learningHub:finder.toolbar.newFolder')
+                  : t('learningHub:contextMenu.rename')
+              }
               placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
               textClassName={cn(
                 'min-w-0 flex-1 truncate block text-ui font-normal',
@@ -466,26 +470,28 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               </div>
             )}
             {/* 更多操作按钮 - 桌面悬停显示，触屏/窄屏常显（N-4） */}
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              className={cn(
-                'shrink-0 transition-opacity duration-150',
-                isSelected
-                  ? '!text-primary-foreground hover:!bg-primary-foreground/15 hover:!text-primary-foreground'
-                  : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
-                isTouchPrimary
-                  ? '!h-11 !w-11 !p-2.5 opacity-100'
-                  : useComfortableList
-                    ? '!h-8 !w-8 !p-1.5 opacity-100'
-                    : '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-              )}
-              onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
-              aria-label={t('common:more')}
-            >
-              <DotsThree size={isTouchPrimary ? 20 : 16} />
-            </DsButton>
+            {onContextMenu && (
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                className={cn(
+                  'shrink-0 transition-opacity duration-150',
+                  isSelected
+                    ? '!text-primary-foreground hover:!bg-primary-foreground/15 hover:!text-primary-foreground'
+                    : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
+                  isTouchPrimary
+                    ? '!h-11 !w-11 !p-2.5 opacity-100'
+                    : useComfortableList
+                      ? '!h-8 !w-8 !p-1.5 opacity-100'
+                      : '!h-6 !w-6 !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                )}
+                onClick={(e) => { e.stopPropagation(); onContextMenu?.(e); }}
+                aria-label={t('common:more')}
+              >
+                <DotsThree size={isTouchPrimary ? 20 : 16} />
+              </DsButton>
+            )}
           </div>
         )}
       </div>
@@ -554,14 +560,14 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         <Star size={12} className={cn('absolute top-1.5 text-warning fill-current', isTouchPrimary ? 'right-9' : 'right-1.5')} />
       )}
       {/* 触屏更多操作入口（N-4）：网格模式无 hover/双指，常显右上角 */}
-      {isTouchPrimary && !isEditing && (
+      {isTouchPrimary && !isEditing && onContextMenu && (
         <DsButton
           variant="ghost"
           size="icon"
           iconOnly
           // 视觉缩为 36px 避免盖住卡片内容，热区经伪元素四周各扩 8px 到 52px；即使卡外部分被裁剪，卡内命中仍 ≥44px
           className="absolute right-0 top-0 z-10 !h-9 !w-9 !p-2 hover:bg-[var(--interactive-hover)] before:absolute before:content-[''] before:-inset-2"
-          onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
+          onClick={(e) => { e.stopPropagation(); onContextMenu?.(e); }}
           aria-label={t('common:more')}
         >
           <DotsThree size={18} className="text-muted-foreground/70" />
@@ -602,7 +608,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             onConfirm={handleEditConfirm}
             onCancel={handleEditCancel}
             selectNameOnly={item.type !== 'folder'}
-            ariaLabel={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : t('learningHub:contextMenu.rename')}
+            ariaLabel={
+              item.type === 'folder' && !item.name.trim()
+                ? t('learningHub:finder.toolbar.newFolder')
+                : t('learningHub:contextMenu.rename')
+            }
             placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
             autoSize
             className="mx-auto text-center"

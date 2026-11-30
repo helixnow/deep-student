@@ -411,4 +411,77 @@ suite('conflict commands', () => {
     const zhClone = zhDb.all<{ id: string; title: string }>('SELECT id, title FROM notes').find((n) => n.id !== 'note-1')!;
     expect(zhClone.title).toMatch(/^高等数学 \(本地冲突副本 \d{4}-\d{2}-\d{2}\)$/);
   });
+
+  it('resolve_record_conflict_allows_keep_both_and_merged_after_local_drift_while_blocking_keep_cloud', () => {
+    // 1) keep_both after local record drifted post-conflict preserves live local edits in conflict copy
+    const bothDb = createDb();
+    bothDb.exec(`
+      CREATE TABLE resources (
+        id TEXT PRIMARY KEY,
+        hash TEXT NOT NULL UNIQUE,
+        type TEXT NOT NULL DEFAULT 'note',
+        source_id TEXT,
+        source_table TEXT,
+        data TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+    `);
+    bothDb.run(
+      "INSERT INTO resources (id, hash, type, source_id, source_table, data, created_at, updated_at) VALUES ('res-1', 'h-1', 'note', 'note-1', 'notes', 'Initial Local Body', 1700000000000, 1700000000000)",
+    );
+    bothDb.run(
+      "INSERT INTO notes (id, resource_id, title, updated_at) VALUES ('note-1', 'res-1', 'Initial Title', '2026-01-01T00:00:00Z')",
+    );
+    const recordedLocal = {
+      ...(getRecordData(bothDb, 'notes', 'note-1', 'id') as Record<string, unknown>),
+      content_md: 'Initial Local Body',
+    };
+    const recordedCloud = {
+      ...(getRecordData(bothDb, 'notes', 'note-1', 'id') as Record<string, unknown>),
+      title: 'Cloud Title',
+      updated_at: '2026-01-02T00:00:00Z',
+      content_md: 'Cloud Body',
+    };
+    const bothIds = seedConflict(bothDb, recordedLocal, recordedCloud);
+
+    // Simulate post-conflict local edit before user clicks "Keep Both"
+    bothDb.run("UPDATE notes SET title = 'Edited Local Title', updated_at = '2026-01-03T00:00:00Z' WHERE id = 'note-1'");
+    bothDb.run("UPDATE resources SET data = 'Edited Local Body', hash = 'h-edited', updated_at = 1700000003000 WHERE id = 'res-1'");
+
+    expect(() =>
+      resolveRecordConflict(storageFor(bothDb), 'vfs', 'notes', 'note-1', 'keep_cloud', null, bothIds),
+    ).toThrow('本地记录在冲突生成后已再次变化');
+
+    resolveRecordConflict(storageFor(bothDb), 'vfs', 'notes', 'note-1', 'keep_both', null, bothIds);
+    expect(bothDb.pluck<string>('SELECT title FROM notes WHERE id = ?1', ['note-1'])).toBe('Cloud Title');
+    expect(bothDb.pluck<string>('SELECT data FROM resources WHERE id = ?1', ['res-1'])).toBe('Cloud Body');
+    const driftedClone = bothDb
+      .all<{ id: string; title: string; resource_id: string }>('SELECT id, title, resource_id FROM notes')
+      .find((n) => n.id !== 'note-1')!;
+    expect(driftedClone.title).toMatch(/^Edited Local Title \(本地冲突副本 \d{4}-\d{2}-\d{2}\)$/);
+    expect(bothDb.pluck<string>('SELECT data FROM resources WHERE id = ?1', [driftedClone.resource_id])).toBe('Edited Local Body');
+
+    // 2) merged after local record drifted post-conflict succeeds cleanly
+    const mergedDb = createDb();
+    mergedDb.run("INSERT INTO notes (id, title, updated_at) VALUES ('note-1', 'Local V1', '2026-01-01T00:00:00Z')");
+    const mIds = seedConflict(
+      mergedDb,
+      getRecordData(mergedDb, 'notes', 'note-1', 'id'),
+      { id: 'note-1', title: 'Cloud V1', updated_at: '2026-01-02T00:00:00Z' },
+    );
+    mergedDb.run("UPDATE notes SET title = 'Local V2', updated_at = '2026-01-03T00:00:00Z' WHERE id = 'note-1'");
+    resolveRecordConflict(
+      storageFor(mergedDb),
+      'vfs',
+      'notes',
+      'note-1',
+      'merged',
+      JSON.stringify({ id: 'note-1', title: 'Manually Merged V3', updated_at: '2026-01-04T00:00:00Z' }),
+      mIds,
+    );
+    expect(mergedDb.pluck<string>('SELECT title FROM notes WHERE id = ?1', ['note-1'])).toBe('Manually Merged V3');
+  });
 });

@@ -1398,13 +1398,16 @@ export class BrowserCdpSession {
   }
 
   detach(): void {
-    const dbg = this.webContents.debugger;
+    const destroyed = this.webContents.isDestroyed();
+    const dbg = destroyed ? null : this.webContents.debugger;
     if (this.listenersBound) {
-      try {
-        dbg.off('message', this.onMessage);
-        dbg.off('detach', this.onDetach);
-      } catch (error) {
-        this.log(`[browser.cdp] failed to unbind debugger listeners: ${messageOf(error)}`);
+      if (dbg) {
+        try {
+          dbg.off('message', this.onMessage);
+          dbg.off('detach', this.onDetach);
+        } catch (error) {
+          this.log(`[browser.cdp] failed to unbind debugger listeners: ${messageOf(error)}`);
+        }
       }
       this.listenersBound = false;
     }
@@ -1413,7 +1416,7 @@ export class BrowserCdpSession {
     this.childSessions.clear();
     this.pendingRequests.clear();
     try {
-      if (!this.webContents.isDestroyed() && dbg.isAttached()) {
+      if (dbg && !this.webContents.isDestroyed() && dbg.isAttached()) {
         dbg.detach();
       }
     } catch (error) {

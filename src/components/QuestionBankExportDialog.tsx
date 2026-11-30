@@ -789,6 +789,15 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
       {/* JSON/TXT 格式（以及缺少 examId 的 CSV）的内容选项 */}
       {format !== 'zip' && (format !== 'csv' || !examId) && simpleOptionChips}
 
+      {/* ZIP 便携归档说明（避免移动端导出向导第 2 步出现空白区） */}
+      {format === 'zip' && (
+        <p className="rounded-md border border-border/50 bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+          {t('exam_sheet:questionBank.export.zipOptionsHint', {
+            defaultValue: '便携归档将完整打包题目内容、答案解析、共享材料、图片附件与作答进度，无需单独勾选字段。',
+          })}
+        </p>
+      )}
+
       {/* CSV 格式的高级选项 */}
       {format === 'csv' && examId && (
         <div className="space-y-4">

@@ -62,8 +62,8 @@ import {
   GitBranch,
   Folder,
   ListPlus,
+  Brain,
 } from '@phosphor-icons/react';
-import { MemoryIcon } from '../icons/ResourceIcons';
 import { MemoryKernelPanel } from './MemoryKernelPanel';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
@@ -107,7 +107,12 @@ import type { FolderTreeNode as DstuFolderTreeNode } from '@/dstu/types/folder';
 import type { ResourceListItem } from '../types';
 import { registerMemoryDomainRefresh } from './memoryDomainRefresh';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { localizeMemoryFolderPath, localizeMemoryFolderTitle } from '../memoryFolderLabels';
+import {
+  isInternalMemoryVfsName,
+  localizeMemoryFolderPath,
+  localizeMemoryFolderTitle,
+  localizeMemorySubjectLabel,
+} from '../memoryFolderLabels';
 
 // ============================================================================
 // 常量与类型定义
@@ -126,9 +131,15 @@ export function sanitizeMemoryDisplayText(rawText: string | null | undefined, la
   const isEn = (language ?? '').toLowerCase().startsWith('en');
   const profileLabel = isEn ? 'Learner Profile' : '学习者画像';
   const rulesLabel = isEn ? 'Explicit Learning Rules' : '显式学习规则';
+  const systemLabel = isEn ? 'System Memory' : '系统记忆';
   return rawText
-    .replace(/__learner_profile__/g, profileLabel)
-    .replace(/__memory_hard_rules__/g, rulesLabel);
+    .replace(/__(?:learner|user)_profile__/g, profileLabel)
+    .replace(/__memory_hard_rules__/g, rulesLabel)
+    .replace(/__system__/g, systemLabel)
+    .replace(/__cat_path:([^_\n]+?)__/g, (_m, pathPart: string) => pathPart.trim())
+    .replace(/\b(?:subject|mode):([a-zA-Z0-9_-]+)/g, (full) =>
+      localizeMemorySubjectLabel(full, language),
+    );
 }
 
 /**
@@ -138,6 +149,9 @@ export function formatMemoryDisplayTitle(rawTitle: string | null | undefined, la
   const trimmed = (rawTitle ?? '').trim();
   if (!trimmed) return '';
   const stripped = trimmed.replace(/^#{1,6}\s+/, '').trim();
+  if (/^(?:subject|mode)\s*:/i.test(stripped)) {
+    return localizeMemorySubjectLabel(stripped, language);
+  }
   return sanitizeMemoryDisplayText(stripped, language);
 }
 
@@ -333,7 +347,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     try {
       const items = await listMemory(undefined, LIST_PAGE_SIZE, 0);
       if (reqId !== listReqIdRef.current) return;
-      setMemories(items);
+      const visibleItems = items.filter(
+        (item) => !isInternalMemoryVfsName(item.title) && !isInternalMemoryVfsName(item.folderPath),
+      );
+      setMemories(visibleItems);
       setHasMoreMemories(items.length >= LIST_PAGE_SIZE);
       setLoadError(null);
     } catch (error: unknown) {
@@ -356,9 +373,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     try {
       const items = await listMemory(undefined, LIST_PAGE_SIZE, memories.length);
       if (reqId !== listReqIdRef.current) return;
+      const visibleItems = items.filter(
+        (item) => !isInternalMemoryVfsName(item.title) && !isInternalMemoryVfsName(item.folderPath),
+      );
       setMemories(prev => {
         const seen = new Set(prev.map(m => m.id));
-        return [...prev, ...items.filter(item => !seen.has(item.id))];
+        return [...prev, ...visibleItems.filter(item => !seen.has(item.id))];
       });
       setHasMoreMemories(items.length >= LIST_PAGE_SIZE);
     } catch (error: unknown) {
@@ -467,7 +487,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     try {
       const results = await searchMemory(searchQuery, 20);
       if (reqId !== searchReqIdRef.current) return;
-      setSearchResults(results);
+      setSearchResults(results.filter((r) => !isInternalMemoryVfsName(r.noteTitle)));
     } catch (error: unknown) {
       if (reqId !== searchReqIdRef.current) return;
       console.error('[MemoryView] Search failed:', error);
@@ -1204,6 +1224,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
       const folders: Array<{ id: string; title: string }> = [];
       const flatten = (nodes: DstuFolderTreeNode[], prefix = '') => {
         for (const node of nodes) {
+          if (isInternalMemoryVfsName(node.folder.title)) continue;
           folders.push({
             id: node.folder.id,
             title: prefix ? `${prefix} / ${node.folder.title}` : node.folder.title,
@@ -1314,6 +1335,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     const collectTree = (node: FolderTreeNode | null, prefix: string) => {
       if (!node) return;
       for (const child of node.children) {
+        if (isInternalMemoryVfsName(child.folder.title)) continue;
         const nextPath = prefix ? `${prefix}/${child.folder.title}` : child.folder.title;
         if (nextPath.trim()) set.add(nextPath.trim());
         collectTree(child, nextPath);
@@ -1322,11 +1344,21 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     collectTree(treeData, '');
     for (const m of memories) {
       const fp = m.folderPath?.trim();
-      if (fp && fp !== '/') set.add(fp.replace(/^\/+/, ''));
+      if (
+        fp &&
+        fp !== '/' &&
+        !fp
+          .split('/')
+          .map((seg) => seg.trim())
+          .filter(Boolean)
+          .some((seg) => isInternalMemoryVfsName(seg))
+      ) {
+        set.add(fp.replace(/^\/+/, ''));
+      }
     }
     for (const p of extraFolderPaths) {
       const clean = p.trim();
-      if (clean) set.add(clean);
+      if (clean && !isInternalMemoryVfsName(clean)) set.add(clean);
     }
     return [...set].sort();
   }, [treeData, memories, extraFolderPaths]);
@@ -1360,7 +1392,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     return (
       <div className={cn('flex flex-col items-center justify-center h-full overflow-y-auto p-6', className)}>
         <div className="flex flex-col items-center justify-center flex-1 p-4">
-        <MemoryIcon size={48} className="text-muted-foreground/40 mb-4" />
+        <Brain size={28} className="text-muted-foreground/50 mb-3" aria-hidden="true" />
         <h2 className="text-lg font-medium mb-1.5">
           {t('memory.setup_title')}
         </h2>
@@ -1543,7 +1575,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           className={cn(showProfile && 'text-primary bg-primary/10')}
           aria-label={t('memory.aria.profile')}
         >
-          <MemoryIcon size={15} />
+          <Brain size={15} />
         </DsButton>
         <DsButton
           variant="ghost" size="icon" iconOnly
@@ -1575,7 +1607,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 <FolderOpen size={13} className="shrink-0" />
                 <span>{t('memory.root_folder')}</span>
                 <span className="ml-auto font-medium text-foreground max-w-[140px] truncate">
-                  {config.memoryRootFolderTitle ? localizeMemoryFolderTitle(config.memoryRootFolderTitle, t) : t('memory.defaultRootTitle')}
+                  {config.memoryRootFolderTitle ? localizeMemoryFolderTitle(config.memoryRootFolderTitle, t, i18n.language) : t('memory.defaultRootTitle')}
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
@@ -1710,7 +1742,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   >
                     <option value="">{t('learningHub:memory.batch_move_placeholder', { defaultValue: '移动到分组…' })}</option>
                     {availableFolderPaths.map((fp) => (
-                      <option key={fp} value={fp}>{localizeMemoryFolderPath(fp, t)}</option>
+                      <option key={fp} value={fp}>{localizeMemoryFolderPath(fp, t, i18n.language)}</option>
                     ))}
                   </select>
                 )}
@@ -1965,7 +1997,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 <div className="rounded-lg border border-border/35 bg-foreground/[0.015] overflow-hidden">
                   <div data-wb-blur-surface className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/35">
                     <div className="flex items-center gap-2 min-w-0 text-muted-foreground">
-                      <MemoryIcon size={14} className="shrink-0" />
+                      <Brain size={14} className="shrink-0" />
                       <span className="text-xs font-medium text-muted-foreground">{t('memory.create_title')}</span>
                     </div>
                   </div>
@@ -2087,7 +2119,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               <motion.div key="profile-panel" {...disclosureMotion} className="overflow-hidden">
                 <div className="rounded-lg border border-border/35 bg-foreground/[0.015] overflow-hidden">
                   <div data-wb-blur-surface className="flex items-center gap-2 px-3 py-2 border-b border-border/35">
-                    <MemoryIcon size={14} className="text-muted-foreground" />
+                    <Brain size={14} className="text-muted-foreground" />
                     <span className="text-xs font-medium text-muted-foreground">{t('memory.profile_title')}</span>
                   </div>
                   {isLoadingProfile ? (
@@ -2381,7 +2413,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           ) : viewMode === 'list' && memories.length === 0 ? (
             // 空状态 - 顶栏已有新建记忆入口，此处保持克制提示
             <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
-              <MemoryIcon size={40} className="mb-3 opacity-40" />
+              <Brain size={24} className="mb-2.5 text-muted-foreground/50" aria-hidden="true" />
               <span className="text-sm">{t('memory.empty')}</span>
             </div>
           ) : viewMode === 'list' ? (
@@ -2484,7 +2516,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                         <div className="flex items-center gap-2 text-xs text-muted-foreground">
                           <span className="font-mono tabular-nums">{new Date(memory.updatedAt).toLocaleDateString()}</span>
                           {memory.folderPath && (
-                            <span className="text-2xs text-muted-foreground/75">{localizeMemoryFolderPath(memory.folderPath, t)}</span>
+                            <span className="text-2xs text-muted-foreground/75">
+                              {localizeMemoryFolderPath(memory.folderPath, t, i18n.language)}
+                            </span>
                           )}
                           {memory.hits > 0 && (
                             <span className="text-2xs font-mono tabular-nums text-muted-foreground/50">{memory.hits} {t('memory.hits')}</span>
@@ -2599,7 +2633,11 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
   const { t, i18n } = useTranslation('learningHub');
   const disclosureMotion = useDisclosureMotion();
   const isFolderExpanded = isRoot || expandedFolders.has(node.folder.id);
-  const hasChildren = node.children.length > 0 || node.items.length > 0;
+  const visibleChildren = node.children.filter((child) => !isInternalMemoryVfsName(child.folder.title));
+  const visibleItems = node.items.filter(
+    (item) => item.itemType === 'note' && !isInternalMemoryVfsName(noteTitleMap[item.itemId]?.title || item.itemId),
+  );
+  const hasChildren = visibleChildren.length > 0 || visibleItems.length > 0;
   const paddingLeft = depth * 16;
 
   return (
@@ -2630,10 +2668,12 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
             isFolderExpanded && 'rotate-90'
           )} />
           <Folder size={14} className="text-warning flex-shrink-0" />
-          <span className="text-sm font-medium truncate">{localizeMemoryFolderTitle(node.folder.title, t)}</span>
+          <span className="text-sm font-medium truncate">
+            {localizeMemoryFolderTitle(node.folder.title, t, i18n.language)}
+          </span>
           {hasChildren && (
             <span className="text-2xs font-mono tabular-nums text-muted-foreground/50 ml-auto">
-              {node.items.length}
+              {visibleItems.length}
             </span>
           )}
         </div>
@@ -2641,7 +2681,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
 
       {isFolderExpanded && (
         <div>
-          {node.children.map((child) => (
+          {visibleChildren.map((child) => (
             <MemoryTreeNode
               key={child.folder.id}
               node={child}
@@ -2666,9 +2706,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
             />
           ))}
 
-          {node.items
-            .filter((item) => item.itemType === 'note')
-            .map((item) => {
+          {visibleItems.map((item) => {
               const noteId = item.itemId;
               const isNoteExpanded = expandedMemoryId === noteId;
               const childPadding = (isRoot ? depth : depth + 1) * 16;
@@ -2801,7 +2839,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
   availableFolders, currentFolder, onMoveToFolder,
   isLoading, className,
 }) => {
-  const { t } = useTranslation(['learningHub', 'common']);
+  const { t, i18n } = useTranslation(['learningHub', 'common']);
   const isEditing = editingMemoryId === noteId;
   // ★ 长文本"展开全文"切换（默认 line-clamp-6）
   const [showFullContent, setShowFullContent] = React.useState(false);
@@ -2913,7 +2951,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                   {availableFolders
                     .filter((fp) => fp !== (currentFolder ?? '').replace(/^\/+/, ''))
                     .map((fp) => (
-                      <option key={fp} value={fp}>{localizeMemoryFolderPath(fp, t)}</option>
+                      <option key={fp} value={fp}>{localizeMemoryFolderPath(fp, t, i18n.language)}</option>
                     ))}
                 </select>
               )}
@@ -3001,7 +3039,7 @@ const AuditLogRow: React.FC<{ log: MemoryAuditLogItem }> = React.memo(({ log }) 
   const displayTitle = formatMemoryDisplayTitle(log.title, i18n.language);
   const displayPreview = sanitizeMemoryDisplayText(log.contentPreview, i18n.language).trim();
   const displayFolder = log.folder
-    ? sanitizeMemoryDisplayText(localizeMemoryFolderPath(log.folder, t), i18n.language)
+    ? sanitizeMemoryDisplayText(localizeMemoryFolderPath(log.folder, t, i18n.language), i18n.language)
     : '';
   const displayReason = sanitizeMemoryDisplayText(log.reason, i18n.language).trim();
   const ts = new Date(log.timestamp);

@@ -364,8 +364,11 @@ function McpToolEditorModalView({
               mcpServers: jsonConfig.mcpServers as Record<string, unknown>,
             };
             if (serverConfig?.type === 'sse' || serverConfig?.type === 'streamable_http') {
+              const trimmedUrl = typeof serverConfig.url === 'string' ? serverConfig.url.trim() : '';
               toolToSave.transportType = serverConfig.type as 'sse' | 'streamable_http';
-              toolToSave.fetch = { type: serverConfig.type as 'sse' | 'streamable_http', url: serverConfig.url as string };
+              toolToSave.url = trimmedUrl;
+              toolToSave.endpoint = trimmedUrl;
+              toolToSave.fetch = { type: serverConfig.type as 'sse' | 'streamable_http', url: trimmedUrl };
             } else if (serverConfig?.url && typeof serverConfig.url === 'string' && serverConfig.url.startsWith('ws')) {
               toolToSave.transportType = 'websocket';
               toolToSave.url = serverConfig.url;
@@ -431,9 +434,12 @@ function McpToolEditorModalView({
 
         const normalizedDraft: Record<string, unknown> = { ...draft };
         if (transport === 'sse' || transport === 'streamable_http') {
+          const trimmedEndpoint = (draft.endpoint || draft.fetch?.url || '').trim();
+          normalizedDraft.url = trimmedEndpoint;
+          normalizedDraft.endpoint = trimmedEndpoint;
           normalizedDraft.fetch = {
             type: transport,
-            url: (draft.endpoint || draft.fetch?.url || '').trim(),
+            url: trimmedEndpoint,
           };
         }
         if (transport === 'stdio') {
@@ -522,7 +528,7 @@ function McpToolEditorModalView({
           <div className="space-y-2">
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('settings:placeholders.server_name')} *</label>
+              <label className="block text-sm font-medium text-foreground">{t('settings:mcp_server_edit.server_name')} *</label>
               <Input
                 ref={nameInputRef}
                 value={draft.name}
@@ -541,13 +547,13 @@ function McpToolEditorModalView({
               )}
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">ID</label>
+              <label className="block text-sm font-medium text-foreground">ID</label>
               <Input value={draft.id} onChange={e => updateDraft({ id: e.target.value })} placeholder="mcp_filesystem" />
             </div>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('settings:mcp_descriptions.transport_type')}</label>
+              <label className="block text-sm font-medium text-foreground">{t('settings:mcp_descriptions.transport_type')}</label>
               <AppSelect value={transport} onValueChange={value => {
                 const nextTransport = value as 'stdio' | 'websocket' | 'sse' | 'streamable_http';
                 setFieldErrors(prev => (prev.name ? { name: prev.name } : {}));
@@ -569,17 +575,18 @@ function McpToolEditorModalView({
                 ]}
                 variant="outline"
                 size="sm"
+                className="w-full"
               />
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('settings:mcp.namespace')}</label>
+              <label className="block text-sm font-medium text-foreground">{t('settings:mcp.namespace')}</label>
               <Input value={draft.namespace || ''} onChange={e => updateDraft({ namespace: e.target.value })} placeholder={t('common:optional')} />
             </div>
           </div>
 
           {transport === 'websocket' && (
             <div className="space-y-2">
-              <label className="text-sm font-medium text-foreground">{t('settings:mcp.websocket_url')}</label>
+              <label className="block text-sm font-medium text-foreground">{t('settings:mcp.websocket_url')}</label>
               <Input
                 ref={wsUrlInputRef}
                 {...TECHNICAL_INPUT_PROPS}
@@ -603,7 +610,7 @@ function McpToolEditorModalView({
           {(transport === 'sse' || transport === 'streamable_http') && (
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">{transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *')}</label>
+                <label className="block text-sm font-medium text-foreground">{transport === 'streamable_http' ? t('settings:mcp_descriptions.http_endpoint_label', 'HTTP Endpoint *') : t('settings:mcp_descriptions.sse_endpoint_label', 'SSE Endpoint *')}</label>
                 <Input
                   ref={endpointInputRef}
                   {...TECHNICAL_INPUT_PROPS}
@@ -623,7 +630,7 @@ function McpToolEditorModalView({
                 )}
               </div>
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">{t('settings:mcp.api_key')}</label>
+                <label className="block text-sm font-medium text-foreground">{t('settings:mcp.api_key')}</label>
                 <ApiKeyField
                   value={draft.apiKey || ''}
                   onChange={e => updateDraft({ apiKey: e.target.value })}
@@ -666,7 +673,7 @@ function McpToolEditorModalView({
           {transport === 'stdio' && (
             <div className="space-y-4">
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">{t('settings:mcp_descriptions.command_label')}</label>
+                <label className="block text-sm font-medium text-foreground">{t('settings:mcp_descriptions.command_label')}</label>
                 <Input
                   ref={commandInputRef}
                   {...TECHNICAL_INPUT_PROPS}
@@ -689,7 +696,7 @@ function McpToolEditorModalView({
                 </p>
               </div>
               <div className="space-y-2">
-                <label className="text-sm font-medium text-foreground">{t('settings:mcp_descriptions.args_label')}</label>
+                <label className="block text-sm font-medium text-foreground">{t('settings:mcp_descriptions.args_label')}</label>
                 <Input
                   value={argsInput}
                   onChange={e => updateDraft({ args: e.target.value })}
@@ -718,6 +725,7 @@ function McpToolEditorModalView({
                   ]}
                   variant="outline"
                   size="sm"
+                  className="w-full"
                 />
               </div>
               {!isTauriStdioSupported() && (

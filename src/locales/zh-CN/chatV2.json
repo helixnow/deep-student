@@ -1327,14 +1327,14 @@
     "groupColor": "分组颜色",
     "groupDescription": "分组描述",
     "groupDescriptionPlaceholder": "可选，描述该分组用途",
-    "groupSystemPrompt": "分组 System Prompt",
-    "groupSystemPromptPlaceholder": "可选，进入该分组会话时默认注入的系统指令",
-    "groupDefaultRuntimeRoot": "默认项目目录",
-    "groupDefaultRuntimeRootHint": "为该任务选择或新建文件夹，并绑定为可读写 workspace。文件操作仍受目录边界和审批保护。",
+    "groupSystemPrompt": "AI 辅导指令",
+    "groupSystemPromptPlaceholder": "可选，填写本学习空间的辅导风格、答题要求或重点提示",
+    "groupDefaultRuntimeRoot": "关联学习文件夹",
+    "groupDefaultRuntimeRootHint": "为本空间选择或新建本地文件夹，供 AI 读写练习与学习资料。文件操作受目录边界和审批保护。",
     "groupDefaultRuntimeRootNone": "未绑定",
     "groupDefaultRuntimeRootBrowse": "选夹 / 建夹…",
-    "groupDefaultRuntimeRootBrowseTitle": "选择或新建任务工作区",
-    "groupDefaultRuntimeRootAuthorizeFailed": "绑定任务工作区失败",
+    "groupDefaultRuntimeRootBrowseTitle": "选择或新建关联学习文件夹",
+    "groupDefaultRuntimeRootAuthorizeFailed": "绑定关联学习文件夹失败",
     "groupDefaultRuntimeRootLoadFailed": "加载可绑定目录失败",
     "groupDefaultSkills": "默认技能",
     "groupPinnedResources": "关联来源",
@@ -2893,7 +2893,10 @@
       "defaultDeckGlobal": "全局到期队列（不限定牌组）",
       "memoryScope": "长期记忆范围",
       "workbenchPreset": "学习桌面布局预设",
-      "nameRequired": "请填写空间名称"
+      "nameRequired": "请填写空间名称",
+      "runtimeRootWorkspaceLabel": "默认学习文件夹",
+      "runtimeRootHostLabel": "当前工作目录",
+      "runtimeRootReadOnlySuffix": "（只读）"
     },
     "memoryScopes": {
       "space_and_global": "本空间优先 + 全局画像",
@@ -3184,7 +3187,7 @@
     },
     "remember": {
       "label": "记住硬规则",
-      "description": "一键写入 Memory v2 互动硬规则（支持 [数学]/[英语]/[作文] 作用域前缀）",
+      "description": "一键写入长期互动规则（支持 [数学]/[英语]/[作文] 作用域前缀）",
       "argHint": "[作用域:] <互动规则>",
       "emptyHint": "请输入要永久记住的互动规则，例如：/remember 数学：先讲几何直觉再列推导",
       "savedToast": "已写入长期记忆硬规则（下一轮对话起立即生效）"

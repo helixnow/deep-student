@@ -28,6 +28,7 @@ import { MobileSidebarNavigation } from './MobileSidebarNavigation';
 import { isMacOS, isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { Z_INDEX } from '@/config/zIndex';
+import { addTypedEventListener } from '@/events';
 import type { CurrentView } from '@/types/navigation';
 
 /** 三屏位置枚举 */
@@ -302,18 +303,22 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
     if (!container) return;
 
     const updateWidth = () => {
-      setContainerWidth(container.clientWidth);
+      const measured = container.clientWidth;
+      setContainerWidth((prev) => (prev === measured ? prev : measured));
     };
 
     // 初始化宽度
     updateWidth();
 
-    // 使用 ResizeObserver 监听容器尺寸变化
+    // 使用 ResizeObserver + window resize 双保险监听容器尺寸变化
+    // （避免祖先 flex 收缩中间帧或 WebView ResizeObserver 漏触发导致窄屏宽度卡死）
     const resizeObserver = new ResizeObserver(updateWidth);
     resizeObserver.observe(container);
+    const disposeResize = addTypedEventListener('resize', updateWidth);
 
     return () => {
       resizeObserver.disconnect();
+      disposeResize();
     };
   }, []);
 
@@ -866,7 +871,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
         // scrollIntoView / 键盘导航会把 scrollLeft 推偏，导致三屏整体偏移一列
         // （症状：左/中/右停止位全部对不上窗口边缘，右屏永远进不来）。
         // overflow:clip 不创建滚动容器，scrollLeft 恒为 0，滚动意图被直接忽略。
-        'relative h-full overflow-clip',
+        'relative h-full w-full min-w-0 max-w-full overflow-clip',
         // select-none 仅在拖拽期间生效：常驻会让所有移动页面继承 user-select:none，
         // 未自行恢复的页面长按选择/复制会静默失效
         isDragging && 'select-none',

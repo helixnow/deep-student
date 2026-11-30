@@ -17,6 +17,7 @@ import {
   TextAa,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -985,6 +986,7 @@ const EpubPreview: React.FC<EpubPreviewProps> = ({
             </div>
           </PopoverContent>
         </Popover>
+        <PreviewEmbeddedToolbarActionsSlot />
       </div>
 
       <div className="epub-preview-body">

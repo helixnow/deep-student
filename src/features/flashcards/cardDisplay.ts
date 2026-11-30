@@ -69,6 +69,9 @@ function rawDisplayFront(card: DisplayableCard): string {
 
 const INTERNAL_CARD_TAGS = new Set([
   'mindmap-card',
+  'image-occlusion',
+  'io-hide-one',
+  'io-hide-all',
 ]);
 
 /** 判断是否为仅供内部投影/溯源使用的技术标签（列表行与摘要区不向学习者展示）。 */

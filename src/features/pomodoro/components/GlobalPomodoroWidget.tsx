@@ -538,7 +538,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
               {currentTaskTitle && (
                 <InlineRevealX open={expanded}>
                   <span
-                    className="block max-w-[140px] truncate pr-0.5 text-xs text-muted-foreground"
+                    className="block min-w-0 max-w-full sm:max-w-[140px] truncate pr-0.5 text-xs text-muted-foreground"
                     title={currentTaskTitle}
                   >
                     {currentTaskTitle}

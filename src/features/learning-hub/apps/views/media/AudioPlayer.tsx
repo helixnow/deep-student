@@ -20,7 +20,7 @@ import {
   Repeat,
   CircleNotch,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Slider } from '@/components/ui/shad/Slider';
@@ -160,30 +160,28 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
 
   return (
     <CustomScrollArea className="h-full min-h-0 bg-background" orientation="both">
-      <div className={cn('flex min-h-full min-w-full items-center justify-center', compact ? 'p-3' : 'p-6')}>
+      <div className={cn('flex min-h-full min-w-full items-center justify-center', compact ? 'p-2.5 sm:p-3' : 'p-3 sm:p-6')}>
         <div
           role="group"
           aria-label={fileName}
           tabIndex={0}
           onKeyDown={handleKeyDown}
           className={cn(
-            'ui-rise-in w-full max-w-md rounded-2xl border border-border/35 bg-foreground/[0.015]',
-            compact ? 'p-4' : 'p-6',
+            '@container/audio-player ui-rise-in w-full max-w-md rounded-2xl border border-border/35 bg-foreground/[0.015]',
+            compact ? 'p-3 sm:p-4' : 'p-3.5 sm:p-6',
             'outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
           )}
         >
           <audio ref={mediaRef} src={src} data-ds-managed-media="true" preload="metadata" />
 
-          <div className={cn('flex flex-col items-center', compact ? 'gap-3' : 'gap-5')}>
-          {/* 封面占位（紧凑布局缩小，给字幕面板让出高度） */}
-          <div
-            className={cn(
-              'flex items-center justify-center rounded-2xl bg-foreground/[0.04]',
-              compact ? 'h-16 w-16' : 'h-36 w-36',
-            )}
-          >
-            <MusicNotes size={compact ? 28 : 56} className="text-muted-foreground/60" aria-hidden="true" />
-          </div>
+          <div className={cn('flex flex-col items-center', compact ? 'gap-2.5' : 'gap-4 sm:gap-5')}>
+          {/* 克制单色音频图标（不套圆角方块底座） */}
+          <MusicNotes
+            size={compact ? 24 : 36}
+            weight="regular"
+            className="text-muted-foreground/65"
+            aria-hidden="true"
+          />
 
           {/* 文件名 + 附加信息 */}
           <div className="w-full space-y-1 text-center">
@@ -214,9 +212,9 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             </div>
           </div>
 
-          {/* 控制条：左（倍速/循环）中（±10s/播放）右（音量） */}
-          <div className="grid w-full grid-cols-3 items-center">
-            <div className="flex items-center justify-start gap-0.5">
+          {/* 控制条：弹性单行排布（替代三等分 grid-cols-3，消除 360px 窄屏下中栏溢出与相邻按钮 4px 重叠） */}
+          <div className="flex w-full min-w-0 items-center justify-between gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <PlaybackRateMenu rate={rate} onRateChange={setRate} />
               <DsButton
                 variant="ghost"
@@ -227,7 +225,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 title={t('learningHub:mediaPreview.loop')}
                 onClick={toggleLoop}
                 className={cn(
-                  'h-8 w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11',
+                  'shrink-0',
                   loop && 'bg-[var(--interactive-hover)] text-primary',
                 )}
               >
@@ -235,7 +233,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
               </DsButton>
             </div>
 
-            <div className="flex items-center justify-center gap-2">
+            <div className="flex shrink-0 items-center justify-center gap-1 @[360px]/audio-player:gap-2">
               <DsButton
                 variant="ghost"
                 size="sm"
@@ -244,13 +242,13 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 title={t('learningHub:mediaPreview.skipBackward')}
                 onClick={() => seekBy(-SKIP_SECONDS)}
                 disabled={!isReady}
-                className="h-9 w-9 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className="shrink-0"
               >
                 <ArrowCounterClockwise size={16} aria-hidden="true" />
               </DsButton>
 
               <DsButton
-                variant="primary"
+                variant="ghost"
                 size="md"
                 iconOnly
                 aria-label={
@@ -265,10 +263,10 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 }
                 onClick={togglePlay}
                 disabled={!isReady}
-                className="h-12 w-12 rounded-full"
+                className="shrink-0 rounded-full border-transparent bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
               >
                 {showSpinner ? (
-                  <CircleNotch size={20} className="animate-spin" aria-hidden="true" />
+                  <CircleNotch size={20} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 ) : isPlaying ? (
                   <Pause size={20} weight="fill" aria-hidden="true" />
                 ) : (
@@ -284,13 +282,13 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                 title={t('learningHub:mediaPreview.skipForward')}
                 onClick={() => seekBy(SKIP_SECONDS)}
                 disabled={!isReady}
-                className="h-9 w-9 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className="shrink-0"
               >
                 <ArrowClockwise size={16} aria-hidden="true" />
               </DsButton>
             </div>
 
-            <div className="flex items-center justify-end gap-1">
+            <div className="flex shrink-0 items-center justify-end gap-1">
               <DsButton
                 variant="ghost"
                 size="sm"
@@ -306,18 +304,18 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
                     : t('learningHub:mediaPreview.mute')
                 }
                 onClick={toggleMute}
-                className="h-8 w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className="shrink-0"
               >
                 <VolumeIcon size={16} aria-hidden="true" />
               </DsButton>
-              {/* 触屏隐藏 64px 微型滑杆（手指不可精确操作），保留静音钮；音量走系统控制 */}
+              {/* 触屏与窄容器隐藏 64px 微型滑杆（手指不可精确操作且挤压传输按钮），保留静音钮 */}
               <Slider
                 value={[muted ? 0 : volume]}
                 max={1}
                 step={0.05}
                 onValueChange={handleVolumeSlider}
                 aria-label={t('learningHub:mediaPreview.volume')}
-                className="w-16 [@media(pointer:coarse)]:hidden"
+                className="hidden w-16 @[380px]/audio-player:flex [@media(pointer:coarse)]:!hidden"
               />
             </div>
           </div>

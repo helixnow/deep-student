@@ -9,6 +9,7 @@ import {
 import {
   INTERACTIVE_CANVAS_PRESET_CSS,
   captureHostThemeSnapshot,
+  resolveInteractiveCanvasPresetCss,
   type InteractiveHtmlCanvasThemeSnapshot,
 } from './InteractiveHtmlCanvas';
 
@@ -78,7 +79,7 @@ export const WidgetStreamFrame: React.FC<WidgetStreamFrameProps> = ({
       buildWidgetStreamPreviewDocument({
         html,
         themeVars: resolvedTheme as unknown as Record<string, string>,
-        presetCss: INTERACTIVE_CANVAS_PRESET_CSS,
+        presetCss: resolveInteractiveCanvasPresetCss(html) || INTERACTIVE_CANVAS_PRESET_CSS,
       }),
     [html, resolvedTheme],
   );

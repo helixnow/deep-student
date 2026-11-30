@@ -47,6 +47,50 @@ export function validateNoteTag(raw: string): NoteInputViolation | null {
 }
 
 /**
+ * 内部系统标签以 `_` 开头（如 `_type:study`、`_purpose:*`、`_important`、`_last_injected:*`、
+ * `_system`、`_hits:*`、`_last_hit:*`），由记忆/系统机制维护，不向用户展示为可编辑标签胶囊，
+ * 也不允许用户手动新增或重命名为该前缀；写回标签时必须无损保留原有系统标签。
+ */
+export function isInternalSystemNoteTag(tag: string): boolean {
+  return tag.trim().startsWith('_');
+}
+
+export function splitNoteTags(tags: readonly string[]): {
+  userTags: string[];
+  systemTags: string[];
+} {
+  const userTags: string[] = [];
+  const systemTags: string[] = [];
+  for (const raw of tags) {
+    if (typeof raw !== 'string') continue;
+    if (isInternalSystemNoteTag(raw)) {
+      systemTags.push(raw);
+    } else if (raw.trim()) {
+      userTags.push(raw);
+    }
+  }
+  return { userTags, systemTags };
+}
+
+/**
+ * 写回标签时的兜底合并：确保先前存在的内部系统标签不会因调用方只传入用户标签而被误删。
+ */
+export function preserveSystemNoteTags(
+  previousTags: readonly string[],
+  nextTags: readonly string[],
+): string[] {
+  const { systemTags: prevSystem } = splitNoteTags(previousTags);
+  const { userTags: nextUser, systemTags: nextSystem } = splitNoteTags(nextTags);
+  const mergedSystem = [...prevSystem];
+  for (const tag of nextSystem) {
+    if (!mergedSystem.includes(tag)) {
+      mergedSystem.push(tag);
+    }
+  }
+  return [...mergedSystem, ...nextUser];
+}
+
+/**
  * 输入侧就地清洗：折叠换行为空格、去除其余控制字符并按字符数截断。
  * 适用于粘贴进标题输入框等场景（清洗后仍应再走 validate 提示）。
  */

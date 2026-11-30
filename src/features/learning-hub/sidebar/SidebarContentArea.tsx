@@ -326,7 +326,7 @@ export function SidebarContentArea({
               : handleOpen
           }
           onOpenMany={mode === 'canvas' ? undefined : handleOpenMany}
-          onContextMenu={mode === 'canvas' ? undefined : handleContextMenu}
+          onContextMenu={handleContextMenu}
           multiSelectMode={multiSelectActive}
           onContainerClick={mode === 'canvas' ? (isMultiSelectMode ? clearSelection : undefined) : clearSelection}
           onContainerContextMenu={mode === 'canvas' ? undefined : handleContainerContextMenu}

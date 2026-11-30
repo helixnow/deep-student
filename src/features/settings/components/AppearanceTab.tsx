@@ -447,23 +447,23 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         >
             <SettingRow
               title={t('settings:theme.row_title')}
-              className="items-stretch md:!items-center"
+              className="items-stretch [@container_(min-width:600px)]:!items-center"
             >
               <SegmentedControl
                 ariaLabel={t('settings:theme.mode_label')}
                 value={themeMode}
                 onValueChange={(nextMode) => { void handleThemeModeChange(nextMode); }}
                 stretch
-                className="w-full min-w-0 flex-nowrap md:w-auto"
-                itemClassName="!flex-auto sm:!flex-none min-w-0 gap-1 px-2 text-xs sm:gap-1.5 sm:px-3.5 sm:text-sm whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
+                className="w-full min-w-0 flex-nowrap [@container_(min-width:600px)]:w-auto"
+                itemClassName="!flex-auto sm:!flex-none !h-auto sm:!h-9 min-w-0 !px-2 !py-1.5 sm:!px-3.5 sm:!py-0 !text-xs sm:!text-sm whitespace-nowrap"
                 options={themeModeOptions.map(({ mode, label, icon: Icon, title }) => ({
                   value: mode,
                   title,
                   label: (
-                    <>
+                    <span className="inline-flex min-w-0 max-w-full flex-col items-center justify-center gap-0.5 sm:flex-row sm:gap-1.5">
                       <Icon className="h-4 w-4 sm:h-[18px] sm:w-[18px] shrink-0" weight="bold" aria-hidden="true" />
-                      <span className="truncate whitespace-nowrap">{label}</span>
-                    </>
+                      <span className="max-w-full truncate whitespace-nowrap leading-tight">{label}</span>
+                    </span>
                   ),
                 }))}
               />
@@ -519,9 +519,10 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:zoom.title')}
               description={zoomLoading ? t('settings:zoom.loading') : t('settings:zoom.status_current', { value: formatZoomLabel(uiZoom) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
               {isTauriEnvironment ? (
-                <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+                <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                   <AppSelect
                     value={uiZoom.toString()}
                     onValueChange={val => { void handleZoomChange(parseFloat(val)); }}
@@ -529,7 +530,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     placeholder={t('settings:zoom.select_placeholder')}
                     options={UI_ZOOM_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
                     variant="outline"
-                    className="bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                    rootClassName="min-w-0 max-w-full"
+                    className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                     width={90}
                   />
                   <DsButton
@@ -538,7 +540,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     size="sm"
                     disabled={zoomSaving || Math.abs(uiZoom - DEFAULT_UI_ZOOM) < 0.0001}
                     onClick={handleZoomReset}
-                    className="rounded-xl border-border/70 bg-background/60 px-3"
+                    className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                   >
                     {zoomSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                     {t('settings:zoom.reset')}
@@ -555,8 +557,9 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:font.title')}
               description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                 <AppSelect
                   value={uiFont}
                   onValueChange={val => { void handleFontChange(val); }}
@@ -565,7 +568,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   disabled={fontSaving || fontLoading}
                   width={180}
                   variant="outline"
-                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                  rootClassName="min-w-0 max-w-full"
+                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                 />
                 <DsButton
                   type="button"
@@ -573,7 +577,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   size="sm"
                   disabled={fontSaving || uiFont === DEFAULT_UI_FONT}
                   onClick={handleFontReset}
-                  className="rounded-xl border-border/70 bg-background/60 px-3"
+                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                 >
                   {fontSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                   {t('settings:font.reset')}
@@ -584,8 +588,9 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:font.size_title')}
               description={fontSizeLoading ? t('settings:font.size_loading') : t('settings:font.size_status_current', { value: formatFontSizeLabel(uiFontSize) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                 <AppSelect
                   value={uiFontSize.toString()}
                   onValueChange={val => { void handleFontSizeChange(parseFloat(val)); }}
@@ -593,7 +598,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   placeholder={t('settings:font.size_select_placeholder')}
                   options={UI_FONT_SIZE_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
                   variant="outline"
-                  className="bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                  rootClassName="min-w-0 max-w-full"
+                  className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                   width={90}
                 />
                 <DsButton
@@ -602,7 +608,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   size="sm"
                   disabled={fontSizeSaving || Math.abs(uiFontSize - DEFAULT_UI_FONT_SIZE) < 0.0001}
                   onClick={handleFontSizeReset}
-                  className="rounded-xl border-border/70 bg-background/60 px-3"
+                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                 >
                   {fontSizeSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                   {t('settings:font.size_reset')}
@@ -614,7 +620,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               <SettingRow
                 title={t('settings:theme.thread_width_ratio_title')}
                 description={t('settings:theme.thread_width_ratio_description')}
-                controlClassName="md:w-[200px]"
+                controlClassName="[@container_(min-width:600px)]:w-[200px]"
               >
                 <SettingsSlider
                   value={threadWidthRatio ?? DEFAULT_CHAT_THREAD_WIDTH_RATIO}

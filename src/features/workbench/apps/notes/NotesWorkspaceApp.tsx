@@ -619,6 +619,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
 
   const activateTab = useCallback((key: string) => {
     if (!tabsRef.current.some((tab) => tab.key === key)) return;
+    setHasInteractiveTabOpen(true);
     restoreTabContextFocusRef.current = false;
     setTabContextMenu(null);
     if (rightTabKeyRef.current === key) {

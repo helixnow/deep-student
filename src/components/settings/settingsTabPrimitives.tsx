@@ -34,10 +34,10 @@ export const SettingRow = ({
         </p>
       )}
     </div>
-    {/* Narrow containers (<600px): stack full-width below the label; mobile (<768px) keeps right-aligned short controls. */}
+    {/* Narrow containers (<600px): stack full-width below the label; wide containers (>=600px): shrink-to-content on the right without viewport md: mismatch. */}
     <div
       className={cn(
-        'w-full min-w-0 max-w-full md:w-auto max-md:flex max-md:flex-wrap max-md:items-center max-md:justify-end max-md:gap-2 [@container_(max-width:599.98px)]:flex [@container_(max-width:599.98px)]:w-full [@container_(max-width:599.98px)]:flex-wrap [@container_(max-width:599.98px)]:items-center [@container_(max-width:599.98px)]:gap-2 [@container_(max-width:599.98px)]:self-stretch [@container_(min-width:600px)]:shrink-0',
+        'w-full min-w-0 max-w-full [@container_(max-width:599.98px)]:flex [@container_(max-width:599.98px)]:w-full [@container_(max-width:599.98px)]:flex-wrap [@container_(max-width:599.98px)]:items-center [@container_(max-width:599.98px)]:justify-end [@container_(max-width:599.98px)]:gap-2 [@container_(max-width:599.98px)]:self-stretch [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:max-w-full [@container_(min-width:600px)]:shrink-0',
         controlClassName,
       )}
     >
@@ -91,6 +91,7 @@ export const SwitchRow = ({
             checked={checked}
             onCheckedChange={onCheckedChange}
             disabled={disabled}
+            aria-label={title}
             aria-labelledby={switchLabelId}
             aria-describedby={description ? switchDescriptionId : undefined}
           />

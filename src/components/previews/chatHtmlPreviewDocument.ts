@@ -168,6 +168,7 @@ export function htmlUsesScripts(source: string): boolean {
 }
 
 const CHAT_PREVIEW_BASE_CSS = `
+  :where(html) { color-scheme: light; background-color: #ffffff; color: #111827; }
   html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overscroll-behavior: auto; }
   body { margin: 0; overflow-wrap: break-word; }
   body.ds-fragment {

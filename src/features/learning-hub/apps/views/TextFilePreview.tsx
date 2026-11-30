@@ -31,7 +31,11 @@ import 'katex/contrib/mhchem';
 import { ArrowsDownUp, CaretDown, CaretUp, Check, Copy, FileText, NotePencil } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
+import {
+  PreviewPortal,
+  usePreviewShellTrailingHost,
+} from '@/components/shared/PreviewToolbarSlotContext';
+import { cn } from '@/utils/cn';
 import { openUrl } from '@/utils/urlOpener';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -377,23 +381,42 @@ interface FileMetaBarProps {
 }
 
 /** 顶部元信息条：扩展名徽标 + 行数/字数等轻量统计，安静内联一行 */
-const FileMetaBar: React.FC<FileMetaBarProps> = ({ ext, items, copyText, children }) => (
-  <div className="flex select-none flex-wrap items-center gap-x-2 gap-y-1 px-4 pb-2 pt-3 text-xs text-muted-foreground">
-    <span className="inline-flex items-center rounded border border-border bg-muted/60 px-1.5 py-px font-mono text-2xs font-medium uppercase tracking-wider text-foreground/70">
-      {ext || 'txt'}
-    </span>
-    {items.map((item, i) => (
-      <React.Fragment key={i}>
-        {i > 0 && <span aria-hidden="true" className="text-muted-foreground/40">·</span>}
-        <span>{item}</span>
-      </React.Fragment>
-    ))}
-    <span className="ml-auto flex items-center gap-3">
-      {children}
-      {copyText !== undefined && <CopyTextButton text={copyText} />}
-    </span>
-  </div>
-);
+const FileMetaBar: React.FC<FileMetaBarProps> = ({ ext, items, copyText, children }) => {
+  const trailingHost = usePreviewShellTrailingHost();
+  const content = (
+    <>
+      <span className="inline-flex shrink-0 items-center rounded border border-border bg-muted/60 px-1.5 py-px font-mono text-2xs font-medium uppercase tracking-wider text-foreground/70">
+        {ext || 'txt'}
+      </span>
+      {items.map((item, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span aria-hidden="true" className={trailingHost ? 'shrink-0 text-muted-foreground/40 max-sm:hidden' : 'text-muted-foreground/40'}>·</span>}
+          <span className={trailingHost ? 'shrink-0 whitespace-nowrap max-sm:hidden' : undefined}>{item}</span>
+        </React.Fragment>
+      ))}
+      <span className={trailingHost ? 'flex shrink-0 items-center gap-2 whitespace-nowrap' : 'ml-auto flex items-center gap-3'}>
+        {children}
+        {copyText !== undefined && <CopyTextButton text={copyText} />}
+      </span>
+    </>
+  );
+
+  if (trailingHost) {
+    return (
+      <PreviewPortal container={trailingHost}>
+        <div className="flex min-w-0 max-w-full flex-nowrap select-none items-center gap-x-2 whitespace-nowrap text-xs text-muted-foreground">
+          {content}
+        </div>
+      </PreviewPortal>
+    );
+  }
+
+  return (
+    <div className="flex select-none flex-wrap items-center gap-x-2 gap-y-1 px-4 pb-2 pt-3 text-xs text-muted-foreground">
+      {content}
+    </div>
+  );
+};
 
 // ============================================================================
 // Markdown 渲染（对齐聊天侧：remark-math + KaTeX、代码块高亮 + 复制）
@@ -673,18 +696,48 @@ function parseCsv(text: string, maxRows: number = Infinity, delimiter: string = 
   return finalize(hiddenRows);
 }
 
-/** 分隔符自动探测：按首行出现频次挑选；tsv 优先制表符，其余优先逗号 */
-function detectCsvDelimiter(text: string, ext: string): string {
-  const newlineIdx = text.indexOf('\n');
-  const firstLine = text.slice(0, Math.min(newlineIdx >= 0 ? newlineIdx : text.length, 4000));
+/**
+ * 分隔符自动探测：跳过双引号包裹字段内部字符，采样前若干条非空记录统计频次；
+ * .tsv 优先制表符，其余（.csv）优先逗号，确保含制表符引号字段或首行标题的 .csv 不会被误判。
+ */
+export function detectCsvDelimiter(text: string, ext: string): string {
+  const sampleLimit = Math.min(text.length, 8000);
+  const counts: Record<string, number> = { ',': 0, ';': 0, '\t': 0 };
+  let inQuotes = false;
+  let recordsSeen = 0;
+  let hasContentInRecord = false;
+
+  for (let i = 0; i < sampleLimit && recordsSeen < 5; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') i++;
+        else inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      hasContentInRecord = true;
+    } else if (ch === ',' || ch === ';' || ch === '\t') {
+      counts[ch]++;
+      hasContentInRecord = true;
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      if (hasContentInRecord) {
+        recordsSeen++;
+        hasContentInRecord = false;
+      }
+    } else if (ch !== ' ') {
+      hasContentInRecord = true;
+    }
+  }
+
   const candidates = ext === 'tsv' ? ['\t', ',', ';'] : [',', ';', '\t'];
   let best = candidates[0];
   let bestCount = 0;
   for (const candidate of candidates) {
-    let count = 0;
-    for (let j = 0; j < firstLine.length; j++) {
-      if (firstLine[j] === candidate) count++;
-    }
+    const count = counts[candidate] ?? 0;
     if (count > bestCount) {
       best = candidate;
       bestCount = count;

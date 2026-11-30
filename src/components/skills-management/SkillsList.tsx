@@ -241,7 +241,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                   {/* 收藏按钮 - hover 或已收藏时显示;触屏常显（通过伪元素扩区保证 44px 触控命中而不撑高标题行） */}
                   <DsButton variant="ghost" size="icon" iconOnly
                     onClick={(e) => { e.stopPropagation(); toggleFavorite(skill.id); }}
-                    className={cn('!h-6 !w-6 !p-0 flex-shrink-0 transition-opacity duration-200', coarseHitClassFor24, isFavorite(skill.id) ? 'opacity-100 text-[color:hsl(var(--warning))]' : cn(isTouchPrimary ? 'opacity-100' : 'opacity-0 group-hover:opacity-100', 'text-muted-foreground/40 hover:text-[color:hsl(var(--warning))]'))}
+                    className={cn('!h-6 !w-6 !p-0 flex-shrink-0 transition-opacity duration-200', coarseHitClassFor24, isFavorite(skill.id) ? 'opacity-100 text-[color:hsl(var(--warning))]' : cn(isTouchPrimary ? 'opacity-100' : 'opacity-0 max-md:opacity-100 group-hover:opacity-100 focus-visible:opacity-100', 'text-muted-foreground/40 hover:text-[color:hsl(var(--warning))]'))}
                     title={isFavorite(skill.id) ? t('skills:favorite.remove') : t('skills:favorite.add')}
                     aria-label={isFavorite(skill.id) ? t('skills:favorite.remove') : t('skills:favorite.add')}
                   >
@@ -279,7 +279,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                     )}
                     title={isDefaultEnabled ? t('skills:management.is_default') : t('skills:management.set_default')}
                  >
-                    {isDefaultEnabled ? t('skills:management.default_abbr') : <span className={cn('transition-opacity', isTouchPrimary ? 'opacity-100' : 'opacity-0 group-hover:opacity-100')}>{t('skills:management.set_default')}</span>}
+                    {isDefaultEnabled ? t('skills:management.default_abbr') : <span className={cn('transition-opacity', isTouchPrimary ? 'opacity-100' : 'opacity-0 max-md:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100')}>{t('skills:management.set_default')}</span>}
                  </div>
               </div>
             </div>

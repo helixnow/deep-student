@@ -82,76 +82,154 @@ export function mergeDataGovernanceSearchEntries(
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): SettingsSearchIndexItem[] {
   const hasDataGovernance = baseIndex.some((item) => item.tab === 'data-governance');
-  if (!hasDataGovernance) return baseIndex;
+  const hasWorkbench = baseIndex.some((item) => item.tab === 'workbench');
+  const hasAppearance = baseIndex.some((item) => item.tab === 'appearance');
+  const hasStats = baseIndex.some((item) => item.tab === 'statistics');
+  if (!hasDataGovernance && !hasWorkbench && !hasAppearance && !hasStats) return baseIndex;
 
-  const extraEntries: SettingsSearchIndexItem[] = [
-    {
-      tab: 'data-governance',
-      label: t('data:governance.title'),
-      keywords: [
-        'data governance', '数据治理', 'import', 'export', 'sync', '同步', 'cloud storage', '云存储',
-        'webdav', 's3', 'ftp', 'e2ee', 'pairing', '设备配对', '配对', 'backup', '备份',
-        'restore', '恢复', 'quarantine', '隔离', 'conflict', '冲突', '全局版本', 'snapshots',
-      ],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'sync',
-      label: t('data:governance.tab_sync'),
-      keywords: [
-        'sync', '同步', '多端同步', '双向同步', '云同步', 'cloud sync', 'webdav',
-        '云存储', 'cloud storage', 's3', 'ftp', 'e2ee', '加密', 'device pairing',
-        'pairing', '设备配对', '配对', 'qr', '二维码', '扫码', 'dspair', 'conflict', '冲突', 'quarantine', '隔离',
-      ],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'sync',
-      label: t('cloudStorage:title', { defaultValue: 'Cloud Storage' }),
-      keywords: [
-        'webdav', 'cloud storage', '云存储', '云端备份', 's3', 'ftp', 'nextcloud',
-        '坚果云', 'jianguoyun', 'sync root', '同步根目录', 'app-specific password', '应用专用密码', 'sync', '同步',
-      ],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'sync',
-      label: t('sync:pairing.cardTitle', { defaultValue: 'Device Pairing & Quick Sync' }),
-      keywords: [
-        'device pairing', '设备配对', '配对', 'pairing', 'qr', '二维码', '扫码', 'pin', 'dspair', 'sync', '同步',
-      ],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'backup',
-      label: t('data:governance.backup'),
-      keywords: ['backup', 'export', '备份', '导出', '恢复点', 'restore point', 'snapshot', 'zip'],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'backup',
-      label: t('data:governance.restore'),
-      keywords: ['restore', 'import', '恢复', '导入', 'backup', '备份'],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'overview',
-      label: t('data:governance.tab_overview'),
-      keywords: ['overview', '概览', 'health check', '健康检查', '数据治理'],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'audit',
-      label: t('data:governance.tab_audit'),
-      keywords: ['audit', '审计', '全局版本', 'snapshots', '日志'],
-    },
-    {
-      tab: 'data-governance',
-      subTab: 'cache',
-      label: t('data:governance.tab_cache'),
-      keywords: ['cache', '缓存', 'media cache', '媒体缓存'],
-    },
-  ];
+  const extraEntries: SettingsSearchIndexItem[] = [];
+
+  if (hasStats) {
+    extraEntries.push({
+      tab: 'statistics',
+      label: t('settings:tabs.statistics'),
+      keywords: ['统计', '使用统计', '数据统计', '用量', '消耗', '计费', 'token', 'tokens', '开销', '调用', '配额', 'usage', 'stats', 'statistics', 'cost'],
+    });
+  }
+
+  if (hasAppearance) {
+    extraEntries.push(
+      {
+        tab: 'appearance',
+        label: t('settings:tabs.appearance'),
+        keywords: ['界面', '外观', '主题', '字体', 'interface', 'appearance', 'theme'],
+      },
+      {
+        tab: 'appearance',
+        label: t('settings:appearance.sidebar.title'),
+        keywords: ['sidebar', 'navigation', '侧栏', '侧边栏', '导航栏'],
+      },
+      {
+        tab: 'appearance',
+        label: t('settings:appearance.sidebar.position'),
+        keywords: ['sidebar position', '侧栏', '侧边栏', '侧栏位置', '侧边栏位置'],
+      },
+    );
+  }
+
+  if (hasWorkbench) {
+    extraEntries.push(
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.sectionTitle'),
+        keywords: [
+          'workbench', '学习桌面', '桌面', '界面', '窗口', '工作台', '工作区',
+          '壁纸', '程序坞', 'workspace', 'desktop', 'interface', 'window', 'dock', 'wallpaper',
+        ],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.mode.title'),
+        keywords: ['学习桌面', '桌面', '界面', '界面模式', '经典布局', '窗口化', 'workbench', 'desktop', 'interface', 'classic'],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.wallpaper.title'),
+        keywords: ['壁纸', '桌面壁纸', '背景', '学习桌面', '桌面', 'wallpaper', 'background', 'desktop'],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.dockSize.title'),
+        keywords: ['dock', '程序坞', '应用栏', '图标大小', '学习桌面', '桌面'],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.desktopWidgets.title'),
+        keywords: ['桌面组件', '日程', '简报', '小组件', 'widget', 'agenda', 'briefing', '桌面'],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.browserEnabled.title'),
+        keywords: ['内置浏览器', '浏览器', 'browser', '学习桌面', '桌面'],
+      },
+      {
+        tab: 'workbench',
+        label: t('workbench:settings.agentControl.title'),
+        keywords: ['AI 助手操控', '桌面操控', 'agent control', '学习桌面', '桌面'],
+      },
+    );
+  }
+
+  if (hasDataGovernance) {
+    extraEntries.push(
+      {
+        tab: 'data-governance',
+        label: t('data:governance.title'),
+        keywords: [
+          'data governance', '数据治理', 'import', 'export', 'sync', '同步', 'cloud storage', '云存储',
+          'webdav', 's3', 'ftp', 'e2ee', 'pairing', '设备配对', '配对', 'backup', '备份',
+          'restore', '恢复', 'quarantine', '隔离', 'conflict', '冲突', '全局版本', 'snapshots',
+        ],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'sync',
+        label: t('data:governance.tab_sync'),
+        keywords: [
+          'sync', '同步', '多端同步', '双向同步', '云同步', 'cloud sync', 'webdav',
+          '云存储', 'cloud storage', 's3', 'ftp', 'e2ee', '加密', 'device pairing',
+          'pairing', '设备配对', '配对', 'qr', '二维码', '扫码', 'dspair', 'conflict', '冲突', 'quarantine', '隔离',
+        ],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'sync',
+        label: t('cloudStorage:title', { defaultValue: 'Cloud Storage' }),
+        keywords: [
+          'webdav', 'cloud storage', '云存储', '云端备份', 's3', 'ftp', 'nextcloud',
+          '坚果云', 'jianguoyun', 'sync root', '同步根目录', 'app-specific password', '应用专用密码', 'sync', '同步',
+        ],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'sync',
+        label: t('sync:pairing.cardTitle', { defaultValue: 'Device Pairing & Quick Sync' }),
+        keywords: [
+          'device pairing', '设备配对', '配对', 'pairing', 'qr', '二维码', '扫码', 'pin', 'dspair', 'sync', '同步',
+        ],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'backup',
+        label: t('data:governance.backup'),
+        keywords: ['backup', 'export', '备份', '导出', '恢复点', 'restore point', 'snapshot', 'zip'],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'backup',
+        label: t('data:governance.restore'),
+        keywords: ['restore', 'import', '恢复', '导入', 'backup', '备份'],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'overview',
+        label: t('data:governance.tab_overview'),
+        keywords: ['overview', '概览', 'health check', '健康检查', '数据治理'],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'audit',
+        label: t('data:governance.tab_audit'),
+        keywords: ['audit', '审计', '全局版本', 'snapshots', '日志'],
+      },
+      {
+        tab: 'data-governance',
+        subTab: 'cache',
+        label: t('data:governance.tab_cache'),
+        keywords: ['cache', '缓存', 'media cache', '媒体缓存'],
+      },
+    );
+  }
 
   const entries = new Map<string, SettingsSearchIndexItem>();
   for (const item of [...baseIndex, ...extraEntries]) {
@@ -373,8 +451,8 @@ export function useSettingsNavigation() {
     { tab: 'appearance', label: t('settings:appearance.font.size_label'), keywords: ['font size'] },
     { tab: 'appearance', label: t('settings:appearance.font.heading_label'), keywords: ['heading font'] },
     { tab: 'appearance', label: t('settings:appearance.font.body_label'), keywords: ['body font'] },
-    { tab: 'appearance', label: t('settings:appearance.sidebar.title'), keywords: ['sidebar', 'navigation'] },
-    { tab: 'appearance', label: t('settings:appearance.sidebar.position'), keywords: ['sidebar position'] },
+    { tab: 'appearance', label: t('settings:appearance.sidebar.title'), keywords: ['sidebar', 'navigation', '侧栏', '侧边栏', '导航栏'] },
+    { tab: 'appearance', label: t('settings:appearance.sidebar.position'), keywords: ['sidebar position', '侧栏', '侧边栏', '侧栏位置', '侧边栏位置'] },
     { tab: 'general', label: t('settings:language.title'), keywords: ['language'] },
     {
       tab: 'general',

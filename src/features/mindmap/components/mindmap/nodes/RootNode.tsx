@@ -310,27 +310,36 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
       {/* Action Buttons Container - hidden in recite mode.
           ★ embed（聊天卡片只读预览）同样隐藏：节点组件共用全局 store，
           embed 文档不在全局 store 中，hover 出的加号点击会误写当前打开的导图 */}
-      {!reciteMode && !isEmbed && (
-      <div
-        className={cn(
-          "absolute flex items-center justify-end w-8",
-          isEditing
-            ? "invisible pointer-events-none"
-            : selected
-              ? "visible pointer-events-auto"
-              : "invisible pointer-events-none group-hover:visible group-hover:pointer-events-auto"
-        )}
-        style={{ right: '-32px', top: '50%', marginTop: '-12px' }}
-      >
-        <DsButton variant="ghost"
-          onClick={handleAddChild}
-          className="mm-collapse-btn bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] w-6 h-6 hover:bg-[var(--mm-bg-hover)]"
-          aria-label={t('actions.addChild')}
-        >
-          <Plus className="w-3.5 h-3.5 text-[var(--mm-text-secondary)]" />
-        </DsButton>
-      </div>
-      )}
+      {!reciteMode && !isEmbed && (() => {
+        const rootSourcePos = data.sourcePosition || 'right';
+        const rootActionsStyle: React.CSSProperties =
+          rootSourcePos === 'top'
+            ? { top: '100%', bottom: 'auto', right: 0, marginTop: '6px', zIndex: 20 }
+            : { bottom: '100%', top: 'auto', right: 0, marginBottom: '6px', zIndex: 20 };
+        return (
+          <div
+            className={cn(
+              "nodrag nopan absolute flex items-center justify-end",
+              isEditing
+                ? "invisible pointer-events-none"
+                : selected
+                  ? "visible pointer-events-auto"
+                  : "invisible pointer-events-none group-hover:visible group-hover:pointer-events-auto"
+            )}
+            style={rootActionsStyle}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <DsButton variant="ghost"
+              onClick={handleAddChild}
+              className="mm-collapse-btn bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] w-6 h-6 hover:bg-[var(--mm-bg-hover)]"
+              aria-label={t('actions.addChild')}
+            >
+              <Plus className="w-3.5 h-3.5 text-[var(--mm-text-secondary)]" />
+            </DsButton>
+          </div>
+        );
+      })()}
 
       {/* 动态渲染 Source Handle（与 BranchNode 统一：默认隐藏、hover/选中淡入的小锚点） */}
       {(() => {

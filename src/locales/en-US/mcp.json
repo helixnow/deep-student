@@ -436,6 +436,7 @@
     "stdio_missing_command": "Stdio MCP executable command not configured",
     "unsupported_transport_type": "Unsupported MCP transport type: {{type}}",
     "connection_lost": "Connection lost (transport closed)",
+    "invalid_protocol_response": "Server response is not a valid MCP protocol message. Please check the endpoint URL.",
     "auth_failed": "Authentication failed. Please check your API key configuration. ({{error}})",
     "auth_failed_for_server": "Authentication failed for {{serverId}}. Please check your API key configuration. ({{error}})",
     "auth_failed_check_key": "Authentication failed. Please check API key.",

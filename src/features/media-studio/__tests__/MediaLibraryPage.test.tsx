@@ -78,6 +78,8 @@ describe('MediaLibraryPage', () => {
     expect(within(empty).getByText('mediaStudio:empty.title')).toBeTruthy();
     expect(within(empty).getByText('mediaStudio:empty.subtitleNote')).toBeTruthy();
     expect(within(empty).queryByText('mediaStudio:empty.transcribe')).toBeNull();
+    expect(empty.querySelector('.study-shell-empty-state__icon')).toBeNull();
+    expect(empty.querySelector('[class*="rounded-2xl"]')).toBeNull();
     fireEvent.click(within(empty).getByRole('button', { name: /mediaStudio:import.button/ }));
     expect(imp.pick).toHaveBeenCalled();
     expect(within(empty).getByRole('button', { name: /mediaStudio:import.bilibili/ })).toBeTruthy();

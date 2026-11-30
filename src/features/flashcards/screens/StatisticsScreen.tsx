@@ -279,20 +279,26 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
 
   const setScreen = useFsrsReviewStore((state) => state.setScreen);
   const backToToday = useCallback(() => setScreen('today'), [setScreen]);
+  const onOpenSchedulerSettingsRef = useRef(onOpenSchedulerSettings);
+  onOpenSchedulerSettingsRef.current = onOpenSchedulerSettings;
+  const hasOpenSchedulerSettings = Boolean(onOpenSchedulerSettings);
+  const handleOpenSchedulerSettings = useCallback(() => {
+    onOpenSchedulerSettingsRef.current?.();
+  }, []);
   const mobileRightActions = useMemo(
-    () => (onOpenSchedulerSettings ? (
+    () => (hasOpenSchedulerSettings ? (
       <DsButton
         type="button"
         variant="ghost"
         size="icon"
         iconOnly
-        onClick={onOpenSchedulerSettings}
+        onClick={() => onOpenSchedulerSettingsRef.current?.()}
         aria-label={t('settings.scheduler.title')}
       >
         <SlidersHorizontal size={18} />
       </DsButton>
     ) : undefined),
-    [onOpenSchedulerSettings, t],
+    [hasOpenSchedulerSettings, t],
   );
   useFlashcardsMobileChrome({
     title: t('statistics.title'),
@@ -324,12 +330,12 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
                   <ArrowClockwise size={15} />
                   {t('statistics.retry')}
                 </DsButton>
-                {onOpenSchedulerSettings ? (
+                {hasOpenSchedulerSettings ? (
                   <DsButton
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={onOpenSchedulerSettings}
+                    onClick={handleOpenSchedulerSettings}
                     data-testid="fsrs-error-open-scheduler"
                   >
                     <SlidersHorizontal size={15} />
@@ -553,7 +559,9 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
 
             {advancedOpen ? (
               <div className="mt-3 flex flex-col gap-4" data-testid="fsrs-advanced-analytics">
-                <RetentionInsightsPanel onOpenSchedulerSettings={onOpenSchedulerSettings} />
+                <RetentionInsightsPanel
+                  onOpenSchedulerSettings={hasOpenSchedulerSettings ? handleOpenSchedulerSettings : undefined}
+                />
                 <section className="wb-fcx-panel">
                   <div className="wb-fcx-panel-head">
                     <h3 className="wb-fcx-panel-title">

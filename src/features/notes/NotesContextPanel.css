@@ -1,6 +1,18 @@
 /* NotesContextPanel — 单一滚动容器、大纲行 hover 预览与折叠箭头动效
  * 令牌来源：src/styles/notes-typography.css（--notes-radius-* / --dropdown-ease）。 */
 
+:root {
+  --notes-surface: hsl(var(--background));
+  --notes-surface-elevated: hsl(var(--background));
+}
+
+aside[data-notes-backlinks-panel],
+.notes-main-content[data-backlinks-overlay='true'] .notes-backlinks-panel,
+.notes-workspace[data-compact='true'] .notes-main-content .notes-backlinks-panel,
+.notes-properties-panel {
+  background-color: hsl(var(--background));
+}
+
 .notes-context-scroll,
 .notes-context-properties-scroll {
   min-height: 0;

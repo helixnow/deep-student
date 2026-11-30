@@ -105,4 +105,17 @@ describe('McpToolEditorModal validation and Escape handling', () => {
 
     expect(screen.getByTestId('modal-open-flag')).toHaveTextContent('false');
   });
+
+  it('uses server_name label key instead of placeholder key and renders block labels above full-width transport select', () => {
+    render(<ModalHarness initial={makeInitialState({ transportType: 'streamable_http', name: '' })} />);
+
+    const serverNameLabel = screen.getByText('settings:mcp_server_edit.server_name *');
+    expect(serverNameLabel.tagName).toBe('LABEL');
+    expect(serverNameLabel).toHaveClass('block');
+    expect(screen.queryByText('settings:placeholders.server_name *')).toBeNull();
+
+    const transportLabel = screen.getByText('settings:mcp_descriptions.transport_type');
+    expect(transportLabel.tagName).toBe('LABEL');
+    expect(transportLabel).toHaveClass('block');
+  });
 });

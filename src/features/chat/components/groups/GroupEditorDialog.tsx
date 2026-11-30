@@ -252,6 +252,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   embeddedInDialog = false,
 }) => {
   const { t } = useTranslation(['chatV2', 'common', 'skills', 'learningHub']);
+  const tRef = useRef(t);
+  tRef.current = t;
   const [activeTab, setActiveTab] = useState<EditorTabId>('general');
 
   // General & Prompt state
@@ -275,6 +277,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   const [rootsLoading, setRootsLoading] = useState(false);
   const [isAuthorizingRoot, setIsAuthorizingRoot] = useState(false);
   const [rootFolderItemCount, setRootFolderItemCount] = useState<number | null>(null);
+  const [rootFolderName, setRootFolderName] = useState<string | null>(null);
 
   // Study Space Goals & Workspace state
   const [examDate, setExamDate] = useState<string | null>(null);
@@ -496,23 +499,32 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     return undefined;
   }, [initial, mode]);
 
-  // Load VFS root folder item count in edit mode
+  // Load root folder metadata (display name + item count) in edit mode
   useEffect(() => {
     if (!resolvedRootFolderId) {
       setRootFolderItemCount(null);
+      setRootFolderName(null);
       return;
     }
     let cancelled = false;
-    dstu
-      .list(`/${resolvedRootFolderId}`)
-      .then((res) => {
-        if (!cancelled && res && res.ok) {
-          setRootFolderItemCount(res.value.length);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setRootFolderItemCount(null);
-      });
+    Promise.allSettled([
+      dstu.list(`/${resolvedRootFolderId}`),
+      dstu.get(`/${resolvedRootFolderId}`),
+    ]).then(([listSettled, nodeSettled]) => {
+      if (cancelled) return;
+      if (listSettled.status === 'fulfilled' && listSettled.value && listSettled.value.ok) {
+        setRootFolderItemCount(listSettled.value.value.length);
+      } else {
+        setRootFolderItemCount(null);
+      }
+      if (nodeSettled.status === 'fulfilled' && nodeSettled.value && nodeSettled.value.ok) {
+        const rawName = nodeSettled.value.value.name?.trim() ?? '';
+        const cleaned = stripEmojiText(rawName).trim() || rawName;
+        setRootFolderName(cleaned && cleaned !== resolvedRootFolderId ? cleaned : null);
+      } else {
+        setRootFolderName(null);
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -592,7 +604,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
               sourceId: id,
               resourceHash: '',
               type: 'file' as const,
-              name: id,
+              name: tRef.current('learningHub:resourceType.file', { defaultValue: 'Document' }),
             })),
           );
         }
@@ -1114,8 +1126,11 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     <span className="text-muted-foreground">
                       {t('studySpace.fields.rootFolder')}:
                     </span>
-                    <span className="truncate font-mono tabular-nums text-foreground">
-                      {resolvedRootFolderId}
+                    <span className="truncate text-foreground">
+                      {rootFolderName
+                        || stripEmojiText(name).trim()
+                        || (initial?.name ? stripEmojiText(initial.name).trim() || initial.name : '')
+                        || t('learningHub:folder.label', { defaultValue: 'Folder' })}
                     </span>
                     {rootFolderItemCount !== null ? (
                       <Badge
@@ -1236,6 +1251,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   <div className="space-y-2 pt-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
+                        aria-label={t('page.groupDefaultRuntimeRoot')}
                         value={defaultRuntimeRootId}
                         onChange={(e) => handleSelectRuntimeRoot(e.target.value)}
                         disabled={rootsLoading || isAuthorizingRoot}
@@ -1248,13 +1264,26 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               {selectedRuntimeRootPath || defaultRuntimeRootId}
                             </option>
                           )}
-                        {runtimeRoots.map((root) => (
-                          <option key={root.id} value={root.id}>
-                            {root.label || root.id}
-                            {root.access === 'read_only' ? ' (RO)' : ''}
-                            {root.path ? ` - ${root.path}` : ''}
-                          </option>
-                        ))}
+                        {runtimeRoots.map((root) => {
+                          const rawLabel = (root.label || '').trim();
+                          const baseLabel =
+                            root.id === 'workspace' && (!rawLabel || rawLabel === 'Workspace')
+                              ? t('studySpace.fields.runtimeRootWorkspaceLabel')
+                              : root.id === 'host' && (!rawLabel || rawLabel === 'Host cwd')
+                                ? t('studySpace.fields.runtimeRootHostLabel')
+                                : rawLabel || root.id;
+                          const accessSuffix =
+                            root.access === 'read_only'
+                              ? t('studySpace.fields.runtimeRootReadOnlySuffix')
+                              : '';
+                          return (
+                            <option key={root.id} value={root.id}>
+                              {baseLabel}
+                              {accessSuffix}
+                              {root.path ? ` - ${root.path}` : ''}
+                            </option>
+                          );
+                        })}
                       </select>
                       {!isMobilePlatform() ? (
                         <DsButton

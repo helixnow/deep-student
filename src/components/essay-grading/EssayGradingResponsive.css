@@ -40,12 +40,18 @@
   border-bottom-width: 1px;
 }
 
+/* Ensure Popover's intermediate inline-flex wrapper and trigger button shrink inside .essay-footer-model */
+.essay-input-footer .essay-footer-model > div,
+.essay-input-footer .essay-footer-model button {
+  max-width: 100%;
+  min-width: 0;
+}
+
 /* ── Narrow Essay Input & Settings Panes (<= 560px container) ── */
 @container essay-pane (max-width: 560px) {
   .essay-input-toolbar {
     flex-wrap: wrap;
-    row-gap: 4px;
-    column-gap: 4px;
+    gap: 4px;
     padding-inline: 10px;
   }
 
@@ -68,13 +74,15 @@
 
   .essay-input-footer {
     flex-wrap: wrap;
-    row-gap: 6px;
-    column-gap: 8px;
+    gap: 6px 8px;
     padding-inline: 12px;
   }
 
-  .essay-input-footer .essay-footer-model {
-    max-width: 148px;
+  .essay-input-footer .essay-footer-model,
+  .essay-input-footer .essay-footer-model > div,
+  .essay-input-footer .essay-footer-model button {
+    max-width: 140px;
+    min-width: 0;
   }
 
   .essay-input-footer .essay-stat-secondary,
@@ -97,8 +105,11 @@
     padding-inline: 10px;
   }
 
-  .essay-input-footer .essay-footer-model {
+  .essay-input-footer .essay-footer-model,
+  .essay-input-footer .essay-footer-model > div,
+  .essay-input-footer .essay-footer-model button {
     max-width: 120px;
+    min-width: 0;
   }
 
   .essay-input-footer .essay-stat-limit {
@@ -142,7 +153,7 @@
     width: 100%;
     flex: 0 0 100%;
     justify-content: space-between;
-    border-top: 1px solid hsl(var(--border) / 0.2);
+    border-top: 1px solid hsl(var(--border) / 20%);
     padding: 4px 12px;
   }
 

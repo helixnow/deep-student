@@ -8,7 +8,7 @@
  */
 
 import React, { lazy, Suspense, useState, useCallback, useMemo, useEffect } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
 import {
@@ -554,13 +554,13 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
           )}
 
           {/* 选择练习模式：按「即时刷题」与「模拟与专项」两个扁平分组规整 */}
-          <div className="space-y-4">
+          <div className="@container/practice-launcher space-y-4">
             <div>
               <h3 className="text-xs font-medium text-muted-foreground mb-2 flex items-center gap-1.5">
                 <Play size={13} />
                 {t('practice:questionBank.practice.chooseMode')}
               </h3>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+              <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[640px]/practice-launcher:grid-cols-3 @[960px]/practice-launcher:grid-cols-5">
                 {modes.filter((m) => !m.isAdvanced).map(({ key, icon: Icon, label, desc, isAdvanced }) => {
                   const isModeActive = key === 'by_tag' && isTagPickerOpen;
                   return (
@@ -570,24 +570,24 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
                       onClick={() => handleModeClick(key, isAdvanced)}
                       aria-expanded={isModeActive}
                       className={cn(
-                        '!relative !h-auto !min-h-[68px] !flex-col !items-start !justify-start !rounded-xl !border !p-2.5 !text-left',
+                        '!relative !h-auto !min-h-[68px] w-full min-w-0 !whitespace-normal !flex-col !items-start !justify-start !rounded-xl !border !p-2.5 !text-left',
                         'ui-press ui-state-colors',
                         !isModeActive && 'border-border/45 bg-transparent hover:border-border/75 hover:bg-foreground/[0.03]',
                         isModeActive && 'border-primary/45 bg-primary/[0.06] text-foreground'
                       )}
                     >
-                      <div className="flex w-full items-center gap-2">
-                        <div className={cn('rounded-md p-1.5 transition-colors', isModeActive ? 'bg-primary/10' : 'bg-foreground/[0.04]')}>
+                      <div className="flex w-full min-w-0 items-center gap-2">
+                        <div className={cn('shrink-0 rounded-md p-1.5 transition-colors', isModeActive ? 'bg-primary/10' : 'bg-foreground/[0.04]')}>
                           <Icon className={cn('h-4 w-4 transition-colors', isModeActive ? 'text-primary' : 'text-muted-foreground')} />
                         </div>
-                        <div className="text-sm font-medium">{label}</div>
+                        <div className="min-w-0 flex-1 break-words text-sm font-medium leading-snug">{label}</div>
+                        {key === 'review_first' && stats && stats.review > 0 && (
+                          <span className="ml-auto shrink-0 font-mono text-xs font-medium tabular-nums text-warning">
+                            {stats.review}
+                          </span>
+                        )}
                       </div>
-                      <div className="mt-1 text-xs text-muted-foreground">{desc}</div>
-                      {key === 'review_first' && stats && stats.review > 0 && (
-                        <span className="absolute right-2.5 top-2.5 font-mono text-xs font-medium tabular-nums text-warning">
-                          {stats.review}
-                        </span>
-                      )}
+                      <div className="mt-1 w-full min-w-0 break-words text-xs leading-relaxed text-muted-foreground">{desc}</div>
                     </DsButton>
                   );
                 })}
@@ -595,7 +595,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
             </div>
 
             <div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[720px]/practice-launcher:grid-cols-4">
                 {modes.filter((m) => m.isAdvanced).map(({ key, icon: Icon, label, desc, isAdvanced }) => {
                   const isModeActive = activeAdvanced === key;
                   return (
@@ -605,21 +605,21 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
                       onClick={() => handleModeClick(key, isAdvanced)}
                       aria-expanded={isModeActive}
                       className={cn(
-                        '!relative !h-auto !min-h-[68px] !flex-col !items-start !justify-start !rounded-xl !border !p-2.5 !text-left',
+                        '!relative !h-auto !min-h-[68px] w-full min-w-0 !whitespace-normal !flex-col !items-start !justify-start !rounded-xl !border !p-2.5 !text-left',
                         'ui-press ui-state-colors',
                         !isModeActive && 'border-border/45 bg-transparent hover:border-border/75 hover:bg-foreground/[0.03]',
                         isModeActive && 'border-primary/45 bg-primary/[0.06] text-foreground'
                       )}
                     >
-                      <div className="flex w-full items-center gap-2">
-                        <div className={cn('rounded-md p-1.5 transition-colors', isModeActive ? 'bg-primary/10' : 'bg-foreground/[0.04]')}>
+                      <div className="flex w-full min-w-0 items-center gap-2">
+                        <div className={cn('shrink-0 rounded-md p-1.5 transition-colors', isModeActive ? 'bg-primary/10' : 'bg-foreground/[0.04]')}>
                           <Icon className={cn('h-4 w-4 transition-colors', isModeActive ? 'text-primary' : 'text-muted-foreground')} />
                         </div>
-                        <div className="text-sm font-medium">{label}</div>
+                        <div className="min-w-0 flex-1 break-words text-sm font-medium leading-snug">{label}</div>
                       </div>
-                      <div className="mt-1 text-xs text-muted-foreground">{desc}</div>
+                      <div className="mt-1 w-full min-w-0 break-words text-xs leading-relaxed text-muted-foreground">{desc}</div>
                       {modeSummaries[key] && (
-                        <div className="mt-1 text-xs leading-tight">{modeSummaries[key]}</div>
+                        <div className="mt-1 w-full min-w-0 break-words text-xs leading-tight">{modeSummaries[key]}</div>
                       )}
                     </DsButton>
                   );

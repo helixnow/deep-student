@@ -167,4 +167,53 @@ describe('QuestionInlineEditor source trigger', () => {
     });
     expect(onCreate.mock.calls[0][0].status).toBe('review');
   });
+
+  it('does not show empty-content validation error merely on focus, Tab, or pointerDown + blur without typing', () => {
+    render(
+      <QuestionInlineEditor
+        mode="create"
+        examId="exam_1"
+        question={null}
+        onCreate={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByPlaceholderText(/题干|题目内容|content/i);
+    fireEvent.focus(textarea);
+    fireEvent.pointerDown(textarea);
+    fireEvent.keyDown(textarea, { key: 'Tab' });
+    fireEvent.blur(textarea);
+
+    expect(document.getElementById('inline-edit-content-error')).toBeNull();
+    expect(textarea).toHaveAttribute('aria-invalid', 'false');
+
+    // Typing and clearing content, then blurring, DOES trigger the required validation message
+    fireEvent.change(textarea, { target: { value: '临时内容' } });
+    fireEvent.change(textarea, { target: { value: '' } });
+    fireEvent.blur(textarea);
+
+    expect(document.getElementById('inline-edit-content-error')).not.toBeNull();
+    expect(textarea).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('shows empty-content validation error when clicking Submit with untouched empty content', () => {
+    render(
+      <QuestionInlineEditor
+        mode="create"
+        examId="exam_1"
+        question={null}
+        onCreate={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByPlaceholderText(/题干|题目内容|content/i);
+    expect(document.getElementById('inline-edit-content-error')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /创建题目|保存/i }));
+
+    expect(document.getElementById('inline-edit-content-error')).not.toBeNull();
+    expect(textarea).toHaveAttribute('aria-invalid', 'true');
+  });
 });

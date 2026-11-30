@@ -174,6 +174,8 @@ export interface LearningHubSidebarProps {
   onMultiSelectModeChange?: (active: boolean) => void;
   /** ★ 外部全局顶栏可调用的多选模式切换句柄（由本组件持续写入最新闭包） */
   multiSelectToggleRef?: React.MutableRefObject<(() => void) | null>;
+  /** ★ 附件挑选模式（从聊天输入框「+ → 添加附件资源库」进入）：点击非文件夹资源直接注入对话上下文 */
+  attachOnClick?: boolean;
 }
 
 /**

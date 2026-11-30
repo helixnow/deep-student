@@ -129,4 +129,12 @@ describe('EnhancedPdfViewer 768px mobile breakpoint alignment', () => {
       }),
     ).toBe(true);
   });
+
+  it('merges hosted FilePreviewAppWindow overflow actions into EnhancedPdfViewer single more dropdown', () => {
+    expect(viewerSource).toContain("closest<HTMLElement>('[data-file-preview-root]')");
+    expect(viewerSource).toContain("new CustomEvent('file-preview-shell-action'");
+    expect(viewerSource).toContain("t('workbench:filePreview.saveAs')");
+    expect(viewerSource).toContain("t('workbench:filePreview.openExternal')");
+    expect(viewerSource).toContain("t('workbench:filePreview.showInFolder')");
+  });
 });

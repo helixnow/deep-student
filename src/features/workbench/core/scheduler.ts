@@ -45,8 +45,10 @@ import {
 } from './occlusion';
 import { recordSchedulerSample } from './perfMonitor';
 import { isWindowDirty } from './windowCloseGuard';
-import type { WindowLifecycle, WorkbenchWindow } from './types';
-import { computeTiledFrame, getTilingRatioForWindow } from './tiling';
+import type { Size, WindowLifecycle, WorkbenchWindow } from './types';
+import { computeTiledFrame, getTiledPeerWindow, getTilingRatioForWindow } from './tiling';
+
+const FALLBACK_MIN_SIZE: Size = { w: 320, h: 240 };
 
 export const DEFAULT_MEMORY_BUDGET = 12;
 export const MACOS_MEMORY_BUDGET = 9;
@@ -527,13 +529,20 @@ export function recomputeLifecycles(): void {
   // 物化为 floating clone，使遮挡计算与 WindowShell 的 active pair ratio 一致。
   const occlusionWins = wins.map((win) => {
     if (win.displayMode === 'floating') return win;
+    const isLeftRight = win.displayMode === 'tiled-left' || win.displayMode === 'tiled-right';
+    const peerWin = isLeftRight ? getTiledPeerWindow(state.windows, win.id) : undefined;
+    const minSize = appRegistry.get(win.typeId)?.minSize ?? FALLBACK_MIN_SIZE;
+    const peerMinSize = peerWin
+      ? (appRegistry.get(peerWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+      : undefined;
     const frame = computeTiledFrame(win.displayMode, {
       desktopSize: state.desktopSize,
       margin: 0,
-      ratio:
-        win.displayMode === 'tiled-left' || win.displayMode === 'tiled-right'
-          ? getTilingRatioForWindow(state.windows, state.tilingRatios, win.id)
-          : undefined,
+      ratio: isLeftRight
+        ? getTilingRatioForWindow(state.windows, state.tilingRatios, win.id)
+        : undefined,
+      minSize,
+      peerMinSize,
     });
     return frame ? { ...win, frame, displayMode: 'floating' as const } : win;
   });

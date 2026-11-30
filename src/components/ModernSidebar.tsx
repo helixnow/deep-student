@@ -344,7 +344,6 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const workbenchModePendingRef = useRef(false);
   const draggedRecentGroupIdRef = useRef<string | null>(null);
   const draggedSessionIdRef = useRef<string | null>(null);
-  const deleteConfirmResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
     try {
       return sessionManager.getCurrentSessionId() || localStorage.getItem('chat-v2-last-session-id');
@@ -513,6 +512,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [draggedRecentGroupId]);
 
   const handleRecentSessionOpen = useCallback((sessionId: string) => {
+    setConfirmingDeleteSessionId(null);
     markSessionSidebarIndicatorSeen(sessionId);
     setActiveSessionId(sessionId);
     const targetSession = recentSessions.find((item) => item.id === sessionId);
@@ -553,31 +553,45 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     }
   }, []);
 
-  const clearDeleteConfirmResetTimer = useCallback(() => {
-    if (deleteConfirmResetTimerRef.current) {
-      clearTimeout(deleteConfirmResetTimerRef.current);
-      deleteConfirmResetTimerRef.current = null;
-    }
+  const resetDeleteConfirmation = useCallback(() => {
+    setConfirmingDeleteSessionId(null);
   }, []);
 
-  const resetDeleteConfirmation = useCallback(() => {
-    clearDeleteConfirmResetTimer();
-    setConfirmingDeleteSessionId(null);
-  }, [clearDeleteConfirmResetTimer]);
-
-  // 删除是危险操作：菜单点击后进入行内二次确认，5s 无操作自动收回
+  // 删除是危险操作：菜单点击后进入行内二次确认，保持可见直到用户取消、确认、按 Esc、点击空白处或切换条目
   const beginDeleteConfirmation = useCallback((sessionId: string) => {
     setOpenRecentSessionMenuId(null);
     setConfirmingArchiveSessionId(null);
-    clearDeleteConfirmResetTimer();
     setConfirmingDeleteSessionId(sessionId);
-    deleteConfirmResetTimerRef.current = setTimeout(() => {
-      deleteConfirmResetTimerRef.current = null;
-      setConfirmingDeleteSessionId(null);
-    }, 5000);
-  }, [clearDeleteConfirmResetTimer]);
+  }, []);
 
-  useEffect(() => clearDeleteConfirmResetTimer, [clearDeleteConfirmResetTimer]);
+  useEventRegistry(
+    confirmingDeleteSessionId
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            listener: (event: Event) => {
+              const keyEvent = event as KeyboardEvent;
+              if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
+              if (keyEvent.key === 'Escape') {
+                keyEvent.preventDefault();
+                setConfirmingDeleteSessionId(null);
+              }
+            },
+          },
+          {
+            target: 'document',
+            type: 'pointerdown',
+            listener: (event: Event) => {
+              const target = event.target as HTMLElement | null;
+              if (target?.closest('[data-session-delete-confirm]')) return;
+              setConfirmingDeleteSessionId(null);
+            },
+          },
+        ]
+      : [],
+    [confirmingDeleteSessionId],
+  );
 
   const startRecentSessionRename = useCallback((session: ChatSession) => {
     setOpenRecentSessionMenuId(null);

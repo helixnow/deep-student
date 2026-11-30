@@ -1143,12 +1143,12 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                           : tab.name
                       }
                       onClick={() => setCurrentSheetIndex(index)}
-                      className={`h-6 [@media(pointer:coarse)]:!h-11 flex-shrink-0 rounded-sm py-0 text-xs transition-colors duration-150 ${
+                      className={`h-6 [@media(pointer:coarse)]:!h-11 flex-shrink-0 rounded-sm border py-0 text-xs transition-colors duration-150 ${
                         compactTabs ? 'max-w-[6rem] px-1.5' : 'max-w-[10rem] px-2'
                       } ${
                         isActive
-                          ? 'bg-primary/10 font-medium text-primary shadow-[inset_0_2px_0_0_hsl(var(--primary))]'
-                          : 'text-muted-foreground hover:text-foreground'
+                          ? 'border-border/70 bg-background font-medium text-foreground shadow-2xs'
+                          : 'border-transparent text-muted-foreground hover:text-foreground'
                       }`}
                     >
                       <span className="min-w-0 truncate">{tab.name}</span>
@@ -1190,7 +1190,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                 <span
                   role="tab"
                   aria-selected={true}
-                  className="inline-flex h-6 items-center rounded-sm bg-primary/10 px-2 text-xs font-medium text-primary shadow-[inset_0_2px_0_0_hsl(var(--primary))]"
+                  className="inline-flex h-6 items-center rounded-sm border border-border/60 bg-background px-2 text-xs font-medium text-foreground"
                   title={sheetTabs[0].name}
                 >
                   <span className="truncate">{sheetTabs[0].name}</span>

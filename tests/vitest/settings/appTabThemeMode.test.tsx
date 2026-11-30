@@ -70,7 +70,7 @@ describe('AppearanceTab theme mode settings', () => {
     expect(screen.getByText('外观 / 主题')).toBeInTheDocument();
     expect(screen.queryByText('自定义主题、字体、缩放和界面视觉风格。')).not.toBeInTheDocument();
     expect(screen.queryByText('使用浅色、深色，或匹配系统设置')).not.toBeInTheDocument();
-    expect(screen.getByText('外观 / 主题').parentElement?.parentElement).toHaveClass('items-stretch', 'md:!items-center');
+    expect(screen.getByText('外观 / 主题').parentElement?.parentElement).toHaveClass('items-stretch', '[@container_(min-width:600px)]:!items-center');
     expect(screen.getByRole('radio', { name: '亮色' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: '暗色' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: '系统' })).toBeInTheDocument();

@@ -205,7 +205,7 @@ export const QuestionFavoritesView: React.FC<QuestionFavoritesViewProps> = ({
           <div className="flex items-center gap-1.5">
             <Star size={13} weight="fill" className="flex-shrink-0 text-warning" />
             <span className="truncate font-mono text-xs font-medium tabular-nums text-foreground/90">
-              {question.questionLabel || question.cardId}
+              {question.questionLabel || `#${index + 1}`}
             </span>
           </div>
           <p className="mt-1 line-clamp-2 text-sm text-foreground/85 leading-relaxed">

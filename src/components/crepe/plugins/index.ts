@@ -17,10 +17,12 @@ import {
 } from '@/ui-plugins/official/editor/editorSlots';
 
 // 插件导入
+import { editorStateOptionsCtx, inputRulesCtx } from '@milkdown/kit/core';
 import * as automdPlugin from '@milkdown/plugin-automd';
 import type { InlineSyncConfig, ShouldSyncNode } from '@milkdown/plugin-automd';
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import { NodeSelection } from '@milkdown/prose/state';
+import { patchCrepeLatexInputRules } from './latexInputRules';
 import { searchHighlightPlugin } from './searchHighlight';
 import { agentHighlightPlugin } from './agentHighlight';
 import { calloutPlugin } from './callout';
@@ -176,11 +178,54 @@ function nodeContainsUnsafeAutomdTarget(
   return unsafe;
 }
 
+function countMatchingDelimiterMarks(node: ProseNode, delimiter: string): number {
+  let count = 0;
+  for (const mark of node.marks) {
+    const name = mark.type.name;
+    const marker = mark.attrs?.marker;
+    if (delimiter === '*' && (name === 'emphasis' || name === 'strong') && (marker === undefined || marker === '*')) {
+      count += 1;
+    } else if (delimiter === '_' && (name === 'emphasis' || name === 'strong') && marker === '_') {
+      count += 1;
+    } else if (delimiter === '~' && (name === 'strike_through' || name === 'strikethrough')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * 检测段落内是否存在紧贴已解析格式区段的未配对对称分隔符（如输入 `**bold*` 第一个闭合 `*` 时，
+ * Remark 会抢先拆成孤立 `"*"` + `<em>bold</em>`，导致随后输入第二个 `*` 退化为斜体）。
+ */
+function nodeHasUnbalancedSymmetricDelimiters(node: ProseNode): boolean {
+  for (let i = 0; i + 1 < node.childCount; i += 1) {
+    const left = node.child(i);
+    const right = node.child(i + 1);
+    if (!left.isText || !right.isText || !left.text || !right.text) continue;
+
+    const tail = left.text[left.text.length - 1];
+    if (tail === '*' || tail === '_' || tail === '~') {
+      if (countMatchingDelimiterMarks(right, tail) > countMatchingDelimiterMarks(left, tail)) {
+        return true;
+      }
+    }
+
+    const head = right.text[0];
+    if (head === '*' || head === '_' || head === '~') {
+      if (countMatchingDelimiterMarks(left, head) > countMatchingDelimiterMarks(right, head)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * 包装 `@milkdown/plugin-automd` 的 `shouldSyncNode` 判定：
  * 当段落包含 `$`（LaTeX 行内/块级数学语法）、`math_inline` / `wikilink` 原子节点、
- * 处于 `NodeSelection` 或原子节点属性吞没占位符时跳过 automd 重写，
- * 避免 `calcOffset` 越界抛出 `RangeError`、占位符残留或破坏已有格式标记。
+ * 处于 `NodeSelection`、原子节点属性吞没占位符或对称标记尚未闭合时跳过 automd 重写，
+ * 避免 `calcOffset` 越界抛出 `RangeError`、占位符残留或将 `**bold**` 提前降级为斜体。
  */
 export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): ShouldSyncNode {
   const baseShouldSync = prevCfg.shouldSyncNode;
@@ -194,6 +239,10 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
     if (!baseShouldSync(context)) return false;
     const { prevNode, nextNode, tr, text } = context;
     if (tr?.selection instanceof NodeSelection) return false;
+    if (!text || nextNode.content.size === 0 || !nextNode.textContent) return false;
+    if (placeholders.some((p) => text.includes(p) && !nextNode.textContent.includes(p))) {
+      return false;
+    }
     if (
       text.includes('$') ||
       prevNode.textContent.includes('$') ||
@@ -206,6 +255,12 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
     if (
       nodeContainsUnsafeAutomdTarget(prevNode, placeholders) ||
       nodeContainsUnsafeAutomdTarget(nextNode, placeholders)
+    ) {
+      return false;
+    }
+    if (
+      nodeHasUnbalancedSymmetricDelimiters(nextNode) &&
+      !nodeHasUnbalancedSymmetricDelimiters(prevNode)
     ) {
       return false;
     }
@@ -237,19 +292,31 @@ export const applyCrepePlugins = (
       return undefined;
     }
   })();
-  if (
-    enabled(options.automd) &&
-    inlineSyncConfigSlice?.key &&
-    typeof crepe.editor?.config === 'function'
-  ) {
+  if (typeof crepe.editor?.config === 'function') {
     crepe.editor.config((ctx) => {
-      if (typeof ctx.isInjected === 'function' && !ctx.isInjected(inlineSyncConfigSlice.key)) {
-        return;
+      if (
+        enabled(options.automd) &&
+        inlineSyncConfigSlice?.key &&
+        (typeof ctx.isInjected !== 'function' || ctx.isInjected(inlineSyncConfigSlice.key))
+      ) {
+        ctx.update(inlineSyncConfigSlice.key, (prevCfg) => ({
+          ...prevCfg,
+          shouldSyncNode: createSafeAutomdShouldSyncNode(prevCfg),
+        }));
       }
-      ctx.update(inlineSyncConfigSlice.key, (prevCfg) => ({
-        ...prevCfg,
-        shouldSyncNode: createSafeAutomdShouldSyncNode(prevCfg),
-      }));
+      if (
+        typeof ctx.isInjected === 'function' &&
+        ctx.isInjected(editorStateOptionsCtx) &&
+        ctx.isInjected(inputRulesCtx)
+      ) {
+        ctx.update(editorStateOptionsCtx, (prevStateOpts) => (stateOptions) => {
+          const resolved = prevStateOpts(stateOptions);
+          if (resolved.schema) {
+            patchCrepeLatexInputRules(ctx.get(inputRulesCtx), resolved.schema);
+          }
+          return resolved;
+        });
+      }
     });
   }
 };

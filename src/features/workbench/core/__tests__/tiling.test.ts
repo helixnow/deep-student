@@ -5,7 +5,11 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  clampTilingRatioForPair,
+  computeTiledFrame,
+  DEFAULT_TILE_MARGIN,
   getActiveTilingPair,
+  getTiledPeerWindow,
   getTilingRatioForWindow,
   hasDockObstructedFloatingWindow,
   hasDockObstructedWindow,
@@ -143,5 +147,90 @@ describe('tiling — hasDockObstructedFloatingWindow', () => {
     const minimized = makeWin({ displayMode: 'floating', minimized: true, frame: { x: 48, y: 0, w: 1065, h: 710 } });
     const maximized = makeWin({ displayMode: 'maximized', frame: { x: 48, y: 0, w: 1065, h: 710 } });
     expect(hasDockObstructedFloatingWindow([above, leftCorner, minimized, maximized], desktop)).toBe(false);
+  });
+});
+
+describe('tiling — peerMinSize 1000x800 zero-overlap split & ratio bounds', () => {
+  beforeEach(() => resetActiveTilingPairCacheForTests());
+
+  it('guarantees zero overlap at 1000x800 for 480 + 640 minSizes across ratios (including 0.52)', () => {
+    for (const ratio of [0.25, 0.45, 0.5, 0.52, 0.65, 0.8]) {
+      const left = computeTiledFrame('tiled-left', {
+        desktopSize: { w: 1000, h: 800 },
+        margin: DEFAULT_TILE_MARGIN,
+        ratio,
+        minSize: { w: 480, h: 420 },
+        peerMinSize: { w: 640, h: 460 },
+      })!;
+      const right = computeTiledFrame('tiled-right', {
+        desktopSize: { w: 1000, h: 800 },
+        margin: DEFAULT_TILE_MARGIN,
+        ratio,
+        minSize: { w: 640, h: 460 },
+        peerMinSize: { w: 480, h: 420 },
+      })!;
+
+      expect(left.x + left.w + DEFAULT_TILE_MARGIN).toBe(right.x);
+      expect(right.x + right.w + DEFAULT_TILE_MARGIN).toBe(1000);
+    }
+
+    // Specifically at 0.52 on 1000x800 (availW=976), rightFloor caps at 488 so leftW=488, rightW=488
+    const left52 = computeTiledFrame('tiled-left', {
+      desktopSize: { w: 1000, h: 800 },
+      margin: DEFAULT_TILE_MARGIN,
+      ratio: 0.52,
+      minSize: { w: 480, h: 420 },
+      peerMinSize: { w: 640, h: 460 },
+    })!;
+    const right52 = computeTiledFrame('tiled-right', {
+      desktopSize: { w: 1000, h: 800 },
+      margin: DEFAULT_TILE_MARGIN,
+      ratio: 0.52,
+      minSize: { w: 640, h: 460 },
+      peerMinSize: { w: 480, h: 420 },
+    })!;
+    expect(left52.w).toBe(488);
+    expect(right52.x).toBe(504);
+    expect(right52.w).toBe(488);
+  });
+
+  it('applies unified split math even when peer minSize.w === 0', () => {
+    const left = computeTiledFrame('tiled-left', {
+      desktopSize: { w: 1000, h: 800 },
+      margin: DEFAULT_TILE_MARGIN,
+      ratio: 0.2,
+      minSize: { w: 480, h: 420 },
+      peerMinSize: { w: 0, h: 0 },
+    })!;
+    const right = computeTiledFrame('tiled-right', {
+      desktopSize: { w: 1000, h: 800 },
+      margin: DEFAULT_TILE_MARGIN,
+      ratio: 0.2,
+      minSize: { w: 0, h: 0 },
+      peerMinSize: { w: 480, h: 420 },
+    })!;
+
+    expect(left.x + left.w + DEFAULT_TILE_MARGIN).toBe(right.x);
+    expect(right.x + right.w + DEFAULT_TILE_MARGIN).toBe(1000);
+  });
+
+  it('getTiledPeerWindow returns active peer and clampTilingRatioForPair clamps to feasible bounds', () => {
+    const left = makeWin({ id: 'w-left', displayMode: 'tiled-left', zIndex: 10 });
+    const right = makeWin({ id: 'w-right', displayMode: 'tiled-right', zIndex: 12 });
+    const floating = makeWin({ id: 'w-float', displayMode: 'floating', zIndex: 5 });
+    const windows = toMap([left, right, floating]);
+
+    expect(getTiledPeerWindow(windows, left.id)?.id).toBe(right.id);
+    expect(getTiledPeerWindow(windows, right.id)?.id).toBe(left.id);
+    expect(getTiledPeerWindow(windows, floating.id)).toBeUndefined();
+
+    const clampedHigh = clampTilingRatioForPair(
+      0.7,
+      1000,
+      DEFAULT_TILE_MARGIN,
+      { w: 480, h: 420 },
+      { w: 640, h: 460 },
+    );
+    expect(clampedHigh).toBeCloseTo(488 / 976, 5);
   });
 });

@@ -46,6 +46,7 @@ export interface WorkbenchHostBridge {
   isPdfPageActivationType(typeId: string): boolean;
   openPdfPage(request: WorkbenchOpenPdfRequest): Promise<{ delivered: boolean }>;
   consumeHandoff(): WorkbenchHandoffSnapshot | null;
+  handoffToLegacyShell?(): WorkbenchHandoffSnapshot | null;
   installLegacyNavigationFallback(): void;
   hasDirtyWindows(): boolean;
   runDeactivationTransaction(reason: WorkbenchDeactivationReason): Promise<unknown>;
@@ -123,6 +124,10 @@ export async function openWorkbenchPdfPage(
 
 export function consumeWorkbenchHandoff(): WorkbenchHandoffSnapshot | null {
   return bridge?.consumeHandoff() ?? null;
+}
+
+export function handoffWorkbenchToLegacy(): WorkbenchHandoffSnapshot | null {
+  return bridge?.handoffToLegacyShell?.() ?? null;
 }
 
 export function installLegacyWorkbenchNavigation(): void {

@@ -188,6 +188,67 @@ export function getTilingRatioForWindow(
   return clampTilingRatio(ratios[pair.key] ?? 0.5);
 }
 
+/** 若 windowId 属于当前左右平铺对，返回对侧窗口；否则返回 undefined。 */
+export function getTiledPeerWindow(
+  windows: Record<string, WorkbenchWindow> | readonly WorkbenchWindow[],
+  windowId: string,
+): WorkbenchWindow | undefined {
+  const pair = getActiveTilingPair(windows);
+  if (!pair) return undefined;
+  if (pair.left.id === windowId) return pair.right;
+  if (pair.right.id === windowId) return pair.left;
+  return undefined;
+}
+
+/**
+ * 给定桌面宽、平铺间距与左右窗口最小宽度，计算当前左右平铺对的可行分割比上下界
+ * `[max(MIN_TILING_RATIO, leftFloor / availW), min(MAX_TILING_RATIO, (availW - rightFloor) / availW)]`。
+ */
+export function getTilingRatioBounds(
+  desktopW: number,
+  margin: number,
+  leftMinSize?: Size,
+  rightMinSize?: Size,
+): { min: number; max: number } {
+  const m = Math.max(0, margin);
+  const availW = Math.max(0, desktopW - m * 3);
+  if (availW <= 0) {
+    return { min: MIN_TILING_RATIO, max: MAX_TILING_RATIO };
+  }
+  const minOtherW = Math.ceil(availW / 2);
+  const maxSingleSideMinW = Math.max(0, availW - minOtherW);
+  const rawLeftW = leftMinSize?.w ?? 0;
+  const leftFloor =
+    Number.isFinite(rawLeftW) && rawLeftW > 0
+      ? Math.min(Math.round(rawLeftW), maxSingleSideMinW)
+      : 0;
+  const rawRightW = rightMinSize?.w ?? 0;
+  const rightFloor =
+    Number.isFinite(rawRightW) && rawRightW > 0
+      ? Math.min(Math.round(rawRightW), maxSingleSideMinW)
+      : 0;
+  const min = Math.max(MIN_TILING_RATIO, leftFloor / availW);
+  const max = Math.min(MAX_TILING_RATIO, (availW - rightFloor) / availW);
+  if (min > max) {
+    const mid = clampTilingRatio(0.5);
+    return { min: mid, max: mid };
+  }
+  return { min, max };
+}
+
+/** 将分割比收束到当前左右平铺对的可行边界内（兼顾 [0.2, 0.8] 与双侧 minSize）。 */
+export function clampTilingRatioForPair(
+  ratio: number,
+  desktopW: number,
+  margin: number,
+  leftMinSize?: Size,
+  rightMinSize?: Size,
+): number {
+  const clamped = clampTilingRatio(ratio);
+  const { min, max } = getTilingRatioBounds(desktopW, margin, leftMinSize, rightMinSize);
+  return Math.min(max, Math.max(min, clamped));
+}
+
 /** 吸附区 → 显示模式（松手落位 / SnapPreview 共用） */
 export function zoneToDisplayMode(zone: SnapZone): DisplayMode | null {
   switch (zone) {
@@ -265,7 +326,7 @@ export function computeTiledFrame(mode: DisplayMode, ctx: TilingFrameContext): F
   let leftW: number;
   let rightW: number;
   let rightX: number;
-  if (safePeerMinW > 0 && (mode === 'tiled-left' || mode === 'tiled-right')) {
+  if (ctx.peerMinSize !== undefined && (mode === 'tiled-left' || mode === 'tiled-right')) {
     const leftFloor = mode === 'tiled-left' ? safeMinW : safePeerMinW;
     const rightFloor = mode === 'tiled-right' ? safeMinW : safePeerMinW;
     const splitLeftW = Math.min(availW - rightFloor, Math.max(leftFloor, baseLeftW));

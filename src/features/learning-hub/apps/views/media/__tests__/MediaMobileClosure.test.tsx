@@ -1,9 +1,11 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { AudioPlayer } from '../AudioPlayer';
 import { VideoPlayer } from '../VideoPlayer';
 import { useMediaPlayback } from '../useMediaPlayback';
 import { TranscriptPanel } from '../TranscriptPanel';
+import { detectCsvDelimiter } from '../../TextFilePreview';
 import type { TranscriptSegment } from '../mediaTranscriptApi';
 
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
@@ -138,5 +140,36 @@ describe('Media mobile closure (playsInline, narrow controls, MediaSession, back
     fireEvent.click(cueText);
     fireEvent.click(screen.getByRole('button', { name: '时间戳笔记' }));
     expect(onSaveNoteFromSelection).toHaveBeenCalledWith([segs[0]]);
+  });
+
+  it('lays out AudioPlayer transport controls in a non-overlapping flex row and renders bare monochrome icon without rounded-square stamp', () => {
+    const { container } = render(
+      <AudioPlayer src="blob:audio-demo" fileName="lecture-01.mp3" compact onError={vi.fn()} />,
+    );
+
+    const card = container.querySelector('[role="group"][aria-label="lecture-01.mp3"]');
+    expect(card).not.toBeNull();
+    expect(card?.className).toContain('@container/audio-player');
+    expect(card?.querySelector('.grid-cols-3')).toBeNull();
+    // Top MusicNotes icon is rendered directly without a rounded-2xl stamp box
+    expect(card?.querySelector('.bg-foreground\\/\\[0\\.04\\]')).toBeNull();
+
+    const rateBtn = screen.getByRole('button', { name: '播放速度' });
+    const loopBtn = screen.getByRole('button', { name: '循环播放' });
+    const backBtn = screen.getByRole('button', { name: /后退 10 秒|快退 10 秒/ });
+    const playBtn = screen.getByRole('button', { name: '播放' });
+    const fwdBtn = screen.getByRole('button', { name: /前进 10 秒|快进 10 秒/ });
+    const muteBtn = screen.getByRole('button', { name: '静音' });
+    for (const btn of [rateBtn, loopBtn, backBtn, playBtn, fwdBtn, muteBtn]) {
+      expect(btn.className).toContain('shrink-0');
+    }
+  });
+
+  it('detects comma, semicolon, and tab delimiters accurately while ignoring quoted tab characters in .csv files', () => {
+    expect(detectCsvDelimiter('name,score,grade\nAda,98,A\n', 'csv')).toBe(',');
+    expect(detectCsvDelimiter('"note\twith\ttabs",score\n"row\t1",95\n', 'csv')).toBe(',');
+    expect(detectCsvDelimiter('Report Title\nid,value\n1,42\n', 'csv')).toBe(',');
+    expect(detectCsvDelimiter('name;score\nAda;98\n', 'csv')).toBe(';');
+    expect(detectCsvDelimiter('name\tscore\nAda\t98\n', 'tsv')).toBe('\t');
   });
 });

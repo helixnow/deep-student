@@ -41,19 +41,159 @@ export function getMemoryFolderLabelKey(title: string | null | undefined): strin
   return key ? `learningHub:memoryFolders.${key}` : null;
 }
 
+/**
+ * 判断名称是否为记忆/VFS 内部系统保留节点（如 `__memory_hard_rules__`、`__learner_profile__`、
+ * `__user_profile__`、`__system__`、`__cat_path:...__`）。
+ * 正常用户文件（如 `__init__.py`、空草稿名 `""`、普通笔记名）返回 false。
+ */
+export function isInternalMemoryVfsName(rawName: string | null | undefined): boolean {
+  if (!rawName) return false;
+  const cleaned = rawName
+    .trim()
+    .replace(/^#{1,6}\s+/, '')
+    .trim()
+    .replace(/\.(?:md|markdown)$/i, '')
+    .trim();
+  return /^__.+__$/.test(cleaned);
+}
+
+/**
+ * 判断 VFS 节点（文件/笔记/文件夹/回收站项）是否为内部系统保留节点：
+ * 节点自身名称匹配 `__*__`，或其路径段中包含 `__*__`（如 `/记忆/__system__/...`）。
+ */
+export function isInternalMemoryVfsNode(node: {
+  name?: string | null;
+  path?: string | null;
+}): boolean {
+  if (isInternalMemoryVfsName(node.name)) return true;
+  if (!node.path) return false;
+  const segments = node.path.split('/').map((seg) => seg.trim()).filter(Boolean);
+  return segments.some((seg) => isInternalMemoryVfsName(seg));
+}
+
+const MEMORY_SUBJECT_LABELS_ZH: Readonly<Record<string, string>> = {
+  global: '全局',
+  general: '通用',
+  math: '数学',
+  mathematics: '数学',
+  english: '英语',
+  chinese: '语文',
+  physics: '物理',
+  chemistry: '化学',
+  biology: '生物',
+  cs: '计算机',
+  computer_science: '计算机',
+  coding: '编程',
+  programming: '编程',
+  politics: '政治',
+  history: '历史',
+  geography: '地理',
+  economics: '经济',
+  finance: '金融',
+  law: '法学',
+  medicine: '医学',
+  psychology: '心理学',
+  philosophy: '哲学',
+  art: '艺术',
+  music: '音乐',
+  essay: '作文批改',
+  writing: '写作',
+  translate: '翻译',
+  translation: '翻译',
+  exam: '测验',
+  quiz: '测验',
+};
+
+const MEMORY_SUBJECT_LABELS_EN: Readonly<Record<string, string>> = {
+  global: 'Global',
+  general: 'General',
+  math: 'Math',
+  mathematics: 'Math',
+  english: 'English',
+  chinese: 'Chinese',
+  physics: 'Physics',
+  chemistry: 'Chemistry',
+  biology: 'Biology',
+  cs: 'Computer Science',
+  computer_science: 'Computer Science',
+  coding: 'Coding',
+  programming: 'Programming',
+  politics: 'Politics',
+  history: 'History',
+  geography: 'Geography',
+  economics: 'Economics',
+  finance: 'Finance',
+  law: 'Law',
+  medicine: 'Medicine',
+  psychology: 'Psychology',
+  philosophy: 'Philosophy',
+  art: 'Art',
+  music: 'Music',
+  essay: 'Essay grading',
+  writing: 'Writing',
+  translate: 'Translation',
+  translation: 'Translation',
+  exam: 'Quiz',
+  quiz: 'Quiz',
+};
+
+function humanizeSlug(slug: string, isEn: boolean): string {
+  const normalized = slug.replace(/[_-]+/g, ' ').trim();
+  if (!normalized) return slug;
+  if (!isEn) return normalized;
+  return normalized.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
+/**
+ * 将记忆作用域或学科标识（如 `subject:math`、`subject:english`、`mode:essay` 或裸 `math`）
+ * 转换为面向学习者的自然语言标签，剥离 `subject:` / `mode:` 内部前缀。
+ */
+export function localizeMemorySubjectLabel(
+  raw: string | null | undefined,
+  language?: string,
+): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const isEn = (language ?? '').toLowerCase().startsWith('en');
+  const dict = isEn ? MEMORY_SUBJECT_LABELS_EN : MEMORY_SUBJECT_LABELS_ZH;
+
+  const prefixMatch = trimmed.match(/^(?:subject|mode)\s*:\s*(.+)$/i);
+  if (prefixMatch) {
+    const slug = prefixMatch[1]!.trim();
+    const mapped = dict[slug.toLowerCase()];
+    return mapped ?? humanizeSlug(slug, isEn);
+  }
+
+  const direct = dict[trimmed.toLowerCase()];
+  if (direct) return direct;
+  return trimmed;
+}
+
 /** 本地化单个记忆文件夹标题（调用方需已确认该文件夹位于记忆根目录内） */
-export function localizeMemoryFolderTitle(title: string, t: TFunction): string {
+export function localizeMemoryFolderTitle(
+  title: string,
+  t: TFunction,
+  language?: string,
+): string {
+  const trimmed = title.trim();
+  if (/^(?:subject|mode)\s*:/i.test(trimmed)) {
+    return localizeMemorySubjectLabel(trimmed, language);
+  }
   const key = getMemoryFolderLabelKey(title);
   if (!key) return title;
   return String(t(key, { defaultValue: title }));
 }
 
-/** 本地化记忆相对路径（如 `经历/学科状态`），逐段映射，分隔符保持原样 */
-export function localizeMemoryFolderPath(path: string, t: TFunction): string {
+/** 本地化记忆相对路径（如 `经历/学科状态` 或 `subject:math`），逐段映射，分隔符保持原样 */
+export function localizeMemoryFolderPath(
+  path: string,
+  t: TFunction,
+  language?: string,
+): string {
   if (!path) return path;
   return path
     .split(/(\s*[/／]\s*)/)
-    .map((part, index) => (index % 2 === 1 ? part : localizeMemoryFolderTitle(part, t)))
+    .map((part, index) => (index % 2 === 1 ? part : localizeMemoryFolderTitle(part, t, language)))
     .join('');
 }
 

@@ -17,6 +17,7 @@ import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsButton } from '@/components/ui/DsButton';
 import type { InputBarUIProps } from './types';
 import { useChatInputInbox } from '../../context/chatInputInbox';
+import { sessionManager } from '../../core/session/sessionManager';
 import { COMPOSER_PANEL_KEYS, type PanelStates } from '../../core/types/common';
 const LazyModelMentionPopover = React.lazy(() =>
   import('./ModelMentionPopover').then((m) => ({ default: m.ModelMentionPopover })),
@@ -39,6 +40,7 @@ import { ComposerPanelOverlay } from './ComposerPanelOverlay';
 import { ComposerInlinePanel } from './ComposerInlinePanel';
 import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
+import { dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
@@ -255,12 +257,21 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
-  // 宿主卸载兜底：会话切换/卸载时释放所有 Blob URL
+  // 宿主卸载兜底：仅释放已不在活跃会话 Store 中的孤儿 Blob URL，
+  // 防止响应式断点（768 <-> 767）或桌面壳层切换重挂 InputBarUI 时把仍在使用的预览吊销。
   useEffect(() => {
     return () => {
+      const sid = sessionIdRef.current;
+      const liveUrls = new Set(
+        (sid ? sessionManager.peek(sid)?.getState().attachments ?? [] : [])
+          .map((item) => item.previewUrl)
+          .filter((url): url is string => Boolean(url?.startsWith('blob:'))),
+      );
       attachmentsRef.current.forEach(att => {
-        if (att.previewUrl?.startsWith('blob:')) {
+        if (att.previewUrl?.startsWith('blob:') && !liveUrls.has(att.previewUrl)) {
           URL.revokeObjectURL(att.previewUrl);
         }
       });
@@ -420,7 +431,11 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const handleOpenResourceLibrary = useCallback(() => {
     setIsAttachmentMenuOpen(false);
-    window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_TOGGLE_PANEL));
+    const status = { handled: false };
+    dispatchTypedEvent('chat:open-resource-attach-picker', status);
+    if (!status.handled) {
+      dispatchTypedEvent(COMMAND_EVENTS.CHAT_TOGGLE_PANEL);
+    }
   }, []);
 
   const handleOpenCameraAction = useCallback(() => {

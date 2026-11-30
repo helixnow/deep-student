@@ -305,6 +305,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
   );
   const hasStoredKey = hasConfiguredApiKey || hasVendorKey;
   const hasConfiguredKey = hasStoredKey || Boolean(apiKey.trim());
+  const showModelControls = variant === 'full' || variant === 'models';
 
   const persistApiKey = useCallback(async (value: string): Promise<boolean> => {
     try {
@@ -499,27 +500,36 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
     };
   }, [clearRevealTimer, clearStatusTimer]);
 
-  // API密钥已配置后自动加载缓存的模型列表
+  // API密钥已配置后自动加载缓存的模型列表（仅承载模型控件的实例执行，避免 inline 与 models 并发重复请求）
   useEffect(() => {
+    if (!showModelControls) return;
     if (hasStoredKey) {
+      let cancelled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       // 自动加载缓存的模型列表，如果缓存为空或不存在则自动获取
       void (async () => {
         const loadedFromCache = await loadCachedModels();
+        if (cancelled) return;
         if (!loadedFromCache) {
           debugLog.log('没有有效的缓存，将自动获取模型列表');
-          setTimeout(() => {
-            void fetchModelsRef.current(true);
+          timer = setTimeout(() => {
+            if (!cancelled) {
+              void fetchModelsRef.current(true);
+            }
           }, 0);
         }
       })();
-    } else if (!apiKey.trim()) {
-      // 如果没有API key，清空模型列表和缓存状态
-      setModels([]);
-      setAvailableModels([]);
-      setLastFetchTime(null);
-      setIsFromCache(false);
+      return () => {
+        cancelled = true;
+        if (timer) clearTimeout(timer);
+      };
     }
-  }, [hasStoredKey, apiKey, loadCachedModels]);
+    // 如果没有已保存的 API key，清空模型列表和缓存状态
+    setModels([]);
+    setAvailableModels([]);
+    setLastFetchTime(null);
+    setIsFromCache(false);
+  }, [showModelControls, hasStoredKey, vendor?.id, loadCachedModels]);
 
   const handleApiKeyChange = (value: string) => {
     const trimmed = value.trim();
@@ -1244,7 +1254,6 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
   };
 
   const showQuickCard = variant === 'full' || variant === 'quick';
-  const showModelControls = variant === 'full' || variant === 'models';
   const isInline = variant === 'inline';
   const canRevealApiKey = apiKey.trim().length > 0 || lastSavedApiKeyRef.current.length > 0;
   const canSaveApiKey = apiKey.trim().length > 0 && apiKey.trim() !== lastSavedApiKeyRef.current && !savingApiKey;

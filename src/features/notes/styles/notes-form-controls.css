@@ -53,14 +53,7 @@ textarea.notes-input {
 }
 
 .notes-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 26px;
-  background-image: linear-gradient(45deg, transparent 50%, hsl(var(--muted-foreground)) 50%),
-    linear-gradient(135deg, hsl(var(--muted-foreground)) 50%, transparent 50%);
-  background-position: calc(100% - 13px) 50%, calc(100% - 9px) 50%;
-  background-size: 4px 4px, 4px 4px;
-  background-repeat: no-repeat;
+  padding-right: 8px;
   cursor: pointer;
 }
 
@@ -262,7 +255,7 @@ textarea.notes-input {
   margin-right: 5px;
   border-top: 3.5px solid transparent;
   border-bottom: 3.5px solid transparent;
-  border-left: 5px solid currentColor;
+  border-left: 5px solid currentcolor;
   vertical-align: 1px;
   transition: transform 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
 }
@@ -408,7 +401,22 @@ h4.notes-learn-props-title {
   transition: background-color 120ms ease;
 }
 
-.notes-origin-link:hover { background: var(--interactive-hover, hsl(var(--muted))); }
-.notes-origin-link:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: -2px; }
-.notes-origin-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notes-origin-arrow { flex-shrink: 0; color: hsl(var(--muted-foreground)); }
+.notes-origin-link:hover {
+  background: var(--interactive-hover, hsl(var(--muted)));
+}
+
+.notes-origin-link:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.notes-origin-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-origin-arrow {
+  flex-shrink: 0;
+  color: hsl(var(--muted-foreground));
+}

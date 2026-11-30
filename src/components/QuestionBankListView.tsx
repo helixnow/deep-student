@@ -9,9 +9,10 @@
  */
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { CustomScrollArea } from './custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
 import { UiPresence } from '@/components/ui/UiPresence';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -22,7 +23,6 @@ import {
   X,
   CaretDoubleLeft,
   CaretDoubleRight,
-  CaretDown,
   CaretLeft,
   CaretRight,
   GridNine,
@@ -1050,6 +1050,26 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     return Array.from(tags).sort((a, b) => a.localeCompare(b));
   }, [questions, tagFilter]);
 
+  const tagFilterOptions = useMemo<AppSelectOption[]>(
+    () => [
+      { value: 'all', label: t('practice:questionBank.allTags', { defaultValue: '全部标签' }) },
+      ...presentTags.map((tag) => ({ value: tag, label: tag })),
+    ],
+    [presentTags, t],
+  );
+
+  const pageSizeOptions = useMemo<AppSelectOption[]>(
+    () =>
+      QBANK_LIST_PAGE_SIZE_OPTIONS.map((size) => ({
+        value: String(size),
+        label: t('practice:questionBank.pagination.pageSizeOption', {
+          count: size,
+          defaultValue: `${size} 题`,
+        }),
+      })),
+    [t],
+  );
+
   // 筛选变更时通知父组件（后端筛选模式）
   // ★ P1 修复：拆分为按维度的独立入口。原先搜索框/收藏按钮复用同一 handleFilterChange
   // 并把当前 statusFilter/difficultyFilter 原样传入，toggle-to-clear 判定恒成立，
@@ -1662,8 +1682,9 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     ) : (
       <CustomScrollArea
         className={cn('h-full', className)}
-        viewportClassName="flex min-h-full flex-col items-center justify-center px-4 py-10"
+        viewportClassName="flex min-h-full flex-col px-4 py-10"
       >
+        <div className="my-auto flex w-full flex-col items-center">
         {(hasPendingDrafts || hasActiveGenTask) ? (
           <div className="mb-8 flex w-full max-w-2xl flex-col gap-3">
             {hasActiveGenTask && (
@@ -1889,6 +1910,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             )}
           </div>
         )}
+        </div>
       </CustomScrollArea>
     );
 
@@ -1915,7 +1937,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     <div className={cn('flex flex-col h-full', className)} aria-busy={isLoading}>
       {/* 单行/1.5行紧凑轻顶栏：搜索 + 内联不折行状态/难度/题型筛选 + 视图/管理操作 */}
       <div className="flex-shrink-0 border-b border-border/35 bg-background/95 px-3 sm:px-4 py-2 backdrop-blur-sm">
-        <div className="flex flex-wrap lg:flex-nowrap items-center gap-x-2 gap-y-1.5">
+        <div className="flex min-w-0 flex-wrap lg:flex-nowrap items-center gap-x-2 gap-y-1.5">
           {/* 左侧：紧凑搜索框（窄屏独占首行全宽，避免被工具按钮挤成 ~100px） */}
           <div className="order-1 relative basis-full sm:basis-auto sm:flex-initial sm:w-52 lg:w-56 min-w-0 sm:max-w-xs">
             <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
@@ -2026,26 +2048,25 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               {!useBackendFilter && presentTags.length > 0 && (
                 <>
                   <div className="w-px h-3 bg-border/45 mx-0.5 flex-shrink-0" aria-hidden="true" />
-                  <span className="relative inline-flex flex-shrink-0 items-center">
-                    <select
-                      data-testid="qbank-tag-filter-select"
-                      aria-label={t('practice:questionBank.tagFilter', { defaultValue: '按标签筛选' })}
-                      value={tagFilter}
-                      onChange={(e) => handleTagChange(e.target.value || 'all')}
-                      className={cn(
-                        'h-7 appearance-none rounded-md border border-transparent bg-transparent pl-2 pr-5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                        tagFilter !== 'all'
-                          ? 'bg-foreground/[0.07] font-medium text-foreground'
-                          : 'text-muted-foreground hover:bg-foreground/[0.035] hover:text-foreground',
-                      )}
-                    >
-                      <option value="all">{t('practice:questionBank.allTags', { defaultValue: '全部标签' })}</option>
-                      {presentTags.map((tag) => (
-                        <option key={tag} value={tag}>{tag}</option>
-                      ))}
-                    </select>
-                    <CaretDown size={10} className="pointer-events-none absolute right-1.5 text-muted-foreground" aria-hidden="true" />
-                  </span>
+                  <AppSelect
+                    data-testid="qbank-tag-filter-select"
+                    data-active={tagFilter !== 'all' ? 'true' : undefined}
+                    ariaLabel={t('practice:questionBank.tagFilter', { defaultValue: '按标签筛选' })}
+                    value={tagFilter}
+                    onValueChange={(nextValue) => handleTagChange(nextValue || 'all')}
+                    options={tagFilterOptions}
+                    size="sm"
+                    variant="ghost"
+                    width={180}
+                    align="start"
+                    rootClassName="flex-shrink-0"
+                    className={cn(
+                      'w-auto flex-shrink-0 !gap-1.5 !rounded-md !px-2 !py-0 text-xs transition-colors',
+                      tagFilter !== 'all'
+                        ? 'bg-foreground/[0.07] font-medium text-foreground'
+                        : 'bg-transparent font-normal text-muted-foreground hover:bg-foreground/[0.035] hover:text-foreground',
+                    )}
+                  />
                 </>
               )}
             </div>
@@ -2072,7 +2093,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           </div>
 
           {/* 右侧：收藏、结构管理、批量管理、列表/网格切换、开始练习 */}
-          <div className="order-2 lg:order-3 ml-auto lg:ml-0 flex items-center gap-1 flex-shrink-0">
+          <div className="order-2 lg:order-3 w-full sm:w-auto sm:ml-auto lg:ml-0 min-w-0 max-w-full flex flex-wrap lg:flex-nowrap items-center justify-end gap-1 lg:flex-shrink-0">
             <DsButton variant="ghost" size="icon" iconOnly onClick={handleFavoriteToggle} className={cn('!h-7 !w-7 !p-1.5 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 flex-shrink-0', showFavoriteOnly ? 'bg-warning/20 text-warning' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]')} aria-label={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })} title={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })}>
               <Star className={cn('w-4 h-4', showFavoriteOnly && 'fill-current')} />
             </DsButton>
@@ -2147,7 +2168,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="sm"
                 disabled={paginatedQuestions.length === 0}
                 onClick={() => handleQuestionClick(0)}
-                className="!h-7 !px-2.5 !py-0 [@media(pointer:coarse)]:!h-11 rounded-lg border-primary/40 bg-primary/15 text-xs font-medium text-primary hover:bg-primary/25 gap-1 flex-shrink-0"
+                className="!h-7 !px-2.5 !py-0 [@media(pointer:coarse)]:!h-11 max-w-full rounded-lg border-primary/40 bg-primary/15 text-xs font-medium text-primary hover:bg-primary/25 gap-1 flex-shrink-0"
               >
                 <Play size={12} weight="fill" />
                 <span>{t('practice:questionBank.startPractice')}</span>
@@ -2324,35 +2345,28 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 defaultValue: `第 ${safePage} / ${pageCount} 页`,
               })}
             </span>
-            <label className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1.5">
               <span className="whitespace-nowrap">
                 {t('practice:questionBank.pagination.pageSizeLabel', { defaultValue: '每页' })}
               </span>
-              <span className="relative inline-flex items-center">
-                <select
-                  data-testid="qbank-page-size-select"
-                  aria-label={t('practice:questionBank.pagination.pageSizeAriaLabel', { defaultValue: '每页显示题数' })}
-                  value={effectivePageSize}
-                  onChange={(event) => {
-                    const nextSize = Number.parseInt(event.target.value, 10);
-                    if (Number.isFinite(nextSize)) {
-                      handlePageSizeChange(nextSize);
-                    }
-                  }}
-                  className="min-h-7 appearance-none rounded-md border border-border/60 bg-background pl-2 pr-6 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [@media(pointer:coarse)]:min-h-11"
-                >
-                  {QBANK_LIST_PAGE_SIZE_OPTIONS.map((size) => (
-                    <option key={size} value={size}>
-                      {t('practice:questionBank.pagination.pageSizeOption', {
-                        count: size,
-                        defaultValue: `${size} 题`,
-                      })}
-                    </option>
-                  ))}
-                </select>
-                <CaretDown size={10} className="pointer-events-none absolute right-2 text-muted-foreground" aria-hidden="true" />
-              </span>
-            </label>
+              <AppSelect
+                data-testid="qbank-page-size-select"
+                ariaLabel={t('practice:questionBank.pagination.pageSizeAriaLabel', { defaultValue: '每页显示题数' })}
+                value={String(effectivePageSize)}
+                onValueChange={(nextValue) => {
+                  const nextSize = Number.parseInt(nextValue, 10);
+                  if (Number.isFinite(nextSize)) {
+                    handlePageSizeChange(nextSize);
+                  }
+                }}
+                options={pageSizeOptions}
+                size="sm"
+                variant="outline"
+                width={120}
+                align="start"
+                className="w-auto !gap-1.5 border-border/60 font-mono text-xs tabular-nums"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

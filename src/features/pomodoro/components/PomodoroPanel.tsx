@@ -40,6 +40,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
@@ -418,7 +419,7 @@ export const PomodoroSettingsContent: React.FC<{ size?: SettingsRowSize }> = ({ 
           </span>
           <div className="flex items-center gap-2">
             <Slider
-              className={size === 'md' ? 'w-40' : 'w-28'}
+              className={cn('shrink-0', size === 'md' ? 'w-40' : 'w-28')}
               value={[volumePct]}
               min={0}
               max={100}
@@ -514,6 +515,41 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     const id = window.setTimeout(() => setRenderedPanel(null), 240);
     return () => window.clearTimeout(id);
   }, [inlinePanel, renderedPanel]);
+
+  useEventRegistry(
+    inlinePanel !== null
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            listener: (event: Event) => {
+              const e = event as KeyboardEvent;
+              if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+              const root = panelRootRef.current;
+              if (!root || !root.isConnected || root.getClientRects().length === 0) return;
+              if (typeof window.getComputedStyle === 'function') {
+                const style = window.getComputedStyle(root);
+                if (style.visibility === 'hidden' || style.display === 'none') return;
+              }
+              const wbWindow = root.closest<HTMLElement>('[data-wb-window]');
+              if (wbWindow && !wbWindow.hasAttribute('data-focused')) return;
+              const target = e.target instanceof Element ? e.target : null;
+              if (
+                target?.closest(
+                  '[role="menu"], [role="listbox"], [role="dialog"]:not([data-wb-window]), [role="alertdialog"]',
+                )
+              ) {
+                return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              setInlinePanel(null);
+            },
+          },
+        ]
+      : [],
+    [inlinePanel],
+  );
 
   // 移动端布局：小屏或触屏主输入设备时重排（大号时间 + 单主 CTA + 「⋯」横滑区）
   const { isSmallScreen } = useBreakpoint();
@@ -1097,26 +1133,28 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         tabIndex={-1}
         data-pomodoro-mode={mode}
         data-testid="pomodoro-panel-host-bridge"
-        className="flex flex-shrink-0 items-center justify-between gap-2 border-t border-[color:var(--shell-workspace-border)] bg-[var(--surface-panel)]/75 px-4 py-2 text-xs pb-[var(--mobile-safe-area-bottom,0px)]"
+        className="pomodoro-panel-root flex flex-wrap flex-shrink-0 items-center justify-between gap-1.5 min-w-0 border-t border-[color:var(--shell-workspace-border)] bg-[var(--surface-panel)]/75 px-3 sm:px-4 py-2 text-xs pb-[var(--mobile-safe-area-bottom,0px)]"
       >
-        <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+        <div className="flex min-w-0 flex-1 basis-[9rem] items-center gap-2 text-muted-foreground">
           <Timer size={14} className="flex-shrink-0 text-primary" aria-hidden="true" />
-          <span className="truncate font-medium text-foreground">
+          <span className="min-w-0 truncate font-medium text-foreground">
             {t('pomodoro.hostBridge.runningInWindow', {
               defaultValue: '番茄钟正在独立窗口中运行',
             })}
           </span>
-          <span className="font-mono tabular-nums text-primary">{formatTime(timeLeft)}</span>
+          <span className="flex-shrink-0 font-mono tabular-nums text-primary">{formatTime(timeLeft)}</span>
         </div>
-        <div className="flex flex-shrink-0 items-center gap-1.5">
+        <div className="flex flex-shrink-0 items-center gap-1.5 min-w-0 max-w-full">
           <DsButton
             variant="utility"
             size="sm"
             data-testid="pomodoro-panel-focus-window"
             onClick={() => useWindowStore.getState().focusWindow(visiblePomodoroWindowId)}
-            className="h-7 px-2.5 text-xs"
+            className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate px-2.5 text-xs"
           >
-            {t('pomodoro.hostBridge.focusWindow', { defaultValue: '切换至番茄钟窗口' })}
+            <span className="min-w-0 truncate">
+              {t('pomodoro.hostBridge.focusWindow', { defaultValue: '切换至番茄钟窗口' })}
+            </span>
           </DsButton>
         </div>
       </div>
@@ -1131,7 +1169,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       data-pomodoro-mode={mode}
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'flex-shrink-0 pb-[var(--mobile-safe-area-bottom,0px)] outline-none transition-colors duration-300 ease-standard motion-reduce:transition-none',
+        'pomodoro-panel-root flex-shrink-0 min-w-0 pb-[var(--mobile-safe-area-bottom,0px)] outline-none transition-colors duration-300 ease-standard motion-reduce:transition-none',
         panelSurfaceClass,
       )}
     >
@@ -1139,12 +1177,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       {inlineExpandArea}
       {isMobile ? (
         // ===== 移动端布局：空闲 = 单行迷你条；运行中 = 大号等宽时间 + 进度 + 横滑区 =====
-        <div className="flex flex-col gap-1.5 px-4 py-2 sm:px-6">
+        <div className="pomodoro-panel-inner flex min-w-0 flex-col gap-1.5 px-3 py-2 sm:px-6">
           {/* 行 1：模式 + 任务 +（空闲态小号时间）+ 主 CTA + ⋯ */}
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex flex-wrap min-w-0 items-center gap-1.5">
             <span
               className={cn(
-                'inline-flex max-w-[5.5rem] flex-shrink-0 items-center gap-1.5 truncate text-xs font-medium transition-colors duration-150 ease-standard min-[360px]:max-w-none',
+                'inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-colors duration-150 ease-standard',
                 modeInfo.colorClass,
               )}
             >
@@ -1153,10 +1191,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </span>
             {currentTaskTitle && mode !== 'idle' && (
               <span
-                className="study-shell-badge min-w-0 max-w-[8rem] truncate"
+                data-testid="pomodoro-active-task-badge"
+                className="study-shell-badge min-w-0 max-w-full shrink truncate sm:max-w-[10rem]"
                 title={currentTaskTitle}
               >
-                {currentTaskTitle}
+                <span className="min-w-0 truncate">{currentTaskTitle}</span>
               </span>
             )}
             {mode === 'idle' && (
@@ -1257,7 +1296,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           {(mode !== 'idle' || mobileMoreOpen) && (
             <div
               data-testid="pomodoro-mobile-secondary-bar"
-              className="ui-rise-in motion-reduce:animate-none flex flex-wrap items-center gap-1.5"
+              className="ui-rise-in motion-reduce:animate-none flex flex-wrap items-center gap-1.5 min-w-0"
             >
               {renderStopControl(true)}
               {renderDurationPresets(true)}
@@ -1269,10 +1308,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                     onClick={() => (isCountUpWork ? completeCurrentSession() : finishWorkEarly())}
                     title={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
                     aria-label={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
-                    className="h-11 flex-shrink-0 gap-1.5 !px-3 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                    className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !px-3 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
                   >
-                    <CheckCircle size={16} />
-                    <span>{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
+                    <CheckCircle size={16} className="shrink-0" />
+                    <span className="min-w-0 truncate">{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
                   </DsButton>
                   <DsButton
                     type="button"
@@ -1281,10 +1320,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                     onClick={() => skipPhase()}
                     title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                     aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
-                    className="h-11 flex-shrink-0 gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                    className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
                   >
                     <SkipForward size={15} weight="fill" aria-hidden="true" className="shrink-0" />
-                    <span>{t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}</span>
+                    <span className="min-w-0 truncate">{t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}</span>
                   </DsButton>
                 </>
               )}
@@ -1297,10 +1336,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                   onClick={handleSkipBreak}
                   title={t('pomodoro.controls.skipBreak')}
                   aria-label={t('pomodoro.controls.skipBreak')}
-                  className="h-11 flex-shrink-0 gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                  className="h-11 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 whitespace-nowrap !border-border/75 !bg-background/90 !px-3 text-xs font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
                 >
                   <SkipForward size={15} weight="fill" aria-hidden="true" className="shrink-0" />
-                  <span>{t('pomodoro.controls.skipBreak')}</span>
+                  <span className="min-w-0 truncate">{t('pomodoro.controls.skipBreak')}</span>
                 </DsButton>
               )}
               {/* 延长阶段：休息中常显；专注倒计时临近结束时也给机会 */}
@@ -1341,12 +1380,12 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       ) : (
       <div
         className={cn(
-          'flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 sm:px-6',
+          'pomodoro-panel-bar flex flex-wrap items-center gap-1.5 sm:gap-x-3 sm:gap-y-1.5 min-w-0 px-3 sm:px-6',
           mode === 'idle' ? 'py-2' : 'py-2.5',
         )}
       >
         {/* 计时与状态：空闲态单行极简（无重复 44px 空环），运行态展示进度环与大号计时 */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+        <div className="flex min-w-0 flex-[1_1_11rem] flex-wrap items-center gap-x-2 gap-y-1">
           {mode !== 'idle' && (
             <HeroRing
               progress={progress}
@@ -1360,7 +1399,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           )}
           <span
             className={cn(
-              'inline-flex flex-shrink-0 items-center gap-1.5 text-xs font-medium transition-colors duration-150 ease-standard',
+              'inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-colors duration-150 ease-standard',
               modeInfo.colorClass,
             )}
           >
@@ -1369,10 +1408,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           </span>
           {currentTaskTitle && mode !== 'idle' && (
             <span
-              className="study-shell-badge max-w-[160px] truncate"
+              data-testid="pomodoro-active-task-badge"
+              className="study-shell-badge min-w-0 max-w-full shrink truncate sm:max-w-[160px]"
               title={currentTaskTitle}
             >
-              {currentTaskTitle}
+              <span className="min-w-0 truncate">{currentTaskTitle}</span>
             </span>
           )}
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -1475,7 +1515,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         </div>
 
         {/* 控制按钮组 */}
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+        <div className="pomodoro-panel-controls flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           {mode === 'idle' && !pauseLocked && (
             <span
               data-testid="pomodoro-space-hint"
@@ -1495,10 +1535,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                 onClick={() => (isCountUpWork ? completeCurrentSession() : finishWorkEarly())}
                 title={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
                 aria-label={t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}
-                className="h-7 gap-1.5 !border-[color:hsl(var(--success))]/35 !bg-[color:hsl(var(--success))]/10 !px-2.5 text-xs !text-[color:hsl(var(--success))] transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-[color:hsl(var(--success))]/15 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+                className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !border-[color:hsl(var(--success))]/35 !bg-[color:hsl(var(--success))]/10 !px-2.5 text-xs !text-[color:hsl(var(--success))] transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-[color:hsl(var(--success))]/15 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
-                <CheckCircle size={14} />
-                <span>{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
+                <CheckCircle size={14} className="shrink-0" />
+                <span className="min-w-0 truncate">{t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' })}</span>
               </DsButton>
               <DsButton
                 variant="ghost"
@@ -1506,10 +1546,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                 onClick={() => skipPhase()}
                 title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                 aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
-                className="h-7 gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
+                className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
               >
-                <SkipForward size={13} />
-                <span>{t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}</span>
+                <SkipForward size={13} className="shrink-0" />
+                <span className="min-w-0 truncate">{t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}</span>
               </DsButton>
             </>
           )}
@@ -1621,7 +1661,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
 
       {/* 今日已完成番茄计数徽标 + 每日目标 + 连续达标：桌面空闲态已合并入主单行，运行中/移动端展示独立状态条 */}
       {(isMobile || mode !== 'idle') && (
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 pb-2.5 font-mono text-xs tabular-nums text-muted-foreground sm:px-6">
+      <div className="pomodoro-panel-footer flex flex-wrap items-center gap-1.5 min-w-0 px-3 pb-2.5 font-mono text-xs tabular-nums text-muted-foreground sm:px-6">
         <span
           data-testid="pomodoro-today-badge"
           className={cn(

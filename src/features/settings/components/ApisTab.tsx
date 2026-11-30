@@ -134,7 +134,7 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="@container/apis space-y-4">
       <SettingSection
         dataTourId="settings-api"
         title={t('settings:sections.api_config_title')}
@@ -177,7 +177,7 @@ export const ApisTab: React.FC<ApisTabProps> = (props) => {
               )}
             </ShellViewSwitch>
           ) : (
-            <div className="flex flex-col gap-6 md:grid md:grid-cols-[minmax(180px,200px)_1fr]">
+            <div className="flex flex-col gap-6 @[520px]/apis:grid @[520px]/apis:grid-cols-[minmax(168px,196px)_1fr]">
               <VendorSidebar />
               <div className="space-y-6 w-full min-w-0">
                 <VendorDetailPanel scrollElement={props.scrollElement ?? null} deepseekCapabilities={props.deepseekCapabilities} />

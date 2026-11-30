@@ -27,6 +27,7 @@ import {
   refreshWikilinkNotesCache,
   removeWikilinkNoteFromCache,
   resolveWikilinkTarget,
+  resolveWikilinkTargetWithRefresh,
 } from '../wikilinkNotesCache';
 
 const PAGE_SIZE = 1000;
@@ -69,6 +70,20 @@ describe('refreshWikilinkNotesCache pagination', () => {
     expect(isWikilinkNotesCacheTruncated()).toBe(false);
     // 第 2001+ 篇也可解析（旧实现固定 limit 2000 会漏掉）
     expect(resolveWikilinkTarget('Note 2400')).toEqual({
+      resolved: true,
+      noteId: 'note_2400',
+    });
+    expect(resolveWikilinkTarget('Note 2400.md')).toEqual({
+      resolved: true,
+      noteId: 'note_2400',
+    });
+    expect(resolveWikilinkTarget('folder/Note 2400')).toEqual({
+      resolved: true,
+      noteId: 'note_2400',
+    });
+    removeWikilinkNoteFromCache('note_2400');
+    expect(resolveWikilinkTarget('Note 2400').resolved).toBe(false);
+    await expect(resolveWikilinkTargetWithRefresh('Note 2400')).resolves.toEqual({
       resolved: true,
       noteId: 'note_2400',
     });

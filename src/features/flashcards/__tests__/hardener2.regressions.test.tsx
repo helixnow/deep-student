@@ -94,12 +94,22 @@ describe('Hardener-2 regressions', () => {
     expect(darkCss).toContain('body.nightMode .swiss-def-p');
   });
 
-  it('getVisibleCardTags filters technical mindmap-card tag while keeping learner tags', () => {
-    expect(getVisibleCardTags(['mindmap-card', 'Biology', '  MINDMAP-CARD ', 'Exam'])).toEqual([
+  it('getVisibleCardTags filters technical mindmap-card and image-occlusion tags while keeping learner tags', () => {
+    expect(
+      getVisibleCardTags([
+        'mindmap-card',
+        'image-occlusion',
+        'io-hide-one',
+        'io-hide-all',
+        'Biology',
+        '  MINDMAP-CARD ',
+        'Exam',
+      ]),
+    ).toEqual([
       'Biology',
       'Exam',
     ]);
-    expect(getVisibleCardTags(['mindmap-card'])).toEqual([]);
+    expect(getVisibleCardTags(['mindmap-card', 'image-occlusion', 'io-hide-one'])).toEqual([]);
     expect(getVisibleCardTags(undefined)).toEqual([]);
   });
 

@@ -2,7 +2,7 @@ import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo
 import './init';
 import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
-import { ArrowClockwise, WarningCircle } from '@phosphor-icons/react';
+import { ArrowClockwise, DotsThree, WarningCircle } from '@phosphor-icons/react';
 import {
   createMindMapStore,
   MindMapStoreContext,
@@ -35,6 +35,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { TauriAPI } from '@/utils/tauriApi';
 import { cn } from '@/utils/cn';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { useMobileSubviewChrome } from '@/components/layout';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { OutlineView, type OutlineViewHandle } from './views/OutlineView';
@@ -1145,6 +1146,60 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const hasMobileSubview =
     overlayPanel === 'structure' || overlayPanel === 'style' || overlayPanel === 'more' || overlayPanel === 'shortcuts';
 
+  const mobileHeaderTitle = useMemo(() => {
+    if (overlayPanel === 'structure') return t('mindmap:selectStructure');
+    if (overlayPanel === 'style') return t('mindmap:toolbar.styleSettings');
+    if (overlayPanel === 'more') return t('mindmap:toolbar.moreActions');
+    if (overlayPanel === 'shortcuts') return t('mindmap:shortcuts.title');
+    return docRootTitle || t('mindmap:defaultRootText');
+  }, [docRootTitle, overlayPanel, t]);
+
+  const handleMobileHeaderBack = useCallback(() => {
+    if (overlayPanel) {
+      setOverlayPanel(null);
+      return;
+    }
+    if (stagingTrayOpen) {
+      storeApi.getState().setStagingTrayOpen(false);
+      return;
+    }
+    if (reciteMode) {
+      storeApi.getState().setReciteMode(false);
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
+  }, [overlayPanel, reciteMode, stagingTrayOpen, storeApi]);
+
+  const mobileHeaderRightActions = useMemo(
+    () =>
+      !hasMobileSubview && !presentationMode ? (
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="!min-h-11 !min-w-11"
+          aria-label={t('mindmap:toolbar.moreActions')}
+          title={t('mindmap:toolbar.moreActions')}
+          data-testid="mm-mobile-header-more"
+          onClick={() => setOverlayPanel('more')}
+        >
+          <DotsThree size={22} weight="bold" />
+        </DsButton>
+      ) : undefined,
+    [hasMobileSubview, presentationMode, t],
+  );
+
+  const mobileChromeEnabled = isMobileScreen && isActive !== false;
+  const hasMobileSubviewHost = useMobileSubviewChrome(
+    {
+      title: mobileHeaderTitle,
+      onBack: handleMobileHeaderBack,
+      rightActions: mobileHeaderRightActions,
+    },
+    mobileChromeEnabled,
+  );
+  const useShellMobileHeader = Boolean(mobileChromeEnabled && hasMobileSubviewHost);
+
   return (
     <MindMapActiveContext.Provider value={activeContextValue}>
       <MindMapClipboardEffects />
@@ -1153,6 +1208,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         ref={containerRef}
         tabIndex={-1}
         data-view={currentView}
+        data-mobile-shell-header={useShellMobileHeader ? 'true' : undefined}
         style={mindmapThemeVars}
         className={cn(
           'flex h-full w-full mindmap-container',
@@ -1188,6 +1244,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onExport={(format) => void handleExport(format)}
             onOpenShortcutHelp={() => setOverlayPanel('shortcuts')}
             onOpenMobileMore={() => setOverlayPanel('more')}
+            hideMobileMore={useShellMobileHeader}
           />
 
           <MindMapStatusBanners

@@ -26,7 +26,8 @@ describe('MessageList scroll-to-bottom source contract', () => {
     expect(source).toContain("['--panel-open-dur' as string]: '300ms'");
     expect(source).toContain("['--panel-close-dur' as string]: '220ms'");
     expect(source).toContain('tabIndex={showScrollToBottom ? 0 : -1}');
-    expect(source).toContain("'pointer-events-auto ml-auto flex h-10 w-10 items-center justify-center rounded-full'");
+    expect(source).toContain("showScrollToBottom ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'");
+    expect(source).toContain("'ml-auto flex h-10 w-10 items-center justify-center rounded-full'");
     // P1-8: 视觉 40px + 透明伪元素扩大到 ≥44px 触控命中区
     expect(source).toContain("'relative after:absolute after:-inset-1 after:rounded-full after:content-[\\'\\']'");
     expect(source).toContain("'border border-[color:var(--button-utility-border)] bg-[color:var(--button-utility-surface)]'");

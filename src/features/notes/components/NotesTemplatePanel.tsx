@@ -11,7 +11,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { NoteBlank, Plus, PencilSimple, Trash, FloppyDisk } from '@phosphor-icons/react';
+import { NoteBlank, Plus, PencilSimple, Trash, FloppyDisk, X } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/shad/Dialog';
 import { CrepeEditor, type CrepeEditorApi } from '@/components/crepe';
 import { addTypedEventListener } from '@/events';
@@ -255,6 +256,16 @@ export const NotesTemplatePanel: React.FC<NotesTemplatePanelProps> = ({
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) requestClose(); }}>
       <DialogContent id={panelId} className="notes-tpl-dialog" aria-labelledby={`${panelId}-title`}>
+        <DsButton
+          variant="ghost"
+          iconOnly
+          size="sm"
+          className="notes-tpl-close-btn"
+          onClick={requestClose}
+          aria-label={t('common:close', { defaultValue: '关闭' })}
+        >
+          <X size={16} aria-hidden="true" />
+        </DsButton>
         <div className="notes-tpl-layout">
           <nav className="notes-tpl-nav" ref={navRef} onKeyDown={onNavKeyDown} aria-label={t('notes:templateGallery.title', { defaultValue: '模板' })}>
             <DialogTitle id={`${panelId}-title`} className="notes-tpl-heading">{t('notes:templateGallery.title', { defaultValue: '模板' })}</DialogTitle>

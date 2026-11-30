@@ -153,6 +153,20 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
 }) => {
   ensureInitialized();
   const { t } = useTranslation('mindmap');
+  const ariaLabelConfig = useMemo(
+    () => ({
+      'controls.ariaLabel': t('canvas.controlsAriaLabel', { defaultValue: '画布控制' }),
+      'controls.zoomIn.ariaLabel': t('canvas.zoomInAriaLabel', { defaultValue: '放大' }),
+      'controls.zoomOut.ariaLabel': t('canvas.zoomOutAriaLabel', { defaultValue: '缩小' }),
+      'controls.fitView.ariaLabel': t('canvas.fitViewAriaLabel', { defaultValue: '适应画布' }),
+      'controls.interactive.ariaLabel': t('canvas.toggleInteractivityAriaLabel', {
+        defaultValue: '切换交互锁定',
+      }),
+      'minimap.ariaLabel': t('canvas.minimapAriaLabel', { defaultValue: '缩略导航图' }),
+      'handle.ariaLabel': t('canvas.handleAriaLabel', { defaultValue: '连接锚点' }),
+    }),
+    [t],
+  );
   const { fitView, zoomIn, zoomOut, setCenter, getZoom } = useReactFlow();
   const hasFitView = useRef(false);
   // 触屏（粗指针）设备：嵌入卡片放行单指滑动给聊天滚动；响应运行时输入设备变化
@@ -372,6 +386,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
         panOnDrag={!isCoarsePointer}
         // 隐藏交互元素
         proOptions={{ hideAttribution: true }}
+        ariaLabelConfig={ariaLabelConfig}
         // 禁用节点点击
         onNodeClick={() => {}}
         onNodeDoubleClick={() => {}}

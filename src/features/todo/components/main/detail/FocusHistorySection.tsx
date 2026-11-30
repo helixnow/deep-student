@@ -105,8 +105,8 @@ export const FocusHistorySection: React.FC<{
   const rest = records.slice(VISIBLE_LIMIT);
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
+    <div className="space-y-1.5 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
         <span className="block min-w-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           {t('todo:focusHistory.title')}
           <span className="ml-1.5 font-normal normal-case text-muted-foreground/70">

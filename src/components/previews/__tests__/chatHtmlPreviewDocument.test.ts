@@ -114,10 +114,11 @@ describe('buildChatHtmlPreviewDocument', () => {
     expect(CHAT_HTML_PREVIEW_SANDBOX).not.toMatch(/allow-scripts|allow-popups|allow-forms|allow-top-navigation/);
   });
 
-  it('gives fragments a typographic body', () => {
+  it('gives fragments a typographic body and injects zero-specificity light base contrast fallback', () => {
     const fragment = buildChatHtmlPreviewDocument('<p>hello</p>');
     expect(fragment).toContain('<body class="ds-fragment">');
     expect(fragment).toContain('<p>hello</p>');
+    expect(fragment).toContain(':where(html) { color-scheme: light; background-color: #ffffff; color: #111827; }');
   });
 });
 

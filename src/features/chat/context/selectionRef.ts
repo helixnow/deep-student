@@ -99,7 +99,11 @@ export function describeSelectionLocator(locator?: string): string | undefined {
   return t(`selectionRef.locator.${kind}`, { value, defaultValue: defaults[kind] }, 'chatV2');
 }
 
-export function buildSelectionDisplayName(source: SelectionRefData['source']): string {
+export function buildSelectionDisplayName(source: SelectionRefData['source'], text?: string): string {
+  if (source.kind === 'message' && text?.trim()) {
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    return normalized.length > 36 ? `${normalized.slice(0, 36)}…` : normalized;
+  }
   const parts = [source.title, describeSelectionLocator(source.locator)].filter(Boolean);
   if (parts.length > 0) return parts.join(' ');
   return t('selectionRef.fallbackName', { defaultValue: '选区引用' }, 'chatV2');
@@ -180,7 +184,9 @@ export async function selectionToChat(
     return { success: false, error: 'empty selection' };
   }
 
-  const activeSessionId = await ensureActiveChatSession();
+  const activeSessionId = await ensureActiveChatSession(
+    source.kind === 'message' ? { preferFreshDraft: false } : undefined,
+  );
   if (!activeSessionId || !sessionManager.has(activeSessionId)) {
     const errorMsg = t('selectionRef.noSession', { defaultValue: '没有可用的会话' }, 'chatV2');
     showGlobalNotification('warning', errorMsg);
@@ -196,13 +202,14 @@ export async function selectionToChat(
 
   try {
     const data: SelectionRefData = { text, source };
+    const displayName = buildSelectionDisplayName(source, text);
     const createResult = await resourceStoreApi.createOrReuse({
       type: 'retrieval',
       data: serializeSelectionRefData(data),
       // sourceId 仅用于跳转定位（kind=message 时无 VFS 资源，留空）
       sourceId: source.sourceId,
       metadata: {
-        title: buildSelectionDisplayName(source),
+        title: displayName,
         selectionKind: source.kind,
         locator: source.locator,
       },
@@ -212,12 +219,12 @@ export async function selectionToChat(
       resourceId: createResult.resourceId,
       hash: createResult.hash,
       typeId: SELECTION_TYPE_ID,
-      displayName: buildSelectionDisplayName(source),
+      displayName,
     };
 
     store.getState().addContextRef(contextRef);
     if (!params.silent) {
-      notifyAddedToChat(activeSessionId, buildSelectionDisplayName(source));
+      notifyAddedToChat(activeSessionId, displayName);
     }
 
     console.log(LOG_PREFIX, 'selection added:', { kind: source.kind, locator: source.locator });

@@ -15,7 +15,7 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
 import { useVendorModels } from '@/hooks/useVendorModels';
 import { consumePendingSettingsRoute } from '@/utils/pendingSettingsTab';
-import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
+import { isMobilePlatform } from '@/utils/platform';
 import '@/command-palette/styles/shortcut-settings.css';
 import type { AutomationListen } from './automationSettingsApi';
 import { useSlot } from '@/ui-kernel/react';
@@ -102,7 +102,9 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   const { t: navigationT } = useTranslation(['settings', 'common', 'data', 'workbench', 'sync', 'cloudStorage']);
   const sectionEntries = useSlot<SettingsSection>('settings.sections');
   const { isSmallScreen } = useBreakpoint();
-  const isMobile = isMobilePlatform() || (isWebUiShell() && isSmallScreen);
+  // 平台能力（如学习桌面/快捷键/插件）按真实移动平台门控，与窄视口布局 isSmallScreen 解耦，
+  // 避免桌面 WebUI 在 <768px 窗口宽度下误隐藏「学习桌面」或触发重定向。
+  const isMobile = isMobilePlatform();
   // 宿主已提供 WorkbenchSidebarLayout（含 compact 抽屉）时不再重复套嵌 MobileSlidingLayout，
   // 直接渲染当前分区内容，避免 360px 桌面 WebUI 首次打开出现空白页或双层导航冲突。
   const useStandaloneMobileShell = isSmallScreen && !embeddedInWorkbench;
@@ -379,7 +381,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
 
   if (loading && !useStandaloneMobileShell) {
     return (
-      <div className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]">
+      <div className="settings absolute inset-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]">
         <div className="flex-1 flex items-center justify-center">
           <div className="text-muted-foreground">{t('settings:loading')}</div>
         </div>
@@ -545,7 +547,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   );
 
   const appMenuDemoDialog = (
-    <DsDialog open={showAppMenuDemo} onOpenChange={setShowAppMenuDemo} maxWidth="max-w-4xl">
+    <DsDialog open={showAppMenuDemo} onOpenChange={setShowAppMenuDemo} maxWidth="max-w-[min(calc(100vw-2rem),56rem)]">
       <DsDialogHeader>
         <DsDialogTitle className="flex items-center gap-2">
           <Stack size={20} />
@@ -571,7 +573,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       <>
         <UnifiedErrorHandler errors={mcpErrors} onDismiss={dismissMcpError} onClearAll={clearMcpErrors} />
         <div
-          className="settings relative flex h-full min-h-0 flex-1 w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
+          className="settings relative flex h-full min-h-0 flex-1 w-full min-w-0 max-w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
           data-wb-settings-content-ready
           data-wb-settings-active-tab={activeTab}
           data-settings-mobile-sheet-level={isSectionsLevel ? 'sections' : 'content'}
@@ -638,7 +640,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   // ===== 桌面端布局 =====
   return (
     <div
-      className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
+      className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)] min-w-0 max-w-full"
       data-wb-settings-content-ready
       data-wb-settings-active-tab={activeTab}
       data-wb-settings-embedded={embeddedInWorkbench ? 'true' : undefined}

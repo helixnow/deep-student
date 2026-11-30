@@ -412,6 +412,7 @@
       "edit": "编辑保存",
       "metadata": "标题或属性更新",
       "before_restore": "恢复前保护",
+      "restore_current": "恢复此版本",
       "restore_copy": "历史副本",
       "trash_restore": "回收站恢复"
     }
@@ -744,6 +745,7 @@
     "conflict_diff_retry": "重试",
     "tag_too_long": "单个标签最多 {{max}} 个字符",
     "tag_invalid_chars": "标签不能包含控制字符",
+    "tag_reserved_prefix": "标签不能以下划线开头",
     "tags_limit_reached": "最多添加 {{max}} 个标签"
   },
   "mentions": {
@@ -1663,7 +1665,8 @@
     "retry": "重试",
     "truncated_outgoing": "已截断显示前 200 条出链",
     "truncated_external": "已截断显示前 200 条外链",
-    "tag_remove": "Remove tag"
+    "tag_remove": "移除标签",
+    "tag_remove_named": "移除标签 {{tag}}"
   },
   "outlineMindmap": {
     "empty": "空空如也",

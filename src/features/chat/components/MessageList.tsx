@@ -1571,14 +1571,14 @@ const MessageListInner: React.FC<MessageListProps> = ({
             }}
             className={cn(
               'chat-scroll-bottom-ring',
-              'pointer-events-auto ml-auto flex h-10 w-10 items-center justify-center rounded-full',
+              showScrollToBottom ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none',
+              'ml-auto flex h-10 w-10 items-center justify-center rounded-full',
               'relative after:absolute after:-inset-1 after:rounded-full after:content-[\'\']',
               'border border-[color:var(--button-utility-border)] bg-[color:var(--button-utility-surface)]',
               'text-[color:var(--button-utility-foreground)] transition-colors duration-150',
               'hover:border-[color:var(--button-utility-border)] hover:bg-[color:var(--button-utility-hover)] hover:text-[color:var(--button-utility-foreground)]',
               'active:bg-[color:var(--button-utility-active)]',
               'focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30',
-              'cursor-pointer'
             )}
             aria-label={scrollToBottomLabel}
           >

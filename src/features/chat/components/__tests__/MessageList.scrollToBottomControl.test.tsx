@@ -237,6 +237,22 @@ describe('MessageList scroll-to-bottom control', () => {
     expect(screen.getByRole('log')).toHaveStyle({ paddingBottom: '0px' });
   });
 
+  it('disables pointer events on the hidden scroll-to-bottom button so it never occludes message actions', () => {
+    const { container } = renderMessageList();
+
+    const hiddenButton = container.querySelector('[data-slot="message-list-scroll-to-bottom"]');
+    expect(hiddenButton).not.toBeNull();
+    expect(hiddenButton).toHaveClass('pointer-events-none');
+    expect(hiddenButton).not.toHaveClass('pointer-events-auto');
+
+    const viewport = requireViewport();
+    configureViewportMetrics(viewport, { scrollTop: 220 });
+    fireEvent.scroll(viewport);
+
+    expect(hiddenButton).toHaveClass('pointer-events-auto', 'cursor-pointer');
+    expect(hiddenButton).not.toHaveClass('pointer-events-none');
+  });
+
   it('shows an icon-only scroll-to-bottom control whenever the thread is away from the bottom', async () => {
     renderMessageList();
 

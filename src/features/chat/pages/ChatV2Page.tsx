@@ -59,6 +59,7 @@ import { sessionManager } from '../core/session/sessionManager';
 import { rebuildSessionBranchIndex } from '../core/session/sessionBranchIndex';
 import { invalidatePendingChatNavigation } from '../navigation/pendingChatNavigation';
 import { useUIStore } from '@/stores/uiStore';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 
 // 懒加载统一应用面板
 const UnifiedAppPanel = lazy(() => import('@/features/learning-hub/apps/UnifiedAppPanel').then(m => ({ default: m.UnifiedAppPanel })));
@@ -187,7 +188,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
 
   useLayoutEffect(() => {
     const element = desktopContentRef.current;
-    if (!allowReadingLayout || isSmallScreen || !element) return;
+    if (isSmallScreen || !element) return;
     const shell = element.closest('[data-shell-role="app-shell"]');
     const measure = () => {
       const width = element.getBoundingClientRect().width;
@@ -196,10 +197,11 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
         ? prev : { width, fillsShell });
     };
     measure();
+    if (typeof ResizeObserver !== 'function') return;
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [allowReadingLayout, isSmallScreen]);
+  }, [isSmallScreen]);
 
   // 🔧 P1-26 + P1-28: 包装 setCurrentSessionId
   // - 同步更新 sessionManager（P1-26）
@@ -308,13 +310,37 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // Learning Hub 学习资源状态
   // NotesProvider 已退役，canvasSidebarOpen/toggleCanvasSidebar 为本地 state
   const [canvasSidebarOpen, setCanvasSidebarOpen] = useState(false);
+  const [resourceAttachPickerMode, setResourceAttachPickerMode] = useState(false);
   const toggleCanvasSidebar = useCallback(() => {
+    setResourceAttachPickerMode(false);
     setCanvasSidebarOpen(prev => {
       const next = !prev;
       window.dispatchEvent(new CustomEvent(next ? 'canvas:opened' : 'canvas:closed'));
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    if (!mobileResourcePanelOpen && !canvasSidebarOpen) {
+      setResourceAttachPickerMode(false);
+    }
+  }, [mobileResourcePanelOpen, canvasSidebarOpen]);
+
+  useEffect(() => {
+    return addTypedEventListener<{ handled?: boolean }>('chat:open-resource-attach-picker', (detail) => {
+      if (detail) {
+        detail.handled = true;
+      }
+      setResourceAttachPickerMode(true);
+      if (isSmallScreen) {
+        setMobileResourcePanelOpen(true);
+        setSessionSheetOpen(false);
+      } else {
+        setCanvasSidebarOpen(true);
+        dispatchTypedEvent('canvas:opened');
+      }
+    });
+  }, [isSmallScreen]);
   // P1 产物面板已收敛为会话底部可折叠产物列表（AgentTaskPanel 产物分区），
   // 顶栏入口与 DesktopSecondaryPanelMode 'artifacts' 已移除
   const [desktopSecondaryPanelSnapshot, setDesktopSecondaryPanelSnapshot] = useState<DesktopSecondaryPanelSnapshot | null>(null);
@@ -1092,10 +1118,11 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
             hostId={FINDER_HOST_IDS.canvas}
             sessionActive={canvasSidebarOpen}
             commandsEnabled={false}
+            attachOnClick={resourceAttachPickerMode}
             onClose={toggleCanvasSidebar}
             onOpenApp={handleOpenApp}
             onReferenceToChat={() => {
-              // Sidebar injects via useVfsContextInject; callback keeps the entry wired.
+              setResourceAttachPickerMode(false);
             }}
             className="h-full"
           />
@@ -1444,13 +1471,18 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     </div>
   );
 
+  const narrowDesktopOverlay = !isSmallScreen
+    && !readingLayoutActive
+    && desktopContent.width > 0
+    && desktopContent.width < 720;
+
   // Keep both DOM nodes in place: moving a scroll container resets its scroll offset.
   const desktopChatPane = !isSmallScreen && (
     <div
       key="conversation"
       ref={desktopChatPaneRef}
       data-testid="chat-conversation-pane"
-      className={cn('h-full min-h-0 min-w-0', readingLayoutActive ? 'order-3 shrink-0' : 'flex-1')}
+      className={cn('isolate h-full min-h-0 min-w-0', readingLayoutActive ? 'order-3 shrink-0' : 'flex-1')}
       style={readingLayoutActive ? { width: readingChatWidth } : undefined}
     >
       {renderMainContent()}
@@ -1461,21 +1493,42 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
       key="secondary"
       ref={desktopDocumentPaneRef}
       data-testid="chat-secondary-pane"
+      data-overlay-drawer={narrowDesktopOverlay ? 'true' : undefined}
       className={cn(
         'h-full min-w-0 overflow-hidden bg-background',
-        readingLayoutActive ? 'order-1 flex-1' : 'shrink-0 border-l border-[color:var(--shell-inspector-border)] shadow-[-12px_0_32px_hsl(var(--shadow-base)/0.08)] transition-[width] duration-[var(--chat-motion-base,200ms)] motion-reduce:transition-none',
+        readingLayoutActive
+          ? 'order-1 flex-1'
+          : narrowDesktopOverlay
+            ? cn(
+                'absolute inset-y-0 right-0 z-20 w-full max-w-[min(380px,88%)] border-l border-[color:var(--shell-inspector-border)] shadow-[-12px_0_32px_hsl(var(--shadow-base)/0.14)]',
+                !desktopSecondaryPanelOpen && 'pointer-events-none',
+              )
+            : 'shrink-0 border-l border-[color:var(--shell-inspector-border)] shadow-[-12px_0_32px_hsl(var(--shadow-base)/0.08)] transition-[width] duration-[var(--chat-motion-base,200ms)] motion-reduce:transition-none',
       )}
-      style={readingLayoutActive ? undefined : {
+      style={readingLayoutActive || narrowDesktopOverlay ? undefined : {
         width: desktopSecondaryPanelOpen ? desktopSecondaryPanelWidth : 0,
         transitionTimingFunction: DESKTOP_SECONDARY_PANEL_EASING,
       }}
     >
       <div
-        className={cn('h-full min-w-0', readingLayoutActive ? 'w-full' : desktopSecondaryPanelShellClassName)}
-        style={readingLayoutActive ? undefined : {
-          width: desktopSecondaryPanelWidth,
-          transitionTimingFunction: DESKTOP_SECONDARY_PANEL_EASING,
-        }}
+        className={cn(
+          'h-full min-w-0',
+          readingLayoutActive
+            ? 'w-full'
+            : narrowDesktopOverlay
+              ? cn('w-full', desktopSecondaryPanelShellClassName)
+              : desktopSecondaryPanelShellClassName,
+        )}
+        style={
+          readingLayoutActive
+            ? undefined
+            : narrowDesktopOverlay
+              ? { transitionTimingFunction: DESKTOP_SECONDARY_PANEL_EASING }
+              : {
+                  width: desktopSecondaryPanelWidth,
+                  transitionTimingFunction: DESKTOP_SECONDARY_PANEL_EASING,
+                }
+        }
       >
         {renderDesktopSecondaryPanel({
           mode: desktopSecondaryPanelSnapshotMode,
@@ -1558,6 +1611,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                   hostId={FINDER_HOST_IDS.canvasMobile}
                   sessionActive={mobileResourcePanelOpen}
                   commandsEnabled={false}
+                  attachOnClick={resourceAttachPickerMode && !groupPickerAddRef.current}
                   onClose={() => setMobileResourcePanelOpen(false)}
                   onMultiSelectModeChange={setResourceMultiSelectActive}
                   multiSelectToggleRef={resourceMultiSelectToggleRef}
@@ -1578,7 +1632,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                     handleOpenApp(item);
                   }}
                   onReferenceToChat={() => {
-                    // Sidebar injects via useVfsContextInject; callback keeps the entry wired.
+                    setResourceAttachPickerMode(false);
                   }}
                   highlightedIds={groupPickerAddRef.current ? groupPinnedIds : undefined}
                   className="h-full"
@@ -1640,7 +1694,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
       {!isSmallScreen && (
         <div
           ref={desktopContentRef}
-          className={cn("flex flex-1 min-w-0 h-full overflow-hidden", allowReadingLayout && "[container-type:inline-size] [reading-flow:flex-visual]")}
+          className={cn("relative flex flex-1 min-w-0 h-full overflow-hidden", allowReadingLayout && "[container-type:inline-size] [reading-flow:flex-visual]")}
           data-chat-reading-layout={readingLayoutActive ? 'reading' : 'chat'}
         >
           {desktopChatPane}

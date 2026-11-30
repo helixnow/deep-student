@@ -10,6 +10,7 @@ import { reportError, type VfsError } from '@/shared/result';
 import i18n from '@/i18n';
 import type { FinderViewKind, QuickAccessType } from '../learningHubContracts';
 import { getQuickAccessTarget } from '../learningHubContracts';
+import { isInternalMemoryVfsNode } from '../memoryFolderLabels';
 import { getViewKindFromFolderId, isRealFolderId, isSpecialViewFolderId } from '../viewGuards';
 import {
   TRASH_RESOURCE_TYPE_MAP,
@@ -953,9 +954,11 @@ export function createFinderStore(bucketId: string) {
         }
 
         if (result.ok) {
+          // 过滤记忆/VFS 内部系统保留文件（如 __memory_hard_rules__ / __learner_profile__ / __system__ / __cat_path:...__）
+          const visibleSearchItems = result.value.filter((item) => !isInternalMemoryVfsNode(item));
           // type / size 会在后端查询参数中降级为 name，且 recent / trash
           // 也不保证返回当前排序；所有搜索结果统一在前端按 Finder 规则重排。
-          const sortedItems = sortItems(result.value, sortBy, sortOrder);
+          const sortedItems = sortItems(visibleSearchItems, sortBy, sortOrder);
           const { selectedIds, lastSelectedId, items: previousItems } = get();
           const truncated = currentPath.viewKind === 'trash'
             ? resultsTruncated
@@ -1039,8 +1042,13 @@ export function createFinderStore(bucketId: string) {
 
           const items: DstuNode[] = [];
           for (const { recent, result } of results) {
-            if (result.ok) items.push(result.value);
-            else useRecentStore.getState().removeRecent(recent.id);
+            if (result.ok) {
+              if (!isInternalMemoryVfsNode(result.value)) {
+                items.push(result.value);
+              }
+            } else {
+              useRecentStore.getState().removeRecent(recent.id);
+            }
           }
           return { ok: true, value: items };
         }
@@ -1051,20 +1059,25 @@ export function createFinderStore(bucketId: string) {
             : await trashApi.listTrash(options.limit, options.offset);
           if (!result.ok) return result;
 
+          const visibleTrash = result.value.filter((item) => !isInternalMemoryVfsNode(item));
           // Unsupported backend resource types (folder/image/file/etc.) are
           // intentionally filtered locally from the complete trash listing.
           return {
             ok: true,
             value: path.typeFilter && !TRASH_RESOURCE_TYPE_MAP[path.typeFilter]
-              ? result.value.filter((item) => item.type === path.typeFilter)
-              : result.value,
+              ? visibleTrash.filter((item) => item.type === path.typeFilter)
+              : visibleTrash,
           };
         }
 
         const result = path.viewKind === 'favorites'
           ? await dstu.list('/', { ...options, isFavorite: true })
           : await dstu.list('/', options);
-        return result;
+        if (!result.ok) return result;
+        return {
+          ok: true,
+          value: result.value.filter((item) => !isInternalMemoryVfsNode(item)),
+        };
       },
 
       refresh: async (opts) => {

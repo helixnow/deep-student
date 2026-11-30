@@ -233,12 +233,19 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
       expect(screen.getByTestId('card-row-card-20')).toBeInTheDocument();
     });
 
-    const pageSizeSelect = screen.getByTestId('library-page-size-select') as HTMLSelectElement;
+    const pageSizeSelect = screen.getByTestId('library-page-size-select');
     const jumpInput = screen.getByTestId('library-page-jump-input') as HTMLInputElement;
 
     // Default page size remains 20 with options 20 / 50 / 100
-    expect(pageSizeSelect.value).toBe('20');
-    expect(Array.from(pageSizeSelect.options).map((o) => o.value)).toEqual(['20', '50', '100']);
+    expect(pageSizeSelect).toHaveAttribute('data-value', '20');
+    expect(pageSizeSelect).toHaveTextContent('20 cards');
+    fireEvent.click(pageSizeSelect);
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual([
+      '20 cards',
+      '50 cards',
+      '100 cards',
+    ]);
+    fireEvent.click(pageSizeSelect);
 
     // Navigate away from page 1 first (to page 12)
     fireEvent.change(jumpInput, { target: { value: '12' } });
@@ -248,7 +255,8 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     });
 
     // Switch page size to 50 -> resets to page 1 and reloads with page_size: 50
-    fireEvent.change(pageSizeSelect, { target: { value: '50' } });
+    fireEvent.click(pageSizeSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: '50 cards' }));
     await waitFor(() => {
       expect(screen.getByText('第 1 / 24 页')).toBeInTheDocument();
     });
@@ -260,7 +268,8 @@ describe('LibraryScreen pagination: page jump, first/last buttons, and page-size
     expect(jumpInput.value).toBe('1');
 
     // Switch page size to 100 -> resets to page 1 and reloads with page_size: 100
-    fireEvent.change(pageSizeSelect, { target: { value: '100' } });
+    fireEvent.click(pageSizeSelect);
+    fireEvent.click(screen.getByRole('menuitem', { name: '100 cards' }));
     await waitFor(() => {
       expect(screen.getByText('第 1 / 12 页')).toBeInTheDocument();
     });

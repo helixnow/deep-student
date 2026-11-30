@@ -125,6 +125,20 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
   ) {
     ensureInitialized();
     const { t } = useTranslation('mindmap');
+    const ariaLabelConfig = useMemo(
+      () => ({
+        'controls.ariaLabel': t('canvas.controlsAriaLabel', { defaultValue: '画布控制' }),
+        'controls.zoomIn.ariaLabel': t('canvas.zoomInAriaLabel', { defaultValue: '放大' }),
+        'controls.zoomOut.ariaLabel': t('canvas.zoomOutAriaLabel', { defaultValue: '缩小' }),
+        'controls.fitView.ariaLabel': t('canvas.fitViewAriaLabel', { defaultValue: '适应画布' }),
+        'controls.interactive.ariaLabel': t('canvas.toggleInteractivityAriaLabel', {
+          defaultValue: '切换交互锁定',
+        }),
+        'minimap.ariaLabel': t('canvas.minimapAriaLabel', { defaultValue: '缩略导航图' }),
+        'handle.ariaLabel': t('canvas.handleAriaLabel', { defaultValue: '连接锚点' }),
+      }),
+      [t],
+    );
 
     const document = useMindMapStore((s) => s.document);
     const hideCompleted = useMindMapStore((s) => s.hideCompleted);
@@ -903,7 +917,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           onSelectionStart={onSelectionStart}
           onSelectionEnd={onSelectionEnd}
           proOptions={RF_PRO_OPTIONS}
-          onlyRenderVisibleElements={!isExporting}
+          ariaLabelConfig={ariaLabelConfig}
+          onlyRenderVisibleElements={!isExporting && !editingNodeId && !editingNoteNodeId}
           selectionOnDrag={!presentationMode && !assoc.associatingFromId && marqueeProps.selectionOnDrag}
           selectionMode={marqueeProps.selectionMode}
           panOnDrag={presentationMode ? true : marqueeProps.panOnDrag}

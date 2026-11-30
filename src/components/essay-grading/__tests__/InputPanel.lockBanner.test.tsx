@@ -20,7 +20,9 @@ vi.mock('@/components/shared/UnifiedDragDropZone', () => ({
 }));
 
 vi.mock('@/components/shared/UnifiedModelSelector', () => ({
-  UnifiedModelSelector: () => <div data-testid="model-selector" />,
+  UnifiedModelSelector: ({ className }: { className?: string }) => (
+    <div data-testid="model-selector" className={className} />
+  ),
 }));
 
 vi.mock('@/components/shared/CommonTooltip', () => ({
@@ -126,5 +128,20 @@ describe('InputPanel idle lock banner & cancel guard', () => {
     fireEvent.click(cancelBtn);
     fireEvent.click(screen.getByTestId('essay-cancel-grading-footer'));
     expect(onCancelGrading).toHaveBeenCalledTimes(1);
+  });
+
+  it('constrains UnifiedModelSelector width and wraps footer controls cleanly for narrow split-tiles', () => {
+    const { container } = render(<InputPanel {...makeProps()} />);
+
+    const modelSelector = screen.getByTestId('model-selector');
+    expect(modelSelector.className).toContain('max-w-[140px]');
+    expect(modelSelector.className).toContain('sm:max-w-[180px]');
+    expect(modelSelector.className).toContain('min-w-0');
+    expect(modelSelector.className).toContain('shrink');
+    expect(modelSelector.className).toContain('truncate');
+
+    const footer = container.querySelector('.essay-input-footer');
+    expect(footer?.className).toContain('flex-wrap');
+    expect(footer?.className).toContain('min-w-0');
   });
 });

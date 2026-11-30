@@ -51,12 +51,12 @@ interface MobileHeaderContextValue {
    * 活跃视图的左抽屉是否展开。仅作状态同步；顶栏不再根据它卸载或改成 fixed。
    */
   drawerOpen: boolean;
-  /** 设置配置（带视图 ID） */
-  setConfig: (viewId: string, config: MobileHeaderConfig) => void;
+  /** 设置配置（带视图 ID 与可选实例令牌） */
+  setConfig: (viewId: string, config: MobileHeaderConfig, ownerId?: symbol) => void;
   /** 由调用方汇报左抽屉开合（当前滑动布局不再消费） */
   setDrawerOpen: (open: boolean) => void;
   /** 清除某视图缓存的配置（视图卸载时调用，释放 rightActions 等引用） */
-  clearConfig: (viewId: string) => void;
+  clearConfig: (viewId: string, ownerId?: symbol) => void;
   /** 重置配置 */
   resetConfig: () => void;
   /** 设置活跃视图（由 App.tsx 调用） */
@@ -88,13 +88,13 @@ export const MobileHeaderProvider: React.FC<{ children: ReactNode }> = ({ childr
   const [drawerOpen, setDrawerOpenState] = useState(false);
   // 当前活跃视图
   const activeViewRef = useRef<string>('');
-  // 各视图的配置缓存
-  const configCacheRef = useRef<Map<string, MobileHeaderConfig>>(new Map());
+  // 各视图的配置缓存（附带 ownerId 防止旧壳层卸载 cleanup 误清同名 viewId 新实例的配置）
+  const configCacheRef = useRef<Map<string, { config: MobileHeaderConfig; ownerId?: symbol }>>(new Map());
 
-  // 设置配置（带视图 ID）
-  const setConfig = useCallback((viewId: string, newConfig: MobileHeaderConfig) => {
+  // 设置配置（带视图 ID 与实例令牌）
+  const setConfig = useCallback((viewId: string, newConfig: MobileHeaderConfig, ownerId?: symbol) => {
     // 缓存该视图的配置
-    configCacheRef.current.set(viewId, newConfig);
+    configCacheRef.current.set(viewId, { config: newConfig, ownerId });
     // 只有当前活跃视图才立即应用配置
     if (activeViewRef.current === viewId) {
       setConfigState(newConfig);
@@ -104,8 +104,18 @@ export const MobileHeaderProvider: React.FC<{ children: ReactNode }> = ({ childr
   // 清除某视图的缓存配置：视图被 LRU 驱逐/切壳卸载后，缓存里的 rightActions
   // ReactNode 及其闭包会一直滞留内存；且回到该视图时会先应用指向已卸载组件
   // 的陈旧回调（重挂载完成前的窗口期内可被点击）。由 useMobileHeader 卸载时调用。
-  const clearConfig = useCallback((viewId: string) => {
+  // 当传入 ownerId 时，仅在当前缓存确实由同一组件实例写入时才清除，防止 768↔767
+  // 跨壳切换期间后卸载的旧实例清空新挂载移动壳视图刚注册的顶栏配置。
+  const clearConfig = useCallback((viewId: string, ownerId?: symbol) => {
+    const cached = configCacheRef.current.get(viewId);
+    if (!cached) return;
+    if (ownerId !== undefined && cached.ownerId !== undefined && cached.ownerId !== ownerId) {
+      return;
+    }
     configCacheRef.current.delete(viewId);
+    if (activeViewRef.current === viewId) {
+      setConfigState((prev) => (prev === defaultConfig ? prev : defaultConfig));
+    }
   }, []);
 
   // 设置活跃视图
@@ -116,7 +126,7 @@ export const MobileHeaderProvider: React.FC<{ children: ReactNode }> = ({ childr
     }
     activeViewRef.current = viewId;
     // 应用该视图缓存的配置；没有缓存（懒加载组件还没加载）时先显示空配置，页面加载后会更新
-    const cachedConfig = configCacheRef.current.get(viewId) ?? defaultConfig;
+    const cachedConfig = configCacheRef.current.get(viewId)?.config ?? defaultConfig;
     setConfigState((prev) => (prev === cachedConfig ? prev : cachedConfig));
   }, []);
 
@@ -209,6 +219,11 @@ export function useMobileHeader(
 ): void {
   // 只订阅写操作 context：引用稳定，config 更新不会触发调用方重渲染
   const ctx = useContext(MobileHeaderActionsContext);
+  const ownerIdRef = useRef<symbol | null>(null);
+  if (ownerIdRef.current === null) {
+    ownerIdRef.current = Symbol(viewId);
+  }
+  const ownerId = ownerIdRef.current;
   const configRef = useRef(config);
   configRef.current = config;
   const viewIdRef = useRef(viewId);
@@ -216,25 +231,21 @@ export function useMobileHeader(
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
 
-  // 使用 useLayoutEffect 同步更新配置
+  // 使用 useLayoutEffect 同步更新配置（包含 enabled 翻转，确保跨断点激活时立即写入）
   useLayoutEffect(() => {
-    if (ctx && enabledRef.current) {
-      ctx.setConfig(viewIdRef.current, configRef.current);
+    if (!ctx) return;
+    if (enabled) {
+      ctx.setConfig(viewId, configRef.current, ownerId);
+    } else {
+      ctx.clearConfig(viewId, ownerId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [...deps, viewId, enabled]);
 
-  // 首次挂载时立即设置配置；卸载时清除缓存（防止 LRU 驱逐后配置滞留，见 clearConfig 注释）
+  // 卸载时按实例 ownerId 精确清除缓存（不会误删同名 viewId 新实例的配置）
   useLayoutEffect(() => {
-    if (ctx && enabledRef.current) {
-      ctx.setConfig(viewIdRef.current, configRef.current);
-    }
     return () => {
-      // enabled=false 的实例从未写入配置，不能清同名 viewId 的缓存，
-      // 否则会误删真正活跃视图实例的配置
-      if (enabledRef.current) {
-        ctx?.clearConfig(viewIdRef.current);
-      }
+      ctx?.clearConfig(viewIdRef.current, ownerId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // 仅首次挂载/卸载时执行

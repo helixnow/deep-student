@@ -112,13 +112,33 @@ function readCardDeck(card: AnkiLibraryCard & { deck?: unknown; deckName?: unkno
   return undefined;
 }
 
-/** 格式化 DSTU 搜索结果副标题：正文 snippet 存在时优先展示命中片段并附带路径 */
+const INTERNAL_DSTU_SEGMENT_RE =
+  /^(?:note|tb|fld|exam|tr|essay|img|att|retrieval|res|file|mm|mindmap)_[A-Za-z0-9_-]+$/;
+
+/** 判断路径是否完全由内部资源 ID 段构成（如 `/note_xxx`、`/fld_a/note_b`） */
+export function isInternalDstuPath(path: string | undefined): boolean {
+  if (!path) return false;
+  const segments = path.split('/').filter(Boolean);
+  return segments.length > 0 && segments.every((seg) => INTERNAL_DSTU_SEGMENT_RE.test(seg));
+}
+
+function formatReadableDstuPath(path: string | undefined): string {
+  if (!path) return '';
+  const segments = path.split('/').filter(Boolean);
+  if (segments.length === 0) return '';
+  const readableSegments = segments.filter((seg) => !INTERNAL_DSTU_SEGMENT_RE.test(seg));
+  if (readableSegments.length === 0) return '';
+  return `/${readableSegments.join('/')}`;
+}
+
+/** 格式化 DSTU 搜索结果副标题：正文 snippet 存在时优先展示命中片段并附带可读路径，屏蔽内部 ID 段 */
 export function formatDstuSearchSubtitle(node: DstuNode): string {
   const rawSnippet = typeof node.metadata?.snippet === 'string'
     ? stripSnippetMarkers(node.metadata.snippet)
     : '';
-  if (!rawSnippet) return node.path;
-  return node.path ? `${rawSnippet} · ${node.path}` : rawSnippet;
+  const readablePath = formatReadableDstuPath(node.path);
+  if (!rawSnippet) return readablePath;
+  return readablePath ? `${rawSnippet} · ${readablePath}` : rawSnippet;
 }
 
 /** 格式化闪卡搜索结果副标题：牌组 + 背面摘要 / 标签 */
@@ -555,7 +575,7 @@ export function createAppsProvider(host: WorkbenchSearchHost): GlobalSearchProvi
           id: `app:${app.typeId}`,
           kind: 'app' as const,
           title,
-          subtitle: app.typeId,
+          subtitle: undefined,
           score: q ? matchScore(`${title} ${app.typeId}`, q) : scoreByRank(index),
           open: () => host.openApp(app.typeId),
         };

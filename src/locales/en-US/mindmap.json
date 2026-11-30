@@ -501,7 +501,14 @@
     "touchActions": "Canvas quick actions",
     "wheelModeZoom": "Scroll to zoom (default): the wheel or two-finger swipe zooms. Click to switch to two-finger pan",
     "wheelModePan": "Two-finger pan (on): the wheel or two-finger swipe pans; pinch or Cmd/Ctrl+scroll zooms. Click to switch to scroll-to-zoom",
-    "wheelZoom": "Scroll to zoom"
+    "wheelZoom": "Scroll to zoom",
+    "controlsAriaLabel": "Canvas controls",
+    "zoomInAriaLabel": "Zoom In",
+    "zoomOutAriaLabel": "Zoom Out",
+    "fitViewAriaLabel": "Fit View",
+    "toggleInteractivityAriaLabel": "Toggle Interactivity",
+    "minimapAriaLabel": "Mini Map",
+    "handleAriaLabel": "Connection handle"
   },
   "canvasV2": {
     "zoomResetTooltip": "Current zoom; click to reset to 100%",

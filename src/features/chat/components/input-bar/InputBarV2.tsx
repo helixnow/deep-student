@@ -203,12 +203,17 @@ function matchesModelIdentity(model: ModelInfo, candidates: unknown[]): boolean 
 }
 
 function getModelDisplayLabel(model: ModelInfo | undefined): string | undefined {
-  return model?.model || model?.name || model?.id || undefined;
+  return (
+    model?.model ||
+    model?.name ||
+    (!looksLikeInternalModelConfigId(model?.id) ? model?.id : undefined) ||
+    undefined
+  );
 }
 
 function looksLikeInternalModelConfigId(value: string | undefined): boolean {
   if (!value) return false;
-  return /^builtin-[a-z0-9_-]+$/i.test(value) || /^vm_\d+_[a-z0-9]+$/i.test(value);
+  return /^builtin-[a-z0-9_-]+$/i.test(value) || /^vm_\d+(?:_[a-z0-9-]+)*$/i.test(value);
 }
 
 function resolveStoredModelDisplayName(
@@ -227,7 +232,7 @@ function resolveStoredModelDisplayName(
     if (!shouldReplaceStoredDisplayName) {
       return normalizedDisplayName;
     }
-    return mappedDisplayName || normalizedDisplayName;
+    return mappedDisplayName || undefined;
   }
 
   return mappedDisplayName || undefined;
@@ -1041,7 +1046,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
             const displayName =
               (typeof profile.model === 'string' ? profile.model.trim() : '') ||
               (typeof profile.label === 'string' ? profile.label.trim() : '') ||
-              profileId;
+              (!looksLikeInternalModelConfigId(profileId) ? profileId : '');
             if (displayName) {
               displayMap.set(profileId, displayName);
             }
@@ -1090,10 +1095,10 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       return (
         getModelDisplayLabel(runtimeOverrideModelInfo) ||
         (model2OverrideId ? resolvedStoredModelDisplayName : undefined) ||
-        model2OverrideId ||
+        (!looksLikeInternalModelConfigId(model2OverrideId) ? model2OverrideId : undefined) ||
         getModelDisplayLabel(currentModelInfo) ||
         resolvedStoredModelDisplayName ||
-        effectiveUnpinnedModelId ||
+        (!looksLikeInternalModelConfigId(effectiveUnpinnedModelId) ? effectiveUnpinnedModelId : undefined) ||
         undefined
       );
     }, [

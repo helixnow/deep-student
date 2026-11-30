@@ -24,6 +24,9 @@ export const INLINE_CARD_SYNC_DEBOUNCE_MS = 1200;
 export const SAVING_INDICATOR_DELAY_MS = 400;
 
 const MAX_DRAFT_ENTRIES = 10;
+
+const normalizeComparableNoteMarkdown = (value: string): string =>
+  value.replace(/\r\n/g, '\n').replace(/\n+$/, '');
 let nextDocumentRevision = 0;
 
 export type NoteSaveStatus = 'saved' | 'saving' | 'unsaved' | 'failed' | 'conflict';
@@ -833,7 +836,11 @@ export function useNoteSaveEngine({
           }
           if (!hasPending) {
             for (const [id, draft] of draftByNoteRef.current) {
-              if (draft !== (lastSavedMapRef.current.get(id) ?? '')) { hasPending = true; break; }
+              const saved = lastSavedMapRef.current.get(id) ?? '';
+              if (normalizeComparableNoteMarkdown(draft) !== normalizeComparableNoteMarkdown(saved)) {
+                hasPending = true;
+                break;
+              }
             }
           }
           if (hasPending) { event.preventDefault(); event.returnValue = ''; }
@@ -848,9 +855,12 @@ export function useNoteSaveEngine({
     if (!currentNoteId || deletedNotesRef.current.has(currentNoteId)) return false;
     const draft = draftByNoteRef.current.get(currentNoteId);
     const lastSavedSnapshot = lastSavedMapRef.current.get(currentNoteId) ?? '';
+    const isEquivalentDraft =
+      typeof draft === 'string' &&
+      normalizeComparableNoteMarkdown(draft) !== normalizeComparableNoteMarkdown(lastSavedSnapshot);
     return (
       unsavedDocChangeRef.current ||
-      (typeof draft === 'string' && draft !== lastSavedSnapshot) ||
+      isEquivalentDraft ||
       pendingSaveQueueRef.current.some((payload) => payload.noteId === currentNoteId) ||
       inFlightSaveRef.current !== null
     );

@@ -583,11 +583,11 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
           }))}
         </div>
       )}
-      {/* 「+」固定在工具条左端（不随横滚滑出），其余分组在右侧横滚 */}
+      {/* 「+」固定左端、中间工具条独立横滚、「展开全部工具」固定右端并排不重叠 */}
       <div className="mobile-editor-toolbar__main-row">
         <button
           type="button"
-          className="mobile-editor-toolbar__btn"
+          className="mobile-editor-toolbar__btn shrink-0"
           aria-label={insertLabel}
           aria-expanded={insertOpen}
           data-action="insert-toggle"
@@ -602,7 +602,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
         >
           <Plus size={ICON_SIZE} weight={ICON_WEIGHT} aria-hidden />
         </button>
-        <div className="mobile-editor-toolbar__scroller scrollbar-none" data-testid="mobile-editor-toolbar-scroller">
+        <div className="mobile-editor-toolbar__scroller scrollbar-none min-w-0 flex-1 overflow-x-auto" data-testid="mobile-editor-toolbar-scroller">
           {groups.map((group) => (
             <React.Fragment key={group.id}>
               <span
@@ -615,7 +615,7 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
             </React.Fragment>
           ))}
         </div>
-        <button type="button" className="mobile-editor-toolbar__btn mobile-editor-toolbar__expand"
+        <button type="button" className="mobile-editor-toolbar__btn mobile-editor-toolbar__expand shrink-0"
           aria-label={expanded ? tr('notes:mobileToolbar.collapse', '收起工具栏') : tr('notes:mobileToolbar.expand', '展开全部工具')}
           aria-expanded={expanded}
           onMouseDown={preventFocusSteal}

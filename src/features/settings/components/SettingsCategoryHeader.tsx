@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { useEffect, useRef } from 'react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/shad/Tabs';
+import { cn } from '@/utils/cn';
 import type { SettingsSidebarCategory } from './useSettingsNavigation';
 
 type SettingsCategoryHeaderProps = {
@@ -34,13 +35,13 @@ export function SettingsCategoryHeader({
     <Tabs
       value={activeTab}
       onValueChange={onTabChange}
-      className={actions && !compact ? 'min-w-0 flex-1' : undefined}
+      className={cn('w-full min-w-0 max-w-full', actions && !compact && 'flex-1')}
     >
       <TabsList
         ref={tabListRef}
         aria-label={category.label}
         aria-orientation="horizontal"
-        className="h-auto min-h-10 max-w-full overflow-x-auto overflow-y-hidden pb-2"
+        className="flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden pb-2 scrollbar-none"
       >
         {category.items.map((item) => (
           <TabsTrigger
@@ -60,7 +61,7 @@ export function SettingsCategoryHeader({
   );
 
   return (
-    <header className="min-w-0">
+    <header className="w-full min-w-0 max-w-full">
       {actions ? (
         compact ? (
           <>
@@ -68,7 +69,7 @@ export function SettingsCategoryHeader({
             {tabs}
           </>
         ) : (
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-between gap-3">
             {tabs}
             <div className="flex shrink-0 items-center gap-2">{actions}</div>
           </div>
