@@ -447,23 +447,23 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         >
             <SettingRow
               title={t('settings:theme.row_title')}
-              className="items-stretch md:!items-center"
+              className="items-stretch [@container_(min-width:600px)]:!items-center"
             >
               <SegmentedControl
                 ariaLabel={t('settings:theme.mode_label')}
                 value={themeMode}
                 onValueChange={(nextMode) => { void handleThemeModeChange(nextMode); }}
                 stretch
-                className="w-full min-w-0 flex-nowrap md:w-auto"
-                itemClassName="!flex-auto sm:!flex-none min-w-0 gap-1 px-2 text-xs sm:gap-1.5 sm:px-3.5 sm:text-sm whitespace-nowrap [@media(pointer:coarse)]:!min-h-11"
+                className="w-full min-w-0 flex-nowrap [@container_(min-width:600px)]:w-auto"
+                itemClassName="!flex-auto sm:!flex-none !h-auto sm:!h-9 min-w-0 !px-2 !py-1.5 sm:!px-3.5 sm:!py-0 !text-xs sm:!text-sm whitespace-nowrap"
                 options={themeModeOptions.map(({ mode, label, icon: Icon, title }) => ({
                   value: mode,
                   title,
                   label: (
-                    <>
+                    <span className="inline-flex min-w-0 max-w-full flex-col items-center justify-center gap-0.5 sm:flex-row sm:gap-1.5">
                       <Icon className="h-4 w-4 sm:h-[18px] sm:w-[18px] shrink-0" weight="bold" aria-hidden="true" />
-                      <span className="truncate whitespace-nowrap">{label}</span>
-                    </>
+                      <span className="max-w-full truncate whitespace-nowrap leading-tight">{label}</span>
+                    </span>
                   ),
                 }))}
               />
@@ -521,7 +521,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               description={zoomLoading ? t('settings:zoom.loading') : t('settings:zoom.status_current', { value: formatZoomLabel(uiZoom) })}
             >
               {isTauriEnvironment ? (
-                <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
                   <AppSelect
                     value={uiZoom.toString()}
                     onValueChange={val => { void handleZoomChange(parseFloat(val)); }}
@@ -556,7 +556,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               title={t('settings:font.title')}
               description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+              <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
                 <AppSelect
                   value={uiFont}
                   onValueChange={val => { void handleFontChange(val); }}
@@ -585,7 +585,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               title={t('settings:font.size_title')}
               description={fontSizeLoading ? t('settings:font.size_loading') : t('settings:font.size_status_current', { value: formatFontSizeLabel(uiFontSize) })}
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto md:justify-start">
+              <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
                 <AppSelect
                   value={uiFontSize.toString()}
                   onValueChange={val => { void handleFontSizeChange(parseFloat(val)); }}
@@ -614,7 +614,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               <SettingRow
                 title={t('settings:theme.thread_width_ratio_title')}
                 description={t('settings:theme.thread_width_ratio_description')}
-                controlClassName="md:w-[200px]"
+                controlClassName="[@container_(min-width:600px)]:w-[200px]"
               >
                 <SettingsSlider
                   value={threadWidthRatio ?? DEFAULT_CHAT_THREAD_WIDTH_RATIO}

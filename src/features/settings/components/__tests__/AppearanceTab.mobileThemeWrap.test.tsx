@@ -103,6 +103,55 @@ describe('SOTA08 mobile AppearanceTab theme segmented control & renderer_capabil
     expect(segmentedLabelMatch?.[0]).toContain('white-space: nowrap;');
   });
 
+  it('stacks icon above label on narrow mobile viewports while staying single-row on sm+', () => {
+    render(
+      <AppearanceTab
+        uiZoom={1.3}
+        zoomLoading={false}
+        zoomSaving={false}
+        zoomStatus={{ type: 'idle' }}
+        handleZoomChange={vi.fn()}
+        handleZoomReset={vi.fn()}
+        uiFont="inter"
+        fontLoading={false}
+        fontSaving={false}
+        handleFontChange={vi.fn()}
+        handleFontReset={vi.fn()}
+        uiFontSize={1}
+        fontSizeLoading={false}
+        fontSizeSaving={false}
+        handleFontSizeChange={vi.fn()}
+        handleFontSizeReset={vi.fn()}
+        themeMode="auto"
+        isSystemDark={false}
+        setThemeMode={vi.fn()}
+        themePalette="default"
+        setThemePalette={vi.fn()}
+        customColor="#6366f1"
+        setCustomColor={vi.fn()}
+        isTauriEnvironment={false}
+        invoke={invokeMock}
+      />,
+    );
+
+    for (const labelText of ['亮色', '暗色', '系统']) {
+      const labelSpan = screen.getByText(labelText);
+      const radioButton = labelSpan.closest('[role="radio"]');
+      expect(radioButton).not.toBeNull();
+      expect(radioButton?.className).toContain('!h-auto');
+      expect(radioButton?.className).toContain('sm:!h-9');
+      expect(radioButton?.className).toContain('!px-2');
+      expect(radioButton?.className).toContain('sm:!px-3.5');
+      expect(radioButton?.className).toContain('!text-xs');
+      expect(radioButton?.className).toContain('sm:!text-sm');
+
+      const layoutWrap = labelSpan.parentElement;
+      expect(layoutWrap).not.toBeNull();
+      expect(layoutWrap?.className).toContain('flex-col');
+      expect(layoutWrap?.className).toContain('sm:flex-row');
+    }
+  });
+
   it('uses plain learner-friendly Chinese for all 8 renderer_capabilities descriptions with full key parity', () => {
     const zhSettings = JSON.parse(
       readFileSync(resolve(process.cwd(), 'src/locales/zh-CN/settings.json'), 'utf-8'),

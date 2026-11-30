@@ -444,8 +444,15 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
         );
         await persistModelProfiles(nextProfiles);
       }
-      // 保存成功后触发自动获取模型 + 自动分配（fire-and-forget）
-      triggerPostSaveAutoFlow(updated);
+      // SiliconFlow 由 SiliconFlowSection (variant="models") 独立负责拉取模型列表与错误提示，
+      // 跳过通用 post-save 自动流以避免同一 401 触发多次重复通知。
+      const isSiliconFlowVendor =
+        (vendor.providerType ?? '').toLowerCase() === 'siliconflow' ||
+        vendor.id === 'builtin-siliconflow';
+      if (!isSiliconFlowVendor) {
+        // 保存成功后触发自动获取模型 + 自动分配（fire-and-forget）
+        triggerPostSaveAutoFlow(updated);
+      }
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       throw new Error(errorMessage);

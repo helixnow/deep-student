@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/shad/Input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/shad/Select';
 import { ApiKeyField } from '../ApiKeyField';
 import { TECHNICAL_INPUT_PROPS } from '@/components/ui/shad/technicalInputProps';
+import { resolveMcpServerUrl } from '../mcpUtils';
 import type { McpServer } from './types';
 
 type ServerEditFieldErrors = {
@@ -84,7 +85,7 @@ export function ServerEditPanel({
             command: srv.command || '',
             args: Array.isArray(srv.args) ? srv.args : (srv.args ? srv.args.split(',').map(s => s.trim()) : []),
           } : {
-            url: srv.url || '',
+            url: resolveMcpServerUrl(srv),
           }),
           ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
           ...(srv.namespace ? { namespace: srv.namespace } : {}),
@@ -98,7 +99,7 @@ export function ServerEditPanel({
   const [formData, setFormData] = useState({
     name: server.name || '',
     transportType: server.transportType || 'sse',
-    url: server.url || '',
+    url: resolveMcpServerUrl(server),
     command: server.command || '',
     args: Array.isArray(server.args) ? server.args.join(', ') : (server.args || ''),
     namespace: server.namespace || '',
@@ -293,7 +294,12 @@ export function ServerEditPanel({
       updatedServer.command = formData.command;
       updatedServer.args = formData.args.split(',').map(s => s.trim()).filter(Boolean);
     } else {
-      updatedServer.url = formData.url;
+      const trimmedUrl = formData.url.trim();
+      updatedServer.url = trimmedUrl;
+      if (formData.transportType === 'sse' || formData.transportType === 'streamable_http') {
+        updatedServer.endpoint = trimmedUrl;
+        updatedServer.fetch = { type: formData.transportType, url: trimmedUrl };
+      }
     }
 
     await saveAndClose(updatedServer);

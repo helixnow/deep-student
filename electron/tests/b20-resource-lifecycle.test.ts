@@ -1,5 +1,6 @@
 import { fstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BuiltinAcl } from '../shell/capabilities.ts';
@@ -17,7 +18,7 @@ afterEach(async () => {
 });
 
 function harness(acl = new BuiltinAcl([], 'linux')) {
-  const root = mkdtempSync('/tmp/opencode/b20-resources-');
+  const root = mkdtempSync(join(tmpdir(), 'b20-resources-'));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const runtime = new ShellRuntime({
     platform: 'linux', debug: false,
@@ -165,4 +166,31 @@ it('HTTP from an independent webview uses the owning window origin', async () =>
   const rid = plugin.fetch!(input('fetch', { clientConfig: { method: 'GET', url, headers: [] } }), tabCtx) as number;
   await plugin.fetch_send!(input('fetch_send', { rid }), tabCtx);
   expect(origin).toBe('http://localhost');
+});
+
+it('fetch_cancel and fetch_cancel_body are idempotent no-ops on already-consumed or closed resource ids', async () => {
+  const { ctx } = harness();
+  const url = await listen(createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  }));
+  const plugin = httpPlugin({ allow: ['http://127.0.0.1:*/*'], deny: [] });
+  const rid = plugin.fetch!(input('fetch', { clientConfig: { method: 'GET', url, headers: [] } }), ctx) as number;
+  const response = await plugin.fetch_send!(input('fetch_send', { rid }), ctx) as { rid: number };
+
+  // Request rid was already consumed by fetch_send; stale abort listeners must not throw.
+  expect(plugin.fetch_cancel!(input('fetch_cancel', { rid }), ctx)).toBeNull();
+  expect(plugin.fetch_cancel!(input('fetch_cancel', { rid: 999999999 }), ctx)).toBeNull();
+
+  // Consume response body to EOF (which closes response.rid), then cancel twice.
+  while (true) {
+    const chunk = await plugin.fetch_read_body!(input('fetch_read_body', { rid: response.rid }), ctx) as Uint8Array;
+    if (chunk[chunk.length - 1] === 1) break;
+  }
+  await expect(plugin.fetch_cancel_body!(input('fetch_cancel_body', { rid: response.rid }), ctx)).resolves.toBeNull();
+  await expect(plugin.fetch_cancel_body!(input('fetch_cancel_body', { rid: response.rid }), ctx)).resolves.toBeNull();
+
+  // Invalid argument types must still throw.
+  expect(() => plugin.fetch_cancel!(input('fetch_cancel', { rid: 'not-a-number' }), ctx)).toThrow();
+  await expect(plugin.fetch_cancel_body!(input('fetch_cancel_body', { rid: 'not-a-number' }), ctx)).rejects.toThrow();
 });

@@ -598,7 +598,7 @@ export function VoiceInputSettingsSection({ assignedModel, embedded = false }: V
         }
       />
 
-      <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
+      <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]">
       <div className="space-y-px">
         <StatusBar
           support={support}

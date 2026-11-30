@@ -11,43 +11,46 @@
 
 .mb-head {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 6px 8px;
+  min-width: 0;
+  padding: 8px 12px;
   border-bottom: 1px solid color-mix(in hsl, hsl(var(--border)) 35%, transparent 65%);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.mb-head::-webkit-scrollbar {
-  display: none;
 }
 
 .mb-summary {
   margin: 0;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
   color: hsl(var(--muted-foreground));
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .mb-head-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   margin-left: auto;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mb-head-actions > button {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mb-filters {
-  display: inline-flex;
-  flex-wrap: nowrap;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
-  flex-shrink: 0;
 }
 
 .mb-select-wrap {
@@ -60,7 +63,7 @@
 
 .mb-select {
   appearance: none;
-  max-width: 260px;
+  max-width: min(260px, 100%);
   height: 28px;
   padding: 0 24px 0 10px;
   border: 1px solid color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
@@ -291,6 +294,12 @@
   display: flex;
   justify-content: center;
   padding: 8px 0;
+}
+
+@container mb (max-width: 480px) {
+  .mb-head-actions {
+    margin-left: 0;
+  }
 }
 
 @container mb (max-width: 300px) {

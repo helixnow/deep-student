@@ -45,33 +45,38 @@ export const DeepSeekBalanceSection: React.FC<DeepSeekBalanceSectionProps> = ({
   const { t } = useTranslation(['settings']);
   const [state, setState] = useState<BalanceUiState>({ status: 'idle' });
   const autoQueriedRef = useRef(false);
-  const vendorIdRef = useRef(vendor.id);
+  const requestSeqRef = useRef(0);
+  const credentialSignature = `${vendor.id}|${vendor.baseUrl ?? ''}|${vendor.apiKey ?? ''}|${(vendor.apiKeys ?? []).join(',')}`;
+  const lastSignatureRef = useRef(credentialSignature);
   const mountedRef = useRef(true);
 
-  // 切换供应商时重置（含成功态：不展示上一个供应商的余额）
+  // 切换供应商或更新密钥/端点时重置（含成功态与未配置密钥错误态），并使在途旧请求失效
   useEffect(() => {
-    if (vendorIdRef.current !== vendor.id) {
-      vendorIdRef.current = vendor.id;
+    if (lastSignatureRef.current !== credentialSignature) {
+      lastSignatureRef.current = credentialSignature;
+      requestSeqRef.current += 1;
       autoQueriedRef.current = false;
       setState({ status: 'idle' });
     }
-  }, [vendor.id]);
+  }, [credentialSignature]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, []);
 
   const query = useCallback(async () => {
+    const reqSeq = ++requestSeqRef.current;
     setState({ status: 'loading' });
     try {
       const data = await queryDeepSeekBalance(vendor, fetcher);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestSeqRef.current !== reqSeq) return;
       setState({ status: 'success', data });
     } catch (error: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestSeqRef.current !== reqSeq) return;
       setState({ status: 'error', errorKey: errorKeyOf(error) });
     }
   }, [vendor, fetcher]);

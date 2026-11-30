@@ -13,6 +13,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { dstu, updatedAtToVersionToken } from '@/dstu';
 import { isContentDirty } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { isInternalSystemNoteTag, splitNoteTags } from './noteInputLimits';
 
 const normalizeHeadingText = (raw: string) => {
     const withoutLinks = raw.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
@@ -149,8 +150,8 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     const lang = i18n.language || 'en-US';
     const dateLocale = lang.startsWith('zh') ? 'zh-CN' : lang;
 
-    const tags = effectiveActive?.tags || [];
-    const hasTags = tags.length > 0;
+    const { userTags, systemTags } = splitNoteTags(effectiveActive?.tags || []);
+    const hasTags = userTags.length > 0;
     // 标签是否可编辑：由宿主是否传入 onTagsChange 决定（只读消费者传 undefined）
     const canEditTags = Boolean(props.onTagsChange);
 
@@ -480,13 +481,22 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
         if (!tagInput.trim() || !effectiveActive || !props.onTagsChange) return;
 
         const newTag = tagInput.trim();
-        if (effectiveActive.tags?.includes(newTag)) {
+        if (isInternalSystemNoteTag(newTag)) {
+            showGlobalNotification(
+                'warning',
+                t('notes:editorV2.tag_reserved_prefix', {
+                    defaultValue: "Tags can't start with an underscore",
+                }),
+            );
+            return;
+        }
+        if (userTags.includes(newTag)) {
             setTagInput("");
             setIsAddingTag(false);
             return;
         }
 
-        const newTags = [...(effectiveActive.tags || []), newTag];
+        const newTags = [...systemTags, ...userTags, newTag];
 
         try {
             await props.onTagsChange(newTags);
@@ -501,7 +511,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     const handleRemoveTag = async (tagToRemove: string) => {
         if (!effectiveActive || !props.onTagsChange) return;
 
-        const newTags = (effectiveActive.tags || []).filter(t => t !== tagToRemove);
+        const newTags = [...systemTags, ...userTags.filter(t => t !== tagToRemove)];
 
         try {
             await props.onTagsChange(newTags);
@@ -559,7 +569,11 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                 skipped += 1;
                 continue;
             }
-            const nextTags = target.tags.map(tag => (tag === oldName ? newName : tag));
+            const { userTags: targetUserTags, systemTags: targetSystemTags } = splitNoteTags(target.tags);
+            const nextUserTags = Array.from(
+                new Set(targetUserTags.map(tag => (tag === oldName ? newName : tag))),
+            );
+            const nextTags = [...targetSystemTags, ...nextUserTags];
             const setResult = await dstu.setMetadata(`/${target.id}`, { tags: nextTags }, target.version);
             if (!setResult.ok) {
                 failed += 1;
@@ -585,7 +599,16 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
             handleCancelRenameTag();
             return;
         }
-        if ((effectiveActive.tags || []).includes(normalizedNewName)) {
+        if (isInternalSystemNoteTag(normalizedNewName)) {
+            showGlobalNotification(
+                'warning',
+                t('notes:editorV2.tag_reserved_prefix', {
+                    defaultValue: "Tags can't start with an underscore",
+                }),
+            );
+            return;
+        }
+        if (userTags.includes(normalizedNewName)) {
             showGlobalNotification('warning', t('notes:header.tag_exists'));
             return;
         }
@@ -608,9 +631,17 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
             handleCancelRenameTag();
             return;
         }
+        if (isInternalSystemNoteTag(normalizedNewName)) {
+            showGlobalNotification(
+                'warning',
+                t('notes:editorV2.tag_reserved_prefix', {
+                    defaultValue: "Tags can't start with an underscore",
+                }),
+            );
+            return;
+        }
 
-        const currentTags = effectiveActive.tags || [];
-        if (currentTags.includes(normalizedNewName)) {
+        if (userTags.includes(normalizedNewName)) {
             showGlobalNotification('warning', t('notes:header.tag_exists'));
             return;
         }
@@ -618,7 +649,8 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
         setIsRenamingTag(true);
         try {
             // B04/R07：默认只改当前篇——局部标签编辑不再隐式影响整个文库。
-            const newTags = currentTags.map(tag => (tag === oldName ? normalizedNewName : tag));
+            const nextUserTags = userTags.map(tag => (tag === oldName ? normalizedNewName : tag));
+            const newTags = [...systemTags, ...nextUserTags];
             if (props.onTagsChange) {
                 await props.onTagsChange(newTags);
             }
@@ -642,13 +674,12 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
         const { oldName, newName } = pending;
         setIsRenamingTag(true);
         try {
-            const currentTags = effectiveActive.tags || [];
             let activeUpdated = false;
-            if (currentTags.includes(oldName) && props.onTagsChange) {
-                const nextActiveTags = Array.from(
-                    new Set(currentTags.map(tag => (tag === oldName ? newName : tag))),
+            if (userTags.includes(oldName) && props.onTagsChange) {
+                const nextActiveUserTags = Array.from(
+                    new Set(userTags.map(tag => (tag === oldName ? newName : tag))),
                 );
-                await props.onTagsChange(nextActiveTags);
+                await props.onTagsChange([...systemTags, ...nextActiveUserTags]);
                 activeUpdated = true;
             }
             const { updated, skipped, failed } = await renameTagAcrossNotesDstu(
@@ -893,7 +924,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                     </h3>
                     {hasTags && (
                         <span className="ml-auto text-[10px] font-mono tabular-nums font-normal text-muted-foreground/60">
-                            {tags.length}
+                            {userTags.length}
                         </span>
                     )}
                 </div>
@@ -905,7 +936,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                 )}
 
                 <div className="flex flex-wrap gap-1.5 items-center">
-                    {tags.map((tag: string) => (
+                    {userTags.map((tag: string) => (
                         <Badge
                             key={tag}
                             variant="secondary"

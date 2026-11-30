@@ -123,6 +123,10 @@ function Harness({
   pinned = false,
   hoveredSessionId = 'session-1',
   currentSessionId = null,
+  editingSessionId = null,
+  pendingDeleteSessionId = null,
+  resetDeleteConfirmation = vi.fn(),
+  setPendingDeleteSessionId = vi.fn(),
 }: {
   togglePinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   startEditSession: (session: any, e: React.MouseEvent) => void;
@@ -131,14 +135,18 @@ function Harness({
   pinned?: boolean;
   hoveredSessionId?: string | null;
   currentSessionId?: string | null;
+  editingSessionId?: string | null;
+  pendingDeleteSessionId?: string | null;
+  resetDeleteConfirmation?: () => void;
+  setPendingDeleteSessionId?: React.Dispatch<React.SetStateAction<string | null>>;
 }) {
   const { renderSessionItem } = useSessionItemRenderer({
-    editingSessionId: null,
+    editingSessionId,
     hoveredSessionId,
     currentSessionId,
-    pendingDeleteSessionId: null,
+    pendingDeleteSessionId,
     pendingArchiveSessionId,
-    editingTitle: '',
+    editingTitle: 'Session 1',
     renamingSessionId: null,
     renameError: null,
     groups: [],
@@ -151,11 +159,11 @@ function Harness({
     ],
     totalSessionCount: 2,
     t: ((key: string) => key) as any,
-    resetDeleteConfirmation: vi.fn(),
+    resetDeleteConfirmation,
     setCurrentSessionId: vi.fn(),
     setHoveredSessionId: vi.fn(),
     setEditingTitle: vi.fn(),
-    setPendingDeleteSessionId: vi.fn(),
+    setPendingDeleteSessionId,
     setPendingArchiveSessionId: vi.fn(),
     setSessions: vi.fn(),
     setViewMode: vi.fn(),
@@ -259,5 +267,61 @@ describe('SessionItemRenderer context menu', () => {
     for (const submenu of submenus) {
       expect(submenu).toHaveAttribute('data-open-on-click', 'true');
     }
+  });
+
+  it('renders inline rename input and action buttons outside any role="button" ancestor', () => {
+    render(
+      <Harness
+        togglePinSession={vi.fn()}
+        startEditSession={vi.fn()}
+        editingSessionId="session-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox');
+    expect(input.closest('[role="button"]')).toBeNull();
+    const saveButton = screen.getByRole('button', { name: 'page.saveSessionName' });
+    const cancelButton = screen.getByRole('button', { name: 'page.cancelEdit' });
+    expect(saveButton.parentElement?.closest('[role="button"]')).toBeNull();
+    expect(cancelButton.parentElement?.closest('[role="button"]')).toBeNull();
+  });
+
+  it('keeps inline delete confirmation open past 5s and dismisses on Escape', () => {
+    vi.useFakeTimers();
+    try {
+      const resetDeleteConfirmation = vi.fn();
+      const setPendingDeleteSessionId = vi.fn();
+
+      render(
+        <Harness
+          togglePinSession={vi.fn()}
+          startEditSession={vi.fn()}
+          setPendingDeleteSessionId={setPendingDeleteSessionId}
+          resetDeleteConfirmation={resetDeleteConfirmation}
+        />,
+      );
+
+      fireEvent.contextMenu(screen.getByText('Session 1').closest('.group')!);
+      fireEvent.click(screen.getByText('page.deleteSession'));
+      expect(setPendingDeleteSessionId).toHaveBeenCalledWith('session-1');
+
+      vi.advanceTimersByTime(10_000);
+      expect(setPendingDeleteSessionId).not.toHaveBeenCalledWith(null);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const resetOnEscape = vi.fn();
+    render(
+      <Harness
+        togglePinSession={vi.fn()}
+        startEditSession={vi.fn()}
+        pendingDeleteSessionId="session-1"
+        resetDeleteConfirmation={resetOnEscape}
+      />,
+    );
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(resetOnEscape).toHaveBeenCalled();
   });
 });

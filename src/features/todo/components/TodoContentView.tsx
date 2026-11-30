@@ -431,44 +431,46 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
           showContentOverlay
           className="flex-1"
         >
-          {workspaceView === 'automations'
-            ? <TodoAutomationWorkspace hideHeader />
-            : (
-              <TodoMainPanel
-                onOpenPomodoroSubView={setPomodoroSubView}
-                hideMobileToolbar
-                mobileSearchOpen={mobileSearchOpen}
-                onMobileSearchOpenChange={setMobileSearchOpen}
-                checkMode={mobileCheckMode}
-                onCheckModeChange={setMobileCheckMode}
-                detailCloseGuardRef={detailCloseGuardRef}
-              />
-            )}
-        </MobileSlidingLayout>
-
-        {/* 回收站 inline 子屏（全屏覆盖 + 系统返回键 + 顶栏返回箭头） */}
-        <MobileDetailOverlay open={trashOpen} onClose={() => setTrashOpen(false)}>
-          <TodoTrashScreen className="w-full" />
-        </MobileDetailOverlay>
-
-        {/* 番茄钟设置 / 统计 inline 子屏（替代桌面锚定弹层，符合移动端弹层契约） */}
-        <MobileDetailOverlay
-          open={pomodoroSubView !== null}
-          onClose={() => setPomodoroSubView(null)}
-        >
-          <div className="flex h-full w-full flex-col bg-[color:var(--surface-root)]">
-            <CustomScrollArea
-              className="min-h-0 flex-1"
-              viewportClassName="px-4 py-3"
-            >
-              {pomodoroSubView === 'stats' ? (
-                <PomodoroStatsContent showTitle={false} />
-              ) : (
-                <PomodoroSettingsContent size="md" />
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            {workspaceView === 'automations'
+              ? <TodoAutomationWorkspace hideHeader />
+              : (
+                <TodoMainPanel
+                  onOpenPomodoroSubView={setPomodoroSubView}
+                  hideMobileToolbar
+                  mobileSearchOpen={mobileSearchOpen}
+                  onMobileSearchOpenChange={setMobileSearchOpen}
+                  checkMode={mobileCheckMode}
+                  onCheckModeChange={setMobileCheckMode}
+                  detailCloseGuardRef={detailCloseGuardRef}
+                />
               )}
-            </CustomScrollArea>
+
+            {/* 回收站 inline 子屏（锚定在 MobileInFlowHeader 下方 + 系统返回键 + Esc + 顶栏返回箭头） */}
+            <MobileDetailOverlay open={trashOpen} onClose={() => setTrashOpen(false)}>
+              <TodoTrashScreen className="w-full" />
+            </MobileDetailOverlay>
+
+            {/* 番茄钟设置 / 统计 inline 子屏（锚定在 MobileInFlowHeader 下方，替代桌面锚定弹层） */}
+            <MobileDetailOverlay
+              open={pomodoroSubView !== null}
+              onClose={() => setPomodoroSubView(null)}
+            >
+              <div className="flex h-full w-full flex-col bg-[color:var(--surface-root)]">
+                <CustomScrollArea
+                  className="min-h-0 flex-1"
+                  viewportClassName="px-4 py-3"
+                >
+                  {pomodoroSubView === 'stats' ? (
+                    <PomodoroStatsContent showTitle={false} />
+                  ) : (
+                    <PomodoroSettingsContent size="md" />
+                  )}
+                </CustomScrollArea>
+              </div>
+            </MobileDetailOverlay>
           </div>
-        </MobileDetailOverlay>
+        </MobileSlidingLayout>
       </div>
     );
   }

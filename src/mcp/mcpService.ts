@@ -17,6 +17,7 @@ function loadMcpClientSdk(): Promise<McpClientSdkModule> {
 import { v4 as uuidv4 } from 'uuid';
 import i18next from 'i18next';
 import { getErrorMessage } from '../utils/errorUtils';
+import { createPerRequestAbortFetch, formatMcpConnectionError } from './mcpConnectionUtils';
 import { debugLog } from '../debug-panel/debugMasterSwitch';
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
@@ -756,9 +757,10 @@ class McpServiceImpl {
       } else if (shouldUseTauriFetch) {
         try {
           const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
+          const scopedTauriFetch = createPerRequestAbortFetch(tauriFetch as typeof fetch);
           customFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
             try {
-              return await (tauriFetch as typeof fetch)(input, init);
+              return await scopedTauriFetch(input, init);
             } catch (error: unknown) {
               debugLog.warn('[MCP] Tauri HTTP fetch failed, falling back to browser fetch:', getErrorMessage(error));
               return await fetch(input, init);
@@ -979,7 +981,7 @@ class McpServiceImpl {
       };
     } catch (e: any) {
       rt.connected = false;
-      const rawError = getErrorMessage(e);
+      const rawError = formatMcpConnectionError(e);
       
       // 检测认证错误 (401/403)
       const authFailed = isAuthError(e);
@@ -2106,15 +2108,15 @@ class McpServiceImpl {
       try {
         if (rt.retryTimer) { clearTimeout(rt.retryTimer); rt.retryTimer = undefined; }
         if (rt.keepaliveTimer) { clearInterval(rt.keepaliveTimer); rt.keepaliveTimer = undefined; }
-        // 清除被动断开检测回调，避免 close() 触发重连逻辑
+        // 清除被动断开检测回调，避免 close() 触发重连逻辑；
+        // client.close() 内部会关闭其绑定的 transport，避免重复关闭导致陈旧资源取消告警。
         if (rt.client) {
           rt.client.onclose = undefined;
           rt.client.onerror = undefined;
-          rt.client.close();
-        }
-        // 显式关闭 transport，释放 Tauri HTTP 资源（避免 resource id invalid 泄漏）
-        if (rt.transport) {
-          try { rt.transport.close?.(); } catch { /* best-effort */ }
+          void Promise.resolve(rt.client.close()).catch(() => undefined);
+          rt.transport = undefined;
+        } else if (rt.transport) {
+          void Promise.resolve(rt.transport.close?.()).catch(() => undefined);
           rt.transport = undefined;
         }
         

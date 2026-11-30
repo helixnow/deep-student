@@ -7,6 +7,7 @@ import { NotesAPI, type NoteHistoryRevision, type NoteHistorySummary } from '@/u
 import type { NoteHistoryCurrent, NoteHistoryRetention, NoteHistorySelection } from '@/utils/notesApi';
 import { diffLines } from 'diff';
 import { noteHostCoordinator } from './noteHostCoordinator';
+import { isInternalSystemNoteTag } from './noteInputLimits';
 
 export interface NoteHistoryPanelProps {
   noteId: string;
@@ -262,7 +263,14 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         <div className="min-w-0 space-y-3 overflow-auto">
           {reading ? <p role="status">{t('history.loading_version')}</p> : selected ? <>
             <h3 className="font-medium">{selected.title}</h3>
-            {selected.tags.length > 0 && <p className="text-sm text-muted-foreground">{t('history.tags', { tags: selected.tags.join(t('history.tag_separator')) })}</p>}
+            {(() => {
+              const visibleTags = selected.tags.filter((tag) => !isInternalSystemNoteTag(tag));
+              return visibleTags.length > 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  {t('history.tags', { tags: visibleTags.join(t('history.tag_separator')) })}
+                </p>
+              ) : null;
+            })()}
             {selected.props && <dl className="text-sm">{Object.entries(selected.props).map(([key, value]) =>
               <div key={key} className="flex gap-2"><dt>{t('history.property_label', { key })}</dt><dd>{String(value)}</dd></div>)}</dl>}
             <pre aria-label={t('history.preview_label')} className="whitespace-pre-wrap break-words rounded-lg border p-3 font-mono text-sm">{selected.content_md || t('history.empty_content')}</pre>

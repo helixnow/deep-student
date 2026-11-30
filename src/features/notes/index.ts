@@ -182,3 +182,10 @@ export type {
   DisambiguatedTabLabel,
   DisambiguateTabTitlesOptions,
 } from './tabTitleDisambiguation';
+
+// 笔记标签过滤与内部系统标签无损保留（notes / learning-hub / workbench 共用）
+export {
+  isInternalSystemNoteTag,
+  splitNoteTags,
+  preserveSystemNoteTags,
+} from './noteInputLimits';

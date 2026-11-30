@@ -137,4 +137,28 @@ describe('DeepSeekBalanceSection', () => {
 
     expect(await screen.findByText('余额查询失败')).toBeTruthy();
   });
+
+  it('automatically re-queries and clears the no-key badge after an API key is saved', async () => {
+    const fetcher = vi.fn().mockReturnValue(okResponse('12.34'));
+    const noKeyVendor: VendorConfig = { ...vendor, apiKey: '' };
+
+    const { rerender } = render(
+      <DeepSeekBalanceSection vendor={noKeyVendor} active={true} fetcher={fetcher as unknown as typeof fetch} />,
+    );
+
+    expect(await screen.findByText('未配置 API 密钥')).toBeTruthy();
+    expect(fetcher).not.toHaveBeenCalled();
+
+    rerender(
+      <DeepSeekBalanceSection
+        vendor={{ ...noKeyVendor, apiKey: 'sk-newly-saved' }}
+        active={true}
+        fetcher={fetcher as unknown as typeof fetch}
+      />,
+    );
+
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/12\.34/)).toBeTruthy();
+    expect(screen.queryByText('未配置 API 密钥')).toBeNull();
+  });
 });

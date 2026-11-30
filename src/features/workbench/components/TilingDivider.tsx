@@ -3,16 +3,19 @@ import { useTranslation } from 'react-i18next';
 import { AppWindow } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useWindowStore } from '../core/windowStore';
+import { appRegistry } from '../core/appRegistry';
 import { recomputeLifecycles } from '../core/scheduler';
+import type { Size } from '../core/types';
 import {
-  clampTilingRatio,
+  clampTilingRatioForPair,
   computeTiledFrame,
-  MAX_TILING_RATIO,
-  MIN_TILING_RATIO,
+  getTilingRatioBounds,
   tilingPairKey,
 } from '../core/tiling';
 import { useTilingDivider } from './window-shell/useTilingDivider';
 import { getWorkbenchDesktopOffset } from './window-shell/workbenchPointerAdapter';
+
+const FALLBACK_MIN_SIZE: Size = { w: 320, h: 240 };
 
 export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: number }> = ({
   leftId,
@@ -38,10 +41,31 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
         (w.zIndex > pairMaxZ || w.displayMode === 'maximized'),
     ),
   );
-  const leftFrame = computeTiledFrame('tiled-left', { desktopSize, margin, ratio: divider.ratio });
+  const leftMinSize = leftWin
+    ? (appRegistry.get(leftWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+    : undefined;
+  const rightMinSize = rightWin
+    ? (appRegistry.get(rightWin.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+    : undefined;
+  const leftFrame = computeTiledFrame('tiled-left', {
+    desktopSize,
+    margin,
+    ratio: divider.ratio,
+    minSize: leftMinSize,
+    peerMinSize: rightMinSize,
+  });
   if (!leftFrame) return null;
+  const availW = Math.max(0, desktopSize.w - Math.max(0, margin) * 3);
   const centerX = leftFrame.x + leftFrame.w + margin / 2;
-  const valueNow = Math.round(divider.ratio * 100);
+  const valueNow = availW > 0
+    ? Math.round((leftFrame.w / availW) * 100)
+    : Math.round(divider.ratio * 100);
+  const ratioBounds = getTilingRatioBounds(
+    desktopSize.w,
+    margin,
+    leftMinSize,
+    rightMinSize,
+  );
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
@@ -55,7 +79,23 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
           : store.tilingRatios.v !== undefined
             ? 'v'
             : pairKey;
-      store.setTilingRatio(ratioKey, clampTilingRatio(divider.ratio + delta));
+      const baseRatio = clampTilingRatioForPair(
+        divider.ratio,
+        store.desktopSize.w,
+        margin,
+        leftMinSize,
+        rightMinSize,
+      );
+      store.setTilingRatio(
+        ratioKey,
+        clampTilingRatioForPair(
+          baseRatio + delta,
+          store.desktopSize.w,
+          margin,
+          leftMinSize,
+          rightMinSize,
+        ),
+      );
       return;
     }
     divider.onKeyDown(e);
@@ -80,8 +120,8 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       role="separator"
       aria-orientation="vertical"
       aria-label={t('a11y.tilingDivider')}
-      aria-valuemin={Math.round(MIN_TILING_RATIO * 100)}
-      aria-valuemax={Math.round(MAX_TILING_RATIO * 100)}
+      aria-valuemin={Math.round(ratioBounds.min * 100)}
+      aria-valuemax={Math.round(ratioBounds.max * 100)}
       aria-valuenow={valueNow}
       aria-hidden={occluded || undefined}
       tabIndex={occluded ? -1 : 0}
@@ -106,7 +146,7 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       >
         <span className="h-7 w-1 rounded-full bg-border/80 shadow-xs transition-colors" />
         <span className="rounded bg-background/85 px-1 py-0.5 text-2xs font-medium tabular-nums text-muted-foreground shadow-xs backdrop-blur-xs">
-          {valueNow}%
+          {`${valueNow}%`}
         </span>
       </div>
       <DsButton

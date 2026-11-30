@@ -6,6 +6,8 @@ export interface McpServer {
   enabled?: boolean;
   transportType?: 'stdio' | 'websocket' | 'sse' | 'streamable_http' | 'builtin';
   url?: string;
+  endpoint?: string;
+  fetch?: { type: 'sse' | 'streamable_http'; url: string };
   command?: string;
   args?: string | string[];
   namespace?: string;

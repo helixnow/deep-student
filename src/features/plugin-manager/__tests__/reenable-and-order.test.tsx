@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import desktopProfile from '../../../../host/profiles/desktop.json';
 import { PluginManagerPanel } from '../PluginManagerPanel';
 import { PluginManagerController } from '../controller';
-import { officialPluginDisplayOrder, officialPluginGroups, pluginIcon } from '../presentation';
+import { officialPluginDisplayOrder, officialPluginGroups, pluginCategory, pluginIcon } from '../presentation';
 import type { ManagedPlugin, PluginOperationResult } from '../types';
 import { FakePluginManagerAdapter, managedPlugin } from './fixtures';
 
@@ -185,5 +185,18 @@ describe('official plugins: groups, order and icons', () => {
     expect(groups.every((group) => !group.open)).toBe(true);
     expect([...groups[0]!.querySelectorAll('[data-testid="plugin-row"]')].map((row) => row.getAttribute('data-plugin-id')))
       .toEqual(['dstu.notes', 'dstu.qbank', 'dstu.anki', 'dstu.new-notes-helper']);
+  });
+
+  it('keeps official builtins like dstu.chatanki in their canonical group even when disabled with fallback category', () => {
+    expect(
+      pluginCategory(
+        managedPlugin({ id: 'dstu.chatanki', origin: 'builtin', enabled: false, runtime: 'stopped', category: 'application' }),
+      ),
+    ).toBe('manager.categories.learning');
+    expect(
+      pluginCategory(
+        managedPlugin({ id: 'dstu.chatanki', origin: 'builtin', enabled: false, runtime: 'stopped', category: undefined }),
+      ),
+    ).toBe('manager.categories.learning');
   });
 });

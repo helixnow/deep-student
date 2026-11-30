@@ -1,8 +1,8 @@
 {
   "$comment": "由 `node scripts/lint/check-lint-ratchet.mjs --update` 生成：受棘轮约束规则的存量告警，按 (规则, 模块) 只减不增。totals 仅供阅读。",
   "totals": {
-    "ds-components/coarse-touch-target": 1211,
-    "ds-components/no-arbitrary-font-size": 668,
+    "ds-components/coarse-touch-target": 1205,
+    "ds-components/no-arbitrary-font-size": 667,
     "ds-components/no-arbitrary-z-index": 26,
     "ds-components/no-hardcoded-color": 18,
     "ds-components/no-native-button": 690,
@@ -12,13 +12,13 @@
   },
   "counts": {
     "ds-components/coarse-touch-target": {
-      "components": 341,
+      "components": 337,
       "debug-panel": 9,
       "dev": 4,
       "dstu": 10,
       "features/chat": 229,
       "features/data-recovery": 16,
-      "features/flashcards": 32,
+      "features/flashcards": 31,
       "features/generative-ui": 3,
       "features/learning-hub": 116,
       "features/media-handout": 2,
@@ -27,12 +27,12 @@
       "features/pdf": 15,
       "features/pomodoro": 10,
       "features/sandbox": 1,
-      "features/settings": 267,
+      "features/settings": 266,
       "features/todo": 59,
       "features/workbench": 17
     },
     "ds-components/no-arbitrary-font-size": {
-      "components": 210,
+      "components": 209,
       "debug-panel": 183,
       "features/chat": 136,
       "features/data-recovery": 7,

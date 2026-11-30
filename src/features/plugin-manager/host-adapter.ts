@@ -87,15 +87,19 @@ function extendedFields(entry: PluginManagerInventory['plugins'][number]): Parti
 export class HostPluginManagerAdapter implements PluginManagerAdapter {
   subscribe?: (listener: () => void) => () => void;
   private revision: string | null = null;
+  private revisionEpoch = 0;
   private inventory: PluginManagerInventory | undefined;
   private consented: string | undefined;
 
   constructor(private readonly transport: PluginManagerTransport) {}
 
   async list() {
+    const epoch = ++this.revisionEpoch;
     const inventory = await this.transport.invoke<RawPluginManagerInventory>(MANAGER_COMMANDS.list, {});
-    this.inventory = inventory;
-    this.revision = inventory.revision;
+    if (epoch === this.revisionEpoch) {
+      this.inventory = inventory;
+      this.revision = inventory.revision;
+    }
     return {
       platform: this.transport.platform,
       safeMode: inventory.safeMode,
@@ -121,6 +125,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
 
   async resetProfile(): Promise<PluginProfileResetResult> {
     const result = await this.transport.invoke<PluginProfileResetResult>(MANAGER_COMMANDS.resetProfile, {});
+    this.revisionEpoch += 1;
     this.revision = result.revision;
     this.inventory = undefined;
     return {
@@ -156,6 +161,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
     try {
       const result = await this.transport.invoke<{ revision: string }>(MANAGER_COMMANDS.setEnabled,
         { id, enabled, revision: await this.profileRevision() });
+      this.revisionEpoch += 1;
       this.revision = result.revision;
       return { ok: true };
     } catch (error) { return this.failure(error, id); }
@@ -165,6 +171,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
     try {
       const result = await this.transport.invoke<{ revision: string }>(MANAGER_COMMANDS.uninstall,
         { id, revision: await this.profileRevision() });
+      this.revisionEpoch += 1;
       this.revision = result.revision;
       return { ok: true };
     } catch (error) { return this.failure(error, id); }
@@ -189,8 +196,11 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   }
 
   async readConfig(id: string): Promise<PluginConfigState> {
+    const epoch = ++this.revisionEpoch;
     const result = await this.transport.invoke<PluginManagerConfigView>(MANAGER_COMMANDS.config, { id });
-    this.revision = result.revision;
+    if (epoch === this.revisionEpoch) {
+      this.revision = result.revision;
+    }
     if (!result.revision) throw new Error('PROFILE_READ_FAILED: config has no profile revision');
     return { schema: managerSchema(result.schema), values: object(result.values) ?? {}, revision: result.revision };
   }
@@ -217,6 +227,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
       const result = source.kind === 'path'
         ? await this.transport.invoke<PluginManagerInstallResult>(MANAGER_COMMANDS.install, { path: source.path, revision })
         : await this.transport.invoke<PluginManagerInstallResult>(MANAGER_COMMANDS.installUrl, { url: source.url, revision });
+      this.revisionEpoch += 1;
       this.revision = result.revision;
       return { status: 'installed', id: result.id, version: result.version, enabled: result.enabled,
         previousVersion: previous?.plugins.find((entry) => entry.id === result.id)?.version ?? null,

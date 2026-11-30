@@ -38,6 +38,8 @@ import React, {
 export interface MobileSubviewChrome {
   /** 子屏标题（顶栏中间区域） */
   title: string;
+  /** 子屏副标题（顶栏标题下方辅助信息，如练习计时） */
+  subtitle?: string;
   /** 顶栏返回箭头回调（必须与子屏已注册的系统返回 handler 同语义） */
   onBack: () => void;
   /**
@@ -91,7 +93,19 @@ export function useMobileSubviewChromeHost(): {
           return next;
         }
         if (idx < 0) return [...prev, { ownerId, chrome }];
-        if (prev[idx].chrome === chrome) return prev;
+        const existing = prev[idx].chrome;
+        if (
+          existing === chrome
+          || (
+            existing.title === chrome.title
+            && existing.subtitle === chrome.subtitle
+            && existing.onBack === chrome.onBack
+            && existing.rightActions === chrome.rightActions
+            && existing.screen === chrome.screen
+          )
+        ) {
+          return prev;
+        }
         const next = prev.slice();
         next[idx] = { ownerId, chrome };
         return next;
@@ -115,7 +129,7 @@ export function useMobileSubviewChromeHost(): {
  * @returns 是否存在宿主（存在时子屏应隐藏页内自绘顶栏）
  */
 export function useMobileSubviewChrome(
-  { title, onBack, rightActions, screen }: MobileSubviewChrome,
+  { title, subtitle, onBack, rightActions, screen }: MobileSubviewChrome,
   enabled: boolean,
 ): boolean {
   const host = useContext(MobileSubviewChromeContext);
@@ -130,8 +144,8 @@ export function useMobileSubviewChrome(
     // A closed picker stays mounted in Finder. Even a no-op host state update
     // from its layout effect can nest inside a tab's React commit.
     if (!enabled || !host) return;
-    host.setSubviewChrome(ownerId, { title, onBack: handleBack, rightActions, screen });
-  }, [enabled, host, ownerId, title, handleBack, rightActions, screen]);
+    host.setSubviewChrome(ownerId, { title, subtitle, onBack: handleBack, rightActions, screen });
+  }, [enabled, host, ownerId, title, subtitle, handleBack, rightActions, screen]);
 
   // Only a publisher that was enabled needs removal. Content changes must not
   // reorder the stack, so cleanup is tied to activation, not configuration.

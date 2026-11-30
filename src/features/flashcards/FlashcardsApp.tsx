@@ -81,7 +81,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   const dueTotal = useFsrsReviewStore((s) => s.dueTotal);
   const endSession = useFsrsReviewStore((s) => s.endSession);
   const openSchedulerSettings = useCallback((focusField?: 'newPerDay') => {
-    setSchedulerFocusField(focusField);
+    setSchedulerFocusField(focusField === 'newPerDay' ? 'newPerDay' : undefined);
     if (screen === 'session') endSession();
     setScreen('scheduler');
   }, [endSession, screen, setScreen]);
@@ -318,7 +318,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
             />
           ) : null}
           {screen === 'settings' ? (
-            <StatisticsScreen onOpenSchedulerSettings={() => openSchedulerSettings()} />
+            <StatisticsScreen onOpenSchedulerSettings={openSchedulerSettings} />
           ) : null}
           {screen === 'scheduler' ? (
             <SchedulerSettingsScreen

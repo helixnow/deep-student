@@ -20,20 +20,6 @@ export function pluginDescription(plugin: ManagedPlugin, t: TFunction): string {
   if (localized && localized !== key) return localized;
   return plugin.description ?? '';
 }
-/** P1 currently projects builtin meta.lane as category. Group those real inventory values by user function. */
-const functionalCategories: Record<string, string[]> = {
-  conversation: ['conversation', 'L01-llm-providers', 'L02-llm-manager', 'L03-chat-pipeline', 'L04-chat-session', 'L05-agent-workspace', 'L06-agent-orchestration', 'L07-agent-skills-ptc', 'L17-memory-research'],
-  learning: ['learning', 'L10-notes', 'L14-qbank', 'L15-review-analytics', 'L16-anki', 'L24-chatanki'],
-  resources: ['resources', 'L11-vfs-repos', 'L12-vfs-index', 'L13-vfs-api', 'L18-media-docs'],
-  integrations: ['integrations', 'L19-mcp-browser', 'L20-sync', 'L21-backup-governance', 'L23-sync-providers'],
-  platform: ['platform', 'application', 'L22-app-commands', 'F1-kernel', 'F2-shell', 'F7-native', 'F4-security', 'F4-platform', 'F3-storage', 'W14-portable'],
-};
-export function pluginCategory(plugin: ManagedPlugin): string {
-  if (!plugin.category) return 'manager.other';
-  const group = Object.entries(functionalCategories).find(([, values]) => values.includes(plugin.category!))?.[0];
-  return group ? `manager.categories.${group}` : plugin.category;
-}
-
 /**
  * Official plugins read top-down from what a learner uses directly to what keeps the app running. The Host
  * lists by id, which would open the page on agent orchestration and scatter the groups; ids missing here (new
@@ -56,12 +42,33 @@ const officialOrder: readonly (readonly [group: string, icon: string, ids: reado
     'dstu.platform.cloud-config', 'dstu.platform.backup-config',
   ]],
 ];
+const officialCategoryById = new Map<string, string>(
+  officialOrder.flatMap(([group, , ids]) => ids.map((id) => [id, `manager.categories.${group}`] as const)),
+);
 const categoryRank = new Map(officialOrder.map(([group], index) => [`manager.categories.${group}`, index]));
 const categoryIcon = new Map(officialOrder.map(([group, icon]) => [`manager.categories.${group}`, icon]));
 /** Every official plugin id that has a display slot, in display order (checked against the desktop profile in tests). */
 export const officialPluginDisplayOrder: readonly string[] = officialOrder.flatMap(([, , ids]) => ids);
 const idRank = new Map(officialPluginDisplayOrder.map((id, index) => [id, index]));
 const rankOf = (ranks: ReadonlyMap<string, number>, key: string): number => ranks.get(key) ?? Number.MAX_SAFE_INTEGER;
+
+/** P1 currently projects builtin meta.lane as category. Group those real inventory values by user function. */
+const functionalCategories: Record<string, string[]> = {
+  conversation: ['conversation', 'L01-llm-providers', 'L02-llm-manager', 'L03-chat-pipeline', 'L04-chat-session', 'L05-agent-workspace', 'L06-agent-orchestration', 'L07-agent-skills-ptc', 'L17-memory-research'],
+  learning: ['learning', 'L10-notes', 'L14-qbank', 'L15-review-analytics', 'L16-anki', 'L24-chatanki'],
+  resources: ['resources', 'L11-vfs-repos', 'L12-vfs-index', 'L13-vfs-api', 'L18-media-docs'],
+  integrations: ['integrations', 'L19-mcp-browser', 'L20-sync', 'L21-backup-governance', 'L23-sync-providers'],
+  platform: ['platform', 'application', 'L22-app-commands', 'F1-kernel', 'F2-shell', 'F7-native', 'F4-security', 'F4-platform', 'F3-storage', 'W14-portable'],
+};
+export function pluginCategory(plugin: ManagedPlugin): string {
+  if (plugin.origin === 'builtin') {
+    const canonical = officialCategoryById.get(plugin.id);
+    if (canonical) return canonical;
+  }
+  if (!plugin.category) return 'manager.other';
+  const group = Object.entries(functionalCategories).find(([, values]) => values.includes(plugin.category!))?.[0];
+  return group ? `manager.categories.${group}` : plugin.category;
+}
 
 /** Official plugins grouped for display: known groups in their fixed order, each with its rows in reading order. */
 export function officialPluginGroups(plugins: readonly ManagedPlugin[]): { category: string; plugins: ManagedPlugin[] }[] {

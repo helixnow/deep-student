@@ -771,6 +771,7 @@
     "conflict_diff_retry": "Retry",
     "tag_too_long": "Tags can be at most {{max}} characters",
     "tag_invalid_chars": "Tags can't contain control characters",
+    "tag_reserved_prefix": "Tags can't start with an underscore",
     "tags_limit_reached": "You can add up to {{max}} tags"
   },
   "mentions": {

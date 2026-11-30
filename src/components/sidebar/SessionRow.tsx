@@ -455,9 +455,22 @@ export const SessionRow = React.memo(function SessionRow({
         </AppMenuContent>
       </AppMenu>
 
-      {/* 永久删除的行内二次确认（无模态；5s 未操作自动收回） */}
+      {/* 永久删除的行内二次确认（无模态；需显式取消、按 Esc、点击空白处或切换条目） */}
       {!collapsed && isConfirmingDelete && (
-        <div className="mt-0.5 flex items-center justify-between gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 py-1.5 pl-2 pr-1">
+        <div
+          data-session-delete-confirm=""
+          role="alertdialog"
+          aria-label={isSuper ? t('superAgent:sidebar.deleteConfirm') : t('sidebar:delete.confirm_hint')}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              actions.resetDeleteConfirmation();
+            }
+          }}
+          className="mt-0.5 flex items-center justify-between gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 py-1.5 pl-2 pr-1"
+        >
           <span className="min-w-0 truncate text-[11px] leading-none text-destructive">
             {/* Super-agent 文案较长：允许换行，说明会新建空会话、后台任务会停止 */}
             {isSuper

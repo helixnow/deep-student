@@ -329,11 +329,11 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
         id: `app:${app.typeId}`,
         kind: 'app' as const,
         title: t(app.nameKey, app.typeId),
-        subtitle: searching ? app.typeId : undefined,
+        subtitle: undefined,
         score: 1,
         open: () => host.openApp(app.typeId),
       })),
-    [apps, host, searching, t],
+    [apps, host, t],
   );
 
   const commandItems = useMemo<GlobalSearchItem[]>(

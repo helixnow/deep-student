@@ -744,6 +744,7 @@
     "conflict_diff_retry": "重试",
     "tag_too_long": "单个标签最多 {{max}} 个字符",
     "tag_invalid_chars": "标签不能包含控制字符",
+    "tag_reserved_prefix": "标签不能以下划线开头",
     "tags_limit_reached": "最多添加 {{max}} 个标签"
   },
   "mentions": {

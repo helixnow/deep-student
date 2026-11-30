@@ -40,6 +40,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
@@ -418,7 +419,7 @@ export const PomodoroSettingsContent: React.FC<{ size?: SettingsRowSize }> = ({ 
           </span>
           <div className="flex items-center gap-2">
             <Slider
-              className={size === 'md' ? 'w-40' : 'w-28'}
+              className={cn('shrink-0', size === 'md' ? 'w-40' : 'w-28')}
               value={[volumePct]}
               min={0}
               max={100}
@@ -514,6 +515,41 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     const id = window.setTimeout(() => setRenderedPanel(null), 240);
     return () => window.clearTimeout(id);
   }, [inlinePanel, renderedPanel]);
+
+  useEventRegistry(
+    inlinePanel !== null
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            listener: (event: Event) => {
+              const e = event as KeyboardEvent;
+              if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+              const root = panelRootRef.current;
+              if (!root || !root.isConnected || root.getClientRects().length === 0) return;
+              if (typeof window.getComputedStyle === 'function') {
+                const style = window.getComputedStyle(root);
+                if (style.visibility === 'hidden' || style.display === 'none') return;
+              }
+              const wbWindow = root.closest<HTMLElement>('[data-wb-window]');
+              if (wbWindow && !wbWindow.hasAttribute('data-focused')) return;
+              const target = e.target instanceof Element ? e.target : null;
+              if (
+                target?.closest(
+                  '[role="menu"], [role="listbox"], [role="dialog"]:not([data-wb-window]), [role="alertdialog"]',
+                )
+              ) {
+                return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              setInlinePanel(null);
+            },
+          },
+        ]
+      : [],
+    [inlinePanel],
+  );
 
   // 移动端布局：小屏或触屏主输入设备时重排（大号时间 + 单主 CTA + 「⋯」横滑区）
   const { isSmallScreen } = useBreakpoint();

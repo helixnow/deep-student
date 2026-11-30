@@ -122,13 +122,6 @@
   background-color: color-mix(in srgb, var(--mm-edge-active, var(--mm-primary)) 6%, transparent);
 }
 
-[data-node-chrome='underline'] .mm-node-actions {
-  left: 100%;
-  margin-left: 8px;
-  top: 0;
-  bottom: 0;
-}
-
 /* --- 搜索命中高亮 --- */
 .mm-root-node.search-match,
 .mm-branch-node.search-match {

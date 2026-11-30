@@ -19,7 +19,9 @@ import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   NOTE_TAG_MAX_CHARS,
   NOTE_TAGS_MAX_COUNT,
+  isInternalSystemNoteTag,
   sanitizeNoteTitleInput,
+  splitNoteTags,
   validateNoteTag,
 } from '../noteInputLimits';
 import './NotesEditorHeader.css';
@@ -454,13 +456,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     })();
 
     // ========== P1-10：内联标签行（chips + 内联展开输入，不用 Popover） ==========
-    const effectiveTags = tagsProp ?? [];
+    const { userTags, systemTags } = splitNoteTags(tagsProp ?? []);
     const commitTags = onTagsChange;
     const canEditTags = !readOnly && Boolean(noteId) && Boolean(commitTags);
     const [tagInputOpen, setTagInputOpen] = useState(false);
     const [tagInput, setTagInput] = useState('');
     const [isSavingTags, setIsSavingTags] = useState(false);
-    /** 标签前置校验的内联错误（超长 / 控制字符 / 数量达上限） */
+    /** 标签前置校验的内联错误（超长 / 控制字符 / 保留前缀 / 数量达上限） */
     const [tagError, setTagError] = useState<string | null>(null);
     useEffect(() => {
         setTagInputOpen(false);
@@ -482,7 +484,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         moveHighlight: moveTagHighlight,
         highlighted: highlightedTagSuggestion,
     } = useTagSuggestions({
-        currentTags: effectiveTags,
+        currentTags: userTags,
         enabled: tagInputOpen && canEditTags,
         query: tagInput,
     });
@@ -540,10 +542,16 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             return;
         }
         // 前置校验（与后端 note_repo validate_tags 限额一致；后端 InvalidArgument 仍兜底）
-        if (effectiveTags.length >= NOTE_TAGS_MAX_COUNT) {
+        if (systemTags.length + userTags.length >= NOTE_TAGS_MAX_COUNT) {
             setTagError(t('notes:editorV2.tags_limit_reached', {
                 defaultValue: 'You can add up to {{max}} tags',
                 max: NOTE_TAGS_MAX_COUNT,
+            }));
+            return;
+        }
+        if (isInternalSystemNoteTag(normalized)) {
+            setTagError(t('notes:editorV2.tag_reserved_prefix', {
+                defaultValue: "Tags can't start with an underscore",
             }));
             return;
         }
@@ -560,11 +568,11 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             return;
         }
         setTagError(null);
-        if (effectiveTags.some((tag) => tag.toLowerCase() === normalized.toLowerCase())) {
+        if (userTags.some((tag) => tag.toLowerCase() === normalized.toLowerCase())) {
             setTagInput('');
             return;
         }
-        const saved = await applyTags([...effectiveTags, normalized]);
+        const saved = await applyTags([...systemTags, ...userTags, normalized]);
         if (saved) {
             setTagInput('');
             setTagHighlightIndex(-1);
@@ -572,13 +580,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
     };
 
     const handleRemoveTag = (tag: string) => {
-        void applyTags(effectiveTags.filter((item) => item !== tag));
+        void applyTags([...systemTags, ...userTags.filter((item) => item !== tag)]);
     };
 
     if (!noteId) return null;
 
     const hasIcon = Boolean(appearance.value.icon);
-    const showAddTagInline = canEditTags && effectiveTags.length === 0 && !tagInputOpen;
+    const showAddTagInline = canEditTags && userTags.length === 0 && !tagInputOpen;
 
     const renderBreadcrumbNode = (item: NoteBreadcrumbItem, isCurrent: boolean) => {
         const icon = item.type === 'folder' ? (
@@ -755,14 +763,14 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             />
 
             {/* P1-10：标签 chips + 内联展开输入（触屏可达；桌面同样可用，不再依赖 lg 断点） */}
-            {(effectiveTags.length > 0 || tagInputOpen) && (
+            {(userTags.length > 0 || tagInputOpen) && (
                 <div
                     className="notes-document-tags mt-2 flex flex-wrap items-center gap-1.5"
                     data-testid="notes-editor-tags"
                 >
                     <TagIcon className="h-3 w-3 shrink-0 text-muted-foreground/60" aria-hidden="true" />
                     <AnimatePresence initial={false}>
-                        {effectiveTags.map((tag) => (
+                        {userTags.map((tag) => (
                             <motion.span
                                 key={tag}
                                 layout

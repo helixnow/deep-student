@@ -936,6 +936,53 @@ describe('InputBarV2 stale context ref guard', () => {
     });
   });
 
+  it('never leaks raw vm_<timestamp> internal config IDs into runtimeModelLabel before profile hydration completes', async () => {
+    let resolveProfiles!: (value: any) => void;
+    const profilesPromise = new Promise((resolve) => {
+      resolveProfiles = resolve;
+    });
+
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'get_model_profiles') {
+        return profilesPromise;
+      }
+      return [];
+    });
+
+    const { store } = createMockStore();
+
+    act(() => {
+      store.setState({
+        chatParams: {
+          modelId: 'vm_1796123456789_abc123',
+          model2OverrideId: 'vm_1796123456789_abc123',
+          modelDisplayName: 'vm_1796123456789_abc123',
+          enableThinking: true,
+          reasoningEffort: undefined,
+          thinkingBudget: undefined,
+        },
+      });
+    });
+
+    render(<InputBarV2 store={store as any} availableModels={[]} />);
+
+    expect(capturedInputBarUIProps?.runtimeModelLabel).toBeUndefined();
+
+    act(() => {
+      resolveProfiles([
+        {
+          id: 'vm_1796123456789_abc123',
+          label: 'DeepSeek Chat',
+          model: 'deepseek-chat',
+        },
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(capturedInputBarUIProps?.runtimeModelLabel).toBe('deepseek-chat');
+    });
+  });
+
   it('derives runtime thinking controls from the current dialog model override', () => {
     const { store } = createMockStore();
 

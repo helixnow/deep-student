@@ -24,14 +24,21 @@
   transition: none !important;
 }
 
-/* animation-play-state 不下沉到后代：逐个点名本文件内的动画节点 */
+/* animation-play-state 不下沉到后代：逐个点名本文件内的循环动画节点 */
 .notes-workspace[data-wb-render-paused] .notes-tree-loading i,
 .notes-workspace[data-wb-render-paused] .notes-tab-state,
-.notes-workspace[data-wb-render-paused] .notes-document-host,
 .notes-workspace[data-wb-render-paused] .notes-mindmap-loading i {
   animation-play-state: paused !important;
   transition: none !important;
 }
+
+/* 不可把一次性淡入（notes-tab-crossfade: 0 -> 1）停在首帧，否则非焦点可见窗会锁死在 opacity: 0 */
+/* stylelint-disable declaration-no-important */
+.notes-workspace[data-wb-render-paused] .notes-document-host {
+  animation: none !important;
+  transition: none !important;
+}
+/* stylelint-enable declaration-no-important */
 
 /* 拖/缩：根旗即可停宿主动画，不依赖延后的 per-host attr */
 :root[data-wb-dragging] .notes-workspace,

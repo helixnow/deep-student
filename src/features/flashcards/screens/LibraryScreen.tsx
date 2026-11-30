@@ -9,7 +9,6 @@ import {
   BracketsCurly,
   CaretDoubleLeft,
   CaretDoubleRight,
-  CaretDown,
   CaretLeft,
   CaretRight,
   CheckCircle,
@@ -33,6 +32,7 @@ import {
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
+import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
@@ -596,6 +596,61 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const showDeckFilter =
     (decks?.length ?? 0) >= 2 || namedDeckPaths.length > 0 || deckFilter !== null;
   const deckFilterMissing = deckFilter !== null && !deckOptions.some((node) => node.path === deckFilter);
+
+  const csvTargetDeckSelectOptions = useMemo<AppSelectOption[]>(() => {
+    const opts: AppSelectOption[] = [
+      {
+        value: '',
+        label: translate('library.import.csvTargetDeckDefault', {
+          defaultValue: 'Auto (use CSV deck column or current deck)',
+        }),
+      },
+      ...namedDeckPaths.map((deckPath) => ({ value: deckPath, label: deckPath })),
+    ];
+    if (csvTargetDeck && !namedDeckPaths.includes(csvTargetDeck)) {
+      opts.push({ value: '__custom__', label: csvTargetDeck });
+    }
+    return opts;
+  }, [csvTargetDeck, namedDeckPaths, translate]);
+
+  const templateSelectOptions = useMemo<AppSelectOption[]>(
+    () => [
+      {
+        value: '',
+        label: translate('library.create.defaultTemplateOption', {
+          defaultValue: 'Default standard template',
+        }),
+      },
+      ...customTemplates.map((tpl) => ({ value: tpl.id, label: tpl.name })),
+    ],
+    [customTemplates, translate],
+  );
+
+  const deckFilterSelectOptions = useMemo<AppSelectOption[]>(() => {
+    const opts: AppSelectOption[] = [
+      { value: DECK_FILTER_ALL, label: translate('library.deck.all') },
+      ...deckOptions.map((node) => ({
+        value: node.path,
+        label: `${'\u3000'.repeat(node.depth)}${node.path ? node.label : translate('library.deck.ungrouped')} (${node.all})`,
+      })),
+    ];
+    if (deckFilterMissing) {
+      opts.push({
+        value: deckFilter ?? '',
+        label: deckFilter || translate('library.deck.ungrouped'),
+      });
+    }
+    return opts;
+  }, [deckFilter, deckFilterMissing, deckOptions, translate]);
+
+  const pageSizeSelectOptions = useMemo<AppSelectOption[]>(
+    () =>
+      FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS.map((size) => ({
+        value: String(size),
+        label: translate('library.pageSize.option', { count: size, defaultValue: '{{count}} cards' }),
+      })),
+    [translate],
+  );
 
   const selectedCards = useMemo(
     () => visibleItems.filter((card) => selectedIds.has(card.id)),
@@ -1837,40 +1892,29 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   {translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
                 </label>
                 <div className="flex flex-1 flex-wrap items-center gap-2">
-                  <span className="relative inline-flex items-center">
-                    <select
-                      id="fc-lib-csv-target-deck-select"
-                      data-testid="fc-lib-csv-target-deck-select"
-                      aria-label={translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
-                      value={
-                        csvTargetDeck && namedDeckPaths.includes(csvTargetDeck)
-                          ? csvTargetDeck
-                          : csvTargetDeck
-                            ? '__custom__'
-                            : ''
+                  <AppSelect
+                    id="fc-lib-csv-target-deck-select"
+                    data-testid="fc-lib-csv-target-deck-select"
+                    ariaLabel={translate('library.import.csvTargetDeckLabel', { defaultValue: 'Target deck' })}
+                    value={
+                      csvTargetDeck && namedDeckPaths.includes(csvTargetDeck)
+                        ? csvTargetDeck
+                        : csvTargetDeck
+                          ? '__custom__'
+                          : ''
+                    }
+                    onValueChange={(nextVal) => {
+                      if (nextVal !== '__custom__') {
+                        setCsvTargetDeck(nextVal);
                       }
-                      onChange={(event) => {
-                        const nextVal = event.target.value;
-                        if (nextVal !== '__custom__') {
-                          setCsvTargetDeck(nextVal);
-                        }
-                      }}
-                      className="fc-lib-native-select h-9 appearance-none rounded-md border border-border bg-background bg-none pl-2.5 pr-7 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
-                    >
-                      <option value="">
-                        {translate('library.import.csvTargetDeckDefault', { defaultValue: 'Auto (use CSV deck column or current deck)' })}
-                      </option>
-                      {namedDeckPaths.map((deckPath) => (
-                        <option key={deckPath} value={deckPath}>
-                          {deckPath}
-                        </option>
-                      ))}
-                      {csvTargetDeck && !namedDeckPaths.includes(csvTargetDeck) ? (
-                        <option value="__custom__">{csvTargetDeck}</option>
-                      ) : null}
-                    </select>
-                    <CaretDown size={12} className="pointer-events-none absolute right-2.5 text-muted-foreground" aria-hidden="true" />
-                  </span>
+                    }}
+                    options={csvTargetDeckSelectOptions}
+                    size="default"
+                    variant="outline"
+                    width={240}
+                    align="start"
+                    className="w-auto max-w-full border-border text-sm font-normal"
+                  />
                   <Input
                     type="text"
                     data-testid="fc-lib-csv-target-deck-input"
@@ -2160,25 +2204,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
               data-testid="fc-lib-create-deck"
             />
-            <span className="relative inline-flex w-full items-center">
-              <select
-                aria-label={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-                value={draftTemplateId}
-                onChange={(event) => setDraftTemplateId(event.target.value)}
-                className="fc-lib-native-select h-10 w-full appearance-none rounded-md border border-border/60 bg-background bg-none pl-2.5 pr-7 text-sm text-foreground [@media(pointer:coarse)]:!h-11"
-                data-testid="fc-lib-create-template"
-              >
-                <option value="">
-                  {translate('library.create.defaultTemplateOption', { defaultValue: 'Default standard template' })}
-                </option>
-                {customTemplates.map((tpl) => (
-                  <option key={tpl.id} value={tpl.id}>
-                    {tpl.name}
-                  </option>
-                ))}
-              </select>
-              <CaretDown size={12} className="pointer-events-none absolute right-2.5 text-muted-foreground" aria-hidden="true" />
-            </span>
+            <AppSelect
+              data-testid="fc-lib-create-template"
+              ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
+              value={draftTemplateId}
+              onValueChange={setDraftTemplateId}
+              options={templateSelectOptions}
+              size="default"
+              variant="outline"
+              width={240}
+              align="start"
+              className="h-10 w-full border-border/60 text-sm font-normal"
+            />
           </div>
           <datalist id={`${filtersId}-deck-suggestions`}>
             {namedDeckPaths.map((path) => (
@@ -2240,30 +2277,28 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <label className="fc-lib-filters-label" htmlFor={`${filtersId}-deck`}>
               {translate('library.deck.label')}
             </label>
-            <span className="fc-lib-deck-select-wrap">
-              <select
-                id={`${filtersId}-deck`}
-                className="fc-lib-native-select fc-lib-deck-select appearance-none bg-none"
-                data-active={deckFilter !== null ? 'true' : undefined}
-                value={deckFilter ?? DECK_FILTER_ALL}
-                onChange={(event) => handleSetDeckFilter(
-                  event.target.value === DECK_FILTER_ALL ? null : event.target.value,
-                )}
-              >
-                <option value={DECK_FILTER_ALL}>{translate('library.deck.all')}</option>
-                {deckOptions.map((node) => (
-                  <option key={node.path || '::ungrouped'} value={node.path}>
-                    {`${'\u3000'.repeat(node.depth)}${node.path ? node.label : translate('library.deck.ungrouped')} (${node.all})`}
-                  </option>
-                ))}
-                {deckFilterMissing ? (
-                  <option value={deckFilter ?? ''}>
-                    {deckFilter || translate('library.deck.ungrouped')}
-                  </option>
-                ) : null}
-              </select>
-              <CaretDown size={10} className="fc-lib-deck-caret" aria-hidden="true" />
-            </span>
+            <AppSelect
+              id={`${filtersId}-deck`}
+              data-testid="fc-lib-deck-select"
+              data-active={deckFilter !== null ? 'true' : undefined}
+              ariaLabel={translate('library.deck.label')}
+              value={deckFilter ?? DECK_FILTER_ALL}
+              onValueChange={(nextValue) => handleSetDeckFilter(
+                nextValue === DECK_FILTER_ALL ? null : nextValue,
+              )}
+              options={deckFilterSelectOptions}
+              size="sm"
+              variant="outline"
+              width={220}
+              align="start"
+              rootClassName="fc-lib-deck-select-wrap"
+              className={cn(
+                'fc-lib-deck-select w-auto max-w-[240px] !gap-1.5 !rounded-full max-md:!rounded-md',
+                deckFilter !== null
+                  ? 'border-foreground/45 bg-foreground/[0.09] font-medium text-foreground'
+                  : 'border-border/60 bg-transparent font-normal text-muted-foreground hover:text-foreground',
+              )}
+            />
           </div>
         ) : null}
         <div
@@ -2467,35 +2502,31 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <span className="whitespace-nowrap font-mono tabular-nums">
             {translate('library.page', { page, pages: pageCount })}
           </span>
-          <label className="inline-flex items-center gap-1.5">
+          <div className="inline-flex items-center gap-1.5">
             <span className="whitespace-nowrap">
               {translate('library.pageSize.label', { defaultValue: 'Per page' })}
             </span>
-            <span className="relative inline-flex items-center">
-              <select
-                data-testid="library-page-size-select"
-                aria-label={translate('library.pageSize.ariaLabel', { defaultValue: 'Cards per page' })}
-                value={effectivePageSize}
-                disabled={loading}
-                onChange={(event) => {
-                  const nextSize = Number.parseInt(event.target.value, 10);
-                  if (Number.isFinite(nextSize)) {
-                    React.startTransition(() => {
-                      void handleSetPageSize(nextSize);
-                    });
-                  }
-                }}
-                className="fc-lib-native-select fc-lib-page-size-select min-h-8 appearance-none rounded-md border border-border/60 bg-background bg-none pl-2.5 pr-6 font-mono text-xs tabular-nums text-foreground transition-colors hover:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [@media(pointer:coarse)]:min-h-11"
-              >
-                {FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS.map((size) => (
-                  <option key={size} value={size}>
-                    {translate('library.pageSize.option', { count: size, defaultValue: '{{count}} cards' })}
-                  </option>
-                ))}
-              </select>
-              <CaretDown size={10} className="pointer-events-none absolute right-2 text-muted-foreground" aria-hidden="true" />
-            </span>
-          </label>
+            <AppSelect
+              data-testid="library-page-size-select"
+              ariaLabel={translate('library.pageSize.ariaLabel', { defaultValue: 'Cards per page' })}
+              value={String(effectivePageSize)}
+              disabled={loading}
+              onValueChange={(nextValue) => {
+                const nextSize = Number.parseInt(nextValue, 10);
+                if (Number.isFinite(nextSize)) {
+                  React.startTransition(() => {
+                    void handleSetPageSize(nextSize);
+                  });
+                }
+              }}
+              options={pageSizeSelectOptions}
+              size="sm"
+              variant="outline"
+              width={120}
+              align="start"
+              className="w-auto !gap-1.5 border-border/60 font-mono text-xs tabular-nums"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">

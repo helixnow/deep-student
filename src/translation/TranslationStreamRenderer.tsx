@@ -16,16 +16,247 @@ import { CustomScrollArea } from '../components/custom-scroll-area';
 import { MathText } from '../components/ui/MathText';
 import { CircleNotch } from '@phosphor-icons/react';
 
-/** 是否包含成对的 LaTeX 数学定界符（如 $x^2$ / $$\frac{a}{b}$$） */
-const HAS_MATH_DELIMITERS = /\$\$[\s\S]+?\$\$|\$[^\s$][^$\n]*?\$/;
+/** 是否包含可能需要 KaTeX 或行内 Markdown 解析的标记字符 */
+const HAS_RICH_SYNTAX = /[$*`~]/;
+
+function findClosingMath(input: string, start: number, display: boolean): number {
+  let i = start;
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (display) {
+      if (input[i] === '$' && input[i + 1] === '$') {
+        const body = input.slice(start, i);
+        return body.trim() ? i : -1;
+      }
+    } else if (input[i] === '$') {
+      const body = input.slice(start, i);
+      if (
+        body.length > 0
+        && !/^\s/.test(body)
+        && !/\s$/.test(body)
+        && !/\n\s*\n/.test(body)
+      ) {
+        return i;
+      }
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findClosingInlineCode(input: string, start: number): number {
+  let i = start;
+  while (i < input.length) {
+    if (input[i] === '`') {
+      const body = input.slice(start, i);
+      if (body.length > 0 && !/\n\s*\n/.test(body)) {
+        return i;
+      }
+      return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findClosingMarkdownDelimiter(input: string, start: number, delimiter: '***' | '**' | '~~' | '*'): number {
+  let i = start;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      const codeEnd = findClosingInlineCode(input, i + 1);
+      if (codeEnd >= 0) {
+        i = codeEnd + 1;
+        continue;
+      }
+    }
+    if (ch === '$') {
+      const display = input[i + 1] === '$';
+      const open = display ? 2 : 1;
+      const mathEnd = findClosingMath(input, i + open, display);
+      if (mathEnd >= 0) {
+        i = mathEnd + open;
+        continue;
+      }
+    }
+    if (input.startsWith(delimiter, i)) {
+      if (delimiter === '*') {
+        // 避免把 ** 当作单个 * 的闭合边界
+        if (input[i + 1] === '*' || input[i - 1] === '*') {
+          i += 1;
+          continue;
+        }
+      }
+      const body = input.slice(start, i);
+      if (
+        body.trim().length > 0
+        && !/\n\s*\n/.test(body)
+        && (delimiter !== '*' || (!/^\s/.test(body) && !/\s$/.test(body)))
+      ) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function renderInlineRichText(input: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+  if (!HAS_RICH_SYNTAX.test(input) || depth > 4) {
+    return [input];
+  }
+
+  const nodes: React.ReactNode[] = [];
+  let textBuf = '';
+  let nodeIdx = 0;
+  let i = 0;
+
+  const flushText = () => {
+    if (textBuf) {
+      nodes.push(textBuf);
+      textBuf = '';
+    }
+  };
+
+  while (i < input.length) {
+    const ch = input[i]!;
+
+    // 转义标记字符（仅在数学公式外生效）
+    if (ch === '\\' && i + 1 < input.length && '$*`~'.includes(input[i + 1]!)) {
+      textBuf += input[i + 1]!;
+      i += 2;
+      continue;
+    }
+
+    // 行内代码 `code`（优先于数学公式，避免 `$PATH` 被误判为公式）
+    if (ch === '`') {
+      const end = findClosingInlineCode(input, i + 1);
+      if (end >= 0) {
+        flushText();
+        nodes.push(
+          <code
+            key={`${keyPrefix}-c-${nodeIdx++}`}
+            className="rounded bg-muted px-1 py-0.5 font-mono text-sm"
+          >
+            {input.slice(i + 1, end)}
+          </code>,
+        );
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 数学公式 $$...$$ / $...$（整段交由 MathText 渲染，内部 * / ~ / _ 不受 Markdown 影响）
+    if (ch === '$') {
+      const display = input[i + 1] === '$';
+      const open = display ? 2 : 1;
+      const end = findClosingMath(input, i + open, display);
+      if (end >= 0) {
+        flushText();
+        const tex = input.slice(i + open, end);
+        nodes.push(
+          <MathText
+            key={`${keyPrefix}-m-${nodeIdx++}`}
+            tex={tex}
+            display={display}
+          />,
+        );
+        i = end + open;
+        continue;
+      }
+    }
+
+    // 粗斜体 ***text***
+    if (input.startsWith('***', i)) {
+      const end = findClosingMarkdownDelimiter(input, i + 3, '***');
+      if (end >= 0) {
+        flushText();
+        const inner = input.slice(i + 3, end);
+        const key = `${keyPrefix}-bi-${nodeIdx++}`;
+        nodes.push(
+          <strong key={key} className="font-semibold">
+            <em>{renderInlineRichText(inner, key, depth + 1)}</em>
+          </strong>,
+        );
+        i = end + 3;
+        continue;
+      }
+    }
+
+    // 加粗 **text**
+    if (input.startsWith('**', i)) {
+      const end = findClosingMarkdownDelimiter(input, i + 2, '**');
+      if (end >= 0) {
+        flushText();
+        const inner = input.slice(i + 2, end);
+        const key = `${keyPrefix}-b-${nodeIdx++}`;
+        nodes.push(
+          <strong key={key} className="font-semibold">
+            {renderInlineRichText(inner, key, depth + 1)}
+          </strong>,
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 删除线 ~~text~~
+    if (input.startsWith('~~', i)) {
+      const end = findClosingMarkdownDelimiter(input, i + 2, '~~');
+      if (end >= 0) {
+        flushText();
+        const inner = input.slice(i + 2, end);
+        const key = `${keyPrefix}-s-${nodeIdx++}`;
+        nodes.push(
+          <del key={key}>
+            {renderInlineRichText(inner, key, depth + 1)}
+          </del>,
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 斜体 *text*（排除空格开头如 "3 * 4 = 12"）
+    if (ch === '*' && input[i + 1] !== '*' && !/\s/.test(input[i + 1] ?? ' ')) {
+      const end = findClosingMarkdownDelimiter(input, i + 1, '*');
+      if (end >= 0) {
+        flushText();
+        const inner = input.slice(i + 1, end);
+        const key = `${keyPrefix}-i-${nodeIdx++}`;
+        nodes.push(
+          <em key={key}>
+            {renderInlineRichText(inner, key, depth + 1)}
+          </em>,
+        );
+        i = end + 1;
+        continue;
+      }
+    }
+
+    textBuf += ch;
+    i += 1;
+  }
+
+  flushText();
+  return nodes;
+}
 
 /**
  * 稳定文本片段：流式期间 content 只在尾部追加，
  * 按段落边界切片后，除最后一片外全部命中 memo，
- * 每帧只有尾片的文本节点真正更新；含数学公式时走 KaTeX 按需渲染。
+ * 每帧只有尾片的文本节点真正更新；含数学公式或行内 Markdown 时按需解析渲染。
  */
 const StaticSegment = React.memo<{ text: string }>(({ text }) =>
-  HAS_MATH_DELIMITERS.test(text) ? <MathText text={text} /> : <span>{text}</span>
+  HAS_RICH_SYNTAX.test(text) ? <span>{renderInlineRichText(text, 'seg')}</span> : <span>{text}</span>
 );
 StaticSegment.displayName = 'StaticSegment';
 
@@ -139,10 +370,8 @@ export const TranslationStreamRenderer: React.FC<TranslationStreamRendererProps 
         {content || isStreaming ? (
           <div data-selectable="true" className="px-4 pt-6 pb-16 text-base leading-relaxed whitespace-pre-wrap break-words">
             {segments.map((segment, i) =>
-              i < segments.length - 1 ? (
+              i < segments.length - 1 || !isStreaming ? (
                 <StaticSegment key={i} text={segment} />
-              ) : !isStreaming && HAS_MATH_DELIMITERS.test(segment) ? (
-                <MathText key={i} text={segment} />
               ) : (
                 <span key={i}>{segment}</span>
               )

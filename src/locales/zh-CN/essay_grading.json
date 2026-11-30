@@ -270,7 +270,9 @@
       "fail": "不及格"
     },
     "parse_failed": "评分解析失败，请查看下方批改正文",
-    "rate_label": "得分率"
+    "rate_label": "得分率",
+    "missing_notice": "本次批改未返回结构化评分，请查看下方批改正文或重新批改",
+    "retry_grading": "重新批改"
   },
   "markers": {
     "apply": "应用修改",

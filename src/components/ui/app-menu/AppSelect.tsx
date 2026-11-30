@@ -7,7 +7,7 @@ import React, { useMemo, useCallback } from 'react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
 import { Check, CaretDown } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import {
   AppMenu,
   AppMenuTrigger,
@@ -31,6 +31,9 @@ export interface AppSelectGroup {
 }
 
 export interface AppSelectProps {
+  id?: string;
+  'data-testid'?: string;
+  'data-active'?: 'true' | 'false';
   ariaLabel?: string;
   /** 当前选中值 */
   value?: string;
@@ -44,6 +47,8 @@ export interface AppSelectProps {
   placeholder?: string;
   /** 是否禁用 */
   disabled?: boolean;
+  /** 根容器类名 */
+  rootClassName?: string;
   /** 触发器类名 */
   className?: string;
   /** 触发器样式变体 */
@@ -102,6 +107,9 @@ export interface AppSelectProps {
  * />
  */
 export function AppSelect({
+  id,
+  'data-testid': dataTestId,
+  'data-active': dataActive,
   ariaLabel,
   value,
   onValueChange,
@@ -109,6 +117,7 @@ export function AppSelect({
   groups,
   placeholder,
   disabled = false,
+  rootClassName,
   className,
   variant = 'outline',
   width = 200,
@@ -200,11 +209,18 @@ export function AppSelect({
   const hasCustomWidth = className?.includes('max-w-') || className?.includes('w-') || className?.includes('flex-1');
 
   return (
-    <AppMenu onOpenChange={onOpenChange}>
+    <AppMenu
+      onOpenChange={onOpenChange}
+      className={cn(className?.includes('w-full') && 'w-full', rootClassName)}
+    >
       <AppMenuTrigger asChild>
         <DsButton
           variant="ghost"
           disabled={disabled}
+          {...(id ? { id } : {})}
+          data-testid={dataTestId}
+          data-active={dataActive}
+          data-value={value}
           aria-haspopup="listbox"
           aria-label={ariaLabel ?? t('app_menu.select_app')}
           className={cn(
@@ -216,7 +232,7 @@ export function AppSelect({
           )}
           style={hasCustomWidth ? undefined : { minWidth: width }}
         >
-          <span className="flex items-center gap-2 truncate">
+          <span className="flex min-w-0 items-center gap-2 truncate">
             {/* 优先显示 triggerIcon，否则显示选中项的图标 */}
             {(triggerIcon || selectedIcon) && (
               <span className="shrink-0">{triggerIcon || selectedIcon}</span>
@@ -225,7 +241,7 @@ export function AppSelect({
               {selectedLabel || resolvedPlaceholder}
             </span>
           </span>
-          <CaretDown size={16} className="shrink-0 opacity-50" />
+          <CaretDown size={size === 'sm' ? 12 : 16} className="shrink-0 opacity-50" aria-hidden="true" />
         </DsButton>
       </AppMenuTrigger>
 

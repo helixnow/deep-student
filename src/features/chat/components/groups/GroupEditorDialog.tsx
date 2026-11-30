@@ -275,6 +275,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   const [rootsLoading, setRootsLoading] = useState(false);
   const [isAuthorizingRoot, setIsAuthorizingRoot] = useState(false);
   const [rootFolderItemCount, setRootFolderItemCount] = useState<number | null>(null);
+  const [rootFolderName, setRootFolderName] = useState<string | null>(null);
 
   // Study Space Goals & Workspace state
   const [examDate, setExamDate] = useState<string | null>(null);
@@ -496,23 +497,32 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     return undefined;
   }, [initial, mode]);
 
-  // Load VFS root folder item count in edit mode
+  // Load root folder metadata (display name + item count) in edit mode
   useEffect(() => {
     if (!resolvedRootFolderId) {
       setRootFolderItemCount(null);
+      setRootFolderName(null);
       return;
     }
     let cancelled = false;
-    dstu
-      .list(`/${resolvedRootFolderId}`)
-      .then((res) => {
-        if (!cancelled && res && res.ok) {
-          setRootFolderItemCount(res.value.length);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setRootFolderItemCount(null);
-      });
+    Promise.allSettled([
+      dstu.list(`/${resolvedRootFolderId}`),
+      dstu.get(`/${resolvedRootFolderId}`),
+    ]).then(([listSettled, nodeSettled]) => {
+      if (cancelled) return;
+      if (listSettled.status === 'fulfilled' && listSettled.value && listSettled.value.ok) {
+        setRootFolderItemCount(listSettled.value.value.length);
+      } else {
+        setRootFolderItemCount(null);
+      }
+      if (nodeSettled.status === 'fulfilled' && nodeSettled.value && nodeSettled.value.ok) {
+        const rawName = nodeSettled.value.value.name?.trim() ?? '';
+        const cleaned = stripEmojiText(rawName).trim() || rawName;
+        setRootFolderName(cleaned && cleaned !== resolvedRootFolderId ? cleaned : null);
+      } else {
+        setRootFolderName(null);
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -592,7 +602,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
               sourceId: id,
               resourceHash: '',
               type: 'file' as const,
-              name: id,
+              name: t('learningHub:resourceType.file', { defaultValue: 'Document' }),
             })),
           );
         }
@@ -604,7 +614,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pinnedResourceIds]);
+  }, [pinnedResourceIds, t]);
 
   useEffect(() => {
     const unsubscribe = subscribeToSkillRegistry(() => {
@@ -1114,8 +1124,11 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     <span className="text-muted-foreground">
                       {t('studySpace.fields.rootFolder')}:
                     </span>
-                    <span className="truncate font-mono tabular-nums text-foreground">
-                      {resolvedRootFolderId}
+                    <span className="truncate text-foreground">
+                      {rootFolderName
+                        || stripEmojiText(name).trim()
+                        || (initial?.name ? stripEmojiText(initial.name).trim() || initial.name : '')
+                        || t('learningHub:folder.label', { defaultValue: 'Folder' })}
                     </span>
                     {rootFolderItemCount !== null ? (
                       <Badge

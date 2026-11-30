@@ -279,7 +279,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
     editingTitle, renamingSessionId, renameError, groups,
     t, resetDeleteConfirmation, setCurrentSessionId,
     setEditingTitle, setPendingDeleteSessionId, setSessions, setViewMode,
-    clearDeleteConfirmTimeout, deleteConfirmTimeoutRef,
+    clearDeleteConfirmTimeout,
     startEditSession, saveSessionTitle, cancelEditSession,
     moveSessionToGroup, deleteSession,
     archiveSession, togglePinSession, formatTime,
@@ -294,15 +294,31 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
   const blockingSessionIdSet = useMemo(() => new Set(blockingSessionIds), [blockingSessionIds]);
   const unreadSessionIdSet = useMemo(() => new Set(unreadSessionIds), [unreadSessionIds]);
 
-  // 菜单点「删除」后进入行内二次确认，5s 无操作自动复位
+  // 菜单点「删除」后进入行内二次确认，保持可见直到用户取消、确认、按 Esc 或切换条目
   const requestDeleteConfirmation = useCallback((sessionId: string) => {
     clearDeleteConfirmTimeout();
     setPendingDeleteSessionId(sessionId);
-    deleteConfirmTimeoutRef.current = setTimeout(() => {
-      setPendingDeleteSessionId(null);
-      deleteConfirmTimeoutRef.current = null;
-    }, 5000);
-  }, [clearDeleteConfirmTimeout, deleteConfirmTimeoutRef, setPendingDeleteSessionId]);
+  }, [clearDeleteConfirmTimeout, setPendingDeleteSessionId]);
+
+  useEventRegistry(
+    pendingDeleteSessionId
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            listener: (event: Event) => {
+              const keyEvent = event as KeyboardEvent;
+              if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
+              if (keyEvent.key === 'Escape') {
+                keyEvent.preventDefault();
+                resetDeleteConfirmation();
+              }
+            },
+          },
+        ]
+      : [],
+    [pendingDeleteSessionId, resetDeleteConfirmation],
+  );
 
   const groupNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -355,8 +371,6 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
       return (
         <div
           ref={drag?.setNodeRef}
-          {...drag?.attributes}
-          {...drag?.listeners}
           style={drag?.style}
           className={getSidebarStudyRowClassName({
             variant: 'session',
@@ -365,6 +379,14 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
           })}
           role="alertdialog"
           aria-label={deleteConfirmLabel}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              resetDeleteConfirmation();
+            }
+          }}
         >
           <span
             className={cn(
@@ -407,11 +429,103 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
       );
     }
 
+    // 行内重命名：使用非交互外层容器（无 role="button" / tabIndex / dnd 属性），
+    // 避免 <Input> 和保存/取消按钮嵌套在按钮容器内部。
+    if (editingSessionId === session.id) {
+      return (
+        <div
+          ref={drag?.setNodeRef}
+          style={drag?.style}
+          data-session-variant={options?.variant}
+          className={getSidebarStudyRowClassName({
+            variant: 'session',
+            selected: currentSessionId === session.id,
+            className: 'ring-1 ring-primary/60 bg-[var(--sidebar-study-selected)]',
+          })}
+        >
+          <div className="flex-1 min-w-0 overflow-hidden">
+            <div className="flex flex-col gap-1.5 w-full">
+              <Input
+                type="text"
+                value={editingTitle}
+                onChange={(e) => setEditingTitle(e.target.value)}
+                onClick={(e) => e.stopPropagation()}
+                onFocus={(e) => e.currentTarget.select()}
+                onKeyDown={(e) => {
+                  // IME 安全：中文输入法组合期间的 Enter/Escape 只作用于候选词
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter' && renamingSessionId !== session.id) {
+                    e.preventDefault();
+                    saveSessionTitle(session.id);
+                  } else if (e.key === 'Escape') {
+                    cancelEditSession();
+                  }
+                }}
+                autoFocus
+                disabled={renamingSessionId === session.id}
+                className="w-full bg-transparent text-sm px-2 py-1.5 rounded-md border border-primary/60 bg-card/60 shadow-sm ring-1 ring-primary/10 focus:outline-none focus:ring-2 focus:ring-primary/30 placeholder:text-muted-foreground disabled:opacity-60"
+                placeholder={t('page.sessionNamePlaceholder')}
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  className="[@media(pointer:coarse)]:!min-h-11"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelEditSession();
+                  }}
+                  disabled={renamingSessionId === session.id}
+                  title={t('page.cancelEdit')}
+                >
+                  <X size={14} />
+                  <span>{t('page.cancelEdit')}</span>
+                </DsButton>
+                <DsButton
+                  variant="primary"
+                  size="sm"
+                  className="[@media(pointer:coarse)]:!min-h-11"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    saveSessionTitle(session.id);
+                  }}
+                  disabled={renamingSessionId === session.id}
+                  title={t('page.saveSessionName')}
+                >
+                  {renamingSessionId === session.id ? (
+                    <>
+                      <CircleNotch size={14} className="animate-spin" />
+                      <span>{t('page.renameSaving')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Check size={14} />
+                      <span>{t('page.saveSessionName')}</span>
+                    </>
+                  )}
+                </DsButton>
+              </div>
+              <div className="flex items-center justify-between text-[11px] leading-none">
+                <span className="text-muted-foreground/80">
+                  {t('page.renameShortcutHint')}
+                </span>
+                {renameError && (
+                  <span className="text-destructive">
+                    {renameError}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <SwipeableSessionRow
-        // 触屏才渲染滑动容器；编辑/拖拽中仅禁手势，DOM 保持稳定（dnd 拖拽不 remount）
+        // 触屏才渲染滑动容器；拖拽中仅禁手势，DOM 保持稳定（dnd 拖拽不 remount）
         enabled={isTouchPrimary}
-        gestureEnabled={editingSessionId !== session.id && !drag?.isDragging}
+        gestureEnabled={!drag?.isDragging}
         pinned={pinned}
         showPinAction={!isSuper}
         pinLabel={pinned ? t('page.unpinSession') : t('page.pinSession')}
@@ -423,34 +537,8 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
         <AppMenuTrigger asChild>
           <div
             ref={drag?.setNodeRef}
-            {...drag?.attributes}
-            {...drag?.listeners}
             style={drag?.style}
             data-session-variant={options?.variant}
-            // P3-11 语义与键盘激活：移动端拖拽关闭时（drag 为空，无 attributes
-            // 可铺）行退化为纯 div onClick；显式补齐 role/tabIndex。Enter 始终激活；
-            // Space 仅在拖拽关闭时激活（拖拽启用时 Space 是 dnd-kit 的抓取键）
-            role="button"
-            tabIndex={0}
-            onClick={() => {
-              if (editingSessionId !== session.id) {
-                resetDeleteConfirmation();
-                markSessionSidebarIndicatorSeen(session.id);
-                setCurrentSessionId(session.id);
-                // B3: 移动端点会话条目后收起抽屉，直接回到聊天中屏
-                onSessionActivated?.();
-              }
-            }}
-            onKeyDown={(e) => {
-              // 重命名输入框/行内按钮的按键不触发行激活
-              if (editingSessionId === session.id) return;
-              if (e.target !== e.currentTarget) return;
-              const dragEnabled = !!drag;
-              if (e.key === 'Enter' || (!dragEnabled && e.key === ' ')) {
-                e.preventDefault();
-                e.currentTarget.click();
-              }
-            }}
             onMouseEnter={() => beginSessionHoverPrefetch(session.id)}
             onMouseLeave={() => cancelSessionHoverPrefetch(session.id)}
             className={getSidebarStudyRowClassName({
@@ -458,87 +546,34 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               selected: currentSessionId === session.id,
               draggable: !!drag,
               dragging: !!drag?.isDragging,
-              className: cn(
-                editingSessionId === session.id && 'ring-1 ring-primary/60 bg-[var(--sidebar-study-selected)]'
-              ),
             })}
           >
+      <div
+        {...drag?.attributes}
+        {...drag?.listeners}
+        // P3-11 语义与键盘激活：将可点击主体与触屏尾部的操作按钮拆分为兄弟节点，
+        // 避免交互控件嵌套；Enter 始终激活，Space 仅在拖拽关闭时激活。
+        role="button"
+        tabIndex={0}
+        onClick={() => {
+          resetDeleteConfirmation();
+          markSessionSidebarIndicatorSeen(session.id);
+          setCurrentSessionId(session.id);
+          // B3: 移动端点会话条目后收起抽屉，直接回到聊天中屏
+          onSessionActivated?.();
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          const dragEnabled = !!drag;
+          if (e.key === 'Enter' || (!dragEnabled && e.key === ' ')) {
+            e.preventDefault();
+            e.currentTarget.click();
+          }
+        }}
+        className="flex min-w-0 flex-1 items-center focus-visible:outline-none"
+      >
       <div className="flex-1 min-w-0 overflow-hidden">
-        {editingSessionId === session.id ? (
-          <div className="flex flex-col gap-1.5 w-full">
-            <Input
-              type="text"
-              value={editingTitle}
-              onChange={(e) => setEditingTitle(e.target.value)}
-              onClick={(e) => e.stopPropagation()}
-              onFocus={(e) => e.currentTarget.select()}
-              onKeyDown={(e) => {
-                // IME 安全：中文输入法组合期间的 Enter/Escape 只作用于候选词
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter' && renamingSessionId !== session.id) {
-                  e.preventDefault();
-                  saveSessionTitle(session.id);
-                } else if (e.key === 'Escape') {
-                  cancelEditSession();
-                }
-              }}
-              autoFocus
-              disabled={renamingSessionId === session.id}
-              className="w-full bg-transparent text-sm px-2 py-1.5 rounded-md border border-primary/60 bg-card/60 shadow-sm ring-1 ring-primary/10 focus:outline-none focus:ring-2 focus:ring-primary/30 placeholder:text-muted-foreground disabled:opacity-60"
-              placeholder={t('page.sessionNamePlaceholder')}
-            />
-            <div className="flex items-center justify-end gap-1.5">
-              <DsButton
-                variant="ghost"
-                size="sm"
-                className="[@media(pointer:coarse)]:!min-h-11"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  cancelEditSession();
-                }}
-                disabled={renamingSessionId === session.id}
-                title={t('page.cancelEdit')}
-              >
-                <X size={14} />
-                <span>{t('page.cancelEdit')}</span>
-              </DsButton>
-              <DsButton
-                variant="primary"
-                size="sm"
-                className="[@media(pointer:coarse)]:!min-h-11"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  saveSessionTitle(session.id);
-                }}
-                disabled={renamingSessionId === session.id}
-                title={t('page.saveSessionName')}
-              >
-                {renamingSessionId === session.id ? (
-                  <>
-                    <CircleNotch size={14} className="animate-spin" />
-                    <span>{t('page.renameSaving')}</span>
-                  </>
-                ) : (
-                  <>
-                    <Check size={14} />
-                    <span>{t('page.saveSessionName')}</span>
-                  </>
-                )}
-              </DsButton>
-            </div>
-            <div className="flex items-center justify-between text-[11px] leading-none">
-              <span className="text-muted-foreground/80">
-                {t('page.renameShortcutHint')}
-              </span>
-              {renameError && editingSessionId === session.id && (
-                <span className="text-destructive">
-                  {renameError}
-                </span>
-              )}
-            </div>
-          </div>
-        ) : (
-          pinned ? (
+        {pinned ? (
             <div className="min-w-0 flex-1 space-y-0.5">
               <div className="flex min-w-0 items-center gap-2 text-[16px] font-normal leading-5 text-foreground/90">
                 <PushPin size={12} weight="fill" className="h-3 w-3 shrink-0 text-[color:var(--sidebar-muted)]" />
@@ -573,10 +608,9 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
             )}>
                 {sessionTitle}
             </div>
-          )
-        )}
+          )}
       </div>
-      {editingSessionId !== session.id && (!pinned || isTouchPrimary || isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply) && (
+      {(!pinned || isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply) && (
         <div className="ml-2 flex min-h-6 shrink-0 items-center justify-end gap-1 transition-opacity duration-150 opacity-100">
           {/* 后台状态优先于时间戳：流式 > 等待继续 > 未读 */}
           {isSessionStreaming ? (
@@ -599,19 +633,22 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               {formatTime(session.updatedAt)}
             </span>
           )}
-          {isTouchPrimary && (
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              // 视觉 36px、命中区 44px（before 伪元素外扩，满足移动端触控目标）
-              className="relative !h-9 !w-9 !p-1.5 before:absolute before:-inset-1 before:content-['']"
-              onClick={openSessionMenuFromButton}
-              aria-label={t('page.sessionActions')}
-            >
-              <DotsThree size={18} className="text-muted-foreground/70" />
-            </DsButton>
-          )}
+        </div>
+      )}
+      </div>
+      {isTouchPrimary && (
+        <div className="ml-1 flex min-h-6 shrink-0 items-center justify-end">
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
+            // 视觉 36px、命中区 44px（before 伪元素外扩，满足移动端触控目标）
+            className="relative !h-9 !w-9 !p-1.5 before:absolute before:-inset-1 before:content-['']"
+            onClick={openSessionMenuFromButton}
+            aria-label={t('page.sessionActions')}
+          >
+            <DotsThree size={18} className="text-muted-foreground/70" />
+          </DsButton>
         </div>
       )}
           </div>

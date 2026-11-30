@@ -149,6 +149,34 @@ export const MobileDetailOverlay: React.FC<{
     }, BACK_PRIORITY.view);
   }, [open]);
 
+  useEventRegistry(
+    open
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            listener: (event: Event) => {
+              const e = event as KeyboardEvent;
+              if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+              if (!isEffectivelyVisible(containerRef.current)) return;
+              const target = e.target instanceof Element ? e.target : null;
+              if (
+                target?.closest(
+                  '[role="menu"], [role="listbox"], [role="dialog"]:not([data-wb-window]), [role="alertdialog"]',
+                )
+              ) {
+                return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              onCloseRef.current();
+            },
+          },
+        ]
+      : [],
+    [open],
+  );
+
   // ===== 左边缘右滑返回（触屏；pointer events + 轴锁定，内联实现） =====
   const [edgeDragX, setEdgeDragX] = useState(0);
   const edgeDragXRef = useRef(0);

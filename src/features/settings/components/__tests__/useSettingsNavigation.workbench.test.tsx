@@ -23,19 +23,24 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { renderHook } from '@testing-library/react';
+import React from 'react';
+import { render, renderHook, screen } from '@testing-library/react';
 import { useSettingsNavigation } from '../useSettingsNavigation';
+import { SettingRow, SwitchRow } from '@/components/settings/settingsTabPrimitives';
 
 describe('useSettingsNavigation — workbench entry platform gating', () => {
-  it('desktop keeps the workbench tab and its search entries', () => {
+  it('desktop keeps the workbench tab and indexes 学习桌面/桌面/界面 keywords', () => {
     isMobilePlatformMock.mockReturnValue(false);
     const { result } = renderHook(() => useSettingsNavigation());
 
     const navValues = result.current.sidebarNavItems.map((item) => item.value);
     expect(navValues).toContain('workbench');
-    expect(
-      result.current.settingsSearchIndex.some((item) => item.tab === 'workbench'),
-    ).toBe(true);
+    const workbenchEntries = result.current.settingsSearchIndex.filter((item) => item.tab === 'workbench');
+    expect(workbenchEntries.length).toBeGreaterThan(1);
+    const allWorkbenchKeywords = workbenchEntries.flatMap((item) => item.keywords);
+    expect(allWorkbenchKeywords).toContain('学习桌面');
+    expect(allWorkbenchKeywords).toContain('桌面');
+    expect(allWorkbenchKeywords).toContain('界面');
   });
 
   it('mobile hides the workbench tab and its search entries', () => {
@@ -50,5 +55,30 @@ describe('useSettingsNavigation — workbench entry platform gating', () => {
     // 相邻 Tab 不受影响（守卫只收 workbench）
     expect(navValues).toContain('memory');
     expect(navValues).toContain('appearance');
+  });
+
+  it('SwitchRow exposes aria-label and SettingRow aligns purely to @container without md:w-auto mismatch', () => {
+    const { container } = render(
+      <div>
+        <SwitchRow
+          title="自动隐藏 Dock"
+          checked={false}
+          onCheckedChange={vi.fn()}
+        />
+        <SettingRow title="最长录音（毫秒）">
+          <input aria-label="最长录音（毫秒）" />
+        </SettingRow>
+      </div>,
+    );
+
+    const toggle = screen.getByRole('switch', { name: '自动隐藏 Dock' });
+    expect(toggle).toHaveAttribute('aria-label', '自动隐藏 Dock');
+
+    const input = screen.getByRole('textbox', { name: '最长录音（毫秒）' });
+    const controlWrapper = input.parentElement!;
+    expect(controlWrapper.className).toContain('[@container_(min-width:600px)]:w-auto');
+    expect(controlWrapper.className).not.toContain('md:w-auto');
+    expect(controlWrapper.className).not.toContain('max-md:');
+    expect(container).toBeTruthy();
   });
 });

@@ -15,7 +15,7 @@ import { CaretLeft, SidebarSimple, WarningCircle, X } from '@phosphor-icons/reac
 import { DsButton } from '@/components/ui/DsButton';
 import { NotesCrepeEditor } from '@/features/notes/NotesCrepeEditor';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
-import { updateFocusModeOwners, type NotesFocusModeEventDetail } from '@/features/notes';
+import { preserveSystemNoteTags, updateFocusModeOwners, type NotesFocusModeEventDetail } from '@/features/notes';
 import { invoke } from '@tauri-apps/api/core';
 import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { NotesContextPanel } from '@/features/notes/NotesContextPanel';
@@ -902,11 +902,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     if (readOnly) return;
     const savedNoteId = node.id;
     const previousTags = tagsRef.current;
+    const mergedTags = preserveSystemNoteTags(previousTags, newTags);
     beginMetadataSave(savedNoteId);
     try {
       const { result, retried } = await setNoteMetadataWithOcc(
         node.path,
-        { tags: newTags },
+        { tags: mergedTags },
         lastKnownUpdatedAtRef.current,
         (latest) => sameTags((latest.metadata?.tags as string[] | undefined) ?? [], previousTags),
       );
@@ -916,7 +917,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         throw new Error(result.error.toUserMessage());
       }
       if (loadingNoteIdRef.current !== savedNoteId) return;
-      setTags(newTags);
+      setTags(mergedTags);
       const refreshed = await dstu.get(node.path);
       if (refreshed.ok && loadingNoteIdRef.current === savedNoteId) {
         let safeToAdvanceBaseline = !retried;

@@ -1075,6 +1075,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
         : screenPosition === 'right' && activeTab
           ? (activeTab.title || t('common:untitled'))
           : undefined,
+    subtitle: subviewChrome?.subtitle,
     titleNode: !subviewChrome && screenPosition === 'center' ? (
       <MobileBreadcrumb
         rootTitle={centerViewTitle}

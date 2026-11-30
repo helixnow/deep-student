@@ -215,7 +215,7 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
           </div>
         )}
         {tabs
-          .filter((tab) => mountedKeys.includes(tab.key))
+          .filter((tab) => tab.key === activeKey || mountedKeys.includes(tab.key))
           .map((tab) => {
             const visible = tab.key === activeKey;
             return (

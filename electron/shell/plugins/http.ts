@@ -172,7 +172,16 @@ export function httpPlugin(scope: HttpScope, systemProxy?: SystemProxy): Builtin
       throw new ShellCommandError(`scheme ${scheme} not supported`);
     },
     fetch_cancel: (input, ctx) => {
-      const req = ctx.runtime.getResource(ctx.webviewLabel, reqInteger(input, 'rid'), isRequest);
+      const rid = reqInteger(input, 'rid');
+      let req: RequestResource;
+      try {
+        req = ctx.runtime.getResource(ctx.webviewLabel, rid, isRequest);
+      } catch (error) {
+        if (error instanceof ShellCommandError && error.message === `The resource id ${rid} is invalid.`) {
+          return null;
+        }
+        throw error;
+      }
       req.controller.abort();
       return null;
     },
@@ -227,7 +236,15 @@ export function httpPlugin(scope: HttpScope, systemProxy?: SystemProxy): Builtin
       return out;
     },
     fetch_cancel_body: async (input, ctx) => {
-      await ctx.runtime.closeResource(ctx.webviewLabel, reqInteger(input, 'rid'));
+      const rid = reqInteger(input, 'rid');
+      try {
+        await ctx.runtime.closeResource(ctx.webviewLabel, rid);
+      } catch (error) {
+        if (error instanceof ShellCommandError && error.message === `The resource id ${rid} is invalid.`) {
+          return null;
+        }
+        throw error;
+      }
       return null;
     },
   };

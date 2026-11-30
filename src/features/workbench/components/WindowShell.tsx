@@ -37,6 +37,7 @@ import {
 import {
   buildTileSettleKeyframes,
   computeTiledFrame,
+  getTiledPeerWindow,
   getTilingRatioForWindow,
   zoneToDisplayMode,
 } from '../core/tiling';
@@ -384,6 +385,9 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
   const ratio = useWindowStore((s) =>
     getTilingRatioForWindow(s.windows, s.tilingRatios, windowId),
   );
+  const peerTypeId = useWindowStore(
+    (s) => getTiledPeerWindow(s.windows, windowId)?.typeId,
+  );
   const focused = useWindowStore(
     (s) => s.focusStack[s.focusStack.length - 1] === windowId,
   );
@@ -429,19 +433,22 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
 
   const def = win ? appRegistry.get(win.typeId) : undefined;
   const minSize = def?.minSize ?? FALLBACK_MIN_SIZE;
+  const peerMinSize = peerTypeId
+    ? (appRegistry.get(peerTypeId)?.minSize ?? FALLBACK_MIN_SIZE)
+    : undefined;
   const appName = def ? t(def.nameKey) : undefined;
 
   // ---- 有效 frame：tiled/maximized 走 computeTiledFrame，floating 用 win.frame ----
+  const isLeftRightTiled =
+    win?.displayMode === 'tiled-left' || win?.displayMode === 'tiled-right';
   const tiledFrame =
     win && win.displayMode !== 'floating'
       ? computeTiledFrame(win.displayMode, {
           desktopSize,
           margin: win.displayMode === 'maximized' ? 0 : tileMargin,
-          ratio:
-            win.displayMode === 'tiled-left' || win.displayMode === 'tiled-right'
-              ? ratio
-              : undefined,
+          ratio: isLeftRightTiled ? ratio : undefined,
           minSize,
+          peerMinSize: isLeftRightTiled ? peerMinSize : undefined,
         })
       : null;
   const frame: Frame = tiledFrame ?? win?.frame ?? frameRef.current;
@@ -1000,14 +1007,21 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
             el.classList.toggle('wb-window-tiled', zoneMode.startsWith('tiled-'));
             el.setAttribute('data-display-mode', zoneMode);
           }
+          const isLeftRight = zoneMode === 'tiled-left' || zoneMode === 'tiled-right';
+          const commitPeer = isLeftRight
+            ? getTiledPeerWindow(store.windows, windowId)
+            : undefined;
+          const commitPeerMinSize = commitPeer
+            ? (appRegistry.get(commitPeer.typeId)?.minSize ?? FALLBACK_MIN_SIZE)
+            : undefined;
           const tiledTarget = computeTiledFrame(zoneMode, {
             desktopSize: store.desktopSize,
             margin: zoneMode === 'maximized' ? 0 : tileMargin,
-            ratio:
-              zoneMode === 'tiled-left' || zoneMode === 'tiled-right'
-                ? getTilingRatioForWindow(store.windows, store.tilingRatios, windowId)
-                : undefined,
+            ratio: isLeftRight
+              ? getTilingRatioForWindow(store.windows, store.tilingRatios, windowId)
+              : undefined,
             minSize,
+            peerMinSize: commitPeerMinSize,
           });
           if (tiledTarget) {
             runRestoreSettle(final, tiledTarget);

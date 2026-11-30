@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
@@ -64,7 +64,7 @@ import { usePracticeShortcuts, type PracticeShortcutOptions } from './usePractic
 import { PracticeShortcutHints } from './PracticeShortcutHints';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
+import { useMobileSubviewChrome } from '@/components/layout';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 
@@ -133,8 +133,6 @@ export default function BatchPracticeWorkspace({
 }: BatchPracticeWorkspaceProps) {
   const { t } = useTranslation('practice');
   const { isSmallScreen } = useBreakpoint();
-  const mobileHeaderCtx = useMobileHeaderContextSafe();
-  const useShellMobileHeader = Boolean(isSmallScreen && mobileHeaderCtx && isActive !== false);
   const rootRef = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState<PracticeDraft | null>(null);
   const draftRef = useRef<PracticeDraft | null>(null);
@@ -708,20 +706,24 @@ export default function BatchPracticeWorkspace({
     ? Math.max(0, Math.ceil((Date.parse(draft.deadline) - tick) / 1000))
     : (draftRef.current?.elapsed_seconds ?? attempt?.elapsed_seconds ?? 0);
   const imageAnswer = parseImageAnswerEnvelope(answers[current?.id] ?? '');
-  const question = current
-    ? convertToApiQuestion({
-        ...current,
-        options: current.options ?? [],
-        answer: current.answer ?? '',
-        explanation: current.explanation ?? '',
-        difficulty: current.difficulty ?? 'medium',
-        user_answer: '',
-        user_note: '',
-        is_correct: null,
-        last_attempt_at: null,
-        images: current.images ?? [],
-      })
-    : null;
+  const question = useMemo(
+    () =>
+      current
+        ? convertToApiQuestion({
+            ...current,
+            options: current.options ?? [],
+            answer: current.answer ?? '',
+            explanation: current.explanation ?? '',
+            difficulty: current.difficulty ?? 'medium',
+            user_answer: '',
+            user_note: '',
+            is_correct: null,
+            last_attempt_at: null,
+            images: current.images ?? [],
+          })
+        : null,
+    [current],
+  );
 
   const changeAnswer = (value: string) => {
     const latest = draftRef.current;
@@ -858,53 +860,59 @@ export default function BatchPracticeWorkspace({
     </div>
   );
 
-  useMobileHeader(
-    'learning-hub',
-    {
-      title: attempt?.title ?? draft?.title ?? '',
-      subtitle: current && question ? formatTime(elapsed) : undefined,
-      showBackArrow: true,
-      onMenuClick: () => {
-        if (!busy && !uploading) {
-          void leave();
-        }
-      },
-      rightActions:
-        current && question ? (
-          <div className="flex items-center gap-1">
+  const hasCurrentQuestion = Boolean(current && question);
+  const hasAttempt = Boolean(attempt);
+  const mobileHeaderRightActions = useMemo(
+    () =>
+      hasCurrentQuestion ? (
+        <div className="flex items-center gap-1">
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
+            aria-label={t('batch.answerSheet')}
+            title={t('batch.answerSheet')}
+            onClick={() => setSheetOpen((open) => !open)}
+          >
+            <ListNumbers size={18} />
+          </DsButton>
+          {!hasAttempt && (
             <DsButton
               variant="ghost"
               size="icon"
               iconOnly
-              aria-label={t('batch.answerSheet')}
-              title={t('batch.answerSheet')}
-              onClick={() => setSheetOpen((open) => !open)}
+              disabled={busy || uploading}
+              aria-label={t('batch.submit')}
+              title={t('batch.submit')}
+              onClick={() => setConfirmOpen(true)}
             >
-              <ListNumbers size={18} />
+              {busy ? (
+                <CircleNotch size={18} className="animate-spin motion-reduce:animate-none" />
+              ) : (
+                <PaperPlaneRight size={18} />
+              )}
             </DsButton>
-            {!attempt && (
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                disabled={busy || uploading}
-                aria-label={t('batch.submit')}
-                title={t('batch.submit')}
-                onClick={() => setConfirmOpen(true)}
-              >
-                {busy ? (
-                  <CircleNotch size={18} className="animate-spin motion-reduce:animate-none" />
-                ) : (
-                  <PaperPlaneRight size={18} />
-                )}
-              </DsButton>
-            )}
-          </div>
-        ) : undefined,
-    },
-    [attempt, busy, current, draft, elapsed, leave, question, t, uploading],
-    useShellMobileHeader,
+          )}
+        </div>
+      ) : undefined,
+    [hasCurrentQuestion, hasAttempt, busy, uploading, t],
   );
+
+  const mobileSubviewEnabled = isSmallScreen && isActive !== false;
+  const hasMobileSubviewHost = useMobileSubviewChrome(
+    {
+      title: attempt?.title ?? draft?.title ?? '',
+      subtitle: hasCurrentQuestion ? formatTime(elapsed) : undefined,
+      onBack: () => {
+        if (!busy && !uploading) {
+          void leave();
+        }
+      },
+      rightActions: mobileHeaderRightActions,
+    },
+    mobileSubviewEnabled,
+  );
+  const useShellMobileHeader = Boolean(mobileSubviewEnabled && hasMobileSubviewHost);
 
   if (loading)
     return (

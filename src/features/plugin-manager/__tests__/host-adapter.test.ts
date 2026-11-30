@@ -237,4 +237,42 @@ describe('HostPluginManagerAdapter', () => {
       .toMatchObject({ type: 'object', dict: { mode: { type: 'union' }, object: { type: 'object' } } });
     expect(managerSchema({ fields: [{ path: 'hidden', type: 'string', hidden: true }] })).toEqual({ type: 'object', dict: {} });
   });
+
+  it('does not let a stale in-flight list() regress revision after setEnabled commits a newer revision', async () => {
+    let resolveStaleList!: (value: unknown) => void;
+    let listCallCount = 0;
+    const setEnabledRevisions: string[] = [];
+
+    const invoke = vi.fn(async (command: string, args: Record<string, unknown>) => {
+      if (command === MANAGER_COMMANDS.list) {
+        listCallCount += 1;
+        if (listCallCount === 1) {
+          return { revision: 'R0', safeMode: false, plugins: [] };
+        }
+        return new Promise((resolve) => {
+          resolveStaleList = resolve;
+        });
+      }
+      if (command === MANAGER_COMMANDS.setEnabled) {
+        setEnabledRevisions.push(String(args.revision));
+        return { id: args.id, enabled: args.enabled, revision: args.enabled ? 'R2' : 'R1' };
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    const adapter = new HostPluginManagerAdapter({ platform: 'desktop', invoke: invoke as never, choosePackage: vi.fn() });
+    await adapter.list(); // revision = R0
+
+    // Simulate UI_MANIFEST_V2_EVENT firing an in-flight list() while setEnabled(false) runs.
+    const staleListPromise = adapter.list();
+    expect(await adapter.setEnabled('dstu.chatanki', false)).toEqual({ ok: true });
+
+    // Stale list() resolves AFTER setEnabled(false) committed R1.
+    resolveStaleList({ revision: 'R0', safeMode: false, plugins: [] });
+    await staleListPromise;
+
+    // Immediate toggle back ON must submit R1, not regressed R0.
+    expect(await adapter.setEnabled('dstu.chatanki', true)).toEqual({ ok: true });
+    expect(setEnabledRevisions).toEqual(['R0', 'R1']);
+  });
 });

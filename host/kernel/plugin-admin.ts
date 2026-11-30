@@ -281,6 +281,7 @@ export class PluginAdmin {
   private readonly packages: PluginPackageStore | undefined;
   private readonly files: FilesService | undefined;
   private mutations: Promise<unknown> = Promise.resolve();
+  private readonly builtinMetaCache = new Map<string, HostPlugin['meta']>();
   private readonly managedReplacements = new Map<string, {
     previous: PackageRecord; candidatePath: string; profile: ProfileFile;
     runtime: InstalledPlugin | undefined; consent: CommunityConsentRecord | undefined;
@@ -308,7 +309,17 @@ export class PluginAdmin {
       }
     });
     const commands = this.runtime.commands;
-    commands._registerKernel(PLUGIN_MANAGER_LIST_COMMAND, (args, call) => this.list(args, call));
+    const waitMutations = async (): Promise<void> => {
+      while (true) {
+        const pending = this.mutations;
+        await pending.catch(() => undefined);
+        if (this.mutations === pending) return;
+      }
+    };
+    commands._registerKernel(PLUGIN_MANAGER_LIST_COMMAND, async (args, call) => {
+      await waitMutations();
+      return this.list(args, call);
+    });
     commands._registerKernel(PLUGIN_MANAGER_UPDATE_IMPACT_COMMAND, (args, call) => this.updateImpact(args, call));
     commands._registerKernel(PLUGIN_MANAGER_CONFIG_COMMAND, (args, call) => this.config(args, call));
     const mutation = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -633,10 +644,13 @@ export class PluginAdmin {
       : await this.inspectManifest(effective);
     const manifest = inspected.manifest;
     const effectiveReason = reason ?? inspected.error?.message;
-    const meta = installed?.plugin.meta;
     const origin = installed
       ? (installed.manifest ? 'community' : moduleOrigin(installed.source ?? null))
       : effective ? moduleOrigin(effective.specifier) : (parsePluginId(id)?.official ? 'builtin' : 'community');
+    if (installed && origin === 'builtin') {
+      this.builtinMetaCache.set(id, installed.plugin.meta);
+    }
+    const meta = installed?.plugin.meta ?? (origin === 'builtin' ? this.builtinMetaCache.get(id) : undefined);
     const consent = manifest ? await evaluateConsent(this.consent, manifest, release) : undefined;
     const workshopFallback = origin !== 'builtin' && (!manifest?.displayName || manifest.description === undefined)
       ? await readWorkshopFallbackMeta(this.runtime.app.dataDir, id)
@@ -819,6 +833,10 @@ export class PluginAdmin {
     if (!enabled) {
       if (!installed && !current.file.plugins.some((entry) => entry.id === id) && !packageRecord) {
         throw new CommandError(AppError.not_found(`PLUGIN_NOT_FOUND: plugin "${id}" is not installed or declared`));
+      }
+      // 先缓存官方内置插件元信息，卸载后 describe() 仍能保留 lane/category/displayName 等信息
+      if (installed && !installed.manifest && (moduleOrigin(installed.source ?? null) === 'builtin' || isOfficial)) {
+        this.builtinMetaCache.set(id, installed.plugin.meta);
       }
       // 先卸载（有依赖者时抛错，不写 profile），再写停用标记。
       if (installed) await this.unloadOrConflict(id);

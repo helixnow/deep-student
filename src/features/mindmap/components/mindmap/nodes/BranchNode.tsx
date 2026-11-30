@@ -270,27 +270,31 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   };
 
   // 操作按钮组位置：
-  // - sourcePos === Position.Left 时挂靠节点左侧，避免撞上右侧父级连线；
-  // - 同侧存在折叠按钮时自动外移避让（28px，>=100 三位胶囊时 36px），彻底消除 64% 重叠。
-  const actionsOnLeft = sourcePositionEnum === Position.Left;
-  const hasSameSideCollapse =
-    showCollapseButton && (actionsOnLeft ? sourcePos === 'left' : sourcePos === 'right');
-  const actionOffsetPx = hasSameSideCollapse
-    ? (isCollapsed && data.childCount >= 100 ? 36 : 28)
-    : 6;
-  const actionsStyle: React.CSSProperties = actionsOnLeft
+  // 居中锚定在节点正上方，彻底避开左右子节点与折叠按钮；
+  // 仅当子节点向上生长（sourcePos === 'top'）时翻到节点下方，避免遮挡上方分支。
+  const actionsBelow = sourcePos === 'top';
+  const actionsStyle: React.CSSProperties = actionsBelow
     ? {
-        left: 'auto',
-        right: '100%',
+        top: '100%',
+        bottom: 'auto',
+        left: '50%',
+        right: 'auto',
         marginLeft: 0,
-        marginRight: `${actionOffsetPx}px`,
-        flexDirection: 'row-reverse',
+        marginRight: 0,
+        marginTop: '6px',
+        transform: 'translateX(-50%)',
+        zIndex: 20,
       }
     : {
-        left: '100%',
+        bottom: '100%',
+        top: 'auto',
+        left: '50%',
         right: 'auto',
-        marginLeft: `${actionOffsetPx}px`,
+        marginLeft: 0,
         marginRight: 0,
+        marginBottom: '6px',
+        transform: 'translateX(-50%)',
+        zIndex: 20,
       };
 
   const setMeasuredNodeHeight = useCallback(

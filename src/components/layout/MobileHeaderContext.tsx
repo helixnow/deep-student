@@ -106,6 +106,9 @@ export const MobileHeaderProvider: React.FC<{ children: ReactNode }> = ({ childr
   // 的陈旧回调（重挂载完成前的窗口期内可被点击）。由 useMobileHeader 卸载时调用。
   const clearConfig = useCallback((viewId: string) => {
     configCacheRef.current.delete(viewId);
+    if (activeViewRef.current === viewId) {
+      setConfigState((prev) => (prev === defaultConfig ? prev : defaultConfig));
+    }
   }, []);
 
   // 设置活跃视图

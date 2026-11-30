@@ -235,7 +235,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
   return (
     <div>
       {!embedded && <GroupTitle title={t('settings:memory.title')} />}
-      <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
+      <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]">
       <div className="space-y-px">
         {/* 配置状态 */}
         <div className="group py-2.5 px-1 rounded">
@@ -270,7 +270,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
           title={t('settings:memory.rootFolder')}
           description={config?.memoryRootFolderTitle ? localizeMemoryFolderTitle(config.memoryRootFolderTitle, t) : undefined}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <AppSelect
               value={config?.memoryRootFolderId || ''}
               onValueChange={handleSelectFolder}
@@ -301,7 +301,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
         {/* 创建新文件夹输入 */}
         {showCreateInput && (
           <div className="group py-2.5 px-1 rounded">
-            <div className="flex items-center gap-2 ml-0 md:ml-auto md:max-w-[280px]">
+            <div className="flex items-center gap-2 ml-0 [@container_(min-width:600px)]:ml-auto [@container_(min-width:600px)]:max-w-[280px]">
               <Input
                 value={newFolderName}
                 onChange={(e) => setNewFolderName(e.target.value)}

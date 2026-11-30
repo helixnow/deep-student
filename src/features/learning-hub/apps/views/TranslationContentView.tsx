@@ -33,10 +33,11 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { reportFrontendError } from '@/logging/errorReporter';
 import { registerContentAgentSurface } from '@/features/workbench/apps/content/contentAgentSurfaces';
 import { normalizeResourceInstanceKey } from '@/features/workbench/apps/content/resourceIdentity';
-import { dstu } from '@/dstu';
+import { dstu, EMPTY_RESOURCE_TEMPLATES } from '@/dstu';
 import { buildTranslationAutoTitle, isDefaultResourceName } from '@/dstu/autoTitle';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import {
+  clearTranslationDraftSnapshot,
   readTranslationDraftSnapshot,
   saveTranslationDraftSnapshot,
 } from '@/translation';
@@ -360,8 +361,10 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
   const currentNodeIdRef = useRef<string>(node.id);
   const nodeNameRef = useRef(node.name);
   nodeNameRef.current = node.name;
-  // 已自动起过名的节点：重命名后节点列表刷新前再次保存不重复改名
-  const autoNamedIdsRef = useRef(new Set<string>());
+  const sessionRef = useRef<TranslationSession | null>(session);
+  sessionRef.current = session;
+  // 已自动起过名的节点及对应自动标题：避免重复改名，并在清空时精准识别自动标题以便还原
+  const autoNamedTitlesRef = useRef(new Map<string, string>());
   // 已完成首次加载的节点 ID：同一节点的后续刷新静默进行，
   // 避免整屏 loading/错误屏卸载工作台导致用户输入丢失
   // （同步初始化成功时挂载即视为已加载）
@@ -504,33 +507,55 @@ const TranslationContentView: React.FC<ContentViewProps> = ({
         throw result.error;
       }
       lastLocalSaveAtRef.current = Date.now();
-      saveTranslationDraftSnapshot({
-        id: sessionToSave.id,
-        srcLang: sessionToSave.srcLang || 'auto',
-        tgtLang: sessionToSave.tgtLang || 'zh-CN',
-        formality: sessionToSave.formality,
-        domain: sessionToSave.domain,
-        sourceText: sessionToSave.sourceText,
-        translatedText: sessionToSave.translatedText,
-        lastTranslatedMeta: sessionToSave.lastTranslatedMeta,
-        updatedAt: toEpochMs(sessionToSave.updatedAt) || lastLocalSaveAtRef.current,
-      });
+      const prevSession = sessionRef.current;
+      const isEmptySession = !sessionToSave.sourceText.trim() && !sessionToSave.translatedText.trim();
+      if (isEmptySession) {
+        clearTranslationDraftSnapshot(sessionToSave.id);
+      } else {
+        saveTranslationDraftSnapshot({
+          id: sessionToSave.id,
+          srcLang: sessionToSave.srcLang || 'auto',
+          tgtLang: sessionToSave.tgtLang || 'zh-CN',
+          formality: sessionToSave.formality,
+          domain: sessionToSave.domain,
+          sourceText: sessionToSave.sourceText,
+          translatedText: sessionToSave.translatedText,
+          lastTranslatedMeta: sessionToSave.lastTranslatedMeta,
+          updatedAt: toEpochMs(sessionToSave.updatedAt) || lastLocalSaveAtRef.current,
+        });
+      }
       if (isCurrent()) {
         pendingSaveRef.current = null;
+        sessionRef.current = sessionToSave;
         setSession(sessionToSave);
         setSaveState({ status: 'saved' });
       }
-      // 有了译文、名字还是「新翻译」时按原文首行自动起名（用户改过的名字不动）
+      // 有了译文、名字还是「新翻译」时按原文首行自动起名（用户改过的名字不动）；
+      // 清空为空会话时，若标题仍匹配自动生成的标题，则还原回默认名称（用户手动改过的名字不动）
       if (
         isCurrent()
         && sessionToSave.translatedText.trim()
-        && !autoNamedIdsRef.current.has(boundNodeId)
+        && !autoNamedTitlesRef.current.has(boundNodeId)
         && isDefaultResourceName(nodeNameRef.current, 'translation')
       ) {
         const autoTitle = buildTranslationAutoTitle(sessionToSave.sourceText);
         if (autoTitle) {
-          autoNamedIdsRef.current.add(boundNodeId);
+          autoNamedTitlesRef.current.set(boundNodeId, autoTitle);
           void dstu.rename(`/${boundNodeId}`, autoTitle);
+        }
+      } else if (isCurrent() && isEmptySession) {
+        const currentName = (nodeNameRef.current ?? '').trim();
+        const recordedAutoTitle = autoNamedTitlesRef.current.get(boundNodeId);
+        const inferredAutoTitle = buildTranslationAutoTitle(prevSession?.sourceText ?? '');
+        const matchesAutoTitle =
+          (recordedAutoTitle !== undefined
+            && (currentName === recordedAutoTitle || isDefaultResourceName(currentName, 'translation')))
+          || (inferredAutoTitle !== null && currentName === inferredAutoTitle);
+        if (matchesAutoTitle) {
+          autoNamedTitlesRef.current.delete(boundNodeId);
+          if (!isDefaultResourceName(currentName, 'translation') || recordedAutoTitle !== undefined) {
+            void dstu.rename(`/${boundNodeId}`, EMPTY_RESOURCE_TEMPLATES.translation.defaultName);
+          }
         }
       }
     } catch (error: unknown) {

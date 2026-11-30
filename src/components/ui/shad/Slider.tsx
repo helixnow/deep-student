@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { cn } from '../../../lib/utils';
+import { cn } from '@/utils/cn';
 
 export interface SliderProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'onChange' | 'defaultValue'> {
   value?: number[];
@@ -34,7 +34,7 @@ export const Slider = React.forwardRef<HTMLDivElement, SliderProps>(
     const percentage = React.useMemo(() => {
       const val = currentValue[0] ?? 0;
       if (max === min) return 0;
-      return ((val - min) / (max - min)) * 100;
+      return Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
     }, [currentValue, min, max]);
 
     const updateValue = React.useCallback(
@@ -195,7 +195,7 @@ export const Slider = React.forwardRef<HTMLDivElement, SliderProps>(
             disabled ? 'cursor-not-allowed' : 'cursor-grab active:cursor-grabbing'
           )}
           style={{
-            left: `calc(${percentage}% - 10px)`,
+            left: `calc(${percentage}% - 6px)`,
           }}
           onMouseDown={handleMouseDown}
           onTouchStart={handleTouchStart}

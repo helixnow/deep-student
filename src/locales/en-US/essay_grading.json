@@ -270,7 +270,9 @@
       "fail": "Fail"
     },
     "parse_failed": "Failed to parse the score. Please refer to the grading details below.",
-    "rate_label": "Score rate"
+    "rate_label": "Score rate",
+    "missing_notice": "No structured score was returned for this review. Check the feedback below or retry grading.",
+    "retry_grading": "Retry grading"
   },
   "markers": {
     "apply": "Apply",
