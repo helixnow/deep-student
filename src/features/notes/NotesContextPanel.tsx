@@ -1022,7 +1022,10 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                                     e.stopPropagation();
                                                     handleRemoveTag(tag);
                                                 }}
-                                                aria-label={`${t('notes:context.tag_remove')} ${tag}`}
+                                                aria-label={t('notes:context.tag_remove_named', {
+                                                    tag,
+                                                    defaultValue: `${t('notes:context.tag_remove')} ${tag}`,
+                                                })}
                                             >
                                                 <X className="w-3 h-3" aria-hidden="true" />
                                             </DsButton>

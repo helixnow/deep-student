@@ -38,6 +38,8 @@ import {
   Target,
   TreeStructure,
   Headphones,
+  FloppyDisk,
+  FolderOpen,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
@@ -247,9 +249,36 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   onError,
   bilibili = null,
 }) => {
-  const { t } = useTranslation(['learningHub', 'common', 'mediaStudio']);
+  const { t } = useTranslation(['learningHub', 'common', 'mediaStudio', 'workbench']);
   const tintDark = useMediaTintDarkTheme();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const [shellMenuState, setShellMenuState] = useState<{
+    saveCollapsed: boolean;
+    canSave: boolean;
+    hasOpenExternal: boolean;
+    canOpenExternal: boolean;
+    hasReveal: boolean;
+    canReveal: boolean;
+  } | null>(null);
+  const syncShellMenuState = useCallback(() => {
+    const shellRoot = rootRef.current?.closest<HTMLElement>('[data-file-preview-root]');
+    if (!shellRoot) {
+      setShellMenuState(null);
+      return;
+    }
+    setShellMenuState({
+      saveCollapsed: shellRoot.dataset.shellSaveCollapsed === 'true',
+      canSave: shellRoot.dataset.shellCanSave === 'true',
+      hasOpenExternal: shellRoot.dataset.shellHasOpenExternal === 'true',
+      canOpenExternal: shellRoot.dataset.shellCanOpenExternal === 'true',
+      hasReveal: shellRoot.dataset.shellHasReveal === 'true',
+      canReveal: shellRoot.dataset.shellCanReveal === 'true',
+    });
+  }, []);
+  const dispatchShellAction = useCallback((action: 'save' | 'open' | 'reveal') => {
+    const shellRoot = rootRef.current?.closest<HTMLElement>('[data-file-preview-root]');
+    shellRoot?.dispatchEvent(new CustomEvent('file-preview-shell-action', { detail: { action } }));
+  }, []);
   const handleRef = useRef<MediaPlayerHandle | null>(null);
   const containerWidth = useContainerWidth(rootRef);
   const sideLayout = containerWidth >= SIDE_LAYOUT_MIN_WIDTH;
@@ -1398,7 +1427,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        <AppMenu mode="dropdown">
+        <AppMenu mode="dropdown" onOpenChange={(open) => { if (open) syncShellMenuState(); }}>
           <AppMenuTrigger asChild>
             <DsButton
               variant="ghost"
@@ -1443,6 +1472,38 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                 )}
               </AppMenuItem>
             ))}
+            {shellMenuState && (shellMenuState.saveCollapsed || shellMenuState.hasOpenExternal || shellMenuState.hasReveal) && (
+              <>
+                <AppMenuSeparator />
+                {shellMenuState.saveCollapsed && (
+                  <AppMenuItem
+                    icon={<FloppyDisk size={15} aria-hidden="true" />}
+                    disabled={!shellMenuState.canSave}
+                    onClick={() => dispatchShellAction('save')}
+                  >
+                    {t('workbench:filePreview.saveAs')}
+                  </AppMenuItem>
+                )}
+                {shellMenuState.hasOpenExternal && (
+                  <AppMenuItem
+                    icon={<ArrowSquareOut size={15} aria-hidden="true" />}
+                    disabled={!shellMenuState.canOpenExternal}
+                    onClick={() => dispatchShellAction('open')}
+                  >
+                    {t('workbench:filePreview.openExternal')}
+                  </AppMenuItem>
+                )}
+                {shellMenuState.hasReveal && (
+                  <AppMenuItem
+                    icon={<FolderOpen size={15} aria-hidden="true" />}
+                    disabled={!shellMenuState.canReveal}
+                    onClick={() => dispatchShellAction('reveal')}
+                  >
+                    {t('workbench:filePreview.showInFolder')}
+                  </AppMenuItem>
+                )}
+              </>
+            )}
           </AppMenuContent>
         </AppMenu>
         <PreviewEmbeddedToolbarActionsSlot />
@@ -1552,7 +1613,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                 />
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 py-8 text-center">
-                  <Subtitles size={28} weight="duotone" className="text-muted-foreground/60" aria-hidden="true" />
+                  <Subtitles size={28} weight="regular" className="text-muted-foreground/60" aria-hidden="true" />
                   <div className="space-y-1">
                     <p className="text-sm font-medium text-foreground">
                       {t('learningHub:mediaTranscript.emptyTitle')}
@@ -1564,7 +1625,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     {isLink ? (
                       <DsButton
-                        variant="primary"
+                        variant="ghost"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
                         className="gap-1.5"
@@ -1574,7 +1635,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       </DsButton>
                     ) : (
                       <DsButton
-                        variant="primary"
+                        variant="ghost"
                         size="sm"
                         onClick={() => void handleTranscribeClick()}
                         disabled={estimating || starting || transcriptState.loading}

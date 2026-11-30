@@ -200,4 +200,25 @@ describe('PomodoroPanel tactile & keyboard UX polish', () => {
     expect(screen.getByTestId('pomodoro-panel-focus-window')).toBeInTheDocument();
     useWindowStore.setState({ windows: {}, focusStack: [] });
   });
+
+  it('truncates long bound task pills cleanly with min-w-0 max-w-full and wraps narrow control bars', () => {
+    usePomodoroStore.setState({
+      mode: 'short_break',
+      status: 'running',
+      timeLeft: 240,
+      currentTaskId: 'todo-long',
+      currentTaskTitle: '高数第4章不定积分换元法与分部积分综合错题二刷整理',
+    });
+
+    const { container } = render(<PomodoroPanel />);
+    const pill = container.querySelector('.study-shell-badge') as HTMLElement;
+    expect(pill).toBeTruthy();
+    expect(pill.className).toContain('min-w-0');
+    expect(pill.className).toContain('max-w-full');
+    const innerSpan = pill.querySelector('span');
+    expect(innerSpan?.className).toContain('truncate');
+
+    const root = container.querySelector('[data-pomodoro-mode="short_break"]') as HTMLElement;
+    expect(root.querySelector('.flex-wrap')).toBeTruthy();
+  });
 });

@@ -250,6 +250,15 @@
 
 /* --- 窄屏断点 (< 768px) --- */
 @media (width <= 767.98px) {
+  .mindmap-container .mm-toolbar-save.hidden,
+  .mindmap-container .mm-toolbar-button.hidden {
+    display: none;
+  }
+
+  .mindmap-container[data-mobile-shell-header='true'] .mm-mobile-subview-header {
+    display: none;
+  }
+
   .mindmap-container.has-mobile-subview > .mm-document-column > .mm-toolbar {
     display: none;
   }

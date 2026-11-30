@@ -272,8 +272,8 @@ export const isDocumentDarkMode = (): boolean => {
  * - 亮色模式：使用 'neutral' 主题 + 清晰深灰文字/连线，适合各种图表
  */
 export const getMermaidThemeConfig = (isDark: boolean) => {
-  // 通用字体配置
-  const fontFamily = 'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  // 通用字体配置（显式包含中日韩系统无衬线字体，确保 SVG 文本与节点边框宽度一致）
+  const fontFamily = 'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif';
 
   if (isDark) {
     // 暗色模式 - 使用官方 dark 主题并补全高对比度变量
@@ -779,7 +779,8 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
               startOnLoad: false,
               securityLevel: 'strict',
               ...themeConfig,
-              flowchart: { useMaxWidth: true, padding: 14 },
+              htmlLabels: false,
+              flowchart: { htmlLabels: false, useMaxWidth: true, padding: 16 },
               sequence: { useMaxWidth: true },
             });
           }
@@ -800,9 +801,16 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             svg = DOMPurify.sanitize(svg, {
               USE_PROFILES: { svg: true, svgFilters: true },
               ADD_TAGS: ['style', 'foreignObject'],
+              ADD_ATTR: ['overflow'],
               FORBID_TAGS: ['script', 'iframe', 'embed', 'object'],
               FORBID_ATTR: ['xlink:href'],
             });
+            if (svg.includes('<foreignObject')) {
+              svg = svg.replace(
+                /<foreignObject\b(?![^>]*\boverflow=)/g,
+                '<foreignObject overflow="visible"',
+              );
+            }
           }
           return { svg, theme: currentTheme };
         },

@@ -33,6 +33,7 @@ import SprintMistakeCardStage, {
 import SprintMindmapClozeStage from './cards/SprintMindmapClozeStage';
 import SprintSettlementScreen from './SprintSettlementScreen';
 import {
+  normalizeSprintAnchorInput,
   resolveItemSourceAnchors,
   revealSprintSourceAnchor,
 } from './sourceAnchorBridge';
@@ -63,6 +64,137 @@ import {
   type SprintRating,
   type SprintSessionSettlement,
 } from './sprintContracts';
+
+type StageFsrsCardItem = Extract<SprintCompoundQueueItem, { kind: 'fsrs_card' }>;
+type StageProjectedSourceKind = NonNullable<StageFsrsCardItem['projectedSourceKind']>;
+
+const LEADING_BRACKET_RE = /^\s*(?:\[|\u3010)/;
+
+function normalizeProjectedSourceKind(raw: string | null | undefined): StageProjectedSourceKind | null {
+  const normalized = raw?.trim().toLowerCase();
+  switch (normalized) {
+    case 'note':
+    case 'markdown':
+    case 'note_inline':
+      return 'note';
+    case 'mindmap':
+    case 'mindmap_node':
+      return 'mindmap';
+    case 'pdf':
+    case 'textbook':
+    case 'file':
+    case 'pdf_occlusion':
+      return 'pdf';
+    case 'epub':
+      return 'epub';
+    case 'media':
+    case 'video':
+    case 'audio':
+    case 'bilibili':
+      return 'media';
+    case 'qbank':
+    case 'question':
+    case 'exam':
+    case 'qbank_mistake':
+      return 'qbank';
+    case 'custom':
+      return 'custom';
+    default:
+      return null;
+  }
+}
+
+function parseAnchorJsonList(raw: string | undefined): ResolvedSprintSourceAnchor[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: ResolvedSprintSourceAnchor[] = [];
+    for (const entry of parsed) {
+      const normalized = normalizeSprintAnchorInput(entry);
+      if (normalized) out.push(normalized);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function resolvePlayerItemAnchors(item: SprintCompoundQueueItem): ResolvedSprintSourceAnchor[] {
+  const base = resolveItemSourceAnchors(item);
+  if (item.kind !== 'fsrs_card') return base;
+
+  const seen = new Set(base.map((anchor) => anchor.canonicalUri));
+  const merged = [...base];
+  const pushIfNew = (candidate: ResolvedSprintSourceAnchor | null) => {
+    if (!candidate || seen.has(candidate.canonicalUri)) return;
+    seen.add(candidate.canonicalUri);
+    merged.push(candidate);
+  };
+
+  const fields = item.fields ?? {};
+  const primaryFieldUri = fields._source_anchor?.trim();
+  if (primaryFieldUri) {
+    pushIfNew(normalizeSprintAnchorInput(primaryFieldUri));
+  }
+  for (const extra of parseAnchorJsonList(fields._source_anchors_extra)) {
+    pushIfNew(extra);
+  }
+  for (const extra of parseAnchorJsonList(fields.AnchorsJson)) {
+    pushIfNew(extra);
+  }
+
+  return merged;
+}
+
+function normalizeStageFsrsItem(
+  item: StageFsrsCardItem,
+  resolvedAnchors: readonly ResolvedSprintSourceAnchor[],
+): StageFsrsCardItem {
+  const fields = item.fields ?? {};
+  const rawTags = (item as StageFsrsCardItem & { tags?: unknown }).tags;
+  const tags = Array.isArray(rawTags) ? rawTags : [];
+  const mappedLiveKind = normalizeProjectedSourceKind(fields._projected_kind);
+  const projectedSourceKind = normalizeProjectedSourceKind(item.projectedSourceKind) || mappedLiveKind;
+  const explicitFieldKind = normalizeProjectedSourceKind(fields.SourceKind || fields.sourceKind);
+  const hasMindmapProvenance =
+    Boolean(fields.SourceMindMapId?.trim() || fields.sourceMindMapId?.trim())
+    || tags.some((tag) => {
+      const lower = typeof tag === 'string' ? tag.trim().toLowerCase() : '';
+      return lower === 'mindmap-card' || lower === 'mindmap_card';
+    });
+  const effectiveProjectedSourceKind: StageProjectedSourceKind | null =
+    projectedSourceKind || explicitFieldKind || (hasMindmapProvenance ? 'mindmap' : null);
+
+  const hasExplicitProvenance =
+    Boolean(effectiveProjectedSourceKind) || resolvedAnchors.length > 0;
+
+  let nextFront = item.front ?? '';
+  let nextFields = item.fields;
+  if (!hasExplicitProvenance) {
+    if (LEADING_BRACKET_RE.test(nextFront)) {
+      nextFront = `\u200B${nextFront}`;
+    }
+    if (nextFields && typeof nextFields.Text === 'string' && LEADING_BRACKET_RE.test(nextFields.Text)) {
+      nextFields = { ...nextFields, Text: `\u200B${nextFields.Text}` };
+    }
+  }
+
+  if (
+    effectiveProjectedSourceKind === (item.projectedSourceKind ?? null)
+    && nextFront === item.front
+    && nextFields === item.fields
+  ) {
+    return item;
+  }
+
+  return {
+    ...item,
+    projectedSourceKind: effectiveProjectedSourceKind,
+    front: nextFront,
+    fields: nextFields,
+  };
+}
 
 /** 翻面后短时间内忽略真实指针点击评分，防止双击翻面误评（键盘不受限） */
 const POINTER_RATE_GUARD_MS = 280;
@@ -586,10 +718,17 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const currentItem = currentEntry?.item ?? null;
 
   const resolvedAnchors = useMemo<ResolvedSprintSourceAnchor[]>(
-    () => (currentItem ? resolveItemSourceAnchors(currentItem) : []),
+    () => (currentItem ? resolvePlayerItemAnchors(currentItem) : []),
     [currentItem],
   );
   const primarySourceAnchor: ResolvedSprintSourceAnchor | null = resolvedAnchors[0] ?? null;
+  const stageFsrsItem = useMemo<StageFsrsCardItem | null>(
+    () =>
+      currentItem?.kind === 'fsrs_card'
+        ? normalizeStageFsrsItem(currentItem, resolvedAnchors)
+        : null,
+    [currentItem, resolvedAnchors],
+  );
 
   const suggestedRating = useMemo<SprintRating>(() => {
     if (!currentItem) return 3;
@@ -1404,7 +1543,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
           >
             {currentItem.kind === 'fsrs_card' ? (
               <SprintFsrsCardStage
-                item={currentItem}
+                item={stageFsrsItem ?? currentItem}
                 revealed={revealed}
                 resolvedAnchors={resolvedAnchors}
                 onReveal={handleReveal}

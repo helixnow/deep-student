@@ -262,7 +262,7 @@ export const VendorSidebar: React.FC = () => {
   }, [isSmallScreen, openMobileVendorDetail, setSelectedVendorId]);
 
   return (
-    <div className="space-y-3 w-full min-w-0 pr-0 md:border-r md:border-border/40 md:pr-6 md:sticky md:top-4 md:self-start">
+    <div className="space-y-3 w-full min-w-0 pr-0 @[520px]/apis:border-r @[520px]/apis:border-border/40 @[520px]/apis:pr-5 @[520px]/apis:sticky @[520px]/apis:top-4 @[520px]/apis:self-start">
       <div className="w-full">
         {/* 移动端：标题与新建按钮已收进统一顶栏（Settings.tsx rightActions），页内不再重复 */}
         {!isSmallScreen && (

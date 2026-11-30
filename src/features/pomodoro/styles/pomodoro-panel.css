@@ -61,6 +61,19 @@
   animation-delay: 0.36s;
 }
 
+.pomodoro-panel-root {
+  container-type: inline-size;
+  container-name: pomodoro-panel;
+}
+
+@container pomodoro-panel (max-width: 380px) {
+  .pomodoro-panel-bar,
+  .pomodoro-panel-footer,
+  .pomodoro-panel-inner {
+    padding-inline: 12px;
+  }
+}
+
 /* ---- 动效降级 ---- */
 
 @media (prefers-reduced-motion: reduce) {

@@ -769,8 +769,8 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
       ) : null}
 
       {/* Controls row: Mode switch + Deck name + Change image + Delete selected box */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="text-xs text-muted-foreground">{t('occlusion.modeLabel')}</span>
           <div
             role="group"
@@ -789,7 +789,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
                   data-testid={`occlusion-mode-${candidate}`}
                   onClick={() => setMode(candidate)}
                   className={cn(
-                    'min-h-[32px] rounded-md px-3 text-xs font-medium',
+                    'rounded-md px-3 text-xs font-medium',
                     active
                       ? 'bg-card text-foreground shadow-sm hover:bg-card'
                       : 'text-muted-foreground hover:text-foreground',
@@ -810,15 +810,15 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
           ) : null}
         </div>
 
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <label className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground sm:flex-initial">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
+          <label className="flex w-full min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground sm:w-auto sm:flex-initial">
             <span className="shrink-0">{t('occlusion.deckLabel')}</span>
             <Input
               value={deckName}
               onChange={(e) => setDeckName(e.target.value)}
               list={deckSuggestions && deckSuggestions.length > 0 ? deckListId : undefined}
               placeholder={t('occlusion.deckPlaceholder')}
-              className="h-9 w-full min-w-[120px] text-base sm:h-8 sm:w-44 sm:text-xs"
+              className="h-9 min-w-0 flex-1 text-base sm:h-8 sm:w-44 sm:flex-none sm:text-xs"
               data-testid="occlusion-deck-input"
             />
           </label>
@@ -850,7 +850,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
               onClick={() => {
                 if (selectedBox) removeBox(selectedBox.id);
               }}
-              className="px-2.5 text-xs text-destructive hover:text-destructive"
+              className="shrink-0 px-2.5 text-xs text-destructive hover:text-destructive"
               data-testid="occlusion-toolbar-delete-box-btn"
             >
               <Trash size={14} />
@@ -862,7 +862,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
               type="button"
               variant="ghost"
               size="sm"
-              className="px-2.5 text-xs"
+              className="shrink-0 px-2.5 text-xs"
               onClick={() => fileInputRef.current?.click()}
             >
               <UploadSimple size={14} />
@@ -871,7 +871,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
           ) : null}
           {hideHeader ? (
             <span
-              className="ml-auto font-mono text-xs tabular-nums text-muted-foreground sm:ml-1"
+              className="ml-auto shrink-0 font-mono text-xs tabular-nums text-muted-foreground sm:ml-1"
               data-testid="occlusion-box-counter"
             >
               {boxes.length}/{MAX_OCCLUSION_BOXES}

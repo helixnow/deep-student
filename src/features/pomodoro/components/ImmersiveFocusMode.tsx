@@ -579,17 +579,17 @@ export const ImmersiveFocusMode: React.FC<{
 
         {/* 当前任务 */}
         {currentTaskTitle && (
-          <div className="max-w-md px-4 text-center">
+          <div className="min-w-0 max-w-full sm:max-w-md px-4 text-center">
             <p className="text-muted-foreground/70 text-xs uppercase tracking-widest mb-1">{t('pomodoro.immersive.currentTask')}</p>
-            <p className="line-clamp-2 break-words text-lg font-medium text-foreground/90" title={currentTaskTitle}>
+            <p className="min-w-0 max-w-full truncate sm:whitespace-normal sm:line-clamp-2 break-words text-lg font-medium text-foreground/90" title={currentTaskTitle}>
               {currentTaskTitle}
             </p>
           </div>
         )}
 
         {/* 控制按钮 */}
-        <div className={cn('flex flex-col items-center', chromeClass)}>
-          <div className="flex items-center gap-5 mt-4">
+        <div className={cn('flex min-w-0 max-w-full flex-col items-center px-3', chromeClass)}>
+          <div className="mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3 sm:gap-5">
             {/* 停止 */}
             {mode !== 'idle' && (
               <button

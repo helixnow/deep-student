@@ -290,6 +290,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       setImagePreviewUrls({});
       setShowDiscardConfirm(false);
       setContentTouched(false);
+      contentUserInteractedRef.current = false;
       setLastAddedOptionIndex(null);
       setShowSourceViewer(false);
       setMarkAsMistake(false);
@@ -313,6 +314,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       loadImagePreviews(question.images || []);
       setShowDiscardConfirm(false);
       setContentTouched(false);
+      contentUserInteractedRef.current = false;
       setLastAddedOptionIndex(null);
       setShowSourceViewer(false);
       setMarkAsMistake(false);
@@ -670,14 +672,15 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
     const answerPayload = buildAnswerPayload();
 
     try {
+      if (!editData.content.trim()) {
+        setContentTouched(true);
+        setError(t('exam_sheet:questionBank.create.contentRequired'));
+        return;
+      }
+
       if (mode === 'create') {
         if (!examId) {
           setError(t('exam_sheet:questionBank.create.missingExamId'));
-          return;
-        }
-        if (!editData.content.trim()) {
-          setContentTouched(true);
-          setError(t('exam_sheet:questionBank.create.contentRequired'));
           return;
         }
         const isChoiceSave =
@@ -897,12 +900,6 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <Textarea
             id="inline-edit-content"
             value={editData.content}
-            onPointerDown={() => {
-              contentUserInteractedRef.current = true;
-            }}
-            onKeyDown={() => {
-              contentUserInteractedRef.current = true;
-            }}
             onChange={(e) => {
               contentUserInteractedRef.current = true;
               handleFieldChange('content', e.target.value);

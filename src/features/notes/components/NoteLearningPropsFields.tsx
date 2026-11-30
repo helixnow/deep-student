@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { AppSelect } from '@/components/ui/app-menu';
 import { mergeNotePropEdits } from '../notePropEdits';
 import { useTranslation } from 'react-i18next';
 import {
@@ -47,20 +48,39 @@ export function NoteLearningPropsFields({ value, disabled, readOnly, onSave }: {
         const raw = value[LEARNING_PROP_KEYS[field]];
         const invalid = raw !== undefined && current[field] === undefined;
         const inputValue = changes[field] ?? current[field] ?? '';
+        const isLocked = Boolean(disabled || readOnly || saving);
+        if (field === 'mastery') {
+          return (
+            <div key={field} className="notes-learn-prop">
+              <span className="notes-learn-prop-label">{t(`learning.fields.${field}`)}</span>
+              <AppSelect
+                variant="ghost"
+                size="sm"
+                ariaLabel={t(`learning.fields.${field}`)}
+                placeholder={t('learning.unset')}
+                rootClassName="w-full min-w-0"
+                className="w-full justify-between !px-2 text-xs font-normal"
+                disabled={isLocked}
+                value={inputValue}
+                onValueChange={(val) => edit(field, val)}
+                options={[
+                  { value: '', label: t('learning.unset') },
+                  ...MASTERY_STATES.map((state) => ({
+                    value: state,
+                    label: t(`learning.mastery.${state}`),
+                  })),
+                ]}
+              />
+              {invalid && <span className="notes-learn-prop-note">{t('learning.legacy_value', { value: String(raw) })}</span>}
+            </div>
+          );
+        }
         return (
           <label key={field} className="notes-learn-prop">
             <span className="notes-learn-prop-label">{t(`learning.fields.${field}`)}</span>
-            {field === 'mastery' ? (
-              <select className="notes-select" data-ghost value={inputValue}
-                onChange={(event) => edit(field, event.target.value)}>
-                <option value="">{t('learning.unset')}</option>
-                {MASTERY_STATES.map((state) => <option key={state} value={state}>{t(`learning.mastery.${state}`)}</option>)}
-              </select>
-            ) : (
-              <input className="notes-input" data-ghost placeholder={t('learning.unset')}
-                type={field === 'reviewDate' ? 'date' : 'text'} maxLength={512} value={inputValue}
-                onChange={(event) => edit(field, event.target.value)} />
-            )}
+            <input className="notes-input" data-ghost placeholder={t('learning.unset')}
+              type={field === 'reviewDate' ? 'date' : 'text'} maxLength={512} value={inputValue}
+              onChange={(event) => edit(field, event.target.value)} />
             {invalid && <span className="notes-learn-prop-note">{t('learning.legacy_value', { value: String(raw) })}</span>}
           </label>
         );

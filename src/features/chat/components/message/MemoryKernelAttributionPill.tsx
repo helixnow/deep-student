@@ -104,6 +104,89 @@ interface AttributionWeakPointEntry {
   inLive: boolean;
 }
 
+const ATTRIBUTION_SUBJECT_LABELS_ZH: Readonly<Record<string, string>> = {
+  global: '全局',
+  general: '通用',
+  math: '数学',
+  mathematics: '数学',
+  english: '英语',
+  chinese: '语文',
+  physics: '物理',
+  chemistry: '化学',
+  biology: '生物',
+  cs: '计算机',
+  computer_science: '计算机',
+  coding: '编程',
+  programming: '编程',
+  politics: '政治',
+  history: '历史',
+  geography: '地理',
+  economics: '经济',
+  finance: '金融',
+  law: '法学',
+  medicine: '医学',
+  psychology: '心理学',
+  philosophy: '哲学',
+  art: '艺术',
+  music: '音乐',
+  essay: '作文批改',
+  writing: '写作',
+  translate: '翻译',
+  translation: '翻译',
+  exam: '测验',
+  quiz: '测验',
+};
+
+const ATTRIBUTION_SUBJECT_LABELS_EN: Readonly<Record<string, string>> = {
+  global: 'Global',
+  general: 'General',
+  math: 'Math',
+  mathematics: 'Math',
+  english: 'English',
+  chinese: 'Chinese',
+  physics: 'Physics',
+  chemistry: 'Chemistry',
+  biology: 'Biology',
+  cs: 'Computer Science',
+  computer_science: 'Computer Science',
+  coding: 'Coding',
+  programming: 'Programming',
+  politics: 'Politics',
+  history: 'History',
+  geography: 'Geography',
+  economics: 'Economics',
+  finance: 'Finance',
+  law: 'Law',
+  medicine: 'Medicine',
+  psychology: 'Psychology',
+  philosophy: 'Philosophy',
+  art: 'Art',
+  music: 'Music',
+  essay: 'Essay grading',
+  writing: 'Writing',
+  translate: 'Translation',
+  translation: 'Translation',
+  exam: 'Quiz',
+  quiz: 'Quiz',
+};
+
+function formatAttributionSubject(raw: string | null | undefined, language?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const isEn = (language ?? '').toLowerCase().startsWith('en');
+  const dict = isEn ? ATTRIBUTION_SUBJECT_LABELS_EN : ATTRIBUTION_SUBJECT_LABELS_ZH;
+  const prefixMatch = trimmed.match(/^(?:subject|mode)\s*:\s*(.+)$/i);
+  if (prefixMatch) {
+    const slug = prefixMatch[1]!.trim();
+    const mapped = dict[slug.toLowerCase()];
+    if (mapped) return mapped;
+    const normalized = slug.replace(/[_-]+/g, ' ').trim();
+    if (!normalized) return slug;
+    return isEn ? normalized.replace(/\b[a-z]/g, (ch) => ch.toUpperCase()) : normalized;
+  }
+  return dict[trimmed.toLowerCase()] ?? trimmed;
+}
+
 export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillProps> = ({
   className,
   compact = false,
@@ -116,7 +199,7 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   isFirstAssistantTurn,
   prefetchOnly = false,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const view = useSyncExternalStore(
     subscribeMemoryKernelSummary,
     getMemoryKernelSummarySnapshot,
@@ -502,7 +585,11 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
                     className="flex items-center justify-between gap-2 rounded-md border border-border/40 bg-muted/30 px-2 py-1"
                   >
                     <span className="truncate">
-                      {wp.subject ? <span className="text-muted-foreground">[{wp.subject}] </span> : null}
+                      {wp.subject ? (
+                        <span className="text-muted-foreground">
+                          [{formatAttributionSubject(wp.subject, i18n.language)}]{' '}
+                        </span>
+                      ) : null}
                       {wp.knowledge_point}
                     </span>
                     {wp.inLive ? (

@@ -301,3 +301,113 @@ describe('P17: automd + CrepeFeature.Latex guard and safe markdown reading', () 
     expect(destroyedResult.ok).toBe(false);
   });
 });
+
+function typeCharactersLive(
+  view: EditorView,
+  text: string,
+  flushRaf: () => void,
+): void {
+  for (const ch of text) {
+    const { from, to } = view.state.selection;
+    const handled = view.someProp('handleTextInput', (fn) => fn(view, from, to, ch));
+    if (!handled) {
+      view.dispatch(view.state.tr.insertText(ch, from, to));
+    }
+    flushRaf();
+  }
+}
+
+describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, and LaTeX', () => {
+  it('types **bold text** as <strong> (never <em>) while keeping *italic text* as <em>', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const flushRaf = () => {
+      while (rafCallbacks.length > 0) {
+        const batch = rafCallbacks.splice(0, rafCallbacks.length);
+        for (const cb of batch) cb(performance.now());
+      }
+    };
+
+    const f = await mountLatexCrepe('');
+    try {
+      f.view.dispatch(
+        f.view.state.tr.setSelection(TextSelection.atEnd(f.view.state.doc)),
+      );
+      typeCharactersLive(f.view, '**bold text** and *italic text*', flushRaf);
+
+      const strongElements = f.root.querySelectorAll('strong');
+      const emElements = f.root.querySelectorAll('em');
+      expect(Array.from(strongElements).map((el) => el.textContent)).toEqual(['bold text']);
+      expect(Array.from(emElements).map((el) => el.textContent)).toEqual(['italic text']);
+      expect(f.crepe.getMarkdown().trim()).toBe('**bold text** and *italic text*');
+    } finally {
+      rafSpy.mockRestore();
+      await f.destroy();
+    }
+  });
+
+  it('types $E=mc^2$ and standalone $$A = Q\\Lambda Q^T$$ without empty or \\ufffc math_inline', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const flushRaf = () => {
+      while (rafCallbacks.length > 0) {
+        const batch = rafCallbacks.splice(0, rafCallbacks.length);
+        for (const cb of batch) cb(performance.now());
+      }
+    };
+
+    const f = await mountLatexCrepe('');
+    try {
+      // 1. Standalone display formula $$A = Q\Lambda Q^T$$ (plus asterisks inside math)
+      f.view.dispatch(
+        f.view.state.tr.setSelection(TextSelection.atEnd(f.view.state.doc)),
+      );
+      typeCharactersLive(f.view, '$$A = Q\\Lambda Q^T$$', flushRaf);
+
+      const mathInlineValuesAfterBlock: string[] = [];
+      const latexBlocks: string[] = [];
+      f.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathInlineValuesAfterBlock.push(String(node.attrs.value ?? ''));
+        }
+        if (node.type.name === 'code_block' && node.attrs.language === 'LaTeX') {
+          latexBlocks.push(node.textContent);
+        }
+        return true;
+      });
+      expect(mathInlineValuesAfterBlock).toEqual([]);
+      expect(latexBlocks).toEqual(['A = Q\\Lambda Q^T']);
+
+      // 2. Cursor is already placed in trailing paragraph; now type inline $E=mc^2$ and inline $$A^* = B^*$$
+      typeCharactersLive(f.view, 'Inline $E=mc^2$ and $$A^* = B^*$$ ok', flushRaf);
+
+      const mathInlineValues: string[] = [];
+      f.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathInlineValues.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(mathInlineValues).toEqual(['E=mc^2', 'A^* = B^*']);
+      for (const val of mathInlineValues) {
+        expect(val).not.toBe('');
+        expect(val).not.toContain('\ufffc');
+      }
+
+      const md = f.crepe.getMarkdown();
+      expect(md).toContain('A = Q\\Lambda Q^T');
+      expect(md).toContain('$E=mc^2$');
+      expect(md).toContain('$A^* = B^*$');
+      expect(md).not.toContain('\ufffc');
+    } finally {
+      rafSpy.mockRestore();
+      await f.destroy();
+    }
+  });
+});

@@ -16,9 +16,15 @@ import { DsButton } from '@/components/ui/DsButton';
 import { NotesCrepeEditor } from '@/features/notes/NotesCrepeEditor';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
 import {
-  NoteLearningRelations,
+  getWikilinkNotesCache,
   preserveSystemNoteTags,
+  publishNotesHeadingTarget,
+  resolveWikilinkTarget,
+  resolveWikilinkTargetWithRefresh,
+  setWikilinkCreateContext,
+  shouldWorkbenchHandleOpenNote,
   updateFocusModeOwners,
+  type DstuOpenNoteDetail,
   type NotesFocusModeEventDetail,
 } from '@/features/notes';
 import { invoke } from '@tauri-apps/api/core';
@@ -29,8 +35,9 @@ import { reportError, toVfsError, VfsError, VfsErrorCode, type Result } from '@/
 import i18n from '@/i18n';
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
 import { addTypedEventListener } from '@/events';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { syncWikiLinksAfterNoteRename } from '@/features/workbench/apps/notes/wikilinkRenameSync';
-import { getWikilinkNotesCache } from '@/features/notes/wikilinkNotesCache';
+import { requestLearningHubIntent } from '../../navigation/pendingLearningHubIntent';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type { ContentViewProps } from '../UnifiedAppPanel';
@@ -257,6 +264,111 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     setRightPanelVisible((visible) => !visible);
   }, []);
   const notesChromeSlot = useNotesChromeSlot();
+
+  const parentFolderId = useMemo(() => {
+    const segments = (node.path || '').split('/').filter(Boolean);
+    if (segments.length <= 1) return null;
+    const candidate = segments[segments.length - 2];
+    return candidate && candidate !== '_trash' ? candidate : null;
+  }, [node.path]);
+
+  // 经典壳与移动端（无 hostWindowId）：注册双链新建上下文，并直连 DSTU_OPEN_NOTE -> LearningHub 打开目标笔记，
+  // 修复移动端 `< 768px` 下 workbenchActive 仍为 true 导致全局壳层忽略双链点击事件的问题。
+  useEffect(() => {
+    if (!isActive || hostWindowId) return undefined;
+    return setWikilinkCreateContext({
+      folderId: parentFolderId,
+      onCreated: (createdNoteId) => {
+        setMobilePanelOpen(false);
+        requestLearningHubIntent('learningHubOpenNote', {
+          noteId: createdNoteId,
+          source: 'wikilink',
+        });
+      },
+    });
+  }, [hostWindowId, isActive, parentFolderId]);
+
+  const navigateToResolvedWikilinkNote = useCallback((
+    targetNoteId: string,
+    source: string | undefined,
+    heading?: string,
+  ) => {
+    if (!targetNoteId) return;
+    if (heading) {
+      publishNotesHeadingTarget({ noteId: targetNoteId, heading });
+    }
+    setMobilePanelOpen(false);
+    requestLearningHubIntent('learningHubOpenNote', {
+      noteId: targetNoteId,
+      source: source ?? 'wikilink',
+    });
+  }, []);
+
+  const handleOpenWikilinkNoteEvent = useCallback((event: Event) => {
+    if (!isActive || hostWindowId) return;
+    const detail = (event as CustomEvent<DstuOpenNoteDetail>).detail;
+    if (!shouldWorkbenchHandleOpenNote(detail)) return;
+    const rawId = detail.noteId.trim();
+    const rawTarget = (detail.target ?? detail.noteId).trim();
+    const cached = getWikilinkNotesCache();
+    if (rawId.startsWith('note_') || cached.some((item) => item.id === rawId)) {
+      navigateToResolvedWikilinkNote(rawId, detail.source, detail.heading);
+      return;
+    }
+    const syncResolved = resolveWikilinkTarget(rawTarget);
+    if (syncResolved.resolved && syncResolved.noteId) {
+      navigateToResolvedWikilinkNote(syncResolved.noteId, detail.source, detail.heading);
+      return;
+    }
+    void resolveWikilinkTargetWithRefresh(rawTarget).then((refreshed) => {
+      navigateToResolvedWikilinkNote(refreshed.noteId ?? rawId, detail.source, detail.heading);
+    });
+  }, [hostWindowId, isActive, navigateToResolvedWikilinkNote]);
+
+  useEventRegistry(
+    isActive && !hostWindowId
+      ? [{ target: 'window', type: 'DSTU_OPEN_NOTE', listener: handleOpenWikilinkNoteEvent }]
+      : [],
+    [handleOpenWikilinkNoteEvent, hostWindowId, isActive],
+  );
+
+  useEffect(() => {
+    if (!isActive || hostWindowId) return undefined;
+    const host = contentHostRef.current;
+    if (!host) return undefined;
+    const handleUnresolvedChipCapture = (event: Event) => {
+      const targetEl = event.target instanceof Element
+        ? event.target.closest<HTMLElement>('.crepe-wikilink[data-resolved="false"]')
+        : null;
+      if (!targetEl) return;
+      if (targetEl.dataset.wikilinkRefreshBypass === '1') {
+        delete targetEl.dataset.wikilinkRefreshBypass;
+        return;
+      }
+      const rawAttr = (targetEl.getAttribute('data-target') || '').trim();
+      if (!rawAttr) return;
+      const hashIdx = rawAttr.indexOf('#');
+      const noteTarget = (hashIdx >= 0 ? rawAttr.slice(0, hashIdx) : rawAttr).trim();
+      const heading = hashIdx >= 0 ? rawAttr.slice(hashIdx + 1).trim() || undefined : undefined;
+      if (!noteTarget) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      void resolveWikilinkTargetWithRefresh(noteTarget).then((res) => {
+        if (res.resolved && res.noteId) {
+          navigateToResolvedWikilinkNote(res.noteId, 'wikilink', heading);
+          return;
+        }
+        targetEl.dataset.wikilinkRefreshBypass = '1';
+        targetEl.click();
+      });
+    };
+
+    host.addEventListener('click', handleUnresolvedChipCapture, true);
+    return () => {
+      host.removeEventListener('click', handleUnresolvedChipCapture, true);
+    };
+  }, [hostWindowId, isActive, navigateToResolvedWikilinkNote]);
 
   // ========== 状态 ==========
   const [isLoading, setIsLoading] = useState(true);
@@ -1326,10 +1438,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           <div className="min-h-0 flex-1 overflow-hidden">
             <NotesContextPanel noteId={noteId} title={title} createdAt={node.createdAt} updatedAt={lastKnownUpdatedAt ?? node.updatedAt} tags={tags} content={outlineContent} onTagsChange={readOnly ? undefined : handleTagsChange}
               beforeOutline={(
-                <>
-                  <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
-                  <NoteLearningRelations noteId={noteId} readOnly={readOnly} />
-                </>
+                <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
               )} />
           </div>
         </aside>
@@ -1367,10 +1476,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
               onTagsChange={readOnly ? undefined : handleTagsChange}
               onHeadingNavigate={() => setMobilePanelOpen(false)}
               beforeOutline={(
-                <>
-                  <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
-                  <NoteLearningRelations noteId={noteId} readOnly={readOnly} />
-                </>
+                <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
               )}
             />
           </div>

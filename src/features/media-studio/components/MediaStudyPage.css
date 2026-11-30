@@ -60,11 +60,6 @@
     gap: 0.5rem;
   }
 
-  [data-media-study] [role="group"]:has(> audio) > div > div:first-child {
-    height: 2.5rem;
-    width: 2.5rem;
-  }
-
   /* Companion QA ("问答") tab: keep input box + Send button unobstructed above the fold on 360×800 */
   [data-media-study] [data-media-study-tab="ask"] {
     min-height: 0;

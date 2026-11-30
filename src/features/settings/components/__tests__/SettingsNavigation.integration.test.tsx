@@ -173,6 +173,9 @@ describe('Settings navigation integration', () => {
   it.each([
     { query: 'ocr', label: 'OCR 识别设置', breadcrumb: '工作流与文档 / 文档处理', category: '工作流与文档', tab: 'document-processing', section: '文档处理' },
     { query: 'theme', label: '主题', breadcrumb: '应用体验 / 外观', category: '应用体验', tab: 'appearance', section: '外观' },
+    { query: '用量', label: '数据统计', breadcrumb: '数据与系统 / 数据统计', category: '数据与系统', tab: 'statistics', section: '数据统计' },
+    { query: 'token', label: '数据统计', breadcrumb: '数据与系统 / 数据统计', category: '数据与系统', tab: 'statistics', section: '数据统计' },
+    { query: '侧栏', label: '侧边栏', breadcrumb: '应用体验 / 外观', category: '应用体验', tab: 'appearance', section: '外观' },
   ])('searches $query across categories without changing the legacy tab or reveal label', (entry) => {
     const onTabChange = vi.fn();
     render(<DesktopHarness onTabChange={onTabChange} />);
@@ -207,18 +210,23 @@ describe('Settings navigation integration', () => {
     expect(revealMock).not.toHaveBeenCalled();
   });
 
-  it('opens a mobile search result directly and reveals its original label', () => {
+  it.each([
+    { query: 'ocr', label: 'OCR 识别设置', breadcrumb: '工作流与文档 / 文档处理', tab: 'document-processing' },
+    { query: '用量', label: '数据统计', breadcrumb: '数据与系统 / 数据统计', tab: 'statistics' },
+    { query: 'token', label: '数据统计', breadcrumb: '数据与系统 / 数据统计', tab: 'statistics' },
+    { query: '侧栏', label: '侧边栏', breadcrumb: '应用体验 / 外观', tab: 'appearance' },
+  ])('opens mobile search result for $query directly and reveals its original label', ({ query, label, breadcrumb, tab }) => {
     const onOpenTab = vi.fn();
     render(<MobileHarness onOpenTab={onOpenTab} />);
 
-    fireEvent.change(screen.getByRole('searchbox', { name: '搜索设置...' }), { target: { value: 'ocr' } });
-    const result = screen.getByRole('button', { name: 'OCR 识别设置 工作流与文档 / 文档处理' });
-    expect(within(result).getByText('工作流与文档 / 文档处理')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索设置...' }), { target: { value: query } });
+    const result = screen.getByRole('button', { name: `${label} ${breadcrumb}` });
+    expect(within(result).getByText(breadcrumb)).toBeInTheDocument();
     fireEvent.click(result);
 
-    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith('document-processing');
-    expect(screen.getByLabelText('opened setting')).toHaveTextContent('document-processing');
-    expect(revealMock).toHaveBeenCalledExactlyOnceWith('OCR 识别设置');
+    expect(onOpenTab).toHaveBeenCalledExactlyOnceWith(tab);
+    expect(screen.getByLabelText('opened setting')).toHaveTextContent(tab);
+    expect(revealMock).toHaveBeenCalledExactlyOnceWith(label);
   });
 
   it('keeps mobile About outside the categories and available during search', () => {

@@ -250,7 +250,6 @@
     "features/learning-hub -> src/features/notes/mobileEditorCommands.ts",
     "features/learning-hub -> src/features/notes/noteEditorHost.ts",
     "features/learning-hub -> src/features/notes/notesChromeSlot.ts",
-    "features/learning-hub -> src/features/notes/wikilinkNotesCache.ts",
     "features/learning-hub -> src/features/pdf/components/PdfSelectionActions.tsx",
     "features/learning-hub -> src/features/pdf/components/TextbookPdfViewer.tsx",
     "features/learning-hub -> src/features/pdf/pdfSelectionActions.ts",

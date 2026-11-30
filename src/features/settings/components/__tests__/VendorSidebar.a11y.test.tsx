@@ -112,4 +112,13 @@ describe('VendorSidebar 行 a11y（P2-9）', () => {
     fireEvent.keyDown(row, { key: ' ' });
     expect(setSelectedVendorId).not.toHaveBeenCalled();
   });
+
+  it('使用 @[520px]/apis 容器查询启用 sticky，避免 < 520px 单列堆叠时 md:sticky 遮挡详情面板', () => {
+    renderSidebar(false);
+    const row = screen.getByRole('button', { name: /DeepSeek/ });
+    const sidebarRoot = row.closest('.space-y-3') as HTMLElement;
+    expect(sidebarRoot).not.toBeNull();
+    expect(sidebarRoot.className).toContain('@[520px]/apis:sticky');
+    expect(sidebarRoot.className).not.toContain('md:sticky');
+  });
 });

@@ -17,7 +17,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { DimensionManagement } from './DimensionManagement';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { OcrEngineCard } from './OcrEngineCard';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import type { ApiConfig } from '@/types';
 import { isOpenCodeGoConfig } from '@/utils/opencodeGo';
 import { supportsKnowledgeModelCapability } from './knowledgeModelCapabilities';
@@ -363,47 +363,49 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
               aria-controls="specialized-models-panel"
               onClick={() => setSpecializedExpanded((prev) => !prev)}
               className={cn(
-                '!h-auto w-full justify-between gap-3 whitespace-normal rounded-2xl !border-0 !bg-transparent px-4 py-3.5 text-left font-normal transition-colors',
+                '!flex !h-auto w-full min-w-0 max-w-full !shrink !items-stretch !justify-between !whitespace-normal overflow-hidden rounded-2xl !border-0 !bg-transparent !px-4 !py-3.5 text-left font-normal transition-colors',
                 settingsQuietInteractiveRowClassName,
               )}
             >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-foreground">
-                    {t('settings:models_tab.specialized_title')}
-                  </span>
-                  <span
-                    data-testid="specialized-models-badge"
-                    className={cn(
-                      'rounded-full px-2 py-0.5 text-xs font-medium tabular-nums',
-                      specializedConfiguredCount > 0
-                        ? 'bg-primary/15 text-primary'
-                        : 'bg-background/70 text-muted-foreground',
-                    )}
-                  >
-                    {t('settings:models_tab.specialized_configured_badge', {
-                      configured: specializedConfiguredCount,
-                      total: specializedTotalCount,
-                    })}
-                  </span>
+              <div className="flex w-full min-w-0 flex-col gap-2 whitespace-normal @[480px]/models:flex-row @[480px]/models:items-center @[480px]/models:justify-between @[480px]/models:gap-4">
+                <div className="min-w-0 flex-1 space-y-1 whitespace-normal">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium leading-snug text-foreground">
+                      {t('settings:models_tab.specialized_title')}
+                    </span>
+                    <span
+                      data-testid="specialized-models-badge"
+                      className={cn(
+                        'shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium leading-tight tabular-nums',
+                        specializedConfiguredCount > 0
+                          ? 'bg-primary/15 text-primary'
+                          : 'bg-background/70 text-muted-foreground',
+                      )}
+                    >
+                      {t('settings:models_tab.specialized_configured_badge', {
+                        configured: specializedConfiguredCount,
+                        total: specializedTotalCount,
+                      })}
+                    </span>
+                  </div>
+                  <p className="whitespace-normal break-words text-xs leading-relaxed text-muted-foreground/80">
+                    {t('settings:models_tab.specialized_desc')}
+                  </p>
                 </div>
-                <p className="text-xs leading-relaxed text-muted-foreground/80">
-                  {t('settings:models_tab.specialized_desc')}
-                </p>
-              </div>
-              <div className="flex flex-shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <span>
-                  {specializedExpanded
-                    ? t('settings:models_tab.collapse_specialized')
-                    : t('settings:models_tab.expand_specialized')}
-                </span>
-                <CaretDown
-                  size={14}
-                  className={cn(
-                    'transition-transform duration-200',
-                    specializedExpanded && 'rotate-180',
-                  )}
-                />
+                <div className="flex shrink-0 items-center gap-1.5 self-end whitespace-nowrap text-xs font-medium leading-normal text-muted-foreground @[480px]/models:self-center">
+                  <span>
+                    {specializedExpanded
+                      ? t('settings:models_tab.collapse_specialized')
+                      : t('settings:models_tab.expand_specialized')}
+                  </span>
+                  <CaretDown
+                    size={14}
+                    className={cn(
+                      'shrink-0 transition-transform duration-200 motion-reduce:transition-none',
+                      specializedExpanded && 'rotate-180',
+                    )}
+                  />
+                </div>
               </div>
             </DsButton>
 

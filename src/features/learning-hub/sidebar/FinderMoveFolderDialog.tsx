@@ -24,6 +24,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useMobileSubviewChrome } from '@/components/layout';
+import { isInternalMemoryVfsName } from '../memoryFolderLabels';
 import '../components/finder/finder-animations.css';
 
 export interface FinderMoveFolderDialogProps {
@@ -39,7 +40,7 @@ export interface FinderMoveFolderDialogProps {
 
 function withoutReservedFolders(nodes: FolderTreeNode[]): FolderTreeNode[] {
   return nodes
-    .filter((node) => node.folder.title.trim().toLowerCase() !== '__system__')
+    .filter((node) => !isInternalMemoryVfsName(node.folder.title))
     .map((node) => ({ ...node, children: withoutReservedFolders(node.children ?? []) }));
 }
 

@@ -186,14 +186,36 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
 
   useRefreshOnReturn(load);
 
-  // 做题不发全局事件：回到应用时重读，在题目集里重做答对的题就会移出
-  useEventRegistry([{
-    target: 'document',
-    type: 'visibilitychange',
-    listener: () => {
-      if (document.visibilityState === 'visible') void load();
+  useEventRegistry([
+    {
+      target: 'document',
+      type: 'visibilitychange',
+      listener: () => {
+        if (document.visibilityState === 'visible') void load();
+      },
     },
-  }], [load]);
+    {
+      target: 'window',
+      type: 'qbank:mistakes-changed',
+      listener: () => {
+        void load();
+      },
+    },
+    {
+      target: 'window',
+      type: 'qbank:refresh',
+      listener: () => {
+        void load();
+      },
+    },
+    {
+      target: 'window',
+      type: 'learning-today:refresh',
+      listener: () => {
+        void load();
+      },
+    },
+  ], [load]);
 
   const loadMore = useCallback(async () => {
     if (loadingMore || !hasMore) return;

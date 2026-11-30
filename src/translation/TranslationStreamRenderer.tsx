@@ -109,7 +109,7 @@ function findClosingMarkdownDelimiter(input: string, start: number, delimiter: '
   return -1;
 }
 
-function renderInlineRichText(input: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+export function renderInlineRichText(input: string, keyPrefix: string, depth = 0): React.ReactNode[] {
   if (!HAS_RICH_SYNTAX.test(input) || depth > 4) {
     return [input];
   }

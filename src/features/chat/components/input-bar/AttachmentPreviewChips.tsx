@@ -272,7 +272,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
         orientation="both"
         fullHeight={false}
         className={cn(
-          'attachment-preview-chips mb-2 max-h-[76px] max-sm:mb-1.5 max-sm:max-h-[52px]',
+          'attachment-preview-chips [container-type:inline-size] mb-2 max-h-[76px] max-sm:mb-1.5 max-sm:max-h-[52px]',
           className
         )}
         viewportClassName={cn(
@@ -393,7 +393,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                       }}
                       aria-label={t('chatV2:common.removeNamed', { name: attachment.name })}
                       title={t('chatV2:common.removeNamed', { name: attachment.name })}
-                      className="absolute inset-0 flex items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity duration-150 group-hover/attachment-chip:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:bg-transparent [@media(pointer:coarse)]:opacity-100 max-sm:min-h-11 max-sm:min-w-11 max-sm:bg-transparent max-sm:opacity-100"
+                      className="absolute inset-0 flex items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity duration-150 group-hover/attachment-chip:opacity-100 group-focus-within/attachment-chip:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:bg-transparent [@media(pointer:coarse)]:opacity-100 max-sm:min-h-11 max-sm:min-w-11 max-sm:bg-transparent max-sm:opacity-100"
                     >
                       <span className="inline-flex items-center justify-center rounded-full [@media(pointer:coarse)]:h-6 [@media(pointer:coarse)]:w-6 [@media(pointer:coarse)]:bg-black/60 max-sm:h-6 max-sm:w-6 max-sm:bg-black/60">
                         <X size={10} weight="bold" aria-hidden="true" />
@@ -412,7 +412,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   className="inline-flex h-full min-w-0 items-center gap-2 rounded-full bg-transparent p-0 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer disabled:cursor-default"
                 >
                   {/* ★ M6：超长文件名截断（完整名在 chip title 中） */}
-                  <span className="max-w-[10rem] truncate">{attachment.name}</span>
+                  <span className="max-w-[10rem] truncate [@container_(max-width:380px)]:max-w-[6.5rem]">{attachment.name}</span>
                   {/* PDF 页数徽标（页数已知时显示） */}
                   {typeof chipStatus.totalPages === 'number' && chipStatus.totalPages > 0 && (
                     <span className="rounded-full border border-[color:var(--input-shell-border)] bg-[color:var(--surface-panel-muted)] px-1.5 py-px text-2xs font-medium leading-none tabular-nums text-muted-foreground">

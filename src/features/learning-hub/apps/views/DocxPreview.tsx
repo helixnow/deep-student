@@ -37,10 +37,16 @@ const FONT_SCALE_VAR = '--docx-font-scale';
 /** 台面四周留白（px）；autoScale 计算时需从可用宽度中扣除水平部分 */
 const DESK_PADDING_X = 32;
 const DESK_PADDING_Y = 28;
-/** 📱 移动端（<768px）收窄台面留白：375px 视口下 64px 水平留白会把
+/** 移动端（<768px）收窄台面留白：375px 视口下 64px 水平留白会把
  *  A4 页的 autoScale 压到 ~0.39，正文字号过小；收窄后可读宽度 +8% */
 const DESK_PADDING_X_MOBILE = 12;
 const DESK_PADDING_Y_MOBILE = 16;
+/** 文档 XML 省略显式页边距（w:pgMar）时的纸面兜底内边距（px），防止段落贴死纸张 x=0 左边缘；
+ *  当 XML 带 pgMar 时 docx-preview 写入 section 内联 style，特异度高于默认规则自动优先生效 */
+const PAGE_FALLBACK_PADDING_X = 32;
+const PAGE_FALLBACK_PADDING_Y = 28;
+const PAGE_FALLBACK_PADDING_X_MOBILE = 16;
+const PAGE_FALLBACK_PADDING_Y_MOBILE = 20;
 
 /**
  * 将 docx-preview 写在元素内联样式里的 font-size 改写为
@@ -89,6 +95,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   const isMobile = useIsMobile();
   const deskPaddingX = isMobile ? DESK_PADDING_X_MOBILE : DESK_PADDING_X;
   const deskPaddingY = isMobile ? DESK_PADDING_Y_MOBILE : DESK_PADDING_Y;
+  const pageFallbackPaddingX = isMobile ? PAGE_FALLBACK_PADDING_X_MOBILE : PAGE_FALLBACK_PADDING_X;
+  const pageFallbackPaddingY = isMobile ? PAGE_FALLBACK_PADDING_Y_MOBILE : PAGE_FALLBACK_PADDING_Y;
   // autoScale 计算在 effect 中读取（避免因断点切换整体重建 observers 之外的逻辑）
   const deskPaddingXRef = useRef(deskPaddingX);
   deskPaddingXRef.current = deskPaddingX;
@@ -531,11 +539,19 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           box-shadow: var(--docx-page-shadow);
           border: none;
           border-radius: 2px;
+          padding: ${pageFallbackPaddingY}px ${pageFallbackPaddingX}px;
           margin-bottom: 28px;
           box-sizing: border-box;
           overflow-wrap: break-word;
           content-visibility: auto;
           contain-intrinsic-size: auto 794px auto 1123px;
+        }
+
+        /* 文档同时省略 w:pgSz 时避免 max-content 无限撑宽，默认收敛到 A4 纸宽（794px@96dpi） */
+        ${scopeSelector} .docx-preview-wrapper > section.docx-preview:not([style*="width"]),
+        ${scopeSelector} .docx-wrapper > section.docx:not([style*="width"]) {
+          width: min(794px, 100vw);
+          max-width: 794px;
         }
 
         /* 默认墨色与基准字号：:where() 保持零特异度，

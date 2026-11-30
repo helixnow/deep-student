@@ -38,9 +38,13 @@ vi.mock('../../noteAppearance', () => ({
   useNoteIcon: () => mockAppearance.value.icon,
 }));
 
+const mockTagSuggestions = vi.hoisted(() => ({
+  suggestions: [] as string[],
+}));
+
 vi.mock('../../hooks/useTagSuggestions', () => ({
   useTagSuggestions: () => ({
-    suggestions: [],
+    suggestions: mockTagSuggestions.suggestions,
     isLoading: false,
     highlightIndex: -1,
     highlighted: null,
@@ -87,6 +91,7 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
     mockAppearance.update.mockClear();
     mockAppearance.reload.mockClear();
     mockNotify.mockClear();
+    mockTagSuggestions.suggestions = [];
   });
 
   describe('DSTU breadcrumbs', () => {
@@ -430,6 +435,42 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
         `You can add up to ${NOTE_TAGS_MAX_COUNT} tags`,
       );
       expect(onTagsChange).not.toHaveBeenCalled();
+    });
+
+    it('dismisses tag suggestions popover on outside .ProseMirror pointerdown without swallowing editor event', async () => {
+      mockTagSuggestions.suggestions = ['高数', '线性代数'];
+      const onTagsChange = vi.fn(async () => {});
+
+      render(
+        <div>
+          <NotesEditorHeader
+            noteId="note-tag-outside"
+            initialTitle="Outside Dismiss"
+            lastSaved={null}
+            tags={[]}
+            onTagsChange={onTagsChange}
+          />
+          <div className="ProseMirror" data-testid="editor-surface" tabIndex={0} />
+        </div>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'notes:header.add_tags' }));
+      expect(screen.getByRole('listbox', { name: 'notes:header.suggestions' })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('option', { name: '高数' }));
+      await waitFor(() => expect(onTagsChange).toHaveBeenCalledWith(['高数']));
+
+      // Suggestions remain open for multi-tag entry, then cleanly close on first .ProseMirror pointerdown
+      expect(screen.getByRole('listbox', { name: 'notes:header.suggestions' })).toBeInTheDocument();
+      const proseMirror = screen.getByTestId('editor-surface');
+      const pointerDownEvent = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      const notPrevented = proseMirror.dispatchEvent(pointerDownEvent);
+
+      expect(notPrevented).toBe(true);
+      expect(pointerDownEvent.defaultPrevented).toBe(false);
+      await waitFor(() => {
+        expect(screen.queryByRole('listbox', { name: 'notes:header.suggestions' })).toBeNull();
+      });
     });
   });
 });

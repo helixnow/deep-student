@@ -337,6 +337,20 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   const reducedMotion = useReducedMotion();
   const toolbarSlots = usePreviewToolbarSlots();
   const embeddedActionsHost = toolbarSlots?.embeddedActionsHost ?? null;
+  const shellTrailingHost = toolbarSlots?.shellTrailingHost ?? null;
+  const [hasTrailingSlot, setHasTrailingSlot] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!shellTrailingHost) {
+      setHasTrailingSlot(false);
+      return;
+    }
+    const syncTrailing = () => setHasTrailingSlot(shellTrailingHost.childNodes.length > 0);
+    syncTrailing();
+    const observer = new MutationObserver(syncTrailing);
+    observer.observe(shellTrailingHost, { childList: true });
+    return () => observer.disconnect();
+  }, [shellTrailingHost]);
 
   const previewMode = useMemo(() => resolvePreviewShellMode(node), [node]);
   // 节点未加载完成前先按可用处理，加载后再按类型收紧
@@ -552,6 +566,19 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     await revealFileOrOpen(sourcePath);
   }), [runAction, sourcePath, t]);
 
+  useEffect(() => {
+    const root = previewRootRef.current;
+    if (!root) return;
+    const handleShellAction = (event: Event) => {
+      const action = (event as CustomEvent<{ action?: 'save' | 'open' | 'reveal' }>).detail?.action;
+      if (action === 'save') void handleSave();
+      else if (action === 'open') void handleOpen();
+      else if (action === 'reveal') void handleReveal();
+    };
+    root.addEventListener('file-preview-shell-action', handleShellAction);
+    return () => root.removeEventListener('file-preview-shell-action', handleShellAction);
+  }, [handleOpen, handleReveal, handleSave, resourceId]);
+
   const handlePrint = useCallback(() => {
     if (!canPrint) {
       showGlobalNotification('info', t('filePreview.printUnsupported'));
@@ -694,10 +721,22 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   const allowRevealInFolder = canRevealInFolder();
   // 保存有 base64 回退通道，不依赖 blob 路径；打开/定位必须有真实文件路径
   const saveDisabled = !node || busyAction !== null;
-  const collapseActions = toolbarWidth < (searchOpen ? 560 : 300);
+  const collapseActions =
+    toolbarWidth > 0
+    && (toolbarWidth < 580 || ((searchOpen || hasTrailingSlot) && toolbarWidth < 680));
   const useEmbeddedToolbar = Boolean(embeddedActionsHost) && !searchOpen;
-  const collapseEmbeddedActions = toolbarWidth < 520;
   const hasSystemFileMenu = allowOpenExternal || allowRevealInFolder;
+  // PDF 与音视频阅读器自带「更多」菜单：壳层不重复渲染第二个相邻 DotsThree，
+  // 窄分屏折叠的「另存为」及系统打开/定位入口合并进子阅读器的单一「更多」菜单。
+  const childOwnsOverflowMenu =
+    previewMode === 'pdf' || previewMode === 'audio' || previewMode === 'video';
+  const narrowEmbeddedToolbar = toolbarWidth > 0 && toolbarWidth < 580;
+  // 仅当折叠后能减少按钮数量（有打印或有系统菜单，或合并进子阅读器既有菜单）时才收起 SaveAs；
+  // 否则把 1 个 SaveAs 图标钮换成 1 个 More 图标钮省不出任何宽度，反而多一层点击。
+  const collapseEmbeddedActions =
+    narrowEmbeddedToolbar && (childOwnsOverflowMenu || canPrint || hasSystemFileMenu);
+  const showEmbeddedOverflowMenu =
+    !childOwnsOverflowMenu && (collapseEmbeddedActions || hasSystemFileMenu);
   const truncated = searchState.ranges.length >= MAX_SEARCH_MATCHES;
   const hasQuery = Boolean(searchQuery.trim());
   const countLabel = !hasQuery
@@ -754,7 +793,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
       >
         <ChatCircleDots size={16} />
       </ToolbarAction>
-      {(collapseEmbeddedActions || hasSystemFileMenu) && (
+      {showEmbeddedOverflowMenu && (
         <AppMenu>
           <AppMenuTrigger asChild>
             <DsButton
@@ -815,7 +854,18 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   );
 
   return (
-    <div ref={previewRootRef} className="wb-file-preview" data-file-preview-root tabIndex={-1}>
+    <div
+      ref={previewRootRef}
+      className="wb-file-preview"
+      data-file-preview-root
+      data-shell-save-collapsed={collapseEmbeddedActions ? 'true' : 'false'}
+      data-shell-can-save={!saveDisabled ? 'true' : 'false'}
+      data-shell-has-open-external={allowOpenExternal ? 'true' : 'false'}
+      data-shell-can-open-external={allowOpenExternal && !actionsDisabled ? 'true' : 'false'}
+      data-shell-has-reveal={allowRevealInFolder ? 'true' : 'false'}
+      data-shell-can-reveal={allowRevealInFolder && !actionsDisabled ? 'true' : 'false'}
+      tabIndex={-1}
+    >
       <style>{`
         ::highlight(${highlightNames.all}) { background-color: hsl(var(--warning) / 28%); }
         ::highlight(${highlightNames.current}) { background-color: hsl(var(--warning) / 90%); color: hsl(var(--warning-foreground)); }
@@ -827,7 +877,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
       )}
       <div
         ref={toolbarRef}
-        className="wb-file-preview-toolbar"
+        className="@container/preview-toolbar wb-file-preview-toolbar flex-nowrap scrollbar-none"
         data-file-preview-toolbar
         hidden={useEmbeddedToolbar}
         role="toolbar"
@@ -902,7 +952,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         {toolbarSlots && (
           <div
             ref={toolbarSlots.setShellTrailingHost}
-            className="wb-file-preview-trailing-slot"
+            className="wb-file-preview-trailing-slot scrollbar-none"
             hidden={searchOpen}
           />
         )}
@@ -977,7 +1027,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
           )}
         </AnimatePresence>
         {collapseActions && (
-          <AppMenu className={searchOpen ? undefined : 'ml-auto'}>
+          <AppMenu className={searchOpen || hasTrailingSlot ? 'shrink-0' : 'ml-auto shrink-0'}>
             <AppMenuTrigger asChild>
               <DsButton
                 variant="ghost"

@@ -161,10 +161,11 @@
   flex-shrink: 0;
 }
 
-/* 窄窗（默认 380 宽即 compact）：盘面小一档，徽章/任务行不被挤出 */
+/* 窄窗（默认 380 宽即 compact；极端窄窗 244px 自适应收缩）：盘面小一档，徽章/任务行不被挤出 */
 .wb-sys-pomo[data-wb-sys-size='compact'] .wb-sys-pomo-dial-wrap {
-  width: 200px;
-  height: 200px;
+  width: min(200px, calc(100% - 16px));
+  height: auto;
+  aspect-ratio: 1 / 1;
 }
 
 /* 宽窗：盘面放大，撑起大窗留白 */
@@ -387,9 +388,11 @@
 
 .wb-sys-pomo-today {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   width: 100%;
+  min-width: 0;
   padding: 7px 10px 7px 12px;
 }
 
@@ -500,12 +503,14 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
   padding: 4px 10px 12px;
 }
 
 .wb-sys-pomo-controls-side {
-  flex: 1;
+  flex: 1 0 auto;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -523,6 +528,8 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* 主按钮定宽：开始专注/暂停/继续 切换时不挤压两侧图标 */

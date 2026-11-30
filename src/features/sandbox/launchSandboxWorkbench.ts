@@ -52,7 +52,7 @@ export function createStarterHtmlCanvasInput(locale?: string): SandboxSessionInp
   <meta charset="utf-8" />
   <title>${isEn ? 'Interactive Wave Canvas' : '交互波浪实验画布'}</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; padding: 16px; margin: 0; color: var(--foreground, #111827); }
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 16px; margin: 0; background: var(--background, #ffffff); color: var(--foreground, #111827); }
     .panel { display: grid; gap: 12px; max-width: 640px; margin: 0 auto; }
     .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 13px; }
     canvas { width: 100%; height: 220px; border-radius: 12px; border: 1px solid rgba(148,163,184,0.35); background: rgba(148,163,184,0.06); }

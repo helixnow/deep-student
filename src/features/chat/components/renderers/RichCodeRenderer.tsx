@@ -234,6 +234,15 @@ export function RichCodeRenderer({ kind, source }: RichCodeRendererProps) {
           if (disposed) return;
           const renderAbc = abcModule.default ?? abcModule;
           renderAbc(host, source, { responsive: 'resize', add_classes: false });
+          // abcjs natively uses fill="currentColor" and stroke="currentColor" on <svg>.
+          // Explicitly bind foreground token color and disable dark-mode CSS filter inversion
+          // so light-on-dark currentColor glyphs are not inverted back to dark-on-dark.
+          host.querySelectorAll('svg').forEach((svgEl) => {
+            svgEl.setAttribute('fill', 'currentColor');
+            svgEl.setAttribute('stroke', 'currentColor');
+            svgEl.style.color = 'hsl(var(--foreground))';
+            svgEl.style.filter = 'none';
+          });
         } else if (kind === 'wavedrom') {
           const waveJson = JSON.parse(source);
           const waveModule: any = await import('wavedrom');
@@ -267,8 +276,12 @@ export function RichCodeRenderer({ kind, source }: RichCodeRendererProps) {
     return () => { disposed = true; cleanup?.(); };
   }, [kind, source, effectiveIsDark]);
 
+  const abcClassName = kind === 'abc'
+    ? ' text-foreground [&_svg]:text-foreground [&_svg]:![filter:none] [&_path:not([fill="none"])]:fill-current [&_text]:fill-current'
+    : '';
+
   return (
-    <div ref={containerRef} className={`rich-code-renderer rich-code-renderer--${kind}`} data-no-screen-swipe>
+    <div ref={containerRef} className={`rich-code-renderer rich-code-renderer--${kind}${abcClassName}`} data-no-screen-swipe>
       {error ? <div className="rich-code-renderer-error">{error}</div> : <div ref={hostRef} className="rich-code-renderer-host" />}
     </div>
   );

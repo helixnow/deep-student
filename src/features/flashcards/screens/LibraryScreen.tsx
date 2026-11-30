@@ -1355,10 +1355,21 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     onBack: composerOpen ? closeComposer : backToToday,
     rightActions: composerOpen ? (
       <DsButton
+        type="button"
         variant="ghost"
         size="icon"
         className="!min-h-11 !min-w-11"
-        aria-label={t(isOcclusionDraft ? 'occlusion.saveAndEnqueue' : 'library.create.save')}
+        data-testid={isOcclusionDraft ? 'occlusion-save-btn' : 'fc-lib-create-save-mobile'}
+        aria-label={t(
+          isOcclusionDraft
+            ? (occlusionSaveBridge.saving ? 'occlusion.saving' : 'occlusion.saveAndEnqueue')
+            : 'library.create.save',
+        )}
+        title={t(
+          isOcclusionDraft
+            ? (occlusionSaveBridge.saving ? 'occlusion.saving' : 'occlusion.saveAndEnqueue')
+            : 'library.create.save',
+        )}
         disabled={isOcclusionDraft ? (!occlusionSaveBridge.canSave || occlusionSaveBridge.saving) : (!draftValid || creating)}
         onClick={isOcclusionDraft ? occlusionSaveBridge.submit : handleSubmitDraft}
       >
@@ -1402,7 +1413,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-basic"
               onClick={() => setDraftMode('basic')}
               className={cn(
-                'min-h-[36px] rounded-md px-3 text-xs font-medium',
+                'min-h-11 rounded-md px-3 text-xs font-medium',
                 draftMode === 'basic'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1418,7 +1429,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-cloze"
               onClick={() => setDraftMode('cloze')}
               className={cn(
-                'min-h-[36px] rounded-md px-3 text-xs font-medium',
+                'min-h-11 rounded-md px-3 text-xs font-medium',
                 draftMode === 'cloze'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1434,7 +1445,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-occlusion"
               onClick={() => setDraftMode('occlusion')}
               className={cn(
-                'min-h-[36px] rounded-md px-3 text-xs font-medium',
+                'min-h-11 rounded-md px-3 text-xs font-medium',
                 draftMode === 'occlusion'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1450,7 +1461,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               data-testid="fc-lib-create-insert-cloze"
               onClick={() => handleInsertDraftCloze(mobileFrontRef.current)}
-              className="min-h-[36px] gap-1.5 text-xs"
+              className="min-h-11 gap-1.5 text-xs"
             >
               <BracketsCurly size={14} aria-hidden="true" />
               <span>

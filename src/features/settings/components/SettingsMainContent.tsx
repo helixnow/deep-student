@@ -189,8 +189,8 @@ export function SettingsMainContent({
       data-slot={mobilePageMode ? 'mobile-settings-page-content' : undefined}
     >
         {activeCategory && !(mobilePageMode && mobileVendorDetailOpen) && (
-          <div className="shrink-0 px-4 pt-2 sm:px-5 sm:pt-3 lg:px-8">
-            <div className="mx-auto w-full max-w-[72rem]">
+          <div className="shrink-0 min-w-0 max-w-full px-4 pt-2 sm:px-5 sm:pt-3 lg:px-8">
+            <div className="mx-auto w-full min-w-0 max-w-[72rem]">
               <SettingsCategoryHeader
                 category={activeCategory}
                 activeTab={activeTab}
@@ -202,7 +202,7 @@ export function SettingsMainContent({
           </div>
         )}
         <CustomScrollArea
-          className={cn('min-h-0 flex-1 w-full max-w-full', mobilePageMode && 'scrollbar-none')}
+          className={cn('min-h-0 flex-1 w-full min-w-0 max-w-full', mobilePageMode && 'scrollbar-none')}
           // OverlayScrollbars 会把 viewport 的 padding 强制写成 0，水平内边距必须放在内层。
           // viewportRef：虚拟化列表（SettingsVirtualList / ShortcutSettings）需要真实滚动元素。
           viewportRef={handleViewportRef}
@@ -218,6 +218,7 @@ export function SettingsMainContent({
           <div
             ref={contentWrapRef}
             className={cn(
+              'w-full min-w-0 max-w-full',
               mobilePageMode
                 ? 'px-5 pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))] pt-4'
                 : 'px-4 pb-6 pt-3 sm:px-5 sm:pt-4 md:px-5 md:pb-7 md:pt-5 lg:px-8',
@@ -225,10 +226,10 @@ export function SettingsMainContent({
             )}
           >
           {/* 分区切换：左右对称进出，替代原先只有入场的整树重挂载 */}
-          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className="mx-auto w-full max-w-[72rem]">
+          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className="mx-auto w-full min-w-0 max-w-[72rem]">
             <React.Suspense fallback={<SettingsTabFallback />}>
             <div
-              className="space-y-6"
+              className="min-w-0 max-w-full space-y-6"
               id={`${settingsNavigationId}-panel`}
               role={activeCategory && !(mobilePageMode && mobileVendorDetailOpen) ? 'tabpanel' : undefined}
               aria-labelledby={activeCategory && !(mobilePageMode && mobileVendorDetailOpen) ? `${settingsNavigationId}-tab-${activeTab}` : undefined}
@@ -239,7 +240,7 @@ export function SettingsMainContent({
 
         {/* MCP 预览：桌面及 Workbench 嵌入态用 DsDialog；独立移动端由三屏右滑面板承载（见 SettingsMobileRightPanel） */}
         {!effectiveMobilePanelMode && (
-          <DsDialog open={mcpPreview.open} onOpenChange={(open) => { if (!open) handleClosePreview(); }} maxWidth="max-w-3xl">
+          <DsDialog open={mcpPreview.open} onOpenChange={(open) => { if (!open) handleClosePreview(); }} maxWidth="max-w-[min(calc(100vw-2rem),48rem)]">
             <DsDialogHeader>
               <DsDialogTitle>{mcpPreview.serverName || t('settings:mcp.preview.default_title')}</DsDialogTitle>
               <DsDialogDescription>{t('settings:mcp.preview.description')}</DsDialogDescription>

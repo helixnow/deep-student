@@ -127,7 +127,7 @@
 }
 
 /* 非 hover / 非选中：轻微暗化（根上有 hover 目标时） */
-.wb-expose-hitlayer[data-dim='true'] .wb-expose-cell:not(:hover):not([data-selected='true']) {
+.wb-expose-hitlayer[data-dim='true'] .wb-expose-cell:not(:hover, [data-selected='true']) {
   opacity: 0.72;
 }
 
@@ -150,6 +150,8 @@
   border: 0;
   background: transparent;
   appearance: none;
+
+  /* stylelint-disable-next-line property-no-vendor-prefix -- 旧版 WKWebView 按钮重置兼容 */
   -webkit-appearance: none;
   cursor: pointer;
   text-align: left;
@@ -172,7 +174,7 @@
 .wb-expose-cell[data-selected='true'] .wb-expose-cell-hit {
   box-shadow:
     0 0 0 2px color-mix(in hsl, hsl(var(--foreground)) 55%, transparent 45%),
-    var(--wb-shadow-lifted, 0 8px 24px hsl(var(--shadow-base, 0 0% 0%) / 0.22));
+    var(--wb-shadow-lifted, 0 8px 24px hsl(var(--shadow-base, 0 0% 0%) / 22%));
 }
 
 /*
@@ -183,21 +185,23 @@
 .wb-expose-cell:focus-within .wb-expose-cell-hit,
 .wb-expose-cell[data-selected='true'] .wb-expose-cell-hit {
   box-shadow:
-    0 0 0 1px hsl(var(--background) / 0.9),
+    0 0 0 1px hsl(var(--background) / 90%),
     0 0 0 calc(1px + var(--wb-focus-ring-width, 2px))
-      var(--wb-focus-ring-color, hsl(var(--primary) / 0.85)),
-    var(--wb-shadow-lifted, 0 8px 24px hsl(var(--shadow-base, 0 0% 0%) / 0.22));
+      var(--wb-focus-ring-color, hsl(var(--primary) / 85%)),
+    var(--wb-shadow-lifted, 0 8px 24px hsl(var(--shadow-base, 0 0% 0%) / 22%));
 }
 
-/* 标题：默认隐，hover / 选中浮现 */
-.wb-expose-label {
+/* 标题：默认隐，hover / 选中浮现（双类名提权压过 workbench.css .wb-glass 的 position: relative） */
+.wb-expose-label.wb-expose-label {
   position: absolute;
   left: 50%;
+
   /* block + 行高垂直居中：flex 容器会把文本包成匿名 item，ellipsis 失效 */
   display: block;
   box-sizing: border-box;
-  height: 1.75rem;
+  width: max-content;
   max-width: 100%;
+  height: 1.75rem;
   padding: 0 0.75rem;
   border-radius: 9999px;
   font-size: 0.75rem;
@@ -207,7 +211,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow: var(--wb-shadow-popover, 0 14px 44px hsl(var(--shadow-base, 0 0% 0%) / 0.22));
+  box-shadow: var(--wb-shadow-popover, 0 14px 44px hsl(var(--shadow-base, 0 0% 0%) / 22%));
   transform: translateX(-50%) translateY(4px);
   opacity: 0;
   pointer-events: none;
@@ -216,8 +220,8 @@
     transform var(--wb-expose-hover-duration) var(--wb-expose-hover-ease);
 }
 
-.wb-expose-cell:hover .wb-expose-label,
-.wb-expose-cell[data-selected='true'] .wb-expose-label {
+.wb-expose-cell:hover .wb-expose-label.wb-expose-label,
+.wb-expose-cell[data-selected='true'] .wb-expose-label.wb-expose-label {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
@@ -238,6 +242,7 @@
   border: 0;
   border-radius: 9999px;
   background: color-mix(in hsl, hsl(var(--background)) 72%, transparent 28%);
+
   /* 亮暗内容之上均可辨的细描边 */
   box-shadow: 0 0 0 1px color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
   color: hsl(var(--foreground));
@@ -268,7 +273,7 @@
 
 /* 焦点环仅在键盘焦点时出现；hover 只换色不加环 */
 .wb-expose-close:focus-visible {
-  box-shadow: var(--wb-focus-ring, 0 0 0 2px hsl(var(--primary) / 0.65));
+  box-shadow: var(--wb-focus-ring, 0 0 0 2px hsl(var(--primary) / 65%));
 }
 
 /* 按压反馈（specificity 需盖过 hover 浮现规则的 scale(1)） */
@@ -287,6 +292,7 @@
     opacity: 1;
     transform: scale(1);
   }
+
   to {
     opacity: 0;
     transform: translateY(4px) scale(0.92);
@@ -315,13 +321,17 @@
  * 内存压力。由 TS 打 data-expose-degrade，飞回收尾/卸载时移除。
  */
 [data-wb-window-id][data-expose-degrade] {
+  /* stylelint-disable-next-line declaration-no-important -- 强制压过焦点窗阴影与内联投影 */
   box-shadow: none !important;
 }
 
 [data-wb-window-id][data-expose-degrade] .wb-glass,
 [data-wb-window-id][data-expose-degrade] .wb-sys-drawer-handle,
 [data-wb-window-id][data-expose-degrade] [data-wb-blur-surface] {
+  /* stylelint-disable-next-line property-no-vendor-prefix, declaration-no-important -- 压过透镜 inline blur（兼容旧版 WKWebView） */
   -webkit-backdrop-filter: none !important;
+
+  /* stylelint-disable-next-line declaration-no-important -- 压过透镜 inline blur */
   backdrop-filter: none !important;
 }
 
@@ -332,6 +342,7 @@
  */
 [data-wb-window-id][data-expose-transform] .wb-glass,
 [data-wb-window-id][data-expose-transform] .wb-titlebar {
+  /* stylelint-disable-next-line property-no-vendor-prefix -- 旧版 WKWebView 仍需前缀 */
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -340,7 +351,7 @@
  * 底部「已最小化窗口」玻璃缩略区（macOS Mission Control / App Exposé 风格）
  * ========================================================================== */
 
-.wb-expose-minimized-tray {
+.wb-expose-minimized-tray.wb-expose-minimized-tray {
   position: absolute;
   left: 50%;
   bottom: 20px;
@@ -359,8 +370,8 @@
     transform var(--wb-expose-duration) var(--wb-expose-ease);
 }
 
-.wb-expose-root[data-phase='entering'] .wb-expose-minimized-tray,
-.wb-expose-root[data-phase='closing'] .wb-expose-minimized-tray {
+.wb-expose-root[data-phase='entering'] .wb-expose-minimized-tray.wb-expose-minimized-tray,
+.wb-expose-root[data-phase='closing'] .wb-expose-minimized-tray.wb-expose-minimized-tray {
   opacity: 0;
   transform: translateX(-50%) translateY(10px);
   pointer-events: none;
@@ -551,8 +562,8 @@
   }
 
   /* 玻璃标签在 forced-colors 下失去底色，补系统色边框保证可读 */
-  .wb-expose-label,
-  .wb-expose-minimized-tray {
+  .wb-expose-label.wb-expose-label,
+  .wb-expose-minimized-tray.wb-expose-minimized-tray {
     border: 1px solid CanvasText;
     background: Canvas;
     color: CanvasText;

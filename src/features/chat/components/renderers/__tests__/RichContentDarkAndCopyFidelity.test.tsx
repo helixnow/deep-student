@@ -9,8 +9,19 @@ const mocks = vi.hoisted(() => ({
   copyTextToClipboard: vi.fn(async () => true),
   mermaidInitialize: vi.fn(),
   mermaidRender: vi.fn(async (_id: string, code: string) => ({
-    svg: `<svg aria-roledescription="flowchart-v2" viewBox="0 0 240 120"><g class="edgePath"><path class="flowchart-link" d="M0,0 L100,0" /></g><g class="node"><rect width="80" height="40" /><text class="nodeLabel">${code.slice(0, 24)}</text></g></svg>`,
+    svg: `<svg aria-roledescription="flowchart-v2" viewBox="0 0 240 120"><g class="edgePath"><path class="flowchart-link" d="M0,0 L100,0" /></g><g class="node"><rect width="80" height="40" /><foreignObject width="80" height="24"><div>${code.slice(0, 12)}</div></foreignObject><text class="nodeLabel">${code.slice(0, 24)}</text></g></svg>`,
   })),
+  renderAbc: vi.fn((host: HTMLElement) => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 200 80');
+    const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    pathEl.setAttribute('d', 'M0 10 H200');
+    const textEl = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    textEl.textContent = 'Twinkle';
+    svg.appendChild(pathEl);
+    svg.appendChild(textEl);
+    host.appendChild(svg);
+  }),
 }));
 
 vi.mock('@/utils/clipboardUtils', () => ({
@@ -32,6 +43,10 @@ vi.mock('mermaid', () => ({
   },
 }));
 
+vi.mock('abcjs/src/api/abc_tunebook_svg.js', () => ({
+  default: mocks.renderAbc,
+}));
+
 vi.mock('@/utils/lazyPrism', () => ({
   resolvePrismLanguage: () => null,
   getLoadedPrismGrammar: () => null,
@@ -47,6 +62,7 @@ vi.mock('../lazyKatex', () => ({
 import { MarkdownRenderer } from '../MarkdownRenderer';
 import { StreamingBlockRenderer } from '../StreamingBlockRenderer';
 import { CodeBlock, getMermaidThemeConfig, isDocumentDarkMode } from '../CodeBlock';
+import { RichCodeRenderer } from '../RichCodeRenderer';
 import {
   extractTextFromReactNode,
   serializeSelectionFragmentToMarkdown,
@@ -284,10 +300,13 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
       expect(mocks.mermaidInitialize).toHaveBeenCalledTimes(1);
       const darkInitArg = mocks.mermaidInitialize.mock.calls[0][0];
       expect(darkInitArg.theme).toBe('dark');
+      expect(darkInitArg.htmlLabels).toBe(false);
+      expect(darkInitArg.flowchart).toMatchObject({ htmlLabels: false, useMaxWidth: true, padding: 16 });
       expect(darkInitArg.themeVariables.darkMode).toBe(true);
       expect(darkInitArg.themeVariables.primaryTextColor).toBe('#f3f4f6');
       expect(darkInitArg.themeVariables.lineColor).toBe('#cbd5e1');
       expect(container.querySelector('.mermaid-content')?.getAttribute('data-mermaid-diagram')).toBe('true');
+      expect(container.querySelector('.mermaid-content foreignObject')?.getAttribute('overflow')).toBe('visible');
 
       // Flipping from dark to light live-rerenders Mermaid with light neutral theme
       await act(async () => {
@@ -322,6 +341,25 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
 
       // Dark-mode inline diagrams (dot / abc / wavedrom / molecule-2d)
       expect(markdownCss).toContain('.dark .chat-v2 .markdown-content .rich-code-renderer--dot svg');
+    });
+
+    it('keeps ABC sheet music SVG crisp in dark mode using foreground currentColor without double-inverting', async () => {
+      document.documentElement.classList.add('dark');
+      const { container } = render(
+        <RichCodeRenderer kind="abc" source={'X:1\nT:Twinkle\nM:4/4\nK:C\nC C G G|'} />,
+      );
+
+      await waitFor(() => expect(mocks.renderAbc).toHaveBeenCalled());
+      const wrapper = container.querySelector('.rich-code-renderer--abc') as HTMLElement;
+      const svg = container.querySelector('.rich-code-renderer--abc svg') as SVGSVGElement;
+      expect(wrapper).not.toBeNull();
+      expect(wrapper.className).toContain('text-foreground');
+      expect(wrapper.className).toContain('[&_svg]:![filter:none]');
+      expect(svg).not.toBeNull();
+      expect(svg.getAttribute('fill')).toBe('currentColor');
+      expect(svg.getAttribute('stroke')).toBe('currentColor');
+      expect(svg.style.color).toBe('hsl(var(--foreground))');
+      expect(svg.style.filter).toBe('none');
     });
   });
 

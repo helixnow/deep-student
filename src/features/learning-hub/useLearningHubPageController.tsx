@@ -47,7 +47,6 @@ import { createEmpty, dstu, type CreatableResourceType } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { VfsErrorCode } from '@/shared/result';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
-import { getMemoryConfig } from '@/api/memoryApi';
 import type { ResourceListItem, ResourceType } from './types';
 import { DotsThree, Gear, ChatCircle, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import {
@@ -759,19 +758,10 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const finderBreadcrumbs = finderCurrentPath.breadcrumbs;
   const finderViewCapabilities = getViewCapabilities(finderCurrentPath.viewKind);
 
-  // ★ 记忆系统改造：导航到记忆文件夹（优先 enterFolder，回退 MemoryView）
+  // ★ 导航到 AI 记忆管理视图（直接打开 MemoryView，不再落入底层原始 /记忆 文件夹）
   const navigateToMemory = useCallback(async () => {
-    try {
-      const config = await getMemoryConfig();
-      if (config.memoryRootFolderId) {
-        finderEnterFolder(config.memoryRootFolderId, config.memoryRootFolderTitle || t('learningHub:memory.defaultRootTitle', { defaultValue: '记忆' }));
-        return;
-      }
-    } catch (e) {
-      console.warn('[LearningHubPage] Failed to get memory config:', e);
-    }
     finderQuickAccessNavigate('memory');
-  }, [finderEnterFolder, finderQuickAccessNavigate, t]);
+  }, [finderQuickAccessNavigate]);
 
   // ========== VFS 引用模式注入 ==========
   const { injectToChat, canInject, isInjecting } = useVfsContextInject();

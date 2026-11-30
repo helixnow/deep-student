@@ -62,10 +62,22 @@ describe('SettingsCategoryHeader', () => {
   });
 
   it('keeps labeled tabs available in compact layout without rendering a heading', () => {
-    render(<Harness compact />);
+    const { container } = render(<Harness compact />);
 
     expect(screen.queryByRole('heading')).not.toBeInTheDocument();
-    expect(screen.getByRole('tablist', { name: '模型与 AI' })).toBeInTheDocument();
+    const header = container.querySelector('header') as HTMLElement;
+    expect(header.className).toContain('w-full');
+    expect(header.className).toContain('min-w-0');
+    expect(header.className).toContain('max-w-full');
+
+    const tablist = screen.getByRole('tablist', { name: '模型与 AI' });
+    expect(tablist).toBeInTheDocument();
+    expect(tablist.className).toContain('w-full');
+    expect(tablist.className).toContain('max-w-full');
+    expect(tablist.className).toContain('flex-nowrap');
+    expect(tablist.className).toContain('overflow-x-auto');
+    expect(tablist.className).toContain('overflow-y-hidden');
+    expect(tablist.className).toContain('scrollbar-none');
     expect(screen.getAllByRole('tab')).toHaveLength(3);
   });
 

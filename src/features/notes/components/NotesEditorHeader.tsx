@@ -15,6 +15,7 @@ import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBack
 import { cn } from '@/lib/utils';
 import { springSnap, motionSafe } from '@/styles/motion-springs';
 import { useTagSuggestions } from '../hooks/useTagSuggestions';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   NOTE_TAG_MAX_CHARS,
@@ -470,8 +471,11 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         setTagError(null);
     }, [noteId]);
     const tagInputRef = useRef<HTMLInputElement>(null);
+    const tagEditorWrapRef = useRef<HTMLSpanElement>(null);
     const tagTriggerRef = useRef<HTMLButtonElement>(null);
     const restoreTagFocusRef = useRef(false);
+    const tagInputLatestRef = useRef(tagInput);
+    tagInputLatestRef.current = tagInput;
     const tagSuggestionsListId = useId();
     const tagErrorId = useId();
 
@@ -534,8 +538,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
     };
 
-    const handleAddTag = async (value?: string) => {
-        const normalized = (value ?? tagInput).trim();
+    const handleAddTag = async (
+        value?: string,
+        options?: { closeAfter?: boolean },
+    ) => {
+        const closeAfter = options?.closeAfter ?? false;
+        const normalized = (value ?? tagInputLatestRef.current).trim();
         if (!normalized) {
             setTagError(null);
             setTagInputOpen(false);
@@ -543,6 +551,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
         // 前置校验（与后端 note_repo validate_tags 限额一致；后端 InvalidArgument 仍兜底）
         if (systemTags.length + userTags.length >= NOTE_TAGS_MAX_COUNT) {
+            if (closeAfter) {
+                setTagInput('');
+                setTagError(null);
+                setTagInputOpen(false);
+                return;
+            }
             setTagError(t('notes:editorV2.tags_limit_reached', {
                 defaultValue: 'You can add up to {{max}} tags',
                 max: NOTE_TAGS_MAX_COUNT,
@@ -550,6 +564,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             return;
         }
         if (isInternalSystemNoteTag(normalized)) {
+            if (closeAfter) {
+                setTagInput('');
+                setTagError(null);
+                setTagInputOpen(false);
+                return;
+            }
             setTagError(t('notes:editorV2.tag_reserved_prefix', {
                 defaultValue: "Tags can't start with an underscore",
             }));
@@ -557,6 +577,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
         }
         const violation = validateNoteTag(normalized);
         if (violation === 'too_long') {
+            if (closeAfter) {
+                setTagInput('');
+                setTagError(null);
+                setTagInputOpen(false);
+                return;
+            }
             setTagError(t('notes:editorV2.tag_too_long', {
                 defaultValue: 'Tags can be at most {{max}} characters',
                 max: NOTE_TAG_MAX_CHARS,
@@ -564,20 +590,60 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
             return;
         }
         if (violation === 'control_chars') {
+            if (closeAfter) {
+                setTagInput('');
+                setTagError(null);
+                setTagInputOpen(false);
+                return;
+            }
             setTagError(t('notes:editorV2.tag_invalid_chars', 'Tags can\'t contain control characters'));
             return;
         }
         setTagError(null);
         if (userTags.some((tag) => tag.toLowerCase() === normalized.toLowerCase())) {
+            tagInputLatestRef.current = '';
             setTagInput('');
+            if (closeAfter) setTagInputOpen(false);
             return;
         }
+        tagInputLatestRef.current = '';
+        setTagInput('');
+        setTagHighlightIndex(-1);
+        if (closeAfter) {
+            setTagInputOpen(false);
+        }
         const saved = await applyTags([...systemTags, ...userTags, normalized]);
-        if (saved) {
-            setTagInput('');
-            setTagHighlightIndex(-1);
+        if (!saved && !closeAfter) {
+            tagInputLatestRef.current = normalized;
+            setTagInput(normalized);
         }
     };
+
+    const handleAddTagRef = useRef(handleAddTag);
+    handleAddTagRef.current = handleAddTag;
+
+    // 点击输入区与建议列表外部（含 .ProseMirror 正文区）或焦点移至外部时立即收起建议浮层，
+    // 不调用 preventDefault/stopPropagation，确保编辑器首击即可落焦与输入。
+    const dismissTagEditorFromOutside = (event: Event) => {
+        if (!(event.target instanceof Node)) return;
+        if (
+            tagEditorWrapRef.current?.contains(event.target) ||
+            tagTriggerRef.current?.contains(event.target)
+        ) {
+            return;
+        }
+        void handleAddTagRef.current(undefined, { closeAfter: true });
+    };
+    useEventRegistry(
+        tagInputOpen
+            ? [
+                { target: 'document', type: 'pointerdown', listener: dismissTagEditorFromOutside, options: true },
+                { target: 'document', type: 'mousedown', listener: dismissTagEditorFromOutside, options: true },
+                { target: 'document', type: 'focusin', listener: dismissTagEditorFromOutside, options: true },
+            ]
+            : [],
+        [tagInputOpen],
+    );
 
     const handleRemoveTag = (tag: string) => {
         void applyTags([...systemTags, ...userTags.filter((item) => item !== tag)]);
@@ -802,22 +868,25 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                         ))}
                     </AnimatePresence>
                     {canEditTags && (tagInputOpen ? (
-                        <span className="relative inline-flex">
+                        <span ref={tagEditorWrapRef} className="relative inline-flex">
                             <input
                                 ref={tagInputRef}
                                 value={tagInput}
                                 onChange={(e) => {
+                                    if (isSavingTags) return;
+                                    tagInputLatestRef.current = e.target.value;
                                     setTagInput(e.target.value);
                                     setTagError(null);
                                 }}
                                 onKeyDown={(e) => {
-                                    if (isComposingKeyEvent(e)) return;
+                                    if (isComposingKeyEvent(e) || isSavingTags) return;
                                     if (e.key === 'Enter') {
                                         e.preventDefault();
                                         void handleAddTag(highlightedTagSuggestion ?? undefined);
                                     } else if (e.key === 'Escape') {
                                         e.preventDefault();
                                         restoreTagFocusRef.current = true;
+                                        tagInputLatestRef.current = '';
                                         setTagInput('');
                                         setTagError(null);
                                         setTagInputOpen(false);
@@ -827,13 +896,20 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                         if (moveTagHighlight(-1)) e.preventDefault();
                                     }
                                 }}
-                                onBlur={() => {
-                                    // 失焦提交已输入内容；为空则收起
-                                    void handleAddTag();
+                                onBlur={(e) => {
+                                    if (
+                                        e.relatedTarget instanceof Node &&
+                                        tagEditorWrapRef.current?.contains(e.relatedTarget)
+                                    ) {
+                                        return;
+                                    }
+                                    // 失焦提交已输入内容并收起浮层
+                                    void handleAddTag(undefined, { closeAfter: true });
                                 }}
                                 placeholder={t('notes:header.tag_placeholder')}
                                 aria-label={t('notes:header.add_tags')}
-                                disabled={isSavingTags}
+                                readOnly={isSavingTags}
+                                aria-busy={isSavingTags || undefined}
                                 role="combobox"
                                 aria-expanded={tagSuggestions.length > 0}
                                 aria-controls={tagSuggestionsListId}
@@ -878,8 +954,12 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                                             ? 'bg-[var(--interactive-hover)] text-foreground'
                                                             : 'hover:bg-[var(--interactive-hover)]',
                                                     )}
+                                                    onPointerDown={(e) => e.preventDefault()}
                                                     onMouseDown={(e) => e.preventDefault()}
-                                                    onClick={() => void handleAddTag(tag)}
+                                                    onClick={() => {
+                                                        void handleAddTag(tag);
+                                                        tagInputRef.current?.focus({ preventScroll: true });
+                                                    }}
                                                     onMouseEnter={() => setTagHighlightIndex(index)}
                                                 >
                                                     <Plus className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />

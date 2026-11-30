@@ -105,6 +105,14 @@ export type {
   WikiLinkIndex,
 } from './wikilinks';
 
+export {
+  getWikilinkNotesCache,
+  refreshWikilinkNotesCache,
+  resolveWikilinkTarget,
+  resolveWikilinkTargetWithRefresh,
+} from './wikilinkNotesCache';
+export type { WikilinkCachedNote, WikilinkHostResolveResult } from './wikilinkNotesCache';
+
 // Markdown 窗口化（learning-hub / settings 消费）
 export {
   DEFAULT_INITIAL_LINE_WINDOW,

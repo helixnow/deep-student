@@ -72,7 +72,11 @@ import { RichDocumentPreview } from './RichDocumentPreview';
 import { TextFilePreview } from './TextFilePreview';
 import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
-import { loadTextPreviewContent } from './textPreviewLoader';
+import {
+  decodeTextPreviewBytes,
+  loadTextPreviewContent,
+  needsBackendTextExtraction,
+} from './textPreviewLoader';
 import {
   isLikelyUnsupportedMedia,
   resolveAudioMimeType,
@@ -519,11 +523,65 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
     const loadTextContent = async () => {
       try {
-        const content = await loadTextPreviewContent({
-          nodeId: node.id,
-          fileName: node.name,
-          contentHash,
-        });
+        let content: string | null = null;
+        // 纯文本类（csv/tsv/md/txt/json 等）优先读取原始文件字节解码：
+        // 后端 vfs_resolve_resource_refs 对 .csv 会返回 extractText 生成的制表符分隔文本，
+        // 若直接拿来做表格预览会把逗号分隔的 .csv 误判为「制表符分隔」并丢失引号结构。
+        if (!needsBackendTextExtraction(node.name)) {
+          try {
+            const blobPath = await invoke<string | null>('vfs_get_file_blob_path', { id: node.id });
+            if (!isMounted) return;
+            if (blobPath) {
+              const rawSize = await invoke<number>('get_file_size', { path: blobPath }).catch(() => 0);
+              if (!isMounted) return;
+              if (rawSize > LARGE_FILE_THRESHOLD) {
+                setError(t('learningHub:file.previewTooLarge'));
+                setIsPreviewTooLarge(true);
+                return;
+              }
+              const buffer = await invoke<ArrayBuffer>('read_file_bytes', { path: blobPath });
+              if (!isMounted) return;
+              content = decodeTextPreviewBytes(new Uint8Array(buffer));
+            }
+          } catch {
+            // blob 直读不可用时回退 VFS 原始字节读取
+          }
+
+          if (content === null) {
+            try {
+              const direct = node.id.startsWith('att_')
+                ? await invoke<{ content: string | null; found: boolean }>('vfs_get_attachment_content', {
+                    attachmentId: node.id,
+                    maxBytes: LARGE_FILE_THRESHOLD,
+                  })
+                : await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
+                    fileId: node.id,
+                  });
+              if (!isMounted) return;
+              if (direct?.found && typeof direct.content === 'string') {
+                content = direct.content.length === 0
+                  ? ''
+                  : await loadTextPreviewContent({
+                      nodeId: node.id,
+                      fileName: node.name,
+                      contentHash,
+                      rawBase64: direct.content,
+                    });
+                if (!isMounted) return;
+              }
+            } catch {
+              // 非 file_*/att_* 节点或未注册命令时静默回退 vfs_resolve_resource_refs
+            }
+          }
+        }
+
+        if (content === null) {
+          content = await loadTextPreviewContent({
+            nodeId: node.id,
+            fileName: node.name,
+            contentHash,
+          });
+        }
         if (!isMounted) return;
         // 空字符串是合法内容（空文件），由 TextFilePreview 渲染空状态
         if (content !== null) {

@@ -30,4 +30,18 @@ describe('learning property drafts', () => {
     rerender(<NoteLearningPropsFields key="b" value={{ study_course: '另一篇课程' }} onSave={onSave} />);
     expect(screen.getByLabelText('课程')).toHaveValue('另一篇课程');
   });
+
+  it('renders mastery field with AppSelect (zero native select elements) and saves selected mastery state', async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    const { container } = render(<NoteLearningPropsFields value={{}} onSave={onSave} />);
+    expect(container.querySelectorAll('select')).toHaveLength(0);
+
+    const masteryTrigger = screen.getByRole('button', { name: '掌握状态' });
+    expect(masteryTrigger).toHaveAttribute('aria-haspopup', 'listbox');
+    fireEvent.click(masteryTrigger);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '学习中' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存学习属性' }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ study_mastery: 'learning' }));
+  });
 });

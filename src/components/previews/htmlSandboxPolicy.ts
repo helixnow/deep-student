@@ -242,10 +242,10 @@ export function buildHtmlSandboxDocument({
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 ${trustedCss ? `<style>${trustedCss.replace(/<\s*\/\s*style/gi, '<\\/style')}</style>\n` : ''}<style>
   :root {
-    ${darkMode ? 'color-scheme: dark;\n    ' : ''}--preview-scrollbar-thumb: color-mix(in srgb, CanvasText 28%, transparent);
+    ${darkMode ? 'color-scheme: dark;\n    ' : !isAnkiFidelity ? 'color-scheme: light;\n    ' : ''}--preview-scrollbar-thumb: color-mix(in srgb, CanvasText 28%, transparent);
     --preview-scrollbar-track: transparent;
   }
-  html, body {
+  ${!darkMode && !isAnkiFidelity ? ':where(html) {\n    color-scheme: light;\n    background-color: #ffffff;\n    color: #111827;\n  }\n  ' : ''}html, body {
     margin: 0;
     padding: 0;
     height: 100%;

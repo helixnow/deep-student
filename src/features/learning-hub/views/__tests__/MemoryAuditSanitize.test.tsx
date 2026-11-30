@@ -1,9 +1,10 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as memoryApi from '@/api/memoryApi';
 import { formatMemoryDisplayTitle, sanitizeMemoryDisplayText } from '../MemoryView';
 import { MemoryKernelPanel } from '../MemoryKernelPanel';
+import { useQuickAccessNavigation } from '../../sidebar/useQuickAccessNavigation';
 
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: vi.fn(),
@@ -68,5 +69,66 @@ describe('Memory audit log & title sanitization (no __learner_profile__ / __memo
     expect(drawer.textContent).toContain('学习者画像');
     expect(drawer.textContent).toContain('显式学习规则');
     expect(container.textContent).not.toContain('__learner_profile__');
+  });
+
+  it('localizes subject:math in MemoryKernelPanel rules & weak points and routes AI 记忆 quick access to MemoryView', async () => {
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue({
+      providerId: 'dstu.memory.local',
+      privacyMode: false,
+      hardRules: {
+        version: 1,
+        updated_at: '2026-11-29T00:00:00Z',
+        rules: [
+          {
+            id: 'r-math',
+            instruction: '先写几何直觉再给代数证明',
+            scope: 'subject:math',
+            origin: 'user_explicit',
+            pinned: true,
+            createdAt: '2026-11-29T00:00:00Z',
+            updatedAt: '2026-11-29T00:00:00Z',
+          },
+        ],
+      },
+      learnerProfile: {
+        version: 1,
+        updated_at: '2026-11-29T00:00:00Z',
+        weak_points: [
+          {
+            subject: 'subject:physics',
+            knowledge_point: '动量守恒方向设定',
+            error_pattern: '正负号易错',
+            evidence_count: 2,
+          },
+        ],
+        preferences: { others: [] },
+        goals: [],
+      },
+      profileHistory: [],
+      renderedKernelPreview: '',
+      budgets: { rulesChars: 20, rulesMaxChars: 1500, profileChars: 30, profileMaxChars: 2500 },
+    });
+
+    const { container } = render(<MemoryKernelPanel />);
+    expect(await screen.findByText('先写几何直觉再给代数证明')).toBeTruthy();
+    expect(container.textContent).toContain('数学');
+    expect(container.textContent).toContain('物理');
+    expect(container.textContent).not.toContain('subject:math');
+    expect(container.textContent).not.toContain('subject:physics');
+
+    const enterFolder = vi.fn(async () => undefined);
+    const quickAccessNavigate = vi.fn();
+    const { result } = renderHook(() =>
+      useQuickAccessNavigation({
+        enterFolder,
+        quickAccessNavigate,
+        mode: 'canvas',
+        sessionActive: true,
+      }),
+    );
+
+    await result.current('memory');
+    expect(quickAccessNavigate).toHaveBeenCalledWith('memory');
+    expect(enterFolder).not.toHaveBeenCalled();
   });
 });

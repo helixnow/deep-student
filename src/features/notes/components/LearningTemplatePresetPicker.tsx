@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { AppSelect } from '@/components/ui/app-menu';
 import { useTranslation } from 'react-i18next';
 import '../styles/notes-form-controls.css';
 import { getCourseDefaultTemplate, loadPersonalNoteTemplates, PERSONAL_NOTE_TEMPLATES_CHANGED, type PersonalNoteTemplate } from '../personalNoteTemplates';
@@ -40,13 +41,20 @@ export function LearningTemplatePresetPicker({ course, disabled, onChoose }: {
     {open && <div className="notes-disclosure-body">
       {loading && <p role="status" className="notes-props-empty">{t('learning.presets.loading')}</p>}
       {courseDefault && <p className="notes-learn-props-hint">{t('learning.presets.course_default', { title: courseDefault.title })}</p>}
-      <label className="notes-field"><span>{t('learning.presets.select_label')}</span>
-        <select className="notes-select" value={selected?.id ?? ''}
-          disabled={disabled || loading} onChange={(event) => setSelectedId(event.target.value)}>
-          <option value="" disabled>{t('learning.presets.select_placeholder')}</option>
-          {templates.map((template) => <option key={template.id} value={template.id}>{template.title}</option>)}
-        </select>
-      </label>
+      <div className="notes-field"><span>{t('learning.presets.select_label')}</span>
+        <AppSelect
+          variant="outline"
+          size="sm"
+          ariaLabel={t('learning.presets.select_label')}
+          placeholder={t('learning.presets.select_placeholder')}
+          rootClassName="w-full min-w-0"
+          className="w-full justify-between !px-2 text-xs font-normal"
+          disabled={Boolean(disabled || loading || templates.length === 0)}
+          value={selected?.id ?? ''}
+          onValueChange={(val) => setSelectedId(val)}
+          options={templates.map((template) => ({ value: template.id, label: template.title }))}
+        />
+      </div>
       {selected && <dl className="notes-learn-preset-preview" aria-label={t('learning.presets.preview_label')}>
         {Object.entries(selected.learningPreset ?? {}).map(([field, value]) => <div key={field}>
           <dt>{t('learning.presets.field_label', { field: t(`learning.fields.${field}`) })}</dt>

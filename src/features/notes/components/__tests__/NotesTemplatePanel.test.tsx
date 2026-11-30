@@ -39,6 +39,7 @@ describe('template gallery dialog', () => {
     seed([mine]);
     const { onApplyTemplate, onRequestClose } = renderPanel();
     expect(screen.getByRole('button', { name: '听课笔记' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /关闭|Close/i })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: '我的复习模板' }));
     expect(screen.getByTestId('template-preview')).toHaveTextContent('## 回顾');
     expect(screen.queryByRole('textbox', { name: '模板正文（Markdown）' })).toBeNull();

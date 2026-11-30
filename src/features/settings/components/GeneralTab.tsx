@@ -488,8 +488,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           <SettingRow
             title={t('settings:developer.topbar_top_margin.title')}
             description={t('settings:developer.topbar_top_margin.desc')}
+            controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
               <Input
                 type="number"
                 value={topbarTopMargin}
@@ -567,8 +568,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           <SettingRow
             title={t('settings:developer.log_type')}
             description={t('settings:developer.log_type_hint')}
+            controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
               <AppSelect
                 value={logTypeForOpen}
                 onValueChange={setLogTypeForOpen}
@@ -764,8 +766,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
               description={debugLogsInfo
                 ? t('settings:developer.debug_logs.summary', { count: debugLogsInfo.count, size: debugLogsInfo.total_size_display })
                 : t('settings:developer.debug_logs.loading')}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
-              <div className="flex items-center gap-2">
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                 {canRevealInFolder() && (
                 <DsButton
                   variant="outline"

@@ -7,6 +7,18 @@
  * 按压反馈 var(--m-press-dur)。reduced-motion 统一降级。
  */
 
+:root {
+  --notes-surface: hsl(var(--background));
+  --notes-surface-elevated: hsl(var(--background));
+}
+
+aside[data-notes-backlinks-panel],
+.notes-main-content[data-backlinks-overlay='true'] .notes-backlinks-panel,
+.notes-workspace[data-compact='true'] .notes-main-content .notes-backlinks-panel,
+.notes-properties-panel {
+  background-color: hsl(var(--background));
+}
+
 /* ── 焦点模式沉浸过渡 ─────────────────────────────────────── */
 
 /* chrome 淡出：data-focus-mode 仍为 false（display 未被宿主样式收走），

@@ -317,6 +317,8 @@ AppMenuTrigger.displayName = 'AppMenuTrigger';
 
 export interface AppMenuContentProps extends React.HTMLAttributes<HTMLDivElement> {
   align?: 'start' | 'center' | 'end';
+  /** 视口边缘避让内边距（默认 8px） */
+  collisionPadding?: number;
   /** 菜单宽度 */
   width?: number | string;
   /** 菜单最大高度（超出后滚动） */
@@ -334,6 +336,7 @@ export interface AppMenuContentProps extends React.HTMLAttributes<HTMLDivElement
 export function AppMenuContent({
   className,
   align = 'start',
+  collisionPadding = 8,
   width,
   maxHeight,
   showSearch,
@@ -427,6 +430,7 @@ export function AppMenuContent({
       // 软键盘感知：用 visualViewport 尺寸做边界（键盘弹出时 innerHeight 不变，
       // 只有 visualViewport.height 缩小），桌面端两者相等、行为不变。
       const viewport = getVisualViewportSize();
+      const pad = Math.max(0, collisionPadding);
       const gap = 6;
       let top: number;
       let left: number;
@@ -436,7 +440,7 @@ export function AppMenuContent({
       if (menuMode === 'context') {
         // 默认以点击点为左上角向下展开；下方空间不足时，改用同一点击点
         // 作为左下角向上展开。最后仍走统一边界钳位，处理菜单高于视口等极端情况。
-        const fitsBelow = contextPositionY + contentRect.height <= viewport.height - 8;
+        const fitsBelow = contextPositionY + contentRect.height <= viewport.height - pad;
         top = fitsBelow ? contextPositionY : contextPositionY - contentRect.height;
         left = contextPositionX;
         if (!fitsBelow) origin = 'bottom';
@@ -450,8 +454,8 @@ export function AppMenuContent({
         // 并把菜单高度限制在该侧（内部滚动）。之前两边都放不下时整体贴到视口底部，
         // 菜单会盖住自己的触发按钮和顶部状态栏（导图「更多操作」这类长菜单）。
         const naturalHeight = Math.max(contentRect.height, contentEl.scrollHeight);
-        const spaceBelow = viewport.height - 8 - (triggerRect.bottom + gap);
-        const spaceAbove = triggerRect.top - gap - 8;
+        const spaceBelow = viewport.height - pad - (triggerRect.bottom + gap);
+        const spaceAbove = triggerRect.top - gap - pad;
         if (naturalHeight <= spaceBelow) {
           top = triggerRect.bottom + gap;
         } else if (naturalHeight <= spaceAbove) {
@@ -477,12 +481,15 @@ export function AppMenuContent({
       }
 
       // 边界检测
-      const maxLeft = viewport.width - contentRect.width - 8;
-      left = Math.min(Math.max(8, left), maxLeft < 8 ? 8 : maxLeft);
+      const maxLeft = viewport.width - contentRect.width - pad;
+      left = Math.min(Math.max(pad, left), maxLeft < pad ? pad : maxLeft);
       
-      const maxTop = viewport.height - contentRect.height - 8;
-      top = Math.min(Math.max(8, top), maxTop < 8 ? 8 : maxTop);
-      const availableHeight = constrainedHeight ?? Math.max(0, viewport.height - 16);
+      const maxTop = viewport.height - contentRect.height - pad;
+      top = Math.min(Math.max(pad, top), maxTop < pad ? pad : maxTop);
+      const remainingToBottom = Math.max(0, Math.floor(viewport.height - pad - top));
+      const availableHeight = constrainedHeight !== null
+        ? Math.min(constrainedHeight, remainingToBottom)
+        : remainingToBottom;
       const constrained = constrainedHeight !== null;
 
       setPosition((prev) => (
@@ -560,7 +567,7 @@ export function AppMenuContent({
       removeVisualViewportListener();
       unsubscribeGestureFrames();
     };
-  }, [align, contentRef, contextPositionX, contextPositionY, menuMode, shouldRender, triggerRef]);
+  }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, menuMode, shouldRender, triggerRef]);
 
   const getEnabledItems = React.useCallback((): HTMLElement[] => {
     const root = contentRef.current;
@@ -683,6 +690,7 @@ export function AppMenuContent({
       }
       className={cn(
         'app-menu-content',
+        !maxHeight && 'max-h-[min(var(--radix-dropdown-menu-content-available-height,80dvh),calc(100dvh-1.5rem))] overflow-y-auto overscroll-contain',
         position.origin === 'bottom' ? 'app-menu-origin-bottom' : 'app-menu-origin-top',
         position.constrained && 'app-menu-constrained',
         isOpen && presence.shown && 'app-menu-open',
@@ -700,6 +708,9 @@ export function AppMenuContent({
         ...(nestedZ !== null ? { zIndex: nestedZ } : {}),
         ...(maxHeight ? { maxHeight, display: 'flex', flexDirection: 'column' as const, overflow: 'hidden' } : {}),
         '--app-menu-available-height': position.availableHeight
+          ? `${position.availableHeight}px`
+          : undefined,
+        '--radix-dropdown-menu-content-available-height': position.availableHeight
           ? `${position.availableHeight}px`
           : undefined,
         ...style,

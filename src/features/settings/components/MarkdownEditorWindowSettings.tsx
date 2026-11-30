@@ -76,27 +76,34 @@ export const MarkdownEditorWindowSettings: React.FC = () => {
         'settings:notes_editor.initial_line_window.desc',
         'Larger notes start with a smaller window and extend as you scroll.',
       )}
-      className="items-center"
+      className="[@container_(min-width:600px)]:items-center"
+      controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
     >
-      <div className="flex items-center gap-2" data-setting-key={MARKDOWN_INITIAL_LINE_WINDOW_SETTING} data-source-key={SOURCE_CONTRACT_SETTING_KEY}>
-        <Input
-          type="number"
-          min={MIN_INITIAL_LINE_WINDOW}
-          max={MAX_INITIAL_LINE_WINDOW}
-          step={100}
-          value={inputValue}
-          disabled={disabled}
-          onChange={(event) => setInputValue(event.target.value.trim())}
-          onBlur={() => {
-            if (!disabled) {
-              void persistValue(inputValue);
-            }
-          }}
-          className="!w-24 h-8 [@media(pointer:coarse)]:h-11"
-        />
-        <span className="text-xs text-muted-foreground/70">
-          {t('settings:notes_editor.initial_line_window.unit', 'lines')}
-        </span>
+      <div
+        className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto"
+        data-setting-key={MARKDOWN_INITIAL_LINE_WINDOW_SETTING}
+        data-source-key={SOURCE_CONTRACT_SETTING_KEY}
+      >
+        <div className="inline-flex min-w-0 max-w-full items-center gap-2">
+          <Input
+            type="number"
+            min={MIN_INITIAL_LINE_WINDOW}
+            max={MAX_INITIAL_LINE_WINDOW}
+            step={100}
+            value={inputValue}
+            disabled={disabled}
+            onChange={(event) => setInputValue(event.target.value.trim())}
+            onBlur={() => {
+              if (!disabled) {
+                void persistValue(inputValue);
+              }
+            }}
+            className="!w-24 max-w-full h-8 [@media(pointer:coarse)]:h-11"
+          />
+          <span className="shrink-0 text-xs text-muted-foreground/70">
+            {t('settings:notes_editor.initial_line_window.unit', 'lines')}
+          </span>
+        </div>
         <DsButton
           variant="outline"
           size="sm"
@@ -104,10 +111,12 @@ export const MarkdownEditorWindowSettings: React.FC = () => {
           onClick={() => {
             void persistValue(DEFAULT_INITIAL_LINE_WINDOW);
           }}
-          className="gap-1 [@media(pointer:coarse)]:!min-h-11"
+          className="max-w-full shrink-0 gap-1"
         >
-          {saving ? <CircleNotch size={12} className="animate-spin" /> : null}
-          {t('settings:notes_editor.initial_line_window.reset', 'Reset initial line window')}
+          {saving ? <CircleNotch size={12} className="shrink-0 animate-spin motion-reduce:animate-none" /> : null}
+          <span className="truncate">
+            {t('settings:notes_editor.initial_line_window.reset', 'Reset initial line window')}
+          </span>
         </DsButton>
       </div>
     </SettingRow>

@@ -124,6 +124,46 @@
   cursor: grabbing;
 }
 
+@container mm-root (max-width: 640px) {
+  .mm-canvas-mode-switch {
+    max-width: calc(100% - 76px);
+  }
+
+  .mm-canvas-mode-button {
+    min-width: 28px;
+    padding: 0 6px;
+  }
+
+  .mm-canvas-mode-button > span {
+    display: none;
+  }
+
+  .mm-canvas-touch-actions {
+    max-width: calc(100% - 76px);
+    overflow: hidden;
+  }
+}
+
+@media (width <= 639.98px) {
+  .mm-canvas-mode-switch {
+    max-width: calc(100% - 76px);
+  }
+
+  .mm-canvas-mode-button {
+    min-width: 28px;
+    padding: 0 6px;
+  }
+
+  .mm-canvas-mode-button > span {
+    display: none;
+  }
+
+  .mm-canvas-touch-actions {
+    max-width: calc(100% - 76px);
+    overflow: hidden;
+  }
+}
+
 /* --- MiniMap --- */
 .mindmap-container .react-flow__minimap {
   background: color-mix(in srgb, var(--mm-bg-elevated) 84%, transparent);

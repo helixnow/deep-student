@@ -117,6 +117,9 @@ import {
   TreeStructure,
   FileText,
   Scales,
+  ArrowSquareOut,
+  FloppyDisk,
+  FolderOpen,
 } from '@phosphor-icons/react';
 import { Input } from '@/components/ui/shad/Input';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
@@ -577,7 +580,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   onQuoteToChat,
   selectionSourceId,
 }) => {
-  const { t } = useTranslation(['pdf', 'textbook', 'common']);
+  const { t } = useTranslation(['pdf', 'textbook', 'common', 'workbench']);
 
   // ========== PDF 设置集成 ==========
   const pdfSettings = usePdfSettingsStore((s) => s.settings);
@@ -5530,6 +5533,44 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                     <span>{isFullscreen ? t('pdf:toolbar.exit_fullscreen') : t('pdf:toolbar.fullscreen')}</span>
                   </DsButton>
                 )}
+                {(() => {
+                  const shellRoot = containerRef.current?.closest<HTMLElement>('[data-file-preview-root]');
+                  if (!shellRoot) return null;
+                  const saveCollapsed = shellRoot.dataset.shellSaveCollapsed === 'true';
+                  const canSave = shellRoot.dataset.shellCanSave === 'true';
+                  const hasOpenExternal = shellRoot.dataset.shellHasOpenExternal === 'true';
+                  const canOpenExternal = shellRoot.dataset.shellCanOpenExternal === 'true';
+                  const hasReveal = shellRoot.dataset.shellHasReveal === 'true';
+                  const canReveal = shellRoot.dataset.shellCanReveal === 'true';
+                  if (!saveCollapsed && !hasOpenExternal && !hasReveal) return null;
+                  const triggerShellAction = (action: 'save' | 'open' | 'reveal') => {
+                    shellRoot.dispatchEvent(new CustomEvent('file-preview-shell-action', { detail: { action } }));
+                    setShowMoreMenu(false);
+                  };
+                  return (
+                    <>
+                      <div className="ds-more-divider" />
+                      {saveCollapsed && (
+                        <DsButton variant="ghost" size="sm" className="ds-more-item" disabled={!canSave} onClick={() => triggerShellAction('save')}>
+                          <FloppyDisk size={14} />
+                          <span>{t('workbench:filePreview.saveAs')}</span>
+                        </DsButton>
+                      )}
+                      {hasOpenExternal && (
+                        <DsButton variant="ghost" size="sm" className="ds-more-item" disabled={!canOpenExternal} onClick={() => triggerShellAction('open')}>
+                          <ArrowSquareOut size={14} />
+                          <span>{t('workbench:filePreview.openExternal')}</span>
+                        </DsButton>
+                      )}
+                      {hasReveal && (
+                        <DsButton variant="ghost" size="sm" className="ds-more-item" disabled={!canReveal} onClick={() => triggerShellAction('reveal')}>
+                          <FolderOpen size={14} />
+                          <span>{t('workbench:filePreview.showInFolder')}</span>
+                        </DsButton>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>

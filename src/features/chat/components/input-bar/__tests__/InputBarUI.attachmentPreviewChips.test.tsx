@@ -2,6 +2,9 @@ import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { InputBarUI } from '../InputBarUI';
+import { AttachmentPanelBody } from '../AttachmentPanelBody';
+import { useAttachmentUploadScope } from '../useAttachmentUploadScope';
+import { sessionManager } from '../../../core/session/sessionManager';
 import { createDefaultPanelStates } from '../../../core/types/common';
 import type { AttachmentMeta } from '../../../core/types/common';
 
@@ -522,5 +525,126 @@ describe('InputBarUI attachment preview chips', () => {
     expect(onUpdateAttachment).toHaveBeenCalledWith('att_pdf_partial', {
       injectModes: { pdf: ['image'] },
     });
+  });
+
+  it('preserves active session blob: image preview URL across InputBarUI responsive/shell remounts', async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createMock = vi.fn(() => 'blob:mock-remount-thumb');
+    const revokeMock = vi.fn();
+    URL.createObjectURL = createMock;
+    URL.revokeObjectURL = revokeMock;
+
+    const sessionId = 'sess_blob_remount_guard';
+    const store = sessionManager.getOrCreate(sessionId);
+
+    function ScopeAndBarHarness({ attachments }: { attachments: AttachmentMeta[] }) {
+      const { beginUpload } = useAttachmentUploadScope(sessionId, attachments);
+      React.useEffect(() => {
+        if (attachments.length === 1 && !attachments[0].previewUrl) {
+          const file = new File(['png-bytes'], 'chart.png', { type: 'image/png' });
+          const task = beginUpload(attachments[0].id, file);
+          store.getState().updateAttachment(attachments[0].id, {
+            status: 'ready',
+            previewUrl: task.previewUrl,
+          });
+          task.finish();
+        }
+      }, [attachments, beginUpload]);
+
+      return (
+        <InputBarUI
+          sessionId={sessionId}
+          inputValue=""
+          canSend
+          canAbort={false}
+          isStreaming={false}
+          attachments={attachments}
+          panelStates={createDefaultPanelStates()}
+          onInputChange={vi.fn()}
+          onSend={vi.fn()}
+          onAbort={vi.fn()}
+          onAddAttachment={(att) => store.getState().addAttachment(att)}
+          onUpdateAttachment={(id, patch) => store.getState().updateAttachment(id, patch)}
+          onRemoveAttachment={(id) => store.getState().removeAttachment(id)}
+          onClearAttachments={() => store.getState().clearAttachments()}
+          onSetPanelState={vi.fn()}
+          placeholder="输入消息"
+        />
+      );
+    }
+
+    try {
+      store.getState().addAttachment({
+        id: 'att_live_blob',
+        name: 'chart.png',
+        type: 'image',
+        mimeType: 'image/png',
+        size: 128,
+        status: 'uploading',
+      });
+
+      const firstMount = render(<ScopeAndBarHarness attachments={store.getState().attachments} />);
+      firstMount.rerender(<ScopeAndBarHarness attachments={store.getState().attachments} />);
+
+      expect(store.getState().attachments[0]?.previewUrl).toBe('blob:mock-remount-thumb');
+      expect(revokeMock).not.toHaveBeenCalled();
+
+      // Unmount old shell InputBarUI (e.g. 768 <-> 767 or Classic <-> Workbench)
+      firstMount.unmount();
+      expect(revokeMock).not.toHaveBeenCalled();
+
+      // Remount in new shell: thumbnail src remains live
+      const secondMount = render(<ScopeAndBarHarness attachments={store.getState().attachments} />);
+      const thumbImg = secondMount.container.querySelector('img[src="blob:mock-remount-thumb"]');
+      expect(thumbImg).not.toBeNull();
+
+      // Removing attachment from the store revokes the blob URL exactly once
+      store.getState().removeAttachment('att_live_blob');
+      expect(revokeMock).toHaveBeenCalledTimes(1);
+      expect(revokeMock).toHaveBeenCalledWith('blob:mock-remount-thumb');
+      secondMount.unmount();
+    } finally {
+      await sessionManager.destroy(sessionId);
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
+  it('wraps AttachmentPanelBody desktop header actions cleanly for narrow 290px popovers', () => {
+    const sampleAttachment: AttachmentMeta = {
+      id: 'att_wrap_1',
+      name: 'lecture.pdf',
+      type: 'document',
+      mimeType: 'application/pdf',
+      size: 2048,
+      status: 'ready',
+    };
+
+    const { container } = render(
+      <div style={{ width: '290px' }}>
+        <AttachmentPanelBody
+          attachments={[sampleAttachment]}
+          isMobileEnv={false}
+          pdfStatusMap={new Map()}
+          formatModeList={(modes) => modes.join(', ')}
+          onPickFiles={vi.fn()}
+          onOpenResourceLibrary={vi.fn()}
+          onOpenCamera={vi.fn()}
+          onClearAttachments={vi.fn()}
+          onClose={vi.fn()}
+          onRemoveAttachment={vi.fn()}
+          onRetryProcessing={vi.fn()}
+        />
+      </div>,
+    );
+
+    const closeBtn = screen.getByRole('button', { name: /关闭|close/i });
+    expect(closeBtn).toHaveClass('shrink-0');
+    const actionGroup = closeBtn.parentElement;
+    expect(actionGroup).not.toBeNull();
+    expect(actionGroup).toHaveClass('flex-wrap', 'gap-1.5', 'min-w-0');
+    expect(actionGroup?.parentElement).toHaveClass('flex-wrap', 'gap-1.5', 'min-w-0');
+    expect(container.querySelectorAll('button.shrink-0').length).toBeGreaterThanOrEqual(4);
   });
 });

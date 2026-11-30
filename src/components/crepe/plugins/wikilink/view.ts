@@ -115,9 +115,14 @@ function createWikilinkView(
 
     apply(node);
 
-    const onClick = (event: Event) => {
-      event.preventDefault();
-      event.stopPropagation();
+    let lastActivatedAt = 0;
+    let touchStartPoint: { x: number; y: number } | null = null;
+
+    const activateWikilink = () => {
+      const now = Date.now();
+      if (now - lastActivatedAt < 320) return;
+      lastActivatedAt = now;
+
       hideWikilinkPreviewNow();
       const target = (node.attrs.target as string) || '';
       if (!target) return;
@@ -149,6 +154,40 @@ function createWikilinkView(
         return;
       }
       dispatchOpenNote(noteTarget, resolution.noteId || noteTarget, heading);
+    };
+
+    const onClick = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      activateWikilink();
+    };
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        touchStartPoint = null;
+        return;
+      }
+      touchStartPoint = {
+        x: event.touches[0].clientX,
+        y: event.touches[0].clientY,
+      };
+    };
+
+    const onTouchEnd = (event: TouchEvent) => {
+      if (!touchStartPoint || event.changedTouches.length !== 1) {
+        touchStartPoint = null;
+        return;
+      }
+      const touch = event.changedTouches[0];
+      const moved = Math.hypot(
+        touch.clientX - touchStartPoint.x,
+        touch.clientY - touchStartPoint.y,
+      );
+      touchStartPoint = null;
+      if (moved > 10) return;
+      event.preventDefault();
+      event.stopPropagation();
+      activateWikilink();
     };
 
     const onIndexUpdated = (event: Event) => {
@@ -185,6 +224,8 @@ function createWikilinkView(
     };
 
     dom.addEventListener('click', onClick);
+    dom.addEventListener('touchstart', onTouchStart, { passive: true });
+    dom.addEventListener('touchend', onTouchEnd);
     dom.addEventListener('keydown', onKeyDown);
     dom.addEventListener('mouseenter', onMouseEnter);
     dom.addEventListener('mouseleave', onMouseLeave);
@@ -209,6 +250,8 @@ function createWikilinkView(
       ignoreMutation: () => true,
       destroy() {
         dom.removeEventListener('click', onClick);
+        dom.removeEventListener('touchstart', onTouchStart);
+        dom.removeEventListener('touchend', onTouchEnd);
         dom.removeEventListener('keydown', onKeyDown);
         dom.removeEventListener('mouseenter', onMouseEnter);
         dom.removeEventListener('mouseleave', onMouseLeave);

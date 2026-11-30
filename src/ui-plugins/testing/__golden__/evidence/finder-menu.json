@@ -10915,46 +10915,797 @@
     }
   },
   "canvas-mode/empty": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "刷新",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      }
+    ],
+    "actions": {
+      "0:刷新": {
+        "immediate": [
+          "handleRefresh",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleRefresh"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      }
+    }
   },
   "canvas-mode/folder": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "打开",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "复制",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "重命名",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "导出为 ZIP",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      }
+    ],
+    "actions": {
+      "0:打开": {
+        "immediate": [
+          "handleOpenFolder",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleOpenFolder",
+            "fld_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "2:复制": {
+        "immediate": [
+          "handleCopyFromContextMenu",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleCopyFromContextMenu",
+            "folder:fld_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "3:重命名": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "4:导出为 ZIP": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ],
+          [
+            "handleExportFolder",
+            "fld_a"
+          ]
+        ]
+      }
+    }
   },
   "canvas-mode/resource": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "打开",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "引用到对话",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "用这份资料制卡",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "复制",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "收藏",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "添加到桌面",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      },
+      "—",
+      {
+        "label": "导出",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      }
+    ],
+    "actions": {
+      "0:打开": {
+        "immediate": [
+          "onOpenApp",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "onOpenApp",
+            {
+              "id": "note_a",
+              "title": "特征值",
+              "type": "note",
+              "path": "/线代/特征值",
+              "isFavorite": false
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "2:引用到对话": {
+        "immediate": [
+          "handleReferenceToChat",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleReferenceToChat",
+            "resource:note_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "3:用这份资料制卡": {
+        "immediate": [
+          "handleMakeCards",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleMakeCards",
+            "resource:note_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "4:复制": {
+        "immediate": [
+          "handleCopyFromContextMenu",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleCopyFromContextMenu",
+            "resource:note_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "6:收藏": {
+        "immediate": [
+          "handleToggleFavorite",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleToggleFavorite",
+            {
+              "id": "note_a",
+              "title": "特征值",
+              "type": "note",
+              "path": "/线代/特征值",
+              "isFavorite": false
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "7:添加到桌面": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ],
+        "desktopShortcuts": [
+          {
+            "name": "特征值",
+            "type": "resource",
+            "target": {
+              "resourceId": "note_a",
+              "resourceType": "note",
+              "resourcePath": "/线代/特征值"
+            },
+            "position": 0
+          }
+        ]
+      },
+      "9:导出": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ],
+          [
+            "handleExportResource",
+            {
+              "id": "note_a",
+              "title": "特征值",
+              "type": "note",
+              "path": "/线代/特征值",
+              "isFavorite": false
+            }
+          ]
+        ]
+      }
+    }
   },
   "canvas-mode/favorite": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "打开",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "引用到对话",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "用这份资料制卡",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "复制",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "取消收藏",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "添加到桌面",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      },
+      "—",
+      {
+        "label": "导出",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      }
+    ],
+    "actions": {
+      "0:打开": {
+        "immediate": [
+          "onOpenApp",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "onOpenApp",
+            {
+              "id": "note_b",
+              "title": "收藏笔记",
+              "type": "note",
+              "path": "/收藏笔记",
+              "isFavorite": true
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "2:引用到对话": {
+        "immediate": [
+          "handleReferenceToChat",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleReferenceToChat",
+            "resource:note_b"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "3:用这份资料制卡": {
+        "immediate": [
+          "handleMakeCards",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleMakeCards",
+            "resource:note_b"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "4:复制": {
+        "immediate": [
+          "handleCopyFromContextMenu",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleCopyFromContextMenu",
+            "resource:note_b"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "6:取消收藏": {
+        "immediate": [
+          "handleToggleFavorite",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleToggleFavorite",
+            {
+              "id": "note_b",
+              "title": "收藏笔记",
+              "type": "note",
+              "path": "/收藏笔记",
+              "isFavorite": true
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "7:添加到桌面": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ],
+        "desktopShortcuts": [
+          {
+            "name": "收藏笔记",
+            "type": "resource",
+            "target": {
+              "resourceId": "note_b",
+              "resourceType": "note",
+              "resourcePath": "/收藏笔记"
+            },
+            "position": 0
+          }
+        ]
+      },
+      "9:导出": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ],
+          [
+            "handleExportResource",
+            {
+              "id": "note_b",
+              "title": "收藏笔记",
+              "type": "note",
+              "path": "/收藏笔记",
+              "isFavorite": true
+            }
+          ]
+        ]
+      }
+    }
   },
   "canvas-mode/exam": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "打开",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "引用到对话",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "用这份资料制卡",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "复制",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "收藏",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "添加到桌面",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      },
+      "—",
+      {
+        "label": "导出",
+        "disabled": false,
+        "danger": false,
+        "icon": null
+      }
+    ],
+    "actions": {
+      "0:打开": {
+        "immediate": [
+          "onOpenApp",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "onOpenApp",
+            {
+              "id": "exam_a",
+              "title": "期中卷",
+              "type": "exam",
+              "path": "/期中卷"
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "2:引用到对话": {
+        "immediate": [
+          "handleReferenceToChat",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleReferenceToChat",
+            "resource:exam_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "3:用这份资料制卡": {
+        "immediate": [
+          "handleMakeCards",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleMakeCards",
+            "resource:exam_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "4:复制": {
+        "immediate": [
+          "handleCopyFromContextMenu",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleCopyFromContextMenu",
+            "resource:exam_a"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "6:收藏": {
+        "immediate": [
+          "handleToggleFavorite",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleToggleFavorite",
+            {
+              "id": "exam_a",
+              "title": "期中卷",
+              "type": "exam",
+              "path": "/期中卷"
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "7:添加到桌面": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ],
+        "desktopShortcuts": [
+          {
+            "name": "期中卷",
+            "type": "resource",
+            "target": {
+              "resourceId": "exam_a",
+              "resourceType": "exam",
+              "resourcePath": "/期中卷"
+            },
+            "position": 0
+          }
+        ]
+      },
+      "9:导出": {
+        "immediate": [
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "setContextMenuOpen",
+            false
+          ],
+          [
+            "handleExportResource",
+            {
+              "id": "exam_a",
+              "title": "期中卷",
+              "type": "exam",
+              "path": "/期中卷"
+            }
+          ]
+        ]
+      }
+    }
   },
   "canvas-mode/folderItem": {
-    "open": false,
+    "open": true,
     "touchPanel": false,
     "title": null,
-    "rows": [],
-    "actions": {}
+    "rows": [
+      {
+        "label": "打开",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      "—",
+      {
+        "label": "引用到对话",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "用这份资料制卡",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      },
+      {
+        "label": "复制",
+        "disabled": false,
+        "danger": false,
+        "icon": "0 0 256 256"
+      }
+    ],
+    "actions": {
+      "0:打开": {
+        "immediate": [
+          "onOpenApp",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "onOpenApp",
+            {
+              "id": "fi_a",
+              "folderId": "fld_a",
+              "itemType": "note",
+              "itemId": "note_c",
+              "sortOrder": 0
+            }
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "2:引用到对话": {
+        "immediate": [
+          "handleReferenceToChat",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleReferenceToChat",
+            "folderItem:note_c"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "3:用这份资料制卡": {
+        "immediate": [
+          "handleMakeCards",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleMakeCards",
+            "folderItem:note_c"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      },
+      "4:复制": {
+        "immediate": [
+          "handleCopyFromContextMenu",
+          "setContextMenuOpen"
+        ],
+        "calls": [
+          [
+            "handleCopyFromContextMenu",
+            "folderItem:note_c"
+          ],
+          [
+            "setContextMenuOpen",
+            false
+          ]
+        ]
+      }
+    }
   },
   "touch/empty": {
     "open": true,

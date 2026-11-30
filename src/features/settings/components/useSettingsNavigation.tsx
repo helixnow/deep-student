@@ -84,25 +84,37 @@ export function mergeDataGovernanceSearchEntries(
   const hasDataGovernance = baseIndex.some((item) => item.tab === 'data-governance');
   const hasWorkbench = baseIndex.some((item) => item.tab === 'workbench');
   const hasAppearance = baseIndex.some((item) => item.tab === 'appearance');
-  const hasStats = baseIndex.some((item) => item.tab === 'stats');
+  const hasStats = baseIndex.some((item) => item.tab === 'statistics');
   if (!hasDataGovernance && !hasWorkbench && !hasAppearance && !hasStats) return baseIndex;
 
   const extraEntries: SettingsSearchIndexItem[] = [];
 
   if (hasStats) {
     extraEntries.push({
-      tab: 'stats',
-      label: t('settings:tabs.usage_stats'),
-      keywords: ['统计', '使用统计', '用量', 'token', 'tokens', '开销', '调用', '配额', 'usage', 'stats', 'statistics', 'cost'],
+      tab: 'statistics',
+      label: t('settings:tabs.statistics'),
+      keywords: ['统计', '使用统计', '数据统计', '用量', '消耗', '计费', 'token', 'tokens', '开销', '调用', '配额', 'usage', 'stats', 'statistics', 'cost'],
     });
   }
 
   if (hasAppearance) {
-    extraEntries.push({
-      tab: 'appearance',
-      label: t('settings:tabs.appearance'),
-      keywords: ['界面', '外观', '主题', '字体', 'interface', 'appearance', 'theme'],
-    });
+    extraEntries.push(
+      {
+        tab: 'appearance',
+        label: t('settings:tabs.appearance'),
+        keywords: ['界面', '外观', '主题', '字体', 'interface', 'appearance', 'theme'],
+      },
+      {
+        tab: 'appearance',
+        label: t('settings:appearance.sidebar.title'),
+        keywords: ['sidebar', 'navigation', '侧栏', '侧边栏', '导航栏'],
+      },
+      {
+        tab: 'appearance',
+        label: t('settings:appearance.sidebar.position'),
+        keywords: ['sidebar position', '侧栏', '侧边栏', '侧栏位置', '侧边栏位置'],
+      },
+    );
   }
 
   if (hasWorkbench) {
@@ -439,8 +451,8 @@ export function useSettingsNavigation() {
     { tab: 'appearance', label: t('settings:appearance.font.size_label'), keywords: ['font size'] },
     { tab: 'appearance', label: t('settings:appearance.font.heading_label'), keywords: ['heading font'] },
     { tab: 'appearance', label: t('settings:appearance.font.body_label'), keywords: ['body font'] },
-    { tab: 'appearance', label: t('settings:appearance.sidebar.title'), keywords: ['sidebar', 'navigation'] },
-    { tab: 'appearance', label: t('settings:appearance.sidebar.position'), keywords: ['sidebar position'] },
+    { tab: 'appearance', label: t('settings:appearance.sidebar.title'), keywords: ['sidebar', 'navigation', '侧栏', '侧边栏', '导航栏'] },
+    { tab: 'appearance', label: t('settings:appearance.sidebar.position'), keywords: ['sidebar position', '侧栏', '侧边栏', '侧栏位置', '侧边栏位置'] },
     { tab: 'general', label: t('settings:language.title'), keywords: ['language'] },
     {
       tab: 'general',

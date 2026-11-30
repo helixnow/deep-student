@@ -381,7 +381,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
 
   if (loading && !useStandaloneMobileShell) {
     return (
-      <div className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]">
+      <div className="settings absolute inset-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]">
         <div className="flex-1 flex items-center justify-center">
           <div className="text-muted-foreground">{t('settings:loading')}</div>
         </div>
@@ -547,7 +547,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   );
 
   const appMenuDemoDialog = (
-    <DsDialog open={showAppMenuDemo} onOpenChange={setShowAppMenuDemo} maxWidth="max-w-4xl">
+    <DsDialog open={showAppMenuDemo} onOpenChange={setShowAppMenuDemo} maxWidth="max-w-[min(calc(100vw-2rem),56rem)]">
       <DsDialogHeader>
         <DsDialogTitle className="flex items-center gap-2">
           <Stack size={20} />
@@ -573,7 +573,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
       <>
         <UnifiedErrorHandler errors={mcpErrors} onDismiss={dismissMcpError} onClearAll={clearMcpErrors} />
         <div
-          className="settings relative flex h-full min-h-0 flex-1 w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
+          className="settings relative flex h-full min-h-0 flex-1 w-full min-w-0 max-w-full flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
           data-wb-settings-content-ready
           data-wb-settings-active-tab={activeTab}
           data-settings-mobile-sheet-level={isSectionsLevel ? 'sections' : 'content'}
@@ -640,7 +640,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   // ===== 桌面端布局 =====
   return (
     <div
-      className="settings absolute inset-0 flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
+      className="settings absolute inset-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]"
       data-wb-settings-content-ready
       data-wb-settings-active-tab={activeTab}
       data-wb-settings-embedded={embeddedInWorkbench ? 'true' : undefined}

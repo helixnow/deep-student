@@ -971,7 +971,11 @@
     "folderPicker": {
       "title": "选择目标文件夹",
       "root": "根目录",
-      "confirm": "移动到此处"
+      "confirm": "移动到此处",
+      "collapseFolder": "收起文件夹",
+      "expandFolder": "展开文件夹",
+      "loadFailed": "加载文件夹列表失败",
+      "noSubfolders": "暂无子文件夹"
     },
     "trash": {
       "emptyTitle": "清空回收站",

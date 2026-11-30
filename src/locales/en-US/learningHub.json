@@ -971,7 +971,11 @@
     "folderPicker": {
       "title": "Select target folder",
       "root": "Root",
-      "confirm": "Move here"
+      "confirm": "Move here",
+      "collapseFolder": "Collapse folder",
+      "expandFolder": "Expand folder",
+      "loadFailed": "Failed to load folders",
+      "noSubfolders": "No subfolders"
     },
     "trash": {
       "emptyTitle": "Empty Trash",

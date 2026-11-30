@@ -1,12 +1,21 @@
 /* 模板库对话框（Notion 模板选择器同构）：左栏列表 / 右栏真实排版预览 / 底部动作 */
 
 .notes-tpl-dialog.notes-tpl-dialog {
+  position: fixed;
   width: min(880px, calc(100vw - 32px));
   max-width: none;
   height: min(600px, calc(100dvh - 64px));
   padding: 0;
   overflow: hidden;
   border-radius: 12px;
+}
+
+.notes-tpl-close-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  color: hsl(var(--muted-foreground));
 }
 
 .notes-tpl-layout {
@@ -121,7 +130,7 @@
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 18px 24px 10px;
+  padding: 18px 48px 10px 24px;
 }
 
 .notes-tpl-main-title { flex: 1; min-width: 0; }
@@ -230,10 +239,10 @@
 
 .notes-tpl-error { color: hsl(var(--destructive)); flex-basis: 100%; }
 
-@media (max-width: 640px) {
+@media (width <= 767.98px) {
   .notes-tpl-dialog.notes-tpl-dialog { height: calc(100dvh - 32px); }
   .notes-tpl-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .notes-tpl-nav { max-height: 34vh; border-right: 0; border-bottom: 1px solid hsl(var(--border) / 60%); }
+  .notes-tpl-nav { max-height: 34vh; padding-right: 48px; border-right: 0; border-bottom: 1px solid hsl(var(--border) / 60%); }
   .notes-tpl-preview .milkdown .ProseMirror { padding: 8px 12px; }
 }
 

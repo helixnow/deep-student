@@ -519,9 +519,10 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:zoom.title')}
               description={zoomLoading ? t('settings:zoom.loading') : t('settings:zoom.status_current', { value: formatZoomLabel(uiZoom) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
               {isTauriEnvironment ? (
-                <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
+                <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                   <AppSelect
                     value={uiZoom.toString()}
                     onValueChange={val => { void handleZoomChange(parseFloat(val)); }}
@@ -529,7 +530,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     placeholder={t('settings:zoom.select_placeholder')}
                     options={UI_ZOOM_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
                     variant="outline"
-                    className="bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                    rootClassName="min-w-0 max-w-full"
+                    className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                     width={90}
                   />
                   <DsButton
@@ -538,7 +540,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     size="sm"
                     disabled={zoomSaving || Math.abs(uiZoom - DEFAULT_UI_ZOOM) < 0.0001}
                     onClick={handleZoomReset}
-                    className="rounded-xl border-border/70 bg-background/60 px-3"
+                    className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                   >
                     {zoomSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                     {t('settings:zoom.reset')}
@@ -555,8 +557,9 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:font.title')}
               description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                 <AppSelect
                   value={uiFont}
                   onValueChange={val => { void handleFontChange(val); }}
@@ -565,7 +568,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   disabled={fontSaving || fontLoading}
                   width={180}
                   variant="outline"
-                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                  rootClassName="min-w-0 max-w-full"
+                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                 />
                 <DsButton
                   type="button"
@@ -573,7 +577,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   size="sm"
                   disabled={fontSaving || uiFont === DEFAULT_UI_FONT}
                   onClick={handleFontReset}
-                  className="rounded-xl border-border/70 bg-background/60 px-3"
+                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                 >
                   {fontSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                   {t('settings:font.reset')}
@@ -584,8 +588,9 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
             <SettingRow
               title={t('settings:font.size_title')}
               description={fontSizeLoading ? t('settings:font.size_loading') : t('settings:font.size_status_current', { value: formatFontSizeLabel(uiFontSize) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
             >
-              <div className="flex w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:justify-start">
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
                 <AppSelect
                   value={uiFontSize.toString()}
                   onValueChange={val => { void handleFontSizeChange(parseFloat(val)); }}
@@ -593,7 +598,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   placeholder={t('settings:font.size_select_placeholder')}
                   options={UI_FONT_SIZE_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
                   variant="outline"
-                  className="bg-transparent transition-colors hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+                  rootClassName="min-w-0 max-w-full"
+                  className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
                   width={90}
                 />
                 <DsButton
@@ -602,7 +608,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   size="sm"
                   disabled={fontSizeSaving || Math.abs(uiFontSize - DEFAULT_UI_FONT_SIZE) < 0.0001}
                   onClick={handleFontSizeReset}
-                  className="rounded-xl border-border/70 bg-background/60 px-3"
+                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
                 >
                   {fontSizeSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
                   {t('settings:font.size_reset')}

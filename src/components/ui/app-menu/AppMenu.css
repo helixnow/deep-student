@@ -542,7 +542,7 @@
 
 /* ============ 响应式 - 移动端适配 ============ */
 
-@media (max-width: 639.98px) {
+@media (width <= 767.98px) {
   .app-menu-content,
   .app-menu-sub-content {
     max-height: var(--app-menu-available-height, calc(100dvh - 16px));

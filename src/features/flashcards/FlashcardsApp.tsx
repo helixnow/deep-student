@@ -298,7 +298,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
                   size="sm"
                   data-testid={`fc-tab-${tab.id}`}
                   onClick={() => setScreen(tab.id)}
-                  className="wb-fc-tab wb-fcx-tab !h-auto !min-h-0 !rounded-b-none !border-x-0 !border-t-0 !bg-transparent hover:!bg-transparent"
+                  className="wb-fc-tab wb-fcx-tab !h-auto min-h-0 !rounded-b-none !border-x-0 !border-t-0 !bg-transparent hover:!bg-transparent"
                   data-active={active ? 'true' : undefined}
                   aria-current={active ? 'page' : undefined}
                 >

@@ -39,6 +39,7 @@ export interface ExamHeaderAndTabsProps {
   sessionId: string;
   readOnly: boolean;
   isSmallScreen: boolean;
+  useShellMobileHeader?: boolean;
   isLoading: boolean;
   hasQuestions: boolean;
   questionsCount: number;
@@ -96,6 +97,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
   sessionId,
   readOnly,
   isSmallScreen,
+  useShellMobileHeader = false,
   isLoading,
   hasQuestions,
   questionsCount,
@@ -545,8 +547,8 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             >
               {t('learningHub:exam.tab.practice')}
             </DsButton>
-            {/* 二级视图收纳进「更多」菜单：错题 / 复习 / 收藏 / 知识点 / 统计 / 管理 */}
-            {hasQuestions && (
+            {/* 二级视图收纳进「更多」菜单：移动端已由 UnifiedMobileHeader 单一「更多」菜单承载，此处不重复渲染第二个「更多」按钮 */}
+            {hasQuestions && !useShellMobileHeader && (
               <AppMenu>
                 <AppMenuTrigger asChild>
                   <DsButton
@@ -557,7 +559,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-pressed={activeTopTab === 'more'}
                     aria-label={t('learningHub:exam.tab.more')}
                     className={cn(
-                      'group relative z-[1] min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                      'group relative z-10 min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
                       activeTopTab === 'more'
                         ? 'text-foreground font-medium hover:bg-transparent'
                         : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
@@ -596,6 +598,19 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   ))}
                 </AppMenuContent>
               </AppMenu>
+            )}
+            {hasQuestions && useShellMobileHeader && activeSecondaryTab && (
+              <DsButton
+                variant="ghost"
+                size="sm"
+                data-exam-tab=""
+                data-active="true"
+                aria-pressed="true"
+                onClick={() => onRequestViewMode(activeSecondaryTab.mode)}
+                className="relative z-10 min-h-9 px-2 py-1.5 text-sm font-medium text-foreground rounded-lg whitespace-nowrap flex-shrink-0 hover:bg-transparent [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
+              >
+                {activeSecondaryTab.label}
+              </DsButton>
             )}
 
             {viewMode === 'practice' && gradingMode === 'immediate' && hasQuestions && (
@@ -685,7 +700,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     </span>
                   </button>
                 )}
-              {hasQuestions && (
+              {hasQuestions && !useShellMobileHeader && (
                 <DsButton
                   variant="ghost"
                   size="sm"

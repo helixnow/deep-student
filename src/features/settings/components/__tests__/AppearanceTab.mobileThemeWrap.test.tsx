@@ -150,6 +150,13 @@ describe('SOTA08 mobile AppearanceTab theme segmented control & renderer_capabil
       expect(layoutWrap?.className).toContain('flex-col');
       expect(layoutWrap?.className).toContain('sm:flex-row');
     }
+
+    const fontSizeResetButton = screen.getByRole('button', { name: 'settings:font.size_reset' });
+    const fontSizeControlRow = fontSizeResetButton.parentElement as HTMLElement;
+    expect(fontSizeControlRow.className).toContain('flex-wrap');
+    expect(fontSizeControlRow.className).toContain('gap-2');
+    expect(fontSizeControlRow.className).toContain('min-w-0');
+    expect(fontSizeControlRow.className).toContain('max-w-full');
   });
 
   it('uses plain learner-friendly Chinese for all 8 renderer_capabilities descriptions with full key parity', () => {

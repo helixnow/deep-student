@@ -23,6 +23,7 @@ vi.mock('@/components/ui/MathText', () => ({
 }));
 
 import { TranslationStreamRenderer } from '../TranslationStreamRenderer';
+import { ComparisonView } from '@/components/translation/ComparisonView';
 
 describe('TranslationStreamRenderer inline Markdown + KaTeX rendering', () => {
   afterEach(cleanup);
@@ -98,6 +99,29 @@ describe('TranslationStreamRenderer inline Markdown + KaTeX rendering', () => {
 
     const finalStrongs = Array.from(container.querySelectorAll('strong')).map((el) => el.textContent);
     expect(finalStrongs).toEqual(['第一段', '第二段']);
+    expect(container.textContent).not.toContain('**');
+  });
+
+  it('renders inline **bold**, *italic*, and `code` in ComparisonView (段落对照) without raw asterisks', () => {
+    const { container } = render(
+      <ComparisonView
+        sourceText="This has **bold terms**, *italic nuance*, and `inline_code`."
+        translatedText="这里包含**加粗术语**、*斜体语气*与 `inline_code`。"
+        srcLang="en"
+        tgtLang="zh-CN"
+        isTranslating={false}
+      />,
+    );
+
+    const strongTexts = Array.from(container.querySelectorAll('strong')).map((el) => el.textContent);
+    expect(strongTexts).toEqual(['bold terms', '加粗术语']);
+
+    const emTexts = Array.from(container.querySelectorAll('em')).map((el) => el.textContent);
+    expect(emTexts).toEqual(['italic nuance', '斜体语气']);
+
+    const codeTexts = Array.from(container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(codeTexts).toEqual(['inline_code', 'inline_code']);
+
     expect(container.textContent).not.toContain('**');
   });
 });

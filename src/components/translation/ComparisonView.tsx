@@ -6,11 +6,11 @@ import { PulseDot } from '@/components/ui/PulseDot';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { IconSwap } from '@/components/ui/IconSwap';
-import { MathText } from '@/components/ui/MathText';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/utils/cn';
+import { renderInlineRichText } from '../../translation/TranslationStreamRenderer';
 // 分段/对齐规则与只读查看器（TranslationViewerWrapper）共享，保持两处一致
 import { alignTexts } from '@/translation/segmentation';
 
@@ -171,13 +171,12 @@ export const ComparisonView: React.FC<ComparisonViewProps> = ({
             </DsButton>
           ) : null;
 
-          const hasMath = (text: string) => /\$\$[\s\S]+?\$\$|\$[^\s$][^$\n]*?\$/.test(text);
-          const renderSegmentText = (text: string, allowMath: boolean) =>
-            allowMath && hasMath(text) ? <MathText text={text} /> : text;
+          const renderSegmentText = (text: string, allowRich: boolean, keyPrefix: string) =>
+            allowRich ? renderInlineRichText(text, keyPrefix) : text;
 
           const tgtContent = pair.tgt ? (
             <span className={cn(isTranslating && index === pairs.length - 1 && 'ui-fade-in')}>
-              {renderSegmentText(pair.tgt, !isTranslating || index < pairs.length - 1)}
+              {renderSegmentText(pair.tgt, !isTranslating || index < pairs.length - 1, `tgt-${index}`)}
             </span>
           ) : isTranslating ? (
             <span className="inline-flex items-center gap-1.5 text-muted-foreground/40 text-xs">
@@ -202,7 +201,7 @@ export const ComparisonView: React.FC<ComparisonViewProps> = ({
                   <span className="ml-auto">{copyButton}</span>
                 </div>
                 <div className="text-sm leading-relaxed whitespace-pre-wrap break-words min-w-0 overflow-x-auto [&_.katex-display]:overflow-x-auto [&_.katex-display]:max-w-full text-foreground/90">
-                  {pair.src ? renderSegmentText(pair.src, true) : <span className="text-muted-foreground/30 italic text-xs">—</span>}
+                  {pair.src ? renderSegmentText(pair.src, true, `src-${index}`) : <span className="text-muted-foreground/30 italic text-xs">—</span>}
                 </div>
                 <div className="text-sm leading-relaxed whitespace-pre-wrap break-words min-w-0 overflow-x-auto [&_.katex-display]:overflow-x-auto [&_.katex-display]:max-w-full text-foreground/90 border-l-2 border-primary/30 pl-2.5">
                   {tgtContent}
@@ -223,7 +222,7 @@ export const ComparisonView: React.FC<ComparisonViewProps> = ({
 
               {/* 原文段落 */}
               <div className="flex-1 text-sm leading-relaxed whitespace-pre-wrap break-words min-w-0 overflow-x-auto [&_.katex-display]:overflow-x-auto [&_.katex-display]:max-w-full transition-colors text-foreground/90 group-hover:text-foreground">
-                {pair.src ? renderSegmentText(pair.src, true) : (
+                {pair.src ? renderSegmentText(pair.src, true, `src-${index}`) : (
                   <span className="text-muted-foreground/30 italic text-xs">—</span>
                 )}
               </div>

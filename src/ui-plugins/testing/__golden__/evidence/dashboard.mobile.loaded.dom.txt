@@ -1,6 +1,6 @@
 <div>
   <div .absolute.inset-0.overflow-hidden>
-    <div .flex-1.h-full.overflow-clip.relative>
+    <div .flex-1.h-full.max-w-full.min-w-0.overflow-clip.relative.w-full>
       <div .flex.h-full>
         <div .bg-background.flex.flex-col.flex-shrink-0.font-sidebar-study-ui.h-full.min-h-0.relative.z-[2] aria-hidden="true" inert>
           <div .flex-1.min-h-0.overflow-hidden>

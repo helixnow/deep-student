@@ -75,6 +75,7 @@ export interface MindMapToolbarProps {
   onExport: (format: string) => void;
   onOpenShortcutHelp: () => void;
   onOpenMobileMore: () => void;
+  hideMobileMore?: boolean;
 }
 
 /** 仅当文档含 ≥2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销 */
@@ -400,7 +401,8 @@ MoreMenuDisplaySubmenu.displayName = 'MoreMenuDisplaySubmenu';
 /** 移动端顶栏右侧快捷入口：摘录暂存盘（带未处理角标）+ 更多子屏 */
 const ToolbarMobileQuickActions: React.FC<{
   onOpenMobileMore: () => void;
-}> = React.memo(({ onOpenMobileMore }) => {
+  hideMobileMore?: boolean;
+}> = React.memo(({ onOpenMobileMore, hideMobileMore = false }) => {
   const { t } = useTranslation(['mindmap']);
   const stagingTrayOpen = useMindMapStore((state) => state.stagingTrayOpen);
   const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
@@ -434,14 +436,16 @@ const ToolbarMobileQuickActions: React.FC<{
         )}
       </DsButton>
 
-      <DsButton
-        variant="ghost"
-        className="ds-btn shrink-0 mm-mobile-more w-10 h-10 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 justify-center px-0 motion-reduce:transition-none"
-        aria-label={t('mindmap:toolbar.moreActions')}
-        onClick={onOpenMobileMore}
-      >
-        <DotsThree size={16} />
-      </DsButton>
+      {!hideMobileMore ? (
+        <DsButton
+          variant="ghost"
+          className="ds-btn shrink-0 mm-mobile-more w-10 h-10 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 justify-center px-0 motion-reduce:transition-none"
+          aria-label={t('mindmap:toolbar.moreActions')}
+          onClick={onOpenMobileMore}
+        >
+          <DotsThree size={16} />
+        </DsButton>
+      ) : null}
     </div>
   );
 });
@@ -470,6 +474,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     onExport,
     onOpenShortcutHelp,
     onOpenMobileMore,
+    hideMobileMore = false,
   }) => {
     const { t } = useTranslation(['mindmap']);
     const mindMapPreferences = useMindMapPreferences();
@@ -811,7 +816,10 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
             </AppMenuContent>
           </AppMenu>
 
-          <ToolbarMobileQuickActions onOpenMobileMore={onOpenMobileMore} />
+          <ToolbarMobileQuickActions
+            onOpenMobileMore={onOpenMobileMore}
+            hideMobileMore={hideMobileMore}
+          />
         </div>
       </div>
     );

@@ -26,6 +26,7 @@ export interface NoteHistoryPanelProps {
 const sources: Record<string, string> = {
   created: 'history.sources.created', baseline: 'history.sources.baseline', edit: 'history.sources.edit',
   metadata: 'history.sources.metadata', before_restore: 'history.sources.before_restore',
+  restore_current: 'history.sources.restore_current',
   restore_copy: 'history.sources.restore_copy', trash_restore: 'history.sources.trash_restore',
 };
 

@@ -36,13 +36,6 @@
   .notes-document-breadcrumbs .notes-breadcrumb-label {
     max-width: 120px;
   }
-
-  .notes-document-affordances {
-    flex-wrap: wrap;
-    height: auto;
-    min-height: 28px;
-    margin-inline-start: 0;
-  }
 }
 
 @container (max-width: 480px) {
@@ -346,13 +339,15 @@
 
 /* ── Notion 式页面操作行（添加图标 / 添加标签）──────────────────────
  * 不占视觉：平时透明，悬停标题区或键盘聚焦其中按钮时淡入；
- * 触屏没有 hover，常显但保持弱化。压缩占位高度减少标题上方空白，显隐不引起正文跳动。 */
+ * 触屏/窄屏常显且按真实命中区高度参与文档流，确保与下方标题零重叠。 */
 .notes-document-affordances {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  height: 22px;
-  margin: 0 0 2px -6px;
+  min-height: 22px;
+  height: auto;
+  margin: 0 0 4px -6px;
   opacity: 0.72;
   transition: opacity 150ms ease;
 }
@@ -364,11 +359,19 @@
   opacity: 1;
 }
 
-/* 触屏没有 hover：常显弱化操作行，确保失焦后仍可直接再次点按「添加图标 / 添加标签」 */
-@media (hover: none), (pointer: coarse) {
+@container (max-width: 560px) {
   .notes-document-affordances {
-    height: 36px;
-    margin-bottom: 4px;
+    min-height: 28px;
+    margin-inline-start: 0;
+  }
+}
+
+/* 触屏或移动窄视口：按钮最小高度 44px，容器同步使用正常流高度并留出底间距 */
+@media (width <= 767.98px), (hover: none), (pointer: coarse) {
+  .notes-document-affordances {
+    min-height: 44px;
+    height: auto;
+    margin: 0 0 6px;
     opacity: 0.85;
     overflow: visible;
     transition: none;
@@ -384,7 +387,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  min-height: 22px;
+  height: auto;
   padding: 0 7px;
   border-radius: var(--notes-radius-control, 5px);
   font-size: 12px;
@@ -406,9 +410,10 @@
   outline-offset: 1px;
 }
 
-@media (pointer: coarse) {
+@media (width <= 767.98px), (pointer: coarse) {
   .notes-document-affordance {
     min-height: 44px;
+    height: auto;
   }
 }
 

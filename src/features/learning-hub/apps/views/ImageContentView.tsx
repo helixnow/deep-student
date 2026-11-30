@@ -42,7 +42,15 @@ import {
   CaretDown,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
 import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
+import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 import { invoke } from '@tauri-apps/api/core';
@@ -59,7 +67,6 @@ import { normalizeResourceInstanceKey } from '@/features/workbench/apps/content/
 import { formatFileSize } from './previewUtils';
 import { PreviewStatus } from './PreviewStatus';
 import { hasShortcutModifier } from './media/mediaShortcuts';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 
 /** 图片大文件确认阈值（后端图片上限 50MB；超过 20MB 先提示再加载） */
 const IMAGE_LARGE_FILE_THRESHOLD = 20 * 1024 * 1024;
@@ -178,7 +185,6 @@ const ImageContentView: React.FC<ContentViewProps> = ({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const zoomAnchorRef = useRef<ZoomAnchor | null>(null);
   const panPointerRef = useRef<{ id: number; x: number; y: number } | null>(null);
-  const zoomMenuWrapRef = useRef<HTMLDivElement | null>(null);
 
   // ★ 驱动加载耗时实时更新
   const [, setTick] = useState(0);
@@ -714,30 +720,11 @@ const ImageContentView: React.FC<ContentViewProps> = ({
     );
   }, []);
 
-  // ★ 百分比档位菜单：点击外部关闭（轻量 Popover，非模态、无遮罩）。
-  // isActive 守卫（对照 EpubPreview/NoteContentView）：保活隐藏的 tab 不监听
-  // document pointerdown，避免活跃视图里的点击把隐藏 tab 的菜单关掉；
-  // 失活仅注销监听，不动 zoomMenuOpen。
+  // 隐藏 tab 失活时收起缩放档位菜单，避免残留浮层
   useEffect(() => {
-    if (!isActive) return;
-    if (!zoomMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (!zoomMenuWrapRef.current?.contains(e.target as Node)) {
-        setZoomMenuOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [isActive, zoomMenuOpen]);
-
-  // isActive 守卫：隐藏 tab 不注册返回键 handler，避免消费当前活跃视图的返回键
-  useEffect(() => {
-    if (!isActive) return;
-    if (!zoomMenuOpen) return;
-    return registerBackHandler(() => {
+    if (!isActive && zoomMenuOpen) {
       setZoomMenuOpen(false);
-      return true;
-    }, BACK_PRIORITY.overlay);
+    }
   }, [isActive, zoomMenuOpen]);
 
   const selectZoomPreset = useCallback((preset: number | 'fit') => {
@@ -979,150 +966,131 @@ const ImageContentView: React.FC<ContentViewProps> = ({
   const isActualSize = !fitMode && Math.abs(manualZoom - 100) < 0.5;
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
-      {/* 单层高定控制栏：收敛原顶部工具条 + 底部尺寸信息条为单行 h-10 控制栏（触控目标 ≥44px） */}
+    <div className="@container/image-view flex h-full min-h-0 flex-col overflow-hidden bg-background">
+      {/* 单层高定控制栏：收敛原顶部工具条 + 底部尺寸信息条为单行控制栏（触控目标 ≥44px） */}
       <div
-        className="flex h-10 shrink-0 items-center justify-between px-3 border-b border-border/35 bg-background/95 backdrop-blur-sm"
+        className="flex min-h-10 max-w-full shrink-0 flex-nowrap items-center justify-between gap-1 overflow-x-auto scrollbar-none border-b border-border/35 bg-background/95 px-2 @[560px]/image-view:px-3 backdrop-blur-sm"
         role="toolbar"
         aria-label={t('learningHub:image.toolbarLabel')}
       >
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             onClick={handleZoomOut}
             disabled={effectiveZoom <= minZoom + 0.5}
             title={t('learningHub:image.zoomOut')}
             aria-label={t('learningHub:image.zoomOut')}
-            className="max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <MagnifyingGlassMinus size={16} />
           </DsButton>
-          {/* 百分比 = 实际像素比例（100% 即 1:1）；点击展开档位菜单 */}
-          <div
-            ref={zoomMenuWrapRef}
-            className="relative"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && zoomMenuOpen) {
-                e.stopPropagation();
-                setZoomMenuOpen(false);
-              }
-            }}
-          >
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setZoomMenuOpen((prev) => !prev)}
-              title={t('learningHub:image.zoomLevel')}
-              aria-label={t('learningHub:image.zoomLevel')}
-              aria-haspopup="menu"
-              aria-expanded={zoomMenuOpen}
-              className="min-w-[4.5rem] gap-1 font-mono tabular-nums text-muted-foreground max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-            >
-              {displayZoom}%
-              <CaretDown size={10} aria-hidden="true" />
-            </DsButton>
-            {zoomMenuOpen && (
-              <div
-                role="menu"
-                className="ui-zoom-fade-in absolute left-1/2 top-full z-50 mt-1 min-w-[8rem] -translate-x-1/2 rounded-[var(--radius-shell-control)] border border-border/35 bg-popover py-1 text-popover-foreground shadow-md"
+          {/* 百分比 = 实际像素比例（100% 即 1:1）；经 Portal AppMenu 展开档位菜单，防止被画布层遮挡 */}
+          <AppMenu open={zoomMenuOpen} onOpenChange={setZoomMenuOpen}>
+            <AppMenuTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                title={t('learningHub:image.zoomLevel')}
+                aria-label={t('learningHub:image.zoomLevel')}
+                className="min-w-[4rem] gap-1 px-2 font-mono tabular-nums text-muted-foreground"
               >
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-current={fitMode ? 'true' : undefined}
-                  className={`flex w-full items-center px-3 py-1.5 text-left text-sm transition-colors duration-150 hover:bg-muted focus-visible:bg-muted focus-visible:outline-none [@media(pointer:coarse)]:min-h-11 ${fitMode ? 'bg-muted/70 font-medium text-foreground' : ''}`}
-                  onClick={() => selectZoomPreset('fit')}
+                <span>{displayZoom}%</span>
+                <CaretDown size={10} aria-hidden="true" />
+              </DsButton>
+            </AppMenuTrigger>
+            <AppMenuContent align="center" width={168}>
+              <AppMenuItem
+                checked={fitMode}
+                onClick={() => selectZoomPreset('fit')}
+              >
+                {t('learningHub:image.fitToWindow')}
+              </AppMenuItem>
+              <AppMenuSeparator />
+              {ZOOM_PRESETS.map((preset) => (
+                <AppMenuItem
+                  key={preset}
+                  checked={!fitMode && Math.abs(manualZoom - preset) < 0.5}
+                  onClick={() => selectZoomPreset(preset)}
                 >
-                  {t('learningHub:image.fitToWindow')}
-                </button>
-                <div className="my-1 h-px bg-border/35" aria-hidden="true" />
-                {ZOOM_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    role="menuitem"
-                    className="flex w-full items-center px-3 py-1.5 text-left font-mono text-sm tabular-nums transition-colors duration-150 hover:bg-muted focus-visible:bg-muted focus-visible:outline-none [@media(pointer:coarse)]:min-h-11"
-                    onClick={() => selectZoomPreset(preset)}
-                  >
-                    {preset}%
-                  </button>
-                ))}
-                <div className="my-1 h-px bg-border/35 md:hidden" aria-hidden="true" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hidden min-h-11 w-full items-center px-3 py-1.5 text-left text-sm transition-colors duration-150 hover:bg-muted focus-visible:bg-muted focus-visible:outline-none max-md:flex"
-                  onClick={() => {
-                    setZoomMenuOpen(false);
-                    handleActualSize();
-                  }}
-                >
-                  {t('learningHub:image.actualSize')}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="hidden min-h-11 w-full items-center px-3 py-1.5 text-left text-sm transition-colors duration-150 hover:bg-muted focus-visible:bg-muted focus-visible:outline-none max-md:flex"
-                  onClick={() => {
-                    setZoomMenuOpen(false);
-                    handleReset();
-                  }}
-                >
-                  {t('learningHub:image.reset')}
-                </button>
-              </div>
-            )}
-          </div>
+                  <span className="font-mono tabular-nums">{preset}%</span>
+                </AppMenuItem>
+              ))}
+              <AppMenuSeparator />
+              <AppMenuItem
+                onClick={() => {
+                  setZoomMenuOpen(false);
+                  handleActualSize();
+                }}
+              >
+                {t('learningHub:image.actualSize')}
+              </AppMenuItem>
+              <AppMenuItem
+                onClick={() => {
+                  setZoomMenuOpen(false);
+                  handleReset();
+                }}
+              >
+                {t('learningHub:image.reset')}
+              </AppMenuItem>
+            </AppMenuContent>
+          </AppMenu>
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             onClick={handleZoomIn}
             disabled={effectiveZoom >= ZOOM_MAX - 0.5}
             title={t('learningHub:image.zoomIn')}
             aria-label={t('learningHub:image.zoomIn')}
-            className="max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <MagnifyingGlassPlus size={16} />
           </DsButton>
-          <div className="mx-1 h-3.5 w-px bg-border/35" aria-hidden="true" />
+          <div className="mx-0.5 h-3.5 w-px shrink-0 bg-border/35" aria-hidden="true" />
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             onClick={handleActualSize}
             title={t('learningHub:image.actualSize')}
             aria-label={t('learningHub:image.actualSize')}
             aria-pressed={isActualSize}
-            className={`hidden md:inline-flex [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 ${isActualSize ? 'bg-muted text-foreground' : ''}`}
+            className={cn('hidden @[520px]/image-view:inline-flex', isActualSize && 'bg-muted text-foreground')}
           >
             <FrameCorners size={16} />
           </DsButton>
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             onClick={handleRotate}
             title={t('learningHub:image.rotate')}
             aria-label={t('learningHub:image.rotate')}
-            className="max-md:min-h-11 max-md:min-w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <ArrowClockwise size={16} />
           </DsButton>
           <DsButton
             variant="ghost"
             size="sm"
+            iconOnly
             onClick={handleReset}
             title={t('learningHub:image.reset')}
             aria-label={t('learningHub:image.reset')}
-            className="hidden md:inline-flex [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="hidden @[520px]/image-view:inline-flex"
           >
             <ArrowCounterClockwise size={16} />
           </DsButton>
         </div>
-        {/* 右侧内联图片元信息（尺寸 / 格式 / 大小）与文件名，消除底部独立状态条 */}
-        <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0">
+        {/* 右侧内联图片元信息（尺寸 / 格式 / 大小）与文件名，窄分屏/手机优先让位给控制按钮 */}
+        <div className="flex min-w-0 shrink-0 items-center gap-2 text-xs text-muted-foreground">
           {naturalSize && (
             <div
-              className="flex items-center gap-1.5 font-mono tabular-nums text-muted-foreground/80 shrink-0"
+              className={cn(
+                'shrink-0 items-center gap-1.5 font-mono tabular-nums text-muted-foreground/80',
+                hostWindowId
+                  ? 'hidden @[640px]/image-view:inline-flex'
+                  : 'hidden @[560px]/image-view:inline-flex',
+              )}
               role="group"
               aria-label={t('learningHub:image.imageInfo')}
             >
@@ -1142,7 +1110,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
             </div>
           )}
           {!hostWindowId && (
-            <span className="hidden md:inline truncate max-w-[180px] text-muted-foreground/70">{node.name}</span>
+            <span className="hidden max-w-[180px] truncate text-muted-foreground/70 @[680px]/image-view:inline">{node.name}</span>
           )}
           <PreviewEmbeddedToolbarActionsSlot />
         </div>

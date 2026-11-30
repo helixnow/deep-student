@@ -510,4 +510,36 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
     // Historical msg-a1-empty MUST remain without an attribution badge
     expect(screen.queryByTestId('memory-kernel-attribution-pill')).toBeNull();
   });
+
+  it('uses learner-friendly headings without L1/L2 prefixes and localizes subject:math weak points', async () => {
+    const viewWithSubjectPrefix = buildView({
+      learnerProfile: {
+        version: 1,
+        updated_at: '2026-11-29T00:00:00Z',
+        weak_points: [
+          {
+            subject: 'subject:math',
+            knowledge_point: '换元积分符号漏写',
+            error_pattern: '微分项遗漏',
+            evidence_count: 2,
+          },
+        ],
+        preferences: { others: [] },
+        goals: [],
+      },
+    });
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockResolvedValue(viewWithSubjectPrefix);
+
+    render(<MemoryKernelAttributionPill />);
+    const pill = await screen.findByTestId('memory-kernel-attribution-pill');
+    fireEvent.click(pill);
+
+    const popover = await screen.findByTestId('memory-kernel-attribution-popover');
+    expect(popover.textContent).toContain('长期规则');
+    expect(popover.textContent).toContain('学习偏好与活跃薄弱点');
+    expect(popover.textContent).not.toContain('L1 ');
+    expect(popover.textContent).not.toContain('L2 ');
+    expect(popover.textContent).toContain('[数学]');
+    expect(popover.textContent).not.toContain('subject:math');
+  });
 });

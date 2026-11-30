@@ -817,16 +817,17 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
         </UnifiedDragDropZone>
 
         {/* 统一底部状态与操作区：合并字数统计、模型选择与批改操作，消除多层底栏夹击 */}
-        <div className="essay-input-footer shrink-0 flex items-center justify-between gap-3 px-4 py-2 border-t border-border/25 bg-background/80">
+        <div className="essay-input-footer shrink-0 flex flex-wrap items-center justify-between gap-2 min-w-0 px-4 py-2 border-t border-border/25 bg-background/80">
           {/* 左侧：桌面端模型选择 + 字数统计 */}
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
             {models.length > 0 && (
-              <div className="essay-footer-model hidden md:block min-w-0 max-w-[180px] shrink lg:max-w-[240px] [&_button]:max-w-full">
+              <div className="essay-footer-model hidden md:flex min-w-0 max-w-[140px] sm:max-w-[180px] shrink overflow-hidden [&>div]:max-w-full [&>div]:min-w-0 [&_button]:max-w-full [&_button]:min-w-0">
                 <UnifiedModelSelector
                   models={models}
                   value={modelId || defaultModel?.id || ''}
                   onChange={setModelId}
                   disabled={isGrading}
+                  className="max-w-[140px] sm:max-w-[180px] min-w-0 shrink !shrink overflow-hidden truncate [&>span]:min-w-0 [&>span]:flex-1"
                   triggerIcon={<Robot size={14} className="shrink-0 text-muted-foreground" />}
                   placeholder={t('essay_grading:model.select')}
                   side="top"
@@ -835,12 +836,12 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             )}
             <div
               className={cn(
-                'flex min-w-0 items-center gap-2 transition-opacity duration-200 motion-reduce:transition-none',
+                'flex flex-wrap min-w-0 items-center gap-2 transition-opacity duration-200 motion-reduce:transition-none',
                 charCount > 0 || hasClearableContent ? 'opacity-100' : 'opacity-55 group-hover/source:opacity-100',
               )}
               data-essay-word-stats
             >
-              <div className="flex min-w-0 items-center gap-x-2.5 gap-y-0.5 truncate text-xs text-muted-foreground tabular-nums">
+              <div className="flex flex-wrap min-w-0 items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
                 <span className="inline-flex items-baseline gap-1 shrink-0">
                   <span>{t('essay_grading:stats.han_chars')}</span>
                   <span className="font-mono font-medium text-foreground/85">{textStats.hanChars.toLocaleString()}</span>

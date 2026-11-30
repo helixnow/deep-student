@@ -1682,8 +1682,9 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     ) : (
       <CustomScrollArea
         className={cn('h-full', className)}
-        viewportClassName="flex min-h-full flex-col items-center justify-center px-4 py-10"
+        viewportClassName="flex min-h-full flex-col px-4 py-10"
       >
+        <div className="my-auto flex w-full flex-col items-center">
         {(hasPendingDrafts || hasActiveGenTask) ? (
           <div className="mb-8 flex w-full max-w-2xl flex-col gap-3">
             {hasActiveGenTask && (
@@ -1909,6 +1910,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             )}
           </div>
         )}
+        </div>
       </CustomScrollArea>
     );
 

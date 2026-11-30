@@ -1163,6 +1163,8 @@ main {
 }
 
 .modern-viewer-toolbar {
+  container-type: inline-size;
+  container-name: viewer-toolbar;
   display: flex;
   align-items: center;
   /* N-6 补丁：居中改由首尾子元素的 auto margin 承担（见下）。
@@ -1170,15 +1172,19 @@ main {
      （左端不可滚达，实测 400px 宽下首个按钮被裁 4px），flex-start 无此问题 */
   justify-content: flex-start;
   gap: 2px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 36px;
   padding: 0 8px;
+  box-sizing: border-box;
   background: hsl(var(--card));
   border-top: 1px solid hsl(var(--border) / 0.5);
   color: hsl(var(--foreground));
   flex-shrink: 0;
-  /* N-6: 窄屏控件溢出时允许横向滚动，避免裁切不可达 */
-  overflow-x: auto;
-  overflow-y: hidden;
+  /* N-6: 窄屏控件溢出时允许横向滚动，隐藏滚动条避免挤压与遮挡 */
+  overflow: auto hidden;
+  scrollbar-width: none;
 }
 
 .modern-viewer-toolbar > * {
@@ -1364,6 +1370,69 @@ main {
 @media (pointer: coarse) {
   .modern-viewer-zoom-trigger {
     height: 36px;
+  }
+}
+
+/* app.css 晚于 tailwind utilities 加载，.modern-viewer-icon-button 的 display:inline-flex
+   会覆盖同特异度的 max-md:hidden；此处显式恢复窄视口与窄分屏容器下的重置按钮收起，
+   并在 <480px 下收紧间距/读数最小宽度，确保 360px 视口内缩放+字号双组 0 溢出 */
+@media (width < 768px) {
+  .modern-viewer-toolbar button[class*="max-md:hidden"] {
+    display: none;
+  }
+}
+
+@container viewer-toolbar (width <= 520px) {
+  .modern-viewer-toolbar button[class*="max-md:hidden"] {
+    display: none;
+  }
+}
+
+@media (width < 480px) {
+  .modern-viewer-toolbar {
+    gap: 2px;
+    padding: 0 4px;
+  }
+
+  .modern-viewer-toolbar-group {
+    gap: 1px;
+  }
+
+  .modern-viewer-divider {
+    margin: 0 1px;
+  }
+
+  .modern-viewer-zoom-trigger {
+    min-width: 46px;
+    padding: 0 4px;
+  }
+
+  .modern-viewer-zoom-readout {
+    min-width: 2.5rem;
+  }
+}
+
+@container viewer-toolbar (width < 480px) {
+  .modern-viewer-toolbar {
+    gap: 2px;
+    padding: 0 4px;
+  }
+
+  .modern-viewer-toolbar-group {
+    gap: 1px;
+  }
+
+  .modern-viewer-divider {
+    margin: 0 1px;
+  }
+
+  .modern-viewer-zoom-trigger {
+    min-width: 46px;
+    padding: 0 4px;
+  }
+
+  .modern-viewer-zoom-readout {
+    min-width: 2.5rem;
   }
 }
 

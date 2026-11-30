@@ -343,7 +343,20 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
 
   it('closes GroupEditorPanel immediately with force: true after create submit without dirty confirmation, while dirty cancel stays non-forced', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'chat_v2_list_runtime_roots') return [];
+      if (cmd === 'chat_v2_list_runtime_roots') {
+        return [
+          {
+            id: 'workspace',
+            kind: 'workspace',
+            path: '/study/math',
+            access: 'read_only',
+            label: 'Workspace',
+            description: 'Fallback workspace root',
+            session_scoped: false,
+            configured: false,
+          },
+        ];
+      }
       if (cmd === STUDY_SPACE_IPC_COMMANDS.upsertProfile) {
         return {
           spaceId: 'grp_created',
@@ -375,7 +388,7 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
     const onCloseMock = vi.fn();
     const onDirtyChangeMock = vi.fn();
 
-    render(
+    const { container } = render(
       <GroupEditorPanel
         mode="create"
         onSubmit={onSubmitMock}
@@ -384,6 +397,14 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
         embeddedInDialog
       />,
     );
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: '默认学习文件夹（只读） - /study/math' })).toBeInTheDocument();
+    });
+    expect(screen.getByText('AI 辅导指令')).toBeInTheDocument();
+    expect(screen.getByText('关联学习文件夹')).toBeInTheDocument();
+    expect(container.textContent ?? '').not.toContain('System Prompt');
+    expect(container.textContent ?? '').not.toContain('Workspace (RO)');
 
     const nameInput = screen.getByPlaceholderText(lookupZhChatV2('page.groupNamePlaceholder'));
     fireEvent.change(nameInput, { target: { value: '概率论冲刺' } });

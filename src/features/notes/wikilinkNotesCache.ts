@@ -254,15 +254,111 @@ export interface WikilinkHostResolveResult {
   candidateIds?: readonly string[];
 }
 
+function stripMarkdownExtension(value: string): string {
+  return value.replace(/\.(?:md|markdown)$/i, '').trim();
+}
+
+function normalizePathSlashes(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+}
+
+function folderPathOf(path: string | undefined): string {
+  if (!path) return '';
+  const normalized = normalizePathSlashes(path);
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx > 0 ? normalized.slice(0, slashIdx) : '';
+}
+
+function resolveFallbackFromCache(rawTarget: string): WikilinkHostResolveResult | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || cache.length === 0) return null;
+
+  // 1. 剥离 `.md` / `.markdown` 后再查一次标准索引（支持 `[[Target Note.md]]`）
+  const withoutExt = stripMarkdownExtension(trimmed);
+  if (withoutExt && withoutExt !== trimmed && !withoutExt.includes('/')) {
+    const direct = getIndex().resolve(withoutExt);
+    if (direct.noteId) {
+      return {
+        resolved: true,
+        noteId: direct.noteId,
+        ...(direct.ambiguous ? { ambiguous: true, candidateIds: direct.candidateIds } : {}),
+      };
+    }
+  }
+
+  // 2. 路径型目标（如 `[[folder/Target Note]]`、`[[/folder/note_1]]`）
+  if (!trimmed.includes('/') && !trimmed.includes('\\')) return null;
+  const normalizedTarget = normalizePathSlashes(withoutExt || trimmed);
+  if (!normalizedTarget) return null;
+
+  const exactPathMatches = cache.filter(
+    (entry) => entry.path && normalizePathSlashes(entry.path) === normalizedTarget,
+  );
+  if (exactPathMatches.length === 1) {
+    return { resolved: true, noteId: exactPathMatches[0].id };
+  }
+
+  const slashIdx = normalizedTarget.lastIndexOf('/');
+  const targetFolder = slashIdx > 0 ? normalizedTarget.slice(0, slashIdx).toLocaleLowerCase() : '';
+  const leaf = (slashIdx >= 0 ? normalizedTarget.slice(slashIdx + 1) : normalizedTarget).trim();
+  if (!leaf) return null;
+  const leafLower = leaf.toLocaleLowerCase();
+
+  const scopedMatches = cache.filter((entry) => {
+    const entryFolder = folderPathOf(entry.path).toLocaleLowerCase();
+    const folderOk = !targetFolder || entryFolder === targetFolder || entryFolder.endsWith(`/${targetFolder}`);
+    if (!folderOk) return false;
+    return (
+      entry.id === leaf ||
+      stripMarkdownExtension(entry.title).toLocaleLowerCase() === leafLower
+    );
+  });
+
+  if (scopedMatches.length === 1) {
+    return { resolved: true, noteId: scopedMatches[0].id };
+  }
+  if (scopedMatches.length > 1) {
+    const sortedIds = scopedMatches.map((entry) => entry.id).sort();
+    return {
+      resolved: true,
+      noteId: sortedIds[0],
+      ambiguous: true,
+      candidateIds: sortedIds,
+    };
+  }
+  return null;
+}
+
 export function resolveWikilinkTarget(target: string): WikilinkHostResolveResult {
   maybeRefreshInBackground();
   const r = getIndex().resolve(target);
+  if (r.noteId) {
+    return {
+      resolved: true,
+      noteId: r.noteId,
+      // 仅在歧义时携带扩展字段，保持既有 { resolved, noteId } 断言不变
+      ...(r.ambiguous ? { ambiguous: true, candidateIds: r.candidateIds } : {}),
+    };
+  }
+  const fallback = resolveFallbackFromCache(target);
+  if (fallback) return fallback;
   return {
-    resolved: Boolean(r.noteId),
-    noteId: r.noteId,
-    // 仅在歧义时携带扩展字段，保持既有 { resolved, noteId } 断言不变
-    ...(r.ambiguous ? { ambiguous: true, candidateIds: r.candidateIds } : {}),
+    resolved: false,
+    noteId: null,
   };
+}
+
+/**
+ * 点击双链时的异步兜底解析：当内存索引尚未暖机或错过了 watch 事件导致未命中时，
+ * 主动拉取一次最新笔记列表后再解析，避免真实存在的目标笔记误弹「尚未创建」。
+ */
+export async function resolveWikilinkTargetWithRefresh(
+  target: string,
+): Promise<WikilinkHostResolveResult> {
+  const initial = resolveWikilinkTarget(target);
+  if (initial.resolved) return initial;
+  await refreshWikilinkNotesCache();
+  return resolveWikilinkTarget(target);
 }
 
 /** Crepe plugins.wikilink 最小配置（契约：返回形状固定为 { getNotes, resolve }，resolve 同步） */

@@ -949,7 +949,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     return () => { container.removeEventListener('dragover', onDragOver, true); container.removeEventListener('drop', onDrop, true); };
   }, [editorApi, effectiveReadOnly]);
 
-  useEffect(() => { void refreshWikilinkNotesCache(); }, []);
+  useEffect(() => { void refreshWikilinkNotesCache(); }, [noteId]);
 
   useEffect(() => {
     if (!editorApi || !noteId) return;

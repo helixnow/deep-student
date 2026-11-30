@@ -1251,6 +1251,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   <div className="space-y-2 pt-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
+                        aria-label={t('page.groupDefaultRuntimeRoot')}
                         value={defaultRuntimeRootId}
                         onChange={(e) => handleSelectRuntimeRoot(e.target.value)}
                         disabled={rootsLoading || isAuthorizingRoot}
@@ -1263,13 +1264,26 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               {selectedRuntimeRootPath || defaultRuntimeRootId}
                             </option>
                           )}
-                        {runtimeRoots.map((root) => (
-                          <option key={root.id} value={root.id}>
-                            {root.label || root.id}
-                            {root.access === 'read_only' ? ' (RO)' : ''}
-                            {root.path ? ` - ${root.path}` : ''}
-                          </option>
-                        ))}
+                        {runtimeRoots.map((root) => {
+                          const rawLabel = (root.label || '').trim();
+                          const baseLabel =
+                            root.id === 'workspace' && (!rawLabel || rawLabel === 'Workspace')
+                              ? t('studySpace.fields.runtimeRootWorkspaceLabel')
+                              : root.id === 'host' && (!rawLabel || rawLabel === 'Host cwd')
+                                ? t('studySpace.fields.runtimeRootHostLabel')
+                                : rawLabel || root.id;
+                          const accessSuffix =
+                            root.access === 'read_only'
+                              ? t('studySpace.fields.runtimeRootReadOnlySuffix')
+                              : '';
+                          return (
+                            <option key={root.id} value={root.id}>
+                              {baseLabel}
+                              {accessSuffix}
+                              {root.path ? ` - ${root.path}` : ''}
+                            </option>
+                          );
+                        })}
                       </select>
                       {!isMobilePlatform() ? (
                         <DsButton
