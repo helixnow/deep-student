@@ -553,7 +553,11 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
    * 执行菜单动作。格式类操作（颜色/加粗/标题等）传 keepOpen 保持菜单打开，
    * 支持连续调整；动作类（删除/新建等）默认关闭。
    */
+  const actionTriggeredRef = useRef(false);
   const exec = useCallback((action: () => void, opts?: { keepOpen?: boolean }) => {
+    if (!opts?.keepOpen) {
+      actionTriggeredRef.current = true;
+    }
     action();
     if (!opts?.keepOpen) onClose();
   }, [onClose]);
@@ -717,19 +721,24 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   // 打开时把焦点移入菜单容器（方向键立即可用），关闭时归还原焦点
   useEffect(() => {
     if (!isOpen) return;
+    actionTriggeredRef.current = false;
     const menuEl = menuRef.current;
     const prevActive = window.document.activeElement;
     const frame = requestAnimationFrame(() => menuEl?.focus({ preventScroll: true }));
     return () => {
       cancelAnimationFrame(frame);
+      // 若通过菜单项触发了动作（如新建子节点进入编辑态、打开关联资源选择器），
+      // 绝不把焦点强行拉回触发菜单的旧节点，否则会触发新建空节点的失焦自毁或抢走浮层焦点。
+      if (actionTriggeredRef.current || storeApi.getState().editingNodeId !== null) {
+        return;
+      }
       const active = window.document.activeElement;
-      // 只有焦点仍属于菜单（或已丢到 body）时才归还，避免抢走动作设置的编辑焦点
       const focusIsOurs = active === window.document.body || (menuEl?.contains(active) ?? false);
       if (focusIsOurs && prevActive instanceof HTMLElement && prevActive.isConnected) {
         prevActive.focus({ preventScroll: true });
       }
     };
-  }, [isOpen]);
+  }, [isOpen, storeApi]);
 
   // 越界钳位：渲染后同步测量，定位完成前保持不可见，避免第一帧闪跳
   useLayoutEffect(() => {

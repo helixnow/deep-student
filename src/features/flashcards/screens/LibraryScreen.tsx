@@ -79,7 +79,11 @@ import { buildDeckTree, flattenDeckTree } from '../library/deckTree';
 import '../library/library.css';
 import { exportLibraryApkg, exportLibraryCsv } from '../library/exportLibrary';
 import { parseFlashcardsFromCsv } from '../library/csvFlashcards';
-import { openImageOcclusionBuilder } from '../occlusion/ImageOcclusionBuilderModal';
+import {
+  ImageOcclusionBuilderPanel,
+  type ImageOcclusionBuilderSaveBridge,
+  type OpenImageOcclusionBuilderDetail,
+} from '@/components/anki/occlusion/ImageOcclusionBuilderPanel';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { usesAndroidSaf } from '@/utils/fileManager';
 import { isWebUiShell } from '@/utils/platform';
@@ -112,6 +116,8 @@ interface ApkgImportSummary {
 export interface LibraryScreenProps {
   /** 从今日屏移动顶栏「+ 新建卡片」跳转过来时自动打开新建表单 */
   autoOpenComposer?: boolean;
+  autoOpenComposerMode?: 'basic' | 'cloze' | 'occlusion';
+  autoOpenOcclusionDetail?: OpenImageOcclusionBuilderDetail;
   onAutoOpenComposerConsumed?: () => void;
 }
 
@@ -238,6 +244,8 @@ function countBatchMedia(cards: readonly AnkiLibraryCard[]): number {
 
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   autoOpenComposer = false,
+  autoOpenComposerMode,
+  autoOpenOcclusionDetail,
   onAutoOpenComposerConsumed,
 }) => {
   // Hydrate persisted library pagination/filter/scroll snapshot synchronously before
@@ -316,7 +324,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     () => initialHydratedView?.filtersOpen ?? false,
   );
   const filtersId = useId();
-  const [draftMode, setDraftMode] = useState<'basic' | 'cloze'>('basic');
+  const [draftMode, setDraftMode] = useState<'basic' | 'cloze' | 'occlusion'>('basic');
+  const [occlusionDetail, setOcclusionDetail] = useState<OpenImageOcclusionBuilderDetail | undefined>(undefined);
+  const [occlusionSaveBridge, setOcclusionSaveBridge] = useState<ImageOcclusionBuilderSaveBridge>({
+    canSave: false,
+    saving: false,
+    boxCount: 0,
+    submit: () => {},
+  });
   const [draftFront, setDraftFront] = useState('');
   const [draftBack, setDraftBack] = useState('');
   const [draftDeck, setDraftDeck] = useState('');
@@ -878,13 +893,15 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   // ---------- 新建 / 导入 ----------
   const draftClozeInvalid = draftMode === 'cloze' && draftFront.trim().length > 0 && !hasValidCloze(draftFront);
-  const draftValid = draftFront.trim().length > 0
+  const draftValid = draftMode !== 'occlusion'
+    && draftFront.trim().length > 0
     && (draftMode === 'cloze' ? hasValidCloze(draftFront) : draftBack.trim().length > 0);
   const openComposerWithDefaultDeck = useCallback(() => {
     setDraftDeck((prev) => {
       if (prev.trim()) return prev;
       return deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '';
     });
+    setDraftMode((prev) => (prev === 'occlusion' ? 'basic' : prev));
     setImportPanelMode(null);
     setComposerSessionKey((seq) => seq + 1);
     setComposerOpen(true);
@@ -892,9 +909,20 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   useEffect(() => {
     if (!autoOpenComposer) return;
-    openComposerWithDefaultDeck();
+    const requestedMode = autoOpenComposerMode ?? 'basic';
+    const fallbackDeck = deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : '';
+    setDraftDeck((prev) => (prev.trim() ? prev : fallbackDeck));
+    setDraftMode(requestedMode);
+    if (requestedMode === 'occlusion') {
+      setOcclusionDetail(
+        autoOpenOcclusionDetail ?? (fallbackDeck ? { defaultDeckName: fallbackDeck } : undefined),
+      );
+    }
+    setImportPanelMode(null);
+    setComposerSessionKey((seq) => seq + 1);
+    setComposerOpen(true);
     onAutoOpenComposerConsumed?.();
-  }, [autoOpenComposer, openComposerWithDefaultDeck, onAutoOpenComposerConsumed]);
+  }, [autoOpenComposer, autoOpenComposerMode, autoOpenOcclusionDetail, deckFilter, onAutoOpenComposerConsumed]);
 
   const handleInsertDraftCloze = useCallback((el: HTMLTextAreaElement | HTMLInputElement | null) => {
     const { nextValue, nextSelectionStart, nextSelectionEnd } = insertClozeDeletion(
@@ -1297,19 +1325,43 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       : translate('library.export.csv');
 
   const closeComposer = useCallback(() => {
-    if (!creating) setComposerOpen(false);
-  }, [creating]);
+    if (!creating && !occlusionSaveBridge.saving) {
+      setComposerOpen(false);
+    }
+  }, [creating, occlusionSaveBridge.saving]);
   const handleOpenOcclusionBuilder = useCallback(() => {
-    openImageOcclusionBuilder({
-      defaultDeckName: deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined,
-    });
+    const defaultDeckName = deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined;
+    setImportPanelMode(null);
+    setOcclusionDetail(defaultDeckName ? { defaultDeckName } : undefined);
+    setDraftMode('occlusion');
+    setComposerSessionKey((seq) => seq + 1);
+    setComposerOpen(true);
   }, [deckFilter]);
+  const handleOcclusionSaved = useCallback(() => {
+    void refresh();
+    setOcclusionDetail(undefined);
+    setDraftMode('basic');
+    setComposerSessionKey((seq) => seq + 1);
+    setComposerOpen(false);
+  }, [refresh]);
+  const isOcclusionDraft = draftMode === 'occlusion';
   const mobileChrome = useFlashcardsMobileChrome({
-    title: t(composerOpen ? 'library.create.new' : 'library.title'),
+    title: t(
+      composerOpen
+        ? (isOcclusionDraft ? 'occlusion.modalTitle' : 'library.create.new')
+        : 'library.title',
+    ),
     subtitle: composerOpen ? undefined : loading ? t('library.loading') : totalLabel,
     onBack: composerOpen ? closeComposer : backToToday,
     rightActions: composerOpen ? (
-      <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('library.create.save')} disabled={!draftValid || creating} onClick={handleSubmitDraft}>
+      <DsButton
+        variant="ghost"
+        size="icon"
+        className="!min-h-11 !min-w-11"
+        aria-label={t(isOcclusionDraft ? 'occlusion.saveAndEnqueue' : 'library.create.save')}
+        disabled={isOcclusionDraft ? (!occlusionSaveBridge.canSave || occlusionSaveBridge.saving) : (!draftValid || creating)}
+        onClick={isOcclusionDraft ? occlusionSaveBridge.submit : handleSubmitDraft}
+      >
         <FloppyDisk size={20} />
       </DsButton>
     ) : <>
@@ -1329,7 +1381,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </AppMenuContent>
       </AppMenu>
     </>,
-  }, [t, composerOpen, loading, totalLabel, closeComposer, backToToday, draftValid, creating, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel]);
+  }, [t, composerOpen, isOcclusionDraft, loading, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel]);
 
   // A phone composer is a subpage of the library: keep its draft/list state here,
   // while the host owns the title, back and save action.
@@ -1340,7 +1392,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <div
             role="group"
             aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-            className="inline-flex items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+            className="inline-flex flex-wrap items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
           >
             <DsButton
               type="button"
@@ -1374,6 +1426,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             >
               {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
             </DsButton>
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-pressed={draftMode === 'occlusion'}
+              data-testid="fc-lib-create-mode-occlusion"
+              onClick={() => setDraftMode('occlusion')}
+              className={cn(
+                'min-h-[36px] rounded-md px-3 text-xs font-medium',
+                draftMode === 'occlusion'
+                  ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {translate('library.create.typeOcclusion', { defaultValue: 'Image occlusion' })}
+            </DsButton>
           </div>
           {draftMode === 'cloze' ? (
             <DsButton
@@ -1393,70 +1461,86 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             </DsButton>
           ) : null}
         </div>
-        <label className="flex flex-col gap-2 text-sm font-medium">
-          {draftMode === 'cloze'
-            ? translate('library.create.clozeTextLabel', { defaultValue: 'Cloze text (with {{c1::...}})' })
-            : t('library.create.frontLabel')}
-          <textarea
-            ref={mobileFrontRef}
-            autoFocus
-            rows={5}
-            value={draftFront}
-            onChange={(event) => setDraftFront(event.target.value)}
-            placeholder={draftMode === 'cloze'
-              ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
-              : t('library.create.frontPlaceholder')}
-            className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
-          />
-        </label>
-        {draftClozeInvalid ? (
-          <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
-            <Warning size={13} aria-hidden="true" />
-            {t('session.invalidClozeEdit')}
-          </p>
-        ) : null}
-        <label className="flex flex-col gap-2 text-sm font-medium">
-          {draftMode === 'cloze'
-            ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
-            : t('library.create.backLabel')}
-          <textarea
-            ref={mobileBackRef}
-            rows={4}
-            value={draftBack}
-            onChange={(event) => setDraftBack(event.target.value)}
-            placeholder={draftMode === 'cloze'
-              ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
-              : t('library.create.backPlaceholder')}
-            className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
-          />
-        </label>
-        <label className="flex flex-col gap-2 text-sm font-medium">
-          {translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
-          <Input
-            value={draftTags}
-            onChange={(event) => setDraftTags(event.target.value)}
-            placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
-            data-testid="fc-lib-create-tags"
-            className="h-11 text-base font-normal"
-          />
-        </label>
-        <label className="flex flex-col gap-2 text-sm font-medium">
-          {t('library.create.deckLabel')}
-          <Input
-            value={draftDeck}
-            onChange={(event) => setDraftDeck(event.target.value)}
-            list={`${filtersId}-deck-suggestions`}
-            placeholder={t('library.create.deckPlaceholder')}
-            className="h-11 text-base font-normal"
-          />
-          <datalist id={`${filtersId}-deck-suggestions`}>
-            {namedDeckPaths.map((path) => (
-              <option key={path} value={path} />
-            ))}
-          </datalist>
-        </label>
-        <p className="text-xs text-muted-foreground">{t(creating ? 'library.create.saving' : 'library.create.hint')}</p>
-        {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
+        {draftMode === 'occlusion' ? (
+          <div data-testid="image-occlusion-builder-inline">
+            <ImageOcclusionBuilderPanel
+              initialDetail={occlusionDetail}
+              defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
+              deckSuggestions={namedDeckPaths}
+              hideHeader
+              hideFooterActions
+              onSaveBridgeChange={setOcclusionSaveBridge}
+              onSaved={handleOcclusionSaved}
+            />
+          </div>
+        ) : (
+          <>
+            <label className="flex flex-col gap-2 text-sm font-medium">
+              {draftMode === 'cloze'
+                ? translate('library.create.clozeTextLabel', { defaultValue: 'Cloze text (with {{c1::...}})' })
+                : t('library.create.frontLabel')}
+              <textarea
+                ref={mobileFrontRef}
+                autoFocus
+                rows={5}
+                value={draftFront}
+                onChange={(event) => setDraftFront(event.target.value)}
+                placeholder={draftMode === 'cloze'
+                  ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
+                  : t('library.create.frontPlaceholder')}
+                className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
+              />
+            </label>
+            {draftClozeInvalid ? (
+              <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
+                <Warning size={13} aria-hidden="true" />
+                {t('session.invalidClozeEdit')}
+              </p>
+            ) : null}
+            <label className="flex flex-col gap-2 text-sm font-medium">
+              {draftMode === 'cloze'
+                ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
+                : t('library.create.backLabel')}
+              <textarea
+                ref={mobileBackRef}
+                rows={4}
+                value={draftBack}
+                onChange={(event) => setDraftBack(event.target.value)}
+                placeholder={draftMode === 'cloze'
+                  ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
+                  : t('library.create.backPlaceholder')}
+                className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
+              />
+            </label>
+            <label className="flex flex-col gap-2 text-sm font-medium">
+              {translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
+              <Input
+                value={draftTags}
+                onChange={(event) => setDraftTags(event.target.value)}
+                placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
+                data-testid="fc-lib-create-tags"
+                className="h-11 text-base font-normal"
+              />
+            </label>
+            <label className="flex flex-col gap-2 text-sm font-medium">
+              {t('library.create.deckLabel')}
+              <Input
+                value={draftDeck}
+                onChange={(event) => setDraftDeck(event.target.value)}
+                list={`${filtersId}-deck-suggestions`}
+                placeholder={t('library.create.deckPlaceholder')}
+                className="h-11 text-base font-normal"
+              />
+              <datalist id={`${filtersId}-deck-suggestions`}>
+                {namedDeckPaths.map((path) => (
+                  <option key={path} value={path} />
+                ))}
+              </datalist>
+            </label>
+            <p className="text-xs text-muted-foreground">{t(creating ? 'library.create.saving' : 'library.create.hint')}</p>
+            {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
+          </>
+        )}
       </div>
     </CustomScrollArea>;
   }
@@ -1505,19 +1589,21 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {!isSmallScreen && translate('library.create.new')}
         </DsButton>
       )}
-      <DsButton
-        type="button"
-        variant="default"
-        iconOnly={isSmallScreen}
-        aria-label={translate('occlusion.newCardButton')}
-        onClick={handleOpenOcclusionBuilder}
-        title={translate('occlusion.newCardButton')}
-        className="fc-lib-create-cta text-sm"
-        data-testid="fc-lib-new-occlusion"
-      >
-        <ImageSquare size={18} />
-        {!isSmallScreen && translate('occlusion.newCardButton')}
-      </DsButton>
+      {!composerOpen && (
+        <DsButton
+          type="button"
+          variant="default"
+          iconOnly={isSmallScreen}
+          aria-label={translate('occlusion.newCardButton')}
+          onClick={handleOpenOcclusionBuilder}
+          title={translate('occlusion.newCardButton')}
+          className="fc-lib-create-cta text-sm"
+          data-testid="fc-lib-new-occlusion"
+        >
+          <ImageSquare size={18} />
+          {!isSmallScreen && translate('occlusion.newCardButton')}
+        </DsButton>
+      )}
       <AppMenu>
         <AppMenuTrigger asChild>
           <DsButton
@@ -2107,7 +2193,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <div
               role="group"
               aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-              className="inline-flex items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+              className="inline-flex flex-wrap items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
             >
               <DsButton
                 type="button"
@@ -2141,6 +2227,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               >
                 {translate('library.create.typeCloze', { defaultValue: 'Cloze deletion' })}
               </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={draftMode === 'occlusion'}
+                data-testid="fc-lib-create-mode-occlusion"
+                onClick={() => setDraftMode('occlusion')}
+                className={cn(
+                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  draftMode === 'occlusion'
+                    ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {translate('library.create.typeOcclusion', { defaultValue: 'Image occlusion' })}
+              </DsButton>
             </div>
             {draftMode === 'cloze' ? (
               <DsButton
@@ -2160,90 +2262,106 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               </DsButton>
             ) : null}
           </div>
-          <Input
-            ref={desktopFrontRef}
-            aria-label={translate('library.create.frontLabel')}
-            value={draftFront}
-            onChange={(event) => setDraftFront(event.target.value)}
-            placeholder={draftMode === 'cloze'
-              ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
-              : translate('library.create.frontPlaceholder')}
-            className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
-          />
-          {draftClozeInvalid ? (
-            <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
-              <Warning size={13} aria-hidden="true" />
-              {t('session.invalidClozeEdit')}
-            </p>
-          ) : null}
-          <Input
-            ref={desktopBackRef}
-            aria-label={translate('library.create.backLabel')}
-            value={draftBack}
-            onChange={(event) => setDraftBack(event.target.value)}
-            placeholder={draftMode === 'cloze'
-              ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
-              : translate('library.create.backPlaceholder')}
-            className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
-          />
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <Input
-              aria-label={translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
-              value={draftTags}
-              onChange={(event) => setDraftTags(event.target.value)}
-              placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
-              className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
-              data-testid="fc-lib-create-tags"
-            />
-            <Input
-              aria-label={translate('library.create.deckLabel')}
-              value={draftDeck}
-              onChange={(event) => setDraftDeck(event.target.value)}
-              list={`${filtersId}-deck-suggestions`}
-              placeholder={translate('library.create.deckPlaceholder')}
-              className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
-              data-testid="fc-lib-create-deck"
-            />
-            <AppSelect
-              data-testid="fc-lib-create-template"
-              ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-              value={draftTemplateId}
-              onValueChange={setDraftTemplateId}
-              options={templateSelectOptions}
-              size="default"
-              variant="outline"
-              width={240}
-              align="start"
-              className="h-10 w-full border-border/60 text-sm font-normal"
-            />
-          </div>
-          <datalist id={`${filtersId}-deck-suggestions`}>
-            {namedDeckPaths.map((path) => (
-              <option key={path} value={path} />
-            ))}
-          </datalist>
-          <div className="fc-lib-composer-actions">
-            <DsButton
-              type="button"
-              variant="primary"
-              disabled={!draftValid || creating}
-              onClick={handleSubmitDraft}
-              title={draftValid ? undefined : translate('library.create.incomplete')}
-              className="fc-lib-create-cta text-sm"
-            >
-              {creating ? translate('library.create.saving') : translate('library.create.save')}
-            </DsButton>
-            <DsButton
-              type="button"
-              variant="ghost"
-              disabled={creating}
-              onClick={closeComposer}
-              className="text-sm"
-            >
-              {translate('common:cancel', { defaultValue: 'Cancel' })}
-            </DsButton>
-            <p className="fc-lib-composer-hint">{translate('library.create.hint')}</p>
-          </div>
+          {draftMode === 'occlusion' ? (
+            <div data-testid="image-occlusion-builder-inline">
+              <ImageOcclusionBuilderPanel
+                initialDetail={occlusionDetail}
+                defaultDeckName={draftDeck.trim() || (deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined)}
+                deckSuggestions={namedDeckPaths}
+                hideHeader
+                onSaveBridgeChange={setOcclusionSaveBridge}
+                onCancel={closeComposer}
+                onSaved={handleOcclusionSaved}
+              />
+            </div>
+          ) : (
+            <>
+              <Input
+                ref={desktopFrontRef}
+                aria-label={translate('library.create.frontLabel')}
+                value={draftFront}
+                onChange={(event) => setDraftFront(event.target.value)}
+                placeholder={draftMode === 'cloze'
+                  ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
+                  : translate('library.create.frontPlaceholder')}
+                className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+              />
+              {draftClozeInvalid ? (
+                <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
+                  <Warning size={13} aria-hidden="true" />
+                  {t('session.invalidClozeEdit')}
+                </p>
+              ) : null}
+              <Input
+                ref={desktopBackRef}
+                aria-label={translate('library.create.backLabel')}
+                value={draftBack}
+                onChange={(event) => setDraftBack(event.target.value)}
+                placeholder={draftMode === 'cloze'
+                  ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
+                  : translate('library.create.backPlaceholder')}
+                className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+              />
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  aria-label={translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
+                  value={draftTags}
+                  onChange={(event) => setDraftTags(event.target.value)}
+                  placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
+                  className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                  data-testid="fc-lib-create-tags"
+                />
+                <Input
+                  aria-label={translate('library.create.deckLabel')}
+                  value={draftDeck}
+                  onChange={(event) => setDraftDeck(event.target.value)}
+                  list={`${filtersId}-deck-suggestions`}
+                  placeholder={translate('library.create.deckPlaceholder')}
+                  className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                  data-testid="fc-lib-create-deck"
+                />
+                <AppSelect
+                  data-testid="fc-lib-create-template"
+                  ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
+                  value={draftTemplateId}
+                  onValueChange={setDraftTemplateId}
+                  options={templateSelectOptions}
+                  size="default"
+                  variant="outline"
+                  width={240}
+                  align="start"
+                  className="h-10 w-full border-border/60 text-sm font-normal"
+                />
+              </div>
+              <datalist id={`${filtersId}-deck-suggestions`}>
+                {namedDeckPaths.map((path) => (
+                  <option key={path} value={path} />
+                ))}
+              </datalist>
+              <div className="fc-lib-composer-actions">
+                <DsButton
+                  type="button"
+                  variant="primary"
+                  disabled={!draftValid || creating}
+                  onClick={handleSubmitDraft}
+                  title={draftValid ? undefined : translate('library.create.incomplete')}
+                  className="fc-lib-create-cta text-sm"
+                >
+                  {creating ? translate('library.create.saving') : translate('library.create.save')}
+                </DsButton>
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  disabled={creating}
+                  onClick={closeComposer}
+                  className="text-sm"
+                >
+                  {translate('common:cancel', { defaultValue: 'Cancel' })}
+                </DsButton>
+                <p className="fc-lib-composer-hint">{translate('library.create.hint')}</p>
+              </div>
+            </>
+          )}
         </div>
       ) : null}
 

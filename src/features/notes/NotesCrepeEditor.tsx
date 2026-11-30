@@ -1821,7 +1821,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         data-focus-chrome={focus.focusChromePhase}
       >
         {hasMobileResourceMenu && mobileResourceMenu?.element && shellInViewport && !suppressMobileToolbar && createPortal(
-          <div onClick={(event) => { if ((event.target as HTMLElement).closest('button:not([data-keep-open])')) mobileResourceMenu.close(); }}>
+          <div
+            className="max-h-[calc(100dvh-5rem)] overflow-y-auto overscroll-contain"
+            onClick={(event) => { if ((event.target as HTMLElement).closest('button:not([data-keep-open])')) mobileResourceMenu.close(); }}
+          >
             {pageActions}{headerActions}
           </div>,
           mobileResourceMenu.element,
@@ -2167,7 +2170,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 defaultValue={initialContent} onChange={handleRichEditorChange}
                 onDocumentChange={save.handleDocumentChange} onFormattingChange={handleFormattingChange}
                 onReady={handleEditorReady} readonly={effectiveReadOnly} selectionActions={selectionActions}
-                plugins={{ wikilink: buildWikilinkPluginHostConfig(), inlineCards: noteId ? { noteId } : true, highlight: true }}
+                plugins={{ wikilink: buildWikilinkPluginHostConfig(noteId), inlineCards: noteId ? { noteId } : true, highlight: true }}
               />
             </div>
             {windowingState?.enabled && (windowingState.hasMore || windowingState.isLoadingMore || windowingState.loadMoreError) && (

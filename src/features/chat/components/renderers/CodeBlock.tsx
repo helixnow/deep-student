@@ -779,7 +779,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
               startOnLoad: false,
               securityLevel: 'strict',
               ...themeConfig,
-              flowchart: { useMaxWidth: true },
+              flowchart: { useMaxWidth: true, padding: 14 },
               sequence: { useMaxWidth: true },
             });
           }

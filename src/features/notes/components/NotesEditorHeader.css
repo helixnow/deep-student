@@ -353,7 +353,7 @@
   gap: 2px;
   height: 22px;
   margin: 0 0 2px -6px;
-  opacity: 0;
+  opacity: 0.72;
   transition: opacity 150ms ease;
 }
 
@@ -364,21 +364,19 @@
   opacity: 1;
 }
 
-/* 触屏没有 hover：平时不占视觉（与 Notion 移动端一致），编辑标题或操作其中按钮时才出现 */
+/* 触屏没有 hover：常显弱化操作行，确保失焦后仍可直接再次点按「添加图标 / 添加标签」 */
 @media (hover: none), (pointer: coarse) {
   .notes-document-affordances {
-    height: 0;
-    margin-bottom: 0;
-    overflow: hidden;
+    height: 36px;
+    margin-bottom: 4px;
+    opacity: 0.85;
+    overflow: visible;
     transition: none;
   }
 
   .notes-document-header:focus-within .notes-document-affordances,
   .notes-document-affordances:has([aria-expanded='true']) {
-    height: 44px;
-    margin-bottom: 6px;
     opacity: 1;
-    overflow: visible;
   }
 }
 

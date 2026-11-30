@@ -194,6 +194,10 @@ export function createSafeAutomdShouldSyncNode(prevCfg: InlineSyncConfig): Shoul
     if (!baseShouldSync(context)) return false;
     const { prevNode, nextNode, tr, text } = context;
     if (tr?.selection instanceof NodeSelection) return false;
+    if (!text || nextNode.content.size === 0 || !nextNode.textContent) return false;
+    if (placeholders.length > 0 && !placeholders.some((p) => nextNode.textContent.includes(p))) {
+      return false;
+    }
     if (
       text.includes('$') ||
       prevNode.textContent.includes('$') ||

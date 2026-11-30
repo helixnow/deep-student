@@ -366,54 +366,31 @@
 .fc-lib-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 0;
-  border-radius: 0;
-  font-size: 11.5px;
-  line-height: 1.4;
+  padding: 0 5px;
+  border: 1px solid hsl(var(--border) / 70%);
+  border-radius: 4px;
+  font-size: var(--font-size-2xs, 11px);
+  line-height: 1.5;
   white-space: nowrap;
-  background: transparent;
+  background: hsl(var(--muted) / 35%);
   color: hsl(var(--muted-foreground));
 }
 
-.fc-lib-badge::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background: hsl(var(--muted-foreground) / 0.45);
-}
-
-.fc-lib-badge[data-status='new']::before {
-  background: hsl(var(--info));
-}
-
-.fc-lib-badge[data-status='learning']::before,
-.fc-lib-badge[data-status='relearning']::before {
-  background: hsl(var(--warning));
-}
-
-.fc-lib-badge[data-status='review']::before {
-  background: hsl(var(--success));
+.fc-lib-badge[data-status='new'] {
+  color: hsl(var(--foreground) / 85%);
 }
 
 .fc-lib-badge[data-status='suspended'] {
-  color: hsl(var(--muted-foreground) / 0.7);
+  color: hsl(var(--muted-foreground) / 70%);
   text-decoration: line-through;
-}
-
-.fc-lib-badge[data-status='suspended']::before {
-  background: hsl(var(--muted-foreground) / 0.35);
+  background: transparent;
 }
 
 .fc-lib-badge[data-status='due'] {
   color: hsl(var(--danger));
+  border-color: hsl(var(--danger) / 35%);
+  background: hsl(var(--danger) / 8%);
   font-weight: 500;
-}
-
-.fc-lib-badge[data-status='due']::before {
-  background: hsl(var(--danger));
 }
 
 /* ---------- 行内展开（grid rows 高度动画） ---------- */

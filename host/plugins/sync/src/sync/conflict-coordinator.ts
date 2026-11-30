@@ -205,7 +205,7 @@ function resolveOnDatabase(
   const recordedLocalSnapshot = localStripped.data;
   const recordedCloudSnapshot = cloudStripped.data;
 
-  if (resolution !== 'keep_local') {
+  if (resolution === 'keep_cloud') {
     const matches = snapshotMatchesForConflictCheck(currentLocalSnapshot, recordedLocalSnapshot)
       || snapshotMatchesForConflictCheck(currentLocalSnapshot, recordedCloudSnapshot);
     if (!matches) {
@@ -233,7 +233,10 @@ function resolveOnDatabase(
       virtualContentMd = cloudStripped.virtualContentMd;
       break;
     case 'keep_both': {
-      if (!isJsonObject(recordedLocalSnapshot) || !isJsonObject(recordedCloudSnapshot)) {
+      const effectiveLocalForCheck = isJsonObject(currentLocalSnapshot)
+        ? currentLocalSnapshot
+        : recordedLocalSnapshot;
+      if (!isJsonObject(effectiveLocalForCheck) || !isJsonObject(recordedCloudSnapshot)) {
         throw new CommandError('仅当本地与云端均存在记录内容时才支持保留两者');
       }
       if (isCompositePrimaryKeyTable(tableName)) {
@@ -333,13 +336,16 @@ function resolveOnDatabase(
             throw new SyncError('Database error: 本地记录在提交冲突决策前发生变化');
           }
           if (resolution === 'keep_both') {
+            const localDrifted = !snapshotMatchesForConflictCheck(latest, recordedLocalSnapshot);
+            const liveLocalSnapshot = isJsonObject(latest) ? latest : recordedLocalSnapshot;
             capturedLocalNoteBody = captureLocalNoteBodyBeforeOverwrite(
               tx,
               tableName,
               recordId,
-              localStripped.virtualContentMd,
-              recordedLocalSnapshot,
+              localDrifted ? null : localStripped.virtualContentMd,
+              liveLocalSnapshot,
               recordedCloudSnapshot,
+              localDrifted,
             );
             capturedLocalLinkedNote = captureLocalLinkedNoteConflictBeforeOverwrite(tx, tableName, recordId);
           }
@@ -370,7 +376,10 @@ function resolveOnDatabase(
           if (operation !== 'Delete') {
             ensurePendingChangeLog(tx, tableName, recordId, 'UPDATE', now);
           }
-          if (resolution === 'keep_both' && tableName === 'resources' && isJsonObject(recordedLocalSnapshot)) {
+          const liveLocalForCopy = isJsonObject(preflightSnapshot)
+            ? preflightSnapshot
+            : recordedLocalSnapshot;
+          if (resolution === 'keep_both' && tableName === 'resources' && isJsonObject(liveLocalForCopy)) {
             createLocalConflictCopy(
               tx,
               tableName,
@@ -378,7 +387,7 @@ function resolveOnDatabase(
               idColumn,
               now,
               epochMs,
-              recordedLocalSnapshot,
+              liveLocalForCopy,
               capturedLocalNoteBody,
               capturedLocalLinkedNote,
               conflictCopyLabel,
@@ -392,10 +401,10 @@ function resolveOnDatabase(
             now,
             epochMs,
             virtualContentMd,
-            recordedLocalSnapshot,
+            liveLocalForCopy,
             recordedCloudSnapshot,
           );
-          if (resolution === 'keep_both' && tableName !== 'resources' && isJsonObject(recordedLocalSnapshot)) {
+          if (resolution === 'keep_both' && tableName !== 'resources' && isJsonObject(liveLocalForCopy)) {
             createLocalConflictCopy(
               tx,
               tableName,
@@ -403,7 +412,7 @@ function resolveOnDatabase(
               idColumn,
               now,
               epochMs,
-              recordedLocalSnapshot,
+              liveLocalForCopy,
               capturedLocalNoteBody,
               capturedLocalLinkedNote,
               conflictCopyLabel,

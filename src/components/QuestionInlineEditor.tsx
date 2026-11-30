@@ -255,6 +255,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
   // 内联放弃确认条（替代原 DsAlertDialog 模态确认）
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [contentTouched, setContentTouched] = useState(false);
+  const contentUserInteractedRef = useRef(false);
   // 仅对新增的选项行播放入场动效，避免整列表在编辑器展开时重复动画
   const [lastAddedOptionIndex, setLastAddedOptionIndex] = useState<number | null>(null);
   const [armedRemoveOptionIndex, setArmedRemoveOptionIndex] = useState<number | null>(null);
@@ -896,8 +897,21 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <Textarea
             id="inline-edit-content"
             value={editData.content}
-            onChange={(e) => handleFieldChange('content', e.target.value)}
-            onBlur={() => setContentTouched(true)}
+            onPointerDown={() => {
+              contentUserInteractedRef.current = true;
+            }}
+            onKeyDown={() => {
+              contentUserInteractedRef.current = true;
+            }}
+            onChange={(e) => {
+              contentUserInteractedRef.current = true;
+              handleFieldChange('content', e.target.value);
+            }}
+            onBlur={() => {
+              if (contentUserInteractedRef.current) {
+                setContentTouched(true);
+              }
+            }}
             rows={3}
             placeholder={t('exam_sheet:questionBank.edit.contentPlaceholder')}
             aria-invalid={showContentRequired}

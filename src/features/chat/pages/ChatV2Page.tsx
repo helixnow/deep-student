@@ -59,6 +59,7 @@ import { sessionManager } from '../core/session/sessionManager';
 import { rebuildSessionBranchIndex } from '../core/session/sessionBranchIndex';
 import { invalidatePendingChatNavigation } from '../navigation/pendingChatNavigation';
 import { useUIStore } from '@/stores/uiStore';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 
 // 懒加载统一应用面板
 const UnifiedAppPanel = lazy(() => import('@/features/learning-hub/apps/UnifiedAppPanel').then(m => ({ default: m.UnifiedAppPanel })));
@@ -308,13 +309,37 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // Learning Hub 学习资源状态
   // NotesProvider 已退役，canvasSidebarOpen/toggleCanvasSidebar 为本地 state
   const [canvasSidebarOpen, setCanvasSidebarOpen] = useState(false);
+  const [resourceAttachPickerMode, setResourceAttachPickerMode] = useState(false);
   const toggleCanvasSidebar = useCallback(() => {
+    setResourceAttachPickerMode(false);
     setCanvasSidebarOpen(prev => {
       const next = !prev;
       window.dispatchEvent(new CustomEvent(next ? 'canvas:opened' : 'canvas:closed'));
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    if (!mobileResourcePanelOpen && !canvasSidebarOpen) {
+      setResourceAttachPickerMode(false);
+    }
+  }, [mobileResourcePanelOpen, canvasSidebarOpen]);
+
+  useEffect(() => {
+    return addTypedEventListener<{ handled?: boolean }>('chat:open-resource-attach-picker', (detail) => {
+      if (detail) {
+        detail.handled = true;
+      }
+      setResourceAttachPickerMode(true);
+      if (isSmallScreen) {
+        setMobileResourcePanelOpen(true);
+        setSessionSheetOpen(false);
+      } else {
+        setCanvasSidebarOpen(true);
+        dispatchTypedEvent('canvas:opened');
+      }
+    });
+  }, [isSmallScreen]);
   // P1 产物面板已收敛为会话底部可折叠产物列表（AgentTaskPanel 产物分区），
   // 顶栏入口与 DesktopSecondaryPanelMode 'artifacts' 已移除
   const [desktopSecondaryPanelSnapshot, setDesktopSecondaryPanelSnapshot] = useState<DesktopSecondaryPanelSnapshot | null>(null);
@@ -1092,10 +1117,11 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
             hostId={FINDER_HOST_IDS.canvas}
             sessionActive={canvasSidebarOpen}
             commandsEnabled={false}
+            attachOnClick={resourceAttachPickerMode}
             onClose={toggleCanvasSidebar}
             onOpenApp={handleOpenApp}
             onReferenceToChat={() => {
-              // Sidebar injects via useVfsContextInject; callback keeps the entry wired.
+              setResourceAttachPickerMode(false);
             }}
             className="h-full"
           />
@@ -1558,6 +1584,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                   hostId={FINDER_HOST_IDS.canvasMobile}
                   sessionActive={mobileResourcePanelOpen}
                   commandsEnabled={false}
+                  attachOnClick={resourceAttachPickerMode && !groupPickerAddRef.current}
                   onClose={() => setMobileResourcePanelOpen(false)}
                   onMultiSelectModeChange={setResourceMultiSelectActive}
                   multiSelectToggleRef={resourceMultiSelectToggleRef}
@@ -1578,7 +1605,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                     handleOpenApp(item);
                   }}
                   onReferenceToChat={() => {
-                    // Sidebar injects via useVfsContextInject; callback keeps the entry wired.
+                    setResourceAttachPickerMode(false);
                   }}
                   highlightedIds={groupPickerAddRef.current ? groupPinnedIds : undefined}
                   className="h-full"

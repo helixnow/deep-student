@@ -190,6 +190,7 @@ const ToolbarHistoryAndSave: React.FC = React.memo(() => {
               <DsButton
                 variant="ghost"
                 className="ds-btn shrink-0 motion-reduce:transition-none"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={undo}
                 disabled={!hasUndo}
                 aria-label={t('mindmap:toolbar.undo')}
@@ -208,6 +209,7 @@ const ToolbarHistoryAndSave: React.FC = React.memo(() => {
               <DsButton
                 variant="ghost"
                 className="ds-btn shrink-0 motion-reduce:transition-none"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={redo}
                 disabled={!hasRedo}
                 aria-label={t('mindmap:toolbar.redo')}

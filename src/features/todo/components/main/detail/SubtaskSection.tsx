@@ -435,7 +435,14 @@ export const SubtaskSection: React.FC<{
         </AnimatePresence>
       </Reorder.Group>
 
-      <div className="flex items-center gap-2 px-1">
+      <div
+        className="flex cursor-text items-center gap-2 px-1"
+        onClick={(e) => {
+          if (!(e.target as HTMLElement | null)?.closest('button')) {
+            inputRef.current?.focus();
+          }
+        }}
+      >
         <Plus size={14} className="flex-shrink-0 text-muted-foreground/60" />
         <Input
           ref={inputRef}
@@ -443,15 +450,24 @@ export const SubtaskSection: React.FC<{
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (isComposingKeyEvent(e)) return;
+            if (e.key === 'Backspace' || e.key === 'Delete') {
+              e.stopPropagation();
+              return;
+            }
             if (e.key === 'Enter') {
               e.preventDefault();
+              e.stopPropagation();
               void handleAdd();
               return;
             }
-            if (e.key === 'Escape' && draft) {
+            if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
-              setDraft('');
+              if (draft) {
+                setDraft('');
+              } else {
+                inputRef.current?.blur();
+              }
             }
           }}
           placeholder={t('todo:subtasks.addPlaceholder')}

@@ -28,7 +28,10 @@ import {
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { BACK_PRIORITY, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { FlashcardsMobileChromeContext, type FlashcardsMobileChrome } from './useFlashcardsMobileChrome';
-import { ImageOcclusionBuilderModal } from './occlusion/ImageOcclusionBuilderModal';
+import {
+  ImageOcclusionBuilderModal,
+  type OpenImageOcclusionBuilderDetail,
+} from './occlusion/ImageOcclusionBuilderModal';
 import { TodayScreen } from './screens/TodayScreen';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { ReviewSessionScreen } from './screens/ReviewSessionScreen';
@@ -70,7 +73,10 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
   const { isSmallScreen } = useBreakpoint();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [mobileChrome, setMobileChrome] = useState<FlashcardsMobileChrome | null>(null);
-  const [pendingOpenComposer, setPendingOpenComposer] = useState(false);
+  const [pendingComposerRequest, setPendingComposerRequest] = useState<{
+    mode: 'basic' | 'cloze' | 'occlusion';
+    detail?: OpenImageOcclusionBuilderDetail;
+  } | null>(null);
   const [schedulerFocusField, setSchedulerFocusField] = useState<'newPerDay' | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement>(null);
   const reviewOrigin = useRef<Exclude<FlashcardsScreen, 'session'>>('today');
@@ -89,12 +95,18 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
     setSchedulerFocusField(undefined);
   }, []);
   const handleQuickNewCard = useCallback(() => {
-    setPendingOpenComposer(true);
+    setPendingComposerRequest({ mode: 'basic' });
     setScreen('library');
   }, [setScreen]);
   const consumePendingOpenComposer = useCallback(() => {
-    setPendingOpenComposer(false);
+    setPendingComposerRequest(null);
   }, []);
+  const handleInlineOcclusionOpen = useCallback((detail: OpenImageOcclusionBuilderDetail) => {
+    setPendingComposerRequest({ mode: 'occlusion', detail });
+    if (screen === 'session') endSession();
+    setScreen('library');
+    return true;
+  }, [endSession, screen, setScreen]);
 
   useEffect(() => {
     if (screen !== 'session') reviewOrigin.current = screen;
@@ -313,7 +325,9 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
           ) : null}
           {screen === 'library' ? (
             <LibraryScreen
-              autoOpenComposer={pendingOpenComposer}
+              autoOpenComposer={Boolean(pendingComposerRequest)}
+              autoOpenComposerMode={pendingComposerRequest?.mode}
+              autoOpenOcclusionDetail={pendingComposerRequest?.detail}
               onAutoOpenComposerConsumed={consumePendingOpenComposer}
             />
           ) : null}
@@ -376,7 +390,10 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
           </MobileSlidingLayout>
         ) : content}
       </FlashcardsMobileChromeContext.Provider>
-      <ImageOcclusionBuilderModal isActive={isActive} />
+      <ImageOcclusionBuilderModal
+        isActive={isActive}
+        onInlineOpenRequest={handleInlineOcclusionOpen}
+      />
     </div>
   );
 };

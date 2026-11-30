@@ -15,7 +15,12 @@ import { CaretLeft, SidebarSimple, WarningCircle, X } from '@phosphor-icons/reac
 import { DsButton } from '@/components/ui/DsButton';
 import { NotesCrepeEditor } from '@/features/notes/NotesCrepeEditor';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
-import { preserveSystemNoteTags, updateFocusModeOwners, type NotesFocusModeEventDetail } from '@/features/notes';
+import {
+  NoteLearningRelations,
+  preserveSystemNoteTags,
+  updateFocusModeOwners,
+  type NotesFocusModeEventDetail,
+} from '@/features/notes';
 import { invoke } from '@tauri-apps/api/core';
 import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { NotesContextPanel } from '@/features/notes/NotesContextPanel';
@@ -1320,7 +1325,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
           )}
           <div className="min-h-0 flex-1 overflow-hidden">
             <NotesContextPanel noteId={noteId} title={title} createdAt={node.createdAt} updatedAt={lastKnownUpdatedAt ?? node.updatedAt} tags={tags} content={outlineContent} onTagsChange={readOnly ? undefined : handleTagsChange}
-              beforeOutline={<NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />} />
+              beforeOutline={(
+                <>
+                  <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
+                  <NoteLearningRelations noteId={noteId} readOnly={readOnly} />
+                </>
+              )} />
           </div>
         </aside>
       )}
@@ -1356,7 +1366,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
               content={outlineContent}
               onTagsChange={readOnly ? undefined : handleTagsChange}
               onHeadingNavigate={() => setMobilePanelOpen(false)}
-              beforeOutline={<NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />}
+              beforeOutline={(
+                <>
+                  <NoteLearningPropertiesSection key={`${noteId}:${node.path}`} node={node} readOnly={readOnly} />
+                  <NoteLearningRelations noteId={noteId} readOnly={readOnly} />
+                </>
+              )}
             />
           </div>
         </div>

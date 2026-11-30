@@ -996,7 +996,11 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
               </div>
             }
           >
-            <LazyXmindPreview base64Content={base64Content} fileName={node.name} />
+            <LazyXmindPreview
+              base64Content={base64Content}
+              fileName={node.name}
+              hideTitle={Boolean(hostWindowId)}
+            />
           </Suspense>
         </div>
       );

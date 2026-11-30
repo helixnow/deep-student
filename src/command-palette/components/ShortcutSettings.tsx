@@ -87,16 +87,37 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
     }
 
     if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase();
-      result = result.filter((cmd) =>
-        cmd.name.toLowerCase().includes(query) ||
-        cmd.id.toLowerCase().includes(query) ||
-        (cmd.description?.toLowerCase().includes(query))
-      );
+      const rawQuery = searchQuery.trim().toLowerCase();
+      // 兼容「侧栏 / 侧边栏」同义简称检索
+      const queryVariants = new Set<string>([rawQuery]);
+      if (rawQuery.includes('侧栏') && !rawQuery.includes('侧边栏')) {
+        queryVariants.add(rawQuery.replace(/侧栏/g, '侧边栏'));
+      } else if (rawQuery.includes('侧边栏')) {
+        queryVariants.add(rawQuery.replace(/侧边栏/g, '侧栏'));
+      }
+      result = result.filter((cmd) => {
+        const localizedName = getCommandLabel(cmd.id).toLowerCase();
+        const rawName = cmd.name.toLowerCase();
+        const idLower = cmd.id.toLowerCase();
+        const descLower = cmd.description?.toLowerCase() ?? '';
+        const keywordsLower = (cmd.keywords ?? []).map((k) => k.toLowerCase());
+        for (const q of queryVariants) {
+          if (
+            localizedName.includes(q) ||
+            rawName.includes(q) ||
+            idLower.includes(q) ||
+            descLower.includes(q) ||
+            keywordsLower.some((k) => k.includes(q))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      });
     }
 
     return result;
-  }, [allCommands, selectedCategory, searchQuery]);
+  }, [allCommands, getCommandLabel, selectedCategory, searchQuery]);
 
   const groupedCommands = useMemo(() => {
     const groups = new Map<CommandCategory, Command[]>();

@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { i18n as I18n } from 'i18next';
 // 停用事务（缝一）：模式开关 / 应用退出统一逐窗 canClose 预检。
 // W38：这些模块属于桌面工作台；经宿主桥动态加载，移动端产物不包含它们。
 import {
   flushWorkbenchSnapshot,
+  handoffWorkbenchToLegacy,
   hasDirtyWorkbenchWindows,
   installLegacyWorkbenchNavigation,
   runWorkbenchDeactivationTransaction,
@@ -81,6 +82,8 @@ export function useWorkbenchMode(i18n: I18n) {
   }, []);
 
   const [isSmallWebUiViewport, setIsSmallWebUiViewport] = useState<boolean>(readSmallWebUiViewport);
+  const isSmallWebUiViewportRef = useRef(isSmallWebUiViewport);
+  isSmallWebUiViewportRef.current = isSmallWebUiViewport;
 
   useEventRegistry(
     typeof window !== 'undefined' && isWebUiShell()
@@ -91,12 +94,19 @@ export function useWorkbenchMode(i18n: I18n) {
             listener: () => {
               const nextSmall =
                 window.innerWidth > 0 && window.innerWidth < WEBUI_MOBILE_BREAKPOINT_PX;
-              setIsSmallWebUiViewport((prev) => {
-                if (prev === nextSmall) return prev;
-                // 若用户从宽屏缩窄到小屏且有未保存窗口，避免静默卸载丢失草稿
-                if (nextSmall && hasDirtyWorkbenchWindows()) return prev;
-                return nextSmall;
-              });
+              const prevSmall = isSmallWebUiViewportRef.current;
+              if (prevSmall === nextSmall) return;
+              // 若用户从宽屏缩窄到小屏且有未保存窗口，避免静默卸载丢失草稿
+              if (nextSmall && hasDirtyWorkbenchWindows()) return;
+              if (nextSmall && !prevSmall) {
+                try {
+                  handoffWorkbenchToLegacy();
+                } catch {
+                  /* 交接是尽力而为的增强，失败不阻塞断点切换 */
+                }
+              }
+              isSmallWebUiViewportRef.current = nextSmall;
+              setIsSmallWebUiViewport(nextSmall);
             },
           },
         ]

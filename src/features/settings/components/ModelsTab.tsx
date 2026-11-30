@@ -91,16 +91,16 @@ const ModelAssignmentRow = ({
   onSave: (field: string, value: string | null) => Promise<any>;
   setConfig: React.Dispatch<React.SetStateAction<any>>;
 }) => (
-  // 双栏切换点与 isSmallScreen（<768）对齐，避免 640-767px 移动模式下出现桌面双栏行
-  <div className={cn("group flex flex-col md:flex-row md:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
-    <div className="flex-1 min-w-0 pt-1.5 md:min-w-[200px]">
+  // 容器查询（@[540px]/models）：确保学习桌面 460–520px 分屏窄窗内自动纵向堆叠，不发生 200+280px 横向溢出
+  <div className={cn("group flex flex-col @[540px]/models:flex-row @[540px]/models:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
+    <div className="flex-1 min-w-0 pt-1.5 @[540px]/models:min-w-[180px]">
       <h3 className="text-sm text-foreground/90 leading-tight">{title}</h3>
-      <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 md:line-clamp-2">
+      <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 @[540px]/models:line-clamp-2">
         {description}
       </p>
     </div>
     
-    <div className="w-full md:w-[280px] flex-shrink-0 [&>div]:w-full [&_button]:w-full flex items-center justify-end md:justify-start">
+    <div className="w-full min-w-0 @[540px]/models:w-[260px] flex-shrink-0 [&>div]:w-full [&_button]:w-full flex items-center justify-end @[540px]/models:justify-start">
       <UnifiedModelSelector
         models={models}
         value={value || ''}
@@ -147,15 +147,14 @@ const TranslationDisplayModeRow = ({
   onSave: (field: string, value: string | null) => Promise<any>;
   setConfig: React.Dispatch<React.SetStateAction<any>>;
 }) => (
-  // 双栏切换点与 isSmallScreen（<768）对齐，避免 640-767px 移动模式下出现桌面双栏行
-  <div className={cn("group flex flex-col md:flex-row md:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
-    <div className="flex-1 min-w-0 pt-1.5 md:min-w-[200px]">
+  <div className={cn("group flex flex-col @[540px]/models:flex-row @[540px]/models:items-start gap-2 py-2.5 px-2 rounded-lg overflow-hidden", settingsQuietInteractiveRowClassName)}>
+    <div className="flex-1 min-w-0 pt-1.5 @[540px]/models:min-w-[180px]">
       <h3 className="text-sm text-foreground/90 leading-tight">{title}</h3>
-      <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 md:line-clamp-2">
+      <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 @[540px]/models:line-clamp-2">
         {description}
       </p>
     </div>
-    <div className="w-full md:w-[280px] flex-shrink-0 flex items-center justify-end md:justify-start">
+    <div className="w-full min-w-0 @[540px]/models:w-[260px] flex-shrink-0 flex items-center justify-end @[540px]/models:justify-start">
       <SegmentedControl<TranslationDisplayMode>
         ariaLabel={title}
         value={value}
@@ -257,7 +256,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
   const notify = (key: string) => t(`settings:save_notifications.${key}`);
 
   return (
-    <div className="space-y-8 pb-10 text-left ui-fade-in-slow" data-tour-id="model-assignment">
+    <div className="@container/models space-y-8 pb-10 text-left ui-fade-in-slow" data-tour-id="model-assignment">
       <SettingSection 
         title={t('settings:sections.model_assignment_title')} 
         description={t('settings:sections.model_assignment_desc')} 

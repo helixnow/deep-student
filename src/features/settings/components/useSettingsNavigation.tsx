@@ -84,9 +84,18 @@ export function mergeDataGovernanceSearchEntries(
   const hasDataGovernance = baseIndex.some((item) => item.tab === 'data-governance');
   const hasWorkbench = baseIndex.some((item) => item.tab === 'workbench');
   const hasAppearance = baseIndex.some((item) => item.tab === 'appearance');
-  if (!hasDataGovernance && !hasWorkbench && !hasAppearance) return baseIndex;
+  const hasStats = baseIndex.some((item) => item.tab === 'stats');
+  if (!hasDataGovernance && !hasWorkbench && !hasAppearance && !hasStats) return baseIndex;
 
   const extraEntries: SettingsSearchIndexItem[] = [];
+
+  if (hasStats) {
+    extraEntries.push({
+      tab: 'stats',
+      label: t('settings:tabs.usage_stats'),
+      keywords: ['统计', '使用统计', '用量', 'token', 'tokens', '开销', '调用', '配额', 'usage', 'stats', 'statistics', 'cost'],
+    });
+  }
 
   if (hasAppearance) {
     extraEntries.push({

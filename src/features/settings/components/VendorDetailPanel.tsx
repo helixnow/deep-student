@@ -1226,7 +1226,7 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
               type="button"
               onClick={() => setConnectionExpanded(v => !v)}
               aria-expanded={connectionExpanded}
-              className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-muted/30 transition-colors"
+              className="w-full flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-3 text-left hover:bg-muted/30 transition-colors"
             >
               <div className="flex items-center gap-2 min-w-0 text-sm">
                 <LinkSimple className="h-4 w-4 text-muted-foreground shrink-0" aria-hidden="true" />

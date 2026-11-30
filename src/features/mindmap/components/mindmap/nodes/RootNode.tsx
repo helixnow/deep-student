@@ -319,7 +319,7 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
         return (
           <div
             className={cn(
-              "absolute flex items-center justify-end",
+              "nodrag nopan absolute flex items-center justify-end",
               isEditing
                 ? "invisible pointer-events-none"
                 : selected
@@ -327,6 +327,8 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
                   : "invisible pointer-events-none group-hover:visible group-hover:pointer-events-auto"
             )}
             style={rootActionsStyle}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
           >
             <DsButton variant="ghost"
               onClick={handleAddChild}

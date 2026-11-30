@@ -42,6 +42,7 @@ import {
   CaretDown,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { ContentViewProps } from '../UnifiedAppPanel';
 import { invoke } from '@tauri-apps/api/core';
@@ -1143,6 +1144,7 @@ const ImageContentView: React.FC<ContentViewProps> = ({
           {!hostWindowId && (
             <span className="hidden md:inline truncate max-w-[180px] text-muted-foreground/70">{node.name}</span>
           )}
+          <PreviewEmbeddedToolbarActionsSlot />
         </div>
       </div>
 

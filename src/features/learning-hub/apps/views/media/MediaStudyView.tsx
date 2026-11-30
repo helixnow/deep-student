@@ -51,6 +51,7 @@ import {
   UNSUPPORTED_SUBTITLE_FORMAT_ERROR,
 } from './subtitleUploadParser';
 import { DsButton } from '@/components/ui/DsButton';
+import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import {
@@ -1444,6 +1445,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             ))}
           </AppMenuContent>
         </AppMenu>
+        <PreviewEmbeddedToolbarActionsSlot />
       </div>
 
       {/* 播放器 + 字幕面板 */}

@@ -949,7 +949,7 @@ export default function BatchPracticeWorkspace({
               >
                 <ArrowLeft size={16} />
               </DsButton>
-              <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+              <span className="min-w-[120px] flex-1 truncate text-sm font-medium text-foreground">
                 {attempt?.title ?? draft?.title}
               </span>
             </>

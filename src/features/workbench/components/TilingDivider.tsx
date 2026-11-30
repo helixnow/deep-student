@@ -142,7 +142,7 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
       <div
         aria-hidden="true"
         data-testid="wb-tiling-split-indicator"
-        className="pointer-events-none flex flex-col items-center gap-1"
+        className="pointer-events-none relative z-10 flex flex-col items-center gap-1"
       >
         <span className="h-7 w-1 rounded-full bg-border/80 shadow-xs transition-colors" />
         <span className="rounded bg-background/85 px-1 py-0.5 text-2xs font-medium tabular-nums text-muted-foreground shadow-xs backdrop-blur-xs">
@@ -159,8 +159,9 @@ export const TilingDivider: React.FC<{ leftId: string; rightId: string; margin: 
         aria-label={t('a11y.restoreFloating')}
         title={t('a11y.restoreFloating')}
         onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={handleRestoreFloating}
-        className="mt-1.5 !h-6 !w-6 !p-0 rounded-full border border-border/60 bg-background/90 text-xs text-muted-foreground shadow-sm backdrop-blur-xs transition-colors hover:bg-accent hover:text-foreground"
+        className="relative z-10 mt-1.5 !h-6 !w-6 !p-0 rounded-full border border-border/60 bg-background/90 text-xs text-muted-foreground shadow-sm backdrop-blur-xs transition-colors hover:bg-accent hover:text-foreground"
         style={{ pointerEvents: occluded ? 'none' : 'auto' }}
       >
         <AppWindow size={13} aria-hidden="true" />

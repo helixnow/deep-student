@@ -140,10 +140,10 @@ export function useAppNavigation({
       setCurrentView(targetView);
     }
 
-    if (detail.openResource && targetView === 'learning-hub' && !workbenchActive) {
+    if (detail.openResource && targetView === 'learning-hub') {
       requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, { dstuPath: detail.openResource });
     }
-  }, [currentViewRef, setCurrentView, viewEntriesRef, workbenchActive]);
+  }, [currentViewRef, setCurrentView, viewEntriesRef]);
 
   useEventRegistry([
     {

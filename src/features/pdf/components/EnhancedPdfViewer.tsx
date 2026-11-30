@@ -143,6 +143,7 @@ import {
   subscribePdfAnnotationChanges,
 } from '../pdfAnnotationEvents';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 
 // 配置 PDF.js worker - 使用构建基路径，避免打包后绝对路径失效
 pdfjs.GlobalWorkerOptions.workerSrc = `${import.meta.env.BASE_URL}pdf.worker.wrapper.mjs`;
@@ -5399,6 +5400,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
               </CustomScrollArea>
             )}
           </div>
+
+          <PreviewEmbeddedToolbarActionsSlot />
 
           <div className="ds-pdf__toolbar-more" ref={moreMenuRef}>
             <DsButton variant="ghost" size="icon" iconOnly className={`ds-btn ${showMoreMenu ? 'active' : ''}`} onClick={() => setShowMoreMenu(!showMoreMenu)} title={t('pdf:toolbar.more')} aria-label={t('pdf:toolbar.more')} aria-expanded={showMoreMenu}>

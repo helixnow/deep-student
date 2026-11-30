@@ -821,7 +821,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
           {/* 左侧：桌面端模型选择 + 字数统计 */}
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             {models.length > 0 && (
-              <div className="essay-footer-model hidden md:block min-w-0 shrink-0">
+              <div className="essay-footer-model hidden md:block min-w-0 max-w-[180px] shrink lg:max-w-[240px] [&_button]:max-w-full">
                 <UnifiedModelSelector
                   models={models}
                   value={modelId || defaultModel?.id || ''}

@@ -269,6 +269,8 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onCloseRef.current();
         return;
       }
@@ -291,15 +293,20 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
         }
       }
     };
-    // 延迟绑定，避免触发菜单关闭的同一事件立即关闭 picker
+    // Esc 使用捕获阶段立即绑定，确保压过外层 WindowShell / 画布快捷键拦截；
+    // mousedown 延迟 50ms 绑定，避免触发右键菜单关闭的同一点击立即关闭 picker。
+    window.addEventListener('keydown', handleKeyDown, true);
+    const focusFrame = requestAnimationFrame(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    });
     const timer = setTimeout(() => {
       window.addEventListener('mousedown', handleClick);
-      window.addEventListener('keydown', handleKeyDown);
     }, 50);
     return () => {
+      cancelAnimationFrame(focusFrame);
       clearTimeout(timer);
       window.removeEventListener('mousedown', handleClick);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [isOpen]);
 
@@ -382,6 +389,7 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
       <div
         ref={panelRef}
         role="dialog"
+        aria-modal="true"
         aria-label={t('refs.pickerTitle')}
         className="mm-mobile-subview absolute inset-0 z-50 flex flex-col bg-[var(--mm-bg)]"
       >
@@ -412,6 +420,7 @@ export const MindMapResourcePicker: React.FC<MindMapResourcePickerProps> = ({
     <div
       ref={panelRef}
       role="dialog"
+      aria-modal="true"
       aria-label={t('refs.pickerTitle')}
       className={cn(
         'fixed w-[360px] max-w-[calc(100vw-32px)] max-h-[min(420px,calc(100dvh-96px))] flex flex-col',

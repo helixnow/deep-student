@@ -22,6 +22,7 @@ vi.mock('../workbench/load', () => ({
 
 vi.mock('@/shared/workbenchHost', () => ({
   flushWorkbenchSnapshot: vi.fn(),
+  handoffWorkbenchToLegacy: vi.fn(() => null),
   hasDirtyWorkbenchWindows: vi.fn(() => false),
   installLegacyWorkbenchNavigation: vi.fn(),
   runWorkbenchDeactivationTransaction: vi.fn(async () => true),

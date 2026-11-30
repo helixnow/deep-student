@@ -895,10 +895,11 @@ export const TodoItemDetail: React.FC<{
   return (
     <aside
       ref={panelRef}
+      tabIndex={-1}
       data-todo-detail-panel
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'flex h-full flex-col bg-[color:var(--shell-inspector-panel)]',
+        'flex h-full flex-col bg-[color:var(--shell-inspector-panel)] outline-none',
         className,
       )}
     >

@@ -331,6 +331,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
               <DsButton
                 variant="ghost"
                 size="sm"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={onRenameSelected}
                 disabled={isProcessing}
                 data-testid="finder-toolbar-rename"

@@ -650,6 +650,11 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     // 焦点在按钮/菜单/弹层内时不做列表导航（Space/Enter 会双重触发）；
     // 注意工作台窗口外壳（[data-wb-window]）自身带 role="dialog"，不应屏蔽窗口内列表导航；
     // / 与 n 这类无冲突入口仍然放行
+    // 焦点或事件源在右侧/内联任务详情抽屉内时，完全交由详情面板自身处理，
+    // 防止在子任务输入框清空/失焦或点击详情非输入区域后按 Backspace/Delete 误删父任务。
+    if (target?.closest('[data-todo-detail-panel]')) {
+      return;
+    }
     const inControl = Boolean(
       target?.closest('button, [role="menu"], [role="dialog"]:not([data-wb-window]), [role="listbox"]'),
     );
@@ -678,7 +683,11 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     } else if (e.key === 'Enter' && focusedItemIdRef.current) {
       e.preventDefault();
       useTodoStore.getState().selectItem(focusedItemIdRef.current);
-    } else if ((e.key === 'Delete' || e.key === 'Backspace') && focusedItemIdRef.current) {
+    } else if (
+      (e.key === 'Delete' || e.key === 'Backspace') &&
+      focusedItemIdRef.current &&
+      !useTodoStore.getState().selectedItemId
+    ) {
       e.preventDefault();
       const id = focusedItemIdRef.current;
       // 删除前把焦点交给相邻行，键盘流不中断（删除本身带撤销 toast）

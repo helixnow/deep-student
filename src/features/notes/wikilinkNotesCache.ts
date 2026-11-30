@@ -266,9 +266,12 @@ export function resolveWikilinkTarget(target: string): WikilinkHostResolveResult
 }
 
 /** Crepe plugins.wikilink 最小配置（契约：返回形状固定为 { getNotes, resolve }，resolve 同步） */
-export function buildWikilinkPluginHostConfig() {
+export function buildWikilinkPluginHostConfig(excludeNoteId?: string) {
   return {
-    getNotes: () => getWikilinkNotesCache(),
+    getNotes: () => {
+      const all = getWikilinkNotesCache();
+      return excludeNoteId ? all.filter((note) => note.id !== excludeNoteId) : all;
+    },
     resolve: (target: string) => resolveWikilinkTarget(target),
   };
 }

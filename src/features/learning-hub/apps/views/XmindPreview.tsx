@@ -19,6 +19,7 @@ import {
   ArrowsInSimple,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { cn } from '@/utils/cn';
@@ -386,12 +387,15 @@ export interface XmindPreviewProps {
   base64Content: string;
   fileName: string;
   className?: string;
+  /** 外部窗口标题栏已承载文件名时不再重复显示文件名 */
+  hideTitle?: boolean;
 }
 
 export const XmindPreview: React.FC<XmindPreviewProps> = ({
   base64Content,
   fileName,
   className = '',
+  hideTitle = false,
 }) => {
   const { t } = useTranslation(['learningHub']);
   const [sheets, setSheets] = useState<XmindPreviewSheet[]>([]);
@@ -499,11 +503,15 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col bg-background', className)} data-testid="xmind-preview">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-1.5">
         <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <TreeStructure size={15} className="shrink-0 text-foreground/80" />
-          <span className="truncate font-medium text-foreground">{fileName}</span>
-          <span aria-hidden>·</span>
+          {!hideTitle && (
+            <>
+              <span className="truncate font-medium text-foreground">{fileName}</span>
+              <span aria-hidden>·</span>
+            </>
+          )}
           <span className="shrink-0 tabular-nums">
             {t('learningHub:xmindPreview.summaryStats', {
               sheets: sheets.length,
@@ -512,25 +520,39 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
           </span>
         </div>
 
-        {totalBranchCount > 1 && (
-          <div className="flex items-center gap-1">
-            <DsButton variant="ghost" size="sm" onClick={handleExpandAll}>
-              <ArrowsOutSimple size={14} />
-              <span>{t('learningHub:xmindPreview.expandAll')}</span>
-            </DsButton>
-            <DsButton variant="ghost" size="sm" onClick={handleCollapseAll}>
-              <ArrowsInSimple size={14} />
-              <span>{t('learningHub:xmindPreview.collapseAll')}</span>
-            </DsButton>
-          </div>
-        )}
+        <div className="flex items-center gap-1">
+          {totalBranchCount > 1 && (
+            <>
+              <DsButton variant="ghost" size="sm" onClick={handleExpandAll}>
+                <ArrowsOutSimple size={14} />
+                <span>{t('learningHub:xmindPreview.expandAll')}</span>
+              </DsButton>
+              <DsButton variant="ghost" size="sm" onClick={handleCollapseAll}>
+                <ArrowsInSimple size={14} />
+                <span>{t('learningHub:xmindPreview.collapseAll')}</span>
+              </DsButton>
+            </>
+          )}
+          <PreviewEmbeddedToolbarActionsSlot />
+        </div>
       </div>
+
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="mx-auto max-w-4xl px-5 py-4">
+          <XmindTreeItem
+            node={activeSheet.root}
+            depth={0}
+            collapsed={collapsedIds}
+            onToggle={handleToggle}
+          />
+        </div>
+      </ScrollArea>
 
       {sheets.length > 1 && (
         <div
           role="tablist"
           aria-label={t('learningHub:xmindPreview.sheetTabs')}
-          className="flex items-center gap-1 overflow-x-auto border-b border-border/60 px-4 py-1.5"
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-t border-border/60 bg-muted/25 px-3 py-1"
         >
           {sheets.map((sheet, idx) => {
             const isSelected = idx === activeSheetIdx;
@@ -547,10 +569,10 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
                   setCollapsedIds(new Set());
                 }}
                 className={cn(
-                  'shrink-0',
+                  'h-6 shrink-0 rounded-sm border py-0 text-xs',
                   isSelected
-                    ? 'bg-accent text-accent-foreground font-medium'
-                    : 'text-muted-foreground',
+                    ? 'border-border/70 bg-background font-medium text-foreground shadow-2xs'
+                    : 'border-transparent text-muted-foreground hover:text-foreground',
                 )}
               >
                 <span className="max-w-48 truncate">{sheet.title}</span>
@@ -559,17 +581,6 @@ export const XmindPreview: React.FC<XmindPreviewProps> = ({
           })}
         </div>
       )}
-
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto max-w-4xl px-5 py-4">
-          <XmindTreeItem
-            node={activeSheet.root}
-            depth={0}
-            collapsed={collapsedIds}
-            onToggle={handleToggle}
-          />
-        </div>
-      </ScrollArea>
     </div>
   );
 };

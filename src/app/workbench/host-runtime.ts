@@ -16,7 +16,10 @@ import {
   workbenchBus,
 } from '@/features/workbench/core/workbenchBus';
 import { consumeHandoffDescriptor } from '@/features/workbench/core/handoffDescriptor';
-import { installLegacyNavigationFallback } from '@/features/workbench/core/legacyNavigationMap';
+import {
+  handoffWorkbenchToLegacyShell,
+  installLegacyNavigationFallback,
+} from '@/features/workbench/core/legacyNavigationMap';
 import {
   hasDirtyWorkbenchWindows,
   runWorkbenchDeactivationTransaction,
@@ -53,6 +56,17 @@ export function installWorkbenchHost(): void {
     openPdfPage: (request) => workbenchBus.openPdfPage(request),
     consumeHandoff: () => {
       const descriptor = consumeHandoffDescriptor();
+      if (!descriptor) return null;
+      return {
+        appType: descriptor.appType,
+        resourceId: descriptor.resourceId ?? null,
+        innerRoute: descriptor.innerRoute,
+        version: descriptor.version,
+        savedAt: descriptor.savedAt,
+      };
+    },
+    handoffToLegacyShell: () => {
+      const descriptor = handoffWorkbenchToLegacyShell();
       if (!descriptor) return null;
       return {
         appType: descriptor.appType,

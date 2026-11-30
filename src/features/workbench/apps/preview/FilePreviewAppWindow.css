@@ -49,6 +49,23 @@
   flex: 0 0 auto;
 }
 
+.wb-file-preview-toolbar[hidden] {
+  display: none;
+}
+
+.wb-file-preview-trailing-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.wb-file-preview-trailing-slot:empty,
+.wb-file-preview-trailing-slot[hidden] {
+  display: none;
+}
+
 /* Tooltip 触发器 span：保持与按钮同尺寸，不打乱工具栏排布 */
 .wb-file-preview-tip-anchor {
   display: inline-flex;

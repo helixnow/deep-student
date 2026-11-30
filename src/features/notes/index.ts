@@ -7,6 +7,7 @@ export { NotesCrepeEditor } from './NotesCrepeEditor';
 export { NotesContextPanel } from './NotesContextPanel';
 export { NotesLibraryManager } from './NotesLibraryManager';
 export { AIDiffPanel } from './AIDiffPanel';
+export { NoteLearningRelations } from './components/NoteLearningRelations';
 
 // NotesProvider / NotesContext（1,879 行旧上下文双轨代码）已于 2026-11 确认零挂载、零消费方后退役删除；
 // 全部笔记视图与面板统一走 DSTU-first 协议。

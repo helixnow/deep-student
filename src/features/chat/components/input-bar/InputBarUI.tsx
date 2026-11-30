@@ -39,6 +39,7 @@ import { ComposerPanelOverlay } from './ComposerPanelOverlay';
 import { ComposerInlinePanel } from './ComposerInlinePanel';
 import { ThreadContentShell } from '../ui/ThreadContentShell';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
+import { dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
@@ -420,7 +421,11 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const handleOpenResourceLibrary = useCallback(() => {
     setIsAttachmentMenuOpen(false);
-    window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_TOGGLE_PANEL));
+    const status = { handled: false };
+    dispatchTypedEvent('chat:open-resource-attach-picker', status);
+    if (!status.handled) {
+      dispatchTypedEvent(COMMAND_EVENTS.CHAT_TOGGLE_PANEL);
+    }
   }, []);
 
   const handleOpenCameraAction = useCallback(() => {

@@ -362,6 +362,7 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
                   {t('essay_grading:markers.good')}
                 </span>
               }
+              description={marker.comment}
               hint={clickHint}
             />
           }

@@ -179,19 +179,19 @@ export function SidebarContextMenu({
   return (
     <>
       <LearningHubContextMenu
-        open={mode !== 'canvas' && contextMenuOpen}
+        open={contextMenuOpen}
         onOpenChange={setContextMenuOpen}
         position={contextMenuPosition}
         target={contextMenuTarget}
         dataView="folder"
         currentFolderId={effectivePath.folderId}
         isTrashView={isTrashView}
-        canCreate={canCreateInCurrentView}
-        canDelete={canDeleteInCurrentView}
-        canMove={canMoveInCurrentView}
+        canCreate={mode !== 'canvas' && canCreateInCurrentView}
+        canDelete={mode !== 'canvas' && canDeleteInCurrentView}
+        canMove={mode !== 'canvas' && canMoveInCurrentView}
         canAddToChat={canAddToChatInCurrentView}
-        onCreateFolder={canCreateInCurrentView ? () => handleNewFolder() : undefined}
-        onCreateItem={canCreateInCurrentView ? (type) => {
+        onCreateFolder={mode !== 'canvas' && canCreateInCurrentView ? () => handleNewFolder() : undefined}
+        onCreateItem={mode !== 'canvas' && canCreateInCurrentView ? (type) => {
           const creators: Partial<Record<string, () => void>> = {
             note: handleNewNote,
             exam: handleNewExam,
@@ -202,13 +202,13 @@ export function SidebarContextMenu({
           };
           if (Object.hasOwn(creators, type)) creators[type]?.();
         } : undefined}
-        onImportMarkdownNote={canCreateInCurrentView ? (folderId) => {
+        onImportMarkdownNote={mode !== 'canvas' && canCreateInCurrentView ? (folderId) => {
           void handleImportMarkdownNote(folderId);
         } : undefined}
         onRefresh={handleRefresh}
         onOpenFolder={handleOpenFolder}
-        onRenameFolder={handleOpenRenameDialog}
-        onDeleteFolder={canDeleteInCurrentView ? (folderId) => {
+        onRenameFolder={mode === 'canvas' ? undefined : handleOpenRenameDialog}
+        onDeleteFolder={mode !== 'canvas' && canDeleteInCurrentView ? (folderId) => {
           if (selectedIds.size > 1 && selectedIds.has(folderId)) {
             handleBatchDelete();
           } else {
@@ -220,8 +220,8 @@ export function SidebarContextMenu({
             onOpenApp(resource as ResourceListItem);
           }
         }}
-        onRenameResource={handleOpenRenameResourceDialog}
-        onDeleteResource={canDeleteInCurrentView ? (resource) => {
+        onRenameResource={mode === 'canvas' ? undefined : handleOpenRenameResourceDialog}
+        onDeleteResource={mode !== 'canvas' && canDeleteInCurrentView ? (resource) => {
           if (selectedIds.size > 1 && selectedIds.has(resource.id)) {
             handleBatchDelete();
           } else {
@@ -230,8 +230,8 @@ export function SidebarContextMenu({
         } : undefined}
         onToggleFavorite={handleToggleFavorite}
         onCopy={isTrashView ? undefined : handleCopyFromContextMenu}
-        onDuplicate={canPasteHere ? handleDuplicateFromContextMenu : undefined}
-        onPaste={canPasteHere ? handlePaste : undefined}
+        onDuplicate={mode !== 'canvas' && canPasteHere ? handleDuplicateFromContextMenu : undefined}
+        onPaste={mode !== 'canvas' && canPasteHere ? handlePaste : undefined}
         pasteCount={clipboardCount}
         onExportResource={handleExportResource}
         onExportFolder={handleExportFolder}

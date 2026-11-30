@@ -10,12 +10,16 @@
  *   - reduced-motion / minimal 档时长归零（0ms 仍触发 animationend，卸载不破）。
  */
 
-.wb-tilemenu {
+/* 双类名提高特异性，压过 workbench.css 稍后注入的 .wb-glass { position: relative } 与
+   .wb-glass-lens:not(.wb-desk-menu) { overflow: hidden }，防止在 12px 宽的
+   .wb-traffic-zoom-wrap 内坍缩为 14px×160px 并裁掉选项按钮 */
+.wb-tilemenu.wb-tilemenu {
   /* 入场 ~220ms：绿灯平铺菜单 macOS 基准 200–230ms（motion.css 无此刻度，用组件值） */
   --wb-tilemenu-in-duration: 220ms;
   --wb-tilemenu-out-duration: var(--wb-motion-quick, 150ms);
   --wb-tilemenu-hover-duration: var(--wb-motion-quick, 150ms);
   --wb-tilemenu-glyph-bounce: var(--wb-motion-quick, 150ms);
+
   /* 微缩桌面：外缘 / 窗间间隙近似 DEFAULT_TILE_MARGIN 比例（2px 分缝更清晰） */
   --wb-tilemenu-m: 2px;
   --wb-tilemenu-gap: 2px;
@@ -26,6 +30,8 @@
   z-index: var(--wb-z-dock-flyout, 9200);
   margin-top: 4px;
   display: grid;
+  width: max-content;
+  overflow: visible;
   grid-template-columns: repeat(3, auto);
   gap: 2px;
   padding: 6px;
