@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.17](https://github.com/helixnow/deep-student/compare/v0.20.16...v0.20.17) (2026-11-30)
+
+
+### Bug Fixes
+
+* resolve mobile React [#185](https://github.com/helixnow/deep-student/issues/185) loops, split-screen notes/tiling, Pomodoro overlays, MCP errors, and UI polish ([#594](https://github.com/helixnow/deep-student/issues/594)) ([c5c608b](https://github.com/helixnow/deep-student/commit/c5c608bf2a3c03768968afec74de169416c8eabb))
+
 ## [0.20.16](https://github.com/helixnow/deep-student/compare/v0.20.15...v0.20.16) (2026-11-29)
 
 
