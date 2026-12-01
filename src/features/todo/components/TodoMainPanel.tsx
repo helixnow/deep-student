@@ -12,7 +12,7 @@
  * 子组件拆分在 ./main/ 目录（行、详情、四象限、改期菜单等）。
  */
 
-import { TodayStudySummaryCard } from '@/features/learning-today';
+import { TodayTodoSummaryBar } from './main/TodayTodoSummaryBar';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -1363,9 +1363,9 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               </>
             )}
 
-            {/* 今日学习汇总：仅在「今日」视图以单行轻量摘要展示到期复习与冲刺入口，收件箱/自定义清单保持纯粹待办流 */}
+            {/* 今日学习汇总：仅在「今日」视图以紧凑双行（窄屏）/单行（宽容器）展示到期复习与冲刺入口，收件箱/自定义清单保持纯粹待办流 */}
             {filter.view === 'today' && !filter.search.trim() && (
-              <TodayStudySummaryCard
+              <TodayTodoSummaryBar
                 inTodayTodoView
                 todoDueCount={pendingCount}
                 onOpenTodos={() => {

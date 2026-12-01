@@ -342,6 +342,8 @@ export interface InputBarUIProps {
   onRemoveContextRef?: (resourceId: string) => void;
   /** 清空所有上下文引用 */
   onClearContextRefs?: () => void;
+  /** 打开当前输入栏对应的学习资源选择器。 */
+  onOpenResourceLibrary?: () => void;
   /** 附件上传创建 ContextRef 后回调（避免跨模块全局事件） */
   onContextRefCreated?: (payload: { contextRef: ContextRef; attachmentId: string }) => void;
 

@@ -147,6 +147,21 @@ describe('L03 tool-round public TodoList persistence (todo_executor.rs:213–261
     expect(service.loadPersistedTodoList(sessionId)?.list.title).toBe('persisted later');
   });
 
+  it('keeps the executor read bound to its message and variant through the session-only persistence port', () => {
+    const { sessionId, messageId } = chat();
+    const variantId = 'variant_original';
+    service.persistTodoList(sessionId, messageId, variantId, list());
+    service.restoreTodoListFromDb(sessionId);
+    const executorList = service.getTodoList(sessionId)!;
+    const otherMessage = addMessage(sessionId);
+
+    expect(() => service.persistTodoList(sessionId, otherMessage, null, executorList)).toThrow('another message or variant');
+    expect(() => service.persistTodoList(sessionId, messageId, 'other_variant', executorList)).toThrow('another message or variant');
+    service.persistTodoList(sessionId, messageId, null, { ...executorList, title: 'caller-owned write' });
+    service.persistTodoList(sessionId, messageId, null, executorList);
+    expect(service.loadPersistedTodoList(sessionId)).toEqual({ list: executorList, messageId, variantId });
+  });
+
   it('serialize failures keep the Failed to serialize steps prefix and write nothing', () => {
     const { sessionId, messageId } = chat();
     service.persistTodoList(sessionId, messageId, null, list());

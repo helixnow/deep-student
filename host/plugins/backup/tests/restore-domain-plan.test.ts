@@ -150,7 +150,7 @@ describe('restore_domain_plan_tests.rs', () => {
   it('matrix_registry_locks_domain_terminal_contract', () => {
     const expected = [
       ['crypto', '.', 'application_data', 'explicit', false],
-      ['audit', 'databases/audit.db', 'application_data', 'explicit', false],
+      ['audit', 'databases/audit.db', 'active_data_space', 'explicit', false],
       ['webview-settings', 'webview_settings.json', 'active_data_space', 'data', false],
       ['custom-grading-modes', 'custom_grading_modes.json', 'active_data_space', 'data', false],
       ['agents', 'workspaces/agents', 'active_data_space', 'untrusted_executable', true],
@@ -179,24 +179,25 @@ describe('restore_domain_plan_tests.rs', () => {
 
   it('audit_complete_domain_restores_via_manifest_plan_consumer', async () => {
     const { backupDir, appRoot, manifest } = buildMatrix();
-    const auditPath = join(appRoot, 'databases', 'audit.db');
-    rmSync(auditPath, { force: true });
+    const candidate = temp('dstu-matrix-target-');
+    const auditPath = join(candidate, 'databases', 'audit.db');
     // Rust restore_domain_plan_tests.rs:382：目标必须不存在，不能靠残留marker让恢复测试假绿。
     expect(existsSync(auditPath)).toBe(false);
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, temp('dstu-matrix-target-'), appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     const audit = reports.find(report => report.domain_id === 'audit')!;
     expect(audit.state).toBe('restored');
     expect(readMarker(auditPath)).toBe(AUDIT_MARKER);
+    expect(existsSync(join(appRoot, 'databases', 'audit.db'))).toBe(false);
   });
 
   it('candidate_restore_lands_data_trust_domains_in_restore_target', async () => {
-    const { backupDir, appRoot, manifest } = buildMatrix();
+    const { backupDir, manifest } = buildMatrix();
     const candidate = temp('dstu-matrix-candidate-');
     for (const [id, relative] of [['vfs', 'databases/vfs.db'], ['chat_v2', 'chat_v2.db'], ['mistakes', 'mistakes.db'], ['llm_usage', 'llm_usage.db']] as const) {
       createMarkerDb(join(candidate, relative), DB_MARKER);
     }
     await restoreAssetsWithProgress(backupDir, candidate, manifest.assets!.files, () => true);
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     expect(reports.filter(report => report.state === 'failed'), JSON.stringify(reports)).toEqual([]);
     expect(readFileSync(join(candidate, 'webview_settings.json'), 'utf8')).toBe(WEBVIEW_PAYLOAD);
     expect(readFileSync(join(candidate, 'custom_grading_modes.json'), 'utf8')).toBe(GRADING_PAYLOAD);
@@ -208,7 +209,7 @@ describe('restore_domain_plan_tests.rs', () => {
     const { backupDir, appRoot, manifest } = buildMatrix();
     const candidate = temp('dstu-matrix-isolate-');
     await restoreAssetsWithProgress(backupDir, candidate, manifest.assets!.files, () => true);
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     expect(reports.find(report => report.domain_id === 'agents')!.state).toBe('isolated_pending_trust');
     expect(reports.find(report => report.domain_id === 'user-skills')!.state).toBe('isolated_pending_trust');
     expect(existsSync(join(candidate, 'workspaces', 'agents', AGENT_FILE))).toBe(false);
@@ -229,10 +230,10 @@ describe('restore_domain_plan_tests.rs', () => {
   });
 
   it('unconsumed_audit_domain_rejected_in_slot_restore', async () => {
-    const { backupDir, appRoot, manifest } = buildMatrix();
-    rmSync(join(appRoot, 'databases', 'audit.db'), { force: true });
-    mkdirSync(join(appRoot, 'databases', 'audit.db'), { recursive: true });
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, temp('dstu-matrix-audit-target-'), appRoot);
+    const { backupDir, manifest } = buildMatrix();
+    const candidate = temp('dstu-matrix-audit-target-');
+    mkdirSync(join(candidate, 'databases', 'audit.db'), { recursive: true });
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     const audit = reports.find(report => report.domain_id === 'audit')!;
     expect(audit.state).toBe('failed');
     let message = '';
@@ -243,10 +244,10 @@ describe('restore_domain_plan_tests.rs', () => {
   });
 
   it('unconsumed_webview_settings_domain_rejected_in_candidate_restore', async () => {
-    const { backupDir, appRoot, manifest } = buildMatrix();
+    const { backupDir, manifest } = buildMatrix();
     const candidate = temp('dstu-matrix-webview-');
     mkdirSync(join(candidate, 'webview_settings.json'), { recursive: true });
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     const webview = reports.find(report => report.domain_id === 'webview-settings')!;
     expect(webview.state).toBe('failed');
     expect(webview.code).toBe('E_RESTORE_DOMAIN_FAILED');
@@ -363,13 +364,13 @@ describe('restore_domain_plan_tests.rs', () => {
     dataSpace.ensureLayout();
     const candidate = dataSpace.slotDir('slotB');
     mkdirSync(join(candidate, 'webview_settings.json'), { recursive: true });
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, base);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     expect(reports.find(report => report.domain_id === 'webview-settings')!.state).toBe('failed');
     expect(dataSpace.restoreCutoverPending()).toBeNull();
     expect(dataSpace.activeSlot()).toBe('slotA');
     dataSpace.clearSlotForRestore('slotB');
     expect(existsSync(join(candidate, 'webview_settings.json'))).toBe(false);
-    const retried = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, base);
+    const retried = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
     expect(retried.find(report => report.domain_id === 'webview-settings')!.state).toBe('restored');
     expect(readFileSync(join(candidate, 'webview_settings.json'), 'utf8')).toBe(WEBVIEW_PAYLOAD);
   });

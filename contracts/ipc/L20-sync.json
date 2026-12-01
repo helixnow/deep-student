@@ -370,6 +370,64 @@
       "frontend": "app"
     },
     {
+      "name": "data_governance_get_record_conflict_local_data",
+      "lane": "L20-sync",
+      "source": "host/plugins/sync/src/plugin.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "databaseName",
+          "rustName": "database_name",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "tableName",
+          "rustName": "table_name",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "recordId",
+          "rustName": "record_id",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        }
+      ],
+      "injected": [
+        {
+          "kind": "app-handle"
+        }
+      ],
+      "result": {
+        "type": "object",
+        "properties": {
+          "data_json": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          }
+        },
+        "required": ["data_json"]
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "data_governance_get_conflict_previews",
       "lane": "L20-sync",
       "source": "host/plugins/sync/src/plugin.ts",
@@ -1122,6 +1180,22 @@
         {
           "key": "conflictCopyLabel",
           "rustName": "conflict_copy_label",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "expectedLocalDataJson",
+          "rustName": "expected_local_data_json",
           "schema": {
             "anyOf": [
               {

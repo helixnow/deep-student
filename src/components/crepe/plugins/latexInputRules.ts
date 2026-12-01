@@ -14,7 +14,26 @@ const CREPE_DEFAULT_MATH_INLINE_SOURCE = '(?:\\$)([^$]+)(?:\\$)$';
  */
 const SAFE_LATEX_INPUT_PATTERN = /(?<![$\\])(?:\$\$([^$\uFFFC]+?)(?<!\\)\$\$|\$([^$\uFFFC]+)(?<!\\)\$)$/;
 
-const CURRENCY_LIKE_DOLLAR_PATTERN = /^\$\d+(?:[.,]\d+)?(?:\s|$|[),.;:!?])/;
+const CURRENCY_LIKE_DOLLAR_PATTERN = /^\$\d+(?:[.,]\d+)*(?:[kKmMbB])?(?:\s|$|[),.;:!?，。；：！？）、/]|[-–—~～]|[\u3400-\u9fff])/;
+
+/** 货币价格区间前缀（如 `区间 $5–$10`、`$5-$10`、`Price $9.99~$19.99` 敲下第二个 `$` 时） */
+const PRICE_RANGE_PREFIX_PATTERN = /^\d+(?:[.,]\d+)*(?:[kKmMbB])?\s*[-–—~～]$/;
+
+/** 紧邻前文已经是价格区间前半段（如 `$5–` 后紧跟 `$10与$` 的第二个 `$` 属于 `$10`，不可作为新公式起点） */
+const PRECEDED_BY_PRICE_RANGE_HEAD_PATTERN = /(?<![$\\])\$\d+(?:[.,]\d+)*(?:[kKmMbB])?\s*[-–—~～]\s*$/;
+
+/** 数字开头且无 LaTeX 反斜杠命令、却混有中文或货币连词的内容（如 `$10与$`、`$5购买$`）视为货币文本 */
+function isCurrencyProseFalseMatch(expr: string): boolean {
+  if (expr.includes('\\')) return false;
+  const numPrefix = expr.match(/^\d+(?:[.,]\d+)*(?:[kKmMbB])?/);
+  if (!numPrefix) return false;
+  const rest = expr.slice(numPrefix[0].length);
+  if (!rest) return false;
+  return (
+    /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/.test(rest) ||
+    /(?:^|[\s,.;:!?/()+-])(?:and|or|to|vs|per|each|off|max|min|for|with|from)\b/i.test(rest)
+  );
+}
 
 interface InternalInputRule {
   match: RegExp;
@@ -157,7 +176,15 @@ export function createSafeLatexMathInputRule(
       }
 
       if (singleExpr !== undefined) {
-        if (singleExpr.trim().length === 0) return null;
+        if (/^\s|\s$/.test(singleExpr)) return null;
+        if (PRICE_RANGE_PREFIX_PATTERN.test(singleExpr)) return null;
+        if (isCurrencyProseFalseMatch(singleExpr)) return null;
+        if (/^\d/.test(state.doc.resolve(end).nodeAfter?.text ?? '')) return null;
+        const $start = state.doc.resolve(start);
+        const beforeStart = state.doc.textBetween($start.start(), start, '', '\uFFFC');
+        if (/^\d/.test(singleExpr) && PRECEDED_BY_PRICE_RANGE_HEAD_PATTERN.test(beforeStart)) {
+          return null;
+        }
         if (rangeHasInlineCodeMark(state, start, end)) return null;
 
         const mathNode = mathInlineType.createAndFill({ value: singleExpr });

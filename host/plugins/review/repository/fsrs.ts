@@ -725,23 +725,32 @@ export function reviewHistoryRows(db: SqlExecutor): ReviewHistoryRow[] {
   } catch (e) { throw appError('Database', `查询复习历史失败: ${errorText(e)}`); }
 }
 
-export function updateMemoryState(db: SqlExecutor, stateId: string, stability: number, difficulty: number, now: string): number {
+export function updateMemoryState(db: SqlExecutor, stateId: string, stability: number, difficulty: number, now: string | null): number {
   try {
-    return db.run(`UPDATE fsrs_card_states SET stability = ?1, difficulty = ?2, updated_at = ?3,
-      local_version = COALESCE(local_version, 0) + 1
-      WHERE id = ?4 AND deleted_at IS NULL AND state != 0
+    const syncMetadata = now === null ? '' : ', updated_at = ?4, local_version = COALESCE(local_version, 0) + 1';
+    return db.run(`UPDATE fsrs_card_states SET stability = ?1, difficulty = ?2${syncMetadata}
+      WHERE id = ?3 AND deleted_at IS NULL AND state != 0
         AND (stability IS NULL OR difficulty IS NULL OR ABS(stability - ?1) > 1e-6 OR ABS(difficulty - ?2) > 1e-6)`,
-    [stability, difficulty, now, stateId]).changes;
+    now === null ? [stability, difficulty, stateId] : [stability, difficulty, stateId, now]).changes;
   } catch (e) { throw appError('Database', `写入重算记忆状态失败: ${errorText(e)}`); }
 }
 
 export function memoryStateVersion(db: SqlExecutor): string | null {
   try {
-    const row = db.get<{ version: string | null }>(`SELECT CASE WHEN json_valid(config_json)
-      THEN json_extract(config_json, '$.memory_state_version') END AS version
-      FROM anki_decks WHERE id = ?1 AND deleted_at IS NULL`, [DEFAULT_DECK_ID]);
-    return row?.version === null || row?.version === undefined ? null : String(row.version);
+    // Decks can arrive from another device. Only this database's marker certifies a local recompute.
+    const exists = db.pluck("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__local_review_meta')");
+    return exists ? db.pluck<string>("SELECT value FROM __local_review_meta WHERE key = 'memory_state_version'") ?? null : null;
   } catch (e) { throw appError('Database', `读取记忆状态版本失败: ${errorText(e)}`); }
+}
+
+export function writeMemoryStateVersion(db: SqlExecutor, version: string, now: string): void {
+  try {
+    db.run(`CREATE TABLE IF NOT EXISTS __local_review_meta (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+    )`);
+    db.run(`INSERT INTO __local_review_meta (key, value, updated_at) VALUES ('memory_state_version', ?1, ?2)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, [version, now]);
+  } catch (e) { throw appError('Database', `写入记忆状态版本失败: ${errorText(e)}`); }
 }
 
 // ---- 重置 ----

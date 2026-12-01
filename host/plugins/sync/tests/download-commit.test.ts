@@ -6,6 +6,8 @@ import { createTestHost } from './host-fixture.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import plugin from '../index.ts';
 import { createPayloadCodec } from '../api.ts';
+import { commitDownloadProgress } from '../src/download-changes.ts';
+import type { SyncStateStore } from '../../sync-support/api.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
 
 it('download acknowledgement binds the current instance and stops at the first failed cursor without processing legacy keys', async () => {
@@ -45,4 +47,27 @@ it('DELETE versions survive old change-log cleanup and retain the newest local d
       { table_name: 'notes', record_id: 'a', changed_at: '2025-02-01T00:00:00Z', source_device_id: 'local' },
     ]);
   } finally { await host.dispose(); storage.dispose(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it('leaves download cursors untouched when the lease fails during instance lookup', async () => {
+  const state = { bindInstance: vi.fn(), setCursor: vi.fn(), markLegacyProcessed: vi.fn() };
+  const codec = await createPayloadCodec(undefined, null);
+  let lost = false;
+  const storage = {
+    providerName: () => 'memory', instanceBindingHint: () => 'ack',
+    get: async (key: string) => {
+      if (key.endsWith('format.json')) return Buffer.from('{"format_version":4,"min_client":4}');
+      lost = true;
+      return Buffer.from('{"instance_id":"current"}');
+    },
+  } as unknown as CloudStorage;
+  try {
+    await expect(commitDownloadProgress(storage, {
+      changes: [], decode_failures: [], cursor_advancements: new Map([['peer', 7n]]), legacy_processed_keys: ['legacy'],
+    }, {
+      deviceId: 'reader', codec, assertLeaseHealthy: () => { if (lost) throw new Error('lease lost'); },
+    }, () => state as unknown as SyncStateStore)).rejects.toThrow('lease lost');
+    expect(state.setCursor).not.toHaveBeenCalled();
+    expect(state.markLegacyProcessed).not.toHaveBeenCalled();
+  } finally { codec.dispose(); }
 });

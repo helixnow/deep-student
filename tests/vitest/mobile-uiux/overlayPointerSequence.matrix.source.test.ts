@@ -569,7 +569,7 @@ describe('外点判定双路径 source 契约', () => {
       /const handleAddAttachmentAction[\s\S]{0,200}fileInputRef\.current\?\.click\(\)/,
     );
     expect(inputBarSource).toMatch(
-      /const handleOpenResourceLibrary[\s\S]{0,240}COMMAND_EVENTS\.CHAT_TOGGLE_PANEL/,
+      /const handleOpenResourceLibrary[\s\S]{0,360}COMMAND_EVENTS\.CHAT_TOGGLE_PANEL/,
     );
     expect(inputBarSource).toMatch(
       /const handleCameraClick[\s\S]{0,240}cameraInputRef\.current\.click\(\)/,

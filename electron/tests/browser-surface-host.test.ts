@@ -1,20 +1,19 @@
 /**
- * 真实 Electron（electron/main.ts）+ Host 替身，跑通 L19 使用的全部 `browser.*` shell op：
+ * 真实 Electron（electron/main.ts）+ Host 替身，跑通浏览器面与 DOM 桥回退：
  * 创建/重复创建、视口、物理 bounds、可见性、桥调用、macOS CSS 遮挡注入/清除、导航历史、
  * 销毁与销毁后的错误文案。
  */
-import { spawnElectron } from './electron-process.ts';
+import { closeLoopback, listenOnLoopback, spawnElectron, stopElectron } from './electron-process.ts';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { buildPreload } from '../scripts/build-preload.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const electronDir = join(here, '..');
 const darwin = process.platform === 'darwin';
 const embedded = process.platform === 'darwin' || process.platform === 'win32';
 
@@ -44,12 +43,7 @@ function expectOk(result: unknown): unknown {
 }
 
 describe('browser surface host (real Electron + stub Host)', () => {
-  const cleanups: Array<() => void> = [];
-  afterAll(() => {
-    for (const cleanup of cleanups) cleanup();
-  });
-
-  it('serves every browser.* op used by the L19 surface host', async () => {
+  it('serves browser surface operations when the debugger is unavailable', async ({ signal, onTestFinished }) => {
     await buildPreload();
     const mainHtml = readFileSync(join(here, 'fixtures', 'browser-main.html'));
     const probe = (tag: string) =>
@@ -64,7 +58,7 @@ describe('browser surface host (real Electron + stub Host)', () => {
       (async () => {
         const query = async (name) => { try { return (await navigator.permissions.query({ name })).state; } catch (e) { return 'error:' + e.name; } };
         const result = { tag: 'security' };
-        result.popupBlocked = window.open('https://example.com/popup', '_blank') === null;
+        result.popupBlocked = window.open('tauri://localhost/popup', '_blank') === null;
         result.camera = await query('camera');
         result.microphone = await query('microphone');
         result.notification = Notification.permission;
@@ -87,48 +81,63 @@ describe('browser surface host (real Electron + stub Host)', () => {
       else if (path === '/security') response.end(securityPage);
       else response.end('<!doctype html><title>missing</title>');
     });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    await new Promise<void>((resolve) => contentServer.listen(0, '127.0.0.1', () => resolve()));
-    cleanups.push(() => server.close());
-    cleanups.push(() => contentServer.close());
-    const address = server.address();
-    if (address === null || typeof address === 'string') throw new Error('no port');
-    const contentAddress = contentServer.address();
-    if (contentAddress === null || typeof contentAddress === 'string') throw new Error('no content port');
-
+    let childLaunch: ReturnType<typeof spawnElectron> | undefined;
+    let cleanupResult: Promise<void> | undefined;
+    const cleanup = () => cleanupResult ??= (async () => {
+      try {
+        const child = await childLaunch?.catch(() => undefined);
+        if (child) await stopElectron(child);
+      } finally {
+        await Promise.all([closeLoopback(server), closeLoopback(contentServer)]);
+      }
+    })();
+    onTestFinished(cleanup);
     const tmp = mkdtempSync(join(tmpdir(), 'dstu-browser-surface-'));
     const reportPath = join(tmp, 'report.json');
-    const require = createRequire(import.meta.url);
-    const electron = require('electron') as string;
-    const child = await spawnElectron(electron, [join(electronDir, 'main.ts')], {
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '',
-        DS_ELECTRON_DEV_URL: `http://127.0.0.1:${address.port}/`,
-        DS_HOST_ENTRY: join(here, 'fixtures', 'browser-host.ts'),
-        DS_APP_DATA_DIR: join(tmp, 'appdata'),
-        DS_ELECTRON_USER_DATA: join(tmp, 'userdata'),
-        BROWSER_REPORT: reportPath,
-        BROWSER_PAGE_ORIGIN: `http://127.0.0.1:${contentAddress.port}`,
-        BROWSER_LOCAL_ORIGIN: `http://127.0.0.1:${address.port}`,
-        BROWSER_PROFILE_DIR: join(tmp, 'browser-profile'),
-      },
-      stdio: 'pipe',
-    });
+    let contentPort: number;
     let output = '';
-    child.stdout.on('data', (chunk) => (output += String(chunk)));
-    child.stderr.on('data', (chunk) => (output += String(chunk)));
-    cleanups.push(() => child.kill('SIGKILL'));
+    let report: Record<string, unknown>;
+    try {
+      const port = await listenOnLoopback(server);
+      contentPort = await listenOnLoopback(contentServer);
+      signal.throwIfAborted();
 
-    const deadline = Date.now() + 50_000;
-    while (!existsSync(reportPath)) {
-      if (Date.now() > deadline || child.exitCode !== null) {
-        throw new Error(`no browser surface report; electron output:\n${output}`);
+      const require = createRequire(import.meta.url);
+      const electron = require('electron') as string;
+      childLaunch = spawnElectron(electron, [join(here, 'fixtures/browser-ax-lite-main.ts')], {
+        detached: process.platform === 'linux',
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '',
+          DS_ELECTRON_DEV_URL: `http://127.0.0.1:${port}/`,
+          DS_HOST_ENTRY: join(here, 'fixtures', 'browser-host.ts'),
+          DS_APP_DATA_DIR: join(tmp, 'appdata'),
+          DS_ELECTRON_USER_DATA: join(tmp, 'userdata'),
+          BROWSER_REPORT: reportPath,
+          BROWSER_PAGE_ORIGIN: `http://127.0.0.1:${contentPort}`,
+          BROWSER_LOCAL_ORIGIN: `http://127.0.0.1:${port}`,
+          BROWSER_PROFILE_DIR: join(tmp, 'browser-profile'),
+        },
+        stdio: 'pipe',
+      });
+      const child = await childLaunch;
+      child.stdout.on('data', (chunk) => (output += String(chunk)));
+      child.stderr.on('data', (chunk) => (output += String(chunk)));
+
+      const deadline = Date.now() + 50_000;
+      while (!existsSync(reportPath)) {
+        signal.throwIfAborted();
+        if (Date.now() > deadline || child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`no browser surface report; electron output:\n${output}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      report = JSON.parse(readFileSync(reportPath, 'utf8')) as Record<string, unknown>;
+    } finally {
+      await cleanup();
     }
-    const report = JSON.parse(readFileSync(reportPath, 'utf8')) as Record<string, unknown>;
-    expect(report.fatal).toBeUndefined();
+
+    expect(report.fatal, output).toBeUndefined();
 
     // X1 的 filestream_check_access → app.pdfStreamAllowedDirs：真实 main 返回隔离数据目录。
     expect(expectOk(report.pdfStreamDirs) as string[]).toContain(join(tmp, 'appdata'));
@@ -170,7 +179,7 @@ describe('browser surface host (real Electron + stub Host)', () => {
       source: {
         window: embedded ? 'main' : 'browser-content',
         webview: 'browser-content',
-        origin: `http://127.0.0.1:${contentAddress.port}`,
+        origin: `http://127.0.0.1:${contentPort}`,
       },
       headers: { origin: 'https://forged.example' },
     });
@@ -220,13 +229,13 @@ describe('browser surface host (real Electron + stub Host)', () => {
 
     expect(expectOk(report.click)).toEqual({ method: 'click', target: { ref: 'ref-1' } });
     expect(expectOk(report.type)).toEqual({
-      method: 'type', ref: 'ref-2', text: 'hello', opts: { clear: true },
+      method: 'type', ref: 'ref-2', text: 'hello', opts: { clear: false },
     });
     expect(expectOk(report.inputFiles)).toEqual({
       method: 'setInputFiles', ref: 'file-1', files: [{ name: 'a.txt', base64: 'YQ==' }],
     });
     expect(expectOk(report.scroll)).toEqual({
-      method: 'scroll', opts: { direction: 'down', amount: 300, ref: null },
+      method: 'scroll', opts: { dx: 0, dy: 300 },
     });
     expect(report.focus).toEqual({ ok: true, value: null });
     expect(report.release).toEqual({ ok: true, value: null });
@@ -235,7 +244,7 @@ describe('browser surface host (real Electron + stub Host)', () => {
     expect((report.pathB as SnapshotState).state?.path).toBe('/b');
     // Rust on_document_title_changed / on_page_load(Finished) → browser 插件，来源为 content webview。
     const contentSource = { window: embedded ? 'main' : 'browser-content', webview: 'browser-content' };
-    const pageB = `http://127.0.0.1:${contentAddress.port}/b`;
+    const pageB = `http://127.0.0.1:${contentPort}/b`;
     // `native: true` 只由 main 的原生回调设置（browser-content-events.ts nativeBrowserContentEvent）。
     expect(report.contentEventsB).toEqual([
       { event: 'dstu-browser://title-changed', payload: { title: 'page B', url: pageB }, source: contentSource, native: true },
@@ -258,7 +267,7 @@ describe('browser surface host (real Electron + stub Host)', () => {
       pathAfterNavigation: '/security',
     });
     expect((report.securityPath as SnapshotState).state?.path).toBe('/security');
-    expect(output).toContain('[security] browser: blocked new window for https://example.com');
+    expect(output).toContain('[security] browser: blocked new window for tauri://localhost');
     expect(output).toContain('[security] browser: blocked navigate to tauri://localhost');
     expect(report.agentGuardOn).toEqual({ ok: true, value: null });
     expect(report.agentGuardOff).toEqual({ ok: true, value: null });

@@ -19,7 +19,10 @@ import type { MergeStrategy } from '../src/merge.ts';
 import type { SyncLogger } from '../src/log.ts';
 import { getRecordData, recordsSemanticallyEqualForSync } from './record-data.ts';
 import { applyDownloadedChangesWithConflictGuard } from './apply.ts';
+import { localHasUnsyncedChange } from './conflict-resolver.ts';
 import { replayQuarantinedChanges } from './quarantine.ts';
+import { isAmbiguousLegacyCompositeRecordId, resolveLegacyCompositeUpsertId } from './sqlite-values.ts';
+import { hydrateV5HeadCommitFromState } from './v5-head-commit.ts';
 
 const QUARANTINE_AUTO_REPLAY_MAX_ATTEMPTS = 20;
 
@@ -107,18 +110,6 @@ export function inferDatabaseFromTable(tableName: string, logger?: SyncLogger | 
     default:
       logger?.debug(`[sync] 未知表名 '${tableName}', 无法推断数据库`);
       return null;
-  }
-}
-
-function hasUnsyncedLocalChange(db: SqlExecutor, tableName: string, recordId: string): boolean {
-  try {
-    return Number(db.pluck<number | bigint | null>(
-      `SELECT COUNT(*) FROM __change_log
-       WHERE table_name = ?1 AND record_id = ?2 AND sync_version = 0`,
-      [tableName, recordId],
-    ) ?? 0) > 0;
-  } catch {
-    return false;
   }
 }
 
@@ -270,15 +261,20 @@ export function applyDownloadedChangesToDatabases(
     }
 
     try {
+      hydrateV5HeadCommitFromState(storage, dbId, db);
       const idColumns = idColumnMap;
       const ownedChanges: EngineChange[] = [];
       if (strategy === 'KeepLocal') {
         for (const change of dbChanges) {
           const idColumn = idColumns.get(change.table_name) ?? 'id';
-          const shouldApply = hasUnsyncedLocalChange(db, change.table_name, change.record_id)
-            ? true
-            : shouldApplyChangeByStrategy(db, change, idColumn, strategy);
-          if (shouldApply) ownedChanges.push({ ...change, suppress_change_log: true });
+          const recordId = change.operation === 'Delete' ? change.record_id
+            : resolveLegacyCompositeUpsertId(change.table_name, change.record_id, change.data);
+          const candidate = { ...change, record_id: recordId, suppress_change_log: true };
+          // The batch apply path records per-row failures durably.
+          const shouldApply = isAmbiguousLegacyCompositeRecordId(change.table_name, recordId)
+            || localHasUnsyncedChange(db, change.table_name, recordId)
+            || shouldApplyChangeByStrategy(db, candidate, idColumn, strategy);
+          if (shouldApply) ownedChanges.push(candidate);
         }
       } else {
         for (const change of dbChanges) ownedChanges.push({ ...change, suppress_change_log: true });

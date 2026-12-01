@@ -12,6 +12,7 @@ import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import type { RootContent as Content, Root, PhrasingContent, Paragraph, List, Table, Image } from 'mdast';
+import { escapeCurrencyDollarsForMath } from '@/components/crepe/crepeMarkdownSanitizer';
 
 export type DocxTemplate = 'default' | 'handout';
 
@@ -125,7 +126,11 @@ function tableRows(table: Table): string[][] {
 }
 
 export function markdownToDocxBlocks(markdown: string): DocxBlock[] {
-  const tree = unified().use(remarkParse).use(remarkGfm).use(remarkMath).parse(stripFrontMatter(markdown)) as Root;
+  const tree = unified()
+    .use(remarkParse)
+    .use(remarkGfm)
+    .use(remarkMath)
+    .parse(escapeCurrencyDollarsForMath(stripFrontMatter(markdown))) as Root;
   const blocks: DocxBlock[] = [];
   const nodes = tree.children as Content[];
 

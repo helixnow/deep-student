@@ -107,4 +107,20 @@ describe('ReviewQuestionsView destructive actions (inline confirmation)', () => 
       maxCards: 5,
     }));
   });
+
+  it('renders mastery stats at text-sm without traffic-light colored dots and pairs startReview inline', () => {
+    const onStartReview = vi.fn();
+    const { container } = render(
+      <ReviewQuestionsView
+        questions={[{ ...reviewQuestion, difficulty: 'medium' }]}
+        onStartReview={onStartReview}
+      />,
+    );
+
+    expect(container.querySelectorAll('span.rounded-full.bg-warning, span.rounded-full.bg-success')).toHaveLength(0);
+    const startBtn = screen.getByRole('button', { name: 'review:questions.startReview' });
+    expect(startBtn).toBeInTheDocument();
+    fireEvent.click(startBtn);
+    expect(onStartReview).toHaveBeenCalledTimes(1);
+  });
 });

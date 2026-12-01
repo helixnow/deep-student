@@ -5,7 +5,9 @@ import type { NativeCompression } from '../../../platform/native/api.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import type { ApplyToDatabasesResult } from '../repository/apply-databases.ts';
 import { keyOf } from '../repository/apply-shared.ts';
-import { changeLogTableExists, getPendingChanges, markSyncedWithTimestamp } from '../repository/change-log.ts';
+import { logicalRecordId } from '../repository/sqlite-values.ts';
+import { changeLogTableExists, getPendingChanges, markSyncedWithTimestamp, pendingChangeLogMaxId } from '../repository/change-log.ts';
+import { unresolvedUploadKeyMatches, unresolvedUploadKeys } from '../repository/conflicts.ts';
 import { markUploadedChanges, rollbackMarkedChanges, archiveSyncedChangeLogs, type MarkedChanges } from '../repository/sync-pass.ts';
 import { isJsonObject } from '../../../platform/util/lossless-json.ts';
 import { fs } from './local-runtime.ts';
@@ -47,26 +49,45 @@ export function ensureDownloadApplyIsDurable(result: ApplyToDatabasesResult): vo
 export interface PartitionedUploadCandidates {
   toUpload: EngineChange[];
   supersededByDownload: EngineChange[];
+  toMark: EngineChange[];
 }
 
-function collectDeferredEntities(
+const coordinatedDatabases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+
+function expandDeferredChangeKeys(
   deferredConflictKeys: ReadonlySet<string>,
   changes: readonly EngineChange[],
-): { deferredNoteIds: Set<string>; deferredResourceIds: Set<string> } {
+): Set<string> {
+  const keys = new Set([...deferredConflictKeys].map(normalizeSyncKey));
   const deferredNoteIds = new Set<string>();
   const deferredResourceIds = new Set<string>();
   for (const key of deferredConflictKeys) {
     if (key.startsWith('notes\u001f')) deferredNoteIds.add(key.slice('notes\u001f'.length));
     else if (key.startsWith('resources\u001f')) deferredResourceIds.add(key.slice('resources\u001f'.length));
   }
-  if (deferredNoteIds.size > 0) {
-    for (const change of changes) {
-      if (change.table_name === 'notes' && deferredNoteIds.has(change.record_id) && isJsonObject(change.data) && typeof change.data.resource_id === 'string') {
-        deferredResourceIds.add(change.data.resource_id);
-      }
+  for (const change of changes) {
+    if (change.table_name === 'notes' && isJsonObject(change.data) && typeof change.data.resource_id === 'string'
+      && deferredResourceIds.has(change.data.resource_id)) {
+      deferredNoteIds.add(change.record_id);
     }
   }
-  return { deferredNoteIds, deferredResourceIds };
+  for (const noteId of deferredNoteIds) {
+    keys.add(keyOf('notes', noteId));
+    keys.add(keyOf('note_document_formats', noteId));
+  }
+  for (const change of changes) {
+    if (!isJsonObject(change.data)) continue;
+    const { note_id, resource_id } = change.data;
+    if (change.table_name === 'notes' && deferredNoteIds.has(change.record_id) && typeof resource_id === 'string') {
+      keys.add(keyOf('resources', resource_id));
+    }
+    if ((change.table_name === 'note_learning_relations' && typeof resource_id === 'string' && deferredResourceIds.has(resource_id))
+      || ((change.table_name === 'note_document_revisions' || change.table_name === 'note_learning_relations')
+        && typeof note_id === 'string' && deferredNoteIds.has(note_id))) {
+      keys.add(logicalKeyOf(change.table_name, change.record_id));
+    }
+  }
+  return keys;
 }
 
 export function partitionUploadCandidatesAfterDownload(
@@ -74,40 +95,52 @@ export function partitionUploadCandidatesAfterDownload(
   appliedKeys: ReadonlySet<string>,
   deferredConflictKeys: ReadonlySet<string>,
   downloadedChanges: readonly EngineChange[] = [],
+  local?: StorageService,
 ): PartitionedUploadCandidates {
-  const { deferredNoteIds, deferredResourceIds } = collectDeferredEntities(deferredConflictKeys, [...enriched, ...downloadedChanges]);
-  const isDeferred = (change: EngineChange): boolean => {
-    const key = keyOf(change.table_name, change.record_id);
-    if (deferredConflictKeys.has(key)) return true;
-    if (change.table_name === 'resources' && deferredResourceIds.has(change.record_id)) return true;
-    if (change.table_name === 'note_document_formats' && deferredNoteIds.has(change.record_id)) return true;
-    if ((change.table_name === 'note_document_revisions' || change.table_name === 'note_learning_relations')
-      && isJsonObject(change.data)
-      && typeof change.data.note_id === 'string'
-      && deferredNoteIds.has(change.data.note_id)) {
-      return true;
+  const deferredLogicalKeys = expandDeferredChangeKeys(deferredConflictKeys, [...enriched, ...downloadedChanges]);
+  // An overwrite accepted by the download policy can save snapshots without deferring it.
+  if (deferredConflictKeys.size > 0 && local && typeof local.pathOf === 'function') {
+    const databases = new Set(enriched.map(change => change.database_name ?? 'vfs'));
+    for (const name of coordinatedDatabases) {
+      if (!databases.has(name)) continue;
+      const path = local.pathOf(name);
+      if (!path || !fs.existsSync(path)) continue;
+      const db = local.openFile(path, { profile: 'plain' });
+      try {
+        for (const key of unresolvedUploadKeys(db, logicalKeyOf)) deferredLogicalKeys.add(key);
+      } finally { local.close(db); }
     }
-    return false;
-  };
-  const deferredChangeLogIds = new Set<number | bigint>();
+  }
+  const appliedLogicalKeys = new Set([...appliedKeys].map(normalizeSyncKey));
+  const deferredChangeLogIds = new Set<string>();
+  const logKey = (change: EngineChange) => `${change.database_name ?? 'vfs'}\u001f${change.change_log_id}`;
   const toUpload: EngineChange[] = [];
   const rawSuperseded: EngineChange[] = [];
   for (const change of enriched) {
-    if (isDeferred(change)) {
-      if (change.change_log_id != null) deferredChangeLogIds.add(change.change_log_id);
+    const key = logicalKeyOf(change.table_name, change.record_id);
+    if (unresolvedUploadKeyMatches(deferredLogicalKeys, change.table_name, change.record_id)) {
+      if (change.change_log_id != null) deferredChangeLogIds.add(logKey(change));
       continue;
     }
-    const key = keyOf(change.table_name, change.record_id);
-    if (appliedKeys.has(key)) {
+    if (appliedLogicalKeys.has(key)) {
       rawSuperseded.push(change);
       continue;
     }
     toUpload.push(change);
   }
-  const supersededByDownload = deferredChangeLogIds.size === 0
-    ? rawSuperseded
-    : rawSuperseded.filter(change => change.change_log_id == null || !deferredChangeLogIds.has(change.change_log_id));
-  return { toUpload, supersededByDownload };
+  // Enriched note dependencies can share their parent change-log entry.
+  const canMark = (change: EngineChange) => change.change_log_id == null || !deferredChangeLogIds.has(logKey(change));
+  const supersededByDownload = rawSuperseded.filter(canMark);
+  return { toUpload, supersededByDownload, toMark: [...toUpload.filter(canMark), ...supersededByDownload] };
+}
+
+function logicalKeyOf(table: string, recordId: string): string {
+  return keyOf(table, logicalRecordId(table, recordId));
+}
+
+function normalizeSyncKey(key: string): string {
+  const sep = key.indexOf('\u001f');
+  return sep < 0 ? key : logicalKeyOf(key.slice(0, sep), key.slice(sep + 1));
 }
 
 export function filterUploadCandidatesAfterDownload(
@@ -119,32 +152,38 @@ export function filterUploadCandidatesAfterDownload(
   return partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloadedChanges).toUpload;
 }
 
-const coordinatedDatabases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+export function captureDownloadPendingWatermarks(local: StorageService): ReadonlyMap<CoordinatedDatabaseName, bigint> {
+  const watermarks = new Map<CoordinatedDatabaseName, bigint>();
+  for (const name of coordinatedDatabases) {
+    const path = local.pathOf(name);
+    if (!fs.existsSync(path)) continue;
+    const db = local.openFile(path, { profile: 'plain' });
+    try {
+      if (!changeLogTableExists(db)) continue;
+      const maxId = pendingChangeLogMaxId(db);
+      if (maxId !== null) watermarks.set(name, maxId);
+    } finally {
+      local.close(db);
+    }
+  }
+  return watermarks;
+}
 
 /** Mark local pending RowSync `__change_log` entries superseded by applied remote changes (`appliedKeys \ deferredConflictKeys`). */
 export function markDownloadSupersededKeys(
   local: StorageService | undefined,
+  watermarks: ReadonlyMap<CoordinatedDatabaseName, bigint>,
   appliedKeys: ReadonlySet<string>,
   deferredConflictKeys: ReadonlySet<string>,
   downloadedChanges: readonly EngineChange[] = [],
 ): MarkedChanges {
   const marked: MarkedChanges = new Map();
   if (!local || typeof local.pathOf !== 'function' || appliedKeys.size === 0) return marked;
-  const { deferredNoteIds, deferredResourceIds } = collectDeferredEntities(deferredConflictKeys, downloadedChanges);
-  const eligibleKeys = new Set<string>();
-  for (const key of appliedKeys) {
-    if (deferredConflictKeys.has(key)) continue;
-    const sep = key.indexOf('\u001f');
-    if (sep < 0) continue;
-    const table = key.slice(0, sep);
-    const recordId = key.slice(sep + 1);
-    if (table === 'resources' && deferredResourceIds.has(recordId)) continue;
-    if (table === 'note_document_formats' && deferredNoteIds.has(recordId)) continue;
-    eligibleKeys.add(key);
-  }
+  const deferredLogicalKeys = expandDeferredChangeKeys(deferredConflictKeys, downloadedChanges);
+  const eligibleKeys = new Set([...appliedKeys].map(normalizeSyncKey).filter(key => !deferredLogicalKeys.has(key)));
   if (eligibleKeys.size === 0) return marked;
 
-  for (const name of coordinatedDatabases) {
+  for (const [name, maxId] of watermarks) {
     const path = local.pathOf(name);
     if (!path || !fs.existsSync(path)) continue;
     let db;
@@ -152,9 +191,13 @@ export function markDownloadSupersededKeys(
     catch { continue; }
     try {
       if (!changeLogTableExists(db)) continue;
-      const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null), name);
+      const unresolvedKeys = deferredConflictKeys.size > 0 ? unresolvedUploadKeys(db, logicalKeyOf) : deferredLogicalKeys;
+      const pending = filterPendingChangesForDatabase(getPendingChanges(db, null, null, maxId), name);
       const ids = pending.entries
-        .filter(entry => eligibleKeys.has(keyOf(entry.table_name, entry.record_id)))
+        .filter(entry => {
+          const key = logicalKeyOf(entry.table_name, entry.record_id);
+          return eligibleKeys.has(key) && !unresolvedUploadKeyMatches(unresolvedKeys, entry.table_name, entry.record_id);
+        })
         .map(entry => entry.id);
       if (ids.length === 0) continue;
       markSyncedWithTimestamp(db, ids);
@@ -187,6 +230,7 @@ export async function executeDownloadWithProgress(
   storage: CloudStorage, local: SyncManifest, strategy: MergeStrategy, options: SyncPassOptions,
   coordinator: Maintenance | null, emitter: OptionalEmitter,
 ): Promise<[SyncExecutionResult, number]> {
+  const watermarks = captureDownloadPendingWatermarks(options.localStorage);
   await enforcePruneGapCheck(storage, options);
   // commands_sync.rs:3646-3656 explicitly disables UPSERT-only snapshot bootstrap.
   await emitter.emitDownloading(0, 0, null);
@@ -204,7 +248,7 @@ export async function executeDownloadWithProgress(
     await emitter.emitApplying(total, total, null);
   }
   const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-  const markedSuperseded = markDownloadSupersededKeys(options.localStorage, appliedKeys, deferredConflictKeys, downloaded.changes);
+  const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes);
   try { await commitDownloadProgressIfNeeded(storage, downloaded, options); }
   catch (error) { rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger); throw error; }
   const report = await runFileLevelSync(storage, options.localStorage.locations.activeDir, 'Download', options, coordinator, new FileLevelProgress(emitter, 85, 100));
@@ -231,7 +275,7 @@ export async function executeBidirectionalWithProgress(
   }
   await commitDownloadProgressIfNeeded(storage, downloaded, options);
   const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-  const { toUpload: filtered, supersededByDownload } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes);
+  const { toUpload: filtered, supersededByDownload, toMark } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes, options.localStorage);
   if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
   result.changes_uploaded = filtered.length;
   const active = options.localStorage.locations.activeDir;
@@ -250,8 +294,7 @@ export async function executeBidirectionalWithProgress(
     catch (error) { throw new Error(`上传变更失败: ${message(error)}`); }
     await emitter.emitUploading(filtered.length, filtered.length, null);
   }
-  const changesToMark = supersededByDownload.length > 0 ? [...filtered, ...supersededByDownload] : filtered;
-  const marked = markUploadedChanges(options.localStorage, changesToMark);
+  const marked = markUploadedChanges(options.localStorage, toMark);
   if (supersededByDownload.length > 0) {
     options.logger.info(`[data_governance] 双向同步: 已将 ${supersededByDownload.length} 条被下载覆盖的本地待同步变更标记为已同步`);
   }

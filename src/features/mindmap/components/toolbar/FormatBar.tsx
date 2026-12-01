@@ -37,6 +37,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -74,9 +75,9 @@ function normalizeSafeHref(raw: string): string | undefined | null {
 
 const formatBtnClass = (active: boolean) =>
   cn(
-    'ds-btn !w-7 !h-7 !min-w-0 !p-0 justify-center rounded shrink-0',
+    'ds-btn !w-7 !h-7 !min-w-0 !min-h-0 !p-0 justify-center rounded shrink-0',
     'transition-colors motion-reduce:transition-none',
-    '[@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11',
+    coarseHitClassFor28,
     active
       ? 'bg-[var(--mm-bg-active)] text-[var(--mm-text)]'
       : 'text-[var(--mm-text-secondary)] hover:bg-[var(--mm-bg-hover)]',
@@ -84,9 +85,9 @@ const formatBtnClass = (active: boolean) =>
 
 const formatPillBtnClass = (active: boolean) =>
   cn(
-    'h-7 px-2 text-xs gap-1 rounded-[var(--mm-radius-control,5px)] shrink-0',
+    '!h-7 !min-h-0 px-2 text-xs gap-1 rounded-[var(--mm-radius-control,5px)] shrink-0',
     'transition-colors motion-reduce:transition-none',
-    '[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:px-3',
+    coarseHitClassFor28,
     active
       ? 'bg-[var(--mm-celadon-pill-bg)] text-[var(--mm-celadon-pill-fg)] font-medium'
       : 'hover:bg-[var(--mm-bg-hover)] text-[var(--mm-text)]',

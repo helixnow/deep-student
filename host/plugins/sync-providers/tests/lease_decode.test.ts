@@ -147,6 +147,8 @@ describe.each(protocols)('$label serde through the public lease protocol', proto
         await storage.put(guard.key, Buffer.from(Buffer.from(original).toString('utf8')
           .replace('"activation_committed": true', '"activation_committed": null')));
         await vi.advanceTimersByTimeAsync(300);
+        expect(guard.lossSignal.aborted).toBe(true);
+        expect(guard.lossSignal.reason).toBe(guard.heartbeatFailure());
         expect(guard.heartbeatFailure()).toMatchObject({
           message: `${protocol.renewPrefix}: invalid type: null, expected a boolean at line 8 column 30`,
           value: { error_type: 'Conflict' },
@@ -157,4 +159,45 @@ describe.each(protocols)('$label serde through the public lease protocol', proto
       }
     } finally { vi.useRealTimers(); }
   });
+
+  it('permanently reports expiry when the clock passes the deadline before the heartbeat runs', async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryStorage();
+      const guard = await protocol.acquire(storage, 'device-new', 900);
+      try {
+        const started = Date.now();
+        expect(guard.heartbeatFailure()).toBeNull();
+        vi.setSystemTime(started + 901);
+        const failure = guard.heartbeatFailure();
+        expect(failure).toMatchObject({ message: '租约已过期' });
+        vi.setSystemTime(started);
+        expect(guard.heartbeatFailure()).toBe(failure);
+      } finally {
+        await guard.release();
+      }
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it('signals expiry while the heartbeat is still waiting for an in-flight renewal', async () => {
+  vi.useFakeTimers();
+  const storage = new MemoryStorage();
+  const guard = await acquireSyncTargetLeaseWithTtl(storage, 'device-new', 900);
+  let finishRenewal!: (bytes: Uint8Array | null) => void;
+  const renewal = new Promise<Uint8Array | null>(resolve => { finishRenewal = resolve; });
+  const get = vi.spyOn(storage, 'get').mockReturnValueOnce(renewal);
+  try {
+    await vi.advanceTimersByTimeAsync(300);
+    expect(get).toHaveBeenCalledWith(guard.key);
+    expect(guard.lossSignal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(601);
+    expect(guard.lossSignal.aborted).toBe(true);
+    expect(guard.lossSignal.reason).toMatchObject({ message: '租约已过期' });
+  } finally {
+    finishRenewal(storage.bytes(guard.key));
+    get.mockRestore();
+    await guard.release();
+    vi.useRealTimers();
+  }
 });

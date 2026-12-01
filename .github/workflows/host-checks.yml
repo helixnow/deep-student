@@ -1,33 +1,26 @@
 name: Electron Host checks
 
 on:
-  pull_request:
-    paths:
-      - 'host/**'
-      - 'electron/**'
-      - 'contracts/**'
-      - 'scripts/arch/**'
-      - 'tsconfig.host.json'
-      - 'vitest.host.config.ts'
-      - '.github/workflows/host-checks.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'host/**'
-      - 'electron/**'
-      - 'contracts/**'
-      - 'scripts/arch/**'
-      - 'tsconfig.host.json'
-      - 'vitest.host.config.ts'
-      - '.github/workflows/host-checks.yml'
+  workflow_call:
   workflow_dispatch:
+  # CI calls this workflow for main, including lockfile changes and dispatched release checks.
+  pull_request:
+    branches-ignore: [main]
+    paths:
+      - 'host/**'
+      - 'electron/**'
+      - 'contracts/**'
+      - 'scripts/arch/**'
+      - 'scripts/contracts/**'
+      - 'scripts/plugins/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.host.json'
+      - 'vitest.host.config.ts'
+      - '.github/workflows/host-checks.yml'
 
 permissions:
   contents: read
-
-concurrency:
-  group: host-checks-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   gates:
@@ -45,10 +38,11 @@ jobs:
       - name: Typecheck host
         run: npm run typecheck:host
 
-      - name: Host tests (Node ABI; better-sqlite3 tests run in the electron job)
+      - name: Host tests (Node ABI)
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
-          npm run test:host
+          npx vitest run -c vitest.host.config.ts --exclude 'electron/tests/**' --maxWorkers=2
+          npm run test:plugin-manager-host
 
       - name: Contracts drift check
         if: ${{ !cancelled() }}
@@ -74,5 +68,7 @@ jobs:
         run: npx @electron/rebuild -f -w better-sqlite3
       - name: Electron runtime libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb libnss3 libgbm1 libasound2 libgtk-3-0 bubblewrap
-      - name: Host tests (ELECTRON_RUN_AS_NODE)
-        run: xvfb-run -a npm run test:host:electron
+      - name: Host tests (Electron ABI)
+        run: npm run test:host:electron -- --exclude 'electron/tests/**' --maxWorkers=2
+      - name: Electron shell tests and real process integration
+        run: xvfb-run -a npm run test:host:electron -- electron/tests --no-file-parallelism

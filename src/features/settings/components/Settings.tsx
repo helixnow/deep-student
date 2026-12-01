@@ -374,7 +374,7 @@ export const Settings: React.FC<SettingsComponentProps> = ({
   // (desktop 1440px, tablet 768px/125%, mobile 360px) and dynamic lazy/async tab mounts.
   useEffect(() => {
     if (!settingsScrollElement) return;
-    settingsScrollElement.style.touchAction = 'pan-y';
+    settingsScrollElement.style.touchAction = 'pan-x pan-y';
     settingsScrollElement.style.overscrollBehaviorY = 'contain';
     settingsScrollElement.style.overflowY = 'auto';
   }, [settingsScrollElement, activeTab, mobileNavView]);

@@ -28,8 +28,16 @@ import { useTranslation } from 'react-i18next';
 import { fileManager } from '@/utils/fileManager';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/utils/cn';
-import { coarseHitClassFor24, coarseHitClassFor28 } from '@/components/ui/coarseHit';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import { coarseHitClassFor24, coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuFooter,
+  AppMenuItem,
+  AppMenuLabel,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import {
   MagnifyingGlass,
@@ -38,7 +46,7 @@ import {
   ArrowSquareOut,
   FolderOpen,
   ArrowClockwise,
-  Gear,
+  DotsThree,
   FileText,
   CircleNotch,
   WarningCircle,
@@ -245,7 +253,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   const [loadingFolders, setLoadingFolders] = useState(false);
   // ★ 内联根目录选择面板（原为模态框）
   const [isPickerOpen, setIsPickerOpen] = useState(false);
-  const [settingsPopoverOpen, setSettingsPopoverOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState('');
 
   // ★ 画像状态
@@ -1390,8 +1397,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   // ========== 渲染：未配置根文件夹 - 简洁风格 ==========
   if (!config?.memoryRootFolderId) {
     return (
-      <div className={cn('flex flex-col items-center justify-center h-full overflow-y-auto p-6', className)}>
-        <div className="flex flex-col items-center justify-center flex-1 p-4">
+      <div className={cn('flex h-full flex-col overflow-y-auto', className)}>
+        <div className="px-3 pt-2">
+          <MemoryKernelPanel refreshSignal={0} />
+        </div>
+        <div className="flex flex-1 flex-col items-center justify-center p-6">
         <Brain size={28} className="text-muted-foreground/50 mb-3" aria-hidden="true" />
         <h2 className="text-lg font-medium mb-1.5">
           {t('memory.setup_title')}
@@ -1410,7 +1420,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   <DsButton
                     key={folder.id}
                     variant="ghost" size="sm"
-                    className="w-full !justify-start !px-3 !py-2 [@media(pointer:coarse)]:!min-h-11"
+                    className="w-full !justify-start !px-3 !py-2"
                     onClick={() => handleSelectRootFolder(folder.id)}
                   >
                     <FolderOpen size={14} className="text-muted-foreground" />
@@ -1421,7 +1431,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             </CustomScrollArea>
           </div>
         ) : (
-          <DsButton variant="ghost" size="sm" onClick={loadFolders} disabled={loadingFolders} className="mb-4 [@media(pointer:coarse)]:!min-h-11">
+          <DsButton variant="ghost" size="sm" onClick={loadFolders} disabled={loadingFolders} className="mb-4">
             {loadingFolders ? (
               <CircleNotch size={16} className="animate-spin" />
             ) : (
@@ -1437,7 +1447,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
         <AnimatePresence initial={false} mode="wait">
           {showCreateRootForm ? (
             <motion.div key="create-root-form" {...disclosureMotion} className="w-full max-w-sm overflow-hidden">
-              <div className="rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-card/60 p-3 space-y-2.5 shadow-sm">
+              <div className="rounded-xl border border-border/50 bg-card/60 p-3 space-y-2.5 shadow-sm">
                 <div className="flex items-center gap-2 text-muted-foreground">
                   <FolderOpen size={14} />
                   <span className="text-xs font-medium">{t('memory.create_root_title')}</span>
@@ -1457,13 +1467,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     }
                   }}
                   autoFocus
-                  className="w-full h-9 bg-muted/30 border-transparent rounded-md focus-visible:border-border focus-visible:bg-background [@media(pointer:coarse)]:!h-11"
+                  className="w-full h-9 bg-muted/30 border-transparent rounded-md [@media(pointer:coarse)]:text-base focus-visible:border-border focus-visible:bg-background"
                 />
                 <div className="flex gap-2">
-                  <DsButton variant="ghost" size="sm" className="flex-1 [@media(pointer:coarse)]:!min-h-11" onClick={() => { setShowCreateRootForm(false); setNewRootFolderTitle(''); }}>
+                  <DsButton variant="ghost" size="sm" className="flex-1" onClick={() => { setShowCreateRootForm(false); setNewRootFolderTitle(''); }}>
                     {t('common:cancel')}
                   </DsButton>
-                  <DsButton variant="primary" size="sm" className="flex-1 [@media(pointer:coarse)]:!min-h-11" onClick={handleCreateRootFolder} disabled={isMutating || !newRootFolderTitle.trim()}>
+                  <DsButton variant="primary" size="sm" className="flex-1" onClick={handleCreateRootFolder} disabled={isMutating || !newRootFolderTitle.trim()}>
                     {isMutating && <CircleNotch size={16} className="animate-spin" />}
                     {t('common:create')}
                   </DsButton>
@@ -1476,10 +1486,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  setNewRootFolderTitle((prev) => prev.trim() || t('learningHub:memory.defaultRootTitle', { defaultValue: 'AI 记忆' }));
+                  setNewRootFolderTitle((prev) => prev.trim() || t('learningHub:memory.defaultRootTitle', { defaultValue: '记忆' }));
                   setShowCreateRootForm(true);
                 }}
-                className="text-primary hover:bg-primary/10 [@media(pointer:coarse)]:!min-h-11"
+                className="text-primary hover:bg-primary/10"
               >
                 <Plus size={16} />
                 {t('memory.create_folder')}
@@ -1495,11 +1505,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   // ========== 渲染：主视图 ==========
   return (
     <div className={cn('flex h-full min-h-0 flex-col overflow-hidden bg-background', className)}>
-      {/* 单行顶部控制栏：搜索、视图切换、工具与记忆设置弹层 */}
-      <div className="flex flex-wrap items-center gap-1.5 gap-y-1 px-3 py-1.5 min-h-[40px] border-b border-border/50 bg-background">
-        {/* 搜索框：保留最小可用宽度 */}
-        <div className="flex-1 min-w-[9rem] relative">
-          <MagnifyingGlass className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={14} />
+      {/* 单行不折行顶部控制栏：搜索自适应 + 主操作「新建」 + 紧凑「更多」菜单，杜绝 768px / 360px 折行截断 */}
+      <div
+        data-testid="memory-toolbar"
+        className="flex min-h-[42px] flex-nowrap items-center gap-1.5 border-b border-border/50 bg-background px-3 py-1.5"
+      >
+        <div className="relative min-w-0 flex-1">
+          <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={14} />
           <Input
             type="search"
             placeholder={t('memory.search_placeholder')}
@@ -1510,259 +1522,261 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               if (e.key === 'Enter') handleSearch();
               else if (e.key === 'Escape' && searchQuery) handleClearSearch();
             }}
-            className="w-full h-7 pl-8 pr-7 text-xs bg-foreground/[0.035] border-border/35 rounded-md focus-visible:border-border focus-visible:bg-background [@media(pointer:coarse)]:!h-11"
+            className="h-8 w-full rounded-md border-border/35 bg-foreground/[0.035] pl-8 pr-7 text-xs sm:text-sm [@media(pointer:coarse)]:text-base focus-visible:border-border focus-visible:bg-background"
           />
           {isSearching ? (
             <CircleNotch size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 animate-spin motion-reduce:animate-none text-muted-foreground/60" />
           ) : searchQuery ? (
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleClearSearch} className={cn('absolute right-2.5 top-1/2 -translate-y-1/2 !h-5 !w-5 !p-0 text-muted-foreground/60 hover:text-foreground', coarseHitClassFor24)} aria-label={t('memory.aria.clear_search')}>
-              ×
-            </DsButton>
-          ) : null}
-        </div>
-
-        {/* 视图切换：切到树状视图时退出搜索态与批量态，避免空白视口与无效复选框 */}
-        <DsButton
-          variant="ghost" size="icon" iconOnly
-          onClick={() => {
-            const nextMode = viewMode === 'list' ? 'tree' : 'list';
-            if (nextMode === 'tree') {
-              if (isSearchMode) handleClearSearch();
-              if (batchMode) {
-                setBatchMode(false);
-                setSelectedIds(new Set());
-                setConfirmingBatchDelete(false);
-              }
-            }
-            setViewMode(nextMode);
-          }}
-          className={cn(viewMode === 'tree' && 'text-primary bg-primary/10')}
-          aria-label={viewMode === 'tree' ? t('memory.aria.list_view') : t('memory.aria.tree_view')}
-          title={viewMode === 'tree' ? t('memory.list_view') : t('memory.tree_view')}
-        >
-          {viewMode === 'tree' ? <List size={15} /> : <GitBranch size={15} />}
-        </DsButton>
-
-        <div className="w-px h-3.5 bg-border/35" />
-
-        {/* 操作：树状视图下开启批量模式时自动切回列表视图，确保每项可勾选 */}
-        <DsButton
-          variant="ghost" size="icon" iconOnly
-          onClick={() => {
-            const nextBatch = !batchMode;
-            if (nextBatch && viewMode === 'tree') {
-              setViewMode('list');
-            }
-            setBatchMode(nextBatch);
-            setSelectedIds(new Set());
-            setConfirmingBatchDelete(false);
-          }}
-          className={cn(batchMode && 'text-primary bg-primary/10')}
-          aria-label={t('memory.aria.batch')}
-        >
-          <CheckSquare size={15} />
-        </DsButton>
-        <DsButton variant="ghost" size="icon" iconOnly onClick={handleExportMemories} disabled={isMutating} aria-label={t('memory.aria.export')}>
-          <Download size={15} />
-        </DsButton>
-
-        <div className="w-px h-3.5 bg-border/35" />
-
-        {/* 面板与设置弹层 */}
-        <DsButton
-          variant="ghost" size="icon" iconOnly
-          onClick={handleToggleProfile}
-          className={cn(showProfile && 'text-primary bg-primary/10')}
-          aria-label={t('memory.aria.profile')}
-        >
-          <Brain size={15} />
-        </DsButton>
-        <DsButton
-          variant="ghost" size="icon" iconOnly
-          onClick={handleToggleAuditLog}
-          className={cn(showAuditLog && 'text-primary bg-primary/10')}
-          aria-label={t('memory.aria.audit_log')}
-          title={t('memory.audit_log')}
-        >
-          <ClockCounterClockwise size={15} />
-        </DsButton>
-
-        {/* 根目录与自动提取设置收纳到单一弹层，消除双层顶栏 */}
-        <Popover open={settingsPopoverOpen} onOpenChange={setSettingsPopoverOpen}>
-          <PopoverTrigger asChild>
             <DsButton
               variant="ghost"
               size="icon"
               iconOnly
-              className={cn((settingsPopoverOpen || isPickerOpen || showCreateSubfolderForm) && 'text-primary bg-primary/10')}
-              aria-label={t('memory.root_folder')}
-              title={t('memory.root_folder')}
+              onClick={handleClearSearch}
+              className={cn(
+                coarseHitClassFor24,
+                'absolute right-2 top-1/2 -translate-y-1/2 h-5 w-5 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 border-transparent p-0 text-muted-foreground/60 hover:text-foreground',
+              )}
+              aria-label={t('memory.aria.clear_search')}
             >
-              <Gear size={15} />
+              <X size={12} />
             </DsButton>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-80 p-3 space-y-3 text-xs">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-muted-foreground">
-                <FolderOpen size={13} className="shrink-0" />
-                <span>{t('memory.root_folder')}</span>
-                <span className="ml-auto font-medium text-foreground max-w-[140px] truncate">
-                  {config.memoryRootFolderTitle ? localizeMemoryFolderTitle(config.memoryRootFolderTitle, t, i18n.language) : t('memory.defaultRootTitle')}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setSettingsPopoverOpen(false);
-                    handleOpenRootPicker();
-                  }}
-                  disabled={loadingFolders}
-                  className={cn('!h-7 !px-2 text-xs', coarseHitClassFor28, isPickerOpen && 'bg-primary/10 text-primary')}
-                >
-                  {loadingFolders ? (
-                    <CircleNotch size={12} className="animate-spin motion-reduce:animate-none" />
-                  ) : (
-                    <Gear size={12} />
-                  )}
-                  {t('memory.change')}
-                </DsButton>
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  data-testid="memory-new-subfolder-btn"
-                  onClick={() => {
-                    setSettingsPopoverOpen(false);
-                    setShowCreateSubfolderForm((v) => !v);
-                  }}
-                  className={cn('!h-7 !px-2 text-xs text-primary hover:bg-primary/10', coarseHitClassFor28, showCreateSubfolderForm && 'bg-primary/10 text-primary')}
-                >
-                  <Plus size={12} />
-                  {t('learningHub:memory.new_subfolder', { defaultValue: '新建分组' })}
-                </DsButton>
-              </div>
-            </div>
+          ) : null}
+        </div>
 
-            <div className="border-t border-border/50 pt-2.5 space-y-1.5">
-              <div className="flex items-center gap-1.5 text-muted-foreground">
-                <Lightning size={13} className="shrink-0" />
-                <span>{t('memory.auto_extract')}</span>
-              </div>
-              <div className="flex items-center gap-1">
+        {!batchMode ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              data-testid="memory-toolbar-new"
+              onClick={isCreatingInline ? handleCancelCreate : handleOpenCreate}
+              className={cn(
+                coarseHitClassFor32,
+                'h-8 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 px-2.5 text-xs font-medium text-primary hover:bg-primary/10',
+                isCreatingInline && 'bg-primary/10',
+              )}
+            >
+              <Plus size={14} />
+              <span>{t('memory.new')}</span>
+            </DsButton>
+
+            <AppMenu>
+              <AppMenuTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  data-testid="memory-toolbar-more"
+                  aria-label={t('learningHub:memory.toolbar_more')}
+                  title={t('learningHub:memory.toolbar_more')}
+                  className={cn(
+                    coarseHitClassFor32,
+                    'h-8 w-8 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 p-0',
+                    (isBatchImporting || showProfile || showAuditLog || isPickerOpen || showCreateSubfolderForm || viewMode === 'tree')
+                      && 'bg-primary/10 text-primary',
+                  )}
+                >
+                  <DotsThree size={18} weight="bold" />
+                </DsButton>
+              </AppMenuTrigger>
+              <AppMenuContent align="end" width={240}>
+                <AppMenuItem
+                  icon={<ListPlus size={15} />}
+                  checked={isBatchImporting}
+                  onClick={isBatchImporting ? handleCancelBatchImport : handleOpenBatchImport}
+                >
+                  {t('memory.batch_import')}
+                </AppMenuItem>
+                <AppMenuItem
+                  icon={<CheckSquare size={15} />}
+                  onClick={() => {
+                    if (viewMode === 'tree') {
+                      setViewMode('list');
+                    }
+                    setBatchMode(true);
+                    setSelectedIds(new Set());
+                    setConfirmingBatchDelete(false);
+                  }}
+                >
+                  {t('memory.aria.batch')}
+                </AppMenuItem>
+
+                <AppMenuSeparator />
+
+                <AppMenuItem
+                  icon={viewMode === 'tree' ? <List size={15} /> : <GitBranch size={15} />}
+                  onClick={() => {
+                    const nextMode = viewMode === 'list' ? 'tree' : 'list';
+                    if (nextMode === 'tree' && isSearchMode) {
+                      handleClearSearch();
+                    }
+                    setViewMode(nextMode);
+                  }}
+                >
+                  {viewMode === 'tree' ? t('memory.list_view') : t('memory.tree_view')}
+                </AppMenuItem>
+                <AppMenuItem
+                  icon={<Brain size={15} />}
+                  checked={showProfile}
+                  onClick={handleToggleProfile}
+                >
+                  {t('memory.profile_title')}
+                </AppMenuItem>
+                <AppMenuItem
+                  icon={<ClockCounterClockwise size={15} />}
+                  checked={showAuditLog}
+                  onClick={handleToggleAuditLog}
+                >
+                  {t('memory.audit_log')}
+                </AppMenuItem>
+                <AppMenuItem
+                  icon={<Download size={15} />}
+                  disabled={isMutating}
+                  onClick={handleExportMemories}
+                >
+                  {t('memory.export')}
+                </AppMenuItem>
+
+                <AppMenuSeparator />
+
+                <AppMenuItem
+                  data-testid="memory-new-subfolder-btn"
+                  icon={<Folder size={15} />}
+                  checked={showCreateSubfolderForm}
+                  onClick={() => setShowCreateSubfolderForm((v) => !v)}
+                >
+                  {t('learningHub:memory.new_subfolder')}
+                </AppMenuItem>
+                <AppMenuItem
+                  icon={<FolderOpen size={15} />}
+                  disabled={loadingFolders}
+                  onClick={handleOpenRootPicker}
+                >
+                  {t('learningHub:memory.change_root_with_current', {
+                    folder: config.memoryRootFolderTitle
+                      ? localizeMemoryFolderTitle(config.memoryRootFolderTitle, t, i18n.language)
+                      : t('memory.defaultRootTitle'),
+                  })}
+                </AppMenuItem>
+
+                <AppMenuSeparator />
+                <AppMenuLabel>{t('memory.auto_extract')}</AppMenuLabel>
                 {([
                   { value: 'off' as const, label: t('memory.freq_off'), desc: t('memory.freq_off_desc') },
                   { value: 'balanced' as const, label: t('memory.freq_balanced'), desc: t('memory.freq_balanced_desc') },
                   { value: 'aggressive' as const, label: t('memory.freq_aggressive'), desc: t('memory.freq_aggressive_desc') },
                 ]).map((opt) => (
-                  <button
+                  <AppMenuItem
                     key={opt.value}
-                    type="button"
+                    checked={config.autoExtractFrequency === opt.value}
                     title={opt.desc}
-                    aria-pressed={config.autoExtractFrequency === opt.value}
                     onClick={() => handleFrequencyChange(opt.value)}
-                    className={cn(
-                      'px-2 py-1 rounded text-xs transition-colors',
-                      coarseHitClassFor28,
-                      config.autoExtractFrequency === opt.value
-                        ? 'bg-primary/15 text-primary font-medium'
-                        : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
-                    )}
                   >
                     {opt.label}
-                  </button>
+                  </AppMenuItem>
                 ))}
-              </div>
-            </div>
 
-            {memories.length > 0 && !isSearchMode && (
-              <div className="border-t border-border/50 pt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs font-mono tabular-nums text-muted-foreground">
-                <span className="font-medium text-foreground">{t('memory.count', { count: memories.length })}</span>
-                {Object.entries(memoryStats.purposeCounts).map(([key, count]) => (
-                  <span key={key} className="inline-flex items-center gap-1 text-muted-foreground">
-                    <span>{purposeLabel(t, key)}</span>
-                    <span>{count}</span>
-                  </span>
-                ))}
-                {memoryStats.importantCount > 0 && (
-                  <span className="inline-flex items-center gap-0.5 text-warning">
-                    <Star size={10} weight="fill" />
-                    {memoryStats.importantCount}
-                  </span>
+                {memories.length > 0 && !isSearchMode && (
+                  <AppMenuFooter className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs font-mono tabular-nums text-muted-foreground">
+                    <span className="font-medium text-foreground">{t('memory.count', { count: memories.length })}</span>
+                    {Object.entries(memoryStats.purposeCounts).map(([key, count]) => (
+                      <span key={key} className="inline-flex items-center gap-1">
+                        <span>{purposeLabel(t, key)}</span>
+                        <span>{count}</span>
+                      </span>
+                    ))}
+                    {memoryStats.importantCount > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-warning">
+                        <Star size={10} weight="fill" />
+                        {memoryStats.importantCount}
+                      </span>
+                    )}
+                  </AppMenuFooter>
                 )}
-              </div>
-            )}
-          </PopoverContent>
-        </Popover>
-
-        {!batchMode && (
-          <>
+              </AppMenuContent>
+            </AppMenu>
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center gap-1">
             <DsButton
-              variant="ghost" size="sm"
-              onClick={isBatchImporting ? handleCancelBatchImport : handleOpenBatchImport}
-              className={cn('text-success hover:bg-success/10', isBatchImporting && 'bg-success/10')}
-            >
-              <ListPlus size={15} />
-              {t('memory.batch_import')}
-            </DsButton>
-            <DsButton
-              variant="ghost" size="sm"
-              onClick={isCreatingInline ? handleCancelCreate : handleOpenCreate}
-              className={cn('text-primary hover:bg-primary/10', isCreatingInline && 'bg-primary/10')}
-            >
-              <Plus size={15} />
-              {t('memory.new')}
-            </DsButton>
-          </>
-        )}
-        {batchMode && (
-          <>
-            <DsButton
-              variant="ghost" size="sm"
+              variant="ghost"
+              size="sm"
               onClick={handleToggleSelectAll}
-              className="text-muted-foreground hover:bg-[var(--interactive-hover)]"
+              className={cn(
+                coarseHitClassFor32,
+                'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-xs text-muted-foreground hover:bg-[var(--interactive-hover)]',
+              )}
             >
               {allVisibleSelected ? t('memory.deselect_all') : t('memory.select_all')}
             </DsButton>
             {selectedIds.size > 0 && (
               <>
                 {availableFolderPaths.length > 0 && (
-                  <select
-                    aria-label={t('learningHub:memory.batch_move_label', { defaultValue: '批量移动到分组' })}
-                    defaultValue=""
-                    disabled={isMutating}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val) {
-                        void handleBatchMove(val);
-                        e.target.value = '';
-                      }
-                    }}
-                    className="h-7 rounded-md border border-border/50 bg-background px-2 text-xs text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:!h-11"
-                  >
-                    <option value="">{t('learningHub:memory.batch_move_placeholder', { defaultValue: '移动到分组…' })}</option>
-                    {availableFolderPaths.map((fp) => (
-                      <option key={fp} value={fp}>{localizeMemoryFolderPath(fp, t, i18n.language)}</option>
-                    ))}
-                  </select>
+                  <AppMenu>
+                    <AppMenuTrigger asChild>
+                      <DsButton
+                        variant="ghost"
+                        size="sm"
+                        disabled={isMutating}
+                        aria-label={t('learningHub:memory.batch_move_label')}
+                        className={cn(
+                          coarseHitClassFor32,
+                          'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-xs text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <Folder size={14} />
+                        <span className="hidden sm:inline">{t('learningHub:memory.batch_move_placeholder')}</span>
+                      </DsButton>
+                    </AppMenuTrigger>
+                    <AppMenuContent align="end">
+                      <AppMenuLabel>{t('learningHub:memory.batch_move_label')}</AppMenuLabel>
+                      {availableFolderPaths.map((fp) => (
+                        <AppMenuItem key={fp} onClick={() => { void handleBatchMove(fp); }}>
+                          {localizeMemoryFolderPath(fp, t, i18n.language)}
+                        </AppMenuItem>
+                      ))}
+                    </AppMenuContent>
+                  </AppMenu>
                 )}
                 <DsButton
-                  variant="ghost" size="sm"
+                  variant="ghost"
+                  size="sm"
                   onClick={handleBatchDelete}
                   disabled={isMutating}
                   className={cn(
-                    'text-danger hover:bg-danger/10 font-mono tabular-nums transition-colors',
-                    confirmingBatchDelete && 'bg-danger/15 font-medium'
+                    coarseHitClassFor32,
+                    'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 font-mono text-xs tabular-nums text-danger transition-colors hover:bg-danger/10',
+                    confirmingBatchDelete && 'bg-danger/15 font-medium',
                   )}
                 >
-                  {isMutating ? <CircleNotch size={15} className="animate-spin motion-reduce:animate-none" /> : <Trash size={15} />}
-                  {confirmingBatchDelete
-                    ? t('memory.confirm_delete')
-                    : t('memory.batch_delete', { count: selectedIds.size })}
+                  {isMutating ? <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" /> : <Trash size={14} />}
+                  <span>
+                    {confirmingBatchDelete
+                      ? t('memory.confirm_delete')
+                      : t('memory.batch_delete', { count: selectedIds.size })}
+                  </span>
                 </DsButton>
               </>
             )}
-          </>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              iconOnly
+              onClick={() => {
+                setBatchMode(false);
+                setSelectedIds(new Set());
+                setConfirmingBatchDelete(false);
+              }}
+              aria-label={t('memory.aria.cancel')}
+              title={t('memory.aria.cancel')}
+              className={cn(
+                coarseHitClassFor32,
+                'h-8 w-8 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 p-0 text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <X size={15} />
+            </DsButton>
+          </div>
         )}
       </div>
 
@@ -2110,8 +2124,8 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             )}
           </AnimatePresence>
 
-          {/* 记忆体系 v2：AI 常驻印象（默认收起为单行折叠条，与下方画像/日志面板同构） */}
-          <MemoryKernelPanel defaultExpanded={false} refreshSignal={memories.length} />
+          {/* 学习偏好与目标折叠栏（空态自动收起为单行摘要，有自定义规则或目标时平铺展示） */}
+          <MemoryKernelPanel refreshSignal={memories.length} />
 
           {/* 画像汇总 */}
           <AnimatePresence initial={false}>

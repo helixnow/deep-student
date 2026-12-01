@@ -2,6 +2,14 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 
+const rfSpy = vi.hoisted(() => ({
+  lastProps: null as null | {
+    minZoom?: number;
+    fitViewOptions?: { padding?: number; minZoom?: number; maxZoom?: number };
+    nodes: Array<{ id: string; position: { x: number; y: number } }>;
+  },
+}));
+
 vi.mock('@xyflow/react', () => ({
   Background: () => null,
   BackgroundVariant: { Dots: 'dots' },
@@ -13,12 +21,17 @@ vi.mock('@xyflow/react', () => ({
     edges,
     nodeTypes,
     onNodeClick,
+    minZoom,
+    fitViewOptions,
   }: {
-    nodes: Array<{ id: string; type: string; data: unknown }>;
-    edges: Array<{ id: string; label?: string }>;
+    nodes: Array<{ id: string; type: string; position: { x: number; y: number }; data: unknown }>;
+    edges: Array<{ id: string; label?: string; ariaLabel?: string }>;
     nodeTypes: Record<string, React.FC<{ data: unknown }>>;
     onNodeClick: (event: unknown, node: { id: string; data: unknown }) => void;
+    minZoom?: number;
+    fitViewOptions?: { padding?: number; minZoom?: number; maxZoom?: number };
   }) => {
+    rfSpy.lastProps = { minZoom, fitViewOptions, nodes };
     const NodeComp = nodeTypes.localGraphNode;
     return (
       <div data-testid="rf-canvas">
@@ -28,7 +41,7 @@ vi.mock('@xyflow/react', () => ({
           </div>
         ))}
         {edges.map((edge) => (
-          <span key={edge.id} data-testid="rf-edge-label">{edge.label}</span>
+          <span key={edge.id} data-testid="rf-edge-label" aria-label={edge.ariaLabel}>{edge.label}</span>
         ))}
       </div>
     );
@@ -76,5 +89,64 @@ describe('NotesLocalGraphView', () => {
     });
 
     expect(screen.getByTestId('rf-edge-label')).toHaveTextContent(/双链|Wikilink/);
+    expect(rfSpy.lastProps?.minZoom).toBeGreaterThanOrEqual(0.5);
+    expect(rfSpy.lastProps?.fitViewOptions?.minZoom).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('uses compact vertical-staggered node positions for narrow/portrait containers', () => {
+    const { container } = render(
+      <NotesLocalGraphView
+        ariaLabel="窄栏图谱"
+        layoutMode="compact"
+        onOpenNode={vi.fn()}
+        data={{
+          nodes: [
+            { id: 'c', title: '中心', degree: 0, exists: true },
+            { id: 'n1', title: '邻居一', degree: 1, exists: true },
+            { id: 'n2', title: '邻居二', degree: 1, exists: true },
+          ],
+          edges: [
+            { id: 'e-0', source: 'n1', target: 'c', kind: 'wikilink' },
+            { id: 'e-1', source: 'c', target: 'n2', kind: 'wikilink' },
+          ],
+          truncated: false,
+        }}
+      />,
+    );
+
+    expect(container.querySelector('.notes-graph-canvas')).toHaveAttribute('data-layout-mode', 'compact');
+    const positions = new Map(rfSpy.lastProps!.nodes.map((n) => [n.id, n.position]));
+    expect(positions.get('n1')!.y).not.toBe(0);
+    expect(positions.get('n2')!.y).not.toBe(0);
+  });
+
+  it('assigns localized accessible names to every edge including unlabeled reciprocal cycle edges', () => {
+    render(
+      <NotesLocalGraphView
+        ariaLabel="环路图谱"
+        onOpenNode={vi.fn()}
+        data={{
+          nodes: [
+            { id: 'a', title: '条件概率', degree: 0, exists: true },
+            { id: 'b', title: '贝叶斯定理', degree: 1, exists: true },
+          ],
+          edges: [
+            { id: 'e-ab', source: 'a', target: 'b', kind: 'wikilink' },
+            { id: 'e-ba', source: 'b', target: 'a', kind: 'noteref' },
+          ],
+          hasCycle: true,
+          cycleNodeIds: ['a', 'b'],
+          cycleEdgeIds: ['e-ab', 'e-ba'],
+          truncated: false,
+        }}
+      />,
+    );
+
+    const edgeEls = screen.getAllByTestId('rf-edge-label');
+    expect(edgeEls).toHaveLength(2);
+    expect(edgeEls[0]).toHaveAttribute('aria-label', expect.stringContaining('条件概率 → 贝叶斯定理'));
+    expect(edgeEls[1]).toHaveAttribute('aria-label', expect.stringContaining('贝叶斯定理 → 条件概率'));
+    expect(edgeEls[1].getAttribute('aria-label')).toMatch(/引用|Reference/);
+    expect(edgeEls[1].getAttribute('aria-label')).toMatch(/环路|Cycle/);
   });
 });

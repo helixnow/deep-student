@@ -64,7 +64,7 @@ export const SettingSection: React.FC<SettingSectionProps> = ({
   <div
     data-tour-id={dataTourId}
     className={cn(
-      'w-full py-6 first:pt-0',
+      'w-full min-w-0 max-w-full py-6 first:pt-0',
       className
     )}
   >
@@ -80,7 +80,7 @@ export const SettingSection: React.FC<SettingSectionProps> = ({
         {rightSlot && <div className="ml-0 md:ml-4 flex-shrink-0">{rightSlot}</div>}
       </div>
     )}
-    <div className={cn('space-y-6 w-full', contentClassName)}>
+    <div className={cn('space-y-6 w-full min-w-0 max-w-full', contentClassName)}>
       {children}
     </div>
   </div>

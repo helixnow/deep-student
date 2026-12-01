@@ -180,8 +180,8 @@ function retargetNoteRelations(conn: SqlExecutor, noteId: string, previous: stri
     if (note === undefined) databaseError('Query returned no rows');
     if (note.resource_id !== previous) {
       conn.run(`UPDATE note_learning_relations SET resource_id=?1,revision=revision+1,updated_at=MAX(updated_at,?2)
-        WHERE resource_id=?3 AND json_extract(locator_json,'$.type')!='card'`,
-      [note.resource_id, note.updated_at, previous]);
+        WHERE resource_id=?3 AND note_id=?4 AND json_extract(locator_json,'$.type')!='card'`,
+      [note.resource_id, note.updated_at, previous, noteId]);
     }
     const active = conn.get<{ active: number | boolean }>(
       'SELECT deleted_at IS NULL AS active FROM notes WHERE id=?1', [noteId]);

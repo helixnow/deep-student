@@ -52,7 +52,7 @@ export interface SyncProviderService {
   createStorage(config: RuntimeCloudStorageConfig): Promise<CloudStorage>;
   setStatusHook(hook: StatusHook): void;
   clearStatusHook(): void;
-  setCancelToken(signal: AbortSignal): void;
+  setCancelToken(signal: AbortSignal, checkCancellation?: () => void): void;
   clearCancelToken(): void;
   isSyncCancelled(): boolean;
 }

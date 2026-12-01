@@ -312,7 +312,8 @@ describe('QBankExecutor through the qbank plugin', () => {
       if (!result.success) throw new Error(`${name}: ${result.error}`);
       return JSON.stringify(result.output);
     };
-    const today = new Date().toISOString().slice(0, 10);
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
     // qbank_executor.rs:1685 / :3356 `"correct_rate": stats.correct_rate`（question_repo.rs:583 f64）
     expect(await text('qbank_list', {})).toContain('"correct_rate":1.0}');

@@ -151,15 +151,17 @@ describe('DeepStudent-Go (dstugo) 7 modules live UI wiring', () => {
   });
 
   it('5. InteractiveHtmlCanvas validates & displays WidgetAnswerFeedbackEnvelope', async () => {
-    render(
+    const { container } = render(
       <InteractiveHtmlCanvas
         html="<div>Quiz Widget</div>"
         widgetId="quiz-widget-1"
       />,
     );
 
+    const frame = container.querySelector('iframe.interactive-html-canvas-frame') as HTMLIFrameElement;
     window.dispatchEvent(
       new MessageEvent('message', {
+        source: frame.contentWindow,
         data: {
           type: 'ds-canvas-answer-feedback',
           data: {

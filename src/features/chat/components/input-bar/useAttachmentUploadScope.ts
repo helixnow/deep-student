@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { sessionManager } from '../../core/session/sessionManager';
 
-interface UploadTask {
-  reader: FileReader;
-  /** 分块暂存上传的取消信号（大文件路径） */
-  controller: AbortController;
-  previewUrl: string | undefined;
-  ownedPreviewUrl: string | undefined;
-  finished: boolean;
+interface LocalUpload {
+  observe: (attachment?: { previewUrl?: string }) => void;
+  cancel: () => void;
 }
 
 export function useAttachmentUploadScope(
@@ -17,86 +13,96 @@ export function useAttachmentUploadScope(
   const scope = useMemo(() => ({
     sessionId,
     disposed: false,
-    tasks: new Map<string, UploadTask>(),
+    localUploads: new Map<string, LocalUpload>(),
   }), [sessionId]);
   const currentScopeRef = useRef(scope);
   currentScopeRef.current = scope;
-
-  const cancel = useCallback((id: string) => {
-    const task = scope.tasks.get(id);
-    if (!task) return;
-    scope.tasks.delete(id);
-    const liveInStore = Boolean(
-      task.ownedPreviewUrl &&
-      scope.sessionId &&
-      sessionManager
-        .peek(scope.sessionId)
-        ?.getState()
-        .attachments.some((att) => att.id === id && att.previewUrl === task.ownedPreviewUrl),
-    );
-    if (task.ownedPreviewUrl && !liveInStore) {
-      URL.revokeObjectURL(task.ownedPreviewUrl);
-    }
-    task.controller.abort();
-    if (task.reader.readyState === FileReader.LOADING) task.reader.abort();
-  }, [scope]);
 
   useEffect(() => {
     scope.disposed = false;
     return () => {
       scope.disposed = true;
-      for (const id of Array.from(scope.tasks.keys())) cancel(id);
+      for (const upload of scope.localUploads.values()) upload.cancel();
     };
-  }, [scope, cancel]);
+  }, [scope]);
 
   useEffect(() => {
-    const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
-    for (const [id, task] of Array.from(scope.tasks.entries())) {
-      const live = byId.get(id);
-      if (!live) {
-        cancel(id);
-        continue;
-      }
-      if (task.ownedPreviewUrl && live.previewUrl === task.ownedPreviewUrl) {
-        task.ownedPreviewUrl = undefined;
-      }
-      if (task.finished && !task.ownedPreviewUrl) {
-        scope.tasks.delete(id);
-      }
+    for (const [id, task] of scope.localUploads) {
+      task.observe(attachments.find((attachment) => attachment.id === id));
     }
-  }, [attachments, scope, cancel]);
+  }, [attachments, scope]);
 
   const isCurrent = useCallback(() => currentScopeRef.current === scope && !scope.disposed, [scope]);
 
   const beginUpload = useCallback((id: string, file: File | null, customPreviewUrl?: string) => {
-    cancel(id);
-    const ownedPreviewUrl = file ? URL.createObjectURL(file) : undefined;
-    const task: UploadTask = {
-      reader: new FileReader(),
-      controller: new AbortController(),
-      previewUrl: customPreviewUrl ?? ownedPreviewUrl,
-      ownedPreviewUrl,
-      finished: false,
+    const { sessionId: ownerSessionId } = scope;
+    const store = ownerSessionId ? sessionManager.peek(ownerSessionId) : undefined;
+    const getAttachment = () => store?.getState().attachments.find((attachment) => attachment.id === id);
+    const reader = new FileReader();
+    const controller = new AbortController();
+    let ownedPreviewUrl = file && !customPreviewUrl ? URL.createObjectURL(file) : undefined;
+    const previewUrl = customPreviewUrl ?? ownedPreviewUrl;
+    let finished = false;
+    let unsubscribeStore: (() => void) | undefined;
+    let unsubscribeSession: (() => void) | undefined;
+
+    const syncPreviewOwner = (attachment?: { previewUrl?: string }) => {
+      if (ownedPreviewUrl && attachment?.previewUrl === ownedPreviewUrl) ownedPreviewUrl = undefined;
     };
-    scope.tasks.set(id, task);
-    if (!isCurrent()) cancel(id);
-    return {
-      reader: task.reader,
-      previewUrl: task.previewUrl,
-      signal: task.controller.signal,
-      isActive: () => currentScopeRef.current === scope && !scope.disposed &&
-        !task.finished && scope.tasks.get(id) === task,
-      finish: () => {
-        task.finished = true;
-        if (!task.ownedPreviewUrl) {
-          scope.tasks.delete(id);
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      unsubscribeStore?.();
+      unsubscribeSession?.();
+      if (store || !ownedPreviewUrl) {
+        if (ownedPreviewUrl) URL.revokeObjectURL(ownedPreviewUrl);
+        scope.localUploads.delete(id);
+      }
+    };
+    const cancel = () => {
+      if (ownedPreviewUrl) {
+        URL.revokeObjectURL(ownedPreviewUrl);
+        ownedPreviewUrl = undefined;
+      }
+      finish();
+      scope.localUploads.delete(id);
+      controller.abort();
+      if (reader.readyState === FileReader.LOADING) reader.abort();
+    };
+    const observe = (attachment?: { previewUrl?: string }) => {
+      if (!attachment) {
+        cancel();
+        return;
+      }
+      syncPreviewOwner(attachment);
+      if (finished && !ownedPreviewUrl) scope.localUploads.delete(id);
+    };
+
+    if (store) {
+      unsubscribeStore = store.subscribe((current, previous) => {
+        if (current.attachments !== previous.attachments) observe(getAttachment());
+      });
+      unsubscribeSession = sessionManager.subscribe((event) => {
+        if (event.sessionId === ownerSessionId && (event.type === 'session-destroyed' || event.type === 'session-evicted')) {
+          cancel();
         }
-      },
-      cancel: () => {
-        if (scope.tasks.get(id) === task) cancel(id);
-      },
+      });
+    } else {
+      scope.localUploads.set(id, { observe, cancel });
+    }
+
+    return {
+      reader,
+      previewUrl,
+      signal: controller.signal,
+      getAttachment,
+      isActive: () => !finished && (store
+        ? sessionManager.peek(ownerSessionId!) === store && Boolean(getAttachment())
+        : isCurrent()),
+      finish,
+      cancel,
     };
-  }, [cancel, scope, isCurrent]);
+  }, [isCurrent, scope]);
 
   return { beginUpload, isCurrent };
 }

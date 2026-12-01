@@ -73,6 +73,8 @@ import { dstu } from '@/dstu';
 import { startPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
 import { readPdfOcrText } from '../pdfOcrText';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
+import type { PdfPageRefContent, PdfPageRefTarget, PdfPageRefUpdate } from '@/features/chat';
 import {
   CaretLeft,
   CaretRight,
@@ -233,6 +235,8 @@ export interface EnhancedPdfViewerProps {
   enableStudyControls?: boolean;
   toolbarVariant?: 'reader' | 'preview';
   selectedPages?: Set<number>;
+  /** 当前页面选择绑定的会话路由目标（用于逐页 OCR 正文精确投递至对应聊天会话） */
+  selectionTarget?: PdfPageRefTarget | null;
   maxSelections?: number;
   onToggleSelectPage?: (pageNumber: number) => void;
   onPageChange?: (pageIndex: number) => void;
@@ -565,6 +569,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   enableStudyControls = false,
   toolbarVariant = 'reader',
   selectedPages,
+  selectionTarget,
   maxSelections,
   onToggleSelectPage,
   onPageChange,
@@ -2740,10 +2745,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const extractPdfPageAcademicText = useCallback(async (pageNumber: number): Promise<string> => {
     const cached = pageTextCacheRef.current.get(pageNumber);
     if (cached) return cached;
-    const ocrText = ocrPages?.get(pageNumber);
-    if (cached !== undefined) return ocrText ?? cached;
+    const ocrText = ocrPages?.get(pageNumber)?.trim() || '';
+    if (cached !== undefined) return ocrText || cached;
     const doc = pdfDocRef.current;
-    if (!doc || pageNumber < 1 || pageNumber > numPagesRef.current) return '';
+    if (!doc || pageNumber < 1 || pageNumber > numPagesRef.current) return ocrText;
     try {
       const page = await doc.getPage(pageNumber);
       if (pdfDocRef.current !== doc) return '';
@@ -2761,19 +2766,65 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       if (pdfDocRef.current === doc) {
         pageTextCacheRef.current.set(pageNumber, normalized);
       }
-      return normalized || ocrText || '';
+      return normalized || ocrText;
     } catch {
-      return ocrText || '';
+      return ocrText;
     }
   }, [ocrPages]);
 
-  // 当用户勾选「选择此页」（selectedPages）时，自动从 pdfDocRef 抽取所选页的正文并广播给 Chat InputBar，
-  // 确保用户在输入框提问时模型能直接读到所选页面的完整文本，而非仅有空标签。
+  // 未显式传入 selectionTarget 时，兜底监听同 sourceId 的最新页面选择路由，
+  // 保证独立挂载的 EnhancedPdfViewer 派发逐页 OCR 正文时同样携带 targetSessionId / selectionId。
+  const [trackedSelectionTarget, setTrackedSelectionTarget] = useState<PdfPageRefTarget | null>(null);
+  useLayoutEffect(() => {
+    if (selectionTarget !== undefined) return;
+    const expectedSourceId = selectionSourceId ?? resourceIdFromDstuPath(resourcePath) ?? '';
+    if (!expectedSourceId) return;
+    const stopUpdate = addTypedEventListener<PdfPageRefUpdate>('pdf-page-refs:update', (detail) => {
+      if (!detail || detail.sourceId !== expectedSourceId) return;
+      if (!detail.pages.length || !detail.targetSessionId || !detail.selectionId) {
+        setTrackedSelectionTarget((prev) => (
+          prev &&
+          prev.targetSessionId === detail.targetSessionId &&
+          prev.selectionId === detail.selectionId
+            ? null
+            : prev
+        ));
+        return;
+      }
+      setTrackedSelectionTarget({
+        targetSessionId: detail.targetSessionId,
+        sourceId: detail.sourceId,
+        selectionId: detail.selectionId,
+      });
+    }, undefined, 'document');
+    const stopClear = addTypedEventListener<PdfPageRefTarget>('pdf-page-refs:clear', (detail) => {
+      if (!detail) return;
+      setTrackedSelectionTarget((prev) => (
+        prev &&
+        prev.targetSessionId === detail.targetSessionId &&
+        prev.sourceId === detail.sourceId &&
+        prev.selectionId === detail.selectionId
+          ? null
+          : prev
+      ));
+    }, undefined, 'document');
+    return () => {
+      stopUpdate();
+      stopClear();
+    };
+  }, [selectionTarget, selectionSourceId, resourcePath]);
+
+  const activeSelectionTarget = selectionTarget !== undefined ? selectionTarget : trackedSelectionTarget;
+
+  // 当用户勾选「选择此页」（selectedPages）或扫描页完成逐页 OCR 时，携带当前会话路由广播正文快照，
+  // 确保多聊天窗口下模型能直接读到选定会话所勾页面的完整文本（含扫描版 OCR 正文）。
   useEffect(() => {
-    if (!selectedPages || selectedPages.size === 0 || numPages <= 0 || !pdfDocRef.current) return;
+    if (!activeSelectionTarget || !selectedPages || selectedPages.size === 0 || numPages <= 0) return;
+    if (!pdfDocRef.current && (!ocrPages || ocrPages.size === 0)) return;
     let cancelled = false;
     const doc = pdfDocRef.current;
-    const effectiveSourceId = selectionSourceId ?? resourceIdFromDstuPath(resourcePath) ?? '';
+    const effectiveSourceId =
+      activeSelectionTarget.sourceId || selectionSourceId || resourceIdFromDstuPath(resourcePath) || '';
     const pages = Array.from(selectedPages)
       .filter((p) => Number.isInteger(p) && p >= 1 && p <= numPages)
       .sort((a, b) => a - b);
@@ -2789,22 +2840,28 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         }
       }
       if (cancelled || pdfDocRef.current !== doc || pageTexts.length === 0) return;
-      document.dispatchEvent(
-        new CustomEvent('pdf-page-refs:content', {
-          detail: {
-            sourceId: effectiveSourceId,
-            sourceName: fileName || '',
-            numPages,
-            pageTexts,
-          },
-        }),
-      );
+      const detail: PdfPageRefContent = {
+        targetSessionId: activeSelectionTarget.targetSessionId,
+        sourceId: effectiveSourceId,
+        selectionId: activeSelectionTarget.selectionId,
+        numPages,
+        pageTexts,
+      };
+      dispatchTypedEvent('pdf-page-refs:content', detail, 'document');
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [selectedPages, numPages, selectionSourceId, resourcePath, fileName, extractPdfPageAcademicText]);
+  }, [
+    activeSelectionTarget,
+    selectedPages,
+    numPages,
+    ocrPages,
+    selectionSourceId,
+    resourcePath,
+    extractPdfPageAcademicText,
+  ]);
 
   // AI 论文导读快捷动作：自动提取论文目录大纲（TOC）+ 目标章节/页面正文快照注入上下文，并将精读指令预填入对话输入框
   const handlePaperGuideAction = useCallback(

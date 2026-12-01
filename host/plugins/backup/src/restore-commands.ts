@@ -1,5 +1,5 @@
 import {
-  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
@@ -28,14 +28,14 @@ import {
   sha256FileAsync, validateForSlotRestore, type BackupManifest,
 } from './manifest.ts';
 import {
-  backupDir, checkedRestoreDiskBudget, ensureExistingPathWithinBackupDir, sanitizePathForUser, userHomeDir,
+  auditBackupSource, backupDir, checkedRestoreDiskBudget, ensureExistingPathWithinBackupDir, sanitizePathForUser, userHomeDir,
   validateBackupId,
 } from './paths.ts';
 import { integrityCheck } from '../repository/backup-verify.ts';
 import {
   completeAuditLog, failAuditLog, newAuditLog, withAuditDetails,
 } from '../repository/audit.ts';
-import { assetRequiresExplicitTrust, restoreAssetsWithProgress } from './assets.ts';
+import { assetRequiresExplicitTrust, defaultAssetOptions, restoreAssetsWithProgress } from './assets.ts';
 import { restoreCryptoKeysFromManifestTransactional } from './crypto-restore.ts';
 import {
   RESTORE_AUDIT_STAGING_DIR_NAME,
@@ -353,29 +353,6 @@ async function setRestoreCutoverMaintenance(ctx: Context): Promise<RestoreCutove
   };
 }
 
-function failRestoreAfterCommittedCutover(
-  ctx: Context,
-  governance: Governance,
-  job: BackupJobContext,
-  backupId: string,
-  targetSlot: string,
-  error: string,
-  domainOutcomes: DomainRestoreReport[] | null,
-  durationMs: number | null = null,
-): void {
-  const honestError = `${error}（切槽与加密密钥已原子提交、不可撤销：重启后将激活候选槽 ${targetSlot}；本任务按失败终止，失败/未消费的域不会自动恢复，请依据审计日志中的 domains 终态处置）`;
-  ctx.logger('backup').error(`[data_governance] ${honestError}`);
-  governance.trySaveAuditLog(withAuditDetails(failAuditLog(newAuditLog({
-    type: 'Restore', backup_path: backupId,
-  }, backupId), honestError, durationMs), {
-    job_id: job.job_id,
-    cutover_committed: true,
-    activates_slot_on_restart: targetSlot,
-    domains: domainOutcomes,
-  }));
-  job.fail(honestError);
-}
-
 function asDatabaseId(value: string): CoordinatedId | null {
   return (DATABASE_IDS as readonly string[]).includes(value) ? value as CoordinatedId : null;
 }
@@ -404,7 +381,7 @@ export class RestoreCommands {
       type: 'Restore', backup_path: backupId,
     }, backupId), {
       job_id: job.job_id, restore_assets: args.restoreAssets ?? null,
-    }));
+    }), { createIfMissing: false });
     void this.executeRestore(job, backupId, args.restoreAssets ?? null)
       .catch(error => this.jobs.markFailure(job.job_id, `恢复失败: ${ioMessage(error)}`));
     const locale = resolveBackupLocale(this.ctx);
@@ -707,10 +684,7 @@ export class RestoreCommands {
         }
       };
 
-      // Phase A: Consume and validate ALL auxiliary domains BEFORE irreversible key
-      // publication or slot cutover. Shared `appDataRoot/databases/audit.db` is staged
-      // under `inactiveDir/.restore_audit_staging` so any validation failure leaves
-      // the active slot, crypto keys, and live `databases/audit.db` completely untouched.
+      // Validate all auxiliary domains and stage audit.db inside the candidate slot.
       job.markRunning('cleanup', 93, formatBackupProgressMessage(locale, 'restore.restoring_auxiliary_domains'), totalItems, totalItems);
       let domainOutcomes: DomainRestoreReport[];
       try {
@@ -719,7 +693,6 @@ export class RestoreCommands {
           manifest,
           backupSubdir,
           inactiveDir,
-          this.ctx.app.dataDir,
           {
             auditStagingDir,
             onAuditStaged: staged => { stagedAudit = staged; },
@@ -762,6 +735,17 @@ export class RestoreCommands {
         return;
       }
 
+      if (stagedAudit !== null) {
+        try {
+          await commitStagedAuditDb(stagedAudit);
+          stagedAudit = null;
+        } catch (error) {
+          cleanupPreCutoverArtifacts();
+          failJob(`写入候选槽审计数据库失败: ${ioMessage(error)}`);
+          return;
+        }
+      }
+
       try { writeRestoreActivationMarker(inactiveDir, backupId, manifest.snapshot_epoch); }
       catch (error) {
         cleanupPreCutoverArtifacts();
@@ -777,24 +761,32 @@ export class RestoreCommands {
         return;
       }
 
-      // S5-15: Create a full, verified, slot-restorable pre-restore safety snapshot of the
-      // currently active slot while all databases & workspace are frozen in maintenance mode,
-      // BEFORE publishing restored keys or committing slot cutover. Stored in the shared
-      // recovery/backups directory so it remains visible and rollbackable after restart.
+      // Save the frozen active data in the shared backup directory before publishing keys or committing cutover.
       let preRestoreBackupId: string | null = null;
       const activeSlotDir = this.ctx.storage.locations.activeDir;
-      const hasAllActiveCoreDbs = DATABASE_IDS.every(id => existsSync(databasePath(activeSlotDir, id)));
-      if (hasAllActiveCoreDbs) {
-        job.markRunning(
-          'checkpoint',
-          94,
-          formatBackupProgressMessage(locale, 'restore.creating_safety_snapshot'),
-          totalItems,
-          totalItems,
-        );
-        try {
+      try {
+        const activeDatabases = DATABASE_IDS.filter(id => {
+          const file = lstatSync(databasePath(activeSlotDir, id), { throwIfNoEntry: false });
+          return file !== undefined && (!file.isFile() || file.size > 0);
+        });
+        const hasActiveAssets = () => defaultAssetOptions().asset_types.some(type => {
+          const path = join(activeSlotDir, type);
+          const root = lstatSync(path, { throwIfNoEntry: false });
+          return root !== undefined && (!root.isDirectory() || readdirSync(path).length > 0);
+        }) || ['webview_settings.json', 'custom_grading_modes.json'].some(name =>
+          lstatSync(join(activeSlotDir, name), { throwIfNoEntry: false }) !== undefined);
+        const hasAudit = auditBackupSource(activeSlotDir, this.ctx.app.dataDir) !== undefined;
+        if (activeDatabases.length > 0 || hasAudit || hasActiveAssets()) {
+          job.markRunning(
+            'checkpoint',
+            94,
+            formatBackupProgressMessage(locale, 'restore.creating_safety_snapshot'),
+            totalItems,
+            totalItems,
+          );
           const safetyManifest = await createBackup(this.context(), {
             includeAssets: true,
+            selectedDatabases: activeDatabases,
             backupIdSuffix: 'pre_restore',
             assetOptions: {
               max_file_size: Number.MAX_SAFE_INTEGER,
@@ -802,27 +794,27 @@ export class RestoreCommands {
             },
             checkContinue: () => job.checkContinue(),
           });
-          validateForSlotRestore(safetyManifest);
-          preRestoreBackupId = safetyManifest.backup_id;
-          this.ctx.logger('backup').info(
-            `[data_governance] 已创建恢复前安全快照: backup_id=${preRestoreBackupId}`,
-          );
-        } catch (error) {
-          try { maintenance.release(); }
-          catch { // boundary-allow empty-catch: preserve pre-restore safety snapshot creation error.
+          if (activeDatabases.length === DATABASE_IDS.length) validateForSlotRestore(safetyManifest);
+          if (safetyManifest.assets?.incomplete_asset_types.length) {
+            throw new Error(`安全快照未完整保留资产: ${safetyManifest.assets.incomplete_asset_types.join(', ')}`);
           }
-          cleanupPreCutoverArtifacts();
-          failJob(`创建恢复前安全快照失败，已中止恢复（当前数据未改动）: ${ioMessage(error)}`);
-          return;
+          preRestoreBackupId = safetyManifest.backup_id;
+          if (safetyManifest.snapshot_kind === 'full') {
+            this.ctx.logger('backup').info(`[data_governance] 已创建恢复前安全快照: backup_id=${preRestoreBackupId}`);
+          } else {
+            this.ctx.logger('backup').warn(`[data_governance] 活动槽缺少核心数据库，已归档现存数据: backup_id=${preRestoreBackupId}`);
+          }
         }
-      } else {
-        this.ctx.logger('backup').warn(
-          `[data_governance] 当前活动槽缺少部分核心数据库，跳过恢复前安全快照创建: activeDir=${sanitizePathForUser(activeSlotDir, userHomeDir(this.ctx))}`,
-        );
+      } catch (error) {
+        try { maintenance.release(); }
+        catch { // boundary-allow empty-catch: preserve pre-restore safety snapshot creation error.
+        }
+        cleanupPreCutoverArtifacts();
+        failJob(`创建恢复前安全快照失败，已中止恢复（当前数据未改动）: ${ioMessage(error)}`);
+        return;
       }
 
-      // Phase B: Irreversible commit/cutover — publish restored crypto keys, commit slot
-      // cutover pending lease, and atomically swap staged `audit.db` into appDataRoot.
+      // Publish restored keys and the cutover lease after the candidate slot is ready.
       let restoredCryptoKeys: number;
       try {
         restoredCryptoKeys = await publishRestoreKeysAndCommitCutover(
@@ -847,22 +839,6 @@ export class RestoreCommands {
         );
       }
       this.ctx.logger('backup').info(`[data_governance] 已原子登记下次启动切换到 ${inactiveSlot}`);
-
-      if (stagedAudit !== null) {
-        try {
-          await commitStagedAuditDb(stagedAudit);
-          stagedAudit = null;
-        } catch (error) {
-          discardStagedAuditDb(stagedAudit, auditStagingDir);
-          stagedAudit = null;
-          failRestoreAfterCommittedCutover(
-            this.ctx, this.governance, job, backupId, inactiveSlot,
-            `提交已暂存审计数据库失败: ${ioMessage(error)}`,
-            domainOutcomes, Math.round(performance.now() - start),
-          );
-          return;
-        }
-      }
 
       job.markRunning('cleanup', 97, formatBackupProgressMessage(locale, 'restore.recording_audit_log'), totalItems, totalItems);
       this.governance.trySaveAuditLog(withAuditDetails(

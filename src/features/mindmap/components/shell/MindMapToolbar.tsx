@@ -31,9 +31,11 @@ import {
   Tray,
   Faders,
   FolderOpen,
+  TextAa,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { TextSwap } from '@/components/ui/TextSwap';
@@ -76,6 +78,8 @@ export interface MindMapToolbarProps {
   onOpenShortcutHelp: () => void;
   onOpenMobileMore: () => void;
   hideMobileMore?: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
 }
 
 /** 仅当文档含 ≥2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销 */
@@ -398,11 +402,20 @@ const MoreMenuDisplaySubmenu: React.FC<{
 });
 MoreMenuDisplaySubmenu.displayName = 'MoreMenuDisplaySubmenu';
 
-/** 移动端顶栏右侧快捷入口：摘录暂存盘（带未处理角标）+ 更多子屏 */
+/** 移动端顶栏右侧快捷入口：节点格式按需开关 + 摘录暂存盘（带未处理角标）+ 更多子屏 */
 const ToolbarMobileQuickActions: React.FC<{
+  isMindMapView: boolean;
+  mobileFormatOpen?: boolean;
+  onToggleMobileFormat?: () => void;
   onOpenMobileMore: () => void;
   hideMobileMore?: boolean;
-}> = React.memo(({ onOpenMobileMore, hideMobileMore = false }) => {
+}> = React.memo(({
+  isMindMapView,
+  mobileFormatOpen = false,
+  onToggleMobileFormat,
+  onOpenMobileMore,
+  hideMobileMore = false,
+}) => {
   const { t } = useTranslation(['mindmap']);
   const stagingTrayOpen = useMindMapStore((state) => state.stagingTrayOpen);
   const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
@@ -412,39 +425,79 @@ const ToolbarMobileQuickActions: React.FC<{
   const reciteMode = useMindMapStore((state) => state.reciteMode);
 
   return (
-    <div className="flex items-center gap-0.5 shrink-0 md:hidden">
-      <DsButton
-        variant="ghost"
-        className={cn(
-          'ds-btn shrink-0 relative w-10 h-10 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 justify-center px-0 motion-reduce:transition-none',
-          stagingTrayOpen && 'bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
-        )}
-        disabled={reciteMode}
-        aria-label={t('mindmap:mn5.stagingTrayTitle')}
-        aria-pressed={stagingTrayOpen}
-        data-testid="mm-mobile-staging-tray-toggle"
-        onClick={() => setStagingTrayOpen(!stagingTrayOpen)}
-      >
-        <Tray size={16} />
-        {stagingCount > 0 && (
-          <span
-            className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-[var(--mm-primary)] text-[hsl(var(--primary-foreground))] text-[10px] leading-4 font-mono tabular-nums text-center"
-            data-testid="mm-mobile-staging-badge"
+    <div className="flex items-center gap-1 shrink-0 md:hidden">
+      {isMindMapView && onToggleMobileFormat ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              className={cn(
+                'ds-btn shrink-0 !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
+                coarseHitClassFor32,
+                mobileFormatOpen && 'bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
+              )}
+              disabled={reciteMode}
+              aria-label={t('mindmap:toolbar.nodeFormat', { defaultValue: '节点格式' })}
+              aria-pressed={mobileFormatOpen}
+              data-testid="mm-mobile-format-toggle"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onToggleMobileFormat}
+            >
+              <TextAa size={16} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">
+            {t('mindmap:toolbar.nodeFormat', { defaultValue: '节点格式' })}
+          </TooltipContent>
+        </Tooltip>
+      ) : null}
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DsButton
+            variant="ghost"
+            className={cn(
+              'ds-btn shrink-0 relative !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
+              coarseHitClassFor32,
+              stagingTrayOpen && 'bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
+            )}
+            disabled={reciteMode}
+            aria-label={t('mindmap:mn5.stagingTrayTitle')}
+            aria-pressed={stagingTrayOpen}
+            data-testid="mm-mobile-staging-tray-toggle"
+            onClick={() => setStagingTrayOpen(!stagingTrayOpen)}
           >
-            {stagingCount > 99 ? '99+' : stagingCount}
-          </span>
-        )}
-      </DsButton>
+            <Tray size={16} />
+            {stagingCount > 0 && (
+              <span
+                className="absolute -top-0.5 -right-0.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[var(--mm-primary)] text-[hsl(var(--primary-foreground))] text-2xs leading-[14px] font-mono tabular-nums text-center"
+                data-testid="mm-mobile-staging-badge"
+              >
+                {stagingCount > 99 ? '99+' : stagingCount}
+              </span>
+            )}
+          </DsButton>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">{t('mindmap:mn5.stagingTrayTitle')}</TooltipContent>
+      </Tooltip>
 
       {!hideMobileMore ? (
-        <DsButton
-          variant="ghost"
-          className="ds-btn shrink-0 mm-mobile-more w-10 h-10 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 justify-center px-0 motion-reduce:transition-none"
-          aria-label={t('mindmap:toolbar.moreActions')}
-          onClick={onOpenMobileMore}
-        >
-          <DotsThree size={16} />
-        </DsButton>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              className={cn(
+                'ds-btn shrink-0 mm-mobile-more !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
+                coarseHitClassFor32,
+              )}
+              aria-label={t('mindmap:toolbar.moreActions')}
+              onClick={onOpenMobileMore}
+            >
+              <DotsThree size={16} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{t('mindmap:toolbar.moreActions')}</TooltipContent>
+        </Tooltip>
       ) : null}
     </div>
   );
@@ -475,6 +528,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     onOpenShortcutHelp,
     onOpenMobileMore,
     hideMobileMore = false,
+    mobileFormatOpen = false,
+    onToggleMobileFormat,
   }) => {
     const { t } = useTranslation(['mindmap']);
     const mindMapPreferences = useMindMapPreferences();
@@ -490,7 +545,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
           <SegmentedControl<'outline' | 'mindmap'>
             ariaLabel={t('mindmap:toolbar.view')}
             size="compact"
-            itemClassName="[@media(pointer:coarse)]:!min-h-11"
+            itemClassName={cn('!h-7 !min-h-0 !py-0', coarseHitClassFor28)}
             value={currentView}
             onValueChange={onSwitchView}
             options={[
@@ -817,6 +872,9 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
           </AppMenu>
 
           <ToolbarMobileQuickActions
+            isMindMapView={isMindMapView}
+            mobileFormatOpen={mobileFormatOpen}
+            onToggleMobileFormat={onToggleMobileFormat}
             onOpenMobileMore={onOpenMobileMore}
             hideMobileMore={hideMobileMore}
           />

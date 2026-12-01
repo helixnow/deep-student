@@ -36,36 +36,30 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           skip-github-release: true
 
-      - name: Resolve release PR branch
-        id: pr
+      - name: Dispatch required checks for repository-token release PRs
+        if: env.BOT_TOKEN_CONFIGURED != 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          BRANCH=$(gh pr list --state open --base main --json headRefName --jq '[.[] | select(.headRefName | startswith("release-please--branches--main"))][0].headRefName // empty')
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: steps.pr.outputs.branch != ''
-        with:
-          ref: ${{ steps.pr.outputs.branch }}
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
-          fetch-depth: 0
-      - name: Validate the release PR even when GITHUB_TOKEN suppresses PR events
-        if: steps.pr.outputs.branch != ''
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR_BRANCH: ${{ steps.pr.outputs.branch }}
           BOT_TOKEN_CONFIGURED: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
         run: |
-          if [ "$BOT_TOKEN_CONFIGURED" != true ]; then
-            SHA=$(git rev-parse HEAD)
-            EXISTING=$(gh run list --workflow ci.yml --commit "$SHA" --limit 100 \
-              --json databaseId,status,conclusion \
-              --jq '[.[] | select(.status == "queued" or .status == "pending" or .status == "in_progress" or .conclusion == "success")] | .[0].databaseId // empty')
-            if [ -n "$EXISTING" ]; then
-              echo "CI for release PR $SHA already exists: run $EXISTING"
-              exit 0
-            fi
-            gh workflow run ci.yml --ref "$PR_BRANCH"
+          set -euo pipefail
+          release_pr=$(gh api --paginate --slurp --method GET "repos/$GH_REPO/pulls" -f state=open -f base=main -F per_page=100 |
+            jq -r --arg repo "$GH_REPO" '
+              [.[][] | select(.head.repo.full_name == $repo and .user.login == "github-actions[bot]")
+                | select(any(.labels[]; .name == "autorelease: pending"))
+                | select(.head.ref == "release-please--branches--main" or (.head.ref | startswith("release-please--branches--main--")))]
+              | .[0] | if . == null then empty else [.number, .head.ref, .head.sha] | @tsv end')
+          if [[ -z "$release_pr" ]]; then exit 0; fi
+          IFS=$'\t' read -r number branch sha <<< "$release_pr"
+          gh workflow run pr-title.yml --ref "$branch" -f "pr_number=$number"
+          existing=$(gh run list --workflow ci.yml --commit "$sha" --limit 100 \
+            --json databaseId,event,status,conclusion \
+            --jq '[.[] | select(.conclusion == "success"
+              or (.event == "workflow_dispatch" and (.status == "queued" or .status == "pending" or .status == "in_progress")))]
+              | .[0].databaseId // empty')
+          if [[ -n "$existing" ]]; then
+            echo "CI for release PR $sha already exists: run $existing"
+          else
+            gh workflow run ci.yml --ref "$branch"
           fi

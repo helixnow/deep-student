@@ -197,6 +197,8 @@
   },
   "learning": {
     "confirm_latest": "已核对最新值，保留草稿重试",
+    "use_latest_value": "采用最新值",
+    "confirm_overwrite_prop": "确认覆盖",
     "library": {
       "title": "笔记学习",
       "search": "搜索笔记、课程或章节",
@@ -345,7 +347,9 @@
       "stale_version": "属性读取版本已过期，请重试。",
       "version_unavailable": "无法确认笔记版本，请重新读取后重试。",
       "refresh_after_save_failed": "属性已写入，但刷新失败，请重新读取后核对。{{error}}",
-      "concurrent_edit": "属性「{{key}}」已在其他位置修改。已刷新旧值，请核对后重试；你的输入已保留。"
+      "concurrent_edit": "属性「{{key}}」已在其他位置修改。已刷新旧值，请核对后重试；你的输入已保留。",
+      "custom_prop_concurrent_edit": "属性「{{key}}」已在其他位置更新为「{{latest}}」，未自动覆盖。",
+      "custom_prop_deleted_externally": "属性「{{key}}」已在其他位置被移除，未自动覆盖。"
     }
   },
   "history": {

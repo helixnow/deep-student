@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import type { StorageServiceImpl } from '../../../platform/storage/service.ts';
 import { StorageError } from '../../../platform/storage/api.ts';
@@ -98,6 +98,21 @@ it('configuration IPC persists exact keys and values, with Rust defaults and no 
   await expect(host.invoke('memory_set_auto_extract_frequency', { frequency: ' BAD ' })).rejects.toBe(
     "Invalid auto extract frequency 'bad', expected one of: off, balanced, aggressive");
   expect(host.eventsNamed('memory://changed')).toEqual([]);
+});
+
+it('never treats an unreadable or invalid privacy setting as disabled', async () => {
+  const { host, db } = await setup();
+  host.ctx.memory.setPrivacyMode(false);
+  db.run('UPDATE memory_config SET value = ? WHERE key = ?', ['', CONFIG_KEYS.privacyMode]);
+  expect(host.ctx.memory.isPrivacyMode()).toBe(true);
+
+  const read = vi.spyOn(db, 'get').mockImplementation(() => { throw new Error('database is locked'); });
+  try {
+    expect(() => host.ctx.memory.isPrivacyMode()).toThrow('database is locked');
+    expect(host.ctx.memoryProvider.isPrivacyMode()).toBe(true);
+  } finally {
+    read.mockRestore();
+  }
 });
 it('configuration read swallows SQL query errors but writes surface VfsError Display', async () => {
   const { host, db } = await setup();

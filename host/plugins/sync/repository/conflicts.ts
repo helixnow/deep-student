@@ -1,5 +1,79 @@
 import { defineQuery, StorageError, type SqlExecutor } from '../../../platform/storage/api.ts';
 import type { RecordConflictCountEntry } from '../api.ts';
+import { ambiguousLegacyEditId, logicalSyncRecordKey, tableExists, tableHasColumn } from './sqlite-values.ts';
+
+/** An exact key is also held by a conflict that only recorded its legacy projection. */
+export function unresolvedUploadKeyMatches(keys: ReadonlySet<string>, table: string, id: string): boolean {
+  if (keys.has(logicalSyncRecordKey(table, id))) return true;
+  const legacy = ambiguousLegacyEditId(table, id);
+  return legacy !== undefined && keys.has(logicalSyncRecordKey(table, legacy));
+}
+
+/** Records held until conflicts on the record, its note, or the note's resource are resolved. */
+export function unresolvedUploadKeys(db: SqlExecutor, keyOf = logicalSyncRecordKey): Set<string> {
+  if (!tableExists(db, '__sync_conflicts')) return new Set();
+  const rows = db.all<ConflictUploadRow>(
+    'SELECT table_name, record_id, data_json FROM __sync_conflicts WHERE resolved_at IS NULL',
+  );
+  return conflictUploadKeys(db, rows, keyOf);
+}
+
+interface ConflictUploadRow {
+  table_name: string;
+  record_id: string;
+  data_json: string;
+}
+
+export function conflictUploadKeys(
+  db: SqlExecutor, rows: readonly ConflictUploadRow[], keyOf = logicalSyncRecordKey,
+): Set<string> {
+  const keys = new Set<string>();
+  const noteIds = new Set<string>();
+  const hasLinkedResource = rows.length > 0 && tableHasColumn(db, 'notes', 'resource_id');
+  const hasResourceRelations = rows.some(row => row.table_name === 'resources')
+    && tableHasColumn(db, 'note_learning_relations', 'id') && tableHasColumn(db, 'note_learning_relations', 'resource_id');
+  for (const row of rows) {
+    keys.add(keyOf(row.table_name, row.record_id));
+    if (row.table_name === 'resources') {
+      if (hasLinkedResource) {
+        const linkedNotes = db.all<{ id: string }>('SELECT id FROM notes WHERE resource_id = ?1', [row.record_id]);
+        for (const note of linkedNotes) noteIds.add(note.id);
+      }
+      if (hasResourceRelations) {
+        const relations = db.all<{ id: string }>('SELECT id FROM note_learning_relations WHERE resource_id = ?1', [row.record_id]);
+        for (const relation of relations) keys.add(keyOf('note_learning_relations', relation.id));
+      }
+    }
+    if (row.table_name !== 'notes') continue;
+    noteIds.add(row.record_id);
+    try {
+      const snapshot = JSON.parse(row.data_json) as { resource_id?: unknown } | null;
+      if (typeof snapshot?.resource_id === 'string') keys.add(keyOf('resources', snapshot.resource_id));
+    } catch {
+      // The conflict and its live dependents still block upload if a stored snapshot is malformed.
+      continue;
+    }
+  }
+  if (noteIds.size === 0) return keys;
+
+  const dependents = ([
+    ['note_document_revisions', 'version_id'],
+    ['note_learning_relations', 'id'],
+  ] as const).filter(([table, column]) => tableHasColumn(db, table, column) && tableHasColumn(db, table, 'note_id'));
+  for (const noteId of noteIds) {
+    keys.add(keyOf('notes', noteId));
+    keys.add(keyOf('note_document_formats', noteId));
+    if (hasLinkedResource) {
+      const resourceId = db.pluck<string | null>('SELECT resource_id FROM notes WHERE id = ?1', [noteId]);
+      if (resourceId != null) keys.add(keyOf('resources', resourceId));
+    }
+    for (const [table, column] of dependents) {
+      const rows = db.all<{ id: string }>(`SELECT ${column} AS id FROM ${table} WHERE note_id = ?1`, [noteId]);
+      for (const row of rows) keys.add(keyOf(table, row.id));
+    }
+  }
+  return keys;
+}
 
 /** commands_sync.rs:4530-4546. Keep the original separator-based grouping. */
 export function countUnresolvedConflicts(db: SqlExecutor): RecordConflictCountEntry {

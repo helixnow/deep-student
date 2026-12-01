@@ -84,6 +84,7 @@ import { useRecentChatModels } from '../../hooks/useRecentChatModels';
 import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
 import { usePdfPageRefs } from './usePdfPageRefs';
+import { ComposerResourcePicker } from './ComposerResourcePicker';
 import {
   clearComposerDraft,
   composerDraftStorageKey,
@@ -563,7 +564,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       buildRefTags: buildPdfRefTags,
       getSelectedPagesContext,
       hasPageRefs: hasPdfPageRefs,
-    } = usePdfPageRefs();
+    } = usePdfPageRefs(sessionId);
 
     // 🔧 会话切换检测：用于通知子组件重置状态
     const prevSessionIdRef = useRef(sessionId);
@@ -2144,6 +2145,11 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       showSessionCliWorkspaceRow,
     ]);
 
+    const [resourcePickerOwner, setResourcePickerOwner] = useState<typeof store | null>(null);
+    if (resourcePickerOwner && resourcePickerOwner !== store) setResourcePickerOwner(null);
+    const openResourcePicker = useCallback(() => setResourcePickerOwner(store), [store]);
+    const closeResourcePicker = useCallback(() => setResourcePickerOwner(null), []);
+
     const ResolvedInputBarUI = InputBarUIModule.InputBarUI;
 
     return (
@@ -2170,7 +2176,15 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
             )}
           </ThreadContentShell>
         </div>
+        {resourcePickerOwner === store && (
+          <ComposerResourcePicker
+            store={store}
+            effectiveChatModelId={model2OverrideId || effectiveUnpinnedModelId}
+            onClose={closeResourcePicker}
+          />
+        )}
         <ResolvedInputBarUI
+        onOpenResourceLibrary={openResourcePicker}
         // 状态
         inputValue={inputValue}
         canSend={canSend && !isCompactingContext}

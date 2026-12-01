@@ -1,8 +1,9 @@
 import './local-runtime-fixture.ts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CommandError } from '../../../kernel/api.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import { resolveRecordConflict, rollbackSyncSnapshotBatch } from '../src/conflict-commands.ts';
+import { getRecordConflictLocalData } from '../src/sync/conflict-coordinator.ts';
 import { snapshotRecordWithData } from '../repository/history.ts';
 import { getRecordData } from '../repository/record-data.ts';
 import { openTestDatabase, type TestDatabase } from './test-db.ts';
@@ -174,6 +175,49 @@ suite('conflict commands', () => {
     const ids = seedConflict(db, localRow, cloudRow);
     resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'keep_local', null, ids);
     expect(db.pluck<string>('SELECT title FROM notes WHERE id = ?1', ['note-1'])).toBe('local');
+  });
+
+  it.each([
+    { mode: 'body edited in place', target: 'res-1', virtual: true, expected: 'NEW' },
+    { mode: 'note points to a newer resource', target: 'res-2', virtual: true, expected: 'NEW' },
+    { mode: 'old body only exists in the resource conflict', target: 'res-2', virtual: false, expected: 'NEW' },
+    { mode: 'linked resource is missing', target: 'res-missing', virtual: false, expected: 'OLD' },
+    { mode: 'cloud overwrote the local note and body', target: 'res-1', virtual: false, expected: 'OLD', overwrittenBody: 'Cloud body' },
+    { mode: 'cloud metadata remains after a new local body edit', target: 'res-1', virtual: true, expected: 'NEW', overwrittenBody: 'NEW' },
+    { mode: 'cloud metadata and body are recorded only in the note conflict', target: 'res-1', virtual: true, expected: 'OLD', overwrittenBody: 'Cloud body', noteOnly: true },
+  ])('keep_local chooses the correct body when $mode', ({ target, virtual, expected, overwrittenBody, noteOnly }) => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, type TEXT NOT NULL, data TEXT);
+      INSERT INTO resources VALUES ('res-1', 'note', 'OLD'), ('res-2', 'note', 'NEW');
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    const local = getRecordData(db, 'notes', 'note-1', 'id') as Record<string, unknown>;
+    const cloud = { ...local, title: 'Cloud' };
+    const ids = seedConflict(db, virtual ? { ...local, content_md: 'OLD' } : local,
+      noteOnly ? { ...cloud, content_md: 'Cloud body' } : cloud);
+    if (!noteOnly) {
+      db.run(`INSERT INTO __sync_conflicts (table_name, record_id, side, data_json)
+        VALUES ('resources', 'res-1', 'local', ?1), ('resources', 'res-1', 'cloud', ?2)`,
+      [JSON.stringify({ id: 'res-1', data: 'OLD' }), JSON.stringify({ id: 'res-1', data: 'Cloud body' })]);
+    }
+    if (overwrittenBody !== undefined) {
+      db.run("UPDATE notes SET title = 'Cloud'");
+      db.run("UPDATE resources SET data = ?1 WHERE id = 'res-1'", [overwrittenBody]);
+    } else {
+      db.run('UPDATE notes SET resource_id = ?1', [target]);
+      db.run("UPDATE resources SET data = 'NEW' WHERE id = ?1", [target]);
+    }
+
+    resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'keep_local', null, ids);
+
+    expect(db.get("SELECT title, resource_id FROM notes WHERE id = 'note-1'")).toEqual({ title: 'Local', resource_id: target });
+    expect(db.pluck('SELECT data FROM resources WHERE id = ?1', [target])).toBe(expected);
+    expect(db.pluck(`SELECT operation FROM __change_log
+      WHERE table_name = 'resources' AND record_id = ?1 AND sync_version = 0`, [target]))
+      .toBe(target === 'res-missing' ? 'INSERT' : 'UPDATE');
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
   });
 
   it('resolve_record_conflict_merged_requires_payload', () => {
@@ -412,7 +456,7 @@ suite('conflict commands', () => {
     expect(zhClone.title).toMatch(/^高等数学 \(本地冲突副本 \d{4}-\d{2}-\d{2}\)$/);
   });
 
-  it('resolve_record_conflict_allows_keep_both_and_merged_after_local_drift_while_blocking_keep_cloud', () => {
+  it('keeps both after drift and requires a fresh local baseline for a manual merge', () => {
     // 1) keep_both after local record drifted post-conflict preserves live local edits in conflict copy
     const bothDb = createDb();
     bothDb.exec(`
@@ -473,7 +517,7 @@ suite('conflict commands', () => {
       { id: 'note-1', title: 'Cloud V1', updated_at: '2026-01-02T00:00:00Z' },
     );
     mergedDb.run("UPDATE notes SET title = 'Local V2', updated_at = '2026-01-03T00:00:00Z' WHERE id = 'note-1'");
-    resolveRecordConflict(
+    const merge = (expectedLocalDataJson?: string | null) => resolveRecordConflict(
       storageFor(mergedDb),
       'vfs',
       'notes',
@@ -481,7 +525,131 @@ suite('conflict commands', () => {
       'merged',
       JSON.stringify({ id: 'note-1', title: 'Manually Merged V3', updated_at: '2026-01-04T00:00:00Z' }),
       mIds,
+      { expectedLocalDataJson },
     );
+    const localTitle = () => mergedDb.pluck<string>('SELECT title FROM notes WHERE id = ?1', ['note-1']);
+    expect(() => merge()).toThrow('本地记录在合并期间已更新');
+    expect(() => merge(null)).toThrow('本地记录在合并期间已更新');
+    expect(localTitle()).toBe('Local V2');
+    const { data_json: localV2 } = getRecordConflictLocalData(storageFor(mergedDb), 'vfs', 'notes', 'note-1');
+    expect(JSON.parse(localV2!)).toMatchObject({ title: 'Local V2' });
+    mergedDb.run("UPDATE notes SET title = 'Local V2.5' WHERE id = 'note-1'");
+    expect(() => merge(localV2)).toThrow('本地记录在合并期间已更新');
+    expect(localTitle()).toBe('Local V2.5');
+    mergedDb.run("UPDATE notes SET title = 'Local V2' WHERE id = 'note-1'");
+    merge(localV2);
     expect(mergedDb.pluck<string>('SELECT title FROM notes WHERE id = ?1', ['note-1'])).toBe('Manually Merged V3');
+  });
+
+  it.each([
+    { original: 'local body', newer: 'newer body', withBaseline: true },
+    { original: '{"updated_at":"Monday"}', newer: '{"updated_at":"Tuesday"}', withBaseline: true },
+    { original: 'local body', newer: 'newer body', withBaseline: false },
+  ])('rejects a stale manual merge of $original (explicit baseline: $withBaseline)', ({ original, newer, withBaseline }) => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT);
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    db.run("INSERT INTO resources VALUES ('res-1', ?1)", [original]);
+    const local = getRecordData(db, 'notes', 'note-1', 'id');
+    const ids = seedConflict(db, local, { id: 'note-1', title: 'Cloud', content_md: 'Cloud body' });
+    const { data_json: baseline } = getRecordConflictLocalData(storageFor(db), 'vfs', 'notes', 'note-1');
+    expect(JSON.parse(baseline!)).toMatchObject({ content_md: original });
+    db.run("UPDATE resources SET data = ?1 WHERE id = 'res-1'", [newer]);
+    expect(() => resolveRecordConflict(
+      storageFor(db), 'vfs', 'notes', 'note-1', 'merged', baseline, ids,
+      withBaseline ? { expectedLocalDataJson: baseline } : undefined,
+    )).toThrow('本地记录在合并期间已更新');
+    expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe(newer);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
+  });
+
+  it.each(['hello', 'edited Markdown'])('round-trips legacy note storage with %s as the merged body', body => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT);
+      INSERT INTO resources VALUES ('res-1', '{"content_md":"hello"}');
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    const local = getRecordData(db, 'notes', 'note-1', 'id');
+    const ids = seedConflict(db, local, { id: 'note-1', title: 'Cloud' });
+    const { data_json: baseline } = getRecordConflictLocalData(storageFor(db), 'vfs', 'notes', 'note-1');
+    const editor = JSON.parse(baseline!);
+    expect(editor.content_md).toBe('hello');
+    const title = body === 'hello' ? 'Local' : 'Merged';
+    const merged = JSON.stringify({ ...editor, title, content_md: body });
+    resolveRecordConflict(storageFor(db), 'vfs', 'notes', 'note-1', 'merged', merged, ids, { expectedLocalDataJson: baseline });
+    expect(db.pluck("SELECT title FROM notes WHERE id = 'note-1'")).toBe(title);
+    expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe(JSON.stringify({ content_md: body }));
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
+  });
+
+  it.each([
+    { original: '{"content_md":"example","answer":42}', newer: '{"content_md":"example","answer":43}', typed: true },
+    { original: '{"content":"example","answer":42}', newer: '{"content":"example","answer":43}', typed: false },
+    { original: '{"content_md":"hello"}', newer: '{ "content_md": "hello" }', typed: true },
+  ])('treats $original as the entire note body and rejects byte changes before merge submission', ({ original, newer, typed }) => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT${typed ? ", type TEXT NOT NULL DEFAULT 'note'" : ''});
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    db.run("INSERT INTO resources (id, data) VALUES ('res-1', ?1)", [original]);
+    const ids = seedConflict(db, getRecordData(db, 'notes', 'note-1', 'id'), { id: 'note-1', title: 'Cloud' });
+    const storage = storageFor(db);
+    const readBaseline = () => getRecordConflictLocalData(storage, 'vfs', 'notes', 'note-1').data_json!;
+    const baseline = readBaseline();
+    expect(JSON.parse(baseline).content_md).toBe(original);
+    db.run("UPDATE resources SET data = ?1 WHERE id = 'res-1'", [newer]);
+    const merge = (expectedLocalDataJson: string) => resolveRecordConflict(
+      storage, 'vfs', 'notes', 'note-1', 'merged',
+      JSON.stringify({ ...JSON.parse(expectedLocalDataJson), content_md: 'corrected plain text' }),
+      ids, { expectedLocalDataJson },
+    );
+
+    expect(() => merge(baseline)).toThrow('E_SYNC_MERGE_LOCAL_UPDATED');
+    expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe(newer);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
+    merge(readBaseline());
+    expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe('corrected plain text');
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(0);
+  });
+
+  it.each([false, true])('checks raw legacy wrapper bytes when the editor body still matches (preflight: %s)', duringPreflight => {
+    const db = createDb();
+    db.exec(`
+      ALTER TABLE notes ADD COLUMN resource_id TEXT;
+      CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT);
+      INSERT INTO resources VALUES ('res-1', '{"content_md":"hello"}');
+      INSERT INTO notes (id, title, resource_id) VALUES ('note-1', 'Local', 'res-1');
+    `);
+    const local = getRecordData(db, 'notes', 'note-1', 'id');
+    const ids = seedConflict(db, local, { id: 'note-1', title: 'Cloud' });
+    const { data_json: baseline } = getRecordConflictLocalData(storageFor(db), 'vfs', 'notes', 'note-1');
+    const merged = JSON.stringify({ ...JSON.parse(baseline!), title: 'Merged', content_md: 'edited' });
+    expect(JSON.parse(baseline!).content_md).toBe('hello');
+    const changedResource = '{ "content_md": "hello" }';
+    const edit = () => {
+      db.run("UPDATE resources SET data = ?1 WHERE id = 'res-1'", [changedResource]);
+    };
+    if (duringPreflight) {
+      const transaction = db.transaction.bind(db);
+      vi.spyOn(db, 'transaction').mockImplementationOnce((fn, options) => {
+        edit();
+        return transaction(fn, options);
+      });
+    } else {
+      edit();
+    }
+    expect(() => resolveRecordConflict(
+      storageFor(db), 'vfs', 'notes', 'note-1', 'merged', merged, ids, { expectedLocalDataJson: baseline },
+    )).toThrow('本地记录在合并期间已更新');
+    expect(db.pluck("SELECT title FROM notes WHERE id = 'note-1'")).toBe('Local');
+    expect(db.pluck("SELECT data FROM resources WHERE id = 'res-1'")).toBe(changedResource);
+    expect(db.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NULL')).toBe(2);
   });
 });

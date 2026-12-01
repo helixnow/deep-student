@@ -27,14 +27,11 @@ export const RESTORE_AUDIT_STAGING_DIR_NAME = '.restore_audit_staging';
 export interface StagedAuditRestore {
   readonly stagingDir: string;
   readonly stagedDbPath: string;
-  readonly liveDbPath: string;
+  readonly targetDbPath: string;
 }
 
 export interface ConsumeCompleteDomainsOptions {
-  /**
-   * When set, stage shared `databases/audit.db` into this directory instead of
-   * mutating live `appDataRoot/databases/audit.db` during pre-cutover validation.
-   */
+  /** Hold the verified audit database here until all restore domains have been validated. */
   auditStagingDir?: string;
   /** Invoked when the `audit` domain is staged into `auditStagingDir`. */
   onAuditStaged?: (staged: StagedAuditRestore) => void;
@@ -142,24 +139,15 @@ async function restoreAuditDbToDestination(
   return true;
 }
 
-async function restoreAuditDb(
-  appDataRoot: string,
-  backupSubdir: string,
-): Promise<boolean> {
-  const source = join(backupSubdir, 'databases', 'audit.db');
-  const destination = join(appDataRoot, 'databases', 'audit.db');
-  return restoreAuditDbToDestination(source, destination);
-}
-
-/** Atomically swap a previously staged `audit.db` into `appDataRoot/databases/audit.db` during cutover commit. */
+/** Commit the audit database to the candidate slot before publishing the cutover. */
 export async function commitStagedAuditDb(staged: StagedAuditRestore): Promise<void> {
   if (!existsSync(staged.stagedDbPath)) {
     throw new Error(`暂存审计数据库不存在: ${staged.stagedDbPath}`);
   }
-  await restoreAuditDbToDestination(staged.stagedDbPath, staged.liveDbPath);
+  await restoreAuditDbToDestination(staged.stagedDbPath, staged.targetDbPath);
   try {
     if (existsSync(staged.stagingDir)) rmSync(staged.stagingDir, { recursive: true, force: true });
-  } catch { // boundary-allow empty-catch: staged audit.db is already committed to live path; temp cleanup is best-effort.
+  } catch { // boundary-allow empty-catch: audit.db is already committed to the candidate slot; temp cleanup is best-effort.
   }
 }
 
@@ -179,9 +167,8 @@ export function discardStagedAuditDb(
 async function restoreAuditDomain(
   spec: PersistentDomainSpec,
   plan: DomainRestorePlan,
-  manifest: BackupManifest,
   backupSubdir: string,
-  appDataRoot: string,
+  targetDir: string,
   options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport> {
   if (plan.status !== 'complete') {
@@ -199,11 +186,8 @@ async function restoreAuditDomain(
   if (size !== file.size || hash.toLowerCase() !== file.sha256.toLowerCase()) {
     throw new Error('audit restore plan 的文件大小或 SHA-256 不匹配');
   }
+  const targetDbPath = prepareBackupRestoreDestination(targetDir, spec.restore_target);
   if (options?.auditStagingDir) {
-    const liveDbPath = join(appDataRoot, 'databases', 'audit.db');
-    if (existsSync(liveDbPath) && lstatSync(liveDbPath).isDirectory()) {
-      throw new Error('audit 目标路径是目录，无法替换审计数据库');
-    }
     const stagingDir = options.auditStagingDir;
     const stagedDbPath = join(stagingDir, 'audit.db');
     if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true });
@@ -224,17 +208,17 @@ async function restoreAuditDomain(
     } finally {
       verify.close();
     }
-    options.onAuditStaged?.({ stagingDir, stagedDbPath, liveDbPath });
+    options.onAuditStaged?.({ stagingDir, stagedDbPath, targetDbPath });
     return {
       domain_id: spec.id,
       state: 'restored',
       restored_files: plan.files.length,
       restored_bytes: plan.total_size,
       target: spec.restore_target,
-      detail: '已暂存并校验审计数据库，待切槽提交阶段原子替换到应用数据目录',
+      detail: '已暂存并校验审计数据库，待写入候选槽',
     };
   }
-  if (!await restoreAuditDb(appDataRoot, backupSubdir)) {
+  if (!await restoreAuditDbToDestination(source, targetDbPath)) {
     throw new Error('audit 域声明 Complete 但恢复入口未落盘任何文件');
   }
   return {
@@ -243,7 +227,7 @@ async function restoreAuditDomain(
     restored_files: plan.files.length,
     restored_bytes: plan.total_size,
     target: spec.restore_target,
-    detail: '经 restore_audit_db_from_manifest 恢复到应用数据目录',
+    detail: '已恢复审计数据库到目标数据槽',
   };
 }
 
@@ -326,7 +310,6 @@ async function consumeOneCompleteDomain(
   manifest: BackupManifest,
   backupSubdir: string,
   targetDir: string,
-  appDataRoot: string,
   options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport> {
   if (plan.files.length !== plan.archive_paths.length) {
@@ -347,7 +330,7 @@ async function consumeOneCompleteDomain(
     };
   }
   if (spec.id === 'audit') {
-    return restoreAuditDomain(spec, plan, manifest, backupSubdir, appDataRoot, options);
+    return restoreAuditDomain(spec, plan, backupSubdir, targetDir, options);
   }
   if (isPrimaryOrchestration(spec)) {
     return verifyPrimaryOrchestrationDomain(spec, plan, manifest, targetDir);
@@ -371,7 +354,6 @@ export async function consumeCompleteDomains(
   manifest: BackupManifest,
   backupSubdir: string,
   targetDir: string,
-  appDataRoot: string,
   options?: ConsumeCompleteDomainsOptions,
 ): Promise<DomainRestoreReport[]> {
   const reports: DomainRestoreReport[] = [];
@@ -391,7 +373,7 @@ export async function consumeCompleteDomains(
       );
     } else {
       try {
-        report = await consumeOneCompleteDomain(spec, plan, manifest, backupSubdir, targetDir, appDataRoot, options);
+        report = await consumeOneCompleteDomain(spec, plan, manifest, backupSubdir, targetDir, options);
       } catch (error) {
         report = failed(
           spec.id,

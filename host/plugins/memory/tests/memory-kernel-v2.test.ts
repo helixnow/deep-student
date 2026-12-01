@@ -75,15 +75,25 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     const listed = await callTool(executor, 'builtin-memory_rule_list', {});
     expect((listed.output as Record<string, any>).rules).toHaveLength(2);
 
-    // Scope filtering: general session sees global rule only; math session sees both.
     const provider = providerOf(host);
     const generalSnap = provider.buildSessionSnapshot({ sessionId: 's1', memoryEnabled: true });
     expect(generalSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
-    expect(generalSnap.renderedKernel).not.toContain('几何直观');
+    expect(generalSnap.renderedKernel).toContain('学科标签仅适用于相关子问题');
+    expect(generalSnap.renderedKernel).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(generalSnap.charCount).toBeLessThanOrEqual(generalSnap.maxChars);
 
     const mathSnap = provider.buildSessionSnapshot({ sessionId: 's2', memoryEnabled: true, subject: 'math' });
     expect(mathSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
     expect(mathSnap.renderedKernel).toContain('几何直观');
+
+    // This is the shape of a snapshot frozen before unbound sessions included subject rules.
+    const legacySnap = provider.buildSessionSnapshot({ sessionId: 's3', memoryEnabled: true, subject: 'english' });
+    expect(legacySnap.renderedKernel).not.toContain('几何直观');
+    expect(legacySnap.rulesVersion).toBe(generalSnap.rulesVersion);
+    const delta = provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true }, legacySnap);
+    expect(delta).toContain('学科标签仅适用于相关子问题');
+    expect(delta).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(provider.buildSessionDelta({ sessionId: 's1', memoryEnabled: true }, generalSnap)).toBeNull();
 
     const removed = await callTool(executor, 'builtin-memory_rule_remove', { id: ruleId });
     expect((removed.output as Record<string, any>).removed).toBe(true);
@@ -629,6 +639,11 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     // In physics session, the history-scoped L1 rule is inactive so the global L2 preference still applies
     const physicsSnap = provider.buildSessionSnapshot({ sessionId: 's_phys', memoryEnabled: true, subject: 'physics' });
     expect(physicsSnap.renderedKernel).toContain('Use markdown tables for summaries');
+    expect(physicsSnap.renderedKernel).not.toContain('Never use tables');
+
+    const generalSnap = provider.buildSessionSnapshot({ sessionId: 's_general', memoryEnabled: true });
+    expect(generalSnap.renderedKernel).toContain('[subject:history] Never use tables');
+    expect(generalSnap.renderedKernel).toContain('Use markdown tables for summaries');
   });
 
   it('G01-1c: prioritizes complete multi-part answering over brevity/formatting rules in both Chinese and non-Chinese kernels', async () => {

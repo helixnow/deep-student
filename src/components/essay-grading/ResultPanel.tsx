@@ -1,32 +1,61 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { DsButton } from '@/components/ui/DsButton';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import {
-  Pen,
-  Cards,
-  Copy,
-  Check,
-  Download,
-  Notebook,
-  WarningCircle,
   ArrowClockwise,
-  CircleNotch,
+  BookOpen,
+  Cards,
   CaretLeft,
   CaretRight,
+  Check,
+  CircleNotch,
+  Copy,
+  DotsThree,
+  Download,
+  FileText,
+  ListChecks,
+  Notebook,
+  NotePencil,
+  Pen,
   SlidersHorizontal,
+  WarningCircle,
+  X,
 } from '@phosphor-icons/react';
-import { GradingStreamRenderer } from '../../essay-grading/GradingStreamRenderer';
-import { classifyEssayMistakeItems } from './essayMistakeClassifier';
-import { inferGradingPhase } from '../../essay-grading/gradingPhase';
+import { DsButton } from '@/components/ui/DsButton';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuLabel,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
+import { coarseHitClassFor24, coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Checkbox } from '@/components/ui/shad/Checkbox';
+import { Label } from '@/components/ui/shad/Label';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import { cn } from '@/utils/cn';
+import { GradingStreamRenderer, type SectionTab } from '../../essay-grading/GradingStreamRenderer';
 import type { GradingErrorKind } from '../../essay-grading/essayGradingApi';
+import { inferGradingPhase } from '../../essay-grading/gradingPhase';
+import {
+  hasInlineMarkers,
+  parseStreamingContent,
+  removeSectionTags,
+} from '../../essay-grading/streamingMarkerParser';
 import type { SuggestionChange } from '../../essay-grading/suggestionAnchors';
+import { classifyEssayMistakeItems } from './essayMistakeClassifier';
+import { ModelEssayView } from './ModelEssayView';
+import { PolishSectionView } from './PolishSectionView';
 import {
   EssayRubricResultContext,
   formatStaleRubricBannerMessage,
   type StaleRubricInfo,
 } from './rubricResultContext';
-import { cn } from '@/lib/utils';
+import { SentenceDetailView } from './SentenceDetailView';
+import { isSuggestionErr } from './StreamingAnnotatedText';
+
+type MarkerFilter = 'all' | 'errors' | 'suggestions' | 'highlights';
 
 interface ResultPanelProps {
   gradingResult: string;
@@ -72,6 +101,8 @@ interface ResultPanelProps {
   };
   /** 原文收起时轮次切换只能在结果区进行：各断点都显示前后翻页 */
   navigateRoundsInHeader?: boolean;
+  /** 移动端已由全局 UnifiedMobileHeader 统一收纳轮次与低频操作，主视图切换条只保留单行标签 */
+  compactMobileChrome?: boolean;
   /** 当前批阅模式 ID：评分卡里预置模式的维度名按界面语言显示（仅展示） */
   gradingModeId?: string | null;
   /** 学生提交的原始作文文本：用于校验并区分模型私自插入的未提交文本 */
@@ -98,7 +129,7 @@ const StatusBanner: React.FC<{
       'mx-4 mt-3 rounded-md border px-3 py-2.5',
       tone === 'warning'
         ? 'border-warning/30 bg-warning/5'
-        : 'border-destructive/30 bg-destructive/5'
+        : 'border-destructive/30 bg-destructive/5',
     )}
   >
     <div className="flex items-start gap-2">
@@ -110,7 +141,7 @@ const StatusBanner: React.FC<{
         <div
           className={cn(
             'text-sm font-medium',
-            tone === 'warning' ? 'text-warning' : 'text-destructive'
+            tone === 'warning' ? 'text-warning' : 'text-destructive',
           )}
         >
           {title}
@@ -123,6 +154,13 @@ const StatusBanner: React.FC<{
         {children}
       </div>
     </div>
+  </div>
+);
+
+const SectionGeneratingPlaceholder: React.FC<{ label: string }> = ({ label }) => (
+  <div className="flex items-center gap-2 px-4 py-3 rounded-md border border-border/30 bg-muted/10 text-sm text-muted-foreground">
+    <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" />
+    <span>{label}</span>
   </div>
 );
 
@@ -152,6 +190,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   onDismissMistakesFeedback,
   roundNavigation,
   navigateRoundsInHeader = false,
+  compactMobileChrome = false,
   gradingModeId,
   originalText,
   onRegrade,
@@ -160,6 +199,13 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   canRegradeWithSelectedRubric = true,
 }, ref) => {
   const { t } = useTranslation(['essay_grading', 'common']);
+
+  const [activeTab, setActiveTab] = useState<SectionTab>('overview');
+  const [markerFilter, setMarkerFilter] = useState<MarkerFilter>('all');
+  const [selectedMarkerIndex, setSelectedMarkerIndex] = useState<number | null>(null);
+  const checkboxId = React.useId();
+  const tabIdPrefix = React.useId();
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   // 复制成功就地反馈：图标切换为 Check，1.5s 后还原
   const [copied, setCopied] = useState(false);
@@ -172,7 +218,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
   }, []);
-  const handleCopy = async () => {
+  const handleCopy = useCallback(async () => {
     try {
       const ok = await onCopyResult();
       if (ok === false || !mountedRef.current) return;
@@ -182,11 +228,11 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
     } catch {
       // 错误通知由上层回调处理，此处不误报复制成功
     }
-  };
+  }, [onCopyResult]);
 
   const gradingPhase = useMemo(
     () => (isGrading ? inferGradingPhase(gradingResult) : null),
-    [isGrading, gradingResult]
+    [isGrading, gradingResult],
   );
 
   // 首个字符返回前的冷静等待计时：避免学生面对空白流式区域误以为卡死
@@ -203,6 +249,91 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
     }, 1000);
     return () => clearInterval(id);
   }, [isWaitingFirstChunk]);
+
+  // 解析主视图切换标签与句子批注统计（流式期间使用 deferred 内容降低重解析开销）
+  const deferredResult = useDeferredValue(gradingResult);
+  const parseTarget = isGrading ? deferredResult : gradingResult;
+  const parseResult = useMemo(
+    () => (parseTarget ? parseStreamingContent(parseTarget, !isGrading) : { markers: [], score: null, scorePending: false, polishItems: [], modelEssay: null }),
+    [parseTarget, isGrading],
+  );
+  const strippedContent = useMemo(
+    () => (gradingResult ? removeSectionTags(gradingResult) : ''),
+    [gradingResult],
+  );
+  const effectiveHasInlineMarkers = useMemo(
+    () =>
+      hasInlineMarkers(strippedContent) ||
+      parseResult.markers.some((m) => m.type !== 'text' && m.type !== 'pending'),
+    [strippedContent, parseResult.markers],
+  );
+  const polishDetected = useMemo(() => /<section-polish/i.test(gradingResult), [gradingResult]);
+  const modelEssayDetected = useMemo(() => /<section-model-essay/i.test(gradingResult), [gradingResult]);
+  const hasPolish = parseResult.polishItems.length > 0;
+  const hasModelEssay = Boolean(parseResult.modelEssay);
+  const polishGenerating = isGrading && polishDetected && !hasPolish;
+  const modelEssayGenerating = isGrading && modelEssayDetected && !hasModelEssay;
+
+  const tabs = useMemo(() => {
+    const list: { id: SectionTab; label: string; icon: React.ReactNode; show: boolean; generating?: boolean }[] = [
+      { id: 'overview', label: t('essay_grading:sections.tab_overview'), icon: <FileText size={14} />, show: true },
+      { id: 'details', label: t('essay_grading:sections.tab_details'), icon: <ListChecks size={14} />, show: isGrading || effectiveHasInlineMarkers },
+      { id: 'polish', label: t('essay_grading:sections.tab_polish'), icon: <NotePencil size={14} />, show: polishDetected || hasPolish, generating: polishGenerating },
+      { id: 'model_essay', label: t('essay_grading:sections.tab_model_essay'), icon: <BookOpen size={14} />, show: modelEssayDetected || hasModelEssay, generating: modelEssayGenerating },
+    ];
+    return list.filter((tab) => tab.show);
+  }, [
+    t,
+    isGrading,
+    effectiveHasInlineMarkers,
+    polishDetected,
+    hasPolish,
+    polishGenerating,
+    modelEssayDetected,
+    hasModelEssay,
+    modelEssayGenerating,
+  ]);
+
+  useEffect(() => {
+    if (tabs.length > 0 && !tabs.some((tab) => tab.id === activeTab)) {
+      setActiveTab('overview');
+    }
+  }, [tabs, activeTab]);
+
+  useEffect(() => {
+    if (isGrading) {
+      setSelectedMarkerIndex(null);
+      setMarkerFilter('all');
+    }
+  }, [isGrading]);
+
+  useEffect(() => {
+    if (selectedMarkerIndex != null && selectedMarkerIndex >= parseResult.markers.length) {
+      setSelectedMarkerIndex(null);
+    }
+  }, [selectedMarkerIndex, parseResult.markers.length]);
+
+  const filterCounts = useMemo(() => {
+    let errors = 0;
+    let suggestions = 0;
+    let highlights = 0;
+    for (const m of parseResult.markers) {
+      const hasBody =
+        m.type === 'replace'
+          ? Boolean(m.oldText?.trim() || m.newText?.trim())
+          : Boolean(m.content?.trim());
+      if (!hasBody) continue;
+      if (m.type === 'del' || (m.type === 'err' && !isSuggestionErr(m))) errors += 1;
+      else if (m.type === 'ins' || m.type === 'replace' || m.type === 'note' || isSuggestionErr(m)) suggestions += 1;
+      else if (m.type === 'good') highlights += 1;
+    }
+    return { all: errors + suggestions + highlights, errors, suggestions, highlights };
+  }, [parseResult.markers]);
+
+  const handleFilterChange = useCallback((nextFilter: MarkerFilter) => {
+    setMarkerFilter(nextFilter);
+    setSelectedMarkerIndex(null);
+  }, []);
 
   const showEmptyState = !gradingResult && !isGrading && !error;
   // 有结果后标题行并入分段 Tab 行，省出一整行给正文
@@ -235,7 +366,8 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   const hasRoundPages = Boolean(roundNavigation && roundNavigation.total > 1);
   const roundButtonClass = cn(
     !navigateRoundsInHeader && 'md:hidden essay-round-nav-inline',
-    '!h-5 !w-5 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11',
+    coarseHitClassFor24,
+    '!h-6 !w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30',
   );
   const roundFraction = roundNavigation
     ? t('essay_grading:round.label_fraction', { current: currentRound, total: Math.max(roundNavigation.total, currentRound) })
@@ -255,7 +387,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
           <CaretLeft size={12} />
         </DsButton>
       )}
-      <span className="text-xs text-muted-foreground/60 tabular-nums">
+      <span className="text-xs text-muted-foreground/65 tabular-nums whitespace-nowrap">
         {hasRoundPages ? (
           navigateRoundsInHeader ? roundFraction : (
             <>
@@ -285,7 +417,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
 
   // 流式进度反馈：spinner + 阶段感文案 + 已生成字数
   const progressMeta = isGrading && gradingPhase ? (
-    <div className="flex items-center gap-1.5 text-xs text-primary/70 min-w-0 truncate">
+    <div className="flex items-center gap-1.5 text-xs text-primary/80 min-w-0 truncate">
       <CircleNotch size={12} className="animate-spin motion-reduce:animate-none shrink-0" />
       <span className="truncate">{t(`essay_grading:progress.phase_${gradingPhase}`)}</span>
       {charCount > 0 && (
@@ -298,45 +430,118 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
 
   // 操作按钮 - 常显弱化，避免 hover 才可发现
   const resultActions = gradingResult ? (
-    <div className="flex items-center gap-1">
-      <CommonTooltip content={copied ? t('essay_grading:result_section.copied_feedback') : t('essay_grading:result_section.copy')}>
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          onClick={() => { void handleCopy(); }}
-          className="!h-7 !w-7 text-muted-foreground/50 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
-          aria-label={t('essay_grading:result_section.copy')}
-        >
-          {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
-        </DsButton>
-      </CommonTooltip>
+    <div className="flex items-center gap-0.5 shrink-0">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            onClick={() => { void handleCopy(); }}
+            className="text-muted-foreground/60 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none"
+            aria-label={t('essay_grading:result_section.copy')}
+          >
+            {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
+          </DsButton>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">
+          {copied ? t('essay_grading:result_section.copied_feedback') : t('essay_grading:result_section.copy')}
+        </TooltipContent>
+      </Tooltip>
       {onSaveAsNote && !isGrading && (
-        <CommonTooltip content={t('essay_grading:result_section.save_as_note')}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              iconOnly
+              onClick={onSaveAsNote}
+              className="text-muted-foreground/60 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none"
+              aria-label={t('essay_grading:result_section.save_as_note')}
+            >
+              <Notebook size={14} />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">
+            {t('essay_grading:result_section.save_as_note')}
+          </TooltipContent>
+        </Tooltip>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            onClick={onExportResult}
+            className="text-muted-foreground/60 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none"
+            aria-label={t('essay_grading:result_section.export')}
+          >
+            <Download size={14} />
+          </DsButton>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">
+          {t('essay_grading:result_section.export')}
+        </TooltipContent>
+      </Tooltip>
+    </div>
+  ) : null;
+
+  // 窄分屏容器（≤560px 且无移动端统一顶栏时）将结果操作收纳进单行更多菜单，避免折出第 4 层横条
+  const narrowResultOverflowMenu = !compactMobileChrome && gradingResult ? (
+    <div className="essay-result-overflow-menu hidden shrink-0 items-center">
+      <AppMenu>
+        <AppMenuTrigger asChild>
           <DsButton
             variant="ghost"
             size="icon"
             iconOnly
-            onClick={onSaveAsNote}
-            className="!h-7 !w-7 text-muted-foreground/50 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
-            aria-label={t('essay_grading:result_section.save_as_note')}
+            aria-label={t('common:more', { defaultValue: '更多' })}
+            className={cn(coarseHitClassFor28, '!h-7 !w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground')}
           >
-            <Notebook size={14} />
+            <DotsThree size={18} weight="bold" />
           </DsButton>
-        </CommonTooltip>
-      )}
-      <CommonTooltip content={t('essay_grading:result_section.export')}>
-        <DsButton
-          variant="ghost"
-          size="icon"
-          iconOnly
-          onClick={onExportResult}
-          className="!h-7 !w-7 text-muted-foreground/50 transition-colors duration-150 hover:bg-[var(--interactive-hover)] hover:text-foreground motion-reduce:transition-none [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
-          aria-label={t('essay_grading:result_section.export')}
-        >
-          <Download size={14} />
-        </DsButton>
-      </CommonTooltip>
+        </AppMenuTrigger>
+        <AppMenuContent align="end" width={196}>
+          {hasRoundPages && roundNavigation && (
+            <>
+              <AppMenuLabel>{t('essay_grading:round_navigation.title')}</AppMenuLabel>
+              {Array.from({ length: roundNavigation.total }, (_, idx) => (
+                <AppMenuItem
+                  key={idx}
+                  checked={idx === roundNavigation.currentIndex}
+                  onClick={() => {
+                    if (roundNavigation.onSelect) {
+                      roundNavigation.onSelect(idx);
+                    } else if (idx < roundNavigation.currentIndex) {
+                      roundNavigation.onPrev();
+                    } else if (idx > roundNavigation.currentIndex) {
+                      roundNavigation.onNext();
+                    }
+                  }}
+                >
+                  {t('essay_grading:round.label', { number: idx + 1 })}
+                </AppMenuItem>
+              ))}
+              <AppMenuSeparator />
+            </>
+          )}
+          <AppMenuItem
+            icon={copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
+            onClick={() => { void handleCopy(); }}
+          >
+            {t('essay_grading:result_section.copy')}
+          </AppMenuItem>
+          {onSaveAsNote && !isGrading && (
+            <AppMenuItem icon={<Notebook size={14} />} onClick={onSaveAsNote}>
+              {t('essay_grading:result_section.save_as_note')}
+            </AppMenuItem>
+          )}
+          <AppMenuItem icon={<Download size={14} />} onClick={onExportResult}>
+            {t('essay_grading:result_section.export')}
+          </AppMenuItem>
+        </AppMenuContent>
+      </AppMenu>
     </div>
   ) : null;
 
@@ -359,7 +564,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
             errorKind === 'auth' ||
             hasConfiguredModels === false ||
             /api[\s_-]?key|密钥|模型|model|setting|设置/i.test(error)
-          )
+          ),
         );
         return (
           <StatusBanner
@@ -410,19 +615,145 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
     [activeStaleRubric, t],
   );
   const handleStaleRegrade = onRegradeWithSelectedRubric ?? onRegrade ?? onRetry;
+  const showDetailsFilterBar = headerInTabs && activeTab === 'details' && filterCounts.all > 0;
 
   return (
-    <div className="essay-result-pane flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 overflow-hidden transition-all duration-200 motion-reduce:transition-none">
-      {!headerInTabs && (
-        <div className="flex h-[41px] shrink-0 items-center justify-between border-b border-border/35 px-3 [@media(pointer:coarse)]:h-11 sm:px-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex items-center gap-2 text-sm text-foreground/70 shrink-0">
-              <Pen size={14} />
-              <span>{t('essay_grading:result_section.title')}</span>
+    <div className="essay-result-pane essay-stream-root flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 overflow-hidden transition-all duration-200 motion-reduce:transition-none">
+      {!headerInTabs ? (
+        !compactMobileChrome ? (
+          <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/35 px-3 sm:px-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2 text-sm text-foreground/70 shrink-0">
+                <Pen size={14} />
+                <span>{t('essay_grading:result_section.title')}</span>
+              </div>
+              {roundMeta}
+              {progressMeta}
             </div>
-            {roundMeta}
-            {progressMeta}
           </div>
+        ) : null
+      ) : (
+        <div
+          data-testid="section-tab-row"
+          data-essay-result-header
+          className="essay-result-header flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-border/30 px-2.5 sm:px-4"
+        >
+          {tabs.length > 1 ? (
+            <div
+              role="tablist"
+              aria-label={t('essay_grading:result_section.title')}
+              className="essay-result-tabs flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-none"
+            >
+              {tabs.map((tab, tabIdx) => {
+                const isSelected = activeTab === tab.id;
+                const tabDomId = `${tabIdPrefix}-tab-${tab.id}`;
+                const panelDomId = `${tabIdPrefix}-panel-${tab.id}`;
+                return (
+                  <DsButton
+                    key={tab.id}
+                    ref={(el) => {
+                      tabRefs.current[tab.id] = el;
+                    }}
+                    id={tabDomId}
+                    type="button"
+                    role="tab"
+                    tabIndex={isSelected ? 0 : -1}
+                    aria-selected={isSelected}
+                    aria-controls={panelDomId}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setActiveTab(tab.id)}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                      let targetIdx: number | null = null;
+                      if (event.key === 'ArrowRight') {
+                        targetIdx = (tabIdx + 1) % tabs.length;
+                      } else if (event.key === 'ArrowLeft') {
+                        targetIdx = (tabIdx - 1 + tabs.length) % tabs.length;
+                      } else if (event.key === 'Home') {
+                        targetIdx = 0;
+                      } else if (event.key === 'End') {
+                        targetIdx = tabs.length - 1;
+                      }
+                      if (targetIdx === null) return;
+                      event.preventDefault();
+                      const nextTab = tabs[targetIdx];
+                      if (!nextTab) return;
+                      setActiveTab(nextTab.id);
+                      tabRefs.current[nextTab.id]?.focus();
+                    }}
+                    className={cn(
+                      coarseHitClassFor32,
+                      'essay-result-tab-btn h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 gap-1.5 rounded-md px-2.5 text-sm whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none',
+                      isSelected
+                        ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15 hover:text-primary'
+                        : 'text-muted-foreground/75 hover:bg-[var(--interactive-hover)] hover:text-foreground',
+                    )}
+                  >
+                    <span className="essay-result-tab-icon inline-flex shrink-0" aria-hidden="true">
+                      {tab.icon}
+                    </span>
+                    <span className="truncate">{tab.label}</span>
+                    {tab.generating && (
+                      <CircleNotch size={11} className="animate-spin motion-reduce:animate-none text-muted-foreground/60" />
+                    )}
+                  </DsButton>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-sm text-foreground/80">
+              <FileText size={14} className="shrink-0 text-muted-foreground" />
+              <span className="truncate">{t('essay_grading:sections.tab_overview')}</span>
+            </div>
+          )}
+
+          {!compactMobileChrome && (
+            <>
+              <div className="essay-result-inline-actions flex min-w-0 shrink-0 items-center justify-end gap-2">
+                {progressMeta}
+                {roundMeta}
+                {resultActions}
+              </div>
+              {narrowResultOverflowMenu}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 句子筛选条：仅在「逐句详解」激活时单行紧凑展示，在批注总览/润色提升/参考范文下完全隐藏 */}
+      {showDetailsFilterBar && (
+        <div
+          data-testid="essay-details-filter-bar"
+          className="flex h-9 shrink-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-border/20 px-3 scrollbar-none sm:px-4"
+        >
+          {(['all', 'errors', 'suggestions', 'highlights'] as const).map((filter) => {
+            const count = filterCounts[filter];
+            const isSelected = markerFilter === filter;
+            return (
+              <DsButton
+                key={filter}
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={isSelected}
+                onClick={() => handleFilterChange(filter)}
+                className={cn(
+                  coarseHitClassFor28,
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 gap-1 rounded-full px-2.5 text-xs tabular-nums whitespace-nowrap',
+                  isSelected
+                    ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15 hover:text-primary'
+                    : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
+                  count === 0 && !isSelected && 'opacity-45',
+                )}
+              >
+                <span>{t(`essay_grading:legend.filter_${filter}`)}</span>
+                <span className={cn(isSelected ? 'text-primary/80' : 'text-muted-foreground/50')}>
+                  {count}
+                </span>
+              </DsButton>
+            );
+          })}
         </div>
       )}
 
@@ -454,7 +785,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                 data-testid="essay-regrade-with-selected-rubric"
                 onClick={handleStaleRegrade}
                 disabled={!canRegradeWithSelectedRubric || isGrading}
-                className="h-8 shrink-0 gap-1.5 px-3 text-xs font-medium shadow-sm [@media(pointer:coarse)]:!min-h-11"
+                className="shrink-0 gap-1.5 px-3 text-xs font-medium shadow-sm"
               >
                 <ArrowClockwise size={13} className="shrink-0" />
                 {t('essay_grading:stale_rubric.regrade_cta', { defaultValue: '按新标准重新批改' })}
@@ -466,77 +797,138 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
 
       {/* Content */}
       <EssayRubricResultContext.Provider value={rubricContextValue}>
-      <div className="flex-1 min-h-0 flex flex-col relative" ref={ref}>
-        {!headerInTabs && banners}
-
-        {isWaitingFirstChunk ? (
-          <div
-            data-testid="essay-grading-waiting-card"
-            role="status"
-            aria-live="polite"
-            className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center select-none ui-rise-in motion-reduce:animate-none"
-          >
-            <CircleNotch size={20} className="animate-spin motion-reduce:animate-none text-primary" aria-hidden="true" />
-            <div className="text-sm font-medium text-foreground/85">
-              {gradingPhase ? t(`essay_grading:progress.phase_${gradingPhase}`) : t('essay_grading:progress.phase_annotating')}
-            </div>
-            <p className="text-xs text-muted-foreground/80 leading-relaxed max-w-xs">
-              {waitingSeconds >= 8
-                ? t('essay_grading:progress.waiting_deep_hint')
-                : t('essay_grading:progress.waiting_calm_hint')}
-            </p>
-            {waitingSeconds > 0 && (
-              <span className="rounded-full border border-border/40 bg-muted/30 px-2.5 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground">
-                {t('essay_grading:progress.elapsed_seconds', { seconds: waitingSeconds })}
-              </span>
-            )}
-          </div>
-        ) : showEmptyState ? (
-          /* 空状态 - 未开始批改时的居中引导 */
-          <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center select-none">
-            <Pen size={20} className="text-muted-foreground/50" aria-hidden="true" />
-            <div className="text-sm text-muted-foreground/80">
-              {t('essay_grading:result_empty.title')}
-            </div>
-            <div className="text-xs text-muted-foreground/50 leading-relaxed max-w-[260px]">
-              {t('essay_grading:result_empty.description')}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {t('essay_grading:empty_state.deliverables_hint')}
-            </p>
-          </div>
-        ) : (
-          <div className="flex-1 min-h-0 overflow-hidden">
-            <GradingStreamRenderer
-              content={gradingResult}
-              isStreaming={isGrading}
-              placeholder={error ? '' : t('essay_grading:result_section.placeholder')}
-              showStats={false}
-              charCount={charCount}
-              viewMode="annotated"
-              hideToolbar={false}
-              hideStreamingIndicator={true}
-              onApplySuggestion={onApplySuggestion}
-              onUndoSuggestion={onUndoSuggestion}
-              appliedSuggestionKeys={appliedSuggestionKeys}
-              gradingModeId={gradingModeId}
-              originalText={originalText}
-              onRetry={onRegrade ?? onRetry}
-              toolbarAccessory={headerInTabs ? (
-                <div className="essay-result-accessory-inner flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1.5 sm:flex-initial sm:flex-nowrap sm:gap-2">
-                  {progressMeta}
-                  {roundMeta}
-                  {resultActions}
-                </div>
-              ) : undefined}
-              banner={headerInTabs ? banners : undefined}
+        {headerInTabs && tabs.length > 1 && tabs
+          .filter((tab) => tab.id !== activeTab)
+          .map((tab) => (
+            <div
+              key={tab.id}
+              role="tabpanel"
+              id={`${tabIdPrefix}-panel-${tab.id}`}
+              aria-labelledby={`${tabIdPrefix}-tab-${tab.id}`}
+              hidden
             />
-          </div>
-        )}
-      </div>
+          ))}
+        <div
+          className="flex-1 min-h-0 flex flex-col relative"
+          ref={ref}
+          {...(headerInTabs && tabs.length > 1
+            ? {
+                role: 'tabpanel' as const,
+                id: `${tabIdPrefix}-panel-${activeTab}`,
+                'aria-labelledby': `${tabIdPrefix}-tab-${activeTab}`,
+              }
+            : {})}
+        >
+          {!headerInTabs && banners}
+
+          {isWaitingFirstChunk ? (
+            <div
+              data-testid="essay-grading-waiting-card"
+              role="status"
+              aria-live="polite"
+              className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center select-none ui-rise-in motion-reduce:animate-none"
+            >
+              <CircleNotch size={20} className="animate-spin motion-reduce:animate-none text-primary" aria-hidden="true" />
+              <div className="text-sm font-medium text-foreground/85">
+                {gradingPhase ? t(`essay_grading:progress.phase_${gradingPhase}`) : t('essay_grading:progress.phase_annotating')}
+              </div>
+              <p className="text-xs text-muted-foreground/80 leading-relaxed max-w-xs">
+                {waitingSeconds >= 8
+                  ? t('essay_grading:progress.waiting_deep_hint')
+                  : t('essay_grading:progress.waiting_calm_hint')}
+              </p>
+              {waitingSeconds > 0 && (
+                <span className="rounded-full border border-border/40 bg-muted/30 px-2.5 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground">
+                  {t('essay_grading:progress.elapsed_seconds', { seconds: waitingSeconds })}
+                </span>
+              )}
+            </div>
+          ) : showEmptyState ? (
+            /* 空状态 - 未开始批改时的居中引导 */
+            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center select-none">
+              <Pen size={20} className="text-muted-foreground/50" aria-hidden="true" />
+              <div className="text-sm text-muted-foreground/80">
+                {t('essay_grading:result_empty.title')}
+              </div>
+              <div className="text-xs text-muted-foreground/50 leading-relaxed max-w-[260px]">
+                {t('essay_grading:result_empty.description')}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t('essay_grading:empty_state.deliverables_hint')}
+              </p>
+            </div>
+          ) : activeTab === 'overview' ? (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <GradingStreamRenderer
+                content={gradingResult}
+                isStreaming={isGrading}
+                placeholder={error ? '' : t('essay_grading:result_section.placeholder')}
+                showStats={false}
+                charCount={charCount}
+                viewMode="annotated"
+                hideToolbar={true}
+                hideStreamingIndicator={true}
+                onApplySuggestion={onApplySuggestion}
+                onUndoSuggestion={onUndoSuggestion}
+                appliedSuggestionKeys={appliedSuggestionKeys}
+                gradingModeId={gradingModeId}
+                originalText={originalText}
+                onRetry={onRegrade ?? onRetry}
+                banner={headerInTabs ? banners : undefined}
+              />
+            </div>
+          ) : activeTab === 'details' ? (
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+              {headerInTabs && banners}
+              <ScrollArea
+                className="flex-1 min-h-0"
+                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+              >
+                <SentenceDetailView
+                  markers={parseResult.markers}
+                  markerFilter={markerFilter}
+                  hideGroupJumpBar={true}
+                  activeMarkerIndex={selectedMarkerIndex}
+                  onMarkerSelect={setSelectedMarkerIndex}
+                  onApplySuggestion={onApplySuggestion}
+                  onUndoSuggestion={onUndoSuggestion}
+                  appliedSuggestionKeys={appliedSuggestionKeys}
+                />
+              </ScrollArea>
+            </div>
+          ) : activeTab === 'polish' ? (
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+              {headerInTabs && banners}
+              <ScrollArea
+                className="flex-1 min-h-0"
+                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+              >
+                {polishGenerating ? (
+                  <SectionGeneratingPlaceholder label={t('essay_grading:sections.generating_polish')} />
+                ) : (
+                  <PolishSectionView items={parseResult.polishItems} />
+                )}
+              </ScrollArea>
+            </div>
+          ) : (
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+              {headerInTabs && banners}
+              <ScrollArea
+                className="flex-1 min-h-0"
+                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+              >
+                {modelEssayGenerating ? (
+                  <SectionGeneratingPlaceholder label={t('essay_grading:sections.generating_model_essay')} />
+                ) : (
+                  <ModelEssayView essay={parseResult.modelEssay ?? ''} />
+                )}
+              </ScrollArea>
+            </div>
+          )}
+        </div>
       </EssayRubricResultContext.Provider>
 
-      {/* 生成卡片与入错题本：收进底部紧凑单行（禁用原因走 title 提示，不额外撑高第二行说明文字） */}
+      {/* 生成卡片与入错题本：收进底部紧凑操作条 */}
       {(onGenerateCards || onSaveMistakes) && !showEmptyState && (
         <div
           className="shrink-0 border-t border-border/25 px-3 py-1.5 sm:px-4"
@@ -555,74 +947,81 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
             >
               <span className="min-w-0 break-words">{mistakesFeedback.message}</span>
               {onDismissMistakesFeedback && (
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
                   onClick={onDismissMistakesFeedback}
                   aria-label={t('common:close', { defaultValue: '关闭' })}
-                  className="shrink-0 text-muted-foreground hover:text-foreground"
+                  className={cn(coarseHitClassFor24, '!h-5 !w-5 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 text-muted-foreground hover:text-foreground')}
                 >
-                  ×
-                </button>
+                  <X size={12} />
+                </DsButton>
               )}
             </div>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-          {onSaveMistakes && !isGrading && gradingResult && mistakeClassification.suggestions.length > 0 && (
-            <label className="mr-auto inline-flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
-              <input
-                type="checkbox"
-                checked={includeSuggestionsInMistakes}
-                onChange={(e) => setIncludeSuggestionsInMistakes(e.target.checked)}
-                data-testid="essay-include-suggestions-checkbox"
-                className="h-3.5 w-3.5 rounded border-border accent-primary"
-              />
-              <span>
-                {t('essay_grading:mistakes.include_suggestions', {
-                  count: mistakeClassification.suggestions.length,
-                  defaultValue: `同时收录改写建议 (${mistakeClassification.suggestions.length})`,
-                })}
-              </span>
-            </label>
-          )}
-          {onSaveMistakes && !isGrading && gradingResult && eligibleMistakeCount === 0 && (
-            <span
-              data-testid="essay-mistakes-empty-hint"
-              className="text-[11px] text-muted-foreground/80"
-            >
-              {t('essay_grading:mistakes.none_available', { defaultValue: '暂无可入库错误点' })}
-            </span>
-          )}
-          {onSaveMistakes && (
-            <DsButton
-              variant="secondary"
-              size="sm"
-              data-testid="essay-save-mistakes-button"
-              onClick={() => onSaveMistakes({ includeSuggestions: includeSuggestionsInMistakes })}
-              disabled={Boolean(saveMistakesDisabledReason) || Boolean(isSavingMistakes)}
-              title={saveMistakesDisabledReason ?? undefined}
-              className="[@media(pointer:coarse)]:!min-h-[44px]"
-            >
-              <Notebook size={14} />
-              {isSavingMistakes
-                ? t('essay_grading:mistakes.running')
-                : t('essay_grading:mistakes.label')}
-            </DsButton>
-          )}
-          {onGenerateCards && (
-          <DsButton
-            variant="secondary"
-            size="sm"
-            onClick={onGenerateCards}
-            disabled={Boolean(generateCardsDisabledReason) || Boolean(isGeneratingCards)}
-            title={generateCardsDisabledReason ?? undefined}
-            className="[@media(pointer:coarse)]:!min-h-[44px]"
-          >
-            <Cards size={14} />
-            {isGeneratingCards
-              ? t('essay_grading:make_cards.running')
-              : t('essay_grading:make_cards.label')}
-          </DsButton>
-          )}
+          <div className="essay-result-footer-actions flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+            <div className="flex min-w-0 items-center gap-2">
+              {onSaveMistakes && !isGrading && gradingResult && mistakeClassification.suggestions.length > 0 && (
+                <div className="inline-flex items-center gap-1.5">
+                  <Checkbox
+                    id={checkboxId}
+                    checked={includeSuggestionsInMistakes}
+                    onCheckedChange={(checked) => setIncludeSuggestionsInMistakes(checked === true)}
+                    data-testid="essay-include-suggestions-checkbox"
+                  />
+                  <Label
+                    htmlFor={checkboxId}
+                    className="cursor-pointer select-none text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    {t('essay_grading:mistakes.include_suggestions', {
+                      count: mistakeClassification.suggestions.length,
+                      defaultValue: `同时收录改写建议 (${mistakeClassification.suggestions.length})`,
+                    })}
+                  </Label>
+                </div>
+              )}
+              {onSaveMistakes && !isGrading && gradingResult && eligibleMistakeCount === 0 && (
+                <span
+                  data-testid="essay-mistakes-empty-hint"
+                  className="text-2xs text-muted-foreground/80"
+                >
+                  {t('essay_grading:mistakes.none_available', { defaultValue: '暂无可入库错误点' })}
+                </span>
+              )}
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              {onSaveMistakes && (
+                <DsButton
+                  variant="secondary"
+                  size="sm"
+                  data-testid="essay-save-mistakes-button"
+                  onClick={() => onSaveMistakes({ includeSuggestions: includeSuggestionsInMistakes })}
+                  disabled={Boolean(saveMistakesDisabledReason) || Boolean(isSavingMistakes)}
+                  title={saveMistakesDisabledReason ?? undefined}
+                >
+                  <Notebook size={14} />
+                  {isSavingMistakes
+                    ? t('essay_grading:mistakes.running')
+                    : t('essay_grading:mistakes.label')}
+                </DsButton>
+              )}
+              {onGenerateCards && (
+                <DsButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={onGenerateCards}
+                  disabled={Boolean(generateCardsDisabledReason) || Boolean(isGeneratingCards)}
+                  title={generateCardsDisabledReason ?? undefined}
+                >
+                  <Cards size={14} />
+                  {isGeneratingCards
+                    ? t('essay_grading:make_cards.running')
+                    : t('essay_grading:make_cards.label')}
+                </DsButton>
+              )}
+            </div>
           </div>
         </div>
       )}

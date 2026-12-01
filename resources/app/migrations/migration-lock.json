@@ -266,6 +266,14 @@
       "dangers": []
     },
     {
+      "database": "chat_v2",
+      "version": 20261201,
+      "name": "structured_sync_record_ids",
+      "path": "chat_v2/V20261201__structured_sync_record_ids.sql",
+      "sha256": "4d791e099c1ecb441532e06bdd3ea99880ce14c8714000b0bd857880a039a9b4",
+      "dangers": []
+    },
+    {
       "database": "llm_usage",
       "version": 20260130,
       "name": "init",
@@ -542,6 +550,14 @@
       "name": "sync_conflicts",
       "path": "mistakes/V20261130__sync_conflicts.sql",
       "sha256": "641581b2549b151961edae64fb733463b60e0fc8ea7d67d84af759c43b43d411",
+      "dangers": []
+    },
+    {
+      "database": "mistakes",
+      "version": 20261201,
+      "name": "structured_sync_record_ids",
+      "path": "mistakes/V20261201__structured_sync_record_ids.sql",
+      "sha256": "3f693813b98a77e6dbecdbc2f1be46695d034fff1e218d53f798686813e8ae90",
       "dangers": []
     },
     {

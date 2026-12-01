@@ -8,8 +8,9 @@
  */
 import { defineQuery, type Query, type Row, type SqlExecutor, type SqlParam, type SqlValue } from '../../../platform/storage/api.ts';
 import { SyncError } from '../src/errors.ts';
+import { syncClassificationRegistry } from '../src/classification.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
-import { JsonFloat, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
+import { isJsonObject, JsonFloat, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -355,6 +356,130 @@ export function parseLlmUsageDailyRecordId(recordId: string): [string, string, s
   throw new SyncError(`Database error: llm_usage_daily 记录ID格式无效: ${recordId}`);
 }
 
+/** These two junctions used colon-joined keys through v0.20.17. */
+export function usesLegacyColonRecordKey(tableName: string): boolean {
+  return tableName === 'chat_v2_session_mistakes' || tableName === 'review_session_mistakes';
+}
+
+export function isAmbiguousLegacyCompositeRecordId(tableName: string, recordId: string): boolean {
+  return usesLegacyColonRecordKey(tableName) && recordId.indexOf(':') !== recordId.lastIndexOf(':');
+}
+
+function mistakeRelationRecordId(sessionId: string, mistakeId: string): string {
+  if (!sessionId.includes(':') && !mistakeId.includes(':') && !sessionId.includes('[') && !sessionId.includes('{')) {
+    return `${sessionId}:${mistakeId}`;
+  }
+  // Legacy IDs always contain a literal colon. Escaping every colon gives the
+  // JSON array a disjoint syntax while keeping it readable by v0.20.17.
+  return JSON.stringify([sessionId, mistakeId]).replaceAll(':', '\\u003a');
+}
+
+export function encodeCompositeRecordId(tableName: string, columns: readonly string[], keys: readonly DbJson[]): string {
+  if (usesLegacyColonRecordKey(tableName)) return mistakeRelationRecordId(String(keys[0]), String(keys[1]));
+  return stringifyJsonLossless(Object.fromEntries(columns.map((column, index) => [column, keys[index]!])));
+}
+
+function explicitCompositeKey(columns: readonly string[], data: DbJson | null): string[] | undefined {
+  if (!isJsonObject(data)) return undefined;
+  const keys = columns.map(column => {
+    const value = data[column];
+    return value === undefined ? null : jsonValueToAliasKey(value);
+  });
+  return keys.every(key => key !== null) ? keys : undefined;
+}
+
+/** The SQLite importer accepts a legacy upsert only when its payload proves the joined ID. */
+export function resolveLegacyCompositeUpsertId(tableName: string, recordId: string, data: DbJson | null): string {
+  const columns = syncCompositeKeyColumns(tableName);
+  if (!columns || (tableName !== 'chat_v2_session_tags' && !usesLegacyColonRecordKey(tableName))) return recordId;
+  const keys = explicitCompositeKey(columns, data);
+  if (keys?.join(':') === recordId) return encodeCompositeRecordId(tableName, columns, keys);
+  return tableName === 'chat_v2_session_tags' ? logicalRecordId(tableName, recordId) : recordId;
+}
+
+/** V5 payloads can carry the complete key independently of the operation's wire ID. */
+export function v5CompositeRecordId(tableName: string, recordId: string, columns: readonly string[], data: DbJson | null): string {
+  if (columns.length < 2) return recordId;
+  const explicit = explicitCompositeKey(columns, data);
+  if (usesLegacyColonRecordKey(tableName) || tableName === 'chat_v2_session_tags' || tableName === 'llm_usage_daily') {
+    return encodeCompositeRecordId(tableName, columns, explicit ?? parseRecordKeyValues(tableName, recordId, columns));
+  }
+  if (!explicit) {
+    parseRecordKeyValues(tableName, recordId, columns);
+    return recordId;
+  }
+  try {
+    if (parseRecordKeyValues(tableName, recordId, columns).every((value, index) => value === explicit[index])) return recordId;
+  } catch (error) {
+    if (!(error instanceof InvalidCompositeRecordIdError)) throw error;
+  }
+  return encodeCompositeRecordId(tableName, columns, explicit);
+}
+
+export function ambiguousLegacyEditId(tableName: string, recordId: string): string | undefined {
+  if (!usesLegacyColonRecordKey(tableName) || isAmbiguousLegacyCompositeRecordId(tableName, recordId)) return;
+  try {
+    const legacy = parseRecordKeyValues(tableName, recordId, ['session_id', 'mistake_id']).join(':');
+    return isAmbiguousLegacyCompositeRecordId(tableName, legacy) ? legacy : undefined;
+  } catch (error) {
+    if (!(error instanceof InvalidCompositeRecordIdError)) throw error;
+    return undefined;
+  }
+}
+
+const compositeKeys = new Map(syncClassificationRegistry().filter(entry => entry.primary_key.includes(','))
+  .map(entry => [entry.table_name, entry.primary_key.split(',').map(column => column.trim())]));
+
+export function syncCompositeKeyColumns(tableName: string): readonly string[] | undefined {
+  return compositeKeys.get(tableName);
+}
+
+export function logicalRecordId(tableName: string, recordId: string): string {
+  const columns = syncCompositeKeyColumns(tableName);
+  if (!columns) return recordId;
+  try {
+    return encodeCompositeRecordId(tableName, columns, parseRecordKeyValues(tableName, recordId, columns));
+  } catch {
+    // Leave malformed IDs identifiable for the existing per-record error path.
+    return recordId;
+  }
+}
+
+export function logicalSyncRecordKey(table: string, id: string): string {
+  return `${table}\u001f${logicalRecordId(table, id)}`;
+}
+
+/** Spellings previously emitted by journal, snapshot and V5 metadata writers. */
+export function syncMetadataRecordIds(tableName: string, recordId: string): string[] {
+  const columns = syncCompositeKeyColumns(tableName);
+  if (!columns) return [recordId];
+  try {
+    const keys = parseRecordKeyValues(tableName, recordId, columns);
+    const canonical = encodeCompositeRecordId(tableName, columns, keys);
+    const ids = new Set([canonical, recordId]);
+    const array = stringifyJsonLossless(keys);
+    ids.add(array.replaceAll(':', '\\u003a'));
+    if (!usesLegacyColonRecordKey(tableName)) {
+      ids.add(array);
+      const legacy = keys.join(':');
+      if (legacy.split(':').length === columns.length) ids.add(legacy);
+      if (tableName === 'llm_usage_daily') ids.add(keys.join('_'));
+      ids.add(stringifyJsonLossless(Object.fromEntries(columns.map((column, i) => [column, keys[i]!]).reverse())));
+      if (tableName === 'chat_v2_session_tags') {
+        const [sessionId, tag] = keys as [string, string];
+        ids.add(stringifyJsonLossless({ session_id: sessionId, tag_name: tag }));
+        ids.add(stringifyJsonLossless({ tag_name: tag, session_id: sessionId }));
+      }
+    }
+    return [...ids].filter(id => logicalRecordId(tableName, id) === canonical);
+  } catch (error) {
+    if (!(error instanceof InvalidCompositeRecordIdError)) throw error;
+    return [recordId];
+  }
+}
+
+export class InvalidCompositeRecordIdError extends SyncError {}
+
 /** `parse_record_key_values`（mod.rs:9304）。 */
 export function parseRecordKeyValues(tableName: string, recordId: string, pkColumns: readonly string[]): string[] {
   if (pkColumns.length === 0) throw new SyncError(`Database error: 表 ${tableName} 没有可用主键列`);
@@ -366,31 +491,41 @@ export function parseRecordKeyValues(tableName: string, recordId: string, pkColu
     }
   }
 
-  let parsed: unknown;
+  const parts = recordId.split(':');
+  // A legacy value can happen to be valid JSON. On these two tables only
+  // colon-free arrays can have been emitted by the structured triggers.
+  const legacyColon = usesLegacyColonRecordKey(tableName);
+  if (legacyColon) {
+    if (parts.length === pkColumns.length) return parts;
+    if (parts.length !== 1) throw new InvalidCompositeRecordIdError(`Ambiguous legacy composite record ID: ${tableName} / ${recordId}`);
+  }
+
+  let parsed: DbJson | undefined;
   try {
     parsed = parseJsonLossless(recordId);
   } catch (_error) {
     parsed = undefined;
   }
-  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const obj = parsed as Record<string, DbJson>;
+  if (!legacyColon && isJsonObject(parsed)) {
+    const obj = parsed;
     const values: string[] = [];
     for (const column of pkColumns) {
-      if (!Object.hasOwn(obj, column)) {
-        throw new SyncError(`Database error: 复合主键 record_id 缺少字段: ${tableName}.${column} -> ${recordId}`);
+      const key = tableName === 'chat_v2_session_tags' && column === 'tag' && !Object.hasOwn(obj, column)
+        ? 'tag_name' : column;
+      if (!Object.hasOwn(obj, key)) {
+        throw new InvalidCompositeRecordIdError(`Database error: 复合主键 record_id 缺少字段: ${tableName}.${column} -> ${recordId}`);
       }
-      const raw = obj[column] as DbJson;
+      const raw = obj[key] as DbJson;
       values.push(jsonValueToAliasKey(raw) ?? rustValueToString(raw));
     }
     return values;
   }
-  if (Array.isArray(parsed) && parsed.length === pkColumns.length) {
+  if (Array.isArray(parsed) && parsed.length === pkColumns.length && (!legacyColon || parsed.every(key => typeof key === 'string'))) {
     return (parsed as DbJson[]).map(raw => jsonValueToAliasKey(raw) ?? rustValueToString(raw));
   }
 
-  const parts = recordId.split(':');
-  if (parts.length === pkColumns.length) return parts;
-  throw new SyncError(
+  if (!Array.isArray(parsed) && parts.length === pkColumns.length) return parts;
+  throw new InvalidCompositeRecordIdError(
     `Database error: 复合主键 record_id 无法解析: ${tableName}.${pkColumns.join(',')} = ${recordId}`,
   );
 }

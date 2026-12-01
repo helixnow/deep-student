@@ -165,4 +165,22 @@ describe('TargetPanel 学习者交互体验', () => {
     fireEvent.click(screen.getByTestId('translation-outdated-keep-current-btn'));
     expect(onKeepCurrentTranslation).toHaveBeenCalledTimes(1);
   });
+
+  it('移动端与窄容器始终外露单一「段落对照」切换按钮且不在「更多」菜单重复', () => {
+    renderTargetPanel({
+      sourceText: 'First paragraph.\n\nSecond paragraph.',
+      translatedText: '第一段。\n\n第二段。',
+    });
+
+    const header = screen.getByTestId('translation-target-header');
+    expect(header.className).not.toMatch(/(?:^|\s)hidden(?:\s|$)/);
+
+    const toggleButtons = screen.getAllByRole('button', { name: 'translation:comparison.toggle' });
+    expect(toggleButtons).toHaveLength(1);
+    fireEvent.click(toggleButtons[0]);
+    expect(screen.getByTestId('mock-comparison-view')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('translation-target-more-btn'));
+    expect(screen.queryByRole('menuitem', { name: 'translation:comparison.toggle' })).toBeNull();
+  });
 });

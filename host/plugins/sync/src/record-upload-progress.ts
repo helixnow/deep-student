@@ -28,6 +28,7 @@ export async function executeUploadWithProgress(
     await emitter.emitUploading(0, total, null);
     const count = Math.ceil(total / 1000);
     for (let index = 0; index < count; index++) {
+      options.assertLeaseHealthy?.();
       const f = Math.fround;
       const base = f(60 + f(f(f(index) / f(count)) * 25)), span = f(25 / f(count)); let last = 0;
       const progress = (done: number, bytes: number) => {

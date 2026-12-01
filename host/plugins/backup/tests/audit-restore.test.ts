@@ -70,20 +70,20 @@ function readAudit(path: string): { integrity: string; markers: string[] } {
 
 it('restoring audit.db over a leftover un-checkpointed WAL yields exactly the backup content', async () => {
   const { backupDir, manifest } = auditBackup('backup-audit-marker');
-  const appRoot = temp('w08-audit-restore-app-');
-  const destination = join(appRoot, 'databases', 'audit.db');
+  const target = temp('w08-audit-restore-target-');
+  const destination = join(target, 'databases', 'audit.db');
   leaveHotWal(destination);
   expect(existsSync(`${destination}-wal`)).toBe(true);
 
-  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, temp('w08-audit-restore-target-'), appRoot);
+  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
   expect(reports.find(report => report.domain_id === 'audit')?.state).toBe('restored');
   expect(readAudit(destination)).toEqual({ integrity: 'ok', markers: ['backup-audit-marker'] });
 });
 
-it('restoring audit.db into an empty application data root creates it', async () => {
+it('restoring audit.db into an empty target slot creates it', async () => {
   const { backupDir, manifest } = auditBackup('fresh-audit-marker');
-  const appRoot = temp('w08-audit-restore-app-');
-  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, temp('w08-audit-restore-target-'), appRoot);
+  const target = temp('w08-audit-restore-target-');
+  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
   expect(reports.find(report => report.domain_id === 'audit')?.state).toBe('restored');
-  expect(readAudit(join(appRoot, 'databases', 'audit.db'))).toEqual({ integrity: 'ok', markers: ['fresh-audit-marker'] });
+  expect(readAudit(join(target, 'databases', 'audit.db'))).toEqual({ integrity: 'ok', markers: ['fresh-audit-marker'] });
 });

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { CaretRight } from '@phosphor-icons/react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/shad/Tabs';
 import { cn } from '@/utils/cn';
 import type { SettingsSidebarCategory } from './useSettingsNavigation';
@@ -23,25 +24,55 @@ export function SettingsCategoryHeader({
   actions,
 }: SettingsCategoryHeaderProps) {
   const tabListRef = useRef<HTMLDivElement>(null);
+  const [scrollHints, setScrollHints] = useState({ left: false, right: false });
+
+  const updateScrollHints = useCallback(() => {
+    const el = tabListRef.current;
+    if (!el) return;
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    const left = el.scrollLeft > 2;
+    const right = maxScrollLeft - el.scrollLeft > 2;
+    setScrollHints((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
 
   useEffect(() => {
     // Deep links and search can change the active section without clicking a tab.
     tabListRef.current
       ?.querySelector<HTMLButtonElement>('[aria-selected="true"]')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activeTab, category.value]);
+    updateScrollHints();
+  }, [activeTab, category.value, updateScrollHints]);
+
+  useEffect(() => {
+    const el = tabListRef.current;
+    if (!el) return undefined;
+    updateScrollHints();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollHints) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [category.items.length, updateScrollHints]);
+
+  const maskImage = scrollHints.left && scrollHints.right
+    ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 24px), transparent)'
+    : scrollHints.right
+      ? 'linear-gradient(to right, black calc(100% - 24px), transparent)'
+      : scrollHints.left
+        ? 'linear-gradient(to right, transparent, black 16px)'
+        : undefined;
 
   const tabs = (
     <Tabs
       value={activeTab}
       onValueChange={onTabChange}
-      className={cn('w-full min-w-0 max-w-full', actions && !compact && 'flex-1')}
+      className={cn('relative w-full min-w-0 max-w-full', actions && !compact && 'flex-1')}
     >
       <TabsList
         ref={tabListRef}
         aria-label={category.label}
         aria-orientation="horizontal"
-        className="flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden pb-2 scrollbar-none"
+        onScroll={updateScrollHints}
+        style={maskImage ? { maskImage, WebkitMaskImage: maskImage } : undefined}
+        className="!flex flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden overscroll-x-contain pb-2 pr-4 scrollbar-none"
       >
         {category.items.map((item) => (
           <TabsTrigger
@@ -57,6 +88,14 @@ export function SettingsCategoryHeader({
           </TabsTrigger>
         ))}
       </TabsList>
+      {scrollHints.right && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 flex items-center pb-2 pl-2 text-muted-foreground/70"
+        >
+          <CaretRight size={13} weight="bold" />
+        </span>
+      )}
     </Tabs>
   );
 

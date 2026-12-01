@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -12,11 +13,18 @@ import { createWebCrypto } from '../../crypto/web.ts';
 import { createNodeFiles } from '../../files/index.ts';
 import { MobileBackupService, type MobileBackupContext } from '../backup.ts';
 
-function openFixture(bytes: Uint8Array) {
+function openFixture(bytes: Uint8Array, onVacuum: (path: string, bytes: Uint8Array) => void) {
   const db = new Database(Buffer.from(bytes));
   return {
     close: () => db.close(),
-    exec: (sql: string) => db.exec(sql),
+    exec(sql: string) {
+      db.exec(sql);
+      const vacuum = /^VACUUM INTO '(.*)'$/.exec(sql);
+      if (vacuum) {
+        const destination = vacuum[1]!.replaceAll("''", "'");
+        onVacuum(destination, new Uint8Array(readFileSync(destination)));
+      }
+    },
     prepare(sql: string) {
       const rows = db.prepare(sql).raw().iterate() as IterableIterator<unknown[]>;
       let current: unknown[] = [];
@@ -36,6 +44,8 @@ it('exports a password-protected desktop-format ZIP and restores SQLite, attachm
   const active = join(root, 'active');
   const store = createNodeFiles({ roots: [{ name: 'appData', path: root }], backupRoot: join(root, 'backups') });
   const dbs = new Map<string, Uint8Array>();
+  let maintenance = false;
+  let drainEdit: (() => void) | undefined;
   const names = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
   for (const name of names) {
     const path = join(root, `original-${name}.db`);
@@ -62,12 +72,22 @@ it('exports a password-protected desktop-format ZIP and restores SQLite, attachm
       locations: { baseDir: root, activeDir: active },
       pathOf: (name: string) => name,
       migrations: { currentVersion: () => 0 },
-      database: (name: string) => ({ backupTo: async (target: string) => { dbs.set(target, dbs.get(name)!.slice()); } }),
-      enterMaintenance: async () => ({ release() {} }),
+      database: (name: string) => {
+        if (maintenance) throw new Error('business access blocked by maintenance');
+        return { backupTo: async (target: string) => { dbs.set(target, dbs.get(name)!.slice()); } };
+      },
+      enterMaintenance: async (databases: string[]) => {
+        drainEdit?.();
+        maintenance = true;
+        return { databases, release: () => { maintenance = false; } };
+      },
     },
     runtime: {
       exists: (path: string) => dbs.has(path),
-      open: (path: string) => openFixture(dbs.get(path)!),
+      open: (path: string) => openFixture(dbs.get(path)!, (destination, bytes) => {
+        expect(maintenance).toBe(true);
+        dbs.set(destination, bytes);
+      }),
       exportFile: (path: string) => dbs.get(path)!,
       unlink: (path: string) => dbs.delete(path),
       importDb: async (path: string, bytes: Uint8Array) => { dbs.set(path, bytes.slice()); return bytes.length; },
@@ -157,12 +177,31 @@ it('exports a password-protected desktop-format ZIP and restores SQLite, attachm
   dbs.get('chat_v2')![200] = dbs.get('chat_v2')![200]! ^ 1;
   await store.writeAtomic(join(root, '.master_key'), 'new fake key');
   await store.writeAtomic(join(active, 'vfs_blobs', 'new.pdf'), 'new PDF');
-  const snapshot = vi.spyOn(backup, 'exportBackup').mockRejectedValueOnce(new Error('storage full'));
+  const snapshot = vi.spyOn(backup, 'exportBackup').mockImplementationOnce(async () => {
+    expect(maintenance).toBe(true);
+    throw new Error('storage full');
+  });
   await expect(backup.restoreArchive(staging.backupId)).rejects.toThrow(/storage full/);
+  expect(maintenance).toBe(false);
   expect(await store.readText(join(active, 'vfs_blobs', 'new.pdf'))).toBe('new PDF');
   expect(dbs.get('chat_v2')).not.toEqual(original);
   snapshot.mockRestore();
-  await backup.restoreArchive(staging.backupId);
+  drainEdit = () => {
+    const db = new Database(Buffer.from(original));
+    try {
+      db.exec("UPDATE probe SET message = 'last acknowledged edit'");
+      db.exec('CREATE TABLE refinery_schema_history(version INTEGER); INSERT INTO refinery_schema_history VALUES (17)');
+      dbs.set('chat_v2', db.serialize());
+    } finally { db.close(); }
+  };
+  const restored = await backup.restoreArchive(staging.backupId);
+  expect(maintenance).toBe(true);
+  const safetyZip = await JSZip.loadAsync(await store.readBytes(restored.preRestoreZip!));
+  const safetyDb = new Database(await safetyZip.file('chat_v2.db')!.async('nodebuffer'));
+  try { expect(safetyDb.prepare('SELECT message FROM probe').pluck().get()).toBe('last acknowledged edit'); }
+  finally { safetyDb.close(); }
+  const safetyManifest = JSON.parse(await safetyZip.file('manifest.json')!.async('string'));
+  expect(safetyManifest.schema_versions.chat_v2).toBe(17);
   expect(dbs.get('chat_v2')).toEqual(original);
   expect(await store.readText(join(root, '.master_key'))).toBe(key);
   expect(await store.readText(join(active, 'vfs_blobs', 'file.pdf'))).toBe('original PDF');

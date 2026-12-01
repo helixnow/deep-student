@@ -4,7 +4,7 @@ import type { WorkspaceCoordinator } from '../../agent-workspace/api.ts';
 import type { EngineChange } from './change-payload.ts';
 import type { SyncManifest, MergeStrategy } from './merge.ts';
 import { executeDownload, executeBidirectional, type SyncExecutionResult } from './execute-download.ts';
-import { enforcePruneGapCheck, partitionUploadCandidatesAfterDownload, markDownloadSupersededKeys, markApplyFailuresVisible, ensureDownloadApplyIsDurable, commitDownloadProgressIfNeeded, type SyncPassOptions } from './record-progress.ts';
+import { captureDownloadPendingWatermarks, enforcePruneGapCheck, partitionUploadCandidatesAfterDownload, markDownloadSupersededKeys, markApplyFailuresVisible, ensureDownloadApplyIsDurable, commitDownloadProgressIfNeeded, type SyncPassOptions } from './record-progress.ts';
 import { runFileLevelSync } from './file-level-sync.ts';
 import type { FileSyncDirection } from './workspace-sync.ts';
 import { uploadEnrichedChanges } from './upload-changes.ts';
@@ -35,6 +35,7 @@ export async function executePlainSync(
         duration_ms: Math.floor(performance.now() - start), error_message: null };
     }
   } else {
+    const watermarks = direction === 'Download' ? captureDownloadPendingWatermarks(options.localStorage) : null;
     await enforcePruneGapCheck(storage, options);
     let downloaded, ids: (number | bigint)[] = [];
     try {
@@ -54,9 +55,9 @@ export async function executePlainSync(
         append(result, `同步已完成，但有 ${skipped} 条变更因数据不完整被跳过。建议在源设备重新执行完整同步以补全数据。`);
       }
     }
-    if (direction === 'Download') {
+    if (watermarks !== null) {
       const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-      const markedSuperseded = markDownloadSupersededKeys(options.localStorage, appliedKeys, deferredConflictKeys, downloaded.changes);
+      const markedSuperseded = markDownloadSupersededKeys(options.localStorage, watermarks, appliedKeys, deferredConflictKeys, downloaded.changes);
       try { await commitDownloadProgressIfNeeded(storage, downloaded, options); }
       catch (error) { rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger); throw error; }
     } else {
@@ -64,7 +65,7 @@ export async function executePlainSync(
     }
     if (direction === 'Bidirectional') {
       const deferredConflictKeys = options.application.consumeDeferredConflictKeys?.() ?? new Set<string>();
-      const { toUpload: filtered, supersededByDownload } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes);
+      const { toUpload: filtered, supersededByDownload, toMark } = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferredConflictKeys, downloaded.changes, options.localStorage);
       if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
       result.changes_uploaded = filtered.length;
       const files = await runFileLevelSync(storage, active, 'Upload', options, coordinator);
@@ -74,8 +75,7 @@ export async function executePlainSync(
           try { await uploadEnrichedChanges(storage, filtered, options, options.openState, options.compression); }
           catch (error) { throw new Error(`上传变更失败: ${message(error)}`); }
         }
-        const changesToMark = supersededByDownload.length > 0 ? [...filtered, ...supersededByDownload] : filtered;
-        const marked = markUploadedChanges(options.localStorage, changesToMark, true);
+        const marked = markUploadedChanges(options.localStorage, toMark, true);
         if (supersededByDownload.length > 0) {
           options.logger.info(`[data_governance] 双向同步: 已将 ${supersededByDownload.length} 条被下载覆盖的本地待同步变更标记为已同步`);
         }

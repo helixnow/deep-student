@@ -267,13 +267,17 @@
     margin-right: 0;
   }
 
+  /* 移动端保持单行紧凑横向滑动格式条，不再折成三行遮挡画布 */
   .mm-format-bar {
-    flex-wrap: wrap;
-    row-gap: 4px;
+    flex-wrap: nowrap;
+    gap: 2px;
+    padding: 3px 6px;
   }
 
   .mm-format-bar > [data-testid='mm-format-scroll-group'] {
-    flex-wrap: wrap;
-    overflow-x: visible;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
   }
 }

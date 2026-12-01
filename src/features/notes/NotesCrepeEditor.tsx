@@ -2056,7 +2056,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         <CustomScrollArea className="notes-editor-content-scroll flex-1" viewportClassName="overflow-x-visible"
           viewportRef={scrollViewportRef} viewportProps={{ onScroll: handleViewportScroll }}>
           <div
-            className="notes-editor-content notes-column min-h-full relative flex flex-col"
+            className="notes-editor-content notes-column w-full min-w-0 min-h-full relative flex flex-col"
             style={{
               paddingBottom: showMobileToolbar
                 ? 'calc(var(--mobile-toolbar-height, 52px) + var(--mobile-toolbar-keyboard-offset, 0px) + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12vh)'
@@ -2164,9 +2164,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
                 />
               </React.Suspense>
             )}
-            <div className={cn('flex-1 flex-col min-h-0', sourceMode ? 'hidden' : 'flex')} hidden={sourceMode}>
+            <div className={cn('w-full min-w-0 flex-1 flex-col min-h-0', sourceMode ? 'hidden' : 'flex')} hidden={sourceMode}>
               <CrepeEditor
-                key={contentVersionKey} noteId={noteId} className="flex-1 min-h-[40vh] ui-rise-in"
+                key={contentVersionKey} noteId={noteId} className="w-full min-w-0 max-w-full flex-1 min-h-[40vh] ui-rise-in"
                 defaultValue={initialContent} onChange={handleRichEditorChange}
                 onDocumentChange={save.handleDocumentChange} onFormattingChange={handleFormattingChange}
                 onReady={handleEditorReady} readonly={effectiveReadOnly} selectionActions={selectionActions}

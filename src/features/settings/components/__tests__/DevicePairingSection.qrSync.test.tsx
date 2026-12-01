@@ -178,6 +178,105 @@ describe('QR Code encoder & DevicePairingSection workflow', () => {
     });
   });
 
+  it('preserves data_governance.pending_full_snapshot_push when onRunSync throws or returns false and clears it only after successful push', async () => {
+    const onRunSync = vi.fn<(direction: 'upload' | 'download' | 'bidirectional') => Promise<boolean>>();
+    render(<DevicePairingSection onRunSync={onRunSync} cloudConfigured />);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith('get_setting', { key: 'sync.include_skills' });
+    });
+
+    const pinInput = screen.getByPlaceholderText(
+      '输入 6 位数字 PIN（或点击右侧随机生成）',
+    );
+    fireEvent.change(pinInput, { target: { value: '123456' } });
+
+    const pushBtn = screen.getByText('生成并立即推送本机最新快照');
+
+    // 1. onRunSync throws -> flag must remain non-empty (not cleared in finally)
+    mockInvoke.mockClear();
+    onRunSync.mockRejectedValueOnce(new Error('WebDAV 503 Unavailable'));
+    fireEvent.click(pushBtn);
+
+    await waitFor(() => {
+      expect(onRunSync).toHaveBeenCalledWith('upload');
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: '',
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      'data_governance_create_pairing_code',
+      expect.anything(),
+    );
+
+    // 2. onRunSync returns false -> flag must still remain non-empty (not cleared)
+    mockInvoke.mockClear();
+    onRunSync.mockResolvedValueOnce(false);
+    fireEvent.click(pushBtn);
+
+    await waitFor(() => {
+      expect(onRunSync).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: '',
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      'data_governance_create_pairing_code',
+      expect.anything(),
+    );
+
+    // 3. Retry succeeds -> renderer leaves token cleanup to the Host (avoids cross-window races) and generates QR
+    mockInvoke.mockClear();
+    onRunSync.mockResolvedValueOnce(true);
+    fireEvent.click(pushBtn);
+
+    expect(await screen.findByTestId('device-pairing-qr-panel')).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: expect.stringMatching(/^\d+-[a-z0-9-]+$/i),
+    });
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      mockInvoke.mockClear();
+      onRunSync.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+      fireEvent.click(pushBtn);
+      await waitFor(() => {
+        expect(onRunSync).toHaveBeenCalledTimes(4);
+      });
+      fireEvent.click(pushBtn);
+      await waitFor(() => {
+        expect(onRunSync).toHaveBeenCalledTimes(5);
+      });
+      const tokens = mockInvoke.mock.calls
+        .filter(([cmd, args]) => cmd === 'save_setting' && (args as { key?: string })?.key === 'data_governance.pending_full_snapshot_push')
+        .map(([, args]) => (args as { value: string }).value);
+      expect(tokens.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(tokens).size).toBe(tokens.length);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+    expect(mockInvoke).not.toHaveBeenCalledWith('save_setting', {
+      key: 'data_governance.pending_full_snapshot_push',
+      value: '',
+    });
+    expect(mockInvoke).toHaveBeenCalledWith(
+      'data_governance_create_pairing_code',
+      expect.objectContaining({ pin: '123456' }),
+    );
+  });
+
   it('imports a pairing code in receive mode and triggers one-click pull sync', async () => {
     const onApplied = vi.fn();
     const onRunSync = vi.fn();

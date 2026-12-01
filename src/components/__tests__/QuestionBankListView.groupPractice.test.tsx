@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Question, QuestionMaterial } from '@/api/questionBankApi';
 import { QuestionBankListView } from '../QuestionBankListView';
+import { QuestionBankManageView } from '../QuestionBankManageView';
 
 afterEach(() => cleanup());
 
@@ -54,5 +55,42 @@ describe('QuestionBankListView group materials', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /练习本组/ }));
     expect(onStartGroupPractice).toHaveBeenCalledWith(['q_1', 'q_2']);
+  });
+
+  it('keeps filter pills horizontally scrollable with scroll hint at 360px in list and manage views', () => {
+    const questions = [question('q_1', 0), question('q_2', 1)];
+
+    render(<QuestionBankListView questions={questions} />);
+
+    const strip = screen.getByTestId('qbank-filter-pills-scroll');
+    expect(strip.className).toContain('overflow-x-auto');
+    expect(strip.className).toContain('overscroll-x-contain');
+    expect(strip.className).toContain('max-w-full');
+
+    Object.defineProperty(strip, 'clientWidth', { configurable: true, value: 300 });
+    Object.defineProperty(strip, 'scrollWidth', { configurable: true, value: 520 });
+    Object.defineProperty(strip, 'scrollLeft', { configurable: true, writable: true, value: 0 });
+    fireEvent.scroll(strip);
+
+    expect(screen.getByTestId('qbank-filter-scroll-hint')).toBeInTheDocument();
+    expect(strip.style.maskImage).toContain('linear-gradient');
+
+    strip.scrollLeft = 220;
+    fireEvent.scroll(strip);
+    expect(screen.queryByTestId('qbank-filter-scroll-hint')).not.toBeInTheDocument();
+
+    cleanup();
+
+    render(<QuestionBankManageView questions={questions} showCsvActions={false} />);
+    fireEvent.click(screen.getByRole('button', { name: /筛选|filter/i }));
+    const manageFilters = screen.getByTestId('qbank-manage-filters');
+    expect(manageFilters.className).toContain('max-w-full');
+    const pillRows = Array.from(manageFilters.children) as HTMLElement[];
+    expect(pillRows.length).toBeGreaterThanOrEqual(3);
+    for (const row of pillRows) {
+      expect(row.className).toContain('overflow-x-auto');
+      expect(row.className).toContain('max-w-full');
+      expect(row.className).toContain('flex-nowrap');
+    }
   });
 });

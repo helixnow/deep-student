@@ -4,13 +4,13 @@
 .notes-rel {
   padding: 10px 12px;
   border-top: 1px solid var(--notes-hairline, hsl(var(--border) / 35%));
-  font-size: 12px;
+  font-size: 0.875rem;
 }
 
 /* 分区标题沿用 .notes-props-header；全局 h3 规则会把它放大加粗，这里显式压回 */
 .notes-rel .notes-props-header h3 {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.875rem;
   font-weight: 500;
   line-height: 1.4;
 }
@@ -105,7 +105,7 @@
 .notes-rel-row-title {
   overflow: hidden;
   color: hsl(var(--foreground));
-  font-size: 12.5px;
+  font-size: 0.875rem;
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -113,7 +113,7 @@
 
 .notes-rel-row-meta {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: 0.75rem;
   line-height: 1.4;
 }
 

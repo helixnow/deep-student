@@ -48,6 +48,7 @@ const getPreviewMaxBytes = (): number =>
   (isMobilePlatform() ? MOBILE_PREVIEW_MAX_BYTES : LARGE_FILE_THRESHOLD);
 import { PreviewStatus } from './PreviewStatus';
 import { createPreviewPersistController } from './previewPersistence';
+import { usePreviewPdfPageRefs } from './usePreviewPdfPageRefs';
 import { useReferenceToChat } from '@/features/learning-hub/useReferenceToChat';
 import { canOpenFilesExternally, openFileExternally } from '@/utils/systemFileOpener';
 import {
@@ -92,9 +93,6 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     resetFont,
     setPreviewType,
   } = usePreviewContext();
-
-  // 页面选择状态
-  const [selectedPages, setSelectedPages] = useState<Set<number>>(new Set());
 
   // ★ 追踪最新值的 ref（persist controller merge 用）
   const nodePathRef = useRef(node.path);
@@ -144,50 +142,6 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 从 node.metadata 提取书签列表（声明提前到渲染期重置块之前）
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
 
-  const effectiveSourceId = node.sourceId || node.id;
-
-  // 处理页面选择变化 + 广播给 Chat InputBar
-  const handlePageSelectionChange = useCallback((pages: Set<number>) => {
-    setSelectedPages(pages);
-    // 广播选中页码到 Chat InputBar（通过自定义 DOM 事件）
-    document.dispatchEvent(new CustomEvent('pdf-page-refs:update', {
-      detail: {
-        sourceId: effectiveSourceId,
-        sourceName: node.name,
-        pages: Array.from(pages).sort((a, b) => a - b),
-      },
-    }));
-  }, [effectiveSourceId, node.name]);
-
-  // 监听 Chat 侧发来的清除/移除选择事件
-  // ★ 标签页：通过 sourceId 过滤，避免多个 PDF tab 互相干扰
-  useEffect(() => {
-    const handleClear = (event: Event) => {
-      const detail = (event as CustomEvent<{ sourceId?: string }>).detail;
-      if (detail?.sourceId && detail.sourceId !== effectiveSourceId) return;
-      setSelectedPages(new Set());
-    };
-    const handleRemove = (event: Event) => {
-      const detail = (event as CustomEvent<{ page: number; sourceId?: string }>).detail;
-      if (detail?.sourceId && detail.sourceId !== effectiveSourceId) return;
-      setSelectedPages((prev) => {
-        const next = new Set(prev);
-        next.delete(detail.page);
-        return next;
-      });
-    };
-    document.addEventListener('pdf-page-refs:clear', handleClear);
-    document.addEventListener('pdf-page-refs:remove', handleRemove);
-    return () => {
-      document.removeEventListener('pdf-page-refs:clear', handleClear);
-      document.removeEventListener('pdf-page-refs:remove', handleRemove);
-      // ★ 卸载（关闭 tab）时广播空选择，避免聊天 chips 残留指向已关闭的 PDF
-      document.dispatchEvent(new CustomEvent('pdf-page-refs:update', {
-        detail: { sourceId: effectiveSourceId, sourceName: '', pages: [] },
-      }));
-    };
-  }, [effectiveSourceId]);
-
   // 处理导出选中页面（已废弃，保留空回调以兼容 TextbookPdfViewer 接口）
   const handleExportSelectedPages = useCallback(() => {}, []);
 
@@ -211,7 +165,6 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   const [prevNodeId, setPrevNodeId] = useState(node.id);
   if (prevNodeId !== node.id) {
     setPrevNodeId(node.id);
-    setSelectedPages(new Set());
     setFileContent(null);
     setContentError(null);
     setContentLoading(false);
@@ -344,6 +297,16 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     cacheKey: `${node.id}:${node.updatedAt || ''}:${relinkTick}`,
     enabled: isPdf && !effectiveFilePath, // 只有当是 PDF 且没有可用 filePath 时才从数据库加载
   });
+
+  const { selectedPages, selectionTarget, handlePageSelectionChange } = usePreviewPdfPageRefs({
+    resourceKey: node.id,
+    resourcePath: node.path,
+    sourceId: node.sourceId || node.id,
+    sourceName: node.name,
+    file: pdfFile,
+    filePath: effectiveFilePath,
+  });
+
   
   // 加载非 PDF 文件内容
   useEffect(() => {
@@ -851,6 +814,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
       filePath={effectiveFilePath || ''}
       fileName={node.name}
       selectedPages={selectedPages}
+      selectionTarget={selectionTarget}
       onPageSelectionChange={handlePageSelectionChange}
       onExportSelectedPages={handleExportSelectedPages}
       focusRequest={focusRequest}

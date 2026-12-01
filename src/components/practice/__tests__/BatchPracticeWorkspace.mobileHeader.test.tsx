@@ -216,4 +216,141 @@ describe('BatchPracticeWorkspace mobile header integration', () => {
     expect(screen.getByTestId('mobile-header-title')).toHaveTextContent('');
     expect(screen.getByTestId('mobile-header-subtitle')).toHaveTextContent('');
   });
+
+  it('compresses submitted mobile result header into a single compact h-9 bar omitting zero unanswered/pending noise', async () => {
+    const base = makeDraft();
+    const q2 = { ...base.questions[0]!, id: 'q2', content: 'What is 2 + 2?' };
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'qbank_get_practice') {
+        return {
+          id: 'attempt-mobile-1',
+          scope_id: 'exam-1',
+          paper_id: null,
+          title: '第 1 轮阶段诊断练习',
+          mode: 'sequential',
+          questions: [base.questions[0]!, q2],
+          answers: { q1: 'A', q2: 'B' },
+          marked_ids: [],
+          results: [
+            { question_id: 'q1', status: 'correct', is_correct: true, score: 100, feedback: null, error: null, source_available: true, submission_id: 's1' },
+            { question_id: 'q2', status: 'incorrect', is_correct: false, score: 0, feedback: null, error: null, source_available: true, submission_id: 's2' },
+          ],
+          elapsed_seconds: 280,
+          duration_seconds: null,
+          status: 'completed',
+          origin_device_id: 'dev-1',
+          created_at: '',
+          submitted_at: '2026-11-30T00:05:00Z',
+        };
+      }
+      if (cmd === 'qbank_resume_practice_grading') return null;
+      if (cmd === 'qbank_get_question') return { is_favorite: false, ai_feedback: null };
+      if (cmd === 'qbank_get_history') return [];
+      return null;
+    });
+
+    function SubmittedMobileHarness() {
+      const { activeSubviewChrome, subviewChromeHost } = useMobileSubviewChromeHost();
+      useMobileHeader(
+        'learning-hub',
+        {
+          title: activeSubviewChrome?.title ?? '',
+          subtitle: activeSubviewChrome?.subtitle,
+          showBackArrow: true,
+          onMenuClick: activeSubviewChrome?.onBack,
+          rightActions: activeSubviewChrome?.rightActions,
+        },
+        [activeSubviewChrome],
+      );
+      return (
+        <MobileSubviewChromeProvider value={subviewChromeHost}>
+          <MobileHeaderInspector />
+          <BatchPracticeWorkspace practiceId="attempt-mobile-1" submitted onBack={vi.fn()} isActive />
+        </MobileSubviewChromeProvider>
+      );
+    }
+
+    render(
+      <MobileHeaderProvider>
+        <MobileHeaderActiveViewSync activeView="learning-hub" />
+        <SubmittedMobileHarness />
+      </MobileHeaderProvider>,
+    );
+
+    await screen.findByText('What is 1 + 1?');
+
+    const bar = screen.getByTestId('batch-mobile-result-bar');
+    expect(bar.className).toContain('h-9');
+    expect(bar.className).toContain('flex-nowrap');
+    expect(bar.textContent).not.toContain('0 题');
+    expect(bar.textContent).not.toContain('未答0');
+    expect(bar.textContent).not.toContain('待批0');
+    expect(bar.querySelector('[data-testid="batch-result-filter-select"]')).not.toBeNull();
+    expect(screen.queryByTestId('batch-desktop-toolbar')).toBeNull();
+  });
+
+  it('clears active result filter when external navigation targets a question excluded by the filter', async () => {
+    const base = makeDraft();
+    const q2 = { ...base.questions[0]!, id: 'q2', content: 'What is 2 + 2?' };
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'qbank_get_practice') {
+        return {
+          id: 'attempt-filter-nav-1',
+          scope_id: 'exam-1',
+          paper_id: null,
+          title: '筛选外跳测试',
+          mode: 'sequential',
+          questions: [base.questions[0]!, q2],
+          answers: { q1: 'B', q2: 'A' },
+          marked_ids: [],
+          results: [
+            { question_id: 'q1', status: 'incorrect', is_correct: false, score: 0, feedback: null, error: null, source_available: true, submission_id: 's1' },
+            { question_id: 'q2', status: 'correct', is_correct: true, score: 100, feedback: null, error: null, source_available: true, submission_id: 's2' },
+          ],
+          elapsed_seconds: 120,
+          duration_seconds: null,
+          status: 'completed',
+          origin_device_id: 'dev-1',
+          created_at: '',
+          submitted_at: '2026-11-30T00:05:00Z',
+        };
+      }
+      if (cmd === 'qbank_resume_practice_grading') return null;
+      if (cmd === 'qbank_get_question') return { is_favorite: false, ai_feedback: null };
+      if (cmd === 'qbank_get_history') return [];
+      return null;
+    });
+
+    let externalNavigate: ((target: number | string) => Promise<void>) | null = null;
+
+    render(
+      <MobileHeaderProvider>
+        <MobileHeaderActiveViewSync activeView="learning-hub" />
+        <BatchPracticeWorkspace
+          practiceId="attempt-filter-nav-1"
+          submitted
+          onBack={vi.fn()}
+          isActive
+          onNavigateReady={(fn) => {
+            externalNavigate = fn;
+          }}
+        />
+      </MobileHeaderProvider>,
+    );
+
+    await screen.findByText('What is 1 + 1?');
+    const filterTrigger = screen.getByTestId('batch-result-filter-select');
+    fireEvent.click(filterTrigger);
+    const wrongOption = await screen.findByRole('menuitem', { name: '错题' });
+    fireEvent.click(wrongOption);
+    expect(filterTrigger).toHaveAttribute('data-value', 'wrong');
+
+    await waitFor(() => {
+      expect(externalNavigate).not.toBeNull();
+    });
+    await externalNavigate!('q2');
+
+    expect(await screen.findByText('What is 2 + 2?')).toBeInTheDocument();
+    expect(screen.getByTestId('batch-result-filter-select')).toHaveAttribute('data-value', 'all');
+  });
 });

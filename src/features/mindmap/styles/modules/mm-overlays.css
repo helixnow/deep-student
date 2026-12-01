@@ -11,11 +11,11 @@
 
 .mm-format-dock {
   position: absolute;
-  top: 12px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
   width: max-content;
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 16px);
   z-index: 44;
   background: color-mix(in srgb, var(--mm-bg-elevated) 88%, transparent);
   backdrop-filter: var(--wb-glass-blur, none);

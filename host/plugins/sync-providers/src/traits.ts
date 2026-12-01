@@ -20,15 +20,28 @@ export const RESUMABLE_DOWNLOAD_UNSUPPORTED = '该云存储后端不支持断点
 
 let statusHook: StatusHook | null = null;
 let cancelToken: AbortSignal | null = null;
+let checkCancellation: (() => void) | undefined;
 export function setStatusHook(hook: StatusHook): void { statusHook = hook; }
 export function clearStatusHook(): void { statusHook = null; }
 export function reportStatus(message: string): void { statusHook?.(message); }
-export function setCancelToken(signal: AbortSignal): void { cancelToken = signal; }
-export function clearCancelToken(): void { cancelToken = null; }
-export function syncCancelSignal(): AbortSignal | undefined { return cancelToken ?? undefined; }
-export function isSyncCancelled(): boolean { return cancelToken?.aborted ?? false; }
+export function setCancelToken(signal: AbortSignal, check?: () => void): void {
+  cancelToken = signal;
+  checkCancellation = check;
+}
+export function clearCancelToken(): void {
+  cancelToken = null;
+  checkCancellation = undefined;
+}
+export function syncCancelSignal(): AbortSignal | undefined {
+  checkCancellation?.();
+  return cancelToken ?? undefined;
+}
+export function isSyncCancelled(): boolean { return syncCancelSignal()?.aborted ?? false; }
+export function assertSyncNotCancelled(): void {
+  if (isSyncCancelled()) throw new CloudStorageError('Unknown', '云同步已取消');
+}
 export async function cancellableSleep(milliseconds: number): Promise<void> {
-  const signal = cancelToken;
+  const signal = syncCancelSignal() ?? null;
   try { await sleepWithSignal(milliseconds, signal); }
   catch (error) {
     if (signal?.aborted) throw new CloudStorageError('Unknown', '云同步已取消');

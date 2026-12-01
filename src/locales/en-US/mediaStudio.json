@@ -235,6 +235,7 @@
     "jumped": "Jumped"
   },
   "miniChat": {
+    "emptyHint": "Ask about the course transcript using a prompt below, or type your own question.",
     "headerWithChapter": "At {{time}} (Chapter: {{chapter}})",
     "headerWithCourse": "At {{time}} ({{course}})",
     "noTranscript": "{{header}} — no transcript available yet. Transcribe or import subtitles in the Transcript tab for instant grounded answers, or click \"Promote to main chat\" in the top-right to ask with the timestamp.",

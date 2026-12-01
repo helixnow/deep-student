@@ -1,9 +1,10 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PathFlavor } from '../../../platform/files/api.ts';
 import { isWithin, parseAbsolute, relativePath } from '../../../platform/files/path.ts';
 import type { PathsService } from '../../../platform/paths/api.ts';
+import { databaseLocation } from '../../../platform/storage/database-layout.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { CoordinatedId } from './migrations.ts';
 import { latestVersion, pendingCount } from './migrations.ts';
@@ -23,6 +24,22 @@ export function databasePath(activeDir: string, id: CoordinatedId): string {
     case 'mistakes': return join(activeDir, 'mistakes.db');
     case 'llm_usage': return join(activeDir, 'llm_usage.db');
   }
+}
+
+/** Use the same slot-relative path as storage.database('audit'). */
+export function auditDatabasePath(activeDir: string): string {
+  return join(activeDir, ...databaseLocation('audit').segments);
+}
+
+export function auditBackupSource(activeDir: string, appDataRoot: string): string | undefined {
+  for (const dir of activeDir === appDataRoot ? [activeDir] : [activeDir, appDataRoot]) {
+    const path = auditDatabasePath(dir);
+    const metadata = lstatSync(path, { throwIfNoEntry: false });
+    if (!metadata) continue;
+    if (!metadata.isFile()) throw new Error(`审计数据库必须是普通文件: ${path}`);
+    return path;
+  }
+  return undefined;
 }
 
 /** `classify_recovery_kind` 的稳定字符串。 */

@@ -35,6 +35,7 @@ export interface LocalAsyncHandle {
 export interface LocalRuntime {
   // ---- 同步（`node:fs`） ----
   existsSync(path: LocalPath): boolean;
+  realpathSync?(path: string): string;
   statSync(path: LocalPath): LocalStats;
   statBigSync(path: LocalPath): LocalBigStats;
   lstatSync(path: LocalPath): LocalStats;

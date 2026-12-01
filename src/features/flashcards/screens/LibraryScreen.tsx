@@ -31,6 +31,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
 import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
@@ -1403,7 +1404,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <div
             role="group"
             aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-            className="inline-flex flex-wrap items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+            className="flex h-9 w-full items-center gap-0.5 rounded-lg bg-muted/60 p-0.5 sm:inline-flex sm:w-auto"
           >
             <DsButton
               type="button"
@@ -1413,7 +1414,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-basic"
               onClick={() => setDraftMode('basic')}
               className={cn(
-                'min-h-11 rounded-md px-3 text-xs font-medium',
+                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
+                coarseHitClassFor32,
                 draftMode === 'basic'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1429,7 +1431,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-cloze"
               onClick={() => setDraftMode('cloze')}
               className={cn(
-                'min-h-11 rounded-md px-3 text-xs font-medium',
+                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
+                coarseHitClassFor32,
                 draftMode === 'cloze'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1445,7 +1448,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               data-testid="fc-lib-create-mode-occlusion"
               onClick={() => setDraftMode('occlusion')}
               className={cn(
-                'min-h-11 rounded-md px-3 text-xs font-medium',
+                '!h-8 !min-h-0 flex-1 rounded-md px-3 text-sm font-medium whitespace-nowrap sm:flex-initial',
+                coarseHitClassFor32,
                 draftMode === 'occlusion'
                   ? 'bg-card text-foreground shadow-sm hover:bg-card'
                   : 'text-muted-foreground hover:text-foreground',
@@ -1457,11 +1461,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {draftMode === 'cloze' ? (
             <DsButton
               type="button"
-              variant="default"
+              variant="ghost"
               size="sm"
               data-testid="fc-lib-create-insert-cloze"
               onClick={() => handleInsertDraftCloze(mobileFrontRef.current)}
-              className="min-h-11 gap-1.5 text-xs"
+              className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
             >
               <BracketsCurly size={14} aria-hidden="true" />
               <span>
@@ -2204,7 +2208,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <div
               role="group"
               aria-label={translate('library.create.typeLabel', { defaultValue: 'Card type' })}
-              className="inline-flex flex-wrap items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+              className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
             >
               <DsButton
                 type="button"
@@ -2214,7 +2218,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 data-testid="fc-lib-create-mode-basic"
                 onClick={() => setDraftMode('basic')}
                 className={cn(
-                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
+                  coarseHitClassFor32,
                   draftMode === 'basic'
                     ? 'bg-card text-foreground shadow-sm hover:bg-card'
                     : 'text-muted-foreground hover:text-foreground',
@@ -2230,7 +2235,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 data-testid="fc-lib-create-mode-cloze"
                 onClick={() => setDraftMode('cloze')}
                 className={cn(
-                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
+                  coarseHitClassFor32,
                   draftMode === 'cloze'
                     ? 'bg-card text-foreground shadow-sm hover:bg-card'
                     : 'text-muted-foreground hover:text-foreground',
@@ -2246,7 +2252,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 data-testid="fc-lib-create-mode-occlusion"
                 onClick={() => setDraftMode('occlusion')}
                 className={cn(
-                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
+                  coarseHitClassFor32,
                   draftMode === 'occlusion'
                     ? 'bg-card text-foreground shadow-sm hover:bg-card'
                     : 'text-muted-foreground hover:text-foreground',
@@ -2258,11 +2265,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             {draftMode === 'cloze' ? (
               <DsButton
                 type="button"
-                variant="default"
+                variant="ghost"
                 size="sm"
                 data-testid="fc-lib-create-insert-cloze"
                 onClick={() => handleInsertDraftCloze(desktopFrontRef.current)}
-                className="min-h-[36px] gap-1.5 text-xs"
+                className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
               >
                 <BracketsCurly size={14} aria-hidden="true" />
                 <span>

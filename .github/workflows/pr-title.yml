@@ -3,6 +3,12 @@ name: PR Title Semantic Check
 on:
   pull_request_target:
     types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open release PR to validate on the dispatched commit
+        required: true
+        type: string
 
 permissions:
   pull-requests: read
@@ -14,6 +20,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017
+        if: github.event_name == 'pull_request_target'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -29,3 +36,22 @@ jobs:
             ci
             chore
             revert
+      - name: Validate the release PR title on the dispatched head
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF_NAME" == release-please--branches--main || "$GITHUB_REF_NAME" == release-please--branches--main--* ]]
+          title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -er --arg repo "$GITHUB_REPOSITORY" --arg ref "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
+            select(.state == "open" and .base.ref == "main" and .user.login == "github-actions[bot]")
+            | select(.head.repo.full_name == $repo and .head.ref == $ref and .head.sha == $sha)
+            | select(any(.labels[]; .name == "autorelease: pending")) | .title')
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?:[[:space:]]+[^[:space:]]'
+          if [[ ! "$title" =~ $pattern ]]; then
+            echo '::error::Expected an open release PR with a conventional title on the dispatched commit.'
+            exit 1
+          fi

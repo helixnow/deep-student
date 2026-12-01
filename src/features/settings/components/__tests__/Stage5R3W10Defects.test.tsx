@@ -583,7 +583,22 @@ describe('Stage 5 Round 3 W10 Defects (S5-01, S5-02, S5-07, S5-08, S5-15, S5-17,
     expect(tabList.className).toContain('!h-auto');
     expect(tabList.className).toContain('flex-nowrap');
     expect(tabList.className).toContain('overflow-x-auto');
+    expect(tabList.className).toContain('overscroll-x-contain');
+    expect(tabList.className).toContain('max-w-full');
     expect(tabList.style.height).toBe('auto');
+
+    // Simulate 360px horizontal overflow: right scroll hint & fade mask appear until scrolled to end
+    Object.defineProperty(tabList, 'clientWidth', { configurable: true, value: 260 });
+    Object.defineProperty(tabList, 'scrollWidth', { configurable: true, value: 560 });
+    Object.defineProperty(tabList, 'scrollLeft', { configurable: true, writable: true, value: 0 });
+    fireEvent.scroll(tabList);
+
+    expect(screen.getByTestId('governance-tabs-scroll-hint')).toBeInTheDocument();
+    expect(tabList.style.maskImage).toContain('linear-gradient');
+
+    tabList.scrollLeft = 300;
+    fireEvent.scroll(tabList);
+    expect(screen.queryByTestId('governance-tabs-scroll-hint')).not.toBeInTheDocument();
 
     const syncTab = screen.getByRole('tab', { name: '同步' });
     await waitFor(() => expect(syncTab).toHaveAttribute('aria-selected', 'true'));

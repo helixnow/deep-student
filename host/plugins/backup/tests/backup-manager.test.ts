@@ -299,7 +299,7 @@ describe('backup/mod.rs', () => {
     const auditPlan = domainRestorePlan(manifest, 'audit')!;
     expect(auditPlan.files).toHaveLength(1);
     expect(auditPlan.file_count).toBe(1);
-    expect(auditPlan.restore_scope).toBe('application_data');
+    expect(auditPlan.restore_scope).toBe('active_data_space');
     expect(auditPlan.files[0]!.path).toBe('databases/audit.db');
     expect(auditPlan.files[0]!.sha256).toHaveLength(64);
     const archived = join(backupSubdir(env, manifest), 'databases', 'audit.db');

@@ -252,6 +252,12 @@ describe('learner profile block (prompt_builder.rs:1037)', () => {
     expect(loadLearnerProfileBlock({ ...memoryPort('x'), loadProfile: () => null }, budget, log(), null)).toBeNull();
     expect(loadLearnerProfileBlock({ ...memoryPort('x'), isProfileContentEmpty: () => true }, budget, log(), null)).toBeNull();
   });
+  it('does not read the learner profile when the privacy setting is unreadable', () => {
+    const loadProfile = vi.fn(() => profile);
+    const memory = { ...memoryPort('private profile'), loadProfile, isPrivacyMode: () => { throw new Error('unreadable'); } };
+    expect(loadLearnerProfileBlock(memory, budget, log(), null)).toBeNull();
+    expect(loadProfile).not.toHaveBeenCalled();
+  });
 });
 
 describe('auto memory extraction (persistence.rs:1584)', () => {
@@ -296,7 +302,7 @@ describe('auto memory extraction (persistence.rs:1584)', () => {
     expect(triggerAutoMemoryExtractionForTurn(memory, log(), null, '这是一段足够长的用户输入内容', '',
       [{ toolName: 'builtin-memory_update_by_id', input: { memory_type: 'fact' } }], 'AutoMemory')).toBeNull();
   });
-  it('records citation usage for cited [记忆-N] notes before the frequency/privacy gates (persistence.rs:1606)', async () => {
+  it('records citation usage for cited [记忆-N] notes even when auto-extraction frequency is off (persistence.rs:1606)', async () => {
     const recordUsed = vi.fn();
     const results = [
       { toolName: 'builtin-memory_search', input: {}, success: true, output: { sources: [
@@ -312,6 +318,14 @@ describe('auto memory extraction (persistence.rs:1584)', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(recordUsed).toHaveBeenCalledTimes(1);
     expect(recordUsed).toHaveBeenCalledWith(['note_a', 'note_b', 'note_c']);
+  });
+  it.each([() => true, () => { throw new Error('unreadable'); }])('skips extraction and citation tracking without privacy authorization', async isPrivacyMode => {
+    const memory = port({ isPrivacyMode });
+    const results = [{ toolName: 'memory_search', input: {}, success: true, output: { sources: [{ citationTag: '[记忆-1]', noteId: 'n' }] } }];
+    expect(triggerAutoMemoryExtractionForTurn(memory, log(), null, 'Help me make a new study plan', 'See [记忆-1]', results, 'AutoMemory')).toBeNull();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(memory.extractAndStoreMemory).not.toHaveBeenCalled();
+    expect(memory.recordUsed).not.toHaveBeenCalled();
   });
   it('records no usage when the session switch is off or nothing is cited', async () => {
     const recordUsed = vi.fn();

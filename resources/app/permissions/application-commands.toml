@@ -250,6 +250,7 @@ commands.allow = [
   "data_governance_get_migration_diagnostic_report",
   "data_governance_get_migration_status",
   "data_governance_get_pending_breakdown",
+  "data_governance_get_record_conflict_local_data",
   "data_governance_get_schema_registry",
   "data_governance_get_sync_status",
   "data_governance_import_sync_data",

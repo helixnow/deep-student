@@ -1,7 +1,7 @@
 /**
  * 记录级冲突解决器（`conflict_resolver.rs` 移植）。
  */
-import type { SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 import type { EngineChange } from '../src/change-payload.ts';
 import { SyncError } from '../src/errors.ts';
 import { compareLwwTimestamps, lwwDevicePair, timestampValueToLwwString } from '../src/lww.ts';
@@ -9,9 +9,10 @@ import type { DbJson } from '../../../platform/util/lossless-json.ts';
 import { isJsonObject } from '../../../platform/util/lossless-json.ts';
 import { canonicalizeSyncValueForCompare, differsSemantically, getRecordData, normalizeSqliteSecondDeleteTimestamp } from './record-data.ts';
 import { stringifyJsonLossless } from '../../../platform/util/lossless-json.ts';
-import { pluckSafe, tableExists } from './sqlite-values.ts';
+import { ambiguousLegacyEditId, logicalRecordId, pluckSafe, syncCompositeKeyColumns, tableExists } from './sqlite-values.ts';
 import { createHasherSync, sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { toHex } from '../../../platform/crypto/encoding.ts';
+import { isRecordHeldByV5HeadCommit } from './v5-head-commit.ts';
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -42,6 +43,15 @@ export interface ConflictRecordToSave {
 export function localHasUnsyncedChange(db: SqlExecutor, tableName: string, recordId: string): boolean {
   if (!tableExists(db, '__change_log')) return false;
   try {
+    if (syncCompositeKeyColumns(tableName)) {
+      const key = logicalRecordId(tableName, recordId);
+      const legacy = ambiguousLegacyEditId(tableName, key);
+      return db.all<{ record_id: string; operation: string }>(
+        'SELECT DISTINCT record_id, operation FROM __change_log WHERE table_name = ?1 AND sync_version = 0',
+        [tableName],
+      ).some(row => logicalRecordId(tableName, row.record_id) === key
+        || (row.record_id === legacy && row.operation.toUpperCase() !== 'DELETE'));
+    }
     return Number(pluckSafe<number | bigint>(
       db,
       'SELECT COUNT(*) FROM __change_log WHERE table_name = ?1 AND record_id = ?2 AND sync_version = 0',
@@ -283,6 +293,12 @@ export function computeConflictDataHash(data: DbJson): string {
 
 /** `ConflictResolver::save_conflict_record`。 */
 export function saveConflictRecord(db: SqlExecutor, record: ConflictRecordToSave): boolean {
+  if ('transaction' in db && !db.inTransaction) {
+    return (db as DatabaseHandle).transaction(tx => saveConflictRecord(tx, record), { behavior: 'immediate' });
+  }
+  if (isRecordHeldByV5HeadCommit(db, record)) {
+    throw new SyncError('V5 head publication is unconfirmed for this record');
+  }
   ensureConflictTable(db);
   const dataJson = stringifyJsonLossless(record.data);
   const dataHash = computeConflictDataHash(record.data);
@@ -316,6 +332,7 @@ function extractUpdatedAt(value: DbJson): string | null {
 
 export interface ConflictResolverOptions {
   policy: ConflictPolicy;
+  hasPendingLocalChange?: boolean;
   /** Cloud 胜出、覆盖/删除本地行之前的快照钩子（history.rs）。 */
   snapshotLocalBeforeOverwrite?: (
     tableName: string,
@@ -334,7 +351,7 @@ export function resolveOne(
   const { policy } = options;
   if (change.operation === 'Delete') {
     if (change.table_name === 'note_document_revisions') return null;
-    if (!localHasUnsyncedChange(db, change.table_name, change.record_id)) return null;
+    if (!(options.hasPendingLocalChange ?? localHasUnsyncedChange(db, change.table_name, change.record_id))) return null;
     const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
     if (localData === null) return null;
     // If local already soft-deleted the row into Trash and cloud sends an explicit hard-purge,
@@ -398,7 +415,7 @@ export function resolveOne(
 
   if (change.data === null || change.data === undefined) return null;
   const cloudData = change.data;
-  if (!localHasUnsyncedChange(db, change.table_name, change.record_id)) return null;
+  if (!(options.hasPendingLocalChange ?? localHasUnsyncedChange(db, change.table_name, change.record_id))) return null;
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
   if (localData === null) return null;
   if (!differsSemantically(localData, cloudData)) return null;

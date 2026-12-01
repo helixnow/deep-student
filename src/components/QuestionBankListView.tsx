@@ -1619,6 +1619,44 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     );
   }, [groupMembersById, handleQuestionClick, onStartGroupPractice, onUpdateQuestion, t]);
   
+  const filterStripRef = useRef<HTMLDivElement>(null);
+  const [filterScrollHints, setFilterScrollHints] = useState({ left: false, right: false });
+
+  const updateFilterScrollHints = useCallback(() => {
+    const el = filterStripRef.current;
+    if (!el) return;
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    const left = el.scrollLeft > 2;
+    const right = maxScrollLeft - el.scrollLeft > 2;
+    setFilterScrollHints((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    const el = filterStripRef.current;
+    if (!el) return undefined;
+    updateFilterScrollHints();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateFilterScrollHints) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [
+    questions.length,
+    stats,
+    presentTypes.length,
+    presentTags.length,
+    hasActiveFilters,
+    filteredQuestions.length,
+    isLoading,
+    updateFilterScrollHints,
+  ]);
+
+  const filterMaskImage = filterScrollHints.left && filterScrollHints.right
+    ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 26px), transparent)'
+    : filterScrollHints.right
+      ? 'linear-gradient(to right, black calc(100% - 26px), transparent)'
+      : filterScrollHints.left
+        ? 'linear-gradient(to right, transparent, black 16px)'
+        : undefined;
+
   if (isLoading && questions.length === 0) {
     // 加载骨架：模拟工具行 + 列表行结构，与管理视图同款，避免整屏转圈闪切
     return (
@@ -1934,10 +1972,10 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   }
   
   return (
-    <div className={cn('flex flex-col h-full', className)} aria-busy={isLoading}>
+    <div className={cn('flex h-full w-full min-w-0 max-w-full flex-col', className)} aria-busy={isLoading}>
       {/* 单行/1.5行紧凑轻顶栏：搜索 + 内联不折行状态/难度/题型筛选 + 视图/管理操作 */}
-      <div className="flex-shrink-0 border-b border-border/35 bg-background/95 px-3 sm:px-4 py-2 backdrop-blur-sm">
-        <div className="flex min-w-0 flex-wrap lg:flex-nowrap items-center gap-x-2 gap-y-1.5">
+      <div className="w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background/95 px-3 sm:px-4 py-2 backdrop-blur-sm">
+        <div className="flex w-full min-w-0 max-w-full flex-wrap lg:flex-nowrap items-center gap-x-2 gap-y-1.5">
           {/* 左侧：紧凑搜索框（窄屏独占首行全宽，避免被工具按钮挤成 ~100px） */}
           <div className="order-1 relative basis-full sm:basis-auto sm:flex-initial sm:w-52 lg:w-56 min-w-0 sm:max-w-xs">
             <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
@@ -1980,9 +2018,16 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             ) : null}
           </div>
 
-          {/* 中间：单行横向不折行滚动的状态/难度/题型微胶囊 + 右侧常驻筛选计数与清空 */}
-          <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 min-w-0 flex items-center gap-1.5">
-            <div className="min-w-0 flex-1 flex items-center gap-1 overflow-x-auto overscroll-x-contain scrollbar-none flex-nowrap">
+          {/* 中间：单行横向不折行滚动的状态/难度/题型微胶囊 + 右侧渐隐滑动提示 + 常驻筛选计数与清空 */}
+          <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 min-w-0 max-w-full flex items-center gap-1.5">
+            <div className="relative flex min-w-0 max-w-full flex-1 items-center">
+              <div
+                ref={filterStripRef}
+                data-testid="qbank-filter-pills-scroll"
+                onScroll={updateFilterScrollHints}
+                style={filterMaskImage ? { maskImage: filterMaskImage, WebkitMaskImage: filterMaskImage } : undefined}
+                className="flex min-w-0 max-w-full flex-1 flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain pr-5 scrollbar-none"
+              >
               <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('all')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'all' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.all')} <span className="font-mono ml-0.5">{questions.length}</span>
               </DsButton>
@@ -2068,6 +2113,16 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                     )}
                   />
                 </>
+              )}
+              </div>
+              {filterScrollHints.right && (
+                <span
+                  data-testid="qbank-filter-scroll-hint"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-0.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center text-muted-foreground/75"
+                >
+                  <CaretRight size={13} weight="bold" />
+                </span>
               )}
             </div>
 

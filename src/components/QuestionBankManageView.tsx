@@ -483,12 +483,12 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   const totalPages = pagination ? Math.ceil(pagination.total / pagination.pageSize) : 1;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex h-full w-full min-w-0 max-w-full flex-col">
       {/* 工具栏 - 简洁风格 */}
-      <div className="flex-shrink-0 px-4 py-2 space-y-2">
+      <div className="w-full min-w-0 max-w-full flex-shrink-0 space-y-2 px-3 py-2 sm:px-4">
         {/* 搜索和筛选 */}
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
+          <div className="relative min-w-0 flex-1">
             <MagnifyingGlass size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
             <Input
               type="search"
@@ -542,9 +542,9 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
 
         {/* 筛选器 - 简洁风格按钮组（展开入场 + 选中态平滑过渡） */}
         {showFilters && (
-          <div className="ui-drop-in flex flex-wrap gap-1.5">
+          <div className="ui-drop-in flex w-full min-w-0 max-w-full flex-wrap gap-1.5" data-testid="qbank-manage-filters">
             {/* 状态筛选 */}
-            <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-muted/30">
+            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
               {(['all', 'new', 'in_progress', 'mastered', 'review'] as const).map((status) => (
                 <DsButton key={status} variant="ghost" size="sm" onClick={() => handleFilterChange('status', status === 'all' ? undefined : [status as QuestionStatus])} className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', (status === 'all' && !filters.status) || filters.status?.[0] === status ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}>
                   {status === 'all' ? t('practice:questionBank.all') : t(statusLabelKeys[status])}
@@ -553,7 +553,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             </div>
             
             {/* 难度筛选 */}
-            <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-muted/30">
+            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
               {(['all', 'easy', 'medium', 'hard', 'very_hard'] as const).map((diff) => (
                 <DsButton key={diff} variant="ghost" size="sm" onClick={() => handleFilterChange('difficulty', diff === 'all' ? undefined : [diff as Difficulty])} className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', (diff === 'all' && !filters.difficulty) || filters.difficulty?.[0] === diff ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}>
                   {diff === 'all' ? t('practice:questionBank.all') : t(difficultyLabelKeys[diff])}
@@ -562,7 +562,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             </div>
 
             {/* 题型筛选（覆盖全部题型，含判断/匹配/排序/数值） */}
-            <div className="flex flex-wrap items-center gap-0.5 p-0.5 rounded-md bg-muted/30">
+            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
               <DsButton
                 variant="ghost"
                 size="sm"

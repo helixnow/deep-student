@@ -47,7 +47,7 @@ import {
   suppressEchoChangeLog,
 } from './apply-shared.ts';
 
-export function changesAffectRefCounts(db: SqlExecutor, changes: readonly EngineChange[]): boolean {
+export function changesAffectRefCounts(db: SqlExecutor, changes: ReadonlyArray<Pick<EngineChange, 'table_name'>>): boolean {
   const seen = new Set<string>();
   for (const change of changes) {
     const table = change.table_name;
@@ -70,7 +70,7 @@ export function changeLogMaxId(db: SqlExecutor): bigint | null {
   }
 }
 
-function userTablesWithColumn(db: SqlExecutor, columnName: string): string[] {
+export function userTablesWithColumn(db: SqlExecutor, columnName: string): string[] {
   const tables = db.all<{ name: string }>(
     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_\\_%' ESCAPE '\\'",
   ).map(row => row.name);
@@ -240,7 +240,7 @@ export function recomputeBlobRefCounts(db: SqlExecutor): void {
   }
 }
 
-export function recomputeDerivedRefCountsIfRelevant(db: SqlExecutor, changes: readonly EngineChange[]): void {
+export function recomputeDerivedRefCountsIfRelevant(db: SqlExecutor, changes: ReadonlyArray<Pick<EngineChange, 'table_name'>>): void {
   if (!changesAffectRefCounts(db, changes)) return;
   const preLogMax = changeLogMaxId(db);
   recomputeResourceRefCounts(db);

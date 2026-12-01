@@ -36,16 +36,13 @@ vi.mock('@/essay-grading/GradingStreamRenderer', () => ({
   GradingStreamRenderer: ({
     onApplySuggestion,
     onUndoSuggestion,
-    toolbarAccessory,
     banner,
   }: {
     onApplySuggestion?: (change: SuggestionChange) => void;
     onUndoSuggestion?: (change: SuggestionChange) => void;
-    toolbarAccessory?: React.ReactNode;
     banner?: React.ReactNode;
   }) => (
-    <div>
-      <div data-testid="section-tab-row">{toolbarAccessory}</div>
+    <div data-testid="mock-grading-stream-overview">
       {banner}
       <button type="button" onClick={() => onApplySuggestion?.(suggestion)}>Apply suggestion</button>
       <button type="button" onClick={() => onUndoSuggestion?.(suggestion)}>Undo suggestion</button>
@@ -87,11 +84,11 @@ describe('ResultPanel composed essay actions', () => {
     expect(onSaveAsNote).toHaveBeenCalledTimes(1);
     expect(onGenerateCards).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Save as note' })).toHaveClass(
-      '[@media(pointer:coarse)]:!h-11',
-      '[@media(pointer:coarse)]:!w-11',
+      '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+      '[@media(pointer:coarse)]:min-w-[var(--touch-target-size)]',
     );
     expect(screen.getByRole('button', { name: 'Make cards' })).toHaveClass(
-      '[@media(pointer:coarse)]:!min-h-[44px]',
+      '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
     );
   });
 
@@ -203,5 +200,66 @@ describe('ResultPanel composed essay actions', () => {
     expect(saveBtn).not.toBeDisabled();
     fireEvent.click(saveBtn);
     expect(onSaveMistakes).toHaveBeenCalledWith({ includeSuggestions: true });
+  });
+
+  it('shows the sentence filter bar only on the details tab and hides duplicate score bars on overview', () => {
+    const richResult = [
+      '<score total="48" max="60"><dim name="内容" score="16" max="20">紧扣主题</dim></score>',
+      '这是一段<del reason="赘余">多余的</del>文字，同时有<replace old="普通" new="凝练" reason="用词升级"/>以及<good comment="句式灵动">精彩亮点</good>。',
+      '<section-polish><polish original="原句" improved="润色句" reason="更流畅"/></section-polish>',
+      '<section-model-essay>范文正文</section-model-essay>',
+    ].join('\n');
+
+    const { container } = render(
+      <ResultPanel
+        gradingResult={richResult}
+        isGrading={false}
+        charCount={richResult.length}
+        onCopyResult={vi.fn()}
+        onExportResult={vi.fn()}
+        currentRound={1}
+        compactMobileChrome={true}
+      />,
+    );
+
+    // Compact mobile chrome keeps a single h-9 tab bar without duplicate 48/60 badge or sentence filter bar on overview
+    const tabRow = screen.getByTestId('section-tab-row');
+    expect(tabRow.className).toContain('h-9');
+    expect(container.querySelector('[data-essay-score-badge]')).toBeNull();
+    expect(screen.queryByTestId('essay-details-filter-bar')).toBeNull();
+
+    // Switching to details reveals the single-row sentence filter bar and filters cards
+    fireEvent.click(screen.getByRole('tab', { name: 'essay_grading:sections.tab_details' }));
+    const filterBar = screen.getByTestId('essay-details-filter-bar');
+    expect(filterBar).toBeInTheDocument();
+
+    // Switching to polish or model essay hides the sentence filter bar again
+    fireEvent.click(screen.getByRole('tab', { name: 'essay_grading:sections.tab_polish' }));
+    expect(screen.queryByTestId('essay-details-filter-bar')).toBeNull();
+
+    // Every tab's aria-controls resolves to a real role="tabpanel" element in the DOM (no dangling references)
+    const allTabs = screen.getAllByRole('tab');
+    expect(allTabs.length).toBeGreaterThan(1);
+    for (const tabEl of allTabs) {
+      const panelId = tabEl.getAttribute('aria-controls');
+      expect(panelId).toBeTruthy();
+      const panelEl = document.getElementById(panelId!);
+      expect(panelEl).not.toBeNull();
+      expect(panelEl?.getAttribute('role')).toBe('tabpanel');
+      expect(panelEl?.getAttribute('aria-labelledby')).toBe(tabEl.id);
+      if (tabEl.getAttribute('aria-selected') === 'true') {
+        expect(panelEl?.hasAttribute('hidden')).toBe(false);
+      } else {
+        expect(panelEl?.hasAttribute('hidden')).toBe(true);
+      }
+    }
+
+    // Keyboard ArrowRight moves focus and selection cleanly with valid panel visibility
+    const activeBefore = screen.getByRole('tab', { selected: true });
+    fireEvent.keyDown(activeBefore, { key: 'ArrowRight' });
+    const activeAfter = screen.getByRole('tab', { selected: true });
+    expect(activeAfter).not.toBe(activeBefore);
+    expect(document.getElementById(activeAfter.getAttribute('aria-controls')!)?.hasAttribute('hidden')).toBe(false);
+    expect(document.getElementById(activeBefore.getAttribute('aria-controls')!)?.hasAttribute('hidden')).toBe(true);
   });
 });

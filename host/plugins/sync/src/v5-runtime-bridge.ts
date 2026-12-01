@@ -9,7 +9,10 @@ import type {
 import {
   ensureV5RuntimeStateDb,
   ensureV5TargetDatabaseTables,
+  listV5RuntimeReceipts,
+  readV5RuntimeHlc,
 } from '../repository/v5-runtime-bridge.ts';
+import { v5DatabasePath } from '../repository/v5-head-commit.ts';
 import { parseSyncChange, type EngineChange } from './change-payload.ts';
 import type { PairingSettings } from './device-pairing.ts';
 import type { RepoHeadAnchor } from './dspair2.ts';
@@ -39,6 +42,7 @@ import {
   captureUnboundLocalChangeLogsV5,
   mergeKnownRowWithUnknownVault,
   publishChangesToV5CloudImpl,
+  refreshV5HeadCommitRecords,
 } from './sync/push-pipeline.ts';
 
 export {
@@ -65,13 +69,22 @@ export interface SyncV5RuntimeOptions {
   maxPackPlaintextBytes?: number;
 }
 
+interface RuntimeQueue {
+  tail: Promise<unknown>;
+  revision: symbol;
+}
+
+const runtimeQueues = new WeakMap<DatabaseHandle, RuntimeQueue>();
+const fileRuntimeQueues = new Map<string, RuntimeQueue>();
+
 /** Explicit L20/L23 bridge coordinating push/pull/pairing pipelines. */
 export class SyncV5RuntimeCoordinator {
   readonly versionVector = new MultiIncarnationVersionVector();
   readonly intervals = new DeduplicatedIntervalTree();
   readonly incarnationId: string;
+  private readonly queue: RuntimeQueue;
+  private stateRevision: symbol;
   private clock: HlcClock;
-  private queue: Promise<unknown> = Promise.resolve();
   private options: SyncV5RuntimeOptions;
 
   constructor(options: SyncV5RuntimeOptions) {
@@ -101,14 +114,38 @@ export class SyncV5RuntimeCoordinator {
     for (const target of new Set(options.databases.values())) {
       ensureV5TargetDatabaseTables(target);
     }
+    refreshV5HeadCommitRecords(options, false);
     for (const row of receipts) {
       this.observe({ deviceId: row.device, incarnationId: row.incarnation, seq: BigInt(row.seq) });
     }
+    const statePath = v5DatabasePath(options.stateDb.path);
+    const queue = (statePath === undefined ? runtimeQueues.get(options.stateDb) : fileRuntimeQueues.get(statePath))
+      ?? { tail: Promise.resolve(), revision: Symbol() };
+    if (statePath === undefined) runtimeQueues.set(options.stateDb, queue);
+    else fileRuntimeQueues.set(statePath, queue);
+    this.queue = queue;
+    this.stateRevision = queue.revision;
   }
 
   private exclusive<T>(run: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(run);
-    this.queue = next.catch(() => undefined);
+    const { stateDb, repoId, deviceId } = this.options;
+    const queue = this.queue;
+    const next = queue.tail.then(async () => {
+      // Another coordinator may have committed while this instance was waiting.
+      if (this.stateRevision !== queue.revision) {
+        this.clock = new HlcClock(Hlc.parse(readV5RuntimeHlc(stateDb, repoId, deviceId))!);
+        for (const row of listV5RuntimeReceipts(stateDb, repoId)) {
+          this.observe({ deviceId: row.device, incarnationId: row.incarnation, seq: BigInt(row.seq) });
+        }
+      }
+      try {
+        return await run();
+      } finally {
+        queue.revision = Symbol();
+        this.stateRevision = queue.revision;
+      }
+    });
+    queue.tail = next.catch(() => undefined);
     return next;
   }
 
@@ -150,7 +187,6 @@ export class SyncV5RuntimeCoordinator {
   ): Promise<{
     published: number;
     quarantinedOversize?: number;
-    quarantinedLogIds?: Array<{ databaseName: string; logId: number | bigint }>;
   }> {
     return this.exclusive(() => publishChangesToV5CloudImpl(this.pipelineEnv(), changes, options));
   }

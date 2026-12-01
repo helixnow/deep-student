@@ -451,7 +451,30 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
           peerMinSize: isLeftRightTiled ? peerMinSize : undefined,
         })
       : null;
-  const frame: Frame = tiledFrame ?? win?.frame ?? frameRef.current;
+  const rawFloatingFrame = win?.frame ?? frameRef.current;
+  const clampedFloatingFrame: Frame =
+    win?.displayMode === 'floating' &&
+    !gestureRef.current &&
+    desktopSize.w > 0 &&
+    desktopSize.h > 0 &&
+    (desktopSize.w < 1040 || desktopSize.h < 640)
+      ? (() => {
+          const maxW = Math.max(300, desktopSize.w - 16);
+          const maxH = Math.max(240, desktopSize.h - 16);
+          const w = Math.min(rawFloatingFrame.w, maxW);
+          const h = Math.min(rawFloatingFrame.h, maxH);
+          const x =
+            rawFloatingFrame.x + w > desktopSize.w - 8 || rawFloatingFrame.x < 0
+              ? Math.max(0, Math.min(rawFloatingFrame.x, Math.max(0, desktopSize.w - w - 8)))
+              : rawFloatingFrame.x;
+          const y =
+            rawFloatingFrame.y + h > desktopSize.h - 8 || rawFloatingFrame.y < 0
+              ? Math.max(0, Math.min(rawFloatingFrame.y, Math.max(0, desktopSize.h - h - 8)))
+              : rawFloatingFrame.y;
+          return { x, y, w, h };
+        })()
+      : rawFloatingFrame;
+  const frame: Frame = tiledFrame ?? clampedFloatingFrame;
   // 手势中 frameRef 由引擎直写；勿用 store 快照覆盖，否则重渲染会跳回旧位
   if (!gestureRef.current) {
     frameRef.current = frame;
@@ -774,23 +797,32 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
       const current = store.windows[windowId];
       if (!current || current.displayMode === 'floating') return;
       const from = { ...frameRef.current };
+      const desktop = store.desktopSize;
+      const rawDefaultW = def?.defaultFrame.w ?? 720;
+      const rawDefaultH = def?.defaultFrame.h ?? 520;
+      const clampedDefaultW = desktop.w > 0
+        ? Math.min(rawDefaultW, Math.max(minSize.w, desktop.w - 16))
+        : rawDefaultW;
+      const clampedDefaultH = desktop.h > 0
+        ? Math.min(rawDefaultH, Math.max(minSize.h, desktop.h - 16))
+        : rawDefaultH;
       const to =
         targetFrame ??
         current.restoreFrame ?? {
-          x: 0,
-          y: 0,
-          w: def?.defaultFrame.w ?? 720,
-          h: def?.defaultFrame.h ?? 520,
+          x: desktop.w > clampedDefaultW ? Math.max(0, Math.round((desktop.w - clampedDefaultW) / 2)) : 0,
+          y: desktop.h > clampedDefaultH ? Math.max(0, Math.round((desktop.h - clampedDefaultH) / 2)) : 0,
+          w: clampedDefaultW,
+          h: clampedDefaultH,
         };
       ownedRestoreSettleRef.current = true;
       store.setDisplayMode(windowId, 'floating');
-      if (targetFrame) store.moveWindow(windowId, targetFrame);
+      if (targetFrame || !current.restoreFrame) store.moveWindow(windowId, to);
       runRestoreSettle(from, to);
       queueMicrotask(() => {
         ownedRestoreSettleRef.current = false;
       });
     },
-    [windowId, def, runRestoreSettle],
+    [windowId, def, minSize.w, minSize.h, runRestoreSettle],
   );
 
   /**

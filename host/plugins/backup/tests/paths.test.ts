@@ -52,7 +52,7 @@ it('resolve_target_and_pending_uses_migration_set_when_status_missing', () => {
   const result = resolveTargetAndPending('mistakes', 20260130, undefined);
   expect(result.targetVersion).toBe(latestVersion('mistakes'));
   expect(result.pendingCount).toBe(pendingCount('mistakes', 20260130));
-  expect(result.pendingCount).toBe(24);
+  expect(result.pendingCount).toBe(25);
 });
 
 it('resolve_target_and_pending_returns_zero_when_latest_reached', () => {

@@ -10,7 +10,16 @@
  * - pdf-page-refs:remove  → 通知 PDF Viewer 移除单页（用户在 Chips 中移除）
  */
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useLayoutEffect, useRef } from 'react';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
+import {
+  matchesPdfPageRefTarget,
+  registerPdfPageRefSession,
+  type PdfPageRefContent,
+  type PdfPageRefRemove,
+  type PdfPageRefTarget,
+  type PdfPageRefUpdate,
+} from './pdfPageRefRouting';
 
 // ============================================================================
 // 类型定义
@@ -51,120 +60,115 @@ export interface UsePdfPageRefsReturn {
 // Hook 实现
 // ============================================================================
 
-export function usePdfPageRefs(): UsePdfPageRefsReturn {
-  const [pageRefs, setPageRefs] = useState<PdfPageRefsState | null>(null);
-  // 用 ref 保持最新值，避免在事件回调中闭包过期
-  const pageRefsRef = useRef<PdfPageRefsState | null>(null);
-  pageRefsRef.current = pageRefs;
-  // 缓存 PDF 阅读器实时抽取的所选页文本（page -> cleaned text）
-  const pageTextsMapRef = useRef<Map<number, string>>(new Map());
-  const numPagesRef = useRef<number>(0);
+export function usePdfPageRefs(sessionId: string): UsePdfPageRefsReturn {
+  const [selection, setSelection] = useState<PdfPageRefUpdate | null>(null);
+  if (selection && selection.targetSessionId !== sessionId) setSelection(null);
+  const pageRefs = selection?.targetSessionId === sessionId ? selection : null;
+  const pageRefsRef = useRef<PdfPageRefUpdate | null>(null);
+  const pageTextsMapRef = useRef(new Map<number, string>());
+  const numPagesRef = useRef(0);
 
-  // 监听 PDF Viewer 广播的选择变化与所选页正文内容
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const { sourceId, sourceName, pages } = (event as CustomEvent<{
-        sourceId: string;
-        sourceName: string;
-        pages: number[];
-      }>).detail;
-
-      const current = pageRefsRef.current;
-
-      if (!pages || pages.length === 0) {
-        // ★ 多 tab 修复：仅当清空事件来自当前源时才清除 chips，
-        // 避免后台 tab 的空选择覆盖活跃源状态
-        if (!current || current.sourceId === sourceId) {
-          pageTextsMapRef.current.clear();
-          setPageRefs(null);
-        }
-        return;
-      }
-
-      // ★ 多 tab 修复：切换到新源时，通知旧 PDF tab 清除其页选高亮，
-      // 保证「PDF 内高亮」与「聊天 chips」状态一致（单一活跃源模型）
-      if (current && current.sourceId !== sourceId) {
-        pageTextsMapRef.current.clear();
-        numPagesRef.current = 0;
-        document.dispatchEvent(new CustomEvent('pdf-page-refs:clear', {
-          detail: { sourceId: current.sourceId },
-        }));
-      }
-      setPageRefs({ sourceId, sourceName, pages });
-    };
-
-    const contentHandler = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          sourceId?: string;
-          numPages?: number;
-          pageTexts?: Array<{ page: number; text: string }>;
-        }>
-      ).detail;
-      const current = pageRefsRef.current;
-      if (!detail?.pageTexts || (current && detail.sourceId && detail.sourceId !== current.sourceId)) {
-        return;
-      }
-      if (typeof detail.numPages === 'number' && detail.numPages > 0) {
-        numPagesRef.current = detail.numPages;
-      }
-      for (const item of detail.pageTexts) {
-        if (Number.isInteger(item.page) && item.page >= 1 && item.text.trim()) {
-          pageTextsMapRef.current.set(item.page, item.text.trim());
-        }
-      }
-    };
-
-    document.addEventListener('pdf-page-refs:update', handler);
-    document.addEventListener('pdf-page-refs:content', contentHandler);
-    return () => {
-      document.removeEventListener('pdf-page-refs:update', handler);
-      document.removeEventListener('pdf-page-refs:content', contentHandler);
-    };
+  const commit = useCallback((next: PdfPageRefUpdate | null) => {
+    pageRefsRef.current = next;
+    setSelection(next);
+  }, []);
+  const resetText = useCallback(() => {
+    pageTextsMapRef.current.clear();
+    numPagesRef.current = 0;
   }, []);
 
-  // 清除所有页码引用
+  useLayoutEffect(() => {
+    pageRefsRef.current = null;
+    resetText();
+    if (!sessionId) return;
+    const unregister = registerPdfPageRefSession(sessionId);
+    const update = addTypedEventListener<PdfPageRefUpdate>('pdf-page-refs:update', (detail) => {
+      if (detail?.targetSessionId !== sessionId || !detail.selectionId) return;
+      const current = pageRefsRef.current;
+      const isCurrent = current && matchesPdfPageRefTarget(current, detail);
+      if (!detail.pages.length) {
+        if (isCurrent) {
+          resetText();
+          commit(null);
+        }
+        return;
+      }
+
+      if (!isCurrent) {
+        resetText();
+        if (current) dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
+      } else {
+        for (const page of pageTextsMapRef.current.keys()) {
+          if (!detail.pages.includes(page)) pageTextsMapRef.current.delete(page);
+        }
+      }
+      commit(detail);
+    }, undefined, 'document');
+
+    const content = addTypedEventListener<PdfPageRefContent>('pdf-page-refs:content', (detail) => {
+      const current = pageRefsRef.current;
+      if (!current || !detail || !matchesPdfPageRefTarget(current, detail)) return;
+      numPagesRef.current = detail.numPages;
+      for (const { page, text } of detail.pageTexts) {
+        if (current.pages.includes(page) && text.trim()) pageTextsMapRef.current.set(page, text.trim());
+      }
+    }, undefined, 'document');
+
+    const clear = addTypedEventListener<PdfPageRefTarget>('pdf-page-refs:clear', (detail) => {
+      const current = pageRefsRef.current;
+      if (!current || !detail || !matchesPdfPageRefTarget(current, detail)) return;
+      resetText();
+      commit(null);
+    }, undefined, 'document');
+
+    const remove = addTypedEventListener<PdfPageRefRemove>('pdf-page-refs:remove', (detail) => {
+      const current = pageRefsRef.current;
+      if (!current || !detail || !matchesPdfPageRefTarget(current, detail)) return;
+      pageTextsMapRef.current.delete(detail.page);
+      commit({ ...current, pages: current.pages.filter((page) => page !== detail.page) });
+    }, undefined, 'document');
+
+    return () => {
+      update();
+      content();
+      clear();
+      remove();
+      const lastComposer = unregister();
+      const current = pageRefsRef.current;
+      if (lastComposer && current) dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
+      pageRefsRef.current = null;
+    };
+  }, [sessionId, commit, resetText]);
+
   const clearPageRefs = useCallback(() => {
     const current = pageRefsRef.current;
-    pageTextsMapRef.current.clear();
-    setPageRefs(null);
-    // ★ 携带 sourceId，避免误清其他 PDF tab 的选择
-    document.dispatchEvent(new CustomEvent('pdf-page-refs:clear', {
-      detail: current ? { sourceId: current.sourceId } : undefined,
-    }));
-  }, []);
+    if (current?.targetSessionId !== sessionId) return;
+    dispatchTypedEvent('pdf-page-refs:clear', current, 'document');
+  }, [sessionId]);
 
-  // 移除单个页码
   const removePageRef = useCallback((page: number) => {
     const current = pageRefsRef.current;
-    if (!current) return;
-
-    pageTextsMapRef.current.delete(page);
-    const newPages = current.pages.filter((p) => p !== page);
-    if (newPages.length === 0) {
+    if (current?.targetSessionId !== sessionId || !current.pages.includes(page)) return;
+    if (current.pages.length === 1) {
       clearPageRefs();
     } else {
-      setPageRefs({ ...current, pages: newPages });
-      // 通知 PDF Viewer 移除单页选择（★ 携带 sourceId 防跨 tab 误删）
-      document.dispatchEvent(new CustomEvent('pdf-page-refs:remove', {
-        detail: { page, sourceId: current.sourceId },
-      }));
+      dispatchTypedEvent('pdf-page-refs:remove', { ...current, page }, 'document');
     }
-  }, [clearPageRefs]);
+  }, [sessionId, clearPageRefs]);
 
   // 构建引用标签
   const buildRefTags = useCallback((): string => {
     const current = pageRefsRef.current;
-    if (!current || current.pages.length === 0) return '';
+    if (current?.targetSessionId !== sessionId || current.pages.length === 0) return '';
     return current.pages
       .map((p) => `[PDF@${current.sourceId}:${p}]`)
       .join('');
-  }, []);
+  }, [sessionId]);
 
   // 构建所选页面的结构化正文快照（发送时自动注入 <selection> 上下文）
   const getSelectedPagesContext = useCallback((): SelectedPdfPagesContextSnapshot | null => {
     const current = pageRefsRef.current;
-    if (!current || current.pages.length === 0) return null;
+    if (current?.targetSessionId !== sessionId || current.pages.length === 0) return null;
     const sorted = [...current.pages].sort((a, b) => a - b);
     const locator =
       sorted.length === 1 ? `page:${sorted[0]}` : `page:${sorted[0]}-${sorted[sorted.length - 1]}`;
@@ -194,7 +198,7 @@ export function usePdfPageRefs(): UsePdfPageRefsReturn {
       locator,
       text: [header, ...blocks, toolHint].filter(Boolean).join('\n\n'),
     };
-  }, []);
+  }, [sessionId]);
 
   return {
     pageRefs,

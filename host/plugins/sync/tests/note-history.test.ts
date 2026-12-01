@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,13 @@ import { getDefaultNoteHistory, setDefaultNoteHistory } from '../repository/appl
 import type { DbJson } from '../../../platform/util/lossless-json.ts';
 import type { EngineChange } from '../src/change-payload.ts';
 import { cloneDbJson, isJsonObject } from '../../../platform/util/lossless-json.ts';
+import { applyDownloadedChangesToDatabases } from '../repository/apply-databases.ts';
+import { listUnresolvedConflictIds } from '../repository/conflicts.ts';
+import { getRecordData } from '../repository/record-data.ts';
+import { resolveRecordConflict } from '../src/conflict-commands.ts';
+import { collectSyncChanges } from '../src/collect-sync-changes.ts';
+import { markUploadedChanges } from '../repository/sync-pass.ts';
+import { resolvePersistedIdAlias } from '../repository/apply-id-aliases.ts';
 
 type Host = Awaited<ReturnType<typeof createTestHost>>;
 type Storage = ReturnType<typeof createStorageService>;
@@ -113,6 +121,165 @@ function payloads(): EngineChange[] {
   }
   return changes.reverse();
 }
+
+it('keeps another note’s whole-resource relation and journal untouched during a relink and Keep Local', () => {
+  const local = noteRepository.createNote({ title: 'Local', content: 'Local body' }, db());
+  const other = noteRepository.createNote({ title: 'Other', content: 'Other body' }, db());
+  const addRelation = (id: string, note: typeof local) => db().run(`INSERT INTO note_learning_relations
+    (id, note_id, relation_type, resource_id, locator_json, created_at, updated_at)
+    VALUES (?1, ?2, 'source', ?3, '{"type":"whole"}', ?4, ?4)`, [id, note.id, note.resourceId, note.updatedAt]);
+  addRelation('local-source', local);
+  addRelation('other-source', other);
+  db().run('UPDATE __change_log SET sync_version = 1');
+  db().run("UPDATE notes SET tags = '[\"local\"]' WHERE id = ?1", [local.id]);
+  const snapshot = getRecordData(handle(), 'notes', local.id, 'id');
+  if (!isJsonObject(snapshot)) throw new Error('Missing note');
+  const changedAt = new Date(Date.now() + 5000).toISOString();
+  const cloud: EngineChange = {
+    table_name: 'notes', record_id: local.id, operation: 'Update', database_name: 'vfs',
+    changed_at: changedAt, source_device_id: 'cloud-device',
+    data: { ...snapshot, title: 'Cloud', resource_id: other.resourceId, updated_at: changedAt },
+  };
+  expect(applyDownloadedChangesToDatabases(storage, [cloud], 'KeepLatest', 'local-device'))
+    .toMatchObject({ total_success: 1, total_conflicts: 2 });
+  expect(db().pluck("SELECT resource_id FROM note_learning_relations WHERE id = 'local-source'")).toBe(other.resourceId);
+  const otherRelation = db().get("SELECT * FROM note_learning_relations WHERE id = 'other-source'");
+  const conflicts = listUnresolvedConflictIds(handle(), 'notes', local.id).map(Number);
+  resolveRecordConflict(storage, 'vfs', 'notes', local.id, 'keep_local', null, conflicts);
+  expect(noteRepository.getNoteContent(local.id, db())).toBe('Local body');
+  expect(noteRepository.getNoteContent(other.id, db())).toBe('Other body');
+  expect(db().pluck("SELECT resource_id FROM note_learning_relations WHERE id = 'local-source'")).toBe(local.resourceId);
+  expect(db().get("SELECT * FROM note_learning_relations WHERE id = 'other-source'")).toEqual(otherRelation);
+  expect(db().pluck(`SELECT count(*) FROM __change_log
+    WHERE table_name = 'note_learning_relations' AND record_id = 'other-source' AND sync_version = 0`)).toBe(0);
+});
+
+function remoteUpdate(
+  table: 'notes' | 'resources', id: string, changedAt: string, fields: Record<string, DbJson>,
+): EngineChange {
+  const data = getRecordData(handle(), table, id, 'id');
+  if (!isJsonObject(data)) throw new Error(`Missing ${table} ${id}`);
+  return { table_name: table, record_id: id, operation: 'Update', database_name: 'vfs', changed_at: changedAt,
+    source_device_id: 'peer', data: { ...data, updated_at: table === 'resources' ? Date.parse(changedAt) : changedAt, ...fields } };
+}
+
+function resourceHash(noteId: string, body: string): string {
+  return createHash('sha256').update(`${noteId}:${body}`).digest('hex');
+}
+
+function resolveLocal(table: string, id: string): void {
+  const ids = listUnresolvedConflictIds(handle(), table, id).map(Number);
+  expect(ids).toHaveLength(2);
+  resolveRecordConflict(storage, 'vfs', table, id, 'keep_local', null, ids);
+}
+
+it('restores a shared resource in place and imports a second device edit into its remaining owner', async () => {
+  const original = noteRepository.createNote({ title: 'N', content: 'Original text' }, db());
+  const other = noteRepository.createNote({ title: 'M', content: 'M initial text' }, db());
+  const liveId = original.resourceId;
+  db().run('UPDATE notes SET resource_id = ?1 WHERE id = ?2', [liveId, other.id]);
+
+  const peer = await createEmptyDatabase();
+  const initial = remoteUpdate('resources', liveId, new Date().toISOString(), {});
+  expect(applyDownloadedChangesToDatabases(peer.storage, [initial], 'KeepLatest', 'peer'))
+    .toMatchObject({ total_success: 1, total_failed: 0 });
+  peer.handle.run('UPDATE __change_log SET sync_version = 1');
+
+  const changedAt = new Date(Date.now() + 5000).toISOString();
+  const cloud = remoteUpdate('resources', liveId, changedAt, {
+    data: 'Cloud text', hash: resourceHash(original.id, 'Cloud text'),
+  });
+  expect(applyDownloadedChangesToDatabases(storage, [cloud], 'KeepLatest', 'local'))
+    .toMatchObject({ total_success: 1, total_conflicts: 2, total_failed: 0 });
+  const saved = noteRepository.updateNote(original.id, { content: 'Original text' }, db());
+  expect(saved.resourceId).not.toBe(liveId);
+  expect(db().pluck('SELECT hash FROM resources WHERE id = ?1', [saved.resourceId])).toBe(resourceHash(original.id, 'Original text'));
+
+  resolveLocal('resources', liveId);
+  expect(resolvePersistedIdAlias(db(), 'resources', liveId)).toBe(liveId);
+  expect(db().pluck("SELECT COUNT(*) FROM __sync_id_aliases WHERE table_name = 'resources' AND remote_id = ?1", [liveId])).toBe(0);
+  expect(noteRepository.getNoteContent(other.id, db())).toBe('Original text');
+  expect(db().pluck('SELECT hash FROM resources WHERE id = ?1', [liveId])).not.toBe(resourceHash(original.id, 'Original text'));
+  markUploadedChanges(storage, await collectSyncChanges(storage, null));
+
+  // An alias written by a previous build is also ignored and removed.
+  db().run("INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id) VALUES ('resources', ?1, ?2)", [liveId, saved.resourceId]);
+  expect(resolvePersistedIdAlias(db(), 'resources', liveId)).toBe(liveId);
+  const newBody = 'Second device text for M';
+  peer.handle.run('UPDATE resources SET data = ?1, hash = ?2, updated_at = ?3 WHERE id = ?4',
+    [newBody, resourceHash(other.id, newBody), Date.now() + 10_000, liveId]);
+  const incremental = (await collectSyncChanges(peer.storage, null)).filter(change => change.table_name === 'resources');
+  expect(incremental).toMatchObject([{ table_name: 'resources', record_id: liveId, operation: 'Update' }]);
+  expect(applyDownloadedChangesToDatabases(storage, incremental, 'KeepLatest', 'local'))
+    .toMatchObject({ total_success: 1, total_conflicts: 0, total_failed: 0 });
+  expect(noteRepository.getNoteWithContent(original.id, db())).toEqual([expect.objectContaining({ resourceId: saved.resourceId }), 'Original text']);
+  expect(noteRepository.getNoteWithContent(other.id, db())).toEqual([expect.objectContaining({ resourceId: liveId }), newBody]);
+  expect(db().pluck("SELECT COUNT(*) FROM __sync_id_aliases WHERE table_name = 'resources' AND remote_id = ?1", [liveId])).toBe(0);
+});
+
+it('follows a restored note onto a fresh resource with its whole-resource source relation', () => {
+  const note = noteRepository.createNote({ title: 'N', content: 'Original text' }, db());
+  const cloudOwner = noteRepository.createNote({ title: 'M', content: 'M text' }, db());
+  const localOwner = noteRepository.createNote({ title: 'X', content: 'X initial text' }, db());
+  const addSource = (id: string, noteId: string, resourceId: string) => db().run(`INSERT INTO note_learning_relations
+    (id, note_id, relation_type, resource_id, locator_json, created_at, updated_at)
+    VALUES (?1, ?2, 'source', ?3, '{"type":"whole"}', ?4, ?4)`, [id, noteId, resourceId, note.updatedAt]);
+  addSource('restored-source', note.id, note.resourceId);
+  addSource('cloud-owner-source', cloudOwner.id, cloudOwner.resourceId);
+
+  const changedAt = new Date(Date.now() + 5000).toISOString();
+  const remoteNote = remoteUpdate('notes', note.id, changedAt, { resource_id: cloudOwner.resourceId });
+  const remoteResource = remoteUpdate('resources', cloudOwner.resourceId, changedAt, {
+    data: 'Cloud text', hash: resourceHash(cloudOwner.id, 'Cloud text'),
+  });
+  expect(applyDownloadedChangesToDatabases(storage, [remoteNote, remoteResource], 'KeepLatest', 'local'))
+    .toMatchObject({ total_success: 2, total_conflicts: 4, total_failed: 0 });
+  expect(db().pluck("SELECT resource_id FROM note_learning_relations WHERE id = 'restored-source'")).toBe(cloudOwner.resourceId);
+
+  db().run('UPDATE notes SET resource_id = ?1 WHERE id = ?2', [note.resourceId, localOwner.id]);
+  db().run('UPDATE resources SET data = ?1, hash = ?2 WHERE id = ?3',
+    ['X body', resourceHash(localOwner.id, 'X body'), note.resourceId]);
+  addSource('local-owner-source', localOwner.id, note.resourceId);
+  resolveLocal('resources', cloudOwner.resourceId);
+
+  const restored = noteRepository.getNoteWithContent(note.id, db())!;
+  expect(restored[0].resourceId).not.toBe(note.resourceId);
+  expect(restored[0].resourceId).not.toBe(cloudOwner.resourceId);
+  expect(restored[1]).toBe('Original text');
+  expect(db().all(`SELECT l.id, l.resource_id, r.data FROM note_learning_relations l JOIN resources r ON r.id = l.resource_id
+    ORDER BY l.id`)).toEqual([
+      { id: 'cloud-owner-source', resource_id: cloudOwner.resourceId, data: 'M text' },
+      { id: 'local-owner-source', resource_id: note.resourceId, data: 'X body' },
+      { id: 'restored-source', resource_id: restored[0].resourceId, data: 'Original text' },
+    ]);
+});
+
+it('preserves a note restored, edited and trashed locally after a conflicting cloud deletion', async () => {
+  const note = noteRepository.createNote({ title: 'Original title', content: 'Original text' }, db());
+  const changedAt = new Date(Date.now() + 5000).toISOString();
+  const remoteNote = { ...remoteUpdate('notes', note.id, changedAt, {}), operation: 'Delete' as const, data: null };
+  const remoteResource = remoteUpdate('resources', note.resourceId, changedAt, {
+    data: 'Cloud text', hash: resourceHash(note.id, 'Cloud text'),
+  });
+  expect(applyDownloadedChangesToDatabases(storage, [remoteNote, remoteResource], 'KeepLatest', 'local'))
+    .toMatchObject({ total_success: 2, total_conflicts: 4, total_failed: 0 });
+  const cloudDeletedAt = db().pluck('SELECT deleted_at FROM notes WHERE id = ?1', [note.id]);
+  expect(cloudDeletedAt).not.toBeNull();
+  noteRepository.restoreNote(note.id, db());
+  noteRepository.updateNote(note.id, { title: 'Later title', tags: ['new tag'] }, db());
+  noteRepository.deleteNote(note.id, db());
+  const localDeletedAt = db().pluck('SELECT deleted_at FROM notes WHERE id = ?1', [note.id]);
+  expect(localDeletedAt).not.toBeNull();
+  expect(localDeletedAt).not.toBe(cloudDeletedAt);
+
+  resolveLocal('resources', note.resourceId);
+  expect(db().get('SELECT title, tags, deleted_at FROM notes WHERE id = ?1', [note.id]))
+    .toEqual({ title: 'Later title', tags: '["new tag"]', deleted_at: localDeletedAt });
+  expect(db().pluck('SELECT data FROM resources WHERE id = ?1', [note.resourceId])).toBe('Original text');
+  expect(listUnresolvedConflictIds(handle(), 'notes', note.id)).toEqual([]);
+  expect((await collectSyncChanges(storage, null)).find(change => change.table_name === 'notes' && change.record_id === note.id))
+    .toMatchObject({ data: { title: 'Later title', tags: '["new tag"]', deleted_at: localDeletedAt } });
+});
 
 describe('note history sync hooks', () => {
   it('S01: public apply uses default production syncSupport reader and notes owner on the same transaction', () => {

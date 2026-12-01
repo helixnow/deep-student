@@ -1,7 +1,9 @@
 import React, { useCallback, useState } from 'react';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useStore } from 'zustand';
 import { InputBarUI } from '../InputBarUI';
+import { sessionManager } from '../../../core/session/sessionManager';
 import { createDefaultPanelStates, type AttachmentMeta } from '../../../core/types/common';
 
 let nativeDragDropHandler: ((event: { payload: { type: string; paths?: string[] } }) => void) | null = null;
@@ -95,6 +97,32 @@ function DropHarness({
   );
 }
 
+function SessionComposer({ sessionId }: { sessionId: string }) {
+  const store = sessionManager.peek(sessionId)!;
+  const state = useStore(store);
+  return (
+    <InputBarUI
+      sessionId={sessionId}
+      inputValue="Read this"
+      canSend
+      canAbort={false}
+      isStreaming={false}
+      attachments={state.attachments}
+      pendingContextRefs={state.pendingContextRefs}
+      panelStates={state.panelStates}
+      onInputChange={state.setInputValue}
+      onSend={vi.fn()}
+      onAbort={vi.fn()}
+      onAddAttachment={state.addAttachment}
+      onUpdateAttachment={state.updateAttachment}
+      onRemoveAttachment={state.removeAttachment}
+      onClearAttachments={state.clearAttachments}
+      onSetPanelState={state.setPanelState}
+      onContextRefCreated={({ contextRef }) => state.addContextRef(contextRef)}
+    />
+  );
+}
+
 describe('B11 WebUI dropped staged path reuse', () => {
   const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
   const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
@@ -117,6 +145,68 @@ describe('B11 WebUI dropped staged path reuse', () => {
     if (originalOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
     else delete (HTMLElement.prototype as { offsetHeight?: number }).offsetHeight;
   });
+
+  it.each(['success', 'failure', 'remove', 'destroy'] as const)(
+    'settles an upload after the composer remounts: %s',
+    async (outcome) => {
+      const sessionId = 'sess-upload-remount';
+      const store = sessionManager.getOrCreate(sessionId);
+      const response = Promise.withResolvers<unknown>();
+      invokeMock.mockImplementation(async (command: string) =>
+        command === 'vfs_upload_attachment' ? response.promise : null,
+      );
+
+      try {
+        const first = render(<SessionComposer sessionId={sessionId} />);
+        const picker = first.container.querySelector('input[type="file"][multiple]')!;
+        fireEvent.change(picker, {
+          target: { files: [new File(['hello'], 'lecture.txt', { type: 'text/plain' })] },
+        });
+
+        await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('vfs_upload_attachment', expect.anything()));
+        expect(store.getState().attachments[0]?.status).toBe('uploading');
+        first.unmount();
+        const second = render(<SessionComposer sessionId={sessionId} />);
+        expect(store.getState().attachments[0]?.status).toBe('uploading');
+        if (outcome === 'remove') {
+          act(() => store.getState().removeAttachment(store.getState().attachments[0].id));
+        }
+        if (outcome === 'destroy') {
+          second.unmount();
+          await sessionManager.destroy(sessionId);
+        }
+
+        await act(async () => {
+          if (outcome === 'failure') response.reject(new Error('Could not upload'));
+          else response.resolve({
+            sourceId: 'file_lecture',
+            resourceHash: 'file-hash',
+            isNew: true,
+            attachment: {
+              id: 'file_lecture', type: 'file', name: 'lecture.txt', mimeType: 'text/plain', size: 5,
+              contentHash: 'file-hash', createdAt: '2026-11-11T00:00:00Z', updatedAt: '2026-11-11T00:00:00Z',
+            },
+          });
+        });
+
+        if (outcome === 'remove' || outcome === 'destroy') {
+          expect(store.getState().pendingContextRefs).toEqual([]);
+          expect(createOrReuseMock).not.toHaveBeenCalled();
+          expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:preview');
+          if (outcome === 'remove') expect(store.getState().attachments).toEqual([]);
+        } else {
+          await waitFor(() => expect(store.getState().attachments[0]?.status).toBe(outcome === 'success' ? 'ready' : 'error'));
+          expect(store.getState().pendingContextRefs).toHaveLength(outcome === 'success' ? 1 : 0);
+          expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+          act(() => store.getState().removeAttachment(store.getState().attachments[0].id));
+          expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:preview');
+          second.unmount();
+        }
+      } finally {
+        await sessionManager.destroy(sessionId);
+      }
+    },
+  );
 
   it('reuses staged server paths on WebUI drops without read_file_bytes download or byte re-upload', async () => {
     const stagedPath = '/tmp/opencode/web-staged/slot-1/notes.txt';

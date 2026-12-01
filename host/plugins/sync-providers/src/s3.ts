@@ -52,6 +52,7 @@ import {
   MEMORY_GET_DEFAULT_BUDGET_BYTES,
   MEMORY_GET_STALL_SECS,
   MIN_MULTIPART_SIZE,
+  assertSyncNotCancelled,
   cancellableSleep,
   ensureDeclaredLenWithinBudget,
   ensureMemoryGetMatchesDeclaredLen,
@@ -292,6 +293,7 @@ export class S3Storage extends CloudStorageBase {
   }
 
   override async putFile(key: string, localPath: string, progress?: UploadProgressCallback | null): Promise<string> {
+    assertSyncNotCancelled();
     let fileSize: number;
     try { fileSize = (await statFile(localPath)).size; }
     catch (error) { throw new CloudStorageError('FileSystem', `读取文件元信息失败: ${ioError(error)}`); }
@@ -303,6 +305,7 @@ export class S3Storage extends CloudStorageBase {
       let body: Uint8Array;
       try { body = await fs.readFile(localPath); }
       catch (error) { throw new CloudStorageError('FileSystem', `读取文件失败: ${ioError(error)}`); }
+      assertSyncNotCancelled();
       try {
         await this.client.send(new PutObjectCommand({
           Bucket: this.bucket,
@@ -322,6 +325,7 @@ export class S3Storage extends CloudStorageBase {
     const plannedParts = plannedPartCount(fileSize, partSize);
     this.logTarget().debug(`[CloudStorage::S3] multipart 上传 ${fullKey}: ${fileSize} 字节，计划 ${plannedParts} 块 × ${partSize} 字节`);
     await this.abortStaleMultipartUploads(fullKey);
+    assertSyncNotCancelled();
 
     let uploadId: string;
     try {
@@ -346,6 +350,7 @@ export class S3Storage extends CloudStorageBase {
       let uploaded = 0;
       try {
         for (;;) {
+          assertSyncNotCancelled();
           let bytesRead = 0;
           for (;;) {
             if (bytesRead >= partSize) break;
@@ -367,6 +372,7 @@ export class S3Storage extends CloudStorageBase {
         }
       } finally { await handle.close(); }
 
+      assertSyncNotCancelled();
       try {
         await this.client.send(new CompleteMultipartUploadCommand({
           Bucket: this.bucket,
@@ -443,6 +449,7 @@ export class S3Storage extends CloudStorageBase {
   private async uploadPartWithRetry(fullKey: string, uploadId: string, partNumber: number, chunk: Uint8Array): Promise<string> {
     let lastError: string | null = null;
     for (let attempt = 1; attempt <= MULTIPART_PART_ATTEMPTS; attempt++) {
+      assertSyncNotCancelled();
       try {
         const output = await this.client.send(new UploadPartCommand({
           Bucket: this.bucket,

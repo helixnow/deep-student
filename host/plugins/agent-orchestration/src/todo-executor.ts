@@ -5,7 +5,7 @@ import {
   TODO_TOOL_NAMES, createTodoList, createTodoStep, todoCompletedCount, todoCurrentRunning, todoIsAllDone,
   todoNextPending, todoToolSchemas, todoTotalCount, type TodoStatus, type TodoStep, type TodoTimestamp,
 } from './todo.ts';
-import { getTodoList, setTodoList } from './todo-store.ts';
+import { effectiveTodoTarget, getTodoList, setTodoList, type TodoTarget } from './todo-store.ts';
 
 export const TODO_LIST_EXECUTOR_NAME = 'TodoListExecutor';
 
@@ -32,15 +32,6 @@ const STATUS_ALIASES: Readonly<Record<string, TodoStatus>> = {
   failed: 'failed', error: 'failed', skipped: 'skipped', skip: 'skipped',
 };
 
-/**
- * Memory isolation key (todo_executor.rs:717–728): session id (message id when empty);
- * parallel variants add `:{variant_id}` so their lists never overwrite each other.
- */
-export function todoSessionKey(ctx: Pick<ExecutionContext, 'session_id' | 'message_id' | 'variant_id'>): string {
-  if (ctx.session_id === '') return ctx.message_id;
-  return ctx.variant_id !== null ? `${ctx.session_id}:${ctx.variant_id}` : ctx.session_id;
-}
-
 export class TodoListExecutor {
   private readonly info: Log;
   private readonly warn: Log;
@@ -58,15 +49,16 @@ export class TodoListExecutor {
   async execute(call: ToolCall, ctx: ExecutionContext): Promise<ToolResultInfo> {
     const started = performance.now();
     ctx.emitToolCallStart(call.name, call.arguments, call.id);
-    const key = todoSessionKey(ctx);
+    const sessionId = ctx.session_id;
+    const target = effectiveTodoTarget(sessionId, { messageId: ctx.message_id, variantId: ctx.variant_id });
     let outcome: Outcome | undefined;
     let error: string | undefined;
     try {
       switch (strip_tool_namespace(call.name)) {
-        case TODO_TOOL_NAMES.init: outcome = this.init(call.arguments, key); break;
-        case TODO_TOOL_NAMES.update: outcome = this.update(call.arguments, key); break;
-        case TODO_TOOL_NAMES.add: outcome = this.add(call.arguments, key); break;
-        case TODO_TOOL_NAMES.get: outcome = this.get(key); break;
+        case TODO_TOOL_NAMES.init: outcome = this.init(call.arguments, sessionId, target); break;
+        case TODO_TOOL_NAMES.update: outcome = this.update(call.arguments, sessionId, target); break;
+        case TODO_TOOL_NAMES.add: outcome = this.add(call.arguments, sessionId, target); break;
+        case TODO_TOOL_NAMES.get: outcome = this.get(sessionId, target); break;
         default: throw new Error(`未知的 TODO 工具: ${call.name}`);
       }
     } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
@@ -95,7 +87,7 @@ export class TodoListExecutor {
     return todoToolSchemas().map(schema => ({ id: schema.function.name, schema }));
   }
 
-  private init(args: unknown, key: string): Outcome {
+  private init(args: unknown, sessionId: string, target: TodoTarget): Outcome {
     const title = field(args, 'title');
     if (typeof title !== 'string') throw new Error('缺少必需参数: title');
     const raw = field(args, 'steps');
@@ -113,11 +105,11 @@ export class TodoListExecutor {
       completedCount: todoCompletedCount(list), totalCount: total, isAllDone: todoIsAllDone(list),
       steps: list.steps.map(stepJson), message: `已创建任务列表「${title}」，共 ${total} 个步骤`,
     };
-    setTodoList(key, list);
+    setTodoList(sessionId, target, list);
     return [output, true];
   }
 
-  private update(args: unknown, key: string): Outcome {
+  private update(args: unknown, sessionId: string, target: TodoTarget): Outcome {
     const stepId = field(args, 'stepId');
     if (typeof stepId !== 'string') throw new Error('缺少必需参数: stepId');
     const statusText = field(args, 'status');
@@ -125,7 +117,7 @@ export class TodoListExecutor {
     const status = Object.hasOwn(STATUS_ALIASES, statusText) ? STATUS_ALIASES[statusText]! : null;
     if (status === null) throw new Error(`无效的状态: ${statusText}`);
     const resultText = field(args, 'result');
-    const list = getTodoList(key);
+    const list = getTodoList(sessionId, target);
     if (list === null) throw new Error(NO_LIST);
     const step = list.steps.find(candidate => candidate.id === stepId);
     if (step === undefined) throw new Error(`未找到步骤: ${stepId}`);
@@ -136,7 +128,7 @@ export class TodoListExecutor {
     const done = todoIsAllDone(list);
     const completed = todoCompletedCount(list), total = todoTotalCount(list);
     const next = todoNextPending(list);
-    setTodoList(key, list);
+    setTodoList(sessionId, target, list);
     const output = {
       success: true, stepId, newStatus: statusText, progress: `${completed}/${total}`,
       completedCount: completed, totalCount: total, isAllDone: done,
@@ -146,11 +138,11 @@ export class TodoListExecutor {
     return [output, !done];
   }
 
-  private add(args: unknown, key: string): Outcome {
+  private add(args: unknown, sessionId: string, target: TodoTarget): Outcome {
     const description = field(args, 'description');
     if (typeof description !== 'string') throw new Error('缺少必需参数: description');
     const after = field(args, 'afterStepId');
-    const list = getTodoList(key);
+    const list = getTodoList(sessionId, target);
     if (list === null) throw new Error(NO_LIST);
     const stepId = `step_${list.steps.length + 1}`;
     const step = createTodoStep(stepId, description, this.now());
@@ -159,7 +151,7 @@ export class TodoListExecutor {
     else list.steps.push(step);
     list.updatedAt = this.now();
     const total = todoTotalCount(list), done = todoIsAllDone(list);
-    setTodoList(key, list);
+    setTodoList(sessionId, target, list);
     const output = {
       success: true, stepId, description, totalSteps: total, completedCount: todoCompletedCount(list),
       totalCount: total, isAllDone: done, title: list.title, steps: list.steps.map(stepJson),
@@ -168,8 +160,8 @@ export class TodoListExecutor {
     return [output, !done];
   }
 
-  private get(key: string): Outcome {
-    const list = getTodoList(key);
+  private get(sessionId: string, target: TodoTarget): Outcome {
+    const list = getTodoList(sessionId, target);
     if (list === null) throw new Error(NO_LIST);
     const completed = todoCompletedCount(list), total = todoTotalCount(list), done = todoIsAllDone(list);
     const next = todoNextPending(list), running = todoCurrentRunning(list);

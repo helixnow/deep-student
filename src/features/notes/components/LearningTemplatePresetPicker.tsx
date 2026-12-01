@@ -48,7 +48,7 @@ export function LearningTemplatePresetPicker({ course, disabled, onChoose }: {
           ariaLabel={t('learning.presets.select_label')}
           placeholder={t('learning.presets.select_placeholder')}
           rootClassName="w-full min-w-0"
-          className="w-full justify-between !px-2 text-xs font-normal"
+          className="w-full justify-between px-2 text-sm font-normal"
           disabled={Boolean(disabled || loading || templates.length === 0)}
           value={selected?.id ?? ''}
           onValueChange={(val) => setSelectedId(val)}

@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next';
 import {
   Archive,
   Bug,
+  CaretRight,
   Cloud,
   FileText,
   Gauge,
@@ -2366,9 +2367,44 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const tabTriggerClassName =
     'inline-flex shrink-0 max-w-full cursor-pointer min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-border/45 bg-muted/40 !px-2.5 sm:!px-3 !py-1.5 !text-xs text-muted-foreground data-[state=active]:border-primary/40 data-[state=active]:bg-primary/12 data-[state=active]:text-primary data-[state=active]:shadow-none sm:justify-start [@media(pointer:coarse)]:!min-h-11';
   const isNativeMobile = !isWebUiShell() && readShellPlatform()?.kind === 'mobile';
+  const governanceTabsListRef = useRef<HTMLDivElement>(null);
+  const [tabsScrollHints, setTabsScrollHints] = useState({ left: false, right: false });
+
+  const updateTabsScrollHints = useCallback(() => {
+    const el = governanceTabsListRef.current;
+    if (!el) return;
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    const left = el.scrollLeft > 2;
+    const right = maxScrollLeft - el.scrollLeft > 2;
+    setTabsScrollHints((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    governanceTabsListRef.current
+      ?.querySelector<HTMLButtonElement>('[aria-selected="true"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    updateTabsScrollHints();
+  }, [activeTab, updateTabsScrollHints]);
+
+  useEffect(() => {
+    const el = governanceTabsListRef.current;
+    if (!el) return undefined;
+    updateTabsScrollHints();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateTabsScrollHints) : null;
+    ro?.observe(el);
+    return () => ro?.disconnect();
+  }, [debugTabEnabled, cloudSyncConfigured, hideHeaderQuickSync, updateTabsScrollHints]);
+
+  const tabsMaskImage = tabsScrollHints.left && tabsScrollHints.right
+    ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 26px), transparent)'
+    : tabsScrollHints.right
+      ? 'linear-gradient(to right, black calc(100% - 26px), transparent)'
+      : tabsScrollHints.left
+        ? 'linear-gradient(to right, transparent, black 16px)'
+        : undefined;
 
   const content = (
-    <Tabs value={activeTab} onValueChange={(v) => handleSelectTab(v as DashboardTab)} className="min-w-0">
+    <Tabs value={activeTab} onValueChange={(v) => handleSelectTab(v as DashboardTab)} className="w-full min-w-0 max-w-full">
       {maintenanceMode ? (
         <div
           role="status"
@@ -2430,61 +2466,77 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           </DsButton>
         </div>
       ) : null}
-      {/* 单行可横向滚动页签条，立即同步操作内联在同一行右侧，不另起第二行。 */}
+      {/* 单行可横向滚动页签条（窄屏 360px 带右侧渐隐与滑动指示提示），立即同步操作内联在同一行右侧。 */}
       <div
-        className="relative z-10 mb-4 flex min-w-0 max-w-full items-center gap-2 border-b border-border/40 pb-3"
+        className="relative z-10 mb-4 flex w-full min-w-0 max-w-full items-center gap-2 border-b border-border/40 pb-3"
         data-testid="governance-tabs-strip"
       >
-        <TabsList
-          aria-label={t('data:governance.tabs_nav_label')}
-          style={{ height: 'auto' }}
-          className="!flex !h-auto !min-h-0 min-w-0 flex-1 flex-nowrap items-center justify-start !gap-1.5 overflow-x-auto rounded-none border-0 bg-transparent !p-0"
-        >
-          <TabsTrigger value="overview" aria-label={t('data:governance.tab_overview')} className={tabTriggerClassName}>
-            <Gauge className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_overview')}</span>
-          </TabsTrigger>
-          <TabsTrigger value="recovery" aria-label={t('data:governance.tab_recovery')} className={tabTriggerClassName}>
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_recovery')}</span>
-          </TabsTrigger>
-          <TabsTrigger value="archive" aria-label={t('data:governance.tab_archive')} className={tabTriggerClassName}>
-            <Archive className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_archive')}</span>
-          </TabsTrigger>
-          <TabsTrigger value="backup" aria-label={t('data:governance.tab_backup')} className={tabTriggerClassName}>
-            <HardDrive className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_backup')}</span>
-          </TabsTrigger>
-          <TabsTrigger value="sync" aria-label={t('data:governance.tab_sync')} className={tabTriggerClassName}>
-            <Cloud className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_sync')}</span>
-            {unresolvedConflictCount > 0 && (
-              <span
-                data-testid="governance-sync-tab-conflict-badge"
-                className="ml-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-warning/20 px-1.5 text-2xs font-semibold tabular-nums text-warning ring-1 ring-inset ring-warning/40"
-              >
-                {unresolvedConflictCount}
-              </span>
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="audit" aria-label={t('data:governance.tab_audit')} className={tabTriggerClassName}>
-            <FileText className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_audit')}</span>
-          </TabsTrigger>
-          <TabsTrigger value="cache" aria-label={t('data:governance.tab_cache')} className={tabTriggerClassName}>
-            <Image className="h-3.5 w-3.5 shrink-0" />
-            <span className="whitespace-nowrap text-xs">{t('data:governance.tab_cache')}</span>
-          </TabsTrigger>
-          {/* Debug 页签只在开发构建出现：生产里它的控件全部 disabled，
-              对用户是一个「点得到但什么都不能做」的死页签，移动端尤其误导。 */}
-          {debugTabEnabled && (
-            <TabsTrigger value="debug" aria-label={t('data:governance.debug_tab_title')} className={tabTriggerClassName}>
-              <Bug className="h-3.5 w-3.5 shrink-0" />
-              <span className="whitespace-nowrap text-xs">{t('data:governance.debug_tab_title')}</span>
+        <div className="relative flex min-w-0 flex-1 items-center">
+          <TabsList
+            ref={governanceTabsListRef}
+            aria-label={t('data:governance.tabs_nav_label')}
+            onScroll={updateTabsScrollHints}
+            style={{
+              height: 'auto',
+              ...(tabsMaskImage ? { maskImage: tabsMaskImage, WebkitMaskImage: tabsMaskImage } : {}),
+            }}
+            className="!flex !h-auto !min-h-0 w-full min-w-0 max-w-full flex-1 flex-nowrap items-center justify-start !gap-1.5 overflow-x-auto overscroll-x-contain rounded-none border-0 bg-transparent !p-0 !pr-5 scrollbar-none"
+          >
+            <TabsTrigger value="overview" aria-label={t('data:governance.tab_overview')} className={tabTriggerClassName}>
+              <Gauge className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_overview')}</span>
             </TabsTrigger>
+            <TabsTrigger value="recovery" aria-label={t('data:governance.tab_recovery')} className={tabTriggerClassName}>
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_recovery')}</span>
+            </TabsTrigger>
+            <TabsTrigger value="archive" aria-label={t('data:governance.tab_archive')} className={tabTriggerClassName}>
+              <Archive className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_archive')}</span>
+            </TabsTrigger>
+            <TabsTrigger value="backup" aria-label={t('data:governance.tab_backup')} className={tabTriggerClassName}>
+              <HardDrive className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_backup')}</span>
+            </TabsTrigger>
+            <TabsTrigger value="sync" aria-label={t('data:governance.tab_sync')} className={tabTriggerClassName}>
+              <Cloud className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_sync')}</span>
+              {unresolvedConflictCount > 0 && (
+                <span
+                  data-testid="governance-sync-tab-conflict-badge"
+                  className="ml-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-warning/20 px-1.5 text-2xs font-semibold tabular-nums text-warning ring-1 ring-inset ring-warning/40"
+                >
+                  {unresolvedConflictCount}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="audit" aria-label={t('data:governance.tab_audit')} className={tabTriggerClassName}>
+              <FileText className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_audit')}</span>
+            </TabsTrigger>
+            <TabsTrigger value="cache" aria-label={t('data:governance.tab_cache')} className={tabTriggerClassName}>
+              <Image className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap text-xs">{t('data:governance.tab_cache')}</span>
+            </TabsTrigger>
+            {/* Debug 页签只在开发构建出现：生产里它的控件全部 disabled，
+                对用户是一个「点得到但什么都不能做」的死页签，移动端尤其误导。 */}
+            {debugTabEnabled && (
+              <TabsTrigger value="debug" aria-label={t('data:governance.debug_tab_title')} className={tabTriggerClassName}>
+                <Bug className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap text-xs">{t('data:governance.debug_tab_title')}</span>
+              </TabsTrigger>
+            )}
+          </TabsList>
+          {tabsScrollHints.right && (
+            <span
+              aria-hidden="true"
+              data-testid="governance-tabs-scroll-hint"
+              className="pointer-events-none absolute inset-y-0 right-0 flex items-center pl-2 text-muted-foreground/75"
+            >
+              <CaretRight className="h-3.5 w-3.5" weight="bold" />
+            </span>
           )}
-        </TabsList>
+        </div>
         {!hideHeaderQuickSync && cloudSyncConfigured && activeTab !== 'sync' && (
           <div className="shrink-0">
             <QuickSyncNowButton

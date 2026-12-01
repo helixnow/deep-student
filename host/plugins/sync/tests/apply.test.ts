@@ -1548,7 +1548,7 @@ suite('apply downloaded changes', () => {
     )).toBe('state-local');
   });
 
-  it('regression_m9_same_batch_business_key_alias_remaps_later_child_fk', () => {
+  it('preserves both explicit resource IDs and their child when incoming hashes collide', () => {
     const db = createResourceAliasDb();
     db.exec('DELETE FROM resource_notes; DELETE FROM resources;');
     const parentA = change({
@@ -1580,12 +1580,12 @@ suite('apply downloaded changes', () => {
 
     expect(result.success_count).toBe(3);
     expect(result.failure_count).toBe(0);
-    expect(Number(db.pluck<number>('SELECT COUNT(*) FROM resources'))).toBe(1);
+    expect(Number(db.pluck<number>('SELECT COUNT(DISTINCT hash) FROM resources'))).toBe(2);
     expect(db.pluck<string>("SELECT resource_id FROM resource_notes WHERE id='note-remote-b'"))
-      .toBe('remote-res-a');
+      .toBe('remote-res-b');
     expect(db.pluck<string>(
       "SELECT canonical_id FROM __sync_id_aliases WHERE table_name='resources' AND remote_id='remote-res-b'",
-    )).toBe('remote-res-a');
+    )).toBeUndefined();
     expect(db.all('PRAGMA foreign_key_check')).toHaveLength(0);
   });
 

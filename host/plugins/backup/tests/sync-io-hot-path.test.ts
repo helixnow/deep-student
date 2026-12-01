@@ -111,7 +111,6 @@ function addArchiveFile(manifest: BackupManifest, backupDir: string, archivePath
 it('restore isolates 4 MiB agent and user-skill files pending trust with < 256 KiB of synchronous I/O', async () => {
   const backupDir = temp('w08-sync-io-restore-backup-');
   const candidate = temp('w08-sync-io-restore-candidate-');
-  const appRoot = temp('w08-sync-io-restore-app-');
   const manifest = newManifest('0.0.0-test');
   manifest.backup_id = 'sync-io-restore';
   for (const spec of persistentDomainRegistry()) updateCoverage(manifest, spec.id, 'absent', []);
@@ -128,7 +127,7 @@ it('restore isolates 4 MiB agent and user-skill files pending trust with < 256 K
 
   let reports: Awaited<ReturnType<typeof consumeCompleteDomains>> = [];
   const bytes = await syncBytesDuring(async () => {
-    reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, appRoot);
+    reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
   });
   expect(reports.filter(report => report.state === 'failed'), JSON.stringify(reports)).toEqual([]);
   expect(reports.find(report => report.domain_id === 'agents')!.state).toBe('isolated_pending_trust');
@@ -151,7 +150,7 @@ it('restore still rejects a pending-trust file whose SHA-256 differs from the ma
   tampered[LARGE - 1] = tampered[LARGE - 1]! ^ 0xff;
   fs.writeFileSync(join(backupDir, skillPath), tampered);
 
-  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate, temp('w08-sync-io-app-'));
+  const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, candidate);
   const report = reports.find(entry => entry.domain_id === 'user-skills')!;
   expect(report.state).toBe('failed');
   expect(report.detail).toContain(`域 user-skills 文件恢复后 SHA-256 不匹配: ${skillPath}`);
@@ -159,7 +158,7 @@ it('restore still rejects a pending-trust file whose SHA-256 differs from the ma
 
 it('restoring a 4 MiB audit.db does < 256 KiB of synchronous I/O', async () => {
   const backupDir = temp('w08-sync-io-audit-backup-');
-  const appRoot = temp('w08-sync-io-audit-app-');
+  const target = temp('w08-sync-io-audit-target-');
   const source = join(backupDir, 'databases', 'audit.db');
   fs.mkdirSync(dirname(source), { recursive: true });
   const conn = new Connection(source, { label: 'big-audit', profile: PROFILES.plain });
@@ -173,10 +172,10 @@ it('restoring a 4 MiB audit.db does < 256 KiB of synchronous I/O', async () => {
 
   let state: string | undefined;
   const bytes = await syncBytesDuring(async () => {
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, temp('w08-sync-io-audit-target-'), appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
     state = reports.find(entry => entry.domain_id === 'audit')?.state;
   });
   expect(state).toBe('restored');
-  expect(fs.statSync(join(appRoot, 'databases', 'audit.db')).size).toBe(stat.size);
+  expect(fs.statSync(join(target, 'databases', 'audit.db')).size).toBe(stat.size);
   expect(bytes).toBeLessThan(256 * 1024);
 });

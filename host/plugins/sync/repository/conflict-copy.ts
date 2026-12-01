@@ -1,16 +1,19 @@
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
 import { toRfc3339Opts } from '../../../platform/time/index.ts';
 import type { SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
-import { isJsonObject, parseJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
+import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { SyncError } from '../src/errors.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
-import { getDefaultNoteHistory } from './apply.ts';
+import { getDefaultNoteHistory } from './apply-shared.ts';
 import { latestConflictSideData } from './conflicts.ts';
+import { normalizeSqliteSecondDeleteTimestamp } from './record-data.ts';
 import {
   columnDeclaredType,
   jsonValueToSqlParam,
+  logicalRecordId,
   quoteIdentifier,
+  syncCompositeKeyColumns,
   tableExists,
   tableHasColumn,
   tableInfo,
@@ -18,6 +21,7 @@ import {
 
 export const DEFAULT_CONFLICT_COPY_LABEL_ZH = '本地冲突副本';
 export const DEFAULT_CONFLICT_COPY_LABEL_EN = 'Conflict copy';
+export const NOTE_RESOURCE_BASELINE_FIELD = '__sync_note_resource_data';
 
 export function readLanguageSettingFromDb(db: SqlExecutor): string | null {
   try {
@@ -40,9 +44,12 @@ export function stripVirtualNoteContent(
   }
   const hasVirtual = Object.hasOwn(value, 'content_md');
   const contentMd = typeof value.content_md === 'string' ? value.content_md : null;
-  if (!hasVirtual) return { data: value, virtualContentMd: null };
+  if (!hasVirtual && !Object.hasOwn(value, NOTE_RESOURCE_BASELINE_FIELD)) {
+    return { data: value, virtualContentMd: null };
+  }
   const copy: { [key: string]: DbJson } = { ...value };
   delete copy.content_md;
+  delete copy[NOTE_RESOURCE_BASELINE_FIELD];
   return { data: copy, virtualContentMd: contentMd };
 }
 
@@ -126,6 +133,30 @@ export function computeResolvedClock(
       void _err;
     }
   }
+  if (tableExists(db, '__sync_delete_versions')) {
+    try {
+      const delTs = db.pluck<string | null>(
+        'SELECT changed_at FROM __sync_delete_versions WHERE table_name = ?1 AND record_id = ?2',
+        [tableName, recordId],
+      ) ?? null;
+      if (delTs !== null) observe(delTs);
+    } catch (_err) {
+      void _err;
+    }
+  }
+  if (tableExists(db, '__change_log')) {
+    try {
+      const base = "FROM __change_log WHERE table_name = ?1 AND UPPER(operation) = 'DELETE'";
+      const key = logicalRecordId(tableName, recordId);
+      const rows = syncCompositeKeyColumns(tableName)
+        ? db.all<{ record_id: string; changed_at: string }>(`SELECT record_id, changed_at ${base}`, [tableName])
+          .filter(candidate => logicalRecordId(tableName, candidate.record_id) === key)
+        : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id = ?2`, [tableName, recordId]);
+      for (const row of rows) observe(normalizeSqliteSecondDeleteTimestamp(String(row.changed_at)));
+    } catch (_err) {
+      void _err;
+    }
+  }
   const epochMs = Math.min(Math.max(wallMs, maxObserved + 1), wallMs + Math.floor(MAX_DRIFT_MS / 2));
   const now = toRfc3339Opts(BigInt(epochMs) * 1_000_000n, 'Millis', true);
   return { now, epochMs };
@@ -182,19 +213,31 @@ export function extractNoteContentFromResource(raw: DbJson | null): string | nul
   return null;
 }
 
-export function encodeResourceDataPreservingShape(existingData: unknown, newBody: string): string {
-  if (typeof existingData === 'string' && existingData.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(existingData) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        if ('content_md' in parsed) return JSON.stringify({ ...parsed, content_md: newBody });
-        if ('content' in parsed) return JSON.stringify({ ...parsed, content: newBody });
-      }
-    } catch (_err) {
-      void _err;
-    }
+function legacyNoteResourceWrapper(db: SqlExecutor, raw: string): { field: 'content_md' | 'content'; body: string } | null {
+  if (!raw.trimStart().startsWith('{')) return null;
+  // Typed VFS resources store note bodies as raw text. Accept single-field
+  // wrappers only for compatibility with untyped schemas.
+  if (tableHasColumn(db, 'resources', 'type')) return null;
+  let data: DbJson;
+  try { data = parseJsonLossless(raw); } catch { return null; }
+  if (!isJsonObject(data) || Object.keys(data).length !== 1) return null;
+  for (const field of ['content_md', 'content'] as const) {
+    const body = data[field];
+    if (typeof body === 'string') return { field, body };
   }
-  return newBody;
+  return null;
+}
+
+export function noteResourceBodyFields(db: SqlExecutor, raw: string): Record<string, DbJson> {
+  const wrapper = legacyNoteResourceWrapper(db, raw);
+  return wrapper ? { content_md: wrapper.body, [NOTE_RESOURCE_BASELINE_FIELD]: raw } : { content_md: raw };
+}
+
+export function encodeResourceDataPreservingShape(db: SqlExecutor, existingData: unknown, newBody: string): string {
+  if (typeof existingData !== 'string') return newBody;
+  const wrapper = legacyNoteResourceWrapper(db, existingData);
+  if (!wrapper) return newBody;
+  return wrapper.body === newBody ? existingData : stringifyJsonLossless({ [wrapper.field]: newBody });
 }
 
 export function acquireTemporaryNoteWriteGrants(
@@ -455,7 +498,7 @@ export function createLocalConflictCopy(
       const rawBody = capturedLocalNoteBody.body ?? '';
       const finalResData = capturedLocalNoteBody.isRawResourceData
         ? rawBody
-        : encodeResourceDataPreservingShape(origResRow?.data, rawBody);
+        : encodeResourceDataPreservingShape(tx, origResRow?.data, rawBody);
       const nextHash = createHasherSync('SHA-256').update(`${cloneId}\0${finalResData}`).digestHex();
       const clonedRes: Record<string, DbJson> = {};
       if (origResRow) {

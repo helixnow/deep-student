@@ -302,11 +302,11 @@ const ImageContentView: React.FC<ContentViewProps> = ({
             const direct = await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
               fileId: node.id,
             });
-            if (gen !== loadGenRef.current) return;
             if (direct.found && direct.content) result = direct;
           } catch {
             // att_* ids are not file ids; keep the attachment result.
           }
+          if (gen !== loadGenRef.current) return;
         }
 
         if (result.found && result.content) {

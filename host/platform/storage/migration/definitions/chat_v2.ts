@@ -377,6 +377,14 @@ export const V20261111_SESSION_GROUP_ROOT_FOLDER: MigrationDefSpec = {
   expectedIndexes: ['idx_session_groups_root_folder'],
 };
 
+export const V20261201_STRUCTURED_SYNC_RECORD_IDS: MigrationDefSpec = {
+  refineryVersion: 20261201,
+  name: 'structured_sync_record_ids',
+  file: 'chat_v2/V20261201__structured_sync_record_ids.sql',
+  expectedTables: ['chat_v2_session_mistakes', 'chat_v2_session_tags', '__change_log'],
+  idempotent: true,
+};
+
 export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -408,6 +416,7 @@ export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260909_SKILL_USAGE_CANDIDATES,
   V20260910_REVOCATION_EPOCHS_AND_BUDGET,
   V20261111_SESSION_GROUP_ROOT_FOLDER,
+  V20261201_STRUCTURED_SYNC_RECORD_IDS,
 ];
 
-export const CHAT_V2_SCHEMA_VERSION = 20261111;
+export const CHAT_V2_SCHEMA_VERSION = 20261201;

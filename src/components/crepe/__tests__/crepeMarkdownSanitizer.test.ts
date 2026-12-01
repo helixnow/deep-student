@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   IME_PLACEHOLDER_ZWS,
+  escapeCurrencyDollarsForMath,
   normalizeSingleLineDisplayMath,
   sanitizeAssetUrlsForCrepe,
   stripImePlaceholder,
@@ -86,6 +87,142 @@ describe('crepeMarkdownSanitizer', () => {
         '$$',
       ].join('\n');
       expect(normalizeSingleLineDisplayMath(md)).toBe(md);
+    });
+  });
+
+  describe('escapeCurrencyDollarsForMath', () => {
+    it('escapes multiple currency ranges and standalone currency amounts without touching code spans', () => {
+      expect(escapeCurrencyDollarsForMath('区间 $5–$10 与 $10-$20 测试')).toBe(
+        '区间 \\$5–\\$10 与 \\$10-\\$20 测试',
+      );
+      expect(escapeCurrencyDollarsForMath('区间 $5–$10与$10-$20')).toBe(
+        '区间 \\$5–\\$10与\\$10-\\$20',
+      );
+      expect(escapeCurrencyDollarsForMath('Price $9.99~$19.99 and $29.99~$39.99')).toBe(
+        'Price \\$9.99~\\$19.99 and \\$29.99~\\$39.99',
+      );
+      expect(escapeCurrencyDollarsForMath('花费 $5 与 $10，或 `$5–$10`')).toBe(
+        '花费 \\$5 与 \\$10，或 `$5–$10`',
+      );
+      expect(escapeCurrencyDollarsForMath('价格 $5、$10、$20')).toBe(
+        '价格 \\$5、\\$10、\\$20',
+      );
+    });
+
+    it('preserves genuine inline math, mixed currency + math paragraphs, display math, and fenced code', () => {
+      const mixed = '区间 $5–$10，公式 $x-y$ 与 $\\lambda_1$、$a=5$ 与 $b=10$、$5$ 以及 $$a+b$$';
+      expect(escapeCurrencyDollarsForMath(mixed)).toBe(
+        '区间 \\$5–\\$10，公式 $x-y$ 与 $\\lambda_1$、$a=5$ 与 $b=10$、$5$ 以及 $$a+b$$',
+      );
+
+      expect(escapeCurrencyDollarsForMath('花费 $5购买$x$个苹果')).toBe('花费 \\$5购买$x$个苹果');
+      expect(escapeCurrencyDollarsForMath('($5,$10)($x$)')).toBe('(\\$5,\\$10)($x$)');
+      expect(escapeCurrencyDollarsForMath('|$5|$x$|')).toBe('|\\$5|$x$|');
+
+      const block = ['```tex', '$5-$10', '```', '$$', 'x = 5', '$$'].join('\n');
+      expect(escapeCurrencyDollarsForMath(block)).toBe(block);
+    });
+
+    it('is idempotent when applied repeatedly', () => {
+      const once = escapeCurrencyDollarsForMath('区间 $5–$10 与 $10-$20 测试，且 $a=5$');
+      expect(escapeCurrencyDollarsForMath(once)).toBe(once);
+    });
+
+    it('preserves CommonMark 4-space indented code blocks and multiline inline math spans', () => {
+      const indentedCode = '    echo $HOME\n    echo $USER';
+      expect(escapeCurrencyDollarsForMath(indentedCode)).toBe(indentedCode);
+
+      const afterHeading = '# Shell\n    echo $HOME';
+      expect(escapeCurrencyDollarsForMath(afterHeading)).toBe(afterHeading);
+
+      const multilineMath = 'Compute $x +\ny$ in one paragraph.';
+      expect(escapeCurrencyDollarsForMath(multilineMath)).toBe(multilineMath);
+
+      const listMultilineMath = '- Compute $x +\n  y$ here';
+      expect(escapeCurrencyDollarsForMath(listMultilineMath)).toBe(listMultilineMath);
+    });
+
+    it('preserves indented code blocks and multiline inline math inside blockquotes', () => {
+      const quotedIndentedCode = '>     echo $HOME\n>     echo $USER';
+      expect(escapeCurrencyDollarsForMath(quotedIndentedCode)).toBe(quotedIndentedCode);
+
+      const nestedQuotedIndentedCode = '> >     echo $HOME';
+      expect(escapeCurrencyDollarsForMath(nestedQuotedIndentedCode)).toBe(nestedQuotedIndentedCode);
+
+      const quotedCodeThenTopCode = '>     echo $HOME\n    echo $USER';
+      expect(escapeCurrencyDollarsForMath(quotedCodeThenTopCode)).toBe(quotedCodeThenTopCode);
+
+      const quotedMultilineMath = '> Compute $x +\n> y$ in quote.';
+      expect(escapeCurrencyDollarsForMath(quotedMultilineMath)).toBe(quotedMultilineMath);
+
+      const quotedMixedCurrencyAndMath = '> Cost $5 and $10\n> formula $x +\n> y$';
+      expect(escapeCurrencyDollarsForMath(quotedMixedCurrencyAndMath)).toBe(
+        '> Cost \\$5 and \\$10\n> formula $x +\n> y$',
+      );
+
+      const lazyQuotedMultilineMath = '> Compute $x +\ny$ in quote.';
+      expect(escapeCurrencyDollarsForMath(lazyQuotedMultilineMath)).toBe(lazyQuotedMultilineMath);
+
+      const lazyThenResumedQuoteMath = '> Compute $x\ny\n> z$ here';
+      expect(escapeCurrencyDollarsForMath(lazyThenResumedQuoteMath)).toBe(lazyThenResumedQuoteMath);
+
+      const listNestedQuoteFence = '- first\n    > ~~~\n    > echo $HOME\n    > ~~~';
+      expect(escapeCurrencyDollarsForMath(listNestedQuoteFence)).toBe(listNestedQuoteFence);
+
+      const listNestedQuoteIndented = '- item\n  >     echo $HOME\n  >     echo $V';
+      expect(escapeCurrencyDollarsForMath(listNestedQuoteIndented)).toBe(listNestedQuoteIndented);
+
+      const linkWithCurrencyInTextAndUrl = '[Cost $5-$10](https://example.com/$5-$10)';
+      expect(escapeCurrencyDollarsForMath(linkWithCurrencyInTextAndUrl)).toBe(
+        '[Cost \\$5-\\$10](https://example.com/$5-$10)',
+      );
+
+      const refImageAltWithCurrency = [
+        '![Cost $5][image], see [chapter](/chapter), then $10.',
+        '',
+        '[image]: /figure',
+      ].join('\n');
+      expect(escapeCurrencyDollarsForMath(refImageAltWithCurrency)).toBe(
+        [
+          '![Cost \\$5][image], see [chapter](/chapter), then \\$10.',
+          '',
+          '[image]: /figure',
+        ].join('\n'),
+      );
+
+      const refLinkAndImage = [
+        'See [lesson][price$5], [Cost $5-$10][price$5], [price$5], and ![diagram][fig$1].',
+        '',
+        '[price$5]: /lesson',
+        '[fig$1]: /diagram.png',
+      ].join('\n');
+      expect(escapeCurrencyDollarsForMath(refLinkAndImage)).toBe(
+        [
+          'See [lesson][price\\$5], [Cost \\$5-\\$10][price\\$5], [price\\$5], and ![diagram][fig\\$1].',
+          '',
+          '[price\\$5]: /lesson',
+          '[fig\\$1]: /diagram.png',
+        ].join('\n'),
+      );
+      expect(escapeCurrencyDollarsForMath(escapeCurrencyDollarsForMath(refLinkAndImage))).toBe(
+        escapeCurrencyDollarsForMath(refLinkAndImage),
+      );
+
+      const dualDollarRefs = '[fig$1] / ![alt][fig$1]\n\n[fig$1]: /figure';
+      expect(escapeCurrencyDollarsForMath(dualDollarRefs)).toBe(
+        '[fig\\$1] / ![alt][fig\\$1]\n\n[fig\\$1]: /figure',
+      );
+
+      expect(normalizeSingleLineDisplayMath('    $$E = mc^2$$')).toBe('    $$E = mc^2$$');
+      expect(normalizeSingleLineDisplayMath('- first\n    > ~~~\n    > $$E = mc^2$$\n    > ~~~')).toBe(
+        '- first\n    > ~~~\n    > $$E = mc^2$$\n    > ~~~',
+      );
+    });
+
+    it('handles very long paragraphs without overflowing the call stack', () => {
+      const longParagraph = `${'a\n'.repeat(140_000)}cost $5`;
+      const sanitized = escapeCurrencyDollarsForMath(longParagraph);
+      expect(sanitized.endsWith('cost \\$5')).toBe(true);
     });
   });
 });

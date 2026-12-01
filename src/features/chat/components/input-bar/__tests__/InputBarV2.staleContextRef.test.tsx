@@ -1,10 +1,11 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createStore } from 'zustand/vanilla';
 import { invoke } from '@tauri-apps/api/core';
 import { InputBarV2 } from '../InputBarV2';
 import { ModelPicker } from '../ModelPicker';
+import { DsButton } from '@/components/ui/DsButton';
 
 let capturedInputBarUIProps: Record<string, any> | null = null;
 const mockModeRegistryState = vi.hoisted(() => ({
@@ -18,8 +19,17 @@ vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: moc
 vi.mock('../InputBarUI', () => ({
   InputBarUI: (props: Record<string, any>) => {
     capturedInputBarUIProps = props;
-    return null;
+    return (
+      <DsButton variant="ghost" data-testid={`open-resource-${props.sessionId}`} onClick={props.onOpenResourceLibrary}>
+        Open resources
+      </DsButton>
+    );
   },
+}));
+
+vi.mock('../ComposerResourcePicker', () => ({
+  ComposerResourcePicker: ({ store }: { store: { getState: () => { sessionId: string } } }) =>
+    <div role="dialog">{store.getState().sessionId}</div>,
 }));
 
 vi.mock('../useInputBarV2', () => ({
@@ -135,12 +145,12 @@ vi.mock('../../skills/loader', () => ({
   reloadSkills: vi.fn(),
 }));
 
-function createMockStore() {
+function createMockStore(sessionId = 'session_1') {
   const addContextRef = vi.fn();
   const setChatParams = vi.fn();
 
   const store = createStore<any>(() => ({
-    sessionId: 'session_1',
+    sessionId,
     mode: 'chat',
     inputValue: '',
     chatParams: {
@@ -181,6 +191,24 @@ describe('InputBarV2 stale context ref guard', () => {
     mockModeRegistryState.plugin = {};
     vi.clearAllMocks();
     vi.mocked(invoke).mockResolvedValue([]);
+  });
+
+  it('opens exactly the picker owned by the input bar instance, including a standalone composer', () => {
+    const main = createMockStore('main');
+    const independent = createMockStore('independent');
+    const shell = render(
+      <>
+        <InputBarV2 store={main.store} />
+        <InputBarV2 store={independent.store} />
+      </>,
+    );
+    fireEvent.click(screen.getByTestId('open-resource-independent'));
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(screen.getByRole('dialog')).toHaveTextContent('independent');
+    shell.rerender(<InputBarV2 store={independent.store} />);
+    fireEvent.click(screen.getByTestId('open-resource-independent'));
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    expect(screen.getByRole('dialog')).toHaveTextContent('independent');
   });
 
   it('drops stale context ref creation when attachment has been removed', () => {

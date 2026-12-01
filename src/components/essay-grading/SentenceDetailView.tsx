@@ -9,7 +9,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import type { StreamingMarker } from '@/essay-grading/streamingMarkerParser';
 import { buildSuggestionChange, type SuggestionChange } from '@/essay-grading/suggestionAnchors';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
@@ -45,6 +45,10 @@ interface SentenceDetailViewProps {
   onUndoSuggestion?: (change: SuggestionChange) => void;
   /** 当前轮已采纳建议的 key 集合 */
   appliedSuggestionKeys?: ReadonlySet<string>;
+  /** 顶栏单行句子批注筛选（仅在逐句详解激活时生效） */
+  markerFilter?: 'all' | 'errors' | 'suggestions' | 'highlights';
+  /** 外层已提供单行筛选条时隐藏内部重复分组跳转胶囊 */
+  hideGroupJumpBar?: boolean;
   markerIndexOffset?: never;
 }
 
@@ -217,6 +221,8 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   onApplySuggestion,
   onUndoSuggestion,
   appliedSuggestionKeys,
+  markerFilter = 'all',
+  hideGroupJumpBar = false,
 }) => {
   const { t } = useTranslation(['essay_grading']);
   const cardRefs = useRef(new Map<number, HTMLDivElement>());
@@ -252,7 +258,13 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
     cardRefs.current.get(activeMarkerIndex)?.scrollIntoView({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
   }, [activeMarkerIndex]);
 
-  if (grouped.indexed.length === 0) {
+  const visibleGroups = useMemo(
+    () => (markerFilter === 'all' ? GROUP_ORDER : GROUP_ORDER.filter((group) => group === markerFilter)),
+    [markerFilter],
+  );
+  const hasVisibleGroupItems = visibleGroups.some((group) => (grouped.byGroup.get(group)?.length ?? 0) > 0);
+
+  if (grouped.indexed.length === 0 || !hasVisibleGroupItems) {
     return (
       <div className={cn('flex flex-col items-center justify-center py-16 gap-2 select-none', className)}>
         <ListChecks size={28} className="text-muted-foreground/30" />
@@ -280,31 +292,30 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
 
   return (
     <div className={cn('space-y-4', className)}>
-      {/* 分组摘要头：点击滚动定位 */}
-      <div data-wb-blur-surface className="flex items-center gap-1.5 flex-wrap sticky top-0 z-10 -mx-1 px-1 py-1.5 bg-background/95 backdrop-blur-sm">
-        {GROUP_ORDER.map((group) => {
-          const items = grouped.byGroup.get(group);
-          if (!items || items.length === 0) return null;
-          return (
-            <button
-              key={group}
-              type="button"
-              onClick={() => scrollToGroup(group)}
-              className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-full border border-border/40',
-                'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
-                'transition-colors duration-150 motion-reduce:transition-none',
-                '[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3'
-              )}
-            >
-              <span>{t(`essay_grading:legend.filter_${group}`)}</span>
-              <span className="tabular-nums font-medium">{items.length}</span>
-            </button>
-          );
-        })}
-      </div>
+      {/* 分组摘要头：仅在外层未提供单行筛选条时展示，避免双层筛选重叠 */}
+      {!hideGroupJumpBar && (
+        <div data-wb-blur-surface className="flex items-center gap-1.5 flex-wrap sticky top-0 z-10 -mx-1 px-1 py-1.5 bg-background/95 backdrop-blur-sm">
+          {GROUP_ORDER.map((group) => {
+            const items = grouped.byGroup.get(group);
+            if (!items || items.length === 0) return null;
+            return (
+              <DsButton
+                key={group}
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => scrollToGroup(group)}
+                className="gap-1.5 rounded-full border border-border/40 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <span>{t(`essay_grading:legend.filter_${group}`)}</span>
+                <span className="tabular-nums font-medium">{items.length}</span>
+              </DsButton>
+            );
+          })}
+        </div>
+      )}
 
-      {GROUP_ORDER.map((group) => {
+      {visibleGroups.map((group) => {
         const items = grouped.byGroup.get(group);
         if (!items || items.length === 0) return null;
         return (

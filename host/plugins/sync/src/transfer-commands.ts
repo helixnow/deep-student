@@ -25,7 +25,9 @@ import { createManifest, detectConflicts, totalConflicts, type DatabaseSyncState
 import { toRfc3339 as nowRfc3339 } from '../../../platform/time/index.ts';
 import { enrichChangesWithData, getDatabaseSyncState } from '../repository/record-data.ts';
 import { getPendingChanges } from '../repository/change-log.ts';
-import { applyDownloadedChangesToDatabases, type MasteryHooks } from '../repository/apply-databases.ts';
+import { encodeCompositeRecordId, logicalRecordId, parseRecordKeyValues, syncCompositeKeyColumns, usesLegacyColonRecordKey } from '../repository/sqlite-values.ts';
+import { applyDownloadedChangesToDatabases, inferDatabaseFromTable, type MasteryHooks } from '../repository/apply-databases.ts';
+import { activeV5HeadCommit } from '../repository/v5-head-commit.ts';
 
 const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -177,6 +179,12 @@ function parseImportData(text: string): SyncExportData {
   const changes: EngineChange[] = [];
   for (const value of parsed.pending_changes) {
     if (!isJsonObject(value)) throw new Error('pending_changes 条目不是 JSON 对象');
+    const columns = typeof value.table_name === 'string' && usesLegacyColonRecordKey(value.table_name)
+      ? syncCompositeKeyColumns(value.table_name) : undefined;
+    if (columns && Array.isArray(value.record_id) && value.record_id.length === columns.length
+      && value.record_id.every(key => typeof key === 'string')) {
+      value.record_id = encodeCompositeRecordId(String(value.table_name), columns, value.record_id);
+    }
     changes.push(parseSyncChange(stringifyJsonLossless(value)));
   }
   return { manifest, pending_changes: changes, exported_at: requireString(parsed.exported_at, 'exported_at') };
@@ -197,7 +205,18 @@ export function writeSyncExportData(path: string, data: SyncExportData): void {
       } catch (error) { throw new CommandError(`写入文件失败: ${ioMessage(error)}`); }
     };
     try {
-      for (const token of jsonChunksLossless(data as unknown as DbJson, true)) {
+      const pendingChanges = data.pending_changes.map(change => {
+        const { table_name: table, record_id: id } = change;
+        if (!usesLegacyColonRecordKey(table) || !logicalRecordId(table, id).startsWith('[')) return change;
+        // The released importer compares record_id to its legacy journal
+        // verbatim and also parses it for SQL. A structured string bypasses
+        // that conflict check. An array requires an updated reader and makes
+        // older readers reject the file before applying any rows.
+        const columns = syncCompositeKeyColumns(table)!;
+        return { ...change, record_id: parseRecordKeyValues(table, id, columns) };
+      });
+      const wireData = { ...data, pending_changes: pendingChanges };
+      for (const token of jsonChunksLossless(wireData as unknown as DbJson, true)) {
         const bytes = utf8Encode(token);
         for (let offset = 0; offset < bytes.length;) {
           const count = Math.min(bytes.length - offset, buffer.length - used);
@@ -271,6 +290,11 @@ export async function importSyncData(
   let failed = 0;
   let recordConflicts = 0;
   if (importData.pending_changes.length > 0) {
+    const destinations = new Set(importData.pending_changes.map(change =>
+      change.database_name ?? inferDatabaseFromTable(change.table_name)));
+    const paths = databases.filter(name => destinations.has(name)).map(name => storage.pathOf(name));
+    const activeCommits = () => paths.flatMap(path => activeV5HeadCommit(path) ?? []);
+    for (let commits = activeCommits(); commits.length; commits = activeCommits()) await Promise.all(commits);
     let applied;
     try {
       applied = applyDownloadedChangesToDatabases(

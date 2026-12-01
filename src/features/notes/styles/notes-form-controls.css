@@ -1,5 +1,5 @@
 /* 笔记模块通用表单控件：属性面板、学习属性、关系、模板与新建对话框共用。
- * 28px 控件高度、6px 圆角、token 色；触屏 44px / 16px 防 iOS 缩放。 */
+ * 紧凑 32–36px 控件高度、6px 圆角、token 色；移动端输入 16px 防 iOS 缩放且固定紧凑行高。 */
 
 .notes-field {
   display: grid;
@@ -9,7 +9,7 @@
 
 .notes-field > span {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: 0.8125rem;
 }
 
 .notes-input,
@@ -17,16 +17,43 @@
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  height: 28px;
-  padding: 0 8px;
+  height: 32px;
+  padding: 4px 8px;
   border: 1px solid var(--notes-hairline, hsl(var(--border)));
   border-radius: 6px;
   background-color: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: 0.875rem;
+  line-height: 1.35;
   outline: none;
   transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+input[type='date'].notes-input {
+  appearance: none;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+input[type='date'].notes-input[data-empty='true']:not(:focus) {
+  color: hsl(var(--muted-foreground) / 70%);
+}
+
+input[type='date'].notes-input::-webkit-date-and-time-value {
+  margin: 0;
+  min-height: 1.25em;
+  text-align: left;
+}
+
+input[type='date'].notes-input::-webkit-datetime-edit,
+input[type='date'].notes-input::-webkit-datetime-edit-fields-wrapper {
+  padding: 0;
+  line-height: 1.25;
+}
+
+input[type='date'].notes-input::-webkit-datetime-edit-text {
+  padding: 0 1px;
 }
 
 .notes-input:focus-visible,
@@ -80,14 +107,14 @@ textarea.notes-input {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 26px;
+  height: 32px;
   padding: 0 10px;
   border: 1px solid hsl(var(--border));
   border-radius: 6px;
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: 0.875rem;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms ease, opacity 120ms ease;
@@ -138,50 +165,125 @@ textarea.notes-input {
   outline-offset: -2px;
 }
 
-@media (pointer: coarse) {
+@media (width <= 767.98px), (pointer: coarse) {
   .notes-input,
   .notes-select {
-    height: 44px;
-    font-size: 16px;
+    height: var(--notes-panel-row-height, 42px);
+    min-height: var(--notes-panel-row-height, 42px);
+    padding: 6px 10px;
+    font-size: calc(var(--notes-panel-control-size, clamp(16px, 4vw, 17.5px)) * var(--font-size-scale, 1));
+    line-height: 1.3;
+  }
+
+  .notes-select {
+    padding-right: 10px;
+  }
+
+  input[type='date'].notes-input {
+    height: var(--notes-panel-row-height, 42px);
+    min-height: var(--notes-panel-row-height, 42px);
+    max-height: var(--notes-panel-row-height, 42px);
+    padding-block: 5px;
+    font-family: inherit;
+    font-size: calc(var(--notes-panel-control-size, clamp(16px, 4vw, 17.5px)) * var(--font-size-scale, 1));
   }
 
   .notes-btn {
-    height: 44px;
+    min-height: 40px;
+    height: auto;
+    padding-block: 6px;
+    font-size: calc(var(--notes-panel-body-size, clamp(15px, 3.8vw, 17px)) * var(--font-size-scale, 1));
   }
 }
 
-/* 学习属性：Notion 式属性行（左标签 / 右值），值控件平时无框 */
+/* 学习属性：Notion 式双栏属性行（左标签 / 右值），紧凑行高 + 轻分割线 */
 .notes-learn-props {
   display: grid;
-  gap: 1px;
+  gap: 0;
   min-width: 0;
-  margin: 10px 0 0;
+  margin: 8px 0 0;
   padding: 0;
   border: 0;
-  font-size: 12px;
+  font-size: 0.875rem;
 }
 
 .notes-learn-props-title {
   margin-bottom: 4px;
   padding: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: 0.875rem;
   font-weight: 500;
 }
 
 .notes-learn-prop {
   display: grid;
-  grid-template-columns: minmax(56px, 34%) minmax(0, 1fr);
+  grid-template-columns: minmax(76px, 34%) minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 3px 0;
+}
+
+.notes-learn-prop + .notes-learn-prop {
+  border-top: 1px solid hsl(var(--border) / 40%);
+}
+
+.notes-learn-prop .notes-learn-select-trigger {
+  height: 32px;
+  min-height: 32px;
+  font-size: 0.875rem;
+}
+
+@media (width <= 767.98px), (pointer: coarse) {
+  .notes-learn-props {
+    font-size: calc(var(--notes-panel-body-size, clamp(15px, 3.8vw, 17px)) * var(--font-size-scale, 1));
+  }
+
+  .notes-learn-props-title {
+    margin-bottom: 6px;
+    font-size: calc(var(--notes-panel-heading-size, clamp(14px, 3.5vw, 16px)) * var(--font-size-scale, 1));
+  }
+
+  .notes-learn-prop {
+    min-height: var(--notes-panel-row-height, 44px);
+    padding: 4px 0;
+  }
+
+  .notes-learn-prop-label {
+    font-size: calc(var(--notes-panel-body-size, clamp(15px, 3.8vw, 17px)) * var(--font-size-scale, 1));
+  }
+
+  .notes-learn-prop .notes-learn-select-trigger {
+    height: var(--notes-panel-row-height, 42px);
+    min-height: var(--notes-panel-row-height, 42px);
+    padding-inline: 10px;
+    font-size: calc(var(--notes-panel-control-size, clamp(16px, 4vw, 17.5px)) * var(--font-size-scale, 1));
+    line-height: 1.3;
+  }
+
+  .notes-learn-props-hint,
+  .notes-learn-props-status,
+  .notes-learn-prop-note {
+    font-size: calc(var(--notes-panel-meta-size, clamp(13px, 3.2vw, 14.5px)) * var(--font-size-scale, 1));
+  }
+
+  .notes-origin-row {
+    min-height: var(--notes-panel-row-height, 44px);
+    font-size: calc(var(--notes-panel-body-size, clamp(15px, 3.8vw, 17px)) * var(--font-size-scale, 1));
+  }
+
+  .notes-origin-label,
+  .notes-origin-link {
+    font-size: calc(var(--notes-panel-body-size, clamp(15px, 3.8vw, 17px)) * var(--font-size-scale, 1));
+  }
 }
 
 .notes-learn-prop-label {
   overflow: hidden;
-  padding-left: 4px;
+  padding-left: 2px;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: 0.875rem;
+  line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -190,14 +292,14 @@ textarea.notes-input {
   grid-column: 2;
   padding: 0 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: 0.75rem;
 }
 
 .notes-learn-props-hint {
-  margin: 4px 0 0;
-  padding-left: 4px;
+  margin: 6px 0 0;
+  padding-left: 2px;
   color: hsl(var(--muted-foreground) / 80%);
-  font-size: 11px;
+  font-size: 0.75rem;
   line-height: 1.45;
 }
 
@@ -213,32 +315,22 @@ textarea.notes-input {
   flex: 1;
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: 0.75rem;
 }
 
 .notes-learn-props-status:empty {
   visibility: hidden;
 }
 
-@media (pointer: coarse) {
-  .notes-learn-prop {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
-    min-height: 0;
-    margin-bottom: 6px;
-  }
-
-  .notes-learn-prop-note {
-    grid-column: 1;
-  }
-}
-
 /* 轻量折叠项（替代原生 details 外观） */
 .notes-disclosure > summary {
   width: fit-content;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
   border-radius: 4px;
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: 0.8125rem;
   list-style: none;
   cursor: pointer;
 }
@@ -369,18 +461,18 @@ h4.notes-learn-props-title {
 /* 笔记来源行（属性面板首行） */
 .notes-origin-row {
   display: grid;
-  grid-template-columns: minmax(56px, 34%) minmax(0, 1fr);
+  grid-template-columns: minmax(76px, 34%) minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 10px 12px 0;
-  font-size: 12px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px 2px;
+  font-size: 0.875rem;
 }
 
 .notes-origin-label {
-  padding-left: 4px;
+  padding-left: 2px;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: 0.875rem;
 }
 
 .notes-origin-link {
@@ -388,14 +480,14 @@ h4.notes-learn-props-title {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  height: 26px;
+  height: 32px;
   padding: 0 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: 0.875rem;
   text-align: left;
   cursor: pointer;
   transition: background-color 120ms ease;

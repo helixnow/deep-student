@@ -1,10 +1,7 @@
-/** execution-runtime capabilities against the official desktop profile (real owner services, no stubs):
+/** Execution runtime against the official desktop profile with a test model transport:
  * pipeline.rs session title (summary.rs:51), tool_loop.rs:1618 llm_usage_logs rows, prompt.rs:236 user profile,
  * prompt_builder.rs:1037 learner profile, prompt.rs:178 insight existence hints.
  */
-import { createServer } from 'node:http';
-import { once } from 'node:events';
-import type { AddressInfo } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,15 +19,24 @@ import type { PipelinePostCommitEffects } from '../src/persistence-port.ts';
 vi.mock('@/utils/platform', () => ({ getPlatform: () => 'macos' }));
 
 const titleRequests: Record<string, unknown>[] = [];
-const server = createServer(async (request, response) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  titleRequests.push(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
-  response.writeHead(200, { 'content-type': 'application/json' });
-  response.end(JSON.stringify({ id: 'cmpl-title', model: 'title-model',
+const chatRequests: { messages: { role: string; content: unknown }[] }[] = [];
+const modelBaseUrl = 'http://127.0.0.1:8123/v1';
+const modelFetch: typeof fetch = async (input, init) => {
+  expect(String(input)).toBe(`${modelBaseUrl}/chat/completions`);
+  const payload = JSON.parse(String(init?.body));
+  if (payload.stream === true) {
+    chatRequests.push(payload);
+    const event = { choices: [{ delta: { content: 'Here is the explanation.' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } };
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }
+  titleRequests.push(payload);
+  return Response.json({ id: 'cmpl-title', model: 'title-model',
     choices: [{ index: 0, message: { role: 'assistant', content: '{"title":"线代复习计划","tags":["线性代数","复习"]}' },
-      finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } }));
-});
+      finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 } });
+};
 
 let root = '';
 let host: TestHost | undefined;
@@ -38,7 +44,7 @@ const warn = vi.fn();
 let deps: ExecutionDependencies;
 
 beforeAll(async () => {
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  vi.stubGlobal('fetch', modelFetch);
   root = await mkdtemp(join(tmpdir(), 'dstu-exec-prod-'));
   vi.stubEnv('XDG_DATA_HOME', join(root, 'data'));
   vi.stubEnv('XDG_CONFIG_HOME', join(root, 'config'));
@@ -50,7 +56,7 @@ beforeAll(async () => {
   const loaded = await loadStartupProfile(host.runtime, { official: OFFICIAL_PROFILE_PATH });
   expect(loaded.degraded).toEqual([]);
   await host.ctx.llm.saveApiConfigurations([{ id: 'cfg-title', name: 'title', apiKey: '', authMode: 'none',
-    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: 'title-model',
+    baseUrl: modelBaseUrl, model: 'title-model',
     apiProtocol: 'openai_chat_completions', modelAdapter: 'general', enabled: true, isMultimodal: false,
     isReasoning: false, isEmbedding: false, isReranker: false }]);
   await host.ctx.llm.saveModelAssignments({ chat_title_model_config_id: 'cfg-title' });
@@ -61,7 +67,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await host?.dispose();
-  server.close();
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   if (root) await rm(root, { recursive: true, force: true });
 });
@@ -222,6 +228,78 @@ describe('execution-runtime against the official desktop profile', () => {
     expect(turn2.handled).toBe(true);
     expect(turn2.kernel).toBe(turn1.kernel);
     expect(turn2.delta).toContain('先给思路提示，不直接给完整解答');
+  });
+
+  it('sends scoped rules on regular chat requests and suppresses frozen memory when privacy is enabled or unreadable', async () => {
+    const activeHost = host!;
+    const id = session('prod-memory-privacy');
+    const saveRule = (instruction: string, scope: string) => activeHost.invoke('plugin:host|call', {
+      caller: 'dstu.memory', service: 'memoryProvider', method: 'mutateFromUser',
+      args: [{ kind: 'upsert_rule', input: { instruction, scope, pinned: true } }],
+    });
+    const turn = async (index: number, content: string) => {
+      const assistantMessageId = `msg_privacy_assistant_${index}`;
+      const before = chatRequests.length;
+      expect(await activeHost.ctx.chatPipeline.execute({ window: 'main', webview: 'main' }, {
+        sessionId: id, content, userMessageId: `msg_privacy_user_${index}`, assistantMessageId,
+        options: { modelId: 'cfg-title', enableThinking: false, disableTools: true, autoMemoryExtraction: false },
+      }, new AbortController().signal, null)).toBe(assistantMessageId);
+      expect(chatRequests).toHaveLength(before + 1);
+      return chatRequests.at(-1)!.messages;
+    };
+    const mathRule = '讲解数学时用数轴表示区间';
+    const englishRule = '讲解英语时标注动词时态';
+    const weakPoint = '区间端点的开闭';
+    const insightTitle = '在数轴上先标出区间端点';
+    const setPrivacy = (enabled: boolean) => activeHost.invoke('memory_set_privacy_mode', { enabled });
+    memoryOwner().applyProfileUpdate({ weak_points_add: [{ subject: '数学', knowledge_point: weakPoint,
+      error_pattern: '常混淆圆括号与方括号', evidence_count: 2 }], weak_points_remove: [], goals_add: [], goals_remove: [] },
+    { source: 'test', reason: 'seed', limitPolicy: 'reject' });
+    const card = await activeHost.ctx.insight.createDraft({ title: insightTitle,
+      situation: '用数轴理解实数区间', stuck_point: '混淆区间端点的开闭', turning_point: '先找到两个端点',
+      rule: insightTitle, validity_conditions: '实数区间', ownership: 'self_reported' as never, evidence: [] });
+    await activeHost.ctx.insight.confirm(card.id, null);
+    await saveRule(mathRule, 'subject:math');
+
+    const first = await turn(1, '怎样理解实数区间？');
+    const firstSystem = first.find(message => message.role === 'system')?.content;
+    const firstSystemText = JSON.stringify(firstSystem);
+    expect(firstSystemText).toContain('<memory_kernel>');
+    expect(firstSystemText).toContain('学科标签仅适用于相关子问题');
+    expect(firstSystemText).toContain(`[subject:math] ${mathRule}`);
+    expect(firstSystemText).toContain(weakPoint);
+    expect(deps.prompt.insightHints(execution(id, insightTitle))).toContain(insightTitle);
+    await saveRule(englishRule, 'subject:english');
+
+    const expectPrivateRequest = (messages: unknown) => {
+      const body = JSON.stringify(messages);
+      for (const text of ['<memory_kernel>', '<memory_delta>', '<user_profile>', '<learner_profile>', '<insight_hints>',
+        mathRule, englishRule, weakPoint, insightTitle]) {
+        expect(body).not.toContain(text);
+      }
+    };
+    try {
+      await setPrivacy(true);
+      expect(await deps.prompt.memoryKernel!(execution(id, '什么是一般过去时？'))).toEqual({ kernel: null, delta: null, handled: true });
+      expectPrivateRequest(await turn(2, '用数轴理解实数区间时，怎么处理两个端点？'));
+    } finally {
+      await setPrivacy(false);
+    }
+
+    const privacyRead = vi.spyOn(activeHost.ctx.memory, 'isPrivacyMode').mockImplementation(() => {
+      throw new Error('Privacy setting is unreadable');
+    });
+    try {
+      expect(await deps.prompt.memoryKernel!(execution(id, '什么是一般过去时？'))).toEqual({ kernel: null, delta: null, handled: true });
+      expectPrivateRequest(await turn(3, '什么是一般过去时？'));
+    } finally {
+      privacyRead.mockRestore();
+    }
+
+    const restored = await turn(4, '怎么区分一般过去时和现在完成时？');
+    expect(JSON.stringify(restored.find(message => message.role === 'system')?.content)).toBe(firstSystemText);
+    expect(JSON.stringify(restored)).toContain('<memory_delta>');
+    expect(JSON.stringify(restored)).toContain(`[subject:english] ${englishRule}`);
   });
 
   it('memoryKernel and pluginExtensions resolve real session mode via chat_v2_sessions and safely fall back to null', async () => {

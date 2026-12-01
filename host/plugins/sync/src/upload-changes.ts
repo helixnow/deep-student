@@ -151,6 +151,7 @@ export async function uploadEnrichedChanges(
   storage: CloudStorage, changes: readonly EngineChange[], options: UploadChangesOptions,
   openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
 ): Promise<void> {
+  options.assertLeaseHealthy?.();
   if (changes.length === 0) { options.logger?.debug('[sync] 没有变更需要上传'); return; }
   const negotiated = await validateRemoteFormat(storage, true, options);
   const instanceId = await ensureRemoteInstanceId(storage, options, openState);
@@ -198,6 +199,7 @@ export async function uploadEnrichedChanges(
       }
     }
   } else await putVerified(storage, key, bytes, options);
+  options.assertLeaseHealthy?.();
   state.markPublishedSeq(instanceId, options.deviceId, seq);
   if (advanced && options.localStorage && nextFloorMs > persistedFloorMs) {
     const affectedDbs = [...new Set(outgoingChanges

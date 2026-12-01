@@ -1,10 +1,31 @@
 import React, { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pen } from '@phosphor-icons/react';
+import {
+  ArrowClockwise,
+  ChatCircle,
+  CircleNotch,
+  Copy,
+  DotsThree,
+  Download,
+  GearSix,
+  Notebook,
+  PencilSimple,
+  Plus,
+} from '@phosphor-icons/react';
 import { InputPanel } from './InputPanel';
 import { InputSummaryBar } from './InputSummaryBar';
 import { ResultPanel } from './ResultPanel';
 import { InlineSettingsPanel } from './InlineSettingsPanel';
+import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
+import { DsButton } from '@/components/ui/DsButton';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuLabel,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
 import { useWbSysSize } from '@/features/workbench/apps/system/useWbSysSize';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -28,7 +49,7 @@ import {
   resolveRubricMetaById,
   type GradedRubricMeta,
 } from './rubricResultContext';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import './EssayGradingResponsive.css';
 
 interface GradingMainProps {
@@ -127,6 +148,11 @@ interface GradingMainProps {
   settingsAsPage?: boolean;
   /** ★ 标签页保活：当前是否为活跃标签页；非活跃（display:none 驻留）实例不注册返回键。未传视为活跃 */
   isActive?: boolean;
+  /** 移动端统一顶栏标题（由宿主会话标题提供） */
+  sessionTitle?: string;
+  /** 移动端统一顶栏「引用到对话」回调 */
+  onInjectToChat?: () => void;
+  isInjectingToChat?: boolean;
   roundNavigation?: {
     currentIndex: number;
     total: number;
@@ -204,6 +230,9 @@ export const GradingMain: React.FC<GradingMainProps> = ({
   onModesChange,
   settingsAsPage = false,
   isActive,
+  sessionTitle,
+  onInjectToChat,
+  isInjectingToChat = false,
   roundNavigation,
 }) => {
   // 容器级断点：工作台可能运行在 workbench 窗口里（窗口远窄于视口），
@@ -213,7 +242,7 @@ export const GradingMain: React.FC<GradingMainProps> = ({
   // 而 compact 阈值是 640——640~767 的视口若只看容器分级会误走桌面
   // 分栏 + 设置整页替换且不注册返回键，故两者取并集。
   // 桌面视口（≥768）下 viewport 分支恒为 false，行为不变。
-  const { t } = useTranslation(['essay_grading']);
+  const { t } = useTranslation(['essay_grading', 'common', 'learningHub']);
   const { ref: layoutRef, sizeClass } = useWbSysSize();
   const { isSmallScreen: viewportIsSmallScreen } = useBreakpoint();
   const isSmallScreen = sizeClass === 'compact' || viewportIsSmallScreen;
@@ -429,6 +458,202 @@ export const GradingMain: React.FC<GradingMainProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [isActive, useSettingsPage, showPromptEditor, setShowPromptEditor]);
 
+  // 小屏互斥编辑原文子态：Android 返回键先收起编辑回到分数报告，再退出作文页
+  useEffect(() => {
+    if (isActive === false || !isSmallScreen || showPromptEditor || !resultActive || !inputExpanded) return;
+    return registerBackHandler(() => {
+      setInputExpanded(false);
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [isActive, isSmallScreen, showPromptEditor, resultActive, inputExpanded]);
+
+  const mobileLengthLabel = React.useMemo(
+    () =>
+      inputTextStats.englishWords >= inputTextStats.hanChars
+        ? t('essay_grading:input_summary.word_count', { count: inputTextStats.englishWords })
+        : t('essay_grading:input_summary.han_count', { count: inputTextStats.hanChars }),
+    [inputTextStats.englishWords, inputTextStats.hanChars, t],
+  );
+  const mobileRoundLabel = React.useMemo(() => {
+    if (!resultActive || currentRound <= 0) return null;
+    if (roundNavigation && roundNavigation.total > 1) {
+      return t('essay_grading:round.label_fraction', {
+        current: currentRound,
+        total: Math.max(roundNavigation.total, currentRound),
+      });
+    }
+    return t('essay_grading:round.label', { number: currentRound });
+  }, [currentRound, resultActive, roundNavigation, t]);
+  const mobileSubtitle = React.useMemo(
+    () => [modeName, mobileLengthLabel, mobileRoundLabel].filter(Boolean).join(' · '),
+    [mobileLengthLabel, mobileRoundLabel, modeName],
+  );
+
+  const handleMobileBack = React.useCallback(() => {
+    if (showPromptEditor) {
+      setShowPromptEditor(false);
+      return;
+    }
+    if (resultActive && inputExpanded) {
+      setInputExpanded(false);
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
+  }, [inputExpanded, resultActive, setShowPromptEditor, showPromptEditor]);
+
+  const mobileHeaderRightActions = React.useMemo(() => {
+    const hasResultText = Boolean(gradingResult);
+    const hasMultipleRounds = Boolean(roundNavigation && roundNavigation.total > 1);
+    return (
+      <>
+        {onInjectToChat && (
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="icon"
+            iconOnly
+            onClick={onInjectToChat}
+            disabled={isInjectingToChat}
+            aria-label={t('learningHub:contextMenu.referenceToChat', { defaultValue: '引用到对话' })}
+            title={t('learningHub:contextMenu.referenceToChat', { defaultValue: '引用到对话' })}
+          >
+            <ChatCircle size={20} />
+          </DsButton>
+        )}
+        <AppMenu>
+          <AppMenuTrigger asChild>
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="icon"
+              iconOnly
+              data-testid="essay-mobile-header-more"
+              aria-label={t('common:more', { defaultValue: '更多' })}
+              title={t('common:more', { defaultValue: '更多' })}
+            >
+              <DotsThree size={22} weight="bold" />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent align="end" width={204}>
+            {resultActive && (
+              <>
+                <AppMenuItem
+                  icon={<PencilSimple size={15} />}
+                  onClick={() => setInputExpanded((prev) => !prev)}
+                >
+                  {inputExpanded
+                    ? t('essay_grading:input_summary.collapse')
+                    : isGrading
+                      ? t('essay_grading:input_summary.view')
+                      : t('essay_grading:input_summary.edit')}
+                </AppMenuItem>
+                {isGrading ? (
+                  <AppMenuItem
+                    icon={<CircleNotch size={15} className="animate-spin motion-reduce:animate-none" />}
+                    onClick={onCancelGrading}
+                  >
+                    {t('essay_grading:actions.cancel_grading')}
+                  </AppMenuItem>
+                ) : (
+                  <AppMenuItem
+                    icon={<ArrowClockwise size={15} />}
+                    disabled={!canGrade}
+                    onClick={onGrade}
+                  >
+                    {t('essay_grading:input_summary.regrade')}
+                  </AppMenuItem>
+                )}
+                <AppMenuSeparator />
+              </>
+            )}
+            {hasMultipleRounds && roundNavigation && (
+              <>
+                <AppMenuLabel>{t('essay_grading:round_navigation.title')}</AppMenuLabel>
+                {Array.from({ length: roundNavigation.total }, (_, idx) => (
+                  <AppMenuItem
+                    key={idx}
+                    checked={idx === roundNavigation.currentIndex}
+                    onClick={() => {
+                      if (roundNavigation.onSelect) {
+                        roundNavigation.onSelect(idx);
+                      } else if (idx < roundNavigation.currentIndex) {
+                        roundNavigation.onPrev();
+                      } else if (idx > roundNavigation.currentIndex) {
+                        roundNavigation.onNext();
+                      }
+                    }}
+                  >
+                    {t('essay_grading:round.label', { number: idx + 1 })}
+                  </AppMenuItem>
+                ))}
+                <AppMenuSeparator />
+              </>
+            )}
+            {hasResultText && (
+              <>
+                <AppMenuItem icon={<Copy size={15} />} onClick={onCopyResult}>
+                  {t('essay_grading:result_section.copy')}
+                </AppMenuItem>
+                {onSaveAsNote && !isGrading && (
+                  <AppMenuItem icon={<Notebook size={15} />} onClick={onSaveAsNote}>
+                    {t('essay_grading:result_section.save_as_note')}
+                  </AppMenuItem>
+                )}
+                <AppMenuItem icon={<Download size={15} />} onClick={onExportResult}>
+                  {t('essay_grading:result_section.export')}
+                </AppMenuItem>
+                <AppMenuSeparator />
+              </>
+            )}
+            {!isGrading && (
+              <AppMenuItem icon={<Plus size={15} />} onClick={handleOpenCustomRubric}>
+                {t('essay_grading:mode.manage_custom_rubric')}
+              </AppMenuItem>
+            )}
+            <AppMenuItem
+              icon={<GearSix size={15} />}
+              checked={showPromptEditor}
+              onClick={() => setShowPromptEditor(!showPromptEditor)}
+            >
+              {t('essay_grading:settings.title')}
+            </AppMenuItem>
+          </AppMenuContent>
+        </AppMenu>
+      </>
+    );
+  }, [
+    canGrade,
+    gradingResult,
+    handleOpenCustomRubric,
+    inputExpanded,
+    isGrading,
+    isInjectingToChat,
+    onCancelGrading,
+    onCopyResult,
+    onExportResult,
+    onGrade,
+    onInjectToChat,
+    onSaveAsNote,
+    resultActive,
+    roundNavigation,
+    setShowPromptEditor,
+    showPromptEditor,
+    t,
+  ]);
+
+  const hasMobileSubviewHost = useMobileSubviewChrome(
+    {
+      title: showPromptEditor
+        ? t('essay_grading:settings.title')
+        : (sessionTitle || t('essay_grading:page_title')),
+      subtitle: showPromptEditor ? undefined : (mobileSubtitle || undefined),
+      onBack: handleMobileBack,
+      rightActions: mobileHeaderRightActions,
+    },
+    viewportIsSmallScreen && isActive !== false,
+  );
+  const useShellMobileHeader = viewportIsSmallScreen && hasMobileSubviewHost;
+
   // 桌面 / 窄屏兜底 Esc：InlineSettingsPanel 在 document 冒泡阶段优先处理内部子表单
   // （自定义标准 / 编辑模式）并 preventDefault；此处监听 window 冒泡兜底，确保按分层顺序关闭设置页。
   useEventRegistry(
@@ -548,6 +773,7 @@ export const GradingMain: React.FC<GradingMainProps> = ({
       currentRound={currentRound}
       roundNavigation={roundNavigation}
       navigateRoundsInHeader={inputCollapsed}
+      compactMobileChrome={useShellMobileHeader}
       gradingModeId={resultGradingModeId}
       staleRubric={showPromptEditor ? null : staleRubric}
       onRegradeWithSelectedRubric={handleRegradeWithSelectedRubric}
@@ -643,7 +869,7 @@ export const GradingMain: React.FC<GradingMainProps> = ({
             </div>
           ) : inputCollapsed ? (
             <div className="flex h-full min-h-0 flex-col bg-background">
-              {inputSummaryBar}
+              {!useShellMobileHeader && inputSummaryBar}
               <div className="flex flex-1 min-h-0">{resultPanel}</div>
             </div>
           ) : isSmallScreen ? (

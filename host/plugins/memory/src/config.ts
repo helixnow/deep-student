@@ -1,6 +1,6 @@
 import type { AutoExtractFrequency, EvolutionTuning } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { getConfigValue, setConfigValue } from '../repository/config.ts';
+import { getConfigValue, readConfigValue, setConfigValue } from '../repository/config.ts';
 import {
   createFolder, findSyncedMemoryRoot, folderExists, getFolder, listFoldersByParent,
   listItemsByFolder, moveFolder, moveItemToFolder, softDeleteFolder,
@@ -138,7 +138,10 @@ export class MemoryConfig {
     return folder.id;
   }
   setPrivacyMode(enabled: boolean): void { this.set(CONFIG_KEYS.privacyMode, String(enabled)); }
-  isPrivacyMode(): boolean { return (this.get(CONFIG_KEYS.privacyMode) ?? 'false') === 'true'; }
+  isPrivacyMode(): boolean {
+    const value = readConfigValue(this._database(), CONFIG_KEYS.privacyMode);
+    return value !== null && value !== 'false';
+  }
   isAutoCreateSubfolders(): boolean { return (this.get(CONFIG_KEYS.autoCreateSubfolders) ?? 'true') === 'true'; }
   getDefaultCategory(): string { return this.get(CONFIG_KEYS.defaultCategory) ?? '通用'; }
   setAutoCreateSubfolders(enabled: boolean): void { this.set(CONFIG_KEYS.autoCreateSubfolders, String(enabled)); }

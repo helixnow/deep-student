@@ -31,6 +31,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
@@ -1208,7 +1209,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             <div
               role="group"
               aria-label={t('library.create.typeLabel', { defaultValue: 'Card type' })}
-              className="inline-flex items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+              className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
             >
               <DsButton
                 type="button"
@@ -1218,7 +1219,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 data-testid="fc-edit-mode-basic"
                 onClick={() => setDraftClozeMode(false)}
                 className={cn(
-                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
+                  coarseHitClassFor32,
                   !draftClozeMode
                     ? 'bg-card text-foreground shadow-sm hover:bg-card'
                     : 'text-muted-foreground hover:text-foreground',
@@ -1234,7 +1236,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 data-testid="fc-edit-mode-cloze"
                 onClick={() => setDraftClozeMode(true)}
                 className={cn(
-                  'min-h-[32px] rounded-md px-2.5 text-xs font-medium',
+                  '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
+                  coarseHitClassFor32,
                   draftClozeMode
                     ? 'bg-card text-foreground shadow-sm hover:bg-card'
                     : 'text-muted-foreground hover:text-foreground',
@@ -1245,11 +1248,11 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             </div>
             <DsButton
               type="button"
-              variant="default"
+              variant="ghost"
               size="sm"
               data-testid="fc-edit-insert-cloze"
               onClick={handleInsertEditCloze}
-              className="min-h-[36px] gap-1.5 text-xs"
+              className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
             >
               <BracketsCurly size={14} aria-hidden="true" />
               <span>

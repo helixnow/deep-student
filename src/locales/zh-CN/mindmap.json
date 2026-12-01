@@ -66,6 +66,7 @@
     "redoDisabled": "没有可重做的操作",
     "masteryOverlay": "掌握度",
     "masteryOverlayHint": "显示 FSRS 记忆与背诵掌握度热力",
+    "nodeFormat": "节点格式",
     "quoteToChat": "引用到 AI 对话"
   },
   "preferences": {

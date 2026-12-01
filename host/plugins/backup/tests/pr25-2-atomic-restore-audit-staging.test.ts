@@ -37,7 +37,7 @@ function temp(prefix: string): string {
 
 const LIVE_AUDIT_MARKER = 'live-active-audit-marker-untouched';
 const BACKUP_AUDIT_MARKER = 'backup-snapshot-audit-marker';
-const LIVE_MASTER_KEY = 'LIVE_MASTER_KEY_BYTES_ORIGINAL_000000000000=';
+const LIVE_MASTER_KEY = Buffer.alloc(32, 0x11).toString('base64');
 const LIVE_KEY_SEED = '11'.repeat(32);
 const BACKUP_MASTER_KEY = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=';
 const BACKUP_KEY_SEED = 'bb'.repeat(32);
@@ -114,11 +114,11 @@ async function setupRestoreHarness() {
   host.ctx.provide('dataSpace', dataSpace);
   await installSyncService(host);
 
-  // Seed live active crypto keys & live shared databases/audit.db that MUST remain untouched on failure!
+  // Seed the live keys and active slot's audit database.
   writeFileSync(join(base, '.master_key'), LIVE_MASTER_KEY);
   mkdirSync(join(base, '.secure'), { recursive: true });
   writeFileSync(join(base, '.secure', '.key_seed'), LIVE_KEY_SEED);
-  const liveAuditPath = join(base, 'databases', 'audit.db');
+  const liveAuditPath = join(dataSpace.slotDir('slotA'), 'databases', 'audit.db');
   createMarkerDb(liveAuditPath, LIVE_AUDIT_MARKER);
 
   return { host, base, dataSpace, liveAuditPath };
@@ -167,7 +167,7 @@ function buildRestorableBackup(backupId: string, mutateManifest?: (manifest: Bac
   return Object.assign(manifest, { __files: files }) as BackupManifest;
 }
 
-describe('PR-25-2: atomic backup restore topology & shared audit.db staging', () => {
+describe('PR-25-2: atomic cutover and candidate-slot audit staging', () => {
   it('does NOT commit cutover, overwrite crypto keys, or touch active audit.db when consumeCompleteDomains fails', async ({ signal }) => {
     const { host, base, dataSpace, liveAuditPath } = await setupRestoreHarness();
 
@@ -212,7 +212,7 @@ describe('PR-25-2: atomic backup restore topology & shared audit.db staging', ()
     expect(readFileSync(join(base, '.master_key'), 'utf8')).toBe(LIVE_MASTER_KEY);
     expect(readFileSync(join(base, '.secure', '.key_seed'), 'utf8')).toBe(LIVE_KEY_SEED);
 
-    // 3. Active shared databases/audit.db MUST remain completely untouched and staging cleaned up!
+    // 3. The active slot keeps its audit records and staging is cleaned up.
     expect(readMarker(liveAuditPath)).toBe(LIVE_AUDIT_MARKER);
     expect(existsSync(join(dataSpace.slotDir('slotB'), RESTORE_AUDIT_STAGING_DIR_NAME))).toBe(false);
   });
@@ -250,7 +250,7 @@ describe('PR-25-2: atomic backup restore topology & shared audit.db staging', ()
     expect(readFileSync(join(base, '.master_key'), 'utf8')).toBe(LIVE_MASTER_KEY);
     expect(readFileSync(join(base, '.secure', '.key_seed'), 'utf8')).toBe(LIVE_KEY_SEED);
 
-    // 3. Active shared databases/audit.db MUST remain completely untouched and staging cleaned up!
+    // 3. The active slot keeps its audit records and staging is cleaned up.
     expect(readMarker(liveAuditPath)).toBe(LIVE_AUDIT_MARKER);
     expect(existsSync(join(dataSpace.slotDir('slotB'), RESTORE_AUDIT_STAGING_DIR_NAME))).toBe(false);
   });
@@ -265,6 +265,12 @@ describe('PR-25-2: atomic backup restore topology & shared audit.db staging', ()
     delete (manifestWithFiles as Partial<typeof manifestWithFiles>).__files;
     writeBackup(hostBackupRoot(host), manifestWithFiles, files);
 
+    const targetAuditPath = join(dataSpace.slotDir('slotB'), 'databases', 'audit.db');
+    const markPending = dataSpace.markRestoreCutoverPending.bind(dataSpace);
+    const cutover = vi.spyOn(dataSpace, 'markRestoreCutoverPending').mockImplementation((slot, id) => {
+      expect(readMarker(targetAuditPath)).toBe(BACKUP_AUDIT_MARKER);
+      markPending(slot, id);
+    });
     const started = await host.invoke<{ job_id: string }>('data_governance_restore_backup', {
       backupId: manifestWithFiles.backup_id,
     });
@@ -278,7 +284,10 @@ describe('PR-25-2: atomic backup restore topology & shared audit.db staging', ()
     });
     expect(readFileSync(join(base, '.master_key'), 'utf8')).toBe(BACKUP_MASTER_KEY);
     expect(readFileSync(join(base, '.secure', '.key_seed'), 'utf8')).toBe(BACKUP_KEY_SEED);
-    expect(readMarker(liveAuditPath)).toBe(BACKUP_AUDIT_MARKER);
+    expect(cutover).toHaveBeenCalledOnce();
+    expect(readMarker(liveAuditPath)).toBe(LIVE_AUDIT_MARKER);
+    expect(readMarker(targetAuditPath)).toBe(BACKUP_AUDIT_MARKER);
+    expect(existsSync(join(base, 'databases', 'audit.db'))).toBe(false);
     expect(existsSync(join(dataSpace.slotDir('slotB'), RESTORE_AUDIT_STAGING_DIR_NAME))).toBe(false);
   });
 });

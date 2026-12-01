@@ -49,7 +49,7 @@ describe('Notes and outline visual contracts', () => {
 
     // Inspector width & coarse tab targets
     expect(workspace).toContain('clamp(236px, 22vw, 300px)');
-    expect(backlinks).toMatch(/@media\s*\(pointer:\s*coarse\)[\s\S]*\.notes-backlinks-panel-tab\s*\{[^}]*min-width:\s*44px/s);
+    expect(backlinks).toMatch(/@media[^{]*\(pointer:\s*coarse\)[\s\S]*\.notes-backlinks-panel-tab\s*\{[^}]*min-width:\s*44px/s);
     // Avoid double top divider on properties tab
     expect(propsEditor).toContain('.notes-props-editor:not(:first-child)');
     expect(propsEditor).not.toMatch(/\.notes-props-editor\s*\{[^}]*border-top:/s);

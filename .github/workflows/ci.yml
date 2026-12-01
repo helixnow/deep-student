@@ -274,10 +274,17 @@ jobs:
           MIGRATION_GATE_MODE: upgrade
         run: npx vitest run -c vitest.host.config.ts host/platform/storage/tests/migration-integration.test.ts -t 'MIGRATION_FIXTURE_ROOT'
 
+  host-checks:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code != 'false'
+    uses: ./.github/workflows/host-checks.yml
+    permissions:
+      contents: read
+
   required:
     name: CI Required
     if: always()
-    needs: [build-config, plugin-consistency, frontend, frontend-tests, changes, provider-contract, migration-gate, examples]
+    needs: [build-config, plugin-consistency, frontend, frontend-tests, changes, provider-contract, migration-gate, host-checks, examples]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -287,13 +294,14 @@ jobs:
           PROVIDER_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true' }}
           CODE_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code != 'false' }}
         run: |
-          node -e '
+          node <<'NODE'
             const n = JSON.parse(process.env.RESULTS);
             for (const [k, v] of Object.entries(n)) {
               if (v.result === "skipped" && k === "provider-contract" && process.env.PROVIDER_REQUIRED !== "true") continue;
-              if (v.result === "skipped" && k === "migration-gate" && process.env.CODE_REQUIRED !== "true") continue;
+              if (v.result === "skipped" && (k === "migration-gate" || k === "host-checks") && process.env.CODE_REQUIRED !== "true") continue;
               if (v.result !== "success") throw Error(`${k}: ${v.result}`);
-            }'
+            }
+          NODE
 
   examples:
     name: Community Plugin Examples

@@ -17,6 +17,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import ts from 'typescript';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -674,13 +675,12 @@ function addNodePaths(obj, prefix, index) {
 }
 
 /**
- * 构建某语言的键索引：全命名空间并集下的裸键路径集合。
- * defaultNS: 'common' + fallbackNS: 其余全部命名空间，意味着运行时
- * 键只要在任一命名空间存在即可解析，因此按并集判断不会产生误报。
+ * 裸键保留全命名空间并集以兼容默认命名空间和回退配置。
+ * 显式 ns:key 必须在指定词典内存在，不能被其他词典的同名键掩盖。
  * 索引同时包含中间对象节点（returnObjects: true）与复数基名。
  */
 function buildLangKeyIndex(localeDir) {
-  const index = new Set();
+  const index = { all: new Set(), namespaces: new Map() };
   if (!fs.existsSync(localeDir)) return index;
   const files = fs.readdirSync(localeDir).filter(f => f.endsWith('.json'));
   for (const file of files) {
@@ -690,38 +690,87 @@ function buildLangKeyIndex(localeDir) {
     } catch {
       continue; // 解析错误已在第 2 节计入 summary.parseErrors
     }
-    addNodePaths(content, '', index);
+    const namespace = path.basename(file, '.json');
+    const keys = new Set();
+    addNodePaths(content, '', keys);
+    index.namespaces.set(namespace, keys);
+    for (const key of keys) index.all.add(key);
   }
   return index;
 }
 
-// t('key') / i18n.t('key') / i18next.t('key')；排除 props.t( 等其他成员调用
-const T_CALL_RE = /(?:^|[^\w$.])(?:i18n(?:ext)?\.)?t\(\s*(['"`])([^'"`\n]+?)\1/g;
-const I18N_KEY_ATTR_RE = /i18nKey=["']([^"']+)["']/g;
+function hasIndexedKey(index, reference) {
+  const [namespaceOrKey, key] = reference.split(':');
+  return key === undefined
+    ? index.all.has(namespaceOrKey)
+    : index.namespaces.get(namespaceOrKey)?.has(key) ?? false;
+}
+
 // 合法静态键：可选 ns 前缀 + 点分路径；带空格/中文/插值的字符串视为非键
 const KEY_CANDIDATE_RE = /^(?:[\w$-]+:)?[\w$-]+(?:\.[\w$-]+)*$/;
 
-function extractUsedKeysFromSource(content) {
-  const codeOnly = content
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/.*/g, '');
+function unwrapTypeScriptExpression(node) {
+  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)
+    || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node))) {
+    node = node.expression;
+  }
+  return node;
+}
+
+function staticNamespace(options) {
+  options = unwrapTypeScriptExpression(options);
+  if (!options || !ts.isObjectLiteralExpression(options)) return undefined;
+  for (let i = options.properties.length - 1; i >= 0; i--) {
+    const property = options.properties[i];
+    // Later spreads and computed properties can overwrite an earlier ns.
+    if (ts.isSpreadAssignment(property)) return undefined;
+    let name = property.name;
+    if (ts.isComputedPropertyName(name)) {
+      name = name.expression;
+      if (!ts.isStringLiteralLike(name) && !ts.isNumericLiteral(name)) return undefined;
+    }
+    if ((ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === 'ns') {
+      const value = ts.isPropertyAssignment(property) ? unwrapTypeScriptExpression(property.initializer) : undefined;
+      return value && ts.isStringLiteralLike(value) && /^[\w$-]+$/.test(value.text) ? value.text : undefined;
+    }
+  }
+  return undefined;
+}
+
+// t('key') / i18n.t('key') / i18next.t('key')；排除 props.t( 等其他成员调用
+function isTranslationCall(expression) {
+  if (ts.isIdentifier(expression)) return expression.text === 't';
+  return ts.isPropertyAccessExpression(expression) && expression.name.text === 't'
+    && ts.isIdentifier(expression.expression) && ['i18n', 'i18next'].includes(expression.expression.text);
+}
+
+function extractUsedKeysFromSource(file, content) {
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest);
 
   // keyPrefix 文件中裸键无法静态还原完整路径，仅保留显式 ns:key 引用
-  const hasKeyPrefix = codeOnly.includes('keyPrefix');
+  const hasKeyPrefix = content.includes('keyPrefix');
   const keys = [];
 
-  const pushCandidate = (candidate) => {
+  const pushCandidate = (candidate, node, namespace) => {
     if (!KEY_CANDIDATE_RE.test(candidate)) return;
-    if (hasKeyPrefix && !candidate.includes(':')) return;
-    keys.push(candidate);
+    const prefixed = candidate.includes(':');
+    if (hasKeyPrefix && !prefixed && namespace === undefined) return;
+    const fromOption = !prefixed && namespace !== undefined;
+    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+    keys.push({ key: fromOption ? `${namespace}:${candidate}` : candidate, line, fromOption });
   };
 
-  for (const match of codeOnly.matchAll(T_CALL_RE)) {
-    pushCandidate(match[2]);
+  function visit(node) {
+    if (ts.isCallExpression(node) && isTranslationCall(node.expression)) {
+      const [key, options] = node.arguments;
+      if (key && ts.isStringLiteralLike(key)) pushCandidate(key.text, node, staticNamespace(options));
+    } else if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name) && node.name.text === 'i18nKey'
+      && node.initializer && ts.isStringLiteral(node.initializer)) {
+      pushCandidate(node.initializer.text, node);
+    }
+    ts.forEachChild(node, visit);
   }
-  for (const match of codeOnly.matchAll(I18N_KEY_ATTR_RE)) {
-    pushCandidate(match[1]);
-  }
+  visit(source);
   return keys;
 }
 
@@ -746,7 +795,7 @@ function checkUsedTranslationKeys() {
     'locales/',
   ];
 
-  // bareKey -> Set<相对文件路径>
+  // 保留显式命名空间，避免同名裸键与限定键合并。
   const used = new Map();
   let scannedFiles = 0;
 
@@ -769,15 +818,13 @@ function checkUsedTranslationKeys() {
       if (shouldExcludePath(relPosix, excludePatterns)) continue;
 
       const content = fs.readFileSync(filePath, 'utf-8');
-      const candidates = extractUsedKeysFromSource(content);
+      const candidates = extractUsedKeysFromSource(filePath, content);
       if (candidates.length === 0) continue;
 
       scannedFiles++;
-      for (const candidate of candidates) {
-        const colonIdx = candidate.indexOf(':');
-        const bareKey = colonIdx >= 0 ? candidate.slice(colonIdx + 1) : candidate;
-        if (!used.has(bareKey)) used.set(bareKey, new Set());
-        used.get(bareKey).add(relPosix);
+      for (const { key, line, fromOption } of candidates) {
+        if (!used.has(key)) used.set(key, { location: `${relPosix}:${line}`, optionLocations: new Set() });
+        if (fromOption) used.get(key).optionLocations.add(`src/${relPosix}:${line}`);
       }
     }
   }
@@ -786,17 +833,23 @@ function checkUsedTranslationKeys() {
 
   const missingInZh = [];
   const missingInEn = [];
-  for (const [key, files] of used) {
-    if (!zhIndex.has(key)) missingInZh.push({ key, file: [...files][0] });
-    if (!enIndex.has(key)) missingInEn.push({ key, file: [...files][0] });
+  const missingOptions = [];
+  for (const [key, { location, optionLocations }] of used) {
+    const missingZh = !hasIndexedKey(zhIndex, key);
+    const missingEn = !hasIndexedKey(enIndex, key);
+    if (missingZh) missingInZh.push({ key, location });
+    if (missingEn) missingInEn.push({ key, location });
+    if (missingZh || missingEn) {
+      for (const site of optionLocations) missingOptions.push({ key, site });
+    }
   }
 
   console.log(`扫描 ${scannedFiles} 个含 t() 引用的源文件，提取 ${used.size} 个静态键`);
 
   const reportMissing = (label, list) => {
     log('red', `\n❌ ${label} 缺失 ${list.length} 个被引用键:`);
-    list.slice(0, 20).forEach(({ key, file }) => {
-      console.log(`   - ${key}  (${file})`);
+    list.slice(0, 20).forEach(({ key, location }) => {
+      console.log(`   - ${key}  (${location})`);
     });
     if (list.length > 20) {
       console.log(`   ... 还有 ${list.length - 20} 个键`);
@@ -808,6 +861,10 @@ function checkUsedTranslationKeys() {
   } else {
     if (missingInZh.length > 0) reportMissing('zh-CN', missingInZh);
     if (missingInEn.length > 0) reportMissing('en-US', missingInEn);
+    if (missingOptions.length > 0) {
+      log('yellow', '\n显式 ns 选项的缺失键调用位置');
+      for (const { key, site } of missingOptions) console.log(`   - ${key}  (${site})`);
+    }
     summary.missingUsedKeys += missingInZh.length + missingInEn.length;
     if (!STRICT) {
       log('yellow', '\n⚠️  默认模式下引用键缺失仅告警；--strict 下将 exit 1');
@@ -890,4 +947,27 @@ function main() {
   process.exit(exitCode);
 }
 
-main();
+if (cliArgs.includes('--self-test')) {
+  const { default: assert } = await import('node:assert/strict');
+  const { test } = await import('node:test');
+  const cases = [
+    ["{ ns: 'missing' }", 'missing:ok'],
+    ["{ ns: 'missing' } as const", 'missing:ok'],
+    ["{ ns: 'missing' as const }", 'missing:ok'],
+    ["(({ ns: (('missing' as string) satisfies string) } as Options) satisfies Options)", 'missing:ok'],
+    ["{ ns: 'missing', ...dynamic } as const", 'ok'],
+    ["{ ...dynamic, ns: 'missing' as const }", 'missing:ok'],
+    ["{ ns: (dynamic as string) }", 'ok'],
+  ];
+  const index = { all: new Set(['ok']), namespaces: new Map([['common', new Set(['ok'])]]) };
+  for (const [options, key] of cases) {
+    test(options, () => {
+      const fromOption = key !== 'ok';
+      const keys = extractUsedKeysFromSource('fixture.tsx', `t('ok', ${options})`);
+      assert.deepEqual(keys, [{ key, line: 1, fromOption }]);
+      assert.equal(hasIndexedKey(index, keys[0].key), !fromOption);
+    });
+  }
+} else {
+  main();
+}

@@ -1463,7 +1463,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       ref={agentFlashRootRef}
       onPointerDownCapture={handleRootPointerDownCapture}
       onDragStart={handleRootDragStart}
-      className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background"
+      className="relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-hidden bg-background"
     >
       <ExamHeaderAndTabs
         sessionId={sessionId}
@@ -1524,9 +1524,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       />
 
       {/* 内容区：viewMode 变化时以淡入 + 轻微上移过渡 */}
-      <div className="flex-1 min-h-0 overflow-hidden">
+      <div className="flex-1 min-h-0 w-full min-w-0 max-w-full overflow-hidden">
         <Suspense fallback={<ViewSkeleton />}>
-          <div key={viewMode} className="h-full min-h-0 ui-rise-in">
+          <div key={viewMode} className="h-full min-h-0 w-full min-w-0 max-w-full ui-rise-in">
             {viewMode === 'papers' ? (
               <PaperLibrary
                 examId={sessionId}

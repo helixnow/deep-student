@@ -11,6 +11,7 @@ import { togglePlugin } from './plugins/toggle';
 import { wikilinkSchema } from './plugins/wikilink/schema';
 import { remarkWikilinkPlugin } from './plugins/wikilink/remark';
 import { blockIdentityPlugin } from './plugins/blockIdentity';
+import { escapeCurrencyDollarsForMath } from './crepeMarkdownSanitizer';
 import { installMilkdownCtxCompat } from './milkdownCtxCompat';
 import { columnsSchema, columnSchema } from './plugins/columns/schema';
 import { remarkColumnsPlugin } from './plugins/columns/remark';
@@ -32,8 +33,13 @@ export function normalizeOfficialDiffDoc(node: ProseNode): ProseNode {
   if (node.isText) return node;
   const children: ProseNode[] = [];
   node.forEach(child => children.push(normalizeOfficialDiffDoc(child)));
-  return node.type.create(node.type.name === 'image-block' && node.attrs.caption == null
-    ? { ...node.attrs, caption: '' } : node.attrs, Fragment.fromArray(children), node.marks);
+  let attrs = node.attrs;
+  if (node.type.name === 'image-block' && node.attrs.caption == null) {
+    attrs = { ...node.attrs, caption: '' };
+  } else if (node.type.name === 'image' && node.attrs.title == null) {
+    attrs = { ...node.attrs, title: '' };
+  }
+  return node.type.create(attrs, Fragment.fromArray(children), node.marks);
 }
 
 /** Crepe's trailing plugin keeps a final empty paragraph as a layout placeholder.
@@ -119,7 +125,7 @@ export async function createOfficialDiffAdapter(options: {
   const commands = crepe.editor.ctx.get(commandsCtx);
   const serialize = crepe.editor.ctx.get(serializerCtx);
   const parse = (markdown: string) => {
-    const parsed = crepe.editor.ctx.get(parserCtx)(markdown);
+    const parsed = crepe.editor.ctx.get(parserCtx)(escapeCurrencyDollarsForMath(markdown));
     if (!parsed) throw new Error(reviewError('candidate_unparseable', '候选 Markdown 无法解析。'));
     const doc = normalizeOfficialDiffDoc(parsed); doc.check(); return doc;
   };

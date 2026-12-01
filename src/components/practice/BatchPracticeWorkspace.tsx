@@ -32,6 +32,8 @@ import { convertToApiQuestion } from '@/hooks/useQuestionBankSession';
 import { isSubjectiveQuestionType, parseImageAnswerEnvelope } from '@/api/questionBankApi';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppSelect } from '@/components/ui/app-menu';
+import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import {
   DsDialog,
   DsDialogHeader,
@@ -48,7 +50,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { formatTime } from '@/utils/formatUtils';
 import { isImeComposing } from '@/utils/keyboard';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { setPracticeRuntime } from './practiceRuntime';
 import { formatAnswerMathMarkdown, practiceAnswerText } from './practiceAnswerText';
@@ -632,9 +634,20 @@ export default function BatchPracticeWorkspace({
     const r = results.find((item) => item.question_id === q.id);
     return matchesResultFilter(r, filter) ? [i] : [];
   });
-  const position = filteredIndices.indexOf(index);
-  const previousIndex = filteredIndices[Math.max(0, position) - 1];
-  const nextIndex = filteredIndices[position + 1];
+  const hasFilteredMatch = !attempt || filteredIndices.length > 0;
+  const activeIndex = attempt
+    ? (filteredIndices.includes(index) ? index : (filteredIndices[0] ?? -1))
+    : index;
+  const position = hasFilteredMatch ? filteredIndices.indexOf(activeIndex) : -1;
+  const previousIndex = position > 0 ? filteredIndices[position - 1] : undefined;
+  const nextIndex = position >= 0 ? filteredIndices[position + 1] : undefined;
+
+  useEffect(() => {
+    if (!attempt) return;
+    if (filteredIndices.length > 0 && !filteredIndices.includes(index)) {
+      setIndex(filteredIndices[0]!);
+    }
+  }, [attempt, filteredIndices, index]);
   const navigate = async (next: number) => {
     if (uploadingRef.current || busy || submitRef.current || navigatingRef.current ||
       next < 0 || next >= questions.length ||
@@ -648,6 +661,9 @@ export default function BatchPracticeWorkspace({
         await flush();
       }
       if (submitRef.current || !mounted.current || (draftId && draftRef.current?.id !== draftId)) return false;
+      if (attempt && filter !== 'all' && !filteredIndices.includes(next)) {
+        setFilter('all');
+      }
       setIndex(next);
       return true;
     } catch {
@@ -746,7 +762,7 @@ export default function BatchPracticeWorkspace({
     finally { favoriteRef.current = false; setBusy(false); }
   };
   const shortcutOptions: PracticeShortcutOptions = {
-    enabled: !isSmallScreen && isActive !== false && !loading && !!current && !busy && !uploading && !navigating && !confirmOpen &&
+    enabled: !isSmallScreen && isActive !== false && !loading && hasFilteredMatch && !!current && !busy && !uploading && !navigating && !confirmOpen &&
       !(draft?.deadline && Date.parse(draft.deadline) <= tick),
     rootRef,
     optionKeys: question?.options?.map(option => option.key),
@@ -914,6 +930,29 @@ export default function BatchPracticeWorkspace({
   );
   const useShellMobileHeader = Boolean(mobileSubviewEnabled && hasMobileSubviewHost);
 
+  const handleRestartPractice = useCallback(async () => {
+    if (!attempt) return;
+    setBusy(true);
+    try {
+      const next = await practiceApi.create({
+        id: newPracticeId(),
+        scope_id: attempt.scope_id,
+        title: attempt.title,
+        mode: attempt.mode,
+        question_ids: [],
+        attempt_id: attempt.id,
+        paper_id: attempt.paper_id ?? undefined,
+        duration_seconds: attempt.duration_seconds ?? undefined,
+      });
+      installDraft(next);
+      callbackRef.current?.();
+    } catch (error) {
+      setError(getErrorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }, [attempt, installDraft]);
+
   if (loading)
     return (
       <div className="flex h-full items-center justify-center">
@@ -931,174 +970,281 @@ export default function BatchPracticeWorkspace({
       </div>
     );
 
+  const resultFilterOptions = [
+    'all',
+    ...(partialCount > 0 ? ['partial'] : []),
+    'wrong',
+    'unanswered',
+    'pending',
+  ];
+
+  const renderResultFilterSelect = (compactWidth = false) => (
+    <AppSelect
+      variant="outline"
+      size="sm"
+      align="end"
+      width={128}
+      data-testid="batch-result-filter-select"
+      ariaLabel={t('batch.filter')}
+      value={filter}
+      onValueChange={(next) => {
+        setFilter(next);
+        const first = results.findIndex((r) => matchesResultFilter(r, next));
+        if (first >= 0) setIndex(first);
+      }}
+      className={cn(
+        coarseHitClassFor28,
+        '!h-7 !min-h-0 [@media(pointer:coarse)]:!h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 rounded-md border-border/50 bg-background text-xs font-medium text-foreground',
+        compactWidth ? '!w-auto !max-w-[5.75rem] !gap-1 !px-2' : '!w-auto !gap-1.5 !px-2.5',
+      )}
+      options={resultFilterOptions.map((f) => ({
+        value: f,
+        label: f === 'partial' ? t('batch.result.partial') : t(`batch.filters.${f}`),
+      }))}
+    />
+  );
+
   return (
     <div ref={rootRef} data-practice-shortcuts className="flex h-full min-h-0 flex-col bg-background">
-      {(!useShellMobileHeader || Boolean(attempt)) && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-border/35 bg-background/95 px-3 py-1.5 backdrop-blur-sm">
-          {!useShellMobileHeader && (
-            <>
-              <DsButton
-                variant="ghost"
-                size="icon"
-                iconOnly
-                aria-label={t('common:back')}
-                title={t('common:back')}
-                disabled={busy || uploading}
-                onClick={() => void leave()}
-                className="!h-9 !w-9 sm:!h-7 sm:!w-7 text-muted-foreground hover:text-foreground"
-              >
-                <ArrowLeft size={16} />
-              </DsButton>
-              <span className="min-w-[120px] flex-1 truncate text-sm font-medium text-foreground">
-                {attempt?.title ?? draft?.title}
-              </span>
-            </>
-          )}
-          {attempt && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+      {useShellMobileHeader ? (
+        attempt ? (
+          <div
+            data-testid="batch-mobile-result-bar"
+            className="flex h-9 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-border/35 bg-background/95 px-3"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto scrollbar-none whitespace-nowrap text-xs">
               <span
                 data-testid="batch-total-score-summary"
-                className="inline-flex items-center gap-1 font-mono font-semibold tabular-nums text-primary"
+                className="font-mono font-semibold tabular-nums text-primary"
               >
-                {hasPartialScores
-                  ? t('batch.totalScoreSummaryPartial', {
-                      defaultValue: '综合得分 {{score}}分 · 得分率 {{rate}}%（满分率 {{fullRate}}%）',
-                      score: totalEarnedScorePercent,
-                      rate: totalEarnedScorePercent,
-                      fullRate: fullCorrectRatePercent,
-                    })
-                  : t('batch.totalScoreSummary', {
-                      defaultValue: '得分 {{score}}分 · 准确率 {{rate}}%',
-                      score: totalEarnedScorePercent,
-                      rate: fullCorrectRatePercent,
-                    })}
+                {t('batch.mobileScoreCompact', {
+                  defaultValue: '{{score}}分',
+                  score: totalEarnedScorePercent,
+                })}
               </span>
+              <span className="text-border" aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-success">
-                {t('batch.correctCount', { count: correctCount })}
+                {t('batch.mobileCorrectCompact', {
+                  defaultValue: '对{{count}}',
+                  count: correctCount,
+                })}
               </span>
               {partialCount > 0 && (
                 <span className="font-mono tabular-nums text-warning">
-                  {t('batch.partialCount', { defaultValue: '部分正确 {{count}} 题', count: partialCount })}
+                  {t('batch.mobilePartialCompact', {
+                    defaultValue: '半对{{count}}',
+                    count: partialCount,
+                  })}
                 </span>
               )}
               <span className="font-mono tabular-nums text-destructive">
-                {t('batch.wrongCount', { count: wrongCount })}
+                {t('batch.mobileWrongCompact', {
+                  defaultValue: '错{{count}}',
+                  count: wrongCount,
+                })}
               </span>
-              <span className="font-mono tabular-nums text-muted-foreground">
-                {t('batch.unansweredCount', { count: unansweredResultCount })}
-              </span>
-              <span className="font-mono tabular-nums text-warning">
-                {t('batch.pendingCount', { count: pendingCount })}
-              </span>
-              <select
-                aria-label={t('batch.filter')}
-                value={filter}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setFilter(next);
-                  const first = results.findIndex((r) => matchesResultFilter(r, next));
-                  if (first >= 0) setIndex(first);
-                }}
-                className="h-9 sm:h-7 rounded-md border border-border/50 bg-background px-2 text-xs text-foreground"
-              >
-                {['all', ...(partialCount > 0 ? ['partial'] : []), 'wrong', 'unanswered', 'pending'].map((f) => (
-                  <option key={f} value={f}>
-                    {f === 'partial' ? t('batch.result.partial') : t(`batch.filters.${f}`)}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          {!useShellMobileHeader && (
-            <>
-              <span
-                className={cn(
-                  'rounded-md bg-foreground/[0.04] px-2 py-0.5 font-mono text-xs tabular-nums',
-                  draft?.deadline && elapsed > 0 && elapsed <= 60
-                    ? 'text-destructive'
-                    : draft?.deadline && elapsed > 0 && elapsed <= 300
-                      ? 'text-warning'
-                      : 'text-muted-foreground',
-                )}
-              >
-                {formatTime(elapsed)}
-              </span>
-              {!isSmallScreen && (
-                <Popover>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <PopoverTrigger asChild>
-                        <DsButton variant="ghost" size="icon" iconOnly aria-label={t('editor.shortcuts')} className="!h-7 !w-7 text-muted-foreground hover:text-foreground">
-                          <Keyboard size={16} />
-                        </DsButton>
-                      </PopoverTrigger>
-                    </TooltipTrigger>
-                    <TooltipContent>{t('editor.shortcuts')}</TooltipContent>
-                  </Tooltip>
-                  <PopoverContent className="w-72" align="end">
-                    <PracticeShortcutHints {...shortcutOptions} />
-                  </PopoverContent>
-                </Popover>
-              )}
-              {!attempt && (
-                <span
-                  role="status"
-                  className={cn(
-                    'text-xs',
-                    saveState === 'error' ? 'text-destructive' : 'text-muted-foreground',
-                  )}
-                >
-                  {t(`batch.save.${saveState}`)}
+              {unansweredResultCount > 0 && (
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  {t('batch.mobileUnansweredCompact', {
+                    defaultValue: '未答{{count}}',
+                    count: unansweredResultCount,
+                  })}
                 </span>
               )}
-              <DsButton variant="ghost" size="sm" onClick={() => setSheetOpen(!sheetOpen)} className="!h-9 sm:!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground">
-                <ListNumbers size={15} />
-                {t('batch.answerSheet')}
-              </DsButton>
-              {!attempt && (
-                <DsButton size="sm" disabled={busy || uploading} onClick={() => setConfirmOpen(true)} className="!h-9 sm:!h-7 !px-2.5 text-xs">
-                  {busy ? (
-                    <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" />
-                  ) : (
-                    <PaperPlaneRight size={14} />
+              {pendingCount > 0 && (
+                <span className="font-mono tabular-nums text-warning">
+                  {t('batch.mobilePendingCompact', {
+                    defaultValue: '待批{{count}}',
+                    count: pendingCount,
+                  })}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {renderResultFilterSelect(true)}
+              {!readOnly && (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  aria-label={t('batch.restart')}
+                  onClick={() => void handleRestartPractice()}
+                  className={cn(
+                    '!h-7 !min-h-0 shrink-0 gap-1 rounded-md bg-foreground/[0.05] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.09]',
+                    coarseHitClassFor28,
                   )}
-                  {t('batch.submit')}
+                >
+                  <ArrowClockwise size={13} />
+                  <span>{t('batch.restartShort', { defaultValue: '重练' })}</span>
                 </DsButton>
               )}
-            </>
-          )}
-          {attempt && !readOnly && (
-            <DsButton
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              className="!h-9 sm:!h-7 !px-2.5 text-xs"
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const next = await practiceApi.create({
-                    id: newPracticeId(),
-                    scope_id: attempt.scope_id,
-                    title: attempt.title,
-                    mode: attempt.mode,
-                    question_ids: [],
-                    attempt_id: attempt.id,
-                    paper_id: attempt.paper_id ?? undefined,
-                    duration_seconds: attempt.duration_seconds ?? undefined,
-                  });
-                  installDraft(next);
-                  callbackRef.current?.();
-                } catch (error) {
-                  setError(getErrorMessage(error));
-                } finally {
-                  setBusy(false);
-                }
-              }}
+            </div>
+          </div>
+        ) : null
+      ) : (
+        <div
+          data-testid="batch-desktop-toolbar"
+          className="@container flex h-9 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto scrollbar-none border-b border-border/35 bg-background/95 px-2.5 backdrop-blur-sm"
+        >
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
+            aria-label={t('common:back')}
+            title={t('common:back')}
+            disabled={busy || uploading}
+            onClick={() => void leave()}
+            className={cn(
+              '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
+              coarseHitClassFor28,
+            )}
+          >
+            <ArrowLeft size={16} />
+          </DsButton>
+          <span
+            className="min-w-[4.5rem] max-w-[9.5rem] @[860px]:max-w-[15rem] shrink truncate text-sm font-medium text-foreground"
+            title={attempt?.title ?? draft?.title}
+          >
+            {attempt?.title ?? draft?.title}
+          </span>
+          <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5 whitespace-nowrap">
+            {attempt && (
+              <div className="flex shrink-0 flex-nowrap items-center gap-2 text-xs">
+                <span
+                  data-testid="batch-total-score-summary"
+                  className="inline-flex items-center gap-1 font-mono font-semibold tabular-nums text-primary"
+                >
+                  {hasPartialScores
+                    ? t('batch.totalScoreSummaryPartial', {
+                        defaultValue: '综合得分 {{score}}分 · 得分率 {{rate}}%（满分率 {{fullRate}}%）',
+                        score: totalEarnedScorePercent,
+                        rate: totalEarnedScorePercent,
+                        fullRate: fullCorrectRatePercent,
+                      })
+                    : t('batch.totalScoreSummary', {
+                        defaultValue: '得分 {{score}}分 · 准确率 {{rate}}%',
+                        score: totalEarnedScorePercent,
+                        rate: fullCorrectRatePercent,
+                      })}
+                </span>
+                <span className="font-mono tabular-nums text-success">
+                  {t('batch.correctCount', { count: correctCount })}
+                </span>
+                {partialCount > 0 && (
+                  <span className="font-mono tabular-nums text-warning">
+                    {t('batch.partialCount', { defaultValue: '部分正确 {{count}} 题', count: partialCount })}
+                  </span>
+                )}
+                <span className="font-mono tabular-nums text-destructive">
+                  {t('batch.wrongCount', { count: wrongCount })}
+                </span>
+                {unansweredResultCount > 0 && (
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {t('batch.unansweredCount', { count: unansweredResultCount })}
+                  </span>
+                )}
+                {pendingCount > 0 && (
+                  <span className="font-mono tabular-nums text-warning">
+                    {t('batch.pendingCount', { count: pendingCount })}
+                  </span>
+                )}
+                {renderResultFilterSelect(false)}
+              </div>
+            )}
+            <span
+              className={cn(
+                'shrink-0 rounded-md bg-foreground/[0.04] px-2 py-0.5 font-mono text-xs tabular-nums',
+                draft?.deadline && elapsed > 0 && elapsed <= 60
+                  ? 'text-destructive'
+                  : draft?.deadline && elapsed > 0 && elapsed <= 300
+                    ? 'text-warning'
+                    : 'text-muted-foreground',
+              )}
             >
-              <ArrowClockwise size={14} />
-              {t('batch.restart')}
+              {formatTime(elapsed)}
+            </span>
+            {!isSmallScreen && (
+              <Popover>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <PopoverTrigger asChild>
+                      <DsButton
+                        variant="ghost"
+                        size="icon"
+                        iconOnly
+                        aria-label={t('editor.shortcuts')}
+                        className={cn(
+                          '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
+                          coarseHitClassFor28,
+                        )}
+                      >
+                        <Keyboard size={16} />
+                      </DsButton>
+                    </PopoverTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{t('editor.shortcuts')}</TooltipContent>
+                </Tooltip>
+                <PopoverContent className="w-72" align="end">
+                  <PracticeShortcutHints {...shortcutOptions} />
+                </PopoverContent>
+              </Popover>
+            )}
+            {!attempt && (
+              <span
+                role="status"
+                className={cn(
+                  'shrink-0 text-xs',
+                  saveState === 'error' ? 'text-destructive' : 'text-muted-foreground',
+                )}
+              >
+                {t(`batch.save.${saveState}`)}
+              </span>
+            )}
+            <DsButton
+              variant="ghost"
+              size="sm"
+              aria-label={t('batch.answerSheet')}
+              onClick={() => setSheetOpen(!sheetOpen)}
+              className={cn(
+                '!h-7 !min-h-0 shrink-0 gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground',
+                coarseHitClassFor28,
+              )}
+            >
+              <ListNumbers size={15} />
+              <span className="hidden @[680px]:inline">{t('batch.answerSheet')}</span>
             </DsButton>
-          )}
+            {!attempt && (
+              <DsButton
+                size="sm"
+                disabled={busy || uploading}
+                onClick={() => setConfirmOpen(true)}
+                className={cn('!h-7 !min-h-0 shrink-0 gap-1 !px-2.5 text-xs', coarseHitClassFor28)}
+              >
+                {busy ? (
+                  <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <PaperPlaneRight size={14} />
+                )}
+                {t('batch.submit')}
+              </DsButton>
+            )}
+            {attempt && !readOnly && (
+              <DsButton
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                aria-label={t('batch.restart')}
+                onClick={() => void handleRestartPractice()}
+                className={cn(
+                  '!h-7 !min-h-0 shrink-0 gap-1 rounded-md border border-border/50 bg-foreground/[0.03] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.07]',
+                  coarseHitClassFor28,
+                )}
+              >
+                <ArrowClockwise size={14} />
+                {t('batch.restart')}
+              </DsButton>
+            )}
+          </div>
         </div>
       )}
       {/* 2px 顶部细进度线 */}
@@ -1164,6 +1310,27 @@ export default function BatchPracticeWorkspace({
         )}
       <div className="flex min-h-0 flex-1">
         <CustomScrollArea className="min-w-0 flex-1" viewportClassName="px-4 py-6 sm:px-8 sm:py-8">
+          {attempt && !hasFilteredMatch ? (
+            <div
+              data-testid="batch-filter-empty-state"
+              className="mx-auto flex max-w-md flex-col items-center justify-center gap-3 py-16 text-center"
+            >
+              <p className="text-sm font-medium text-foreground">
+                {t('batch.emptyFilteredResults', { defaultValue: '当前筛选条件下没有匹配题目' })}
+              </p>
+              <DsButton
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setFilter('all');
+                  if (questions.length > 0) setIndex(0);
+                }}
+              >
+                {t('batch.showAllResults', { defaultValue: '查看全部题目' })}
+              </DsButton>
+            </div>
+          ) : (
           <div className="mx-auto max-w-3xl space-y-6">
             <div className="flex items-center gap-2">
               <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground">
@@ -1750,6 +1917,7 @@ export default function BatchPracticeWorkspace({
               </div>
             )}
           </div>
+          )}
         </CustomScrollArea>
         {sheetOpen && (
           <aside className="hidden w-64 shrink-0 overflow-y-auto border-l border-border/35 bg-background/60 p-3.5 md:block">
@@ -1771,7 +1939,7 @@ export default function BatchPracticeWorkspace({
           </DsButton>
           <div className="flex flex-col items-center gap-0.5">
             <span className="px-2.5 font-mono text-xs tabular-nums text-muted-foreground">
-              {index + 1} / {questions.length}
+              {hasFilteredMatch ? `${activeIndex + 1} / ${questions.length}` : `0 / ${questions.length}`}
             </span>
             {!isSmallScreen && (
               <span className="hidden lg:inline text-2xs text-muted-foreground/60">

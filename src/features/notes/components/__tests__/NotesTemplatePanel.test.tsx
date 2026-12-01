@@ -126,7 +126,7 @@ describe('template gallery dialog', () => {
     view.unmount();
 
     const onSave = vi.fn().mockResolvedValue(true);
-    render(<NoteLearningPropsFields value={{ study_course: '数学', study_mastery: '旧值', status: 'legacy' }} onSave={onSave} />);
+    render(<NoteLearningPropsFields noteId="preset-note" value={{ study_course: '数学', study_mastery: '旧值', status: 'legacy' }} onSave={onSave} />);
     fireEvent.change(screen.getByLabelText('章节'), { target: { value: '我的章节草稿' } });
     const details = screen.getByText('从个人模板填入属性预设').closest('details')!;
     details.open = true;

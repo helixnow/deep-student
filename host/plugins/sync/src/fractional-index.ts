@@ -1,4 +1,4 @@
-import { Buffer } from 'node:buffer';
+import { compareUtf8 } from '../../../platform/util/portable.ts';
 
 export const POSITION_DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
@@ -84,7 +84,7 @@ export function comparePositionRecords(
   b: { positionKey: string; deviceId: string; id: string },
 ): number {
   for (const key of ['positionKey', 'deviceId', 'id'] as const) {
-    const result = Buffer.compare(Buffer.from(a[key], 'utf8'), Buffer.from(b[key], 'utf8'));
+    const result = compareUtf8(a[key], b[key]);
     if (result !== 0) return result;
   }
   return 0;

@@ -67,6 +67,8 @@ export {
   generateUniqueNameSafe,
   isValidName,
   sanitizeName,
+  isInternalMemoryVfsName,
+  isInternalMemoryVfsNode,
 } from './naming';
 
 // ── 类型定义 ──

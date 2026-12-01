@@ -7,6 +7,7 @@ import type { BatchQuarantineResult } from '../api.ts';
 import { buildIdColumnMap } from './conflict-commands.ts';
 import { retryQuarantinedChange } from '../repository/quarantine.ts';
 import { listQuarantineIds, sqliteTableExists } from '../repository/conflicts.ts';
+import { activeV5HeadCommit, hydrateV5HeadCommitFromState } from '../repository/v5-head-commit.ts';
 
 const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -35,7 +36,10 @@ export async function retryQuarantine(
   try {
     if (!sqliteTableExists(db, '__sync_quarantine')) return false;
     try {
-      return retryQuarantinedChange(db, quarantineId, buildIdColumnMap(), await paths.deviceId());
+      const device = await paths.deviceId();
+      for (let commit = activeV5HeadCommit(db); commit; commit = activeV5HeadCommit(db)) await commit;
+      hydrateV5HeadCommitFromState(storage, name, db);
+      return retryQuarantinedChange(db, quarantineId, buildIdColumnMap(), device);
     } catch (error) {
       throw new CommandError(`重试隔离记录失败: ${message(error)}`);
     }
@@ -59,7 +63,9 @@ export async function retryAllQuarantine(storage: StorageService, paths: PathsSe
       continue;
     }
     try {
+      for (let commit = activeV5HeadCommit(db); commit; commit = activeV5HeadCommit(db)) await commit;
       if (!sqliteTableExists(db, '__sync_quarantine')) continue;
+      hydrateV5HeadCommitFromState(storage, name, db);
       let quarantineIds;
       try {
         quarantineIds = listQuarantineIds(db);

@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import { cn } from '@/lib/utils';
+import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
+import { cn } from '@/utils/cn';
 import {
   CARDS_HUB_TABS,
   getCardsHubTabForView,
@@ -40,25 +41,37 @@ export const CardsHubTabs: React.FC<CardsHubTabsProps> = ({
 
   if (!activeTab) return null;
 
+  const isMobileVariant = variant === 'mobile';
   const control = (
     <SegmentedControl<CardsHubView>
       ariaLabel={t('sidebar:navigation.cards_hub.aria', '闪卡分区')}
       value={activeTab.view}
       onValueChange={onNavigate}
       options={options}
-      size={variant === 'titlebar' ? 'compact' : 'default'}
-      stretch={variant === 'mobile'}
-      // 本仓 cn 不做 tailwind-merge：覆盖基元的 sm:w-auto / sm:flex-none / flex-wrap 需用 important
-      className={variant === 'mobile' ? '!w-full !flex-nowrap' : undefined}
-      itemClassName={variant === 'mobile' ? '!flex-1 whitespace-nowrap' : 'whitespace-nowrap'}
+      size="compact"
+      stretch={isMobileVariant}
+      // 本仓 cn 不做 tailwind-merge：覆盖基元的 sm:w-auto / sm:flex-none / flex-wrap 与高度需用 important
+      className={
+        isMobileVariant
+          ? '!h-9 !w-full !flex-nowrap !items-center !gap-0.5 !rounded-lg !bg-muted/60 !p-0.5'
+          : undefined
+      }
+      itemClassName={
+        isMobileVariant
+          ? cn(
+              '!flex-1 !h-8 !min-h-0 !rounded-md !px-3 !py-0 !text-sm !font-medium whitespace-nowrap',
+              coarseHitClassFor32,
+            )
+          : 'whitespace-nowrap'
+      }
     />
   );
 
-  if (variant === 'mobile') {
+  if (isMobileVariant) {
     return (
       <div
         data-cards-hub-tabs="mobile"
-        className={cn('shrink-0 px-3 pb-2', className)}
+        className={cn('shrink-0 px-3 pb-1.5', className)}
         style={{
           paddingLeft: 'calc(0.75rem + var(--mobile-safe-area-left, 0px))',
           paddingRight: 'calc(0.75rem + var(--mobile-safe-area-right, 0px))',

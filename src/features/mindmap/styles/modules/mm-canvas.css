@@ -134,8 +134,13 @@
     padding: 0 6px;
   }
 
-  .mm-canvas-mode-button > span {
+  .mm-canvas-mode-button:not(.mm-canvas-zoom-indicator) > span {
     display: none;
+  }
+
+  .mm-canvas-zoom-indicator {
+    min-width: 38px;
+    padding: 0 4px;
   }
 
   .mm-canvas-touch-actions {
@@ -154,8 +159,13 @@
     padding: 0 6px;
   }
 
-  .mm-canvas-mode-button > span {
+  .mm-canvas-mode-button:not(.mm-canvas-zoom-indicator) > span {
     display: none;
+  }
+
+  .mm-canvas-zoom-indicator {
+    min-width: 38px;
+    padding: 0 4px;
   }
 
   .mm-canvas-touch-actions {

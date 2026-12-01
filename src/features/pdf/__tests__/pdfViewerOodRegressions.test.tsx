@@ -9,8 +9,12 @@
 import React from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { dstu } from '@/dstu';
+import { dispatchTypedEvent } from '@/events';
+import { usePdfPageRefs } from '@/features/chat/components/input-bar/usePdfPageRefs';
+import type { PdfPageRefTarget } from '@/features/chat/components/input-bar/pdfPageRefRouting';
 
 import enPdfLocale from '@/locales/en-US/pdf.json';
 import zhPdfLocale from '@/locales/zh-CN/pdf.json';
@@ -555,6 +559,62 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       );
       expect(css).toContain('@container (max-width: 540px)');
       expect(css).toContain('.ds-pdf__highlight-mode-bar');
+    });
+
+    it('delivers scanned-page OCR text with targetSessionId and selectionId only to the owning chat session', async () => {
+      mockState.documentBehavior = {
+        mode: 'scanned',
+        numPages: 4,
+        pageTexts: new Map(),
+        intrinsicRotate: 0,
+      };
+      vi.mocked(dstu.get).mockResolvedValueOnce({
+        ok: true,
+        value: {
+          metadata: {
+            ocrPagesJson: JSON.stringify([
+              'Scanned OCR title on page 1',
+              'Scanned OCR integral formula on page 2',
+            ]),
+          },
+        },
+      } as never);
+
+      const mainComposer = renderHook(() => usePdfPageRefs('main-session'));
+      const independentComposer = renderHook(() => usePdfPageRefs('independent-session'));
+      const target: PdfPageRefTarget = {
+        targetSessionId: 'independent-session',
+        sourceId: 'tb_scan_ocr',
+        selectionId: 'preview-scan-1',
+      };
+      act(() => {
+        dispatchTypedEvent(
+          'pdf-page-refs:update',
+          { ...target, sourceName: 'ScannedBook.pdf', pages: [2] },
+          'document',
+        );
+      });
+
+      const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x39]);
+      render(
+        <EnhancedPdfViewer
+          data={pdfBytes}
+          fileName="ScannedBook.pdf"
+          resourcePath="/tb_scan_ocr"
+          selectionSourceId="tb_scan_ocr"
+          selectedPages={new Set([2])}
+          selectionTarget={target}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(independentComposer.result.current.getSelectedPagesContext?.()?.text).toContain(
+          'Scanned OCR integral formula on page 2',
+        );
+      });
+      expect(mainComposer.result.current.getSelectedPagesContext?.()).toBeNull();
+      mainComposer.unmount();
+      independentComposer.unmount();
     });
   });
 });

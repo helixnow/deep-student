@@ -1,12 +1,12 @@
 /**
- * MemoryKernelPanel — 记忆体系 v2 双区透明工作台的上半区（RFC-001 M3）
+ * MemoryKernelPanel — 学习偏好与目标折叠栏
  *
- * 直接可视化并支持编辑 AI 每轮冻结注入的 `<memory_kernel>`：
- * 1. L1 互动硬规则（HardRules）：增删、作用域、必遵置顶、字符预算进度条；
- * 2. L1/L2 学习者长期画像（LearnerProfile）：活跃薄弱点、学习目标、近期状态、字符预算进度条；
- * 3. 透明检查与安全兜底：原始注入快照预览 + 10 版历史快照一键回滚。
+ * 采用纸墨轻分割线融入记忆列表页面流：
+ * 1. 当尚无自定义规则与学习目标时默认收起为简洁单行摘要条，不抢占记忆列表主视觉；
+ * 2. 展开态提供直白自然的学习偏好要求、薄弱环节与当前学习目标管理；
+ * 3. 保留完整增删改、5 秒撤销、梳理建议、注入内容预览与 10 版历史快照回滚能力。
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowUUpLeft,
@@ -14,15 +14,18 @@ import {
   CaretRight,
   ClockCounterClockwise,
   Eye,
+  ListChecks,
   Plus,
   PushPin,
-  Sparkle,
   Trash,
   WarningCircle,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
+import { Checkbox } from '@/components/ui/shad/Checkbox';
+import { AppSelect } from '@/components/ui/app-menu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
   getMemoryAuditLogs,
@@ -41,7 +44,7 @@ import { localizeMemorySubjectLabel } from '../memoryFolderLabels';
 interface MemoryKernelPanelProps {
   /** External refresh counter bumped when `memory://changed` arrives. */
   refreshSignal?: number;
-  /** Whether the kernel panel starts expanded. Defaults to true for standalone usage. */
+  /** Optional explicit initial expansion override. When omitted, auto-collapses if rules & goals are empty. */
   defaultExpanded?: boolean;
 }
 
@@ -78,42 +81,33 @@ function sanitizeKernelDisplayCopy(text: string | null | undefined, language?: s
   );
 }
 
-const SCOPE_OPTIONS = [
-  { value: 'global', labelKey: 'settings:memory.kernel.scopeGlobal' },
-  { value: 'subject:math', labelKey: 'settings:memory.kernel.scopeMath' },
-  { value: 'subject:english', labelKey: 'settings:memory.kernel.scopeEnglish' },
-  { value: 'mode:essay', labelKey: 'settings:memory.kernel.scopeEssay' },
+const SCOPE_OPTION_KEYS = [
+  { value: 'global', labelKey: 'learningHub:memory.kernelPanel.scopeGlobal' },
+  { value: 'subject:math', labelKey: 'learningHub:memory.kernelPanel.scopeMath' },
+  { value: 'subject:english', labelKey: 'learningHub:memory.kernelPanel.scopeEnglish' },
+  { value: 'mode:essay', labelKey: 'learningHub:memory.kernelPanel.scopeEssay' },
 ] as const;
-
-function BudgetBar({ label, used, max }: { label: string; used: number; max: number }) {
-  const ratio = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
-  const tone = ratio >= 90 ? 'bg-destructive' : ratio >= 70 ? 'bg-warning' : 'bg-primary/75';
-  return (
-    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-      <span className="shrink-0">{label}</span>
-      <div className="h-1.5 w-20 rounded-full bg-muted overflow-hidden">
-        <div className={cn('h-full rounded-full transition-all', tone)} style={{ width: `${ratio}%` }} />
-      </div>
-      <span className="tabular-nums shrink-0">{used}/{max}</span>
-    </div>
-  );
-}
 
 export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   refreshSignal = 0,
-  defaultExpanded = true,
+  defaultExpanded,
 }) => {
-  const { t, i18n } = useTranslation(['settings', 'common']);
+  const { t, i18n } = useTranslation(['learningHub', 'settings', 'common']);
+  const pinCheckboxId = useId();
+  const ruleInputRef = useRef<HTMLInputElement | null>(null);
+
   const [view, setView] = useState<MemoryInspectionView | null>(null);
   const [auditLogs, setAuditLogs] = useState<MemoryAuditLogItem[]>([]);
   const [unavailable, setUnavailable] = useState(false);
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [expanded, setExpanded] = useState<boolean>(defaultExpanded ?? false);
+  const userToggledRef = useRef<boolean>(defaultExpanded !== undefined);
+
   const [showPreview, setShowPreview] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [reflectionReport, setReflectionReport] = useState<MemoryDialecticReflectionReport | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Inline HardRule creation state
+  // Inline preference rule creation state
   const [newRuleText, setNewRuleText] = useState('');
   const [newRuleScope, setNewRuleScope] = useState<string>('global');
   const [newRulePinned, setNewRulePinned] = useState(true);
@@ -121,9 +115,18 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   // Inline Goal creation state
   const [newGoalText, setNewGoalText] = useState('');
 
-  // 5-second undo state for deleted HardRule
+  // 5-second undo state for deleted rule
   const [pendingUndoRule, setPendingUndoRule] = useState<DeletedRuleSnapshot | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scopeOptions = useMemo(
+    () =>
+      SCOPE_OPTION_KEYS.map((opt) => ({
+        value: opt.value,
+        label: t(opt.labelKey),
+      })),
+    [t],
+  );
 
   const clearUndoTimer = useCallback(() => {
     if (undoTimerRef.current !== null) {
@@ -152,6 +155,11 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
       if (next && typeof next === 'object' && next.hardRules && next.learnerProfile) {
         setView(next);
         setUnavailable(false);
+        if (!userToggledRef.current) {
+          const hasCustomRulesOrGoals =
+            next.hardRules.rules.length > 0 || next.learnerProfile.goals.length > 0;
+          setExpanded(hasCustomRulesOrGoals);
+        }
       }
       if (Array.isArray(logs)) {
         setAuditLogs(logs);
@@ -179,6 +187,19 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  const handleToggleExpand = useCallback(() => {
+    userToggledRef.current = true;
+    setExpanded((prev) => !prev);
+  }, []);
+
+  const handleExpandToAdd = useCallback(() => {
+    userToggledRef.current = true;
+    setExpanded(true);
+    requestAnimationFrame(() => {
+      ruleInputRef.current?.focus();
+    });
+  }, []);
 
   const handleAddRule = useCallback(async () => {
     const instruction = newRuleText.trim();
@@ -385,105 +406,174 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   const rules = view.hardRules.rules;
   const profile = view.learnerProfile;
   const historyCount = view.profileHistory.length + auditLogs.length;
+  const isEmptyPreferences = rules.length === 0 && profile.goals.length === 0;
 
   return (
     <section
       data-memory-kernel-panel
-      className="rounded-lg border border-border/35 bg-foreground/[0.015] overflow-hidden"
+      className="@container/kernel border-b border-border/60 pb-2"
     >
-      {/* Header */}
-      <div
-        className={cn(
-          'flex flex-wrap items-center gap-2 px-3 py-2',
-          expanded && 'border-b border-border/35',
-        )}
-      >
-        <button
+      {/* 单行纸墨折叠摘要条（无外框套娃、无 Sparkle 图章、无字符预算进度条） */}
+      <div className="flex flex-wrap items-center justify-between gap-2 py-1">
+        <DsButton
           type="button"
-          onClick={() => setExpanded(prev => !prev)}
-          className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground/85 hover:text-foreground transition-colors text-left"
+          variant="ghost"
+          size="sm"
+          aria-expanded={expanded}
+          onClick={handleToggleExpand}
+          className={cn(
+            coarseHitClassFor32,
+            'h-8 [@media(pointer:coarse)]:!min-h-0 min-w-0 flex-1 !justify-start gap-1.5 border-transparent px-1 text-left font-medium text-foreground hover:bg-[var(--interactive-hover)]',
+          )}
         >
-          {expanded ? <CaretDown size={13} className="text-muted-foreground" /> : <CaretRight size={13} className="text-muted-foreground" />}
-          <Sparkle size={14} className="text-muted-foreground" />
-          <span>{t('settings:memory.kernel.title')}</span>
-          <span className="text-xs font-normal text-muted-foreground">
-            {t('settings:memory.kernel.subtitle')}
+          {expanded ? (
+            <CaretDown size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+          ) : (
+            <CaretRight size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+          )}
+          <span className="shrink-0 text-sm font-medium text-foreground">
+            {t('learningHub:memory.kernelPanel.title')}
           </span>
-        </button>
+          <span
+            className={cn(
+              'min-w-0 truncate text-xs font-normal text-muted-foreground',
+              expanded && 'hidden @[480px]/kernel:inline',
+            )}
+          >
+            {'· '}
+            {expanded
+              ? t('learningHub:memory.kernelPanel.subtitle')
+              : isEmptyPreferences
+                ? t('learningHub:memory.kernelPanel.collapsedEmptyHint')
+                : t('learningHub:memory.kernelPanel.collapsedSummary', {
+                    rules: rules.length,
+                    goals: profile.goals.length,
+                  })}
+          </span>
+        </DsButton>
 
         {view.privacyMode && (
-          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs bg-warning/15 text-warning">
-            <WarningCircle size={11} /> {t('settings:memory.kernel.privacyPaused')}
+          <span className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs bg-warning/15 text-warning">
+            <WarningCircle size={11} aria-hidden="true" />
+            {t('learningHub:memory.kernelPanel.privacyPaused')}
           </span>
         )}
 
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <BudgetBar label={t('settings:memory.kernel.budgetRules')} used={view.budgets.rulesChars} max={view.budgets.rulesMaxChars} />
-          <BudgetBar label={t('settings:memory.kernel.budgetProfile')} used={view.budgets.profileChars} max={view.budgets.profileMaxChars} />
-          <DsButton
-            variant="ghost"
-            size="sm"
-            data-testid="memory-kernel-reflect-btn"
-            disabled={busy}
-            onClick={() => {
-              if (!reflectionReport) setExpanded(true);
-              void handleToggleReflection();
-            }}
-            className="h-6 px-2 text-xs"
-            title={t('settings:memory.kernel.reflectionTitle')}
-          >
-            <Sparkle size={12} className="mr-1" />
-            {reflectionReport ? t('settings:memory.kernel.collapseSuggestions') : t('settings:memory.kernel.reflectionButton')}
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setShowPreview((prev) => {
-                const next = !prev;
-                if (next) setExpanded(true);
-                return next;
-              });
-            }}
-            className="h-6 px-2 text-xs"
-          >
-            <Eye size={12} className="mr-1" />
-            {showPreview ? t('settings:memory.kernel.collapsePreview') : t('settings:memory.kernel.previewButton')}
-          </DsButton>
-          <DsButton
-            variant="ghost"
-            size="sm"
-            disabled={historyCount === 0}
-            onClick={() => {
-              if (historyCount === 0) return;
-              setShowHistory((prev) => {
-                const next = !prev;
-                if (next) setExpanded(true);
-                return next;
-              });
-            }}
-            className={cn(
-              'h-6 px-2 text-xs',
-              historyCount === 0 && 'text-muted-foreground disabled:pointer-events-auto'
-            )}
-            title={
-              historyCount === 0
-                ? t('settings:memory.kernel.emptyHistoryTooltip')
-                : t('settings:memory.kernel.historyTooltip')
-            }
-          >
-            <ClockCounterClockwise size={12} className="mr-1" />
-            {t('settings:memory.kernel.historyButton', { count: historyCount })}
-          </DsButton>
+        <div className="flex shrink-0 items-center gap-1">
+          {!expanded ? (
+            <>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="memory-kernel-expand-add"
+                onClick={handleExpandToAdd}
+                className={cn(
+                  coarseHitClassFor28,
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-primary hover:bg-primary/10',
+                )}
+              >
+                <Plus size={12} aria-hidden="true" />
+                <span>{t('learningHub:memory.kernelPanel.addShort')}</span>
+              </DsButton>
+              {historyCount > 0 && (
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    userToggledRef.current = true;
+                    setExpanded(true);
+                    setShowHistory(true);
+                  }}
+                  className={cn(
+                    coarseHitClassFor28,
+                    'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
+                  )}
+                  title={t('learningHub:memory.kernelPanel.historyTooltip')}
+                >
+                  <ClockCounterClockwise size={12} aria-hidden="true" />
+                  <span>{t('learningHub:memory.kernelPanel.historyButton', { count: historyCount })}</span>
+                </DsButton>
+              )}
+            </>
+          ) : (
+            <>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="memory-kernel-reflect-btn"
+                disabled={busy}
+                onClick={() => {
+                  void handleToggleReflection();
+                }}
+                className={cn(
+                  coarseHitClassFor28,
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
+                )}
+                title={t('learningHub:memory.kernelPanel.reflectionTitle')}
+              >
+                <ListChecks size={13} aria-hidden="true" />
+                <span>
+                  {reflectionReport
+                    ? t('learningHub:memory.kernelPanel.collapseSuggestions')
+                    : t('learningHub:memory.kernelPanel.reflectionButton')}
+                </span>
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setShowPreview((prev) => !prev);
+                }}
+                className={cn(
+                  coarseHitClassFor28,
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <Eye size={13} aria-hidden="true" />
+                <span>
+                  {showPreview
+                    ? t('learningHub:memory.kernelPanel.collapsePreview')
+                    : t('learningHub:memory.kernelPanel.previewButton')}
+                </span>
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={historyCount === 0}
+                onClick={() => {
+                  if (historyCount === 0) return;
+                  setShowHistory((prev) => !prev);
+                }}
+                className={cn(
+                  coarseHitClassFor28,
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 gap-1 border-transparent px-2 text-xs text-muted-foreground hover:text-foreground',
+                  historyCount === 0 && 'disabled:pointer-events-auto',
+                )}
+                title={
+                  historyCount === 0
+                    ? t('learningHub:memory.kernelPanel.emptyHistoryTooltip')
+                    : t('learningHub:memory.kernelPanel.historyTooltip')
+                }
+              >
+                <ClockCounterClockwise size={13} aria-hidden="true" />
+                <span>{t('learningHub:memory.kernelPanel.historyButton', { count: historyCount })}</span>
+              </DsButton>
+            </>
+          )}
         </div>
       </div>
 
       {expanded && (
-        <div className="p-3 space-y-3">
+        <div className="space-y-3.5 pt-2">
           {reflectionReport && (
             <div
               data-testid="memory-kernel-reflection-drawer"
-              className="rounded-md bg-primary/[0.04] p-2.5 space-y-2 text-xs"
+              className="space-y-2 border-l-2 border-primary/40 bg-primary/[0.03] px-3 py-2 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium text-foreground">
@@ -492,7 +582,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               </div>
               {reflectionReport.proposals.length > 0 && (
                 <div className="divide-y divide-border/35">
-                  {reflectionReport.proposals.map(p => (
+                  {reflectionReport.proposals.map((p) => (
                     <div
                       key={p.id}
                       className="flex items-start justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
@@ -514,7 +604,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                             String(p.suggestedPayload?.instruction ?? ''),
                             String(p.suggestedPayload?.scope ?? 'global'),
                           )}
-                          className="h-6 shrink-0 px-2 text-xs text-primary"
+                          className={cn(
+                            coarseHitClassFor28,
+                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-primary',
+                          )}
                         >
                           {t('settings:memory.kernel.promoteRule')}
                         </DsButton>
@@ -543,7 +636,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                               setBusy(false);
                             }
                           }}
-                          className="h-6 shrink-0 px-2 text-xs text-destructive hover:bg-destructive/10"
+                          className={cn(
+                            coarseHitClassFor28,
+                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-destructive hover:bg-destructive/10',
+                          )}
                         >
                           {t('settings:memory.kernel.removeLatterRule')}
                         </DsButton>
@@ -559,7 +655,10 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                             String(p.suggestedPayload?.subject ?? ''),
                             String(p.suggestedPayload?.knowledge_point ?? ''),
                           )}
-                          className="h-6 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                          className={cn(
+                            coarseHitClassFor28,
+                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground',
+                          )}
                         >
                           {t('settings:memory.kernel.markMastered')}
                         </DsButton>
@@ -571,56 +670,61 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
             </div>
           )}
 
-          {/* 1. L1 互动硬规则 */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
+          {/* 1. 回答偏好与常驻要求 */}
+          <div className="space-y-2 px-1">
+            <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-medium text-foreground/85">
-                {t('settings:memory.kernel.hardRulesTitle')}
+                {t('learningHub:memory.kernelPanel.rulesTitle')}
               </div>
-              <span className="text-xs text-muted-foreground">
-                {t('settings:memory.kernel.rulesCount', { count: rules.length })}
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {t('learningHub:memory.kernelPanel.rulesCount', { count: rules.length })}
               </span>
             </div>
 
             {rules.length === 0 ? (
-              <div className="text-xs text-muted-foreground/75 px-2.5 py-2 rounded bg-muted/30">
-                {t('settings:memory.kernel.noRulesHint')}
-              </div>
+              <p className="text-xs text-muted-foreground/75">
+                {t('learningHub:memory.kernelPanel.noRulesHint')}
+              </p>
             ) : (
-              <div className="divide-y divide-border/30">
-                {rules.map(rule => (
+              <div className="divide-y divide-border/35">
+                {rules.map((rule) => (
                   <div
                     key={rule.id}
                     data-hard-rule-row={rule.id}
-                    className="flex items-start gap-2 px-1 py-1.5 text-xs"
+                    className="flex items-start gap-2 py-1.5 text-xs"
                   >
-                    <div className="flex-1 min-w-0 leading-relaxed">
+                    <div className="min-w-0 flex-1 leading-relaxed">
                       {rule.pinned && (
-                        <span className="inline-flex items-center gap-0.5 mr-1.5 rounded bg-primary/10 px-1 py-0.5 text-2xs font-medium text-primary">
-                          <PushPin size={10} weight="fill" /> {t('settings:memory.kernel.pinned')}
+                        <span className="mr-1.5 inline-flex items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
+                          <PushPin size={10} weight="fill" aria-hidden="true" />
+                          {t('learningHub:memory.kernelPanel.pinnedBadge')}
                         </span>
                       )}
                       {rule.scope !== 'global' && (
-                        <span className="mr-1.5 rounded bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
+                        <span className="mr-1.5 rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
                           {localizeMemorySubjectLabel(rule.scope, i18n.language)}
                         </span>
                       )}
                       <span className="text-foreground">{rule.instruction}</span>
                     </div>
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleRemoveRule(rule)}
-                        className="h-6 w-6 p-0 shrink-0 text-muted-foreground hover:text-destructive"
-                        aria-label={t('settings:memory.kernel.deleteRuleAria', {
-                          preview: rule.instruction.slice(0, 24),
-                        })}
-                        title={t('settings:memory.kernel.deleteRuleTitle')}
-                      >
-                        <Trash size={12} />
-                      </DsButton>
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      iconOnly
+                      disabled={busy}
+                      onClick={() => void handleRemoveRule(rule)}
+                      className={cn(
+                        coarseHitClassFor28,
+                        'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
+                      )}
+                      aria-label={t('learningHub:memory.kernelPanel.deleteRuleAria', {
+                        preview: rule.instruction.slice(0, 24),
+                      })}
+                      title={t('learningHub:memory.kernelPanel.deleteRuleTitle')}
+                    >
+                      <Trash size={12} />
+                    </DsButton>
                   </div>
                 ))}
               </div>
@@ -632,8 +736,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                 role="status"
                 className="flex items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
               >
-                <span className="truncate">
-                  {t('settings:memory.kernel.deletedRuleToast', {
+                <span className="min-w-0 truncate">
+                  {t('learningHub:memory.kernelPanel.deletedRuleToast', {
                     instruction: pendingUndoRule.instruction,
                   })}
                 </span>
@@ -643,93 +747,116 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   disabled={busy}
                   onClick={() => void handleUndoRemoveRule()}
                   data-testid="memory-kernel-undo-rule"
-                  className="h-6 px-2 text-xs shrink-0 text-primary hover:text-primary"
+                  className={cn(
+                    coarseHitClassFor28,
+                    'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 px-2 text-xs text-primary hover:text-primary',
+                  )}
                 >
-                  <ArrowUUpLeft size={12} className="mr-1" />
-                  {t('settings:memory.kernel.undo')}
+                  <ArrowUUpLeft size={12} aria-hidden="true" />
+                  <span>{t('learningHub:memory.kernelPanel.undo')}</span>
                 </DsButton>
               </div>
             )}
 
-            {/* Add rule inline form */}
-            <div className="flex flex-wrap items-center gap-1.5">
+            {/* Add preference rule form: full-width input so placeholder never truncates */}
+            <div className="flex flex-col gap-2 @[680px]/kernel:flex-row @[680px]/kernel:items-center">
               <Input
+                ref={ruleInputRef}
                 value={newRuleText}
-                onChange={e => setNewRuleText(e.target.value)}
-                onKeyDown={e => { if (e.nativeEvent.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); void handleAddRule(); } }}
-                placeholder={t('settings:memory.kernel.addRulePlaceholder')}
-                className="h-8 text-xs flex-1 min-w-[200px]"
+                onChange={(e) => setNewRuleText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddRule();
+                  }
+                }}
+                placeholder={t('learningHub:memory.kernelPanel.addRulePlaceholder')}
+                className="h-9 w-full min-w-0 text-xs sm:text-sm [@media(pointer:coarse)]:text-base @[680px]/kernel:flex-1"
                 disabled={busy}
               />
-              <select
-                value={newRuleScope}
-                onChange={e => setNewRuleScope(e.target.value)}
-                className="h-8 rounded-md border border-border/60 bg-background px-2 text-xs text-foreground"
-                disabled={busy}
-              >
-                {SCOPE_OPTIONS.map(opt => (
-                  <option key={opt.value} value={opt.value}>{t(opt.labelKey)}</option>
-                ))}
-              </select>
-              <label
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground px-1 select-none cursor-pointer"
-                title={t('settings:memory.kernel.addRulePinTitle')}
-              >
-                <input
-                  type="checkbox"
-                  checked={newRulePinned}
-                  onChange={e => setNewRulePinned(e.target.checked)}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <AppSelect
+                  value={newRuleScope}
+                  onValueChange={setNewRuleScope}
+                  options={scopeOptions}
+                  size="sm"
                   disabled={busy}
+                  ariaLabel={t('learningHub:memory.kernelPanel.scopeAria')}
+                  className="min-w-[6.5rem]"
                 />
-                {t('settings:memory.kernel.pinned')}
-              </label>
-              <DsButton
-                variant="primary"
-                size="sm"
-                disabled={busy || !newRuleText.trim()}
-                onClick={() => void handleAddRule()}
-                className="h-8 px-2.5 text-xs"
-              >
-                <Plus size={12} className="mr-1" /> {t('settings:memory.kernel.addRuleButton')}
-              </DsButton>
+                <label
+                  htmlFor={pinCheckboxId}
+                  className="inline-flex cursor-pointer select-none items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground"
+                  title={t('learningHub:memory.kernelPanel.pinTitle')}
+                >
+                  <Checkbox
+                    id={pinCheckboxId}
+                    checked={newRulePinned}
+                    onCheckedChange={(checked) => setNewRulePinned(checked === true)}
+                    disabled={busy}
+                  />
+                  <span>{t('learningHub:memory.kernelPanel.pinnedLabel')}</span>
+                </label>
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy || !newRuleText.trim()}
+                  onClick={() => void handleAddRule()}
+                  className={cn(
+                    coarseHitClassFor32,
+                    'ml-auto h-8 [@media(pointer:coarse)]:!min-h-0 gap-1 border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15 @[680px]/kernel:ml-0',
+                  )}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{t('learningHub:memory.kernelPanel.addRuleButton')}</span>
+                </DsButton>
+              </div>
             </div>
           </div>
 
-          {/* 2. 学习者活跃薄弱点 & 目标 */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-border/30">
+          {/* 2. 薄弱环节 & 学习目标（窄容器自动单列排布，杜绝挤压与 placeholder 截断） */}
+          <div className="grid grid-cols-1 gap-4 border-t border-border/40 px-1 pt-3 @[560px]/kernel:grid-cols-2">
             {/* Weak points */}
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <div className="text-xs font-medium text-foreground/85">
-                {t('settings:memory.kernel.weakPointsTitle', { count: profile.weak_points.length })}
+                {t('learningHub:memory.kernelPanel.weakPointsTitle', { count: profile.weak_points.length })}
               </div>
               {profile.weak_points.length === 0 ? (
-                <div className="text-xs text-muted-foreground/70">
-                  {t('settings:memory.kernel.noWeakPoints')}
-                </div>
+                <p className="text-xs text-muted-foreground/75">
+                  {t('learningHub:memory.kernelPanel.noWeakPoints')}
+                </p>
               ) : (
-                <div className="divide-y divide-border/30 max-h-40 overflow-y-auto pr-1">
-                  {profile.weak_points.slice(0, 12).map(wp => (
+                <div className="max-h-40 divide-y divide-border/35 overflow-y-auto pr-1">
+                  {profile.weak_points.slice(0, 12).map((wp) => (
                     <div
                       key={`${wp.subject}:${wp.knowledge_point}`}
                       className="flex items-start gap-1.5 py-1.5 text-xs"
                     >
-                      <div className="flex-1 min-w-0">
-                        <span className="mr-1 rounded bg-warning/15 px-1 py-0.5 text-2xs font-medium text-warning">
+                      <div className="min-w-0 flex-1">
+                        <span className="mr-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
                           {localizeMemorySubjectLabel(wp.subject, i18n.language)}
                         </span>
                         <span className="font-medium text-foreground">{wp.knowledge_point}</span>
-                        <span className="ml-1 text-muted-foreground">×{wp.evidence_count}</span>
+                        <span className="ml-1 tabular-nums text-muted-foreground">×{wp.evidence_count}</span>
                         {wp.error_pattern && (
-                          <div className="text-2xs text-muted-foreground truncate mt-0.5">{wp.error_pattern}</div>
+                          <div className="mt-0.5 truncate text-2xs text-muted-foreground">{wp.error_pattern}</div>
                         )}
                       </div>
                       <DsButton
+                        type="button"
                         variant="ghost"
                         size="sm"
+                        iconOnly
                         disabled={busy}
                         onClick={() => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point)}
-                        className="h-5 w-5 p-0 shrink-0 text-muted-foreground hover:text-destructive"
-                        title={t('settings:memory.kernel.removeWeakPointTitle')}
+                        className={cn(
+                          coarseHitClassFor28,
+                          'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
+                        )}
+                        aria-label={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
+                        title={t('learningHub:memory.kernelPanel.removeWeakPointTitle')}
                       >
                         <Trash size={11} />
                       </DsButton>
@@ -739,52 +866,71 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               )}
             </div>
 
-            {/* Goals */}
-            <div className="space-y-1.5">
+            {/* Study goals */}
+            <div className="min-w-0 space-y-1.5">
               <div className="text-xs font-medium text-foreground/85">
-                {t('settings:memory.kernel.goalsTitle', { count: profile.goals.length })}
+                {t('learningHub:memory.kernelPanel.goalsTitle', { count: profile.goals.length })}
               </div>
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 {profile.goals.length > 0 && (
-                  <div className="divide-y divide-border/30">
-                {profile.goals.map(g => (
-                  <div
-                    key={g.goal}
-                    className="flex items-center gap-1.5 py-1.5 text-xs"
-                  >
-                    <span className="flex-1 truncate text-foreground">{g.goal}</span>
-                    {g.deadline && <span className="text-2xs text-muted-foreground shrink-0">{g.deadline}</span>}
-                    <DsButton
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void handleRemoveGoal(g.goal)}
-                      className="h-5 w-5 p-0 shrink-0 text-muted-foreground hover:text-destructive"
-                      title={t('settings:memory.kernel.removeGoalTitle')}
-                    >
-                      <Trash size={11} />
-                    </DsButton>
-                  </div>
-                ))}
+                  <div className="divide-y divide-border/35">
+                    {profile.goals.map((g) => (
+                      <div
+                        key={g.goal}
+                        className="flex items-center gap-1.5 py-1.5 text-xs"
+                      >
+                        <span className="min-w-0 flex-1 truncate text-foreground">{g.goal}</span>
+                        {g.deadline && (
+                          <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">{g.deadline}</span>
+                        )}
+                        <DsButton
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
+                          disabled={busy}
+                          onClick={() => void handleRemoveGoal(g.goal)}
+                          className={cn(
+                            coarseHitClassFor28,
+                            'h-6 w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 border-transparent p-0 text-muted-foreground hover:text-destructive',
+                          )}
+                          aria-label={t('learningHub:memory.kernelPanel.removeGoalTitle')}
+                          title={t('learningHub:memory.kernelPanel.removeGoalTitle')}
+                        >
+                          <Trash size={11} />
+                        </DsButton>
+                      </div>
+                    ))}
                   </div>
                 )}
                 <div className="flex items-center gap-1.5">
                   <Input
                     value={newGoalText}
-                    onChange={e => setNewGoalText(e.target.value)}
-                    onKeyDown={e => { if (e.nativeEvent.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); void handleAddGoal(); } }}
-                    placeholder={t('settings:memory.kernel.addGoalPlaceholder')}
-                    className="h-7 text-xs flex-1"
+                    onChange={(e) => setNewGoalText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddGoal();
+                      }
+                    }}
+                    placeholder={t('learningHub:memory.kernelPanel.addGoalPlaceholder')}
+                    className="h-8 min-w-0 flex-1 text-xs sm:text-sm [@media(pointer:coarse)]:text-base"
                     disabled={busy}
                   />
                   <DsButton
+                    type="button"
                     variant="ghost"
                     size="sm"
                     disabled={busy || !newGoalText.trim()}
                     onClick={() => void handleAddGoal()}
-                    className="h-7 px-2 text-xs"
+                    className={cn(
+                      coarseHitClassFor32,
+                      'h-8 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 px-2 text-xs',
+                    )}
                   >
-                    <Plus size={11} />
+                    <Plus size={12} aria-hidden="true" />
+                    <span>{t('learningHub:memory.kernelPanel.addGoalButton')}</span>
                   </DsButton>
                 </div>
               </div>
@@ -793,25 +939,26 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
           {/* 3. 注入内容预览 */}
           {showPreview && (
-            <div className="border-t border-border/35 pt-2.5 space-y-1">
+            <div className="space-y-1.5 border-t border-border/40 px-1 pt-2.5">
               <div className="text-xs font-medium text-muted-foreground">
-                {t('settings:memory.kernel.previewHeading')}
+                {t('learningHub:memory.kernelPanel.previewHeading')}
               </div>
-              <pre className="rounded bg-muted/35 p-2 text-xs text-foreground/90 whitespace-pre-wrap break-words font-mono max-h-48 overflow-y-auto">
-                {sanitizeKernelPreviewText(view.renderedKernelPreview, i18n.language) || t('settings:memory.kernel.previewEmpty')}
+              <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded bg-muted/35 p-2 font-mono text-xs text-foreground/90">
+                {sanitizeKernelPreviewText(view.renderedKernelPreview, i18n.language)
+                  || t('learningHub:memory.kernelPanel.previewEmpty')}
               </pre>
             </div>
           )}
 
           {/* 4. 审计变更历史 & 10 版画像快照回滚抽屉 */}
           {showHistory && historyCount > 0 && (
-            <div className="border-t border-border/35 pt-2.5 space-y-2.5" data-testid="memory-kernel-history-drawer">
+            <div className="space-y-2.5 border-t border-border/40 px-1 pt-2.5" data-testid="memory-kernel-history-drawer">
               {auditLogs.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">
                     {t('settings:memory.kernel.auditHeading', { count: auditLogs.length })}
                   </div>
-                  <div className="space-y-1 max-h-44 overflow-y-auto">
+                  <div className="max-h-44 space-y-1 overflow-y-auto">
                     {auditLogs.map((entry) => {
                       const opUpper = (entry.event ?? entry.operation ?? '').toUpperCase();
                       const opBadge = opUpper.includes('ADD') || opUpper.includes('CREATE')
@@ -822,26 +969,26 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                       return (
                         <div
                           key={entry.id}
-                          className="flex items-start justify-between gap-2 rounded bg-background/80 px-2 py-1 text-xs"
+                          className="flex items-start justify-between gap-2 rounded bg-muted/25 px-2 py-1 text-xs"
                         >
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-center gap-1.5">
-                              <span className="rounded bg-primary/10 px-1 py-0.5 text-2xs font-medium text-primary shrink-0">
+                              <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-2xs font-medium text-primary">
                                 {opBadge}
                               </span>
-                              <span className="font-medium text-foreground truncate">
+                              <span className="truncate font-medium text-foreground">
                                 {formatKernelDisplayTitle(entry.title, i18n.language)
                                   || sanitizeKernelDisplayCopy(entry.operation, i18n.language)}
                               </span>
                             </div>
                             {(entry.contentPreview || entry.reason) && (
-                              <div className="text-2xs text-muted-foreground truncate">
+                              <div className="truncate text-2xs text-muted-foreground">
                                 {sanitizeKernelDisplayCopy(entry.contentPreview || entry.reason, i18n.language)}
                               </div>
                             )}
                           </div>
                           {entry.timestamp && (
-                            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                            <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
                               {entry.timestamp.slice(0, 16).replace('T', ' ')}
                             </span>
                           )}
@@ -857,13 +1004,13 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   <div className="text-xs font-medium text-muted-foreground">
                     {t('settings:memory.kernel.historyHeading')}
                   </div>
-                  <div className="space-y-1 max-h-40 overflow-y-auto">
-                    {view.profileHistory.map(snap => (
+                  <div className="max-h-40 space-y-1 overflow-y-auto">
+                    {view.profileHistory.map((snap) => (
                       <div
                         key={snap.version}
-                        className="flex items-center justify-between gap-2 rounded bg-background/80 px-2 py-1 text-xs"
+                        className="flex items-center justify-between gap-2 rounded bg-muted/25 px-2 py-1 text-xs"
                       >
-                        <span className="text-foreground">
+                        <span className="min-w-0 truncate text-foreground">
                           {t('settings:memory.kernel.snapshotSummary', {
                             version: snap.version,
                             weakCount: snap.weak_points.length,
@@ -872,11 +1019,15 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                           {snap.updated_at ? ` · ${snap.updated_at.slice(0, 16).replace('T', ' ')}` : ''}
                         </span>
                         <DsButton
+                          type="button"
                           variant="ghost"
                           size="sm"
                           disabled={busy || snap.version === profile.version}
                           onClick={() => void handleRollback(snap.version)}
-                          className="h-6 px-2 text-xs"
+                          className={cn(
+                            coarseHitClassFor28,
+                            'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 px-2 text-xs',
+                          )}
                         >
                           {snap.version === profile.version
                             ? t('settings:memory.kernel.currentVersion')

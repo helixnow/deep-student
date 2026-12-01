@@ -302,7 +302,8 @@ export function loadLearnerProfileBlock(memory: LearnerProfileMemoryPort,
   if (memoryEnabled === false) return null;
   try { if (memory.isPrivacyMode()) return null; }
   catch (error) {
-    log.warn(`[PromptBuilder] Failed to read privacy mode: ${errorMessage(error)}; proceeding as non-privacy (unchanged behavior)`);
+    log.warn(`[PromptBuilder] Failed to read privacy mode: ${errorMessage(error)}; skipping learner profile injection`);
+    return null;
   }
   let profile: LearnerProfile | null;
   try { profile = memory.loadProfile(); }
@@ -359,6 +360,15 @@ export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort
     log.debug(`[${logTag}] Session memory disabled, skipping auto-extraction`);
     return null;
   }
+  try {
+    if (memory.isPrivacyMode()) {
+      log.debug(`[${logTag}] Privacy mode enabled, skipping memory processing`);
+      return null;
+    }
+  } catch (error) {
+    log.warn(`[${logTag}] Failed to read privacy mode: ${errorMessage(error)}; skipping memory processing`);
+    return null;
+  }
   // Citation usage is a local tag write and runs even when auto-extraction is gated off.
   const citedNoteIds = extractCitedMemoryNoteIds(assistantContent, toolResults);
   if (citedNoteIds.length > 0) {
@@ -372,12 +382,6 @@ export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort
   try { frequency = memory.getAutoExtractFrequency(); } catch { frequency = 'balanced'; }
   if (frequency === 'off') {
     log.debug(`[${logTag}] Frequency=off, skipping auto-extraction`);
-    return null;
-  }
-  let privacy = false;
-  try { privacy = memory.isPrivacyMode(); } catch { privacy = false; }
-  if (privacy) {
-    log.debug(`[${logTag}] Privacy mode enabled, skipping auto-extraction`);
     return null;
   }
   const minChars = contentMinChars(frequency);

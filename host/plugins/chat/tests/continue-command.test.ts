@@ -11,8 +11,9 @@ import { createSession } from '../repository/sessions.ts';
 import { createMessage } from '../repository/messages.ts';
 import { createBlock } from '../repository/blocks.ts';
 import { newSession } from '../src/types.ts';
-import { ChatV2Error, type BackendSendRequest, type ChatMessage } from '../api.ts';
+import { ChatV2Emitter, ChatV2Error, type BackendSendRequest, type ChatMessage, type ExecutionContext, type ToolExecutor } from '../api.ts';
 import { getTodoList } from '../../agent-orchestration/api.ts';
+import orchestration from '../../agent-orchestration/index.ts';
 
 // L06's executor TODO store is process-global: every test uses its own session id.
 let sequence = 0;
@@ -26,14 +27,17 @@ describe('send_message.rs chat_v2_continue_message', () => {
   let host: Awaited<ReturnType<typeof createTestHost>>;
   let requests: { window: { window: string; webview: string }; request: BackendSendRequest; streaming: boolean }[];
   let logs: string[];
+  let onExecute: (request: BackendSendRequest) => Promise<void>;
   beforeEach(async () => {
     f = databaseFixture(); requests = []; logs = []; SESSION = `sess_continue_${++sequence}`;
+    onExecute = async () => {};
     host = await createTestHost({ plugins: [plugin], provide: {
       storage: f.storage,
       vfs: { version: 1, database: { getConnSafe: () => f.db } },
       chatPipeline: { execute: async (window: { window: string; webview: string }, request: BackendSendRequest) => {
         requests.push({ window: { window: window.window, webview: window.webview }, request,
           streaming: host.ctx.chatState.hasActiveStream(request.sessionId) });
+        await onExecute(request);
         return request.assistantMessageId!;
       } },
       llm: {
@@ -89,16 +93,106 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(logs).toContain(`[ChatV2::handlers] Continue execution completed: session_id=${SESSION}, message_id=msg_a1`);
   });
 
-  it('uses the persisted message id on mismatch, explicit variant first, and warns for a non-interrupted variant', async () => {
-    message('msg_u1', 'user', 1, 'q');
-    message('msg_a1', 'assistant', 2, 'partial', { variants: [variant('var_p', 'interrupted'), variant('var_x', 'error')], activeVariantId: 'var_p' });
+  it('continues the selected message and leaves another message’s unfinished list untouched', async () => {
+    message('msg_u1', 'user', 1, 'first question');
+    message('msg_a1', 'assistant', 2, 'first partial answer');
     todo('msg_a1', 'var_p');
-    expect(await invoke('msg_other', 'var_x')).toBe('msg_a1');
+    message('msg_u2', 'user', 3, 'second question');
+    message('msg_a2', 'assistant', 4, 'second partial answer', { _meta: { stoppedByUser: true } });
+
+    expect(await invoke('msg_a2')).toBe('msg_a2');
     await host.ctx.chatState.shutdownTasks(1000);
-    expect(requests[0]!.request.assistantMessageId).toBe('msg_a1');
-    expect(requests[0]!.request.options).toMatchObject({ isContinue: true, continueVariantId: 'var_x' });
-    expect(logs).toContain('[ChatV2::handlers] Message ID mismatch: expected=msg_a1, got=msg_other');
-    expect(logs).toContain("[ChatV2::handlers] Variant status is 'error', not 'interrupted'. Allowing continue anyway.");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.request).toMatchObject({ assistantMessageId: 'msg_a2', content: 'second question',
+      userMessageId: null, options: { isContinue: true, continueVariantId: null } });
+    expect(getTodoList(SESSION)).toBeNull();
+
+    expect(await invoke('msg_a1', 'var_p')).toBe('msg_a1');
+    await host.ctx.chatState.shutdownTasks(1000);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.request).toMatchObject({ assistantMessageId: 'msg_a1', content: 'first question',
+      options: { isContinue: true, continueVariantId: 'var_p' } });
+    expect(getTodoList(SESSION)?.id).toBe('todo_c');
+  });
+
+  it('clears a no-TODO continuation target without exposing or rebinding another message’s list', async () => {
+    const registered: ToolExecutor[] = [];
+    host.ctx.provide('settings', { get: () => null, save: () => {} });
+    host.ctx.provide('agentTools', { registerToolExecutors: (executors: readonly ToolExecutor[]) => {
+      registered.push(...executors);
+      return { dispose() {} };
+    } });
+    await host.install(orchestration);
+    const service = host.ctx.agentTodo;
+    const executor = registered.find(item => item.canHandle('todo_get'))!;
+    const context = (messageId: string, variantId: string | null) => {
+      const ctx = host.ctx.chatSession.createExecutionContext({ sessionId: SESSION, messageId, blockId: 'tool-block',
+        services: host.ctx, emitter: ChatV2Emitter.newHeadless(SESSION),
+        toolRegistry: { detectToolConflicts: async () => [], stripMcpNamespace: name => name,
+          async callTool() { throw new Error('This test does not dispatch MCP tools'); } },
+      });
+      ctx.variant_id = variantId;
+      return ctx;
+    };
+    const call = (name: string, args: unknown, ctx: ExecutionContext) =>
+      executor.execute({ id: name, name, arguments: args }, ctx);
+
+    message('msg_u1', 'user', 1, 'first question');
+    message('msg_a1', 'assistant', 2, 'first partial answer');
+    todo('msg_a1', null);
+    const original = service.loadPersistedTodoList(SESSION)!;
+    expect(service.restoreTodoListFromDb(SESSION)).toEqual(original.list);
+
+    message('msg_u2', 'user', 3, 'second question');
+    message('msg_a2', 'assistant', 4, 'second partial answer', {
+      variants: [variant('var_b', 'interrupted')], activeVariantId: 'var_b',
+    });
+    const target = { messageId: 'msg_a2', variantId: 'var_b' };
+    expect((await call('todo_init', { title: 'Stale B', steps: [{ description: 'stale' }] }, context('msg_a2', 'var_b'))).success).toBe(true);
+    expect(service.getTodoList(SESSION, target)?.title).toBe('Stale B');
+
+    const observations: unknown[] = [];
+    onExecute = async request => {
+      const ctx = context(request.assistantMessageId!, null);
+      const result = await call('todo_get', {}, ctx);
+      const list = service.getTodoList(request.sessionId);
+      if (list !== null) service.persistTodoList(request.sessionId, ctx.message_id, null, list);
+      observations.push(result, list);
+    };
+    expect(await invoke('msg_a2')).toBe('msg_a2');
+    await host.ctx.chatState.shutdownTasks(1000);
+    expect(requests[0]?.request.options?.continueVariantId).toBe('var_b');
+    expect(observations).toEqual([expect.objectContaining({ success: false, output: null }), null]);
+    expect(service.getTodoList(SESSION, target)).toBeNull();
+    expect(service.getTodoList(SESSION, { messageId: 'msg_a1', variantId: null })).toEqual(original.list);
+    expect(service.loadPersistedTodoList(SESSION)).toEqual(original);
+  });
+
+  it('continues an explicit interrupted variant without restoring another variant’s unfinished list', async () => {
+    message('msg_u1', 'user', 1, 'question');
+    message('msg_a1', 'assistant', 2, 'partial', {
+      variants: [variant('var_p', 'interrupted'), variant('var_x', 'interrupted')], activeVariantId: 'var_p',
+    });
+    todo('msg_a1', 'var_p');
+
+    expect(await invoke('msg_a1', 'var_x')).toBe('msg_a1');
+    await host.ctx.chatState.shutdownTasks(1000);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.request).toMatchObject({ assistantMessageId: 'msg_a1',
+      options: { isContinue: true, continueVariantId: 'var_x' } });
+    expect(getTodoList(SESSION)).toBeNull();
+  });
+
+  it('restores a legacy list with no variant when the selected variant belongs to the same message', async () => {
+    message('msg_u1', 'user', 1, 'question');
+    message('msg_a1', 'assistant', 2, 'partial', { variants: [variant('var_x', 'interrupted')] });
+    todo('msg_a1', '');
+
+    expect(await invoke('msg_a1', 'var_x')).toBe('msg_a1');
+    await host.ctx.chatState.shutdownTasks(1000);
+    expect(requests[0]!.request.options).toMatchObject({ continueVariantId: 'var_x' });
+    expect(getTodoList(SESSION, { messageId: 'msg_a1', variantId: 'var_x' })?.id).toBe('todo_c');
+    expect(getTodoList(SESSION, { messageId: 'msg_a1', variantId: null })).toBeNull();
   });
 
   it('falls back to the active variant when neither explicit nor persisted variant exists', async () => {

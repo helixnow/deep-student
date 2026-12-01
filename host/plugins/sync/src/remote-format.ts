@@ -333,6 +333,7 @@ export interface ValidateRemoteFormatOptions {
   deviceId: string;
   codec: PayloadCodec;
   logger?: SyncLogger | null;
+  assertLeaseHealthy?: () => void;
 }
 
 /** `SyncManager::validate_remote_format`（sync/mod.rs:1779）。 */

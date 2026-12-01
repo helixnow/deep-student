@@ -1295,6 +1295,8 @@
     "use_cloud_latest_candidate_suffix": " (latest candidate)",
     "use_cloud_latest_count_suffix": " (latest/{{count}})",
     "manual_merge": "Manual Merge",
+    "merge_local_updated": "The local record changed while you were merging. Your draft is still here. Refresh the comparison before merging again.",
+    "merge_refresh_comparison": "Refresh comparison and keep draft",
     "unresolved_conflicts_banner_title": "{{count}} unresolved sync conflict(s) need attention",
     "unresolved_conflicts_banner_desc": "Multiple devices edited the same item. Review the differences and choose Keep Local, Use Cloud, Keep Both, or Manual Merge. This reminder stays until resolved.",
     "unresolved_conflicts_badge": "{{count}} conflict(s)",

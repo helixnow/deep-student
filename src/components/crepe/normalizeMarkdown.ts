@@ -4,6 +4,7 @@ import { ParserState, SerializerState } from '@milkdown/transformer';
 import { EditorState } from '@milkdown/prose/state';
 import type { Node } from '@milkdown/prose/model';
 import { trailingConfig } from '@milkdown/kit/plugin/trailing';
+import { escapeCurrencyDollarsForMath } from './crepeMarkdownSanitizer';
 import { normalizeOfficialDiffDoc, withoutTrailingPlaceholderParagraph } from './officialDiffAdapter';
 
 // Source positions and list looseness describe spelling/layout, not document content.
@@ -56,20 +57,24 @@ export function normalizeMarkdown(ctx: Ctx, markdown: string): string {
     try { return SerializerState.create(schema, remark)(doc); }
     finally { ctx.set(editorViewCtx, view); }
   };
-  const raw = parse(markdown);
+  const safeMarkdown = escapeCurrencyDollarsForMath(markdown);
+  const raw = parse(safeMarkdown);
   if (!raw) throw new Error('Markdown parsing failed.');
   const parsed = normalizeOfficialDiffDoc(raw);
   parsed.check();
   const canonical = serialize(parsed);
-  const tree = (source: string) => remark.runSync(remark.parse(source), source);
+  const tree = (source: string) => {
+    const safeSource = escapeCurrencyDollarsForMath(source);
+    return remark.runSync(remark.parse(safeSource), safeSource);
+  };
   // Comparing PM documents alone would miss nodes already dropped by the schema parser.
   if (!sameMarkdownTree(
-    withoutTrailingEmptyParagraph(tree(markdown)),
+    withoutTrailingEmptyParagraph(tree(safeMarkdown)),
     withoutTrailingEmptyParagraph(tree(canonical)),
   )) {
     throw new Error('Markdown normalization would change or lose content unsupported by the editor schema.');
   }
-  const reparsedRaw = parse(canonical);
+  const reparsedRaw = parse(escapeCurrencyDollarsForMath(canonical));
   const reparsed = reparsedRaw && normalizeOfficialDiffDoc(reparsedRaw);
   if (!reparsed
     || !withoutTrailingPlaceholderParagraph(parsed).eq(withoutTrailingPlaceholderParagraph(reparsed))) {

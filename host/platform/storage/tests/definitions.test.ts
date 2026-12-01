@@ -173,7 +173,7 @@ describe('migration/chat_v2.rs', () => {
   const set = sets.chat_v2;
   it('test_migration_set_structure', () => {
     expect(set.databaseName).toBe('chat_v2');
-    expect(set.count()).toBe(30);
+    expect(set.count()).toBe(31);
   });
   it('test_v20260130_migration', () => {
     const m = def('chat_v2', 20260130);
@@ -268,12 +268,12 @@ describe('migration/chat_v2.rs', () => {
     const expected = [
       20260130, 20260131, 20260201, 20260202, 20260203, 20260204, 20260207, 20260221, 20260301, 20260302, 20260306, 20260502,
       20260510, 20260516, 20260523, 20260524, 20260527, 20260528, 20260711, 20260717, 20260719, 20260720, 20260721, 20260806,
-      20260905, 20260907, 20260908, 20260909, 20260910, 20261111,
+      20260905, 20260907, 20260908, 20260909, 20260910, 20261111, 20261201,
     ];
     expect(set.pending(0).map((m) => m.refineryVersion)).toEqual(expected);
     expected.forEach((v, i) => expect(set.pending(v).length).toBe(expected.length - i - 1));
-    expect(set.pending(20260910).length).toBe(1);
-    expect(set.pending(20261111).length).toBe(0);
+    expect(set.pending(20260910).length).toBe(2);
+    expect(set.pending(20261111).map(m => m.refineryVersion)).toEqual([20261201]);
   });
   it('test_get_compaction_migration', () => {
     expect(def('chat_v2', 20260510).name).toBe('add_compaction');
@@ -385,7 +385,8 @@ describe('migration/mistakes.rs', () => {
     expect(hasColumn(check(20261005, 'fsrs_learning_step', true), 'fsrs_card_states', 'learning_step')).toBe(true);
     expect(check(20261129, 'fsrs7_log_memory', true).expectedTables).toEqual(['fsrs7_log_memory']);
     expect(check(20261130, 'sync_conflicts', true).expectedTables).toEqual(['__sync_conflicts']);
-    expect(set.latestVersion()).toBe(20261130);
+    expect(check(20261201, 'structured_sync_record_ids', true).expectedTables).toContain('review_session_mistakes');
+    expect(set.latestVersion()).toBe(20261201);
   });
 });
 

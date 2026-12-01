@@ -91,6 +91,7 @@ describe('InteractiveHtmlCanvas', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-resize',
             canvasId,
@@ -105,6 +106,7 @@ describe('InteractiveHtmlCanvas', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-submit',
             canvasId,
@@ -117,6 +119,42 @@ describe('InteractiveHtmlCanvas', () => {
 
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith({ plan: 'pro', seats: 5 }, 'Pro Plan (5 seats)');
+  });
+
+  it('accepts messages only from the owning frame and rejects a mismatched canvas ID', () => {
+    const onSubmit = vi.fn();
+    const onWidgetStateChange = vi.fn();
+    const { container } = render(
+      <>
+        <InteractiveHtmlCanvas html="<p>First canvas</p>" onSubmit={onSubmit} onWidgetStateChange={onWidgetStateChange} />
+        <InteractiveHtmlCanvas html="<p>Second canvas</p>" />
+      </>,
+    );
+    const [owner, other] = Array.from(container.querySelectorAll('iframe'));
+    const canvasId = owner.closest('[data-canvas-id]')!.getAttribute('data-canvas-id');
+    const submit = { type: 'ds-canvas-submit', data: 'answer' };
+    const save = { type: 'ds-canvas-set-widget-state', state: { modelContent: 'saved' } };
+
+    act(() => {
+      for (const data of [submit, save]) {
+        fireEvent(window, new MessageEvent('message', { source: other.contentWindow, data: { ...data, canvasId } }));
+        fireEvent(window, new MessageEvent('message', { data: { ...data, canvasId } }));
+        fireEvent(window, new MessageEvent('message', { data }));
+        fireEvent(window, new MessageEvent('message', {
+          source: owner.contentWindow,
+          data: { ...data, canvasId: 'another-canvas' },
+        }));
+      }
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onWidgetStateChange).not.toHaveBeenCalled();
+
+    act(() => {
+      fireEvent(window, new MessageEvent('message', { source: owner.contentWindow, data: submit }));
+      fireEvent(window, new MessageEvent('message', { source: owner.contentWindow, data: { ...save, canvasId } }));
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onWidgetStateChange).toHaveBeenCalledTimes(1);
   });
 
   it('validates and persists widgetState via postMessage bridge and supports visual question answerInput callbacks', async () => {
@@ -145,6 +183,7 @@ describe('InteractiveHtmlCanvas', () => {
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-set-widget-state',
             canvasId,
@@ -173,6 +212,7 @@ describe('InteractiveHtmlCanvas', () => {
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-answer-draft',
             canvasId,
@@ -183,6 +223,7 @@ describe('InteractiveHtmlCanvas', () => {
       );
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-answer-submit',
             canvasId,
@@ -215,6 +256,7 @@ describe('InteractiveHtmlCanvas', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-ready',
             canvasId,
@@ -247,6 +289,7 @@ describe('InteractiveHtmlCanvas', () => {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: stage.querySelector('iframe.interactive-html-canvas-frame')!.contentWindow,
           data: {
             type: 'ds-canvas-set-widget-state',
             canvasId,

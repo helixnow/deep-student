@@ -327,7 +327,8 @@ describe('whole-paper shortcuts', () => {
     };
     mocks.invoke.mockImplementation(async command => command === 'qbank_get_practice' ? attempt : undefined);
     await batch({ submitted: true });
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'wrong' } });
+    fireEvent.click(screen.getByTestId('batch-result-filter-select'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '错题' }));
     key('ArrowRight');
     await screen.findByText('Third draft question');
     key('ArrowLeft');

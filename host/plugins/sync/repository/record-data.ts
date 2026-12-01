@@ -2,7 +2,7 @@
  * 记录快照、变更补全与数据库同步状态（`sync/mod.rs` 相关函数移植）。
  */
 import { rustTrim } from '../../../platform/util/index.ts';
-import { readUnknownFields, rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
+import { readStoredUnknownFields, readUnknownFields, rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import type { SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import type { ChangeLogEntry } from '../src/change-log.ts';
 import type { EngineChange as SyncChangeWithData } from '../api.ts';
@@ -19,8 +19,11 @@ import {
 import {
   allSafe,
   buildPrimaryKeyPredicate,
+  encodeCompositeRecordId,
+  syncCompositeKeyColumns,
   getSafe,
   getTableColumns,
+  isAmbiguousLegacyCompositeRecordId,
   isLocalDerivedSyncColumn,
   normalizeVersionToSeconds,
   parseRecordKeyValues,
@@ -212,7 +215,9 @@ export function includeNoteDependencies(db: SqlExecutor, changes: SyncChangeWith
       }
       for (const row of rows) {
         const id = String(row[key]);
-        if (!seen.add(keyOf(table, id))) continue;
+        const recordKey = keyOf(table, id);
+        if (seen.has(recordKey)) continue;
+        seen.add(recordKey);
         const data = getRecordData(db, table, id, key);
         changes.push({
           ...note,
@@ -226,6 +231,21 @@ export function includeNoteDependencies(db: SqlExecutor, changes: SyncChangeWith
   }
 }
 
+export function recordIdsForPendingChange(
+  db: SqlExecutor, table: string, id: string, operation: ChangeLogEntry['operation'],
+): string[] {
+  if (!isAmbiguousLegacyCompositeRecordId(table, id)) return [id];
+  // A legacy deletion cannot identify a single row among the colliding keys.
+  if (operation === 'Delete') return [];
+  const columns = syncCompositeKeyColumns(table)!;
+  const [left, right] = columns.map(quoteIdentifier);
+  const rows = allSafe(db, `SELECT ${left}, ${right} FROM ${quoteIdentifier(table)}
+    WHERE ${left} || ':' || ${right} = ?1 LIMIT 2`, [id]);
+  // Legacy writes can leave updated_at unchanged or null. Keep collisions pending.
+  return rows.length === 1
+    ? [encodeCompositeRecordId(table, columns, columns.map(column => String(rows[0]![column])))] : [];
+}
+
 /** `enrich_changes_with_data`（mod.rs:9412）。 */
 export function enrichChangesWithData(
   db: SqlExecutor,
@@ -234,10 +254,11 @@ export function enrichChangesWithData(
 ): SyncChangeWithData[] {
   const result: SyncChangeWithData[] = [];
   const columnsCache = new Map<string, string[]>();
-  for (const entry of entries) {
-    const idColumn = idColumnMap?.get(entry.table_name) ?? 'id';
+  for (const entry of entries.flatMap(entry => recordIdsForPendingChange(db, entry.table_name, entry.record_id, entry.operation)
+    .map(recordId => recordId === entry.record_id ? entry : { ...entry, record_id: recordId }))) {
     let data: DbJson | null;
     if (entry.operation === 'Delete') {
+      readStoredUnknownFields(db, entry.table_name, entry.record_id, true);
       data = null;
     } else {
       let columns = columnsCache.get(entry.table_name);
