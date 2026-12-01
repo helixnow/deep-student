@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createFeatureFlagCommands, featureFlagsResult, rustF64AsF32 } from '../../../platform/settings/feature-flag-commands.ts';
 import { openFileDatabase } from '../../../platform/storage/service.ts';
+import { deriveBrowserEffectiveCapability } from '../src/service.ts';
 import { f3FeatureFlags, loadF3Flags } from './support/f3-feature-flags.ts';
 
 function openFlags(file: string, readOnly = false) {
@@ -77,6 +78,57 @@ describe('src/cmd/web_search.rs feature flag command shaping', () => {
       expect(locked.commands.isFeatureEnabled({ featureName })).toBe(true);
     } finally {
       locked.close();
+    }
+  });
+
+  it('keeps ui.workbench_browser discoverable in fresh release builds and derives honest capability states', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'dstu-feature-flags-rel-')), 'flags.db');
+    const release = openFlags(file);
+    try {
+      expect(release.commands.isFeatureEnabled({ featureName: 'ui.workbench_browser' })).toBe(true);
+      expect(release.commands.isFeatureEnabled({ featureName: 'tools.browser_agent' })).toBe(false);
+
+      expect(deriveBrowserEffectiveCapability({
+        workbenchRaw: null,
+        browserRaw: null,
+        browserFeatureFlagEnabled: true,
+        agentControlRaw: null,
+        agentFeatureFlagEnabled: false,
+        hostMode: 'embedded',
+        agentAutomationSupported: true,
+      }).status).toBe('needs_activation');
+
+      expect(deriveBrowserEffectiveCapability({
+        workbenchRaw: 'true',
+        browserRaw: 'true',
+        browserFeatureFlagEnabled: true,
+        agentControlRaw: 'true',
+        agentFeatureFlagEnabled: true,
+        hostMode: 'embedded',
+        agentAutomationSupported: true,
+      }).status).toBe('available');
+
+      expect(deriveBrowserEffectiveCapability({
+        workbenchRaw: 'true',
+        browserRaw: 'true',
+        browserFeatureFlagEnabled: false,
+        agentControlRaw: 'true',
+        agentFeatureFlagEnabled: false,
+        hostMode: 'embedded',
+        agentAutomationSupported: true,
+      }).status).toBe('disabled_by_policy');
+
+      expect(deriveBrowserEffectiveCapability({
+        workbenchRaw: 'true',
+        browserRaw: 'true',
+        browserFeatureFlagEnabled: true,
+        agentControlRaw: 'true',
+        agentFeatureFlagEnabled: true,
+        hostMode: 'unsupported',
+        agentAutomationSupported: false,
+      }).status).toBe('unsupported');
+    } finally {
+      release.close();
     }
   });
 });

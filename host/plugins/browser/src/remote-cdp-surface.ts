@@ -775,6 +775,33 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     options?: { doubleClick?: boolean; button?: 'left' | 'middle' | 'right' },
   ): Promise<JsonValue> {
     this.ensureSessionReady();
+    let hitBackendId: number | null = null;
+    try {
+      const located = await this.sendSessionCdp<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
+        x: Math.round(x),
+        y: Math.round(y),
+        includeUserAgentShadowDOM: true,
+      });
+      if (typeof located.backendNodeId === 'number') {
+        hitBackendId = located.backendNodeId;
+      }
+    } catch (error) {
+      this.log('debug', `[remote-cdp] DOM.getNodeForLocation optional check skipped: ${String(error)}`);
+    }
+    if (hitBackendId !== null) {
+      const described = await this.sendSessionCdp<{
+        node?: { nodeName?: string; attributes?: unknown };
+      }>('DOM.describeNode', { backendNodeId: hitBackendId });
+      const nodeName = described.node?.nodeName ?? '';
+      const attrs = parseAttributes(described.node?.attributes);
+      if (isSensitiveNodeAttributes(nodeName, attrs)) {
+        throw makeBridgeError(
+          'BLOCKED',
+          'password or OTP fields cannot be accessed by agent bridge',
+          { reason: 'password_field', x, y },
+        );
+      }
+    }
     await this.dispatchMouseClick(x, y, options);
     return { ok: true, x, y };
   }

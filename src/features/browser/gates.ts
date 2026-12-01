@@ -9,6 +9,8 @@
  * 真源仍在 Rust；本层在 open/navigate 前预检并触发父闸迁移，避免语义分叉。
  */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { getSetting, saveSetting } from '@/utils/settingsApi';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 
 import {
   getCachedWorkbenchModeEnabled,
@@ -115,10 +117,122 @@ export async function assertBrowserGatesOpen(): Promise<BrowserGatesSnapshot> {
 
 /** Feature-flag key mirrored from Rust `FLAG_UI_WORKBENCH_BROWSER`. */
 export const WORKBENCH_BROWSER_FEATURE_FLAG = 'ui.workbench_browser';
+/** Dependent feature-flag key for Agent browser co-vision & automation. */
+export const BROWSER_AGENT_FEATURE_FLAG = 'tools.browser_agent';
+
+export type BrowserCapabilityStatus =
+  | 'available'
+  | 'needs_activation'
+  | 'disabled_by_policy'
+  | 'unsupported';
+
+export interface BrowserEffectiveCapabilitySnapshot {
+  status: BrowserCapabilityStatus;
+  workbenchModeEnabled: boolean;
+  browserEnabled: boolean;
+  browserFeatureFlagEnabled: boolean;
+  agentControlEnabled: boolean;
+  agentFeatureFlagEnabled: boolean;
+  hostMode: string;
+  agentAutomationSupported: boolean;
+  closeMessage: string | null;
+}
+
+export function deriveEffectiveBrowserCapability(input: {
+  workbenchModeEnabled: boolean;
+  browserEnabled: boolean;
+  browserFeatureFlagEnabled: boolean;
+  featureFlagUnavailable?: boolean;
+  agentControlEnabled: boolean;
+  agentFeatureFlagEnabled: boolean;
+  agentFlagBlockedByPolicy?: boolean;
+  hostMode: string;
+  agentAutomationSupported: boolean;
+}): BrowserEffectiveCapabilitySnapshot {
+  if (input.hostMode === 'unsupported' || !input.agentAutomationSupported) {
+    return {
+      status: 'unsupported',
+      workbenchModeEnabled: input.workbenchModeEnabled,
+      browserEnabled: input.browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled: input.agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      hostMode: input.hostMode,
+      agentAutomationSupported: input.agentAutomationSupported,
+      closeMessage: browserMessages.unsupported(),
+    };
+  }
+  if (!input.browserFeatureFlagEnabled || input.agentFlagBlockedByPolicy === true) {
+    return {
+      status: 'disabled_by_policy',
+      workbenchModeEnabled: input.workbenchModeEnabled,
+      browserEnabled: input.browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled: input.agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      hostMode: input.hostMode,
+      agentAutomationSupported: input.agentAutomationSupported,
+      closeMessage: input.featureFlagUnavailable
+        ? browserMessages.flagUnreadable()
+        : browserMessages.flagDisabled(),
+    };
+  }
+  if (!input.workbenchModeEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled: input.workbenchModeEnabled,
+      browserEnabled: input.browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled: input.agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      hostMode: input.hostMode,
+      agentAutomationSupported: input.agentAutomationSupported,
+      closeMessage: browserMessages.needWorkbench(),
+    };
+  }
+  if (!input.browserEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled: input.workbenchModeEnabled,
+      browserEnabled: input.browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled: input.agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      hostMode: input.hostMode,
+      agentAutomationSupported: input.agentAutomationSupported,
+      closeMessage: browserMessages.needBrowserEnabled(),
+    };
+  }
+  if (!input.agentControlEnabled || !input.agentFeatureFlagEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled: input.workbenchModeEnabled,
+      browserEnabled: input.browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled: input.agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      hostMode: input.hostMode,
+      agentAutomationSupported: input.agentAutomationSupported,
+      closeMessage: browserMessages.disabled(),
+    };
+  }
+  return {
+    status: 'available',
+    workbenchModeEnabled: input.workbenchModeEnabled,
+    browserEnabled: input.browserEnabled,
+    browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+    agentControlEnabled: input.agentControlEnabled,
+    agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+    hostMode: input.hostMode,
+    agentAutomationSupported: input.agentAutomationSupported,
+    closeMessage: null,
+  };
+}
 
 /**
  * Full launchability: settings dual-gate AND ui.workbench_browser feature flag.
- * Production builds ship the flag disabled; calling Tauri browser_* while closed
+ * Production builds ship the flag enabled on supported surfaces, while explicit
+ * policy overrides remain authoritative; calling Tauri browser_* while closed
  * runs reject_closed_gate and hides the native content window — never invoke
  * when this returns closed.
  */
@@ -162,4 +276,132 @@ export async function assertBrowserLaunchable(): Promise<BrowserGatesSnapshot> {
     throw new BrowserGateClosedError(snap.closeMessage ?? browserMessages.disabled());
   }
   return snap;
+}
+
+/**
+ * Reread all effective host gates (`desktop.workbenchMode`, `desktop.workbenchBrowserEnabled`,
+ * `desktop.workbenchBrowserAgentControl`, `ui.workbench_browser`, `tools.browser_agent`, and
+ * surface host mode) and derive a single honest capability verdict.
+ */
+export async function resolveEffectiveBrowserCapability(): Promise<BrowserEffectiveCapabilitySnapshot> {
+  if (isMobilePlatform() && !isWebUiShell()) {
+    return deriveEffectiveBrowserCapability({
+      workbenchModeEnabled: false,
+      browserEnabled: false,
+      browserFeatureFlagEnabled: false,
+      agentControlEnabled: false,
+      agentFeatureFlagEnabled: false,
+      hostMode: 'unsupported',
+      agentAutomationSupported: false,
+    });
+  }
+
+  const gates = await resolveBrowserGates();
+  let agentControlEnabled = false;
+  try {
+    const rawAgent = await getSetting(BROWSER_SETTING_KEYS.agentControl);
+    agentControlEnabled = interpretBrowserChildGateEnabled(rawAgent);
+  } catch {
+    agentControlEnabled = false;
+  }
+
+  let browserFeatureFlagEnabled = false;
+  let featureFlagUnavailable = false;
+  try {
+    browserFeatureFlagEnabled = (await tauriInvoke<boolean>('is_feature_enabled', {
+      featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
+      userId: null,
+    })) === true;
+  } catch {
+    featureFlagUnavailable = true;
+  }
+
+  let agentFeatureFlagEnabled = false;
+  try {
+    agentFeatureFlagEnabled = (await tauriInvoke<boolean>('is_feature_enabled', {
+      featureName: BROWSER_AGENT_FEATURE_FLAG,
+      userId: null,
+    })) === true;
+  } catch {
+    agentFeatureFlagEnabled = false;
+  }
+
+  let hostMode = isWebUiShell() ? 'remote' : 'embedded';
+  try {
+    const rawMode = await tauriInvoke<unknown>('browser_get_surface_host_mode');
+    if (typeof rawMode === 'string' && rawMode.trim() !== '') {
+      hostMode = rawMode.trim().toLowerCase();
+    }
+  } catch {
+    // Keep platform fallback when host mode command is unavailable.
+  }
+
+  const agentAutomationSupported =
+    hostMode === 'embedded' || hostMode === 'remote' || hostMode === 'headless';
+
+  return deriveEffectiveBrowserCapability({
+    workbenchModeEnabled: gates.workbenchModeEnabled,
+    browserEnabled: gates.browserEnabled,
+    browserFeatureFlagEnabled,
+    featureFlagUnavailable,
+    agentControlEnabled,
+    agentFeatureFlagEnabled,
+    hostMode,
+    agentAutomationSupported,
+  });
+}
+
+/**
+ * User-initiated activation for Browser co-vision.
+ * - Keeps parent `desktop.workbenchMode` opt-outs and administrative flag overrides authoritative.
+ * - NEVER modifies `desktop.workbenchBrowserNetworkMode` (full-network mode stays explicit opt-in).
+ * - Reports `ok: true` ONLY after rereading effective host gates confirms activation succeeded.
+ */
+export async function activateBrowserCoVision(options?: {
+  enableBrowser?: boolean;
+  enableAgentControl?: boolean;
+}): Promise<{ ok: boolean; capability: BrowserEffectiveCapabilitySnapshot }> {
+  const enableBrowser = options?.enableBrowser !== false;
+  const enableAgentControl = options?.enableAgentControl !== false;
+
+  const initial = await resolveEffectiveBrowserCapability();
+  if (
+    initial.status === 'unsupported' ||
+    initial.status === 'disabled_by_policy' ||
+    !initial.workbenchModeEnabled
+  ) {
+    return { ok: false, capability: initial };
+  }
+
+  if (enableBrowser && !initial.browserEnabled) {
+    await saveSetting(BROWSER_SETTING_KEYS.enabled, 'true');
+  }
+  if (enableAgentControl) {
+    if (!initial.agentControlEnabled) {
+      await saveSetting(BROWSER_SETTING_KEYS.agentControl, 'true');
+    }
+    if (!initial.agentFeatureFlagEnabled) {
+      await tauriInvoke('update_feature_flag', {
+        featureName: BROWSER_AGENT_FEATURE_FLAG,
+        action: 'enable',
+      });
+    }
+  }
+
+  const reread = await resolveEffectiveBrowserCapability();
+  if (enableAgentControl && reread.agentControlEnabled && !reread.agentFeatureFlagEnabled) {
+    // Administrative policy (version range / user rollout / parent lock) kept tools.browser_agent off.
+    await saveSetting(BROWSER_SETTING_KEYS.agentControl, 'false').catch(() => undefined);
+    const locked = deriveEffectiveBrowserCapability({
+      ...reread,
+      agentControlEnabled: false,
+      agentFlagBlockedByPolicy: true,
+    });
+    return { ok: false, capability: locked };
+  }
+
+  const ok = enableAgentControl
+    ? reread.status === 'available'
+    : reread.workbenchModeEnabled && reread.browserEnabled && reread.browserFeatureFlagEnabled;
+  return { ok, capability: reread };
 }

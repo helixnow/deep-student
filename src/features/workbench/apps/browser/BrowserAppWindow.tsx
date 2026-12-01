@@ -22,11 +22,13 @@ import {
   EyeSlash,
   FileText,
   Globe,
+  LinkBreak,
   LockSimple,
   LockOpen,
   Plus,
   Prohibit,
   Robot,
+  ShareNetwork,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
@@ -68,7 +70,11 @@ import {
   type BrowserFocusAddressEventDetail,
 } from './browserChromeEvents';
 import './BrowserAppWindow.css';
-import { resolveBrowserLaunchability } from '@/features/browser/gates';
+import {
+  activateBrowserCoVision,
+  resolveBrowserLaunchability,
+  resolveEffectiveBrowserCapability,
+} from '@/features/browser/gates';
 
 // ---------------------------------------------------------------------------
 // Subcomponents
@@ -1514,6 +1520,101 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [session]);
 
   const [extracting, setExtracting] = useState(false);
+  const [sharingBusy, setSharingBusy] = useState(false);
+
+  const resolveActiveChatSessionId = useCallback(async (): Promise<string | null> => {
+    const winState = useWindowStore.getState();
+    for (let idx = winState.focusStack.length - 1; idx >= 0; idx -= 1) {
+      const candidateId = winState.focusStack[idx];
+      const win = candidateId ? winState.windows[candidateId] : undefined;
+      if (
+        win &&
+        (win.typeId === 'chat' || win.typeId === 'chat-session') &&
+        typeof win.instanceKey === 'string' &&
+        win.instanceKey.trim() !== ''
+      ) {
+        return win.instanceKey.trim();
+      }
+    }
+    try {
+      const { sessionManager } = await import('@/features/chat');
+      const current = sessionManager.getCurrentSessionId();
+      return typeof current === 'string' && current.trim() !== '' ? current.trim() : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleToggleShareTab = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || sharingBusy) return;
+    setSharingBusy(true);
+    void (async () => {
+      try {
+        if (session.sharedTab?.kind === 'user_tab') {
+          await session.shareTab(session.sharedTab.chatSessionId, true);
+          showGlobalNotification('success', t('browser.shareTabRevoked'));
+          return;
+        }
+        const chatSessionId = await resolveActiveChatSessionId();
+        if (!chatSessionId) {
+          showGlobalNotification('error', t('browser.shareRequiresActiveChat'));
+          return;
+        }
+        let capability = await resolveEffectiveBrowserCapability();
+        if (capability.status === 'needs_activation') {
+          const activation = await activateBrowserCoVision();
+          capability = activation.capability;
+        }
+        if (capability.status !== 'available') {
+          showGlobalNotification(
+            'error',
+            capability.closeMessage ?? t('browser.needBrowserEnabled'),
+          );
+          return;
+        }
+        await session.shareTab(chatSessionId, false);
+        showGlobalNotification('success', t('browser.shareTabSuccess'));
+      } catch (err: unknown) {
+        showGlobalNotification('error', getErrorMessage(err));
+      } finally {
+        setSharingBusy(false);
+      }
+    })();
+  }, [
+    gatesDisabled,
+    resolveActiveChatSessionId,
+    session,
+    sharingBusy,
+    t,
+  ]);
+
+  const handleResumeAgentControl = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || session.handbackBusy) return;
+    void session
+      .resumeAgentControl()
+      .then((result) => {
+        if (result.resumed) {
+          showGlobalNotification('success', t('browser.handbackResumed'));
+        }
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification('error', getErrorMessage(err));
+      });
+  }, [gatesDisabled, session, t]);
+
+  const handleCancelHandback = useCallback(() => {
+    if (gatesDisabled || !session.sessionId || session.handbackBusy) return;
+    void session
+      .cancelHandback()
+      .then((result) => {
+        if (result.cancelled) {
+          showGlobalNotification('info', t('browser.handbackCancelled'));
+        }
+      })
+      .catch((err: unknown) => {
+        showGlobalNotification('error', getErrorMessage(err));
+      });
+  }, [gatesDisabled, session, t]);
 
   const handleExtractContent = useCallback(() => {
     if (gatesDisabled || !session.sessionId || extracting) return;
@@ -1559,6 +1660,11 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         // Store records lastError.
       });
   }, [recordHostMode, refreshHostMode, session]);
+
+  useEffect(() => {
+    if (!session.sessionId || !session.userTakeover || hostMode !== 'headless') return;
+    handlePromoteToInteractive();
+  }, [handlePromoteToInteractive, hostMode, session.sessionId, session.userTakeover]);
 
   const handleSelectTab = useCallback(
     (tabId: string) => {
@@ -1656,6 +1762,31 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                 variant="ghost"
                 size="sm"
                 iconOnly
+                disabled={sharingBusy}
+                aria-pressed={session.sharedTab?.kind === 'user_tab'}
+                className={cn(session.sharedTab?.kind === 'user_tab' && 'wb-browser-share-active')}
+                onClick={handleToggleShareTab}
+                aria-label={
+                  session.sharedTab?.kind === 'user_tab'
+                    ? t('browser.stopSharingTab')
+                    : t('browser.shareCurrentTab')
+                }
+                title={
+                  session.sharedTab?.kind === 'user_tab'
+                    ? t('browser.sharedWithAssistant', { origin: session.sharedTab.origin })
+                    : t('browser.shareCurrentTab')
+                }
+              >
+                {session.sharedTab?.kind === 'user_tab' ? (
+                  <LinkBreak size={16} weight="bold" aria-hidden />
+                ) : (
+                  <ShareNetwork size={16} weight="bold" aria-hidden />
+                )}
+              </DsButton>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                iconOnly
                 disabled={extracting}
                 onClick={handleExtractContent}
                 aria-label={t('browser.extractContent')}
@@ -1680,6 +1811,62 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           <ToolbarControlStatus controlMode={session.controlMode} onTakeOver={handleTakeOver} />
         </div>
       </div>
+      {!gatesDisabled &&
+      session.sessionId &&
+      (session.userTakeover || session.pendingHandoff !== null) ? (
+        <div
+          className="wb-browser-handback"
+          role="region"
+          aria-label={t('browser.takeoverPendingBanner')}
+          data-testid="wb-browser-handback"
+        >
+          <div className="wb-browser-handback-copy">
+            <p className="wb-browser-handback-text">{t('browser.takeoverPendingBanner')}</p>
+            {session.takeoverReason === 'password_blocked' ? (
+              <p className="wb-browser-handback-sub">{t('browser.takeoverPasswordHint')}</p>
+            ) : null}
+          </div>
+          <div className="wb-browser-handback-actions">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              className="wb-browser-handback-resume"
+              disabled={session.handbackBusy}
+              onClick={handleResumeAgentControl}
+            >
+              {t('browser.resumeAgentControl')}
+            </DsButton>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={session.handbackBusy}
+              onClick={handleCancelHandback}
+            >
+              {t('browser.cancelHandback')}
+            </DsButton>
+          </div>
+        </div>
+      ) : null}
+      {!gatesDisabled && !session.sessionId && session.endedHandoffNotice ? (
+        <div
+          className="wb-browser-handback"
+          role="status"
+          data-testid="wb-browser-session-ended-notice"
+        >
+          <div className="wb-browser-handback-copy">
+            <p className="wb-browser-handback-text">{t('browser.sessionEndedBanner')}</p>
+          </div>
+          <div className="wb-browser-handback-actions">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={session.dismissEndedHandoffNotice}
+            >
+              {t('browser.dismissEndedBanner')}
+            </DsButton>
+          </div>
+        </div>
+      ) : null}
       {!gatesDisabled && session.lastError ? (
         <p className="wb-browser-error" role="alert">
           <WarningCircle size={14} weight="fill" aria-hidden />

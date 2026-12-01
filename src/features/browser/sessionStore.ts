@@ -8,6 +8,7 @@
  */
 import { create } from 'zustand';
 
+import { dispatchTypedEvent } from '@/events';
 import * as browserApi from './browserApi';
 import { BrowserApiError } from './browserApi';
 import { browserMessages } from './browserMessages';
@@ -23,13 +24,18 @@ import type {
   BrowserExtractedContent,
   BrowserHistoryEntry,
   BrowserLaunchPayload,
+  BrowserPendingHandoffInfo,
   BrowserRemoteInputEvent,
+  BrowserResumeAgentControlResult,
   BrowserScreencastFrame,
   BrowserSessionSnapshot,
   BrowserSessionState,
   BrowserSurfaceHostMode,
   BrowserTabInfo,
 } from './types';
+
+export const PENDING_HANDOFF_STORAGE_KEY = 'ds.browser.pendingHandoff.v1';
+export const BROWSER_HANDBACK_RESUME_CHAT_EVENT = 'browser:handback-resume-chat';
 
 export interface BrowserSessionStore extends BrowserSessionState {
   hydrateFromRust: (snapshot?: BrowserSessionSnapshot | unknown) => Promise<void>;
@@ -55,6 +61,10 @@ export interface BrowserSessionStore extends BrowserSessionState {
    */
   stopLoading: () => void;
   takeOver: () => Promise<void>;
+  shareTab: (chatSessionId: string, revoke?: boolean) => Promise<BrowserSessionSnapshot>;
+  resumeAgentControl: (chatSessionId?: string | null) => Promise<BrowserResumeAgentControlResult>;
+  cancelHandback: (chatSessionId?: string | null) => Promise<BrowserResumeAgentControlResult>;
+  dismissEndedHandoffNotice: () => void;
   setControlMode: (mode: BrowserControlMode) => void;
   setAddressDraft: (draft: string) => void;
   setLoading: (loading: boolean) => void;
@@ -115,6 +125,30 @@ export function __resetClosedBrowserSessionsForTest(): void {
   closedSessionOrder.length = 0;
 }
 
+export function readPersistedPendingHandoff(): BrowserPendingHandoffInfo | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(PENDING_HANDOFF_STORAGE_KEY);
+    if (!raw) return null;
+    return browserApi.parsePendingHandoffInfo(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function writePersistedPendingHandoff(handoff: BrowserPendingHandoffInfo | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (handoff === null) {
+      localStorage.removeItem(PENDING_HANDOFF_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(PENDING_HANDOFF_STORAGE_KEY, JSON.stringify(handoff));
+  } catch {
+    // Storage may be unavailable in restricted sandboxes; runtime memory stays authoritative.
+  }
+}
+
 export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   sessionId: null,
   currentUrl: '',
@@ -133,6 +167,12 @@ export const INITIAL_BROWSER_SESSION_STATE: BrowserSessionState = {
   tabs: EMPTY_TABS,
   activeTabId: null,
   screencastFrame: null,
+  userTakeover: false,
+  takeoverReason: null,
+  sharedTab: null,
+  pendingHandoff: null,
+  endedHandoffNotice: false,
+  handbackBusy: false,
 };
 
 function parseLaunchPayload(payload: unknown): BrowserLaunchPayload | null {
@@ -144,6 +184,10 @@ function applySnapshot(
   snapshot: BrowserSessionSnapshot,
   patch?: Partial<BrowserSessionState>,
 ): Partial<BrowserSessionStore> {
+  const pendingHandoff = snapshot.pendingHandoff ?? null;
+  if (pendingHandoff !== null) {
+    writePersistedPendingHandoff(pendingHandoff);
+  }
   return {
     sessionId: snapshot.sessionId,
     currentUrl: snapshot.currentUrl,
@@ -159,6 +203,11 @@ function applySnapshot(
     error: snapshot.error,
     addressDraft: snapshot.currentUrl || '',
     lastError: snapshot.error,
+    userTakeover: snapshot.userTakeover ?? false,
+    takeoverReason: snapshot.takeoverReason ?? null,
+    ...(snapshot.activeTabId !== undefined ? { activeTabId: snapshot.activeTabId } : {}),
+    sharedTab: snapshot.sharedTab ?? null,
+    pendingHandoff,
     ...patch,
   };
 }
@@ -247,23 +296,61 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
     // Hydration must not claim the navigation busy flag: a freshly mounted
     // fallbackLaunch can otherwise race its own app_command and fail as busy.
     set({ lastError: null });
+    const persistedHandoff = readPersistedPendingHandoff();
     try {
       const state = await browserApi.getState();
       if (generation !== snapshotGeneration) return;
       if (isBrowserSessionClosed(state.sessionId)) {
-        set({ ...INITIAL_BROWSER_SESSION_STATE });
+        set({
+          ...INITIAL_BROWSER_SESSION_STATE,
+          endedHandoffNotice: persistedHandoff !== null,
+        });
         return;
       }
-      set(applySnapshot(state, { loading: false }));
+      if (!state.sessionId) {
+        set({
+          ...INITIAL_BROWSER_SESSION_STATE,
+          loading: false,
+          endedHandoffNotice: persistedHandoff !== null,
+        });
+        return;
+      }
+      const sameSession =
+        persistedHandoff !== null && persistedHandoff.browserSessionId === state.sessionId;
+      const mergedHandoff = state.pendingHandoff
+        ? (sameSession
+            ? {
+                ...persistedHandoff,
+                ...state.pendingHandoff,
+                messageId: state.pendingHandoff.messageId ?? persistedHandoff.messageId,
+                variantId: state.pendingHandoff.variantId ?? persistedHandoff.variantId,
+                blockId: state.pendingHandoff.blockId ?? persistedHandoff.blockId,
+                toolCallId: state.pendingHandoff.toolCallId ?? persistedHandoff.toolCallId,
+              }
+            : state.pendingHandoff)
+        : sameSession && state.userTakeover
+          ? persistedHandoff
+          : null;
+      const endedFromPriorSession = persistedHandoff !== null && !sameSession && mergedHandoff === null;
+      set(
+        applySnapshot(
+          { ...state, pendingHandoff: mergedHandoff },
+          {
+            loading: false,
+            endedHandoffNotice: endedFromPriorSession,
+          },
+        ),
+      );
     } catch (err) {
       if (generation !== snapshotGeneration) return;
       const message = errorMessage(err);
-      // 无 session / 命令未就绪：保持空镜像，记录友好错误
+      // 无 session / 命令未就绪：保持空镜像，记录友好错误；若冷重载前存在待交回接管则如实告知会话已结束
       set({
         ...INITIAL_BROWSER_SESSION_STATE,
         loading: false,
         lastError: message,
         error: message,
+        endedHandoffNotice: persistedHandoff !== null,
       });
     }
   },
@@ -431,6 +518,8 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
         applySnapshot(snapshot, {
           loading: false,
           controlMode: snapshot.controlMode || 'user',
+          userTakeover: snapshot.userTakeover ?? true,
+          endedHandoffNotice: false,
         }),
       );
     } catch (err) {
@@ -440,11 +529,152 @@ export const useBrowserSessionStore = create<BrowserSessionStore>((set, get) => 
       set({
         loading: false,
         controlMode: 'user',
+        userTakeover: true,
         lastError: message,
         error: message,
       });
       throw err;
     }
+  },
+
+  shareTab: async (chatSessionId, revoke = false) => {
+    const trimmedChatId = chatSessionId.trim();
+    if (!trimmedChatId) {
+      throw new BrowserApiError(
+        'browser_share_tab',
+        browserMessages.operationFailed(),
+        'INVALID_ARGS',
+      );
+    }
+    const snapshot = await browserApi.shareTab({
+      sessionId: get().sessionId,
+      chatSessionId: trimmedChatId,
+      tabId: get().activeTabId,
+      revoke,
+    });
+    if (revoke) {
+      set(
+        applySnapshot(snapshot, {
+          loading: false,
+          sharedTab: null,
+        }),
+      );
+      return snapshot;
+    }
+    writePersistedPendingHandoff(snapshot.pendingHandoff ?? null);
+    set(
+      applySnapshot(snapshot, {
+        loading: false,
+        endedHandoffNotice: false,
+      }),
+    );
+    return snapshot;
+  },
+
+  resumeAgentControl: async (chatSessionId) => {
+    if (get().handbackBusy) {
+      throw new BrowserApiError(
+        'browser_resume_agent_control',
+        browserMessages.busy(),
+        'BROWSER_BUSY',
+      );
+    }
+    set({ handbackBusy: true, lastError: null, error: null });
+    try {
+      const current = get();
+      const result = await browserApi.resumeAgentControl({
+        sessionId: current.sessionId,
+        handoffId: current.pendingHandoff?.handoffId ?? null,
+        chatSessionId: chatSessionId ?? current.pendingHandoff?.chatSessionId ?? null,
+        tabId: current.activeTabId,
+        cancel: false,
+      });
+      writePersistedPendingHandoff(null);
+      set(
+        applySnapshot(result.state, {
+          loading: false,
+          controlMode: result.state.controlMode || 'agent',
+          userTakeover: false,
+          takeoverReason: null,
+          pendingHandoff: null,
+          endedHandoffNotice: false,
+          handbackBusy: false,
+        }),
+      );
+      if (
+        result.resumed &&
+        result.chatSessionId &&
+        result.messageId &&
+        result.snapshot
+      ) {
+        dispatchTypedEvent(BROWSER_HANDBACK_RESUME_CHAT_EVENT, {
+          handoffId: result.handoffId,
+          browserSessionId: result.state.sessionId ?? current.sessionId ?? '',
+          chatSessionId: result.chatSessionId,
+          messageId: result.messageId,
+          variantId: result.variantId,
+          blockId: result.blockId,
+          toolCallId: result.toolCallId,
+          tabId: result.tabId,
+          origin: result.origin,
+          title: result.title,
+          snapshot: result.snapshot,
+        });
+      }
+      return result;
+    } catch (err) {
+      const message = errorMessage(err);
+      set({
+        handbackBusy: false,
+        lastError: message,
+        error: message,
+      });
+      throw err;
+    }
+  },
+
+  cancelHandback: async (chatSessionId) => {
+    if (get().handbackBusy) {
+      throw new BrowserApiError(
+        'browser_resume_agent_control',
+        browserMessages.busy(),
+        'BROWSER_BUSY',
+      );
+    }
+    set({ handbackBusy: true, lastError: null, error: null });
+    try {
+      const current = get();
+      const result = await browserApi.resumeAgentControl({
+        sessionId: current.sessionId,
+        handoffId: current.pendingHandoff?.handoffId ?? null,
+        chatSessionId: chatSessionId ?? current.pendingHandoff?.chatSessionId ?? null,
+        cancel: true,
+      });
+      writePersistedPendingHandoff(null);
+      set(
+        applySnapshot(result.state, {
+          loading: false,
+          controlMode: 'user',
+          pendingHandoff: null,
+          endedHandoffNotice: false,
+          handbackBusy: false,
+        }),
+      );
+      return result;
+    } catch (err) {
+      const message = errorMessage(err);
+      set({
+        handbackBusy: false,
+        lastError: message,
+        error: message,
+      });
+      throw err;
+    }
+  },
+
+  dismissEndedHandoffNotice: () => {
+    writePersistedPendingHandoff(null);
+    set({ endedHandoffNotice: false });
   },
 
   /**

@@ -11,7 +11,38 @@ import { BROWSER_CONTENT_LABEL, BrowserSession, type BrowserSessionState } from 
 export const SETTING_WORKBENCH_MODE = 'desktop.workbenchMode';
 export const SETTING_BROWSER_ENABLED = 'desktop.workbenchBrowserEnabled';
 export const SETTING_BROWSER_NETWORK_MODE = 'desktop.workbenchBrowserNetworkMode';
+export const SETTING_BROWSER_AGENT_CONTROL = 'desktop.workbenchBrowserAgentControl';
 export const FLAG_UI_WORKBENCH_BROWSER = 'ui.workbench_browser';
+export const FLAG_BROWSER_AGENT = 'tools.browser_agent';
+
+export type BrowserCapabilityStatus =
+  | 'available'
+  | 'needs_activation'
+  | 'disabled_by_policy'
+  | 'unsupported';
+
+export interface BrowserCapabilityInput {
+  workbenchRaw: string | null;
+  browserRaw: string | null;
+  agentControlRaw: string | null;
+  browserFeatureFlagEnabled: boolean;
+  agentFeatureFlagEnabled: boolean;
+  agentFlagPolicyLocked?: boolean;
+  agentAutomationSupported: boolean;
+  hostMode: string;
+}
+
+export interface BrowserEffectiveCapability {
+  status: BrowserCapabilityStatus;
+  workbenchModeEnabled: boolean;
+  browserEnabled: boolean;
+  browserFeatureFlagEnabled: boolean;
+  agentControlEnabled: boolean;
+  agentFeatureFlagEnabled: boolean;
+  agentAutomationSupported: boolean;
+  hostMode: string;
+  reason: string | null;
+}
 
 export const TRUSTED_CONTENT_INPUT_KINDS: readonly string[] = [
   'pointerdown', 'keydown', 'compositionstart', 'wheel',
@@ -55,12 +86,117 @@ export function isBrowserChildGateEnabled(raw: string | null): boolean {
   return raw === null ? false : isTruthy(raw);
 }
 
+/** Agent control gate: explicit opt-in only. */
+export function isBrowserAgentControlEnabled(raw: string | null): boolean {
+  return raw === null ? false : isTruthy(raw);
+}
+
 export function assertSettingsGatesOpen(
   workbenchRaw: string | null, browserRaw: string | null,
 ): string | null {
   if (!isWorkbenchModeEnabled(workbenchRaw)) return 'browser disabled: desktop.workbenchMode is off';
   if (!isBrowserChildGateEnabled(browserRaw)) return 'browser disabled: desktop.workbenchBrowserEnabled is off';
   return null;
+}
+
+export function deriveBrowserEffectiveCapability(
+  input: BrowserCapabilityInput,
+): BrowserEffectiveCapability {
+  const workbenchModeEnabled = isWorkbenchModeEnabled(input.workbenchRaw);
+  const browserEnabled = isBrowserChildGateEnabled(input.browserRaw);
+  const agentControlEnabled = isBrowserAgentControlEnabled(input.agentControlRaw);
+
+  if (input.hostMode === 'unsupported' || !input.agentAutomationSupported) {
+    return {
+      status: 'unsupported',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: 'browser agent automation unsupported on this surface',
+    };
+  }
+  if (!input.browserFeatureFlagEnabled || input.agentFlagPolicyLocked === true) {
+    return {
+      status: 'disabled_by_policy',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: !input.browserFeatureFlagEnabled
+        ? 'browser disabled: feature flag ui.workbench_browser is off'
+        : 'browser agent disabled by administrative policy',
+    };
+  }
+  if (!workbenchModeEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: 'browser disabled: desktop.workbenchMode is off',
+    };
+  }
+  if (!browserEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: 'browser disabled: desktop.workbenchBrowserEnabled is off',
+    };
+  }
+  if (!agentControlEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: 'browser agent disabled: desktop.workbenchBrowserAgentControl is off',
+    };
+  }
+  if (!input.agentFeatureFlagEnabled) {
+    return {
+      status: 'needs_activation',
+      workbenchModeEnabled,
+      browserEnabled,
+      browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+      agentControlEnabled,
+      agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+      agentAutomationSupported: input.agentAutomationSupported,
+      hostMode: input.hostMode,
+      reason: 'browser agent disabled: feature flag tools.browser_agent is off',
+    };
+  }
+  return {
+    status: 'available',
+    workbenchModeEnabled,
+    browserEnabled,
+    browserFeatureFlagEnabled: input.browserFeatureFlagEnabled,
+    agentControlEnabled,
+    agentFeatureFlagEnabled: input.agentFeatureFlagEnabled,
+    agentAutomationSupported: input.agentAutomationSupported,
+    hostMode: input.hostMode,
+    reason: null,
+  };
 }
 
 export function effectiveAllowInsecureHttp(networkModeFull: boolean, agentControl: boolean): boolean {

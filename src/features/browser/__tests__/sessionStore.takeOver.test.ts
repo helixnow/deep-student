@@ -51,8 +51,16 @@ const openSessionApi = vi.hoisted(() =>
   })),
 );
 
+const tauriInvokeMock = vi.hoisted(() => vi.fn(async () => 'msg_a9'));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauriInvokeMock,
+}));
+
 const getStateApi = vi.hoisted(() => vi.fn());
 const closeSessionApi = vi.hoisted(() => vi.fn(async () => undefined));
+const shareTabApi = vi.hoisted(() => vi.fn());
+const resumeAgentControlApi = vi.hoisted(() => vi.fn());
 
 vi.mock('../browserApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../browserApi')>();
@@ -67,6 +75,8 @@ vi.mock('../browserApi', async (importOriginal) => {
     getState: getStateApi,
     closeSession: closeSessionApi,
     focusContent: vi.fn(),
+    shareTab: shareTabApi,
+    resumeAgentControl: resumeAgentControlApi,
   };
 });
 
@@ -77,10 +87,18 @@ vi.mock('../contentWindow', () => ({
   showBrowserContentWindow: vi.fn(async () => true),
 }));
 
+import { addTypedEventListener } from '@/events';
 import {
+  BROWSER_HANDBACK_RESUME_CHAT_EVENT,
   INITIAL_BROWSER_SESSION_STATE,
+  PENDING_HANDOFF_STORAGE_KEY,
   useBrowserSessionStore,
 } from '../sessionStore';
+import {
+  __resetBrowserHandbackTrackingForTest,
+  resumeBrowserTakeoverContinuation,
+} from '@/features/chat/adapters/tauri/messageOperations';
+import type { TauriAdapterHost } from '@/features/chat/adapters/tauri/adapterHost';
 import {
   __applyClosedPayloadForTest,
   __resetControlModeSyncForTest,
@@ -94,6 +112,11 @@ describe('sessionStore ControlMode R2-10', () => {
     openSessionApi.mockClear();
     getStateApi.mockReset();
     closeSessionApi.mockClear();
+    shareTabApi.mockReset();
+    resumeAgentControlApi.mockReset();
+    tauriInvokeMock.mockClear();
+    __resetBrowserHandbackTrackingForTest();
+    window.localStorage.removeItem(PENDING_HANDOFF_STORAGE_KEY);
     useBrowserSessionStore.setState({
       ...INITIAL_BROWSER_SESSION_STATE,
       sessionId: 's1',
@@ -412,6 +435,234 @@ describe('sessionStore ControlMode R2-10', () => {
       currentUrl: '',
       contentVisible: false,
       loading: false,
+    });
+  });
+
+  it('resumeAgentControl dispatches handback event once, rejects concurrent duplicate handback, and cancelHandback keeps user control', async () => {
+    const handoff = {
+      handoffId: 's1:handoff:1',
+      chatSessionId: 'chat-1',
+      messageId: 'msg-assist-1',
+      variantId: 'var-1',
+      blockId: 'blk-1',
+      toolCallId: 'call-1',
+      tabId: 'tab-1',
+      origin: 'https://course.example.edu',
+      reason: 'password_blocked',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    };
+    useBrowserSessionStore.setState({
+      ...INITIAL_BROWSER_SESSION_STATE,
+      sessionId: 's1',
+      currentUrl: 'https://course.example.edu/home',
+      controlMode: 'user',
+      userTakeover: true,
+      takeoverReason: 'password_blocked',
+      activeTabId: 'tab-1',
+      pendingHandoff: handoff,
+    });
+
+    let resolveResume!: (value: unknown) => void;
+    resumeAgentControlApi.mockImplementationOnce(
+      () => new Promise(resolve => { resolveResume = resolve; }),
+    );
+
+    const dispatched: Array<Record<string, unknown>> = [];
+    const disposeListener = addTypedEventListener<Record<string, unknown>>(
+      BROWSER_HANDBACK_RESUME_CHAT_EVENT,
+      (detail) => { dispatched.push(detail); },
+    );
+
+    try {
+      const first = useBrowserSessionStore.getState().resumeAgentControl();
+      await expect(useBrowserSessionStore.getState().resumeAgentControl()).rejects.toMatchObject({
+        code: 'BROWSER_BUSY',
+      });
+
+      resolveResume({
+        resumed: true,
+        cancelled: false,
+        handoffId: 's1:handoff:1',
+        chatSessionId: 'chat-1',
+        messageId: 'msg-assist-1',
+        variantId: 'var-1',
+        blockId: 'blk-1',
+        toolCallId: 'call-1',
+        tabId: 'tab-1',
+        origin: 'https://course.example.edu',
+        title: 'Course Home',
+        snapshot: '<untrusted_web_content nonce="abc">home</untrusted_web_content>',
+        state: {
+          sessionId: 's1',
+          currentUrl: 'https://course.example.edu/home',
+          title: 'Course Home',
+          canGoBack: false,
+          canGoForward: false,
+          controlMode: 'agent',
+          userTakeover: false,
+          takeoverReason: null,
+          activeTabId: 'tab-1',
+          pendingHandoff: null,
+          loading: false,
+          history: [],
+          historyIndex: 0,
+          agentAutomationSupported: true,
+          error: null,
+        },
+      });
+
+      await first;
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]).toMatchObject({
+        handoffId: 's1:handoff:1',
+        chatSessionId: 'chat-1',
+        messageId: 'msg-assist-1',
+        origin: 'https://course.example.edu',
+      });
+      expect(useBrowserSessionStore.getState()).toMatchObject({
+        controlMode: 'agent',
+        userTakeover: false,
+        pendingHandoff: null,
+        handbackBusy: false,
+      });
+
+      // Cancel path clears pendingHandoff while preserving user controlMode and userTakeover=true
+      useBrowserSessionStore.setState({
+        controlMode: 'user',
+        userTakeover: true,
+        pendingHandoff: { ...handoff, handoffId: 's1:handoff:2' },
+      });
+      resumeAgentControlApi.mockResolvedValueOnce({
+        resumed: false,
+        cancelled: true,
+        handoffId: 's1:handoff:2',
+        chatSessionId: 'chat-1',
+        messageId: 'msg-assist-1',
+        variantId: 'var-1',
+        blockId: 'blk-1',
+        toolCallId: 'call-1',
+        tabId: 'tab-1',
+        origin: 'https://course.example.edu',
+        title: 'Course Home',
+        snapshot: null,
+        state: {
+          sessionId: 's1',
+          currentUrl: 'https://course.example.edu/home',
+          title: 'Course Home',
+          canGoBack: false,
+          canGoForward: false,
+          controlMode: 'user',
+          userTakeover: true,
+          takeoverReason: 'password_blocked',
+          activeTabId: 'tab-1',
+          pendingHandoff: null,
+          loading: false,
+          history: [],
+          historyIndex: 0,
+          agentAutomationSupported: true,
+          error: null,
+        },
+      });
+      await useBrowserSessionStore.getState().cancelHandback();
+      expect(useBrowserSessionStore.getState()).toMatchObject({
+        controlMode: 'user',
+        userTakeover: true,
+        pendingHandoff: null,
+      });
+    } finally {
+      disposeListener();
+    }
+  });
+
+  it('cold-reload hydrateFromRust restores pendingHandoff or sets endedHandoffNotice when session ended without touching unsent chat draft', async () => {
+    const draftKey = 'chat_draft:chat-reload-1';
+    window.localStorage.setItem(draftKey, 'unsent learner question draft');
+    window.localStorage.setItem(PENDING_HANDOFF_STORAGE_KEY, JSON.stringify({
+      handoffId: 's-ended:handoff:1',
+      browserSessionId: 's-ended',
+      chatSessionId: 'chat-reload-1',
+      messageId: 'msg-1',
+      variantId: null,
+      blockId: 'blk-1',
+      toolCallId: 'call-1',
+      tabId: 'tab-1',
+      origin: 'https://course.example.edu',
+      reason: 'password_blocked',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    }));
+
+    // Browser session ended across app restart -> getState returns empty snapshot (sessionId: null)
+    useBrowserSessionStore.setState({ ...INITIAL_BROWSER_SESSION_STATE });
+    getStateApi.mockResolvedValueOnce({
+      ...INITIAL_BROWSER_SESSION_STATE,
+      sessionId: null,
+    });
+    await useBrowserSessionStore.getState().hydrateFromRust();
+
+    expect(useBrowserSessionStore.getState().endedHandoffNotice).toBe(true);
+    expect(useBrowserSessionStore.getState().pendingHandoff).toBeNull();
+    expect(window.localStorage.getItem(draftKey)).toBe('unsent learner question draft');
+
+    useBrowserSessionStore.getState().dismissEndedHandoffNotice();
+    expect(useBrowserSessionStore.getState().endedHandoffNotice).toBe(false);
+    expect(window.localStorage.getItem(PENDING_HANDOFF_STORAGE_KEY)).toBeNull();
+    window.localStorage.removeItem(draftKey);
+  });
+
+  it('resumeBrowserTakeoverContinuation deduplicates handoffId so continuation runs at most once without phantom user messages', async () => {
+    const fakeHost = {
+      sessionId: 'chat-dedup-1',
+      store: {
+        setCurrentStreamingMessage: vi.fn(),
+        completeStream: vi.fn(),
+      },
+      storeApi: {
+        getState: vi.fn(() => ({ messageMap: new Map(), blocks: new Map() })),
+        setState: vi.fn(),
+      },
+      getErrorStoreApi: vi.fn(() => ({ setState: vi.fn() })),
+      getCurrentState: () => ({ chatParams: { modelId: 'cfg_1' } }),
+      ensureModelMetadataReady: vi.fn().mockResolvedValue(undefined),
+      buildSendOptions: vi.fn().mockResolvedValue({ modelId: 'cfg_1' }),
+      applyOriginalReplaySkillState: (_id: string, opts: unknown) => opts,
+      applyRuntimeModelSelection: vi.fn().mockResolvedValue(undefined),
+      beginStreamExpectation: vi.fn(),
+      setStreamExpectationMessageId: vi.fn(),
+      clearStreamExpectation: vi.fn(),
+    } as unknown as TauriAdapterHost;
+
+    const payload = {
+      handoffId: 'bs_dedup:handoff:9',
+      browserSessionId: 'bs_dedup',
+      chatSessionId: 'chat-dedup-1',
+      messageId: 'msg_a9',
+      variantId: 'var_9',
+      blockId: 'blk_9',
+      toolCallId: 'call_9',
+      tabId: 'tab_1',
+      origin: 'https://course.example.edu',
+      title: 'Course',
+      snapshot: '<untrusted_web_content nonce="123">ok</untrusted_web_content>',
+    };
+
+    const first = await resumeBrowserTakeoverContinuation(payload, fakeHost);
+    const second = await resumeBrowserTakeoverContinuation(payload, fakeHost);
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    expect(tauriInvokeMock).toHaveBeenCalledTimes(1);
+    expect(tauriInvokeMock).toHaveBeenCalledWith('chat_v2_continue_message', {
+      sessionId: 'chat-dedup-1',
+      messageId: 'msg_a9',
+      variantId: 'var_9',
+      options: expect.objectContaining({
+        modelId: 'cfg_1',
+        browserHandback: expect.objectContaining({
+          handoffId: 'bs_dedup:handoff:9',
+          browserSessionId: 'bs_dedup',
+          blockId: 'blk_9',
+          origin: 'https://course.example.edu',
+        }),
+      }),
     });
   });
 });

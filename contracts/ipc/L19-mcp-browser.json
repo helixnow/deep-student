@@ -921,6 +921,106 @@
       "frontend": "none"
     },
     {
+      "name": "browser_resume_agent_control",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_resume_agent_control"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "handoffId",
+          "rustName": "handoffId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "chatSessionId",
+          "rustName": "chatSessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "tabId",
+          "rustName": "tabId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "cancel",
+          "rustName": "cancel",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserResumeAgentControlResult"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
       "name": "browser_screenshot",
       "lane": "L19-mcp-browser",
       "rust": {
@@ -1337,6 +1437,82 @@
       ],
       "result": {
         "type": "string"
+      },
+      "error": {
+        "type": "string"
+      },
+      "frontend": "none"
+    },
+    {
+      "name": "browser_share_tab",
+      "lane": "L19-mcp-browser",
+      "rust": {
+        "file": "host/plugins/browser/index.ts",
+        "line": 1,
+        "fn": "browser_share_tab"
+      },
+      "async": true,
+      "args": [
+        {
+          "key": "sessionId",
+          "rustName": "sessionId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "chatSessionId",
+          "rustName": "chatSessionId",
+          "schema": {
+            "type": "string"
+          },
+          "optional": false
+        },
+        {
+          "key": "tabId",
+          "rustName": "tabId",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "revoke",
+          "rustName": "revoke",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "$ref": "#/$defs/BrowserStateResult"
       },
       "error": {
         "type": "string"
@@ -4909,6 +5085,57 @@
         },
         "agentAutomationSupported": {
           "type": "boolean"
+        },
+        "userTakeover": {
+          "type": "boolean"
+        },
+        "takeoverReason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "activeTabId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "refEpoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sharedTab": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserSharedTabState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "pendingHandoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserPendingHandoffState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
         }
       },
       "required": [
@@ -4932,6 +5159,296 @@
       ],
       "additionalProperties": false,
       "x-rust": "dstu_browser::cmd::browser::BrowserStateResult"
+    },
+    "BrowserSharedTabState": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["user_tab", "agent_session"]
+        },
+        "chatSessionId": {
+          "type": "string"
+        },
+        "browserSessionId": {
+          "type": "string"
+        },
+        "tabId": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "grantedAt": {
+          "type": "string"
+        },
+        "refEpoch": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "chatSessionId",
+        "browserSessionId",
+        "tabId",
+        "origin",
+        "title",
+        "grantedAt",
+        "refEpoch"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserPendingHandoffState": {
+      "type": "object",
+      "properties": {
+        "handoffId": {
+          "type": "string"
+        },
+        "browserSessionId": {
+          "type": "string"
+        },
+        "chatSessionId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "messageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "variantId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "blockId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "toolCallId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "tabId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handoffId",
+        "browserSessionId",
+        "chatSessionId",
+        "messageId",
+        "variantId",
+        "blockId",
+        "toolCallId",
+        "tabId",
+        "origin",
+        "reason",
+        "createdAt"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserResumeAgentControlResult": {
+      "type": "object",
+      "properties": {
+        "resumed": {
+          "type": "boolean"
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "handoffId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "chatSessionId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "messageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "variantId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "blockId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "toolCallId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "tabId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "state": {
+          "$ref": "#/$defs/BrowserStateResult"
+        }
+      },
+      "required": [
+        "resumed",
+        "cancelled",
+        "handoffId",
+        "chatSessionId",
+        "messageId",
+        "variantId",
+        "blockId",
+        "toolCallId",
+        "tabId",
+        "origin",
+        "title",
+        "snapshot",
+        "state"
+      ],
+      "additionalProperties": false
     },
     "BrowserTitleChangedPayload": {
       "type": "object",

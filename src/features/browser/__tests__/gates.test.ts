@@ -30,9 +30,13 @@ import {
 } from '@/features/settings/components/workbenchMode';
 import { BROWSER_SETTING_KEYS } from '../navigationPolicy';
 import {
+  activateBrowserCoVision,
   assertBrowserGatesOpen,
   assertBrowserLaunchable,
+  BROWSER_AGENT_FEATURE_FLAG,
+  deriveEffectiveBrowserCapability,
   resolveBrowserLaunchability,
+  resolveEffectiveBrowserCapability,
   WORKBENCH_BROWSER_FEATURE_FLAG,
   BrowserGateClosedError,
   evaluateBrowserSettingsGates,
@@ -206,5 +210,118 @@ describe('browser feature-flag launchability', () => {
       open: false, featureFlagEnabled: false, closeMessage: expect.stringContaining('重试'),
     });
     await expect(assertBrowserLaunchable()).rejects.toBeInstanceOf(BrowserGateClosedError);
+  });
+});
+
+describe('deriveEffectiveBrowserCapability & activateBrowserCoVision', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    notifyMock.mockReset();
+    __resetWorkbenchModeCacheForTest();
+  });
+
+  it('derives available | needs_activation | disabled_by_policy | unsupported accurately', () => {
+    expect(deriveEffectiveBrowserCapability({
+      workbenchModeEnabled: true,
+      browserEnabled: true,
+      browserFeatureFlagEnabled: true,
+      agentControlEnabled: true,
+      agentFeatureFlagEnabled: true,
+      hostMode: 'unsupported',
+      agentAutomationSupported: false,
+    }).status).toBe('unsupported');
+
+    expect(deriveEffectiveBrowserCapability({
+      workbenchModeEnabled: true,
+      browserEnabled: true,
+      browserFeatureFlagEnabled: false,
+      agentControlEnabled: true,
+      agentFeatureFlagEnabled: false,
+      hostMode: 'embedded',
+      agentAutomationSupported: true,
+    }).status).toBe('disabled_by_policy');
+
+    expect(deriveEffectiveBrowserCapability({
+      workbenchModeEnabled: true,
+      browserEnabled: false,
+      browserFeatureFlagEnabled: true,
+      agentControlEnabled: false,
+      agentFeatureFlagEnabled: false,
+      hostMode: 'embedded',
+      agentAutomationSupported: true,
+    }).status).toBe('needs_activation');
+
+    expect(deriveEffectiveBrowserCapability({
+      workbenchModeEnabled: true,
+      browserEnabled: true,
+      browserFeatureFlagEnabled: true,
+      agentControlEnabled: true,
+      agentFeatureFlagEnabled: true,
+      hostMode: 'embedded',
+      agentAutomationSupported: true,
+    }).status).toBe('available');
+  });
+
+  it('rereads effective host gates before reporting activation success and NEVER enables full-network mode', async () => {
+    const store = new Map<string, string>([
+      [WORKBENCH_MODE_SETTING_KEY, 'true'],
+    ]);
+    let agentFlagEnabled = false;
+    invokeMock.mockImplementation(async (cmd: string, payload?: Record<string, unknown>) => {
+      if (cmd === 'get_setting') return store.get(String(payload?.key)) ?? null;
+      if (cmd === 'save_setting') {
+        store.set(String(payload?.key), String(payload?.value));
+        return null;
+      }
+      if (cmd === 'is_feature_enabled') {
+        if (payload?.featureName === WORKBENCH_BROWSER_FEATURE_FLAG) return true;
+        if (payload?.featureName === BROWSER_AGENT_FEATURE_FLAG) return agentFlagEnabled;
+        return false;
+      }
+      if (cmd === 'update_feature_flag' && payload?.featureName === BROWSER_AGENT_FEATURE_FLAG) {
+        agentFlagEnabled = payload?.action === 'enable';
+        return null;
+      }
+      if (cmd === 'browser_get_surface_host_mode') return 'embedded';
+      return null;
+    });
+
+    const before = await resolveEffectiveBrowserCapability();
+    expect(before.status).toBe('needs_activation');
+
+    const activated = await activateBrowserCoVision();
+    expect(activated.ok).toBe(true);
+    expect(activated.capability.status).toBe('available');
+    expect(store.get(BROWSER_SETTING_KEYS.enabled)).toBe('true');
+    expect(store.get(BROWSER_SETTING_KEYS.agentControl)).toBe('true');
+    // NEVER enable full-network mode during onboarding!
+    expect(store.has(BROWSER_SETTING_KEYS.networkMode)).toBe(false);
+  });
+
+  it('rolls back agentControl and returns disabled_by_policy when host policy keeps tools.browser_agent off', async () => {
+    const store = new Map<string, string>([
+      [WORKBENCH_MODE_SETTING_KEY, 'true'],
+      [BROWSER_SETTING_KEYS.enabled, 'true'],
+    ]);
+    invokeMock.mockImplementation(async (cmd: string, payload?: Record<string, unknown>) => {
+      if (cmd === 'get_setting') return store.get(String(payload?.key)) ?? null;
+      if (cmd === 'save_setting') {
+        store.set(String(payload?.key), String(payload?.value));
+        return null;
+      }
+      if (cmd === 'is_feature_enabled') {
+        if (payload?.featureName === WORKBENCH_BROWSER_FEATURE_FLAG) return true;
+        return false; // tools.browser_agent stays false despite update_feature_flag
+      }
+      if (cmd === 'update_feature_flag') return null;
+      if (cmd === 'browser_get_surface_host_mode') return 'embedded';
+      return null;
+    });
+
+    const result = await activateBrowserCoVision();
+    expect(result.ok).toBe(false);
+    expect(result.capability.status).toBe('disabled_by_policy');
+    expect(store.get(BROWSER_SETTING_KEYS.agentControl)).toBe('false');
+    expect(store.has(BROWSER_SETTING_KEYS.networkMode)).toBe(false);
   });
 });

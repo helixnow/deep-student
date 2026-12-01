@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
+import { addTypedEventListener } from '@/events';
 import { formatUserFacingErrorWithThinkingBudgetHint, getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { reportAdapterError } from '../errors/adapterErrorChannel';
@@ -29,6 +30,136 @@ import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { normalizeStreamTerminalError } from './errors';
 import { ABORT_TIMEOUT_MS } from './streamLifecycle';
 import type { TauriAdapterHost } from './adapterHost';
+
+export const BROWSER_HANDBACK_RESUME_CHAT_EVENT = 'browser:handback-resume-chat';
+
+export interface BrowserHandbackResumeChatPayload {
+  handoffId: string | null;
+  browserSessionId: string;
+  chatSessionId: string;
+  messageId: string;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string;
+}
+
+export interface BrowserHandbackOptionPayload {
+  handoffId: string | null;
+  browserSessionId: string;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string;
+}
+
+const MAX_TRACKED_RESUMED_HANDOFFS = 64;
+const resumedBrowserHandoffIds = new Set<string>();
+const inFlightBrowserHandbacks = new Set<string>();
+const stagedHandbackByMessage = new Map<string, BrowserHandbackOptionPayload>();
+let browserHandbackListenerInstalled = false;
+
+function recordResumedBrowserHandoff(key: string): void {
+  if (resumedBrowserHandoffIds.has(key)) return;
+  if (resumedBrowserHandoffIds.size >= MAX_TRACKED_RESUMED_HANDOFFS) {
+    const oldest = resumedBrowserHandoffIds.values().next().value;
+    if (oldest !== undefined) resumedBrowserHandoffIds.delete(oldest);
+  }
+  resumedBrowserHandoffIds.add(key);
+}
+
+export function __resetBrowserHandbackTrackingForTest(): void {
+  resumedBrowserHandoffIds.clear();
+  inFlightBrowserHandbacks.clear();
+  stagedHandbackByMessage.clear();
+}
+
+export async function resumeBrowserTakeoverContinuation(
+  payload: BrowserHandbackResumeChatPayload,
+  hostOverride?: TauriAdapterHost,
+): Promise<boolean> {
+  if (!payload || !payload.chatSessionId || !payload.messageId || !payload.snapshot) {
+    return false;
+  }
+  const dedupeKey =
+    payload.handoffId && payload.handoffId.trim() !== ''
+      ? payload.handoffId.trim()
+      : `${payload.chatSessionId}:${payload.messageId}:${payload.blockId ?? ''}`;
+  if (resumedBrowserHandoffIds.has(dedupeKey) || inFlightBrowserHandbacks.has(dedupeKey)) {
+    return false;
+  }
+  inFlightBrowserHandbacks.add(dedupeKey);
+  const receipt: BrowserHandbackOptionPayload = {
+    handoffId: payload.handoffId,
+    browserSessionId: payload.browserSessionId,
+    blockId: payload.blockId,
+    toolCallId: payload.toolCallId,
+    tabId: payload.tabId,
+    origin: payload.origin,
+    title: payload.title,
+    snapshot: payload.snapshot,
+  };
+  const stageKey = `${payload.chatSessionId}:${payload.messageId}`;
+  try {
+    if (hostOverride) {
+      await continueMessage(hostOverride, payload.messageId, payload.variantId ?? undefined, {
+        browserHandback: receipt,
+      });
+      recordResumedBrowserHandoff(dedupeKey);
+      return true;
+    }
+    const storeApi = sessionManager.get(payload.chatSessionId);
+    const continueCallback = storeApi
+      ? (
+          storeApi.getState() as unknown as {
+            _continueMessageCallback?: ((messageId: string, variantId?: string) => Promise<void>) | null;
+          }
+        )._continueMessageCallback
+      : null;
+    if (typeof continueCallback === 'function') {
+      stagedHandbackByMessage.set(stageKey, receipt);
+      try {
+        await continueCallback(payload.messageId, payload.variantId ?? undefined);
+      } finally {
+        stagedHandbackByMessage.delete(stageKey);
+      }
+      recordResumedBrowserHandoff(dedupeKey);
+      return true;
+    }
+    await invoke<string>('chat_v2_continue_message', {
+      sessionId: payload.chatSessionId,
+      messageId: payload.messageId,
+      variantId: payload.variantId,
+      options: { browserHandback: receipt },
+    });
+    recordResumedBrowserHandoff(dedupeKey);
+    return true;
+  } finally {
+    inFlightBrowserHandbacks.delete(dedupeKey);
+    stagedHandbackByMessage.delete(stageKey);
+  }
+}
+
+function ensureBrowserHandbackResumeListener(): void {
+  if (browserHandbackListenerInstalled || typeof window === 'undefined') return;
+  browserHandbackListenerInstalled = true;
+  addTypedEventListener<BrowserHandbackResumeChatPayload>(
+    BROWSER_HANDBACK_RESUME_CHAT_EVENT,
+    (detail) => {
+      if (!detail) return;
+      void resumeBrowserTakeoverContinuation(detail).catch((error: unknown) => {
+        console.error(LOG_PREFIX, 'Browser handback continuation failed:', getErrorMessage(error));
+      });
+    },
+  );
+}
+
+ensureBrowserHandbackResumeListener();
 
 export async function abortStream(host: TauriAdapterHost): Promise<void> {
   console.log(LOG_PREFIX, 'Aborting stream...');
@@ -419,8 +550,19 @@ export async function executeEditAndResend(
   }
 }
 
-export async function continueMessage(host: TauriAdapterHost, messageId: string, variantId?: string): Promise<void> {
+export async function continueMessage(
+  host: TauriAdapterHost,
+  messageId: string,
+  variantId?: string,
+  extraOptions?: { browserHandback?: BrowserHandbackOptionPayload },
+): Promise<void> {
   console.log(LOG_PREFIX, 'Continue message:', messageId, 'variant:', variantId);
+  const stageKey = `${host.sessionId}:${messageId}`;
+  const stagedHandback = stagedHandbackByMessage.get(stageKey);
+  if (stagedHandback) {
+    stagedHandbackByMessage.delete(stageKey);
+  }
+  const browserHandback = extraOptions?.browserHandback ?? stagedHandback;
   let clearedStoppedRollback: {
     hadStoppedByUser: boolean;
     previousStoppedByUser: boolean | undefined;
@@ -546,14 +688,36 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
               updatedBlock = { ...updatedBlock, aborted: false };
               blockChanged = true;
             }
-            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
+            if (
+              (updatedBlock.type === 'content' ||
+                updatedBlock.type === 'thinking' ||
+                (browserHandback &&
+                  (!browserHandback.blockId || blockId === browserHandback.blockId))) &&
+              updatedBlock.status === 'error'
+            ) {
               erroredBlocks.set(blockId, {
                 hadError: 'error' in updatedBlock,
                 error: updatedBlock.error,
               });
               const { error: _blockError, ...restBlock } = updatedBlock;
               void _blockError;
-              updatedBlock = { ...restBlock, status: 'success' };
+              updatedBlock = {
+                ...restBlock,
+                status: 'success',
+                ...(browserHandback &&
+                (!browserHandback.blockId || blockId === browserHandback.blockId) &&
+                updatedBlock.toolOutput &&
+                typeof updatedBlock.toolOutput === 'object' &&
+                !Array.isArray(updatedBlock.toolOutput)
+                  ? {
+                      toolOutput: {
+                        ...(updatedBlock.toolOutput as Record<string, unknown>),
+                        waiting_user: false,
+                        handback_resumed: true,
+                      },
+                    }
+                  : {}),
+              };
               blockChanged = true;
             }
             if (blockChanged) {
@@ -590,11 +754,15 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
       }
     }
 
+    const invokeOptions = browserHandback
+      ? { ...(options as Record<string, unknown>), browserHandback }
+      : options;
+
     const resultMessageId = await invoke<string>('chat_v2_continue_message', {
       sessionId: host.sessionId,
       messageId,
       variantId,
-      options,
+      options: invokeOptions,
     });
 
     console.log(LOG_PREFIX, 'Continue message initiated:', resultMessageId);

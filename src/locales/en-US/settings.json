@@ -3476,7 +3476,11 @@
     "operationFailed": "Browser action failed",
     "busy": "The browser is still handling the previous action",
     "navigationBlocked": "Navigation blocked: {{detail}}",
-    "securityPolicy": "The target doesn't meet the browser security policy"
+    "securityPolicy": "The target doesn't meet the browser security policy",
+    "unsupported": "Built-in browser unavailable: this runtime does not support the built-in browser or has no remote browser connection configured",
+    "userTakeoverBlocked": "You are currently in manual control of the browser. Click \"Done, continue\" after finishing sign-in or verification.",
+    "handbackNotPending": "There is no pending browser takeover handback right now",
+    "handbackOriginBlocked": "Cannot resume assistant control: the current page address is blocked by security policy"
   },
   "byok": {
     "cardTitle": "1-Key Auto-Provisioner",

@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestHost } from '../../../kernel/testing.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
+import browserPlugin from '../index.ts';
 import type {
   AgentNavigationPolicy, BrowserSurfaceCreateOptions, BrowserSurfaceHost, SurfaceEventCallbacks,
 } from '../api.ts';
@@ -12,7 +15,7 @@ import type { IpAddress } from '../src/policy.ts';
 import { BrowserFailure } from '../src/error.ts';
 import { BrowserRuntimeService } from '../src/browser-service.ts';
 import type { BrowserDatabase } from '../src/database.ts';
-import { loadF3Flags } from './support/f3-feature-flags.ts';
+import { f3FeatureFlags, loadF3Flags, settingsStore } from './support/f3-feature-flags.ts';
 import type { JsonValue } from '../src/command-result.ts';
 
 const WORKBENCH_BROWSER_ENABLED = 'desktop.workbenchBrowserEnabled';
@@ -566,6 +569,251 @@ describe('browser runtime service (service.rs state machine)', () => {
         expect(items[0]?.state).toBe('completed');
       });
       expect(policies.some(p => p.agentOwned && p.artifactDir?.endsWith('/browser-downloads'))).toBe(true);
+    });
+  });
+
+  describe('tab-scoped co-vision shareTab, explicit resumeAgentControl handback, and trusted caller enforcement', () => {
+    it('binds shareTab to the live tab with sanitized origin and bounded title, rejects private targets, and revokes cleanly', async () => {
+      const { service, surface, settings } = harness({ shellResolver: true });
+      settings.save('desktop.workbenchBrowserAgentControl', 'true');
+      const flags = loadF3Flags(settings, false);
+      flags.enableFeature('tools.browser_agent');
+      f3FeatureFlags.save(flags, settingsStore(settings));
+      surface.resolveAnswer = [{ version: 4, octets: [93, 184, 216, 34] }];
+
+      let tabs = [
+        {
+          tabId: 'tab-live-1',
+          url: 'https://user:pass@course.example.edu:8443/week1?token=secret#section-2',
+          title: `Week 1 ${'Lecture '.repeat(30)}`,
+          active: true,
+        },
+        {
+          tabId: 'tab-other-2',
+          url: 'https://mail.example.com/inbox',
+          title: 'Private Mail',
+          active: false,
+        },
+      ];
+      Object.assign(surface, {
+        listTabs: async () => tabs.map(t => ({ ...t })),
+      });
+
+      const opened = await service.openSession({ url: 'https://course.example.edu:8443/week1' });
+      const shared = await service.shareTab({
+        sessionId: opened.id,
+        chatSessionId: 'chat-covision-1',
+      });
+
+      expect(shared.sharedTab).toMatchObject({
+        kind: 'user_tab',
+        chatSessionId: 'chat-covision-1',
+        browserSessionId: opened.id,
+        tabId: 'tab-live-1',
+        origin: 'https://course.example.edu:8443',
+      });
+      expect(shared.sharedTab?.origin).not.toContain('secret');
+      expect(shared.sharedTab?.origin).not.toContain('user:pass');
+      expect((shared.sharedTab?.title.length ?? 0) <= 160).toBe(true);
+
+      // Rejects sharing a tab whose DNS resolves to a private IP
+      surface.resolveAnswer = [{ version: 4, octets: [192, 168, 1, 15] }];
+      tabs = [{ tabId: 'tab-live-1', url: 'https://intranet.course.local/grades', title: 'Grades', active: true }];
+      await expect(service.shareTab({
+        sessionId: opened.id,
+        chatSessionId: 'chat-covision-1',
+      })).rejects.toThrow(/navigation_blocked/);
+
+      // Revoke clears sharedTab
+      const revoked = await service.shareTab({
+        sessionId: opened.id,
+        chatSessionId: 'chat-covision-1',
+        revoke: true,
+      });
+      expect(revoked.sharedTab).toBeNull();
+    });
+
+    it('revalidates SSO redirect origin, owner, and private-IP policy on resumeAgentControl, and enforces single-flight handoffId', async () => {
+      const { service, surface, settings } = harness({ shellResolver: true });
+      settings.save('desktop.workbenchBrowserAgentControl', 'true');
+      const flags = loadF3Flags(settings, false);
+      flags.enableFeature('tools.browser_agent');
+      f3FeatureFlags.save(flags, settingsStore(settings));
+      surface.resolveAnswer = [{ version: 4, octets: [93, 184, 216, 34] }];
+
+      let currentTab = {
+        tabId: 'tab-sso-1',
+        url: 'https://sso.example.edu/login',
+        title: 'Campus Login',
+        active: true,
+      };
+      Object.assign(surface, {
+        listTabs: async () => [{ ...currentTab }],
+        snapshot: async () => ({ tree: 'heading "Course Dashboard"\nlink "Assignment 1" [ref=e1]', epoch: 11 }),
+      });
+
+      const opened = await service.openSession({
+        url: 'https://sso.example.edu/login',
+        fromAgent: true,
+        chatSessionId: 'chat-sso-1',
+      });
+
+      // Trigger password_blocked takeover and bind paused chat turn metadata
+      service.takeOverWithReason('password_blocked');
+      const bound = service.bindPendingHandoffContext({
+        chatSessionId: 'chat-sso-1',
+        messageId: 'msg-assist-1',
+        variantId: 'var-1',
+        blockId: 'blk-tool-1',
+        toolCallId: 'call-pwd-1',
+      });
+      expect(bound?.handoffId).toMatch(/:handoff:\d+$/);
+      expect(service.getState(opened.id)?.userTakeover).toBe(true);
+
+      // Wrong chat owner cannot resume
+      await expect(service.resumeAgentControl({
+        sessionId: opened.id,
+        handoffId: bound!.handoffId,
+        chatSessionId: 'chat-wrong-owner',
+      })).rejects.toThrow(/handoff_unauthorized/);
+
+      // If learner navigated to a private intranet IP during takeover, resumeAgentControl rejects and stays in takeover
+      currentTab = {
+        tabId: 'tab-sso-1',
+        url: 'https://intranet.example.edu/admin',
+        title: 'Internal Admin',
+        active: true,
+      };
+      surface.resolveAnswer = [{ version: 4, octets: [10, 10, 0, 5] }];
+      await expect(service.resumeAgentControl({
+        sessionId: opened.id,
+        handoffId: bound!.handoffId,
+        chatSessionId: 'chat-sso-1',
+      })).rejects.toThrow(/navigation_blocked/);
+      expect(service.getState(opened.id)?.userTakeover).toBe(true);
+      expect(service.getState(opened.id)?.controlMode).toBe('user');
+
+      // Learner finishes SSO login onto public course portal -> resume succeeds once with fresh wrapped snapshot
+      currentTab = {
+        tabId: 'tab-sso-1',
+        url: 'https://portal.example.edu/courses/101?sid=topsecret',
+        title: 'CS 101 Dashboard',
+        active: true,
+      };
+      surface.resolveAnswer = [{ version: 4, octets: [93, 184, 216, 34] }];
+      const resumed = await service.resumeAgentControl({
+        sessionId: opened.id,
+        handoffId: bound!.handoffId,
+        chatSessionId: 'chat-sso-1',
+      });
+
+      expect(resumed.cancelled).toBe(false);
+      expect(resumed.handoffId).toBe(bound!.handoffId);
+      expect(resumed.chatSessionId).toBe('chat-sso-1');
+      expect(resumed.messageId).toBe('msg-assist-1');
+      expect(resumed.blockId).toBe('blk-tool-1');
+      expect(resumed.state.controlMode).toBe('agent');
+      expect(resumed.state.userTakeover).toBe(false);
+      expect(resumed.state.pendingHandoff).toBeNull();
+      expect(resumed.state.sharedTab?.origin).toBe('https://portal.example.edu');
+      expect(resumed.snapshot).toContain('<untrusted_web_content');
+      expect(resumed.snapshot).toContain('Course Dashboard');
+      expect(surface.policies.at(-1)?.agentPrivateNetworkGuard).toBe(true);
+
+      // Duplicate resume with the same handoffId is rejected deterministically
+      await expect(service.resumeAgentControl({
+        sessionId: opened.id,
+        handoffId: bound!.handoffId,
+        chatSessionId: 'chat-sso-1',
+      })).rejects.toThrow(/handoff_not_pending/);
+
+      // Cancel path keeps user control and userTakeover=true while clearing pendingHandoff
+      service.takeOverWithReason('password_blocked');
+      const secondHandoff = service.getState(opened.id)?.pendingHandoff;
+      expect(secondHandoff).not.toBeNull();
+      const cancelled = await service.resumeAgentControl({
+        sessionId: opened.id,
+        handoffId: secondHandoff!.handoffId,
+        cancel: true,
+      });
+      expect(cancelled.cancelled).toBe(true);
+      expect(cancelled.state.controlMode).toBe('user');
+      expect(cancelled.state.userTakeover).toBe(true);
+      expect(cancelled.state.pendingHandoff).toBeNull();
+    });
+
+    it('transitions to persistent USER_TAKEOVER on interactive remoteInput in agent mode', async () => {
+      const { service, surface } = harness();
+      Object.assign(surface, {
+        remoteInput: async () => undefined,
+      });
+      const opened = await service.openSession({
+        url: 'https://1.1.1.1/',
+        fromAgent: true,
+        chatSessionId: 'chat-remote-1',
+      });
+      expect(service.getState(opened.id)?.controlMode).toBe('agent');
+
+      // Passive mouseMoved does not force takeover
+      await service.remoteInput(opened.id, { type: 'mouseMoved', x: 10, y: 20 });
+      expect(service.getState(opened.id)?.controlMode).toBe('agent');
+
+      // Interactive click or key input transitions into persistent USER_TAKEOVER
+      await service.remoteInput(opened.id, { type: 'mousePressed', x: 10, y: 20, button: 'left' });
+      expect(service.getState(opened.id)?.controlMode).toBe('user');
+      expect(service.getState(opened.id)?.userTakeover).toBe(true);
+      expect(service.getState(opened.id)?.takeoverReason).toBe('trusted_content_input');
+    });
+
+    it('rejects browser-content guest WebView callers on browser_share_tab and browser_resume_agent_control with FORBIDDEN', async () => {
+      const settings = new MemorySettings();
+      settings.save(WORKBENCH_BROWSER_ENABLED, 'true');
+      settings.save('desktop.workbenchBrowserAgentControl', 'true');
+      const flags = loadF3Flags(settings, false);
+      flags.enableFeature('tools.browser_agent');
+      f3FeatureFlags.save(flags, settingsStore(settings));
+      const surface = new FakeSurface();
+      Object.assign(surface, {
+        listTabs: async () => [{ tabId: 't1', url: 'https://1.1.1.1/', title: 'One', active: true }],
+      });
+
+      const host = await createTestHost({
+        provide: {
+          settings: settings as unknown as SettingsStore,
+          log: { logger: () => undefined },
+          browserSurface: surface,
+          featureFlags: f3FeatureFlags,
+          agentTools: { registerToolExecutors: () => undefined },
+        },
+        app: { version: '0.11.0', debug: false, platform: 'darwin' },
+      });
+      const storage = createStorageService({ baseDir: host.app.dataDir, dataLocalDir: host.app.dataDir });
+      host.ctx.provide('storage', storage);
+      try {
+        await host.install(browserPlugin);
+        const opened = await host.invoke<{ id: string }>('browser_open_session', {
+          url: 'https://1.1.1.1/',
+        });
+        await expect(host.invoke('browser_share_tab', {
+          sessionId: opened.id,
+          chatSessionId: 'chat-1',
+        }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
+
+        await expect(host.invoke('browser_resume_agent_control', {
+          sessionId: opened.id,
+          cancel: true,
+        }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
+
+        // Trusted main WebView succeeds
+        const shared = await host.invoke<{ sharedTab: { tabId: string } | null }>('browser_share_tab', {
+          sessionId: opened.id,
+          chatSessionId: 'chat-1',
+        }, { window: 'main', webview: 'main' });
+        expect(shared.sharedTab?.tabId).toBe('t1');
+      } finally {
+        storage.dispose();
+        await host.dispose();
+      }
     });
   });
 });

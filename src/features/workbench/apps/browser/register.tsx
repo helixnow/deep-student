@@ -8,6 +8,7 @@
 import React from 'react';
 import { AppIconImage } from '../../icons/appIcons';
 import { BrowserApiError } from '@/features/browser/browserApi';
+import { browserMessages } from '@/features/browser';
 import { getBrowserSessionState } from '@/features/browser/sessionStore';
 import { contributeWorkbenchApp } from '../../core/appContributions';
 import type { ActivationContext, ActivationResult } from '../../core/types';
@@ -58,6 +59,22 @@ function activationError(err: unknown): ActivationResult {
 /** onActivation：await navigate / focusAddress / takeOver / showContent 的真实结果 */
 export async function handleBrowserActivation(ctx: ActivationContext): Promise<ActivationResult> {
   const api = getBrowserSessionState();
+  // Generic Workbench browser actions must observe persistent USER_TAKEOVER handoff
+  // on both reads (`extractContent`) and writes (`navigate`, `goBack`, `newTab`, etc.).
+  if (
+    Boolean(api.userTakeover || api.pendingHandoff) &&
+    ctx.action !== 'takeOver' &&
+    ctx.action !== 'showContent' &&
+    ctx.action !== 'focusAddress'
+  ) {
+    const blockedMsg = browserMessages.userTakeoverBlocked();
+    return {
+      handled: false,
+      code: 'USER_TAKEOVER',
+      message: blockedMsg,
+      hint: blockedMsg,
+    };
+  }
   try {
     switch (ctx.action) {
       case 'navigate': {

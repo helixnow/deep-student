@@ -9,6 +9,31 @@ const mockSession = vi.hoisted(() => ({
   canGoBack: true,
   canGoForward: false,
   controlMode: 'user' as 'user' | 'agent',
+  userTakeover: false,
+  takeoverReason: null as string | null,
+  sharedTab: null as {
+    kind: 'user_tab' | 'agent_session';
+    chatSessionId: string;
+    browserSessionId: string;
+    tabId: string;
+    origin: string;
+    title: string;
+    sharedAt: string;
+  } | null,
+  pendingHandoff: null as {
+    handoffId: string;
+    chatSessionId: string | null;
+    messageId: string | null;
+    variantId: string | null;
+    blockId: string | null;
+    toolCallId: string | null;
+    tabId: string;
+    origin: string | null;
+    reason: string;
+    createdAt: string;
+  } | null,
+  endedHandoffNotice: false,
+  handbackBusy: false,
   loading: false,
   lastError: null as string | null,
   addressDraft: 'https://example.com',
@@ -28,6 +53,74 @@ const mockSession = vi.hoisted(() => ({
   reload: vi.fn(async () => undefined),
   stopLoading: vi.fn(),
   takeOver: vi.fn(async () => undefined),
+  shareTab: vi.fn(async () => ({
+    sessionId: 'bs_1',
+    currentUrl: 'https://example.com',
+    title: 'Example',
+    canGoBack: true,
+    canGoForward: false,
+    controlMode: 'user' as const,
+    loading: false,
+    history: [],
+    historyIndex: 0,
+    agentAutomationSupported: true,
+    error: null,
+  })),
+  resumeAgentControl: vi.fn(async () => ({
+    resumed: true,
+    cancelled: false,
+    handoffId: 'bs_1:handoff:1',
+    chatSessionId: 'chat_1',
+    messageId: 'msg_1',
+    variantId: null,
+    blockId: 'blk_1',
+    toolCallId: 'call_1',
+    tabId: 't1',
+    origin: 'https://example.com',
+    title: 'Example',
+    snapshot: '<untrusted_web_content>ok</untrusted_web_content>',
+    state: {
+      sessionId: 'bs_1',
+      currentUrl: 'https://example.com',
+      title: 'Example',
+      canGoBack: true,
+      canGoForward: false,
+      controlMode: 'agent' as const,
+      loading: false,
+      history: [],
+      historyIndex: 0,
+      agentAutomationSupported: true,
+      error: null,
+    },
+  })),
+  cancelHandback: vi.fn(async () => ({
+    resumed: false,
+    cancelled: true,
+    handoffId: 'bs_1:handoff:1',
+    chatSessionId: 'chat_1',
+    messageId: 'msg_1',
+    variantId: null,
+    blockId: 'blk_1',
+    toolCallId: 'call_1',
+    tabId: 't1',
+    origin: 'https://example.com',
+    title: 'Example',
+    snapshot: null,
+    state: {
+      sessionId: 'bs_1',
+      currentUrl: 'https://example.com',
+      title: 'Example',
+      canGoBack: true,
+      canGoForward: false,
+      controlMode: 'user' as const,
+      loading: false,
+      history: [],
+      historyIndex: 0,
+      agentAutomationSupported: true,
+      error: null,
+    },
+  })),
+  dismissEndedHandoffNotice: vi.fn(),
   showContent: vi.fn(async () => true),
   setAddressDraft: vi.fn(),
   closeSession: vi.fn(async () => undefined),
@@ -78,9 +171,36 @@ vi.mock('@/features/browser/browserApi', () => ({
   localizeBrowserGateMessage: (msg: string) => msg,
 }));
 
-vi.mock('@/features/browser/gates', () => ({
+const mockGates = vi.hoisted(() => ({
   resolveBrowserLaunchability: vi.fn(async () => ({ open: true, closeMessage: null })),
+  resolveEffectiveBrowserCapability: vi.fn(async () => ({
+    status: 'available' as const,
+    workbenchModeEnabled: true,
+    browserEnabled: true,
+    browserFeatureFlagEnabled: true,
+    agentControlEnabled: true,
+    agentFeatureFlagEnabled: true,
+    hostMode: 'embedded',
+    agentAutomationSupported: true,
+    closeMessage: null,
+  })),
+  activateBrowserCoVision: vi.fn(async () => ({
+    ok: true,
+    capability: {
+      status: 'available' as const,
+      workbenchModeEnabled: true,
+      browserEnabled: true,
+      browserFeatureFlagEnabled: true,
+      agentControlEnabled: true,
+      agentFeatureFlagEnabled: true,
+      hostMode: 'embedded',
+      agentAutomationSupported: true,
+      closeMessage: null,
+    },
+  })),
 }));
+
+vi.mock('@/features/browser/gates', () => mockGates);
 
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: showGlobalNotificationMock,
@@ -94,8 +214,14 @@ vi.mock('../../core/shortcuts', () => ({
   useWorkbenchOverlay: () => false,
 }));
 
-vi.mock('../../core/windowStore', () => ({
-  useWindowStore: { getState: () => ({ windows: { w1: { minimized: false } }, focusStack: ['w1'], focusWindow: vi.fn() }) },
+const mockWindowStoreState = vi.hoisted(() => ({
+  windows: { w1: { minimized: false } } as Record<string, { minimized?: boolean; typeId?: string; instanceKey?: string }>,
+  focusStack: ['w1'] as string[],
+  focusWindow: vi.fn(),
+}));
+
+vi.mock('../../../core/windowStore', () => ({
+  useWindowStore: { getState: () => mockWindowStoreState },
   useWindowTransientPhase: () => null,
 }));
 
@@ -127,6 +253,12 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockSession.canGoBack = true;
     mockSession.canGoForward = false;
     mockSession.controlMode = 'user';
+    mockSession.userTakeover = false;
+    mockSession.takeoverReason = null;
+    mockSession.sharedTab = null;
+    mockSession.pendingHandoff = null;
+    mockSession.endedHandoffNotice = false;
+    mockSession.handbackBusy = false;
     mockSession.loading = false;
     mockSession.lastError = null;
     mockSession.addressDraft = 'https://example.com';
@@ -138,6 +270,8 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockSession.screencastFrame = null;
     mockBrowserApi.getSurfaceHostMode.mockResolvedValue('embedded');
     copyTextToClipboardMock.mockResolvedValue(true);
+    mockWindowStoreState.windows = { w1: { minimized: false } };
+    mockWindowStoreState.focusStack = ['w1'];
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
   });
 
@@ -373,5 +507,105 @@ describe('BrowserAppWindow chrome & host modes', () => {
       deltaY: 120,
       modifiers: [],
     });
+  });
+
+  it('renders takeover handback bar with resume and cancel DsButton controls, auto-promotes headless mode, and notifies only after honest receipt', async () => {
+    mockSession.userTakeover = true;
+    mockSession.takeoverReason = 'password_blocked';
+    mockSession.pendingHandoff = {
+      handoffId: 'bs_1:handoff:1',
+      chatSessionId: 'chat_1',
+      messageId: 'msg_1',
+      variantId: null,
+      blockId: 'blk_1',
+      toolCallId: 'call_1',
+      tabId: 't1',
+      origin: 'https://example.com',
+      reason: 'password_blocked',
+      createdAt: '2026-11-30T00:00:00.000Z',
+    };
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('headless');
+
+    render(<BrowserAppWindow {...baseProps} />);
+
+    const bar = await screen.findByTestId('wb-browser-handback');
+    expect(bar).toBeTruthy();
+    // Auto-promotes headless surface to visible interactive surface during pending login
+    await waitFor(() => {
+      expect(mockSession.promoteToInteractive).toHaveBeenCalledTimes(1);
+    });
+
+    const resumeBtn = screen.getByRole('button', { name: 'browser.resumeAgentControl' });
+    fireEvent.click(resumeBtn);
+
+    await waitFor(() => {
+      expect(mockSession.resumeAgentControl).toHaveBeenCalledTimes(1);
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.handbackResumed');
+    });
+
+    const cancelBtn = screen.getByRole('button', { name: 'browser.cancelHandback' });
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(mockSession.cancelHandback).toHaveBeenCalledTimes(1);
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('info', 'browser.handbackCancelled');
+    });
+  });
+
+  it('shares and stops sharing the live tab with the active chat session, activating co-vision honestly when needed', async () => {
+    mockWindowStoreState.windows = {
+      w1: { minimized: false, typeId: 'browser' },
+      wChat: { minimized: false, typeId: 'chat', instanceKey: 'chat_share_1' },
+    };
+    mockWindowStoreState.focusStack = ['w1', 'wChat'];
+    mockGates.resolveEffectiveBrowserCapability.mockResolvedValueOnce({
+      status: 'needs_activation' as unknown as 'available',
+      workbenchModeEnabled: true,
+      browserEnabled: true,
+      browserFeatureFlagEnabled: true,
+      agentControlEnabled: false,
+      agentFeatureFlagEnabled: false,
+      hostMode: 'embedded',
+      agentAutomationSupported: true,
+      closeMessage: 'disabled',
+    });
+
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    const shareBtn = screen.getByRole('button', { name: 'browser.shareCurrentTab' });
+    fireEvent.click(shareBtn);
+
+    await waitFor(() => {
+      expect(mockGates.activateBrowserCoVision).toHaveBeenCalledTimes(1);
+      expect(mockSession.shareTab).toHaveBeenCalledWith('chat_share_1', false);
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.shareTabSuccess');
+    });
+
+    mockSession.sharedTab = {
+      kind: 'user_tab',
+      chatSessionId: 'chat_share_1',
+      browserSessionId: 'bs_1',
+      tabId: 't1',
+      origin: 'https://example.com',
+      title: 'Example',
+      sharedAt: '2026-11-30T00:00:00.000Z',
+    };
+    rerender(<BrowserAppWindow {...baseProps} />);
+    fireEvent.click(screen.getByRole('button', { name: 'browser.stopSharingTab' }));
+
+    await waitFor(() => {
+      expect(mockSession.shareTab).toHaveBeenCalledWith('chat_share_1', true);
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('success', 'browser.shareTabRevoked');
+    });
+  });
+
+  it('renders ended-session cold-reload notice and dismisses cleanly', () => {
+    mockSession.sessionId = null;
+    mockSession.currentUrl = '';
+    mockSession.endedHandoffNotice = true;
+
+    render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByTestId('wb-browser-session-ended-notice')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'browser.dismissEndedBanner' }));
+    expect(mockSession.dismissEndedHandoffNotice).toHaveBeenCalledTimes(1);
   });
 });

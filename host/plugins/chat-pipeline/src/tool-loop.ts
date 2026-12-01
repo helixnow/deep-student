@@ -737,6 +737,43 @@ export class ToolLoop {
         ensureActive();
         if (next === 'return') return;
         if (typeof next === 'object' && next.kind === 'waiting_user') {
+          const activeVariantId = (ctx.options as { targetVariantId?: string | null }).targetVariantId
+            ?? ctx.options.continueVariantId
+            ?? null;
+          const enrichWaitingOutput = (raw: unknown): Record<string, unknown> => {
+            const baseObj = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+              ? { ...(raw as Record<string, unknown>) }
+              : {};
+            return {
+              ...baseObj,
+              ok: false,
+              status: 'waiting_user',
+              waiting_user: true,
+              waiting_user_reason: next.reason,
+              chat_session_id: ctx.sessionId,
+              message_id: ctx.assistantMessageId,
+              variant_id: activeVariantId,
+              block_id: next.blockId,
+              tool_call_id: next.toolCallId,
+            };
+          };
+          for (const block of ctx.interleavedBlocks) {
+            if (block.id === next.blockId) {
+              block.toolOutput = enrichWaitingOutput(block.toolOutput);
+            }
+          }
+          for (const item of ctx.toolResults) {
+            if (
+              (next.blockId !== '' && item.blockId === next.blockId)
+              || (next.toolCallId !== '' && item.toolCallId === next.toolCallId)
+            ) {
+              item.output = enrichWaitingOutput(item.output);
+            }
+          }
+          log.info(
+            `[ChatV2::pipeline] Tool loop paused for waiting_user (${next.reason.kind}): `
+            + `session=${ctx.sessionId}, message=${ctx.assistantMessageId}, block=${next.blockId}, call=${next.toolCallId}`,
+          );
           ctx.pendingReasoningForApi = null;
           return;
         }

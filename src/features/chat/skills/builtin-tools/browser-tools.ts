@@ -14,8 +14,8 @@ export const browserToolsSkill: SkillDefinition = {
   id: 'browser-tools',
   name: 'browser-tools',
   description:
-    '内置浏览器操控：在用户可见的共享网页会话中打开、导航、AXTree 快照、正文提取、按需截图、点击、输入、悬停、按键、下拉选择、等待、滚动、多标签页管理与日志观测。静态只读内容请优先用 web-fetch；登录密码由用户接管，Agent 不得代填。',
-  version: '2.0.0',
+    '内置浏览器操控：在用户可见的共享网页会话中查看已共享标签页、打开、导航、AXTree 快照、正文提取、按需截图、点击、输入、悬停、按键、下拉选择、等待、滚动、多标签页管理与日志观测。静态只读内容请优先用 web-fetch；登录密码/验证码由用户手动接管并点击「我已完成，继续」交回，Agent 不得代填。',
+  version: '2.1.0',
   author: 'Deep Student',
   priority: 8,
   location: 'builtin',
@@ -25,7 +25,7 @@ export const browserToolsSkill: SkillDefinition = {
   skillType: 'standalone',
   content: `# 内置浏览器技能
 
-在用户可见的共享浏览器会话中操作网页（与用户共视，桌面端支持内嵌/独立窗口，WebUI/远程模式支持 CDP 画面流式交互）。受 \`tools.browser_agent\` 与设置项 \`desktop.workbenchBrowserAgentControl\` 双闸约束。
+在用户可见的共享浏览器会话中操作网页（与用户共视，桌面端支持内嵌/独立窗口，WebUI/远程模式支持画面流式交互）。受 \`tools.browser_agent\` 与设置项 \`desktop.workbenchBrowserAgentControl\` 双闸约束。
 
 ## 何时用 web_fetch vs browser_*
 
@@ -35,9 +35,10 @@ export const browserToolsSkill: SkillDefinition = {
 - 更省 token、更快（web_fetch 为 Low + ReadOnly）
 
 使用 **browser_*** 工具当：
+- 学习者已经在内置浏览器中打开并共享了当前标签页（直接用 \`builtin-browser_tabs({ action: "list" })\` 或 \`builtin-browser_snapshot\` 读取当前共享标签页，**不要调用 \`builtin-browser_open\` 覆盖用户已打开的页面**）
 - 页面是 SPA / 强依赖 JS 渲染，fetch 得到空壳
 - 需要点击、输入、悬停、按键、下拉选择、翻页、展开折叠或多标签页协作
-- 需要登录后内容（由用户在浏览器中完成登录；Agent 不得代填密码）
+- 需要登录后内容（由用户在浏览器中完成登录并点击「我已完成，继续」交回；Agent 严禁代填密码或验证码）
 - 需要视觉核验图表、画布、公式或复杂排版
 
 长链路浏览与网页调研建议：
@@ -46,12 +47,19 @@ export const browserToolsSkill: SkillDefinition = {
 禁止：
 - 用 browser 代替 web_search
 - 对同一公开静态 URL 先 open 再全文阅读（应 web_fetch）
+- 当用户已共享当前标签页时调用 \`builtin-browser_open\` 顶替用户已打开的标签页
 - 在未 snapshot 的情况下猜测 ref
-- 向密码 / OTP / 验证码输入框填入任何内容（收到 \`BROWSER_PASSWORD_BLOCKED\` 或 \`USER_TAKEOVER\` 时立即暂停并交还用户接管）
+- 向密码 / OTP / 验证码输入框填入或点击任何内容
+- 在 \`USER_TAKEOVER\`（用户手动接管登录/验证）期间尝试重试截图、读取 DOM、提取正文、查看标签页或执行任何操作
+
+## 标签页级共视与登录交回规则
+
+1. **优先检查已共享标签页**：若学习者提到“看当前网页/当前标签页”，先调用 \`builtin-browser_tabs({ action: "list" })\` 或 \`builtin-browser_snapshot\`，直接检查已授权给当前对话的活动标签页（含受限长度标题与净化后的站点 origin），无需调用 \`builtin-browser_open\`。若返回 \`BROWSER_TAB_NOT_SHARED\`、\`BROWSER_TAB_CHANGED\` 或 \`BROWSER_ORIGIN_CHANGED\`，提示学习者点击浏览器工具栏的「共享此标签页」后再继续。
+2. **持久化状态机接管与显式交回**：遇到登录、密码或动态验证码（\`BROWSER_PASSWORD_BLOCKED\` / \`USER_TAKEOVER\`）时，会话会进入持久化手动接管状态，系统自动暂停当前轮次并在浏览器窗口展示「我已完成，继续」。等待学习者完成手动登录并点击「我已完成，继续」后，系统会自动附带脱敏后的最新页面快照恢复当前任务——恢复后**严禁重放此前受阻的按键、点击或表单提交**，应直接基于新页面状态继续完成原定学习目标。
 
 ## 推荐循环与最佳实践
 
-1. **先读 AXTree 快照，再动作**：\`builtin-browser_open\`（High 审批）后默认附带 \`builtin-browser_snapshot\`；多步连续操作中优先开启 \`diff: true\` / \`diff_snapshot: true\`，仅返回增量变化以显著节省 token。
+1. **先读 AXTree 快照，再动作**：已共享标签页直接 \`builtin-browser_snapshot\`；需要新开网址时再 \`builtin-browser_open\`（High 审批，默认附带 snapshot）；多步连续操作中优先开启 \`diff: true\` / \`diff_snapshot: true\`，仅返回增量变化以显著节省 token。
 2. **阅读长文与论文**：对已打开（含需登录）的文章、论文或文档页，优先调用 \`builtin-browser_extract_content\` 提取干净 Markdown 正文；需要沉淀到知识库时配合 \`builtin-webpage_save\`（index-webpage）入库 VFS。
 3. **按需视觉截图**：仅在需要确认图表、Canvas、数学公式或视觉排版时调用 \`builtin-browser_screenshot\`（可设 \`annotate: true\` 叠加 ref 标注）；常规交互坚持使用 snapshot \`ref\`，仅在无可用语义节点时以 \`builtin-browser_click({ x, y })\` 作为视觉兜底。
 4. **显式等待，禁止盲目重试**：页面异步渲染或请求未完成时，使用 \`builtin-browser_wait_for\`（支持 \`text\`、\`selector\`、\`load_state\`）替代空转重试。

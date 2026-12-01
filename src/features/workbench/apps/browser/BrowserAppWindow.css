@@ -488,3 +488,72 @@
   color: var(--text-muted, hsl(var(--muted-foreground)));
   font-size: 13px;
 }
+
+/* ==== 用户接管待交回条 & 会话结束提示（460px–540px 分屏容器查询自适应） ==== */
+
+.wb-browser-share-active {
+  color: hsl(var(--primary));
+}
+
+.wb-browser-handback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
+  background: hsl(var(--muted) / 35%);
+  color: hsl(var(--foreground));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.wb-browser-handback-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wb-browser-handback-text {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: hsl(var(--foreground));
+}
+
+.wb-browser-handback-sub {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-muted, hsl(var(--muted-foreground)));
+}
+
+.wb-browser-handback-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.wb-browser-handback-resume {
+  color: hsl(var(--primary));
+  font-weight: 500;
+}
+
+@container wb-browser (max-width: 540px) {
+  .wb-browser-handback {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .wb-browser-handback-actions {
+    justify-content: flex-end;
+    width: 100%;
+  }
+}
+

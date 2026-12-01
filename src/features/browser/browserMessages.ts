@@ -25,6 +25,22 @@ export const browserMessages = {
     i18n.t('settings:browserRuntime.disabled', {
       defaultValue: '内置浏览器不可用：功能未启用',
     }),
+  unsupported: (): string =>
+    i18n.t('settings:browserRuntime.unsupported', {
+      defaultValue: '内置浏览器不可用：当前运行环境不支持内置浏览器或未配置远程浏览器连接',
+    }),
+  userTakeoverBlocked: (): string =>
+    i18n.t('settings:browserRuntime.userTakeoverBlocked', {
+      defaultValue: '当前浏览器处于手动接管状态，请在完成登录或验证后点击「我已完成，继续」',
+    }),
+  handbackNotPending: (): string =>
+    i18n.t('settings:browserRuntime.handbackNotPending', {
+      defaultValue: '当前没有待交回的浏览器接管请求',
+    }),
+  handbackOriginBlocked: (): string =>
+    i18n.t('settings:browserRuntime.handbackOriginBlocked', {
+      defaultValue: '无法恢复助手控制：当前页面地址不符合安全访问策略',
+    }),
   commandMissing: (command: string): string =>
     i18n.t('settings:browserRuntime.commandMissing', {
       command,

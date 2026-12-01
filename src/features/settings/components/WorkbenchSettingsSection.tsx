@@ -53,10 +53,12 @@ import { importWallpaperToLibrary } from './wallpaperLibrary';
 import { logWallpaperDiag } from '@/features/workbench/core/wallpaperDiagnostics';
 import { resolveWorkbenchModeEnabled } from './workbenchMode';
 import {
+  BROWSER_AGENT_FEATURE_FLAG,
+  deriveEffectiveBrowserCapability,
   interpretBrowserChildGateEnabled,
   WORKBENCH_BROWSER_FEATURE_FLAG,
 } from '@/features/browser/gates';
-import { isWebUiShell } from '@/utils/platform';
+import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import { useRegisterSettingsDirtyCheck } from '@/stores/settingsShellStore';
 import { runWorkbenchDeactivationTransaction } from '@/features/workbench/core/deactivationTransaction';
 // 接缝三 handoff（r5 边界审阅接线）：与 workbenchMode.persistWorkbenchModeEnabled
@@ -223,9 +225,12 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
   const [devPanel, setDevPanel] = useState(false);
   const [browserEnabled, setBrowserEnabled] = useState(false);
   const [browserFeatureFlagEnabled, setBrowserFeatureFlagEnabled] = useState(() => !isWebUiShell());
+  const [browserAgentFlagEnabled, setBrowserAgentFlagEnabled] = useState(false);
+  const [browserHostMode, setBrowserHostMode] = useState(() => (isWebUiShell() ? 'remote' : 'embedded'));
   const [browserNetworkMode, setBrowserNetworkMode] = useState<BrowserNetworkMode>('local_whitelist');
   const [browserNetworkModeSaving, setBrowserNetworkModeSaving] = useState(false);
   const [browserAgentControl, setBrowserAgentControl] = useState(false);
+  const [browserGateSaving, setBrowserGateSaving] = useState(false);
   const [browserCdpWindows, setBrowserCdpWindows] = useState(false);
   const [browserCdpUrl, setBrowserCdpUrl] = useState('');
   const [browserCdpUrlDraft, setBrowserCdpUrlDraft] = useState('');
@@ -264,6 +269,8 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         agentControlVal,
         agentPacingVal,
         browserFeatureFlagVal,
+        browserAgentFlagVal,
+        hostModeVal,
       ] = await Promise.all([
         resolveWorkbenchModeEnabled(),
         read(WORKBENCH_SETTING_KEYS.performanceProfile),
@@ -286,14 +293,27 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         read(WORKBENCH_SETTING_KEYS.browserCdpUrl),
         read(WORKBENCH_SETTING_KEYS.agentControl),
         read(WORKBENCH_SETTING_KEYS.agentPacing),
-        isWebUiShell()
-          ? tauriInvoke<boolean>('is_feature_enabled', {
-              featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
-              userId: null,
-            })
-              .then((enabled) => enabled === true)
-              .catch(() => false)
-          : Promise.resolve(true),
+        tauriInvoke<boolean>('is_feature_enabled', {
+          featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
+          userId: null,
+        })
+          .then((enabled) => (typeof enabled === 'boolean' ? enabled : !isWebUiShell()))
+          .catch(() => false),
+        tauriInvoke<boolean>('is_feature_enabled', {
+          featureName: BROWSER_AGENT_FEATURE_FLAG,
+          userId: null,
+        })
+          .then((enabled) => (typeof enabled === 'boolean' ? enabled : null))
+          .catch(() => false),
+        tauriInvoke<string>('browser_get_surface_host_mode')
+          .then((raw) =>
+            typeof raw === 'string' && raw.trim() !== ''
+              ? raw.trim().toLowerCase()
+              : isWebUiShell()
+                ? 'remote'
+                : 'embedded',
+          )
+          .catch(() => (isWebUiShell() ? 'remote' : 'embedded')),
       ]);
       if (cancelled) return;
       setMode(modeResult.enabled);
@@ -313,9 +333,13 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       setTitleBarDoubleClick(parseTitleBarDoubleClickAction(titleBarDoubleClickVal));
       setDevPanel(String(devPanelVal ?? '') === 'true');
       setBrowserFeatureFlagEnabled(browserFeatureFlagVal);
+      setBrowserHostMode(isMobilePlatform() && !isWebUiShell() ? 'unsupported' : hostModeVal);
       setBrowserEnabled(interpretBrowserChildGateEnabled(browserEnabledVal));
       setBrowserNetworkMode(parseBrowserNetworkMode(browserNetworkModeVal));
-      setBrowserAgentControl(String(browserAgentControlVal ?? '') === 'true');
+      const agentSettingOn = interpretBrowserChildGateEnabled(browserAgentControlVal);
+      const effectiveAgentFlag = browserAgentFlagVal === null ? agentSettingOn : browserAgentFlagVal;
+      setBrowserAgentFlagEnabled(effectiveAgentFlag);
+      setBrowserAgentControl(agentSettingOn && effectiveAgentFlag);
       setBrowserCdpWindows(String(browserCdpWindowsVal ?? '') === 'true');
       const normalizedCdpUrl = typeof browserCdpUrlVal === 'string' ? browserCdpUrlVal.trim() : '';
       setBrowserCdpUrl(normalizedCdpUrl);
@@ -481,14 +505,135 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
   }));
 
   const workbenchControlsDisabled = !mode;
+  const isNativeMobile = isMobilePlatform() && !isWebUiShell();
+  const browserAutomationSupported =
+    !isNativeMobile &&
+    (browserHostMode === 'embedded' ||
+      browserHostMode === 'remote' ||
+      browserHostMode === 'headless');
+  const effectiveBrowserCapability = deriveEffectiveBrowserCapability({
+    workbenchModeEnabled: mode,
+    browserEnabled,
+    browserFeatureFlagEnabled,
+    agentControlEnabled: browserAgentControl,
+    agentFeatureFlagEnabled: browserAgentFlagEnabled,
+    hostMode: browserHostMode,
+    agentAutomationSupported: browserAutomationSupported,
+  });
   const browserUnavailableInWebUi = isWebUiShell() && !browserFeatureFlagEnabled;
-  const browserControlsDisabled = workbenchControlsDisabled || browserUnavailableInWebUi;
+  const browserPolicyDisabled = !browserFeatureFlagEnabled;
+  const browserSurfaceUnsupported = isNativeMobile || browserHostMode === 'unsupported';
+  const browserControlsDisabled =
+    workbenchControlsDisabled || browserPolicyDisabled || browserSurfaceUnsupported;
   const browserDisabledReason = browserUnavailableInWebUi
     ? t('workbench:settings.browserEnabled.webUiUnavailable')
-    : t('workbench:settings.browserEnabled.needWorkbench');
+    : browserSurfaceUnsupported
+      ? t('settings:browserRuntime.unsupported')
+      : browserPolicyDisabled
+        ? t('settings:browserRuntime.flagDisabled')
+        : t('workbench:settings.browserEnabled.needWorkbench');
   const browserEnabledDescription = browserControlsDisabled
     ? browserDisabledReason
     : t('workbench:settings.browserEnabled.desc');
+  const browserAgentControlsDisabled =
+    browserControlsDisabled || effectiveBrowserCapability.status === 'unsupported';
+  const browserAgentDisabledReason = browserControlsDisabled
+    ? browserDisabledReason
+    : t('settings:browserRuntime.unsupported');
+
+  const handleBrowserEnabledChange = useCallback(
+    async (next: boolean) => {
+      if (!loaded || browserControlsDisabled || browserGateSaving) return;
+      setBrowserGateSaving(true);
+      try {
+        const ok = await persist(WORKBENCH_SETTING_KEYS.browserEnabled, String(next), next);
+        if (!ok) return;
+        if (!next) {
+          setBrowserEnabled(false);
+          await closeBrowserForDisabledGate();
+          return;
+        }
+        // Reread effective host gates before reporting activation success; never alter network mode.
+        const [rereadSetting, rereadFlag] = await Promise.all([
+          getSetting(WORKBENCH_SETTING_KEYS.browserEnabled),
+          tauriInvoke<boolean>('is_feature_enabled', {
+            featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
+            userId: null,
+          })
+            .then((enabled) => (typeof enabled === 'boolean' ? enabled : !isWebUiShell()))
+            .catch(() => false),
+        ]);
+        const effectiveEnabled = interpretBrowserChildGateEnabled(rereadSetting) && rereadFlag;
+        setBrowserFeatureFlagEnabled(rereadFlag);
+        setBrowserEnabled(effectiveEnabled);
+        if (!effectiveEnabled) {
+          showGlobalNotification('error', t('settings:browserRuntime.flagDisabled'));
+        }
+      } finally {
+        setBrowserGateSaving(false);
+      }
+    },
+    [browserControlsDisabled, browserGateSaving, loaded, persist, t],
+  );
+
+  const handleBrowserAgentControlChange = useCallback(
+    async (next: boolean) => {
+      if (!loaded || browserAgentControlsDisabled || browserGateSaving) return;
+      setBrowserGateSaving(true);
+      try {
+        const ok = await persist(WORKBENCH_SETTING_KEYS.browserAgentControl, String(next), next);
+        if (!ok) return;
+        if (!next) {
+          setBrowserAgentControl(false);
+          return;
+        }
+        try {
+          await tauriInvoke('update_feature_flag', {
+            featureName: BROWSER_AGENT_FEATURE_FLAG,
+            action: 'enable',
+          });
+        } catch (error: unknown) {
+          await saveSetting(WORKBENCH_SETTING_KEYS.browserAgentControl, 'false').catch(
+            () => undefined,
+          );
+          setBrowserAgentControl(false);
+          showGlobalNotification('error', getErrorMessage(error));
+          return;
+        }
+        // Reread effective host gates; never auto-enable full-network mode during activation.
+        const [rereadAgentSetting, rereadAgentFlag, rereadBrowserFlag] = await Promise.all([
+          getSetting(WORKBENCH_SETTING_KEYS.browserAgentControl),
+          tauriInvoke<boolean>('is_feature_enabled', {
+            featureName: BROWSER_AGENT_FEATURE_FLAG,
+            userId: null,
+          })
+            .then((enabled) => (typeof enabled === 'boolean' ? enabled : null))
+            .catch(() => false),
+          tauriInvoke<boolean>('is_feature_enabled', {
+            featureName: WORKBENCH_BROWSER_FEATURE_FLAG,
+            userId: null,
+          })
+            .then((enabled) => (typeof enabled === 'boolean' ? enabled : !isWebUiShell()))
+            .catch(() => false),
+        ]);
+        const settingOn = interpretBrowserChildGateEnabled(rereadAgentSetting);
+        const flagOn = rereadAgentFlag === null ? settingOn : rereadAgentFlag;
+        const effectiveOn = settingOn && flagOn && rereadBrowserFlag;
+        setBrowserFeatureFlagEnabled(rereadBrowserFlag);
+        setBrowserAgentFlagEnabled(flagOn);
+        setBrowserAgentControl(effectiveOn);
+        if (!effectiveOn) {
+          await saveSetting(WORKBENCH_SETTING_KEYS.browserAgentControl, 'false').catch(
+            () => undefined,
+          );
+          showGlobalNotification('error', t('settings:browserRuntime.flagDisabled'));
+        }
+      } finally {
+        setBrowserGateSaving(false);
+      }
+    },
+    [browserAgentControlsDisabled, browserGateSaving, loaded, persist, t],
+  );
 
   useRegisterSettingsDirtyCheck(
     'workbench-browser-cdp-url',
@@ -969,16 +1114,11 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SwitchRow
         title={t('workbench:settings.browserEnabled.title')}
         description={browserEnabledDescription}
-        checked={browserUnavailableInWebUi ? false : browserEnabled}
+        checked={browserControlsDisabled ? false : browserEnabled}
         loading={!loaded}
-        disabled={browserControlsDisabled}
+        disabled={browserControlsDisabled || browserGateSaving}
         onCheckedChange={(next) => {
-          if (!loaded || browserControlsDisabled) return;
-          setBrowserEnabled(next);
-          void (async () => {
-            const ok = await persist(WORKBENCH_SETTING_KEYS.browserEnabled, String(next), next);
-            if (ok && !next) await closeBrowserForDisabledGate();
-          })();
+          void handleBrowserEnabledChange(next);
         }}
       />
 
@@ -1016,17 +1156,15 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SwitchRow
         title={t('workbench:settings.browserAgentControl.title')}
         description={
-          browserControlsDisabled
-            ? browserDisabledReason
+          browserAgentControlsDisabled
+            ? browserAgentDisabledReason
             : t('workbench:settings.browserAgentControl.desc')
         }
-        checked={browserUnavailableInWebUi ? false : browserAgentControl}
+        checked={browserAgentControlsDisabled ? false : browserAgentControl}
         loading={!loaded}
-        disabled={browserControlsDisabled}
+        disabled={browserAgentControlsDisabled || browserGateSaving}
         onCheckedChange={(next) => {
-          if (!loaded || browserControlsDisabled) return;
-          setBrowserAgentControl(next);
-          void persist(WORKBENCH_SETTING_KEYS.browserAgentControl, String(next), next);
+          void handleBrowserAgentControlChange(next);
         }}
       />
 

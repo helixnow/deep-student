@@ -51,6 +51,12 @@ export function useBrowserSession(options?: {
   const tabs = useBrowserSessionStore((s) => s.tabs);
   const activeTabId = useBrowserSessionStore((s) => s.activeTabId);
   const screencastFrame = useBrowserSessionStore((s) => s.screencastFrame);
+  const userTakeover = useBrowserSessionStore((s) => s.userTakeover);
+  const takeoverReason = useBrowserSessionStore((s) => s.takeoverReason);
+  const sharedTab = useBrowserSessionStore((s) => s.sharedTab);
+  const pendingHandoff = useBrowserSessionStore((s) => s.pendingHandoff);
+  const endedHandoffNotice = useBrowserSessionStore((s) => s.endedHandoffNotice);
+  const handbackBusy = useBrowserSessionStore((s) => s.handbackBusy);
 
   const navigate = useBrowserSessionStore((s) => s.navigate);
   const back = useBrowserSessionStore((s) => s.back);
@@ -58,6 +64,10 @@ export function useBrowserSession(options?: {
   const reload = useBrowserSessionStore((s) => s.reload);
   const stopLoading = useBrowserSessionStore((s) => s.stopLoading);
   const takeOver = useBrowserSessionStore((s) => s.takeOver);
+  const shareTab = useBrowserSessionStore((s) => s.shareTab);
+  const resumeAgentControl = useBrowserSessionStore((s) => s.resumeAgentControl);
+  const cancelHandback = useBrowserSessionStore((s) => s.cancelHandback);
+  const dismissEndedHandoffNotice = useBrowserSessionStore((s) => s.dismissEndedHandoffNotice);
   const showContent = useBrowserSessionStore((s) => s.showContent);
   const setAddressDraft = useBrowserSessionStore((s) => s.setAddressDraft);
   const closeSession = useBrowserSessionStore((s) => s.closeSession);
@@ -138,12 +148,22 @@ export function useBrowserSession(options?: {
     tabs,
     activeTabId,
     screencastFrame,
+    userTakeover,
+    takeoverReason,
+    sharedTab,
+    pendingHandoff,
+    endedHandoffNotice,
+    handbackBusy,
     navigate,
     back,
     forward,
     reload,
     stopLoading,
     takeOver,
+    shareTab,
+    resumeAgentControl,
+    cancelHandback,
+    dismissEndedHandoffNotice,
     showContent,
     setAddressDraft,
     closeSession,

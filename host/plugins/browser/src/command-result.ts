@@ -39,6 +39,9 @@ export function mapBrowserError(error: BrowserError): string {
       if (error.message.includes('disabled')) return `GATES_CLOSED: ${error.message}`;
       if (error.message.includes('agent automation unsupported')) return `BRIDGE_UNSUPPORTED: ${error.message}`;
       if (error.message.startsWith('user_takeover')) return `USER_TAKEOVER: ${error.message}`;
+      if (error.message.startsWith('handoff_not_pending')) return `HANDOFF_NOT_PENDING: ${error.message}`;
+      if (error.message.startsWith('handoff_unauthorized')) return `FORBIDDEN: ${error.message}`;
+      if (error.message.startsWith('handoff_tab_changed')) return `TAB_CHANGED: ${error.message}`;
       return browserErrorMessage(error);
     case 'NotOpen':
       return 'DB_NOT_OPEN: database not open (call open_session first)';

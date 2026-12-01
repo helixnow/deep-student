@@ -52,7 +52,8 @@ export default definePlugin({
       'browser_open_session', 'browser_promote_to_interactive', 'browser_navigate', 'browser_back', 'browser_forward', 'browser_reload',
       'browser_get_state', 'browser_close', 'browser_focus', 'browser_release_surface_focus',
       'browser_set_surface_bounds', 'browser_set_surface_visibility', 'browser_get_surface_host_mode',
-      'browser_content_user_input', 'browser_take_over', 'browser_snapshot', 'browser_click',
+      'browser_content_user_input', 'browser_take_over', 'browser_share_tab',
+      'browser_resume_agent_control', 'browser_snapshot', 'browser_click',
       'browser_type', 'browser_set_input_files', 'browser_list_downloads', 'browser_list_task_downloads',
       'browser_scroll', 'browser_screenshot', 'browser_list_tabs', 'browser_new_tab', 'browser_switch_tab',
       'browser_close_tab', 'browser_extract_content', 'browser_remote_input', 'browser_get_host_facts'],
@@ -339,13 +340,62 @@ export default definePlugin({
           return null;
         } catch (error) { return browserFail(error); }
       });
-    ctx.commands.register('browser_take_over', async () => {
+    const assertTrustedAppUiCaller = (
+      command: string,
+      call?: { source?: { window?: string; webview?: string | null } },
+    ): void => {
+      if (
+        call?.source?.webview === BROWSER_CONTENT_LABEL
+        || call?.source?.window === BROWSER_CONTENT_LABEL
+      ) {
+        throw new CommandError(`FORBIDDEN: ${command} is restricted to trusted application UI`);
+      }
+    };
+    ctx.commands.register('browser_take_over', async (_args, call) => {
       try {
+        assertTrustedAppUiCaller('browser_take_over', call);
         await browserService.assertGatesOpen();
         const state = browserService.takeOver();
         return stateResult(
           state, browserService.getHistoryEntries(state.id), platform, browserService.agentAutomationSupported(),
         );
+      } catch (error) { return browserFail(error); }
+    });
+    ctx.commands.register<{
+      sessionId?: string | null;
+      chatSessionId: string;
+      tabId?: string | null;
+      revoke?: boolean | null;
+    }>('browser_share_tab', async (args, call) => {
+      try {
+        assertTrustedAppUiCaller('browser_share_tab', call);
+        const state = await browserService.shareTab({
+          sessionId: args.sessionId ?? null,
+          chatSessionId: args.chatSessionId,
+          tabId: args.tabId ?? null,
+          revoke: args.revoke ?? false,
+        });
+        return stateResult(
+          state, browserService.getHistoryEntries(state.id), platform, browserService.agentAutomationSupported(),
+        );
+      } catch (error) { return browserFail(error); }
+    });
+    ctx.commands.register<{
+      sessionId?: string | null;
+      handoffId?: string | null;
+      chatSessionId?: string | null;
+      tabId?: string | null;
+      cancel?: boolean | null;
+    }>('browser_resume_agent_control', async (args, call) => {
+      try {
+        assertTrustedAppUiCaller('browser_resume_agent_control', call);
+        return await browserService.resumeAgentControl({
+          sessionId: args?.sessionId ?? null,
+          handoffId: args?.handoffId ?? null,
+          chatSessionId: args?.chatSessionId ?? null,
+          tabId: args?.tabId ?? null,
+          cancel: args?.cancel ?? false,
+        });
       } catch (error) { return browserFail(error); }
     });
     ctx.commands.register<{ sessionId: string; maxChars?: number | null }>('browser_snapshot', async args => {

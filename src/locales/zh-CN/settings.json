@@ -3476,7 +3476,11 @@
     "operationFailed": "浏览器操作失败",
     "busy": "浏览器正在处理上一项操作",
     "navigationBlocked": "导航被阻止：{{detail}}",
-    "securityPolicy": "目标不符合浏览器安全策略"
+    "securityPolicy": "目标不符合浏览器安全策略",
+    "unsupported": "内置浏览器不可用：当前运行环境不支持内置浏览器或未配置远程浏览器连接",
+    "userTakeoverBlocked": "当前浏览器处于手动接管状态，请在完成登录或验证后点击「我已完成，继续」",
+    "handbackNotPending": "当前没有待交回的浏览器接管请求",
+    "handbackOriginBlocked": "无法恢复助手控制：当前页面地址不符合安全访问策略"
   },
   "byok": {
     "cardTitle": "一键 API Key 自动配置",

@@ -289,9 +289,7 @@ export class FeatureFlagManager {
       ['anki.pipeline_v2'],
     ));
     add(disableFlag(newFeatureFlag('anki.fsrs_export_scheduling', 'FSRS 导出调度', 'anki')));
-    add(this.debug
-      ? enableFlag(newFeatureFlag('ui.workbench_browser', '学习桌面内置浏览器', 'ui'))
-      : disableFlag(newFeatureFlag('ui.workbench_browser', '学习桌面内置浏览器', 'ui')));
+    add(enableFlag(newFeatureFlag('ui.workbench_browser', '学习桌面内置浏览器', 'ui')));
     add(withDependencies(
       disableFlag(newFeatureFlag('tools.browser_agent', 'ChatV2 Agent 操控内置浏览器', 'tools')),
       ['ui.workbench_browser'],
