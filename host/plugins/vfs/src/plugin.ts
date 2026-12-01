@@ -99,6 +99,14 @@ import { registerProtocols } from './protocols.ts';
 import { AttachmentToolExecutor, type AttachmentErrorPort } from './tools/attachment-executor.ts';
 import { GenerativeUiExecutor, type GenerativeResearchPort } from './tools/generative-ui.ts';
 import { DstuToolExecutor, type DstuUploadPort } from './tools/dstu-executor.ts';
+import {
+  DroppedDirectoryGrantRegistry,
+  vfsImportDirectoryCommand,
+  type DirectoryImportDeps,
+  type DirectoryImportRequest,
+  type DroppedDirectoryGrantEntry,
+  type TextbookDirectoryImporterPort,
+} from './tools/directory-import.ts';
 import { BuiltinRetrievalExecutor, type ChatRetrievalScopePort, type MemoryRetrievalPort } from './tools/retrieval-executor.ts';
 import type { RetrievalRerankerPort } from './tools/retrieval-rerank.ts';
 import { BuiltinResourceExecutor } from './tools/resource-executor.ts';
@@ -267,6 +275,22 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       buildNumberedSources } satisfies VfsService);
     ctx.provide('dstu', { version: 1, parsePath: parseDstuPath });
     registerProtocols(ctx, database);
+    const droppedGrants = new DroppedDirectoryGrantRegistry();
+    ctx.backendEvents.listen('host://drag-drop-grant', (payload, source) => {
+      if (source.native !== true) return;
+      const entries =
+        payload !== null && typeof payload === 'object' && Array.isArray((payload as { entries?: unknown }).entries)
+          ? ((payload as { entries: DroppedDirectoryGrantEntry[] }).entries)
+          : [];
+      if (entries.length === 0) return;
+      let forbidden: string[] = [];
+      try {
+        forbidden = [database.appDataDir(), database.blobsDir()];
+      } catch {
+        forbidden = [];
+      }
+      droppedGrants.grantFromNativeDrop(source.window, entries, forbidden);
+    });
     ctx.inject(['agentTools'], scoped => { scoped.agentTools.registerToolExecutors([new BuiltinResourceExecutor()]); });
     ctx.inject(['agentTools', 'chatSession', 'mindmapXml', 'virtualFilePolicy'], scoped => {
       scoped.agentTools.registerToolExecutors([new BuiltinResourceExecutor(scoped.get('mindmapXml') as MindmapXmlParser, true)]);
@@ -275,8 +299,16 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       scoped.agentTools.registerToolExecutors([new GenerativeUiExecutor(() => scoped.get('hpiasResearch') as GenerativeResearchPort)]);
     });
     ctx.inject(['agentTools', 'runtimeRoots', 'dstuUpload'], scoped => {
-      scoped.agentTools.registerToolExecutors([new DstuToolExecutor({ ...trashDeps(),
-        roots: scoped.runtimeRoots, upload: scoped.get('dstuUpload') as DstuUploadPort })]);
+      scoped.agentTools.registerToolExecutors([new DstuToolExecutor({
+        ...trashDeps(),
+        repos: ctx.vfsRepo,
+        roots: scoped.runtimeRoots,
+        upload: scoped.get('dstuUpload') as DstuUploadPort,
+        mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
+        textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+        isPlainTextCodeExtension: (ext) =>
+          (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
+      })]);
     });
     ctx.inject(['agentTools', 'chatAttachmentErrors', 'chatSession', 'docs'], scoped => {
       const errors = scoped.get('chatAttachmentErrors') as AttachmentErrorPort;
@@ -328,7 +360,14 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       },
       log: ctx.logger,
     });
-    ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', ({ params }) => uploadFileCommand(fileUploadDeps(), params));
+    ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', async ({ params }) => {
+      const { localSourcePath: _dropLocalSourcePath, ...safeParams } = params;
+      const { placement: _dropPlacement, mountId: _dropMountId, ...wireResult } = await uploadFileCommand(
+        fileUploadDeps(),
+        safeParams,
+      );
+      return wireResult;
+    });
     ctx.commands.register<{ params: VfsUpdateFileContentParams }>('vfs_update_file_content', ({ params }) => updateFileContentCommand({
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
@@ -342,11 +381,12 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     }, params));
     // dstu_executor.rs:685/363 consult VfsAttachmentRepo statics; :724 calls the same vfs_upload_file handler.
     // The Rust context only locates managed state (window_ref), which this host resolves from ctx.
-    ctx.provide('dstuUpload', {
+    const dstuUploadPort: DstuUploadPort = {
       isSupportedUploadType: (name, mimeType) => ctx.vfsRepo.attachments.isSupportedUploadType(name, mimeType),
       maxUploadSizeBytes: mimeType => ctx.vfsRepo.attachments.maxUploadSizeBytes(mimeType),
       upload: params => uploadFileCommand(fileUploadDeps(), params),
-    } satisfies DstuUploadPort);
+    };
+    ctx.provide('dstuUpload', dstuUploadPort);
     ctx.provide('paperLibrary', createPaperLibrary({
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
@@ -623,7 +663,19 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     );
     registerHostNative<{ input: UpsertStudySpaceProfileInput }>(
       'vfs_study_space_upsert_profile',
-      (args) => upsertStudySpaceProfileCommand(studySpaceDeps, args.input),
+      (args) => {
+        const profile = upsertStudySpaceProfileCommand(studySpaceDeps, args.input);
+        const reviewSvc = ctx.get('review') as {
+          reconcileProfileHorizon?(p: typeof profile): void;
+        } | undefined;
+        try {
+          reviewSvc?.reconcileProfileHorizon?.(profile);
+        } catch (error) {
+          ctx.logger.warn('[VFS::study-space] Failed to reconcile exam horizon override for %s: %s',
+            profile.spaceId, error instanceof Error ? error.message : String(error));
+        }
+        return profile;
+      },
     );
     registerHostNative<{ spaceId?: string }>(
       'vfs_study_space_delete_profile',
@@ -685,6 +737,27 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
           args?.targetResourceIds ?? [],
           args?.targetKind,
         ),
+    );
+    const directoryImportDeps = (): DirectoryImportDeps => ({
+      database,
+      repos: ctx.vfsRepo,
+      log: ctx.logger,
+      emit: (event, payload) => ctx.backendEvents.emit(event, payload),
+      roots: ctx.get('runtimeRoots') as DirectoryImportDeps['roots'] | undefined,
+      upload: dstuUploadPort,
+      mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
+      textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+      isPlainTextCodeExtension: (ext) =>
+        (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
+      droppedGrants,
+    });
+    registerHostNative<DirectoryImportRequest>(
+      'vfs_import_directory',
+      (args, call) =>
+        vfsImportDirectoryCommand(directoryImportDeps(), {
+          ...(args ?? {}),
+          windowLabel: call.source.window,
+        }),
     );
 
     ctx.effect(() => () => {

@@ -3,7 +3,7 @@ import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { LlmRawPrompt } from '../../llm/api.ts';
 import type { QbankService } from '../../qbank/api.ts';
-import type { Question, VfsReposService } from '../../vfs-repos/api.ts';
+import type { Question, StudySpaceProfile, VfsReposService } from '../../vfs-repos/api.ts';
 import type { MasteryService } from '../api.ts';
 import * as examSprintRepo from '../repository/exam-sprint.ts';
 import { loadSchedulerConfig } from '../repository/fsrs.ts';
@@ -895,7 +895,67 @@ export class DailySprintService {
       (msg) => this.logger().debug(msg),
     );
 
+    if (spaceId !== null) {
+      const vfsDb = this.tryVfsDb();
+      const repos = this.tryVfsRepos();
+      if (vfsDb !== null && repos !== null) {
+        try {
+          const existingProfile = repos.studySpaces.getProfile(vfsDb, spaceId);
+          const profileRootFolderId = nextRootFolderId ?? existingProfile?.rootFolderId ?? null;
+          if (profileRootFolderId !== null) {
+            repos.studySpaces.upsertProfile(vfsDb, {
+              spaceId,
+              rootFolderId: profileRootFolderId,
+              examDate: nextExamDate,
+              dailyBudgetMinutes: nextBudget,
+              targetRetention: nextRetention,
+              workbenchLayoutPreset: existingProfile?.workbenchLayoutPreset ?? 'chat_focus',
+              defaultDeckId: nextDeckId,
+              memoryScope: existingProfile?.memoryScope ?? 'space_and_global',
+            });
+          }
+        } catch (error) {
+          this.logger().warn(
+            `[exam-sprint] Failed to synchronize Study Space profile for ${spaceId}: ${errorText(error)}`,
+          );
+        }
+      }
+    }
+
     return this.getExamHorizonConfig(spaceId);
+  }
+
+  /**
+   * Keeps any legacy `mistakes.db` horizon override aligned when `vfs_study_space_profiles`
+   * is updated via VFS commands or Study Space tools, preventing stale overrides from shadowing edits.
+   */
+  reconcileProfileHorizon(profile: StudySpaceProfile): void {
+    const spaceId = nullableTrimmed(profile.spaceId);
+    if (spaceId === null) return;
+    const mistakesDb = this.mistakesDb();
+    const log = this.logger();
+    const existing = examSprintRepo.readPersistedExamHorizonEntry(
+      mistakesDb,
+      spaceId,
+      (msg) => log.debug(msg),
+    );
+    if (existing === null) return;
+    examSprintRepo.writePersistedExamHorizonEntry(
+      mistakesDb,
+      spaceId,
+      {
+        rootFolderId: nullableTrimmed(profile.rootFolderId) ?? existing.rootFolderId,
+        examDate: parseExamDateYmd(profile.examDate)?.normalized ?? null,
+        sprintBudgetMinutes: sanitizeSprintBudgetMinutes(profile.dailyBudgetMinutes),
+        baseTargetRetention: sanitizeBaseTargetRetention(
+          profile.targetRetention,
+          DEFAULT_BASE_TARGET_RETENTION,
+        ),
+        defaultDeckId: nullableTrimmed(profile.defaultDeckId),
+      },
+      utcNow().rfc,
+      (msg) => log.debug(msg),
+    );
   }
 
   private resolveEffectiveConfig(

@@ -19,6 +19,8 @@ import { TextbookRepo } from '../../vfs-repos/repository/textbooks.ts';
 import { BlobRepo } from '../../vfs-repos/repository/blobs.ts';
 // boundary-allow cross-plugin-impl: 同上；folder_items 挂载的真实行为
 import { FolderRepo } from '../../vfs-repos/repository/folders.ts';
+// boundary-allow cross-plugin-impl: 同上；跨空间零拷贝挂载的真实行为
+import { StudySpaceRepo } from '../../vfs-repos/repository/study-spaces.ts';
 import media from '../index.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import {
@@ -26,6 +28,8 @@ import {
   renderProgressPercent,
   textbooksAdd,
 } from '../src/textbooks-add.ts';
+import type { AgentToolExecutor } from '../../agent-skills/api.ts';
+import type { ExecutionContext, ToolExecutor } from '../../chat/api.ts';
 import { beginIn as beginStagedUpload, append as appendStagedUpload, STAGED_UPLOAD_MAX_BYTES } from '../../../platform/storage/staged-upload.ts';
 
 type RenderImpl = (conn: SqlExecutor, blobsDir: string, bytes: Uint8Array, config: unknown,
@@ -62,6 +66,7 @@ async function startHost(withDatabase: boolean): Promise<TestHost> {
         textbooks,
         blobs: new BlobRepo(),
         folders,
+        studySpaces: new StudySpaceRepo(),
         // L11 `attachmentProcessing.renderPdf`（render_pdf_preview_with_progress）的可控替身：
         // pdfium 渲染不是本命令的被测对象，这里只驱动其返回/失败/进度回调三种形状。
         attachmentProcessing: {
@@ -575,4 +580,148 @@ it('does not hang at Importing 0/1 when PDF preview stalls past timeout', async 
   expect(row?.processing_status).toBe('error');
   expect(row?.processing_error).toContain('timed out');
   expect(events.some((e) => (e.payload as { stage?: string })?.stage === 'done')).toBe(true);
+});
+
+it('exposes builtin-textbooks_add with partial-batch receipts and cross-folder dedup mounting without stealing', async () => {
+  createFolder('fld_space_1');
+  createFolder('fld_space_2');
+  const runtimeDir = path.join(root, 'authorized-books');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeDir, 'linear-algebra.pdf'), '%PDF-1.7\nlinear algebra textbook\n%%EOF\n');
+
+  const stagingDir = path.join(root, 'staged-cache');
+  const stagedBytes = Buffer.from('Plain text syllabus companion', 'utf8');
+  const stagedId = beginStagedUpload(stagingDir, 'companion.txt', stagedBytes.length, STAGED_UPLOAD_MAX_BYTES);
+  appendStagedUpload(stagedId, 0, stagedBytes);
+
+  const registered: AgentToolExecutor[] = [];
+  const toolHost = await createTestHost({
+    plugins: [media],
+    provide: {
+      storage: unusedStorage(),
+      settings: settings(),
+      paths: { appDataDir: root },
+      vfsDatabase: database,
+      vfsRepo: {
+        textbooks,
+        blobs: new BlobRepo(),
+        folders,
+        studySpaces: new StudySpaceRepo(),
+        attachmentProcessing: {
+          renderPdf: (c: SqlExecutor, dir: string, bytes: Uint8Array, config: unknown, progress?: (cur: number, tot: number) => void) =>
+            renderImpl(c, dir, bytes, config, progress),
+        },
+      } as unknown as VfsReposService,
+      runtimeRoots: {
+        rootById: (rootId: string) => ({
+          id: rootId,
+          kind: 'authorized',
+          path: runtimeDir,
+          label: 'Books',
+          description: 'Authorized textbooks directory',
+          access: 'read_only',
+          session_scoped: false,
+          configured: true,
+        }),
+        revalidate: () => runtimeDir,
+      },
+      agentTools: {
+        registerToolExecutors: (executors: readonly AgentToolExecutor[]) => {
+          registered.push(...executors);
+          return { dispose: () => undefined };
+        },
+      },
+    },
+  });
+
+  try {
+    const executor = registered.find((entry) => entry.name() === 'TextbooksAddToolExecutor') as ToolExecutor | undefined;
+    expect(executor).toBeDefined();
+    expect(executor!.canHandle('builtin-textbooks_add')).toBe(true);
+    expect(executor!.sensitivityLevel?.('builtin-textbooks_add')).toBe('medium');
+
+    const makeExecCtx = (): ExecutionContext => ({
+      session_id: 'sess_tb',
+      message_id: 'msg_tb',
+      block_id: 'blk_tb',
+      variant_id: null,
+      skill_state_version: null,
+      round_id: null,
+      isCancelled: () => false,
+      emitToolCallStart: () => undefined,
+      saveToolBlock: () => undefined,
+      emitter: {
+        emitEndWithMeta: () => undefined,
+        emitErrorWithMeta: () => undefined,
+      },
+    } as unknown as ExecutionContext);
+
+    // Partial batch: 2 valid inputs (authorized root + staged upload) + 1 missing file
+    const batchRes = await executor!.execute(
+      {
+        id: 'tb_call_1',
+        name: 'builtin-textbooks_add',
+        arguments: {
+          folder_id: 'fld_space_1',
+          root_id: 'authorized_books',
+          relative_paths: ['linear-algebra.pdf', 'missing-book.pdf'],
+          staged_upload_ids: [stagedId],
+        },
+      },
+      makeExecCtx(),
+    );
+
+    expect(batchRes.success).toBe(true);
+    const output1 = batchRes.output as {
+      success: boolean;
+      imported_count: number;
+      reused_count: number;
+      failed_count: number;
+      textbook_ids: string[];
+      items: Array<{ source: string; status: string; textbookId?: string; placement?: string; error?: string }>;
+    };
+    expect(output1.imported_count).toBe(2);
+    expect(output1.failed_count).toBe(1);
+    expect(output1.textbook_ids).toHaveLength(2);
+    const failedItem = output1.items.find((item) => item.source === 'missing-book.pdf');
+    expect(failedItem?.status).toBe('failed');
+    expect(failedItem?.error).toBeTruthy();
+
+    const pdfItem = output1.items.find((item) => item.source === 'linear-algebra.pdf')!;
+    expect(pdfItem).toMatchObject({ status: 'imported', placement: 'canonical' });
+    const pdfId = pdfItem.textbookId!;
+    expect(folders.getFolderItemByItemId(conn, 'file', pdfId)?.folderId).toBe('fld_space_1');
+
+    // Re-importing the exact same PDF into fld_space_2 mounts it into fld_space_2 WITHOUT stealing from fld_space_1!
+    const dedupRes = await executor!.execute(
+      {
+        id: 'tb_call_2',
+        name: 'builtin-textbooks_add',
+        arguments: {
+          folder_id: 'fld_space_2',
+          space_id: 'group_space_2',
+          root_id: 'authorized_books',
+          relative_paths: ['linear-algebra.pdf'],
+        },
+      },
+      makeExecCtx(),
+    );
+
+    expect(dedupRes.success).toBe(true);
+    const output2 = dedupRes.output as {
+      reused_count: number;
+      items: Array<{ textbookId?: string; status: string; placement?: string; mountId?: string }>;
+    };
+    expect(output2.reused_count).toBe(1);
+    expect(output2.items[0]).toMatchObject({
+      textbookId: pdfId,
+      status: 'reused',
+      placement: 'mounted',
+    });
+    expect(folders.getFolderItemByItemId(conn, 'file', pdfId)?.folderId).toBe('fld_space_1');
+    const mounts = new StudySpaceRepo().listMounts(conn, { targetFolderId: 'fld_space_2', itemType: 'file', itemId: pdfId });
+    expect(mounts).toHaveLength(1);
+  } finally {
+    await toolHost.dispose();
+  }
 });

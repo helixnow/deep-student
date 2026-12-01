@@ -5,8 +5,9 @@
  */
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowSquareOut, Eye, FileText, FileXls } from '@phosphor-icons/react';
+import { ArrowSquareOut, CheckCircle, Eye, FileText, FileXls, Play } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { openDailySprint, type DailySprintPlan } from '@/components/exam-sprint';
 import type { SlotContribution } from '@/ui-kernel/slots';
 import type { ChatToolResultContribution, ChatToolResultProps } from '@/ui-kernel/contracts/chat';
 import type { Block } from '../../core/types/block';
@@ -108,6 +109,86 @@ function extractNoteId(toolOutput: unknown, toolInput: Record<string, unknown>):
   return null;
 }
 
+interface ExtractedSprintBuildResult {
+  planSessionId: string;
+  selectedCount: number;
+  deferredCount: number;
+  totalEstimatedMinutes: number;
+  empty: boolean;
+  spaceId: string | null;
+  rootFolderId: string | null;
+  defaultDeckId: string | null;
+  preloadedPlan: DailySprintPlan | null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isDailySprintPlanCandidate(value: unknown): value is DailySprintPlan {
+  return (
+    isPlainRecord(value)
+    && typeof value.planSessionId === 'string'
+    && value.planSessionId.length > 0
+    && isPlainRecord(value.config)
+    && isPlainRecord(value.readinessBefore)
+    && Array.isArray(value.items)
+  );
+}
+
+export function extractDailySprintBuildResult(toolOutput: unknown): ExtractedSprintBuildResult | null {
+  if (!isPlainRecord(toolOutput)) return null;
+  const inner = isPlainRecord(toolOutput.result) ? toolOutput.result : toolOutput;
+  const preloadedPlan = isDailySprintPlanCandidate(inner.preloadedPlan)
+    ? inner.preloadedPlan
+    : isDailySprintPlanCandidate(inner)
+      ? inner
+      : null;
+  const planSessionId =
+    typeof inner.planSessionId === 'string' && inner.planSessionId.length > 0
+      ? inner.planSessionId
+      : preloadedPlan?.planSessionId ?? '';
+  if (!planSessionId) return null;
+
+  const configRecord = isPlainRecord(inner.config)
+    ? inner.config
+    : preloadedPlan?.config
+      ? (preloadedPlan.config as unknown as Record<string, unknown>)
+      : null;
+  const selectedCount =
+    typeof inner.selectedCount === 'number' && Number.isFinite(inner.selectedCount)
+      ? inner.selectedCount
+      : preloadedPlan?.items.length ?? 0;
+  const deferredCount =
+    typeof inner.deferredCount === 'number' && Number.isFinite(inner.deferredCount)
+      ? inner.deferredCount
+      : preloadedPlan?.deferredBacklogCount ?? 0;
+  const totalEstimatedMinutes =
+    typeof inner.totalEstimatedMinutes === 'number' && Number.isFinite(inner.totalEstimatedMinutes)
+      ? inner.totalEstimatedMinutes
+      : selectedCount > 0
+        ? Math.max(
+            1,
+            Math.round(
+              (preloadedPlan?.items.reduce((sum, item) => sum + (item.triage?.estimatedSeconds ?? 0), 0) ?? 60) / 60,
+            ),
+          )
+        : 0;
+  const empty = typeof inner.empty === 'boolean' ? inner.empty : selectedCount === 0;
+
+  return {
+    planSessionId,
+    selectedCount,
+    deferredCount,
+    totalEstimatedMinutes,
+    empty,
+    spaceId: typeof configRecord?.spaceId === 'string' ? configRecord.spaceId : null,
+    rootFolderId: typeof configRecord?.rootFolderId === 'string' ? configRecord.rootFolderId : null,
+    defaultDeckId: typeof configRecord?.defaultDeckId === 'string' ? configRecord.defaultDeckId : null,
+    preloadedPlan,
+  };
+}
+
 /** DOCX/PPTX/XLSX 写入工具：文件引用卡片 + 跳转按钮。 */
 const DocWriteActions: React.FC<ChatToolResultProps> = ({ toolName, toolOutput }) => {
   const fileInfo = extractDocWriteFileInfo(toolOutput);
@@ -116,7 +197,7 @@ const DocWriteActions: React.FC<ChatToolResultProps> = ({ toolName, toolOutput }
   return (
     <div className="mt-2 flex items-center gap-2">
       <DsButton
-        variant="outline"
+        variant="ghost"
         size="sm"
         onClick={() => {
           window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
@@ -127,10 +208,10 @@ const DocWriteActions: React.FC<ChatToolResultProps> = ({ toolName, toolOutput }
             }
           }));
         }}
-        className="bg-muted/30 hover:bg-[var(--interactive-hover)] gap-1.5 [@media(pointer:coarse)]:!min-h-11"
+        className="bg-muted/30 hover:bg-[var(--interactive-hover)] gap-1.5"
       >
         <DocIcon size={12} />
-        <span className="truncate max-w-[200px]">{fileInfo.fileName}</span>
+        <span className="truncate max-w-52">{fileInfo.fileName}</span>
         <ArrowSquareOut size={10} className="text-muted-foreground shrink-0" />
       </DsButton>
     </div>
@@ -145,7 +226,7 @@ const DocReadActions: React.FC<ChatToolResultProps> = ({ toolName, toolInput, to
   const DocIcon = getDocToolFileIcon(toolName);
   return (
     <DsButton
-      variant="outline"
+      variant="ghost"
       size="sm"
       onClick={() => {
         window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
@@ -156,7 +237,7 @@ const DocReadActions: React.FC<ChatToolResultProps> = ({ toolName, toolInput, to
           }
         }));
       }}
-      className="mt-2 bg-muted/30 hover:bg-[var(--interactive-hover)] gap-1.5 [@media(pointer:coarse)]:!min-h-11"
+      className="mt-2 bg-muted/30 hover:bg-[var(--interactive-hover)] gap-1.5"
     >
       <DocIcon size={12} />
       <Eye size={10} />
@@ -172,18 +253,68 @@ const NoteActions: React.FC<ChatToolResultProps> = ({ toolInput, toolOutput }) =
   if (!noteId) return null;
   return (
     <DsButton
-      variant="outline"
+      variant="ghost"
       size="sm"
       onClick={() => {
         window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', {
           detail: { noteId, source: 'mcp_tool_block' }
         }));
       }}
-      className="mt-2 bg-muted/30 hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!min-h-11"
+      className="mt-2 bg-muted/30 hover:bg-[var(--interactive-hover)]"
     >
       <ArrowSquareOut size={12} />
       {t('timeline.noteTool.openNote')}
     </DsButton>
+  );
+};
+
+/** 今日冲刺编排工具：一键启动对应的预编排冲刺队列（preloadedPlan）。 */
+const DailySprintBuildActions: React.FC<ChatToolResultProps> = ({ block, toolOutput }) => {
+  const { t } = useTranslation('review');
+  if (block.status === 'error') return null;
+  const sprint = extractDailySprintBuildResult(toolOutput);
+  if (!sprint) return null;
+
+  if (sprint.empty || sprint.selectedCount === 0) {
+    return (
+      <div className="@container mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+        <CheckCircle size={14} className="shrink-0" />
+        <span className="min-w-0 truncate">{t('examSprint.toolAction.caughtUp')}</span>
+      </div>
+    );
+  }
+
+  const buttonLabel =
+    sprint.totalEstimatedMinutes > 0
+      ? t('examSprint.toolAction.startWithMinutes', { minutes: sprint.totalEstimatedMinutes })
+      : t('examSprint.toolAction.startNow');
+
+  return (
+    <div className="@container mt-2 flex flex-wrap items-center gap-2">
+      <DsButton
+        variant="ghost"
+        size="sm"
+        onClick={() => {
+          openDailySprint({
+            source: 'programmatic',
+            spaceId: sprint.spaceId,
+            rootFolderId: sprint.rootFolderId,
+            defaultDeckIdOverride: sprint.defaultDeckId,
+            preloadedPlan: sprint.preloadedPlan,
+          });
+        }}
+        className="bg-muted/30 hover:bg-[var(--interactive-hover)] gap-1.5"
+      >
+        <Play size={12} weight="fill" />
+        <span className="min-w-0 truncate">{buttonLabel}</span>
+      </DsButton>
+      <span className="min-w-0 truncate text-xs text-muted-foreground">
+        {t('examSprint.toolAction.queueSummary', { selected: sprint.selectedCount })}
+        {sprint.deferredCount > 0
+          ? ` · ${t('examSprint.toolAction.deferredSummary', { deferred: sprint.deferredCount })}`
+          : ''}
+      </span>
+    </div>
   );
 };
 
@@ -193,6 +324,7 @@ const NoteActions: React.FC<ChatToolResultProps> = ({ toolInput, toolOutput }) =
 
 const TODO_TOOLS = ['todo_init', 'todo_update', 'todo_add', 'todo_get'];
 const NOTE_TOOLS = ['note_create', 'note_read', 'note_append', 'note_replace', 'note_set', 'note_list', 'note_search'];
+const DAILY_SPRINT_BUILD_TOOLS = ['daily_sprint_build'];
 const DOC_WRITE_TOOLS = [
   'docx_create', 'docx_replace_text',
   'pptx_create', 'pptx_replace_text',
@@ -220,4 +352,5 @@ export const officialToolResultEntries: readonly SlotContribution<ChatToolResult
   ...entries('doc-write', DOC_WRITE_TOOLS, { placement: 'actions', component: DocWriteActions }),
   ...entries('doc-read', DOC_READ_TOOLS, { placement: 'actions', component: DocReadActions }),
   ...entries('note', NOTE_TOOLS, { placement: 'actions', component: NoteActions }),
+  ...entries('daily-sprint', DAILY_SPRINT_BUILD_TOOLS, { placement: 'actions', component: DailySprintBuildActions }),
 ]);

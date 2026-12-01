@@ -23,6 +23,8 @@ import { ReviewSchedulerRegistry } from './src/scheduler-registry.ts';
 import { appError } from './src/errors.ts';
 import { ReviewToolExecutor } from './src/review-tool-executor.ts';
 import { EssayGradingExecutor } from './src/essay-tool-executor.ts';
+import { setNoteReviewDateCommand, type VfsDatabase } from '../vfs/api.ts';
+import type { StudySpaceProfile } from '../vfs-repos/api.ts';
 import type { BackgroundTasks } from '../../platform/diagnostics/api.ts';
 import type { EssayGradingService } from '../llm/api.ts';
 import type {} from '../agent-skills/api.ts';
@@ -150,6 +152,9 @@ class Review extends Service implements ReviewService {
   updateExamHorizonConfig(patch: ExamHorizonConfigPatch, call?: RemoteCallMeta) {
     return this.sprintSvc.updateExamHorizonConfig(patch, call);
   }
+  reconcileProfileHorizon(profile: StudySpaceProfile) {
+    this.sprintSvc.reconcileProfileHorizon(profile);
+  }
   getExamReadiness(
     spaceIdOrRequest: string | null | GetExamReadinessRequest = null,
     call?: RemoteCallMeta,
@@ -253,7 +258,7 @@ export function createReviewTrialPlugin(): typeof reviewPlugin {
 
 function applyReview(ctx: Context, trialV7 = false): void {
   const mastery = new Mastery(ctx);
-  new Review(ctx, trialV7);
+  const reviewSvc = new Review(ctx, trialV7);
   new ReviewPlan(ctx);
   const schedulerRegistry = new ReviewSchedulerRegistry(message => ctx.logger('review').warn(message));
   ctx.provide('reviewSchedulers', schedulerRegistry);
@@ -269,6 +274,23 @@ function applyReview(ctx: Context, trialV7 = false): void {
       return repos === undefined ? null : repos.questions.getQuestion(ctx.storage.database('vfs'), questionId);
     },
     questionBank: () => (ctx.get('qbank') as QbankService | undefined) ?? null,
+    dailySprint: () => reviewSvc,
+    setNoteReviewDate: (args, execCtx) => {
+      const vfsDb = (ctx.get('vfsDatabase') as VfsDatabase | undefined) ?? null;
+      if (vfsDb === null) throw new Error('VFS database not available');
+      const window = execCtx.tryWindow();
+      return setNoteReviewDateCommand(
+        {
+          database: vfsDb,
+          log: ctx.logger,
+          emit: (event, payload) => ctx.backendEvents.emit(event, payload),
+          emitToWindow: window === null
+            ? undefined
+            : (event, payload) => ctx.backendEvents.emitTo({ kind: 'Window', label: window.window }, event, payload),
+        },
+        args,
+      );
+    },
     emit: (event, payload) => ctx.backendEvents.emit(event, payload),
     log: toolLog,
   });

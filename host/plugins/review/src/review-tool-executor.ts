@@ -5,31 +5,54 @@
  * resolution reuses the qbank service, as in Rust. Successful mutations broadcast
  * `review://changed` with the same payloads and timing as Rust.
  */
-import type { ExecutionContext, ToolCall, ToolExecutor, ToolResultInfo, ToolSensitivity } from '../../chat/api.ts';
+import {
+  getSessionWithConn,
+  type ExecutionContext, type ToolCall, type ToolConcurrency, type ToolExecutor, type ToolResultInfo, type ToolSensitivity,
+} from '../../chat/api.ts';
 import { get_string_array_arg, strip_tool_namespace, with_localized_message, type JsonValue } from '../../../platform/errors/api.ts';
 import { rustTrim, takeChars } from '../../../platform/util/portable.ts';
 import type { Question } from '../../vfs-repos/api.ts';
+import { NoteReviewDateConflictError, type SetNoteReviewDateArgs, type SetNoteReviewDateResult } from '../../vfs/api.ts';
+import type {
+  BuildDailySprintRequest, DailySprintPlan, ExamHorizonConfig, ExamReadinessSnapshot, GetExamReadinessRequest, SprintQueueItem,
+} from './examHorizonScheduler.ts';
+import type { RemoteCallMeta } from './dailySprintService.ts';
 import type { ReviewPlanService } from './review-plan.ts';
 import type { DueReviewsFilter, ReviewPlan, ReviewPlanStatus } from './review-plan-types.ts';
 import {
-  argsObject, asBool, asI64, asStr, asU64, compareRustStrings, runToolWithEvents, toolErrorText,
+  argsObject, asBool, asI64, asStr, asU64, compareRustStrings, runToolWithEvents, toolErrorText, toolResultInfo,
   u64AsU32, type ToolLog,
 } from './tool-execution.ts';
 
 export const REVIEW_CHANGED_EVENT = 'review://changed';
+const PRE_BUDGET_OUTPUT_SYMBOL = Symbol.for('dstu.agent.preBudgetOutput');
 
 /** review_executor.rs:47 — 到期查询单页上限。 */
 const MAX_DUE_LIMIT = 100;
 /** review_executor.rs:51 — 批量安排复习计划的单次题目数上限。 */
 const MAX_SCHEDULE_BATCH = 500;
+const MAX_SPRINT_PREVIEW_ITEMS = 12;
 
 export const REVIEW_TOOL_NAMES = [
   'review_get_due', 'review_schedule', 'review_plan_generate', 'review_submit',
   'review_stats', 'review_suspend', 'review_resume', 'review_delete',
+  'daily_sprint_get', 'daily_sprint_build', 'note_set_review_date',
 ] as const;
 
 export interface ReviewToolQuestionBank {
   getQuestionByCardId(examId: string, cardId: string): Pick<Question, 'id'> | null;
+}
+
+export interface ReviewToolSprintPort {
+  getExamHorizonConfig(spaceId?: string | null, call?: RemoteCallMeta): ExamHorizonConfig;
+  getExamReadiness(
+    spaceIdOrRequest?: string | null | GetExamReadinessRequest,
+    call?: RemoteCallMeta,
+  ): ExamReadinessSnapshot;
+  buildDailySprintPlan(
+    request: BuildDailySprintRequest,
+    call?: RemoteCallMeta,
+  ): Promise<DailySprintPlan>;
 }
 
 export interface ReviewToolDeps {
@@ -39,6 +62,10 @@ export interface ReviewToolDeps {
   getQuestion(questionId: string): Question | null;
   /** `ctx.services.get::<QuestionBankService>()`. */
   questionBank(): ReviewToolQuestionBank | null;
+  /** Unified Daily Sprint & Exam-Horizon readiness service (`review@1`). */
+  dailySprint?(): ReviewToolSprintPort | null;
+  /** Owner-backed note review date setter (`setNoteReviewDateCommand`). */
+  setNoteReviewDate?(args: SetNoteReviewDateArgs, ctx: ExecutionContext): SetNoteReviewDateResult;
   /** Tauri `Emitter::emit` (broadcast to every webview). */
   emit(event: string, payload: unknown): void;
   log: ToolLog;
@@ -123,6 +150,45 @@ export function afterSuccessfulMutation<T>(run: () => T, action: string, planId:
   return value;
 }
 
+const READ_ONLY_REVIEW_TOOLS = new Set(['review_get_due', 'review_stats', 'daily_sprint_get']);
+
+function sprintItemPreview(item: SprintQueueItem): Record<string, unknown> {
+  const base = {
+    sprintItemId: item.sprintItemId,
+    kind: item.kind,
+    estimatedSeconds: item.triage.estimatedSeconds,
+    conceptTags: item.triage.conceptTags.slice(0, 5),
+    sourceKind: item.sourceAnchor?.kind ?? null,
+    sourceResourceId: item.sourceAnchor?.resourceId ?? null,
+  };
+  switch (item.kind) {
+    case 'fsrs_card':
+      return {
+        ...base,
+        ankiCardId: item.ankiCardId,
+        deckName: item.deckName,
+        preview: takeChars(item.front, 120),
+      };
+    case 'mistake_question':
+      return {
+        ...base,
+        planId: item.planId,
+        examId: item.examId,
+        questionId: item.questionId,
+        isVariant: item.isVariant,
+        preview: takeChars(item.content, 120),
+      };
+    case 'mindmap_cloze':
+      return {
+        ...base,
+        mindmapId: item.mindmapId,
+        mindmapTitle: item.mindmapTitle,
+        nodeId: item.nodeId,
+        preview: takeChars(item.maskedText, 120),
+      };
+  }
+}
+
 export class ReviewToolExecutor implements ToolExecutor {
   private readonly deps: ReviewToolDeps;
   constructor(deps: ReviewToolDeps) { this.deps = deps; }
@@ -137,13 +203,32 @@ export class ReviewToolExecutor implements ToolExecutor {
     switch (strip_tool_namespace(toolName)) {
       case 'review_delete': return 'high';
       case 'review_schedule': case 'review_plan_generate': case 'review_submit':
-      case 'review_suspend': case 'review_resume': return 'medium';
+      case 'review_suspend': case 'review_resume': case 'note_set_review_date': return 'medium';
       default: return 'low';
     }
   }
 
-  execute(call: ToolCall, ctx: ExecutionContext): Promise<ToolResultInfo> {
+  hasDynamicSensitivity(toolName: string): boolean {
+    return strip_tool_namespace(toolName) === 'daily_sprint_build';
+  }
+
+  sensitivityLevelForCall(toolName: string, args: unknown): ToolSensitivity {
+    if (strip_tool_namespace(toolName) === 'daily_sprint_build') {
+      const obj = argsObject(args);
+      return (asBool(obj.enable_ai_variants ?? obj.enableAiVariants) ?? false) ? 'medium' : 'low';
+    }
+    return this.sensitivityLevel(toolName);
+  }
+
+  concurrencyClass(toolName: string): ToolConcurrency {
+    return READ_ONLY_REVIEW_TOOLS.has(strip_tool_namespace(toolName)) ? 'read_only' : 'serial';
+  }
+
+  async execute(call: ToolCall, ctx: ExecutionContext): Promise<ToolResultInfo> {
     const toolName = strip_tool_namespace(call.name);
+    if (toolName === 'daily_sprint_build') {
+      return this.executeDailySprintBuild(call, ctx);
+    }
     return runToolWithEvents(this.name(), toolName, call, ctx, this.deps.log, async () => {
       const args = argsObject(call.arguments);
       switch (toolName) {
@@ -155,9 +240,253 @@ export class ReviewToolExecutor implements ToolExecutor {
         case 'review_suspend': return this.mutate(args, ctx, 'suspend');
         case 'review_resume': return this.mutate(args, ctx, 'resume');
         case 'review_delete': return this.mutate(args, ctx, 'delete');
+        case 'daily_sprint_get': return this.dailySprintGet(args, ctx);
+        case 'note_set_review_date': return this.noteSetReviewDate(args, ctx);
         default: throw new Error(`Unknown review tool: ${toolName}`);
       }
     });
+  }
+
+  private sprintService(): ReviewToolSprintPort {
+    const sprint = this.deps.dailySprint?.() ?? null;
+    if (sprint === null) throw new Error('Daily Sprint service not available');
+    return sprint;
+  }
+
+  private resolveSprintScope(
+    args: Args,
+    ctx: ExecutionContext,
+  ): {
+    spaceId: string | null;
+    rootFolderId: string | null;
+    examDateOverride: string | null;
+    sprintBudgetMinutesOverride: number | null;
+    defaultDeckIdOverride: string | null;
+  } {
+    const hasExplicitSpace = Object.hasOwn(args, 'space_id') || Object.hasOwn(args, 'spaceId');
+    let spaceId: string | null = null;
+    if (hasExplicitSpace) {
+      const raw = args.space_id !== undefined ? args.space_id : args.spaceId;
+      if (raw === null) {
+        spaceId = null;
+      } else if (typeof raw === 'string') {
+        const trimmed = rustTrim(raw);
+        spaceId = trimmed === '' || trimmed === '__all__' || trimmed === '__inbox__' ? null : trimmed;
+      } else {
+        throw new Error("参数 'space_id' 必须是字符串或 null");
+      }
+    } else {
+      const turnSpace = ctx.study_context?.spaceId ? rustTrim(ctx.study_context.spaceId) : '';
+      if (turnSpace !== '') {
+        spaceId = turnSpace;
+      } else if (ctx.chat_v2_db !== null && ctx.chat_v2_db !== undefined) {
+        try {
+          const sess = getSessionWithConn(ctx.chat_v2_db.getConnSafe(), ctx.session_id);
+          const groupId = sess?.groupId ? rustTrim(sess.groupId) : '';
+          spaceId = groupId !== '' ? groupId : null;
+        } catch {
+          spaceId = null;
+        }
+      }
+    }
+
+    const explicitRoot = trimmedRequired(args, 'root_folder_id', 'rootFolderId');
+    const rootFolderId =
+      explicitRoot
+      ?? (spaceId !== null && ctx.study_context?.spaceId === spaceId
+        ? (ctx.study_context.rootFolderId ?? null)
+        : null);
+
+    const examDateOverride = trimmedRequired(args, 'exam_date', 'examDate');
+    if (examDateOverride !== null) validateReviewDate(examDateOverride, 'exam_date');
+
+    let sprintBudgetMinutesOverride: number | null = null;
+    const rawBudget = args.sprint_budget_minutes ?? args.sprintBudgetMinutes ?? args.daily_budget_minutes;
+    if (rawBudget !== undefined && rawBudget !== null) {
+      const parsed = asU64(rawBudget);
+      if (parsed === null || parsed < 5 || parsed > 120) {
+        throw new Error("参数 'sprint_budget_minutes' 必须是 5 到 120 之间的整数");
+      }
+      sprintBudgetMinutesOverride = parsed;
+    }
+
+    const defaultDeckIdOverride = trimmedRequired(args, 'default_deck_id', 'defaultDeckId');
+    return {
+      spaceId,
+      rootFolderId,
+      examDateOverride,
+      sprintBudgetMinutesOverride,
+      defaultDeckIdOverride,
+    };
+  }
+
+  private dailySprintGet(args: Args, ctx: ExecutionContext): unknown {
+    const sprint = this.sprintService();
+    const scope = this.resolveSprintScope(args, ctx);
+    let config: ExamHorizonConfig;
+    let readiness: ExamReadinessSnapshot;
+    try {
+      config = sprint.getExamHorizonConfig(scope.spaceId);
+      readiness = sprint.getExamReadiness({
+        spaceId: scope.spaceId,
+        rootFolderId: scope.rootFolderId ?? config.rootFolderId,
+        examDateOverride: scope.examDateOverride,
+        sprintBudgetMinutesOverride: scope.sprintBudgetMinutesOverride,
+        defaultDeckIdOverride: scope.defaultDeckIdOverride,
+      });
+    } catch (error) {
+      throw new Error(`查询今日冲刺就绪度失败: ${toolErrorText(error)}`);
+    }
+    return {
+      success: true,
+      spaceId: config.spaceId,
+      rootFolderId: scope.rootFolderId ?? config.rootFolderId,
+      config,
+      readiness,
+    };
+  }
+
+  private async executeDailySprintBuild(call: ToolCall, ctx: ExecutionContext): Promise<ToolResultInfo> {
+    const started = performance.now();
+    this.deps.log.debug(`[${this.name()}] Executing tool: daily_sprint_build`);
+    ctx.emitToolCallStart(call.name, call.arguments, call.id);
+    let modelOutput: Record<string, unknown> | null = null;
+    let uiOutput: Record<string, unknown> | null = null;
+    let failure: string | null = null;
+    try {
+      const args = argsObject(call.arguments);
+      const sprint = this.sprintService();
+      const scope = this.resolveSprintScope(args, ctx);
+      const enableAiVariants = asBool(args.enable_ai_variants ?? args.enableAiVariants) ?? false;
+      const rawMaxVariants = asU64(args.max_live_variants ?? args.maxLiveVariants);
+      const plan = await sprint.buildDailySprintPlan(
+        {
+          spaceId: scope.spaceId,
+          rootFolderId: scope.rootFolderId,
+          examDateOverride: scope.examDateOverride,
+          sprintBudgetMinutesOverride: scope.sprintBudgetMinutesOverride,
+          defaultDeckIdOverride: scope.defaultDeckIdOverride,
+          enableAiVariants,
+          ...(rawMaxVariants !== null ? { maxLiveVariants: Math.min(rawMaxVariants, 10) } : {}),
+        },
+        { signal: ctx.cancellation_token ?? undefined },
+      );
+
+      const totalEstimatedSeconds = plan.items.reduce(
+        (sum, item) => sum + (item.triage?.estimatedSeconds ?? 0),
+        0,
+      );
+      const totalEstimatedMinutes =
+        plan.items.length === 0 ? 0 : Math.max(1, Math.round(totalEstimatedSeconds / 60));
+      const modalityBreakdown = {
+        fsrsCardCount: plan.items.filter((item) => item.kind === 'fsrs_card').length,
+        mistakeQuestionCount: plan.items.filter((item) => item.kind === 'mistake_question').length,
+        mindmapClozeCount: plan.items.filter((item) => item.kind === 'mindmap_cloze').length,
+      };
+      const itemsPreview = plan.items.slice(0, MAX_SPRINT_PREVIEW_ITEMS).map(sprintItemPreview);
+
+      modelOutput = {
+        success: true,
+        planSessionId: plan.planSessionId,
+        createdAtMs: plan.createdAtMs,
+        empty: plan.items.length === 0,
+        selectedCount: plan.items.length,
+        deferredCount: plan.deferredBacklogCount,
+        generatedVariantsCount: plan.generatedVariantsCount,
+        totalEstimatedMinutes,
+        totalEstimatedSeconds,
+        modalityBreakdown,
+        config: plan.config,
+        readinessBefore: plan.readinessBefore,
+        itemsPreview,
+        hasMorePreview: plan.items.length > itemsPreview.length,
+        launchableInUi: plan.items.length > 0,
+      };
+      uiOutput = {
+        ...modelOutput,
+        preloadedPlan: plan,
+      };
+    } catch (error) {
+      failure = `构建今日冲刺队列失败: ${toolErrorText(error)}`;
+    }
+
+    const durationMs = Math.floor(performance.now() - started);
+    if (failure === null && uiOutput !== null && modelOutput !== null) {
+      ctx.emitToolCallEnd({ result: uiOutput, durationMs });
+      const persistedBlock = toolResultInfo(call, ctx, durationMs, uiOutput, null);
+      try { ctx.saveToolBlock(persistedBlock); }
+      catch (error) { this.deps.log.warn(`[${this.name()}] Failed to save tool block: ${toolErrorText(error)}`); }
+      const modelResult = toolResultInfo(call, ctx, durationMs, modelOutput, null) as ToolResultInfo & {
+        [PRE_BUDGET_OUTPUT_SYMBOL]?: unknown;
+      };
+      modelResult[PRE_BUDGET_OUTPUT_SYMBOL] = uiOutput;
+      return modelResult;
+    }
+
+    const errorMessage = failure ?? '构建今日冲刺队列失败';
+    this.deps.log.error(`[${this.name()}] Tool daily_sprint_build failed: ${errorMessage}`);
+    ctx.emitToolCallError(errorMessage);
+    const failedResult = toolResultInfo(call, ctx, durationMs, null, errorMessage);
+    try { ctx.saveToolBlock(failedResult); }
+    catch (error) { this.deps.log.warn(`[${this.name()}] Failed to save tool block: ${toolErrorText(error)}`); }
+    return failedResult;
+  }
+
+  private noteSetReviewDate(args: Args, ctx: ExecutionContext): unknown {
+    if (this.deps.setNoteReviewDate === undefined) {
+      throw new Error('VFS database not available');
+    }
+    const noteId = trimmedRequired(args, 'note_id', 'noteId');
+    if (noteId === null) throw new Error('Missing required parameter: note_id');
+    const expectedUpdatedAt = requiredExpectedUpdatedAt(args);
+
+    const hasDateKey = Object.hasOwn(args, 'date') || Object.hasOwn(args, 'review_date') || Object.hasOwn(args, 'reviewDate');
+    if (!hasDateKey) throw new Error('Missing required parameter: date (YYYY-MM-DD or null)');
+    const rawDate = Object.hasOwn(args, 'date')
+      ? args.date
+      : (Object.hasOwn(args, 'review_date') ? args.review_date : args.reviewDate);
+    let reviewDate: string | null;
+    if (rawDate === null) {
+      reviewDate = null;
+    } else if (typeof rawDate === 'string') {
+      const trimmed = rustTrim(rawDate);
+      validateReviewDate(trimmed, 'date');
+      reviewDate = trimmed;
+    } else {
+      throw new Error("参数 'date' 必须是 YYYY-MM-DD 字符串或 null");
+    }
+
+    try {
+      const result = this.deps.setNoteReviewDate({ noteId, reviewDate, expectedUpdatedAt }, ctx);
+      return {
+        success: true,
+        note_id: result.note.id,
+        title: result.note.title,
+        review_date: result.reviewDate,
+        previous_review_date: result.previousReviewDate,
+        updated_at: result.updatedAt,
+        updatedAt: result.updatedAt,
+        props: result.note.props ?? {},
+        reversible: true,
+        message: result.reviewDate === null
+          ? `已清除笔记「${result.note.title}」的到期复习日期`
+          : `已将笔记「${result.note.title}」的下次复习日期设为 ${result.reviewDate}`,
+      };
+    } catch (error) {
+      if (error instanceof NoteReviewDateConflictError) {
+        throw new Error(JSON.stringify(with_localized_message({
+          code: 'NOTE_REVIEW_DATE_CONFLICT',
+          note_id: noteId,
+          expected_updated_at: expectedUpdatedAt,
+          current_updated_at: error.currentUpdatedAt,
+          retryable: false,
+          hint: '笔记已被其他操作更新，请先用 note_read 或 dstu_get 重新读取最新 updatedAt 后再决定是否更新。',
+        }, 'chat.tools.review.note_conflict', { note_id: noteId },
+        '笔记已被其他操作修改，请重新读取最新版本后再设置复习日期。',
+        'The note changed elsewhere. Read the latest note version before setting its review date.')));
+      }
+      throw new Error(`设置笔记复习日期失败: ${toolErrorText(error)}`);
+    }
   }
 
   private service(): ReviewPlanService {
@@ -247,7 +576,7 @@ export class ReviewToolExecutor implements ToolExecutor {
       due_reviews: result.plans.map(plan => this.planToJson(plan, true)),
       limit,
       offset,
-      hint: '可用 qbank_get_question 取题目完整内容出题给用户练习；用户作答后调用 review_submit 提交 0-5 质量评分，SM-2 会自动排期下次复习。',
+      hint: '可用 qbank_get_question 取题目完整内容出题给用户练习；用户作答后调用 review_submit 提交 0-5 质量评分，FSRS 会根据回忆表现自动计算下次复习时间。',
     };
   }
 
@@ -319,7 +648,7 @@ export class ReviewToolExecutor implements ToolExecutor {
       skipped: result.skipped,
       failed: result.failed,
       message: `已为题目集生成复习计划：新建 ${result.created} 个，已存在跳过 ${result.skipped} 个，失败 ${result.failed} 个`,
-      hint: '新建计划默认次日首次复习（SM-2 首间隔 1 天）。每天用 review_get_due 查询到期项即可开始复习。',
+      hint: '已按 FSRS 建立复习计划，具体到期日以各计划记录为准。每天用 review_get_due 查询到期项即可开始复习。',
     };
     if (stats !== null) {
       payload.stats = { total_plans: stats.total_plans, due_today: stats.due_today, overdue: stats.overdue_count };

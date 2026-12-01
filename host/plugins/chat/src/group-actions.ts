@@ -115,7 +115,14 @@ export function createGroupAction(
   if (defaultRuntimeRootId !== null) group.defaultRuntimeRootId = defaultRuntimeRootId;
   if (preferredProjectRootPath !== null) group.preferredProjectRootPath = preferredProjectRootPath;
   createGroup(db, group);
-  syncStudySpace(vfs, group);
+  try {
+    syncStudySpace(vfs, group);
+  } catch (error) {
+    if (error instanceof Error) {
+      (error as Error & { partialGroup?: SessionGroup }).partialGroup = group;
+    }
+    throw error;
+  }
   return group;
 }
 
@@ -187,7 +194,14 @@ export function updateGroupAction(
   updateGroup(db, updated);
   if (requestedStatus === 'archived') archiveGroup(db, groupId);
   else if (requestedStatus === 'active') restoreGroup(db, groupId);
-  syncStudySpace(vfs, updated);
+  try {
+    syncStudySpace(vfs, updated);
+  } catch (error) {
+    if (error instanceof Error) {
+      (error as Error & { partialGroup?: SessionGroup }).partialGroup = updated;
+    }
+    throw error;
+  }
   return updated;
 }
 

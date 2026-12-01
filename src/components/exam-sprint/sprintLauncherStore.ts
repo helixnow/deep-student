@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { addTypedEventListener } from '@/events';
 import {
   fetchExamHorizonConfig,
   fetchExamReadiness,
@@ -157,14 +158,25 @@ export async function updateSprintHorizonSettings(
 }
 
 export function openDailySprint(options: OpenDailySprintOptions = {}): void {
+  const planConfig = options.preloadedPlan?.config ?? null;
   const spaceId =
-    options.spaceId !== undefined ? normalizeSpaceId(options.spaceId) : state.spaceId;
+    options.spaceId !== undefined
+      ? normalizeSpaceId(options.spaceId)
+      : planConfig !== null
+        ? normalizeSpaceId(planConfig.spaceId)
+        : state.spaceId;
   const explicitRootFolderId =
-    options.rootFolderId !== undefined ? options.rootFolderId : state.rootFolderId;
+    options.rootFolderId !== undefined
+      ? options.rootFolderId
+      : planConfig !== null
+        ? planConfig.rootFolderId
+        : state.rootFolderId;
   const explicitDefaultDeckId =
     options.defaultDeckIdOverride !== undefined
       ? options.defaultDeckIdOverride
-      : state.defaultDeckId;
+      : planConfig !== null
+        ? planConfig.defaultDeckId
+        : state.defaultDeckId;
   setState({
     isOpen: true,
     launchSeq: state.launchSeq + 1,
@@ -194,8 +206,7 @@ export function closeDailySprint(options?: { skipRefresh?: boolean }): void {
 function attachRuntimeSubscriptions(): () => void {
   if (typeof window === 'undefined') return () => {};
 
-  const handleSpaceChanged = (event: Event) => {
-    const detail = (event as CustomEvent<StudySpaceChangedPayload | undefined>).detail;
+  const handleSpaceChanged = (detail: StudySpaceChangedPayload | undefined) => {
     const nextSpaceId =
       detail && 'spaceId' in detail
         ? normalizeSpaceId(detail.spaceId)
@@ -230,11 +241,19 @@ function attachRuntimeSubscriptions(): () => void {
     }
   };
 
-  window.addEventListener(STUDY_SPACE_CHANGED_EVENT, handleSpaceChanged);
-  window.addEventListener('focus', scheduleRevalidate);
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVisibility);
-  }
+  const unlistenSpaceChanged = addTypedEventListener<StudySpaceChangedPayload | undefined>(
+    STUDY_SPACE_CHANGED_EVENT,
+    handleSpaceChanged,
+    undefined,
+    'window',
+  );
+  const unlistenFocus = addTypedEventListener('focus', () => scheduleRevalidate(), undefined, 'window');
+  const unlistenVisibility = addTypedEventListener(
+    'visibilitychange',
+    () => handleVisibility(),
+    undefined,
+    'document',
+  );
 
   let unlistenFsrs: (() => void) | null = null;
   let disposed = false;
@@ -259,11 +278,9 @@ function attachRuntimeSubscriptions(): () => void {
   return () => {
     disposed = true;
     if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-    window.removeEventListener(STUDY_SPACE_CHANGED_EVENT, handleSpaceChanged);
-    window.removeEventListener('focus', scheduleRevalidate);
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', handleVisibility);
-    }
+    unlistenSpaceChanged();
+    unlistenFocus();
+    unlistenVisibility();
     unlistenFsrs?.();
   };
 }

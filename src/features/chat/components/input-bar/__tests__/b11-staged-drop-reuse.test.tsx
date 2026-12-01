@@ -5,6 +5,14 @@ import { useStore } from 'zustand';
 import { InputBarUI } from '../InputBarUI';
 import { sessionManager } from '../../../core/session/sessionManager';
 import { createDefaultPanelStates, type AttachmentMeta } from '../../../core/types/common';
+import { FOLDER_TYPE_ID } from '../../../context/definitions/folder';
+import { recordDroppedEntryKinds } from '@/hooks/useTauriDragAndDrop';
+import { officialToolResultEntries } from '../../../plugins/blocks/toolResults';
+import {
+  getSprintLauncherSnapshot,
+  resetSprintLauncherStoreForTest,
+  type DailySprintPlan,
+} from '@/components/exam-sprint';
 
 let nativeDragDropHandler: ((event: { payload: { type: string; paths?: string[] } }) => void) | null = null;
 
@@ -376,5 +384,239 @@ describe('B11 WebUI dropped staged path reuse', () => {
       previewUrl: `/api/protocol/asset?path=${encodeURIComponent(pngPath)}`,
       status: 'ready',
     });
+  });
+
+  it('routes dropped directories and >200 MiB supported media to library import before count slice, extension check, or read_file_bytes, and avoids native+DOM double import', async () => {
+    delete (globalThis as { __DS_WEBUI__?: boolean }).__DS_WEBUI__;
+    const sessionId = 'sess-dir-drop';
+    const store = sessionManager.getOrCreate(sessionId);
+    const droppedDirPath = '/tmp/opencode/Calculus-Course-Pack';
+    const hugeVideoPath = '/tmp/opencode/Week01-Lecture-256MB.mp4';
+
+    recordDroppedEntryKinds([
+      { path: droppedDirPath, kind: 'directory' },
+      { path: hugeVideoPath, kind: 'file' },
+    ]);
+
+    createOrReuseMock.mockImplementation(async (req: { type?: string; sourceId?: string }) => ({
+      resourceId: req?.type === 'folder' ? 'res_folder_course' : `res_${req?.sourceId ?? 'file'}`,
+      hash: req?.type === 'folder' ? 'hash_folder_course' : 'hash_huge_video',
+      isNew: true,
+    }));
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'vfs_ensure_inbox_folder') return { id: 'fld_inbox', title: 'Inbox' };
+      if (cmd === 'get_file_size') {
+        if (args?.path === hugeVideoPath) return 256 * 1024 * 1024;
+        return 128;
+      }
+      if (cmd === 'vfs_import_directory') {
+        return {
+          mode: 'import',
+          rootFolderId: 'fld_course_pack',
+          rootFolderTitle: 'Calculus-Course-Pack',
+          rootFolderPath: '/Inbox/Calculus-Course-Pack',
+          totalEntries: 70,
+          hasMore: false,
+          nextOffset: null,
+          summary: {
+            totalFiles: 70,
+            totalDirectories: 4,
+            imported: 68,
+            reused: 0,
+            skipped: 1,
+            rejected: 1,
+            failed: 0,
+          },
+          entries: [],
+        };
+      }
+      if (cmd === 'vfs_get_resource_refs') {
+        return { refs: [], totalCount: 68, truncated: false };
+      }
+      if (cmd === 'staged_upload_from_path') {
+        return { uploadId: 'up_huge_video_1', size: 256 * 1024 * 1024 };
+      }
+      if (cmd === 'vfs_upload_file') {
+        return {
+          sourceId: 'file_huge_video',
+          resourceHash: 'hash_huge_video',
+          isNew: true,
+          file: {
+            id: 'file_huge_video',
+            resourceId: 'res_huge_video',
+            fileName: 'Week01-Lecture-256MB.mp4',
+            size: 256 * 1024 * 1024,
+            mimeType: 'video/mp4',
+          },
+        };
+      }
+      return null;
+    });
+
+    try {
+      const ui = render(<SessionComposer sessionId={sessionId} />);
+      await waitFor(() => expect(nativeDragDropHandler).not.toBeNull());
+
+      // Native drop followed immediately by synthetic DOM drop must NOT double-import!
+      await act(async () => {
+        nativeDragDropHandler?.({
+          payload: {
+            type: 'drop',
+            paths: [droppedDirPath, hugeVideoPath],
+            entries: [
+              { path: droppedDirPath, kind: 'directory' },
+              { path: hugeVideoPath, kind: 'file' },
+            ],
+          } as never,
+        });
+        const dropZone = ui.container.querySelector('[data-composer-drop-zone]') ?? ui.container.firstElementChild!;
+        fireEvent.drop(dropZone, {
+          dataTransfer: {
+            files: [new File(['x'], 'Week01-Lecture-256MB.mp4', { type: 'video/mp4' })],
+            items: [],
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith(
+          'vfs_import_directory',
+          expect.objectContaining({
+            mode: 'import',
+            droppedDirectoryPath: droppedDirPath,
+          }),
+        );
+        expect(invokeMock).toHaveBeenCalledWith(
+          'vfs_upload_file',
+          expect.objectContaining({
+            params: expect.objectContaining({
+              name: 'Week01-Lecture-256MB.mp4',
+              stagedUploadId: 'up_huge_video_1',
+            }),
+          }),
+        );
+      });
+
+      // Must NEVER call read_file_bytes for directories or >200 MiB media, and must invoke vfs_import_directory ONCE!
+      expect(invokeMock).not.toHaveBeenCalledWith('read_file_bytes', expect.anything());
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_import_directory')).toHaveLength(1);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_upload_file')).toHaveLength(1);
+
+      // Folder ContextRef (FOLDER_TYPE_ID) + streamed video ContextRef attached cleanly to session!
+      await waitFor(() => {
+        expect(store.getState().pendingContextRefs.some((ref) => ref.typeId === FOLDER_TYPE_ID)).toBe(true);
+      });
+      ui.unmount();
+    } finally {
+      await sessionManager.destroy(sessionId);
+    }
+  });
+
+  it('launches openDailySprint({ preloadedPlan }) with the exact planSessionId from daily_sprint_build toolResults action', async () => {
+    resetSprintLauncherStoreForTest();
+    const contribution = officialToolResultEntries.find((entry) => entry.key === 'daily_sprint_build');
+    expect(contribution).toBeDefined();
+    const ActionComponent = contribution!.value.component;
+
+    const fakePlan: DailySprintPlan = {
+      planSessionId: 'sprint_exact_42',
+      createdAtMs: 1_790_000_000_000,
+      deferredBacklogCount: 3,
+      generatedVariantsCount: 0,
+      config: {
+        spaceId: 'group_calc_1',
+        rootFolderId: 'fld_calc_1',
+        examDate: '2026-12-20',
+        sprintBudgetMinutes: 25,
+        baseTargetRetention: 0.9,
+        defaultDeckId: 'Calculus',
+        dayRolloverHour: 4,
+      },
+      readinessBefore: {
+        spaceId: 'group_calc_1',
+        examDate: '2026-12-20',
+        daysUntilExam: 18,
+        phase: 'sprint',
+        effectiveTargetRetention: 0.92,
+        dailyNewCardQuota: 10,
+        newIntakeFrozen: false,
+        predictedExamRetrievability: 0.89,
+        currentRetrievability: 0.86,
+        totalActiveItems: 5,
+        selectedSprintCount: 2,
+        estimatedSprintMinutes: 12,
+        estimatedSprintSeconds: 720,
+        deferredBacklogCount: 3,
+        breakdown: { fsrsDueCount: 1, fsrsNewCount: 0, mistakeDueCount: 1, mindmapWeakCount: 0 },
+        computedAtMs: 1_790_000_000_000,
+      },
+      items: [
+        {
+          kind: 'fsrs_card',
+          sprintItemId: 'fsrs:st_1',
+          cardStateId: 'st_1',
+          ankiCardId: 'card_1',
+          deckName: 'Calculus',
+          cardFormat: 'qa',
+          front: 'Derivative of ln(x)?',
+          back: '1/x',
+          fields: {},
+          templateId: 'basic',
+          state: 2,
+          lapses: 0,
+          reps: 3,
+          stability: 4.5,
+          difficulty: 5.0,
+          sourceAnchor: null,
+          triage: {
+            utilityScore: 0.9,
+            currentRetrievability: 0.82,
+            examRetrievabilityBefore: 0.75,
+            importance: 1,
+            estimatedSeconds: 45,
+            conceptTags: ['derivatives'],
+          },
+        },
+      ],
+    };
+
+    const rendered = render(
+      <ActionComponent
+        block={{
+          id: 'blk_sprint_1',
+          messageId: 'msg_sprint_1',
+          type: 'mcp_tool',
+          status: 'success',
+          content: '',
+        } as never}
+        toolName="builtin-daily_sprint_build"
+        toolInput={{ space_id: 'group_calc_1' }}
+        toolOutput={{
+          success: true,
+          planSessionId: 'sprint_exact_42',
+          selectedCount: 1,
+          deferredCount: 3,
+          totalEstimatedMinutes: 12,
+          empty: false,
+          config: fakePlan.config,
+          preloadedPlan: fakePlan,
+        }}
+        isStreaming={false}
+      />,
+    );
+
+    const launchBtn = rendered.getByRole('button');
+    fireEvent.click(launchBtn);
+
+    const snapshot = getSprintLauncherSnapshot();
+    expect(snapshot.isOpen).toBe(true);
+    expect(snapshot.launchOptions?.spaceId).toBe('group_calc_1');
+    expect(snapshot.launchOptions?.rootFolderId).toBe('fld_calc_1');
+    expect(snapshot.launchOptions?.defaultDeckIdOverride).toBe('Calculus');
+    expect(snapshot.launchOptions?.preloadedPlan?.planSessionId).toBe('sprint_exact_42');
+    expect(snapshot.launchOptions?.preloadedPlan?.items).toHaveLength(1);
+    rendered.unmount();
+    resetSprintLauncherStoreForTest();
   });
 });

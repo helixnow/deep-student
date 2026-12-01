@@ -1,25 +1,35 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { convertFileSrc } from '@tauri-apps/api/core';
-import { dispatchTypedEvent } from '@/events';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { useAttachmentUploadScope } from './useAttachmentUploadScope';
 import { usePdfProcessingProgress } from '@/hooks/usePdfProcessingProgress';
 import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
 import { isCurrentChatModelMultimodal } from '@/features/chat/hooks/useAvailableModels';
-import { useTauriDragAndDrop, type DroppedPathFile } from '@/hooks/useTauriDragAndDrop';
+import { useTauriDragAndDrop, type DroppedLibraryImportItem, type DroppedPathFile } from '@/hooks/useTauriDragAndDrop';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import {
+  INBOX_FOLDER_ID,
+  INBOX_SPACE_FILTER_KEY,
+  inferLegacyRootFolderId,
+} from '@/shared/study-space/types';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { describeHeicConversionError, isHeicFile, prepareHeicFiles } from '@/utils/heicConversion';
 import { getBatchPdfProcessingStatus, retryPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { needsProcessingStatusHydration } from './libraryAttachmentProcessing';
 import { vfsRefApi, type UploadAttachmentResult } from '../../context/vfsRefApi';
+import { VFS_MAX_INJECTION_ITEMS, type VfsContextRefData } from '../../context/vfsRefTypes';
 import { abortStagedUpload, shouldUseStagedUpload, stageBlobUpload, stagePathUpload } from '@/utils/stagedUpload';
 import { isWebUiShell } from '@/utils/platform';
 import { buildFileAccept } from '@/utils/fileAccept';
 import { resourceStoreApi, type ContextRef } from '../../resources';
 import { IMAGE_TYPE_ID } from '../../context/definitions/image';
 import { FILE_TYPE_ID } from '../../context/definitions/file';
+import { FOLDER_TYPE_ID } from '../../context/definitions/folder';
+import { sessionManager } from '../../core/session/sessionManager';
+import { groupCache } from '../../core/store/groupCache';
 import { logAttachment } from '../../debug/chatV2Logger';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { AttachmentInjectModes, AttachmentMeta } from '../../core/types/common';
@@ -708,11 +718,359 @@ export function useComposerAttachmentPipeline({
     [processPreparedSourcesToAttachments, isUploadScopeCurrent],
   );
 
+  const resolveComposerLibraryImportTarget = useCallback(async (): Promise<{
+    spaceId: string | null;
+    targetFolderId: string | null;
+  }> => {
+    const sessionGroupId = sessionId
+      ? (sessionManager.peek(sessionId)?.getState().groupId ?? null)
+      : null;
+    const candidateSpaceId = (sessionGroupId ?? useStudySpaceStore.getState().activeSpaceId ?? '').trim();
+    if (
+      candidateSpaceId !== ''
+      && candidateSpaceId !== INBOX_FOLDER_ID
+      && candidateSpaceId !== INBOX_SPACE_FILTER_KEY
+      && candidateSpaceId !== 'ungrouped'
+    ) {
+      const cachedGroup = groupCache.get(candidateSpaceId);
+      const spaceState = useStudySpaceStore.getState();
+      const rootFolderId = (
+        spaceState.getStudySpace(candidateSpaceId, cachedGroup)?.rootFolderId?.trim()
+        || spaceState.profilesBySpaceId[candidateSpaceId]?.rootFolderId?.trim()
+        || (cachedGroup ? inferLegacyRootFolderId(cachedGroup) : null)
+        || ''
+      ).trim();
+      if (rootFolderId !== '') {
+        return { spaceId: candidateSpaceId, targetFolderId: rootFolderId };
+      }
+    }
+    try {
+      const inbox = await invoke<{ id: string; title: string }>('vfs_ensure_inbox_folder', {});
+      if (inbox?.id) {
+        return { spaceId: null, targetFolderId: inbox.id };
+      }
+    } catch {
+      // Fallback to root when inbox folder is unavailable.
+    }
+    return { spaceId: null, targetFolderId: null };
+  }, [sessionId]);
+
+  const handleDropLibraryImports = useCallback(
+    async (items: DroppedLibraryImportItem[]) => {
+      if (!items.length || !isUploadScopeCurrent()) return;
+      if (useSystemStatusStore.getState().maintenanceMode) {
+        showGlobalNotification('warning', t('common:maintenance.blocked_file_upload'));
+        return;
+      }
+
+      const { spaceId, targetFolderId } = await resolveComposerLibraryImportTarget();
+      if (!isUploadScopeCurrent()) return;
+
+      for (const item of items) {
+        if (!isUploadScopeCurrent()) return;
+
+        if (item.source === 'native-directory' || item.source === 'web-directory') {
+          const folderDisplayName = item.source === 'native-directory' ? item.name : item.dirName;
+          const attachmentId = `dir-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+          const pendingChip: AttachmentMeta = {
+            id: attachmentId,
+            name: folderDisplayName,
+            type: 'other',
+            mimeType: 'inode/directory',
+            size: 0,
+            status: 'uploading',
+            uploadProgress: 15,
+            uploadStage: 'uploading',
+          };
+          onAddAttachment(pendingChip);
+          showGlobalNotification(
+            'info',
+            t('drag_drop:messages.folder_importing', { name: folderDisplayName }),
+          );
+
+          const stagedIdsToClean: string[] = [];
+          try {
+            let importResult: {
+              success: boolean;
+              rootFolderId: string | null;
+              rootFolderTitle: string | null;
+              rootFolderPath: string | null;
+              summary: {
+                total: number;
+                imported: number;
+                reused: number;
+                skipped: number;
+                rejected: number;
+                failed: number;
+              };
+            };
+
+            if (item.source === 'native-directory') {
+              importResult = await invoke('vfs_import_directory', {
+                mode: 'import',
+                droppedDirectoryPath: item.path,
+                targetFolderId,
+                createSubfolder: true,
+                spaceId,
+                sessionId: sessionId ?? null,
+              });
+            } else {
+              const stagedEntries: Array<{
+                relativePath: string;
+                stagedUploadId: string;
+                name: string;
+                mimeType: string;
+                size: number;
+              }> = [];
+              for (const entry of item.files) {
+                const uploadId = await stageBlobUpload(entry.file, { name: entry.file.name });
+                stagedIdsToClean.push(uploadId);
+                stagedEntries.push({
+                  relativePath: entry.relativePath,
+                  stagedUploadId: uploadId,
+                  name: entry.file.name,
+                  mimeType: entry.file.type || 'application/octet-stream',
+                  size: entry.file.size,
+                });
+              }
+              importResult = await invoke('vfs_import_directory', {
+                mode: 'import',
+                stagedEntries,
+                folderTitle: item.dirName,
+                targetFolderId,
+                createSubfolder: true,
+                spaceId,
+                sessionId: sessionId ?? null,
+              });
+              stagedIdsToClean.length = 0;
+            }
+
+            if (!isUploadScopeCurrent()) {
+              onRemoveAttachment(attachmentId);
+              return;
+            }
+
+            const importedFolderId = importResult.rootFolderId;
+            const importedFolderTitle = importResult.rootFolderTitle || folderDisplayName;
+            const readyCount = importResult.summary.imported + importResult.summary.reused;
+            const skippedOrRejectedCount =
+              importResult.summary.skipped + importResult.summary.rejected + importResult.summary.failed;
+
+            if (importedFolderId) {
+              let refData: VfsContextRefData = {
+                refs: [],
+                totalCount: readyCount,
+                truncated: readyCount > VFS_MAX_INJECTION_ITEMS,
+              };
+              try {
+                const refsRes = await vfsRefApi.getResourceRefsV2([importedFolderId], true, VFS_MAX_INJECTION_ITEMS);
+                if (refsRes.ok) {
+                  refData = refsRes.value;
+                }
+              } catch {
+                // Keep summary fallback when vfs_get_resource_refs is unavailable.
+              }
+
+              const resourceResult = await resourceStoreApi.createOrReuse({
+                type: 'folder',
+                data: JSON.stringify(refData),
+                sourceId: importedFolderId,
+                metadata: {
+                  name: importedFolderTitle,
+                  title: importedFolderTitle,
+                  path: importResult.rootFolderPath ?? `/${importedFolderTitle}`,
+                  refCount: refData.refs.length,
+                  totalCount: refData.totalCount,
+                  truncated: refData.truncated,
+                },
+              });
+
+              const folderContextRef: ContextRef = {
+                resourceId: resourceResult.resourceId,
+                hash: resourceResult.hash,
+                typeId: FOLDER_TYPE_ID,
+                displayName: importedFolderTitle,
+              };
+              onContextRefCreated?.({ contextRef: folderContextRef, attachmentId });
+            }
+
+            onRemoveAttachment(attachmentId);
+            dispatchTypedEvent('vfs:tree-refresh', undefined as never);
+
+            if (skippedOrRejectedCount > 0) {
+              showGlobalNotification(
+                'warning',
+                t('drag_drop:messages.folder_imported_partial', {
+                  name: importedFolderTitle,
+                  imported: readyCount,
+                  skipped: skippedOrRejectedCount,
+                }),
+              );
+            } else {
+              showGlobalNotification(
+                'success',
+                t('drag_drop:messages.folder_imported', {
+                  name: importedFolderTitle,
+                  imported: readyCount,
+                }),
+              );
+            }
+          } catch (error) {
+            for (const uid of stagedIdsToClean) {
+              void abortStagedUpload(uid);
+            }
+            const errMsg = getErrorMessage(error);
+            onUpdateAttachment(attachmentId, {
+              status: 'error',
+              error: errMsg,
+              uploadProgress: undefined,
+              uploadStage: undefined,
+            });
+            showGlobalNotification(
+              'error',
+              t('drag_drop:errors.folder_import_failed', { name: folderDisplayName, error: errMsg }),
+            );
+          }
+          continue;
+        }
+
+        // Large (>200 MiB, <= 4 GiB) supported audio/video: stream directly into library via vfs_upload_file
+        const isAudio = item.mimeType.startsWith('audio/') || ATTACHMENT_AUDIO_EXTENSIONS.includes(getFileExtension(item.name));
+        const attachmentId = `media-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+        const pendingMedia: AttachmentMeta = {
+          id: attachmentId,
+          name: item.name,
+          type: isAudio ? 'audio' : 'video',
+          resourceType: 'file',
+          mimeType: item.mimeType,
+          size: item.size,
+          status: 'uploading',
+          uploadProgress: 10,
+          uploadStage: 'uploading',
+        };
+        onAddAttachment(pendingMedia);
+        liveAttachmentCountRef.current += 1;
+        showGlobalNotification(
+          'info',
+          t('drag_drop:messages.large_media_importing', { name: item.name }),
+        );
+
+        let stagedUploadId: string | null = null;
+        try {
+          if (item.source === 'native-media') {
+            const staged = await stagePathUpload(item.path);
+            stagedUploadId = staged.uploadId;
+          } else {
+            stagedUploadId = await stageBlobUpload(item.file, { name: item.name });
+          }
+
+          if (!isUploadScopeCurrent()) {
+            void abortStagedUpload(stagedUploadId);
+            return;
+          }
+
+          onUpdateAttachment(attachmentId, {
+            uploadProgress: 50,
+            uploadStage: 'uploading',
+          });
+
+          const uploadRes = await invoke<{
+            sourceId: string;
+            resourceHash: string;
+            isNew: boolean;
+            file: { id: string; resourceId?: string; fileName: string; size: number; mimeType?: string };
+          }>('vfs_upload_file', {
+            params: {
+              name: item.name,
+              mimeType: item.mimeType,
+              stagedUploadId,
+              folderId: targetFolderId,
+              spaceId,
+            },
+          });
+          stagedUploadId = null;
+
+          if (!isUploadScopeCurrent()) return;
+
+          const refData = JSON.stringify({
+            refs: [{
+              sourceId: uploadRes.sourceId,
+              resourceHash: uploadRes.resourceHash,
+              type: 'file',
+              name: item.name,
+            }],
+            totalCount: 1,
+            truncated: false,
+          });
+
+          const resourceResult = await resourceStoreApi.createOrReuse({
+            type: 'file',
+            data: refData,
+            sourceId: uploadRes.sourceId,
+            metadata: {
+              name: item.name,
+              mimeType: item.mimeType,
+              size: item.size,
+            },
+          });
+
+          if (!isUploadScopeCurrent()) return;
+
+          const mediaContextRef: ContextRef = {
+            resourceId: resourceResult.resourceId,
+            hash: resourceResult.hash,
+            typeId: FILE_TYPE_ID,
+            displayName: item.name,
+          };
+          onContextRefCreated?.({ contextRef: mediaContextRef, attachmentId });
+          onUpdateAttachment(attachmentId, {
+            status: 'ready',
+            resourceId: resourceResult.resourceId,
+            sourceId: uploadRes.sourceId,
+            uploadProgress: undefined,
+            uploadStage: undefined,
+          });
+          dispatchTypedEvent('vfs:tree-refresh', undefined as never);
+          showGlobalNotification(
+            'success',
+            t('drag_drop:messages.large_media_imported', { name: item.name }),
+          );
+        } catch (error) {
+          if (stagedUploadId !== null) {
+            void abortStagedUpload(stagedUploadId);
+          }
+          const errMsg = getErrorMessage(error);
+          onUpdateAttachment(attachmentId, {
+            status: 'error',
+            error: errMsg,
+            uploadProgress: undefined,
+            uploadStage: undefined,
+          });
+          showGlobalNotification(
+            'error',
+            t('drag_drop:errors.large_media_import_failed', { name: item.name, error: errMsg }),
+          );
+        }
+      }
+    },
+    [
+      isUploadScopeCurrent,
+      onAddAttachment,
+      onContextRefCreated,
+      onRemoveAttachment,
+      onUpdateAttachment,
+      resolveComposerLibraryImportTarget,
+      sessionId,
+      t,
+    ],
+  );
+
   const { isDragging, dropZoneProps } = useTauriDragAndDrop({
     dropZoneRef: dropZoneRef as React.RefObject<HTMLElement>,
     onDropFiles: processFilesToAttachments,
     canReuseDroppedPath,
     onDropPaths: handleDropPaths,
+    onDropLibraryImports: onFilesUpload ? undefined : handleDropLibraryImports,
     isEnabled: isReady,
     debugZoneId: 'input-bar-v2',
     maxFiles: ATTACHMENT_MAX_COUNT,
@@ -995,19 +1353,23 @@ export function useComposerAttachmentPipeline({
     };
 
     void pollStatuses();
-    const handleVisibility = () => {
-      if (!document.hidden) {
-        void pollStatuses();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
+    const unlistenVisibility = addTypedEventListener(
+      'visibilitychange',
+      () => {
+        if (!document.hidden) {
+          void pollStatuses();
+        }
+      },
+      undefined,
+      'document',
+    );
 
     return () => {
       stopped = true;
       if (timerId !== null) {
         window.clearTimeout(timerId);
       }
-      document.removeEventListener('visibilitychange', handleVisibility);
+      unlistenVisibility();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [processingAttachmentKey, sessionId]);
@@ -1114,16 +1476,21 @@ export function useComposerAttachmentPipeline({
     });
   }, [attachmentsRef, pdfStatusMap, onUpdateAttachment, t]);
 
-  const attachmentRetries = useMemo(() => new Map<string, { sourceId: string }>(), [isUploadScopeCurrent]);
+  const attachmentRetriesRef = useRef<Map<string, { sourceId: string }>>(new Map());
   useEffect(() => {
+    attachmentRetriesRef.current.clear();
+  }, [isUploadScopeCurrent]);
+  useEffect(() => {
+    const attachmentRetries = attachmentRetriesRef.current;
     for (const [id, retry] of attachmentRetries) {
       if (!attachments.some((item) => item.id === id && item.sourceId === retry.sourceId)) {
         attachmentRetries.delete(id);
       }
     }
-  }, [attachments, attachmentRetries]);
+  }, [attachments]);
 
   const handleRetryAttachment = useCallback(async (attachment: AttachmentMeta) => {
+    const attachmentRetries = attachmentRetriesRef.current;
     const originalAttachment = attachmentsRef.current.find(
       (item) => item.id === attachment.id && item.sourceId === attachment.sourceId,
     );
@@ -1176,7 +1543,7 @@ export function useComposerAttachmentPipeline({
     } finally {
       if (attachmentRetries.get(attachment.id) === retry) attachmentRetries.delete(attachment.id);
     }
-  }, [attachmentsRef, onUpdateAttachment, t, isUploadScopeCurrent, attachmentRetries]);
+  }, [attachmentsRef, onUpdateAttachment, t, isUploadScopeCurrent]);
 
   const handleRetryAttachmentChip = useCallback((attachment: AttachmentMeta) => {
     void handleRetryAttachment(attachment);

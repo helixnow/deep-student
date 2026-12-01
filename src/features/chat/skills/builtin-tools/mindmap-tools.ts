@@ -125,12 +125,12 @@ export const mindmapToolsSkill: SkillDefinition = {
 
 ## 工作流程
 
-### 从附件导入思维导图
+### 从附件或学习空间资源导入思维导图
 
-当用户上传了思维导图文件（.xmind / .opml / .mm / .mmap / .md / .txt / .json）并要求导入时：
+当用户上传了思维导图文件（.xmind / .opml / .mm / .mmap / .md / .txt / .json），或要求把当前学习空间（含目录导入与跨空间挂载）中的导图文件转换为可编辑导图时：
 
-1. **调用 \`builtin-mindmap_import\`**：传入附件的 resourceId（file_/att_ 格式，来自会话上下文引用）
-2. 工具会在后端解析文件（标题/备注/层级/关联线），转换为知识导图落库
+1. **调用 \`builtin-mindmap_import\`**：传入导图文件的 resourceId（file_/att_/res_ 格式，支持当前会话附件、本会话刚导入的目录文件及当前学习空间授权资源）
+2. 工具会在后端校验权限后解析文件（标题/备注/层级/关联线），转换为知识导图落库到目标文件夹或当前学习空间根目录
 3. 返回结果包含 \`importStats\`（节点数、被丢弃的图片/概要数）——**如实向用户汇报丢弃项**
 4. 使用返回的 \`versionId\` 以 \`[思维导图:mv_xxx:标题]\` 格式引用
 
@@ -758,14 +758,14 @@ export const mindmapToolsSkill: SkillDefinition = {
     {
       name: 'builtin-mindmap_import',
       description:
-        '导入会话上传的导图附件（.xmind/.opml/.mm/.mmap/.md/.txt/.json）为知识导图；解析标题/备注/层级/关联线，样式与图片丢弃并在 importStats 报告。返回 id、versionId 与统计。',
+        '导入当前会话附件、目录导入条目或当前学习空间（含跨空间挂载）中的导图文件（.xmind/.opml/.mm/.mmap/.md/.txt/.json）为知识导图；解析标题/备注/层级/关联线，样式与图片丢弃并在 importStats 报告。返回 id、versionId 与统计。',
       inputSchema: {
         type: 'object',
         properties: {
           resourceId: {
             type: 'string',
             minLength: 1,
-            description: '会话可访问的导图文件资源 ID（file_/att_/res_）',
+            description: '当前会话或当前学习空间可访问的导图文件资源 ID（file_/att_/res_）',
           },
           title: {
             type: 'string',
@@ -773,7 +773,7 @@ export const mindmapToolsSkill: SkillDefinition = {
           },
           targetFolderId: {
             type: 'string',
-            description: '存放文件夹 ID（缺省根目录）',
+            description: '存放文件夹 ID（缺省使用当前学习空间根目录或资源库根目录）',
           },
         },
         required: ['resourceId'],

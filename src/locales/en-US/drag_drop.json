@@ -1,1 +1,39 @@
-{"overlay":{"drop_files_here":"Drop files here","drop_files_here_with_format":"Drop {{formats}} files here","max_files":"Max {{max}} files"},"file_types":{"image":"Image","document":"Document","archive":"Archive","all_files":"All Files"},"supported_formats":{"all":"All file formats"},"errors":{"all_files_failed":"File processing failed: {{reason}}","too_many_files":"Too many files. Maximum {{max}} files allowed","unsupported_type":"Unsupported file type","file_too_large":"File too large. Maximum {{size}} MB allowed","file_count_exceeded":"File count exceeds limit. Only processing the first {{max}} files.","some_files_rejected":"{{count}} file(s) were rejected","no_valid_files":"No valid files","processing_failed":"File processing failed: {{error}}","zone_not_visible":"Drop zone is not visible or interactive"},"messages":{"files_added":"{{count}} file(s) added","processing":"Processing files...","ready":"Drop zone ready"}}
+{
+  "overlay": {
+    "drop_files_here": "Drop files here",
+    "drop_files_here_with_format": "Drop {{formats}} files here",
+    "max_files": "Max {{max}} files"
+  },
+  "file_types": {
+    "image": "Image",
+    "document": "Document",
+    "archive": "Archive",
+    "all_files": "All Files"
+  },
+  "supported_formats": {
+    "all": "All file formats"
+  },
+  "errors": {
+    "all_files_failed": "File processing failed: {{reason}}",
+    "too_many_files": "Too many files. Maximum {{max}} files allowed",
+    "unsupported_type": "Unsupported file type",
+    "file_too_large": "File too large. Maximum {{size}} MB allowed",
+    "file_count_exceeded": "File count exceeds limit. Only processing the first {{max}} files.",
+    "some_files_rejected": "{{count}} file(s) were rejected",
+    "no_valid_files": "No valid files",
+    "processing_failed": "File processing failed: {{error}}",
+    "zone_not_visible": "Drop zone is not visible or interactive",
+    "folder_import_failed": "Failed to import folder \"{{name}}\": {{error}}",
+    "large_media_import_failed": "Failed to import large media \"{{name}}\" into library: {{error}}"
+  },
+  "messages": {
+    "files_added": "{{count}} file(s) added",
+    "processing": "Processing files...",
+    "ready": "Drop zone ready",
+    "folder_importing": "Importing folder \"{{name}}\" into your library...",
+    "folder_imported": "Imported folder \"{{name}}\" ({{imported}} items ready) and linked it to this chat",
+    "folder_imported_partial": "Imported {{imported}} items from folder \"{{name}}\" ({{skipped}} skipped or unsupported) and linked it to this chat",
+    "large_media_importing": "Streaming large media \"{{name}}\" into your library...",
+    "large_media_imported": "Imported media \"{{name}}\" into your library and linked it to this chat"
+  }
+}

@@ -321,8 +321,31 @@ export interface ParsedImageGenerationResponse {
   revised_prompt: string | null;
 }
 
+export interface TextbookImportItemReceipt {
+  source: string;
+  fileName: string;
+  status: 'imported' | 'reused' | 'failed';
+  textbookId?: string;
+  resourceId?: string | null;
+  placement?: 'canonical' | 'mounted';
+  mountId?: string;
+  pageCount?: number | null;
+  hasPreview?: boolean;
+  encrypted?: boolean;
+  indexingQueued?: boolean;
+  error?: string;
+}
+
 export interface MediaService {
   readonly version: 1;
+  addTextbooksWithReceipts?(args: {
+    sources: string[];
+    folderId?: string | null;
+    spaceId?: string | null;
+  }): Promise<{
+    textbooks: Commands['textbooks_add']['result'];
+    receipts: TextbookImportItemReceipt[];
+  }>;
   formatTimestamp(ms: number): string;
   parseTimestamp(input: string): number | null;
   buildTranscriptText(segments: readonly MediaSegmentRow[]): string;

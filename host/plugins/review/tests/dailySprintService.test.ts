@@ -10,6 +10,7 @@ import type {
   CreateQuestionParams,
   Question,
   QuestionFilters,
+  UpsertStudySpaceProfileInput,
   VfsMindMap,
   VfsReposService,
 } from '../../vfs-repos/api.ts';
@@ -852,5 +853,146 @@ describe('DailySprintService & dstu.review remote integration', () => {
 
     const itemIds = plan.items.map((item) => item.sprintItemId).sort();
     expect(itemIds).toEqual([`fsrs:${deckOnlyStateId}`, `fsrs:${folderOnlyStateId}`].sort());
+  });
+
+  it('converges space-bound exam horizon settings between vfs_study_space_profiles and mistakes.db overrides', async () => {
+    const fixture = mistakesFixture();
+    fixtures.push(fixture);
+    const vfsDb = fixture.storage.database('vfs');
+    installVfsReviewAndMasterySchema(vfsDb);
+    vfsDb.exec(`
+      CREATE TABLE IF NOT EXISTS folders (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        title TEXT NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS vfs_study_space_profiles (
+        space_id TEXT PRIMARY KEY,
+        root_folder_id TEXT NOT NULL,
+        exam_date TEXT,
+        daily_budget_minutes INTEGER NOT NULL DEFAULT 15,
+        target_retention REAL NOT NULL DEFAULT 0.88,
+        workbench_layout_preset TEXT NOT NULL DEFAULT 'chat_focus',
+        default_deck_id TEXT,
+        memory_scope TEXT NOT NULL DEFAULT 'space_and_global',
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        deleted_at TEXT
+      );
+    `);
+    vfsDb.run(`INSERT INTO folders (id, title, created_at, updated_at) VALUES ('fld_conv', 'Converged Space', 0, 0)`);
+
+    // Minimal studySpaces repository backed by vfs_study_space_profiles
+    const studySpacesRepo = {
+      getProfile: (conn: SqlExecutor, spaceId: string) => {
+        const row = conn.get<Record<string, unknown>>(
+          `SELECT space_id, root_folder_id, exam_date, daily_budget_minutes, target_retention,
+                  workbench_layout_preset, default_deck_id, memory_scope, created_at, updated_at
+           FROM vfs_study_space_profiles WHERE space_id = ?1 AND deleted_at IS NULL`,
+          [spaceId],
+        );
+        if (!row) return null;
+        return {
+          spaceId: String(row.space_id),
+          rootFolderId: String(row.root_folder_id),
+          examDate: (row.exam_date as string | null) ?? null,
+          dailyBudgetMinutes: Number(row.daily_budget_minutes ?? 15),
+          targetRetention: Number(row.target_retention ?? 0.88),
+          workbenchLayoutPreset: String(row.workbench_layout_preset ?? 'chat_focus'),
+          defaultDeckId: (row.default_deck_id as string | null) ?? null,
+          memoryScope: String(row.memory_scope ?? 'space_and_global'),
+          createdAt: String(row.created_at ?? '2026-11-01T00:00:00Z'),
+          updatedAt: String(row.updated_at ?? '2026-11-01T00:00:00Z'),
+        };
+      },
+      upsertProfile: (conn: SqlExecutor, input: UpsertStudySpaceProfileInput) => {
+        conn.run(
+          `INSERT INTO vfs_study_space_profiles
+             (space_id, root_folder_id, exam_date, daily_budget_minutes, target_retention,
+              workbench_layout_preset, default_deck_id, memory_scope, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z')
+           ON CONFLICT(space_id) DO UPDATE SET
+             root_folder_id = excluded.root_folder_id,
+             exam_date = excluded.exam_date,
+             daily_budget_minutes = excluded.daily_budget_minutes,
+             target_retention = excluded.target_retention,
+             workbench_layout_preset = excluded.workbench_layout_preset,
+             default_deck_id = excluded.default_deck_id,
+             memory_scope = excluded.memory_scope,
+             updated_at = excluded.updated_at`,
+          [
+            input.spaceId,
+            input.rootFolderId,
+            input.examDate ?? null,
+            input.dailyBudgetMinutes ?? 15,
+            input.targetRetention ?? 0.88,
+            input.workbenchLayoutPreset ?? 'chat_focus',
+            input.defaultDeckId ?? null,
+            input.memoryScope ?? 'space_and_global',
+          ],
+        );
+        return studySpacesRepo.getProfile(conn, input.spaceId)!;
+      },
+    };
+
+    studySpacesRepo.upsertProfile(vfsDb, {
+      spaceId: 'group_conv',
+      rootFolderId: 'fld_conv',
+      examDate: '2026-12-01',
+      dailyBudgetMinutes: 20,
+      targetRetention: 0.88,
+      memoryScope: 'space_isolated',
+    });
+
+    const host = await createTestHost({
+      plugins: [review],
+      provide: {
+        storage: fixture.storage,
+        vfsRepo: { studySpaces: studySpacesRepo } as unknown as VfsReposService,
+      },
+    });
+    hosts.push(host);
+
+    // 1. Updating via review.updateExamHorizonConfig updates BOTH mistakes.db AND vfs_study_space_profiles (preserving memoryScope)
+    const updatedViaReview = host.ctx.review.updateExamHorizonConfig({
+      spaceId: 'group_conv',
+      examDate: '2026-12-24',
+      sprintBudgetMinutes: 40,
+      baseTargetRetention: 0.91,
+    });
+    expect(updatedViaReview).toMatchObject({
+      spaceId: 'group_conv',
+      rootFolderId: 'fld_conv',
+      examDate: '2026-12-24',
+      sprintBudgetMinutes: 40,
+      baseTargetRetention: 0.91,
+    });
+    expect(studySpacesRepo.getProfile(vfsDb, 'group_conv')).toMatchObject({
+      examDate: '2026-12-24',
+      dailyBudgetMinutes: 40,
+      targetRetention: 0.91,
+      memoryScope: 'space_isolated',
+    });
+
+    // 2. Updating via VFS Study Space profile + reconcileProfileHorizon updates mistakes.db so stale overrides never win!
+    const editedProfile = studySpacesRepo.upsertProfile(vfsDb, {
+      spaceId: 'group_conv',
+      rootFolderId: 'fld_conv',
+      examDate: '2027-01-15',
+      dailyBudgetMinutes: 25,
+      targetRetention: 0.90,
+      memoryScope: 'space_isolated',
+    });
+    (host.ctx.review as unknown as { reconcileProfileHorizon(p: unknown): void }).reconcileProfileHorizon(editedProfile);
+    expect(host.ctx.review.getExamHorizonConfig('group_conv')).toMatchObject({
+      spaceId: 'group_conv',
+      rootFolderId: 'fld_conv',
+      examDate: '2027-01-15',
+      sprintBudgetMinutes: 25,
+      baseTargetRetention: 0.90,
+    });
   });
 });

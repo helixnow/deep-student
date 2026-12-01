@@ -19,7 +19,35 @@ export { createCommand } from './src/dstu-create.ts';
 export { updateCommand, updateContentByType } from './src/dstu-update.ts';
 export { deleteCommand, deleteResourceByType } from './src/dstu-delete.ts';
 export { moveCommand, renameCommand } from './src/dstu-move.ts';
-export { parseNoteMetadataUpdate, setMetadataCommand } from './src/dstu-metadata.ts';
+export {
+  isValidStudyCalendarDate,
+  NoteReviewDateConflictError,
+  parseNoteMetadataUpdate,
+  setMetadataCommand,
+  setNoteReviewDateCommand,
+} from './src/dstu-metadata.ts';
+export { ensureVfsItemFolderPlacement } from './src/upload-file.ts';
+export type { VfsItemPlacementKind, VfsItemPlacementReceipt } from './src/upload-file.ts';
+export {
+  DroppedDirectoryGrantRegistry,
+  executeDirectoryImport,
+  VFS_IMPORT_DIRECTORY_COMMAND,
+  vfsImportDirectoryCommand,
+} from './src/tools/directory-import.ts';
+export type {
+  DirectoryEntryDisposition,
+  DirectoryEntryReceipt,
+  DirectoryImportDeps,
+  DirectoryImportRequest,
+  DirectoryImportResult,
+  DirectoryImportSummary,
+  DirectoryInferredCategory,
+  DroppedDirectoryGrantEntry,
+  StagedDirectoryEntryInput,
+  TextbookDirectoryImporterPort,
+  TextbookDirectoryImportItemReceipt,
+} from './src/tools/directory-import.ts';
+export { isSessionImportedResource, recordSessionImportedResourceIds } from './src/tools/mindmap-import.ts';
 export { setFavoriteCommand } from './src/dstu-favorite.ts';
 export { getResourceByTypeAndId } from './src/dstu-resource.ts';
 export { buildSnippet, searchAll, searchByIndex, searchCommand, searchInFolderCommand, searchNotes } from './src/dstu-search.ts';
@@ -71,7 +99,12 @@ export { ParsedPath, parseDstuPath, parseRealPath, buildRealPath, buildSimpleRes
 export type { RealParsedPath } from './src/paths.ts';
 export { extractResourceInfo, extractSimpleId, inferResourceTypeFromId, isUuidFormat } from './src/path-utils.ts';
 export type { DstuSetFavoriteArgs, DstuSetFavoriteDeps } from './src/dstu-favorite.ts';
-export type { DstuSetMetadataArgs, DstuSetMetadataDeps } from './src/dstu-metadata.ts';
+export type {
+  DstuSetMetadataArgs,
+  DstuSetMetadataDeps,
+  SetNoteReviewDateArgs,
+  SetNoteReviewDateResult,
+} from './src/dstu-metadata.ts';
 export type { ResourceFetchDeps } from './src/dstu-resource.ts';
 export type { DstuDeleteDeps } from './src/dstu-delete.ts';
 export type { DstuUpdateArgs, DstuUpdateDeps } from './src/dstu-update.ts';

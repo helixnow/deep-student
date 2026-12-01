@@ -21,6 +21,7 @@ import type { PdfProcessingService, ProcessingStage, UnitBuilderService } from '
 import type { AttachmentConfig } from './attachment-config.ts';
 import { VfsError } from './error.ts';
 import { fs } from './local-runtime.ts';
+import { nanoid } from './nanoid.ts';
 import type { ResourceCreatedHooks } from './resource-created-hooks.ts';
 import type { UploadSaga } from './upload-saga.ts';
 import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression,
@@ -28,10 +29,10 @@ import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreview
 
 type StagedFile = ReturnType<typeof fs.takeStagedUpload>;
 
-function* stagedFileChunks(staged: StagedFile): Generator<Uint8Array> {
+function* localFileChunks(filePath: string, label: string): Generator<Uint8Array> {
   let fd: number;
-  try { fd = fs.openSync(staged.path(), 'r'); }
-  catch (error) { throw new Error(`Failed to open staged upload: ${message(error)}`); }
+  try { fd = fs.openSync(filePath, 'r'); }
+  catch (error) { throw new Error(`Failed to open ${label}: ${message(error)}`); }
   try {
     const buffer = new Uint8Array(256 * 1024);
     for (;;) {
@@ -42,6 +43,117 @@ function* stagedFileChunks(staged: StagedFile): Generator<Uint8Array> {
   } finally { fs.closeSync(fd); }
 }
 
+function* stagedFileChunks(staged: StagedFile): Generator<Uint8Array> {
+  yield* localFileChunks(staged.path(), 'staged upload');
+}
+
+export type VfsItemPlacementKind = 'canonical' | 'mounted';
+
+export interface VfsItemPlacementReceipt {
+  placement: VfsItemPlacementKind;
+  folderId: string;
+  canonicalFolderId: string | null;
+  mountId?: string;
+}
+
+function resolveRootAncestorFolderId(conn: SqlExecutor, repos: VfsReposService, folderId: string): string {
+  const seen = new Set<string>();
+  let current = folderId;
+  while (!seen.has(current)) {
+    seen.add(current);
+    const folder = repos.folders.getFolder(conn, current);
+    if (folder === null || folder.parentId === undefined || folder.parentId === null || folder.parentId === '') {
+      return current;
+    }
+    current = folder.parentId;
+  }
+  return folderId;
+}
+
+function resolveSpaceIdForMountTarget(
+  conn: SqlExecutor,
+  repos: VfsReposService,
+  targetFolderId: string,
+  preferredSpaceId?: string | null,
+): string {
+  const trimmedPreferred = typeof preferredSpaceId === 'string' ? preferredSpaceId.trim() : '';
+  if (trimmedPreferred !== '') {
+    const profile = repos.studySpaces.getProfile(conn, trimmedPreferred);
+    if (profile === null || repos.folders.getFolderIdsRecursive(conn, profile.rootFolderId).includes(targetFolderId)) {
+      return trimmedPreferred;
+    }
+  }
+  const profiles = repos.studySpaces.listProfiles(conn);
+  for (const profile of profiles) {
+    if (repos.folders.getFolderIdsRecursive(conn, profile.rootFolderId).includes(targetFolderId)) {
+      return profile.spaceId;
+    }
+  }
+  return `folder:${resolveRootAncestorFolderId(conn, repos, targetFolderId)}`;
+}
+
+/**
+ * Ensures `itemId` (`file` | `note` | `mindmap`) is reachable inside `targetFolderId`.
+ * - If the item has no active canonical `folder_items` entry yet, attaches it canonically.
+ * - If the item is already canonically in `targetFolderId`, keeps that canonical placement.
+ * - If the item already lives canonically in a different folder, creates an idempotent
+ *   zero-copy `vfs_space_mounts` link into `targetFolderId` instead of stealing it from
+ *   its existing folder.
+ */
+export function ensureVfsItemFolderPlacement(
+  conn: SqlExecutor,
+  repos: VfsReposService,
+  options: {
+    itemType: 'file' | 'note' | 'mindmap';
+    itemId: string;
+    targetFolderId: string;
+    spaceId?: string | null;
+  },
+): VfsItemPlacementReceipt {
+  const { itemType, itemId, targetFolderId, spaceId } = options;
+  if (!repos.folders.folderExists(conn, targetFolderId)) {
+    throw new Error(`Folder not found: ${targetFolderId}`);
+  }
+  const current = repos.folders.getFolderItemByItemId(conn, itemType, itemId);
+  const currentFolderId = current?.folderId ?? null;
+  if (currentFolderId === null || currentFolderId === '') {
+    repos.folders.addItemToFolder(conn, {
+      id: `fi_${nanoid(10)}`,
+      folderId: targetFolderId,
+      itemType,
+      itemId,
+      sortOrder: 0,
+      createdAt: Date.now(),
+    });
+    return { placement: 'canonical', folderId: targetFolderId, canonicalFolderId: targetFolderId };
+  }
+  if (currentFolderId === targetFolderId) {
+    return { placement: 'canonical', folderId: targetFolderId, canonicalFolderId: targetFolderId };
+  }
+  const existingMount = repos.studySpaces.listMounts(conn, { targetFolderId, itemType, itemId })[0];
+  if (existingMount !== undefined) {
+    return {
+      placement: 'mounted',
+      folderId: targetFolderId,
+      canonicalFolderId: currentFolderId,
+      mountId: existingMount.id,
+    };
+  }
+  const mountSpaceId = resolveSpaceIdForMountTarget(conn, repos, targetFolderId, spaceId);
+  const mount = repos.studySpaces.addMount(conn, {
+    spaceId: mountSpaceId,
+    targetFolderId,
+    itemType,
+    itemId,
+  });
+  return {
+    placement: 'mounted',
+    folderId: targetFolderId,
+    canonicalFolderId: currentFolderId,
+    mountId: mount.id,
+  };
+}
+
 /** handlers.rs:1985-1995. */
 export interface VfsUploadFileParams {
   name: string;
@@ -50,6 +162,10 @@ export interface VfsUploadFileParams {
   stagedUploadId?: string | null;
   fileType?: string | null;
   folderId?: string | null;
+  /** Optional Study Space ID used when deduplicated blobs mount into an additional folder. */
+  spaceId?: string | null;
+  /** Host-internal pre-authorized local source path; never accepted directly from renderer IPC. */
+  localSourcePath?: string | null;
 }
 /** handlers.rs:2013-2022. */
 export interface IndexStatus { queued: boolean; unitsCreated: number; message: string }
@@ -62,6 +178,8 @@ export interface OcrStatus {
 export interface VfsUploadFileResult {
   file: VfsFile; sourceId: string; resourceHash: string; isNew: boolean;
   ocrStatus?: OcrStatus; indexStatus?: IndexStatus;
+  placement?: VfsItemPlacementKind;
+  mountId?: string;
 }
 
 export interface SettingsReader { get(key: string): string | null }
@@ -209,6 +327,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     folderIdParam === null ? 'None' : `Some(${JSON.stringify(folderIdParam)})`);
 
   const uploadId = params.stagedUploadId ?? null;
+  const localSourcePath = params.localSourcePath ?? null;
   const staged = uploadId !== null && uploadId !== '' ? fs.takeStagedUpload(uploadId) : undefined;
   const blobsDir = deps.blobsDir();
   const mediaKind = deps.mediaKind ?? ownerMediaKind();
@@ -221,7 +340,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   let size: number;
 
   try {
-    if (staged === undefined) {
+    if (staged === undefined && (localSourcePath === null || localSourcePath === '')) {
       try { content = decodeStandardBase64(params.base64Content ?? ''); }
       catch (error) { throw new Error(message(error)); }
     }
@@ -239,9 +358,21 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       stagedBlob = repos.blobs.stageStream(blobsDir, stagedFileChunks(staged), maxSize);
       sha256 = stagedBlob.hash;
       size = stagedBlob.size;
+    } else if (localSourcePath !== null && localSourcePath !== '' && isMedia) {
+      // Stream pre-authorized local audio/video sources directly into a staged blob without base64 or full-buffer reads.
+      stagedBlob = repos.blobs.stageStream(blobsDir, localFileChunks(localSourcePath, 'local upload source'), maxSize);
+      sha256 = stagedBlob.hash;
+      size = stagedBlob.size;
     } else {
       if (staged !== undefined) {
         content = staged.readBounded(maxSize);
+      } else if (localSourcePath !== null && localSourcePath !== '') {
+        const bytes = await fs.readFileBounded(localSourcePath, maxSize);
+        if (bytes.length > maxSize) {
+          throw new Error(new VfsError('InvalidArgument', { param: 'base64_content',
+            reason: `File too large: max ${Math.floor(maxSize / MIB)}MB, got ${mb2(bytes.length)}MB` }).message);
+        }
+        content = bytes;
       }
       const bytes = content!;
       if (bytes.length > maxSize) {
@@ -270,6 +401,15 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension, existing.blobHash);
       }
     }
+    let placementReceipt: VfsItemPlacementReceipt | null = null;
+    if (folderIdParam !== null && folderIdParam !== '') {
+      placementReceipt = ensureVfsItemFolderPlacement(conn, repos, {
+        itemType: 'file',
+        itemId: existing.id,
+        targetFolderId: folderIdParam,
+        spaceId: params.spaceId ?? null,
+      });
+    }
     log.info('[VFS::handlers] File reused: %s', existing.id);
     const reusedPdf = existing.mimeType === 'application/pdf' || existing.fileName.toLowerCase().endsWith('.pdf');
     const reusedImage = existing.mimeType?.startsWith('image/') ?? false;
@@ -284,7 +424,18 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         '[VFS::handlers] Starting media pipeline for reused file: %s (pdf=%s, image=%s)', [reusedPdf, reusedImage],
         '[VFS::handlers] Failed to start media pipeline for reused file %s: %s');
     }
-    return { sourceId: existing.id, resourceHash: sha256, isNew: false, file: existing };
+    return {
+      sourceId: existing.id,
+      resourceHash: sha256,
+      isNew: false,
+      file: existing,
+      ...(placementReceipt === null
+        ? {}
+        : {
+            placement: placementReceipt.placement,
+            ...(placementReceipt.mountId ? { mountId: placementReceipt.mountId } : {}),
+          }),
+    };
   }
 
   const targetFolderId = folderIdParam !== null && folderIdParam !== ''
@@ -448,7 +599,13 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       '[VFS::handlers] Failed to start media pipeline for file %s: %s');
   }
 
-  const out: VfsUploadFileResult = { file, sourceId: file.id, resourceHash: sha256, isNew: true };
+  const out: VfsUploadFileResult = {
+    file,
+    sourceId: file.id,
+    resourceHash: sha256,
+    isNew: created,
+    placement: 'canonical',
+  };
   if (ocrStatus !== undefined) out.ocrStatus = ocrStatus;
   if (indexStatus !== undefined) out.indexStatus = indexStatus;
   return out;

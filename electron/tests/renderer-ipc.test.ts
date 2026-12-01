@@ -48,6 +48,9 @@ function setup(platform: ShellPlatform = 'darwin') {
         calls.push(['handleBrowserInvoke', contents, entry, message, frameUrl]);
       },
       emitTo: (target: unknown, event: string, payloadJson: string) => { calls.push(['emitTo', target, event, payloadJson]); },
+      sendNativeEvent: (event: string, payload: unknown, source?: unknown) => {
+        calls.push(['sendNativeEvent', event, payload, source]);
+      },
       windows: { byWebContents: (contents: unknown) => windows.get(contents) },
     },
     fsRuntime: scope('fs'),
@@ -135,26 +138,35 @@ describe('renderer → main messages', () => {
 describe('external file drag-drop (Tauri DragDropEvent)', () => {
   const target = { kind: 'AnyLabel', label: 'main' };
 
-  it('a drop grants fs and asset scope (folders recursively) and emits paths + position to the window', () => {
+  it('a drop grants fs and asset scope (folders recursively), emits native drag-drop grant for directories, and emits paths + typed entries + position to the window', () => {
     const { send, calls, logs } = setup();
     send(mainContents, { type: 'drag-drop', phase: 'drop', paths: [file, folder, join(tmp, 'missing.txt')], position: { x: 3, y: 4 } });
+    const expectedEntries = [
+      { path: file, kind: 'file' },
+      { path: folder, kind: 'directory' },
+    ];
     expect(calls).toEqual([
       ['fs.allowFile', file],
       ['asset.allowFile', file],
       ['fs.allowDirectory', folder, true],
       ['asset.allowDirectory', folder, true],
-      ['emitTo', target, 'tauri://drag-drop', JSON.stringify({ paths: [file, folder], position: { x: 3, y: 4 } })],
+      ['sendNativeEvent', 'host://drag-drop-grant', { entries: expectedEntries }, { window: 'main', webview: 'main' }],
+      ['emitTo', target, 'tauri://drag-drop', JSON.stringify({ paths: [file, folder], entries: expectedEntries, position: { x: 3, y: 4 } })],
     ]);
     expect(logs).toEqual([`[main] drag-drop: ignored 1 path(s) that are not existing absolute paths, first ${JSON.stringify(join(tmp, 'missing.txt'))}`]);
   });
 
-  it('enter / over / leave only emit (paths + position, position, null); nothing is granted before the drop', () => {
+  it('enter / over / leave only emit (paths + entries + position, position, null); nothing is granted before the drop', () => {
     const { send, calls } = setup();
     send(mainContents, { type: 'drag-drop', phase: 'enter', paths: [file], position: { x: 1, y: 2 } });
     send(mainContents, { type: 'drag-drop', phase: 'over', paths: [file], position: { x: 5, y: 6 } });
     send(mainContents, { type: 'drag-drop', phase: 'leave' });
     expect(calls).toEqual([
-      ['emitTo', target, 'tauri://drag-enter', JSON.stringify({ paths: [file], position: { x: 1, y: 2 } })],
+      ['emitTo', target, 'tauri://drag-enter', JSON.stringify({
+        paths: [file],
+        entries: [{ path: file, kind: 'file' }],
+        position: { x: 1, y: 2 },
+      })],
       ['emitTo', target, 'tauri://drag-over', JSON.stringify({ position: { x: 5, y: 6 } })],
       ['emitTo', target, 'tauri://drag-leave', 'null'],
     ]);

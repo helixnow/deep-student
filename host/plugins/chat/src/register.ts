@@ -5,8 +5,9 @@
 import { rustTrim } from '../../../platform/util/index.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
-import type { Commands } from '../api.ts';
+import type { ChatRetrievalScope, Commands, StudyContextResolution, UpdateGroupRequest } from '../api.ts';
 import { ChatV2Error, ChatV2State } from '../api.ts';
+import { StudySpaceRepo } from '../../vfs-repos/api.ts';
 import { asyncCommandResult, chatDatabase, commandResult, snapshotCommandResult, editGoal, ensureSessionWritable,
   validateSessionId } from './handlers.ts';
 import { performOcr, type OcrManager } from './ocr.ts';
@@ -192,6 +193,112 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         });
         return null;
       }));
+    ctx.inject(['chatSession'], linked => {
+      linked.chatSession.createStudySpaceGroup = (request) =>
+        createGroupAction(db(), vfs(), request, runtimeRoots, log);
+      linked.chatSession.updateStudySpaceGroup = (request) => {
+        const withId = request as UpdateGroupRequest & { groupId?: string; id?: string };
+        const targetGroupId = rustTrim(withId.groupId ?? withId.id ?? '');
+        if (targetGroupId === '') {
+          throw new ChatV2Error('Validation', 'groupId is required to update a Study Space group');
+        }
+        return updateGroupAction(db(), vfs(), targetGroupId, request, runtimeRoots);
+      };
+    });
+
+    ctx.inject(['chatRetrievalScope'], linked => {
+      const retrievalScope = linked.chatRetrievalScope as ChatRetrievalScope;
+      if (typeof retrievalScope.resolveTurnStudyContext !== 'function') {
+        const spaceRepo = new StudySpaceRepo();
+        retrievalScope.resolveTurnStudyContext = (database, sessionId): StudyContextResolution => {
+        const trimmedSessionId = rustTrim(sessionId);
+        if (trimmedSessionId === '') {
+          return { kind: 'unavailable', reason: 'missing_session_id' };
+        }
+        let chatConn;
+        try {
+          chatConn = database.getConnSafe();
+        } catch {
+          return { kind: 'unavailable', reason: 'chat_database_unavailable' };
+        }
+        const session = getSession(chatConn, trimmedSessionId);
+        if (session === null) {
+          return { kind: 'unavailable', reason: 'session_not_found' };
+        }
+        let ragFolderIds: string[] = [];
+        try {
+          ragFolderIds = loadRagScope(chatConn, trimmedSessionId).filter((id) => rustTrim(id).startsWith('fld_'));
+        } catch {
+          ragFolderIds = [];
+        }
+        const rawGroupId = session.groupId ? rustTrim(session.groupId) : '';
+        if (rawGroupId === '') {
+          return {
+            kind: 'resolved',
+            value: {
+              sessionId: trimmedSessionId,
+              spaceId: null,
+              workspaceId: null,
+              runtimeRootId: null,
+              rootFolderId: null,
+              folderIds: ragFolderIds,
+              spaceRootFolderPath: null,
+              contextLabel: session.title ?? null,
+              memoryScope: 'global_only',
+            },
+          };
+        }
+        const group = getGroup(chatConn, rawGroupId);
+        if (group === null || group.persistStatus === 'deleted') {
+          return { kind: 'unavailable', reason: 'group_deleted_or_missing' };
+        }
+        let profileRootFolderId: string | null = null;
+        let memoryScope: 'space_isolated' | 'space_and_global' | 'global_only' = 'space_and_global';
+        let spaceRootFolderPath: string | null = null;
+        const vfsSvc = vfs();
+        if (vfsSvc) {
+          try {
+            const vfsConn = vfsSvc.database.getConnSafe();
+            const profile = spaceRepo.getProfile(vfsConn, rawGroupId);
+            if (profile !== null) {
+              profileRootFolderId = profile.rootFolderId;
+              memoryScope =
+                profile.memoryScope === 'space_isolated' || profile.memoryScope === 'global_only'
+                  ? profile.memoryScope
+                  : 'space_and_global';
+            }
+            const effectiveRoot = profileRootFolderId ?? group.rootFolderId ?? null;
+            if (effectiveRoot && vfsSvc.folders) {
+              spaceRootFolderPath = `/${vfsSvc.folders.buildFolderPath(vfsConn, effectiveRoot).replace(/^\/+|\/+$/g, '')}`;
+            }
+          } catch (error) {
+            log.debug(`[ChatV2::study-context] VFS profile lookup skipped for ${rawGroupId}: ${errorText(error)}`);
+          }
+        }
+        const rootFolderId = profileRootFolderId ?? group.rootFolderId ?? null;
+        const folderSet = new Set<string>(ragFolderIds);
+        if (rootFolderId) folderSet.add(rootFolderId);
+        for (const pinned of group.pinnedResourceIds ?? []) {
+          if (rustTrim(pinned).startsWith('fld_')) folderSet.add(rustTrim(pinned));
+        }
+        return {
+          kind: 'resolved',
+          value: {
+            sessionId: trimmedSessionId,
+            spaceId: group.id,
+            workspaceId: group.workspaceId ?? null,
+            runtimeRootId: group.defaultRuntimeRootId ?? null,
+            rootFolderId,
+            folderIds: [...folderSet],
+            spaceRootFolderPath,
+            contextLabel: group.name,
+            memoryScope,
+          },
+        };
+        };
+      }
+    });
+
     ctx.commands.register<Args<'chat_v2_create_group'>>('chat_v2_create_group', a =>
       commandResult(() => createGroupAction(db(), vfs(), a.request, runtimeRoots, log)));
     ctx.commands.register<Args<'chat_v2_update_group'>>('chat_v2_update_group', a =>

@@ -457,6 +457,13 @@
       "deferredCalmNote": "Remaining {{count}} due items are smoothly scheduled across upcoming days by exam priority",
       "finishReturn": "Done",
       "extraTenMinutes": "Extra 10m Sprint"
+    },
+    "toolAction": {
+      "startWithMinutes": "Start Daily Sprint · ~{{minutes}}m",
+      "startNow": "Start Daily Sprint",
+      "queueSummary": "{{selected}} items",
+      "deferredSummary": "{{deferred}} deferred",
+      "caughtUp": "All sprint items in this scope are caught up for today"
     }
   }
 }

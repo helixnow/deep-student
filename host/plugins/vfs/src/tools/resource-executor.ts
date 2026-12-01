@@ -12,7 +12,7 @@ import { importToolMindmap } from './mindmap-import.ts';
 import type { MindmapXmlParser } from './mindmap-import-xml.ts';
 
 export type ResourceToolContext = Pick<ExecutionContext, 'services' | 'message_id' | 'block_id' | 'variant_id' | 'skill_state_version' |
-  'round_id' | 'emitter' | 'emitToolCallStart' | 'saveToolBlock'> & Partial<Pick<ExecutionContext, 'session_id' | 'cancellation_token' | 'isCancelled' | 'chat_v2_db' | 'windowRef'>>;
+  'round_id' | 'emitter' | 'emitToolCallStart' | 'saveToolBlock'> & Partial<Pick<ExecutionContext, 'session_id' | 'cancellation_token' | 'isCancelled' | 'chat_v2_db' | 'windowRef' | 'study_context'>>;
 export class BuiltinResourceExecutor implements ToolExecutor {
   readonly importOnly: boolean;
   readonly xml: MindmapXmlParser | null;

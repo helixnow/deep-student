@@ -20,6 +20,7 @@ const DSTU_TOOL_NAMES = [
   'builtin-dstu_set_favorite',
   'builtin-dstu_purge',
   'builtin-dstu_upload_file',
+  'builtin-dstu_import_directory',
 ] as const;
 
 export const dstuToolsSkill: SkillDefinition = {
@@ -64,6 +65,7 @@ export const dstuToolsSkill: SkillDefinition = {
 - \`builtin-dstu_set_favorite\`：Low，收藏或取消收藏。
 - \`builtin-dstu_purge\`：High，永久删除且不可恢复。
 - \`builtin-dstu_upload_file\`：Medium，从会话授权的 runtime root 上传。
+- \`builtin-dstu_import_directory\`：inspect 为 Low（只读预览目录结构、文件大小与分类），import 为 Medium（保持子目录结构流式导入笔记、思维导图、教材、文档与音视频，跳过符号链接与特殊文件，并校验去重资源在目标文件夹中的挂载落位）。
 
 ## 确认规则（必须遵守）
 
@@ -225,6 +227,26 @@ export const dstuToolsSkill: SkillDefinition = {
           mime_type: { type: 'string', minLength: 1, maxLength: 255, description: 'MIME 类型；省略按扩展名推断' },
         },
         required: ['root_id', 'relative_path'],
+      },
+    },
+    {
+      name: 'builtin-dstu_import_directory',
+      description:
+        '检查或导入会话授权 runtime root 下的文件夹（inspect=Low 只读预览，import=Medium 写入资源库）。自动跳过符号链接与特殊文件，保持目录树结构，流式导入大体积音视频并校验去重落位。返回 summary 汇总、root_folder_id 与分页 entries 回执。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root_id: { type: 'string', minLength: 1, description: '会话授权的 runtime root ID（如先调用 builtin-runtime_root_request 获取）' },
+          relative_path: { type: 'string', minLength: 1, description: 'root 内相对子目录路径；省略或 "." 表示整个 root' },
+          mode: { type: 'string', enum: ['inspect', 'import'], description: 'inspect 只读检查目录清单；import 执行入库' },
+          folder_id: { type: 'string', minLength: 1, description: '目标资源库文件夹 ID；省略时使用当前学习空间根目录' },
+          create_subfolder: { type: 'boolean', description: '是否在目标文件夹下新建同名子文件夹（省略时按目标目录自动判断）' },
+          subfolder_title: { type: 'string', minLength: 1, maxLength: 200, description: '新建根子文件夹时的自定义标题' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, default: 100, description: '单页返回条目上限' },
+          offset: { type: 'integer', minimum: 0, default: 0, description: '分页起始偏移' },
+        },
+        required: ['root_id', 'mode'],
       },
     },
   ],

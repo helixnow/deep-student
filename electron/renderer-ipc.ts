@@ -21,7 +21,8 @@ export interface RendererIpcDeps {
   platform: ShellPlatform;
   ipc: Pick<IpcMain, 'on'>;
   /** `windows` 在每条消息到达时读取（main 先建 runtime，之后才装上窗口管理器）。 */
-  runtime: Pick<ShellRuntime, 'browserWebviewOf' | 'handleInvoke' | 'handleBrowserInvoke' | 'emitTo'> & {
+  runtime: Pick<ShellRuntime, 'browserWebviewOf' | 'handleInvoke' | 'handleBrowserInvoke' | 'emitTo'> &
+    Partial<Pick<ShellRuntime, 'sendNativeEvent'>> & {
     readonly windows: Pick<WindowManager, 'byWebContents'>;
   };
   /** 拖放进来的路径追加到这两个作用域。 */
@@ -118,6 +119,10 @@ export function wireRendererIpc(deps: RendererIpcDeps): void {
         // tauri manager/window.rs：webview 窗口以 AnyLabel(label) 发射；drop 时把路径加入 asset（window.rs:238）与
         // fs（tauri-plugin-fs lib.rs:455）作用域，目录两边都递归。
         const target = { kind: 'AnyLabel' as const, label: win.label };
+        const entries = checked.paths.map(({ path, directory }) => ({
+          path,
+          kind: directory ? ('directory' as const) : ('file' as const),
+        }));
         if (checked.phase === 'drop') {
           for (const { path, directory } of checked.paths) {
             if (directory) {
@@ -128,13 +133,20 @@ export function wireRendererIpc(deps: RendererIpcDeps): void {
               deps.assetScope.allowFile(path);
             }
           }
+          if (checked.paths.some(({ directory }) => directory)) {
+            runtime.sendNativeEvent?.(
+              'host://drag-drop-grant',
+              { entries },
+              { window: win.label, webview: win.label },
+            );
+          }
         }
         const payload =
           checked.phase === 'leave'
             ? null
             : checked.phase === 'over'
               ? { position: checked.position }
-              : { paths: checked.paths.map(({ path }) => path), position: checked.position };
+              : { paths: checked.paths.map(({ path }) => path), entries, position: checked.position };
         runtime.emitTo(target, `tauri://drag-${checked.phase}`, JSON.stringify(payload));
         return;
       }
