@@ -9,10 +9,16 @@ import { SKILL_DEFAULT_PRIORITY } from '../types';
 import { deepScholarSkill } from './dstu-memory-orchestrator';
 import { skillInstallerSkill } from './skill-installer';
 import { courseStudySkill } from './course-study';
+import { studyCoachSkill } from './study-coach';
 
 export { deepScholarSkill, dstuMemoryOrchestratorSkill } from './dstu-memory-orchestrator';
 export { skillInstallerSkill } from './skill-installer';
 export { courseStudySkill, COURSE_STUDY_SKILL_ID } from './course-study';
+export {
+  studyCoachSkill,
+  STUDY_COACH_SKILL_ID,
+  STUDY_COACH_CAPABILITY_PACKS,
+} from './study-coach';
 
 // ============================================================================
 // 内置 Skills 定义
@@ -2118,6 +2124,7 @@ export const builtinSkills: SkillDefinition[] = [
   researchModeSkill,
   examAnalysisSkill,
   courseStudySkill,
+  studyCoachSkill,
   skillInstallerSkill,
   // templateDesignerSkill 已迁移到 builtin-tools/template-designer.ts，通过渐进披露加载
 ];
