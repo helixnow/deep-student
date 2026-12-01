@@ -164,7 +164,14 @@
       "save_as": "另存结果"
     },
     "review_hint": "接受此组会立即保存到笔记；其余建议保留。表格、折叠块和提示块按块审阅。",
-    "official_review_label": "候选内容逐组审阅"
+    "official_review_label": "候选内容逐组审阅",
+    "outdated_baseline_notice": "正文版本已更新，以下审阅批注与原句引用仍完整保留；如需采纳修改建议，请先重新读取最新内容。",
+    "reread_latest": "重新读取最新内容",
+    "findings_region_label": "审阅批注列表",
+    "finding_node_locator": "导图节点 {{nodeId}}",
+    "finding_section_locator": "章节：{{section}}",
+    "finding_original_quote": "原文：",
+    "finding_suggested_replacement": "参考修改："
   },
   "appearance": {
     "layout": "排版",
@@ -2234,7 +2241,8 @@
       "props_owner_changed": "笔记属性归属已变化。",
       "props_version_unavailable": "属性保存版本不可用。",
       "review_scope_stale": "审阅范围已过期，请重新选择范围。",
-      "review_closed": "审阅实例已关闭。"
+      "review_closed": "审阅实例已关闭。",
+      "review_copy_baseline_is_source": "另存更新基线必须指向已创建的审阅副本，原笔记版本请通过源基线单独校验。"
     }
   },
   "agent": {
@@ -2340,5 +2348,8 @@
     "graphCycleDetected": "检测到引用环路",
     "graphConnectionsSummary": "连接边 ({{count}})",
     "graphMoreConnections": "还有 {{count}} 条连接"
+  },
+  "companion": {
+    "ambiguousSelect": "检测到多个打开的伴随文档（{{titles}}），请点击目标窗口或使用“发送到对话”指定要审阅的内容。"
   }
 }

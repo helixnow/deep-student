@@ -3,6 +3,7 @@ import type { SourceInfo } from '../../../../contracts/ipc/generated/L04-chat-se
 import {
   buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHEMISTRY_RENDERING_RULES,
   CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, LATEX_RULES,
+  MAX_NOTE_HEADING_CHARS, MAX_NOTE_HEADING_COUNT,
   MEMORY_KERNEL_PACING_RULE, MEMORY_KERNEL_PACING_RULE_EN,
   parseRendererCapabilities, PromptBuilder, RESPONSE_LANGUAGE_RULE, sourceTypeLabel,
   type RendererCapabilities,
@@ -349,5 +350,81 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
     expect(zhBuilt.stableSystem).toContain('较新的 L1 硬规则严格覆盖');
     expect(zhBuilt.turnVolatile).toContain('完整性优先');
     expect(zhBuilt.turnVolatile).toContain('勿中途截断');
+  });
+
+  it('caps note heading count, escapes learner text & dirty drafts, and keeps stableSystem byte-identical across Note A -> Mindmap B -> Close', () => {
+    const manyHeadings = Array.from(
+      { length: MAX_NOTE_HEADING_COUNT + 10 },
+      (_, idx) => `## 第 ${idx + 1} 节 ${idx === 0 ? 'X'.repeat(MAX_NOTE_HEADING_CHARS + 30) : '<tag>&标题'}`,
+    ).join('\n');
+    const noteBody = `${manyHeadings}\n正文错误句：F = mv & <script>alert(1)</script>`;
+    const noteCompanion = new CanvasNoteInfo('note_a', '力学笔记 <A>', noteBody, {
+      kind: 'note',
+      revision: '2026-12-01T10:00:00.000Z',
+      dirty: true,
+      selectionText: '选中片段：<bad>&formula',
+    });
+
+    const parsedStructure = noteCompanion.parseStructure();
+    expect(parsedStructure).toHaveLength(MAX_NOTE_HEADING_COUNT + 1);
+    expect(parsedStructure[0]!.endsWith('…（已截断）')).toBe(true);
+    expect(parsedStructure.at(-1)).toBe(`…（共 ${MAX_NOTE_HEADING_COUNT + 10} 个标题，其余已省略）`);
+
+    const buildForCompanion = (companion: CanvasNoteInfo | null) =>
+      new PromptBuilder('BASE-COMPANION-SYS')
+        .withProjectAgentsInstructions('PROJECT-AGENTS')
+        .withMemoryKernel('## 互动硬性规则\n- [必遵] 先给提示 (id:r1)')
+        .withCanvasNote(companion)
+        .buildSplit();
+
+    const turnNote = buildForCompanion(noteCompanion);
+    expect(turnNote.turnVolatile).toContain('<canvas_note>');
+    expect(turnNote.turnVolatile).toContain('<revision>2026-12-01T10:00:00.000Z</revision>');
+    expect(turnNote.turnVolatile).toContain('<dirty_draft status="true">');
+    expect(turnNote.turnVolatile).toContain('<live_selection>\n选中片段：&lt;bad&gt;&amp;formula\n</live_selection>');
+    expect(turnNote.turnVolatile).toContain('F = mv &amp; &lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(turnNote.turnVolatile).not.toContain('<script>alert(1)</script>');
+    expect(turnNote.turnVolatile).toContain('note_review');
+
+    const mapCompanion = new CanvasNoteInfo('map_b', '细胞呼吸导图 & <B>', '{"version":"1.0"}', {
+      kind: 'mindmap',
+      revision: '2026-12-01T10:05:00.000Z',
+      dirty: true,
+      nodeCount: 12,
+      selectedNode: {
+        id: 'node_err_3',
+        text: 'ATP 仅在线粒体基质生成 <wrong>',
+        note: '复习备注 & 疑问',
+        ancestry: Array.from({ length: 12 }, (_, idx) => ({
+          id: `anc_${idx}`,
+          text: `祖先_${idx} <x>`,
+        })),
+      },
+      outlineLines: [
+        '- [root] 细胞呼吸',
+        '  - [node_err_3] ATP 仅在线粒体基质生成 <wrong>',
+      ],
+    });
+
+    const turnMap = buildForCompanion(mapCompanion);
+    expect(turnMap.turnVolatile).toContain('<companion_mindmap>');
+    expect(turnMap.turnVolatile).toContain('<mindmap_id>map_b</mindmap_id>');
+    expect(turnMap.turnVolatile).toContain('<revision>2026-12-01T10:05:00.000Z</revision>');
+    expect(turnMap.turnVolatile).toContain('<dirty_draft status="true">');
+    expect(turnMap.turnVolatile).toContain('<node_id>node_err_3</node_id>');
+    expect(turnMap.turnVolatile).toContain('ATP 仅在线粒体基质生成 &lt;wrong&gt;');
+    // Ancestry bounded to MAX_MINDMAP_ANCESTRY_DEPTH (root + 7 nearest ancestors): anc_1..anc_4 omitted
+    expect(turnMap.turnVolatile).toContain('[anc_0]');
+    expect(turnMap.turnVolatile).not.toContain('[anc_2]');
+    expect(turnMap.turnVolatile).toContain('[anc_11]');
+
+    const turnClosed = buildForCompanion(null);
+    expect(turnClosed.turnVolatile).toBeNull();
+
+    // Turn-1 stable system prefix stays 100% byte-identical across Note A -> Mindmap B -> Close
+    expect(turnMap.stableSystem).toBe(turnNote.stableSystem);
+    expect(turnClosed.stableSystem).toBe(turnNote.stableSystem);
+    expect(turnNote.stableSystem).not.toContain('<canvas_note>');
+    expect(turnMap.stableSystem).not.toContain('<companion_mindmap>');
   });
 });

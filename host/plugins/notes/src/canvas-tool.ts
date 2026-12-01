@@ -2,7 +2,10 @@
 // OCC payloads, ACR delegation envelope and the AgentOp envelope assembled for
 // the frontend editor. Frontend ACK/result callbacks live in
 // repository/canvas-edits.ts; the chat registry is owned by L04.
+import type { Context } from '@deepseek-ai/cordis';
+import type {} from '../../vfs-repos/api.ts';
 import { noteRepository } from '../repository/notes.ts';
+import { noteReviewRepository } from '../repository/review.ts';
 import { listNotesMeta } from '../repository/notes-manager.ts';
 import { notesLog } from '../repository/log.ts';
 import { NoteDatabaseError, NoteDocumentError } from '../repository/errors.ts';
@@ -23,6 +26,7 @@ import type { CanvasNativeRegex } from './canvas-commands.ts';
 
 export const canvasToolNames = {
   NOTE_READ: 'note_read',
+  NOTE_REVIEW: 'note_review',
   NOTE_APPEND: 'note_append',
   NOTE_REPLACE: 'note_replace',
   NOTE_SET: 'note_set',
@@ -342,13 +346,29 @@ export class CanvasToolExecutor {
   private async run(call: AgentToolCall, args: Args, ctx: ExecutionContext): Promise<unknown> {
     const ports = this.requirePorts();
     const stripped = stripCanvasBuiltinPrefix(call.name);
+    if (stripped === canvasToolNames.NOTE_REVIEW) {
+      return this.review(ports, args, ctx);
+    }
     const noNoteIdRequired = stripped === canvasToolNames.NOTE_LIST
       || stripped === canvasToolNames.NOTE_SEARCH
       || stripped === canvasToolNames.NOTE_CREATE;
-    const noteId = noNoteIdRequired ? '' : (stringArg(args, 'noteId')
-      ?? stringArg(args, 'note_id')
-      ?? ctx.request.canvasNoteId
-      ?? '');
+    const explicitNoteId = stringArg(args, 'noteId') ?? stringArg(args, 'note_id');
+    const cleanedExplicitId = explicitNoteId !== null ? rustTrim(explicitNoteId) : '';
+    const requiresExplicitTarget = stripped === canvasToolNames.NOTE_SET
+      || stripped === canvasToolNames.NOTE_REPLACE
+      || stripped === canvasToolNames.NOTE_DELETE
+      || stripped === canvasToolNames.NOTE_UPDATE_TAGS;
+    if (requiresExplicitTarget && cleanedExplicitId.length === 0) {
+      const inferred = typeof ctx.request.canvasNoteId === 'string'
+        ? rustTrim(ctx.request.canvasNoteId)
+        : '';
+      if (inferred.length > 0) {
+        throw new Error(companionImplicitWriteDenied(stripped, inferred));
+      }
+    }
+    const noteId = noNoteIdRequired ? '' : (cleanedExplicitId.length > 0
+      ? cleanedExplicitId
+      : (ctx.request.canvasNoteId ?? ''));
     if (!noNoteIdRequired && noteId.length === 0) {
       throw new Error('Canvas 工具缺少必需参数: noteId（请确保已选择笔记或在工具参数中指定）');
     }
@@ -366,6 +386,164 @@ export class CanvasToolExecutor {
       default:
         throw new Error(`未知的 Canvas 工具: ${call.name}`);
     }
+  }
+
+  private review(ports: CanvasToolExecutorPorts, args: Args, ctx: ExecutionContext): Record<string, unknown> {
+    const rawKind = stringArg(args, 'target_kind') ?? stringArg(args, 'targetKind');
+    const explicitMindmapId = stringArg(args, 'mindmap_id') ?? stringArg(args, 'mindmapId');
+    const targetKind: 'note' | 'mindmap' = rawKind === 'mindmap' || (rawKind === null && explicitMindmapId !== null)
+      ? 'mindmap'
+      : rawKind === 'note' || rawKind === null
+        ? 'note'
+        : (() => { throw new Error(`不支持的审阅目标类型: ${rawKind}`); })();
+
+    const rawTargetId = stringArg(args, 'target_id')
+      ?? stringArg(args, 'targetId')
+      ?? (targetKind === 'mindmap'
+        ? explicitMindmapId
+        : (stringArg(args, 'note_id') ?? stringArg(args, 'noteId') ?? ctx.request.canvasNoteId ?? null));
+    const targetId = rawTargetId !== null ? rustTrim(rawTargetId) : '';
+    if (targetId.length === 0) {
+      throw new Error(targetKind === 'mindmap'
+        ? '审阅思维导图缺少必需参数: target_id（或 mindmap_id）'
+        : 'Canvas 工具缺少必需参数: noteId（请确保已选择笔记或在工具参数中指定）');
+    }
+
+    const rawFindings = args.findings;
+    if (!Array.isArray(rawFindings) || rawFindings.length === 0) {
+      throw new Error('缺少必需参数: findings（至少提供一条审阅意见）');
+    }
+    if (rawFindings.length > 50) {
+      throw new Error('单次审阅最多包含 50 条 findings');
+    }
+
+    const parsedFindings = rawFindings.map((entry, index) => normalizeReviewFindingInput(entry, index, targetKind));
+    const expectedRevision = expectedNoteRevision(args);
+    const summaryRaw = stringArg(args, 'summary');
+    const summary = summaryRaw !== null && rustTrim(summaryRaw).length > 0 ? rustTrim(summaryRaw) : null;
+    const conn = ports.conn();
+
+    if (targetKind === 'note') {
+      const found = noteRepository.getNoteWithContent(targetId, conn);
+      if (found === null) throw new Error('笔记不存在或已被删除');
+      const [note, body] = found;
+      const baselineOutdated = expectedRevision !== null && expectedRevision !== note.updatedAt;
+      let candidateMarkdown = body;
+      let appliedSuggestionCount = 0;
+
+      const resolvedFindings = parsedFindings.map((finding) => {
+        const sectionMatched = finding.section === null || readMarkdownSection(body, finding.section) !== null;
+        const quoteOffset = finding.quotedText !== null ? body.indexOf(finding.quotedText) : -1;
+        const anchorMatched = finding.quotedText !== null ? quoteOffset >= 0 : sectionMatched;
+        if (
+          !baselineOutdated
+          && finding.quotedText !== null
+          && finding.suggestedReplacement !== null
+          && candidateMarkdown.includes(finding.quotedText)
+        ) {
+          candidateMarkdown = candidateMarkdown.replace(finding.quotedText, finding.suggestedReplacement);
+          appliedSuggestionCount += 1;
+        }
+        return {
+          id: finding.id,
+          severity: finding.severity,
+          ...(finding.blockId !== null ? { blockId: finding.blockId } : {}),
+          ...(finding.section !== null ? { section: finding.section } : {}),
+          ...(finding.quotedText !== null ? { quotedText: finding.quotedText } : {}),
+          explanation: finding.explanation,
+          ...(finding.suggestedReplacement !== null ? { suggestedReplacement: finding.suggestedReplacement } : {}),
+          anchorMatched,
+          ...(quoteOffset >= 0 ? { offset: quoteOffset } : {}),
+          canApplySuggestion: !baselineOutdated && anchorMatched && finding.suggestedReplacement !== null,
+        };
+      });
+
+      return {
+        success: true,
+        nonDestructive: true,
+        sourcePreserved: true,
+        targetKind: 'note',
+        targetId: note.id,
+        noteId: note.id,
+        title: note.title,
+        baselineRevision: expectedRevision ?? note.updatedAt,
+        currentRevision: note.updatedAt,
+        baselineOutdated,
+        rereadRecommended: baselineOutdated,
+        ...(baselineOutdated ? {
+          rereadHint: '原笔记版本已更新，审阅意见与原句引用仍已完整保留；如需采纳修改建议，请先调用 note_read 重新读取最新内容。',
+        } : {}),
+        summary,
+        findingCount: resolvedFindings.length,
+        findings: resolvedFindings,
+        ...(!baselineOutdated && appliedSuggestionCount > 0 ? { candidateMarkdown } : {}),
+      };
+    }
+
+    // targetKind === 'mindmap'
+    const services = (ctx as ExecutionContext & { services?: Context }).services;
+    const vfsMindmaps = services?.get('vfsRepo')?.mindmaps;
+    let mapSnapshot: { id: string; title: string; updatedAt: string; content: string } | null = null;
+    if (vfsMindmaps) {
+      const meta = vfsMindmaps.getMindmap(conn, targetId);
+      const raw = meta && meta.deletedAt === undefined ? vfsMindmaps.getMindmapContent(conn, targetId) : null;
+      if (meta && meta.deletedAt === undefined && raw !== null) {
+        mapSnapshot = { id: meta.id, title: meta.title, updatedAt: meta.updatedAt, content: raw };
+      }
+    } else {
+      mapSnapshot = noteReviewRepository.readMindmapForReview(conn, targetId);
+    }
+    if (mapSnapshot === null) {
+      throw new Error(`思维导图不存在或已被删除: ${targetId}`);
+    }
+
+    const nodeIndex = indexMindmapNodesForReview(mapSnapshot.content);
+    const baselineOutdated = expectedRevision !== null && expectedRevision !== mapSnapshot.updatedAt;
+    const resolvedFindings = parsedFindings.map((finding) => {
+      let matchedNode = finding.nodeId !== null ? (nodeIndex.get(finding.nodeId) ?? null) : null;
+      if (matchedNode === null && finding.quotedText !== null) {
+        const textMatches = [...nodeIndex.values()].filter(node => node.text === finding.quotedText);
+        if (textMatches.length === 1) {
+          matchedNode = textMatches[0]!;
+        }
+      }
+      const effectiveNodeId = matchedNode?.id ?? finding.nodeId;
+      const nodeFound = matchedNode !== null;
+      return {
+        id: finding.id,
+        severity: finding.severity,
+        ...(effectiveNodeId !== null ? { nodeId: effectiveNodeId } : {}),
+        nodeFound,
+        ...(matchedNode !== null ? {
+          originalNodeText: matchedNode.text,
+          ancestry: matchedNode.ancestry,
+        } : {}),
+        ...(finding.quotedText !== null ? { quotedText: finding.quotedText } : {}),
+        explanation: finding.explanation,
+        ...(finding.suggestedReplacement !== null ? { suggestedReplacement: finding.suggestedReplacement } : {}),
+        canApplySuggestion: !baselineOutdated && nodeFound && finding.suggestedReplacement !== null,
+      };
+    });
+
+    return {
+      success: true,
+      nonDestructive: true,
+      sourcePreserved: true,
+      targetKind: 'mindmap',
+      targetId: mapSnapshot.id,
+      mindmapId: mapSnapshot.id,
+      title: mapSnapshot.title,
+      baselineRevision: expectedRevision ?? mapSnapshot.updatedAt,
+      currentRevision: mapSnapshot.updatedAt,
+      baselineOutdated,
+      rereadRecommended: baselineOutdated,
+      ...(baselineOutdated ? {
+        rereadHint: '思维导图在审阅期间已更新，审阅批注仍完整保留；在应用节点修改建议前请先重新读取最新导图版本。',
+      } : {}),
+      summary,
+      findingCount: resolvedFindings.length,
+      findings: resolvedFindings,
+    };
   }
 
   private read(ports: CanvasToolExecutorPorts, noteId: string, args: Args): Record<string, unknown> {
@@ -929,6 +1107,122 @@ export function expectedNoteRevision(args: Args): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = rustTrim(raw);
   return trimmed.length === 0 ? null : trimmed;
+}
+
+export function companionImplicitWriteDenied(toolName: string, inferredNoteId: string): string {
+  return JSON.stringify({
+    code: 'COMPANION_READ_ONLY',
+    tool: toolName,
+    inferredNoteId,
+    message: '分屏伴随共视仅授予只读审阅权限，不能将当前可见笔记隐式作为破坏性写入的默认目标',
+    hint: '点评或纠错请调用 note_review 生成非破坏性审阅意见；若用户明确要求修改正文，请先调用 note_read 并在参数中显式传入 note_id 与 expected_updated_at',
+    retryable: false,
+  });
+}
+
+interface NormalizedReviewFindingInput {
+  readonly id: string;
+  readonly severity: 'error' | 'warning' | 'suggestion';
+  readonly blockId: string | null;
+  readonly section: string | null;
+  readonly quotedText: string | null;
+  readonly nodeId: string | null;
+  readonly explanation: string;
+  readonly suggestedReplacement: string | null;
+}
+
+function normalizeReviewFindingInput(
+  raw: unknown,
+  index: number,
+  targetKind: 'note' | 'mindmap',
+): NormalizedReviewFindingInput {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`findings[${index}] 必须是对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const idRaw = typeof obj.id === 'string' ? rustTrim(obj.id) : '';
+  const id = idRaw.length > 0 ? idRaw : `finding_${index + 1}`;
+  const sevRaw = typeof obj.severity === 'string' ? rustTrim(obj.severity).toLowerCase() : 'error';
+  const severity: 'error' | 'warning' | 'suggestion' = sevRaw === 'warning' || sevRaw === 'suggestion'
+    ? sevRaw
+    : 'error';
+  const explanationRaw = typeof obj.explanation === 'string' ? rustTrim(obj.explanation) : '';
+  if (explanationRaw.length === 0) {
+    throw new Error(`findings[${index}] 缺少必需字段: explanation`);
+  }
+  const blockIdRaw = stringArg(obj, 'block_id') ?? stringArg(obj, 'blockId');
+  const blockId = blockIdRaw !== null && rustTrim(blockIdRaw).length > 0 ? rustTrim(blockIdRaw) : null;
+  const sectionRaw = stringArg(obj, 'section');
+  const section = sectionRaw !== null && rustTrim(sectionRaw).length > 0 ? rustTrim(sectionRaw) : null;
+  const quotedRaw = stringArg(obj, 'quoted_text') ?? stringArg(obj, 'quotedText');
+  const quotedText = quotedRaw !== null && quotedRaw.length > 0 ? quotedRaw : null;
+  const nodeIdRaw = stringArg(obj, 'node_id') ?? stringArg(obj, 'nodeId');
+  const nodeId = nodeIdRaw !== null && rustTrim(nodeIdRaw).length > 0 ? rustTrim(nodeIdRaw) : null;
+  const replacementRaw = stringArg(obj, 'suggested_replacement') ?? stringArg(obj, 'suggestedReplacement');
+  const suggestedReplacement = replacementRaw !== null ? replacementRaw : null;
+
+  if (targetKind === 'mindmap' && nodeId === null && quotedText === null) {
+    throw new Error(`findings[${index}] 审阅思维导图时必须提供 node_id 或 quoted_text`);
+  }
+  if (targetKind === 'note' && quotedText === null && blockId === null && section === null) {
+    throw new Error(`findings[${index}] 审阅笔记时必须提供 quoted_text、block_id 或 section 之一`);
+  }
+  return {
+    id,
+    severity,
+    blockId,
+    section,
+    quotedText,
+    nodeId,
+    explanation: explanationRaw,
+    suggestedReplacement,
+  };
+}
+
+interface IndexedMindmapNode {
+  readonly id: string;
+  readonly text: string;
+  readonly ancestry: readonly { readonly id: string; readonly text: string }[];
+}
+
+function indexMindmapNodesForReview(rawContent: string): Map<string, IndexedMindmapNode> {
+  const index = new Map<string, IndexedMindmapNode>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch (error) {
+    notesLog.warn(`[CanvasToolExecutor] Failed to parse mindmap JSON during review: ${toolErrorText(error)}`);
+    return index;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return index;
+  }
+  const root = (parsed as Record<string, unknown>).root;
+  const walk = (
+    node: unknown,
+    depth: number,
+    ancestry: readonly { readonly id: string; readonly text: string }[],
+  ): void => {
+    if (depth > 100 || index.size >= 10_000 || node === null || typeof node !== 'object' || Array.isArray(node)) {
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    const id = typeof obj.id === 'string' && rustTrim(obj.id).length > 0 ? rustTrim(obj.id) : '';
+    const text = typeof obj.text === 'string' ? obj.text : '';
+    const boundedAncestry = ancestry.length <= 8
+      ? ancestry
+      : [ancestry[0]!, ...ancestry.slice(-7)];
+    if (id.length > 0 && !index.has(id)) {
+      index.set(id, { id, text, ancestry: boundedAncestry });
+    }
+    const nextAncestry = id.length > 0 ? [...ancestry, { id, text }] : ancestry;
+    const children = Array.isArray(obj.children) ? obj.children : [];
+    for (const child of children) {
+      walk(child, depth + 1, nextAncestry);
+    }
+  };
+  walk(root, 0, []);
+  return index;
 }
 
 export function noteOccRequired(reason: string): string {

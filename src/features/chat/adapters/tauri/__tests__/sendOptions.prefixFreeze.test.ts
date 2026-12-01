@@ -3,6 +3,12 @@ import { setGroupsCache } from '@/features/chat/core/store/groupCache';
 import type { SessionGroup } from '@/features/chat/types/group';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { STUDY_SPACE_DEFAULTS, type StudySpaceProfile } from '@/shared/study-space/types';
+import {
+  recordFocusedCompanion,
+  registerWorkbenchCompanionProvider,
+  resetCompanionContextForTests,
+  type VisibleCompanionEntry,
+} from '@/shared/study-space/companionContext';
 import { PROACTIVE_KB_SYSTEM_PROMPT } from '../../../skills/builtin-tools/knowledge-retrieval';
 import type { TauriAdapterHost } from '../adapterHost';
 import {
@@ -53,6 +59,8 @@ function makeHost(params: {
   ragEnabled?: boolean;
   memoryEnabled?: boolean;
   messagesCount?: number;
+  modeState?: Record<string, unknown>;
+  parallelModelIds?: string[];
 }): TauriAdapterHost {
   const features = new Map<string, boolean>([
     ['userMemory', params.memoryEnabled ?? true],
@@ -68,13 +76,13 @@ function makeHost(params: {
     sessionId: params.sessionId,
     groupId: params.groupId,
     mode: 'chat',
-    modeState: {},
+    modeState: params.modeState ?? {},
     sessionMetadata: {},
     features,
     messageOrder,
     activeSkillIds: [],
     pendingContextRefs: [],
-    pendingParallelModelIds: [],
+    pendingParallelModelIds: params.parallelModelIds ?? [],
     chatParams: {
       modelId: 'cfg_test_chat',
       model2OverrideId: '',
@@ -100,14 +108,15 @@ function makeHost(params: {
   } as unknown as TauriAdapterHost;
 }
 
-describe('sendOptions per-session system prompt prefix freezing', () => {
+describe('sendOptions per-session system prompt prefix freezing & companion resolution', () => {
   beforeEach(() => {
     invalidateFrozenSessionSystemPrefix();
+    resetCompanionContextForTests();
     useStudySpaceStore.getState().resetForTests();
     setGroupsCache([]);
   });
 
-  it('keeps background memoryPromptBlock refreshes frozen on Turn 2+ while sameContext matches', async () => {
+  it('omits fragile Spaces/<name> prefix instructions while keeping frontend systemPromptOverride byte-stable across group renames', async () => {
     const group = makeGroup('grp_calc', 'Calculus', 'Original Calculus prompt.');
     setGroupsCache([group]);
     useStudySpaceStore.setState({
@@ -126,7 +135,7 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
     );
     expect(turn1.systemPromptOverride).toContain('Original Calculus prompt.');
     expect(turn1.systemPromptOverride).toContain(PROACTIVE_KB_SYSTEM_PROMPT);
-    expect(turn1.systemPromptOverride).toContain('folderPath="Spaces/Calculus"');
+    expect(turn1.systemPromptOverride).not.toContain('Spaces/Calculus');
 
     // Simulate background metadata refresh renaming the space while explicit user controls stay unchanged
     const renamedGroup = makeGroup('grp_calc', 'Calculus Renamed', 'Original Calculus prompt.');
@@ -146,11 +155,9 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
       }),
     );
 
-    // Byte-identical prefix preserved for KV cache hit across background metadata refreshes
     expect(turn2.systemPromptOverride).toBe(turn1.systemPromptOverride);
-    expect(turn2.systemPromptOverride).toContain('folderPath="Spaces/Calculus"');
+    expect(turn2.systemPromptOverride).not.toContain('Spaces/');
 
-    // Explicit invalidation allows background refresh to take effect cleanly
     invalidateFrozenSessionSystemPrefix('sess_freeze_1');
     const afterReset = await buildSendOptions(
       makeHost({
@@ -161,10 +168,10 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
         messagesCount: 2,
       }),
     );
-    expect(afterReset.systemPromptOverride).toContain('folderPath="Spaces/Calculus Renamed"');
+    expect(afterReset.systemPromptOverride).toBe(turn1.systemPromptOverride);
   });
 
-  it('applies explicit user toggles (ragEnabled, kbProactive, memoryEnabled) and Settings edits immediately mid-session', async () => {
+  it('applies explicit user toggles (ragEnabled, kbProactive) and Settings group.systemPrompt edits immediately mid-session', async () => {
     const group = makeGroup('grp_phys', 'Physics', 'Initial Physics prompt.');
     setGroupsCache([group]);
     useStudySpaceStore.setState({
@@ -185,7 +192,7 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
     );
     expect(turn1.systemPromptOverride).toContain('Initial Physics prompt.');
     expect(turn1.systemPromptOverride).toContain(PROACTIVE_KB_SYSTEM_PROMPT);
-    expect(turn1.systemPromptOverride).toContain('folderPath="Spaces/Physics"');
+    expect(turn1.systemPromptOverride).not.toContain('Spaces/Physics');
 
     // 1. Disabling kbProactive takes effect immediately on Turn 2
     const turn2NoKb = await buildSendOptions(
@@ -200,7 +207,7 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
       }),
     );
     expect(turn2NoKb.systemPromptOverride).not.toContain(PROACTIVE_KB_SYSTEM_PROMPT);
-    expect(turn2NoKb.systemPromptOverride).toContain('folderPath="Spaces/Physics"');
+    expect(turn2NoKb.systemPromptOverride).toBe('Initial Physics prompt.');
 
     // 2. Re-enabling kbProactive then disabling ragEnabled drops PROACTIVE_KB_SYSTEM_PROMPT immediately
     await buildSendOptions(
@@ -227,24 +234,10 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
     );
     expect(turn3NoRag.systemPromptOverride).not.toContain(PROACTIVE_KB_SYSTEM_PROMPT);
 
-    // 3. Disabling memoryEnabled drops memoryPromptBlock immediately
-    const turn4NoMemory = await buildSendOptions(
-      makeHost({
-        sessionId: 'sess_toggle_1',
-        adapterInstanceId: 201,
-        groupId: 'grp_phys',
-        ragEnabled: false,
-        kbProactive: true,
-        memoryEnabled: false,
-        messagesCount: 6,
-      }),
-    );
-    expect(turn4NoMemory.systemPromptOverride).not.toContain('Spaces/Physics');
-
-    // 4. Editing group.systemPrompt in Settings takes effect immediately
+    // 3. Editing group.systemPrompt in Settings takes effect immediately
     const editedGroup = makeGroup('grp_phys', 'Physics', 'Updated Physics prompt from Settings.');
     setGroupsCache([editedGroup]);
-    const turn5EditedPrompt = await buildSendOptions(
+    const turn4EditedPrompt = await buildSendOptions(
       makeHost({
         sessionId: 'sess_toggle_1',
         adapterInstanceId: 201,
@@ -255,68 +248,7 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
         messagesCount: 8,
       }),
     );
-    expect(turn5EditedPrompt.systemPromptOverride).toContain('Updated Physics prompt from Settings.');
-    expect(turn5EditedPrompt.systemPromptOverride).not.toContain('Initial Physics prompt.');
-
-    // 5. Editing Study Space memoryScope in Settings takes effect immediately
-    useStudySpaceStore.setState({
-      groupsById: { grp_phys: editedGroup },
-      profilesBySpaceId: { grp_phys: makeProfile('grp_phys', 'global_only') },
-    });
-    const turn6GlobalOnly = await buildSendOptions(
-      makeHost({
-        sessionId: 'sess_toggle_1',
-        adapterInstanceId: 201,
-        groupId: 'grp_phys',
-        ragEnabled: false,
-        kbProactive: true,
-        memoryEnabled: true,
-        messagesCount: 10,
-      }),
-    );
-    expect(turn6GlobalOnly.systemPromptOverride).toBe('Updated Physics prompt from Settings.');
-    expect(turn6GlobalOnly.systemPromptOverride).not.toContain('Spaces/Physics');
-  });
-
-  it('does not freeze stale settings when Turn 1 failed before persisting (hasPriorTurns === false)', async () => {
-    const group = makeGroup('grp_retry', 'Linear Algebra', 'Initial LA prompt.');
-    setGroupsCache([group]);
-    useStudySpaceStore.setState({
-      groupsById: { grp_retry: group },
-      profilesBySpaceId: { grp_retry: makeProfile('grp_retry', 'space_isolated') },
-    });
-
-    const failedAttempt = await buildSendOptions(
-      makeHost({
-        sessionId: 'sess_retry_1',
-        adapterInstanceId: 301,
-        groupId: 'grp_retry',
-        kbProactive: true,
-        memoryEnabled: true,
-        messagesCount: 0,
-      }),
-    );
-    expect(failedAttempt.systemPromptOverride).toContain('folderPath="Spaces/Linear Algebra"');
-
-    // Turn 1 failed before persisting, and space name updated before retry (same adapterInstanceId!)
-    const updatedGroup = makeGroup('grp_retry', 'Linear Algebra II', 'Initial LA prompt.');
-    setGroupsCache([updatedGroup]);
-    useStudySpaceStore.setState({
-      groupsById: { grp_retry: updatedGroup },
-      profilesBySpaceId: { grp_retry: makeProfile('grp_retry', 'space_isolated') },
-    });
-
-    const retryAttempt = await buildSendOptions(
-      makeHost({
-        sessionId: 'sess_retry_1',
-        adapterInstanceId: 301,
-        groupId: 'grp_retry',
-        kbProactive: true,
-        memoryEnabled: true,
-        messagesCount: 0,
-      }),
-    );
-    expect(retryAttempt.systemPromptOverride).toContain('folderPath="Spaces/Linear Algebra II"');
+    expect(turn4EditedPrompt.systemPromptOverride).toBe('Updated Physics prompt from Settings.');
   });
 
   it('bounds the frozen session cache to 32 entries with LRU eviction', async () => {
@@ -338,10 +270,9 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
     expect(getFrozenSessionSystemPrefixCacheSize()).toBe(32);
   });
 
-  it('does not spuriously bust the frozen prefix when studySpaceStore hydrates with default memoryScope', async () => {
+  it('does not spuriously bust the frozen prefix when studySpaceStore hydrates', async () => {
     const group = makeGroup('grp_hydrate', 'Chemistry', 'Chemistry prompt.');
     setGroupsCache([group]);
-    // Turn 1 before useStudySpaceStore has hydrated profilesBySpaceId[grp_hydrate]
     const turn1 = await buildSendOptions(
       makeHost({
         sessionId: 'sess_hydrate_1',
@@ -352,9 +283,7 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
         messagesCount: 0,
       }),
     );
-    expect(turn1.systemPromptOverride).toContain('preferredFolderPath="Spaces/Chemistry"');
 
-    // Store finishes hydrating with STUDY_SPACE_DEFAULTS.memoryScope alongside a background rename
     const renamedGroup = makeGroup('grp_hydrate', 'Chemistry Updated', 'Chemistry prompt.');
     setGroupsCache([renamedGroup]);
     useStudySpaceStore.setState({
@@ -376,5 +305,113 @@ describe('sendOptions per-session system prompt prefix freezing', () => {
     );
 
     expect(turn2.systemPromptOverride).toBe(turn1.systemPromptOverride);
+  });
+
+  it('resolves Note A -> Mindmap B -> Close into SendOptions.companion once per send without mutating systemPromptOverride or leaking stale modeState IDs', async () => {
+    const group = makeGroup('grp_comp', 'Biology', 'Biology system prompt.');
+    setGroupsCache([group]);
+
+    let visible: VisibleCompanionEntry[] = [
+      {
+        kind: 'note',
+        id: 'note_a',
+        title: 'Cell Respiration Note',
+        surfaceId: 'win_note_a',
+        source: 'workbench',
+        focused: true,
+        revision: '2026-11-01T10:00:00.000Z',
+        dirty: false,
+      },
+    ];
+    const unregister = registerWorkbenchCompanionProvider({
+      isActive: () => true,
+      listVisibleCompanions: () => visible,
+    });
+
+    try {
+      const turnNote = await buildSendOptions(
+        makeHost({
+          sessionId: 'sess_comp_1',
+          groupId: 'grp_comp',
+          kbProactive: true,
+          messagesCount: 0,
+          modeState: { canvasNoteId: 'note_a' },
+          parallelModelIds: ['model_1', 'model_2'],
+        }),
+      );
+      expect(turnNote.companion).toEqual({
+        kind: 'note',
+        id: 'note_a',
+        revision: '2026-11-01T10:00:00.000Z',
+        dirty: false,
+      });
+      expect(turnNote.canvasNoteId).toBe('note_a');
+      expect(turnNote.parallelModelIds).toEqual(['model_1', 'model_2']);
+
+      // Switch focus to Mindmap B while Note A stays open in background
+      visible = [
+        {
+          kind: 'note',
+          id: 'note_a',
+          title: 'Cell Respiration Note',
+          surfaceId: 'win_note_a',
+          source: 'workbench',
+          focused: false,
+        },
+        {
+          kind: 'mindmap',
+          id: 'map_b',
+          title: 'Krebs Cycle Map',
+          surfaceId: 'win_map_b',
+          source: 'workbench',
+          focused: false,
+          selectedNodeId: 'node_krebs_3',
+          dirty: true,
+        },
+      ];
+      recordFocusedCompanion({
+        sessionId: 'sess_comp_1',
+        spaceId: 'grp_comp',
+        kind: 'mindmap',
+        id: 'map_b',
+        surfaceId: 'win_map_b',
+      });
+
+      const turnMap = await buildSendOptions(
+        makeHost({
+          sessionId: 'sess_comp_1',
+          groupId: 'grp_comp',
+          kbProactive: true,
+          messagesCount: 2,
+          modeState: { canvasNoteId: 'note_a' },
+        }),
+      );
+      expect(turnMap.companion).toEqual({
+        kind: 'mindmap',
+        id: 'map_b',
+        selectedNodeId: 'node_krebs_3',
+        dirty: true,
+      });
+      // Legacy canvasNoteId is derived ONLY for note targets
+      expect(turnMap.canvasNoteId).toBeUndefined();
+      expect(turnMap.systemPromptOverride).toBe(turnNote.systemPromptOverride);
+
+      // Close both windows while modeState still retains a stale canvasNoteId
+      visible = [];
+      const turnClosed = await buildSendOptions(
+        makeHost({
+          sessionId: 'sess_comp_1',
+          groupId: 'grp_comp',
+          kbProactive: true,
+          messagesCount: 4,
+          modeState: { canvasNoteId: 'note_a' },
+        }),
+      );
+      expect(turnClosed.companion).toBeUndefined();
+      expect(turnClosed.canvasNoteId).toBeUndefined();
+      expect(turnClosed.systemPromptOverride).toBe(turnNote.systemPromptOverride);
+    } finally {
+      unregister();
+    }
   });
 });

@@ -15,6 +15,7 @@ import { compileFrozenContext, type ContextCompilationPorts } from './context-co
 import { freezeExecutionContext } from './freeze-execution.ts';
 import type { LlmOcrModels } from '../../llm/api.ts';
 import { buildSystemPromptWithProfileAndAgents, type CanvasNoteInfo, type RendererCapabilities } from './prompt-builder.ts';
+import { normalizeSendCompanionOptions } from './companion-context.ts';
 import { usableTokens } from './compaction-budget.ts';
 import { isConfigIdFormat } from './constants.ts';
 import { ToolLoop, errorMessage, type ToolLoopDependencies } from './tool-loop.ts';
@@ -160,6 +161,7 @@ export class PipelineExecution {
     const { log } = this.deps;
     this.deps.scheduleMemoryFlushRecovery?.();
     request = structuredClone(request);
+    normalizeSendCompanionOptions(request.options ?? undefined);
     this.deps.superTurnOverrides?.(request, true);
     const enabled = this.deps.multiVariantEnabled();
     log.info(`[ChatV2::pipeline] Feature flags: multi_variant_enabled=${enabled}`);
@@ -189,7 +191,10 @@ export class PipelineExecution {
   async executeWithEmitter(emitter: ChatV2Emitter, request: PipelineSendRequest, signal: AbortSignal,
     state: ChatV2State | null, alreadyCloned = false): Promise<string> {
     const { log } = this.deps;
-    if (!alreadyCloned) request = structuredClone(request);
+    if (!alreadyCloned) {
+      request = structuredClone(request);
+      normalizeSendCompanionOptions(request.options ?? undefined);
+    }
     this.deps.superTurnOverrides?.(request, emitter.tryWindow() !== null);
     const parallel = request.options?.parallelModelIds;
     if (parallel != null && parallel.length >= 2) {

@@ -164,7 +164,14 @@
       "save_as": "Save as new"
     },
     "review_hint": "Accepting a group saves it to the note immediately; other suggestions stay. Tables, toggles and callouts are reviewed per block.",
-    "official_review_label": "Review suggested changes group by group"
+    "official_review_label": "Review suggested changes group by group",
+    "outdated_baseline_notice": "This note has been updated since the review was generated. Your original text and the critique remain visible below; reload the latest content before applying changes.",
+    "reread_latest": "Reload latest content",
+    "findings_region_label": "Review comments",
+    "finding_node_locator": "Map node {{nodeId}}",
+    "finding_section_locator": "Section: {{section}}",
+    "finding_original_quote": "Original:",
+    "finding_suggested_replacement": "Suggested wording:"
   },
   "appearance": {
     "layout": "Layout",
@@ -2235,7 +2242,8 @@
       "props_owner_changed": "The note these properties belong to has changed.",
       "props_version_unavailable": "The saved version of the properties is unavailable.",
       "review_scope_stale": "The review scope is out of date. Choose the scope again.",
-      "review_closed": "The review was closed."
+      "review_closed": "The review was closed.",
+      "review_copy_baseline_is_source": "The update version for Save as new must belong to the created review copy; validate the original note version separately."
     }
   },
   "agent": {
@@ -2341,5 +2349,8 @@
     "graphCycleDetected": "Reference cycle detected",
     "graphConnectionsSummary": "Edges ({{count}})",
     "graphMoreConnections": "{{count}} more connections"
+  },
+  "companion": {
+    "ambiguousSelect": "Several open documents match ({{titles}}). Focus the one you want or send it to chat to choose the review target."
   }
 }

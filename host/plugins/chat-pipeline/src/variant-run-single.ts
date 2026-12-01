@@ -20,6 +20,7 @@ import { compileFrozenContext } from './context-compiler.ts';
 import { freezeExecutionContext } from './freeze-execution.ts';
 import { buildCanonicalCurrentContent } from './execute.ts';
 import { PromptBuilder } from './prompt-builder.ts';
+import { normalizeSendCompanionOptions } from './companion-context.ts';
 import { bindStreamingSink } from './stream-sink.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
 import { VariantStreamingAdapter, type VariantMessageBlock, type VariantStreamHost } from './variant-adapter.ts';
@@ -119,7 +120,9 @@ async function buildPrompt(
   const sources = deps.prompt;
   if (sources === undefined) {
     // Legacy/minimal unit-test mocks without full PromptSources.
-    if (options.canvasNoteId != null) deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
+    if (normalizeSendCompanionOptions(options) !== null) {
+      deps.missing('canvas note source (variant)', 'canvas note is not injected for variants');
+    }
     if (options.memoryEnabled !== false) deps.missing('memory profile (variant)', 'user profile is not injected for variants');
     deps.missing('VfsTodoRepo.get_active_todo_summary', 'active todo summary is not injected for variants');
     return new PromptBuilder(options.systemPromptOverride).withSharedContext(shared).withOptions(options)
@@ -174,6 +177,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
   const { log, owner } = deps;
   const maxToolRounds = effectiveMaxToolRounds(inputOptions.maxToolRecursion);
   let options = structuredClone(inputOptions);
+  normalizeSendCompanionOptions(options);
   options.modelId = configId; options.model2OverrideId = configId;
   if (ctx.isCancelled()) { ctx.cancel(); return; }
   const compile = new PipelineContext({ sessionId, content: userContent, options, assistantMessageId: ctx.messageId(),

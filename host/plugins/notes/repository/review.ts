@@ -19,7 +19,15 @@ export interface ReviewSaveRequest {
   sourceNoteId: string;
   markdown: string;
   expectedUpdatedAt: string | null;
+  expectedSourceUpdatedAt?: string | null;
   capabilities: readonly string[];
+}
+
+export interface MindmapReviewTargetSnapshot {
+  readonly id: string;
+  readonly title: string;
+  readonly updatedAt: string;
+  readonly content: string;
 }
 
 interface StoredReviewRequest {
@@ -27,6 +35,7 @@ interface StoredReviewRequest {
   source_note_id: string;
   markdown: string;
   expected_updated_at: string | null;
+  expected_source_updated_at?: string | null;
   capabilities: string[];
 }
 
@@ -36,6 +45,9 @@ function stored(request: ReviewSaveRequest): string {
     source_note_id: request.sourceNoteId,
     markdown: request.markdown,
     expected_updated_at: request.expectedUpdatedAt,
+    ...(request.expectedSourceUpdatedAt !== undefined
+      ? { expected_source_updated_at: request.expectedSourceUpdatedAt }
+      : {}),
     capabilities: [...request.capabilities],
   } satisfies StoredReviewRequest);
 }
@@ -53,6 +65,7 @@ function sameRequest(saved: StoredReviewRequest, request: ReviewSaveRequest): bo
     && saved.source_note_id === request.sourceNoteId
     && saved.markdown === request.markdown
     && saved.expected_updated_at === request.expectedUpdatedAt
+    && (saved.expected_source_updated_at ?? null) === (request.expectedSourceUpdatedAt ?? null)
     && saved.capabilities.length === request.capabilities.length
     && saved.capabilities.every((value, index) => value === request.capabilities[index]);
 }
@@ -93,8 +106,31 @@ function decodeResult(raw: string): ExactReviewSaveResult {
 }
 
 export const noteReviewRepository = {
+  readMindmapForReview(conn: SqlExecutor, mindmapId: string): MindmapReviewTargetSnapshot | null {
+    const cleanId = rustTrim(mindmapId);
+    if (cleanId.length === 0) return null;
+    const row = conn.get<{ id: string; title: string; updated_at: string; content: string }>(
+      `SELECT m.id, m.title, m.updated_at, COALESCE(r.data, '') AS content
+       FROM mindmaps m
+       LEFT JOIN resources r ON r.id = m.resource_id
+       WHERE m.id = ?1 AND m.deleted_at IS NULL`,
+      [cleanId],
+    );
+    if (row === undefined) return null;
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      updatedAt: String(row.updated_at),
+      content: String(row.content),
+    };
+  },
+
   saveAs(conn: SqlExecutor, request: ReviewSaveRequest): ExactReviewSaveResult {
-    if (rustTrim(request.operationId).length === 0 || request.expectedUpdatedAt === '') {
+    if (
+      rustTrim(request.operationId).length === 0
+      || request.expectedUpdatedAt === ''
+      || request.expectedSourceUpdatedAt === ''
+    ) {
       invalid('Review operation ID and a nonempty update token are required');
     }
     return noteTransaction(conn, () => {
@@ -114,6 +150,12 @@ export const noteReviewRepository = {
       if (operation !== undefined) {
         if (operation.source_note_id !== request.sourceNoteId) conflict('notes.operation_id_reused');
         if (request.expectedUpdatedAt === null) conflict('notes.review_conflict');
+        if (request.expectedSourceUpdatedAt !== undefined && request.expectedSourceUpdatedAt !== null) {
+          const source = noteRepository.getNote(request.sourceNoteId, conn);
+          if (source === null || source.updatedAt !== request.expectedSourceUpdatedAt) {
+            conflict('notes.review_source_conflict');
+          }
+        }
         note = noteRepository.updateNoteWithCapabilities(conn, operation.note_id, {
           content: request.markdown, expectedUpdatedAt: request.expectedUpdatedAt,
         }, request.capabilities);
@@ -124,6 +166,13 @@ export const noteReviewRepository = {
         if (request.expectedUpdatedAt !== null) conflict('notes.review_conflict');
         const source = noteRepository.getNote(request.sourceNoteId, conn);
         if (source === null) invalid('Review source note missing');
+        if (
+          request.expectedSourceUpdatedAt !== undefined
+          && request.expectedSourceUpdatedAt !== null
+          && source.updatedAt !== request.expectedSourceUpdatedAt
+        ) {
+          conflict('notes.review_source_conflict');
+        }
         const sourceFormat = noteFormatRepository.get(conn, source.id);
         noteFormatRepository.ensureSupported(sourceFormat);
         const detected = noteFormatRepository.detect('new-review', request.markdown);
@@ -131,11 +180,13 @@ export const noteReviewRepository = {
           .some((capability) => !request.capabilities.includes(capability))) {
           invalid('Review result requires ds-columns-v1 capability');
         }
+        const sourceLocation = noteRepository.getNoteLocation(source.id, conn);
+        const targetFolderId = sourceLocation?.folderId ?? null;
         const base = takeChars(source.title, 440);
-        const title = noteRepository.generateUniqueNoteTitle(conn, `${base}（AI 审阅副本）`, null);
+        const title = noteRepository.generateUniqueNoteTitle(conn, `${base}（AI 审阅副本）`, targetFolderId);
         note = noteRepository.createNoteInFolderUncommitted(conn, {
           title, content: request.markdown, tags: source.tags,
-        }, null);
+        }, targetFolderId);
         conn.run(`INSERT INTO note_review_save_operations(operation_id,source_note_id,note_id,revision,created_at)
           VALUES(?1,?2,?3,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
         [request.operationId, request.sourceNoteId, note.id]);

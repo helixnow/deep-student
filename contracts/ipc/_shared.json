@@ -401,6 +401,75 @@
       "additionalProperties": false,
       "x-rust": "dstu_core::error_details::CommandError"
     },
+    "CompanionDescriptor": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CompanionKind"
+        },
+        "id": {
+          "type": "string"
+        },
+        "selectedNodeId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "dirty": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "selectionText": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false,
+      "x-rust": "dstu_agent::chat_v2::types::CompanionDescriptor"
+    },
+    "CompanionKind": {
+      "type": "string",
+      "enum": [
+        "note",
+        "mindmap"
+      ],
+      "x-rust": "dstu_agent::chat_v2::types::CompanionKind"
+    },
     "ContentBlock__De": {
       "oneOf": [
         {
@@ -2322,6 +2391,17 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
+        },
+        "companion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompanionDescriptor"
             },
             {
               "type": "null"

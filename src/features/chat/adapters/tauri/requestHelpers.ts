@@ -3,6 +3,16 @@
  * Heavy send-option assembly stays on the adapter façade.
  */
 
+import { BREAKPOINTS } from '@/config/breakpoints';
+import {
+  deriveCanvasNoteIdFromCompanion,
+  hasActiveCompanionSurfaceProvider,
+  normalizeCompanionDescriptor,
+  resolveCompanionForSend,
+  type CompanionAmbiguousChoice,
+  type CompanionDescriptor,
+} from '@/shared/study-space/companionContext';
+
 /** Session load / history backfill knobs (behavior-preserving constants). */
 /**
  * 首屏尾窗条数上限。后端还会按载荷体量（LOAD_SESSION_TAIL_BYTE_BUDGET）进一步
@@ -59,4 +69,68 @@ export function getCanvasNoteIdFromModeState(
   }
   const raw = modeState['canvasNoteId'];
   return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
+export function isSinglePaneMobileRuntime(): boolean {
+  if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0) {
+    return window.innerWidth < BREAKPOINTS.md;
+  }
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent.toLowerCase();
+    return ua.includes('android') || ua.includes('iphone');
+  }
+  return false;
+}
+
+export interface ValidatedSendCompanionResult {
+  companion?: CompanionDescriptor;
+  canvasNoteId?: string;
+  ambiguousCandidates?: CompanionAmbiguousChoice[];
+}
+
+export async function resolveValidatedCompanionState(params: {
+  sessionId: string;
+  spaceId?: string | null;
+  modeState: Record<string, unknown> | null;
+  isMobile?: boolean;
+  resolveOpenDesktopNoteFallback?: () => Promise<string | undefined>;
+}): Promise<ValidatedSendCompanionResult> {
+  const isMobile = params.isMobile ?? isSinglePaneMobileRuntime();
+  const modeStateCanvasNoteId = getCanvasNoteIdFromModeState(params.modeState);
+  const resolution = resolveCompanionForSend({
+    sessionId: params.sessionId,
+    spaceId: params.spaceId,
+    isMobile,
+    modeStateCanvasNoteId,
+  });
+
+  if (resolution.status === 'resolved') {
+    return {
+      companion: resolution.companion,
+      canvasNoteId: deriveCanvasNoteIdFromCompanion(resolution.companion),
+    };
+  }
+
+  if (resolution.status === 'ambiguous') {
+    return {
+      ambiguousCandidates: resolution.candidates,
+    };
+  }
+
+  // When a live Workbench or Classic surface provider is active, `status === 'none'`
+  // authoritatively means no companion is open beside Chat (any leftover modeState ID is stale).
+  if (!isMobile && !hasActiveCompanionSurfaceProvider() && params.resolveOpenDesktopNoteFallback) {
+    const fallbackNoteId = await params.resolveOpenDesktopNoteFallback();
+    const fallbackCompanion = normalizeCompanionDescriptor(
+      fallbackNoteId ? { kind: 'note', id: fallbackNoteId } : null,
+    );
+    if (fallbackCompanion) {
+      return {
+        companion: fallbackCompanion,
+        canvasNoteId: deriveCanvasNoteIdFromCompanion(fallbackCompanion),
+      };
+    }
+  }
+
+  return {};
 }

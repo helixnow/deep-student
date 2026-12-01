@@ -332,29 +332,78 @@ export function formatWebSearchAsXml(sources: readonly SourceInfo[], maxItems: n
 
 /** Long notes only inject a summary; short notes are injected in full. */
 const LONG_NOTE_THRESHOLD = 3_000;
+export const MAX_NOTE_HEADING_COUNT = 24;
+export const MAX_NOTE_HEADING_CHARS = 120;
+export const MAX_LIVE_SELECTION_CHARS = 1_500;
+export const MAX_MINDMAP_OUTLINE_LINES = 48;
+export const MAX_MINDMAP_ANCESTRY_DEPTH = 8;
+export const MAX_MINDMAP_NODE_TEXT_CHARS = 240;
+
+export interface CompanionMindmapNodeContext {
+  readonly id: string;
+  readonly text: string;
+  readonly note?: string | null;
+  readonly ancestry: readonly { readonly id: string; readonly text: string }[];
+}
+
+export interface CompanionPromptMetadata {
+  readonly kind?: 'note' | 'mindmap';
+  readonly revision?: string | null;
+  readonly dirty?: boolean;
+  readonly selectionText?: string | null;
+  readonly nodeCount?: number;
+  readonly selectedNode?: CompanionMindmapNodeContext | null;
+  readonly outlineLines?: readonly string[];
+}
 
 export class CanvasNoteInfo {
+  readonly kind: 'note' | 'mindmap';
   readonly noteId: string;
   readonly title: string;
   readonly content: string;
   readonly wordCount: number;
+  readonly revision: string | null;
+  readonly dirty: boolean;
+  readonly selectionText: string | null;
+  readonly nodeCount: number;
+  readonly selectedNode: CompanionMindmapNodeContext | null;
+  readonly outlineLines: readonly string[];
 
-  constructor(noteId: string, title: string, content: string) {
+  constructor(noteId: string, title: string, content: string, metadata?: CompanionPromptMetadata) {
+    this.kind = metadata?.kind ?? 'note';
     this.noteId = noteId;
     this.title = title;
     this.content = content;
     this.wordCount = charCount(content);
+    this.revision = metadata?.revision !== undefined && metadata.revision !== null && rustTrim(metadata.revision) !== ''
+      ? rustTrim(metadata.revision)
+      : null;
+    this.dirty = metadata?.dirty === true;
+    this.selectionText = metadata?.selectionText !== undefined && metadata.selectionText !== null
+      && rustTrim(metadata.selectionText) !== ''
+      ? truncateContent(rustTrim(metadata.selectionText), MAX_LIVE_SELECTION_CHARS)
+      : null;
+    this.nodeCount = metadata?.nodeCount ?? 0;
+    this.selectedNode = metadata?.selectedNode ?? null;
+    this.outlineLines = metadata?.outlineLines ? [...metadata.outlineLines] : [];
   }
 
   isLongNote(): boolean {
     return this.wordCount >= LONG_NOTE_THRESHOLD;
   }
 
-  /** Markdown headings, in order, trimmed. */
+  /** Markdown headings, in order, trimmed and bounded by count + per-heading length. */
   parseStructure(): string[] {
-    return rustLines(this.content)
+    const allHeadings = rustLines(this.content)
       .filter(line => line.startsWith('#'))
-      .map(line => rustTrim(line));
+      .map(line => truncateContent(rustTrim(line), MAX_NOTE_HEADING_CHARS));
+    if (allHeadings.length <= MAX_NOTE_HEADING_COUNT) {
+      return allHeadings;
+    }
+    return [
+      ...allHeadings.slice(0, MAX_NOTE_HEADING_COUNT),
+      `…（共 ${allHeadings.length} 个标题，其余已省略）`,
+    ];
   }
 
   /** Body without headings/code fences, whitespace collapsed, then clipped. */
@@ -652,8 +701,21 @@ ${hintsContent}
   }
 
   private renderCanvasNote(note: CanvasNoteInfo): string {
+    if (note.kind === 'mindmap') {
+      return this.renderCompanionMindmap(note);
+    }
+
     const structure = note.parseStructure();
     const structureStr = structure.length === 0 ? '（无标题结构）' : structure.join('\n');
+    const revisionLine = note.revision !== null
+      ? `\n  <revision>${escapeXmlContent(note.revision)}</revision>`
+      : '';
+    const dirtyLine = note.dirty
+      ? `\n  <dirty_draft status="true">编辑器存在未保存草稿；下方内容来自最近一次已保存版本（revision=${escapeXmlContent(note.revision ?? 'unknown')}），请保留学习者草稿，切勿直接覆盖。</dirty_draft>`
+      : (note.revision !== null ? '\n  <dirty_draft status="false" />' : '');
+    const selectionSection = note.selectionText !== null
+      ? `\n<live_selection>\n${escapeXmlContent(note.selectionText)}\n</live_selection>`
+      : '';
 
     const contentSection = note.isLongNote()
       ? `<note_summary>
@@ -665,26 +727,82 @@ ${escapeXmlContent(note.generateSummary(500))}
     return `<canvas_note>
 <note_meta>
   <title>${escapeXmlContent(note.title)}</title>
-  <note_id>${escapeXmlContent(note.noteId)}</note_id>
+  <note_id>${escapeXmlContent(note.noteId)}</note_id>${revisionLine}${dirtyLine}
   <word_count>${note.wordCount}</word_count>
   <structure>
 ${escapeXmlContent(structureStr)}
   </structure>
-</note_meta>
+</note_meta>${selectionSection}
 ${contentSection}
 <available_tools>
-你可以使用以下工具来操作这个笔记：
-- note_read: 读取笔记内容（可指定 section 参数）
-- note_append: 追加内容（可指定 section 参数）
-- note_replace: 替换内容（支持 search/replace/isRegex 参数）
-- note_set: 设置完整内容（谨慎使用）
+你可以使用以下工具审阅或按需协助处理这篇分屏伴随笔记：
+- note_read: 读取笔记内容（可指定 note_id 与 section 参数）
+- note_review: 生成非破坏性结构化审阅批注（保留学习者原句，定位原句/章节并给出勘误说明与可选修改建议）
+- note_append: 在用户明确要求补充笔记时追加内容（须显式传入 note_id）
+- note_replace / note_set: 仅在用户明确要求修改正文时使用，须显式传入 note_id 与 expected_updated_at（严禁将分屏共视笔记作为默认覆盖目标）
 </available_tools>
 <behavior_rules>
-- 修改笔记时，使用工具调用而非直接输出内容
-- 大段修改前，先用 note_read 确认当前内容
-- 每次修改后，简要说明做了什么改动
+- 分屏共视默认授予只读审阅权限：点评、挑错、批改时优先使用 note_review 或文字反馈，完整保留学习者原本写错的句子作为学习证据
+- 若 dirty_draft 为 true，严禁盲目覆盖编辑器中的未保存草稿
+- 大段修改前，先用 note_read 确认最新内容与版本
 </behavior_rules>
 </canvas_note>`;
+  }
+
+  private renderCompanionMindmap(map: CanvasNoteInfo): string {
+    const revisionStr = map.revision ?? 'unknown';
+    const dirtyBlock = map.dirty
+      ? `<dirty_draft status="true">导图编辑器存在未保存草稿；下方结构对应最近一次已保存版本（revision=${escapeXmlContent(revisionStr)}），请勿覆盖学习者未保存草稿。</dirty_draft>`
+      : '<dirty_draft status="false" />';
+
+    let selectedSection = '';
+    if (map.selectedNode !== null) {
+      const sel = map.selectedNode;
+      const boundedAncestry = sel.ancestry.length <= MAX_MINDMAP_ANCESTRY_DEPTH
+        ? sel.ancestry
+        : [sel.ancestry[0]!, ...sel.ancestry.slice(-(MAX_MINDMAP_ANCESTRY_DEPTH - 1))];
+      const ancestryStr = boundedAncestry.length === 0
+        ? '（根节点）'
+        : boundedAncestry
+          .map(item => `[${escapeXmlContent(item.id)}] ${escapeXmlContent(truncateContent(item.text, MAX_MINDMAP_NODE_TEXT_CHARS))}`)
+          .join(' -> ');
+      const noteLine = sel.note !== undefined && sel.note !== null && rustTrim(sel.note) !== ''
+        ? `\n  <node_note>${escapeXmlContent(truncateContent(rustTrim(sel.note), 500))}</node_note>`
+        : '';
+      selectedSection = `\n<selected_node>
+  <node_id>${escapeXmlContent(sel.id)}</node_id>
+  <node_text>${escapeXmlContent(truncateContent(sel.text, MAX_MINDMAP_NODE_TEXT_CHARS))}</node_text>${noteLine}
+  <ancestry>${ancestryStr}</ancestry>
+</selected_node>`;
+    }
+
+    const selectionSection = map.selectionText !== null
+      ? `\n<live_selection>\n${escapeXmlContent(map.selectionText)}\n</live_selection>`
+      : '';
+
+    const boundedOutline = map.outlineLines.slice(0, MAX_MINDMAP_OUTLINE_LINES);
+    const outlineStr = boundedOutline.length === 0
+      ? '（空思维导图）'
+      : boundedOutline.map(line => escapeXmlContent(line)).join('\n');
+
+    return `<companion_mindmap>
+<mindmap_meta>
+  <title>${escapeXmlContent(map.title)}</title>
+  <mindmap_id>${escapeXmlContent(map.noteId)}</mindmap_id>
+  <revision>${escapeXmlContent(revisionStr)}</revision>
+  <node_count>${map.nodeCount}</node_count>
+  ${dirtyBlock}
+</mindmap_meta>${selectedSection}${selectionSection}
+<mindmap_outline>
+${outlineStr}
+</mindmap_outline>
+<available_tools>
+- note_review: 生成非破坏性思维导图审阅发现（指定 target_kind="mindmap"、target_id、expected_updated_at 与各条发现的 node_id、quoted_text、explanation 及可选 suggested_replacement）
+</available_tools>
+<behavior_rules>
+- 分屏共视仅授予只读审阅权限：点评或纠错时使用 note_review 关联具体 node_id 与版本，严禁隐式覆写或删除学习者原节点
+</behavior_rules>
+</companion_mindmap>`;
   }
 }
 

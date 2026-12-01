@@ -27,14 +27,12 @@ import {
   preloadAutoLoadSkillsForSession,
 } from '../../skills/progressiveDisclosure';
 import { PROACTIVE_KB_SYSTEM_PROMPT } from '../../skills/builtin-tools/knowledge-retrieval';
-import { STUDY_SPACE_DEFAULTS } from '@/shared/study-space/types';
-import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { buildStudySpaceMemoryPromptBlock } from '@/shared/study-space/memoryPrompt';
 // 🆕 工作区状态（用于传递 workspaceId 到后端）
 import { useWorkspaceStore } from '../../workspace/workspaceStore';
 import { inferInputContextBudget } from '@/utils/modelCapabilities';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
-import { getCanvasNoteIdFromModeState } from './requestHelpers';
+import { resolveValidatedCompanionState } from './requestHelpers';
 import type { TauriAdapterHost, BuildSendOptionsSnapshot } from './adapterHost';
 import { getRegisteredSkillRuntimeAdmission } from './skillRuntime';
 
@@ -46,23 +44,21 @@ interface FrozenSessionSystemPrefix {
   groupId: string | null;
   mode: string;
   proactiveKbEnabled: boolean;
-  memoryEnabled: boolean;
   groupSystemPromptKey: string;
-  groupMemoryScope: string;
   groupSystemPrompt?: string;
   proactiveKbPrompt?: string;
-  memoryPromptBlock?: string;
 }
 
 /**
  * Per-session LRU freeze table for frontend-assembled system prompt prefix blocks
- * (`group.systemPrompt`, `PROACTIVE_KB_SYSTEM_PROMPT`, `memoryPromptBlock`).
+ * (`group.systemPrompt`, `PROACTIVE_KB_SYSTEM_PROMPT`).
  *
  * Once a session has persisted turns (`hasPriorTurns === true`), background refreshes
- * of study-space metadata (e.g. group name renames) keep `memoryPromptBlock` byte-stable
- * to preserve provider KV cache, while explicit user toggles (`ragEnabled`, `kbProactive`,
- * `memoryEnabled`) or Settings edits (`group.systemPrompt`, `memoryScope`) invalidate
- * the frozen entry and take effect immediately.
+ * of study-space metadata keep the frontend prefix byte-stable to preserve provider KV cache,
+ * while explicit user toggles (`ragEnabled`, `kbProactive`) or Settings edits
+ * (`group.systemPrompt`) invalidate the frozen entry and take effect immediately.
+ * Study-space memory scope is resolved authoritatively on the host from `TurnStudyContext`
+ * rather than injecting name-derived `Spaces/<name>` strings into `systemPromptOverride`.
  * Bounded to `MAX_FROZEN_SESSION_PREFIXES` (32) sessions with LRU eviction.
  */
 const frozenSessionSystemPrefixes = new Map<string, FrozenSessionSystemPrefix>();
@@ -105,18 +101,14 @@ function resolveSessionSystemPrefixParts(args: {
   groupId: string | null;
   mode: string;
   proactiveKbEnabled: boolean;
-  memoryEnabled: boolean;
   groupSystemPromptKey: string;
-  groupMemoryScope: string;
   computeFresh: () => {
     groupSystemPrompt?: string;
     proactiveKbPrompt?: string;
-    memoryPromptBlock?: string;
   };
 }): {
   groupSystemPrompt?: string;
   proactiveKbPrompt?: string;
-  memoryPromptBlock?: string;
 } {
   const {
     sessionId,
@@ -124,9 +116,7 @@ function resolveSessionSystemPrefixParts(args: {
     groupId,
     mode,
     proactiveKbEnabled,
-    memoryEnabled,
     groupSystemPromptKey,
-    groupMemoryScope,
     computeFresh,
   } = args;
   if (!sessionId) {
@@ -139,9 +129,7 @@ function resolveSessionSystemPrefixParts(args: {
     existing.groupId === groupId &&
     existing.mode === mode &&
     existing.proactiveKbEnabled === proactiveKbEnabled &&
-    existing.memoryEnabled === memoryEnabled &&
-    existing.groupSystemPromptKey === groupSystemPromptKey &&
-    existing.groupMemoryScope === groupMemoryScope;
+    existing.groupSystemPromptKey === groupSystemPromptKey;
   const shouldReuseFrozen = hasPriorTurns && sameContext;
 
   if (shouldReuseFrozen && existing) {
@@ -149,7 +137,6 @@ function resolveSessionSystemPrefixParts(args: {
     return {
       groupSystemPrompt: existing.groupSystemPrompt,
       proactiveKbPrompt: existing.proactiveKbPrompt,
-      memoryPromptBlock: existing.memoryPromptBlock,
     };
   }
 
@@ -158,12 +145,9 @@ function resolveSessionSystemPrefixParts(args: {
     groupId,
     mode,
     proactiveKbEnabled,
-    memoryEnabled,
     groupSystemPromptKey,
-    groupMemoryScope,
     groupSystemPrompt: fresh.groupSystemPrompt,
     proactiveKbPrompt: fresh.proactiveKbPrompt,
-    memoryPromptBlock: fresh.memoryPromptBlock,
   });
   return fresh;
 }
@@ -245,8 +229,9 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     },
   );
 
-  // 构建系统提示（按会话冻结 memoryPromptBlock 等后台派生块以保护大模型 KV Cache；
-  // 显式用户开关 ragEnabled/kbProactive/memoryEnabled 与 Settings 中的 group.systemPrompt / memoryScope 变更立即生效）。
+  // 构建系统提示（按会话冻结前端派生块以保护大模型 KV Cache；
+  // 显式用户开关 ragEnabled/kbProactive 与 Settings 中的 group.systemPrompt 变更立即生效；
+  // 学习空间记忆作用域由后端根据真实绑定权威解析，不再注入基于空间名称的 Spaces/<name> 文本）。
   const effectiveSessionId = (sessionId || host.sessionId || '').trim();
   const hasPriorTurns =
     (Array.isArray(currentState.messageOrder) && currentState.messageOrder.length > 0) ||
@@ -258,18 +243,13 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     : (typeof sessionMetadata?.groupSystemPromptSnapshot === 'string'
         ? sessionMetadata.groupSystemPromptSnapshot
         : '');
-  const liveGroupMemoryScope = groupId
-    ? (useStudySpaceStore.getState().profilesBySpaceId[groupId]?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope)
-    : '';
   const frozenPrefixParts = resolveSessionSystemPrefixParts({
     sessionId: effectiveSessionId,
     hasPriorTurns,
     groupId: groupId || null,
     mode,
     proactiveKbEnabled,
-    memoryEnabled: Boolean(memoryEnabled),
     groupSystemPromptKey: liveGroupSystemPrompt,
-    groupMemoryScope: liveGroupMemoryScope,
     computeFresh: () => {
       let groupSystemPrompt: string | undefined;
       if (groupId) {
@@ -287,20 +267,7 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
         ? PROACTIVE_KB_SYSTEM_PROMPT
         : undefined;
 
-      // 学习空间长期记忆隔离/偏好范围指令（在 buildSystemPromptWithSkills 前确定性注入）
-      let memoryPromptBlock: string | undefined;
-      if (memoryEnabled && groupId) {
-        const spaceState = useStudySpaceStore.getState();
-        const spaceProfile = spaceState.profilesBySpaceId[groupId];
-        const memoryScope = spaceProfile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope;
-        const spaceName =
-          groupCache.get(groupId)?.name ??
-          spaceState.groupsById[groupId]?.name ??
-          groupId;
-        memoryPromptBlock = buildStudySpaceMemoryPromptBlock(memoryScope, spaceName) ?? undefined;
-      }
-
-      return { groupSystemPrompt, proactiveKbPrompt, memoryPromptBlock };
+      return { groupSystemPrompt, proactiveKbPrompt };
     },
   });
 
@@ -329,13 +296,6 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     systemPromptOverride = systemPromptOverride
       ? `${systemPromptOverride}\n\n${frozenPrefixParts.proactiveKbPrompt}`
       : frozenPrefixParts.proactiveKbPrompt;
-  }
-
-  // 4) 学习空间长期记忆隔离/偏好范围指令（会话冻结）
-  if (frozenPrefixParts.memoryPromptBlock) {
-    systemPromptOverride = systemPromptOverride
-      ? `${systemPromptOverride}\n\n${frozenPrefixParts.memoryPromptBlock}`
-      : frozenPrefixParts.memoryPromptBlock;
   }
 
   // pendingParallelModelIds 也从 currentState 获取（保持一致性）
@@ -418,6 +378,24 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
   }
   const authoritativeToolSkillIds = Array.from(enabledSkillIdSet);
   await Promise.all(authoritativeToolSkillIds.map(ensureHostSkillContent));
+
+  const companionState = await resolveValidatedCompanionState({
+    sessionId: effectiveSessionId,
+    spaceId: groupId || null,
+    modeState,
+    resolveOpenDesktopNoteFallback: async () =>
+      (await import('@/features/workbench')).resolveOpenDesktopCanvasNoteId(),
+  });
+  if (companionState.ambiguousCandidates && companionState.ambiguousCandidates.length > 1) {
+    const titles = companionState.ambiguousCandidates.map((item) => item.title).join(' / ');
+    showGlobalNotification(
+      'info',
+      i18n.t('notes:companion.ambiguousSelect', {
+        titles,
+        defaultValue: `检测到多个打开的伴随文档（${titles}），请点击目标窗口或使用“发送到对话”指定要审阅的内容。`,
+      }),
+    );
+  }
 
   const options = {
     // ChatParams
@@ -518,11 +496,10 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     // 激活技能列表（用于技能内容与工具渐进加载）
     activeSkillIds: authoritativeActiveSkillIds.length > 0 ? authoritativeActiveSkillIds : undefined,
 
-    // ========== Canvas 智能笔记选项 ==========
-    // 从 modeState 获取当前打开的笔记 ID；若用户已切到对话窗口聚焦，回退读取桌面上仍打开的笔记窗口
-    canvasNoteId:
-      getCanvasNoteIdFromModeState(modeState) ??
-      (await import('@/features/workbench')).resolveOpenDesktopCanvasNoteId(),
+    // ========== 分屏伴随上下文与 Canvas 笔记兼容选项 ==========
+    // 每次发送只采集一次伴随快照并由全部并行变体共享；canvasNoteId 仅在伴随对象为笔记时派生。
+    canvasNoteId: companionState.canvasNoteId,
+    companion: companionState.companion,
   };
 
   // ========== Schema 工具收集（文档 26）==========

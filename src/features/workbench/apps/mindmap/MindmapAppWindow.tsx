@@ -27,6 +27,13 @@ import { useTranslation } from 'react-i18next';
 import { Plus, Upload } from '@phosphor-icons/react';
 import { nanoid } from 'nanoid';
 import { MindMapContentView } from '@/features/mindmap/MindMapContentView';
+import { getMindMapStoreForWindow } from '@/features/mindmap';
+import {
+  getActiveChatScope,
+  recordFocusedCompanion,
+  removeWorkbenchMindmapWindow,
+  upsertWorkbenchMindmapWindow,
+} from '@/shared/study-space/companionContext';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { createEmpty, dstu } from '@/dstu';
@@ -397,6 +404,8 @@ const MindmapAppWindow: React.FC<AppWindowProps> = ({
   const contentRef = useRef<HTMLDivElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const isMountedRef = useRef(true);
+  const titleRef = useRef<string | undefined>(undefined);
+  const dirtyRef = useRef(false);
   const [createdResourceId, setCreatedResourceId] = useState<string | null>(null);
   const [isActionBusy, setIsActionBusy] = useState(false);
 
@@ -404,8 +413,9 @@ const MindmapAppWindow: React.FC<AppWindowProps> = ({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      removeWorkbenchMindmapWindow(windowId);
     };
-  }, []);
+  }, [windowId]);
 
   const effectiveResourceId = instanceKey || createdResourceId;
   const hasResource = Boolean(effectiveResourceId);
@@ -420,21 +430,74 @@ const MindmapAppWindow: React.FC<AppWindowProps> = ({
   // 窗口级保存指示经 setWindowDirty 通知壳层（WindowTitleBar 渲染 dirty 态），标题保持纯文本。
   useEffect(() => () => setWindowDirty(windowId, false), [windowId]);
 
+  const syncCompanionWindow = useCallback(() => {
+    if (!effectiveResourceId) {
+      removeWorkbenchMindmapWindow(windowId);
+      return;
+    }
+    const store = getMindMapStoreForWindow(windowId, effectiveResourceId);
+    const storeState = store?.getState();
+    const selectedNodeId = storeState?.focusedNodeId ?? storeState?.selection[0] ?? null;
+    const revision = storeState?.metadata?.updatedAt ?? null;
+    const dirty = Boolean(storeState?.isDirty || dirtyRef.current);
+    const title = storeState?.metadata?.title || titleRef.current;
+    upsertWorkbenchMindmapWindow(windowId, {
+      resourceId: effectiveResourceId,
+      title,
+      isActive,
+      dirty,
+      selectedNodeId,
+      revision,
+    });
+  }, [effectiveResourceId, isActive, windowId]);
+
+  useEffect(() => {
+    if (!effectiveResourceId) {
+      removeWorkbenchMindmapWindow(windowId);
+      return undefined;
+    }
+    syncCompanionWindow();
+    if (isActive) {
+      const scope = getActiveChatScope();
+      recordFocusedCompanion({
+        sessionId: scope.sessionId,
+        spaceId: scope.spaceId,
+        kind: 'mindmap',
+        id: effectiveResourceId,
+        surfaceId: windowId,
+      });
+    }
+    const store = getMindMapStoreForWindow(windowId, effectiveResourceId);
+    const unsubscribe = store?.subscribe(() => {
+      syncCompanionWindow();
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [effectiveResourceId, isActive, phase, syncCompanionWindow, windowId]);
+
   const handleTitleChange = useCallback(
     (title: string) => {
+      titleRef.current = title;
       onTitleChange(title);
+      syncCompanionWindow();
     },
-    [onTitleChange],
+    [onTitleChange, syncCompanionWindow],
   );
 
   const handleSaveStateChange = useCallback(
     (state: 'saved' | 'saving' | 'dirty') => {
+      dirtyRef.current = state !== 'saved';
       setWindowDirty(windowId, state !== 'saved');
+      syncCompanionWindow();
     },
-    [windowId],
+    [syncCompanionWindow, windowId],
   );
 
-  const handleContentReady = useCallback(() => markReady(), [markReady]);
+  const handleContentReady = useCallback(() => {
+    markReady();
+    syncCompanionWindow();
+  }, [markReady, syncCompanionWindow]);
   const handleLoadError = useCallback(() => markReady(), [markReady]);
 
   const persistAndOpenImportedDoc = useCallback(
