@@ -1,6 +1,6 @@
 /** tool_loop.rs:468–2510 — execute_with_tools: one frozen request per round, same future for all rounds. */
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error, type ChatV2Emitter, type TokenUsage } from '../../chat/api.ts';
+import { ChatV2Error, type ChatV2Emitter, type TokenUsage, type WaitingUserToolReason } from '../../chat/api.ts';
 import {
   effectiveApiProtocolForConfig,
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, llmErrorCode,
@@ -122,7 +122,10 @@ export interface ToolRoundState {
   cumulativeSkillAudit: SkillInjectionAudit;
   previousEmptyRequiredTools: Set<string>;
 }
-export type ToolRoundOutcome = 'continue' | 'return';
+export type ToolRoundOutcome =
+  | 'continue'
+  | 'return'
+  | { kind: 'waiting_user'; reason: WaitingUserToolReason; blockId: string; toolCallId: string };
 export interface ToolRoundRunner {
   run(input: ToolRoundInput): Promise<ToolRoundOutcome>;
   /** The executing runtime's tool face; null keeps schemas exactly as the request supplied them. */
@@ -733,6 +736,10 @@ export class ToolLoop {
           } });
         ensureActive();
         if (next === 'return') return;
+        if (typeof next === 'object' && next.kind === 'waiting_user') {
+          ctx.pendingReasoningForApi = null;
+          return;
+        }
         log.debug(`[ChatV2::pipeline] Continuing tool loop, depth=${recursionDepth}->${recursionDepth + 1}`);
         recursionDepth += 1;
         continue;

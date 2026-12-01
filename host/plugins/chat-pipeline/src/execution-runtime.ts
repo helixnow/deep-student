@@ -45,6 +45,7 @@ import { manifestHasherOf, withRequestManifest } from './request-manifest.ts';
 import { isMultiVariantEnabled, type CompactionRuntime, type ExecutionDependencies } from './execute.ts';
 import { COMPACTION_OWNER_METHODS, type CompactionDependencies, type CompactionOwnerStore } from './compaction-run.ts';
 import type { StandardModel2Output } from '../../llm/api.ts';
+import { resolveCompanionPromptBlock } from './companion-context.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { WorkspaceInjectionRuntime } from './workspace-injection.ts';
 import { composeChatToolRuntime } from './tool-runtime.ts';
@@ -615,7 +616,7 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
 
     persistence, finalPersistence, history, compilePorts,
     prompt: {
-      canvasNote: async () => null,
+      canvasNote: execution => resolveCompanionPromptBlock(ctx, execution),
       userProfile: async execution => {
         if (execution.options.memoryEnabled === false) return null;
         const memory = memoryPrompt();

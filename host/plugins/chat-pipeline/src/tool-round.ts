@@ -1,6 +1,6 @@
 /** tool_loop.rs:1823–2442 (tool-call round) + 2781–3585 (execute_tool_calls / retry / execute_single_tool). */
 import type { Context } from '@deepseek-ai/cordis';
-import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, ToolResultInfo } from '../../chat/api.ts';
+import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, ToolResultInfo, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
 import { cloneAgentJson, preBudgetOutput } from '../../../kernel/agent-api.ts';
@@ -96,6 +96,35 @@ export function scopeOf(ctx: PipelineContext): ToolCallScope {
 const HEARTBEAT_TOOLS = ['coordinator_sleep', 'builtin-coordinator_sleep'];
 const field = (value: unknown, key: string): unknown =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>)[key] : undefined;
+
+export function extractWaitingUserReason(output: unknown): WaitingUserToolReason | null {
+  const candidate = field(output, 'waiting_user_reason') ?? field(field(output, 'result'), 'waiting_user_reason');
+  if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if (obj.kind === 'browser_takeover' && typeof obj.browserSessionId === 'string') {
+      return {
+        kind: 'browser_takeover',
+        browserSessionId: obj.browserSessionId,
+        tabId: typeof obj.tabId === 'string' ? obj.tabId : null,
+        origin: typeof obj.origin === 'string' ? obj.origin : null,
+        message: typeof obj.message === 'string' ? obj.message : null,
+      };
+    }
+  }
+  if (field(output, 'waiting_user') === true || field(output, 'status') === 'waiting_user') {
+    const sid = field(output, 'browserSessionId') ?? field(output, 'session_id');
+    if (typeof sid === 'string') {
+      return {
+        kind: 'browser_takeover',
+        browserSessionId: sid,
+        tabId: typeof field(output, 'tabId') === 'string' ? (field(output, 'tabId') as string) : null,
+        origin: typeof field(output, 'origin') === 'string' ? (field(output, 'origin') as string) : null,
+        message: typeof field(output, 'message') === 'string' ? (field(output, 'message') as string) : null,
+      };
+    }
+  }
+  return null;
+}
 
 function docType(name: string): { type: string; action: string } | null {
   const short = name.startsWith('builtin-') ? name.slice(8) : name.startsWith('mcp_') ? name.slice(4) : name;
@@ -303,6 +332,18 @@ export class ToolRounds implements ToolRoundRunner {
       log.info(`[ChatV2::pipeline] Intermediate save completed after tool round ${recursionDepth}, blocks=${ctx.interleavedBlockIds.length}`);
     }
     if (stopAfterRepeat) { ctx.pendingReasoningForApi = null; return 'return'; }
+    for (const result of results) {
+      const waitingReason = extractWaitingUserReason(preBudgetOutput(result)) ?? extractWaitingUserReason(result.output);
+      if (waitingReason !== null) {
+        ctx.pendingReasoningForApi = null;
+        return {
+          kind: 'waiting_user',
+          reason: waitingReason,
+          blockId: result.blockId ?? '',
+          toolCallId: result.toolCallId ?? '',
+        };
+      }
+    }
     input.injectWorkspaceMessages();
     if (taskCompleted) {
       log.info(`[ChatV2::pipeline] Task completed detected via attempt_completion, stopping recursive loop at depth=${recursionDepth}`);
@@ -398,6 +439,7 @@ export class ToolRounds implements ToolRoundRunner {
         log.error(`[ChatV2::pipeline] Unexpected tool call error for ${call.name}: ${message}`);
         info = { toolCallId: call.id, blockId, toolName: call.name, input: call.arguments, output: null, success: false, error: message };
       }
+      if (extractWaitingUserReason(info.output) !== null) return info;
       if (info.success || !allowRetry || retries >= TOOL_TRANSIENT_RETRY_BACKOFF_MS.length) return annotateAutoRetry(info, retries);
       const errorText = info.error ?? '';
       if (!isTransientToolError(errorText) || signal?.aborted) return annotateAutoRetry(info, retries);

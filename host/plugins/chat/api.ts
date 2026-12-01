@@ -40,8 +40,47 @@ export interface ChatAttachmentErrors {
   notFound(detail: string): string;
   localize(error: string): string;
 }
+export type MemoryIsolationScope = 'space_isolated' | 'space_and_global' | 'global_only';
+
+export interface TurnStudyContext {
+  sessionId: string;
+  spaceId: string | null;
+  workspaceId: string | null;
+  runtimeRootId: string | null;
+  rootFolderId: string | null;
+  folderIds: readonly string[];
+  spaceRootFolderPath: string | null;
+  contextLabel: string | null;
+  memoryScope: MemoryIsolationScope;
+  memoryFolderId?: string | null;
+}
+
+export type StudyContextResolution =
+  | { kind: 'resolved'; value: TurnStudyContext }
+  | { kind: 'unavailable'; reason: string };
+
+export interface CompanionDescriptor {
+  kind: 'note' | 'mindmap';
+  id: string;
+  selectedNodeId?: string | null;
+  revision?: string | null;
+  dirty?: boolean;
+  selectionText?: string | null;
+}
+
+export interface WaitingUserToolReason {
+  kind: 'browser_takeover';
+  browserSessionId: string;
+  tabId?: string | null;
+  origin?: string | null;
+  message?: string | null;
+}
+
 /** `load_session_rag_scope(db, session_id)` (builtin_retrieval_executor.rs): the caller passes `ctx.chat_v2_db`. */
-export interface ChatRetrievalScope { loadSessionRagScope(database: ChatV2Database, sessionId: string): string[] | null }
+export interface ChatRetrievalScope {
+  loadSessionRagScope(database: ChatV2Database, sessionId: string): string[] | null;
+  resolveTurnStudyContext?(database: ChatV2Database, sessionId: string): StudyContextResolution;
+}
 export { generateVariantId, newVariant, setVariantStreaming, setVariantSuccess, setVariantError,
   setVariantCancelled, setVariantInterrupted, canContinueVariant, isVariantTerminal, variantWithUsage,
   setVariantUsage, getVariantUsage, addVariantBlock, newSharedContext, sharedContextHasSources,
@@ -173,6 +212,7 @@ export interface ExecutionContext {
   web_search_enabled: boolean;
   /** executor.rs `question_authoring_config`: the turn's resolved chat model (tool_loop.rs:3367). */
   question_authoring_config: import('../llm/api.ts').ApiConfig | null;
+  study_context?: TurnStudyContext | null;
   hasFrontend(): boolean;
   tryWindow(): WindowRef | null;
   windowRef(): WindowRef;
@@ -316,6 +356,8 @@ export interface ChatSessionService {
   clearSessionLastCompactionWithConn(conn: SqlExecutor, sessionId: string): void;
   invalidateCompactionForMessageWithConn(conn: SqlExecutor, sessionId: string, messageId: string): boolean;
   loadSessionState(sessionId: string): SessionState | null;
+  createStudySpaceGroup?(request: import('../../../contracts/ipc/generated/L04-chat-session.ts').CreateGroupRequest): import('../../../contracts/ipc/generated/L04-chat-session.ts').SessionGroup;
+  updateStudySpaceGroup?(request: import('../../../contracts/ipc/generated/L04-chat-session.ts').UpdateGroupRequest): import('../../../contracts/ipc/generated/L04-chat-session.ts').SessionGroup;
 }
 
 export const chatSessionService = { name: 'chatSession', version: '1.0.0' } as const;
