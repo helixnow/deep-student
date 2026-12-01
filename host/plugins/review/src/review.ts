@@ -899,15 +899,7 @@ export class FsrsReviewService {
   }
 
   ensureMemoryStatesCurrent(): number {
-    if (repo.memoryStateVersion(this.db) === FSRS_PARAMS_VERSION) return 0;
-    const preserved = this.captureUndoableLatestLogs(this.db);
-    const updated = ensureMemoryStatesCurrent(this.rt);
-    if (updated > 0 && preserved.size > 0) {
-      this.tx('immediate', tx => {
-        this.reanchorPreservedUndoLogs(tx, preserved);
-      });
-    }
-    return updated;
+    return ensureMemoryStatesCurrent(this.rt);
   }
 
   /** Rust `optimize_parameters`；训练/评估由 F7 fsrs 6.6.2 训练器提供。 */

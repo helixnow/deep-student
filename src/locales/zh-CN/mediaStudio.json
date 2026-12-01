@@ -235,6 +235,7 @@
     "jumped": "已定位"
   },
   "miniChat": {
+    "emptyHint": "基于课程字幕实时答疑，点击下方快捷指令或直接提问",
     "headerWithChapter": "当前时间点 {{time}}（章节：{{chapter}}）",
     "headerWithCourse": "当前时间点 {{time}}（{{course}}）",
     "noTranscript": "{{header}}尚无可用字幕转写。请先在「字幕」分区完成课程转写以获取基于原话的即时速答，或点击右上角「迁入主会话」携带时间锚点发起完整提问。",

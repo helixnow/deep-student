@@ -29,9 +29,17 @@ vi.mock('@/hooks/mobile', () => ({
   haptics: { impact: vi.fn() },
 }));
 
-vi.mock('@/features/learning-today', () => ({
-  TodayStudySummaryCard: () => null,
-}));
+vi.mock('@/features/learning-today', () => {
+  const emptySnapshot = { cards: 0, mistakes: 0, notes: 0, total: 0 };
+  return {
+    TodayStudySummaryCard: () => null,
+    subscribeTodayLearning: () => () => {},
+    getTodayLearningSnapshot: () => emptySnapshot,
+    refreshTodayLearning: vi.fn(async () => emptySnapshot),
+    openTodayReviewTarget: vi.fn(),
+    useTodayTodoCount: (external?: number) => external ?? 0,
+  };
+});
 
 vi.mock('@/features/pomodoro', () => {
   const start = vi.fn();

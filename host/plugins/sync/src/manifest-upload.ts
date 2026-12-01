@@ -157,6 +157,7 @@ async function markSuperseded(storage: CloudStorage, oldId: string, options: Val
 export async function uploadManifest(
   storage: CloudStorage, input: SyncManifest, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
 ): Promise<void> {
+  options.assertLeaseHealthy?.();
   const manifest = { ...input, cursors: { ...input.cursors } };
   await validateUploadSchemaCompatibility(storage, manifest, options);
   const instanceId = await ensureRemoteInstanceId(storage, options, openState);
@@ -172,6 +173,7 @@ export async function uploadManifest(
     catch { // boundary-allow empty-catch: mod.rs:1958 uses if let Ok(rotations) without warning.
     }
     for (const [oldId, reason] of rotations) {
+      options.assertLeaseHealthy?.();
       try { await markSuperseded(storage, oldId, options); }
       catch (error) {
         options.logger?.warn(`[sync] 写入旧设备 superseded_by 失败: old=${oldId}, new=${options.deviceId}, reason=${reason}, err=${message(error)}`);
@@ -184,7 +186,11 @@ export async function uploadManifest(
   }
   const payload = await options.codec.encode(encodeManifest(manifest, '序列化清单失败'));
   const key = deviceManifestKey(options.deviceId);
-  await retryRemote('上传清单', 2, () => putAndReread(storage, key, payload, '记录级设备清单'), options.logger);
+  await retryRemote('上传清单', 2, () => {
+    options.assertLeaseHealthy?.();
+    return putAndReread(storage, key, payload, '记录级设备清单');
+  }, options.logger);
   await deleteLegacy(storage, options.deviceId, options);
+  options.assertLeaseHealthy?.();
   options.logger?.info(`[sync] 清单已上传到云端: device=${manifest.device_id}, tx=${manifest.sync_transaction_id}, databases=${Object.keys(manifest.databases).length}, key=${key}, encrypted=${options.codec.encrypted}`);
 }

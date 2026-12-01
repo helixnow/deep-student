@@ -354,7 +354,7 @@ export interface ComposerToolbarProps {
   onPlusMenuOpenChange: (open: boolean) => void;
   attachmentCount: number;
   onAddAttachment: () => void;
-  onOpenResourceLibrary: () => void;
+  onOpenResourceLibrary?: () => void;
   onOpenCamera: () => void;
   onOpenSkillPanel?: () => void;
   onCompactContext?: () => void | Promise<void>;

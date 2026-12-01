@@ -463,7 +463,7 @@ describe('S3-02 Custom rubric quick entry, score rounding consistency, and IELTS
     await waitFor(() => {
       expect(screen.queryByTestId('essay-stale-rubric-banner')).toBeNull();
       expect(screen.queryByTestId('score-card-stale-rubric-badge')).toBeNull();
-      expect(screen.getAllByText('/25').length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText('/25')).toBeInTheDocument();
       expect(screen.getByTestId('score-card-rate')).toHaveTextContent('得分率 86%');
     });
   });

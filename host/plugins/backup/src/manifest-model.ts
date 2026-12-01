@@ -163,7 +163,7 @@ export function persistentDomainRegistry(): PersistentDomainSpec[] {
     {
       id: 'audit', archive_root: 'databases/audit.db', restore_target: 'databases/audit.db',
       presence_required: false, executable: false, optional: true, encrypted: false,
-      restore_scope: 'application_data', restore_trust: 'explicit',
+      restore_scope: 'active_data_space', restore_trust: 'explicit',
     },
     {
       id: 'webview-settings', archive_root: 'persistent/webview_settings.json', restore_target: 'webview_settings.json',
@@ -321,9 +321,11 @@ function validateCoverageLedger(manifest: BackupManifest, requireFull: boolean):
   for (const spec of registry) {
     const evidence = coverage.domains[spec.id];
     if (!evidence) throw new Error(`覆盖账本缺少持久域: ${spec.id}`);
+    // Older archives used the same audit file and trust policy with the application_data scope.
+    const legacyAuditScope = spec.id === 'audit' && evidence.restore_scope === 'application_data';
     if (evidence.executable !== spec.executable || evidence.optional !== spec.optional
       || evidence.encrypted !== spec.encrypted || evidence.restore_target !== spec.restore_target
-      || evidence.restore_scope !== spec.restore_scope || evidence.restore_trust !== spec.restore_trust) {
+      || (!legacyAuditScope && evidence.restore_scope !== spec.restore_scope) || evidence.restore_trust !== spec.restore_trust) {
       throw new Error(`持久域安全元数据与注册表不一致: ${spec.id}`);
     }
     if (requireFull && (evidence.status === 'failed' || evidence.status === 'excluded')) {

@@ -254,11 +254,11 @@ describe('G16 FSRS undo, mastery rollback, bias floor, and statistics regression
     const ratedSusp = service.rate(stateSusp!, 3, 100, null);
     service.suspendCard(stateSusp!);
 
-    // Force ensureMemoryStatesCurrent to recompute stability/difficulty and bump updated_at.
+    // Force ensureMemoryStatesCurrent to recompute stability and difficulty.
     db.run("UPDATE fsrs_card_states SET stability = 99.0 WHERE id = ?1", [stateRecomp!]);
     db.run("UPDATE anki_decks SET config_json = '{}' WHERE id = 'deck_default'");
     expect(service.ensureMemoryStatesCurrent()).toBeGreaterThanOrEqual(1);
-    expect(db.pluck<string>("SELECT json_extract(config_json, '$.memory_state_version') FROM anki_decks WHERE id = 'deck_default'"))
+    expect(db.pluck<string>("SELECT value FROM __local_review_meta WHERE key = 'memory_state_version'"))
       .toBe(FSRS_PARAMS_VERSION);
 
     // Undo on the recomputed card must still succeed!

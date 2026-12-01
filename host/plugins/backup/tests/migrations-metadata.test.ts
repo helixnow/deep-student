@@ -89,8 +89,8 @@ it('test_migration_set_properties', () => {
     expect(sets.vfs.count()).toBe(VFS_MIGRATIONS.length);
     expect(sets.vfs.latestVersion()).toBe(VFS_SCHEMA_VERSION);
     expect(sets.chat_v2.count()).toBe(CHAT_V2_MIGRATIONS.length);
-    expect(sets.chat_v2.latestVersion()).toBe(20261111);
-    expect(sets.mistakes.latestVersion()).toBeGreaterThanOrEqual(20260207);
+    expect(sets.chat_v2.latestVersion()).toBe(latestVersion('chat_v2'));
+    expect(sets.mistakes.latestVersion()).toBe(latestVersion('mistakes'));
     expect(sets.llm_usage.latestVersion()).toBeGreaterThanOrEqual(20260201);
   });
 });

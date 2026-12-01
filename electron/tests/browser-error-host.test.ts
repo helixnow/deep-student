@@ -3,14 +3,14 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
-import { spawnElectron } from './electron-process.ts';
+import { closeLoopback, listenOnLoopback, spawnElectron, stopElectron } from './electron-process.ts';
 import { buildPreload } from '../scripts/build-preload.mjs';
 
-it('PASSWORD_INPUT_BLOCKED scenario preserves the real BLOCKED body, Option details, display, source and failure settle', async () => {
+it('PASSWORD_INPUT_BLOCKED scenario preserves the real BLOCKED body, Option details, display, source and failure settle', async ({ signal, onTestFinished }) => {
   await buildPreload();
-  mkdirSync('/tmp/opencode', { recursive: true });
-  const root = mkdtempSync('/tmp/opencode/f2-browser-error-');
+  const root = mkdtempSync(join(tmpdir(), 'dstu-browser-error-'));
   const contracts = join(root, 'contracts');
   mkdirSync(contracts);
   writeFileSync(join(contracts, 'fixture.json'), JSON.stringify({
@@ -46,8 +46,14 @@ it('PASSWORD_INPUT_BLOCKED scenario preserves the real BLOCKED body, Option deta
         <input type="password" aria-label="secret"><input type="text" aria-label="plain">
         <script>${bridge}</script>
         ${mode === 'null' || mode === 'nested' ? `<script>
-          const original = window.__dsBrowserBridge.type;
-          window.__dsBrowserBridge.type = (...args) => { const result = original(...args); result.error.details = ${details}; return result; };
+          const original = window.__dsBrowserBridge;
+          Object.defineProperty(window, '__dsBrowserBridge', { value: {
+            ...original,
+            type: (...args) => {
+              const result = original.type(...args);
+              return { ...result, error: { ...result.error, details: ${details} } };
+            },
+          } });
         </script>` : ''}`);
       return;
     }
@@ -90,22 +96,35 @@ it('PASSWORD_INPUT_BLOCKED scenario preserves the real BLOCKED body, Option deta
       })().catch(error => fetch('/report', { method: 'POST', body: JSON.stringify({ fatal: error }) }));
     </script>`);
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('no local port');
-  const child = await spawnElectron(createRequire(import.meta.url)('electron') as string, [join(import.meta.dirname, '../main.ts')], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '', DS_ELECTRON_DEV_URL: `http://127.0.0.1:${address.port}/`,
-      DS_HOST_ENTRY: join(import.meta.dirname, '__fixtures__/browser-error-host.ts'), DS_HOST_PROFILE: profile,
-      DS_APP_DATA_DIR: join(root, 'appdata'), DS_ELECTRON_USER_DATA: join(root, 'userdata'),
-      BROWSER_ERROR_CONTRACTS: contracts, BROWSER_ERROR_WIRE: wirePath },
-  });
-  let output = '';
-  child.stdout.on('data', chunk => { output += String(chunk); });
-  child.stderr.on('data', chunk => { output += String(chunk); });
+  let childLaunch: ReturnType<typeof spawnElectron> | undefined;
+  let cleanupResult: Promise<void> | undefined;
+  const cleanup = () => cleanupResult ??= (async () => {
+    try {
+      const child = await childLaunch?.catch(() => undefined);
+      if (child) await stopElectron(child);
+    }
+    finally { await closeLoopback(server); }
+  })();
+  onTestFinished(cleanup);
   try {
+    const port = await listenOnLoopback(server);
+    signal.throwIfAborted();
+    childLaunch = spawnElectron(createRequire(import.meta.url)('electron') as string,
+      [join(import.meta.dirname, 'fixtures/browser-ax-lite-main.ts')], {
+        detached: process.platform === 'linux',
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '', DS_ELECTRON_DEV_URL: `http://127.0.0.1:${port}/`,
+          DS_HOST_ENTRY: join(import.meta.dirname, '__fixtures__/browser-error-host.ts'), DS_HOST_PROFILE: profile,
+          DS_APP_DATA_DIR: join(root, 'appdata'), DS_ELECTRON_USER_DATA: join(root, 'userdata'),
+          BROWSER_ERROR_CONTRACTS: contracts, BROWSER_ERROR_WIRE: wirePath },
+      });
+    const child = await childLaunch;
+    let output = '';
+    child.stdout.on('data', chunk => { output += String(chunk); });
+    child.stderr.on('data', chunk => { output += String(chunk); });
     const deadline = performance.now() + 25_000;
     while (!report) {
-      if (child.exitCode !== null || performance.now() >= deadline) throw new Error(`no browser error report (${root}): ${output}`);
+      signal.throwIfAborted();
+      if (child.exitCode !== null || child.signalCode !== null || performance.now() >= deadline) throw new Error(`no browser error report (${root}): ${output}`);
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     expect(report.fatal, `${root}\n${output}`).toBeUndefined();
@@ -137,8 +156,6 @@ it('PASSWORD_INPUT_BLOCKED scenario preserves the real BLOCKED body, Option deta
     expect(settled.every(item => item.pending === 0)).toBe(true);
     expect(new Set(settled.map(item => item.id)).size).toBe(settled.length);
   } finally {
-    child.kill('SIGKILL');
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await cleanup();
   }
 }, 40_000);

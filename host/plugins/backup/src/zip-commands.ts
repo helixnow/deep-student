@@ -504,7 +504,7 @@ export class ZipCommands {
     }, `zip_export_backup/${job.job_id}`), {
       job_id: job.job_id, output_path: args.outputPath, compression_level: compressionLevel,
       add_to_backup_list: addToBackupList, use_tiered: useTiered, subtype: 'backup_and_export',
-    }));
+    }), { createIfMissing: false });
     void this.executeBackupAndExport(job, {
       outputPath: args.outputPath, compressionLevel, addToBackupList, useTiered,
       tiers: args.tiers ?? null, includeAssets: args.includeAssets ?? null,

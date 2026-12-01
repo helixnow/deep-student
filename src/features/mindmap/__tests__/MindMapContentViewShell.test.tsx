@@ -1188,5 +1188,34 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
       expect(screen.getByTestId('mock-style-settings')).toHaveAttribute('data-open', 'false');
     });
+
+    it('shows compact floating format dock by default on mobile screen and toggles it via toolbar button or blank canvas tap', async () => {
+      useMobileScreenMock.mockReturnValue(true);
+      const onReady = vi.fn();
+      render(<MindMapContentView resourceId="mm-mobile-fmt-1" isActive onReady={onReady} />);
+
+      await waitFor(() => {
+        expect(onReady).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('mock-mindmap-view')).toBeInTheDocument();
+      });
+
+      // 默认以单行紧凑格式条展示，保持节点格式触手可及
+      expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
+
+      const formatToggle = screen.getByTestId('mm-mobile-format-toggle');
+      expect(formatToggle).toHaveAttribute('aria-pressed', 'true');
+
+      // 点击画布空白处收起格式浮层
+      fireEvent.pointerDown(screen.getByTestId('mock-mindmap-view'));
+      expect(screen.queryByTestId('mock-format-bar')).toBeNull();
+      expect(formatToggle).toHaveAttribute('aria-pressed', 'false');
+
+      // 点击顶栏「节点格式」按钮重新展开，再次点击可收起
+      fireEvent.click(formatToggle);
+      expect(formatToggle).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
+      fireEvent.click(formatToggle);
+      expect(screen.queryByTestId('mock-format-bar')).toBeNull();
+    });
   });
 });

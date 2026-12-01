@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AttachmentMeta } from '../../types';
 
 const mocks = vi.hoisted(() => ({
   createChatStore: vi.fn(),
@@ -74,6 +75,7 @@ function createStore(sessionId: string) {
   const state = {
     sessionId,
     sessionStatus: 'idle',
+    attachments: [] as AttachmentMeta[],
     pendingBlockingInteraction: null,
     activeBlockIds: new Set<string>(),
     blocks: new Map(),
@@ -118,6 +120,24 @@ describe('SessionManager lifecycle races', () => {
     expect(manager.has('leased')).toBe(true);
     expect(mocks.forceImmediateSave).toHaveBeenCalledOnce();
     expect(mocks.forceImmediateSave.mock.calls[0][0].sessionId).toBe('idle');
+  });
+
+  it('keeps a conversation cached while its draft attachment is still uploading', async () => {
+    const manager = new SessionManagerImpl();
+    const uploading = manager.getOrCreate('uploading');
+    manager.getOrCreate('idle');
+    uploading.getState().attachments.push({
+      id: 'pending-file',
+      name: 'notes.txt',
+      type: 'document',
+      mimeType: 'text/plain',
+      size: 16,
+      status: 'uploading',
+    });
+
+    manager.setMaxSessions(1);
+    await vi.waitFor(() => expect(manager.has('idle')).toBe(false));
+    expect(manager.peek('uploading')).toBe(uploading);
   });
 
   it('soft-exceeds capacity while newly rendered stores have no adapter entry yet', async () => {

@@ -13,6 +13,7 @@
 import type { HttpHandlerOptions, HttpRequest, HttpResponse, QueryParameterBag } from '@smithy/types';
 import type { HttpBody } from '../../../platform/http/api.ts';
 import { NO_WHOLE_REQUEST_TIMEOUT_MS, httpService, transportError, type NetError } from './http.ts';
+import { syncCancelSignal } from './traits.ts';
 
 /** NodeHttpHandler `NODEJS_TIMEOUT_ERROR_CODES`. */
 const TIMEOUT_ERROR_CODES: readonly string[] = ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'];
@@ -125,6 +126,8 @@ export function createS3RequestHandler(options: S3RequestHandlerOptions) {
   return {
     metadata: { handlerProtocol: 'http/1.1' },
     async handle(request: HttpRequest, { abortSignal, requestTimeout }: HttpHandlerOptions = {}): Promise<{ response: HttpResponse }> {
+      // The SDK can retry inside one send() after the lease deadline has passed.
+      if (abortSignal) syncCancelSignal();
       if (abortSignal?.aborted) throw abortError(abortSignal);
       const headers = new Headers();
       for (const [name, value] of Object.entries(request.headers)) {

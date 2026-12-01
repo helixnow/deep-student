@@ -257,3 +257,4 @@ declare module '@deepseek-ai/cordis' {
     sync: SyncService;
   }
 }
+export { withoutDerivedChangeLog } from './repository/change-log.ts';

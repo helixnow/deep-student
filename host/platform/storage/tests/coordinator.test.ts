@@ -468,7 +468,7 @@ describe('coordinator.rs schema fingerprint', () => {
   it('test_known_chat_v2_prior_scope_fingerprint_is_recovered', () => {
     const { coordinator: c, dir } = createTestCoordinator();
     const conn = open(path.join(dir, 'chat_v2.db'));
-    applyChatV2Migrations(c, conn);
+    applyChatV2Migrations(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION);
     const prior = seedPriorScope(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION, CHAT_V2_SESSION_TAGS_PREVIOUS_VERSION);
     const current = computeSchemaFingerprint(conn, c.sets.chat_v2, CHAT_V2_SESSION_TAGS_SYNC_VERSION);
     expect(prior.hash).not.toBe(current.hash);
@@ -479,7 +479,7 @@ describe('coordinator.rs schema fingerprint', () => {
   it('test_known_chat_v2_recovery_rejects_changed_trigger_sql', () => {
     const { coordinator: c, dir } = createTestCoordinator();
     const conn = open(path.join(dir, 'chat_v2.db'));
-    applyChatV2Migrations(c, conn);
+    applyChatV2Migrations(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION);
     seedPriorScope(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION, CHAT_V2_SESSION_TAGS_PREVIOUS_VERSION);
     conn.exec(`DROP TRIGGER trg__change_log_session_tags_insert;
              CREATE TRIGGER trg__change_log_session_tags_insert
@@ -490,7 +490,7 @@ describe('coordinator.rs schema fingerprint', () => {
   it('test_known_chat_v2_recovery_rejects_unrelated_managed_schema_drift', () => {
     const { coordinator: c, dir } = createTestCoordinator();
     const conn = open(path.join(dir, 'chat_v2.db'));
-    applyChatV2Migrations(c, conn);
+    applyChatV2Migrations(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION);
     seedPriorScope(c, conn, CHAT_V2_SESSION_TAGS_SYNC_VERSION, CHAT_V2_SESSION_TAGS_PREVIOUS_VERSION);
     conn.run('ALTER TABLE chat_v2_sessions ADD COLUMN external_drift_marker TEXT');
     expectVerificationFailed(() => fp(conn, c, 'chat_v2', c.sets.chat_v2, CHAT_V2_SESSION_TAGS_SYNC_VERSION, false), 'Schema fingerprint drift detected');
@@ -543,7 +543,7 @@ describe('coordinator.rs schema fingerprint', () => {
     it(name, () => {
       const { coordinator: c, dir } = createTestCoordinator();
       const conn = open(path.join(dir, 'chat_v2.db'));
-      applyChatV2Migrations(c, conn);
+      applyChatV2Migrations(c, conn, CHAT_V2_WORKSPACE_DELETION_JOURNAL_VERSION);
       seedPriorScope(c, conn, CHAT_V2_WORKSPACE_DELETION_JOURNAL_VERSION, CHAT_V2_WORKSPACE_DELETION_JOURNAL_PREVIOUS_VERSION);
       conn.exec(mutation);
       expectVerificationFailed(() => fp(conn, c, 'chat_v2', c.sets.chat_v2, CHAT_V2_WORKSPACE_DELETION_JOURNAL_VERSION, false));

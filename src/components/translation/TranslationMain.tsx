@@ -14,7 +14,30 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Switch } from '../ui/shad/Switch';
 import { Label } from '../ui/shad/Label';
 import { CommonTooltip } from '../shared/CommonTooltip';
-import { ArrowsLeftRight, BookBookmark, CircleNotch, Columns, GearSix, Rows } from '@phosphor-icons/react';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuLabel,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '../ui/app-menu';
+import {
+  ArrowsLeftRight,
+  BookBookmark,
+  CircleNotch,
+  Columns,
+  Copy,
+  DotsThree,
+  DownloadSimple,
+  Eraser,
+  GearSix,
+  PencilSimple,
+  Rows,
+  SpeakerHigh,
+} from '@phosphor-icons/react';
+import { useMobileSubviewChrome } from '@/components/layout/MobileSubviewChromeContext';
+import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { cn } from '@/utils/cn';
@@ -205,7 +228,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   }, [isSmallScreen]);
 
   const isDesktopNarrow = !isSmallScreen && mainAreaWidth > 0 && mainAreaWidth < NARROW_LAYOUT_THRESHOLD;
-  const isToolbarCompact = !isSmallScreen && mainAreaWidth > 0 && mainAreaWidth < TOOLBAR_COMPACT_THRESHOLD;
+  const isToolbarCompact = !isSmallScreen && (mainAreaWidth === 0 || mainAreaWidth < TOOLBAR_COMPACT_THRESHOLD);
   const effectiveStacked = isSmallScreen || isDesktopNarrow || layoutMode === 'stacked';
   const layoutControlValue: LayoutMode = isDesktopNarrow ? 'stacked' : layoutMode;
 
@@ -219,6 +242,172 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
       return true;
     }, BACK_PRIORITY.overlay);
   }, [isActive, useSettingsPage, showPromptEditor, setShowPromptEditor]);
+
+  // ========== 移动端统一顶栏（< 768px）：通过非受控 AppMenu 暴露真实可见的「更多」菜单项 ==========
+  const mobileHeaderCtx = useMobileHeaderContextSafe();
+  const hostTitleRef = useRef<string>('');
+  const settingsTitle = t('translation:prompt_editor.title');
+  const fallbackPageTitle = t('translation:page_title');
+  const liveCtxTitle = mobileHeaderCtx?.config?.title?.trim() ?? '';
+  if (liveCtxTitle && liveCtxTitle !== settingsTitle && liveCtxTitle !== fallbackPageTitle) {
+    hostTitleRef.current = liveCtxTitle;
+  }
+  const resolvedMobileTitle = !useSettingsPage && showPromptEditor
+    ? settingsTitle
+    : (hostTitleRef.current || fallbackPageTitle);
+
+  const handleMobileHeaderBack = useCallback(() => {
+    if (!useSettingsPage && showPromptEditor) {
+      setShowPromptEditor(false);
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('learning-hub:mobile-reset'));
+  }, [useSettingsPage, showPromptEditor, setShowPromptEditor]);
+
+  const hasTranslatedContent = Boolean(translatedText.trim());
+  const hasSourceContent = Boolean(sourceText.trim());
+
+  const mobileHeaderRightActions = useMemo(
+    () => (
+      <AppMenu>
+        <AppMenuTrigger asChild>
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
+            data-testid="translation-mobile-header-more"
+            aria-label={t('common:more')}
+            title={t('common:more')}
+          >
+            <DotsThree size={22} weight="bold" />
+          </DsButton>
+        </AppMenuTrigger>
+        <AppMenuContent align="end" width={216}>
+          <AppMenuItem
+            data-testid="translation-mobile-menu-settings"
+            icon={<GearSix size={16} />}
+            checked={showPromptEditor}
+            onClick={() => setShowPromptEditor(!showPromptEditor)}
+          >
+            {settingsTitle}
+          </AppMenuItem>
+
+          <AppMenuSeparator />
+          <AppMenuLabel>{t('translation:prompt_editor.formality')}</AppMenuLabel>
+          <AppMenuItem
+            checked={formality === 'auto'}
+            onClick={() => setFormality('auto')}
+          >
+            {t('translation:prompt_editor.formality_auto')}
+          </AppMenuItem>
+          <AppMenuItem
+            checked={formality === 'formal'}
+            onClick={() => setFormality('formal')}
+          >
+            {t('translation:prompt_editor.formality_formal')}
+          </AppMenuItem>
+          <AppMenuItem
+            checked={formality === 'casual'}
+            onClick={() => setFormality('casual')}
+          >
+            {t('translation:prompt_editor.formality_casual')}
+          </AppMenuItem>
+
+          <AppMenuSeparator />
+          <AppMenuItem
+            checked={isAutoTranslate}
+            onClick={() => setIsAutoTranslate(!isAutoTranslate)}
+          >
+            {t('translation:workbench.toolbar.auto_translate')}
+          </AppMenuItem>
+          <AppMenuItem
+            checked={isSyncScroll}
+            onClick={() => setIsSyncScroll(!isSyncScroll)}
+          >
+            {t('translation:sync_scroll')}
+          </AppMenuItem>
+
+          {(hasTranslatedContent || (hasSourceContent && !isTranslating)) && (
+            <>
+              <AppMenuSeparator />
+              {hasTranslatedContent && (
+                <>
+                  <AppMenuItem icon={<Copy size={16} />} onClick={onCopyResult}>
+                    {t('translation:target_section.copy')}
+                  </AppMenuItem>
+                  <AppMenuItem icon={<SpeakerHigh size={16} />} onClick={onSpeak}>
+                    {isSpeaking
+                      ? t('translation:target_section.stop_listen')
+                      : t('translation:target_section.listen')}
+                  </AppMenuItem>
+                  {!isTranslating && !isEditingTranslation && (
+                    <AppMenuItem icon={<PencilSimple size={16} />} onClick={onEditTranslation}>
+                      {t('translation:target_section.edit')}
+                    </AppMenuItem>
+                  )}
+                  <AppMenuItem icon={<DownloadSimple size={16} />} onClick={onExportTranslation}>
+                    {t('translation:target_section.export')}
+                  </AppMenuItem>
+                </>
+              )}
+              {hasSourceContent && !isTranslating && (
+                <AppMenuItem
+                  icon={<Eraser size={16} />}
+                  destructive
+                  onClick={onClear}
+                >
+                  {t('translation:actions.clear')}
+                </AppMenuItem>
+              )}
+            </>
+          )}
+        </AppMenuContent>
+      </AppMenu>
+    ),
+    [
+      formality,
+      hasSourceContent,
+      hasTranslatedContent,
+      isAutoTranslate,
+      isEditingTranslation,
+      isSpeaking,
+      isSyncScroll,
+      isTranslating,
+      onClear,
+      onCopyResult,
+      onEditTranslation,
+      onExportTranslation,
+      onSpeak,
+      setFormality,
+      setIsAutoTranslate,
+      setIsSyncScroll,
+      setShowPromptEditor,
+      settingsTitle,
+      showPromptEditor,
+      t,
+    ],
+  );
+
+  const mobileChromeEnabled = isSmallScreen && isActive !== false;
+  const hasMobileSubviewHost = useMobileSubviewChrome(
+    {
+      title: resolvedMobileTitle,
+      onBack: handleMobileHeaderBack,
+      rightActions: mobileHeaderRightActions,
+    },
+    mobileChromeEnabled,
+  );
+  useMobileHeader(
+    'learning-hub',
+    {
+      title: resolvedMobileTitle,
+      showBackArrow: !useSettingsPage && showPromptEditor,
+      onMenuClick: !useSettingsPage && showPromptEditor ? () => setShowPromptEditor(false) : undefined,
+      rightActions: mobileHeaderRightActions,
+    },
+    [resolvedMobileTitle, useSettingsPage, showPromptEditor, mobileHeaderRightActions],
+    mobileChromeEnabled && !hasMobileSubviewHost,
+  );
 
   // ========== 同步滚动 ==========
   // 通过根容器捕获阶段监听 scroll，按 [data-translation-scroll="source"|"target"]
@@ -299,8 +488,8 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
   const canSwap = !isTranslating && !isEditingTranslation && (srcLang !== 'auto' || !!detectedLang);
 
   const toolbar = (
-    // 移动端仅保留单行语向切换（语气/术语/高级开关统一收在设置面板）；桌面按宽度自适应
-    <div className="min-h-12 h-auto py-1.5 shrink-0 flex flex-nowrap md:flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 sm:px-4 border-b border-border/35 bg-background z-20">
+    // 移动端仅保留单行语向切换（语气/术语/高级开关统一收在设置面板）；桌面按容器宽度自适应折行且永不超出右边界
+    <div className="w-full min-w-0 max-w-full overflow-x-clip min-h-12 h-auto py-1.5 shrink-0 flex flex-nowrap md:flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 sm:px-4 border-b border-border/35 bg-background z-20">
       {/* 左：布局切换（仅桌面；窄容器时强制上下布局并禁用）。 */}
       <div className="hidden md:flex items-center justify-start shrink-0">
         <SegmentedControl<LayoutMode>
@@ -328,8 +517,8 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
         />
       </div>
 
-      {/* 中：语向选择 + 互换（保证 1440px 与分屏下目标语言始终独立可见） */}
-      <div className="relative z-10 flex w-full md:w-auto items-center justify-center gap-1 sm:gap-2 min-w-0 shrink-0 max-w-full">
+      {/* 中：语向选择 + 互换（保证 768×1024 / 1440px 与分屏下均不溢出右边界，且「简体中文」完整显示不截断） */}
+      <div className="relative z-10 flex w-full md:w-auto shrink-0 items-center justify-center gap-1 sm:gap-2 min-w-0 max-w-full">
         <LanguageSelect
           value={srcLang}
           onChange={setSrcLang}
@@ -339,7 +528,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
           disabled={isTranslating}
           ariaLabel={t('translation:languages.source_lang')}
           dataTestId="translation-source-lang-select"
-          className={cn('min-w-0 flex-1 max-w-[9rem] md:flex-none', !isToolbarCompact && 'sm:max-w-none')}
+          className={cn('min-w-[6.75rem] flex-1 max-w-[11rem] md:flex-none', !isToolbarCompact && 'sm:max-w-[13rem]')}
         />
         <CommonTooltip
           content={`${t('translation:actions.swap_languages')} · ${t('translation:shortcuts.swap')}`}
@@ -367,7 +556,7 @@ export const TranslationMain: React.FC<TranslationMainProps> = ({
           disabled={isTranslating}
           ariaLabel={t('translation:languages.target_lang')}
           dataTestId="translation-target-lang-select"
-          className={cn('min-w-0 flex-1 max-w-[9rem] md:flex-none', !isToolbarCompact && 'sm:max-w-none')}
+          className={cn('min-w-[6.75rem] flex-1 max-w-[11rem] md:flex-none', !isToolbarCompact && 'sm:max-w-[13rem]')}
         />
       </div>
 

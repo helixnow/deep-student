@@ -90,6 +90,7 @@ import {
   type BilibiliLinkDescriptor,
 } from './media/bilibiliLinkApi';
 import { createPreviewPersistController } from './previewPersistence';
+import { usePreviewPdfPageRefs } from './usePreviewPdfPageRefs';
 import { useReferenceToChat } from '@/features/learning-hub/useReferenceToChat';
 import {
   buildSelectionLocator,
@@ -209,12 +210,6 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [mediaRenderFailed, setMediaRenderFailed] = useState(false);
 
-  // ★ isActive 门控：非活跃标签页不响应全局事件（pdf-page-refs 清除等）
-  const isActiveRef = useRef(isActive);
-  useEffect(() => {
-    isActiveRef.current = isActive;
-  }, [isActive]);
-
   // 从 node 的 metadata 获取文件信息
   const metadata = node.metadata as Record<string, unknown> | undefined;
   const mimeType = (metadata?.mimeType as string) || 'application/octet-stream';
@@ -273,8 +268,14 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     enabled: isPdf && !isPdfProcessingError && isPdfActivated,
   });
   
-  // PDF 页面选择状态
-  const [selectedPages, setSelectedPages] = useState<Set<number>>(new Set());
+  const { selectedPages, selectionTarget, handlePageSelectionChange } = usePreviewPdfPageRefs({
+    resourceKey: node.id,
+    resourcePath: node.path,
+    sourceId: node.sourceId || node.id,
+    sourceName: node.name,
+    file: pdfFile,
+    filePath: pdfFilePath,
+  });
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
 
   // ★ File PDF persist：仅 dstu.setMetadata（见 previewPersistence NOTE(backend)）
@@ -311,7 +312,6 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     setError(null);
     setIsPreviewTooLarge(false);
     setMediaRenderFailed(false);
-    setSelectedPages(new Set());
     const nextBookmarks = (node.metadata as Record<string, unknown> | undefined)?.bookmarks as Bookmark[] | undefined;
     setBookmarks(Array.isArray(nextBookmarks) ? nextBookmarks : []);
   }
@@ -387,52 +387,6 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     nodePath: node.path,
     nodeName: node.name,
   });
-
-  const effectiveSourceId = node.sourceId || node.id;
-
-  // 处理页面选择变化 + 广播给 Chat InputBar
-  const handlePageSelectionChange = useCallback((pages: Set<number>) => {
-    setSelectedPages(pages);
-    document.dispatchEvent(new CustomEvent('pdf-page-refs:update', {
-      detail: {
-        sourceId: effectiveSourceId,
-        sourceName: node.name,
-        pages: Array.from(pages).sort((a, b) => a - b),
-      },
-    }));
-  }, [effectiveSourceId, node.name]);
-
-  // 监听 Chat 侧发来的清除/移除选择事件
-  // ★ 标签页：通过 sourceId 过滤，避免多个 PDF tab 互相干扰
-  useEffect(() => {
-    const handleClear = (event: Event) => {
-      // ★ 非活跃标签页不响应全局清除事件
-      if (!isActiveRef.current) return;
-      const detail = (event as CustomEvent<{ sourceId?: string }>).detail;
-      if (detail?.sourceId && detail.sourceId !== effectiveSourceId) return;
-      setSelectedPages(new Set());
-    };
-    const handleRemove = (event: Event) => {
-      if (!isActiveRef.current) return;
-      const detail = (event as CustomEvent<{ page: number; sourceId?: string }>).detail;
-      if (detail?.sourceId && detail.sourceId !== effectiveSourceId) return;
-      setSelectedPages((prev) => {
-        const next = new Set(prev);
-        next.delete(detail.page);
-        return next;
-      });
-    };
-    document.addEventListener('pdf-page-refs:clear', handleClear);
-    document.addEventListener('pdf-page-refs:remove', handleRemove);
-    return () => {
-      document.removeEventListener('pdf-page-refs:clear', handleClear);
-      document.removeEventListener('pdf-page-refs:remove', handleRemove);
-      // ★ 卸载（关闭 tab）时广播空选择，避免聊天 chips 残留指向已关闭的 PDF
-      document.dispatchEvent(new CustomEvent('pdf-page-refs:update', {
-        detail: { sourceId: effectiveSourceId, sourceName: '', pages: [] },
-      }));
-    };
-  }, [effectiveSourceId]);
 
   // 稳定的空回调（避免每次渲染创建新函数）
   const noopExportPages = useCallback(() => {}, []);
@@ -986,6 +940,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             filePath={pdfFilePath || ''}
             fileName={node.name}
             selectedPages={selectedPages}
+            selectionTarget={selectionTarget}
             onPageSelectionChange={handlePageSelectionChange}
             onExportSelectedPages={noopExportPages}
             enableAutoPrepare={false}

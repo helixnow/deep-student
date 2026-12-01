@@ -8,7 +8,8 @@ import type { SnapshotBatchSummary } from '../src/history.ts';
 import { DEFAULT_MAX_BATCHES, newBatchId, REASON_ROLLBACK_UNDO, type RollbackOutcome } from '../src/history.ts';
 import { SyncError } from '../src/errors.ts';
 import { lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
-import { getRecordData, recordsSemanticallyEqualForSync } from './record-data.ts';
+import { getRecordData, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync } from './record-data.ts';
+import { logicalRecordId, syncCompositeKeyColumns, tableExists } from './sqlite-values.ts';
 import { applyDownloadedChangesForceExactWithHooks } from './apply.ts';
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -232,6 +233,22 @@ function nextRollbackTimestamp(
     if (timestamp !== null) {
       const deleteMillis = lwwTimestampMillis(timestamp);
       if (deleteMillis !== null && (observed === null || deleteMillis > observed)) observed = deleteMillis;
+    }
+  }
+  if (tableExists(db, '__change_log')) {
+    try {
+      const base = "FROM __change_log WHERE table_name = ?1 AND UPPER(operation) = 'DELETE'";
+      const key = logicalRecordId(tableName, recordId);
+      const rows = syncCompositeKeyColumns(tableName)
+        ? db.all<{ record_id: string; changed_at: string }>(`SELECT record_id, changed_at ${base}`, [tableName])
+          .filter(candidate => logicalRecordId(tableName, candidate.record_id) === key)
+        : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id = ?2`, [tableName, recordId]);
+      for (const row of rows) {
+        const deleteMillis = lwwTimestampMillis(normalizeSqliteSecondDeleteTimestamp(String(row.changed_at)));
+        if (deleteMillis !== null && (observed === null || deleteMillis > observed)) observed = deleteMillis;
+      }
+    } catch (error) {
+      databaseError(`读取回退本地 DELETE 日志失败: ${message(error)}`);
     }
   }
 

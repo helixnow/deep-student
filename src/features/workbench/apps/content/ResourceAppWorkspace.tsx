@@ -42,6 +42,7 @@ import { cn } from '@/lib/utils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { isContentDirty } from './contentDirtyRegistry';
 import { useReviewPlanStore } from '@/stores/reviewPlanStore';
+import { useWindowStore } from '../../core/windowStore';
 import {
   clearResourceWorkspaceActive,
   registerResourceWorkspace,
@@ -63,6 +64,8 @@ type SidebarPreference = 'open' | 'collapsed';
 
 /** 窗口窄于该宽度时，打开资源后默认收起资源列表（880 宽的默认窗口并排侧栏后主区只剩 606px） */
 const SIDEBAR_AUTO_COLLAPSE_WIDTH = 1100;
+const WORKSPACE_DEFAULT_WIDTH = 880;
+const WORKSPACE_VIEWPORT_GUTTER = 16;
 
 const sidebarPreferenceKey = (type: ResourceWorkspaceType) => `wb.resourceWorkspace.${type}.sidebar`;
 
@@ -351,6 +354,120 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
       : t('workbench:resourceHome.newEssay');
 
   useEffect(() => onTitleChange(title), [onTitleChange, title]);
+
+  // 768×1024 等中等桌面/平板视口防溢出：当独立翻译/题目集/批改窗口处于 floating 态且默认宽度（880px）
+  // 或 x + w 超出视口右缘时，将窗宽与横坐标钳制回视口内（calc(100vw - 16px)），避免窗口与工具栏右侧裁切。
+  const clampFloatingWindowBounds = useCallback(() => {
+    if (!windowId || typeof window === 'undefined') return;
+    const host = hostRef.current;
+    if (!host) return;
+    const shell = host.closest<HTMLElement>('[data-wb-window]');
+    if (!shell) return;
+    if (
+      shell.classList.contains('wb-shell-dragging') ||
+      shell.classList.contains('wb-shell-resizing')
+    ) {
+      return;
+    }
+
+    const state = useWindowStore.getState();
+    const win = state.windows[windowId];
+    if (!win) return;
+
+    if (win.displayMode !== 'floating') {
+      if (shell.style.maxWidth) {
+        shell.style.maxWidth = '';
+      }
+      return;
+    }
+
+    shell.style.maxWidth = `calc(100vw - ${WORKSPACE_VIEWPORT_GUTTER}px)`;
+
+    const workArea = host.closest<HTMLElement>('[data-wb-desktop]');
+    const widthCandidates = [
+      window.innerWidth,
+      workArea?.clientWidth ?? 0,
+      state.desktopSize.w,
+    ].filter((n) => Number.isFinite(n) && n > 0);
+    if (widthCandidates.length === 0) return;
+
+    const availW = Math.min(...widthCandidates);
+    if (availW >= WORKSPACE_DEFAULT_WIDTH + WORKSPACE_VIEWPORT_GUTTER * 2) return;
+
+    const maxAllowedW = Math.max(320, availW - WORKSPACE_VIEWPORT_GUTTER);
+    const renderedW = shell.offsetWidth || win.frame.w;
+    const nextW = Math.min(win.frame.w, maxAllowedW);
+    const halfGutter = Math.floor(WORKSPACE_VIEWPORT_GUTTER / 2);
+    const domOverflows = renderedW > maxAllowedW + 1;
+    const effectiveW = domOverflows ? Math.min(renderedW, maxAllowedW) : nextW;
+    const maxLeft = Math.max(0, availW - effectiveW - halfGutter);
+    const minLeft = Math.min(halfGutter, maxLeft);
+    const frameOverflowsRight = win.frame.x + effectiveW > availW - halfGutter || win.frame.x < 0;
+    const nextX = frameOverflowsRight
+      ? Math.round(Math.min(Math.max(win.frame.x, minLeft), maxLeft))
+      : win.frame.x;
+
+    if (nextW !== win.frame.w || nextX !== win.frame.x) {
+      state.moveWindow(windowId, {
+        ...win.frame,
+        x: nextX,
+        w: nextW,
+      });
+    }
+    if (domOverflows || frameOverflowsRight) {
+      shell.style.width = `${effectiveW}px`;
+      shell.style.left = `${nextX}px`;
+    }
+  }, [windowId]);
+
+  useEffect(() => {
+    if (!windowId || typeof window === 'undefined') return undefined;
+    const host = hostRef.current;
+    if (!host) return undefined;
+    const initialShell = host.closest<HTMLElement>('[data-wb-window]');
+
+    clampFloatingWindowBounds();
+    const rafId = window.requestAnimationFrame(clampFloatingWindowBounds);
+    const unsubscribe = useWindowStore.subscribe((state, prev) => {
+      if (
+        state.desktopSize !== prev.desktopSize ||
+        state.windows[windowId]?.displayMode !== prev.windows[windowId]?.displayMode ||
+        state.windows[windowId]?.frame !== prev.windows[windowId]?.frame
+      ) {
+        clampFloatingWindowBounds();
+      }
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      unsubscribe();
+      if (initialShell) {
+        initialShell.style.maxWidth = '';
+      }
+    };
+  }, [clampFloatingWindowBounds, windowId]);
+
+  useEventRegistry(
+    windowId
+      ? [
+          {
+            target: 'window' as const,
+            type: 'resize',
+            listener: clampFloatingWindowBounds,
+          },
+          ...(typeof window !== 'undefined' && window.visualViewport
+            ? [
+                {
+                  target: window.visualViewport,
+                  type: 'resize',
+                  listener: clampFloatingWindowBounds,
+                },
+              ]
+            : []),
+        ]
+      : [],
+    [clampFloatingWindowBounds, windowId],
+  );
 
   const loadItems = useCallback(async () => {
     setLoading(true);

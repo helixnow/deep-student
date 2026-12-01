@@ -111,7 +111,7 @@ export const ExternalCliApprovalBar: React.FC<ExternalCliApprovalBarProps> = ({
             onClick={() => void handleDecision('allow_session')}
             className="!h-7 !px-2.5 !text-xs"
           >
-            {t('agentMesh:approval.allowSession', { defaultValue: '本会话允许' })}
+            {t('agentMesh:approvalBar.allowSession', { defaultValue: '本会话允许' })}
           </DsButton>
           <DsButton
             variant="ghost"

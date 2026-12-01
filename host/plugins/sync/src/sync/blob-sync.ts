@@ -30,6 +30,8 @@ export interface V5RuntimeOperation {
   incarnationId: string;
   seq: bigint;
   change: string;
+  /** Original mutation time for an operation captured from the local journal. */
+  sourceChangedAt?: string;
   versions: Versions;
 }
 

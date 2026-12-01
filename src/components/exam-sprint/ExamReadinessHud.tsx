@@ -1,14 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { CalendarBlank, Play, X } from '@phosphor-icons/react';
+import { CalendarBlank, Play } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { Z_INDEX } from '@/config/zIndex';
+import {
+  DsDialog,
+  DsDialogBody,
+  DsDialogFooter,
+  DsDialogHeader,
+  DsDialogTitle,
+} from '@/components/ui/DsDialog';
+import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import {
   SPRINT_BUDGET_PRESETS,
   clampSprintBudgetMinutes,
@@ -101,27 +105,10 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
     }
   }, [config?.examDate, config?.sprintBudgetMinutes, configOpen, readiness?.examDate]);
 
-  useEffect(() => {
-    if (!configOpen) return undefined;
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isComposingKeyEvent(event) && !savingRef.current) {
-        event.preventDefault();
-        setConfigOpen(false);
-      }
-    };
-    window.addEventListener('keydown', handleEscape);
-    const unregisterBack = registerBackHandler(() => {
-      if (!savingRef.current) {
-        setConfigOpen(false);
-      }
-      return true;
-    }, BACK_PRIORITY.overlay);
-    return () => {
-      window.removeEventListener('keydown', handleEscape);
-      unregisterBack();
-    };
-  }, [configOpen]);
+  const handleCloseConfig = (nextOpen: boolean) => {
+    if (!nextOpen && savingRef.current) return;
+    setConfigOpen(nextOpen);
+  };
 
   if (!readiness) return null;
 
@@ -202,117 +189,107 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
     }
   };
 
-  const configDialogContent = configOpen ? (
-    <div
-      role="dialog"
-      aria-modal="true"
+  const configDialog = (
+    <DsDialog
+      open={configOpen}
+      onOpenChange={handleCloseConfig}
+      closeOnOverlay={!savingConfig}
+      showClose={!savingConfig}
+      maxWidth="max-w-[400px]"
       aria-label={t('examSprint.hud.editConfigLabel')}
-      data-testid="exam-horizon-config-dialog"
-      style={{ zIndex: Z_INDEX.modal }}
-      onClick={() => { if (!savingRef.current) setConfigOpen(false); }}
-      className="fixed inset-0 flex items-center justify-center bg-background/75 p-4 backdrop-blur-xs"
     >
-      <div
-        onClick={(event) => event.stopPropagation()}
-        className="w-full max-w-[400px] rounded-xl border border-border/35 bg-card p-5 shadow-xl"
-      >
-        <div className="mb-4 flex items-center justify-between gap-2 border-b border-border/35 pb-3">
-          <h3 className="text-sm font-semibold text-foreground">
-            {t('examSprint.hud.editConfigLabel')}
-          </h3>
-          <button
-            type="button"
-            disabled={savingConfig}
-            aria-label={t('examSprint.hud.cancelConfig')}
-            onClick={() => { if (!savingRef.current) setConfigOpen(false); }}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
+      <div data-testid="exam-horizon-config-dialog">
+        <DsDialogHeader>
+          <DsDialogTitle>{t('examSprint.hud.editConfigLabel')}</DsDialogTitle>
+        </DsDialogHeader>
 
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor="exam-sprint-date-input"
-                className="text-xs font-medium text-foreground"
-              >
-                {t('examSprint.hud.examDateField')}
-              </label>
-              {draftExamDate ? (
-                <button
-                  type="button"
-                  onClick={() => setDraftExamDate('')}
-                  className="text-xs text-muted-foreground hover:text-foreground"
+        <DsDialogBody>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="exam-sprint-date-input"
+                  className="text-xs font-medium text-foreground"
                 >
-                  {t('examSprint.hud.clearExamDate')}
-                </button>
-              ) : null}
-            </div>
-            <input
-              id="exam-sprint-date-input"
-              type="date"
-              value={draftExamDate}
-              onChange={(event) => setDraftExamDate(event.target.value)}
-              className="min-h-[44px] w-full rounded-lg border border-border/35 bg-background px-3 py-2 font-mono text-sm tabular-nums text-foreground focus:border-primary/50 focus:outline-none"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <span className="block text-xs font-medium text-foreground">
-              {t('examSprint.hud.budgetField')}
-            </span>
-            <div className="grid grid-cols-4 gap-2">
-              {SPRINT_BUDGET_PRESETS.map((minutes) => {
-                const active = draftBudget === minutes;
-                return (
-                  <button
-                    key={minutes}
+                  {t('examSprint.hud.examDateField')}
+                </label>
+                {draftExamDate ? (
+                  <DsButton
                     type="button"
-                    aria-pressed={active}
-                    onClick={() => setDraftBudget(minutes)}
-                    className={cn(
-                      'min-h-[44px] rounded-lg border px-2 py-1.5 font-mono text-xs font-medium tabular-nums transition-colors active:scale-95 active:opacity-80',
-                      active
-                        ? 'border-primary/50 bg-primary/12 text-primary'
-                        : 'border-border/35 bg-card text-foreground hover:bg-muted/50',
-                    )}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setDraftExamDate('')}
+                    className="!h-6 !min-h-0 !px-1.5 text-xs text-muted-foreground hover:text-foreground"
                   >
-                    {t('examSprint.hud.budgetMinutesOption', { minutes })}
-                  </button>
-                );
-              })}
+                    {t('examSprint.hud.clearExamDate')}
+                  </DsButton>
+                ) : null}
+              </div>
+              <input
+                id="exam-sprint-date-input"
+                type="date"
+                value={draftExamDate}
+                onChange={(event) => setDraftExamDate(event.target.value)}
+                className="min-h-[44px] w-full rounded-lg border border-border/35 bg-background px-3 py-2 font-mono text-sm tabular-nums text-foreground focus:border-primary/50 focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-foreground">
+                {t('examSprint.hud.budgetField')}
+              </span>
+              <div className="grid grid-cols-4 gap-2">
+                {SPRINT_BUDGET_PRESETS.map((minutes) => {
+                  const active = draftBudget === minutes;
+                  return (
+                    <DsButton
+                      key={minutes}
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-pressed={active}
+                      onClick={() => setDraftBudget(minutes)}
+                      className={cn(
+                        'min-h-[44px] w-full justify-center rounded-lg border px-2 py-1.5 font-mono text-xs font-medium tabular-nums transition-colors active:scale-95 active:opacity-80',
+                        active
+                          ? 'border-primary/50 bg-primary/12 text-primary hover:bg-primary/15 hover:text-primary'
+                          : 'border-border/35 bg-card text-foreground hover:bg-muted/50',
+                      )}
+                    >
+                      {t('examSprint.hud.budgetMinutesOption', { minutes })}
+                    </DsButton>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
+        </DsDialogBody>
 
-        <div className="mt-5 flex items-center justify-end gap-2 border-t border-border/35 pt-3.5">
-          <button
+        <DsDialogFooter>
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             disabled={savingConfig}
-            onClick={() => { if (!savingRef.current) setConfigOpen(false); }}
-            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border/35 bg-card px-4 py-2 text-xs font-medium text-foreground hover:bg-muted/50 disabled:opacity-50"
+            onClick={() => handleCloseConfig(false)}
+            className="min-h-[44px] rounded-lg border border-border/35 bg-card px-4 py-2 text-xs font-medium text-foreground hover:bg-muted/50 disabled:opacity-50"
           >
             {t('examSprint.hud.cancelConfig')}
-          </button>
-          <button
+          </DsButton>
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             disabled={savingConfig}
             onClick={() => void handleSaveConfig()}
-            className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            className="min-h-[44px] rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground disabled:opacity-50"
           >
             {t('examSprint.hud.saveConfig')}
-          </button>
-        </div>
+          </DsButton>
+        </DsDialogFooter>
       </div>
-    </div>
-  ) : null;
-
-  const configDialog =
-    configDialogContent && typeof document !== 'undefined'
-      ? createPortal(configDialogContent, document.body)
-      : configDialogContent;
+    </DsDialog>
+  );
 
   if (variant === 'study-space-header') {
     return (
@@ -415,26 +392,46 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       <section
         data-testid="exam-readiness-hud-mobile"
         className={cn(
-          'flex flex-col gap-3 rounded-xl border border-border/50 bg-card/55 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-5',
+          'flex flex-col gap-2.5 rounded-xl border border-border/45 bg-card/55 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4',
           className,
         )}
       >
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-medium text-foreground">
-              {countdownText}
-            </span>
-            <span className="h-3 w-px shrink-0 bg-border/50" aria-hidden="true" />
-            <span className="font-mono tabular-nums text-muted-foreground">{forecastLabel}</span>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-sm font-medium text-foreground">
+                {countdownText}
+              </span>
+              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                {forecastLabel}
+              </span>
+            </div>
+
+            <DsButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="hud-mobile-set-exam"
+              onClick={() => setConfigOpen(true)}
+              className={cn(
+                coarseHitClassFor28,
+                '!h-7 !min-h-0 shrink-0 gap-1 rounded-md !px-2 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+            >
+              <CalendarBlank size={13} aria-hidden="true" />
+              <span className="whitespace-nowrap">
+                {hasExamDate ? readiness.examDate : t('examSprint.hud.setExamDate')}
+              </span>
+            </DsButton>
           </div>
 
           {(breakdownParts.length > 0 || readiness.newIntakeFrozen || (hasSprintItems && readiness.deferredBacklogCount > 0)) ? (
             <div
               data-testid="hud-mobile-breakdown"
-              className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground"
+              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground"
             >
               {breakdownParts.length > 0 ? (
-                <span className="font-mono tabular-nums text-foreground/80">
+                <span className="font-mono tabular-nums text-muted-foreground">
                   {breakdownParts.join(' · ')}
                 </span>
               ) : null}
@@ -452,21 +449,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:flex-nowrap">
-          <DsButton
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-testid="hud-mobile-set-exam"
-            onClick={() => setConfigOpen(true)}
-            className="min-h-[44px] px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground sm:min-h-0"
-          >
-            <CalendarBlank size={14} aria-hidden="true" />
-            <span>
-              {hasExamDate ? readiness.examDate : t('examSprint.hud.setExamDate')}
-            </span>
-          </DsButton>
-
+        <div className="flex items-center sm:shrink-0">
           <DsButton
             type="button"
             variant="ghost"
@@ -474,9 +457,9 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             disabled={sprintButtonDisabled}
             data-testid="hud-mobile-sprint-cta"
             onClick={() => handleStartSprint('mobile-banner')}
-            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/40 bg-primary/15 px-3.5 text-xs font-medium tabular-nums text-primary hover:bg-primary/25 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
+            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/35 bg-primary/12 px-3.5 text-xs font-medium tabular-nums text-primary hover:bg-primary/20 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:h-8 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
           >
-            {!sprintButtonDisabled ? <Play size={13} weight="fill" aria-hidden="true" /> : null}
+            {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
           </DsButton>
         </div>

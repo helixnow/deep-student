@@ -12,7 +12,7 @@ import { DEFAULT_MIGRATIONS_DIR } from '../../../platform/storage/migration/defi
 import { StorageError, type DatabaseHandle, type SqlExecutor } from '../../../platform/storage/api.ts';
 import { createMigrationWorker, type MigrationWorker, type MigrationWorkerReport } from '../../../platform/storage/node.ts';
 import { DATABASE_IDS, type CoordinatedId } from './migrations.ts';
-import { databasePath, resolveTargetAndPending, TOTAL_DATABASES } from './paths.ts';
+import { auditDatabasePath, databasePath, resolveTargetAndPending, TOTAL_DATABASES } from './paths.ts';
 import {
   aggregateSchemaRegistry, calculateGlobalVersion, checkDependencies, type DatabaseOpener, type SchemaRegistry,
 } from '../repository/schema-registry.ts';
@@ -122,8 +122,10 @@ export class Governance {
   private get activeDir(): string { return this.ctx.storage.locations.activeDir; }
 
   /** `try_save_audit_log`：best-effort，失败只影响健康快照。 */
-  trySaveAuditLog(log: Parameters<typeof saveAuditLog>[1]): void {
+  trySaveAuditLog(log: Parameters<typeof saveAuditLog>[1], { createIfMissing = true } = {}): void {
     try {
+      // A snapshot job's start record must not create a slot audit database that masks a legacy source.
+      if (!createIfMissing && !existsSync(auditDatabasePath(this.activeDir))) return;
       const db = this.ctx.storage.database('audit');
       initAuditTable(db);
       saveAuditLog(db, log);

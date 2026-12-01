@@ -335,6 +335,18 @@ export interface Commands {
     error: string;
   };
   /** host/plugins/sync/src/plugin.ts */
+  data_governance_get_record_conflict_local_data: {
+    args: {
+      databaseName: string;
+      tableName: string;
+      recordId: string;
+    };
+    result: {
+      data_json: string | null;
+    };
+    error: string;
+  };
+  /** host/plugins/sync/src/plugin.ts */
   data_governance_get_conflict_previews: {
     args: {
       limit?: number | null;
@@ -468,6 +480,7 @@ export interface Commands {
       mergedDataJson?: string | null;
       expectedConflictIds: number[];
       conflictCopyLabel?: string | null;
+      expectedLocalDataJson?: string | null;
     };
     result: null;
     error: string;
@@ -541,6 +554,8 @@ export type DataGovernanceDiscardQuarantineCommandArgs = Commands['data_governan
 export type DataGovernanceDiscardQuarantineCommandResult = Commands['data_governance_discard_quarantine']['result'];
 export type DataGovernanceExportSyncDataCommandArgs = Commands['data_governance_export_sync_data']['args'];
 export type DataGovernanceExportSyncDataCommandResult = Commands['data_governance_export_sync_data']['result'];
+export type DataGovernanceGetRecordConflictLocalDataCommandArgs = Commands['data_governance_get_record_conflict_local_data']['args'];
+export type DataGovernanceGetRecordConflictLocalDataCommandResult = Commands['data_governance_get_record_conflict_local_data']['result'];
 export type DataGovernanceGetConflictPreviewsCommandArgs = Commands['data_governance_get_conflict_previews']['args'];
 export type DataGovernanceGetConflictPreviewsCommandResult = Commands['data_governance_get_conflict_previews']['result'];
 export type DataGovernanceGetPendingBreakdownCommandArgs = Commands['data_governance_get_pending_breakdown']['args'];

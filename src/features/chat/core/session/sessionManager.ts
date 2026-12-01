@@ -8,6 +8,7 @@
 import type { StoreApi } from 'zustand';
 import type { ChatStore } from '../types';
 import { createChatStore } from '../store/createChatStore';
+import { revokeAttachmentBlobUrls } from '../store/attachmentBlobUtils';
 import { autoSave } from '../middleware/autoSave';
 import { chunkBuffer } from '../middleware/chunkBuffer';
 import {
@@ -353,7 +354,7 @@ export class SessionManagerImpl implements ISessionManager {
       this.destroyingSessions.delete(sessionId);
     }
 
-    // 发送事件
+    revokeAttachmentBlobUrls(store.getState().attachments);
     this.emit({ type: 'session-destroyed', sessionId });
 
     await adapterCleanup;
@@ -689,13 +690,14 @@ export class SessionManagerImpl implements ISessionManager {
     this.sessionMeta.delete(sessionId);
     this.lruOrder = this.lruOrder.filter((id) => id !== sessionId);
 
-    // 发送事件
+    revokeAttachmentBlobUrls(currentStore.getState().attachments);
     this.emit({ type: 'session-evicted', sessionId });
   }
 
   private isRuntimeBusyForEviction(state: ChatStore): boolean {
     return (
       state.sessionStatus === 'streaming' ||
+      state.attachments.some((attachment) => attachment.status === 'uploading') ||
       // 🔧 P0-3 读路径收敛：经 readBlockingInteraction 单一入口读取，
       // 兼容 pendingBlockingInteraction（SSOT）与 pendingApprovalRequest（旧镜像）
       readBlockingInteraction(state) !== null ||

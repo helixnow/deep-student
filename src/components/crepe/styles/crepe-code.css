@@ -56,6 +56,9 @@
 
 /* ===== Code Block Shell & Tools ===== */
 .crepe-editor-wrapper .milkdown .milkdown-code-block {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
   background: var(--notes-surface-subtle, hsl(var(--foreground) / 3.5%));
   border: 0;
   border-radius: 10px;
@@ -163,6 +166,10 @@
 
 /* ===== LaTeX / Math Preview Panel (flattened, no box-in-box) ===== */
 .crepe-editor-wrapper .milkdown .milkdown-code-block .preview-panel {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: transparent;
   border: 0;
   color: var(--notes-ink, hsl(var(--foreground)));
@@ -172,11 +179,18 @@
 }
 
 .crepe-editor-wrapper .milkdown-code-block .preview-panel .preview {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: transparent;
   border: 0;
   color: var(--notes-ink, hsl(var(--foreground)));
   padding: 0.75rem 1rem;
   border-radius: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 
 .crepe-editor-wrapper .milkdown-code-block .preview-panel .preview-label {

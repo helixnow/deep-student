@@ -264,8 +264,8 @@
   }
 
   .mm-toolbar {
-    height: 44px;
-    padding: 0 6px;
+    height: 40px;
+    padding: 0 8px;
   }
 
   .mm-toolbar > div:first-child {
@@ -521,10 +521,15 @@
   }
 
   .mm-toolbar > div:first-child .ds-btn {
-    min-width: 44px;
-    min-height: 44px;
-    padding-right: 8px;
-    padding-left: 8px;
+    position: relative;
+    padding-right: 6px;
+    padding-left: 6px;
+  }
+
+  .mm-toolbar > div:first-child .ds-btn::after {
+    content: '';
+    position: absolute;
+    inset: -8px;
   }
 
   .mindmap-container .react-flow__controls-button {

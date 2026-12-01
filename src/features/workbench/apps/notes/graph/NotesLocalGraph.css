@@ -1,13 +1,18 @@
-/* 局部图谱页（统一右侧栏第三页签） */
+/* 局部图谱页（统一右侧栏图谱页签） */
 
 .notes-graph-tab {
   display: flex;
   flex: 1 1 auto;
   min-height: 0;
   flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 .notes-graph-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
@@ -15,6 +20,7 @@
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid hsl(var(--border) / 60%);
+  background: hsl(var(--background) / 96%);
 }
 
 .notes-graph-depth {
@@ -26,18 +32,25 @@
 }
 
 .notes-graph-depth button {
-  height: 22px;
-  padding: 0 8px;
+  height: 26px;
+  padding: 0 9px;
   border: 0;
   border-radius: calc(var(--notes-radius-control, 6px) - 2px);
   color: hsl(var(--muted-foreground));
   background: transparent;
   font: inherit;
-  font-size: 11px;
+  font-size: 0.75rem;
   cursor: pointer;
   transition:
     background-color var(--notes-hover-transition, 120ms ease),
     color var(--notes-hover-transition, 120ms ease);
+}
+
+@media (pointer: coarse) {
+  .notes-graph-depth button {
+    min-height: 36px;
+    padding: 0 12px;
+  }
 }
 
 .notes-graph-depth button:hover {
@@ -58,9 +71,14 @@
 .notes-graph-body {
   position: relative;
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 280px;
   display: flex;
   flex-direction: column;
+}
+
+.notes-graph-body[data-state='message'] {
+  flex: 1 1 auto;
+  min-height: 180px;
 }
 
 .notes-graph-canvas {
@@ -68,13 +86,18 @@
   inset: 0;
 }
 
-/* 画布内节点：小圆点 + 标签，度数越远越淡 */
+/* 画布内节点：圆点 + 清晰可读标签（12.5px–13px，最多两行换行省略） */
 .notes-graph-node {
   position: relative;
   display: grid;
-  max-width: 132px;
+  max-width: 152px;
   justify-items: center;
   gap: 3px;
+  border: 0;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
   cursor: pointer;
 }
 
@@ -118,9 +141,9 @@
 }
 
 .notes-graph-node-degree {
-  padding: 0 4px;
+  padding: 1px 6px;
   border-radius: 999px;
-  font-size: 9px;
+  font-size: 0.6875rem;
   line-height: 1.35;
 }
 
@@ -149,31 +172,26 @@
 }
 
 .notes-graph-node-label {
-  max-width: 132px;
+  display: -webkit-box;
+  max-width: 144px;
   overflow: hidden;
-  color: hsl(var(--foreground) / 88%);
-  font-size: 10.5px;
-  line-height: 1.25;
+  color: hsl(var(--foreground) / 90%);
+  font-size: 0.7813rem;
+  line-height: 1.3;
   text-align: center;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 
 .notes-graph-node[data-degree='2'] .notes-graph-node-label {
   color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
 }
 
 .notes-graph-node[data-ghost='true'] .notes-graph-node-label {
   color: hsl(var(--muted-foreground) / 80%);
   font-style: italic;
-}
-
-.notes-graph-node {
-  border: 0;
-  padding: 2px 4px;
-  border-radius: 6px;
-  background: transparent;
-  font: inherit;
 }
 
 .notes-graph-node:focus-visible {
@@ -183,17 +201,18 @@
 
 .notes-graph-node[data-active='true'] .notes-graph-node-label {
   color: hsl(var(--primary));
+  font-size: 0.8125rem;
   font-weight: 600;
 }
 
 .notes-graph-node-badge {
-  padding: 0 5px;
+  padding: 1px 6px;
   border-radius: 999px;
   background: hsl(var(--primary) / 14%);
   color: hsl(var(--primary));
-  font-size: 9.5px;
+  font-size: 0.6875rem;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 /* 边锚点柄不可见（仅供 xyflow 连线定位） */
@@ -241,15 +260,6 @@
   white-space: nowrap;
 }
 
-.notes-graph-edges-item.is-cycle {
-  color: hsl(var(--warning));
-}
-
-.notes-graph-edges-item.is-cycle .notes-graph-edges-kind {
-  background: hsl(var(--warning) / 14%);
-  color: hsl(var(--warning));
-}
-
 /* 工具栏图例（仅当图中存在 noteref 边时渲染） */
 .notes-graph-legend {
   display: inline-flex;
@@ -292,54 +302,6 @@
   border-top: 1px solid hsl(var(--border) / 60%);
   color: hsl(var(--muted-foreground));
   font-size: 11px;
-}
-
-.notes-graph-edges-summary {
-  padding: 6px 12px 8px;
-  flex: 0 0 auto;
-  border-top: 1px solid hsl(var(--border) / 60%);
-  background: hsl(var(--muted) / 22%);
-  display: grid;
-  gap: 4px;
-}
-
-.notes-graph-edges-heading {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: hsl(var(--muted-foreground));
-}
-
-.notes-graph-edges-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-  gap: 2px;
-  max-height: 84px;
-  overflow-y: auto;
-}
-
-.notes-graph-edges-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: hsl(var(--foreground) / 88%);
-}
-
-.notes-graph-edges-kind {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: hsl(var(--muted));
-  color: hsl(var(--muted-foreground));
-  font-size: 10px;
-}
-
-.notes-graph-edges-more {
-  font-size: 10.5px;
-  color: hsl(var(--muted-foreground));
 }
 
 /* 懒加载占位（与导图 pane 骨架同款脉冲条） */

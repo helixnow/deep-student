@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { TextAlignLeft, Calendar, CaretRight, Tag, Clock, X, Plus, PencilSimple, Check, Books, ArrowsInLineVertical, ArrowsOutLineVertical } from "@phosphor-icons/react";
 import { CustomScrollArea } from "@/components/custom-scroll-area";
 import { Separator } from "@/components/ui/shad/Separator";
-import { cn } from "../../lib/utils";
+import { cn } from "@/utils/cn";
 import { Input } from "@/components/ui/shad/Input";
 import { Badge } from "@/components/ui/shad/Badge";
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -164,16 +164,23 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
         let inFence = false;
         let headingCount = 0;
 
-        /** 标题后首个非空正文行（hover 预览）；最多向后看 6 行，跳过代码围栏 */
+        /** 标题后首个非空正文行（hover 预览）；最多向后看 6 行，跳过代码与公式围栏 */
         const extractPreview = (headingIndex: number): string => {
             let fenced = false;
+            let mathFenced = false;
             for (let i = headingIndex + 1; i < Math.min(headingIndex + 7, lines.length); i++) {
                 const line = lines[i];
+                const trimmed = line.trim();
                 if (isFenceLine(line)) {
                     fenced = !fenced;
                     continue;
                 }
                 if (fenced) continue;
+                if (trimmed === '$$') {
+                    mathFenced = !mathFenced;
+                    continue;
+                }
+                if (mathFenced || (trimmed.startsWith('$$') && trimmed.endsWith('$$'))) continue;
                 if (/^(#{1,6})\s+/.test(line)) return '';
                 const preview = normalizePreviewLine(line);
                 if (preview) return preview;
@@ -375,6 +382,11 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     const collapsibleKeys = useMemo(
         () => headings.filter((heading) => hasChildrenById.get(heading.id)).map((heading) => heading.collapseKey),
         [headings, hasChildrenById],
+    );
+
+    const minHeadingLevel = useMemo(
+        () => (headings.length > 0 ? Math.min(...headings.map((heading) => heading.level)) : 1),
+        [headings],
     );
 
     const allOutlineCollapsed = collapsibleKeys.length > 0 && collapsibleKeys.every((key) => collapsedKeys.has(key));
@@ -726,19 +738,19 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
 
     if (!effectiveActive) {
         return (
-            <div className="flex flex-col h-full items-center justify-center text-muted-foreground/50 bg-muted/5">
-                <p className="text-xs">{t('notes:context.select_hint')}</p>
+            <div className="flex flex-col h-full items-center justify-center text-muted-foreground/60 bg-muted/5 px-4 text-center">
+                <p className="text-sm">{t('notes:context.select_hint')}</p>
             </div>
         );
     }
 
     const outlineHeader = showOutline ? (
-        <div className="px-3 pt-3 pb-1 flex items-center gap-1.5">
-            <h3 className="text-xs font-medium text-muted-foreground flex flex-1 items-center gap-1.5 min-w-0">
-                <TextAlignLeft className="w-3.5 h-3.5 shrink-0" />
+        <div className="px-3 pt-2.5 pb-1 flex items-center gap-1.5">
+            <h3 className="text-sm font-medium text-muted-foreground flex flex-1 items-center gap-1.5 min-w-0">
+                <TextAlignLeft className="w-4 h-4 shrink-0" />
                 <span className="truncate">{t('notes:context.outline')}</span>
                 {headings.length > 0 && (
-                    <span className="ml-auto text-2xs font-mono tabular-nums font-normal text-muted-foreground/60">
+                    <span className="ml-auto text-xs font-mono tabular-nums font-normal text-muted-foreground/70">
                         {headings.length}
                     </span>
                 )}
@@ -748,7 +760,10 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                     variant="ghost"
                     size="sm"
                     iconOnly
-                    className="!h-5 !w-5 !min-w-0 shrink-0 text-muted-foreground/70 hover:text-foreground transition-colors duration-150 motion-reduce:transition-none"
+                    className={cn(
+                        "notes-outline-collapse-all shrink-0 text-muted-foreground/70 hover:text-foreground transition-colors duration-150 motion-reduce:transition-none",
+                        coarseHitClassFor24,
+                    )}
                     onClick={toggleCollapseAll}
                     aria-label={allOutlineCollapsed
                         ? t('notes:editorV2.outline_expand_all')
@@ -768,12 +783,13 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     ) : null;
 
     const outlineBody = showOutline ? (
-        <div className="px-3 pb-3 pt-0 space-y-0.5">
+        <div className="px-3 pb-2.5 pt-0 space-y-0.5">
             {headings.length > 0 ? (
                 visibleHeadings.map((heading, index) => {
                     const isActive = activeHeadingId === heading.id;
                     const hasChildren = hasChildrenById.get(heading.id) ?? false;
                     const isCollapsed = collapsedKeys.has(heading.collapseKey);
+                    const indentDepth = Math.max(0, heading.level - minHeadingLevel);
                     return (
                         <div
                             key={heading.id}
@@ -788,38 +804,43 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                     : "hover:bg-[var(--interactive-hover)]",
                             )}
                         >
-                            {/* 层级缩进线：每深一级增加一条竖向导轨 */}
-                            {heading.level > 1 && Array.from({ length: heading.level - 1 }).map((_, guideIndex) => (
+                            {/* 层级缩进线：相对文档最浅标题层级每深一级增加一条竖向导轨 */}
+                            {indentDepth > 0 && Array.from({ length: indentDepth }).map((_, guideIndex) => (
                                 <span
                                     key={guideIndex}
-                                    className="w-2 shrink-0 self-stretch border-l border-border/50 ml-[3px]"
+                                    className="w-2.5 shrink-0 self-stretch border-l border-border/50 ml-1"
                                     aria-hidden="true"
                                 />
                             ))}
-                            {hasChildren ? (
-                                <DsButton
-                                    variant="ghost" iconOnly size="sm"
-                                    className="notes-outline-caret !h-auto !w-4 !min-w-0 shrink-0 self-stretch !rounded-sm !p-0 text-muted-foreground/70 hover:text-foreground hover:!bg-transparent [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11"
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        toggleCollapsed(heading.collapseKey);
-                                    }}
-                                    aria-expanded={!isCollapsed}
-                                    aria-label={isCollapsed
-                                        ? t('notes:editorV2.outline_expand', { defaultValue: '展开分组' })
-                                        : t('notes:editorV2.outline_collapse', { defaultValue: '折叠分组' })}
-                                >
-                                    <CaretRight
+                            {collapsibleKeys.length > 0 ? (
+                                hasChildren ? (
+                                    <DsButton
+                                        variant="ghost" iconOnly size="sm"
                                         className={cn(
-                                            "w-3 h-3 transition-transform duration-150 ease-out motion-reduce:transition-none",
-                                            !isCollapsed && "rotate-90",
+                                            "notes-outline-caret shrink-0 self-center text-muted-foreground/70 hover:text-foreground",
+                                            coarseHitClassFor24,
                                         )}
-                                        aria-hidden="true"
-                                    />
-                                </DsButton>
-                            ) : (
-                                <span className="w-4 shrink-0 [@media(pointer:coarse)]:w-11" aria-hidden="true" />
-                            )}
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleCollapsed(heading.collapseKey);
+                                        }}
+                                        aria-expanded={!isCollapsed}
+                                        aria-label={isCollapsed
+                                            ? t('notes:editorV2.outline_expand', { defaultValue: '展开分组' })
+                                            : t('notes:editorV2.outline_collapse', { defaultValue: '折叠分组' })}
+                                    >
+                                        <CaretRight
+                                            className={cn(
+                                                "w-3.5 h-3.5 transition-transform duration-150 ease-out motion-reduce:transition-none",
+                                                !isCollapsed && "rotate-90",
+                                            )}
+                                            aria-hidden="true"
+                                        />
+                                    </DsButton>
+                                ) : (
+                                    <span className="notes-outline-caret-spacer shrink-0" aria-hidden="true" />
+                                )
+                            ) : null}
                             <DsButton
                                 ref={(el) => {
                                     if (el) outlineButtonRefs.current.set(heading.id, el);
@@ -827,19 +848,18 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                 }}
                                 variant="ghost" size="sm"
                                 className={cn(
-                                    "!h-auto !w-auto min-w-0 flex-1 !flex-col !items-start !justify-start gap-0 !rounded-sm !px-1 !py-1 !text-left text-xs hover:!bg-transparent",
-                                    "[@media(pointer:coarse)]:!py-2.5 [@media(pointer:coarse)]:!min-h-11",
-                                    heading.level === 1 && "font-medium",
+                                    "notes-outline-item min-w-0 flex-1 text-left text-sm leading-snug",
+                                    heading.level === minHeadingLevel && "font-medium",
                                     isActive
                                         ? "text-foreground font-medium"
                                         : cn(
                                             "hover:text-foreground",
                                             heading.level === 1 && "text-foreground",
-                                            heading.level === 2 && "text-muted-foreground",
-                                            heading.level === 3 && "text-muted-foreground/80",
-                                            heading.level === 4 && "text-muted-foreground/70",
-                                            heading.level === 5 && "text-muted-foreground/60",
-                                            heading.level === 6 && "text-muted-foreground/50",
+                                            heading.level === 2 && "text-foreground/90",
+                                            heading.level === 3 && "text-muted-foreground",
+                                            heading.level === 4 && "text-muted-foreground/85",
+                                            heading.level === 5 && "text-muted-foreground/75",
+                                            heading.level === 6 && "text-muted-foreground/65",
                                         ),
                                 )}
                                 onClick={() => handleHeadingClick(heading)}
@@ -850,7 +870,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                 <span className="w-full min-w-0 truncate">{heading.text}</span>
                                 {heading.preview && (
                                     <span
-                                        className="notes-outline-preview w-full min-w-0 truncate text-[10px] font-normal leading-[18px] text-muted-foreground/60"
+                                        className="notes-outline-preview w-full min-w-0 truncate text-xs font-normal leading-snug text-muted-foreground/65"
                                         aria-hidden="true"
                                     >
                                         {heading.preview}
@@ -861,28 +881,28 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                     );
                 })
             ) : props.contentStatus === 'error' ? (
-                <div className="py-5 px-1 text-center space-y-2">
-                    <p className="text-[11px] text-muted-foreground/60">
+                <div className="py-3 px-1 text-center space-y-2">
+                    <p className="text-sm text-muted-foreground/75">
                         {t('notes:context.content_load_failed', { defaultValue: '正文加载失败，大纲不可用。' })}
                     </p>
                     {props.onRetryContent && (
-                        <DsButton variant="secondary" size="sm" className="h-7 px-3 text-xs" onClick={props.onRetryContent}>
+                        <DsButton variant="ghost" size="sm" className="px-3 text-sm" onClick={props.onRetryContent}>
                             {t('common:retry', { defaultValue: '重试' })}
                         </DsButton>
                     )}
                 </div>
             ) : props.contentStatus === 'loading' ? (
-                <div className="py-5 px-1 text-center">
-                    <p className="text-[11px] text-muted-foreground/50">
+                <div className="py-3 px-1 text-center">
+                    <p className="text-sm text-muted-foreground/65">
                         {t('notes:context.content_loading', { defaultValue: '正在加载正文…' })}
                     </p>
                 </div>
             ) : (
-                <div className="py-5 px-1 text-center space-y-1">
-                    <p className="text-[11px] text-muted-foreground/55">
+                <div className="py-3 px-1 text-center space-y-1">
+                    <p className="text-sm text-muted-foreground/70">
                         {t('notes:context.no_headings')}
                     </p>
-                    <p className="text-[10px] text-muted-foreground/40 leading-snug">
+                    <p className="text-xs text-muted-foreground/55 leading-snug">
                         {t('notes:context.outline_empty_hint')}
                     </p>
                 </div>
@@ -893,22 +913,26 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     const metadataSection = showProperties ? (
         <div
             className={cn(
-                "notes-context-metadata space-y-4 px-3 py-3",
+                "notes-context-metadata space-y-3 px-3 py-2.5",
                 Boolean(props.beforeOutline) && "border-t border-border/35",
             )}
         >
-            {/* Dates — compact, consistent formatting */}
-            <div className="space-y-1.5">
-                <div className="flex min-h-7 items-center gap-2 text-muted-foreground">
-                    <Calendar className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                    <span className="w-14 shrink-0 text-xs">{t('notes:context.created')}</span>
+            {/* Dates — compact two-column rows with subtle hairline */}
+            <div className="divide-y divide-border/40">
+                <div className="flex min-h-9 items-center justify-between gap-3 py-1.5 text-sm text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                        <Calendar className="w-4 h-4 shrink-0 opacity-75" />
+                        <span>{t('notes:context.created')}</span>
+                    </span>
                     <span className="text-foreground/90 tabular-nums truncate">
                         {formatPanelDate(effectiveActive.created_at, dateLocale)}
                     </span>
                 </div>
-                <div className="flex min-h-7 items-center gap-2 text-muted-foreground">
-                    <Clock className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                    <span className="w-14 shrink-0 text-xs">{t('notes:context.updated')}</span>
+                <div className="flex min-h-9 items-center justify-between gap-3 py-1.5 text-sm text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                        <Clock className="w-4 h-4 shrink-0 opacity-75" />
+                        <span>{t('notes:context.updated')}</span>
+                    </span>
                     <span className="text-foreground/90 tabular-nums truncate">
                         {formatPanelDate(effectiveActive.updated_at, dateLocale)}
                     </span>
@@ -916,21 +940,21 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
             </div>
 
             {/* Tags — prominent section */}
-            <div className="space-y-2">
+            <div className="space-y-1.5 pt-0.5">
                 <div className="flex items-center gap-1.5">
-                    <Tag className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                    <h3 className="text-xs font-medium text-muted-foreground">
+                    <Tag className="w-4 h-4 text-muted-foreground shrink-0" />
+                    <h3 className="text-sm font-medium text-muted-foreground">
                         {t('notes:context.tags')}
                     </h3>
                     {hasTags && (
-                        <span className="ml-auto text-[10px] font-mono tabular-nums font-normal text-muted-foreground/60">
+                        <span className="ml-auto text-xs font-mono tabular-nums font-normal text-muted-foreground/70">
                             {userTags.length}
                         </span>
                     )}
                 </div>
 
                 {!hasTags && !isAddingTag && (
-                    <p className="pl-0.5 text-xs leading-snug text-muted-foreground/70">
+                    <p className="pl-0.5 text-sm leading-snug text-muted-foreground/70">
                         {t('notes:context.tags_empty_hint')}
                     </p>
                 )}
@@ -940,12 +964,12 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                         <Badge
                             key={tag}
                             variant="secondary"
-                            className="notes-context-tag group h-5 max-w-full min-w-0 gap-1 rounded-sm px-1.5 text-xs font-normal transition-colors duration-150 hover:bg-[var(--interactive-hover)]"
+                            className="notes-context-tag group min-h-7 max-w-full min-w-0 gap-1 rounded-md px-2 py-0.5 text-sm font-normal transition-colors duration-150 hover:bg-[var(--interactive-hover)]"
                         >
                             {canEditTags && editingTag === tag ? (
                                 <span className="flex items-center gap-1">
                                     <Input
-                                        className="h-4 w-20 px-1 py-0 text-[11px] [@media(pointer:coarse)]:min-h-11"
+                                        className="h-8 w-24 px-2 py-1 text-base sm:text-sm"
                                         value={renameValue}
                                         onChange={e => setRenameValue(e.target.value)}
                                         onKeyDown={e => {
@@ -964,31 +988,31 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                     />
                                     <DsButton
                                         variant="ghost" iconOnly size="sm"
-                                        className="relative !h-4 !w-4 !min-w-0 opacity-70 hover:opacity-100 disabled:opacity-40 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:!w-6 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']"
+                                        className={cn("notes-tag-inline-action opacity-70 hover:opacity-100 disabled:opacity-40", coarseHitClassFor24)}
                                         onClick={handleRenameTag}
                                         disabled={isRenamingTag}
                                         aria-label={t('notes:header.confirm_rename')}
                                     >
-                                        <Check className="w-3 h-3" aria-hidden="true" />
+                                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
                                     </DsButton>
                                     <DsButton
                                         variant="ghost" iconOnly size="sm"
-                                        className={cn("!h-4 !w-4 !min-w-0 opacity-70 hover:opacity-100 disabled:opacity-40 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:!w-6", coarseHitClassFor24)}
+                                        className={cn("notes-tag-inline-action opacity-70 hover:opacity-100 disabled:opacity-40", coarseHitClassFor24)}
                                         onClick={requestRenameAcrossLibrary}
                                         disabled={isRenamingTag}
                                         title={t('notes:header.rename_tag_across_library', { defaultValue: '在整个文库重命名此标签' })}
                                         aria-label={t('notes:header.rename_tag_across_library', { defaultValue: '在整个文库重命名此标签' })}
                                     >
-                                        <Books className="w-3 h-3" aria-hidden="true" />
+                                        <Books className="w-3.5 h-3.5" aria-hidden="true" />
                                     </DsButton>
                                     <DsButton
                                         variant="ghost" iconOnly size="sm"
-                                        className={cn("!h-4 !w-4 !min-w-0 opacity-70 hover:opacity-100 disabled:opacity-40 [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:!w-6", coarseHitClassFor24)}
+                                        className={cn("notes-tag-inline-action opacity-70 hover:opacity-100 disabled:opacity-40", coarseHitClassFor24)}
                                         onClick={handleCancelRenameTag}
                                         disabled={isRenamingTag}
                                         aria-label={t('notes:header.cancel_rename')}
                                     >
-                                        <X className="w-3 h-3" aria-hidden="true" />
+                                        <X className="w-3.5 h-3.5" aria-hidden="true" />
                                     </DsButton>
                                 </span>
                             ) : (
@@ -1004,7 +1028,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                         <>
                                             <DsButton
                                                 variant="ghost" iconOnly size="sm"
-                                                className={cn("!h-4 !w-4 !min-w-0 opacity-0 group-hover:opacity-70 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-70 hover:opacity-100 transition-opacity [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:!w-6", coarseHitClassFor24)}
+                                                className={cn("notes-tag-inline-action opacity-0 group-hover:opacity-70 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-70 hover:opacity-100 transition-opacity", coarseHitClassFor24)}
                                                 ref={(node) => { if (node) renameTriggerRefs.current.set(tag, node); else renameTriggerRefs.current.delete(tag); }}
                                                 onClick={(e) => {
                                                     e.stopPropagation();
@@ -1013,11 +1037,11 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                                 title={t('notes:header.rename_tag')}
                                                 aria-label={`${t('notes:header.rename_tag')}: ${tag}`}
                                             >
-                                                <PencilSimple className="w-3 h-3" aria-hidden="true" />
+                                                <PencilSimple className="w-3.5 h-3.5" aria-hidden="true" />
                                             </DsButton>
                                             <DsButton
                                                 variant="ghost" iconOnly size="sm"
-                                                className={cn("!h-4 !w-4 !min-w-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-70 hover:text-destructive transition-opacity [@media(pointer:coarse)]:!h-6 [@media(pointer:coarse)]:!w-6", coarseHitClassFor24)}
+                                                className={cn("notes-tag-inline-action opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-70 hover:text-destructive transition-opacity", coarseHitClassFor24)}
                                                 onClick={(e) => {
                                                     e.stopPropagation();
                                                     handleRemoveTag(tag);
@@ -1027,7 +1051,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                                     defaultValue: `${t('notes:context.tag_remove')} ${tag}`,
                                                 })}
                                             >
-                                                <X className="w-3 h-3" aria-hidden="true" />
+                                                <X className="w-3.5 h-3.5" aria-hidden="true" />
                                             </DsButton>
                                         </>
                                     )}
@@ -1039,7 +1063,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                     {!canEditTags ? null : isAddingTag ? (
                         <Input
                             ref={tagInputRef}
-                            className="h-6 w-28 text-[11px] px-2 py-0 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-40"
+                            className="h-9 w-36 text-base sm:text-sm px-2.5 py-1.5"
                             value={tagInput}
                             placeholder={t('notes:context.add_tag')}
                             onChange={e => setTagInput(e.target.value)}
@@ -1065,14 +1089,10 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                         <DsButton
                             ref={tagTriggerRef}
                             variant="ghost" size="sm"
-                            className={cn(
-                                "relative inline-flex items-center gap-0.5 rounded-sm text-[11px] text-muted-foreground hover:text-foreground",
-                                "px-1.5 h-6 transition-colors",
-                                "[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:px-2.5"
-                            )}
+                            className="relative inline-flex items-center gap-1 rounded-md px-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
                             onClick={() => setIsAddingTag(true)}
                         >
-                            <Plus className="w-3 h-3" />
+                            <Plus className="w-3.5 h-3.5" />
                             {t('notes:context.add_tag')}
                         </DsButton>
                     )}
@@ -1103,7 +1123,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     if (sections === 'outline') {
         return (
             <div
-                className="notes-context-panel notes-context-panel--outline flex h-full min-h-0 flex-col bg-background text-xs text-foreground"
+                className="notes-context-panel notes-context-panel--outline flex h-full min-h-0 flex-col bg-background text-sm text-foreground"
                 data-sections="outline"
             >
                 <div className="notes-context-outline flex flex-1 flex-col min-h-0">
@@ -1119,7 +1139,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
     if (sections === 'properties') {
         return (
             <div
-                className="notes-context-panel notes-context-panel--properties flex h-full min-h-0 flex-col bg-background text-xs text-foreground"
+                className="notes-context-panel notes-context-panel--properties flex h-full min-h-0 flex-col bg-background text-sm text-foreground"
                 data-sections="properties"
             >
                 <div className="notes-context-properties-scroll flex-1 min-h-0 overflow-y-auto overscroll-contain">
@@ -1133,7 +1153,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
 
     return (
         <div
-            className="notes-context-panel notes-context-panel--all flex h-full min-h-0 flex-col bg-background text-xs text-foreground"
+            className="notes-context-panel notes-context-panel--all flex h-full min-h-0 flex-col bg-background text-sm text-foreground"
             data-sections="all"
         >
             <div className="notes-context-scroll flex-1 min-h-0 overflow-y-auto overscroll-contain">

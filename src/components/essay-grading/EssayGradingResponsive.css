@@ -141,12 +141,20 @@
 /* ── Narrow Essay Result & Stream Renderer (<= 560px / <= 460px container) ── */
 @container essay-result (max-width: 560px) {
   .essay-result-header {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 
   .essay-result-tabs {
-    width: 100%;
-    flex: 0 0 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .essay-result-inline-actions {
+    display: none;
+  }
+
+  .essay-result-overflow-menu {
+    display: inline-flex;
   }
 
   .essay-result-accessory {
@@ -178,6 +186,33 @@
 
   .essay-round-label-compact {
     display: inline;
+  }
+}
+
+@container essay-result (max-width: 480px) {
+  .essay-result-header {
+    padding-inline: 8px;
+  }
+
+  .essay-result-tabs {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 2px;
+    overflow-x: visible;
+  }
+
+  .essay-result-tab-btn {
+    width: 100%;
+    min-width: 0;
+    justify-content: center;
+    padding-inline: 4px;
+    gap: 2px;
+    font-size: 0.7813rem;
+  }
+
+  .essay-result-tab-icon {
+    display: none;
   }
 }
 

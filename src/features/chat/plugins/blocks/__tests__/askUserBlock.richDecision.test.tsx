@@ -40,10 +40,12 @@ describe('AskUserBlockComponent rich decision surfaces (html & openui-lang)', ()
     const canvasStage = container.querySelector('[data-interactive-html-canvas]') as HTMLElement;
     expect(canvasStage).not.toBeNull();
     const canvasId = canvasStage.getAttribute('data-canvas-id')!;
+    const frame = canvasStage.querySelector('iframe.interactive-html-canvas-frame') as HTMLIFrameElement;
 
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          source: frame.contentWindow,
           data: {
             type: 'ds-canvas-submit',
             canvasId,

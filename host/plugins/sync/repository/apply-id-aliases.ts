@@ -19,12 +19,14 @@ import {
   ensureTableAllowedAndExists,
   getTableColumns,
   isLocalDerivedSyncColumn,
+  InvalidCompositeRecordIdError,
   jsonValueToAliasKey,
   jsonValueToSqlParam,
   parseRecordKeyValues,
   pluckSafe,
   primaryKeyColumns,
   quoteIdentifier,
+  resolveLegacyCompositeUpsertId,
   rowToJson,
   selectWithTypes,
   tableColumnNames,
@@ -48,11 +50,20 @@ import {
   suppressEchoChangeLog,
 } from './apply-shared.ts';
 import { compareStrings, registryBusinessUniqueColumns, uniqueIndexColumnGroups } from './apply-record.ts';
+import { userTablesWithColumn } from './apply-refcounts.ts';
 
 export type IdAliasMap = Map<string, string>;
 
 function aliasKey(tableName: string, recordId: string): string {
   return `${tableName}\u001f${recordId}`;
+}
+
+function hasLocalResourceIdentity(db: SqlExecutor, tableName: string, recordId: string): boolean {
+  if (tableName !== 'resources' || !tableExists(db, 'resources')) return false;
+  if (db.pluck('SELECT EXISTS(SELECT 1 FROM resources WHERE id = ?1)', [recordId])) return true;
+  return userTablesWithColumn(db, 'resource_id').some(table => table !== 'resources' && db.pluck(
+    `SELECT EXISTS(SELECT 1 FROM ${quoteIdentifier(table)} WHERE resource_id = ?1)`, [recordId],
+  ));
 }
 
 /** `resolve_persisted_id_alias`（id_alias.rs:45）：只读解析，循环降级为原始 id。 */
@@ -76,7 +87,7 @@ export function resolvePersistedIdAlias(
     } catch (error) {
       databaseError(`读取 ID 别名失败: ${message(error)}`);
     }
-    if (next === null || next === undefined) return current;
+    if (next === null || next === undefined || hasLocalResourceIdentity(db, tableName, current)) return current;
     current = String(next);
   }
 }
@@ -136,7 +147,7 @@ function insertAlias(
   return true;
 }
 
-function loadIdAliases(db: SqlExecutor): IdAliasMap {
+function loadIdAliases(db: SqlExecutor, retireResourceAlias: (remoteId: string, canonicalId: string) => boolean): IdAliasMap {
   ensureIdAliasTable(db);
   let rows;
   try {
@@ -147,7 +158,14 @@ function loadIdAliases(db: SqlExecutor): IdAliasMap {
     databaseError(`读取 __sync_id_aliases 失败: ${message(error)}`);
   }
   const aliases: IdAliasMap = new Map();
-  for (const row of rows) insertAlias(aliases, row.table_name, row.remote_id, row.canonical_id);
+  for (const row of rows) {
+    if (hasLocalResourceIdentity(db, row.table_name, row.remote_id)
+      || (row.table_name === 'resources' && retireResourceAlias(row.remote_id, row.canonical_id))) {
+      db.run('DELETE FROM __sync_id_aliases WHERE table_name = ?1 AND remote_id = ?2', [row.table_name, row.remote_id]);
+    } else {
+      insertAlias(aliases, row.table_name, row.remote_id, row.canonical_id);
+    }
+  }
   return aliases;
 }
 
@@ -167,6 +185,7 @@ export function persistIdAlias(db: SqlExecutor, tableName: string, remoteId: str
 }
 
 function writeIdAlias(db: SqlExecutor, tableName: string, remoteId: string, canonicalId: string): void {
+  if (hasLocalResourceIdentity(db, tableName, remoteId)) return;
   try {
     db.run(
       `INSERT INTO __sync_id_aliases (table_name, remote_id, canonical_id)
@@ -410,7 +429,48 @@ export function remapForeignKeysInObject(
 }
 
 export function buildDownloadIdAliases(db: SqlExecutor, changes: readonly EngineChange[]): IdAliasMap {
-  const aliases = loadIdAliases(db);
+  const incomingResourceDefinitions = new Set<string>();
+  const incomingTouchedResources = new Set<string>();
+  const incomingOwners = new Map<string, EngineChange[]>();
+  for (const change of changes) {
+    if (change.table_name === 'resources') incomingTouchedResources.add(change.record_id);
+    if (change.operation === 'Delete') continue;
+    if (change.table_name === 'resources') incomingResourceDefinitions.add(change.record_id);
+    if (isJsonObject(change.data) && typeof change.data.resource_id === 'string') {
+      const owners = incomingOwners.get(change.data.resource_id) ?? [];
+      owners.push(change);
+      incomingOwners.set(change.data.resource_id, owners);
+    }
+  }
+  const resourceOwnerTables = incomingResourceDefinitions.size > 0
+    ? userTablesWithColumn(db, 'resource_id').filter(table => table !== 'resources') : [];
+  const hasIndependentOwner = (localId: string, incomingId: string): boolean => {
+    const switching = incomingOwners.get(incomingId) ?? [];
+    return resourceOwnerTables.some(table => {
+      const ident = quoteIdentifier(table);
+      if (!db.pluck(`SELECT EXISTS(SELECT 1 FROM ${ident} WHERE resource_id=?1)`, [localId])) return false;
+      const ownerChanges = switching.filter(change => change.table_name === table);
+      if (!ownerChanges.length) return true;
+      const pk = primaryKeyColumns(db, table);
+      if (!pk.length) return true;
+      const ownerKeys = new Set<string>();
+      for (const change of ownerChanges) {
+        const id = resolveLegacyCompositeUpsertId(table, change.record_id, change.data);
+        try { ownerKeys.add(JSON.stringify(parseRecordKeyValues(table, id, pk))); }
+        catch (error) {
+          if (!(error instanceof InvalidCompositeRecordIdError)) throw error;
+        }
+      }
+      return db.all(`SELECT ${pk.map(quoteIdentifier).join(',')} FROM ${ident} WHERE resource_id=?1`, [localId])
+        .some(owner => !ownerKeys.has(JSON.stringify(pk.map(column => String(owner[column])))));
+    });
+  };
+  const aliases = loadIdAliases(db, (remoteId, canonicalId) => incomingResourceDefinitions.has(remoteId) && (
+    incomingTouchedResources.has(canonicalId) || incomingOwners.has(canonicalId)
+    // Without an incoming owner switching to the remote ID, a local reference
+    // to the canonical ID may be the result of this very alias.
+    || (incomingOwners.has(remoteId) && hasIndependentOwner(canonicalId, remoteId))
+  ));
   for (;;) {
     const before = aliases.size;
     const batchBusinessKeys = new Map<string, string>();
@@ -421,15 +481,26 @@ export function buildDownloadIdAliases(db: SqlExecutor, changes: readonly Engine
       } catch {
         continue;
       }
+      if (hasLocalResourceIdentity(db, change.table_name, change.record_id)) continue;
       const idColumn = change.table_name === 'note_document_revisions' ? 'version_id' : 'id';
       const obj: { [key: string]: DbJson } = { ...change.data };
       remapForeignKeysInObject(db, change.table_name, obj, aliases);
 
       const scope = change.database_name ?? '';
       const remoteId = resolveAlias(aliases, change.table_name, change.record_id);
-      const fingerprints = businessKeyFingerprints(db, change.table_name, obj);
-
       const canonical = findCanonicalIdByBusinessKey(db, change.table_name, idColumn, obj);
+      if (change.table_name === 'resources') {
+        // A hash is a storage constraint. Explicit resource identities and
+        // owners in this batch take precedence over deduplication.
+        if (canonical !== null && canonical !== remoteId && !incomingTouchedResources.has(canonical)
+          && !incomingOwners.has(canonical)
+          && !hasIndependentOwner(canonical, change.record_id)) {
+          insertAlias(aliases, change.table_name, remoteId, canonical);
+          insertAlias(aliases, change.table_name, change.record_id, canonical);
+        }
+        continue;
+      }
+      const fingerprints = businessKeyFingerprints(db, change.table_name, obj);
       if (canonical !== null) {
         insertAlias(aliases, change.table_name, remoteId, canonical);
         insertAlias(aliases, change.table_name, change.record_id, canonical);
@@ -472,7 +543,8 @@ export function remapChangeWithAliases(
 ): EngineChange {
   const remapped: EngineChange = { ...change };
   const canonicalRecordId = resolveAlias(aliases, change.table_name, change.record_id);
-  if (canonicalRecordId !== change.record_id) remapped.record_id = canonicalRecordId;
+  remapped.record_id = change.operation === 'Delete' ? canonicalRecordId
+    : resolveLegacyCompositeUpsertId(change.table_name, canonicalRecordId, change.data);
   if (change.data !== null && isJsonObject(change.data)) {
     const obj: { [key: string]: DbJson } = { ...change.data };
     if (canonicalRecordId !== change.record_id && Object.hasOwn(obj, idColumn)) {

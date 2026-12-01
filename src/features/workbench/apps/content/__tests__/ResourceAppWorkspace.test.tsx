@@ -38,6 +38,7 @@ import {
 } from '../resourceWorkspaceRegistry';
 import { __resetContentDirtyRegistry, registerContentDirtyChecker } from '../contentDirtyRegistry';
 import { useReviewPlanStore, type ReviewItemWithQuestion } from '@/stores/reviewPlanStore';
+import { resetWindowStoreForTests, useWindowStore } from '../../../core/windowStore';
 
 const essay = {
   id: 'essay-1',
@@ -836,5 +837,53 @@ describe('ResourceAppWorkspace', () => {
     expect(onTitleChange).toHaveBeenCalledWith('作文批改');
     expect(screen.queryByText('作文批改')).not.toBeInTheDocument();
     expect(document.querySelector('.wb-resource-workspace-create-btn')).toHaveAttribute('aria-label', '新建作文批改');
+  });
+
+  it('clamps floating standalone translation window within 768x1024 viewport right boundary', async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 768,
+    });
+    resetWindowStoreForTests({ w: 1280, h: 960 });
+
+    const winId = useWindowStore.getState().openWindow({
+      typeId: 'translation',
+      initialFrame: { x: 48, y: 48, w: 880, h: 620 },
+    });
+    useWindowStore.getState().setDesktopSize({ w: 768, h: 960 });
+
+    try {
+      render(
+        <div data-wb-desktop style={{ width: 768, height: 960 }}>
+          <div data-wb-window data-wb-window-id={winId}>
+            <ResourceAppWorkspace
+              type="translation"
+              windowId={winId}
+              isActive
+              onTitleChange={vi.fn()}
+            />
+          </div>
+        </div>,
+      );
+
+      await waitFor(() => {
+        const clamped = useWindowStore.getState().windows[winId]?.frame;
+        expect(clamped).toBeDefined();
+        expect(clamped!.w).toBeLessThanOrEqual(768 - 16);
+        expect(clamped!.x + clamped!.w).toBeLessThanOrEqual(768 - 8);
+      });
+
+      const shell = document.querySelector<HTMLElement>('[data-wb-window]')!;
+      expect(shell.style.maxWidth).toBe('calc(100vw - 16px)');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
+      resetWindowStoreForTests();
+    }
   });
 });

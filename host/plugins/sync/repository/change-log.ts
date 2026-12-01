@@ -1,4 +1,4 @@
-import { defineQuery, type DatabaseHandle, type SqlExecutor } from '../../../platform/storage/api.ts';
+import { defineQuery, type DatabaseHandle, type SqlExecutor, type SyncTransaction } from '../../../platform/storage/api.ts';
 import { parseJsonLossless, type DbJson as JsonValue } from '../../../platform/util/lossless-json.ts';
 import {
   changeOperationFromStr,
@@ -73,19 +73,38 @@ export function changeLogTableExists(db: SqlExecutor): boolean {
 }
 
 /** sync/mod.rs:4205-4255. */
-export function getPendingChanges(db: SqlExecutor, tableFilter?: string | null, limit?: number | null): PendingChanges {
+export function pendingChangeLogMaxId(db: SqlExecutor): bigint | null {
+  return db.get(defineQuery<[], { id: bigint | null }>(
+    'SELECT MAX(id) AS id FROM __change_log WHERE sync_version = 0', { options: { safeIntegers: true } },
+  ), [])?.id ?? null;
+}
+
+/** Discard entries emitted by a local derivation inside its existing write transaction. */
+export function withoutDerivedChangeLog<T>(tx: SyncTransaction, tableName: string, derive: () => T): T {
+  if (!changeLogTableExists(tx)) return derive();
+  const before = pendingChangeLogMaxId(tx) ?? 0n;
+  const result = derive();
+  tx.run('DELETE FROM __change_log WHERE table_name = ?1 AND id > ?2 AND sync_version = 0', [tableName, before]);
+  return result;
+}
+
+export function getPendingChanges(
+  db: SqlExecutor, tableFilter?: string | null, limit?: number | null, maxId?: bigint,
+): PendingChanges {
   const hasFieldDeltas = tableHasColumn(db, '__change_log', 'field_deltas_json');
+  const params: (string | bigint)[] = [];
   let sql = 'SELECT id, table_name, record_id, operation, changed_at, sync_version';
   if (hasFieldDeltas) sql += ', field_deltas_json';
   sql += ' FROM __change_log WHERE sync_version = 0';
-  if (tableFilter !== null && tableFilter !== undefined) sql += ' AND table_name = ?1';
+  if (tableFilter != null) { sql += ' AND table_name = ?'; params.push(tableFilter); }
+  if (maxId !== undefined) { sql += ' AND id <= ?'; params.push(maxId); }
   sql += ' ORDER BY changed_at ASC';
   if (limit !== null && limit !== undefined) sql += ` LIMIT ${Math.trunc(limit)}`;
 
   let rows: RawChangeLogRow[];
   try {
-    const query = defineQuery<string[], RawChangeLogRow>(sql, { options: { safeIntegers: true } });
-    rows = db.all(query, tableFilter !== null && tableFilter !== undefined ? [tableFilter] : []);
+    const query = defineQuery<(string | bigint)[], RawChangeLogRow>(sql, { options: { safeIntegers: true } });
+    rows = db.all(query, params);
   } catch (error) {
     databaseError(`执行查询失败: ${message(error)}`);
   }

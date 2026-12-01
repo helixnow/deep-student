@@ -4,8 +4,11 @@ import { compareUtf8 } from '../../../platform/util/portable.ts';
 import type { ChangeOperation, EngineChange } from '../src/change-payload.ts';
 import { serializeSyncChange } from '../src/change-payload.ts';
 import { compareLwwTimestamps, timestampValueToLwwString } from '../src/lww.ts';
-import { readUnknownFieldsForRoundTrip, vaultUnknownFieldsWithVersion, type UnknownFieldVersion, type VersionedUnknownField } from './unknown-fields.ts';
-import { buildPrimaryKeyPredicate, ensureTableAllowedAndExists, getSafe, jsonValueToSqlParam, parseRecordKeyValues, primaryKeyColumns, quoteIdentifier, rowToJson, selectWithTypes, tableColumnNames, tableExists } from './sqlite-values.ts';
+import { blockedByOpaqueLegacyDelete } from './deletion-metadata.ts';
+import { discardUnknownFieldsThrough, readUnknownFieldsForRoundTrip, vaultUnknownFieldsWithVersion, type UnknownFieldVersion, type VersionedUnknownField } from './unknown-fields.ts';
+import { buildPrimaryKeyPredicate, ensureTableAllowedAndExists, getSafe, jsonValueToSqlParam, parseRecordKeyValues, primaryKeyColumns, quoteIdentifier, rowToJson, selectWithTypes, tableColumnNames, tableExists, v5CompositeRecordId } from './sqlite-values.ts';
+
+import { parseVersions, readV5RowMeta, writeV5RowMeta } from './v5-row-metadata.ts';
 
 export type MaterializationState = 'materialized' | 'pending_schema' | 'pending_fk' | 'deferred_skew' | 'quarantined';
 export interface OpIdentity {
@@ -87,15 +90,43 @@ export function listV5MaterializedOpIds(db: SqlExecutor): Array<{ deviceId: stri
     FROM __sync_applied_ops WHERE materialization_state='materialized' AND op_ordinal=0`);
 }
 
+export function hasV5AppliedOp(
+  db: SqlExecutor,
+  op: { deviceId: string; incarnationId: string; seq: string | bigint },
+): boolean {
+  return Boolean(db.pluck(
+    `SELECT EXISTS(SELECT 1 FROM __sync_applied_ops
+      WHERE source_device_id=? AND incarnation_id=? AND source_seq=? AND op_ordinal=0)`,
+    [op.deviceId, op.incarnationId, BigInt(op.seq)],
+  ));
+}
+
 /** Only isNew contributes a Log Merkle leaf. Pending duplicates remain replayable. */
-export function recordReceivedOp(db: SqlExecutor, op: ReceivedOp, state: MaterializationState = 'pending_schema'):
+export function recordReceivedOp(
+  db: SqlExecutor,
+  op: ReceivedOp,
+  state: MaterializationState = 'pending_schema',
+  previousLocalHash?: () => Uint8Array | ReadonlyArray<Uint8Array>,
+):
   { isNew: boolean; shouldMaterialize: boolean; materializationState: MaterializationState } {
   const params = identityParams(op);
   const existing = db.get<{ op_hash: Uint8Array; materialization_state: MaterializationState }>(
     `SELECT op_hash, materialization_state FROM __sync_applied_ops WHERE ${identityWhere}`, params);
   if (existing) {
-    if (existing.op_hash.length !== op.op_hash.length || existing.op_hash.some((byte, i) => byte !== op.op_hash[i])) {
-      throw new Error('HistoryForkError: 同一操作身份具有不同 op_hash');
+    const matches = (hash: Uint8Array) => existing.op_hash.length === hash.length
+      && existing.op_hash.every((byte, i) => byte === hash[i]);
+    if (!matches(op.op_hash)) {
+      // An unpublished local outbox op or in-flight upgrade retry may have gained its missing journal time.
+      const rawCandidates = previousLocalHash?.();
+      const candidates = rawCandidates === undefined
+        ? []
+        : rawCandidates instanceof Uint8Array
+          ? [rawCandidates]
+          : rawCandidates;
+      if (!candidates.some(matches)) {
+        throw new Error('HistoryForkError: 同一操作身份具有不同 op_hash');
+      }
+      db.run(`UPDATE __sync_applied_ops SET op_hash=?5 WHERE ${identityWhere}`, [...params, op.op_hash]);
     }
     return { isNew: false, shouldMaterialize: isReplayable(existing.materialization_state), materializationState: existing.materialization_state };
   }
@@ -147,18 +178,6 @@ export function restoreReviewPlanRevision(db: SqlExecutor, id: string, revision:
 function compareVersion(a: UnknownFieldVersion, b: UnknownFieldVersion): number {
   return compareLwwTimestamps(a.hlc, a.dev, '', b.hlc, b.dev, '');
 }
-function parseVersions(text: string): ColVersions {
-  const raw = parseJsonLossless(text);
-  if (!isJsonObject(raw)) throw new TypeError('列版本不是对象');
-  const result: ColVersions = {};
-  for (const [col, value] of Object.entries(raw)) {
-    if (!isJsonObject(value) || typeof value.hlc !== 'string' || typeof value.dev !== 'string') throw new TypeError(`无效列版本: ${col}`);
-    result[col] = { hlc: value.hlc, dev: value.dev };
-    if (typeof value.seq === 'number' || typeof value.seq === 'bigint') result[col]!.seq = value.seq;
-  }
-  return result;
-}
-
 /** A savepoint also works inside the caller's entity-closure transaction. */
 export function applyRowWithColumnLifecycle(db: SqlExecutor, table: string, recordId: string,
   op: ChangeOperation | EngineChange, incomingCols: Record<string, DbJson>, incomingColVersions: ColVersions,
@@ -180,14 +199,17 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
   incoming: Record<string, DbJson>, incomingVersions: ColVersions, deleteHlc?: string | UnknownFieldVersion): boolean {
   const operation = typeof op === 'string' ? op : op.operation;
   const pk = primaryKeyColumns(db, table);
+  id = v5CompositeRecordId(table, id, pk, typeof op === 'string' ? incoming : op.data);
+  if (operation !== 'Delete' && typeof op !== 'string' && blockedByOpaqueLegacyDelete(db, table, id, op.changed_at)) {
+    return false;
+  }
   const keys = parseRecordKeyValues(table, id, pk);
   const columns = tableColumnNames(db, table);
   const ident = quoteIdentifier(table);
   const predicate = buildPrimaryKeyPredicate(pk);
   const row = getSafe(db, `SELECT ${selectWithTypes(columns)} FROM ${ident} WHERE ${predicate}`, keys);
   const local = row ? rowToJson(row, columns) : undefined;
-  const meta = db.get<{ floor_deleted_hlc: string | null; floor_deleted_dev: string | null; col_versions_json: string }>(
-    'SELECT * FROM __sync_row_meta WHERE table_name=?1 AND record_id=?2', [table, id]);
+  const meta = readV5RowMeta(db, table, id);
   let floor: UnknownFieldVersion | undefined = meta?.floor_deleted_hlc ? { hlc: meta.floor_deleted_hlc, dev: meta.floor_deleted_dev ?? '' } : undefined;
   const versions: ColVersions = meta ? parseVersions(meta.col_versions_json) : {};
   if (!meta && local) {
@@ -197,6 +219,7 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
   }
   const unknown = readUnknownFieldsForRoundTrip(db, table, id);
   for (const [col, version] of Object.entries(unknown.fieldDeltas)) {
+    if (floor && compareVersion(version, floor) <= 0) continue;
     if (!versions[col] || compareVersion(version, versions[col]!) > 0) versions[col] = version;
   }
   let changed = false;
@@ -209,6 +232,7 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
     if (!floor || compareVersion(deletion, floor) > 0) floor = deletion;
     // Opaque registers survive in the vault, not as an empty business row.
     const surviving = Object.entries(versions).filter(([col, v]) => columns.includes(col) && !pk.includes(col) && compareVersion(v, floor!) > 0);
+    discardUnknownFieldsThrough(db, table, id, floor);
     if (local && surviving.length === 0) {
       changed = db.run(`DELETE FROM ${ident} WHERE ${predicate}`, keys).changes > 0;
     } else if (local) {
@@ -218,15 +242,6 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
       if (stale.length) changed = db.run(`UPDATE ${ident} SET ${stale.map(col => `${quoteIdentifier(col.name)}=${col.dflt_value ?? 'NULL'}`).join(',')} WHERE ${predicate}`, keys).changes > 0;
     }
     for (const [col, version] of Object.entries(versions)) if (compareVersion(version, floor) <= 0) delete versions[col];
-    const stored = db.get<{ fields_json: string }>('SELECT fields_json FROM __sync_unknown_fields WHERE table_name=?1 AND record_id=?2', [table, id]);
-    if (stored) {
-      const fields = parseJsonLossless(stored.fields_json);
-      if (isJsonObject(fields)) {
-        for (const col of Object.keys(fields)) if (!versions[col]) delete fields[col];
-        if (Object.keys(fields).length) db.run('UPDATE __sync_unknown_fields SET fields_json=?3 WHERE table_name=?1 AND record_id=?2', [table, id, stringifyJsonLossless(fields)]);
-        else db.run('DELETE FROM __sync_unknown_fields WHERE table_name=?1 AND record_id=?2', [table, id]);
-      }
-    }
   } else {
     const winners: Record<string, DbJson> = {};
     const unknownWinners: Record<string, VersionedUnknownField> = {};
@@ -262,10 +277,11 @@ function applyLifecycle(db: SqlExecutor, table: string, id: string, op: ChangeOp
   }
   const jsonVersions: Record<string, DbJson> = {};
   for (const [col, v] of Object.entries(versions)) jsonVersions[col] = { ...v };
-  db.run(`INSERT INTO __sync_row_meta(table_name,record_id,floor_deleted_hlc,floor_deleted_dev,col_versions_json)
-    VALUES(?1,?2,?3,?4,?5) ON CONFLICT(table_name,record_id) DO UPDATE SET
-    floor_deleted_hlc=excluded.floor_deleted_hlc,floor_deleted_dev=excluded.floor_deleted_dev,col_versions_json=excluded.col_versions_json`,
-  [table, id, floor?.hlc ?? null, floor?.dev ?? null, stringifyJsonLossless(jsonVersions)]);
+  writeV5RowMeta(db, table, id, {
+    floor_deleted_hlc: floor?.hlc ?? null,
+    floor_deleted_dev: floor?.dev ?? null,
+    col_versions_json: stringifyJsonLossless(jsonVersions),
+  });
   return changed;
 }
 

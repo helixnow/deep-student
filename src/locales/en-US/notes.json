@@ -197,6 +197,8 @@
   },
   "learning": {
     "confirm_latest": "Latest values checked; retry with my draft",
+    "use_latest_value": "Use latest value",
+    "confirm_overwrite_prop": "Overwrite anyway",
     "library": {
       "title": "Learning notes",
       "search": "Search notes, courses, or chapters",
@@ -345,7 +347,9 @@
       "stale_version": "The property version that was read is out of date. Please try again.",
       "version_unavailable": "The note version could not be confirmed. Reload it and try again.",
       "refresh_after_save_failed": "Properties were saved, but refreshing failed. Reload them to verify the result. {{error}}",
-      "concurrent_edit": "Property “{{key}}” was modified elsewhere. The previous value has been refreshed. Review it and try again; your input has been kept."
+      "concurrent_edit": "Property “{{key}}” was modified elsewhere. The previous value has been refreshed. Review it and try again; your input has been kept.",
+      "custom_prop_concurrent_edit": "Property “{{key}}” was updated to “{{latest}}” elsewhere and was not overwritten.",
+      "custom_prop_deleted_externally": "Property “{{key}}” was removed elsewhere and was not overwritten."
     }
   },
   "history": {

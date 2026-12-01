@@ -67,7 +67,7 @@ export interface ComposerPlusMenuProps {
    */
   isMobileEnv?: boolean;
   onAddAttachment: () => void;
-  onOpenResourceLibrary: () => void;
+  onOpenResourceLibrary?: () => void;
   onOpenCamera?: () => void;
   /** 移动端：打开内联技能面板（替代桌面端的技能 SubContent 飞出层） */
   onOpenSkillPanel?: () => void;
@@ -292,14 +292,16 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
                     {t('chatV2:inputBar.camera')}
                   </AppMenuItem>
                 )}
-                <AppMenuItem
-                  className={mobileItemClass}
-                  icon={<FolderOpen className="w-4 h-4" />}
-                  onClick={onOpenResourceLibrary}
-                  data-testid="plus-menu-resource-library"
-                >
-                  {t('chatV2:inputBar.resourceLibrary')}
-                </AppMenuItem>
+                {onOpenResourceLibrary && (
+                  <AppMenuItem
+                    className={mobileItemClass}
+                    icon={<FolderOpen className="w-4 h-4" />}
+                    onClick={onOpenResourceLibrary}
+                    data-testid="plus-menu-resource-library"
+                  >
+                    {t('chatV2:inputBar.resourceLibrary')}
+                  </AppMenuItem>
+                )}
               </AppMenuGroup>
 
               {showKnowledgeBase && (
@@ -355,13 +357,15 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
                   >
                     {t('analysis:input_bar.attachments.add')}
                   </AppMenuItem>
-                  <AppMenuItem
-                    icon={<FolderOpen className="w-4 h-4" />}
-                    onClick={onOpenResourceLibrary}
-                    data-testid="plus-menu-resource-library"
-                  >
-                    {t('chatV2:inputBar.resourceLibrary')}
-                  </AppMenuItem>
+                  {onOpenResourceLibrary && (
+                    <AppMenuItem
+                      icon={<FolderOpen className="w-4 h-4" />}
+                      onClick={onOpenResourceLibrary}
+                      data-testid="plus-menu-resource-library"
+                    >
+                      {t('chatV2:inputBar.resourceLibrary')}
+                    </AppMenuItem>
+                  )}
                   {isMobileEnv && onOpenCamera && (
                     <AppMenuItem
                       icon={<Camera className="w-4 h-4" />}

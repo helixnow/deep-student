@@ -2,7 +2,7 @@ import { defineQuery, type Row, type SqlExecutor, type SqlValue } from '../../..
 import {
   decodePersistedTodoSteps, encodePersistedTodoSteps, todoTimestamp, todoTimestampI64,
 } from '../src/todo-persisted.ts';
-import { setTodoList } from '../src/todo-store.ts';
+import { setTodoList, type TodoTarget } from '../src/todo-store.ts';
 import { todoIsAllDone, type TodoList, type TodoTimestamp } from '../src/todo.ts';
 
 export interface PersistedTodoList {
@@ -10,6 +10,7 @@ export interface PersistedTodoList {
   messageId: string;
   variantId: string | null;
 }
+type TodoLookupTarget = { messageId: string; variantId?: string | null };
 export interface TodoLoadLogger { info(message: string): void }
 export interface TodoPersistLogger { debug(message: string): void }
 
@@ -20,10 +21,14 @@ const persistList = defineQuery<readonly [string, string, string | null, string,
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         `);
 
-// todo_executor.rs:280–285: no extra ordering, joins or transaction; reuse the supplied connection.
-const loadIncomplete = defineQuery<readonly [string]>(`SELECT todo_list_id, title, steps_json, created_at, updated_at, message_id, variant_id
+// Legacy lists without a variant can be resumed from an explicit variant of the same message.
+const loadIncomplete = defineQuery<readonly [string, string | null, string | null, number]>(`SELECT todo_list_id, title, steps_json, created_at, updated_at, message_id, variant_id
         FROM chat_v2_todo_lists
-        WHERE session_id = ?1 AND is_all_done = 0`, { options: { safeIntegers: true } });
+        WHERE session_id = ?1 AND is_all_done = 0
+          AND (?2 IS NULL OR message_id = ?2)
+          AND (?4 = 0 OR NULLIF(trim(variant_id), '') IS NULL OR variant_id = ?3)
+        ORDER BY (variant_id IS ?3) DESC, updated_at DESC
+        LIMIT 1`, { options: { safeIntegers: true } });
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -59,7 +64,7 @@ export function persistTodoListWithConn(
   try { stepsJson = encodePersistedTodoSteps(list.steps); }
   catch (error) { throw new Error(`Failed to serialize steps: ${errorMessage(error)}`); }
   try {
-    conn.run(persistList, [sessionId, messageId, variantId, list.id, list.title, stepsJson,
+    conn.run(persistList, [sessionId, messageId, variantId?.trim() || null, list.id, list.title, stepsJson,
       todoIsAllDone(list) ? 1 : 0, todoTimestampI64(list.createdAt), todoTimestampI64(list.updatedAt)]);
   } catch (error) {
     throw new Error(`Failed to persist TodoList: ${errorMessage(error)}`);
@@ -69,7 +74,7 @@ export function persistTodoListWithConn(
 
 /** todo_executor.rs:276–324: read unfinished row; no row is None, never a synthesized list. */
 export function loadPersistedTodoListWithConn(
-  conn: SqlExecutor, sessionId: string, log?: TodoLoadLogger,
+  conn: SqlExecutor, sessionId: string, log?: TodoLoadLogger, target?: TodoLookupTarget,
 ): PersistedTodoList | null {
   let id: string;
   let title: string;
@@ -79,7 +84,8 @@ export function loadPersistedTodoListWithConn(
   let messageId: string;
   let variantId: string | null;
   try {
-    const row = conn.get(loadIncomplete, [sessionId]);
+    const row = conn.get(loadIncomplete, [sessionId, target?.messageId ?? null, target?.variantId ?? null,
+      target?.variantId === undefined ? 0 : 1]);
     if (row === undefined) return null;
     // Rust obtains every SQL column in this order before attempting steps JSON deserialization.
     id = text(row, 'todo_list_id', 0);
@@ -102,10 +108,10 @@ export function loadPersistedTodoListWithConn(
 
 /** todo_executor.rs:339–349: no row/error must not clear or overwrite the existing in-memory list. */
 export function restoreTodoListFromDbWithConn(
-  conn: SqlExecutor, sessionId: string, log?: TodoLoadLogger,
+  conn: SqlExecutor, sessionId: string, log?: TodoLoadLogger, target?: TodoTarget,
 ): TodoList | null {
-  const persisted = loadPersistedTodoListWithConn(conn, sessionId, log);
+  const persisted = loadPersistedTodoListWithConn(conn, sessionId, log, target);
   if (persisted === null) return null;
-  setTodoList(sessionId, persisted.list);
+  setTodoList(sessionId, target ?? { messageId: persisted.messageId, variantId: persisted.variantId?.trim() || null }, persisted.list);
   return persisted.list;
 }

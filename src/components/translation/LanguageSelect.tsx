@@ -209,7 +209,7 @@ export const LanguageSelect: React.FC<LanguageSelectProps> = ({
             {lang.code}
           </span>
           {isDetected && (
-            <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-px text-[10px] leading-tight text-primary">
+            <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-px text-2xs leading-tight text-primary">
               {t('translation:workbench_core.detected_badge')}
             </span>
           )}
@@ -239,16 +239,24 @@ export const LanguageSelect: React.FC<LanguageSelectProps> = ({
   const hasAnyResult = autoMatches || filteredLanguages.length > 0;
 
   return (
-    <AppMenu onOpenChange={handleOpenChange} className={cn(className?.includes('flex-1') && 'flex-1 min-w-0')}>
+    <AppMenu
+      onOpenChange={handleOpenChange}
+      className={cn(
+        'min-w-[6.75rem] shrink-0',
+        className?.includes('flex-1') && 'flex-1',
+        className?.includes('md:flex-none') && 'md:flex-none',
+        className?.includes('md:flex-initial') && 'md:flex-initial',
+      )}
+    >
       <AppMenuTrigger asChild>
         <DsButton
           variant="ghost"
+          size="sm"
           disabled={disabled}
           aria-label={ariaLabel || t('translation:language_select.trigger_label')}
           data-testid={dataTestId}
           className={cn(
-            '!inline-flex !justify-between !gap-1.5 !rounded-full bg-foreground/[0.03] hover:bg-foreground/[0.06] font-medium',
-            'h-8 px-3 text-sm [@media(pointer:coarse)]:!h-11',
+            'w-full min-w-[6.75rem] shrink-0 !inline-flex !justify-between !gap-1.5 !rounded-full bg-foreground/[0.03] px-3 text-sm lg:text-sm font-medium hover:bg-foreground/[0.06]',
             'disabled:pointer-events-none disabled:opacity-50',
             className,
           )}

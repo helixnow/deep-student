@@ -42,7 +42,7 @@ import { executeUploadWithProgress } from '../record-upload-progress.ts';
 import { validateRemoteFormat } from '../remote-format.ts';
 import { assembleSyncCommandPorts, type LocalSyncCommandPorts } from '../sync-command-needs.ts';
 import { collectLocalManifest } from '../transfer-commands.ts';
-import { enforceRecordUploadEncryptionPolicyForConfig } from '../upload-policy.ts';
+import { configEncryptionPassword, enforceRecordUploadEncryptionPolicy } from '../upload-policy.ts';
 import { SyncV5RuntimeCoordinator, storageWithV5Ranges } from '../v5-runtime-bridge.ts';
 import type { FileSyncDirection } from '../workspace-sync.ts';
 
@@ -91,26 +91,20 @@ function appendQuarantineVisibilityWarning(result: SyncExecutionResult, quaranti
   }
 }
 
-function consumeFullSnapshotPushFlag(ctx: SyncContext): boolean {
-  try {
-    const settings = ctx.reflect?.get?.('settings') as {
-      get?: (key: string) => string | null;
-      save?: (key: string, value: string) => void;
-      delete?: (key: string) => void;
-    } | undefined;
-    if (!settings || typeof settings.get !== 'function') return false;
-    const raw = settings.get(FULL_SNAPSHOT_PUSH_SETTING_KEY);
-    if (!raw || raw.trim() === '' || raw === 'false' || raw === '0') return false;
-    try {
-      if (typeof settings.delete === 'function') settings.delete(FULL_SNAPSHOT_PUSH_SETTING_KEY);
-      else settings.save?.(FULL_SNAPSHOT_PUSH_SETTING_KEY, '');
-    } catch (_err) {
-      void _err;
-    }
-    return true;
-  } catch (_err) {
-    return false;
-  }
+function pendingFullSnapshotPush(ctx: SyncContext, direction: FileSyncDirection): (() => void) | null {
+  if (direction !== 'Upload') return null;
+  const settings = ctx.reflect.get('settings') as {
+    get?: (key: string) => string | null;
+    save?: (key: string, value: string) => void;
+    delete?: (key: string) => void;
+  } | undefined;
+  const raw = settings?.get?.(FULL_SNAPSHOT_PUSH_SETTING_KEY);
+  if (!raw || raw.trim() === '' || raw === 'false' || raw === '0') return null;
+  return () => {
+    if (settings?.get?.(FULL_SNAPSHOT_PUSH_SETTING_KEY) !== raw) return;
+    if (typeof settings.delete === 'function') settings.delete(FULL_SNAPSHOT_PUSH_SETTING_KEY);
+    else settings.save?.(FULL_SNAPSHOT_PUSH_SETTING_KEY, '');
+  };
 }
 
 export function persistLastSyncAt(ctx: SyncContext): void {
@@ -130,10 +124,45 @@ export function persistLastSyncAt(ctx: SyncContext): void {
   }
 }
 
+function leaseHeartbeatError(lease: SyncTargetLeaseGuard | null): Error | null {
+  const failure = lease?.heartbeatFailure();
+  return failure == null ? null : new Error(`同步租约心跳已失效，已中止本轮远端写入以防盲写云端: ${message(failure)}`);
+}
+
 function assertLeaseHeartbeatHealthy(lease: SyncTargetLeaseGuard | null): void {
-  const failure = lease === null ? null : lease.heartbeatFailure();
-  if (failure === null || failure === undefined) return;
-  throw new Error(`同步租约心跳已失效，已中止本轮远端写入以防盲写云端: ${message(failure)}`);
+  const error = leaseHeartbeatError(lease);
+  if (error) throw error;
+}
+
+function bindLeaseLoss(lease: SyncTargetLeaseGuard, controller: AbortController): void {
+  const signal = lease.lossSignal;
+  const abort = () => controller.abort(signal.reason);
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true, signal: controller.signal });
+}
+
+// Check provider calls on both sides of asynchronous I/O. The token also reaches transport retries.
+function guardSyncStorage<T extends CloudStorage>(storage: T, assertHealthy: () => void): T {
+  return new Proxy(storage, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== 'function') return value;
+      switch (property) {
+        case 'get': case 'getBounded': case 'getPrefix': case 'getRange':
+        case 'getFile': case 'getFileResumable': case 'list': case 'listOutcome':
+        case 'stat': case 'exists': case 'verifyRemoteObjectSize':
+        case 'put': case 'putFile': case 'putIfAbsent': case 'delete':
+          return async (...args: unknown[]) => {
+            assertHealthy();
+            const result = await Reflect.apply(value, target, args);
+            assertHealthy();
+            return result;
+          };
+        default:
+          return value.bind(target);
+      }
+    },
+  });
 }
 
 const LOCAL_SYNC_LEASE_LOCK_FILE = '.sync-target-lease.lock.json';
@@ -290,7 +319,7 @@ export async function runSyncV5(
   let lease: SyncTargetLeaseGuard | null = null;
   const target = `cloud_sync/v5/${parsed.toLowerCase()}`;
   try {
-    ctx.syncProvider.setCancelToken(controller.signal);
+    ctx.syncProvider.setCancelToken(controller.signal, () => { lease?.heartbeatFailure(); });
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
     const checkCancelled = () => {
@@ -320,16 +349,18 @@ export async function runSyncV5(
     const storage = storageWithV5Ranges(await ctx.syncProvider.createStorage(config));
     const appDataDir = ctx.app?.dataDir ?? '';
     lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(appDataDir, false));
+    bindLeaseLoss(lease, controller);
     recordLocalLeaseLock(appDataDir, lease, false);
     checkCancelled();
     const names: CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
     const databases = new Map(names.map(name => [name, ctx.storage.database(name)]));
+    const stateDb = ctx.storage.database('sync_state');
     const runtime = new SyncV5RuntimeCoordinator({
       repoId: root.repoId,
       deviceId,
-      stateDb: ctx.storage.database('sync_state'),
+      stateDb,
       databases,
-      storage,
+      storage: guardSyncStorage(storage, () => assertLeaseHeartbeatHealthy(lease)),
       secrets: {
         kCid: fromHex(root.kCid),
         masterKeys: new Map(root.masterKeys.map(([epoch, key]) => [epoch, fromHex(key)])),
@@ -344,20 +375,16 @@ export async function runSyncV5(
       checkCancelled();
       assertLeaseHeartbeatHealthy(lease);
       const publication = await runtime.publishChangesToV5Cloud(changes, { isolateOversize: true });
+      assertLeaseHeartbeatHealthy(lease);
       uploaded = publication.published;
       skipped = publication.quarantinedOversize ?? 0;
-      for (const name of names) {
-        const ids = changes
-          .filter(change => (change.database_name ?? 'vfs') === name && change.change_log_id != null)
-          .map(change => change.change_log_id!);
-        if (ids.length) ctx.sync.markSyncedWithTimestamp(databases.get(name)!, ids);
-      }
     }
     checkCancelled();
     if (parsed !== 'Upload') {
       assertLeaseHeartbeatHealthy(lease);
       downloaded = (await runtime.pullAndApplyFromV5Cloud()).applied;
     }
+    assertLeaseHeartbeatHealthy(lease);
     checkCancelled();
     persistLastSyncAt(ctx);
     const duration = Math.floor(performance.now() - start);
@@ -381,7 +408,7 @@ export async function runSyncV5(
     };
   } catch (error) {
     const duration = Math.max(0, Math.floor(performance.now() - start));
-    const detail = message(error);
+    const detail = message(leaseHeartbeatError(lease) ?? error);
     ports.saveSyncAudit({
       direction: parsed,
       recordsAffected: 0,
@@ -487,7 +514,7 @@ export async function runSync(
   const controller = new AbortController();
   const cancel = () => controller.abort();
   try {
-    ctx.syncProvider.setCancelToken(controller.signal);
+    ctx.syncProvider.setCancelToken(controller.signal, () => { lease?.heartbeatFailure(); });
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
     let storage;
@@ -524,14 +551,23 @@ export async function runSync(
       isCancelled: () => ctx.syncProvider.isSyncCancelled(),
     };
     try {
-      await validateRemoteFormat(storage, parsed !== 'Download', options);
+      await validateRemoteFormat(storage, false, options);
     } catch (error) {
       throw new Error(`同步格式协商失败: ${message(error)}`);
     }
     lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
+    bindLeaseLoss(lease, controller);
     recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
+    const assertHealthy = () => assertLeaseHeartbeatHealthy(lease);
+    options.assertLeaseHealthy = assertHealthy;
+    storage = guardSyncStorage(storage, assertHealthy);
     if (parsed !== 'Download') {
-      await enforceRecordUploadEncryptionPolicyForConfig(ctx.syncProvider, config, deviceId, {
+      try {
+        await validateRemoteFormat(storage, true, options);
+      } catch (error) {
+        throw new Error(`同步格式协商失败: ${message(error)}`);
+      }
+      await enforceRecordUploadEncryptionPolicy(storage, deviceId, configEncryptionPassword(config), {
         backup: ctx.secrets.backup,
         encryptionMemoryPath: join(ctx.app.dataDir, '.cloud-encrypted-roots.json'),
       });
@@ -543,15 +579,19 @@ export async function runSync(
     } catch (error) {
       throw new Error(`同步 schema 预检失败: ${message(error)}`);
     }
-    const pushSnapshot = parsed === 'Upload' && consumeFullSnapshotPushFlag(ctx);
-    const enriched = pushSnapshot
+    const completeSnapshotPush = pendingFullSnapshotPush(ctx, parsed);
+    const enriched = completeSnapshotPush
       ? await collectFullSnapshotChanges(ctx.storage, null)
       : await collectSyncChanges(ctx.storage, null);
     assertLeaseHeartbeatHealthy(lease);
     const [result, skipped] = await executePlainSync(storage, enriched, local, parsed, merge, options, ports.workspaceCoordinator, start);
+    assertHealthy();
     const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : 0;
     appendQuarantineVisibilityWarning(result, unresolvedQuarantine);
-    if (result.success) persistLastSyncAt(ctx);
+    if (result.success) {
+      completeSnapshotPush?.();
+      persistLastSyncAt(ctx);
+    }
     logger.info(
       `[data_governance] 同步完成: direction=${result.direction.toLowerCase()}, uploaded=${result.changes_uploaded}, downloaded=${result.changes_downloaded}, conflicts=${result.conflicts_detected}, skipped=${skipped}, duration=${result.duration_ms}ms`,
     );
@@ -574,7 +614,7 @@ export async function runSync(
     });
     return { ...result, direction: result.direction.toLowerCase(), device_id: deviceId, skipped_changes: skipped };
   } catch (error) {
-    const detail = message(error);
+    const detail = message(leaseHeartbeatError(lease) ?? error);
     const duration = Math.floor(performance.now() - start);
     ports.saveSyncAudit({
       direction: parsed,
@@ -620,10 +660,12 @@ export async function runSyncWithProgress(
   let auditRecorded = false;
   let auditParsed: FileSyncDirection | null = null;
   let auditDeviceId: string | null = null;
+  let lease: SyncTargetLeaseGuard | null = null;
   const auditStrategy = strategy ?? 'keep_latest';
   const fail = async (error: unknown): Promise<never> => {
-    const cancelled = cancelTokenInstalled && ctx.syncProvider.isSyncCancelled();
-    const detail = cancelled ? '同步已取消' : message(error);
+    const leaseError = leaseHeartbeatError(lease);
+    const cancelled = !leaseError && cancelTokenInstalled && ctx.syncProvider.isSyncCancelled();
+    const detail = cancelled ? '同步已取消' : message(leaseError ?? error);
     await emitter.emitFailed(detail);
     if (!auditRecorded && auditParsed !== null) {
       auditRecorded = true;
@@ -688,10 +730,9 @@ export async function runSyncWithProgress(
   const cancel = () => controller.abort();
   let hooks = false;
   let codec: FilePayloadCodec | null = null;
-  let lease: SyncTargetLeaseGuard | null = null;
   try {
     await emitter.emitPreparing();
-    ctx.syncProvider.setCancelToken(controller.signal);
+    ctx.syncProvider.setCancelToken(controller.signal, () => { lease?.heartbeatFailure(); });
     cancelTokenInstalled = true;
     installSyncCancelSlot(controller);
     if (signal?.aborted) cancel();
@@ -734,19 +775,28 @@ export async function runSyncWithProgress(
       isCancelled: () => ctx.syncProvider.isSyncCancelled(),
     };
     try {
-      await validateRemoteFormat(storage, parsed !== 'Download', options);
+      await validateRemoteFormat(storage, false, options);
     } catch (error) {
       return fail(new Error(`同步格式协商失败: ${message(error)}`));
     }
     try {
       lease = await acquireSyncTargetLease(storage, deviceId, buildSyncLeaseOptions(ctx.app?.dataDir ?? '', mobile));
+      bindLeaseLoss(lease, controller);
       recordLocalLeaseLock(ctx.app?.dataDir ?? '', lease, mobile);
+      const assertHealthy = () => assertLeaseHeartbeatHealthy(lease);
+      options.assertLeaseHealthy = assertHealthy;
+      storage = guardSyncStorage(storage, assertHealthy);
     } catch (error) {
       return fail(error);
     }
     if (parsed !== 'Download') {
       try {
-        await enforceRecordUploadEncryptionPolicyForConfig(ctx.syncProvider, config, deviceId, {
+        await validateRemoteFormat(storage, true, options);
+      } catch (error) {
+        return fail(new Error(`同步格式协商失败: ${message(error)}`));
+      }
+      try {
+        await enforceRecordUploadEncryptionPolicy(storage, deviceId, configEncryptionPassword(config), {
           backup: ctx.secrets.backup,
           encryptionMemoryPath: join(ctx.app.dataDir, '.cloud-encrypted-roots.json'),
         });
@@ -765,10 +815,10 @@ export async function runSyncWithProgress(
     } catch (error) {
       return fail(new Error(`同步 schema 预检失败: ${message(error)}`));
     }
+    const completeSnapshotPush = pendingFullSnapshotPush(ctx, parsed);
     let enriched;
     try {
-      const pushSnapshot = parsed === 'Upload' && consumeFullSnapshotPushFlag(ctx);
-      enriched = pushSnapshot
+      enriched = completeSnapshotPush
         ? await collectFullSnapshotChanges(ctx.storage, emitter)
         : await collectSyncChanges(ctx.storage, emitter);
     } catch (error) {
@@ -799,9 +849,11 @@ export async function runSyncWithProgress(
           optional,
         );
       }
+      options.assertLeaseHealthy?.();
     } catch (error) {
-      const cancelled = ctx.syncProvider.isSyncCancelled();
-      const detail = cancelled ? '同步已取消' : message(error);
+      const leaseError = leaseHeartbeatError(lease);
+      const cancelled = !leaseError && ctx.syncProvider.isSyncCancelled();
+      const detail = cancelled ? '同步已取消' : message(leaseError ?? error);
       const durationMs = Math.max(0, Math.floor(performance.now() - start));
       await emitter.emitFailed(detail);
       logger.error(`[data_governance] 带进度同步失败: ${detail}`);
@@ -829,6 +881,7 @@ export async function runSyncWithProgress(
     }
     const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : 0;
     appendQuarantineVisibilityWarning(result, unresolvedQuarantine);
+    if (result.success) completeSnapshotPush?.();
     if (result.success && result.error_message === null) {
       persistLastSyncAt(ctx);
       await emitter.emitCompleted();

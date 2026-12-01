@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { TodoList } from './src/todo.ts';
+import type { TodoTarget } from './src/todo-store.ts';
 import type { PersistedTodoList } from './repository/todo.ts';
 import type {
   AutomationCreateCommandRequest, AutomationUpdateCommandRequest, DeliverInboxRequest,
@@ -63,7 +64,8 @@ export { loadPersistedTodoListWithConn, restoreTodoListFromDbWithConn } from './
 /** L03 tool-round: caller-owned connection/transaction write, todo_executor.rs:224–261. */
 export { persistTodoListWithConn } from './repository/todo.ts';
 export type { PersistedTodoList } from './repository/todo.ts';
-export { getTodoList } from './src/todo-store.ts';
+export { bindContinuedTodoVariant, clearTodoList, getTodoList, setTodoList } from './src/todo-store.ts';
+export type { TodoTarget } from './src/todo-store.ts';
 
 export interface AgentTodoService {
   /** todo_executor.rs:213–222: fresh chat_v2 connection per call; does not change executor memory. */
@@ -71,8 +73,8 @@ export interface AgentTodoService {
   loadPersistedTodoList(sessionId: string): PersistedTodoList | null;
   /** Caller must acquire its stream registration before restoring (send_message.rs:2080–2107). */
   restoreTodoListFromDb(sessionId: string): TodoList | null;
-  /** Clone of the executor-owned session store, not a separate continue-message cache. */
-  getTodoList(sessionId: string): TodoList | null;
+  /** Clone of the executor-owned list. Tool callers should supply the message and variant. */
+  getTodoList(sessionId: string, target?: TodoTarget): TodoList | null;
 }
 
 export {

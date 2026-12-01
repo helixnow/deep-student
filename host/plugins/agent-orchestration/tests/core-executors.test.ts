@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { handleAskUserResponse, type ExecutionContext, type ToolResultInfo } from '../../chat/api.ts';
 import { AttemptCompletionExecutor } from '../src/attempt-completion-executor.ts';
 import { AskUserExecutor, parseAskUserOptions } from '../src/ask-user-executor.ts';
-import { TodoListExecutor, todoSessionKey } from '../src/todo-executor.ts';
+import { TodoListExecutor } from '../src/todo-executor.ts';
 import { GoalExecutor } from '../src/goal-executor.ts';
 import { CoordinatorSleepExecutor } from '../src/coordinator-sleep-executor.ts';
 import { RolePackExecutor } from '../src/role-pack-executor.ts';
@@ -156,10 +156,16 @@ describe('ask_user_executor.rs AskUserExecutor', () => {
 });
 
 describe('todo_executor.rs TodoListExecutor', () => {
-  it('isolates parallel variants and falls back to the message id for an empty session', () => {
-    expect(todoSessionKey({ session_id: 's', message_id: 'm', variant_id: null })).toBe('s');
-    expect(todoSessionKey({ session_id: 's', message_id: 'm', variant_id: 'v' })).toBe('s:v');
-    expect(todoSessionKey({ session_id: '', message_id: 'm', variant_id: 'v' })).toBe('m');
+  it.each(['', 'todo_scoped_session'])('isolates messages and variants with session %j', async (session_id) => {
+    const executor = new TodoListExecutor(log);
+    const a = context({ session_id, message_id: 'scoped-a', variant_id: 'v1' });
+    const init = await executor.execute({ id: 'init', name: 'todo_init', arguments: { title: 'A', steps: [{ description: 'step' }] } }, a);
+    expect(init.success).toBe(true);
+    const get = { id: 'get', name: 'todo_get', arguments: {} };
+    expect(await executor.execute(get, context({ ...a, message_id: 'scoped-b' }))).toMatchObject({ success: false, output: null });
+    expect(await executor.execute(get, context({ ...a, variant_id: null }))).toMatchObject({ success: false, output: null });
+    expect(await executor.execute(get, context({ ...a, variant_id: 'v2' }))).toMatchObject({ success: false, output: null });
+    expect(await executor.execute(get, a)).toMatchObject({ success: true, output: { title: 'A' } });
   });
 
   it('init/add/update/get follow Rust ids, aliases, insertion and continue_execution', async () => {
@@ -182,7 +188,8 @@ describe('todo_executor.rs TodoListExecutor', () => {
     expect(get.output).toMatchObject({ progress: '0/3', currentRunning: { id: 'step_1', status: 'running' } });
     const done = await call('todo_update', { stepId: 'step_1', status: 'completed' });
     expect(done.output).toMatchObject({ isAllDone: true, message: '🎉 所有任务已完成！', continue_execution: false });
-    expect(getTodoList('todo_sess')?.steps.map(step => step.status)).toEqual(['completed', 'skipped', 'failed']);
+    expect(getTodoList('todo_sess', { messageId: ctx.message_id, variantId: ctx.variant_id })?.steps.map(step => step.status))
+      .toEqual(['completed', 'skipped', 'failed']);
   });
 
   it('reports Rust error strings as failed results', async () => {

@@ -196,8 +196,8 @@ describe('NotesGraphTab', () => {
 
     await waitFor(() => expect(screen.getByTestId('graph-view')).toBeInTheDocument());
     expect(viewProps.current!.data.nodes.map((n) => n.title).sort()).toEqual(['Center', 'Hop1', 'Hop2']);
-    expect(screen.getByTestId('notes-graph-edges-summary')).toHaveTextContent('Center → Hop1');
-    expect(screen.getByTestId('notes-graph-edges-summary')).toHaveTextContent('Hop1 → Hop2');
+    expect(viewProps.current!.data.edges).toHaveLength(2);
+    expect(screen.queryByTestId('notes-graph-edges-summary')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '1 度' }));
     await waitFor(() =>
@@ -231,6 +231,14 @@ describe('NotesGraphTab', () => {
 
     await waitFor(() => expect(screen.getByTestId('notes-graph-cycle-badge')).toBeInTheDocument());
     expect(screen.getByTestId('notes-graph-cycle-badge')).toHaveTextContent('检测到引用环路');
-    expect(screen.getByTestId('notes-graph-edges-summary')).toHaveTextContent('S106_贝叶斯定理 → S106_条件概率');
+    expect(viewProps.current!.data.edges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ source: 'note_bayes', target: 'note_cond' }),
+        expect.objectContaining({ source: 'note_cond', target: 'note_bayes' }),
+      ]),
+    );
+    expect(screen.queryByTestId('notes-graph-edges-summary')).toBeNull();
+    expect(document.querySelector('.notes-graph-body')).toHaveAttribute('data-state', 'canvas');
+    expect(document.querySelector('.notes-graph-body')).toHaveAttribute('data-density', 'compact');
   });
 });

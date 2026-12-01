@@ -39,8 +39,9 @@ const LazyBlockingInteractionBar = React.lazy(() =>
 import { ComposerPanelOverlay } from './ComposerPanelOverlay';
 import { ComposerInlinePanel } from './ComposerInlinePanel';
 import { ThreadContentShell } from '../ui/ThreadContentShell';
+import { activatePdfPageRefSession, getSoleComposerSession } from './pdfPageRefRouting';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
-import { dispatchTypedEvent } from '@/events';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
 import { useVoiceInputIntegration } from '@/voice-input';
@@ -176,6 +177,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   pendingContextRefs,
   onRemoveContextRef,
   onClearContextRefs,
+  onOpenResourceLibrary,
   onContextRefCreated,
   pendingApprovalRequest,
   sessionId,
@@ -257,26 +259,19 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
+  const hasSessionDraft = Boolean(sessionId && sessionManager.peek(sessionId));
 
-  // 宿主卸载兜底：仅释放已不在活跃会话 Store 中的孤儿 Blob URL，
-  // 防止响应式断点（768 <-> 767）或桌面壳层切换重挂 InputBarUI 时把仍在使用的预览吊销。
+  // Standalone composers have no session store to release their preview URLs.
   useEffect(() => {
+    if (hasSessionDraft) return;
     return () => {
-      const sid = sessionIdRef.current;
-      const liveUrls = new Set(
-        (sid ? sessionManager.peek(sid)?.getState().attachments ?? [] : [])
-          .map((item) => item.previewUrl)
-          .filter((url): url is string => Boolean(url?.startsWith('blob:'))),
-      );
       attachmentsRef.current.forEach(att => {
-        if (att.previewUrl?.startsWith('blob:') && !liveUrls.has(att.previewUrl)) {
+        if (att.previewUrl?.startsWith('blob:')) {
           URL.revokeObjectURL(att.previewUrl);
         }
       });
     };
-  }, []);
+  }, [hasSessionDraft]);
 
   const attPipeline = useComposerAttachmentPipeline({
     t,
@@ -431,12 +426,20 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
 
   const handleOpenResourceLibrary = useCallback(() => {
     setIsAttachmentMenuOpen(false);
+    if (onOpenResourceLibrary) {
+      onOpenResourceLibrary();
+      return;
+    }
     const status = { handled: false };
     dispatchTypedEvent('chat:open-resource-attach-picker', status);
     if (!status.handled) {
       dispatchTypedEvent(COMMAND_EVENTS.CHAT_TOGGLE_PANEL);
     }
-  }, []);
+  }, [onOpenResourceLibrary]);
+
+  const handleActivatePdfPageRefSession = useCallback(() => {
+    if (sessionId) activatePdfPageRefSession(sessionId);
+  }, [sessionId]);
 
   const handleOpenCameraAction = useCallback(() => {
     setIsAttachmentMenuOpen(false);
@@ -638,7 +641,9 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   }, [hasAnyPanelOpen]);
 
   useEffect(() => {
-    const handleOpenAttachmentPanel = () => {
+    return addTypedEventListener<{ sessionId?: string }>('CHAT_V2_OPEN_ATTACHMENT_PANEL', (detail) => {
+      const targetSessionId = detail?.sessionId ?? getSoleComposerSession();
+      if (!targetSessionId || targetSessionId !== sessionId) return;
       const anchor = inputContainerRef.current;
       if (!anchor) return;
       const visible = typeof anchor.checkVisibility === 'function'
@@ -651,10 +656,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
       if (!panelStatesRef.current.attachment) {
         onSetPanelState('attachment', true);
       }
-    };
-    window.addEventListener('CHAT_V2_OPEN_ATTACHMENT_PANEL', handleOpenAttachmentPanel);
-    return () => window.removeEventListener('CHAT_V2_OPEN_ATTACHMENT_PANEL', handleOpenAttachmentPanel);
-  }, [onSetPanelState, isMobile]);
+    });
+  }, [onSetPanelState, isMobile, sessionId]);
 
   useEffect(() => {
     if (prevSessionSwitchKeyRef.current !== sessionSwitchKey) {
@@ -949,6 +952,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         <div
           ref={inputContainerRef}
           data-composer-panel-anchor
+          onPointerDownCapture={handleActivatePdfPageRefSession}
+          onFocusCapture={handleActivatePdfPageRefSession}
           className={cn(
             'relative z-[200] border transition-[background-color,border-color,box-shadow] duration-150 ease-out',
             isMobile

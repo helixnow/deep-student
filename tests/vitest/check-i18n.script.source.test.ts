@@ -43,8 +43,8 @@ describe('check-i18n script wiring contract', () => {
 
   it('scans t() / i18n.t / i18nKey static references bilingually', () => {
     expect(source).toContain('function checkUsedTranslationKeys(');
-    expect(source).toContain('const T_CALL_RE =');
-    expect(source).toContain('const I18N_KEY_ATTR_RE =');
+    expect(source).toContain('function isTranslationCall(');
+    expect(source).toContain("node.name.text === 'i18nKey'");
     expect(source).toContain('buildLangKeyIndex(path.join(projectRoot, \'src/locales/zh-CN\'))');
     expect(source).toContain('buildLangKeyIndex(path.join(projectRoot, \'src/locales/en-US\'))');
   });

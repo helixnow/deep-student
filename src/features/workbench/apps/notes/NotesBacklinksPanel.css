@@ -424,10 +424,41 @@
   to { transform: rotate(360deg); }
 }
 
-/* 触屏放大反链行命中区；桌面维持 32px 密度 */
-@media (pointer: coarse) {
-  .notes-backlinks-panel-link {
+/* 移动端与触屏：按面板实际宽度（cqi）等比放大文字与触控行高，保持清晰可读 */
+@media (width <= 767.98px), (pointer: coarse) {
+  .notes-backlinks-panel {
+    --notes-panel-heading-size: clamp(14.5px, 3.6cqi, 16.5px);
+    --notes-panel-body-size: clamp(15.5px, 4.1cqi, 18px);
+    --notes-panel-control-size: clamp(16px, 4.1cqi, 18px);
+    --notes-panel-meta-size: clamp(13.5px, 3.3cqi, 15px);
+    --notes-panel-row-height: clamp(42px, 10.5cqi, 48px);
+
+    font-size: calc(var(--notes-panel-body-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-backlinks-panel-tab {
     min-height: 44px;
+    min-width: 44px;
+    flex: 1 1 auto;
+    font-size: calc(var(--notes-panel-heading-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-backlinks-panel-section h3,
+  .notes-backlinks-panel-section-count,
+  .notes-backlinks-panel-section p {
+    font-size: calc(var(--notes-panel-meta-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-backlinks-panel-link {
+    min-height: var(--notes-panel-row-height);
+  }
+
+  .notes-backlinks-panel-link-title {
+    font-size: calc(var(--notes-panel-body-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-backlinks-panel-link-name {
+    font-size: calc(var(--notes-panel-meta-size) * var(--font-size-scale, 1));
   }
 
   .notes-backlinks-panel-icon-button {
@@ -438,13 +469,7 @@
   .notes-backlinks-panel-message button {
     min-height: 44px;
     height: auto;
-  }
-
-  /* 属性/链接页签随 40px 头部拉伸：min-height/min-width 均满足 44px 触控热区 */
-  .notes-backlinks-panel-tab {
-    min-height: 44px;
-    min-width: 44px;
-    flex: 1 1 auto;
+    font-size: calc(var(--notes-panel-body-size) * var(--font-size-scale, 1));
   }
 }
 

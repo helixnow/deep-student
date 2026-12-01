@@ -2,6 +2,8 @@ import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { InputBarUI } from '../InputBarUI';
+import { registerPdfPageRefSession } from '../pdfPageRefRouting';
+import { dispatchTypedEvent } from '@/events';
 import { AttachmentPanelBody } from '../AttachmentPanelBody';
 import { useAttachmentUploadScope } from '../useAttachmentUploadScope';
 import { sessionManager } from '../../../core/session/sessionManager';
@@ -41,6 +43,7 @@ function renderInputBar({
   canAbort = false,
   isStreaming = false,
   onRemoveAttachment = vi.fn(),
+  onOpenResourceLibrary = vi.fn(),
 }: {
   attachments: AttachmentMeta[];
   inputValue?: string;
@@ -48,6 +51,7 @@ function renderInputBar({
   canAbort?: boolean;
   isStreaming?: boolean;
   onRemoveAttachment?: ReturnType<typeof vi.fn>;
+  onOpenResourceLibrary?: () => void;
 }) {
   render(
     <InputBarUI
@@ -63,6 +67,7 @@ function renderInputBar({
       onAddAttachment={vi.fn()}
       onUpdateAttachment={vi.fn()}
       onRemoveAttachment={onRemoveAttachment}
+      onOpenResourceLibrary={onOpenResourceLibrary}
       onClearAttachments={vi.fn()}
       onSetPanelState={vi.fn()}
       placeholder="输入消息"
@@ -83,15 +88,57 @@ describe('InputBarUI attachment preview chips', () => {
     expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', '请输入内容');
   });
 
-  it('opens a compact attachment launcher from the plus button', async () => {
-    renderInputBar({ attachments: [] });
+  it('opens a compact attachment launcher and uses its own resource picker callback', async () => {
+    const onOpenResourceLibrary = vi.fn();
+    renderInputBar({ attachments: [], onOpenResourceLibrary });
 
     fireEvent.click(screen.getByTestId('btn-toggle-attachments'));
 
     // 桌面端加号菜单：文件动作收在「添加文件」二级飞出层内（P1-1 改造后结构）
     fireEvent.click(await screen.findByTestId('plus-menu-add-file'));
     expect(await screen.findByTestId('plus-menu-add-attachment')).toBeInTheDocument();
-    expect(screen.getByTestId('plus-menu-resource-library')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('plus-menu-resource-library'));
+    expect(onOpenResourceLibrary).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens an attachment panel only for its addressed composer when two are mounted', () => {
+    const mainPanel = vi.fn();
+    const independentPanel = vi.fn();
+    const unregisterMain = registerPdfPageRefSession('main');
+    const unregisterIndependent = registerPdfPageRefSession('independent');
+    const renderComposer = (sessionId: string, onSetPanelState: typeof mainPanel) => (
+      <InputBarUI
+        sessionId={sessionId}
+        inputValue=""
+        canSend={false}
+        canAbort={false}
+        isStreaming={false}
+        attachments={[]}
+        panelStates={createDefaultPanelStates()}
+        onInputChange={vi.fn()}
+        onSend={vi.fn()}
+        onAbort={vi.fn()}
+        onAddAttachment={vi.fn()}
+        onUpdateAttachment={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        onClearAttachments={vi.fn()}
+        onSetPanelState={onSetPanelState}
+      />
+    );
+
+    try {
+      render(<>{renderComposer('main', mainPanel)}{renderComposer('independent', independentPanel)}</>);
+      dispatchTypedEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL');
+      expect(mainPanel).not.toHaveBeenCalled();
+      expect(independentPanel).not.toHaveBeenCalled();
+
+      dispatchTypedEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL', { sessionId: 'independent' });
+      expect(mainPanel).not.toHaveBeenCalled();
+      expect(independentPanel).toHaveBeenCalledExactlyOnceWith('attachment', true);
+    } finally {
+      unregisterMain();
+      unregisterIndependent();
+    }
   });
 
   it('renders pending attachments as compact preview chips above the textarea', () => {

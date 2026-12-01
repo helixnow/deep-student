@@ -4,6 +4,7 @@ import {
   buildLocalGraph,
   ghostNodeId,
   layoutLocalGraph,
+  resolveLocalGraphLayoutMode,
   LOCAL_GRAPH_CENTER_NEIGHBOR_LIMIT,
   LOCAL_GRAPH_RING_1_RADIUS,
   LOCAL_GRAPH_RING_2_RADIUS,
@@ -247,5 +248,38 @@ describe('layoutLocalGraph', () => {
     expect(Math.abs(byId.get('n2')!.x)).toBeCloseTo(LOCAL_GRAPH_RING_1_RADIUS, 6);
     expect(Math.abs(byId.get('n1')!.y)).toBeCloseTo(0, 6);
     expect(Math.abs(byId.get('n2')!.y)).toBeCloseTo(0, 6);
+  });
+
+  it('switches to compact vertical-staggered layout in narrow or portrait containers (<520px or width < height * 0.85)', () => {
+    expect(resolveLocalGraphLayoutMode({ width: 380, height: 680 })).toBe('compact');
+    expect(resolveLocalGraphLayoutMode({ width: 480, height: 400 })).toBe('compact');
+    expect(resolveLocalGraphLayoutMode({ width: 560, height: 800 })).toBe('compact');
+    expect(resolveLocalGraphLayoutMode({ width: 720, height: 500 })).toBe('wide');
+
+    const threeNodeSidebar: LocalGraphData = {
+      nodes: [
+        { id: 'c', title: '特征值与相似对角化判别准则', degree: 0, exists: true },
+        { id: 'n1', title: '第 5 章 · 特征值与特征向量', degree: 1, exists: true },
+        { id: 'n2', title: '矩阵的相似对角化与高次幂', degree: 1, exists: true },
+      ],
+      edges: [
+        { id: 'e-0', source: 'n1', target: 'c', kind: 'wikilink' },
+        { id: 'e-1', source: 'c', target: 'n2', kind: 'wikilink' },
+      ],
+      truncated: false,
+    };
+
+    const positioned = layoutLocalGraph(threeNodeSidebar, { width: 380, height: 680 });
+    const byId = new Map(positioned.map((node) => [node.id, node]));
+
+    // 窄竖屏下不再排成 420px 宽的纯水平直线，而是上下分层且横向紧凑收拢
+    const xs = positioned.map((node) => node.x);
+    const ys = positioned.map((node) => node.y);
+    const horizontalSpan = Math.max(...xs) - Math.min(...xs);
+    const verticalSpan = Math.max(...ys) - Math.min(...ys);
+    expect(horizontalSpan).toBeLessThan(160);
+    expect(verticalSpan).toBeGreaterThan(160);
+    expect(byId.get('n1')!.y).toBeLessThan(byId.get('c')!.y);
+    expect(byId.get('n2')!.y).toBeGreaterThan(byId.get('c')!.y);
   });
 });

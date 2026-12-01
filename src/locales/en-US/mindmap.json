@@ -66,6 +66,7 @@
     "redoDisabled": "Nothing to redo",
     "masteryOverlay": "Mastery",
     "masteryOverlayHint": "Show FSRS & recall mastery heatmap",
+    "nodeFormat": "Node format",
     "quoteToChat": "Quote to AI Chat"
   },
   "preferences": {

@@ -1219,10 +1219,8 @@ export const InteractiveHtmlCanvas: React.FC<InteractiveHtmlCanvasProps> = ({
       };
 
       const frameWin = iframeRef.current?.contentWindow;
-      const matchesSource = frameWin && event.source === frameWin;
-      const matchesId = msg.canvasId === canvasId || (!msg.canvasId && event.source == null);
-
-      if (!matchesSource && !matchesId) return;
+      if (!frameWin || event.source !== frameWin) return;
+      if ('canvasId' in msg && msg.canvasId !== canvasId) return;
 
       if (msg.type === 'ds-canvas-ready') {
         setExecutableReady(true);

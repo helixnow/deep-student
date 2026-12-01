@@ -36,7 +36,7 @@ import { migrateLegacyDb } from '../repository/legacy.ts';
 import {
   loadPersistedTodoListWithConn, persistTodoListWithConn, restoreTodoListFromDbWithConn,
 } from '../repository/todo.ts';
-import { getTodoList } from './todo-store.ts';
+import { getTodoList, legacyTodoReadScope } from './todo-store.ts';
 import type { TodoList } from './todo.ts';
 import { setHeadlessPolicyLogger } from './headless.ts';
 import {
@@ -195,8 +195,15 @@ export function createAgentOrchestrationPlugin(options: AgentOrchestrationPlugin
     setHeadlessPolicyLogger(ctx.logger);
     // The connection is resolved per operation; restore performs the same fresh read as Rust.
     ctx.provide('agentTodo', {
-      persistTodoList: (sessionId: string, messageId: string, variantId: string | null, list: TodoList) =>
-        persistTodoListWithConn(ctx.storage.database('chat_v2'), sessionId, messageId, variantId, list, ctx.logger),
+      persistTodoList: (sessionId: string, messageId: string, variantId: string | null, list: TodoList) => {
+        const source = legacyTodoReadScope(list);
+        if (source && (source.sessionId !== sessionId || source.messageId !== messageId
+          || (variantId !== null && source.variantId !== variantId))) {
+          throw new Error('Cannot persist a TodoList for another message or variant');
+        }
+        persistTodoListWithConn(ctx.storage.database('chat_v2'), sessionId, messageId,
+          source?.variantId ?? variantId, list, ctx.logger);
+      },
       loadPersistedTodoList: (sessionId: string) =>
         loadPersistedTodoListWithConn(ctx.storage.database('chat_v2'), sessionId, ctx.logger),
       restoreTodoListFromDb: (sessionId: string) =>

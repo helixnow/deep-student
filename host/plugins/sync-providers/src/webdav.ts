@@ -17,7 +17,7 @@ import { defaultLogSink } from './logging.ts';
 import { chronoAutoSiZ } from './time.ts';
 import { BODY_STALL_TIMEOUT_MS, CONTROL_PLANE_HEADER_TIMEOUT_MS, HEADER_TIMEOUT_MS, send, type HttpResponse } from './http.ts';
 import { calculateFileHash } from './resume.ts';
-import { BoundedMemoryBody, CloudStorageBase, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, cancellableSleep, ensureDeclaredLenWithinBudget, ensureMemoryGetMatchesDeclaredLen, reportStatus, syncCancelSignal } from './traits.ts';
+import { BoundedMemoryBody, CloudStorageBase, MEMORY_GET_DEFAULT_BUDGET_BYTES, MEMORY_GET_STALL_SECS, assertSyncNotCancelled, cancellableSleep, ensureDeclaredLenWithinBudget, ensureMemoryGetMatchesDeclaredLen, reportStatus, syncCancelSignal } from './traits.ts';
 import { documentDescendants } from './xml.ts';
 import { CLOUD_RATE_LIMITED_CODE, isCloudRateLimited } from './mod.ts';
 import {
@@ -283,6 +283,7 @@ export class WebDavStorage extends CloudStorageBase {
     let pendingDelay: number | null = null;
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      assertSyncNotCancelled();
       if (attempt > 0) {
         const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError);
         if (delay > 0) {
@@ -627,6 +628,7 @@ export class WebDavStorage extends CloudStorageBase {
     let reportedMax = 0;
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      assertSyncNotCancelled();
       if (attempt > 0) {
         const delay = this.consumeRetryWait(pendingDelay ?? backoffDelayMs(attempt), operation, attempt, lastError?.message ?? null);
         if (delay > 0) {

@@ -1,7 +1,9 @@
 import { rustTrim } from '../../../platform/util/index.ts';
-import { vaultUnknownFields } from './unknown-fields.ts';
+import { discardUnknownFieldsThrough, vaultUnknownFields } from './unknown-fields.ts';
+import { blockedByOpaqueLegacyDelete } from './deletion-metadata.ts';
 export { rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import { getSafe } from './sqlite-values.ts';
+import { availableNoteResourceHash } from './resource-hash.ts';
 import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, SqlParam, StorageService } from '../../../platform/storage/api.ts';
 import { fs } from '../src/local-runtime.ts';
 import type { EngineChange } from '../src/change-payload.ts';
@@ -19,18 +21,22 @@ import { canonicalizeSyncValueForCompare, getRecordData, normalizeSqliteSecondDe
 import { saveConflictRecord, ensureConflictTable, resolveOne } from './conflict-resolver.ts';
 import {
   buildPrimaryKeyPredicate,
+  allSafe,
   columnDeclaredType,
   ensureTableAllowedAndExists,
   getTableColumns,
   isLocalDerivedSyncColumn,
   jsonValueToAliasKey,
   jsonValueToSqlParam,
+  logicalRecordId,
   parseRecordKeyValues,
   pluckSafe,
   primaryKeyColumns,
   quoteIdentifier,
+  resolveLegacyCompositeUpsertId,
   rowToJson,
   selectWithTypes,
+  syncCompositeKeyColumns,
   tableColumnNames,
   tableExists,
   tableHasColumn,
@@ -232,18 +238,7 @@ function compareOperationVersions(left: DeleteVersion, right: DeleteVersion): nu
   return left.sourceSeq < right.sourceSeq ? -1 : 1;
 }
 
-function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): DeleteVersion | null {
-  ensureDeleteVersionsTable(db);
-  let row;
-  try {
-    row = getSafe(db,
-      'SELECT changed_at, source_device_id, source_seq FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2',
-      [tableName, recordId],
-    );
-  } catch (error) {
-    databaseError(`读取 DELETE 版本失败: ${message(error)}`);
-  }
-  if (row === undefined) return null;
+function deleteVersionFromRow(row: Record<string, unknown>): DeleteVersion {
   const seq = BigInt(row.source_seq as number | bigint);
   return {
     changedAt: String(row.changed_at),
@@ -252,16 +247,43 @@ function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: strin
   };
 }
 
-function currentDeleteVersion(
+function matchingStoredDeletes(db: SqlExecutor, tableName: string, recordId: string) {
+  const key = logicalRecordId(tableName, recordId);
+  return allSafe(db,
+    'SELECT record_id, changed_at, source_device_id, source_seq FROM __sync_delete_versions WHERE table_name=?1',
+    [tableName],
+  ).filter(row => logicalRecordId(tableName, String(row.record_id)) === key);
+}
+
+function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): DeleteVersion | null {
+  ensureDeleteVersionsTable(db);
+  try {
+    if (syncCompositeKeyColumns(tableName)) {
+      let latest: DeleteVersion | null = null;
+      for (const row of matchingStoredDeletes(db, tableName, recordId)) {
+        const version = deleteVersionFromRow(row);
+        if (latest === null || compareOperationVersions(version, latest) > 0) latest = version;
+      }
+      return latest;
+    }
+    const row = getSafe(db,
+      'SELECT changed_at, source_device_id, source_seq FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2',
+      [tableName, recordId],
+    );
+    return row === undefined ? null : deleteVersionFromRow(row);
+  } catch (error) {
+    databaseError(`读取 DELETE 版本失败: ${message(error)}`);
+  }
+}
+
+function localDeleteVersion(
   db: SqlExecutor,
   tableName: string,
   recordId: string,
   idColumn: string,
   defaultDeviceId: string,
 ): DeleteVersion | null {
-  const stored = storedDeleteVersion(db, tableName, recordId);
-  if (stored !== null) return stored;
-
+  let latest: DeleteVersion | null = null;
   if (tableHasColumn(db, tableName, 'deleted_at')) {
     const local = getRecordData(db, tableName, recordId, idColumn);
     if (local !== null && typeof local === 'object' && !Array.isArray(local) && !isJsonFloat(local)) {
@@ -270,21 +292,25 @@ function currentDeleteVersion(
         const device = typeof local.device_id === 'string' && rustTrim(local.device_id) !== ''
           ? local.device_id
           : defaultDeviceId;
-        return { changedAt, sourceDeviceId: device, sourceSeq: 0n };
+        latest = { changedAt, sourceDeviceId: device, sourceSeq: 0n };
       }
     }
   }
 
-  if (!tableExists(db, '__change_log')) return null;
+  if (!tableExists(db, '__change_log')) return latest;
   try {
-    const row = db.get(
-      `SELECT changed_at FROM __change_log
-       WHERE record_id=?2 AND table_name=?1 AND upper(operation)='DELETE'
-       ORDER BY id DESC LIMIT 1`,
-      [tableName, recordId],
-    );
-    if (row === undefined) return null;
-    return { changedAt: String(row.changed_at), sourceDeviceId: defaultDeviceId, sourceSeq: 0n };
+    const base = "FROM __change_log WHERE table_name=?1 AND upper(operation)='DELETE'";
+    const key = logicalRecordId(tableName, recordId);
+    const rows = syncCompositeKeyColumns(tableName)
+      ? db.all<{ record_id: string; changed_at: string }>(
+        `SELECT record_id, changed_at ${base}`, [tableName],
+      ).filter(candidate => logicalRecordId(tableName, candidate.record_id) === key)
+      : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id=?2`, [tableName, recordId]);
+    for (const row of rows) {
+      const version = { changedAt: normalizeSqliteSecondDeleteTimestamp(String(row.changed_at)), sourceDeviceId: defaultDeviceId, sourceSeq: 0n };
+      if (latest === null || compareOperationVersions(version, latest) > 0) latest = version;
+    }
+    return latest;
   } catch (error) {
     databaseError(`读取本地 DELETE 日志失败: ${message(error)}`);
   }
@@ -315,10 +341,11 @@ export function upsertBlockedByDeleteVersion(
   defaultDeviceId: string,
 ): boolean {
   const stored = storedDeleteVersion(db, change.table_name, change.record_id);
-  const deleteVersion = stored ?? currentDeleteVersion(db, change.table_name, change.record_id, idColumn, defaultDeviceId);
+  const local = localDeleteVersion(db, change.table_name, change.record_id, idColumn, defaultDeviceId);
+  const deleteVersion = local !== null && (stored === null || compareOperationVersions(local, stored) > 0) ? local : stored;
   if (deleteVersion === null) return false;
   const incoming = changeVersion(change, defaultDeviceId);
-  const isExplicitTrashRestore = stored === null
+  const isExplicitTrashRestore = deleteVersion !== stored
     && isJsonObject(change.data)
     && Object.hasOwn(change.data, 'deleted_at')
     && change.data.deleted_at === null;
@@ -333,12 +360,36 @@ export function upsertBlockedByDeleteVersion(
   return compareOperationVersions(deleteVersion, incoming) >= 0;
 }
 
+/** A projected legacy delete cannot be assigned to either primary key without a user decision. */
+export function saveOpaqueDeleteUpsertConflict(
+  db: SqlExecutor, change: EngineChange, idColumn: string, deviceId: string,
+): number | null {
+  if (change.operation === 'Delete' || change.data === null
+    || !blockedByOpaqueLegacyDelete(db, change.table_name, change.record_id, changeVersion(change, deviceId).changedAt)) {
+    return null;
+  }
+  const conflict = {
+    table_name: change.table_name,
+    record_id: change.record_id,
+    winning_device_id: deviceId,
+    losing_device_id: change.source_device_id ?? null,
+  };
+  const local = getRecordData(db, change.table_name, change.record_id, idColumn);
+  if (local !== null && recordsSemanticallyEqualForSync(local, change.data)) return 0;
+  return Number(saveConflictRecord(db, { ...conflict, side: 'Local', data: local }))
+    + Number(saveConflictRecord(db, { ...conflict, side: 'Cloud', data: change.data }));
+}
+
 function recordDeleteVersion(db: SqlExecutor, change: EngineChange, defaultDeviceId: string): void {
   ensureDeleteVersionsTable(db);
   const incoming = changeVersion(change, defaultDeviceId);
-  const existing = storedDeleteVersion(db, change.table_name, change.record_id);
-  if (existing !== null && compareOperationVersions(existing, incoming) >= 0) return;
   try {
+    // Keep the newest version of each stored encoding. Reads compare across equivalent keys.
+    const existing = getSafe(db,
+      'SELECT changed_at, source_device_id, source_seq FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2',
+      [change.table_name, change.record_id],
+    );
+    if (existing !== undefined && compareOperationVersions(deleteVersionFromRow(existing), incoming) >= 0) return;
     db.run(
       `INSERT INTO __sync_delete_versions
        (table_name, record_id, changed_at, source_device_id, source_seq)
@@ -391,7 +442,11 @@ export function prepareDeleteVersionsForCleanup(db: SqlExecutor, localDeviceId: 
 function clearDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): void {
   ensureDeleteVersionsTable(db);
   try {
-    db.run('DELETE FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2', [tableName, recordId]);
+    const ids = syncCompositeKeyColumns(tableName)
+      ? matchingStoredDeletes(db, tableName, recordId).map(row => String(row.record_id)) : [recordId];
+    for (const id of ids) {
+      db.run('DELETE FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2', [tableName, id]);
+    }
   } catch (error) {
     databaseError(`清理 DELETE 版本失败: ${message(error)}`);
   }
@@ -569,6 +624,7 @@ function applySingleRecord(
   allowFieldMerge: boolean,
   context: ApplyContext,
   databaseName?: string | null,
+  changedAt?: string,
 ): void {
   ensureRowSyncTableAllowed(db, tableName, databaseName, context.allowSyncTestFixtureTables);
   const noteHistory = context.noteHistory ?? getDefaultNoteHistory();
@@ -656,7 +712,7 @@ function applySingleRecord(
     }
     if (Object.keys(unknownDeltas).length) unknown[SYNC_FIELD_DELTAS_KEY] = unknownDeltas;
   }
-  vaultUnknownFields(db, tableName, recordId, unknown);
+  vaultUnknownFields(db, tableName, recordId, unknown, changedAt);
   if (Object.keys(obj).length === 0) databaseError(`记录数据为空: ${recordId}`);
 
   const reviveRecord = Object.hasOwn(obj, 'deleted_at')
@@ -688,6 +744,11 @@ function applySingleRecord(
         `payload 主键不一致: record_id='${recordId}', payload_pk='${payloadKeyValues.join(':')}'。这可能是云端数据损坏或重放攻击，已拒绝。`,
       );
     }
+  }
+
+  if (tableName === 'resources' && typeof obj.hash === 'string'
+    && db.pluck('SELECT EXISTS(SELECT 1 FROM resources WHERE hash = ?1 AND id <> ?2)', [obj.hash, recordId])) {
+    obj.hash = availableNoteResourceHash(db, recordId, recordId, obj.hash);
   }
 
   const { columns, placeholders, values, columnList } = buildInsertParts(obj);
@@ -861,6 +922,10 @@ export function applySingleChange(
   context: ApplyContext,
   forceMetadataRefresh = false,
 ): boolean {
+  if (change.operation !== 'Delete') {
+    const recordId = resolveLegacyCompositeUpsertId(change.table_name, change.record_id, change.data);
+    if (recordId !== change.record_id) change = { ...change, record_id: recordId };
+  }
   if (change.table_name === 'note_document_revisions') {
     if (change.operation === 'Delete') return false;
     if (change.data === null) return false;
@@ -946,6 +1011,10 @@ export function applySingleChange(
       }
     }
 
+    const deletion = changeVersion(change, context.deviceId);
+    discardUnknownFieldsThrough(db, change.table_name, change.record_id, {
+      hlc: deletion.changedAt, dev: deletion.sourceDeviceId,
+    });
     if (hasTombstone && !isHardPurge) {
       const declared = columnDeclaredType(db, change.table_name, 'deleted_at') ?? 'TEXT';
       const sql = `UPDATE ${tableIdent} SET "deleted_at" = ?1 WHERE ${pkPredicateAfter} AND "deleted_at" IS NULL`;
@@ -983,6 +1052,7 @@ export function applySingleChange(
   }
 
   if (upsertBlockedByDeleteVersion(db, change, idColumn, context.deviceId)) return false;
+  if (!skipLww && saveOpaqueDeleteUpsertConflict(db, change, idColumn, context.deviceId) !== null) return false;
 
   if (change.data === null) {
     if (change.database_name === null || change.database_name === undefined) return false;
@@ -1038,7 +1108,8 @@ export function applySingleChange(
     }
   }
 
-  applySingleRecord(db, change.table_name, change.record_id, change.data, allowFieldMerge, context, change.database_name);
+  applySingleRecord(db, change.table_name, change.record_id, change.data, allowFieldMerge, context,
+    change.database_name, changeVersion(change, context.deviceId).changedAt);
   clearDeleteVersion(db, change.table_name, change.record_id);
   observeRemoteChangeTimestamp(db, change, context.deviceId);
   return true;

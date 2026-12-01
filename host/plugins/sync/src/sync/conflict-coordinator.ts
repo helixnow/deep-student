@@ -1,12 +1,13 @@
 import { CommandError } from '../../../../kernel/api.ts';
 import type { CoordinatedDatabaseName, DatabaseHandle, SqlExecutor, StorageService } from '../../../../platform/storage/api.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
-import { dbJsonEquals, isJsonObject, parseJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
+import { dbJsonEquals, isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
 import { dirname } from '../../../../platform/util/path.ts';
 import { applyDownloadedChangesForceExactWithHooks } from '../../repository/apply.ts';
 import {
   DEFAULT_CONFLICT_COPY_LABEL_EN,
   DEFAULT_CONFLICT_COPY_LABEL_ZH,
+  NOTE_RESOURCE_BASELINE_FIELD,
   acquireTemporaryNoteWriteGrants,
   bumpUpdatedAtAndLog,
   captureLocalLinkedNoteConflictBeforeOverwrite,
@@ -14,6 +15,7 @@ import {
   computeResolvedClock,
   createLocalConflictCopy,
   ensurePendingChangeLog,
+  noteResourceBodyFields,
   readLanguageSettingFromDb,
   releaseTemporaryNoteWriteGrants,
   stripVirtualNoteContent,
@@ -21,12 +23,13 @@ import {
 } from '../../repository/conflict-copy.ts';
 import {
   materializeMissingNoteResourceBeforeUpsert,
+  selectKeepLocalSnapshot,
   synchronizePairedNoteAndResource,
 } from '../../repository/conflict-note-sync.ts';
 import { latestConflictSideData, listUnresolvedConflictIds, markConflictResolved } from '../../repository/conflicts.ts';
 import { rollbackBatch, snapshotRecordWithData } from '../../repository/history.ts';
 import { getRecordData, recordsSemanticallyEqualForSync } from '../../repository/record-data.ts';
-import { tableHasColumn } from '../../repository/sqlite-values.ts';
+import { tableColumnNames, tableHasColumn } from '../../repository/sqlite-values.ts';
 import type { EngineChange } from '../change-payload.ts';
 import { syncClassificationRegistry } from '../classification.ts';
 import { SyncError } from '../errors.ts';
@@ -39,6 +42,7 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 export interface ResolveRecordConflictOptions {
   conflictCopyLabel?: string | null;
   locale?: string | null;
+  expectedLocalDataJson?: string | null;
 }
 
 export function buildIdColumnMap(): Map<string, string> {
@@ -136,6 +140,53 @@ function snapshotMatchesForConflictCheck(current: DbJson | null, recorded: DbJso
     && recordsSemanticallyEqualForSync(recorded, current);
 }
 
+const mergeBaselineChanged = '[E_SYNC_MERGE_LOCAL_UPDATED] 本地记录在合并期间已更新，请刷新对比后再合并';
+
+function readLinkedNoteResource(db: SqlExecutor, tableName: string, snapshot: DbJson | null): DbJson | null {
+  if (tableName !== 'notes' || !isJsonObject(snapshot) || typeof snapshot.resource_id !== 'string'
+    || !tableColumnNames(db, 'resources').includes('data')) return null;
+  return getRecordData(db, 'resources', snapshot.resource_id, 'id');
+}
+
+function withNoteBody(db: SqlExecutor, tableName: string, snapshot: DbJson | null, resource: DbJson | null): DbJson | null {
+  if (tableName !== 'notes' || !isJsonObject(snapshot) || typeof snapshot.resource_id !== 'string'
+    || tableHasColumn(db, 'notes', 'content_md')) return snapshot;
+  const raw = isJsonObject(resource) ? resource.data : null;
+  return { ...snapshot, ...(typeof raw === 'string' ? noteResourceBodyFields(db, raw) : { content_md: null }) };
+}
+
+function matchesMergeBody(tableName: string, current: DbJson | null, expected: DbJson | null): boolean {
+  if (!isJsonObject(expected)) return true;
+  if (tableName === 'notes' && isJsonObject(current)
+    && (Object.hasOwn(current, NOTE_RESOURCE_BASELINE_FIELD) || Object.hasOwn(expected, NOTE_RESOURCE_BASELINE_FIELD))) {
+    return jsonEquals(current[NOTE_RESOURCE_BASELINE_FIELD] ?? current.content_md,
+      expected[NOTE_RESOURCE_BASELINE_FIELD] ?? expected.content_md);
+  }
+  const field = tableName === 'notes' ? 'content_md' : tableName === 'resources' ? 'data' : null;
+  return field === null || !Object.hasOwn(expected, field)
+    || (isJsonObject(current) && jsonEquals(current[field], expected[field]));
+}
+
+export function getRecordConflictLocalData(
+  storage: StorageService, databaseName: string, tableName: string, recordId: string,
+): { data_json: string | null } {
+  const name = databases.find(value => value === databaseName);
+  if (!name) throw new CommandError(`未知数据库: ${databaseName}`);
+  const db = open(storage, name);
+  try {
+    return db.transaction(tx => {
+      if (unresolvedConflictIds(tx, tableName, recordId).length === 0) {
+        throw new CommandError('冲突已在后台变化，旧决策未执行；请刷新后重新确认');
+      }
+      const current = getRecordData(tx, tableName, recordId, buildIdColumnMap().get(tableName) ?? 'id');
+      const snapshot = withNoteBody(tx, tableName, current, readLinkedNoteResource(tx, tableName, current));
+      return { data_json: snapshot === null ? null : stringifyJsonLossless(snapshot, true) };
+    });
+  } finally {
+    storage.close(db);
+  }
+}
+
 export function resolveRecordConflict(
   storage: StorageService,
   databaseName: string,
@@ -162,7 +213,7 @@ export function resolveRecordConflict(
     const conflictCopyLabel = resolution === 'keep_both'
       ? resolveConflictCopyLabel(storage, db, name, options)
       : DEFAULT_CONFLICT_COPY_LABEL_ZH;
-    resolveOnDatabase(db, name, tableName, recordId, resolution, mergedDataJson, expectedIds, conflictCopyLabel);
+    resolveOnDatabase(db, name, tableName, recordId, resolution, mergedDataJson, expectedIds, conflictCopyLabel, options?.expectedLocalDataJson);
   } finally {
     storage.close(db);
   }
@@ -177,6 +228,7 @@ function resolveOnDatabase(
   mergedDataJson: string | null,
   expectedIds: readonly bigint[],
   conflictCopyLabel = DEFAULT_CONFLICT_COPY_LABEL_ZH,
+  expectedLocalDataJson?: string | null,
 ): void {
   const currentIds = unresolvedConflictIds(db, tableName, recordId);
   if (currentIds.length !== expectedIds.length || currentIds.some((id, index) => id !== expectedIds[index])) {
@@ -204,7 +256,6 @@ function resolveOnDatabase(
   const cloudStripped = stripVirtualNoteContent(db, tableName, parsedCloudRaw);
   const recordedLocalSnapshot = localStripped.data;
   const recordedCloudSnapshot = cloudStripped.data;
-
   if (resolution === 'keep_cloud') {
     const matches = snapshotMatchesForConflictCheck(currentLocalSnapshot, recordedLocalSnapshot)
       || snapshotMatchesForConflictCheck(currentLocalSnapshot, recordedCloudSnapshot);
@@ -216,12 +267,11 @@ function resolveOnDatabase(
   let operation: EngineChange['operation'];
   let data: DbJson | null;
   let virtualContentMd: string | null = null;
+  let verifyMergeBaseline: ((tx: SqlExecutor, latest: DbJson | null) => void) | undefined;
   switch (resolution) {
     case 'keep_local': {
-      const selected = jsonEquals(currentLocalSnapshot, recordedCloudSnapshot)
-        && !jsonEquals(currentLocalSnapshot, recordedLocalSnapshot)
-        ? recordedLocalSnapshot
-        : currentLocalSnapshot;
+      const selected = recordedLocalRaw === null ? currentLocalSnapshot
+        : selectKeepLocalSnapshot(tableName, currentLocalSnapshot, recordedLocalSnapshot, recordedCloudSnapshot, db, recordId);
       operation = selected === null ? 'Delete' : 'Update';
       data = selected;
       virtualContentMd = localStripped.virtualContentMd;
@@ -251,6 +301,42 @@ function resolveOnDatabase(
       if (mergedDataJson === null) {
         throw new CommandError("resolution='merged' 时必须提供 merged_data_json");
       }
+      const originalResource = readLinkedNoteResource(db, tableName, currentLocalSnapshot);
+      const expected = typeof expectedLocalDataJson === 'string' ? parseSnapshot(expectedLocalDataJson, '合并基线') : null;
+      verifyMergeBaseline = (tx, latest) => {
+        const resource = readLinkedNoteResource(tx, tableName, latest);
+        const live = withNoteBody(tx, tableName, latest, resource);
+        let matches: boolean;
+        if (expectedLocalDataJson !== undefined) {
+          matches = jsonEquals(live, expected);
+        } else if (tableName === 'notes' && isJsonObject(live) && typeof live.resource_id === 'string') {
+          // Legacy callers can only prove the linked body with the recorded local side.
+          matches = recordedLocalRaw !== null && isJsonObject(parsedLocalRaw)
+            && typeof parsedLocalRaw.content_md === 'string' && matchesMergeBody(tableName, live, parsedLocalRaw)
+            && snapshotMatchesForConflictCheck(latest, recordedLocalSnapshot);
+        } else {
+          matches = (snapshotMatchesForConflictCheck(latest, recordedLocalSnapshot)
+            && matchesMergeBody(tableName, live, parsedLocalRaw))
+            || (snapshotMatchesForConflictCheck(latest, recordedCloudSnapshot)
+              && matchesMergeBody(tableName, live, parsedCloudRaw));
+        }
+        if (!matches || !jsonEquals(latest, currentLocalSnapshot) || !jsonEquals(resource, originalResource)) {
+          throw new CommandError(mergeBaselineChanged);
+        }
+        if (tableName === 'notes' && virtualContentMd !== null && isJsonObject(data)
+          && data.resource_id !== (isJsonObject(latest) ? latest.resource_id : undefined)) {
+          // A merge can use the other side's resource if its recorded body still matches.
+          const target = readLinkedNoteResource(tx, tableName, data);
+          if (target !== null) {
+            const targetId = data.resource_id;
+            const targetWithBody = withNoteBody(tx, tableName, data, target);
+            const matchesTarget = [parsedLocalRaw, parsedCloudRaw].some(side => isJsonObject(side)
+              && side.resource_id === targetId && typeof side.content_md === 'string'
+              && matchesMergeBody(tableName, targetWithBody, side));
+            if (!matchesTarget) throw new CommandError(mergeBaselineChanged);
+          }
+        }
+      };
       let value: DbJson;
       try {
         value = parseJsonLossless(mergedDataJson);
@@ -276,7 +362,8 @@ function resolveOnDatabase(
   const desiredState = (current: DbJson | null): boolean => {
     if (operation === 'Delete') return current === null;
     if (data === null) return false;
-    return current !== null && recordsSemanticallyEqualForSync(current, data);
+    return current !== null && recordsSemanticallyEqualForSync(current, data)
+      && (resolution !== 'merged' || matchesMergeBody(tableName, current, data));
   };
 
   if (desiredState(currentLocalSnapshot)) {
@@ -296,6 +383,8 @@ function resolveOnDatabase(
       recordedLocalSnapshot,
       recordedCloudSnapshot,
       conflictCopyLabel,
+      verifyMergeBaseline,
+      cloudStripped.virtualContentMd,
     );
     return;
   }
@@ -332,6 +421,7 @@ function resolveOnDatabase(
       {
         preflight(tx) {
           const latest = getRecordData(tx, tableName, recordId, idColumn) as DbJson | null;
+          verifyMergeBaseline?.(tx, latest);
           if (!jsonEquals(latest, preflightSnapshot)) {
             throw new SyncError('Database error: 本地记录在提交冲突决策前发生变化');
           }
@@ -365,6 +455,8 @@ function resolveOnDatabase(
               virtualContentMd,
               now,
               epochMs,
+              resolution === 'keep_local' && isJsonObject(recordedLocalSnapshot)
+                && typeof recordedLocalSnapshot.resource_id === 'string' ? recordedLocalSnapshot.resource_id : null,
             );
           }
         },
@@ -401,8 +493,10 @@ function resolveOnDatabase(
             now,
             epochMs,
             virtualContentMd,
-            liveLocalForCopy,
+            resolution === 'keep_local' ? recordedLocalSnapshot : liveLocalForCopy,
             recordedCloudSnapshot,
+            cloudStripped.virtualContentMd,
+            preflightSnapshot,
           );
           if (resolution === 'keep_both' && tableName !== 'resources' && isJsonObject(liveLocalForCopy)) {
             createLocalConflictCopy(
@@ -459,6 +553,8 @@ function markResolvedWithoutWrite(
   localSnapshot: DbJson | null,
   cloudSnapshot: DbJson | null,
   conflictCopyLabel = DEFAULT_CONFLICT_COPY_LABEL_ZH,
+  verifyMergeBaseline: ((tx: SqlExecutor, latest: DbJson | null) => void) | undefined,
+  cloudVirtualContentMd: string | null,
 ): void {
   try {
     db.transaction(tx => {
@@ -467,6 +563,7 @@ function markResolvedWithoutWrite(
         throw new CommandError('冲突已在后台变化，旧决策未执行；请刷新后重新确认');
       }
       const latest = getRecordData(tx, tableName, recordId, idColumn) as DbJson | null;
+      verifyMergeBaseline?.(tx, latest);
       const stillDesired = operation === 'Delete'
         ? latest === null
         : data !== null && latest !== null && recordsSemanticallyEqualForSync(latest, data);
@@ -520,6 +617,8 @@ function markResolvedWithoutWrite(
           virtualContentMd,
           localSnapshot,
           cloudSnapshot,
+          cloudVirtualContentMd,
+          latest,
         );
         if (resolution === 'keep_both' && tableName !== 'resources' && isJsonObject(localSnapshot)) {
           createLocalConflictCopy(

@@ -23,6 +23,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { registerContentAgentSurface } from '@/features/workbench/apps/content/contentAgentSurfaces';
 import { normalizeResourceInstanceKey } from '@/features/workbench/apps/content/resourceIdentity';
+import { useVfsContextInject } from '../../hooks';
 
 /** 段落数：按换行切分后剔除空白段（供 agent 观察投影） */
 function countParagraphs(text: string): number {
@@ -56,6 +57,7 @@ const EssayContentView: React.FC<ContentViewProps> = ({
   externalSettingsOpen,
 }) => {
   const { t } = useTranslation(['essay_grading', 'common', 'learningHub']);
+  const { injectToChat, canInject, isInjecting } = useVfsContextInject();
 
   // 会话状态
   const [session, setSession] = useState<EssayGradingSession | null>(null);
@@ -221,6 +223,17 @@ const EssayContentView: React.FC<ContentViewProps> = ({
     });
   }, [node.id]);
 
+  const resolvedTitle = session?.title || node.name || t('learningHub:exam.untitledEssay');
+  const canInjectEssay = canInject();
+  const handleInjectEssayToChat = useCallback(() => {
+    void injectToChat({
+      sourceId: node.id,
+      sourceType: 'essay',
+      name: resolvedTitle,
+      metadata: { title: resolvedTitle },
+    });
+  }, [injectToChat, node.id, resolvedTitle]);
+
   // 加载状态（含会话尚未就绪的兜底）
   if (isLoading || (!error && !session)) {
     return (
@@ -239,11 +252,11 @@ const EssayContentView: React.FC<ContentViewProps> = ({
       <div className="flex flex-col items-center justify-center h-full bg-background gap-4 px-6" role="alert">
         <p className="text-destructive text-center break-words max-w-md">{error}</p>
         <div className="flex gap-2">
-          <DsButton variant="primary" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => void loadSession()}>
+          <DsButton variant="primary" size="sm" onClick={() => void loadSession()}>
             {t('common:retry')}
           </DsButton>
           {onClose && (
-            <DsButton variant="default" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onClose}>
+            <DsButton variant="default" size="sm" onClick={onClose}>
               {t('common:close')}
             </DsButton>
           )}
@@ -272,6 +285,9 @@ const EssayContentView: React.FC<ContentViewProps> = ({
           externalSettingsNavigation={externalSettingsNavigation}
           externalSettingsOpen={externalSettingsOpen}
           dstuMode={dstuMode}
+          sessionTitle={resolvedTitle}
+          onInjectToChat={canInjectEssay ? handleInjectEssayToChat : undefined}
+          isInjectingToChat={isInjecting}
         />
       </Suspense>
     </div>

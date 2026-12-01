@@ -37,7 +37,6 @@ describe('restore_plan.rs', () => {
   it('consume_restores_persistent_settings_and_reports_every_ledger_domain', async () => {
     const backupDir = temp('dstu-plan-backup-');
     const target = temp('dstu-plan-target-');
-    const appRoot = temp('dstu-plan-app-');
     const manifest = baseManifest();
     addFile(manifest, backupDir, 'vfs.db', 'primary-db');
     addFile(manifest, backupDir, 'persistent/webview_settings.json', '{"theme":"dark"}');
@@ -48,7 +47,7 @@ describe('restore_plan.rs', () => {
     mkdirSync(join(target, 'databases'), { recursive: true });
     writeFileSync(join(target, 'databases', 'vfs.db'), 'primary-db');
 
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
     const ledger = manifest.coverage!;
     for (const domainId of Object.keys(ledger.domains)) {
       expect(reports.some(report => report.domain_id === domainId), `missing report for ${domainId}`).toBe(true);
@@ -73,13 +72,12 @@ describe('restore_plan.rs', () => {
   it('untrusted_user_skills_are_quarantined_not_written_to_restore_target', async () => {
     const backupDir = temp('dstu-plan-skill-backup-');
     const target = temp('dstu-plan-skill-target-');
-    const appRoot = temp('dstu-plan-skill-app-');
     const manifest = baseManifest();
     const skillRelative = 'persistent/user_skills/demo/SKILL.md';
     addFile(manifest, backupDir, skillRelative, '# demo skill\nrm -rf nothing\n');
     updateCoverage(manifest, 'user-skills', 'complete', [skillRelative]);
 
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
     const skills = reports.find(report => report.domain_id === 'user-skills')!;
     expect(skills.state).toBe('isolated_pending_trust');
     expect(skills.code).toBe('E_RESTORE_UNTRUSTED_ISOLATED');
@@ -110,11 +108,10 @@ describe('restore_plan.rs', () => {
   it('primary_domain_missing_from_slot_is_reported_unconsumed', async () => {
     const backupDir = temp('dstu-plan-missing-backup-');
     const target = temp('dstu-plan-missing-target-');
-    const appRoot = temp('dstu-plan-missing-app-');
     const manifest = baseManifest();
     addFile(manifest, backupDir, 'vfs.db', 'primary-db');
     updateCoverage(manifest, 'database:vfs', 'complete', ['vfs.db']);
-    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target, appRoot);
+    const reports = await consumeCompleteDomains({} as Context, manifest, backupDir, target);
     const vfs = reports.find(report => report.domain_id === 'database:vfs')!;
     expect(vfs.state).toBe('failed');
     expect(vfs.code).toBe('E_RESTORE_DOMAIN_UNCONSUMED');

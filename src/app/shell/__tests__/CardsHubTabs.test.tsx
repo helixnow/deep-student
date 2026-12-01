@@ -28,9 +28,17 @@ describe('CardsHubTabs', () => {
     expect(screen.getAllByRole('radio')).toHaveLength(3);
   });
 
-  it('navigates to the legacy view id of the chosen tab', () => {
+  it('navigates to the legacy view id of the chosen tab and uses compact h-9 / text-sm mobile segmented sizing', () => {
     const onNavigate = vi.fn();
     render(<CardsHubTabs variant="mobile" currentView="flashcards" onNavigate={onNavigate} />);
+
+    const group = screen.getByRole('radiogroup', { name: '闪卡分区' });
+    expect(group.className).toContain('!h-9');
+    expect(group.className).toContain('!bg-muted/60');
+
+    const reviewRadio = screen.getByRole('radio', { name: '复习' });
+    expect(reviewRadio.className).toContain('!h-8');
+    expect(reviewRadio.className).toContain('!text-sm');
 
     fireEvent.click(screen.getByRole('radio', { name: '模板' }));
     expect(onNavigate).toHaveBeenCalledWith('template-management');

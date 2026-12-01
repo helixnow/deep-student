@@ -4,8 +4,10 @@ import type { DatabaseHandle, SqlExecutor } from '../../../../platform/storage/a
 import { isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
 import { readPackEntryRange } from '../../../sync-providers/api.ts';
 import { changeLogMaxId } from '../../repository/apply-refcounts.ts';
+import { blockedByOpaqueLegacyDelete } from '../../repository/deletion-metadata.ts';
+import { readStoredUnknownFields, replaceStoredUnknownFields } from '../../repository/unknown-fields.ts';
 import { suppressEchoChangeLog } from '../../repository/apply-shared.ts';
-import { tableColumnNames, tableExists } from '../../repository/sqlite-values.ts';
+import { InvalidCompositeRecordIdError, primaryKeyColumns, tableColumnNames, tableExists, v5CompositeRecordId } from '../../repository/sqlite-values.ts';
 import {
   listV5ReviewRecoveryTargets,
   projectV5ReviewPlan,
@@ -23,8 +25,8 @@ import {
   listV5QuarantinePayloads,
   listV5UnknownFieldRecordIds,
   listV5UnknownFieldTables,
-  readV5UnknownFieldsJson,
-  updateOrDeleteV5UnknownFields,
+  listV5UnpublishedOps,
+  type V5UnpublishedOp,
   updateV5RowMetaVersions,
   updateV5RuntimeHlc,
   upsertV5ColumnVersion,
@@ -32,6 +34,7 @@ import {
 import {
   appendUnknownOp,
   applyRowWithColumnLifecycle,
+  hasV5AppliedOp,
   listV5MaterializedOpIds,
   recordReceivedOp,
   transitionOpMaterializationState,
@@ -61,7 +64,11 @@ import {
 } from './blob-sync.ts';
 import {
   captureUnboundLocalChangeLogsV5,
+  legacyBackfillCandidateHashesV5,
   opCanonicalHashV5,
+  confirmV5HeadOps,
+  refreshV5HeadCommitRecords,
+  v5OpKey,
   type V5PushEnv,
 } from './push-pipeline.ts';
 
@@ -85,9 +92,16 @@ export function applyIncomingTombstoneV5(db: SqlExecutor, change: EngineChange):
 export function rehydrateUnknownFieldsV5(db: DatabaseHandle, table: string, databaseName = 'vfs'): void {
   if (!tableExists(db, table)) return;
   const known = new Set(tableColumnNames(db, table));
+  const pk = primaryKeyColumns(db, table);
   for (const row of listV5UnknownFieldRecordIds(db, table)) {
+    try {
+      v5CompositeRecordId(table, row.record_id, pk, null);
+    } catch (error) {
+      if (error instanceof InvalidCompositeRecordIdError) continue;
+      throw error;
+    }
     db.transaction(tx => {
-      const opaque = readUnknownFieldsForRoundTrip(tx, table, row.record_id);
+      const opaque = readUnknownFieldsForRoundTrip(tx, table, row.record_id, true);
       const meta = getV5RowMetaRow(tx, table, row.record_id);
       const stored = meta ? parseJsonLossless(meta.col_versions_json) as unknown as Versions : {};
       const data: Record<string, DbJson> = {};
@@ -105,9 +119,9 @@ export function rehydrateUnknownFieldsV5(db: DatabaseHandle, table: string, data
       }
       if (!Object.keys(data).length) return;
       updateV5RowMetaVersions(tx, stringifyJsonLossless(stored as unknown as DbJson), table, row.record_id);
-      const remaining = parseJsonLossless(readV5UnknownFieldsJson(tx, table, row.record_id)) as Record<string, DbJson>;
+      const remaining = readStoredUnknownFields(tx, table, row.record_id);
       for (const col of Object.keys(data)) delete remaining[col];
-      updateOrDeleteV5UnknownFields(tx, table, row.record_id, remaining);
+      replaceStoredUnknownFields(tx, table, row.record_id, remaining);
       const preLogMax = changeLogMaxId(tx);
       applyRowWithColumnLifecycle(tx, table, row.record_id, 'Update', data, versions);
       if (preLogMax !== null) suppressEchoChangeLog(tx, Math.floor(Date.now() / 1000), preLogMax);
@@ -119,8 +133,8 @@ export function rehydrateUnknownFieldsV5(db: DatabaseHandle, table: string, data
   }
 }
 
-export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): boolean {
-  const change = parseSyncChange(op.change);
+export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): 'applied' | 'pending_fk' | 'quarantined' {
+  let change = parseSyncChange(op.change);
   const parsedHlc = Hlc.parse(change.changed_at);
   if (!parsedHlc) throw new Error('Invalid remote V5 HLC');
   parsedHlc.toU64();
@@ -134,14 +148,37 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): b
     hlc: change.changed_at,
     dev: op.deviceId,
   });
+  let outcome: 'applied' | 'quarantined';
   try {
-    db.transaction(tx => {
-      const received = recordReceivedOp(tx, { ...identity, op_hash: opHash });
-      if (!received.shouldMaterialize) return;
+    outcome = db.transaction(tx => {
+      const received = recordReceivedOp(
+        tx,
+        { ...identity, op_hash: opHash },
+        'pending_schema',
+        () => legacyBackfillCandidateHashesV5(op, change),
+      );
+      if (!received.shouldMaterialize) return received.materializationState === 'quarantined' ? 'quarantined' : 'applied';
       if (!tableExists(tx, change.table_name)) {
         appendUnknownOp(tx, identity, change);
         insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
-        return;
+        return 'applied';
+      }
+      try {
+        const recordId = v5CompositeRecordId(change.table_name, change.record_id, primaryKeyColumns(tx, change.table_name), change.data);
+        if (recordId !== change.record_id) change = { ...change, record_id: recordId };
+      } catch (error) {
+        if (!(error instanceof InvalidCompositeRecordIdError)) throw error;
+        transitionOpMaterializationState(tx, identity, 'quarantined');
+        appendUnknownOp(tx, identity, change);
+        insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
+        return 'quarantined';
+      }
+      if (change.operation !== 'Delete'
+        && blockedByOpaqueLegacyDelete(tx, change.table_name, change.record_id, change.changed_at, op.sourceChangedAt)) {
+        transitionOpMaterializationState(tx, identity, 'quarantined');
+        appendUnknownOp(tx, identity, change);
+        insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
+        return 'quarantined';
       }
       const preLogMax = changeLogMaxId(tx);
       transitionOpMaterializationState(tx, identity, 'materialized');
@@ -151,7 +188,7 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): b
           projectV5ReviewPlan(tx, databaseName, questionId);
         }
         if (preLogMax !== null) suppressEchoChangeLog(tx, Math.floor(env.now() / 1000), preLogMax);
-        return;
+        return 'applied';
       }
       if (change.operation === 'Delete') applyIncomingTombstoneV5(tx, change);
       else applyIncomingRowV5(tx, change, incoming);
@@ -185,6 +222,7 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): b
           );
         }
       }
+      return 'applied';
     });
   } catch (error) {
     if (!(error instanceof Error) || !/FOREIGN KEY constraint failed/i.test(error.message)) throw error;
@@ -192,7 +230,7 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): b
       recordReceivedOp(tx, { ...identity, op_hash: opHash }, 'pending_fk');
       insertV5QuarantineRecord(tx, op.deviceId, op.incarnationId, op.seq.toString(), encodeV5Json(op));
     });
-    return false;
+    return 'pending_fk';
   }
   const wall = BigInt(env.now());
   let nextHlc: string;
@@ -207,18 +245,20 @@ export function materializeRemoteOpV5(env: V5PullEnv, op: V5RuntimeOperation): b
     insertV5RuntimeReceipt(tx, env.repoId, op.deviceId, op.incarnationId, op.seq.toString());
   });
   env.observe(op);
-  return true;
+  return outcome;
 }
 
 export async function pullAndApplyFromV5CloudImpl(
   env: V5PullEnv,
 ): Promise<{ applied: number; downloadedEntries: number }> {
+  refreshV5HeadCommitRecords(env, true);
+  const localOps = new Map(listV5UnpublishedOps(env.stateDb, env.repoId).map(row => [v5OpKey(row), row]));
+  const confirmed = new Map<string, V5UnpublishedOp>();
   const reviewDb = env.databases.get('vfs');
   const recoveryTargets = reviewDb ? listV5ReviewRecoveryTargets(reviewDb) : [];
   const reviewed = new Map<string, { change: EngineChange; versions: Versions }>();
   captureUnboundLocalChangeLogsV5(env);
-  const identity = (op: { deviceId: string; incarnationId: string; seq: bigint | string }) =>
-    `${writerKeyOf(op)}:${op.seq}`;
+  const identity = v5OpKey;
   const missingHistory = new Set(
     reviewDb && recoveryTargets.length ? listV5MaterializedOpIds(reviewDb).map(identity) : [],
   );
@@ -270,8 +310,9 @@ export async function pullAndApplyFromV5CloudImpl(
       const observed = env.intervals.has(writerKeyOf(ref), ref.seq);
       const key = identity(ref);
       const neededForRecovery = missingHistory.has(key);
-      if (observed && !neededForRecovery) continue;
-      if (pending.has(key) || reviewed.has(key)) continue;
+      const local = localOps.get(key);
+      if (confirmed.has(key) || (observed && !neededForRecovery && !local)) continue;
+      if (!local && (pending.has(key) || reviewed.has(key))) continue;
       if (unavailablePacks.has(ref.packKey)) {
         if (neededForRecovery) continue;
         throw new MissingV5Pack(ref.packKey);
@@ -303,7 +344,6 @@ export async function pullAndApplyFromV5CloudImpl(
         unavailablePacks.add(ref.packKey);
         continue;
       }
-      downloadedEntries++;
       const op = decodeV5Json<V5RuntimeOperation>(utf8Decode(plain));
       op.seq = BigInt(op.seq);
       const change = parseSyncChange(op.change);
@@ -318,10 +358,22 @@ export async function pullAndApplyFromV5CloudImpl(
       const hlc = Hlc.parse(change.changed_at);
       if (!hlc) throw new Error('Invalid remote V5 HLC');
       hlc.toU64();
+      if (local) {
+        validateColumnHlc(op.versions);
+        confirmed.set(key, local);
+        const targetDb = env.databases.get(change.database_name ?? 'vfs');
+        if (targetDb && tableExists(targetDb, '__sync_applied_ops') && !hasV5AppliedOp(targetDb, op)) {
+          downloadedEntries++;
+          pending.set(key, op);
+        }
+      } else {
+        downloadedEntries++;
+        if (!observed) pending.set(key, op);
+      }
       if (neededForRecovery) rememberReview(op, change);
-      if (!observed) pending.set(key, op);
     }
   }
+  confirmV5HeadOps(env, [...confirmed.values()]);
   const ordered = [...pending.values()].sort((a, b) => {
     const ah = Hlc.parse(parseSyncChange(a.change).changed_at);
     const bh = Hlc.parse(parseSyncChange(b.change).changed_at);
@@ -353,8 +405,9 @@ export async function pullAndApplyFromV5CloudImpl(
   while (retry.length) {
     const blocked: V5RuntimeOperation[] = [];
     for (const op of retry) {
-      if (materializeRemoteOpV5(env, op)) applied++;
-      else blocked.push(op);
+      const outcome = materializeRemoteOpV5(env, op);
+      if (outcome === 'applied') applied++;
+      else if (outcome === 'pending_fk') blocked.push(op);
     }
     if (blocked.length === retry.length) break;
     retry = blocked;

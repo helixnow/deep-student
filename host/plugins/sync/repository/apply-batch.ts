@@ -13,6 +13,8 @@ import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
 import { canonicalizeSyncValueForCompare, getRecordData, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
 import { saveConflictRecord, ensureConflictTable, resolveOne } from './conflict-resolver.ts';
 import {
+  ambiguousLegacyEditId,
+  isAmbiguousLegacyCompositeRecordId,
   buildPrimaryKeyPredicate,
   columnDeclaredType,
   ensureTableAllowedAndExists,
@@ -20,6 +22,7 @@ import {
   isLocalDerivedSyncColumn,
   jsonValueToAliasKey,
   jsonValueToSqlParam,
+  logicalRecordId,
   parseRecordKeyValues,
   pluckSafe,
   primaryKeyColumns,
@@ -55,10 +58,18 @@ import { buildDownloadIdAliases, persistIdAliases, remapChangeWithAliases } from
 
 export function collectPendingLocalChangeKeys(db: SqlExecutor): Set<string> {
   if (!tableExists(db, '__change_log')) return new Set();
-  const rows = db.all<{ table_name: string; record_id: string }>(
-    'SELECT DISTINCT table_name, record_id FROM __change_log WHERE sync_version = 0',
+  const rows = db.all<{ table_name: string; record_id: string; operation: string }>(
+    'SELECT DISTINCT table_name, record_id, operation FROM __change_log WHERE sync_version = 0',
   );
-  return new Set(rows.map(row => keyOf(row.table_name, row.record_id)));
+  return new Set(rows.filter(row => row.operation.toUpperCase() !== 'DELETE'
+    || !isAmbiguousLegacyCompositeRecordId(row.table_name, row.record_id))
+    .map(row => keyOf(row.table_name, logicalRecordId(row.table_name, row.record_id))));
+}
+
+export function pendingLocalKeyMatches(keys: ReadonlySet<string>, table: string, id: string): boolean {
+  const canonical = logicalRecordId(table, id);
+  const legacy = ambiguousLegacyEditId(table, canonical);
+  return keys.has(keyOf(table, canonical)) || (legacy !== undefined && keys.has(keyOf(table, legacy)));
 }
 
 export function incompleteUpsertsShadowedByDelete(changes: readonly EngineChange[]): Set<string> {
@@ -125,7 +136,7 @@ export function applyDownloadedChanges(
           const remapped = remapChangeWithAliases(tx, change, idColumn, idAliases);
           const suppress = remapped.suppress_change_log === true;
           const preLogMax = suppress ? changeLogMaxId(tx) : null;
-          const allowFieldMerge = pendingLocalKeys.has(keyOf(remapped.table_name, remapped.record_id));
+          const allowFieldMerge = pendingLocalKeyMatches(pendingLocalKeys, remapped.table_name, remapped.record_id);
           const applied = applySingleChange(tx, remapped, idColumn, false, allowFieldMerge, context);
           if (preLogMax !== null) {
             suppressEchoChangeLog(tx, Math.floor(Date.now() / 1000), preLogMax);

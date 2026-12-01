@@ -275,7 +275,7 @@ export class BackupCommands {
     }, `governance_backup/${backupType}`), {
       job_id: job.job_id, backup_type: backupType, base_version: args.baseVersion ?? null,
       include_assets: includeAssets, asset_types: args.assetTypes ?? null,
-    }));
+    }), { createIfMissing: false });
     void this.executeBackup(job, backupType, args.baseVersion ?? null, includeAssets, args.assetTypes ?? null)
       .catch(e => this.jobs.markFailure(job.job_id, `备份失败: ${ioMessage(e)}`));
     const locale = resolveBackupLocale(this.ctx);
@@ -450,7 +450,7 @@ export class BackupCommands {
       job_id: job.job_id, tiers: args.tiers ?? null,
       include_databases: args.includeDatabases ?? null, exclude_databases: args.excludeDatabases ?? null,
       include_assets: args.includeAssets ?? false, max_asset_size: args.maxAssetSize ?? null,
-    }));
+    }), { createIfMissing: false });
     void this.executeTiered(job, args).catch(e => this.jobs.markFailure(job.job_id, `分层备份失败: ${ioMessage(e)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {

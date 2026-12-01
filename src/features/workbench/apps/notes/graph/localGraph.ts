@@ -360,16 +360,102 @@ export interface PositionedGraphNode extends LocalGraphNodeDatum {
   y: number;
 }
 
+export type LocalGraphLayoutMode = 'wide' | 'compact';
+
+export interface LocalGraphLayoutOptions {
+  width?: number;
+  height?: number;
+  mode?: LocalGraphLayoutMode;
+}
+
 export const LOCAL_GRAPH_RING_1_RADIUS = 210;
 export const LOCAL_GRAPH_RING_2_RADIUS = 380;
 
+/** 窄侧栏 / 竖屏画布阈值与紧凑纵向椭圆半径 */
+export const LOCAL_GRAPH_COMPACT_MAX_WIDTH = 520;
+export const LOCAL_GRAPH_PORTRAIT_ASPECT_RATIO = 0.85;
+export const LOCAL_GRAPH_COMPACT_RING_1_RX = 92;
+export const LOCAL_GRAPH_COMPACT_RING_1_RY = 124;
+export const LOCAL_GRAPH_COMPACT_RING_2_RX = 152;
+export const LOCAL_GRAPH_COMPACT_RING_2_RY = 208;
+
+export function resolveLocalGraphLayoutMode(
+  options?: LocalGraphLayoutOptions,
+): LocalGraphLayoutMode {
+  if (options?.mode === 'compact' || options?.mode === 'wide') {
+    return options.mode;
+  }
+  const width = options?.width ?? 0;
+  const height = options?.height ?? 0;
+  if (width > 0) {
+    if (width < LOCAL_GRAPH_COMPACT_MAX_WIDTH) return 'compact';
+    if (height > 0 && width < height * LOCAL_GRAPH_PORTRAIT_ASPECT_RATIO) return 'compact';
+  }
+  return 'wide';
+}
+
+function positionCompactRing1(
+  ring1: readonly LocalGraphNodeDatum[],
+  angleByNodeId: Map<string, number>,
+  positioned: PositionedGraphNode[],
+): void {
+  if (ring1.length === 1) {
+    const node = ring1[0]!;
+    const angle = -Math.PI / 2;
+    angleByNodeId.set(node.id, angle);
+    positioned.push({ ...node, x: 0, y: -104 });
+    return;
+  }
+
+  if (ring1.length === 2) {
+    const first = ring1[0]!;
+    const second = ring1[1]!;
+    const p0 = { x: -56, y: -98 };
+    const p1 = { x: 56, y: 98 };
+    angleByNodeId.set(first.id, Math.atan2(p0.y, p0.x));
+    angleByNodeId.set(second.id, Math.atan2(p1.y, p1.x));
+    positioned.push({ ...first, ...p0 }, { ...second, ...p1 });
+    return;
+  }
+
+  if (ring1.length === 3) {
+    const coords = [
+      { x: 0, y: -106 },
+      { x: -76, y: 92 },
+      { x: 76, y: 92 },
+    ];
+    ring1.forEach((node, index) => {
+      const pt = coords[index]!;
+      angleByNodeId.set(node.id, Math.atan2(pt.y, pt.x));
+      positioned.push({ ...node, ...pt });
+    });
+    return;
+  }
+
+  const startAngle = -Math.PI / 2;
+  ring1.forEach((node, index) => {
+    const angle = startAngle + (2 * Math.PI * index) / ring1.length;
+    const radialScale = ring1.length >= 6 && index % 2 === 1 ? 1.12 : 1;
+    angleByNodeId.set(node.id, angle);
+    positioned.push({
+      ...node,
+      x: Math.cos(angle) * LOCAL_GRAPH_COMPACT_RING_1_RX * radialScale,
+      y: Math.sin(angle) * LOCAL_GRAPH_COMPACT_RING_1_RY * radialScale,
+    });
+  });
+}
+
 /**
- * 确定性同心圆布局。
- * - 1 度环优先水平/对称展开（避免 1–2 个节点与中心全叠在 x=0 竖线上）；
- * - 2 度节点按其相邻 1 度父节点的角度就近分布，让边尽量短、扇区内不交叉；
- * - 无父可寻（数据异常）时退化为外环均匀分布。
+ * 确定性局部图谱布局：
+ * - 宽画布（`wide`）：中心在原点，1 度环水平/对称展开，2 度按父节点扇区分布在外环；
+ * - 窄容器/竖屏（`compact`，宽度 < 520px 或 width < height * 0.85）：采用纵向分层与紧凑交错椭圆排布，
+ *   避免 2–3 个节点横成一字长条被等比缩成微小圆点。
  */
-export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
+export function layoutLocalGraph(
+  data: LocalGraphData,
+  options?: LocalGraphLayoutOptions,
+): PositionedGraphNode[] {
+  const mode = resolveLocalGraphLayoutMode(options);
   const ring1 = data.nodes.filter((node) => node.degree === 1);
   const ring2 = data.nodes.filter((node) => node.degree === 2);
 
@@ -380,16 +466,20 @@ export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
     if (node.degree === 0) positioned.push({ ...node, x: 0, y: 0 });
   }
 
-  const ring1StartAngle = ring1.length % 4 === 0 ? -Math.PI / 4 : 0;
-  ring1.forEach((node, index) => {
-    const angle = ring1StartAngle + (2 * Math.PI * index) / Math.max(1, ring1.length);
-    angleByNodeId.set(node.id, angle);
-    positioned.push({
-      ...node,
-      x: Math.cos(angle) * LOCAL_GRAPH_RING_1_RADIUS,
-      y: Math.sin(angle) * LOCAL_GRAPH_RING_1_RADIUS,
+  if (mode === 'compact') {
+    positionCompactRing1(ring1, angleByNodeId, positioned);
+  } else {
+    const ring1StartAngle = ring1.length % 4 === 0 ? -Math.PI / 4 : 0;
+    ring1.forEach((node, index) => {
+      const angle = ring1StartAngle + (2 * Math.PI * index) / Math.max(1, ring1.length);
+      angleByNodeId.set(node.id, angle);
+      positioned.push({
+        ...node,
+        x: Math.cos(angle) * LOCAL_GRAPH_RING_1_RADIUS,
+        y: Math.sin(angle) * LOCAL_GRAPH_RING_1_RADIUS,
+      });
     });
-  });
+  }
 
   // 2 度节点先按父节点分组（父 = 边上相邻的 1 度节点，取边表首个命中）
   const parentByChildId = new Map<string, string>();
@@ -422,10 +512,12 @@ export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
     childrenByParentId.set(parent, list);
   }
 
+  const ring2Rx = mode === 'compact' ? LOCAL_GRAPH_COMPACT_RING_2_RX : LOCAL_GRAPH_RING_2_RADIUS;
+  const ring2Ry = mode === 'compact' ? LOCAL_GRAPH_COMPACT_RING_2_RY : LOCAL_GRAPH_RING_2_RADIUS;
   const parentSector = (2 * Math.PI) / Math.max(1, ring1.length);
   for (const [parentId, children] of childrenByParentId) {
     const baseAngle = angleByNodeId.get(parentId) ?? -Math.PI / 2;
-    const spread = parentSector * 0.8;
+    const spread = Math.min(Math.PI * 0.75, parentSector * 0.8);
     children.forEach((node, index) => {
       const offset = children.length === 1
         ? 0
@@ -433,8 +525,8 @@ export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
       const angle = baseAngle + offset;
       positioned.push({
         ...node,
-        x: Math.cos(angle) * LOCAL_GRAPH_RING_2_RADIUS,
-        y: Math.sin(angle) * LOCAL_GRAPH_RING_2_RADIUS,
+        x: Math.cos(angle) * ring2Rx,
+        y: Math.sin(angle) * ring2Ry,
       });
     });
   }
@@ -443,8 +535,8 @@ export function layoutLocalGraph(data: LocalGraphData): PositionedGraphNode[] {
     const angle = (2 * Math.PI * index) / Math.max(1, orphans.length) + Math.PI / 4;
     positioned.push({
       ...node,
-      x: Math.cos(angle) * LOCAL_GRAPH_RING_2_RADIUS,
-      y: Math.sin(angle) * LOCAL_GRAPH_RING_2_RADIUS,
+      x: Math.cos(angle) * ring2Rx,
+      y: Math.sin(angle) * ring2Ry,
     });
   });
 

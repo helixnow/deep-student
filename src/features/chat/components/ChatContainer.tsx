@@ -30,6 +30,7 @@ import {
 } from '@/utils/chatHandoffReturn';
 import { MessageList } from './MessageList';
 import { InputBarV2 } from './input-bar';
+import { activatePdfPageRefSession } from './input-bar/pdfPageRefRouting';
 import { SuperInboxPausedBanner } from '../superSession/SuperInboxPausedBanner';
 import { ChatErrorBoundary, ErrorFallback } from './ChatErrorBoundary';
 import { ThreadContentShell } from './ui/ThreadContentShell';
@@ -403,6 +404,8 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     // resetKey：切换会话自动走出错误态并 remount 子树；重试逻辑内建于边界（mountCycle remount）
     <ChatErrorBoundary resetKey={sessionId}>
     <div
+      onPointerDownCapture={() => activatePdfPageRefSession(sessionId)}
+      onFocusCapture={() => activatePdfPageRefSession(sessionId)}
       className={cn(
         'chat-v2',
         'flex flex-col h-full min-h-0',

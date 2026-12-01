@@ -70,7 +70,6 @@ function getErrorMessage(error: unknown, fallback: string): string {
 }
 
 const MAX_CLIENT_FALLBACK_NOTES = 60;
-const MAX_DISPLAYED_EDGE_SUMMARY = 10;
 
 async function readNoteTextSafe(notePath: string): Promise<string> {
   const result = await dstu.getContent(notePath);
@@ -373,9 +372,10 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
   const hasDirectedCycle = loadState.status === 'ready'
     && !isEmptyGraph
     && Boolean(loadState.data.hasCycle);
-  const cycleEdgeIds = new Set(
-    loadState.status === 'ready' ? (loadState.data.cycleEdgeIds ?? []) : [],
-  );
+
+  const hasCanvasGraph = loadState.status === 'ready' && !isEmptyGraph;
+  const graphDensity =
+    hasCanvasGraph && loadState.data.nodes.length <= 4 ? 'compact' : 'regular';
 
   return (
     <div className="notes-graph-tab" data-notes-graph-tab>
@@ -430,7 +430,11 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
         )}
       </div>
 
-      <div className="notes-graph-body">
+      <div
+        className="notes-graph-body"
+        data-state={hasCanvasGraph ? 'canvas' : 'message'}
+        data-density={hasCanvasGraph ? graphDensity : undefined}
+      >
         {loadState.status === 'loading' || loadState.status === 'idle' ? (
           <div className="notes-backlinks-panel-message" role="status">
             <CircleNotch className="notes-backlinks-panel-spinner" size={16} aria-hidden="true" />
@@ -467,54 +471,6 @@ export const NotesGraphTab: React.FC<NotesGraphTabProps> = ({
           </Suspense>
         )}
       </div>
-
-      {loadState.status === 'ready' && !isEmptyGraph && loadState.data.edges.length > 0 && (() => {
-        const nodeTitles = new Map(loadState.data.nodes.map((node) => [node.id, node.title]));
-        const visibleEdges = loadState.data.edges.slice(0, MAX_DISPLAYED_EDGE_SUMMARY);
-        const hiddenEdgeCount = loadState.data.edges.length - visibleEdges.length;
-        const wikilinkLabel = t('notes:workspace.graphEdgeWikilink', { defaultValue: '双链' });
-        const noterefLabel = t('notes:workspace.graphEdgeNoteref', { defaultValue: '引用' });
-        return (
-          <div className="notes-graph-edges-summary" data-testid="notes-graph-edges-summary">
-            <div className="notes-graph-edges-heading">
-              {t('notes:workspace.graphConnectionsSummary', {
-                count: loadState.data.edges.length,
-                defaultValue: `连接边 (${loadState.data.edges.length})`,
-              })}
-            </div>
-            <ul className="notes-graph-edges-list">
-              {visibleEdges.map((edge) => {
-                const sourceName = nodeTitles.get(edge.source) ?? edge.source;
-                const targetName = nodeTitles.get(edge.target) ?? edge.target;
-                const kindLabel = edge.kind === 'noteref' ? noterefLabel : wikilinkLabel;
-                const isCycleEdge = cycleEdgeIds.has(edge.id);
-                return (
-                  <li
-                    key={edge.id}
-                    data-cycle={isCycleEdge ? 'true' : undefined}
-                    className={`notes-graph-edges-item${isCycleEdge ? ' is-cycle' : ''}`}
-                  >
-                    <span>{`${sourceName} → ${targetName}`}</span>
-                    <span className="notes-graph-edges-kind">
-                      {isCycleEdge
-                        ? `${kindLabel} · ${t('notes:workspace.graphEdgeCycle', { defaultValue: '环路' })}`
-                        : kindLabel}
-                    </span>
-                  </li>
-                );
-              })}
-              {hiddenEdgeCount > 0 && (
-                <li className="notes-graph-edges-more">
-                  {t('notes:workspace.graphMoreConnections', {
-                    count: hiddenEdgeCount,
-                    defaultValue: `还有 ${hiddenEdgeCount} 条连接`,
-                  })}
-                </li>
-              )}
-            </ul>
-          </div>
-        );
-      })()}
 
       {loadState.status === 'ready' && (loadState.data.truncated || loadState.source === 'client') && (
         <p className="notes-graph-hint" role="status">

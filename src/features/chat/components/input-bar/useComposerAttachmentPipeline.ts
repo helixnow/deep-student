@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { convertFileSrc } from '@tauri-apps/api/core';
+import { dispatchTypedEvent } from '@/events';
 import { useAttachmentUploadScope } from './useAttachmentUploadScope';
 import { usePdfProcessingProgress } from '@/hooks/usePdfProcessingProgress';
 import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
@@ -275,9 +276,20 @@ export function useComposerAttachmentPipeline({
       onAddAttachment(pendingAttachment);
       liveAttachmentCountRef.current += 1;
 
-      const upload = source.kind === 'path'
-        ? beginUpload(attachmentId, null, isImage ? convertFileSrc(source.path) : undefined)
-        : beginUpload(attachmentId, source.file);
+      let upload: ReturnType<typeof beginUpload>;
+      try {
+        upload = source.kind === 'path'
+          ? beginUpload(attachmentId, null, isImage ? convertFileSrc(source.path) : undefined)
+          : beginUpload(attachmentId, source.file);
+      } catch (error) {
+        onUpdateAttachment(attachmentId, {
+          status: 'error',
+          error: t('chatV2:input.attachmentUploadFailedDetail', { detail: getErrorMessage(error) }),
+          uploadProgress: undefined,
+          uploadStage: undefined,
+        });
+        return;
+      }
       const blobPreviewUrl = upload.previewUrl;
 
       const reader = upload.reader;
@@ -358,7 +370,8 @@ export function useComposerAttachmentPipeline({
             isNew: result.isNew,
           }, 'success');
 
-          const liveInjectModes = attachmentsRef.current.find((a) => a.id === attachmentId)?.injectModes;
+          const liveAttachment = upload.getAttachment() ?? attachmentsRef.current.find((a) => a.id === attachmentId);
+          const liveInjectModes = liveAttachment?.injectModes;
           const pendingAutoModes = buildDefaultInjectModes(mediaType, { multimodal: multimodalRef.current });
           const contentKind = uploadResult.contentKind;
           const classifiedAutoModes = buildDefaultInjectModes(mediaType, {
@@ -483,8 +496,8 @@ export function useComposerAttachmentPipeline({
 
           const isNarrowMobileViewport = isMobile
             || (typeof window !== 'undefined' && window.innerWidth <= 640);
-          if (!isNarrowMobileViewport) {
-            window.dispatchEvent(new CustomEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL'));
+          if (!isNarrowMobileViewport && sessionId) {
+            dispatchTypedEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL', { sessionId });
           }
         } catch (error) {
           if (!upload.isActive()) return;
@@ -560,6 +573,10 @@ export function useComposerAttachmentPipeline({
               }
             },
           });
+          if (!upload.isActive()) {
+            void abortStagedUpload(stagedUploadId);
+            throw new Error('Upload aborted');
+          }
           return vfsRefApi.uploadAttachment({
             name: file.name,
             mimeType: file.type || 'application/octet-stream',
@@ -588,7 +605,7 @@ export function useComposerAttachmentPipeline({
           type: isImage ? 'image' : 'file',
         }));
       };
-      reader.onerror = () => {
+      const handleReadError = () => {
         if (!upload.isActive()) return;
         upload.cancel();
         console.error('[InputBarUI] Failed to read file:', file.name);
@@ -603,9 +620,14 @@ export function useComposerAttachmentPipeline({
           uploadStage: undefined,
         });
       };
-      reader.readAsDataURL(file);
+      reader.onerror = handleReadError;
+      try {
+        reader.readAsDataURL(file);
+      } catch {
+        handleReadError();
+      }
     });
-  }, [attachmentsRef, onAddAttachment, onUpdateAttachment, onRemoveAttachment, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isMobile]);
+  }, [attachmentsRef, onAddAttachment, onUpdateAttachment, onRemoveAttachment, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isMobile, sessionId]);
 
   const processPreparedFilesToAttachments = useCallback((files: File[]) => {
     if (!files.length || !isUploadScopeCurrent()) return;

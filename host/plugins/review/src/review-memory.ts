@@ -5,6 +5,7 @@
  * 参数优化对应 Rust `optimize_parameters`，训练/评估经 F7 fsrs 6.6.2 训练器端口（`fsrs-trainer.ts`）。
  */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { withoutDerivedChangeLog } from '../../sync/api.ts';
 import {
   buildFsrs, effectiveParameters, logicalDaysBetween, sanitizeSteps, type MemoryState,
 } from './fsrs-scheduler.ts';
@@ -21,8 +22,6 @@ import { utcNow } from './clock.ts';
 import { appError } from './errors.ts';
 import type { ReviewRuntime } from './review-runtime.ts';
 import * as repo from '../repository/fsrs.ts';
-
-const MEMORY_STATE_VERSION_KEY = 'memory_state_version';
 
 export function resetCardProgress(rt: ReviewRuntime, cardStateId: string): FsrsResetResult {
   if (rustTrim(cardStateId).length === 0) throw appError('Validation', 'cardStateId is required');
@@ -50,12 +49,10 @@ export function ensureMemoryStatesCurrent(rt: ReviewRuntime): number {
   if (recorded === FSRS_PARAMS_VERSION) return 0;
   const now = utcNow().rfc;
   const updated = rt.tx('immediate', tx => {
+    if (repo.memoryStateVersion(tx) === FSRS_PARAMS_VERSION) return 0;
     const config = repo.loadSchedulerConfig(tx, DEFAULT_DECK_ID, rt.warn);
-    const updatedCount = recomputeMemoryStates(rt, tx, config, now);
-    repo.ensureDefaultDeck(tx, now);
-    const value = readConfigObjectExact(repo.readConfigJsonText(tx, DEFAULT_DECK_ID));
-    value[MEMORY_STATE_VERSION_KEY] = FSRS_PARAMS_VERSION;
-    repo.writeConfigJson(tx, DEFAULT_DECK_ID, value, now);
+    const updatedCount = withoutDerivedChangeLog(tx, 'fsrs_card_states', () => recomputeMemoryStates(rt, tx, config, null));
+    repo.writeMemoryStateVersion(tx, FSRS_PARAMS_VERSION, now);
     return updatedCount;
   });
   if (updated > 0) {
@@ -65,7 +62,7 @@ export function ensureMemoryStatesCurrent(rt: ReviewRuntime): number {
 }
 
 export function recomputeMemoryStates(
-  rt: ReviewRuntime, tx: SqlExecutor, config: FsrsSchedulerConfig, now: string,
+  rt: ReviewRuntime, tx: SqlExecutor, config: FsrsSchedulerConfig, now: string | null,
 ): number {
   const histories = loadReviewHistories(tx, config.dayRolloverHour);
   const fsrs = buildFsrs(config.fsrsParams);

@@ -62,6 +62,16 @@ export interface MemorySessionSnapshot {
   generation: number;
 }
 
+interface SessionSnapshotStore {
+  load(): MemorySessionSnapshot | null;
+  freeze(snapshot: MemorySessionSnapshot): MemorySessionSnapshot;
+}
+
+interface SessionMemoryPrompt {
+  kernel: string | null;
+  delta: string | null;
+}
+
 export interface MemoryBudgetSnapshot {
   rulesChars: number;
   rulesMaxChars: number;
@@ -126,6 +136,8 @@ export type LearningSignal =
 
 export interface MemoryProvider {
   readonly id: string;
+  isPrivacyMode(): boolean;
+  buildSessionPrompt(req: SessionSnapshotRequest, snapshots: SessionSnapshotStore): SessionMemoryPrompt;
   buildSessionSnapshot(req: SessionSnapshotRequest): MemorySessionSnapshot;
   buildSessionDelta(req: SessionSnapshotRequest, frozen: MemorySessionSnapshot): string | null;
   ingestSignal(signal: LearningSignal): void;
@@ -377,31 +389,51 @@ export class LocalMemoryProvider implements MemoryProvider {
     this.host = host;
   }
 
+  isPrivacyMode(): boolean {
+    try { return this.host.isPrivacyMode(); }
+    catch (error) {
+      this.host.warn(`[MemoryProvider] privacy mode check failed: ${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+  }
+
+  buildSessionPrompt(req: SessionSnapshotRequest, snapshots: SessionSnapshotStore): SessionMemoryPrompt {
+    if (req.memoryEnabled === false || this.isPrivacyMode()) return { kernel: null, delta: null };
+
+    const existing = snapshots.load();
+    if (existing === null) {
+      const frozen = snapshots.freeze(this.renderSessionSnapshot(req, true));
+      return { kernel: frozen.renderedKernel || null, delta: null };
+    }
+    return { kernel: existing.renderedKernel || null, delta: this.renderSessionDelta(req, existing) };
+  }
+
   buildSessionSnapshot(req: SessionSnapshotRequest): MemorySessionSnapshot {
+    return this.renderSessionSnapshot(req, req.memoryEnabled !== false && !this.isPrivacyMode());
+  }
+
+  private renderSessionSnapshot(req: SessionSnapshotRequest, memoryAllowed: boolean): MemorySessionSnapshot {
     const now = chronoRfc3339();
     const rulesMaxChars = this.host.getHardRulesMaxChars();
     const profileMaxChars = this.host.getLearnerProfileKernelMaxChars();
     const maxChars = rulesMaxChars + profileMaxChars;
 
-    if (req.memoryEnabled === false) {
-      return emptySnapshot(this.id, maxChars, now);
-    }
-    try {
-      if (this.host.isPrivacyMode()) return emptySnapshot(this.id, maxChars, now);
-    } catch (error) {
-      this.host.warn(`[MemoryProvider] privacy mode check failed (session=${req.sessionId}): ${error instanceof Error ? error.message : String(error)}`);
-      return emptySnapshot(this.id, maxChars, now);
-    }
+    if (!memoryAllowed) return emptySnapshot(this.id, maxChars, now);
 
     const hardRulesDoc = this.host.loadHardRules();
     const scopedRules = filterHardRulesForScope(hardRulesDoc.rules, { subject: req.subject, mode: req.mode });
     const renderedRules = renderHardRules(scopedRules);
     const rulesSection = renderedRules !== '' ? clipChars(renderedRules, rulesMaxChars) : '';
 
+    // Conditional subject rules override preferences only when that subject applies.
+    const activeRules = req.subject?.trim()
+      ? scopedRules
+      : scopedRules.filter(rule => !rule.scope.startsWith('subject:'));
+
     const profile = this.host.loadProfile();
     const hasProfile = profile !== null && !isProfileContentEmpty(profile);
     const profileProjection = hasProfile
-      ? renderCompactProfileForKernel(profile, profileMaxChars, scopedRules)
+      ? renderCompactProfileForKernel(profile, profileMaxChars, activeRules)
       : { markdown: '', weakPointKeys: [] };
 
     const hasSecondaryLayer = profileProjection.markdown !== '';
@@ -417,7 +449,7 @@ export class LocalMemoryProvider implements MemoryProvider {
       0,
       maxChars - ruleCharLength(rulesSection) - ruleCharLength(profileProjection.markdown) - precedenceReserve - 4,
     );
-    const bridge = buildLegacyPreferenceBridge(this.host, scopedRules, hasProfile, remainingBudget);
+    const bridge = buildLegacyPreferenceBridge(this.host, activeRules, hasProfile, remainingBudget);
 
     const showPrecedence = rulesSection !== '' && (hasSecondaryLayer || bridge.section !== '');
     const sections = [
@@ -453,16 +485,20 @@ export class LocalMemoryProvider implements MemoryProvider {
   }
 
   buildSessionDelta(req: SessionSnapshotRequest, frozen: MemorySessionSnapshot): string | null {
-    if (req.memoryEnabled === false) return null;
-    try { if (this.host.isPrivacyMode()) return null; } catch { return null; }
+    if (req.memoryEnabled === false || this.isPrivacyMode()) return null;
+    return this.renderSessionDelta(req, frozen);
+  }
 
+  private renderSessionDelta(req: SessionSnapshotRequest, frozen: MemorySessionSnapshot): string | null {
     const deltaParts: string[] = [];
 
     const hardRulesDoc = this.host.loadHardRules();
-    if (hardRulesDoc.version > frozen.rulesVersion) {
+    let rulesDelta: string | null = null;
+    if (hardRulesDoc.version >= frozen.rulesVersion) {
       const scoped = filterHardRulesForScope(hardRulesDoc.rules, { subject: req.subject, mode: req.mode });
-      const rulesDelta = buildHardRulesDelta(scoped, frozen.includedRuleIds, frozen.snapshotAt, frozen.includedRules);
-      if (rulesDelta !== null) deltaParts.push(rulesDelta);
+      // Older snapshots omitted subject rules in unbound sessions even at the same rules version.
+      const frozenAt = hardRulesDoc.version > frozen.rulesVersion ? frozen.snapshotAt : '';
+      rulesDelta = buildHardRulesDelta(scoped, frozen.includedRuleIds, frozenAt, frozen.includedRules);
     }
 
     const profile = this.host.loadProfile();
@@ -513,8 +549,11 @@ export class LocalMemoryProvider implements MemoryProvider {
       }
     }
 
-    if (deltaParts.length === 0) return null;
-    return clipChars(deltaParts.join('\n'), 500);
+    // Rules and revocations come from bounded rule sets. Keep them intact and use the
+    // remaining per-turn budget for optional profile updates.
+    const profileBudget = rulesDelta === null ? 500 : Math.max(0, 500 - ruleCharLength(rulesDelta) - 1);
+    const profileDelta = clipChars(deltaParts.join('\n'), profileBudget);
+    return [rulesDelta, profileDelta].filter(Boolean).join('\n') || null;
   }
 
   ingestSignal(signal: LearningSignal): void {
@@ -626,7 +665,7 @@ function localizeEssayDimensionName(name: string, useEnglish: boolean): string {
   }
 
   inspect(): MemoryInspectionView {
-    const privacyMode = safeIsPrivacyMode(this.host);
+    const privacyMode = this.isPrivacyMode();
     const hardRules = this.host.loadHardRules();
     const learnerProfile = this.host.loadProfile() ?? emptyProfile();
     const profileHistory = this.host.loadProfileHistory();
@@ -724,8 +763,4 @@ function emptySnapshot(providerId: string, maxChars: number, now: string): Memor
     snapshotAt: now,
     generation: 1,
   };
-}
-
-function safeIsPrivacyMode(host: LocalMemoryProviderHost): boolean {
-  try { return host.isPrivacyMode(); } catch { return false; }
 }

@@ -878,7 +878,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
         className,
       )}
       style={{
-        touchAction: 'pan-y pinch-zoom',
+        touchAction: 'pan-x pan-y pinch-zoom',
         cursor: isDragging ? 'grabbing' : 'default',
       }}
     >

@@ -11,6 +11,7 @@ import { recomputeTodoCompletedPomodorosIfRelevant } from './pomodoro-counts.ts'
 import { snapshotRecordWithData } from './history.ts';
 import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
 import { canonicalizeSyncValueForCompare, getRecordData, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
+import type { ConflictPolicy } from './conflict-resolver.ts';
 import { saveConflictRecord, ensureConflictTable, resolveOne } from './conflict-resolver.ts';
 import {
   buildPrimaryKeyPredicate,
@@ -62,6 +63,8 @@ export function ensureQuarantineTable(db: SqlExecutor): void {
           payload_hash TEXT NOT NULL DEFAULT '',
           baseline_json TEXT,
           baseline_hash TEXT NOT NULL DEFAULT '',
+          replay_policy TEXT,
+          deferred_with_local_edit INTEGER NOT NULL DEFAULT 0,
           error TEXT NOT NULL,
           attempts INTEGER NOT NULL DEFAULT 1,
           first_seen TEXT NOT NULL DEFAULT (datetime('now')),
@@ -78,6 +81,8 @@ export function ensureQuarantineTable(db: SqlExecutor): void {
     ['payload_hash', "TEXT NOT NULL DEFAULT ''"],
     ['baseline_json', 'TEXT'],
     ['baseline_hash', "TEXT NOT NULL DEFAULT ''"],
+    ['replay_policy', 'TEXT'],
+    ['deferred_with_local_edit', 'INTEGER NOT NULL DEFAULT 0'],
   ] as const) {
     const exists = Number(pluckSafe<number | bigint>(
       db,
@@ -106,16 +111,16 @@ export function sourceSeqForQuarantine(change: EngineChange): number | bigint {
   return change.change_log_id ?? 0;
 }
 
-function stableSyncValueHash(value: DbJson): string {
+export function stableSyncValueHash(value: DbJson): string {
   const canonical = canonicalizeSyncValueForCompare(value);
   return createHasherSync('SHA-256').update(stringifyJsonLossless(canonical)).digestHex();
 }
 
-function syncPayloadHash(payload: string): string {
+export function syncPayloadHash(payload: string): string {
   return createHasherSync('SHA-256').update(payload).digestHex();
 }
 
-function quarantineBaseline(
+export function quarantineBaseline(
   db: SqlExecutor,
   change: EngineChange,
 ): [string | null, string] {
@@ -131,7 +136,12 @@ function quarantineBaseline(
   return [stringifyJsonLossless(baseline), hash];
 }
 
-export function quarantineChange(db: SqlExecutor, change: EngineChange, error: unknown): void {
+export function quarantineChange(
+  db: SqlExecutor,
+  change: EngineChange,
+  error: unknown,
+  deferred?: { policy: ConflictPolicy; withLocalEdit: boolean },
+): void {
   ensureQuarantineTable(db);
   const payloadJson = serializeSyncChange(change);
   const payloadHash = syncPayloadHash(payloadJson);
@@ -140,8 +150,8 @@ export function quarantineChange(db: SqlExecutor, change: EngineChange, error: u
     db.run(
       `INSERT INTO __sync_quarantine
        (source_device_id, source_seq, table_name, record_id, operation,
-        payload_json, payload_hash, baseline_json, baseline_hash, error)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        payload_json, payload_hash, baseline_json, baseline_hash, error, replay_policy, deferred_with_local_edit)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
        ON CONFLICT(source_device_id, source_seq, table_name, record_id, operation)
        DO UPDATE SET
           payload_json = excluded.payload_json,
@@ -151,6 +161,8 @@ export function quarantineChange(db: SqlExecutor, change: EngineChange, error: u
               WHEN __sync_quarantine.baseline_hash = '' THEN excluded.baseline_hash
               ELSE __sync_quarantine.baseline_hash
           END,
+          replay_policy = COALESCE(excluded.replay_policy, __sync_quarantine.replay_policy),
+          deferred_with_local_edit = MAX(excluded.deferred_with_local_edit, __sync_quarantine.deferred_with_local_edit),
           error = excluded.error,
           attempts = attempts + 1,
           last_attempt = datetime('now')`,
@@ -165,6 +177,8 @@ export function quarantineChange(db: SqlExecutor, change: EngineChange, error: u
         baselineJson,
         baselineHash,
         message(error),
+        deferred?.policy ?? null,
+        deferred?.withLocalEdit ? 1 : 0,
       ],
     );
   } catch (insertError) {

@@ -17,7 +17,7 @@ import {
   updateCoverage, validateForSlotRestore, validateSafeRelativePath, validateUntrusted,
   type AssetBackupResult, type BackupFile, type BackupManifest,
 } from './manifest.ts';
-import { databasePath, userHomeDir } from './paths.ts';
+import { auditBackupSource, databasePath, userHomeDir } from './paths.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { ioMessage } from './io.ts';
 import { formatBackupProgressMessage, resolveBackupLocale } from './progress-messages.ts';
@@ -214,13 +214,22 @@ export function purgeAndCompactFts5(conn: Pick<DatabaseHandle, 'get' | 'all' | '
   }
 }
 
-async function snapshotDatabase(ctx: Context, src: string, dest: string): Promise<void> {
+async function snapshotDatabase(
+  ctx: Context, src: string, dest: string, { readOnlySource = false } = {},
+): Promise<void> {
   let source: DatabaseHandle;
-  try { source = ctx.storage.openFile(src, { label: `backup:${basename(src)}`, mustExist: true }); }
+  try {
+    source = ctx.storage.openFile(src, {
+      label: `backup:${basename(src)}`, mustExist: true,
+      ...(readOnlySource ? { profile: { readonly: true } } : {}),
+    });
+  }
   catch (e) { throw new Error(`打开源库失败: ${ioMessage(e)}`); }
   try {
-    try { source.checkpoint('TRUNCATE'); }
-    catch (e) { ctx.logger('backup').warn(`数据库 checkpoint 失败，继续在线备份: ${ioMessage(e)}`); }
+    if (!readOnlySource) {
+      try { source.checkpoint('TRUNCATE'); }
+      catch (e) { ctx.logger('backup').warn(`数据库 checkpoint 失败，继续在线备份: ${ioMessage(e)}`); }
+    }
     mkdirSync(dirname(dest), { recursive: true });
     await source.backupTo(dest);
   } finally {
@@ -372,18 +381,19 @@ function validateMasterKey(path: string): void {
 }
 
 /** `backup_audit_db`（mod.rs:4053-4093）与调用方 3266-3275：存在时必须是普通文件，返回是否已备份。 */
-export async function backupAuditDb(ctx: Context, backupDir: string, manifest: BackupManifest): Promise<boolean> {
+export async function backupAuditDb(
+  ctx: Context, backupDir: string, manifest: BackupManifest, activeDir = ctx.storage.locations.activeDir,
+): Promise<boolean> {
   const log = ctx.logger('backup');
-  const source = join(ctx.storage.locations.activeDir, 'databases', 'audit.db');
-  const metadata = safeLstat(source);
-  if (metadata == null) {
+  const source = auditBackupSource(activeDir, ctx.app.dataDir);
+  if (source === undefined) {
     updateCoverage(manifest, 'audit', 'absent', []);
     log.debug('审计数据库不存在，记录 absent');
     return false;
   }
-  if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error(`审计数据库必须是普通文件: ${source}`);
   const dest = join(backupDir, 'databases', 'audit.db');
-  await snapshotDatabase(ctx, source, dest);
+  // Online backup includes committed WAL frames while the audit writer remains open.
+  await snapshotDatabase(ctx, source, dest, { readOnlySource: true });
   log.info(`[Backup] 已备份 audit.db: ${source} -> ${dest}`);
   const file = await fileEntryAsync(backupDir, 'databases/audit.db');
   manifest.files.push(file);
@@ -505,7 +515,7 @@ export async function createBackup(context: BackupContext, options: CreateBackup
     options.checkContinue?.();
     backupCryptoKeys(ctx, backupDir, manifest);
     options.checkContinue?.();
-    await backupAuditDb(ctx, backupDir, manifest);
+    await backupAuditDb(ctx, backupDir, manifest, activeDir);
     options.checkContinue?.();
     await backupWorkspaces(ctx, backupDir, manifest);
     options.checkContinue?.();

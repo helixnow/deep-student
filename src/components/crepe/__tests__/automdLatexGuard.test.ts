@@ -10,6 +10,7 @@ import {
   createCrepeEditorApi,
   readCrepeMarkdownSafe,
 } from '../crepeApiBuilder';
+import { normalizeMarkdown } from '../normalizeMarkdown';
 import { setupMilkdownTimers } from './milkdownTimers';
 
 setupMilkdownTimers();
@@ -318,6 +319,59 @@ function typeCharactersLive(
 }
 
 describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, and LaTeX', () => {
+  it.each([
+    ['lunch prices', 'Lunch $5 and $10'],
+    ['alternative prices', 'Price is $5 or $8'],
+    ['en-dash price range in Chinese', '区间 $5–$10'],
+    ['multiple price ranges in same paragraph', '区间 $5–$10 与 $10-$20 测试'],
+    ['adjacent price ranges without spaces', '区间 $5–$10与$10-$20'],
+    ['hyphen price range', '$5-$10'],
+    ['tilde decimal price range', 'Price $9.99~$19.99'],
+    ['a space after the opening dollar', '$ x$'],
+    ['a space before the closing dollar', '$x $'],
+  ])(
+    'leaves %s as plain text while typing',
+    async (_label, input) => {
+      const editor = await mountLatexCrepe('');
+      try {
+        typeCharactersLive(editor.view, input, () => {});
+        expect(editor.view.state.doc.firstChild?.firstChild?.text).toBe(input);
+      } finally {
+        await editor.destroy();
+      }
+    },
+  );
+
+  it('preserves $x-y$, $5$, and $$...$$ conversion even after a price range in the same paragraph', async () => {
+    const editor = await mountLatexCrepe('');
+    try {
+      typeCharactersLive(editor.view, '区间 $5–$10，公式 $x-y$ 与 $5$ 以及 $$a+b$$', () => {});
+      const mathValues: string[] = [];
+      editor.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathValues.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(mathValues).toEqual(['x-y', '5', 'a+b']);
+      expect(editor.view.state.doc.firstChild?.textContent).toContain('区间 $5–$10，公式 ');
+    } finally {
+      await editor.destroy();
+    }
+  });
+
+  it('keeps a closing dollar literal when the next character is already a digit', async () => {
+    const editor = await mountLatexCrepe('');
+    try {
+      typeCharactersLive(editor.view, '$x10', () => {});
+      editor.view.dispatch(editor.view.state.tr.setSelection(TextSelection.create(editor.view.state.doc, 3)));
+      typeCharactersLive(editor.view, '$', () => {});
+      expect(editor.view.state.doc.firstChild?.firstChild?.text).toBe('$x$10');
+    } finally {
+      await editor.destroy();
+    }
+  });
+
   it('types **bold text** as <strong> (never <em>) while keeping *italic text* as <em>', async () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
@@ -385,7 +439,7 @@ describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, 
       expect(latexBlocks).toEqual(['A = Q\\Lambda Q^T']);
 
       // 2. Cursor is already placed in trailing paragraph; now type inline $E=mc^2$ and inline $$A^* = B^*$$
-      typeCharactersLive(f.view, 'Inline $E=mc^2$ and $$A^* = B^*$$ ok', flushRaf);
+      typeCharactersLive(f.view, 'Inline $E=mc^2$ and $$ A^* = B^* $$, $x$, $a + b$, $\\alpha_1$, and $5$', flushRaf);
 
       const mathInlineValues: string[] = [];
       f.view.state.doc.descendants((node) => {
@@ -394,7 +448,7 @@ describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, 
         }
         return true;
       });
-      expect(mathInlineValues).toEqual(['E=mc^2', 'A^* = B^*']);
+      expect(mathInlineValues).toEqual(['E=mc^2', 'A^* = B^*', 'x', 'a + b', '\\alpha_1', '5']);
       for (const val of mathInlineValues) {
         expect(val).not.toBe('');
         expect(val).not.toContain('\ufffc');
@@ -408,6 +462,165 @@ describe('V20-05 B.1 & B.2: character-by-character live typing of bold, italic, 
     } finally {
       rafSpy.mockRestore();
       await f.destroy();
+    }
+  });
+
+  it('round-trips multiple price ranges and standalone currencies across save/reload without creating math_inline while keeping real math intact', async () => {
+    const first = await mountLatexCrepe('');
+    let savedMarkdown = '';
+    try {
+      typeCharactersLive(first.view, '区间 $5–$10 与 $10-$20 测试', () => {});
+      const liveMathNodes: string[] = [];
+      first.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          liveMathNodes.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(liveMathNodes).toEqual([]);
+      expect(first.view.state.doc.firstChild?.textContent).toBe('区间 $5–$10 与 $10-$20 测试');
+
+      savedMarkdown = first.crepe.getMarkdown();
+      expect(normalizeMarkdown(first.crepe.editor.ctx, savedMarkdown)).toBe(savedMarkdown);
+      expect(normalizeMarkdown(first.crepe.editor.ctx, '区间 $5–$10 与 $10-$20 测试')).toBe(savedMarkdown);
+    } finally {
+      await first.destroy();
+    }
+
+    // 1. Re-open serialized markdown in a fresh Crepe instance (full save -> reload round-trip)
+    const reopened = await mountLatexCrepe(savedMarkdown);
+    try {
+      const mathNodes: string[] = [];
+      reopened.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathNodes.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(mathNodes).toEqual([]);
+      expect(reopened.view.state.doc.firstChild?.textContent).toBe('区间 $5–$10 与 $10-$20 测试');
+      expect(reopened.crepe.getMarkdown()).toBe(savedMarkdown);
+    } finally {
+      await reopened.destroy();
+    }
+
+    // 2. Load raw unescaped markdown directly (e.g. Source Mode, .md import, AI edit, or setMarkdown)
+    const unescapedLoaded = await mountLatexCrepe('区间 $5–$10 与 $10-$20 测试');
+    try {
+      const mathNodes: string[] = [];
+      unescapedLoaded.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathNodes.push(String(node.attrs.value ?? ''));
+        }
+        return true;
+      });
+      expect(mathNodes).toEqual([]);
+      expect(unescapedLoaded.view.state.doc.firstChild?.textContent).toBe('区间 $5–$10 与 $10-$20 测试');
+    } finally {
+      await unescapedLoaded.destroy();
+    }
+
+    // 3. Verify mixed standalone currencies + multiple price ranges + real inline/block formulas
+    const mixedInput = [
+      '花费 $5 与 $10，区间 $5–$10 与 $10-$20，公式 $x-y$、$\\lambda_1$、$a=5$ 与 $b=10$ 以及 $5$',
+      '',
+      '$$',
+      'E = mc^2',
+      '$$',
+    ].join('\n');
+    const mixed = await mountLatexCrepe(mixedInput);
+    try {
+      const mathValues: string[] = [];
+      const latexBlocks: string[] = [];
+      mixed.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathValues.push(String(node.attrs.value ?? ''));
+        }
+        if (node.type.name === 'code_block' && node.attrs.language === 'LaTeX') {
+          latexBlocks.push(node.textContent);
+        }
+        return true;
+      });
+      expect(mathValues).toEqual(['x-y', '\\lambda_1', 'a=5', 'b=10', '5']);
+      expect(latexBlocks).toEqual(['E = mc^2']);
+      expect(mixed.view.state.doc.firstChild?.textContent).toContain('花费 $5 与 $10，区间 $5–$10 与 $10-$20，公式 ');
+    } finally {
+      await mixed.destroy();
+    }
+
+    // 4. Verify paragraphs combining multiple dollar-bearing reference links/images preserve destinations on save
+    const dualRefsInput = '[fig$1] / ![alt][fig$1]\n\n[fig$1]: /figure';
+    const dualRefsEditor = await mountLatexCrepe(dualRefsInput);
+    try {
+      const mathNodes: string[] = [];
+      const linkHrefs: string[] = [];
+      const imageSrcs: string[] = [];
+      dualRefsEditor.view.state.doc.descendants((node) => {
+        if (node.type.name === 'math_inline') {
+          mathNodes.push(String(node.attrs.value ?? ''));
+        }
+        if (node.type.name === 'image' || node.type.name === 'image-block') {
+          imageSrcs.push(String(node.attrs.src ?? ''));
+        }
+        for (const mark of node.marks) {
+          if (mark.type.name === 'link') {
+            linkHrefs.push(String(mark.attrs.href ?? ''));
+          }
+        }
+        return true;
+      });
+      expect(mathNodes).toEqual([]);
+      expect(linkHrefs).toEqual(['/figure']);
+      expect(imageSrcs).toEqual(['/figure']);
+      const serialized = dualRefsEditor.crepe.getMarkdown();
+      expect(serialized).toContain('/figure');
+      expect(normalizeMarkdown(dualRefsEditor.crepe.editor.ctx, serialized)).toBe(serialized);
+    } finally {
+      await dualRefsEditor.destroy();
+    }
+
+    // 5. Verify distinct `fig$1` (/a) and `fig\$1` (/b) definitions in the same document do not collapse
+    const collidingLabelsInput = '[fig$1] / [fig$1] / [fig\\$1]\n\n[fig$1]: /a\n[fig\\$1]: /b';
+    const collidingEditor = await mountLatexCrepe(collidingLabelsInput);
+    try {
+      const hrefs: string[] = [];
+      collidingEditor.view.state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === 'link') {
+            hrefs.push(String(mark.attrs.href ?? ''));
+          }
+        }
+        return true;
+      });
+      expect(hrefs).toEqual(['/a', '/a', '/b']);
+      const serialized = collidingEditor.crepe.getMarkdown();
+      expect(serialized).toContain('/a');
+      expect(serialized).toContain('/b');
+      expect(normalizeMarkdown(collidingEditor.crepe.editor.ctx, serialized)).toBe(serialized);
+    } finally {
+      await collidingEditor.destroy();
+    }
+
+    // 6. Verify duplicate definitions `[fig$1]: /first` followed by `[fig$1]: /second` keep `/first` precedence
+    const duplicateDefsInput = '[fig$1] and [fig$1]\n\n[fig$1]: /first\n[fig$1]: /second';
+    const duplicateDefsEditor = await mountLatexCrepe(duplicateDefsInput);
+    try {
+      const hrefs: string[] = [];
+      duplicateDefsEditor.view.state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === 'link') {
+            hrefs.push(String(mark.attrs.href ?? ''));
+          }
+        }
+        return true;
+      });
+      expect(hrefs).toEqual(['/first', '/first']);
+      const serialized = duplicateDefsEditor.crepe.getMarkdown();
+      expect(serialized).toContain('/first');
+      expect(serialized).not.toContain('/second');
+      expect(normalizeMarkdown(duplicateDefsEditor.crepe.editor.ctx, serialized)).toBe(serialized);
+    } finally {
+      await duplicateDefsEditor.destroy();
     }
   });
 });

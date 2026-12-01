@@ -1295,6 +1295,8 @@
     "use_cloud_latest_candidate_suffix": "（最新候选）",
     "use_cloud_latest_count_suffix": "（最新/{{count}}）",
     "manual_merge": "手动合并",
+    "merge_local_updated": "本地记录在合并期间已更新。草稿仍保留，请刷新对比后再合并。",
+    "merge_refresh_comparison": "刷新对比并保留草稿",
     "unresolved_conflicts_banner_title": "发现 {{count}} 组未解决的同步冲突",
     "unresolved_conflicts_banner_desc": "多设备同时修改了同一内容，请查看差异并选择保留本地、采用云端、保留两者或手动合并。此提醒在冲突全部解决前将持续保留。",
     "unresolved_conflicts_badge": "{{count}} 组冲突",

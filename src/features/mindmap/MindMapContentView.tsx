@@ -246,6 +246,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   // 壳层本地 UI 状态
   const [overlayPanel, setOverlayPanel] = useState<MindMapMobileOverlay>(null);
   const [activePanel, setActivePanel] = useState<MindMapToolbarPanel>(null);
+  const [mobileFormatOpen, setMobileFormatOpen] = useState(true);
   const [showSearch, setShowSearch] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -459,6 +460,37 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
 
   const handleToggleMasteryOverlay = useCallback(() => setShowMasteryOverlay((p) => !p), []);
 
+  const handleToggleMobileFormat = useCallback(() => {
+    setMobileFormatOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        const state = storeApi.getState();
+        if (!state.focusedNodeId && state.selection.length === 0 && state.document.root.id) {
+          state.setFocusedNodeId(state.document.root.id);
+        }
+      }
+      return next;
+    });
+  }, [storeApi]);
+
+  const handleStagePointerDownCapture = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      // 仅在移动端窄屏（顶栏 Aa 开关可见）允许点击空白画布收起格式条，防止平板触屏误收后无入口恢复
+      if (!isMobileScreen || !mobileFormatOpen) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      if (
+        target.closest(
+          '.mm-format-dock, .mm-format-popover, .react-flow__node, [data-testid="mm-mobile-format-toggle"]',
+        )
+      ) {
+        return;
+      }
+      setMobileFormatOpen(false);
+    },
+    [isMobileScreen, mobileFormatOpen],
+  );
+
   useEffect(() => {
     if (isMobileScreen) {
       setActivePanel(null);
@@ -493,6 +525,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const shellUiSnapshot = {
     activePanel,
     overlayPanel,
+    mobileFormatOpen,
     isMobileScreen,
     stagingTrayOpen,
     presentationMode,
@@ -507,7 +540,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const shellUiRef = useRef(shellUiSnapshot);
   shellUiRef.current = shellUiSnapshot;
 
-  // 移动端打开暂存盘时自动收起搜索条与子屏，避免层叠压盖
+  // 移动端打开暂存盘时自动收起搜索条、格式面板与子屏，避免层叠压盖
   const prevMobileStagingRef = useRef(false);
   useEffect(() => {
     const mobileStagingVisible = isMobileScreen && stagingTrayOpen && !presentationMode && !reciteMode;
@@ -1245,6 +1278,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onOpenShortcutHelp={() => setOverlayPanel('shortcuts')}
             onOpenMobileMore={() => setOverlayPanel('more')}
             hideMobileMore={useShellMobileHeader}
+            mobileFormatOpen={mobileFormatOpen}
+            onToggleMobileFormat={handleToggleMobileFormat}
           />
 
           <MindMapStatusBanners
@@ -1267,10 +1302,15 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
             onCloseShortcutHelp={() => setOverlayPanel(null)}
           />
 
-          <div className="mm-content-stage flex-1 overflow-hidden relative flex flex-col bg-[var(--mm-bg)]">
+          <div
+            className="mm-content-stage flex-1 overflow-hidden relative flex flex-col bg-[var(--mm-bg)]"
+            onPointerDownCapture={handleStagePointerDownCapture}
+          >
             <MindMapFormatDock
               currentView={normalizedView}
               isCoarsePointer={isCoarsePointer}
+              isMobileScreen={isMobileScreen}
+              mobileFormatOpen={mobileFormatOpen}
               reciteMode={reciteMode}
               presentationMode={presentationMode}
             />

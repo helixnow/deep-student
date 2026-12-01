@@ -172,8 +172,9 @@ describe('llm_usage_executor.rs', () => {
   });
 
   it('exposes cachedTokens, cacheWriteTokens, cacheHitRate, by_caller.promptTokens, and custom caller_type price coverage', () => {
-    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const dayKey = nowIso.slice(0, 10);
+    const now = new Date();
+    const nowIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const dayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
     // Insert rows with explicit cache read/write tokens and custom unprefixed + prefixed caller_type values.
     db.run(

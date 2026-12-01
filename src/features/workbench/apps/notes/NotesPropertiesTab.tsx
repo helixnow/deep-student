@@ -261,6 +261,7 @@ export const NotesPropertiesTab: React.FC<NotesPropertiesTabProps> = ({
         <>
           <NoteOriginRow node={note} />
           <NoteCustomPropsEditor
+            noteId={note.id}
             value={customProps}
             readOnly={readOnly}
             onChange={readOnly ? undefined : handleCustomPropsChange}

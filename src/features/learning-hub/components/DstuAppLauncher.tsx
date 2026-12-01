@@ -184,11 +184,6 @@ export const DstuAppLauncher: React.FC<DstuAppLauncherProps> = React.memo(({
 
   const listBody = (
     <>
-      {embedded && (
-        <span className={mobileDrawerSectionLabelClassName}>
-          {t('sidebar:mobile_drawer.section_learning')}
-        </span>
-      )}
       {renderSectionTitle(t('learningHub:finder.quickAccess.materials'))}
       <nav aria-label={t('learningHub:title')} className="space-y-0.5">
         {quickAccessItems.map(renderNavItem)}

@@ -446,7 +446,7 @@ export class MobileBackupService {
   }
 
   /** 把活动槽的全部核心库 + 审计库 + vfs_blobs 写进一个标准 ZIP。 */
-  async exportBackup(id: string, outputPath?: string | null, onProgress?: (done: number, total: number, file: string) => void, selection?: MobileBackupSelection, check?: CheckBackup, publish?: () => void): Promise<{ zipPath: string; fileCount: number; totalSize: number; compressedSize: number; backupId: string }> {
+  async exportBackup(id: string, outputPath?: string | null, onProgress?: (done: number, total: number, file: string) => void, selection?: MobileBackupSelection, check?: CheckBackup, publish?: () => void, maintenance?: MaintenanceLease): Promise<{ zipPath: string; fileCount: number; totalSize: number; compressedSize: number; backupId: string }> {
     const zipPath = outputPath && outputPath.startsWith('/') ? outputPath : `${this.backupRoot}/${id}.zip`;
     await this.files.mkdir(this.backupRoot, { recursive: true }).catch(() => undefined);
     const partial = `${zipPath}.in-progress`;
@@ -471,6 +471,7 @@ export class MobileBackupService {
     let totalSize = 0;
     let fileCount = 0;
     const staging: string[] = [];
+    const schemaVersions: BackupManifest['schema_versions'] = {};
     let attachments: BlobReference[] = [];
     try {
       // 1. 数据库一致性快照：VACUUM INTO 到 pool 内的临时文件，再整块读出写进 ZIP。
@@ -482,7 +483,16 @@ export class MobileBackupService {
         const database = name === 'audit' ? 'audit' : name;
         const temp = `${this.storage.locations.baseDir}/backup-staging-${id}-${index}.db`;
         staging.push(temp);
-        await this.storage.database(database).backupTo(temp);
+        if (maintenance?.databases.includes(database)) {
+          const version = this.snapshotFrozenDatabase(database, temp);
+          if (name !== 'audit') schemaVersions[name] = version;
+        } else {
+          await this.storage.database(database).backupTo(temp);
+          if (name !== 'audit') {
+            try { schemaVersions[name] = this.storage.migrations.currentVersion(name); }
+            catch { schemaVersions[name] = 0; }
+          }
+        }
         if (!selection && database === 'vfs') attachments = this.vfsBlobReferences(temp, check);
         const bytes = this.runtime.exportFile(temp);
         const archivePath = archive ?? AUDIT_ARCHIVE;
@@ -525,7 +535,7 @@ export class MobileBackupService {
 
       // 3. 清单最后写：它要引用上面每个文件的大小与 SHA-256。
       check?.();
-      const manifest = this.buildManifest(id, files, selection === undefined);
+      const manifest = this.buildManifest(id, files, selection === undefined, schemaVersions);
       const manifestBytes = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
       await writer.addBytes(MANIFEST_ENTRY, manifestBytes, { compression: 'stored' });
       const compressedSize = await writer.finish();
@@ -546,13 +556,31 @@ export class MobileBackupService {
     }
   }
 
-  private buildManifest(id: string, files: BackupFile[], full: boolean): BackupManifest {
+  /** Maintenance drained and closed the registered handle, so this connection has exclusive access. */
+  private snapshotFrozenDatabase(name: DatabaseName, destination: string): number {
+    const path = this.storage.pathOf(name);
+    if (!this.runtime.exists(path)) throw new CommandError(`备份缺少数据库：${name}`);
+    const database = this.runtime.open(path);
+    try {
+      database.exec(`VACUUM INTO '${destination.replaceAll("'", "''")}'`);
+      if (name === 'audit') return 0;
+      let hasHistory = false;
+      readRows(database, 'PRAGMA table_info(refinery_schema_history)', 1, () => { hasHistory = true; });
+      let version = 0;
+      if (hasHistory) readRows(database, 'SELECT MAX(version) FROM refinery_schema_history', 1, ([value]) => { version = Number(value ?? 0); });
+      return version;
+    } finally {
+      database.close();
+    }
+  }
+
+  private buildManifest(id: string, files: BackupFile[], full: boolean, schemaVersions: BackupManifest['schema_versions']): BackupManifest {
     const manifest: BackupManifest = {
       version: MANIFEST_VERSION,
       app_version: this.ctx.app.version,
       created_at: now(),
       platform: 'mobile',
-      schema_versions: {},
+      schema_versions: schemaVersions,
       files,
       is_incremental: false,
       incremental_base: null,
@@ -570,8 +598,6 @@ export class MobileBackupService {
       const file = files.find(candidate => candidate.database_id === name);
       if (!file) { if (full) throw new CommandError(`备份缺少核心数据库 ${name}`); continue; }
       updateCoverage(manifest, `database:${name}`, 'complete', [file.path]);
-      try { manifest.schema_versions[name] = this.storage.migrations.currentVersion(name); }
-      catch { manifest.schema_versions[name] = 0; }
     }
     const audit = files.find(candidate => candidate.path === AUDIT_ARCHIVE);
     updateCoverage(manifest, 'audit', audit ? 'complete' : 'absent', audit ? [audit.path] : []);
@@ -1207,15 +1233,6 @@ export class MobileBackupService {
       throw new CommandError('导入暂存备份不完整，拒绝覆盖活动数据槽');
     }
 
-    // Keep a durable prior snapshot. The rollback journal only replays the requested new state
-    // after process death, so an in-memory rollback alone cannot justify replacing the original.
-    let previous: { zipPath: string; backupId: string };
-    try {
-      previous = await this.exportBackup(backupId('pre-restore'));
-    } catch (error) {
-      throw new CommandError(`无法保存恢复前的备份，当前数据未改动：${failureMessage(error)}`);
-    }
-
     // 关闭全部连接并拒绝新连接：sahpool 对已打开的文件导入结果未定义，后台任务也不能在
     // `importDb` 覆盖库文件时重新打开旧连接。成功后由调用方重载页面，屏障无需释放。
     const importDb = this.runtime.importDb;
@@ -1224,16 +1241,24 @@ export class MobileBackupService {
     }
     let lease: MaintenanceLease;
     try {
-      lease = await this.storage.enterMaintenance(['vfs', 'llm_usage', 'chat_v2', 'mistakes', 'audit'] as DatabaseName[]);
+      lease = await this.storage.enterMaintenance([...CORE_DATABASES, 'audit']);
     } catch (error) {
       throw new CommandError(`无法进入维护模式，已取消恢复: ${failureMessage(error)}`);
     }
     let assetCount = 0;
+    let previous: { zipPath: string; backupId: string };
+    let intentWritten = false;
+    let keepMaintenance = false;
     const snapshots = new Map<DatabaseName, Uint8Array | null>();
     const overwritten: DatabaseName[] = [];
-    const replacements = this.replacements(stageDir);
     const replaced: Array<{ destination: string; backup: string | null; directory: boolean }> = [];
     try {
+      // Keep a durable copy of the same frozen state used for in-process rollback.
+      try {
+        previous = await this.exportBackup(backupId('pre-restore'), undefined, undefined, undefined, undefined, undefined, lease);
+      } catch (error) {
+        throw new CommandError(`无法保存恢复前的备份，当前数据未改动：${failureMessage(error)}`);
+      }
       // All handles have been closed/checkpointed by maintenance. Capture every
       // target before the first overwrite; exportFile buffers may be WASM views.
       for (const database of present) {
@@ -1249,6 +1274,7 @@ export class MobileBackupService {
       }
       const intent: MobileRestoreIntent = { id, previousBackupId: previous.backupId };
       await this.files.writeAtomic(this.restoreIntent, JSON.stringify(intent), { createParents: true });
+      intentWritten = true;
       for (const database of present) {
         const archive = archiveForDatabase(database);
         const bytes = await this.files.readBytes(`${stageDir}/${archive}`);
@@ -1256,7 +1282,7 @@ export class MobileBackupService {
         overwritten.push(database);
         await importDb.call(this.runtime, this.storage.pathOf(database), bytes);
       }
-      for (const [index, { source, destination, directory, preserveIfAbsent }] of replacements.entries()) {
+      for (const [index, { source, destination, directory, preserveIfAbsent }] of this.replacements(stageDir).entries()) {
         const hasReplacement = await this.files.exists(source);
         if (!hasReplacement && preserveIfAbsent) continue;
         const backup = await this.stageActiveFiles(destination, `${stageDir}/rollback/${index}`, directory);
@@ -1264,6 +1290,7 @@ export class MobileBackupService {
         await this.restoreFile(source, destination, directory, hasReplacement);
       }
       await this.files.rm(this.restoreIntent, { force: true });
+      keepMaintenance = true;
     } catch (error) {
       const rollbackErrors: unknown[] = [];
       for (const { destination, backup, directory } of replaced.reverse()) {
@@ -1289,12 +1316,19 @@ export class MobileBackupService {
       }
       if (rollbackErrors.length > 0) {
         // Do not reopen a partially rolled-back slot.
+        keepMaintenance = true;
         throw new AggregateError([error, ...rollbackErrors], '恢复失败且数据库回滚失败，保持维护模式');
       }
-      try { await this.files.rm(this.restoreIntent, { force: true }); }
-      catch (cleanupError) { throw new AggregateError([error, cleanupError], '恢复已回滚但无法清除恢复标记，保持维护模式'); }
-      lease.release();
+      if (intentWritten) {
+        try { await this.files.rm(this.restoreIntent, { force: true }); }
+        catch (cleanupError) {
+          keepMaintenance = true;
+          throw new AggregateError([error, cleanupError], '恢复已回滚但无法清除恢复标记，保持维护模式');
+        }
+      }
       throw error;
+    } finally {
+      if (!keepMaintenance) lease.release();
     }
     for (const { backup, directory } of replaced) {
       if (backup) await this.files.rm(backup, { recursive: directory, force: true }).catch((error) => {

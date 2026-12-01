@@ -31,6 +31,7 @@ export interface ResolveConflictArgs {
   databaseName: string; tableName: string; recordId: string; resolution: string;
   mergedDataJson: string | null; expectedConflictIds: readonly number[];
   conflictCopyLabel?: string | null;
+  expectedLocalDataJson?: string | null;
 }
 export function resolveRecordConflictCommand(ctx: SyncContext, args: ResolveConflictArgs): void {
   assertNotInMaintenance(ctx);
@@ -51,7 +52,7 @@ export function resolveRecordConflictCommand(ctx: SyncContext, args: ResolveConf
       args.resolution,
       args.mergedDataJson,
       args.expectedConflictIds,
-      { conflictCopyLabel: args.conflictCopyLabel ?? null, locale },
+      { conflictCopyLabel: args.conflictCopyLabel ?? null, locale, expectedLocalDataJson: args.expectedLocalDataJson },
     );
   }
   finally { permit.release(); }

@@ -87,9 +87,18 @@ vi.mock('@/app/navigation/androidBackCoordinator', () => ({
   BACK_PRIORITY: { overlay: 10 },
 }));
 
-vi.mock('@/features/learning-today', () => ({
-  TodayStudySummaryCard: () => null,
-}));
+vi.mock('@/features/learning-today', () => {
+  const emptySnapshot = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+  const noopUnsub = () => {};
+  return {
+    TodayStudySummaryCard: () => null,
+    subscribeTodayLearning: () => noopUnsub,
+    getTodayLearningSnapshot: () => emptySnapshot,
+    refreshTodayLearning: vi.fn(async () => emptySnapshot),
+    openTodayReviewTarget: vi.fn(),
+    useTodayTodoCount: (external?: number) => external ?? 0,
+  };
+});
 
 vi.mock('@/features/pomodoro', () => {
   const start = vi.fn();

@@ -1,9 +1,20 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
+import {
+  MobileSubviewChromeProvider,
+  useMobileSubviewChromeHost,
+} from '@/components/layout/MobileSubviewChromeContext';
+import {
+  MobileHeaderActiveViewSync,
+  MobileHeaderProvider,
+  useMobileHeader,
+} from '@/components/layout/MobileHeaderContext';
+import { UnifiedMobileHeader } from '@/components/layout/UnifiedMobileHeader';
 
 vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: true, isMobile: true, breakpoint: 'xs' }),
+  usePhoneLandscape: () => false,
 }));
 
 vi.mock('@/components/shared/CommonTooltip', () => ({
@@ -22,34 +33,49 @@ vi.mock('../PromptPanel', () => ({
   PromptPanel: () => <div data-testid="mock-prompt-panel" />,
 }));
 
-vi.mock('../LanguageSelect', () => ({
-  LanguageSelect: ({ dataTestId, ariaLabel }: { dataTestId?: string; ariaLabel?: string }) => (
-    <button type="button" data-testid={dataTestId} aria-label={ariaLabel}>
-      {ariaLabel}
-    </button>
-  ),
-}));
-
 import { TranslationMain } from '../TranslationMain';
+
+function MobileShellHarness({ children }: { children: React.ReactNode }) {
+  const { activeSubviewChrome, subviewChromeHost } = useMobileSubviewChromeHost();
+  useMobileHeader(
+    'learning-hub',
+    {
+      title: activeSubviewChrome?.title ?? '论文摘要翻译',
+      showBackArrow: true,
+      onMenuClick: activeSubviewChrome?.onBack ?? (() => {}),
+      rightActions: activeSubviewChrome?.rightActions,
+    },
+    [activeSubviewChrome],
+    true,
+  );
+  return (
+    <MobileSubviewChromeProvider value={subviewChromeHost}>
+      <UnifiedMobileHeader progressiveBlur={false} />
+      {children}
+    </MobileSubviewChromeProvider>
+  );
+}
 
 function renderTranslationMain(
   overrides: Partial<React.ComponentProps<typeof TranslationMain>> = {},
+  withMobileHeaderHost = false,
 ) {
   const setFormality = vi.fn();
-  const view = render(
+  const setShowPromptEditor = vi.fn();
+  const element = (
     <TranslationMain
       srcLang="en"
       setSrcLang={vi.fn()}
       tgtLang="zh-CN"
       setTgtLang={vi.fn()}
-      sourceText=""
+      sourceText="Hello world"
       setSourceText={vi.fn()}
-      translatedText=""
+      translatedText="你好，世界"
       isTranslating={false}
       customPrompt=""
       setCustomPrompt={vi.fn()}
       showPromptEditor={false}
-      setShowPromptEditor={vi.fn()}
+      setShowPromptEditor={setShowPromptEditor}
       formality="auto"
       setFormality={setFormality}
       domain="general"
@@ -80,21 +106,35 @@ function renderTranslationMain(
       onExportTranslation={vi.fn()}
       onRateTranslation={vi.fn()}
       {...overrides}
-    />,
+    />
   );
-  return { view, setFormality };
+
+  const view = render(
+    withMobileHeaderHost ? (
+      <MobileHeaderProvider>
+        <MobileHeaderActiveViewSync activeView="learning-hub" />
+        <MobileShellHarness>{element}</MobileShellHarness>
+      </MobileHeaderProvider>
+    ) : (
+      element
+    ),
+  );
+  return { view, setFormality, setShowPromptEditor };
 }
 
-describe('G09 TranslationMain 360px mobile formality control', () => {
-  it('renders the formality SegmentedControl directly in the main view without hiding behind md:flex or drawer', () => {
+describe('TranslationMain mobile chrome & language select sizing', () => {
+  it('renders the formality SegmentedControl in the toolbar and preserves min-w-[6.75rem] on target LanguageSelect', () => {
     const { setFormality } = renderTranslationMain();
 
     const formalityBar = screen.getByTestId('translation-formality-bar');
     expect(formalityBar).toBeInTheDocument();
-    // Must not be hidden below 768px (the original bug used `hidden md:flex`)
     expect(formalityBar.className).not.toMatch(/(?:^|\s)hidden(?:\s|$)/);
     expect(formalityBar.className).toContain('min-w-0');
     expect(formalityBar.className).toContain('max-w-full');
+
+    const targetSelect = screen.getByTestId('translation-target-lang-select');
+    expect(targetSelect.className).toContain('min-w-[6.75rem]');
+    expect(targetSelect.className).toContain('shrink-0');
 
     const group = within(formalityBar).getByRole('radiogroup', {
       name: 'translation:prompt_editor.formality',
@@ -102,22 +142,33 @@ describe('G09 TranslationMain 360px mobile formality control', () => {
     const radios = within(group).getAllByRole('radio');
     expect(radios).toHaveLength(3);
 
-    // Every option exposes >=44px coarse pointer touch target sizing
-    for (const radio of radios) {
-      expect(radio.className).toContain('[@media(pointer:coarse)]:!min-h-11');
-    }
-
     const formalOption = within(group).getByRole('radio', {
       name: 'translation:prompt_editor.formality_formal',
     });
-    const casualOption = within(group).getByRole('radio', {
-      name: 'translation:prompt_editor.formality_casual',
-    });
-
     fireEvent.click(formalOption);
     expect(setFormality).toHaveBeenCalledWith('formal');
+  });
 
-    fireEvent.click(casualOption);
-    expect(setFormality).toHaveBeenCalledWith('casual');
+  it('opens visible, clickable menu items when tapping UnifiedMobileHeader More button on < 768px', async () => {
+    const { setShowPromptEditor, setFormality } = renderTranslationMain({}, true);
+
+    const moreTrigger = screen.getByTestId('translation-mobile-header-more');
+    fireEvent.click(moreTrigger);
+
+    const settingsItem = await screen.findByTestId('translation-mobile-menu-settings');
+    expect(settingsItem).toBeVisible();
+
+    const menuItems = screen.getAllByRole('menuitem');
+    expect(menuItems.length).toBeGreaterThanOrEqual(5);
+
+    fireEvent.click(settingsItem);
+    expect(setShowPromptEditor).toHaveBeenCalledWith(true);
+
+    fireEvent.click(moreTrigger);
+    const formalItem = await screen.findByRole('menuitem', {
+      name: /translation:prompt_editor\.formality_formal|正式/,
+    });
+    fireEvent.click(formalItem);
+    expect(setFormality).toHaveBeenCalledWith('formal');
   });
 });

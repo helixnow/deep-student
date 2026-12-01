@@ -18,11 +18,12 @@
  * - 窄窗紧凑布局 + 焦点/输入隔离视觉：wb-chat-surface 容器查询与
  *   data-wb-chat-active 状态见 ChatSessionSurface.css。
  */
-import React, { useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SidebarSimple } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { activatePdfPageRefSession } from '@/features/chat';
 import { ChatContainer } from '@/features/chat/components/ChatContainer';
 import { StreamPreferencesProvider } from '@/features/chat/components/renderers/StreamPreferencesContext';
 import { SandboxWorkbenchSurface } from '@/features/sandbox/components/SandboxWorkbenchSurface';
@@ -73,9 +74,14 @@ export const ChatSessionSurface: React.FC<ChatSessionSurfaceProps> = ({
   );
   const activateSandboxOwner = useSandboxWorkbenchStore((state) => state.activateOwner);
   const openSandboxWorkbench = useSandboxWorkbenchStore((state) => state.openWorkbench);
-  const handleSandboxOwnerActivation = useCallback(() => {
+  const handleWindowInteraction = useCallback(() => {
+    activatePdfPageRefSession(sessionId);
     activateSandboxOwner(sandboxOwnerKey);
-  }, [activateSandboxOwner, sandboxOwnerKey]);
+  }, [activateSandboxOwner, sandboxOwnerKey, sessionId]);
+
+  useEffect(() => {
+    if (isActive) activatePdfPageRefSession(sessionId);
+  }, [isActive, sessionId]);
 
   // preset 保留给调试 / profiler 展示；真正的隐藏流式暂停由 suspended 驱动。
   const preset = useDeferredStreamPreset(isVisible, renderThrottleMs);
@@ -93,8 +99,8 @@ export const ChatSessionSurface: React.FC<ChatSessionSurfaceProps> = ({
         data-wb-chat-session={sessionId}
         data-wb-chat-active={isActive ? 'true' : 'false'}
         data-sandbox-owner-key={sandboxOwnerKey}
-        onPointerDownCapture={handleSandboxOwnerActivation}
-        onFocusCapture={handleSandboxOwnerActivation}
+        onPointerDownCapture={handleWindowInteraction}
+        onFocusCapture={handleWindowInteraction}
         className={cn('wb-chat-surface relative h-full min-h-0 w-full overflow-hidden', className)}
       >
         <ChatContainer sessionId={sessionId} className="h-full" />

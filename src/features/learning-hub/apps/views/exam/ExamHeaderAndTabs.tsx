@@ -19,6 +19,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { AppSelect, AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem, AppMenuSeparator } from '@/components/ui/app-menu';
 import { QBankAgentDiffBar } from '@/components/practice/QBankAgentDiffBar';
 import { cn } from '@/utils/cn';
@@ -466,25 +467,84 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
     return null;
   })();
 
+  const hideMobileOuterTabs =
+    useShellMobileHeader && (viewMode === 'practice' || viewMode === 'browse');
+  const showMobileImmediateDrillStrip =
+    useShellMobileHeader && viewMode === 'practice' && gradingMode === 'immediate' && hasQuestions;
+
   return (
     <>
-      {/* Tab 栏：收敛为干净的 min-h-11 导航（窄屏或 130% 放大时自然折行不重叠）；整卷练习激活时隐藏右侧管理/导出噪点 */}
-      <div className="flex-shrink-0 min-h-11 px-3 py-1.5 sm:py-1 sm:px-4 border-b border-border/35 bg-background flex items-center">
-        <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          {/* 左侧 Tab - 窄屏自然折行避免遮挡/重叠右侧动作；方向键在一级入口间移动焦点 */}
+      {showMobileImmediateDrillStrip && (
+        <div className="flex h-9 flex-shrink-0 items-center justify-between gap-2 border-b border-border/35 bg-background px-3">
+          <AppSelect
+            value={practiceMode}
+            onValueChange={onSelectMode}
+            options={modeOptions}
+            size="sm"
+            variant="ghost"
+            className="h-7 w-auto max-w-full flex-shrink-0 border-0 bg-foreground/[0.04] px-2 text-xs hover:bg-foreground/[0.07]"
+          />
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={isAdvancedRuntimeTimer ? undefined : onToggleTimer}
+            aria-disabled={isAdvancedRuntimeTimer || undefined}
+            aria-label={
+              isAdvancedRuntimeTimer
+                ? t('learningHub:exam.timer.remaining')
+                : isTimerRunning
+                  ? t('learningHub:exam.timer.pause')
+                  : t('learningHub:exam.timer.resume')
+            }
+            className={cn(
+              'flex !h-7 !min-h-0 items-center gap-1.5 rounded-full bg-foreground/[0.04] !px-2.5 !py-0 font-mono text-xs tabular-nums transition-colors flex-shrink-0',
+              coarseHitClassFor28,
+              isAdvancedRuntimeTimer && advancedTimerRemaining != null && advancedTimerRemaining <= 60
+                ? 'bg-destructive/[0.08] text-destructive hover:bg-destructive/[0.12]'
+                : isAdvancedRuntimeTimer && advancedTimerRemaining != null && advancedTimerRemaining < 300
+                  ? 'bg-warning/[0.08] text-warning hover:bg-warning/[0.12]'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.07]',
+            )}
+            title={
+              isAdvancedRuntimeTimer
+                ? t('learningHub:exam.timer.remaining')
+                : isTimerRunning
+                  ? t('learningHub:exam.timer.pause')
+                  : t('learningHub:exam.timer.resume')
+            }
+          >
+            {isAdvancedRuntimeTimer ? (
+              <Clock size={13} />
+            ) : isTimerRunning ? (
+              <Pause size={13} />
+            ) : (
+              <Play size={13} />
+            )}
+            <span className={cn('font-mono tabular-nums text-xs', !isAdvancedRuntimeTimer && !isTimerRunning && 'opacity-65')}>
+              {formatTime(advancedTimerRemaining ?? elapsedTime)}
+            </span>
+          </DsButton>
+        </div>
+      )}
+
+      {/* Tab 栏：收敛为干练单行 h-10 / sm:h-9 导航（text-sm 清晰字号）；移动端做题/看解析时让位给 UnifiedMobileHeader 返回键 */}
+      {!hideMobileOuterTabs && (
+      <div className="flex h-10 flex-shrink-0 items-center border-b border-border/35 bg-background px-2.5 sm:h-9 sm:px-3">
+        <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto scrollbar-none">
+          {/* 左侧一级 Tab；方向键在一级入口间移动焦点 */}
           <div
             ref={tabListRef}
             role="toolbar"
             aria-label={t('learningHub:exam.shell.primaryNav')}
             aria-orientation="horizontal"
             onKeyDown={handleTabListKeyDown}
-            className="relative flex flex-wrap items-center gap-1 min-w-0 max-w-full"
+            className="relative flex flex-nowrap items-center gap-1 min-w-0 shrink-0"
           >
             {/* 滑动选中指示器（在按钮下层随激活项平移/变宽） */}
             {tabIndicator && (
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute z-0 rounded-lg bg-foreground/[0.06] transition-[left,top,width,height] duration-200 ease-out motion-reduce:transition-none"
+                className="pointer-events-none absolute z-0 rounded-md bg-foreground/[0.06] transition-[left,top,width,height] duration-200 ease-out motion-reduce:transition-none"
                 style={{
                   left: tabIndicator.left,
                   top: tabIndicator.top,
@@ -501,9 +561,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={activeTopTab === 'list' || undefined}
               aria-pressed={activeTopTab === 'list'}
               className={cn(
-                'relative z-[1] min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                coarseHitClassFor32,
                 activeTopTab === 'list'
-                  ? 'text-foreground font-medium hover:bg-transparent'
+                  ? 'text-foreground hover:bg-transparent'
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
               )}
             >
@@ -517,9 +578,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={viewMode === 'papers' || undefined}
               aria-pressed={viewMode === 'papers'}
               className={cn(
-                'relative z-[1] min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                coarseHitClassFor32,
                 viewMode === 'papers'
-                  ? 'text-foreground font-medium hover:bg-transparent'
+                  ? 'text-foreground hover:bg-transparent'
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
               )}
             >
@@ -538,9 +600,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={activeTopTab === 'practice' || undefined}
               aria-pressed={activeTopTab === 'practice'}
               className={cn(
-                'relative z-[1] min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                coarseHitClassFor32,
                 activeTopTab === 'practice'
-                  ? 'text-foreground font-medium hover:bg-transparent'
+                  ? 'text-foreground hover:bg-transparent'
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]',
                 !hasQuestions && 'opacity-50 cursor-not-allowed'
               )}
@@ -559,9 +622,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-pressed={activeTopTab === 'more'}
                     aria-label={t('learningHub:exam.tab.more')}
                     className={cn(
-                      'group relative z-10 min-h-9 sm:min-h-0 px-2 sm:px-3 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                      'group relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press',
+                      coarseHitClassFor32,
                       activeTopTab === 'more'
-                        ? 'text-foreground font-medium hover:bg-transparent'
+                        ? 'text-foreground hover:bg-transparent'
                         : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
                     )}
                   >
@@ -607,7 +671,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                 data-active="true"
                 aria-pressed="true"
                 onClick={() => onRequestViewMode(activeSecondaryTab.mode)}
-                className="relative z-10 min-h-9 px-2 py-1.5 text-sm font-medium text-foreground rounded-lg whitespace-nowrap flex-shrink-0 hover:bg-transparent [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
+                className={cn(
+                  'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium text-foreground rounded-md whitespace-nowrap flex-shrink-0 hover:bg-transparent',
+                  coarseHitClassFor32,
+                )}
               >
                 {activeSecondaryTab.label}
               </DsButton>
@@ -622,7 +689,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   options={modeOptions}
                   size="sm"
                   variant="ghost"
-                  className="h-9 sm:h-7 w-auto max-w-full flex-shrink-0 border-0 bg-foreground/[0.04] px-2 text-xs hover:bg-foreground/[0.07]"
+                  className="h-7 w-auto max-w-full flex-shrink-0 border-0 bg-foreground/[0.04] px-2 text-xs hover:bg-foreground/[0.07]"
                 />
 
                 <DsButton
@@ -638,7 +705,8 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                         : t('learningHub:exam.timer.resume')
                   }
                   className={cn(
-                    'flex min-h-9 sm:min-h-0 items-center gap-1.5 px-2.5 py-1 rounded-full bg-foreground/[0.04] transition-colors font-mono tabular-nums text-xs flex-shrink-0 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]',
+                    'flex !h-7 !min-h-0 items-center gap-1.5 !px-2.5 !py-0 rounded-full bg-foreground/[0.04] transition-colors font-mono tabular-nums text-xs flex-shrink-0',
+                    coarseHitClassFor28,
                     isAdvancedRuntimeTimer && advancedTimerRemaining != null && advancedTimerRemaining <= 60
                       ? 'bg-destructive/[0.08] text-destructive hover:bg-destructive/[0.12]'
                       : isAdvancedRuntimeTimer && advancedTimerRemaining != null && advancedTimerRemaining < 300
@@ -670,7 +738,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
 
           {/* 右侧：统计摘要 + 导出 + 添加题目菜单（整卷练习激活时隐藏右侧二级操作噪点） */}
           {!(viewMode === 'practice' && gradingMode === 'on_submit') && (
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 max-w-full flex-shrink-0">
+            <div className="ml-auto flex flex-nowrap items-center justify-end gap-1.5 flex-shrink-0">
               {hasQuestions && stats && <StatsSummary stats={stats} />}
               {!isSmallScreen &&
                 (viewMode === 'practice' || viewMode === 'browse') &&
@@ -689,7 +757,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-label={t('exam_sheet:interop.dragQuestionHint', {
                       defaultValue: '将当前题目或错题拖入思维导图知识卡片',
                     })}
-                    className="hidden md:inline-flex h-7 cursor-grab items-center gap-1 rounded-lg border border-border/35 bg-card/60 px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing"
+                    className="hidden md:inline-flex h-7 cursor-grab items-center gap-1 rounded-md border border-border/35 bg-card/60 px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing"
                   >
                     <DotsSixVertical size={13} aria-hidden="true" />
                     <span className="hidden md:inline">
@@ -707,7 +775,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   onClick={onOpenExport}
                   aria-label={t('learningHub:exam.tab.export')}
                   title={t('learningHub:exam.tab.export')}
-                  className="h-9 sm:h-7 gap-1.5 px-2.5 sm:px-3 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] ui-press [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]"
+                  className={cn(
+                    '!h-8 sm:!h-7 !min-h-0 gap-1.5 !px-2.5 text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] ui-press',
+                    coarseHitClassFor32,
+                  )}
                 >
                   <Download size={14} />
                   <span className="hidden sm:inline">{t('learningHub:exam.tab.export')}</span>
@@ -717,13 +788,16 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                 <AppMenu>
                   <AppMenuTrigger asChild>
                     <DsButton
-                      variant={viewMode === 'upload' ? 'default' : 'ghost'}
+                      variant="ghost"
                       size="sm"
                       aria-label={t('learningHub:exam.tab.addQuestion')}
                       title={t('learningHub:exam.tab.addQuestion')}
                       className={cn(
-                        'h-9 sm:h-7 gap-1.5 px-2.5 sm:px-3 text-xs ui-press [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]',
-                        viewMode !== 'upload' && 'bg-foreground/[0.04] text-foreground hover:bg-foreground/[0.08]'
+                        '!h-8 sm:!h-7 !min-h-0 gap-1 !px-2.5 text-sm font-medium rounded-md ui-press',
+                        coarseHitClassFor32,
+                        viewMode === 'upload'
+                          ? 'bg-primary/12 text-primary hover:bg-primary/18'
+                          : 'bg-foreground/[0.05] text-foreground hover:bg-foreground/[0.09]'
                       )}
                     >
                       <Plus size={14} />
@@ -767,6 +841,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {activeBanner}
 

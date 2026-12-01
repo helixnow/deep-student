@@ -81,6 +81,23 @@ function describeSummary(
   });
 }
 
+let lastFullSnapshotPushToken = 0;
+
+function allocateFullSnapshotPushToken(): string {
+  const now = Date.now();
+  lastFullSnapshotPushToken = now > lastFullSnapshotPushToken ? now : lastFullSnapshotPushToken + 1;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${lastFullSnapshotPushToken}-${crypto.randomUUID()}`;
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${lastFullSnapshotPushToken}-${suffix}`;
+  }
+  return `${lastFullSnapshotPushToken}-${Math.random().toString(36).slice(2)}`;
+}
+
 function generateRandomSixDigitPin(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     const buf = new Uint32Array(1);
@@ -473,58 +490,59 @@ export function DevicePairingSection({
       if (targetPin !== pin) {
         setPin(targetPin);
       }
-      if (alsoPushSnapshot) {
+      if (alsoPushSnapshot && onRunSync) {
+        const pushToken = allocateFullSnapshotPushToken();
         try {
           await invoke('save_setting', {
             key: 'data_governance.pending_full_snapshot_push',
-            value: String(Date.now()),
+            value: pushToken,
           });
-        } catch {
-          // Ignore when unit-test invoke mocks do not handle this setting key
+        } catch (flagErr) {
+          const reason = resolveSyncFailureReason(
+            flagErr,
+            'sync:pairing.pushSnapshotFailedFallback',
+            '请检查云存储配置、网络或权限后重试',
+          );
+          setError(
+            t('sync:pairing.pushSnapshotFailed', {
+              error: reason,
+              defaultValue: `推送本机最新快照失败：${reason}`,
+            }),
+          );
+          return;
         }
+        let pushed: void | boolean;
         try {
-          if (onRunSync) {
-            let pushed: void | boolean;
-            try {
-              pushed = await onRunSync('upload');
-            } catch (syncErr) {
-              const reason = resolveSyncFailureReason(
-                syncErr,
-                'sync:pairing.pushSnapshotFailedFallback',
-                '请检查云存储配置、网络或权限后重试',
-              );
-              setError(
-                t('sync:pairing.pushSnapshotFailed', {
-                  error: reason,
-                  defaultValue: `推送本机最新快照失败：${reason}`,
-                }),
-              );
-              return;
-            }
-            if (pushed === false) {
-              const reason = resolveSyncFailureReason(
-                null,
-                'sync:pairing.pushSnapshotFailedFallback',
-                '请检查云存储配置、网络或权限后重试',
-              );
-              const pushFailedMessage = t('sync:pairing.pushSnapshotFailed', {
-                error: reason,
-                defaultValue: `推送本机最新快照失败：${reason}`,
-              });
-              setError(pushFailedMessage);
-              return;
-            }
-          }
-        } finally {
-          try {
-            await invoke('save_setting', {
-              key: 'data_governance.pending_full_snapshot_push',
-              value: '',
-            });
-          } catch {
-            // ignore cleanup failure
-          }
+          pushed = await onRunSync('upload');
+        } catch (syncErr) {
+          const reason = resolveSyncFailureReason(
+            syncErr,
+            'sync:pairing.pushSnapshotFailedFallback',
+            '请检查云存储配置、网络或权限后重试',
+          );
+          setError(
+            t('sync:pairing.pushSnapshotFailed', {
+              error: reason,
+              defaultValue: `推送本机最新快照失败：${reason}`,
+            }),
+          );
+          return;
         }
+        if (pushed === false) {
+          const reason = resolveSyncFailureReason(
+            null,
+            'sync:pairing.pushSnapshotFailedFallback',
+            '请检查云存储配置、网络或权限后重试',
+          );
+          const pushFailedMessage = t('sync:pairing.pushSnapshotFailed', {
+            error: reason,
+            defaultValue: `推送本机最新快照失败：${reason}`,
+          });
+          setError(pushFailedMessage);
+          return;
+        }
+        // Host atomically compares and clears the consumed pending_full_snapshot_push token
+        // after a successful upload; renderer-side cleanup would race with concurrent windows.
       }
       const result = await invoke<CreatePairingCodeResult>('data_governance_create_pairing_code', {
         pin: targetPin,

@@ -826,7 +826,8 @@
 
 .fc-lib-mobile-composer {
   height: auto;
-  gap: 20px;
+  gap: 10px;
+  padding: 10px 14px;
 }
 
 /* ---------- 分页栏（首页/末页/直达页码/每页条数） ---------- */

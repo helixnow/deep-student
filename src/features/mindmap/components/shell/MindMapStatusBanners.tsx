@@ -47,6 +47,8 @@ export interface MindMapImportReportBannerData {
 export interface MindMapFormatDockProps {
   currentView: 'outline' | 'mindmap';
   isCoarsePointer: boolean;
+  isMobileScreen?: boolean;
+  mobileFormatOpen?: boolean;
   reciteMode: boolean;
   presentationMode: boolean;
 }
@@ -55,24 +57,36 @@ export interface MindMapFormatDockProps {
  * 悬浮毛玻璃格式条容器：仅在思维导图画布视图（`currentView === 'mindmap'`）下渲染，
  * 直接作为 `.mm-content-stage` 的子级，匹配 `.mm-content-stage:has(...) > .mm-format-dock` 防碰撞规则，
  * 同时将 `focusedNodeId` / `selection` 订阅隔离出主壳层。
- * 大纲视图已有行内 `OutlineNodeMenu`、选区气泡与底部 `OutlineMultiselectBar`，不叠加此浮层避免遮挡文档标题。
+ * 移动端以单行紧凑横滑条常驻呈现，可通过顶栏「节点格式」按钮随时收起或展开。
  */
 export const MindMapFormatDock: React.FC<MindMapFormatDockProps> = React.memo(
-  ({ currentView, isCoarsePointer, reciteMode, presentationMode }) => {
+  ({
+    currentView,
+    isCoarsePointer,
+    isMobileScreen = false,
+    mobileFormatOpen = true,
+    reciteMode,
+    presentationMode,
+  }) => {
     const hasFocusOrSelection = useMindMapStore(
       (state) => Boolean(state.focusedNodeId) || state.selection.length > 0,
     );
+    const mobileToggleable = isMobileScreen;
     if (
       currentView !== 'mindmap' ||
-      isCoarsePointer ||
       reciteMode ||
       presentationMode ||
-      !hasFocusOrSelection
+      !hasFocusOrSelection ||
+      (mobileToggleable && !mobileFormatOpen)
     ) {
       return null;
     }
     return (
-      <div className="mm-format-dock ui-drop-in" data-wb-blur-surface>
+      <div
+        className="mm-format-dock ui-drop-in"
+        data-testid="mm-format-dock"
+        data-wb-blur-surface
+      >
         <MindMapFormatBar />
       </div>
     );

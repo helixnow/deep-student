@@ -5,7 +5,7 @@
  */
 import {
   closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync,
-  statSync, writeSync,
+  realpathSync, statSync, writeSync,
 } from 'node:fs';
 import { mkdir, mkdtemp, open, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import type { LocalAsyncHandle, LocalBigStats, LocalPath, LocalRuntime, LocalSta
 
 export const nodeLocalRuntime: LocalRuntime = {
   existsSync: (path) => existsSync(path as never),
+  realpathSync,
   statSync: (path: LocalPath): LocalStats => statSync(path as never),
   statBigSync: (path: LocalPath): LocalBigStats => statSync(path as never, { bigint: true }) as unknown as LocalBigStats,
   lstatSync: (path: LocalPath): LocalStats => lstatSync(path as never),

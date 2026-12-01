@@ -21,6 +21,7 @@ import { getPendingBreakdown, getSyncStatus } from './status.ts';
 import { sqliteTableExists } from '../repository/conflicts.ts';
 import { listSyncSnapshotBatches, purgeResolvedConflicts } from './history-commands.ts';
 import { listQuarantine, listRecordConflicts, resolveConflicts } from './list-commands.ts';
+import { getRecordConflictLocalData } from './sync/conflict-coordinator.ts';
 import { cancelActiveSync, runUntilCallerOrPluginStops, runUntilPluginStops } from './cancellation.ts';
 import { SyncProgressEmitter } from './emitter.ts';
 import { retryQuarantine, retryAllQuarantine } from './quarantine-commands.ts';
@@ -273,6 +274,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       'data_governance_purge_resolved_conflicts',
       'data_governance_list_quarantine',
       'data_governance_list_record_conflicts',
+      'data_governance_get_record_conflict_local_data',
       'data_governance_resolve_conflicts',
       'data_governance_retry_quarantine',
       'data_governance_retry_all_quarantine',
@@ -573,6 +575,10 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       ({ limit, offset }) => service.listQuarantine(limit, offset));
     ctx.commands.register<{ limit?: number | null; offset?: number | null }, RecordConflictRow[]>('data_governance_list_record_conflicts',
       ({ limit, offset }) => service.listRecordConflicts(limit, offset));
+    ctx.commands.register<{ databaseName: string; tableName: string; recordId: string }, { data_json: string | null }>(
+      'data_governance_get_record_conflict_local_data',
+      ({ databaseName, tableName, recordId }) => getRecordConflictLocalData(ctx.storage, databaseName, tableName, recordId),
+    );
     ctx.commands.register<{ strategy: string; cloudManifestJson: string }, never>('data_governance_resolve_conflicts',
       ({ strategy, cloudManifestJson }) => service.resolveConflicts(strategy, cloudManifestJson));
     ctx.commands.register<{ databaseName: string; quarantineId: number }, boolean>('data_governance_retry_quarantine',

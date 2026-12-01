@@ -193,6 +193,11 @@ interface EssayGradingWorkbenchProps {
   externalSettingsNavigation?: boolean;
   /** OS 宿主设置标签的受控选中状态 */
   externalSettingsOpen?: boolean;
+  /** 宿主文档标题（用于移动端统一顶栏展示） */
+  sessionTitle?: string;
+  /** 宿主「引用到对话」动作（用于移动端统一顶栏合并） */
+  onInjectToChat?: () => void;
+  isInjectingToChat?: boolean;
 }
 
 export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
@@ -200,6 +205,9 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   isActive,
   externalSettingsNavigation = false,
   externalSettingsOpen,
+  sessionTitle,
+  onInjectToChat,
+  isInjectingToChat,
 }) => {
   const { t, i18n } = useTranslation(['essay_grading', 'common']);
 
@@ -2178,6 +2186,9 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
           onDismissMistakesFeedback={() => setMistakesFeedback(null)}
           settingsAsPage={externalSettingsNavigation}
           isActive={isActive}
+          sessionTitle={currentSession?.title || initialSession?.title || sessionTitle}
+          onInjectToChat={onInjectToChat}
+          isInjectingToChat={isInjectingToChat}
           roundNavigation={totalRounds > 0 ? {
             currentIndex: currentRoundIndex,
             total: totalRounds,

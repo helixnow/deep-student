@@ -482,23 +482,35 @@ it('scheduler_config_update_writes_serde_json_value_text_and_order', () => {
   expect(raw()).toMatch(/"fsrs_params":\[0\.212,[^\]]*,1\.0,0\.12345679\]/);
 });
 
-it('memory_state_upgrade_rewrites_config_json_without_touching_number_text', () => {
+it('recomputes memory states with the real triggers without creating sync log entries', () => {
   const { db, service } = setup();
   insertTaskAndCard(db, 'doc-upgrade-text', 'task-upgrade-text', 'card-upgrade-text');
-  service.enqueueCards(['card-upgrade-text']);
-  db.run(`UPDATE anki_decks SET config_json = '{"x":1.0,"y":1e2,"desired_retention":0.9}'
-    WHERE id = 'deck_default'`, []);
-  service.ensureMemoryStatesCurrent();
+  const stateId = service.enqueueCards(['card-upgrade-text']).states[0]!.id;
+  service.rate(stateId, 3, 100, null);
+  const config = `{"x":1.0,"y":1e2,"desired_retention":0.9,"memory_state_version":${JSON.stringify(FSRS_PARAMS_VERSION)}}`;
+  db.run("UPDATE anki_decks SET config_json = ?1 WHERE id = 'deck_default'", [config]);
+  db.run('UPDATE fsrs_card_states SET stability = 99 WHERE id = ?1', [stateId]);
+  const changes = () => db.all('SELECT * FROM __change_log ORDER BY id');
+  const before = changes();
+  expect(before).toEqual(expect.arrayContaining([
+    expect.objectContaining({ table_name: 'anki_decks', sync_version: 0 }),
+    expect.objectContaining({ table_name: 'fsrs_card_states', sync_version: 0 }),
+  ]));
+  expect(service.ensureMemoryStatesCurrent()).toBe(1);
+  expect(db.pluck<number>('SELECT stability FROM fsrs_card_states WHERE id = ?1', [stateId])).not.toBe(99);
+  expect(changes()).toEqual(before);
   expect(db.pluck<string>('SELECT config_json FROM anki_decks WHERE id = ?1', ['deck_default']))
-    .toBe(`{"x":1.0,"y":1e2,"desired_retention":0.9,"memory_state_version":${JSON.stringify(FSRS_PARAMS_VERSION)}}`);
+    .toBe(config);
+  expect(db.pluck<string>("SELECT value FROM __local_review_meta WHERE key = 'memory_state_version'")).toBe(FSRS_PARAMS_VERSION);
+  expect(service.ensureMemoryStatesCurrent()).toBe(0);
 });
 
-it('memory_state_upgrade_seeds_the_default_deck_like_patch_config_json_in_tx', () => {
+it('records the local version without creating a deck on a fresh database', () => {
   const { db, service } = setup();
   db.run("DELETE FROM anki_decks WHERE id = 'deck_default'", []);
   service.ensureMemoryStatesCurrent();
-  expect(db.pluck<string>('SELECT config_json FROM anki_decks WHERE id = ?1', ['deck_default']))
-    .toBe(`{"desired_retention":0.9,"memory_state_version":${JSON.stringify(FSRS_PARAMS_VERSION)}}`);
+  expect(db.pluck<string>('SELECT config_json FROM anki_decks WHERE id = ?1', ['deck_default'])).toBeUndefined();
+  expect(db.pluck<string>("SELECT value FROM __local_review_meta WHERE key = 'memory_state_version'")).toBe(FSRS_PARAMS_VERSION);
 });
 
 it('desired_retention_config_flows_into_enqueue_rating_and_preview', () => {

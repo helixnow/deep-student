@@ -362,7 +362,7 @@ describe('Stage 5 R3-E UI Regressions', () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
         key: 'data_governance.pending_full_snapshot_push',
-        value: expect.stringMatching(/^\d+$/),
+        value: expect.stringMatching(/^\d+(?:-[a-z0-9-]+)?$/i),
       });
       expect(onRunSync).toHaveBeenCalledWith('upload');
       expect(screen.getByText(/已生成配对码并推送最新快照/)).toBeInTheDocument();

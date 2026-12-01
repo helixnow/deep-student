@@ -13,6 +13,11 @@ aside[data-notes-backlinks-panel],
   background-color: hsl(var(--background));
 }
 
+.notes-context-panel {
+  container-type: inline-size;
+  container-name: notes-context;
+}
+
 .notes-context-scroll,
 .notes-context-properties-scroll {
   min-height: 0;
@@ -21,6 +26,50 @@ aside[data-notes-backlinks-panel],
 
 .notes-outline-row {
   border-radius: var(--notes-radius-row, 6px);
+}
+
+.notes-context-outline .notes-outline-item {
+  width: auto;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--notes-radius-row, 6px);
+}
+
+.notes-context-outline .notes-outline-item:hover {
+  background: transparent;
+}
+
+.notes-context-outline .notes-outline-collapse-all {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+}
+
+.notes-context-outline .notes-outline-caret {
+  width: 20px;
+  height: 24px;
+  min-width: 20px;
+  padding: 0;
+  border-radius: var(--notes-radius-control, 5px);
+  transition: background-color var(--notes-hover-transition, 120ms ease);
+}
+
+.notes-outline-caret-spacer {
+  width: 20px;
+}
+
+.notes-context-metadata .notes-tag-inline-action {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  padding: 0;
 }
 
 .notes-outline-preview {
@@ -38,27 +87,53 @@ aside[data-notes-backlinks-panel],
   opacity: 1;
 }
 
-/* 📱 触屏主指针：预览常显，避免功能不可达。
- * 仅看 pointer: coarse——(hover: none) 会漏掉「iPad + 触控板/鼠标」
- * （hover 恢复为 hover 但主指针仍是手指触屏）的场景。 */
-@media (pointer: coarse) {
-  .notes-outline-preview {
-    max-height: 20px;
-    opacity: 1;
-  }
-}
-
-.notes-outline-caret {
-  border-radius: var(--notes-radius-control, 5px);
-  transition: background-color var(--notes-hover-transition, 120ms ease);
-}
-
 .notes-outline-caret:hover {
   background: var(--interactive-hover, hsl(var(--muted)));
 }
 
 .notes-outline-caret svg {
   transition: transform 150ms var(--dropdown-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (width <= 767.98px), (pointer: coarse) {
+  .notes-context-panel {
+    --notes-panel-heading-size: clamp(14.5px, 3.6cqi, 16.5px);
+    --notes-panel-body-size: clamp(15.5px, 4.1cqi, 18px);
+    --notes-panel-control-size: clamp(16px, 4.1cqi, 18px);
+    --notes-panel-meta-size: clamp(13.5px, 3.3cqi, 15px);
+    --notes-panel-row-height: clamp(42px, 10.5cqi, 48px);
+  }
+
+  .notes-context-outline h3,
+  .notes-context-metadata h3 {
+    font-size: calc(var(--notes-panel-heading-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-context-outline .notes-outline-item {
+    min-height: var(--notes-panel-row-height);
+    padding: 8px 10px;
+    font-size: calc(var(--notes-panel-body-size) * var(--font-size-scale, 1));
+    line-height: 1.4;
+  }
+
+  .notes-context-outline .notes-outline-preview {
+    font-size: calc(var(--notes-panel-meta-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-context-metadata {
+    padding-inline: 14px;
+  }
+
+  .notes-context-metadata .divide-y > div {
+    min-height: var(--notes-panel-row-height);
+    font-size: calc(var(--notes-panel-body-size) * var(--font-size-scale, 1));
+  }
+
+  .notes-context-metadata .notes-context-tag {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: calc(var(--notes-panel-meta-size) * var(--font-size-scale, 1));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

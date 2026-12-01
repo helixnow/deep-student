@@ -4,7 +4,7 @@
  *（与 NotesWorkspaceApp 里导图视图的懒加载策略一致）。
  */
 
-import React, { useMemo } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Background,
@@ -22,7 +22,9 @@ import '@xyflow/react/dist/style.css';
 import {
   detectDirectedCycles,
   layoutLocalGraph,
+  resolveLocalGraphLayoutMode,
   type LocalGraphData,
+  type LocalGraphLayoutMode,
   type LocalGraphNodeDatum,
 } from './localGraph';
 import './NotesLocalGraph.css';
@@ -102,19 +104,51 @@ export interface NotesLocalGraphViewProps {
   /** 点击可打开的真实笔记节点（幽灵节点不回调） */
   onOpenNode: (node: LocalGraphNodeDatum) => void;
   ariaLabel: string;
+  /** 可选强制布局模式；缺省根据画布容器宽高自适应 */
+  layoutMode?: LocalGraphLayoutMode;
 }
 
 export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
   data,
   onOpenNode,
   ariaLabel,
+  layoutMode: forcedLayoutMode,
 }) => {
   const { t } = useTranslation('notes');
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.round(rect.width || el.clientWidth || 0);
+      const height = Math.round(rect.height || el.clientHeight || 0);
+      setCanvasSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const layoutMode: LocalGraphLayoutMode = useMemo(() => {
+    if (forcedLayoutMode) return forcedLayoutMode;
+    if (canvasSize.width > 0) {
+      return resolveLocalGraphLayoutMode(canvasSize);
+    }
+    // 统一右侧栏/抽屉初始挂载前尚未测得非零尺寸时默认采用紧凑纵向布局，避免首帧横向挤压闪缩
+    return 'compact';
+  }, [canvasSize, forcedLayoutMode]);
+
   const currentBadge = t('workspace.graphCurrentNode', { defaultValue: '当前' });
   const degree1Label = t('workspace.graphDegree1', { defaultValue: '1 度' });
   const degree2Label = t('workspace.graphDegree2', { defaultValue: '2 度' });
   const wikilinkLabel = t('workspace.graphEdgeWikilink', { defaultValue: '双链' });
   const noterefLabel = t('workspace.graphEdgeNoteref', { defaultValue: '引用' });
+  const cycleLabel = t('workspace.graphEdgeCycle', { defaultValue: '环路' });
 
   const { nodes, edges } = useMemo(() => {
     const cycles =
@@ -123,7 +157,8 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         : detectDirectedCycles(data.edges);
     const cycleNodeSet = new Set(cycles.cycleNodeIds);
     const cycleEdgeSet = new Set(cycles.cycleEdgeIds);
-    const positioned = layoutLocalGraph(data);
+    const titleById = new Map(data.nodes.map((node) => [node.id, node.title]));
+    const positioned = layoutLocalGraph(data, { mode: layoutMode });
     const positionById = new Map(positioned.map((node) => [node.id, { x: node.x, y: node.y }]));
     const flowNodes: GraphFlowNode[] = positioned.map((node) => ({
       id: node.id,
@@ -155,6 +190,12 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         : `${edge.target}<->${edge.source}`;
       const showLabel = !hasReverse || !labeledUndirectedPairs.has(undirectedKey);
       if (showLabel) labeledUndirectedPairs.add(undirectedKey);
+      const sourceTitle = titleById.get(edge.source) ?? edge.source;
+      const targetTitle = titleById.get(edge.target) ?? edge.target;
+      const kindLabel = edge.kind === 'noteref' ? noterefLabel : wikilinkLabel;
+      const edgeAriaLabel = isCycle
+        ? `${sourceTitle} → ${targetTitle} (${kindLabel} · ${cycleLabel})`
+        : `${sourceTitle} → ${targetTitle} (${kindLabel})`;
       const { sourceHandle, targetHandle } = resolveDirectionalHandles(
         positionById.get(edge.source),
         positionById.get(edge.target),
@@ -167,6 +208,7 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         targetHandle,
         type: hasReverse ? 'default' : 'straight',
         focusable: false,
+        ariaLabel: edgeAriaLabel,
         markerEnd: {
           type: MarkerType?.ArrowClosed ?? ('arrowclosed' as MarkerType),
           width: 14,
@@ -177,17 +219,17 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
               ? 'hsl(var(--info))'
               : 'hsl(var(--muted-foreground))',
         },
-        label: showLabel ? (edge.kind === 'noteref' ? noterefLabel : wikilinkLabel) : undefined,
-        labelStyle: { fontSize: 9.5, fill: isCycle ? 'hsl(var(--warning))' : 'hsl(var(--muted-foreground))' },
+        label: showLabel ? kindLabel : undefined,
+        labelStyle: { fontSize: 11, fill: isCycle ? 'hsl(var(--warning))' : 'hsl(var(--muted-foreground))' },
         labelBgStyle: { fill: 'hsl(var(--background) / 92%)' },
-        labelBgPadding: [4, 1.5] as [number, number],
+        labelBgPadding: [4, 2] as [number, number],
         labelBgBorderRadius: 4,
         // 按链接类型分色（RemNote 图谱心智）：unknown 与 wikilink 共用中性样式；环路边叠加强调
         className: `notes-graph-edge notes-graph-edge-${edge.kind}${isCycle ? ' notes-graph-edge-cycle' : ''}`,
       };
     });
     return { nodes: flowNodes, edges: flowEdges };
-  }, [currentBadge, data, degree1Label, degree2Label, noterefLabel, wikilinkLabel]);
+  }, [currentBadge, cycleLabel, data, degree1Label, degree2Label, layoutMode, noterefLabel, wikilinkLabel]);
 
   const onNodeClick: NodeMouseHandler<GraphFlowNode> = (_event, node) => {
     if (!node.data.exists) return;
@@ -200,15 +242,26 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
   };
 
   return (
-    <div className="notes-graph-canvas" role="application" aria-label={ariaLabel}>
+    <div
+      ref={containerRef}
+      className="notes-graph-canvas"
+      data-layout-mode={layoutMode}
+      role="application"
+      aria-label={ariaLabel}
+    >
       <ReactFlow<GraphFlowNode>
+        key={layoutMode}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
         onNodeClick={onNodeClick}
         fitView
-        fitViewOptions={{ padding: 0.18, maxZoom: 1 }}
-        minZoom={0.2}
+        fitViewOptions={{
+          padding: layoutMode === 'compact' ? 0.12 : 0.18,
+          minZoom: 0.6,
+          maxZoom: 1,
+        }}
+        minZoom={0.55}
         maxZoom={2}
         nodesConnectable={false}
         edgesFocusable={false}

@@ -237,11 +237,11 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
     const hasSourceText = sourceText.trim().length > 0;
 
     return (
-        <div className="flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 bg-foreground/[0.015] relative group/target">
-            {/* 桌面译文独立顶栏：非重叠布局，永不遮挡首行译文或段落对照列头 */}
+        <div className="@container/target-panel flex flex-col h-full min-h-0 flex-1 basis-1/2 min-w-0 max-w-full overflow-x-clip bg-foreground/[0.015] relative group/target">
+            {/* 统一响应式译文顶栏：移动端 (<768px) 与窄分屏 (<420px) 直接外露「段落对照」与「复制」，其余收进「更多」；宽容器展开完整工具组 */}
             <div
                 data-testid="translation-target-header"
-                className="hidden md:flex items-center justify-between gap-2 px-3 h-10 border-b border-border/35 bg-background/80 shrink-0"
+                className="flex items-center justify-between gap-1.5 px-3 h-10 border-b border-border/35 bg-background/80 shrink-0 min-w-0 max-w-full"
             >
                 <span className="text-xs text-muted-foreground flex items-center gap-1.5 min-w-0 truncate">
                     <Translate size={13} className="shrink-0" aria-hidden="true" />
@@ -252,30 +252,34 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                         </span>
                     )}
                 </span>
-                <div className="flex items-center gap-0.5 shrink-0">
-                    {/* 对照切换（tooltip 带用途说明，帮助首次用户理解该视图） */}
+                <div className="flex items-center gap-0.5 shrink-0 min-w-0">
+                    {/* 单一权威「段落对照」切换入口（移动端显式展示图标+文字，宽屏紧凑图标+提示） */}
                     <CommonTooltip content={`${t('translation:comparison.toggle')} · ${t('translation:tabs.comparison_description')}`}>
                         <DsButton
                             variant="ghost"
-                            size="icon"
+                            size="sm"
                             onClick={() => setShowComparison(!showComparison)}
                             disabled={isEditingTranslation}
                             aria-pressed={showComparison}
                             aria-label={t('translation:comparison.toggle')}
+                            data-testid="translation-comparison-toggle"
                             className={cn(
-                                coarseHitClassFor28,
-                                'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-colors',
+                                coarseHitClassFor32,
+                                'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 px-2 @[420px]/target-panel:w-7 @[420px]/target-panel:px-0 gap-1 transition-colors text-xs shrink-0',
                                 showComparison
                                     ? 'text-primary bg-primary/10'
                                     : 'text-muted-foreground hover:text-foreground'
                             )}
                         >
-                            <Columns size={15} />
+                            <Columns size={15} aria-hidden="true" />
+                            <span className="@[420px]/target-panel:hidden whitespace-nowrap">
+                                {t('translation:comparison.toggle')}
+                            </span>
                         </DsButton>
                     </CommonTooltip>
 
-                    {/* 同步滚动（lg+ 由顶部工具栏承载，这里只补足中等宽度） */}
-                    <div className="flex lg:hidden items-center gap-1.5 px-1.5 py-0.5 rounded-md hover:bg-[var(--interactive-hover)] transition-colors">
+                    {/* 同步滚动（仅中等宽度宽容器 460px+ 展示，避免 335px 分屏或 360px 窄屏撑破右边界；lg+ 由顶部工具栏承载） */}
+                    <div className="hidden @[460px]/target-panel:flex lg:!hidden items-center gap-1.5 px-1.5 py-0.5 rounded-md hover:bg-[var(--interactive-hover)] transition-colors shrink-0">
                         <Switch
                             id="target-sync-scroll"
                             aria-label={t('translation:sync_scroll')}
@@ -290,7 +294,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
 
                     {translatedText && (
                         <>
-                            <div className="w-px h-3.5 bg-border/35 mx-0.5" />
+                            <div className="w-px h-3.5 bg-border/35 mx-0.5 shrink-0" />
                             <CommonTooltip content={t('translation:target_section.edit')}>
                                 <DsButton
                                     variant="ghost"
@@ -298,7 +302,10 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     onClick={onEditTranslation}
                                     disabled={isEditingTranslation || isTranslating}
                                     aria-label={t('translation:target_section.edit')}
-                                    className={cn(coarseHitClassFor28, 'w-7 h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground')}
+                                    className={cn(
+                                        coarseHitClassFor28,
+                                        'hidden @[420px]/target-panel:inline-flex w-7 h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground',
+                                    )}
                                 >
                                     <PencilSimple size={15} />
                                 </DsButton>
@@ -312,7 +319,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     aria-label={isSpeaking ? t('translation:target_section.stop_listen') : t('translation:target_section.listen')}
                                     className={cn(
                                         coarseHitClassFor28,
-                                        'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-colors',
+                                        'hidden @[420px]/target-panel:inline-flex h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-colors',
                                         isSpeaking ? 'text-primary bg-primary/10' : 'text-muted-foreground hover:text-foreground'
                                     )}
                                 >
@@ -328,8 +335,8 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     aria-label={justCopied ? t('translation:target_section.copied') : t('translation:target_section.copy')}
                                     data-testid="translation-copy-btn"
                                     className={cn(
-                                        coarseHitClassFor28,
-                                        'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-all duration-150 motion-reduce:transition-none active:scale-95 motion-reduce:active:scale-100',
+                                        coarseHitClassFor32,
+                                        'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-all duration-150 motion-reduce:transition-none active:scale-95 motion-reduce:active:scale-100 shrink-0',
                                         justCopied
                                             ? 'w-auto px-2 gap-1 bg-success/10 text-success hover:bg-success/15 hover:text-success'
                                             : 'w-7 text-muted-foreground hover:text-foreground'
@@ -351,7 +358,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     data-testid="translation-save-flashcard-btn"
                                     className={cn(
                                         coarseHitClassFor28,
-                                        'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-all duration-150 motion-reduce:transition-none active:scale-95 motion-reduce:active:scale-100',
+                                        'hidden @[420px]/target-panel:inline-flex h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 transition-all duration-150 motion-reduce:transition-none active:scale-95 motion-reduce:active:scale-100',
                                         justSavedFlashcard
                                             ? 'w-auto px-2 gap-1 bg-success/10 text-success hover:bg-success/15 hover:text-success'
                                             : 'w-7 text-muted-foreground hover:text-foreground'
@@ -376,98 +383,77 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     onClick={onExportTranslation}
                                     disabled={isTranslating}
                                     aria-label={t('translation:target_section.export')}
-                                    className={cn(coarseHitClassFor28, 'w-7 h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground')}
+                                    className={cn(
+                                        coarseHitClassFor28,
+                                        'hidden @[420px]/target-panel:inline-flex w-7 h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground',
+                                    )}
                                 >
                                     <Download size={15} />
                                 </DsButton>
                             </CommonTooltip>
+
+                            {/* 窄容器 / 移动端 (<420px) 收纳次频动作（段落对照与复制已在顶栏直出，此处不重复） */}
+                            {!isEditingTranslation && (
+                                <div className="inline-flex @[420px]/target-panel:hidden shrink-0">
+                                    <AppMenu>
+                                        <AppMenuTrigger asChild>
+                                            <DsButton
+                                                variant="ghost"
+                                                size="icon"
+                                                data-testid="translation-target-more-btn"
+                                                className={cn(coarseHitClassFor32, 'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground')}
+                                                aria-label={t('common:more', { defaultValue: '更多' })}
+                                            >
+                                                <DotsThree size={18} weight="bold" aria-hidden="true" />
+                                            </DsButton>
+                                        </AppMenuTrigger>
+                                        <AppMenuContent align="end" width={200}>
+                                            <AppMenuItem
+                                                icon={<PencilSimple size={15} aria-hidden="true" />}
+                                                disabled={isTranslating}
+                                                onClick={onEditTranslation}
+                                            >
+                                                {t('translation:target_section.edit')}
+                                            </AppMenuItem>
+                                            <AppMenuItem
+                                                icon={<SpeakerHigh size={15} aria-hidden="true" />}
+                                                disabled={isTranslating}
+                                                onClick={onSpeak}
+                                            >
+                                                {isSpeaking ? t('translation:target_section.stop_listen') : t('translation:target_section.listen')}
+                                            </AppMenuItem>
+                                            <AppMenuSeparator />
+                                            <AppMenuItem
+                                                icon={
+                                                    savingFlashcard ? (
+                                                        <CircleNotch size={15} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                                                    ) : justSavedFlashcard ? (
+                                                        <Check size={15} className="text-success" aria-hidden="true" />
+                                                    ) : (
+                                                        <CardsThree size={15} aria-hidden="true" />
+                                                    )
+                                                }
+                                                disabled={isTranslating || savingFlashcard}
+                                                data-testid="translation-save-flashcard-mobile-btn"
+                                                onClick={() => void handleSaveAsFlashcard()}
+                                            >
+                                                {t('translation:target_section.save_as_flashcard', { defaultValue: '存为生词闪卡' })}
+                                            </AppMenuItem>
+                                            <AppMenuItem
+                                                icon={<Download size={15} aria-hidden="true" />}
+                                                disabled={isTranslating}
+                                                onClick={onExportTranslation}
+                                            >
+                                                {t('translation:target_section.export')}
+                                            </AppMenuItem>
+                                        </AppMenuContent>
+                                    </AppMenu>
+                                </div>
+                            )}
                         </>
                     )}
                 </div>
             </div>
-
-            {/* 移动端操作栏：保留高频「复制」，其余低频动作收进「更多」AppMenu 避免 7 钮拥挤 */}
-            {translatedText && !isEditingTranslation && (
-                <div className="md:hidden flex items-center justify-between px-3 h-10 border-b border-border/35 bg-background shrink-0">
-                    <span className="text-xs text-muted-foreground flex items-center gap-1 min-w-0 truncate">
-                        <Translate size={13} className="shrink-0" />
-                        {t('translation:target_section.title')}
-                        <span className="font-mono tabular-nums text-muted-foreground/60">· {targetCharCount.toLocaleString()}</span>
-                    </span>
-                    <div className="flex items-center gap-0.5 shrink-0">
-                        <DsButton
-                            variant="ghost"
-                            size="icon"
-                            onClick={handleCopy}
-                            disabled={isTranslating}
-                            className={cn(coarseHitClassFor32, 'h-8 w-8 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground')}
-                            aria-label={t('translation:target_section.copy')}
-                        >
-                            {copyIcon}
-                        </DsButton>
-                        <AppMenu>
-                            <AppMenuTrigger asChild>
-                                <DsButton
-                                    variant="ghost"
-                                    size="icon"
-                                    data-testid="translation-target-more-btn"
-                                    className={cn(coarseHitClassFor32, 'h-8 w-8 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground')}
-                                    aria-label={t('common:more', { defaultValue: '更多' })}
-                                >
-                                    <DotsThree size={18} weight="bold" aria-hidden="true" />
-                                </DsButton>
-                            </AppMenuTrigger>
-                            <AppMenuContent align="end" width={200}>
-                                <AppMenuItem
-                                    icon={<Columns size={15} aria-hidden="true" />}
-                                    checked={showComparison}
-                                    onClick={() => setShowComparison(!showComparison)}
-                                >
-                                    {t('translation:comparison.toggle')}
-                                </AppMenuItem>
-                                <AppMenuItem
-                                    icon={<PencilSimple size={15} aria-hidden="true" />}
-                                    disabled={isTranslating}
-                                    onClick={onEditTranslation}
-                                >
-                                    {t('translation:target_section.edit')}
-                                </AppMenuItem>
-                                <AppMenuItem
-                                    icon={<SpeakerHigh size={15} aria-hidden="true" />}
-                                    disabled={isTranslating}
-                                    onClick={onSpeak}
-                                >
-                                    {isSpeaking ? t('translation:target_section.stop_listen') : t('translation:target_section.listen')}
-                                </AppMenuItem>
-                                <AppMenuSeparator />
-                                <AppMenuItem
-                                    icon={
-                                        savingFlashcard ? (
-                                            <CircleNotch size={15} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                                        ) : justSavedFlashcard ? (
-                                            <Check size={15} className="text-success" aria-hidden="true" />
-                                        ) : (
-                                            <CardsThree size={15} aria-hidden="true" />
-                                        )
-                                    }
-                                    disabled={isTranslating || savingFlashcard}
-                                    data-testid="translation-save-flashcard-mobile-btn"
-                                    onClick={() => void handleSaveAsFlashcard()}
-                                >
-                                    {t('translation:target_section.save_as_flashcard', { defaultValue: '存为生词闪卡' })}
-                                </AppMenuItem>
-                                <AppMenuItem
-                                    icon={<Download size={15} aria-hidden="true" />}
-                                    disabled={isTranslating}
-                                    onClick={onExportTranslation}
-                                >
-                                    {t('translation:target_section.export')}
-                                </AppMenuItem>
-                            </AppMenuContent>
-                        </AppMenu>
-                    </div>
-                </div>
-            )}
 
             {/* 内容区（编辑 / 对照 / 默认流式，三态互斥） */}
             <div className="flex-1 min-h-0 flex flex-col relative">

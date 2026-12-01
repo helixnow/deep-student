@@ -4,6 +4,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import '../styles/textbook-pdf-viewer.css';
 import { EnhancedPdfViewer, type Bookmark } from './EnhancedPdfViewer';
+import type { PdfPageRefTarget } from '@/features/chat';
 import { PdfWindowActiveContext } from './CancelablePdfCanvas';
 import type { PdfSelectionPayload } from '../pdfSelectionActions';
 import { usePdfRenderTracker } from '@/utils/pdfDebug';
@@ -28,6 +29,8 @@ interface TextbookPdfViewerProps {
   filePath: string; // 教材的绝对路径
   fileName: string; // 教材文件名
   selectedPages: Set<number>; // 已选中的页码集合
+  /** 当前页面选择绑定的会话路由目标（透传给 EnhancedPdfViewer 用于逐页 OCR 正文回传） */
+  selectionTarget?: PdfPageRefTarget | null;
   onPageSelectionChange: (pages: Set<number>) => void;
   /** @deprecated 导出功能已移除，保留接口兼容性 */
   onExportSelectedPages?: () => void;
@@ -67,6 +70,7 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   filePath,
   fileName,
   selectedPages,
+  selectionTarget,
   onPageSelectionChange,
   maxSelections = 10,
   focusRequest,
@@ -286,6 +290,7 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
               fileName={fileName}
               enableStudyControls
               selectedPages={selectedPages}
+              selectionTarget={selectionTarget}
               maxSelections={maxSelections}
               onToggleSelectPage={togglePageSelection}
               onPageChange={handleViewerPageChange}

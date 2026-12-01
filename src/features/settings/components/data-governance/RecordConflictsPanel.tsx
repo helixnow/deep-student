@@ -46,11 +46,16 @@ export function getConflictFieldDisplayName(fieldKey: string, t: TranslateFn): s
   return translated === key ? fieldKey : translated;
 }
 
+const changedMergeBaselineCode = '[E_SYNC_MERGE_LOCAL_UPDATED]';
+
 function formatConflictError(
   error: unknown,
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
   const raw = getErrorMessage(error);
+  if (raw.includes(changedMergeBaselineCode)) {
+    return t('data:governance.merge_local_updated');
+  }
   if (
     /command\s+[a-z0-9_.-]+\s+not\s+allowed(?:\s+by\s+ACL|\s+on\b[^\n]*)?/i.test(raw) ||
     /not\s+allowed\s+by\s+ACL/i.test(raw)
@@ -117,31 +122,18 @@ interface ConflictPreviewContext {
   resourceId?: string;
 }
 
-function unwrapResourceJsonText(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const innerKey of ['content_md', 'content', 'body', 'markdown', 'text']) {
-          if (typeof parsed[innerKey] === 'string' && (parsed[innerKey] as string).trim().length > 0) {
-            return parsed[innerKey] as string;
-          }
-        }
-      }
-    } catch {
-      // plain text
-    }
-  }
-  return raw;
-}
+const BODY_STRING_KEYS = new Set(['content_md', 'content', 'data', 'body', 'markdown', 'text']);
 
-function extractStringField(obj: Record<string, unknown> | null | undefined, keys: readonly string[]): string | undefined {
+function extractStringField(
+  obj: Record<string, unknown> | null | undefined,
+  keys: readonly string[],
+  allowWhitespaceOnly = false,
+): string | undefined {
   if (!obj) return undefined;
   for (const key of keys) {
     const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return key === 'data' ? unwrapResourceJsonText(val) : val;
+    if (typeof val === 'string' && ((allowWhitespaceOnly && BODY_STRING_KEYS.has(key)) ? true : val.trim().length > 0)) {
+      return val;
     }
   }
   return undefined;
@@ -401,6 +393,10 @@ export const RecordConflictsPanel: React.FC<{
   const [resolvingKey, setResolvingKey] = useState<string | null>(null);
   const [pendingKeepLocalKey, setPendingKeepLocalKey] = useState<string | null>(null);
   const [mergeEditing, setMergeEditing] = useState<string | null>(null);
+  const [mergeLocalData, setMergeLocalData] = useState<string | null>();
+  const [mergeConflictIds, setMergeConflictIds] = useState<number[]>([]);
+  const [mergeNeedsRefresh, setMergeNeedsRefresh] = useState(false);
+  const openingMerge = useRef(false);
   const [mergeText, setMergeText] = useState('');
   const [rawJsonOpen, setRawJsonOpen] = useState(false);
   const [purging, setPurging] = useState(false);
@@ -625,6 +621,7 @@ export const RecordConflictsPanel: React.FC<{
       merged?: string,
       options?: { confirmedCloudOnlyKeepLocal?: boolean },
     ) => {
+      if (resolvingKey !== null || openingMerge.current) return;
       const key = pairKey(p);
       // cloud-only 组（无 local 快照，典型为 LWW 门败方 DELETE/覆盖）的「保留本地」
       // 语义 = 驳回云端败方变更、保留本地当前业务表行（后端缺 local 侧时自动回退）。
@@ -647,7 +644,17 @@ export const RecordConflictsPanel: React.FC<{
           ...p.locals.map((local) => local.id),
           ...p.clouds.map((cloud) => cloud.id),
         ];
-        if (resolution === 'keep_both') {
+        if (resolution === 'merged' && mergeLocalData !== undefined) {
+          await invoke<void>('data_governance_resolve_record_conflict', {
+            databaseName: p.databaseName,
+            tableName: p.tableName,
+            recordId: p.recordId,
+            resolution,
+            expectedConflictIds: mergeConflictIds,
+            mergedDataJson: merged,
+            expectedLocalDataJson: mergeLocalData,
+          });
+        } else if (resolution === 'keep_both') {
           await DataGovernanceApi.resolveRecordConflict(
             p.databaseName,
             p.tableName,
@@ -663,7 +670,7 @@ export const RecordConflictsPanel: React.FC<{
             p.tableName,
             p.recordId,
             resolution,
-            expectedConflictIds,
+            resolution === 'merged' ? mergeConflictIds : expectedConflictIds,
             merged,
           );
         }
@@ -675,71 +682,94 @@ export const RecordConflictsPanel: React.FC<{
             record: conflictPreviews[key]?.title ?? p.recordId,
           }));
         }
-        setMergeEditing(null);
-        setMergeText('');
-        setRawJsonOpen(false);
+        if (mergeEditing === key) {
+          setMergeEditing(null);
+          setMergeLocalData(null);
+          setMergeNeedsRefresh(false);
+          setMergeText('');
+          setRawJsonOpen(false);
+        }
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
-        if (p.databaseName === 'vfs' && (p.tableName === 'notes' || p.tableName === 'resources')) {
+        if (p.databaseName === 'vfs' && (p.tableName === 'notes' || p.tableName === 'resources') && resolution !== 'keep_local') {
           const previewCtx = conflictPreviews[key];
-          const latestLocalObj = p.locals[p.locals.length - 1]
-            ? parseConflictPlainObject(p.locals[p.locals.length - 1].data_json)
-            : null;
           const latestCloudObj = p.clouds[p.clouds.length - 1]
             ? parseConflictPlainObject(p.clouds[p.clouds.length - 1].data_json)
             : null;
           const mergedObj = merged ? parseConflictPlainObject(merged) : null;
-          const winningObj = resolution === 'keep_cloud' || resolution === 'keep_both'
-            ? latestCloudObj
-            : resolution === 'merged'
-              ? mergedObj
-              : latestLocalObj;
           const noteId = p.tableName === 'notes'
             ? p.recordId
             : previewCtx?.noteId ?? siblingContextMap.notesByResourceId.get(p.recordId)?.noteId;
-          const winningContent = p.tableName === 'resources'
-            ? extractStringField(winningObj, ['data', 'content_md', 'content', 'body'])
-            : extractStringField(winningObj, ['content_md', 'content', 'data', 'body']) ?? previewCtx?.content;
-          if (noteId && typeof winningContent === 'string') {
+          let resolvedContent: string | undefined;
+          if (noteId) {
+            try {
+              const liveContent = await invoke<string | null>('vfs_get_note_content', { id: noteId });
+              if (typeof liveContent === 'string') {
+                resolvedContent = liveContent;
+              }
+            } catch {
+              // Fallback below when host note reader is unavailable
+            }
+          }
+          if (resolvedContent === undefined) {
+            const winningObj = resolution === 'keep_cloud' || resolution === 'keep_both'
+              ? latestCloudObj
+              : mergedObj;
+            resolvedContent = p.tableName === 'resources'
+              ? extractStringField(winningObj, ['data', 'content_md', 'content', 'body'], true)
+              : extractStringField(winningObj, ['content_md', 'content', 'data', 'body'], true) ?? previewCtx?.content;
+          }
+          if (noteId && typeof resolvedContent === 'string') {
             window.dispatchEvent(new CustomEvent('notes:external-updated', {
-              detail: { noteId, content: winningContent, force: true },
+              detail: { noteId, content: resolvedContent },
             }));
           }
         }
         await refresh();
       } catch (e: unknown) {
+        if (resolution === 'merged' && getErrorMessage(e).includes(changedMergeBaselineCode)) {
+          setMergeNeedsRefresh(true);
+        }
         showGlobalNotification('error', t('data:governance.conflict_resolve_failed', { error: formatConflictError(e, t) }));
       } finally {
         setResolvingKey(null);
       }
     },
-    [conflictPreviews, i18n?.language, pendingKeepLocalKey, refresh, siblingContextMap.notesByResourceId, t],
+    [conflictPreviews, i18n?.language, mergeConflictIds, mergeEditing, mergeLocalData, pendingKeepLocalKey, refresh, resolvingKey, siblingContextMap.notesByResourceId, t],
   );
 
-  const handleStartMerge = useCallback((p: ConflictPair) => {
+  const loadMergeBaseline = useCallback(async (p: ConflictPair, keepDraft = false) => {
+    if (openingMerge.current || resolvingKey !== null) return;
     const key = pairKey(p);
-    // 默认以 cloud 为基础（业务上通常 cloud 更新），并在 notes 冲突缺少 content_md 时补齐正文以供对比/编辑
-    const latestCloud = p.clouds[p.clouds.length - 1];
-    const latestLocal = p.locals[p.locals.length - 1];
-    const rawBase = latestCloud?.data_json ?? latestLocal?.data_json ?? '{}';
-    let formattedBase = tryFormatJson(rawBase);
-    if (p.databaseName === 'vfs' && p.tableName === 'notes') {
-      const parsedBase = parseConflictPlainObject(rawBase);
-      if (parsedBase && parsedBase.content_md === undefined) {
-        const resId = extractStringField(parsedBase, ['resource_id']) ?? conflictPreviews[key]?.resourceId ?? '';
-        const sib = resId ? siblingContextMap.resourcesById.get(resId) : undefined;
-        const body =
-          extractStringField(sib?.cloud, ['data', 'content_md', 'content', 'body']) ??
-          extractStringField(sib?.local, ['data', 'content_md', 'content', 'body']) ??
-          conflictPreviews[key]?.content;
-        if (body !== undefined) {
-          formattedBase = JSON.stringify({ ...parsedBase, content_md: body }, null, 2);
-        }
+    openingMerge.current = true;
+    setResolvingKey(key);
+    try {
+      const snapshot = await invoke<{ data_json: string | null } | null>('data_governance_get_record_conflict_local_data', {
+        databaseName: p.databaseName,
+        tableName: p.tableName,
+        recordId: p.recordId,
+      });
+      // The envelope distinguishes a deleted record from a bridge without a live snapshot.
+      const currentLocal = snapshot?.data_json;
+      if (keepDraft && currentLocal === undefined) throw new Error(t('data:governance.merge_local_updated'));
+      setMergeLocalData(currentLocal);
+      setMergeConflictIds([...p.locals, ...p.clouds].map(side => side.id));
+      setMergeNeedsRefresh(false);
+      if (!keepDraft) {
+        const cloud = p.clouds[p.clouds.length - 1]?.data_json;
+        const previousLocal = p.locals[p.locals.length - 1]?.data_json;
+        const sameLocal = currentLocal === undefined || (previousLocal !== undefined
+          && canonicalizeValue(parseConflictPlainObject(currentLocal)) === canonicalizeValue(parseConflictPlainObject(previousLocal)));
+        setMergeText(sameLocal ? tryFormatJson(cloud ?? currentLocal ?? previousLocal ?? 'null') : currentLocal ?? 'null');
+        setRawJsonOpen(false);
       }
+      setMergeEditing(key);
+    } catch (error) {
+      showGlobalNotification('error', t('data:governance.conflict_load_failed', { error: formatConflictError(error, t) }));
+    } finally {
+      openingMerge.current = false;
+      setResolvingKey(null);
     }
-    setMergeEditing(key);
-    setMergeText(formattedBase);
-    setRawJsonOpen(false);
-  }, [conflictPreviews, siblingContextMap.resourcesById]);
+  }, [resolvingKey, t]);
 
   const getBulkTargets = useCallback(
     (resolution: 'keep_local' | 'keep_cloud') =>
@@ -1071,7 +1101,8 @@ export const RecordConflictsPanel: React.FC<{
           const latestLocal = p.locals[p.locals.length - 1];
           const latestCloud = p.clouds[p.clouds.length - 1];
 
-          const rawLocalParsed = latestLocal ? parseConflictPlainObject(latestLocal.data_json) : undefined;
+          const rawLocalParsed = isEditing && mergeLocalData !== undefined ? parseConflictPlainObject(mergeLocalData)
+            : latestLocal ? parseConflictPlainObject(latestLocal.data_json) : undefined;
           const rawCloudParsed = latestCloud ? parseConflictPlainObject(latestCloud.data_json) : undefined;
           const previewCtx = conflictPreviews[key];
           const siblingResource =
@@ -1108,12 +1139,14 @@ export const RecordConflictsPanel: React.FC<{
                   previewCtx,
                 );
           const localBodyPreview =
-            extractStringField(rawLocalParsed, ['content_md', 'content', 'data', 'body', 'markdown', 'text', 'back', 'answer']) ??
-            extractStringField(localSiblingRes?.local ?? siblingResource?.local, ['data', 'content_md', 'content', 'body']) ??
-            previewCtx?.content;
+            extractStringField(rawLocalParsed, ['content_md', 'content', 'data', 'body', 'markdown', 'text', 'back', 'answer'], true) ??
+            (isEditing && mergeLocalData !== undefined ? undefined : (
+              extractStringField(localSiblingRes?.local ?? siblingResource?.local, ['data', 'content_md', 'content', 'body'], true) ??
+              previewCtx?.content
+            ));
           const cloudBodyPreview =
-            extractStringField(rawCloudParsed, ['content_md', 'content', 'data', 'body', 'markdown', 'text', 'back', 'answer']) ??
-            extractStringField(cloudSiblingRes?.cloud ?? siblingResource?.cloud, ['data', 'content_md', 'content', 'body']);
+            extractStringField(rawCloudParsed, ['content_md', 'content', 'data', 'body', 'markdown', 'text', 'back', 'answer'], true) ??
+            extractStringField(cloudSiblingRes?.cloud ?? siblingResource?.cloud, ['data', 'content_md', 'content', 'body'], true);
           const localParsed =
             p.databaseName === 'vfs' && p.tableName === 'notes' && rawLocalParsed && rawLocalParsed.content_md === undefined && localBodyPreview !== undefined
               ? { ...rawLocalParsed, content_md: localBodyPreview }
@@ -1251,8 +1284,8 @@ export const RecordConflictsPanel: React.FC<{
                   <DsButton
                     variant="outline"
                     size="sm"
-                    onClick={() => handleStartMerge(p)}
-                    disabled={isResolving || isEditing}
+                    onClick={() => void loadMergeBaseline(p)}
+                    disabled={resolvingKey !== null || mergeEditing !== null}
                     className="h-auto min-h-[44px] sm:min-h-[36px] w-full sm:w-auto justify-center whitespace-normal sm:whitespace-nowrap text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                   >
                     <PencilSimple size={14} className="mr-1 shrink-0" />
@@ -1420,6 +1453,11 @@ export const RecordConflictsPanel: React.FC<{
                   <div className="text-xs text-muted-foreground">
                     {t('data:governance.merge_hint')}
                   </div>
+                  {mergeNeedsRefresh && (
+                    <DsButton variant="ghost" size="sm" onClick={() => void loadMergeBaseline(p, true)} disabled={isResolving}>
+                      {t('data:governance.merge_refresh_comparison')}
+                    </DsButton>
+                  )}
 
                   {canUseStructuredDiff && mergedParsed ? (
                     <div
@@ -1662,6 +1700,8 @@ export const RecordConflictsPanel: React.FC<{
                       size="sm"
                       onClick={() => {
                         setMergeEditing(null);
+                        setMergeLocalData(null);
+                        setMergeNeedsRefresh(false);
                         setMergeText('');
                         setRawJsonOpen(false);
                       }}
@@ -1681,7 +1721,7 @@ export const RecordConflictsPanel: React.FC<{
                         }
                         void handleResolve(p, 'merged', mergeText);
                       }}
-                      disabled={isResolving}
+                      disabled={isResolving || mergeNeedsRefresh}
                       className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
                     >
                       {t('data:governance.write_back')}

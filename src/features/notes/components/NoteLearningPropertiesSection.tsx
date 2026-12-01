@@ -63,11 +63,11 @@ export function NoteLearningPropertiesSection({ node, readOnly = false }: { node
     if (!version) throw new Error(t('learning.errors.version_unavailable'));
     const props = mergeNotePropEdits(baseline, edited, learningPropsFromMetadata(fresh.metadata));
     const result = await dstu.setMetadata(fresh.path, { props }, version);
-    if (!isCurrent()) return; // A completed write belongs to the original note only.
     if (!result.ok) {
-      await load(); // Refresh the baseline, while the editor keeps its failed draft.
+      if (isCurrent()) await load();
       throw new Error(result.error.toUserMessage());
     }
+    if (!isCurrent()) return; // A completed write belongs to the original note only.
     try { await refresh(); }
     catch (cause) {
       throw new Error(t('learning.errors.refresh_after_save_failed', {
@@ -78,11 +78,11 @@ export function NoteLearningPropertiesSection({ node, readOnly = false }: { node
 
   return <section aria-label={t('learning.section_label')}>
     <NoteOriginRow node={liveNode ?? node} />
-    {loadError && <p role="alert" className="px-3 py-2 text-xs text-destructive">{loadError}
+    {loadError && <p role="alert" className="px-3 py-2 text-sm text-destructive">{loadError}
       <DsButton variant="ghost" size="sm" className="ml-2 underline" onClick={() => void load()}>{t('learning.reload')}</DsButton>
     </p>}
-    {!liveNode && !loadError && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">{t('learning.loading')}</p>}
-    {liveNode && <NoteCustomPropsEditor key={`${node.id}:${node.path}`}
+    {!liveNode && !loadError && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{t('learning.loading')}</p>}
+    {liveNode && <NoteCustomPropsEditor key={`${node.id}:${node.path}`} noteId={node.id}
       value={learningPropsFromMetadata(liveNode.metadata)} readOnly={readOnly} onChange={save} />}
     <NoteLearningRelations noteId={node.id} readOnly={readOnly} />
   </section>;

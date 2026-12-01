@@ -252,7 +252,7 @@ export function removeHardRule(
   };
 }
 
-/** Filters rules applicable to a session's optional subject / mode (always includes 'global'). */
+/** An unbound session keeps subject rules as conditional instructions. */
 export function filterHardRulesForScope(
   rules: readonly MemoryHardRule[],
   filter?: { subject?: string | null; mode?: string | null },
@@ -262,7 +262,7 @@ export function filterHardRulesForScope(
   const matched = rules.filter((r) => {
     const normalized = normalizeRuleScope(r.scope);
     return normalized === 'global'
-      || (subjectKey !== null && normalized === subjectKey)
+      || (subjectKey === null ? normalized.startsWith('subject:') : normalized === subjectKey)
       || (modeKey !== null && normalized === modeKey);
   });
   // Pinned & user_explicit rules come first, then newest updatedAt.
@@ -275,6 +275,12 @@ export function filterHardRulesForScope(
   });
 }
 
+function subjectScopeInstruction(chinese: boolean): string {
+  return chinese
+    ? '学科标签仅适用于相关子问题'
+    : 'subject tags apply only to matching parts of the request';
+}
+
 export function renderHardRules(rules: readonly MemoryHardRule[]): string {
   if (rules.length === 0) return '';
   const chinese = isChineseDominantText(rules.map(r => `${r.instruction} ${r.scope}`).join(' '));
@@ -283,9 +289,10 @@ export function renderHardRules(rules: readonly MemoryHardRule[]): string {
     const pinTag = rule.pinned ? (chinese ? '[必遵] ' : '[REQUIRED] ') : '';
     return `- ${pinTag}${scopeTag}${rule.instruction} (id:${rule.id})`;
   });
+  const hasSubjectRules = rules.some(rule => rule.scope.startsWith('subject:'));
   const heading = chinese
-    ? '## 互动硬性规则（规范格式与语气，不得遗漏任何子问题）'
-    : '## Hard Interaction Rules (govern format/tone per part; never omit any sub-question)';
+    ? `## 互动硬性规则（${hasSubjectRules ? subjectScopeInstruction(true) : '规范格式与语气，不得遗漏任何子问题'}）`
+    : `## Hard Interaction Rules (${hasSubjectRules ? subjectScopeInstruction(false) : 'govern format/tone per part; never omit any sub-question'})`;
   return `${heading}\n${lines.join('\n')}`;
 }
 
@@ -335,7 +342,13 @@ export function buildHardRulesDelta(
   for (const r of frozenRules ?? []) {
     frozenById.set(r.id, r);
   }
-  const addedOrUpdated = currentRules.filter(r => !frozenSet.has(r.id) || (frozenAt !== '' && r.updatedAt > frozenAt));
+  const addedOrUpdated = currentRules.filter(rule => {
+    if (!frozenSet.has(rule.id)) return true;
+    const frozen = frozenById.get(rule.id);
+    return (frozen !== undefined && (frozen.instruction !== rule.instruction
+      || (frozen.scope !== undefined && normalizeRuleScope(frozen.scope) !== rule.scope)))
+      || (frozenAt !== '' && rule.updatedAt > frozenAt);
+  });
   const removedIds = frozenRuleIds.filter(id => !currentSet.has(id));
   if (addedOrUpdated.length === 0 && removedIds.length === 0) return null;
 
@@ -367,5 +380,7 @@ export function buildHardRulesDelta(
         : `- [REVOKED - STOP IMMEDIATELY] Removed rule id: ${id}`);
     }
   }
-  return lines.join('\n');
+  return addedOrUpdated.some(rule => rule.scope.startsWith('subject:'))
+    ? `${subjectScopeInstruction(chinese)}\n${lines.join('\n')}`
+    : lines.join('\n');
 }

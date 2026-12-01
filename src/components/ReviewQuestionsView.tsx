@@ -3,9 +3,10 @@
  */
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { CustomScrollArea } from './custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import {
   BookOpen,
@@ -114,7 +115,7 @@ function formatMistakeAnswerDisplay(
 }
 
 /**
- * 错题统计卡片（难度分布胶囊支持点击筛选）
+ * 错题统计行（纯字阶数值 + 同行开始复习动作，零彩色圆点，难度胶囊支持点击筛选）
  */
 const ReviewStatsCard: React.FC<{
   reviewQuestions: Question[];
@@ -122,92 +123,98 @@ const ReviewStatsCard: React.FC<{
   stats?: QuestionBankStats;
   difficultyFilter?: Difficulty | 'all';
   onDifficultyToggle?: (difficulty: Difficulty) => void;
-}> = ({ reviewQuestions, stats, difficultyFilter = 'all', onDifficultyToggle }) => {
+  onStartReview?: () => void;
+}> = ({ reviewQuestions, stats, difficultyFilter = 'all', onDifficultyToggle, onStartReview }) => {
   const { t } = useTranslation(['review', 'practice']);
-  // 计算复习相关统计
   const reviewCount = reviewQuestions.length;
   const totalAttempts = reviewQuestions.reduce((sum, q) => sum + (q.attemptCount || 0), 0);
   const avgAttempts = reviewCount > 0 ? (totalAttempts / reviewCount).toFixed(1) : '0';
-  
-  // 按难度分组
+
   const byDifficulty = useMemo(() => {
     const counts: Record<string, number> = { easy: 0, medium: 0, hard: 0, very_hard: 0, unknown: 0 };
-    reviewQuestions.forEach(q => {
+    reviewQuestions.forEach((q) => {
       const diff = q.difficulty || 'unknown';
       counts[diff] = (counts[diff] || 0) + 1;
     });
     return counts;
   }, [reviewQuestions]);
 
-  // 计算复习进度（已掌握 / (已掌握 + 待复习)）
   const masteredCount = stats?.mastered || 0;
-  const progressPercent = (masteredCount + reviewCount) > 0 
-    ? (masteredCount / (masteredCount + reviewCount)) * 100 
+  const progressPercent = (masteredCount + reviewCount) > 0
+    ? (masteredCount / (masteredCount + reviewCount)) * 100
     : 100;
 
-  const dotClass: Record<Difficulty, string> = {
-    easy: 'bg-success',
-    medium: 'bg-warning',
-    hard: 'bg-destructive/80',
-    very_hard: 'bg-destructive',
-  };
-
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        {/* 待复习数：6px 语义圆点 + font-mono tabular-nums */}
-        <div className="inline-flex items-center gap-1.5">
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
-          <span className="font-mono font-semibold tabular-nums text-warning">{reviewCount}</span>
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-sm">
+      <div className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
+        <div className="inline-flex items-baseline gap-1">
+          <span className="font-mono font-semibold tabular-nums text-foreground">{reviewCount}</span>
           <span className="text-muted-foreground">{t('review:questions.toReview')}</span>
         </div>
 
-        {/* 已掌握 */}
-        <div className="inline-flex items-center gap-1">
-          <span className="font-mono font-medium tabular-nums text-success">{masteredCount}</span>
+        <div className="inline-flex items-baseline gap-1">
+          <span className="font-mono font-semibold tabular-nums text-foreground">{masteredCount}</span>
           <span className="text-muted-foreground">{t('review:questions.mastered')}</span>
         </div>
 
-        {/* 平均尝试 */}
-        <div className="hidden text-muted-foreground sm:inline-flex sm:items-center">
-          <Trans i18nKey="review:questions.avgAttempts" values={{ count: avgAttempts }} components={{ bold: <span className="font-mono font-medium tabular-nums text-foreground" /> }} />
+        <div className="hidden text-muted-foreground sm:inline-flex sm:items-baseline">
+          <Trans
+            i18nKey="review:questions.avgAttempts"
+            values={{ count: avgAttempts }}
+            components={{ bold: <span className="font-mono font-semibold tabular-nums text-foreground" /> }}
+          />
         </div>
 
-        {/* 掌握率 */}
-        <div className="inline-flex items-center gap-1">
-          <span className="font-mono font-medium tabular-nums">{Math.round(progressPercent)}%</span>
+        <div className="inline-flex items-baseline gap-1">
+          <span className="font-mono font-semibold tabular-nums text-foreground">{Math.round(progressPercent)}%</span>
           <span className="text-muted-foreground">{t('review:questions.masteryRate')}</span>
         </div>
       </div>
 
-      {/* 难度分布 - 可交互快速筛选胶囊 */}
-      {reviewCount > 0 && (
-        <div className="hidden md:flex items-center gap-1 font-mono text-xs tabular-nums">
-          {DIFFICULTY_ORDER.map((diff) => {
-            const count = byDifficulty[diff] ?? 0;
-            const active = difficultyFilter === diff;
-            if (count <= 0 && !active) return null;
-            return (
-              <DsButton
-                key={diff}
-                variant="ghost"
-                size="sm"
-                aria-pressed={active}
-                onClick={() => onDifficultyToggle?.(diff)}
-                className={cn(
-                  '!h-6 !px-2 !py-0 !rounded-pill gap-1 text-xs transition-colors motion-reduce:transition-none',
-                  DIFFICULTY_CONFIG[diff].color,
-                  active ? 'bg-foreground/[0.08] ring-1 ring-border font-semibold' : 'hover:bg-foreground/[0.04]',
-                )}
-              >
-                <span className={cn('h-1.5 w-1.5 rounded-full', dotClass[diff])} aria-hidden="true" />
-                <span className="font-sans text-2xs">{t(`review:questions.difficulty.${diff}`)}</span>
-                <span>{count}</span>
-              </DsButton>
-            );
-          })}
-        </div>
-      )}
+      <div className="flex shrink-0 items-center gap-2">
+        {reviewCount > 0 && (
+          <div className="hidden md:flex items-center gap-1 font-mono text-xs tabular-nums">
+            {DIFFICULTY_ORDER.map((diff) => {
+              const count = byDifficulty[diff] ?? 0;
+              const active = difficultyFilter === diff;
+              if (count <= 0 && !active) return null;
+              return (
+                <DsButton
+                  key={diff}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={active}
+                  onClick={() => onDifficultyToggle?.(diff)}
+                  className={cn(
+                    '!h-7 !min-h-0 !px-2 !py-0 !rounded-pill gap-1 text-xs transition-colors motion-reduce:transition-none',
+                    coarseHitClassFor28,
+                    DIFFICULTY_CONFIG[diff].color,
+                    active ? 'bg-foreground/[0.08] ring-1 ring-border font-semibold' : 'hover:bg-foreground/[0.04]',
+                  )}
+                >
+                  <span className="font-sans text-xs">{t(`review:questions.difficulty.${diff}`)}</span>
+                  <span>{count}</span>
+                </DsButton>
+              );
+            })}
+          </div>
+        )}
+
+        {onStartReview && (
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={onStartReview}
+            className={cn(
+              '!h-8 !min-h-0 shrink-0 gap-1.5 rounded-lg bg-primary/10 !px-3 text-sm font-medium text-primary hover:bg-primary/15',
+              coarseHitClassFor32,
+            )}
+          >
+            <Lightning size={14} />
+            {t('review:questions.startReview', { count: reviewQuestions.length })}
+          </DsButton>
+        )}
+      </div>
     </div>
   );
 };
@@ -790,71 +797,28 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
 
   return (
     <div className={cn('flex flex-col h-full', className)}>
-      {/* 顶栏减层：微指标条 + 主操作/排序/批量动作合并为紧凑顶区 */}
-      <div className="flex-shrink-0 space-y-2 border-b border-border/35 px-4 py-2.5">
+      {/* 顶栏减层：微指标与开始复习同行 + 排序/批量动作紧凑排布 */}
+      <div className="flex-shrink-0 space-y-2 border-b border-border/35 px-3 py-2 sm:px-4">
         <ReviewStatsCard
           reviewQuestions={reviewQuestions}
           totalQuestions={questions.length}
           stats={stats}
           difficultyFilter={difficultyFilter}
           onDifficultyToggle={handleDifficultyToggle}
+          onStartReview={onStartReview}
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-          {/* 左侧：开始复习 + 生成卡片 + 全部错题入口 */}
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-            {onStartReview && (
-              <DsButton
-                variant="warning"
-                size="sm"
-                onClick={onStartReview}
-                className="w-full justify-center min-h-9 sm:min-h-0 sm:w-auto [@media(pointer:coarse)]:!min-h-11"
-              >
-                <Lightning size={14} />
-                {t('review:questions.startReview', { count: reviewQuestions.length })}
-              </DsButton>
-            )}
-            {/* 常显次级动作：不藏在 hover 菜单里，未选中时 disabled 并说明原因 */}
-            <DsButton
-              variant="secondary"
-              size="sm"
-              onClick={() => void handleGenerateCards()}
-              disabled={Boolean(generateCardsDisabledReason) || isGeneratingCards}
-              title={generateCardsDisabledReason ?? undefined}
-              aria-describedby={generateCardsDisabledReason ? 'review-generate-cards-reason' : undefined}
-              className="w-full justify-center min-h-9 sm:min-h-0 sm:w-auto [@media(pointer:coarse)]:!min-h-11"
-            >
-              <Cards size={14} />
-              {isGeneratingCards
-                ? t('review:questions.generateCardsRunning')
-                : t('review:questions.generateCards', { count: selectedQuestions.length })}
-            </DsButton>
-            {generateCardsDisabledReason && (
-              <span
-                id="review-generate-cards-reason"
-                className="w-full text-xs text-muted-foreground sm:w-auto"
-              >
-                {generateCardsDisabledReason}
-              </span>
-            )}
-            <DsButton
-              variant="ghost"
-              size="sm"
-              className="!h-auto shrink-0 !px-1.5 !py-0.5 text-xs text-muted-foreground hover:text-foreground"
-              onClick={() => {
-                void import('@/features/learning-hub/mistakeBook/mistakeBookNavigation')
-                  .then(({ openMistakeBook }) => openMistakeBook());
-              }}
-            >
-              {t('review:questions.allMistakes')}
-            </DsButton>
-          </div>
-
-          {/* 右侧：排序 + 批量操作 */}
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+          {/* 左侧：排序分段控制器 + 全选 */}
           <div className="flex flex-wrap items-center gap-1.5">
             <SegmentedControl<ReviewSortBy>
               ariaLabel={t('review:questions.sortLabel')}
               size="compact"
+              className="!h-8 !items-center !gap-0.5 !rounded-lg !bg-muted/60 !p-0.5"
+              itemClassName={cn(
+                '!h-7 !min-h-0 !rounded-md !px-2.5 !py-0 !text-xs sm:!text-sm !font-medium whitespace-nowrap',
+                coarseHitClassFor28,
+              )}
               value={sortBy}
               onValueChange={setSortBy}
               options={[
@@ -868,16 +832,58 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
               size="sm"
               onClick={toggleSelectAll}
               disabled={filteredReviewQuestions.length === 0}
-              className="!px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+              className={cn(
+                '!h-8 !min-h-0 !px-2 text-xs sm:text-sm text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
+                coarseHitClassFor32,
+              )}
             >
               {allVisibleSelected ? t('review:questions.cancel') : t('review:questions.selectAll')}
+            </DsButton>
+          </div>
+
+          {/* 右侧：生成卡片 + 跨题目集错题入口 + 选中批量操作 */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleGenerateCards()}
+              disabled={Boolean(generateCardsDisabledReason) || isGeneratingCards}
+              title={generateCardsDisabledReason ?? undefined}
+              aria-describedby={generateCardsDisabledReason ? 'review-generate-cards-reason' : undefined}
+              className={cn(
+                '!h-8 !min-h-0 gap-1 rounded-md bg-foreground/[0.04] !px-2.5 text-xs sm:text-sm hover:bg-foreground/[0.08]',
+                coarseHitClassFor32,
+              )}
+            >
+              <Cards size={14} />
+              {isGeneratingCards
+                ? t('review:questions.generateCardsRunning')
+                : t('review:questions.generateCards', { count: selectedQuestions.length })}
+            </DsButton>
+            {generateCardsDisabledReason && (
+              <span id="review-generate-cards-reason" className="sr-only">
+                {generateCardsDisabledReason}
+              </span>
+            )}
+            <DsButton
+              variant="ghost"
+              size="sm"
+              className={cn(
+                '!h-8 !min-h-0 shrink-0 !px-2 text-xs sm:text-sm text-muted-foreground hover:text-foreground',
+                coarseHitClassFor32,
+              )}
+              onClick={() => {
+                void import('@/features/learning-hub/mistakeBook/mistakeBookNavigation')
+                  .then(({ openMistakeBook }) => openMistakeBook());
+              }}
+            >
+              {t('review:questions.allMistakes')}
             </DsButton>
 
             {selectedQuestions.length > 0 && (
               <>
-                {/* 行内二次确认：首次点击进入待确认态（warning/danger 高亮），再次点击执行 */}
                 <DsButton
-                  variant={armedAction === 'reset' ? 'warning' : 'ghost'}
+                  variant="ghost"
                   size="sm"
                   onClick={() => {
                     if (armedAction === 'reset') void handleResetProgress();
@@ -886,11 +892,14 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
                   disabled={isOperating || !onResetProgress}
                   title={armedAction === 'reset' ? t('practice:questionBank.confirmResetDescDetail', { count: selectedQuestions.length }) : undefined}
                   className={cn(
-                    '!px-2 text-xs disabled:opacity-50',
-                    armedAction !== 'reset' && 'text-info hover:bg-info/10',
+                    '!h-8 !min-h-0 !px-2 text-xs sm:text-sm disabled:opacity-50',
+                    coarseHitClassFor32,
+                    armedAction === 'reset'
+                      ? 'bg-warning/15 font-medium text-warning hover:bg-warning/20'
+                      : 'text-info hover:bg-info/10',
                   )}
                 >
-                  <ArrowClockwise className={cn('w-3 h-3', isOperating && 'animate-spin motion-reduce:animate-none')} />
+                  <ArrowClockwise className={cn('w-3.5 h-3.5', isOperating && 'animate-spin motion-reduce:animate-none')} />
                   {armedAction === 'reset'
                     ? t('review:questions.confirmReset', { count: selectedQuestions.length })
                     : t('review:questions.reset')}
@@ -905,11 +914,12 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
                   disabled={isOperating || !onDelete}
                   title={armedAction === 'delete' ? t('practice:questionBank.confirmDeleteDesc', { count: selectedQuestions.length }) : undefined}
                   className={cn(
-                    '!px-2 text-xs disabled:opacity-50',
+                    '!h-8 !min-h-0 !px-2 text-xs sm:text-sm disabled:opacity-50',
+                    coarseHitClassFor32,
                     armedAction !== 'delete' && 'text-destructive hover:bg-destructive/10',
                   )}
                 >
-                  <Trash size={12} />
+                  <Trash size={13} />
                   {armedAction === 'delete'
                     ? t('review:questions.confirmDelete', { count: selectedQuestions.length })
                     : t('review:questions.delete')}

@@ -144,6 +144,15 @@ export type {
 // ============================================================================
 
 export { sessionManager } from './core/session';
+export {
+  activatePdfPageRefSession,
+  getPdfPageRefTargetSession,
+  matchesPdfPageRefTarget,
+  type PdfPageRefTarget,
+  type PdfPageRefUpdate,
+  type PdfPageRefContent,
+  type PdfPageRefRemove,
+} from './components/input-bar/pdfPageRefRouting';
 
 // 「引用到对话」无活动会话时的闭环入口（learning-hub / notes / workbench 调用）
 export { ensureActiveChatSession } from './pages/ensureActiveChatSession';

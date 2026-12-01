@@ -208,6 +208,10 @@ describe('S5-05, S5-02, S5-07, S5-08 two-device sync regressions', () => {
         ...cloudSide,
         content_md: 'B_ONLY\nA_ONLY',
       });
+      const { data_json: expectedLocalDataJson } = await host.invoke<{ data_json: string | null }>(
+        'data_governance_get_record_conflict_local_data', { databaseName: 'vfs', tableName: 'notes', recordId: noteId },
+      );
+      expect(JSON.parse(expectedLocalDataJson!)).toMatchObject({ content_md: 'B_ONLY' });
       await host.invoke('data_governance_resolve_record_conflict', {
         databaseName: 'vfs',
         tableName: 'notes',
@@ -215,6 +219,7 @@ describe('S5-05, S5-02, S5-07, S5-08 two-device sync regressions', () => {
         resolution: 'merged',
         mergedDataJson: mergedPayload,
         expectedConflictIds: noteConflicts.map(c => c.id),
+        expectedLocalDataJson,
       });
 
       // Verify resources.updated_at remains SQLite INTEGER (not corrupted to TEXT ISO string)
@@ -317,6 +322,9 @@ describe('S5-05, S5-02, S5-07, S5-08 two-device sync regressions', () => {
       expect(localSide.content_md).toBe('B_FIRST');
 
       // User B chooses localSide metadata + merged body (triggers desiredState / markResolvedWithoutWrite!)
+      const { data_json: expectedLocalDataJson } = await host.invoke<{ data_json: string | null }>(
+        'data_governance_get_record_conflict_local_data', { databaseName: 'vfs', tableName: 'notes', recordId: noteId },
+      );
       await host.invoke('data_governance_resolve_record_conflict', {
         databaseName: 'vfs',
         tableName: 'notes',
@@ -324,6 +332,7 @@ describe('S5-05, S5-02, S5-07, S5-08 two-device sync regressions', () => {
         resolution: 'merged',
         mergedDataJson: JSON.stringify({ ...localSide, content_md: 'B_FIRST + A_LATER' }),
         expectedConflictIds: noteConflicts.map(c => c.id),
+        expectedLocalDataJson,
       });
 
       const syncB2 = await host.invoke<{ success: boolean; skipped_changes?: number; error_message?: string | null }>('data_governance_run_sync_with_progress', {

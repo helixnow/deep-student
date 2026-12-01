@@ -5,6 +5,7 @@ import { vfsFileApi } from '@/api/vfsFileApi';
 import { MAX_OCCLUSION_BOXES } from '@/components/anki/utils/imageOcclusion';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -769,13 +770,13 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
       ) : null}
 
       {/* Controls row: Mode switch + Deck name + Change image + Delete selected box */}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2">
+      <div className="flex min-w-0 flex-col gap-1.5 py-1 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">{t('occlusion.modeLabel')}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{t('occlusion.modeLabel')}</span>
           <div
             role="group"
             aria-label={t('occlusion.modeLabel')}
-            className="inline-flex items-center rounded-lg border border-border/50 bg-muted/40 p-0.5"
+            className="inline-flex h-9 items-center rounded-lg bg-muted/60 p-0.5"
           >
             {(['hide-one', 'hide-all'] as const).map((candidate) => {
               const active = mode === candidate;
@@ -789,7 +790,8 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
                   data-testid={`occlusion-mode-${candidate}`}
                   onClick={() => setMode(candidate)}
                   className={cn(
-                    'rounded-md px-3 text-xs font-medium',
+                    '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium',
+                    coarseHitClassFor32,
                     active
                       ? 'bg-card text-foreground shadow-sm hover:bg-card'
                       : 'text-muted-foreground hover:text-foreground',
@@ -811,14 +813,14 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
         </div>
 
         <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-          <label className="flex w-full min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground sm:w-auto sm:flex-initial">
+          <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground sm:w-auto sm:flex-initial">
             <span className="shrink-0">{t('occlusion.deckLabel')}</span>
             <Input
               value={deckName}
               onChange={(e) => setDeckName(e.target.value)}
               list={deckSuggestions && deckSuggestions.length > 0 ? deckListId : undefined}
               placeholder={t('occlusion.deckPlaceholder')}
-              className="h-9 min-w-0 flex-1 text-base sm:h-8 sm:w-44 sm:flex-none sm:text-xs"
+              className="h-8 min-w-0 flex-1 text-base sm:w-44 sm:flex-none sm:text-sm"
               data-testid="occlusion-deck-input"
             />
           </label>
@@ -850,7 +852,10 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
               onClick={() => {
                 if (selectedBox) removeBox(selectedBox.id);
               }}
-              className="shrink-0 px-2.5 text-xs text-destructive hover:text-destructive"
+              className={cn(
+                '!h-8 !min-h-0 shrink-0 px-2.5 text-xs text-destructive hover:text-destructive',
+                coarseHitClassFor32,
+              )}
               data-testid="occlusion-toolbar-delete-box-btn"
             >
               <Trash size={14} />
@@ -862,7 +867,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
               type="button"
               variant="ghost"
               size="sm"
-              className="shrink-0 px-2.5 text-xs"
+              className={cn('!h-8 !min-h-0 shrink-0 px-2.5 text-xs', coarseHitClassFor32)}
               onClick={() => fileInputRef.current?.click()}
             >
               <UploadSimple size={14} />
@@ -871,7 +876,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
           ) : null}
           {hideHeader ? (
             <span
-              className="ml-auto shrink-0 font-mono text-xs tabular-nums text-muted-foreground sm:ml-1"
+              className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground sm:ml-1"
               data-testid="occlusion-box-counter"
             >
               {boxes.length}/{MAX_OCCLUSION_BOXES}
@@ -881,7 +886,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
       </div>
 
       {/* Main Canvas Area */}
-      <div className="flex min-h-0 flex-col gap-3 py-1">
+      <div className="flex min-h-0 flex-col gap-2 py-0.5">
         {!hasImage ? (
           <div
             role="button"
@@ -893,12 +898,12 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
                 fileInputRef.current?.click();
               }
             }}
-            className="flex min-h-[180px] cursor-pointer flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed border-border/60 bg-muted/20 p-5 text-center transition-colors hover:bg-muted/35"
+            className="flex min-h-[168px] cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/60 bg-muted/20 p-4 text-center transition-colors hover:bg-muted/35"
             data-testid="occlusion-empty-dropzone"
           >
             <Plus size={20} className="text-muted-foreground" aria-hidden="true" />
             <p className="max-w-sm text-xs text-muted-foreground">{t('occlusion.uploadPrompt')}</p>
-            <DsButton type="button" variant="default" size="sm" className="text-xs">
+            <DsButton type="button" variant="ghost" size="sm" className={cn('!h-8 !min-h-0 bg-foreground/[0.05] px-3 text-xs hover:bg-foreground/[0.09]', coarseHitClassFor32)}>
               <UploadSimple size={14} />
               <span>{t('occlusion.chooseImage')}</span>
             </DsButton>

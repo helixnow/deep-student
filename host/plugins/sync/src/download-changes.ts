@@ -32,7 +32,9 @@ type OrderedChange = { device: string; seq: bigint; version: bigint; change: Eng
 export async function commitDownloadProgress(
   storage: CloudStorage, downloaded: DownloadChangesResult, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
 ): Promise<void> {
+  options.assertLeaseHealthy?.();
   const instance = await ensureRemoteInstanceId(storage, options, openState);
+  options.assertLeaseHealthy?.();
   const state = openState();
   for (const [device, seq] of downloaded.cursor_advancements) state.setCursor(instance, device, seq);
   for (const key of downloaded.legacy_processed_keys) state.markLegacyProcessed(instance, key);

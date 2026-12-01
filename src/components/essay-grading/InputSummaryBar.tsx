@@ -2,7 +2,9 @@ import React, { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowClockwise, CircleNotch, GraduationCap, PencilSimple, Plus, Robot } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import type { EssayTextStats } from '@/essay-grading/textStats';
+import { cn } from '@/utils/cn';
 import { useInlineConfirm } from './useInlineConfirm';
 
 interface InputSummaryBarProps {
@@ -61,10 +63,13 @@ export const InputSummaryBar: React.FC<InputSummaryBarProps> = ({
             onClick={onOpenCustomRubric}
             aria-label={t('essay_grading:mode.manage_custom_rubric')}
             title={t('essay_grading:mode.manage_custom_rubric')}
-            className="h-6 shrink-0 rounded-full border border-border/45 px-2 text-[11px] text-muted-foreground hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+            className={cn(
+              coarseHitClassFor28,
+              'hidden md:inline-flex h-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 rounded-md border border-border/45 px-2 text-2xs text-muted-foreground hover:border-primary/40 hover:bg-primary/10 hover:text-primary',
+            )}
           >
             <Plus size={11} className="shrink-0" />
-            <span className="essay-summary-btn-label hidden sm:inline">{t('essay_grading:mode.manage_custom_rubric_short')}</span>
+            <span className="essay-summary-btn-label">{t('essay_grading:mode.manage_custom_rubric_short')}</span>
           </DsButton>
         )}
         {modelName && (

@@ -9,6 +9,7 @@ export { headlessToolSchemas, trustedAutomationError } from './src/headless.ts';
 /** `api.ts` 的别名（`isTrustedAutomationPreauthorized as trustedAutomationPreauthorized`）。 */
 export { isTrustedAutomationPreauthorized as trustedAutomationPreauthorized } from './src/headless.ts';
 export { loadPersistedTodoListWithConn, restoreTodoListFromDbWithConn } from './repository/todo.ts';
+export { bindContinuedTodoVariant, clearTodoList, setTodoList } from './src/todo-store.ts';
 export {
   atomicWrite, resolvePersonaPath, validatePersonaContent, withCustomAgentFileLock,
 } from './src/custom-agent.ts';

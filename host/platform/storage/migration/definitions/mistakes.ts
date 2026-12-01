@@ -333,6 +333,14 @@ export const V20261130_SYNC_CONFLICTS: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261201_STRUCTURED_SYNC_RECORD_IDS: MigrationDefSpec = {
+  refineryVersion: 20261201,
+  name: 'structured_sync_record_ids',
+  file: 'mistakes/V20261201__structured_sync_record_ids.sql',
+  expectedTables: ['review_session_mistakes', '__change_log'],
+  idempotent: true,
+};
+
 /** Rust `MISTAKES_MIGRATIONS` 的迁移列表（Rust 中内联在 MigrationSet 里）。 */
 export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20260130_INIT,
@@ -360,4 +368,5 @@ export const MISTAKES_MIGRATIONS_LIST: readonly MigrationDefSpec[] = [
   V20261005_FSRS_LEARNING_STEP,
   V20261129_FSRS7_LOG_MEMORY,
   V20261130_SYNC_CONFLICTS,
+  V20261201_STRUCTURED_SYNC_RECORD_IDS,
 ];

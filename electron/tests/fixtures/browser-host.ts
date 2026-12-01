@@ -75,10 +75,10 @@ const BRIDGE_SCRIPT = `(function () {
 function callShell(op: string, args?: unknown): Promise<ShellResult> {
   if (port === null) return Promise.resolve({ ok: false, error: 'host port was not connected' });
   const id = `browser-op-${++sequence}`;
-  return new Promise<ShellResult>((resolve) => {
+  return new Promise<ShellResult>((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      resolve({ ok: false, error: `shell request timed out: ${op}` });
+      reject(new Error(`shell request timed out: ${op}`));
     }, 30_000);
     pending.set(id, { resolve, timer });
     port!.postMessage({ kind: 'shell-request', id, op, args: args ?? {} });
@@ -112,7 +112,7 @@ async function waitForPath(path: string, timeoutMs = 10_000): Promise<Record<str
     if (typeof state === 'object' && state !== null && (state as { path?: unknown }).path === path) return last;
     await sleep(150);
   }
-  return { error: `timed out waiting for ${path}`, last };
+  throw new Error(`timed out waiting for path ${path}: ${JSON.stringify(last)}`);
 }
 
 async function waitForProbe(tag: string, sourceOrigin: string, timeoutMs = 10_000): Promise<{ args?: unknown; source?: unknown; headers?: unknown }> {
@@ -128,7 +128,17 @@ async function waitForProbe(tag: string, sourceOrigin: string, timeoutMs = 10_00
     if (probe !== undefined) return probe;
     await sleep(100);
   }
-  return { source: { error: `timed out waiting for origin_probe ${tag} from ${sourceOrigin}` }, headers: null, args: { tag } };
+  throw new Error(`timed out waiting for origin_probe ${tag} from ${sourceOrigin}: ${JSON.stringify(probes)}`);
+}
+
+async function waitForContentEvent(event: string, url: string, from: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (contentEvents.slice(from).some(entry =>
+      entry.event === event && (entry.payload as { url?: unknown })?.url === url)) return;
+    await sleep(50);
+  }
+  throw new Error(`timed out waiting for ${event} at ${url}: ${JSON.stringify(contentEvents.slice(from))}`);
 }
 
 async function runScenario(): Promise<Record<string, unknown>> {
@@ -192,7 +202,7 @@ async function runScenario(): Promise<Record<string, unknown>> {
   const eventsBeforeB = contentEvents.length;
   report.navigateB = await callShell('browser.navigate', { url: `${origin}/b` });
   report.pathB = await waitForPath('/b');
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await waitForContentEvent('dstu-browser://page-finished', `${origin}/b`, eventsBeforeB);
   report.contentEventsB = contentEvents.slice(eventsBeforeB);
   report.back = await callShell('browser.goBack');
   report.pathBack = await waitForPath('/a');
@@ -207,7 +217,7 @@ async function runScenario(): Promise<Record<string, unknown>> {
   const eventsBeforeBlocked = contentEvents.length;
   report.agentGuardOn = await callShell('browser.setAgentNavigationPolicy', { agentPrivateNetworkGuard: true, agentAllowInsecureHttp: true });
   report.agentBlockedNavigate = await callShell('browser.navigate', { url: 'http://10.255.255.1/agent-blocked' });
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await waitForContentEvent('dstu-browser://navigation-blocked', 'http://10.255.255.1/agent-blocked', eventsBeforeBlocked);
   report.agentGuardOff = await callShell('browser.setAgentNavigationPolicy', { agentPrivateNetworkGuard: false, agentAllowInsecureHttp: false });
   report.contentEventsBlocked = contentEvents.slice(eventsBeforeBlocked);
   report.hide = await callShell('browser.setContentVisibility', { visible: false, focus: false });

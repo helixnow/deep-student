@@ -629,39 +629,26 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
         return loadLearnerProfileBlock(memory, budget, log, execution.options.memoryEnabled);
       },
       memoryKernel: async execution => {
-        if (execution.options.memoryEnabled === false) {
-          return { kernel: null, delta: null, handled: true };
-        }
+        const suppressed = { kernel: null, delta: null, handled: true };
+        if (execution.options.memoryEnabled === false) return suppressed;
         const provider = ctx.get('memoryProvider');
-        if (!provider || !ctx.get('vfs')) {
-          return { kernel: null, delta: null, handled: false };
-        }
         try {
-          const conn = chatDb();
+          if (!provider || !ctx.get('vfs')) {
+            return (provider ?? ctx.get('memory'))?.isPrivacyMode() ? suppressed : { ...suppressed, handled: false };
+          }
           const req = {
             sessionId: execution.sessionId,
             memoryEnabled: execution.options.memoryEnabled,
             mode: sessionMode(execution.sessionId),
           };
-          const existing = getMemoryKernelSnapshotWithConn(conn, execution.sessionId);
-          if (existing === null) {
-            const fresh = provider.buildSessionSnapshot(req);
-            const frozen = freezeMemoryKernelSnapshotWithConn(conn, execution.sessionId, fresh);
-            return {
-              kernel: frozen.renderedKernel !== '' ? frozen.renderedKernel : null,
-              delta: null,
-              handled: true,
-            };
-          }
-          const delta = provider.buildSessionDelta(req, existing);
-          return {
-            kernel: existing.renderedKernel !== '' ? existing.renderedKernel : null,
-            delta,
-            handled: true,
-          };
+          const prompt = provider.buildSessionPrompt(req, {
+            load: () => getMemoryKernelSnapshotWithConn(chatDb(), req.sessionId),
+            freeze: snapshot => freezeMemoryKernelSnapshotWithConn(chatDb(), req.sessionId, snapshot),
+          });
+          return { ...prompt, handled: true };
         } catch (error) {
           log.warn(`[ChatV2::pipeline] memoryKernel snapshot failed (session=${execution.sessionId}): ${errorMessage(error)}`);
-          return { kernel: null, delta: null, handled: false };
+          return suppressed;
         }
       },
       pluginExtensions: async execution => {
@@ -685,9 +672,12 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
       agentsInstructions: execution => loadProjectAgentsInstructions(agentsPorts, execution.sessionId),
       activeGoal: sessionId => loadActiveGoalSummary(chatDb, log, sessionId),
       insightHints: execution => {
+        if (execution.options.memoryEnabled === false) return null;
         const hints = ctx.get('insightHints');
-        if (!hints || !ctx.get('vfs')) return null;
+        const memory = ctx.get('memoryProvider') ?? memoryPrompt();
+        if (!hints || !memory || !ctx.get('vfs')) return null;
         try {
+          if (memory.isPrivacyMode()) return null;
           return hints.existenceHints({ sessionId: execution.sessionId, userMessageId: execution.userMessageId,
             userContent: execution.userContent });
         } catch (error) {

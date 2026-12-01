@@ -108,6 +108,7 @@ it.each(['download', 'bidirectional'] as const)('progress_v2_download_paths_enfo
   peer(cloud, 'writer', 4, 2); shard(cloud, 2);
   const apply = vi.fn(() => { throw new Error('must not apply through a sequence gap'); });
   const pass = { ...options, compression, openState: () => host.ctx.syncSupport.state, application: { apply },
+    localStorage: { pathOf: (name: string) => `${host.app.dataDir}/${name}.db` },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as SyncPassOptions;
   const local = createManifest('reader', {}), emitter = new OptionalEmitter(null);

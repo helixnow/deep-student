@@ -8,7 +8,8 @@ import type { WindowRef } from '../../../kernel/api.ts';
 import type { SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { ChatMessage, ChatV2Database } from '../api.ts';
 import {
-  loadPersistedTodoListWithConn, restoreTodoListFromDbWithConn, todoCompletedCount, todoIsAllDone, todoTotalCount,
+  bindContinuedTodoVariant, clearTodoList, loadPersistedTodoListWithConn, setTodoList,
+  todoCompletedCount, todoIsAllDone, todoTotalCount,
 } from '../../agent-orchestration/portable.ts';
 import type { PersistedTodoList } from '../../agent-orchestration/api.ts';
 import { getMessageBlocks, type StoredBlock } from '../repository/blocks.ts';
@@ -82,42 +83,35 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
   variantId: string | null, options: SendOptions | null, window: WindowRef): Promise<string> {
   const { database, state, log } = deps;
   log.info(`[ChatV2::handlers] chat_v2_continue_message: session_id=${sessionId}, message_id=${messageId}, variant_id=${debugOption(variantId)}`);
-  ensureSessionWritable(databaseOperation(() => database.getConnSafe()), sessionId);
+  const conn = databaseOperation(() => database.getConnSafe());
+  ensureSessionWritable(conn, sessionId);
+  const candidate = getMessage(conn, messageId);
+  const original = candidate?.sessionId === sessionId ? candidate : null;
+  const requestedVariant = variantId?.trim() || original?.activeVariantId?.trim() || undefined;
 
   // load_persisted_todo_list(&db, ..): `db.get_conn()` and the row read share one error wrapper.
   const todoLog = { info: (message: string) => log.info(message) };
   let todoInfo: PersistedTodoList | null;
-  try { todoInfo = loadPersistedTodoListWithConn(database.getConn(), sessionId, todoLog); }
+  try { todoInfo = loadPersistedTodoListWithConn(database.getConn(), sessionId, todoLog, { messageId, variantId: requestedVariant }); }
   catch (error) { throw new ChatV2Error('Other', `Failed to load TodoList: ${errorText(error)}`); }
+  const targetVariantId = requestedVariant ?? (todoInfo?.variantId?.trim() || null);
 
-  let persistedMessageId: string;
-  let persistedVariantId: string | null;
   if (todoInfo !== null) {
-    const { list: todoList, messageId: todoMessageId, variantId: todoVariantId } = todoInfo;
-    persistedMessageId = todoMessageId;
-    persistedVariantId = todoVariantId;
-    if (persistedMessageId !== messageId) {
-      log.warn(`[ChatV2::handlers] Message ID mismatch: expected=${persistedMessageId}, got=${messageId}`);
-    }
+    const todoList = todoInfo.list;
     if (todoIsAllDone(todoList)) {
       // boundary-allow todo-marker: Rust error text verbatim (send_message.rs:2063).
       throw new ChatV2Error('Validation', 'TODO list is already complete. No need to continue.');
     }
     log.info(`[ChatV2::handlers] Found incomplete TODO list: id=${todoList.id}, title=${todoList.title}, progress=${todoCompletedCount(todoList)}/${todoTotalCount(todoList)}`);
   } else {
-    const conn = databaseOperation(() => database.getConnSafe());
-    const candidate = getMessage(conn, messageId);
-    const blocks = candidate !== null && candidate.sessionId === sessionId ? getMessageBlocks(conn, messageId) : [];
-    if (candidate === null || candidate.sessionId !== sessionId || !isResumableAssistantMessage(candidate, variantId, blocks)) {
+    if (original === null || !isResumableAssistantMessage(original, targetVariantId, getMessageBlocks(conn, messageId))) {
       // boundary-allow todo-marker: Rust error text verbatim (send_message.rs:2044).
       throw new ChatV2Error('Validation', 'No incomplete TODO list found. Cannot continue execution.');
     }
-    persistedMessageId = messageId;
-    persistedVariantId = null;
     log.info(`[ChatV2::handlers] Continuing interrupted/truncated assistant message in-place without TODO list: session_id=${sessionId}, message_id=${messageId}`);
   }
 
-  // admit_or_block, then try_register_stream_owned before any memory restore (the 🔧 ordering fix).
+  // Admit and register the stream before restoring the persisted list.
   if (state.killSwitch.isTripped()) throw new ChatV2Error('Other', KILL_SWITCH_BLOCKED_MESSAGE);
   const registration = state.tryRegisterStreamOwned(sessionId);
   if (registration === null) {
@@ -125,17 +119,15 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
       : 'Session has an active stream. Please wait for completion or cancel first.');
   }
   const guard = new StreamGuard(state, sessionId, registration);
+  let releaseTodoVariant: (() => void) | undefined;
   let spawned = false;
   try {
-    if (todoInfo !== null) {
-      try { restoreTodoListFromDbWithConn(database.getConn(), sessionId, todoLog); }
-      catch (error) { throw new ChatV2Error('Other', `Failed to restore TodoList: ${errorText(error)}`); }
-    }
+    if (original === null) throw new ChatV2Error('MessageNotFound', messageId);
+    const target = { messageId, variantId: targetVariantId };
+    if (todoInfo === null) clearTodoList(sessionId, target);
+    else setTodoList(sessionId, target, todoInfo.list);
+    releaseTodoVariant = bindContinuedTodoVariant(sessionId, target);
 
-    const original = getMessage(databaseOperation(() => database.getConnSafe()), persistedMessageId);
-    if (original === null) throw new ChatV2Error('MessageNotFound', persistedMessageId);
-
-    const targetVariantId = variantId ?? persistedVariantId ?? original.activeVariantId ?? null;
     if (targetVariantId !== null) {
       const variant = original.variants?.find(v => v.id === targetVariantId);
       if (variant !== undefined && variant.status !== 'interrupted') {
@@ -154,7 +146,7 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
     const merged = { ...(options ?? {}), isContinue: true, continueVariantId: targetVariantId,
       streamGeneration: registration.generation };
     const request: BackendSendRequest = {
-      sessionId, content: user.content, assistantMessageId: persistedMessageId, userContextRefs: restoredRefs,
+      sessionId, content: user.content, assistantMessageId: messageId, userContextRefs: restoredRefs,
       options: merged as BackendSendRequest['options'], userMessageId: null, pathMap: restoredPathMap, workspaceId: null,
     };
 
@@ -171,9 +163,9 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
         } else {
           log.error(`[ChatV2::handlers] Continue execution error: session_id=${sessionId}, error=${errorText(error)}`);
         }
-      } finally { guard.dispose(); }
+      } finally { releaseTodoVariant?.(); guard.dispose(); }
     })());
     spawned = true;
-    return persistedMessageId;
-  } finally { if (!spawned) guard.dispose(); }
+    return messageId;
+  } finally { if (!spawned) { releaseTodoVariant?.(); guard.dispose(); } }
 }

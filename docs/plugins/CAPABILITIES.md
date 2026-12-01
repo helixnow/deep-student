@@ -4,7 +4,7 @@
 > 与 DeepSeek Harness 的 `docs/capability-seams.md` 对齐：服务是插件之间唯一的跨 lane 编程接口，
 > 命令与事件是面向 UI/main 的线缆。插件编写指南见 `docs/plugins/SDK.md`。
 
-统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、159 个服务 seam、1068 / 1072 条契约命令（已注册 / 总计）、128 个契约事件。
+统计：共 45 个桌面模块（30 个业务插件、13 个平台插件、1 个内核插件、1 个外壳插件）、159 个服务 seam、1082 / 1086 条契约命令（已注册 / 总计）、128 个契约事件。
 
 ## 1. 服务 seam
 
@@ -33,9 +33,9 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `backendEvents` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `backgroundTasks` | 插件 | dstu.platform.diagnostics | — | dstu.agent-orchestration<br>dstu.backup<br>dstu.chat-pipeline<br>dstu.qbank<br>dstu.review<br>dstu.vfs-index | host/platform/diagnostics/api.ts | 9 | 1 |
 | `backup` | 插件 | dstu.backup | dstu.sync<br>dstu.sync-providers | — | host/plugins/backup/api.ts | 33 | 2 |
-| `browser` | 插件 | dstu.browser | — | dstu.browser | host/plugins/browser/api.ts | 39 | 13 |
+| `browser` | 插件 | dstu.browser | — | dstu.agent-orchestration<br>dstu.chat | host/plugins/browser/api.ts | 37 | 13 |
 | `browserSurface` | 插件 | **缺失** | — | dstu.browser | host/plugins/browser/api.ts | 0 | 0 |
-| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
+| `browserToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
 | `chat.send@1` | 插件 | dstu.chat-pipeline | — | — | host/plugins/chat-pipeline/api.ts | 0 | 0 |
 | `chatankiTools` | 插件 | dstu.chatanki | — | — | host/plugins/chatanki/api.ts | 0 | 1 |
 | `chatAttachmentErrors` | 插件 | dstu.chat | — | — | host/plugins/chat/api.ts | 107 | 6 |
@@ -56,15 +56,15 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `dstu` | 插件 | dstu.vfs | — | — | host/plugins/vfs/portable.ts | 58 | 6 |
 | `dstuPluginInstaller` | kernel | kernel（根 context） | dstu.plugin-workshop | — | host/kernel/plugin-admin.ts | 0 | 0 |
 | `dstuUpload` | 插件 | dstu.vfs | — | — | — | 58 | 6 |
-| `embedding@1` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `essayGrading` | 插件 | dstu.llm | — | dstu.review | host/plugins/llm/api.ts | 24 | 24 |
+| `embedding@1` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `essayGrading` | 插件 | dstu.llm | — | dstu.review | host/plugins/llm/api.ts | 26 | 24 |
 | `examSheetSession` | 插件 | dstu.media | — | dstu.qbank | host/plugins/media/api.ts | 75 | 7 |
 | `externalLlmConfigs` | 插件 | dstu.platform.storage | — | — | host/platform/storage/api.ts | 33 | 0 |
 | `featureFlags` | 插件 | dstu.platform.storage | dstu.browser | dstu.agent-skills<br>dstu.notes | host/platform/storage/api.ts | 33 | 0 |
 | `fileManagerPaths` | 插件 | dstu.platform.storage | — | dstu.platform.backup-config<br>dstu.media | host/platform/storage/api.ts | 33 | 0 |
 | `files` | 插件 | dstu.platform.files | — | dstu.agent-skills<br>dstu.backup<br>dstu.media<br>dstu.qbank<br>dstu.sync-providers<br>dstu.sync-support<br>dstu.vfs-handlers | host/platform/files/api.ts | 0 | 0 |
 | `governance` | 插件 | dstu.backup | — | dstu.agent-workspace<br>dstu.notes | host/plugins/backup/api.ts | 33 | 2 |
-| `gradingRubrics` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
+| `gradingRubrics` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
 | `hpiasResearch` | 插件 | dstu.memory | — | — | host/plugins/memory/api.ts | 34 | 3 |
 | `http` | 插件 | dstu.platform.http | — | dstu.agent-skills<br>dstu.browser<br>dstu.media<br>dstu.plugin-workshop<br>dstu.sync-providers<br>dstu.vfs | host/platform/http/api.ts | 0 | 0 |
 | `imageQuality` | 插件 | dstu.platform.storage | — | — | host/platform/storage/api.ts | 33 | 0 |
@@ -72,35 +72,35 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `insight` | 插件 | dstu.memory | — | — | host/plugins/memory/api.ts | 34 | 3 |
 | `insightHints` | 插件 | dstu.memory | — | dstu.chat-pipeline | host/plugins/memory/api.ts | 34 | 3 |
 | `lanceEngine` | 插件 | dstu.vfs-index | — | — | host/plugins/vfs-index/api.ts | 3 | 7 |
-| `llm` | 插件 | dstu.llm | dstu.chatanki<br>dstu.translation | dstu.shell<br>dstu.anki<br>dstu.chat<br>dstu.chat-pipeline<br>dstu.media<br>dstu.memory<br>dstu.qbank | host/plugins/llm/api.ts | 24 | 24 |
-| `llmAdapterInfos` | 插件 | dstu.llm | — | dstu.anki | host/plugins/llm/api.ts | 24 | 24 |
+| `llm` | 插件 | dstu.llm | dstu.chatanki<br>dstu.translation | dstu.shell<br>dstu.anki<br>dstu.chat<br>dstu.chat-pipeline<br>dstu.media<br>dstu.memory<br>dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
+| `llmAdapterInfos` | 插件 | dstu.llm | — | dstu.anki | host/plugins/llm/api.ts | 26 | 24 |
 | `llmAdapters` | 插件 | dstu.llm-providers | dstu.llm | — | host/plugins/llm-providers/api.ts | 5 | 0 |
-| `llmAnkiRouting` | 插件 | dstu.llm | — | dstu.anki | host/plugins/llm/api.ts | 24 | 24 |
+| `llmAnkiRouting` | 插件 | dstu.llm | — | dstu.anki | host/plugins/llm/api.ts | 26 | 24 |
 | `llmCodexAuth` | 插件 | dstu.llm-providers | dstu.llm<br>dstu.translation | dstu.media | host/plugins/llm-providers/api.ts | 5 | 0 |
-| `llmContextCompiler` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmEmbeddingModels` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmFileOcr` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmHttp` | 插件 | dstu.llm | dstu.translation | dstu.chat-pipeline<br>dstu.media | host/plugins/llm/api.ts | 24 | 24 |
-| `llmMcpTools` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmModel2Messages` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmModel2Streaming` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 24 | 24 |
+| `llmContextCompiler` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmEmbeddingModels` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmFileOcr` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmHttp` | 插件 | dstu.llm | dstu.translation | dstu.chat-pipeline<br>dstu.media | host/plugins/llm/api.ts | 26 | 24 |
+| `llmMcpTools` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmModel2Messages` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmModel2Streaming` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 26 | 24 |
 | `llmMultimodal` | 插件 | dstu.llm-providers | — | — | host/plugins/llm-providers/api.ts | 5 | 0 |
 | `llmOcr` | 插件 | dstu.llm-providers | — | — | host/plugins/llm-providers/api.ts | 5 | 0 |
-| `llmOcrHedge` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmOcrModels` | 插件 | dstu.llm | — | dstu.chat-pipeline<br>dstu.media<br>dstu.qbank | host/plugins/llm/api.ts | 24 | 24 |
-| `llmOcrPages` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 24 | 24 |
-| `llmOcrRegions` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmProviderRequests` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmQuestionAuthoring` | 插件 | dstu.llm | — | dstu.qbank | host/plugins/llm/api.ts | 24 | 24 |
-| `llmQuestionParsing` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmRag` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmRawPrompt` | 插件 | dstu.llm | — | dstu.anki<br>dstu.chat-pipeline<br>dstu.memory<br>dstu.review | host/plugins/llm/api.ts | 24 | 24 |
+| `llmOcrHedge` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmOcrModels` | 插件 | dstu.llm | — | dstu.chat-pipeline<br>dstu.media<br>dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
+| `llmOcrPages` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 26 | 24 |
+| `llmOcrRegions` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmProviderRequests` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmQuestionAuthoring` | 插件 | dstu.llm | — | dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
+| `llmQuestionParsing` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmRag` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmRawPrompt` | 插件 | dstu.llm | — | dstu.anki<br>dstu.chat-pipeline<br>dstu.memory<br>dstu.review | host/plugins/llm/api.ts | 26 | 24 |
 | `llmReplay` | 插件 | **缺失** | — | — | host/plugins/llm-providers/api.ts | 0 | 0 |
-| `llmReranker` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
-| `llmStreamEvents` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 24 | 24 |
-| `llmStreaming` | 插件 | dstu.llm | — | dstu.anki<br>dstu.qbank | host/plugins/llm/api.ts | 24 | 24 |
+| `llmReranker` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
+| `llmStreamEvents` | 插件 | dstu.llm | — | dstu.chat-pipeline | host/plugins/llm/api.ts | 26 | 24 |
+| `llmStreaming` | 插件 | dstu.llm | — | dstu.anki<br>dstu.qbank | host/plugins/llm/api.ts | 26 | 24 |
 | `llmUsage` | 插件 | dstu.platform.storage | — | dstu.chat-pipeline | host/platform/storage/api.ts | 33 | 0 |
-| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
+| `llmWebSearchFallback` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
 | `log` | 插件 | dstu.platform.log | dstu.platform.secrets<br>dstu.platform.storage<br>dstu.browser<br>dstu.mcp<br>dstu.memory | — | host/platform/log/api.ts | 14 | 1 |
 | `mastery` | 插件 | dstu.review | dstu.sync | dstu.memory<br>dstu.qbank<br>dstu.review | host/plugins/review/api.ts | 70 | 1 |
 | `masteryProfileSink` | 插件 | dstu.memory | — | dstu.review | host/plugins/memory/api.ts<br>host/plugins/review/api.ts | 34 | 3 |
@@ -140,7 +140,7 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `pendingMemoryCandidates` | 插件 | dstu.anki | — | — | host/plugins/anki/api.ts | 61 | 2 |
 | `pluginAgentTools` | kernel | kernel（根 context） | — | dstu.agent-skills | host/kernel/plugin-agent-tools.ts | 0 | 0 |
 | `pluginCaller` | kernel | kernel（根 context） | — | dstu.plugin-services | host/kernel/plugin-caller.ts | 0 | 0 |
-| `pluginModel` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 24 | 24 |
+| `pluginModel` | 插件 | dstu.llm | — | — | host/plugins/llm/api.ts | 26 | 24 |
 | `pluginNotify` | 插件 | dstu.plugin-services | — | — | host/plugins/plugin-services/api.ts | 0 | 0 |
 | `plugins` | 插件 | dstu.plugins | — | — | host/kernel/plugins.ts | 11 | 3 |
 | `pluginSchedule` | 插件 | dstu.plugin-services | — | — | host/plugins/plugin-services/api.ts | 0 | 0 |
@@ -156,14 +156,14 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `reviewSchedulers` | 插件 | dstu.review | — | — | host/plugins/review/api.ts | 70 | 1 |
 | `runtimeRoots` | 插件 | dstu.agent-workspace | — | dstu.browser<br>dstu.chat-pipeline<br>dstu.media | host/plugins/agent-workspace/api.ts | 12 | 9 |
 | `secrets` | 插件 | dstu.platform.secrets | dstu.platform.settings<br>dstu.platform.storage<br>dstu.backup<br>dstu.llm<br>dstu.mcp<br>dstu.sync<br>dstu.sync-providers | dstu.media | host/platform/secrets/api.ts | 11 | 1 |
-| `settings` | 插件 | dstu.platform.settings | dstu.plugins<br>dstu.platform.backup-config<br>dstu.agent-orchestration<br>dstu.agent-skills<br>dstu.agent-workspace<br>dstu.backup<br>dstu.browser<br>dstu.chat-pipeline<br>dstu.chatanki<br>dstu.llm<br>dstu.llm-providers<br>dstu.mcp<br>dstu.media<br>dstu.memory<br>dstu.plugin-services<br>dstu.vfs-handlers | dstu.shell<br>dstu.anki<br>dstu.chat<br>dstu.notes<br>dstu.plugin-workshop<br>dstu.vfs<br>dstu.vfs-index | host/platform/settings/api.ts | 0 | 0 |
+| `settings` | 插件 | dstu.platform.settings | dstu.plugins<br>dstu.platform.backup-config<br>dstu.agent-orchestration<br>dstu.agent-skills<br>dstu.agent-workspace<br>dstu.backup<br>dstu.browser<br>dstu.chat-pipeline<br>dstu.chatanki<br>dstu.llm<br>dstu.llm-providers<br>dstu.mcp<br>dstu.media<br>dstu.memory<br>dstu.plugin-services<br>dstu.vfs-handlers | dstu.shell<br>dstu.anki<br>dstu.chat<br>dstu.notes<br>dstu.plugin-workshop<br>dstu.vfs<br>dstu.vfs-index | host/platform/settings/api.ts | 11 | 0 |
 | `shell` | kernel | kernel（根 context） | — | — | host/kernel/core.ts | 0 | 0 |
 | `shellWindows` | 插件 | dstu.shell | — | — | electron/api.ts | 23 | 10 |
 | `startupGate` | 插件 | dstu.shell | — | dstu.platform.storage<br>dstu.backup | electron/api.ts | 23 | 10 |
 | `storage` | 插件 | dstu.platform.storage | dstu.platform.diagnostics<br>dstu.platform.settings<br>dstu.agent-orchestration<br>dstu.agent-skills<br>dstu.agent-workspace<br>dstu.anki<br>dstu.backup<br>dstu.browser<br>dstu.chat<br>dstu.chat-pipeline<br>dstu.integration<br>dstu.media<br>dstu.memory<br>dstu.notes<br>dstu.qbank<br>dstu.review<br>dstu.sync<br>dstu.sync-support<br>dstu.vfs<br>dstu.vfs-index<br>dstu.vfs-repos | dstu.plugins<br>dstu.shell<br>dstu.plugin-workshop | host/platform/storage/api.ts | 33 | 0 |
 | `storageStartupSync` | 插件 | dstu.sync-startup | — | dstu.platform.storage | host/platform/storage/api.ts | 0 | 1 |
 | `studyData` | 插件 | dstu.plugin-services | — | — | host/plugins/plugin-services/api.ts | 0 | 0 |
-| `sync` | 插件 | dstu.sync | — | dstu.backup | host/plugins/sync/api.ts | 28 | 1 |
+| `sync` | 插件 | dstu.sync | — | dstu.backup | host/plugins/sync/api.ts | 31 | 1 |
 | `syncProvider` | 插件 | dstu.sync-providers | dstu.sync | — | host/plugins/sync-providers/api.ts | 14 | 1 |
 | `syncSupport` | 插件 | dstu.sync-support | dstu.sync | — | host/plugins/sync-support/api.ts | 0 | 1 |
 | `systemNotification` | 插件 | dstu.shell | — | dstu.chat<br>dstu.plugin-services | electron/api.ts | 23 | 10 |
@@ -181,8 +181,8 @@ lowerCamelCase，不带版本号、点号或 `@`；版本由 `api.ts` 导出的�
 | `vfsUnitBuilder` | 插件 | dstu.vfs-index | dstu.vfs-handlers | dstu.browser<br>dstu.vfs | — | 3 | 7 |
 | `vfsWorker` | 插件 | dstu.vfs-repos | — | — | host/plugins/vfs-repos/types/services.ts | 0 | 0 |
 | `virtualFilePolicy` | 插件 | dstu.platform.storage | — | dstu.vfs | host/platform/storage/api.ts | 33 | 0 |
-| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 39 | 13 |
-| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 39 | 13 |
+| `webpageToolPolicy` | 插件 | dstu.browser | — | — | host/plugins/browser/api.ts | 37 | 13 |
+| `webSearch` | 插件 | dstu.browser | dstu.mcp | — | host/plugins/mcp/api.ts | 37 | 13 |
 
 说明：平台插件（`host/platform/*`）与 kernel 服务也列入表中；kernel 服务挂在根 context，插件无需 inject。
 服务版本见提供方 `api.ts` 导出的描述对象（如 `export const ankiService = { name: 'anki', version: '1.0.0' }`）。
@@ -301,7 +301,8 @@ graph LR
   s_backup -->|inject| p_dstu_sync_providers
   s_browser(["browser"]):::service
   p_dstu_browser -->|provides| s_browser
-  s_browser -.->|get| p_dstu_browser
+  s_browser -.->|get| p_dstu_agent_orchestration
+  s_browser -.->|get| p_dstu_chat
   s_browserSurface(["browserSurface"]):::missing
   s_browserSurface -.->|get| p_dstu_browser
   s_browserToolPolicy(["browserToolPolicy"]):::service
@@ -876,7 +877,7 @@ graph LR
 | `dstu.platform.paths` | F4-platform | 平台 | `paths` | — | 0 | host/platform/paths/index.ts |
 | `dstu.platform.secrets` | F4-security | 平台 | `secrets` | `paths`<br>`log` | 11 | host/platform/secrets/index.ts |
 | `dstu.platform.backup-config` | F4-security | 平台 | — | `settings`<br>`paths` | 5 | host/platform/settings/backup-commands.ts |
-| `dstu.platform.settings` | F4-platform | 平台 | `settings` | `storage`<br>`secrets` | 0 | host/platform/settings/index.ts |
+| `dstu.platform.settings` | F4-platform | 平台 | `settings` | `storage`<br>`secrets` | 11 | host/platform/settings/index.ts |
 | `dstu.platform.storage` | F3-storage | 平台 | `storage`<br>`dataSpace`<br>`featureFlags`<br>`injectionBudget`<br>`noteAssets`<br>`imageQuality`<br>`llmUsage`<br>`fileManagerPaths`<br>`virtualFilePolicy`<br>`externalLlmConfigs` | `secrets`<br>`paths`<br>`log` | 33 | host/platform/storage/index.ts |
 | `dstu.vector` | F7-native | 平台 | `vector` | — | 0 | host/platform/vector/index.ts |
 | `dstu.shell` | F2-shell | 外壳 | `startupGate`<br>`systemNotification`<br>`shellWindows` | — | 23 | electron/index.ts |
@@ -886,12 +887,12 @@ graph LR
 | `dstu.agent-workspace` | L05-agent-workspace | 业务 | `agentApproval`<br>`agentWorkspace`<br>`agentWorkspaceTools`<br>`agentVfsResolver`<br>`agentCompletionOutbox`<br>`runtimeRoots`<br>`agentTransformSandbox`<br>`agentCardReadScope` | `settings`<br>`storage` | 12 | host/plugins/agent-workspace/index.ts |
 | `dstu.anki` | L16-anki | 业务 | `anki`<br>`pendingMemoryCandidates` | `paths`<br>`storage` | 61 | host/plugins/anki/index.ts |
 | `dstu.backup` | L21-backup-governance | 业务 | `backup`<br>`governance`<br>`cloudConfig` | `storage`<br>`settings`<br>`secrets` | 33 | host/plugins/backup/index.ts |
-| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 39 | host/plugins/browser/index.ts |
+| `dstu.browser` | L19-mcp-browser | 业务 | `webSearch`<br>`llmWebSearchFallback`<br>`browser`<br>`browserToolPolicy`<br>`webpageToolPolicy` | `settings`<br>`storage`<br>`log`<br>`featureFlags` | 37 | host/plugins/browser/index.ts |
 | `dstu.chat` | L04-chat-session | 业务 | `chatState`<br>`chatSession`<br>`chatAttachmentErrors`<br>`chatRetrievalScope`<br>`chatWorkerRuntime` | `storage`<br>`vfs` | 107 | host/plugins/chat/index.ts |
 | `dstu.chat-pipeline` | L03-chat-pipeline | 业务 | `chatPipeline`<br>`chatPipelineHooks`<br>`chat.send@1` | `nativeTokenizer`<br>`chatSession`<br>`settings`<br>`storage`<br>`vfsRepo`<br>`agentVfsResolver` | 0 | host/plugins/chat-pipeline/index.ts |
 | `dstu.chatanki` | L24-chatanki | 业务 | `chatankiTools` | `settings`<br>`review`<br>`llm`<br>`anki` | 0 | host/plugins/chatanki/index.ts |
 | `dstu.integration` | L22-app-commands | 业务 | `appCommandState` | `storage` | 0 | host/plugins/integration/index.ts |
-| `dstu.llm` | L02-llm-manager | 业务 | `llm`<br>`embedding@1`<br>`llmReranker`<br>`essayGrading`<br>`gradingRubrics`<br>`llmStreaming`<br>`llmAdapterInfos`<br>`llmEmbeddingModels`<br>`llmOcrModels`<br>`llmRag`<br>`llmOcrRegions`<br>`llmOcrHedge`<br>`llmQuestionParsing`<br>`llmModel2Messages`<br>`llmProviderRequests`<br>`llmStreamEvents`<br>`llmAnkiRouting`<br>`llmMcpTools`<br>`llmModel2Streaming`<br>`llmHttp`<br>`llmRawPrompt`<br>`pluginModel`<br>`llmQuestionAuthoring`<br>`llmOcrPages`<br>`llmFileOcr`<br>`llmContextCompiler` | `settings`<br>`secrets`<br>`vfsDatabase`<br>`vfsRepo`<br>`llmAdapters`<br>`nativeTokenizer`<br>`nativeImage`<br>`injectionBudget`<br>`llmCodexAuth` | 24 | host/plugins/llm/index.ts |
+| `dstu.llm` | L02-llm-manager | 业务 | `llm`<br>`embedding@1`<br>`llmReranker`<br>`essayGrading`<br>`gradingRubrics`<br>`llmStreaming`<br>`llmAdapterInfos`<br>`llmEmbeddingModels`<br>`llmOcrModels`<br>`llmRag`<br>`llmOcrRegions`<br>`llmOcrHedge`<br>`llmQuestionParsing`<br>`llmModel2Messages`<br>`llmProviderRequests`<br>`llmStreamEvents`<br>`llmAnkiRouting`<br>`llmMcpTools`<br>`llmModel2Streaming`<br>`llmHttp`<br>`llmRawPrompt`<br>`pluginModel`<br>`llmQuestionAuthoring`<br>`llmOcrPages`<br>`llmFileOcr`<br>`llmContextCompiler` | `settings`<br>`secrets`<br>`vfsDatabase`<br>`vfsRepo`<br>`llmAdapters`<br>`nativeTokenizer`<br>`nativeImage`<br>`injectionBudget`<br>`llmCodexAuth` | 26 | host/plugins/llm/index.ts |
 | `dstu.llm-providers` | L01-llm-providers | 业务 | `llmAdapters`<br>`llmOcr`<br>`llmMultimodal`<br>`llmCodexAuth` | `settings` | 5 | host/plugins/llm-providers/index.ts |
 | `dstu.mcp` | L19-mcp-browser | 业务 | `mcp` | `settings`<br>`secrets`<br>`webSearch`<br>`log` | 23 | host/plugins/mcp/index.ts |
 | `dstu.media` | L18-media-docs | 业务 | `media`<br>`docs`<br>`ocr`<br>`examSheetSession`<br>`mediaTranscriber`<br>`pageRasterizer`<br>`questionImportVision` | `settings`<br>`paths`<br>`storage` | 75 | host/plugins/media/index.ts |
@@ -901,7 +902,7 @@ graph LR
 | `dstu.plugin-workshop` | — | 业务 | `pluginWorkshop` | `paths`<br>`agentTools`<br>`chatSession`<br>`chatPipeline`<br>`dstuPluginInstaller` | 0 | host/plugins/plugin-workshop/index.ts |
 | `dstu.qbank` | L14-qbank | 业务 | `qbank` | `storage`<br>`paths` | 88 | host/plugins/qbank/index.ts |
 | `dstu.review` | L15-review-analytics | 业务 | `mastery`<br>`review`<br>`reviewPlan`<br>`reviewSchedulers` | `storage` | 70 | host/plugins/review/index.ts |
-| `dstu.sync` | L20-sync | 业务 | `sync` | `storage`<br>`paths`<br>`notes`<br>`backup`<br>`syncProvider`<br>`secrets`<br>`vfsDatabase`<br>`syncSupport`<br>`nativeCompression`<br>`vfsRepo`<br>`mastery` | 28 | host/plugins/sync/index.ts |
+| `dstu.sync` | L20-sync | 业务 | `sync` | `storage`<br>`paths`<br>`notes`<br>`backup`<br>`syncProvider`<br>`secrets`<br>`vfsDatabase`<br>`syncSupport`<br>`nativeCompression`<br>`vfsRepo`<br>`mastery` | 31 | host/plugins/sync/index.ts |
 | `dstu.sync-providers` | L23-sync-providers | 业务 | `syncProvider` | `secrets`<br>`backup`<br>`paths` | 14 | host/plugins/sync-providers/index.ts |
 | `dstu.sync-support` | L20-sync | 业务 | `syncSupport` | `storage`<br>`notes`<br>`vfsRepo` | 0 | host/plugins/sync-support/index.ts |
 | `dstu.translation` | L02-llm-manager | 业务 | `translation` | `llm`<br>`llmCodexAuth`<br>`llmHttp` | 6 | host/plugins/translation/index.ts |
@@ -995,6 +996,22 @@ graph LR
 - `pick_backup_directory`
 - `clear_backup_directory`
 - `get_default_backup_directory`
+
+</details>
+
+<details><summary><code>dstu.platform.settings</code>（11）</summary>
+
+- `save_setting`
+- `get_setting`
+- `delete_setting`
+- `get_settings_by_prefix`
+- `delete_settings_by_prefix`
+- `get_security_status`
+- `detect_tool_conflicts`
+- `get_tools_namespace_config`
+- `get_feature_flags`
+- `update_feature_flag`
+- `is_feature_enabled`
 
 </details>
 
@@ -1235,27 +1252,17 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.browser</code>（39）</summary>
+<details><summary><code>dstu.browser</code>（37）</summary>
 
-- `save_setting`
-- `get_setting`
-- `delete_setting`
-- `get_settings_by_prefix`
-- `delete_settings_by_prefix`
-- `get_security_status`
-- `detect_tool_conflicts`
-- `get_tools_namespace_config`
 - `get_cn_whitelist_config`
 - `get_provider_strategies_config`
 - `save_provider_strategies_config`
-- `get_feature_flags`
-- `update_feature_flag`
-- `is_feature_enabled`
 - `test_search_engine`
 - `test_web_search_connectivity`
 - `test_all_search_engines`
 - `network_probe`
 - `browser_open_session`
+- `browser_promote_to_interactive`
 - `browser_navigate`
 - `browser_back`
 - `browser_forward`
@@ -1276,6 +1283,14 @@ graph LR
 - `browser_list_downloads`
 - `browser_list_task_downloads`
 - `browser_scroll`
+- `browser_screenshot`
+- `browser_list_tabs`
+- `browser_new_tab`
+- `browser_switch_tab`
+- `browser_close_tab`
+- `browser_extract_content`
+- `browser_remote_input`
+- `browser_get_host_facts`
 
 </details>
 
@@ -1391,7 +1406,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.llm</code>（24）</summary>
+<details><summary><code>dstu.llm</code>（26）</summary>
 
 - `cancel_stream`
 - `llm_get_failover_policy`
@@ -1408,12 +1423,14 @@ graph LR
 - `simulate_budget_allocation`
 - `estimate_tokens`
 - `opencode_go_get_usage`
+- `deepseek_get_balance`
 - `check_api_config_status`
 - `restore_default_api_configs`
 - `fetch_vendor_models`
 - `call_llm_for_boundary`
 - `test_api_connection`
 - `test_deepseek_capability`
+- `probe_gateway_protocols`
 - `scan_external_llm_configs`
 - `probe_external_llm_candidate_models`
 - `import_external_llm_configs`
@@ -1831,7 +1848,7 @@ graph LR
 
 </details>
 
-<details><summary><code>dstu.sync</code>（28）</summary>
+<details><summary><code>dstu.sync</code>（31）</summary>
 
 - `data_governance_count_record_conflicts`
 - `data_governance_discard_quarantine`
@@ -1842,6 +1859,7 @@ graph LR
 - `data_governance_purge_resolved_conflicts`
 - `data_governance_list_quarantine`
 - `data_governance_list_record_conflicts`
+- `data_governance_get_record_conflict_local_data`
 - `data_governance_resolve_conflicts`
 - `data_governance_retry_quarantine`
 - `data_governance_retry_all_quarantine`
@@ -1858,6 +1876,8 @@ graph LR
 - `data_governance_mark_blob_deleted`
 - `data_governance_mark_asset_deleted`
 - `data_governance_list_unsynced_items`
+- `data_governance_create_pairing_code`
+- `data_governance_apply_pairing_code`
 - `data_governance_pairing_get_cloud_credentials`
 - `data_governance_pairing_save_cloud_credentials`
 - `data_governance_get_conflict_previews`
@@ -2314,7 +2334,7 @@ graph LR
 
 ### 5.7 命令声明与契约（未知 0，重复 0，契约未注册 4）
 
-契约中已定义但桌面 profile 未注册（已注册 1068 / 总计 1072）：
+契约中已定义但桌面 profile 未注册（已注册 1082 / 总计 1086）：
 
 | 命令 | lane |
 | --- | --- |
@@ -2342,7 +2362,7 @@ graph LR
 | `chat.send@1` | dstu.chat-pipeline |
 | `embedding@1` | dstu.llm |
 
-### 5.10 已提供但无运行时消费方（68）
+### 5.10 已提供但无运行时消费方（67）
 
 提供方已注册服务，但除提供方自身外没有 `inject` / `ctx.get` 使用；可能是生产路径未接线，需确认。
 
@@ -2356,7 +2376,6 @@ graph LR
 | `agentSubagent` | dstu.agent-orchestration |
 | `agentTransformSandbox` | dstu.agent-workspace |
 | `agentWorkspaceTools` | dstu.agent-workspace |
-| `browser` | dstu.browser |
 | `browserToolPolicy` | dstu.browser |
 | `chat.send@1` | dstu.chat-pipeline |
 | `chatankiTools` | dstu.chatanki |

@@ -505,7 +505,7 @@ async function renewOwnedCandidate(
   key: string,
   operationId: string,
   ttlMs: number,
-): Promise<void> {
+): Promise<bigint> {
   const bytes = await storage.get(key).catch(error => {
     throw new CloudStorageError('Network', spec.messages.renewReadFailed(errorDetail(error)));
   });
@@ -518,35 +518,65 @@ async function renewOwnedCandidate(
   } catch (error) {
     throw new CloudStorageError('Conflict', spec.messages.renewParseFailed(errorDetail(error)));
   }
-  if (lease.operation_id !== operationId || !lease.activation_committed) {
+  const now = nowEpochNanos();
+  if (lease.operation_id !== operationId || !lease.activation_committed
+    || (leaseExpiresAt(lease) ?? 0n) <= now) {
     throw new CloudStorageError('Conflict', spec.messages.renewOwnershipChanged);
   }
   validateTtl(spec, ttlMs);
-  lease.expires_at = toRfc3339(nowEpochNanos() + millisecondsToNanos(ttlMs));
+  const expiresAt = now + millisecondsToNanos(ttlMs);
+  lease.expires_at = toRfc3339(expiresAt);
   await putVerified(spec, storage, key, lease);
+  return expiresAt;
 }
 
 /** Cancellable async heartbeat; `stop()` waits for any in-flight renewal. */
 class LeaseHeartbeat {
   private stopped = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   private wake: (() => void) | null = null;
-  private lastError: unknown = null;
+  private readonly loss = new AbortController();
+  private expiresAt: bigint;
   private readonly done: Promise<void>;
 
   private readonly intervalMs: number;
-  private readonly renew: () => Promise<void>;
+  private readonly renew: () => Promise<bigint>;
   private readonly logPrefix: string;
 
   constructor(
     intervalMs: number,
-    renew: () => Promise<void>,
+    expiresAt: bigint,
+    renew: () => Promise<bigint>,
     logPrefix: string,
   ) {
     this.intervalMs = intervalMs;
+    this.expiresAt = expiresAt;
     this.renew = renew;
     this.logPrefix = logPrefix;
+    this.watchExpiry();
     this.done = this.run();
+  }
+
+  get lossSignal(): AbortSignal { return this.loss.signal; }
+
+  private watchExpiry(): void {
+    if (this.expiryTimer !== null) clearTimeout(this.expiryTimer);
+    if (this.failure() !== null || this.stopped) return;
+    const remainingNs = this.expiresAt - nowEpochNanos();
+    const delay = Math.min(2_147_483_647, Math.max(1, Math.ceil(Number(remainingNs) / 1_000_000)));
+    this.expiryTimer = setTimeout(() => {
+      this.expiryTimer = null;
+      this.watchExpiry();
+    }, delay);
+  }
+
+  private lose(error: unknown): void {
+    if (this.expiryTimer !== null) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
+    }
+    this.loss.abort(error);
   }
 
   private sleep(): Promise<void> {
@@ -565,13 +595,17 @@ class LeaseHeartbeat {
       await this.sleep();
       if (this.stopped) break;
       try {
-        await this.renew();
+        const priorFailure = this.failure();
+        if (priorFailure !== null) throw priorFailure;
+        const expiresAt = await this.renew();
+        const failure = this.failure();
+        if (failure !== null) throw failure;
+        this.expiresAt = expiresAt;
+        this.watchExpiry();
       } catch (error) {
-        // Same as tracing::error + break in Rust: stop renewing, let the caller
-        // observe the failure and finish remote writes promptly.
-        this.lastError = error;
+        this.lose(error ?? new CloudStorageError('Conflict', '租约续租失败'));
         defaultLogSink().error(
-          `${this.logPrefix} 心跳续租失败；本轮后续远端写入应尽快结束: `
+          `${this.logPrefix} 心跳续租失败: `
           + `${error instanceof Error ? error.message : String(error)}`,
         );
         break;
@@ -580,7 +614,10 @@ class LeaseHeartbeat {
   }
 
   failure(): unknown {
-    return this.lastError;
+    if (!this.lossSignal.aborted && nowEpochNanos() >= this.expiresAt) {
+      this.lose(new CloudStorageError('Conflict', '租约已过期'));
+    }
+    return this.lossSignal.aborted ? this.lossSignal.reason : null;
   }
 
   async stop(): Promise<void> {
@@ -588,6 +625,10 @@ class LeaseHeartbeat {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.expiryTimer !== null) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
     }
     const wake = this.wake;
     this.wake = null;
@@ -627,10 +668,13 @@ export class LeaseGuard {
     activeInProcessOperations.add(lease.operation_id);
   }
 
-  /** Last heartbeat renewal error, or `null` when renewals succeeded. */
+  /** A renewal failure or elapsed deadline permanently invalidates this guard. */
   heartbeatFailure(): unknown {
-    return this.heartbeat.failure();
+    return this.released ? new CloudStorageError('Conflict', '租约已释放') : this.heartbeat.failure();
   }
+
+  /** Aborts as soon as the heartbeat fails or its current deadline elapses. */
+  get lossSignal(): AbortSignal { return this.heartbeat.lossSignal; }
 
   /** Deletes only the object whose operation ID matches this guard. */
   async release(): Promise<void> {
@@ -722,7 +766,7 @@ export async function acquireLease(
     }
 
     const intervalMs = Math.max(ttlMs / 3, MIN_HEARTBEAT_INTERVAL_MS);
-    const heartbeat = new LeaseHeartbeat(intervalMs, () => renewOwnedCandidate(
+    const heartbeat = new LeaseHeartbeat(intervalMs, leaseExpiresAt(lease) ?? 0n, () => renewOwnedCandidate(
       spec,
       storage,
       key,
