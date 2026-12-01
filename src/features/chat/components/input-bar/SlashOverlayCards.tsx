@@ -29,7 +29,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -39,11 +39,16 @@ import {
   getMemoryConfig,
   inspectMemoryKernel,
   invalidateMemoryKernelAttributionCache,
+  listStudySpaceBindingChoices,
   mutateMemoryKernel,
   reflectMemoryKernel,
   type MemoryDialecticReflectionReport,
+  type MemoryHardRule,
   type MemoryInspectionView,
+  type MemoryScopeBinding,
+  type StudySpaceBindingChoice,
 } from '@/api/memoryApi';
+import { groupCache } from '@/shared/study-space/groupCache';
 import type { SessionUsageSummary } from '@/api/llmUsageApi';
 import type { GoalRecord } from '../../core/types/goal';
 import type { ContextWindowUsage } from './contextWindowUsage';
@@ -75,12 +80,25 @@ export interface SlashOverlayCardProps {
   goal?: GoalRecord | null;
 }
 
-const RULE_SCOPES = [
-  { value: 'global', labelKey: 'settings:memory.kernel.scopeGlobal' },
-  { value: 'subject:math', labelKey: 'settings:memory.kernel.scopeMath' },
-  { value: 'subject:english', labelKey: 'settings:memory.kernel.scopeEnglish' },
-  { value: 'mode:essay', labelKey: 'settings:memory.kernel.scopeEssay' },
-] as const;
+const CUSTOM_LEARN_SCOPE = '__custom__';
+
+function displayRuleScopeLabel(
+  rule: MemoryHardRule,
+  spaces: readonly StudySpaceBindingChoice[],
+  globalLabel: string,
+): string {
+  if (rule.scope === 'global') return globalLabel;
+  if (rule.binding?.label?.trim()) return rule.binding.label.trim();
+  const spaceMatch = /^space\s*:\s*(.+)$/i.exec(rule.scope);
+  if (spaceMatch) {
+    const spaceId = spaceMatch[1]!.trim();
+    const found = spaces.find((s) => s.spaceId === spaceId)?.name ?? groupCache.get(spaceId)?.name;
+    if (found?.trim()) return found.trim();
+    return spaceId;
+  }
+  const stripped = rule.scope.replace(/^(?:topic|subject|mode|workspace|folder)\s*:\s*/i, '').trim();
+  return stripped || rule.scope;
+}
 
 export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
   card,
@@ -101,7 +119,7 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
   sessionUsage,
   goal,
 }) => {
-  const { t } = useTranslation(['chatV2', 'settings', 'common']);
+  const { t } = useTranslation(['chatV2', 'settings', 'learningHub', 'common']);
   const reqIdRef = useRef(0);
 
   // `/btw` state
@@ -122,7 +140,9 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
   const [learnLoading, setLearnLoading] = useState(false);
   const [learnRuleDraft, setLearnRuleDraft] = useState('');
   const [learnScope, setLearnScope] = useState<string>('global');
+  const [customLearnScope, setCustomLearnScope] = useState('');
   const [learnSaving, setLearnSaving] = useState(false);
+  const [spaceChoices, setSpaceChoices] = useState<StudySpaceBindingChoice[]>([]);
 
   // `/memory` state
   const [memLoading, setMemLoading] = useState(false);
@@ -170,6 +190,11 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
 
     if (card.kind === 'learn') {
       setLearnScope('global');
+      setCustomLearnScope('');
+      void listStudySpaceBindingChoices().then((spaces) => {
+        if (reqIdRef.current !== reqId) return;
+        setSpaceChoices(spaces);
+      });
       if (card.hint && !card.recentContext) {
         setLearnRuleDraft(card.hint);
         setLearnLoading(false);
@@ -205,12 +230,14 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
         inspectMemoryKernel().catch(() => null),
         getMemoryConfig().catch(() => null),
         card.mode === 'clean' ? reflectMemoryKernel().catch(() => null) : Promise.resolve(null),
+        listStudySpaceBindingChoices().catch(() => [] as StudySpaceBindingChoice[]),
       ])
-        .then(([view, cfg, reflection]) => {
+        .then(([view, cfg, reflection, spaces]) => {
           if (reqIdRef.current !== reqId) return;
           setMemView(view);
           setMemPrivacy(Boolean(cfg?.privacyMode));
           setMemReflection(reflection);
+          setSpaceChoices(spaces);
           setMemLoading(false);
         });
       return;
@@ -286,17 +313,43 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
   const handleSaveLearnedRule = useCallback(async () => {
     const instruction = learnRuleDraft.trim();
     if (!instruction || learnSaving) return;
+    const trimmedCustom = customLearnScope.trim();
+    if (learnScope === CUSTOM_LEARN_SCOPE && !trimmedCustom) return;
+
+    let resolvedScope = learnScope;
+    let resolvedBinding: MemoryScopeBinding | undefined;
+    let targetInspectionScope: { spaceId: string; memoryScope: 'space_isolated' | 'space_and_global' | 'global_only'; contextLabel: string } | undefined;
+    if (learnScope === CUSTOM_LEARN_SCOPE) {
+      resolvedScope = `topic:${trimmedCustom}`;
+      resolvedBinding = { kind: 'topic', id: trimmedCustom, label: trimmedCustom };
+    } else if (learnScope.startsWith('space:')) {
+      const spaceId = learnScope.slice('space:'.length).trim();
+      const matched = spaceChoices.find((sp) => sp.spaceId === spaceId);
+      resolvedBinding = { kind: 'space', id: spaceId, label: matched?.name ?? null };
+      if (matched) {
+        targetInspectionScope = {
+          spaceId: matched.spaceId,
+          memoryScope: matched.memoryScope,
+          contextLabel: matched.name,
+        };
+      }
+    }
+
     setLearnSaving(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'upsert_rule',
+      const mutation = {
+        kind: 'upsert_rule' as const,
         input: {
           instruction,
-          scope: learnScope,
-          origin: 'user_explicit',
+          scope: resolvedScope,
+          ...(resolvedBinding ? { binding: resolvedBinding } : {}),
+          origin: 'user_explicit' as const,
           pinned: true,
         },
-      });
+      };
+      const updated = targetInspectionScope
+        ? await mutateMemoryKernel(mutation, targetInspectionScope)
+        : await mutateMemoryKernel(mutation);
       invalidateMemoryKernelAttributionCache(updated);
       showGlobalNotification('success', t('chatV2:slashCommands.remember.savedToast'));
       onClose();
@@ -305,7 +358,7 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
     } finally {
       setLearnSaving(false);
     }
-  }, [learnRuleDraft, learnScope, learnSaving, onClose, t]);
+  }, [customLearnScope, learnRuleDraft, learnScope, learnSaving, onClose, spaceChoices, t]);
 
   const handleCopyBtw = useCallback(async () => {
     if (!btwAnswer) return;
@@ -445,22 +498,64 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1">
-                  {RULE_SCOPES.map((sc) => (
-                    <DsButton
-                      key={sc.value}
-                      variant={learnScope === sc.value ? 'secondary' : 'ghost'}
-                      size="sm"
-                      className="!h-6 !px-2 text-2xs"
-                      onClick={() => setLearnScope(sc.value)}
-                    >
-                      {t(sc.labelKey)}
-                    </DsButton>
-                  ))}
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    className={cn(
+                      '!h-6 !px-2 text-2xs',
+                      learnScope === 'global' && 'bg-primary/10 font-medium text-primary',
+                    )}
+                    onClick={() => setLearnScope('global')}
+                  >
+                    {t('settings:memory.kernel.scopeGlobal')}
+                  </DsButton>
+                  {spaceChoices.map((sp) => {
+                    const val = `space:${sp.spaceId}`;
+                    return (
+                      <DsButton
+                        key={val}
+                        variant="ghost"
+                        size="sm"
+                        className={cn(
+                          '!h-6 !px-2 text-2xs',
+                          learnScope === val && 'bg-primary/10 font-medium text-primary',
+                        )}
+                        onClick={() => setLearnScope(val)}
+                      >
+                        {sp.name}
+                      </DsButton>
+                    );
+                  })}
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    className={cn(
+                      '!h-6 !px-2 text-2xs',
+                      learnScope === CUSTOM_LEARN_SCOPE && 'bg-primary/10 font-medium text-primary',
+                    )}
+                    onClick={() => setLearnScope(CUSTOM_LEARN_SCOPE)}
+                  >
+                    {t('learningHub:memory.kernelPanel.scopeCustomOption')}
+                  </DsButton>
+                  {learnScope === CUSTOM_LEARN_SCOPE && (
+                    <Input
+                      value={customLearnScope}
+                      onChange={(e) => setCustomLearnScope(e.target.value)}
+                      placeholder={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
+                      aria-label={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
+                      className="h-6 w-28 px-2 text-2xs [@media(pointer:coarse)]:text-base"
+                    />
+                  )}
                 </div>
                 <DsButton
-                  variant="primary"
+                  variant="ghost"
                   size="sm"
-                  disabled={!learnRuleDraft.trim() || learnSaving}
+                  className="border border-primary/30 bg-primary/10 text-primary hover:bg-primary/15"
+                  disabled={
+                    !learnRuleDraft.trim()
+                    || learnSaving
+                    || (learnScope === CUSTOM_LEARN_SCOPE && !customLearnScope.trim())
+                  }
                   onClick={() => void handleSaveLearnedRule()}
                 >
                   {t('chatV2:slashCommands.learn.saveButton')}
@@ -519,7 +614,7 @@ export const SlashOverlayCard: React.FC<SlashOverlayCardProps> = ({
                 <ul className="max-h-32 space-y-1 overflow-y-auto rounded-lg bg-muted/40 p-2">
                   {memView.hardRules.rules.slice(0, 6).map((r) => (
                     <li key={r.id} className="truncate text-foreground/90">
-                      • [{r.scope}] {r.instruction}
+                      [{displayRuleScopeLabel(r, spaceChoices, t('settings:memory.kernel.scopeGlobal'))}] {r.instruction}
                     </li>
                   ))}
                 </ul>

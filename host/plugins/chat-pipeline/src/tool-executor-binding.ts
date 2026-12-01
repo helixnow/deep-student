@@ -63,6 +63,8 @@ export function bindToolExecutorRegistry(services: Context, registry: ToolExecut
       context.skill_contents = init.skillContents;
       context.skill_embedded_tools = init.skillEmbeddedTools;
       context.skill_admission_errors = init.skillAdmissionErrors;
+      context.study_context = init.studyContext ?? null;
+      context.study_context_resolution = init.studyContextResolution ?? null;
       context.cancellation_token = init.cancellation;
       return registry.execute(call, context);
     },

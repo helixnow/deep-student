@@ -3,7 +3,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import { buildGoalUpdatedPayload, getGroupWithConn, getSessionWithConn, goalAddUsageWithConn, goalGetWithConn,
   type ChatV2Emitter, type GoalRecord } from '../../chat/api.ts';
 import type { DatabaseHandle, InjectionBudgetService, LlmUsageService } from '../../../platform/storage/api.ts';
-import type { AutoExtractFrequency, LearnerProfile, MemoryService } from '../../memory/api.ts';
+import type {
+  AutoExtractFrequency,
+  LearnerProfile,
+  MemoryExtractionProvenance,
+  MemoryOperationScope,
+  MemoryService,
+} from '../../memory/api.ts';
 import type { StandardModel2Output } from '../../llm/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
@@ -238,24 +244,30 @@ function shouldMarkInjectionPresence(sessionId: string): boolean {
 
 /** prompt.rs:236 load_user_profile (category sections, whole-section 2000-char cap, legacy summary fallback). */
 export function loadUserProfile(memory: ProfileMemoryPort, log: Log, sessionId: string,
-  memoryEnabled: boolean | null | undefined): string | null {
+  memoryEnabled: boolean | null | undefined, scope?: MemoryOperationScope | null): string | null {
   if (memoryEnabled === false) return null;
+  if (scope?.unavailable) return null;
   try { if (memory.isPrivacyMode()) return null; }
   catch (error) {
     log.warn(`[ChatV2::pipeline] load_user_profile: failed to read privacy mode (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
     return null;
   }
-  let rootId: string | null;
-  try { rootId = memory.getRootFolderId(); }
-  catch (error) {
-    log.warn(`[ChatV2::pipeline] load_user_profile: failed to resolve memory root folder (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
-    return null;
+  if (scope === undefined || scope === null) {
+    let rootId: string | null;
+    try { rootId = memory.getRootFolderId(); }
+    catch (error) {
+      log.warn(`[ChatV2::pipeline] load_user_profile: failed to resolve memory root folder (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
+      return null;
+    }
+    if (rootId === null) return null;
   }
-  if (rootId === null) return null;
   const sections: string[] = [];
   const members: (readonly string[])[] = [];
   try {
-    for (const { category, content, memberIds } of memory.listCategorySummariesWithMembers()) {
+    const summaries = scope === undefined
+      ? memory.listCategorySummariesWithMembers()
+      : memory.listCategorySummariesWithMembers(scope);
+    for (const { category, content, memberIds } of summaries) {
       sections.push(`### ${category}\n${content}`);
       members.push(memberIds);
     }
@@ -263,8 +275,9 @@ export function loadUserProfile(memory: ProfileMemoryPort, log: Log, sessionId: 
     log.warn(`[ChatV2::pipeline] Failed to load category summaries (session=${sessionId}): ${errorMessage(error)}`);
   }
   if (sections.length === 0) {
-    try { return memory.getProfileSummary(); }
-    catch (error) {
+    try {
+      return scope === undefined ? memory.getProfileSummary() : memory.getProfileSummary(scope);
+    } catch (error) {
       log.warn(`[ChatV2::pipeline] Failed to load user profile summary (session=${sessionId}): ${errorMessage(error)}`);
       return null;
     }
@@ -298,15 +311,16 @@ export type LearnerProfileMemoryPort = Pick<MemoryService, 'isPrivacyMode' | 'lo
 /** prompt_builder.rs:1037 load_learner_profile_block: High-priority LearnerProfile budget allocation. */
 export function loadLearnerProfileBlock(memory: LearnerProfileMemoryPort,
   budget: Pick<InjectionBudgetService, 'defaultConfig' | 'createManager' | 'newItem'>, log: Log,
-  memoryEnabled: boolean | null | undefined): string | null {
+  memoryEnabled: boolean | null | undefined, scope?: MemoryOperationScope | null): string | null {
   if (memoryEnabled === false) return null;
+  if (scope?.unavailable) return null;
   try { if (memory.isPrivacyMode()) return null; }
   catch (error) {
     log.warn(`[PromptBuilder] Failed to read privacy mode: ${errorMessage(error)}; skipping learner profile injection`);
     return null;
   }
   let profile: LearnerProfile | null;
-  try { profile = memory.loadProfile(); }
+  try { profile = scope === undefined ? memory.loadProfile() : memory.loadProfile(scope); }
   catch (error) {
     log.warn(`[PromptBuilder] Failed to load learner profile: ${errorMessage(error)}; skipping learner profile injection`);
     return null;
@@ -355,9 +369,14 @@ export function llmWroteFactMemory(results: readonly AutoExtractToolResult[]): b
  */
 export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort, log: Log,
   memoryEnabled: boolean | null | undefined, userContent: string, assistantContent: string,
-  toolResults: readonly AutoExtractToolResult[], logTag: string): Promise<void> | null {
+  toolResults: readonly AutoExtractToolResult[], logTag: string,
+  provenance?: MemoryExtractionProvenance | null): Promise<void> | null {
   if (memoryEnabled === false) {
     log.debug(`[${logTag}] Session memory disabled, skipping auto-extraction`);
+    return null;
+  }
+  if (provenance?.unavailable) {
+    log.debug(`[${logTag}] Turn study context unavailable (${provenance.unavailableReason ?? 'unknown'}), skipping auto-extraction`);
     return null;
   }
   try {
@@ -390,9 +409,12 @@ export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort
     log.debug(`[${logTag}] Skipping auto-extraction: LLM already wrote fact memories this turn`);
     return null;
   }
+  const capturedProvenance = provenance ? { ...provenance } : undefined;
   return (async () => {
     try {
-      const count = await memory.extractAndStoreMemory(userContent, assistantContent);
+      const count = capturedProvenance === undefined
+        ? await memory.extractAndStoreMemory(userContent, assistantContent)
+        : await memory.extractAndStoreMemory(userContent, assistantContent, null, capturedProvenance);
       if (count > 0) {
         log.info(`[${logTag}] Auto-extracted ${count} memories (frequency=${frequency})`);
         await memory.spawnPostWriteMaintenance();

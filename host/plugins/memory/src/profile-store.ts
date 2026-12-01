@@ -6,6 +6,7 @@
  * reserved `__learner_profile__` notes, optimistic-concurrency replay and the
  * deterministic mastery weak-point upsert/remove paths.
  */
+import type { MemoryOperationScope } from '../api.ts';
 import type { AuditEntryInput } from '../repository/audit.ts';
 import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
@@ -22,12 +23,12 @@ import {
 } from './learner-profile.ts';
 import {
   HARD_RULES_MAX_CHARS_CONFIG_KEY, HARD_RULES_NOTE_TITLE,
-  LEARNER_PROFILE_KERNEL_MAX_CHARS_CONFIG_KEY, MAX_HARD_RULES,
-  clampHardRulesMaxChars, clampLearnerProfileKernelMaxChars, emptyHardRules,
-  enforceHardRulesCharLimit, hardRulesFromJson, hardRulesToJson, isChineseDominantText,
-  removeHardRule as removeHardRulePure, renderedHardRulesCharCount,
+  LEARNER_PROFILE_KERNEL_MAX_CHARS_CONFIG_KEY, MAX_HARD_RULES, MAX_STORED_HARD_RULES_PER_BINDING,
+  bindingKeyOf, clampHardRulesMaxChars, clampLearnerProfileKernelMaxChars, emptyHardRules,
+  enforceHardRulesCharLimit, enforceHardRulesStorageCapacity, hardRulesFromJson, hardRulesToJson,
+  isChineseDominantText, removeHardRule as removeHardRulePure, renderedHardRulesCharCount,
   upsertHardRule as upsertHardRulePure,
-  type HardRuleUpsertInput, type HardRulesDocument, type MemoryHardRule,
+  type HardRuleUpsertInput, type HardRulesDocument, type MemoryHardRule, type MemoryScopeBinding,
 } from './hard-rules.ts';
 import {
   reconcileProfilePreferencesWithRule,
@@ -47,7 +48,7 @@ export const PROFILE_CAS_MAX_RETRIES = 32;
 export const WEAK_POINT_SOURCE_MASTERY = 'mastery';
 export const MASTERY_WEAK_POINT_SUBJECT = '掌握度';
 
-export type ProfileLimitPolicy = 'reject' | 'enforce';
+export type ProfileLimitPolicy = 'reject' | 'enforce' | 'store';
 
 export interface LearnerProfileApplyOutcome {
   profile: LearnerProfile;
@@ -78,9 +79,11 @@ export interface ProfileStoreHost {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
   readonly config: MemoryConfig;
+  readonly activeScope?: MemoryOperationScope | null;
   warn(message: string): void;
   audit(entry: Partial<AuditEntryInput> & Pick<AuditEntryInput, 'operation' | 'success'>): void;
   rootId(): string;
+  getRootFolderId(): string | null;
   markDisabledBestEffort(resourceId: string, reason: string): void;
 }
 
@@ -88,15 +91,27 @@ export class MemoryProfileStore {
   private readonly host: ProfileStoreHost;
   constructor(host: ProfileStoreHost) { this.host = host; }
 
+  private activeTargetBinding(): MemoryScopeBinding {
+    const scope = this.host.activeScope;
+    if (scope && scope.spaceId && scope.memoryScope !== 'global_only' && scope.targetPool !== 'global') {
+      return {
+        kind: 'space',
+        id: scope.spaceId,
+        ...(scope.contextLabel ? { label: scope.contextLabel } : {}),
+      };
+    }
+    return { kind: 'global' };
+  }
+
   /** Rust `find_system_folder_id_readonly` (never creates structure). */
   private findSystemFolderIdReadonly(rootId: string): string | null {
     return listFoldersByParent(this.host.db, rootId)
       .find(folder => folder.title === SYSTEM_FOLDER_TITLE)?.id ?? null;
   }
 
-  /** Rust `find_note_snapshot_by_title` for the reserved system folder. */
+  /** Rust `find_note_snapshot_by_title` for the active namespace's reserved system folder. */
   private profileNoteSnapshot(title: string): { noteId: string; updatedAt: string; content: string } | null {
-    const rootId = this.host.config.getRootFolderId();
+    const rootId = this.host.getRootFolderId();
     if (rootId === null) return null;
     const systemId = this.findSystemFolderIdReadonly(rootId);
     if (systemId === null) return null;
@@ -334,16 +349,42 @@ export class MemoryProfileStore {
       let committed = result.doc;
       if (options.limitPolicy === 'enforce') {
         committed = enforceHardRulesCharLimit(committed, maxChars);
-      } else {
-        const chars = renderedHardRulesCharCount(committed);
+      } else if (options.limitPolicy === 'store') {
+        const targetKey = bindingKeyOf(result.rule.binding, result.rule.scope);
+        const bindingCount = committed.rules.filter(
+          r => bindingKeyOf(r.binding, r.scope) === targetKey,
+        ).length;
         const chinese = isChineseDominantText(
           `${input.instruction} ${committed.rules.map(r => r.instruction).join(' ')}`,
         );
-        if (committed.rules.length > MAX_HARD_RULES) {
+        if (bindingCount > MAX_STORED_HARD_RULES_PER_BINDING) {
+          committed = enforceHardRulesStorageCapacity(committed, MAX_STORED_HARD_RULES_PER_BINDING);
+          const afterCount = committed.rules.filter(
+            r => bindingKeyOf(r.binding, r.scope) === targetKey,
+          ).length;
+          if (afterCount > MAX_STORED_HARD_RULES_PER_BINDING) {
+            throw new Error(
+              chinese
+                ? `Invalid argument 'hard_rules': 当前作用域已存满 ${MAX_STORED_HARD_RULES_PER_BINDING} 条规则，请先清理部分规则。`
+                : `Invalid argument 'hard_rules': Binding already stores ${MAX_STORED_HARD_RULES_PER_BINDING} rules; remove obsolete rules first.`,
+            );
+          }
+        }
+      } else {
+        const targetKey = bindingKeyOf(result.rule.binding, result.rule.scope);
+        const sameBindingRules = committed.rules.filter(
+          r => bindingKeyOf(r.binding, r.scope) === targetKey,
+        );
+        const bindingDoc: HardRulesDocument = { ...committed, rules: sameBindingRules };
+        const chars = renderedHardRulesCharCount(bindingDoc);
+        const chinese = isChineseDominantText(
+          `${input.instruction} ${sameBindingRules.map(r => r.instruction).join(' ')}`,
+        );
+        if (sameBindingRules.length > MAX_HARD_RULES) {
           throw new Error(
             chinese
-              ? `Invalid argument 'hard_rules': 互动硬规则数量 ${committed.rules.length} 超过上限 ${MAX_HARD_RULES} 条。请先合并或移除过时规则后再试。`
-              : `Invalid argument 'hard_rules': Hard rule count ${committed.rules.length} exceeds the ${MAX_HARD_RULES}-rule cap. Merge or remove obsolete rules first.`,
+              ? `Invalid argument 'hard_rules': 互动硬规则数量 ${sameBindingRules.length} 超过上限 ${MAX_HARD_RULES} 条。请先合并或移除过时规则后再试。`
+              : `Invalid argument 'hard_rules': Hard rule count ${sameBindingRules.length} exceeds the ${MAX_HARD_RULES}-rule cap. Merge or remove obsolete rules first.`,
           );
         }
         if (chars > maxChars) {
@@ -407,7 +448,10 @@ export class MemoryProfileStore {
 
       const beforeSnapshot = structuredClone(parsed);
       const previousVersion = parsed.version;
-      const reconciliation = reconcileProfilePreferencesWithRule(parsed, rule, { respectRuleScope: true });
+      const reconciliation = reconcileProfilePreferencesWithRule(parsed, rule, {
+        respectRuleScope: true,
+        targetBinding: this.activeTargetBinding(),
+      });
       if (!reconciliation.changed) {
         return { changed: false, previousVersion, version: previousVersion, superseded: [] };
       }

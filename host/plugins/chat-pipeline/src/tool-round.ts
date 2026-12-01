@@ -1,6 +1,6 @@
 /** tool_loop.rs:1823–2442 (tool-call round) + 2781–3585 (execute_tool_calls / retry / execute_single_tool). */
 import type { Context } from '@deepseek-ai/cordis';
-import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, ToolResultInfo, WaitingUserToolReason } from '../../chat/api.ts';
+import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, StudyContextResolution, ToolResultInfo, TurnStudyContext, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
 import { cloneAgentJson, preBudgetOutput } from '../../../kernel/agent-api.ts';
@@ -38,6 +38,8 @@ export interface ToolContextInit {
   shellAuthorityAdmission: ChatExecutionContext['shell_authority_admission']; skillContents: Record<string, string> | null;
   skillEmbeddedTools: Record<string, McpToolSchema[]> | null; skillAdmissionErrors: Record<string, string> | null;
   cancellation: AbortSignal | null;
+  studyContext?: TurnStudyContext | null;
+  studyContextResolution?: StudyContextResolution | null;
   /** tool_loop.rs:79 AdmittedToolDispatcher: child calls re-enter execute_single_tool. */
   dispatcher: (call: DispatchToolCall, child: ToolContextInit) => Promise<ToolResultInfo>;
   admittedDispatcher: AdmittedToolDispatcher;
@@ -77,6 +79,7 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
   buildBrowserScreenshotImageInjection?(results: readonly ToolResultInfo[],
     budget: { imageBudget: number; imagesInRequest: number }): Promise<LegacyChatMessage | null>;
   resolveActiveApiConfig(ctx: PipelineContext): Promise<ApiConfig | null>;
+  resolveStudyContext?(sessionId: string): StudyContextResolution | null;
   log: Log;
 }
 
@@ -87,10 +90,13 @@ export interface ToolCallScope {
   variantId: string | null;
   options: PipelineContext['options'];
   cancellation: AbortSignal | null;
+  studyContext?: TurnStudyContext | null;
+  studyContextResolution?: StudyContextResolution | null;
 }
 export function scopeOf(ctx: PipelineContext): ToolCallScope {
   return { sessionId: ctx.sessionId, messageId: ctx.assistantMessageId, variantId: null, options: ctx.options,
-    cancellation: ctx.cancellationToken() };
+    cancellation: ctx.cancellationToken(), studyContext: ctx.studyContext,
+    studyContextResolution: ctx.studyContextResolution };
 }
 
 const HEARTBEAT_TOOLS = ['coordinator_sleep', 'builtin-coordinator_sleep'];
@@ -175,6 +181,8 @@ export class ToolRounds implements ToolRoundRunner {
       memoryEnabled: context.memory_enabled, ragEnabled: context.rag_enabled, webSearchEnabled: context.web_search_enabled,
       skillContents: context.skill_contents, skillEmbeddedTools: context.skill_embedded_tools,
       skillAdmissionErrors: context.skill_admission_errors, cancellation: context.cancellation_token,
+      studyContext: context.study_context ?? null,
+      studyContextResolution: context.study_context_resolution ?? null,
       dispatcher: this.dispatch, admittedDispatcher: this.admittedDispatcher };
   }
 
@@ -361,6 +369,14 @@ export class ToolRounds implements ToolRoundRunner {
     roundId: string, authoring: ApiConfig | null,
     mapping: ReadonlyMap<string, { rawToolName: string; preferredServerId: string | null }>): Promise<ToolResultInfo[]> {
     const { log } = this.ports;
+    if (scope.studyContextResolution === undefined && typeof this.ports.resolveStudyContext === 'function') {
+      const resolved = this.ports.resolveStudyContext(scope.sessionId);
+      scope = {
+        ...scope,
+        studyContextResolution: resolved,
+        studyContext: resolved?.kind === 'resolved' ? resolved.value : null,
+      };
+    }
     const mapped = calls.map(call => {
       const route = mapping.get(call.name);
       if (route === undefined) return call;
@@ -471,6 +487,8 @@ export class ToolRounds implements ToolRoundRunner {
       shellAuthorityAdmission: null, skillContents: options.skillContents ?? null,
       skillEmbeddedTools: (options.skillEmbeddedTools ?? null) as Record<string, McpToolSchema[]> | null,
       skillAdmissionErrors: options.skillAdmissionErrors ?? null, cancellation: scope.cancellation,
+      studyContext: scope.studyContext ?? null,
+      studyContextResolution: scope.studyContextResolution ?? null,
       dispatcher: this.dispatch, admittedDispatcher: this.admittedDispatcher };
   }
 

@@ -76,23 +76,23 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect((listed.output as Record<string, any>).rules).toHaveLength(2);
 
     const provider = providerOf(host);
+    // Unbound sessions only project global rules (no leakage of unrelated subject/space bindings).
     const generalSnap = provider.buildSessionSnapshot({ sessionId: 's1', memoryEnabled: true });
     expect(generalSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
-    expect(generalSnap.renderedKernel).toContain('学科标签仅适用于相关子问题');
-    expect(generalSnap.renderedKernel).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(generalSnap.renderedKernel).not.toContain('几何直观');
     expect(generalSnap.charCount).toBeLessThanOrEqual(generalSnap.maxChars);
 
     const mathSnap = provider.buildSessionSnapshot({ sessionId: 's2', memoryEnabled: true, subject: 'math' });
     expect(mathSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
     expect(mathSnap.renderedKernel).toContain('几何直观');
 
-    // This is the shape of a snapshot frozen before unbound sessions included subject rules.
-    const legacySnap = provider.buildSessionSnapshot({ sessionId: 's3', memoryEnabled: true, subject: 'english' });
-    expect(legacySnap.renderedKernel).not.toContain('几何直观');
-    expect(legacySnap.rulesVersion).toBe(generalSnap.rulesVersion);
-    const delta = provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true }, legacySnap);
-    expect(delta).toContain('学科标签仅适用于相关子问题');
-    expect(delta).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    const englishSnap = provider.buildSessionSnapshot({ sessionId: 's3', memoryEnabled: true, subject: 'english' });
+    expect(englishSnap.renderedKernel).not.toContain('几何直观');
+    expect(englishSnap.rulesVersion).toBe(generalSnap.rulesVersion);
+    // Switching subject context to math computes a delta for the newly applicable rule; unbound stays null.
+    const deltaForMath = provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true, subject: 'math' }, englishSnap);
+    expect(deltaForMath).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true }, englishSnap)).toBeNull();
     expect(provider.buildSessionDelta({ sessionId: 's1', memoryEnabled: true }, generalSnap)).toBeNull();
 
     const removed = await callTool(executor, 'builtin-memory_rule_remove', { id: ruleId });
@@ -642,7 +642,7 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect(physicsSnap.renderedKernel).not.toContain('Never use tables');
 
     const generalSnap = provider.buildSessionSnapshot({ sessionId: 's_general', memoryEnabled: true });
-    expect(generalSnap.renderedKernel).toContain('[subject:history] Never use tables');
+    expect(generalSnap.renderedKernel).not.toContain('[subject:history] Never use tables');
     expect(generalSnap.renderedKernel).toContain('Use markdown tables for summaries');
   });
 

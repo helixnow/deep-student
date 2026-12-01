@@ -21,15 +21,25 @@ it('expands session scope and excludes memory resources even when the memory rou
     memoryResource = note.resourceId;
     await h.host.invoke('dstu_folder_add_item', { folderId: child.id, itemType: 'note', itemId: note.id });
     const ctx = h.context(); ctx.memory_enabled = false;
-    const result = await h.executor.execute(call('builtin-rag_search', { query: '  topic  ', folder_ids: ['fld_outside'], enable_reranking: false }), ctx);
+    // Forged disjoint folder_ids outside authorized session scope must return 0 KB results without probing unauthorized folders.
+    const forged = await h.executor.execute(call('builtin-rag_search', { query: '  topic  ', folder_ids: ['fld_outside'], enable_reranking: false }), ctx);
+    expect(forged.success).toBe(true);
+    expect((forged.output as { sources: unknown[] }).sources).toEqual([]);
+    expect(h.search).not.toHaveBeenCalled();
+
+    // Valid session scope searches authorized descendants and still excludes memory notes even with memory_enabled=false.
+    const result = await h.executor.execute(call('builtin-rag_search', { query: '  topic  ', enable_reranking: false }), ctx);
     expect(result.success).toBe(true);
     expect(h.search).toHaveBeenCalledWith(expect.objectContaining({ queryText: 'topic', folderIds: [folder.id, child.id].sort() }), null);
     const output = result.output as { sources: Array<{ resourceId: string }> };
     expect(output.sources.map(source => source.resourceId)).toEqual(['res_doc']);
     expect(h.memorySearch).not.toHaveBeenCalled();
     const events = h.host.eventsNamed('chat_v2_event_sess_retrieval') as BackendEvent[];
-    expect(events.map(event => [event.type, event.phase])).toEqual([['rag', 'start'], ['rag', 'end']]);
-    expect(events[1]!.result).toMatchObject({ sources: output.sources, queryMode: 'text' });
+    expect(events.map(event => [event.type, event.phase])).toEqual([
+      ['rag', 'start'], ['rag', 'end'],
+      ['rag', 'start'], ['rag', 'end'],
+    ]);
+    expect(events[3]!.result).toMatchObject({ sources: output.sources, queryMode: 'text' });
   } finally { await h.dispose(); }
 });
 it('routes multimodal_search only to multimodal retrieval and preserves page-image source fields', async () => {
@@ -63,7 +73,7 @@ it('applies take(top_k) before reranker index filtering and reports unusable res
       sources: [expect.objectContaining({ resourceId: 'res_first' })] });
   } finally { await h.dispose(); }
 });
-it('merges compressed memories into reserved slots and preserves stable reply-local citation identities', async () => {
+it('merges compressed memories into reserved slots without suppressing constituent KB notes and preserves stable reply-local citation identities', async () => {
   const memories = Array.from({ length: 4 }, (_, i) => ({ noteId: `note_mem_${i}`, noteTitle: `Memory ${i}`, folderPath: 'memory', chunkText: `Memory text ${i}`, score: .9 }));
   const h = await retrievalHost({ search: async () => response([hit('res_one'), hit('res_two'), hit('res_three')]), memorySearch: async () => memories,
     memory: { getRootFolderId: () => null, compress: async () => memories.map((row, i) => ({ ...row, noteId: i === 0 ? null : row.noteId,
@@ -73,11 +83,77 @@ it('merges compressed memories into reserved slots and preserves stable reply-lo
     expect(first.success).toBe(true); expect(h.memorySearch).toHaveBeenCalledWith('topic', 3, null);
     const output = first.output as { count: number; sources: Record<string, unknown>[] };
     expect(output.count).toBe(4);
-    expect(output.sources[0]).toMatchObject({ resourceId: 'res_two', citationTag: '[知识库-1]' });
+    expect(output.sources[0]).toMatchObject({ resourceId: 'res_one', citationTag: '[知识库-1]' });
     expect(output.sources[1]).toMatchObject({ noteId: null, sourceNoteIds: ['note_res_one'], citationTag: '[记忆-1]' });
     const second = await h.executor.execute(call('unified_search', { query: 'topic', top_k: 4, enable_reranking: false }), h.context());
     expect((second.output as typeof output).sources.map(s => s.citationTag)).toEqual(output.sources.map(s => s.citationTag));
   } finally { await h.dispose(); }
+});
+
+it('expands two live KB notes sharing one content resource and preserves same-title 本周错因 KB + memory hits', async () => {
+  let sharedResourceId = '';
+  let memNoteId = '';
+  const h = await retrievalHost({
+    search: async () => response([hit(sharedResourceId, 0.92)]),
+    memorySearch: async () => [{
+      noteId: memNoteId,
+      noteTitle: '本周错因',
+      folderPath: '经历/学科状态',
+      chunkText: '高数错因记忆',
+      score: 0.95,
+    }],
+  });
+  try {
+    const spaceFolderA = await h.host.invoke('dstu_folder_create', { title: '考研数学' }) as { id: string };
+    const spaceFolderB = await h.host.invoke('dstu_folder_create', { title: '考研数学' }) as { id: string };
+    const memFolder = await h.host.invoke('dstu_folder_create', { title: '记忆' }) as { id: string };
+    const db = h.host.ctx.vfsDatabase.getConnSafe();
+    const kbNoteA = h.host.ctx.notes.repository.createNote({ title: '本周错因', content: '共享正文内容', tags: [] }, db);
+    sharedResourceId = kbNoteA.resourceId;
+    await h.host.invoke('dstu_folder_add_item', { folderId: spaceFolderA.id, itemType: 'note', itemId: kbNoteA.id });
+
+    // Create a second distinct note entity pointing at the exact same content resource_id in folder B.
+    const now = new Date().toISOString();
+    const secondNoteId = 'note_shared_second';
+    db.run(
+      `INSERT INTO notes (id, resource_id, title, tags, is_favorite, created_at, updated_at)
+       VALUES (?1, ?2, ?3, '[]', 0, ?4, ?4)`,
+      [secondNoteId, sharedResourceId, '本周错因（副本）', now],
+    );
+    await h.host.invoke('dstu_folder_add_item', { folderId: spaceFolderB.id, itemType: 'note', itemId: secondNoteId });
+
+    const memNote = h.host.ctx.notes.repository.createNote({ title: '本周错因', content: '高数错因记忆', tags: [] }, db);
+    memNoteId = memNote.id;
+    await h.host.invoke('dstu_folder_add_item', { folderId: memFolder.id, itemType: 'note', itemId: memNote.id });
+
+    h.host.ctx.chatSession.createSession({
+      id: 'sess_retrieval',
+      mode: 'chat',
+      titleLocked: false,
+      persistStatus: 'active',
+      createdAt: '2026-10-11T00:00:00Z',
+      updatedAt: '2026-10-11T00:00:00Z',
+    });
+    await h.host.invoke('chat_v2_set_rag_scope', {
+      sessionId: 'sess_retrieval',
+      folderIds: [spaceFolderA.id, spaceFolderB.id],
+    });
+
+    const out = await h.executor.execute(
+      call('unified_search', { query: '本周错因', top_k: 5, enable_reranking: false }),
+      h.context(),
+    );
+    expect(out.success).toBe(true);
+    const sources = (out.output as { sources: Array<Record<string, unknown>> }).sources;
+    const kbSources = sources.filter(s => s.source_type === 'text_search');
+    const memSources = sources.filter(s => s.source_type === 'memory');
+    expect(kbSources.map(s => s.sourceId).sort()).toEqual([kbNoteA.id, secondNoteId].sort());
+    expect(kbSources.map(s => s.citationTag)).toEqual(['[知识库-1]', '[知识库-2]']);
+    expect(memSources).toHaveLength(1);
+    expect(memSources[0]).toMatchObject({ title: '本周错因', noteId: memNoteId, citationTag: '[记忆-1]' });
+  } finally {
+    await h.dispose();
+  }
 });
 it('returns cancellation at the Rust retrieval await point without emitting end or persisting tool-call blocks', async () => {
   let finish!: (value: ReturnType<typeof response>) => void;

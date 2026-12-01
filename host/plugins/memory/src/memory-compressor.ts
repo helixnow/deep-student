@@ -90,11 +90,12 @@ export async function compressMemoryResults(
     return passthroughMemoryResults(results);
   }
 
-  const sourceNoteIds = results.map(result => result.noteId);
+  const sourceNoteIds = [...new Set(results.map(result => result.noteId).filter(id => id !== ''))];
+  const distinctFolders = [...new Set(results.map(result => result.folderPath).filter(path => path !== ''))];
   return [{
     noteId: null,
     noteTitle: MEMORY_SUMMARY_TITLE,
-    folderPath: '',
+    folderPath: distinctFolders.length === 1 ? distinctFolders[0]! : '',
     chunkText: `本条为 ${results.length} 条记忆的压缩摘要，可用 memory_read 按 sourceNoteIds 中的 ID 查看原文。\n${compressedText}`,
     score: results[0]?.score ?? 0.5,
     sourceNoteIds,

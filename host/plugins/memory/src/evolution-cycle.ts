@@ -18,6 +18,7 @@ import {
   signalWithinDays, updatedAtAgeDays, HIGH_FREQ_HITS_THRESHOLD, HIGH_FREQ_USED_THRESHOLD,
   TAG_IMPORTANT, TAG_STALE,
 } from './evolution.ts';
+import { SPACES_CONTAINER_TITLE, TAG_AUTO_IMPORTANT } from './namespace-scope.ts';
 
 export const FOLDER_OVERFLOW_THRESHOLD = 20;
 export const EVOLUTION_SCAN_BATCH_SIZE = 200;
@@ -201,6 +202,9 @@ function promoteHighFreqMemories(host: EvolutionCycleHost,
       if (used >= HIGH_FREQ_USED_THRESHOLD || hits >= HIGH_FREQ_HITS_THRESHOLD) {
         const newTags = tags.filter(tag => tag !== TAG_STALE);
         newTags.push(TAG_IMPORTANT);
+        if (!newTags.includes(TAG_AUTO_IMPORTANT)) {
+          newTags.push(TAG_AUTO_IMPORTANT);
+        }
         if (writeTags(host.deps, scope, memory.id, newTags)) {
           promoted += 1;
           host.log.debug(`[Evolution] Promoted high-freq memory: ${memory.title} `
@@ -221,6 +225,7 @@ function collectFolderPaths(children: unknown, parentPath: string, out: string[]
     if (folder === null || typeof folder !== 'object') continue;
     const title = (folder as Record<string, unknown>)['title'];
     if (typeof title !== 'string' || title.startsWith('__')) continue;
+    if (parentPath === '' && title === SPACES_CONTAINER_TITLE) continue;
     const path = parentPath === '' ? title : `${parentPath}/${title}`;
     out.push(path);
     collectFolderPaths(record['children'], path, out);

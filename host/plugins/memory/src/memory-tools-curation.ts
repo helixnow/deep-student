@@ -578,7 +578,15 @@ export async function memoryRuleUpsert(
     };
   }
   const id = asStr(args['id'])?.trim() || null;
-  const scope = asStr(args['scope'])?.trim() || 'global';
+  const activeSpaceId = service.activeScope?.spaceId ?? null;
+  const defaultScope = activeSpaceId !== null && service.activeScope?.memoryScope !== 'global_only'
+    ? `space:${activeSpaceId}`
+    : 'global';
+  const explicitScope = asStr(args['scope'])?.trim() || '';
+  const scope = explicitScope || defaultScope;
+  const binding = scope === `space:${activeSpaceId}` && activeSpaceId !== null
+    ? { kind: 'space' as const, id: activeSpaceId, label: service.activeScope?.contextLabel ?? null }
+    : undefined;
   const pinned = typeof args['pinned'] === 'boolean' ? args['pinned'] : undefined;
   const originRaw = asStr(args['origin']);
   const origin: HardRuleOrigin = originRaw === 'user_explicit' || originRaw === 'chat_correction' || originRaw === 'dialectic_promoted'
@@ -586,7 +594,7 @@ export async function memoryRuleUpsert(
 
   try {
     const outcome = service.upsertHardRule(
-      { id, instruction, scope, origin, pinned },
+      { id, instruction, scope, binding, origin, pinned },
       {
         source: 'tool_call',
         sessionId: ctx.session_id,

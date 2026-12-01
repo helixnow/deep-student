@@ -2,12 +2,16 @@
  * Model-driven extraction — TS mirror of `compaction_flush.rs` and `auto_extractor.rs`.
  * The service keeps the public facade; this store owns the prompt → parse → store pipelines.
  */
+import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type {
   ExtractionResult, FlushApplyOptions, FlushApplyResult, FlushExtraction, FlushFactOutcome,
-  FlushReport, MemoryDecisionCompletion, MemoryPurpose, MemoryType, SmartWriteOutput,
+  FlushReport, MemoryDecisionCompletion, MemoryExtractionProvenance, MemoryOperationScope,
+  MemoryPurpose, MemoryType, SmartWriteOutput,
 } from '../api.ts';
 import type { AuditEntryInput } from '../repository/audit.ts';
-import { flushFactReceiptKey } from '../repository/idempotency.ts';
+import {
+  cacheResult, clearReservation, flushFactReceiptKey, getCachedResult, renewReservation, tryReserve,
+} from '../repository/idempotency.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import {
   buildFlushPrompt, flushExtractionIsEmpty, flushSegmentTooShort, parseFlushResponse,
@@ -22,17 +26,73 @@ import { localDate } from './daily-log.ts';
 import { errorText } from './memory-utils.ts';
 
 export interface ExtractionStoreHost {
+  readonly db: DatabaseHandle;
+  readonly activeScope?: MemoryOperationScope | null;
+  scoped(scope: MemoryOperationScope | null | undefined): ExtractionStoreHost;
+  provenanceTags(): string[];
+  activeWriteRootId(): string | null;
   memoryDecisionCompletion(): MemoryDecisionCompletion;
   writeSmart(folderPath: string | null | undefined, title: string, content: string,
     memoryType: MemoryType, purpose: MemoryPurpose | null, idempotencyKey: string | null | undefined,
     source?: 'handler' | 'tool_call' | 'auto_extract', sessionId?: string | null): Promise<SmartWriteOutput>;
-  appendDailyLog(date: string, entry: string): DailyLogAppendOutcome;
+  appendDailyLog(date: string, entry: string, beforeFirstCommit?: () => void,
+    provenanceTags?: readonly string[]): DailyLogAppendOutcome;
   getProfileSummary(): string | null;
   refreshProfileSummary(): void;
   audit(entry: Partial<AuditEntryInput> & Pick<AuditEntryInput, 'operation' | 'success'>): void;
   warn(message: string): void;
   info(message: string): void;
   debug(message: string): void;
+}
+
+function provenanceToOperationScope(
+  provenance: MemoryExtractionProvenance | null | undefined,
+): MemoryOperationScope | undefined {
+  if (!provenance) return undefined;
+  if (provenance.unavailable) {
+    return {
+      sessionId: provenance.sessionId ?? null,
+      messageId: provenance.messageId ?? null,
+      spaceId: provenance.spaceId ?? null,
+      namespaceFolderId: provenance.namespaceFolderId ?? null,
+      memoryScope: provenance.memoryScope ?? 'global_only',
+      unavailable: true,
+      unavailableReason: provenance.unavailableReason ?? 'unavailable',
+    };
+  }
+  const hasExplicitContext = provenance.spaceId !== undefined
+    || provenance.memoryScope !== undefined
+    || provenance.namespaceFolderId !== undefined;
+  if (!hasExplicitContext) {
+    if (provenance.sessionId || provenance.messageId) {
+      return {
+        sessionId: provenance.sessionId ?? null,
+        messageId: provenance.messageId ?? null,
+        spaceId: null,
+        memoryScope: 'global_only',
+      };
+    }
+    return undefined;
+  }
+  const spaceId = provenance.spaceId ?? null;
+  return {
+    sessionId: provenance.sessionId ?? null,
+    messageId: provenance.messageId ?? null,
+    spaceId,
+    namespaceFolderId: provenance.namespaceFolderId ?? null,
+    workspaceId: provenance.workspaceId ?? null,
+    rootFolderId: provenance.rootFolderId ?? null,
+    contextLabel: provenance.contextLabel ?? null,
+    memoryScope: spaceId === null ? 'global_only' : (provenance.memoryScope ?? 'space_and_global'),
+  };
+}
+
+function turnExtractionReceiptKey(provenance: MemoryExtractionProvenance | null | undefined): string | null {
+  const sid = provenance?.sessionId?.trim() ?? '';
+  const mid = provenance?.messageId?.trim() ?? '';
+  if (sid === '' || mid === '') return null;
+  const vid = provenance?.variantId?.trim() || 'single';
+  return `auto_extract_turn:${sid}:${mid}:${vid}`;
 }
 
 export class MemoryExtractionStore {
@@ -95,7 +155,7 @@ export class MemoryExtractionStore {
 
     for (let index = activitiesCompleted; index < extraction.activities.length; index += 1) {
       const activity = extraction.activities[index]!;
-      const outcome = this.host.appendDailyLog(localDate(), activity);
+      const outcome = this.host.appendDailyLog(localDate(), activity, undefined, this.host.provenanceTags());
       if (outcome.appended) report.activities_stored += 1;
       activities.push({ index, noteId: outcome.noteId, appended: outcome.appended,
         reason: outcome.reason });
@@ -188,85 +248,184 @@ export class MemoryExtractionStore {
   }
 
   /** Rust `MemoryAutoExtractor::extract_and_store` (`auto_extractor.rs:100`). */
-  async extractAndStoreMemory(userContent: string, assistantContent: string,
-    signal?: AbortSignal | null): Promise<number> {
-    // Rust `OpTimer` wraps `Instant` (audit_log.rs:270-284): monotonic, truncated to ms.
-    const startedAt = performance.now();
-    let existingProfile: string | null;
-    try {
-      existingProfile = this.host.getProfileSummary();
-    } catch {
-      // Rust `get_profile_summary().ok().flatten()` (auto_extractor.rs:108) drops the error
-      // without logging and extracts with no profile context.
-      existingProfile = null;
-    }
-    const { candidates, activities } = await this.extractMemoryCandidates(
-      userContent, assistantContent, existingProfile, signal);
-
-    if (activities.length > 0) {
-      let appended = 0;
-      for (const activity of activities) {
-        try {
-          if (this.host.appendDailyLog(localDate(), activity).appended) appended += 1;
-        } catch (error) {
-          this.host.warn(`[DailyLog] Failed to append entry: ${errorText(error)}`);
-        }
-      }
-      if (appended > 0) {
-        this.host.info(`[MemoryAutoExtractor] Appended ${appended}/${activities.length} `
-          + 'activities to daily log');
-      }
-    }
-
-    if (candidates.length === 0) {
-      this.host.debug('[MemoryAutoExtractor] No candidate memories extracted, skipping');
+  async extractAndStoreMemory(
+    userContent: string,
+    assistantContent: string,
+    signal?: AbortSignal | null,
+    provenance?: MemoryExtractionProvenance | null,
+  ): Promise<number> {
+    if (provenance?.unavailable) {
+      this.host.debug(
+        `[MemoryAutoExtractor] Originating scope unavailable (${provenance.unavailableReason ?? 'unknown'}), skipping extraction`,
+      );
       return 0;
     }
 
-    const seen = new Set<string>();
-    let stored = 0;
-    for (const candidate of candidates) {
-      const dedupeKey = [
-        (candidate.folder ?? '').trim().toLowerCase(),
-        candidate.title.trim().toLowerCase(),
-        candidate.content.trim().toLowerCase(),
-      ].join('|');
-      if (!seen.has(dedupeKey)) seen.add(dedupeKey);
-      else {
-        this.host.debug(`[MemoryAutoExtractor] Skip duplicated candidate in same batch: '${candidate.title}'`);
-        continue;
-      }
+    const opScope = provenanceToOperationScope(provenance);
+    const targetHost = opScope !== undefined ? this.host.scoped(opScope) : this.host;
+
+    const turnReceiptKey = turnExtractionReceiptKey(provenance);
+    let turnReservation: ReturnType<typeof tryReserve> | undefined;
+    if (turnReceiptKey !== null) {
       try {
-        const output = await this.host.writeSmart(candidate.folder, candidate.title, candidate.content,
-          'fact', null, null, 'auto_extract');
-        if (output.event === 'ADD' || output.event === 'UPDATE' || output.event === 'APPEND'
-          || output.event === 'DELETE') {
-          stored += 1;
-          this.host.info(`[MemoryAutoExtractor] Auto-stored memory: event=${output.event}, `
-            + `note_id=${output.noteId}, title='${candidate.title}'`);
-        } else {
-          this.host.debug(`[MemoryAutoExtractor] Skipped (event=${output.event}): `
-            + `'${candidate.title}' — ${output.reason}`);
+        const alreadyDone = getCachedResult(targetHost.db, turnReceiptKey);
+        if (alreadyDone !== undefined) {
+          targetHost.debug(`[MemoryAutoExtractor] Turn already extracted (${turnReceiptKey}), skipping replay`);
+          return 0;
         }
-      } catch (error) {
-        this.host.warn(`[MemoryAutoExtractor] Failed to store '${candidate.title}': ${errorText(error)}`);
+        turnReservation = tryReserve(targetHost.db, turnReceiptKey);
+        if (turnReservation === undefined) {
+          targetHost.debug(`[MemoryAutoExtractor] Turn extraction already in progress (${turnReceiptKey}), skipping duplicate`);
+          return 0;
+        }
+      } catch {
+        turnReservation = undefined;
       }
     }
 
-    this.host.audit({
-      source: 'auto_extract', operation: 'extract', success: true,
-      reason: `提取 ${candidates.length} 条候选，写入 ${stored} 条`,
-      durationMs: Math.trunc(performance.now() - startedAt),
-      extraJson: JSON.stringify({ candidates: candidates.length, stored }),
-    });
-    if (stored > 0) {
-      try { this.host.refreshProfileSummary(); }
-      catch (error) {
-        this.host.warn(`[MemoryAutoExtractor] Profile refresh after batch store failed: ${errorText(error)}`);
+    // Rust `OpTimer` wraps `Instant` (audit_log.rs:270-284): monotonic, truncated to ms.
+    const startedAt = performance.now();
+    try {
+      let existingProfile: string | null;
+      try {
+        existingProfile = targetHost.getProfileSummary();
+      } catch {
+        existingProfile = null;
       }
+      const { candidates, activities } = await this.extractMemoryCandidates(
+        userContent, assistantContent, existingProfile, signal);
+
+      if (turnReservation !== undefined) {
+        try { renewReservation(targetHost.db, turnReservation); }
+        catch (err) { targetHost.debug(`[MemoryAutoExtractor] renewReservation skipped: ${errorText(err)}`); }
+      }
+
+      const provTags = targetHost.provenanceTags();
+      const sessionId = provenance?.sessionId ?? targetHost.activeScope?.sessionId ?? null;
+
+      if (activities.length > 0) {
+        let appended = 0;
+        for (const activity of activities) {
+          try {
+            if (targetHost.appendDailyLog(localDate(), activity, undefined, provTags).appended) appended += 1;
+          } catch (error) {
+            targetHost.warn(`[DailyLog] Failed to append entry: ${errorText(error)}`);
+          }
+        }
+        if (appended > 0) {
+          targetHost.info(`[MemoryAutoExtractor] Appended ${appended}/${activities.length} `
+            + 'activities to daily log');
+        }
+      }
+
+      if (candidates.length === 0) {
+        if (turnReservation !== undefined) {
+          try {
+            cacheResult(targetHost.db, turnReservation, {
+              noteId: '',
+              event: 'NONE',
+              isNew: false,
+              confidence: 1,
+              reason: 'no_candidates',
+              resourceId: null,
+              downgraded: false,
+            });
+          } catch (err) {
+            targetHost.debug(`[MemoryAutoExtractor] cacheResult(no_candidates) skipped: ${errorText(err)}`);
+          }
+        }
+        targetHost.debug('[MemoryAutoExtractor] No candidate memories extracted, skipping');
+        return 0;
+      }
+
+      const seen = new Set<string>();
+      let stored = 0;
+      for (const [candidateIndex, candidate] of candidates.entries()) {
+        const dedupeKey = [
+          (candidate.folder ?? '').trim().toLowerCase(),
+          candidate.title.trim().toLowerCase(),
+          candidate.content.trim().toLowerCase(),
+        ].join('|');
+        if (!seen.has(dedupeKey)) seen.add(dedupeKey);
+        else {
+          targetHost.debug(`[MemoryAutoExtractor] Skip duplicated candidate in same batch: '${candidate.title}'`);
+          continue;
+        }
+        const factIdempotencyKey = turnReceiptKey !== null
+          ? `${turnReceiptKey}:fact:${candidateIndex}`
+          : null;
+        try {
+          const output = await targetHost.writeSmart(
+            candidate.folder,
+            candidate.title,
+            candidate.content,
+            'fact',
+            null,
+            factIdempotencyKey,
+            'auto_extract',
+            sessionId,
+          );
+          if (output.event === 'ADD' || output.event === 'UPDATE' || output.event === 'APPEND'
+            || output.event === 'DELETE') {
+            stored += 1;
+            targetHost.info(`[MemoryAutoExtractor] Auto-stored memory: event=${output.event}, `
+              + `note_id=${output.noteId}, title='${candidate.title}'`);
+          } else {
+            targetHost.debug(`[MemoryAutoExtractor] Skipped (event=${output.event}): `
+              + `'${candidate.title}' — ${output.reason}`);
+          }
+        } catch (error) {
+          targetHost.warn(`[MemoryAutoExtractor] Failed to store '${candidate.title}': ${errorText(error)}`);
+        }
+      }
+
+      if (turnReservation !== undefined) {
+        try {
+          cacheResult(targetHost.db, turnReservation, {
+            noteId: '',
+            event: stored > 0 ? 'ADD' : 'NONE',
+            isNew: stored > 0,
+            confidence: 1,
+            reason: `stored:${stored}`,
+            resourceId: null,
+            downgraded: false,
+          });
+        } catch (err) {
+          targetHost.debug(`[MemoryAutoExtractor] cacheResult(stored) skipped: ${errorText(err)}`);
+        }
+      }
+
+      const resolvedWriteFolderId = targetHost.activeWriteRootId();
+      targetHost.audit({
+        source: 'auto_extract',
+        operation: 'extract',
+        success: true,
+        sessionId,
+        reason: `提取 ${candidates.length} 条候选，写入 ${stored} 条`,
+        durationMs: Math.trunc(performance.now() - startedAt),
+        extraJson: JSON.stringify({
+          candidates: candidates.length,
+          stored,
+          ...(provenance?.messageId ? { messageId: provenance.messageId } : {}),
+          ...(provenance?.spaceId ? { spaceId: provenance.spaceId } : {}),
+          ...(resolvedWriteFolderId ? { namespaceFolderId: resolvedWriteFolderId } : {}),
+        }),
+      });
+      if (stored > 0) {
+        try { targetHost.refreshProfileSummary(); }
+        catch (error) {
+          targetHost.warn(`[MemoryAutoExtractor] Profile refresh after batch store failed: ${errorText(error)}`);
+        }
+      }
+      targetHost.info(`[MemoryAutoExtractor] Pipeline complete: ${stored}/${candidates.length} `
+        + 'candidates stored');
+      return stored;
+    } catch (error) {
+      if (turnReservation !== undefined) {
+        try { clearReservation(targetHost.db, turnReservation); }
+        catch (err) { targetHost.debug(`[MemoryAutoExtractor] clearReservation skipped: ${errorText(err)}`); }
+      }
+      throw error;
     }
-    this.host.info(`[MemoryAutoExtractor] Pipeline complete: ${stored}/${candidates.length} `
-      + 'candidates stored');
-    return stored;
   }
 }

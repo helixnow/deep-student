@@ -22,6 +22,7 @@ export interface PromotionReport {
 }
 
 export interface PromotionPassHost {
+  readonly namespaceKey?: string;
   listRecentDailyLogs(days: number): DailyLogRecord[];
   getConfig(key: string): string | null;
   setConfig(key: string, value: string): void;
@@ -36,6 +37,16 @@ export interface PromotionPassHost {
 
 export const LAST_PROMOTION_MS_KEY = 'last_promotion_ms';
 
+function lastPromotionConfigKey(host: PromotionPassHost): string {
+  return host.namespaceKey ? `${LAST_PROMOTION_MS_KEY}:${host.namespaceKey}` : LAST_PROMOTION_MS_KEY;
+}
+
+function lastPromotionFingerprintKey(host: PromotionPassHost): string {
+  return host.namespaceKey
+    ? `${PROMOTION_LAST_FINGERPRINT_KEY}:${host.namespaceKey}`
+    : PROMOTION_LAST_FINGERPRINT_KEY;
+}
+
 /** Rust keeps `LAST_PROMOTION_MS` separate from the evolution-cycle timer, persisted in `memory_config`. */
 export class PromotionThrottle {
   lastPromotionMs = 0;
@@ -44,17 +55,18 @@ export class PromotionThrottle {
 
 function readPersistedPromotionMs(host: PromotionPassHost): number {
   try {
-    return parsePersistedMs(host.getConfig?.(LAST_PROMOTION_MS_KEY));
+    return parsePersistedMs(host.getConfig?.(lastPromotionConfigKey(host)));
   } catch {
     return 0;
   }
 }
 
 function writePersistedPromotionMs(host: PromotionPassHost, ms: number): void {
+  const key = lastPromotionConfigKey(host);
   try {
-    host.setConfig?.(LAST_PROMOTION_MS_KEY, String(Math.trunc(ms)));
+    host.setConfig?.(key, String(Math.trunc(ms)));
   } catch (error) {
-    host.log.debug(`[Evolution] Failed to persist ${LAST_PROMOTION_MS_KEY} (in-memory throttle active): ${errorText(error)}`);
+    host.log.debug(`[Evolution] Failed to persist ${key} (in-memory throttle active): ${errorText(error)}`);
   }
 }
 
@@ -99,15 +111,16 @@ export async function runPromotionPass(host: PromotionPassHost): Promise<Promoti
     return report;
   }
 
+  const fpConfigKey = lastPromotionFingerprintKey(host);
   const fingerprint = promotionFingerprint(logs);
-  const cachedFingerprint = host.getConfig(PROMOTION_LAST_FINGERPRINT_KEY);
+  const cachedFingerprint = host.getConfig(fpConfigKey);
   const currentProfile = host.loadProfile() ?? emptyProfile();
   if (currentProfile.last_promotion_fingerprint === fingerprint || cachedFingerprint === fingerprint) {
     // The profile marker commits with the profile CAS; replaying it upgrades a config-only marker
     // and repairs history interrupted after the profile commit.
     host.applyProfilePromotionUpdate(emptyProfileUpdate(), fingerprint, promotionOptions('日志→画像晋升指纹恢复'));
     if (cachedFingerprint !== fingerprint) {
-      try { host.setConfig(PROMOTION_LAST_FINGERPRINT_KEY, fingerprint); }
+      try { host.setConfig(fpConfigKey, fingerprint); }
       catch (error) { host.log.warn(`[Evolution] Failed to repair promotion fingerprint cache: ${errorText(error)}`); }
     }
     host.log.debug('[Evolution] Promotion: logs unchanged since last pass; skip');
@@ -128,7 +141,7 @@ export async function runPromotionPass(host: PromotionPassHost): Promise<Promoti
   const outcome = host.applyProfilePromotionUpdate(update, fingerprint,
     promotionOptions(`日志→画像晋升：扫描近 ${PROMOTION_SCAN_DAYS} 天共 ${report.logs_scanned} 条日志`));
   // Persisted only after the profile commit so a failed write leaves the logs eligible for retry.
-  try { host.setConfig(PROMOTION_LAST_FINGERPRINT_KEY, fingerprint); }
+  try { host.setConfig(fpConfigKey, fingerprint); }
   catch (error) { host.log.warn(`[Evolution] Failed to persist promotion fingerprint: ${errorText(error)}`); }
 
   report.applied = outcome.changed;

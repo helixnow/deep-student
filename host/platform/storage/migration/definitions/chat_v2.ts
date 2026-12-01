@@ -385,6 +385,24 @@ export const V20261201_STRUCTURED_SYNC_RECORD_IDS: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261202_COMPACTION_MEMORY_FLUSH_SCOPE: MigrationDefSpec = {
+  refineryVersion: 20261202,
+  name: 'compaction_memory_flush_scope',
+  file: 'chat_v2/V20261202__compaction_memory_flush_scope.sql',
+  expectedTables: ['chat_v2_compaction_memory_flushes'],
+  expectedColumns: [
+    ['chat_v2_compaction_memory_flushes', 'space_id'],
+    ['chat_v2_compaction_memory_flushes', 'namespace_folder_id'],
+    ['chat_v2_compaction_memory_flushes', 'memory_scope'],
+    ['chat_v2_compaction_memory_flushes', 'scope_status'],
+  ],
+  expectedIndexes: [
+    'idx_chat_v2_compaction_memory_flush_pending',
+    'idx_chat_v2_compaction_memory_flush_order',
+    'idx_chat_v2_compaction_memory_flush_compaction',
+  ],
+};
+
 export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -417,6 +435,7 @@ export const CHAT_V2_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260910_REVOCATION_EPOCHS_AND_BUDGET,
   V20261111_SESSION_GROUP_ROOT_FOLDER,
   V20261201_STRUCTURED_SYNC_RECORD_IDS,
+  V20261202_COMPACTION_MEMORY_FLUSH_SCOPE,
 ];
 
-export const CHAT_V2_SCHEMA_VERSION = 20261201;
+export const CHAT_V2_SCHEMA_VERSION = 20261202;

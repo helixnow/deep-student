@@ -29,7 +29,7 @@ import type { InsightHintsService } from './api.ts';
 import {
   MemoryServiceImpl, ctxGet, parseMemoryPurpose, parseMemoryType, type WriteMode,
 } from './src/service.ts';
-import { LocalMemoryProvider } from './src/memory-provider.ts';
+import { LocalMemoryProvider, type LocalMemoryProviderHost } from './src/memory-provider.ts';
 
 function commandFailure(error: unknown): never {
   if (error instanceof CommandError) throw error;
@@ -102,30 +102,36 @@ export default definePlugin<MemoryPluginConfig | undefined>({
   apply(ctx, config) {
     const service = new MemoryServiceImpl(ctx);
     const memoryLog = ctx.log.logger('dstu_memory::memory');
-    const rawMemoryProvider = new LocalMemoryProvider({
-      isPrivacyMode: () => service.isPrivacyMode(),
-      getRootFolderId: () => service.getRootFolderId(),
-      loadHardRules: () => service.loadHardRules(),
-      upsertHardRule: (input, options) => service.upsertHardRule(input, options),
-      removeHardRule: (target, options) => service.removeHardRule(target, options),
-      getHardRulesMaxChars: () => service.getHardRulesMaxChars(),
-      getLearnerProfileKernelMaxChars: () => service.getLearnerProfileKernelMaxChars(),
-      setConfigValue: (key, value) => service.setConfigValue(key, value),
-      loadProfile: () => service.loadProfile(),
-      loadProfileHistory: () => service.loadProfileHistory(),
-      applyProfileUpdate: (update, options) => service.applyProfileUpdate(update, options),
-      rollbackProfileToVersion: (version, options) => service.rollbackProfileToVersion(version, options),
-      list: folderPath => service.list(folderPath ?? null, 100, 0),
-      read: noteId => service.read(noteId),
-      getTags: noteId => service.getTags(noteId),
-      listCategorySummariesWithMembers: () => service.listCategorySummariesWithMembers(),
-      getProfileSummary: () => service.getProfileSummary(),
-      recordInjectionPresence: noteIds => service.recordInjectionPresence(noteIds),
+    const toProviderHost = (svc: MemoryServiceImpl): LocalMemoryProviderHost => ({
+      isPrivacyMode: () => svc.isPrivacyMode(),
+      getRootFolderId: () => svc.getRootFolderId(),
+      getSpaceMemoryFolderId: spaceId => svc.getSpaceMemoryFolderId(spaceId),
+      loadHardRules: () => svc.loadHardRules(),
+      upsertHardRule: (input, options) => svc.upsertHardRule(input, options),
+      removeHardRule: (target, options) => svc.removeHardRule(target, options),
+      getHardRulesMaxChars: () => svc.getHardRulesMaxChars(),
+      getLearnerProfileKernelMaxChars: () => svc.getLearnerProfileKernelMaxChars(),
+      setConfigValue: (key, value) => svc.setConfigValue(key, value),
+      loadProfile: () => svc.loadProfile(),
+      loadProfileHistory: () => svc.loadProfileHistory(),
+      applyProfileUpdate: (update, options) => svc.applyProfileUpdate(update, options),
+      rollbackProfileToVersion: (version, options) => svc.rollbackProfileToVersion(version, options),
+      list: folderPath => svc.list(folderPath ?? null, 100, 0),
+      read: noteId => svc.read(noteId),
+      getTags: noteId => svc.getTags(noteId),
+      listCategorySummariesWithMembers: () => svc.listCategorySummariesWithMembers(),
+      getProfileSummary: () => svc.getProfileSummary(),
+      recordInjectionPresence: noteIds => svc.recordInjectionPresence(noteIds),
+      scoped: scope => toProviderHost(svc.scoped(scope)),
       warn: message => memoryLog.warn(message),
     });
+    const rawMemoryProvider = new LocalMemoryProvider(toProviderHost(service));
     const memoryProvider: typeof rawMemoryProvider = Object.assign(rawMemoryProvider, {
-      mutateFromUser: (mutation: Parameters<typeof rawMemoryProvider.mutateFromUser>[0]) => {
-        const view = LocalMemoryProvider.prototype.mutateFromUser.call(rawMemoryProvider, mutation);
+      mutateFromUser: (
+        mutation: Parameters<typeof rawMemoryProvider.mutateFromUser>[0],
+        scope?: Parameters<typeof rawMemoryProvider.mutateFromUser>[1],
+      ) => {
+        const view = LocalMemoryProvider.prototype.mutateFromUser.call(rawMemoryProvider, mutation, scope);
         ctx.backendEvents.emit('memory://changed', { source: 'user', action: mutation.kind, entityIds: [] });
         return view;
       },
@@ -237,8 +243,8 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     ctx.provide('masteryProfileSink', createMasteryProfileSink(service));
     ctx.provide('memoryRetrieval', {
       getRootFolderId: () => service.getRootFolderId(),
-      search: (query: string, topK: number, signal: AbortSignal | null) =>
-        service.search(query, topK, signal),
+      search: (query: string, topK: number, signal: AbortSignal | null, scope) =>
+        service.search(query, topK, signal, scope),
       compress: (query: string, results: Parameters<typeof service.compress>[1]) =>
         service.compress(query, results),
     });

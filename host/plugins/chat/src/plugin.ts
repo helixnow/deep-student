@@ -30,7 +30,7 @@ import { MobileApprovalManager } from './mobile-approval.ts';
 import { createMobileVfsResolver } from './mobile-vfs-resolver.ts';
 import { escapeXmlContent } from '../../agent-workspace/portable.ts';
 import type { WindowRef } from '../../../kernel/protocol.ts';
-import type { ResourceRepository, FolderRepository } from '../../vfs-repos/api.ts';
+import type { ResourceRepository, FolderRepository, StudySpaceRepository } from '../../vfs-repos/api.ts';
 import type { VfsReferenceAccess } from './reference-counts.ts';
 import type { WorkspaceRuntimeCoordinator } from '../api.ts';
 import type { ApprovalManager } from '../../agent-workspace/api.ts';
@@ -44,7 +44,7 @@ import type { LLMManager } from '../../llm/api.ts';
 import type { OcrManager } from './ocr.ts';
 import { reconcileChatStartup } from './startup.ts';
 import { attachmentNotFoundError, requiredAttachmentId, localizedAttachmentFailure } from './attachment-errors.ts';
-import { loadSessionRagScope } from './retrieval-scope.ts';
+import { inspectSpaceGroupInDb, loadSessionRagScope, resolveTurnStudyContext } from './retrieval-scope.ts';
 import { restoreRevocationEpochsFromDb } from './grants.ts';
 import { registerStageContextAttachmentsCommand } from './stage-context-command.ts';
 import { AttachmentStageExecutor, type AttachmentStageRepository } from './attachment-stage-executor.ts';
@@ -179,8 +179,20 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     ctx.provide(chatSessionService.name, sessions);
     // grants.rs: ChatV2Database::new restores persisted revocation epochs (max semantics).
     restoreRevocationEpochsFromDb(sessions.database, log);
+    let folders: FolderRepository | undefined;
+    let studySpaces: StudySpaceRepository | undefined;
+    let roots: RuntimeRootsService | undefined;
     ctx.provide('chatAttachmentErrors', { requiredId: requiredAttachmentId, notFound: attachmentNotFoundError, localize: localizedAttachmentFailure });
-    ctx.provide('chatRetrievalScope', { loadSessionRagScope });
+    ctx.provide('chatRetrievalScope', {
+      loadSessionRagScope,
+      resolveTurnStudyContext: (database, sessionId) => resolveTurnStudyContext(database, sessionId, {
+        vfsDatabase: () => ctx.vfs?.database ?? null,
+        folders: () => folders ?? null,
+        studySpaces: () => studySpaces ?? null,
+        runtimeRoots: () => roots ?? null,
+      }),
+      inspectSpaceGroup: spaceId => inspectSpaceGroupInDb(sessions.database, spaceId),
+    });
 
     // Child injections track late providers and service replacement without
     // blocking unrelated chat commands on the pipeline or automation runtime.
@@ -211,9 +223,7 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
       return () => { scheduler = undefined; };
     });
     const automation = (): AutomationSchedulerLike | undefined => scheduler;
-    let folders: FolderRepository | undefined;
     const vfs = (): VfsFolderServiceLike => ({ version: 1, database: ctx.vfs.database, folders });
-    let roots: RuntimeRootsService | undefined;
     ctx.inject(['runtimeRoots'], linked => {
       roots = linked.runtimeRoots;
       return () => { roots = undefined; };
@@ -233,7 +243,8 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     ctx.inject(['vfsRepo'], linked => {
       resources = linked.vfsRepo.resources;
       folders = linked.vfsRepo.folders;
-      return () => { resources = undefined; folders = undefined; };
+      studySpaces = linked.vfsRepo.studySpaces;
+      return () => { resources = undefined; folders = undefined; studySpaces = undefined; };
     });
     // attachment_stage_executor.rs:1350-1362 needs L11 getInlineDataWithConn; register only once it is published.
     ctx.inject(['vfsRepo'], linked => {

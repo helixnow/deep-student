@@ -33,7 +33,8 @@ export type { EmergencyCancelHook } from './src/kill-switch.ts';
 export type { StaleAnkiBlockReaper } from './src/stale-anki-reaper.ts';
 export { markAllWorkersCancelled } from './src/workspace-runtime.ts';
 export { attachmentError, attachmentNotFoundError, requiredAttachmentId, localizedAttachmentFailure } from './src/attachment-errors.ts';
-export { loadSessionRagScope } from './src/retrieval-scope.ts';
+export { loadSessionRagScope, resolveTurnStudyContext } from './src/retrieval-scope.ts';
+export type { StudyContextResolverDeps } from './src/retrieval-scope.ts';
 export { decodeVfsContextRefData } from './src/context-restore.ts';
 export interface ChatAttachmentErrors {
   requiredId(args: unknown, key: string): string;
@@ -53,6 +54,8 @@ export interface TurnStudyContext {
   contextLabel: string | null;
   memoryScope: MemoryIsolationScope;
   memoryFolderId?: string | null;
+  kbRestricted?: boolean;
+  mountedResourceIds?: readonly string[];
 }
 
 export type StudyContextResolution =
@@ -76,10 +79,18 @@ export interface WaitingUserToolReason {
   message?: string | null;
 }
 
+export interface InspectedSpaceGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly rootFolderId: string | null;
+  readonly isNameUnique: boolean;
+}
+
 /** `load_session_rag_scope(db, session_id)` (builtin_retrieval_executor.rs): the caller passes `ctx.chat_v2_db`. */
 export interface ChatRetrievalScope {
   loadSessionRagScope(database: ChatV2Database, sessionId: string): string[] | null;
   resolveTurnStudyContext?(database: ChatV2Database, sessionId: string): StudyContextResolution;
+  inspectSpaceGroup?(spaceId: string): InspectedSpaceGroup | null;
 }
 export { generateVariantId, newVariant, setVariantStreaming, setVariantSuccess, setVariantError,
   setVariantCancelled, setVariantInterrupted, canContinueVariant, isVariantTerminal, variantWithUsage,
@@ -135,11 +146,16 @@ export {
   toolScopeFromAllowEntry, scopesFromAllowedTools, DELEGATED_GRANT_SCHEMA_VERSION,
 } from './src/grants.ts';
 export type { DelegatedGrant, GrantDenial, ToolScope, ObjectScope } from './src/grants.ts';
-export type { ToolFacePrefixSnapshot, MicrocompactAnchor, MemoryKernelFrozenRecord } from './src/session-metadata.ts';
+export type {
+  ToolFacePrefixSnapshot, MicrocompactAnchor, MemoryKernelFrozenBinding, MemoryKernelFrozenRecord,
+  ReconciledInferenceBoundary, SessionInferenceBoundary,
+} from './src/session-metadata.ts';
 export {
   markAvailableSkillsSnapshotStale as markAvailableSkillsSnapshotStaleWithConn,
   getMemoryKernelSnapshot as getMemoryKernelSnapshotWithConn,
   freezeMemoryKernelSnapshot as freezeMemoryKernelSnapshotWithConn,
+  getSessionInferenceBoundary as getSessionInferenceBoundaryWithConn,
+  reconcileSessionInferenceBoundary as reconcileSessionInferenceBoundaryWithConn,
 } from './src/session-metadata.ts';
 export { AGENTS_MD_MAX_CHARS, AgentsMdError, globalAgentsRoot, resolveAgentsMdPath,
   ensureAgentsMdWithinRoot, sanitizeAgentsMdContent, truncateAgentsMdContent,
@@ -213,6 +229,7 @@ export interface ExecutionContext {
   /** executor.rs `question_authoring_config`: the turn's resolved chat model (tool_loop.rs:3367). */
   question_authoring_config: import('../llm/api.ts').ApiConfig | null;
   study_context?: TurnStudyContext | null;
+  study_context_resolution?: StudyContextResolution | null;
   hasFrontend(): boolean;
   tryWindow(): WindowRef | null;
   windowRef(): WindowRef;

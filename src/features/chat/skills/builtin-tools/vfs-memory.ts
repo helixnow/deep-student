@@ -26,9 +26,10 @@ export const vfsMemorySkill: SkillDefinition = {
 你拥有持久记忆能力，可以跨对话记住用户信息。**主动使用记忆**是提供优质个性化服务的关键。
 
 ## 语言一致与跨层优先级原则 / Language Preservation & Precedence
-1. **Language Preservation (语言一致)**：所有写入记忆的文本——包括 \`builtin-memory_rule_upsert\` 的 \`instruction\` 与 \`scope\` 后缀（保持 \`subject:\` / \`mode:\` 英文前缀，后缀使用用户当前语言，如英文用 \`subject:biology\`、日文用 \`subject:生物学\`、法文用 \`subject:biologie\`、中文用 \`subject:生物\`）、\`builtin-learner_profile_update\` 的所有字段、以及 \`builtin-memory_write\` / \`builtin-memory_write_smart\` / \`builtin-memory_write_batch\` / \`builtin-memory_log_activity\` 的 \`title\`、\`content\`、\`folder\` 与 \`activity\`——**必须使用用户当前消息/对话的语言**，严禁将英文或其他语言的输入擅自翻译成中文（或反向翻译），除非用户明确要求翻译。
-2. **Cross-Layer Precedence (跨层覆盖与和解)**：L1 硬规则（\`memory_rule_upsert\`）的优先级严格高于 L2 画像偏好（\`learner_profile\`）与历史记忆笔记。当用户用新规则推翻先前的格式/风格/篇幅/语言偏好时，调用 \`builtin-memory_rule_upsert\` 会自动清理与之矛盾的 L2 偏好并返回剩余活跃偏好，无需保留过时冲突项。
-3. **Completeness First (作答完整性优先)**：记忆规则仅规范每部分的格式、语气与结构；回答多部分/多子问题请求时，必须完整回答所有子问题，严禁因篇幅或格式规则省略或截断任何子问题。
+1. **Language Preservation (语言一致)**：所有写入记忆的文本——包括 \`builtin-memory_rule_upsert\` 的 \`instruction\` 与 \`scope\` 后缀（省略 \`scope\` 时在学习空间内会自动绑定当前空间 \`space:<spaceId>\`；若显式传入 \`topic:\` / \`subject:\` / \`mode:\` 前缀，后缀必须保持用户当前语言原样）、\`builtin-learner_profile_update\` 的所有字段、以及 \`builtin-memory_write\` / \`builtin-memory_write_smart\` / \`builtin-memory_write_batch\` / \`builtin-memory_log_activity\` 的 \`title\`、\`content\`、\`folder\` 与 \`activity\`——**必须使用用户当前消息/对话的语言**，严禁将英文或其他语言的输入擅自翻译成中文（或反向翻译），除非用户明确要求翻译。
+2. **Study Space Physical Isolation (学习空间物理隔离)**：记忆读写已由宿主按当前会话所属学习空间的物理 \`memory_folder_id\` 强制隔离（支持 \`space_isolated\` 严格独立与 \`space_and_global\` 空间+全局双层读取）。调用写入工具时请直接传入相对分类目录（如 \`偏好\`、\`知识/错题要点\`），**严禁手工拼接 \`Spaces/<空间名>\` 前缀**。
+3. **Cross-Layer Precedence (跨层覆盖与和解)**：L1 硬规则（\`memory_rule_upsert\`）的优先级严格高于同绑定作用域下的 L2 画像偏好（\`learner_profile\`）与历史记忆笔记。当用户用新规则推翻先前的格式/风格/篇幅/语言偏好时，调用 \`builtin-memory_rule_upsert\` 会在匹配绑定内自动清理矛盾的 L2 偏好并返回剩余活跃偏好，不会越界改写其他独立空间的画像。
+4. **Completeness First (作答完整性优先)**：记忆规则仅规范每部分的格式、语气与结构；回答多部分/多子问题请求时，必须完整回答所有子问题，严禁因篇幅或格式规则省略或截断任何子问题。
 
 ## 三种记忆类型
 
@@ -683,7 +684,7 @@ export const vfsMemorySkill: SkillDefinition = {
           },
           scope: {
             type: 'string',
-            description: "Scope: 'global' (default), 'subject:<topic in user language>', or 'mode:<mode in user language>' (keep ASCII prefix 'subject:'/'mode:', write suffix in the user's language) / 作用域：'global'、'subject:<用户语言的学科名>' 或 'mode:<用户语言的模式名>'",
+            description: "Scope binding: omit inside a Study Space to bind to the active 'space:<spaceId>', or pass 'global', 'space:<spaceId>', 'workspace:<workspaceId>', 'folder:<folderId>', 'mode:<mode in user language>', or 'subject:<topic in user language>' / 'topic:<topic in user language>' (preserve user-entered labels verbatim) / 作用域绑定：在学习空间内省略即默认绑定当前空间，也可传 'global'、'space:<spaceId>'、'mode:<用户语言的模式名>' 或 'topic:<用户原样主题标签>'",
           },
           pinned: {
             type: 'boolean',

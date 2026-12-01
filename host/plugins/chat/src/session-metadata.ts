@@ -9,7 +9,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ChatSession, ChatMessage, SessionState } from '../api.ts';
 import { ChatV2Error } from './error.ts';
 import { getSession, updateSession } from '../repository/sessions.ts';
-import { getSessionMessages } from '../repository/messages.ts';
+import { getSessionMessageIds, getSessionMessages } from '../repository/messages.ts';
 import { loadSessionState, saveSessionSkillState } from '../repository/session-state.ts';
 import { sessionSkillStateFromSnapshot } from './variant-actions.ts';
 import type { ChatLogger } from './logger.ts';
@@ -19,6 +19,7 @@ const AVAILABLE_SKILLS_SNAPSHOT_KEY = 'availableSkillsSnapshot';
 const AVAILABLE_SKILLS_SNAPSHOT_GENERATION_KEY = 'availableSkillsSnapshotGeneration';
 const AVAILABLE_SKILLS_SNAPSHOT_PENDING_GENERATION_KEY = 'availableSkillsSnapshotPendingGeneration';
 const MEMORY_KERNEL_SNAPSHOT_KEY = 'memoryKernelSnapshot';
+const SESSION_INFERENCE_BOUNDARY_KEY = 'sessionInferenceBoundary';
 const TOOL_FACE_PREFIX_GENERATION_KEY = 'toolFacePrefixGeneration';
 const FROZEN_TOOL_SCHEMA_ORDER_KEY = 'frozenToolSchemaOrder';
 const TOOL_SCHEMA_DIGEST_KEY = 'toolSchemaDigest';
@@ -118,6 +119,15 @@ export interface MemoryKernelFrozenRuleRef {
   scope?: string;
 }
 
+export interface MemoryKernelFrozenBinding {
+  spaceId: string | null;
+  memoryScope: 'space_isolated' | 'space_and_global' | 'global_only';
+  namespaceFolderId: string | null;
+  workspaceId?: string | null;
+  rootFolderId?: string | null;
+  contextGeneration: number;
+}
+
 /** Session-frozen `<memory_kernel>` snapshot persisted in `chat_v2_sessions.metadata` (RFC-001 M1). */
 export interface MemoryKernelFrozenRecord {
   providerId: string;
@@ -128,10 +138,61 @@ export interface MemoryKernelFrozenRecord {
   includedRules?: MemoryKernelFrozenRuleRef[];
   includedWeakPointKeys: string[];
   includedLegacyNoteIds: string[];
+  binding?: MemoryKernelFrozenBinding;
   charCount: number;
   maxChars: number;
   snapshotAt: string;
   generation: number;
+}
+
+export interface SessionInferenceBoundary {
+  contextGeneration: number;
+  spaceId: string | null;
+  memoryScope: 'space_isolated' | 'space_and_global' | 'global_only';
+  excludedMessageIds: string[];
+  boundaryCreatedAtMs: number;
+}
+
+export interface ReconciledInferenceBoundary extends SessionInferenceBoundary {
+  advanced: boolean;
+  isolatedTransition: boolean;
+}
+
+function parseIsolationScope(raw: unknown): 'space_isolated' | 'space_and_global' | 'global_only' | null {
+  if (raw === 'space_isolated' || raw === 'space_and_global' || raw === 'global_only') return raw;
+  return null;
+}
+
+function parseFrozenBinding(raw: unknown): MemoryKernelFrozenBinding | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const memoryScope = parseIsolationScope(obj.memoryScope);
+  if (memoryScope === null) return undefined;
+  return {
+    spaceId: typeof obj.spaceId === 'string' && obj.spaceId !== '' ? obj.spaceId : null,
+    memoryScope,
+    namespaceFolderId: typeof obj.namespaceFolderId === 'string' && obj.namespaceFolderId !== '' ? obj.namespaceFolderId : null,
+    ...(typeof obj.workspaceId === 'string' || obj.workspaceId === null ? { workspaceId: obj.workspaceId as string | null } : {}),
+    ...(typeof obj.rootFolderId === 'string' || obj.rootFolderId === null ? { rootFolderId: obj.rootFolderId as string | null } : {}),
+    contextGeneration: asU64(obj.contextGeneration) ?? 1,
+  };
+}
+
+function parseSessionInferenceBoundary(raw: unknown): SessionInferenceBoundary | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const memoryScope = parseIsolationScope(obj.memoryScope);
+  const contextGeneration = asU64(obj.contextGeneration);
+  if (memoryScope === null || contextGeneration === null || contextGeneration < 1) return null;
+  return {
+    contextGeneration,
+    spaceId: typeof obj.spaceId === 'string' && obj.spaceId !== '' ? obj.spaceId : null,
+    memoryScope,
+    excludedMessageIds: Array.isArray(obj.excludedMessageIds)
+      ? obj.excludedMessageIds.filter((item): item is string => typeof item === 'string' && item !== '')
+      : [],
+    boundaryCreatedAtMs: asU64(obj.boundaryCreatedAtMs) ?? 0,
+  };
 }
 
 function parseIncludedRules(raw: unknown): MemoryKernelFrozenRuleRef[] | undefined {
@@ -155,6 +216,7 @@ function parseMemoryKernelSnapshot(raw: unknown): MemoryKernelFrozenRecord | nul
   const obj = raw as Record<string, unknown>;
   if (typeof obj.providerId !== 'string' || typeof obj.renderedKernel !== 'string') return null;
   const includedRules = parseIncludedRules(obj.includedRules);
+  const binding = parseFrozenBinding(obj.binding);
   return {
     providerId: obj.providerId,
     renderedKernel: obj.renderedKernel,
@@ -167,6 +229,7 @@ function parseMemoryKernelSnapshot(raw: unknown): MemoryKernelFrozenRecord | nul
       ? obj.includedWeakPointKeys.filter((x): x is string => typeof x === 'string') : [],
     includedLegacyNoteIds: Array.isArray(obj.includedLegacyNoteIds)
       ? obj.includedLegacyNoteIds.filter((x): x is string => typeof x === 'string') : [],
+    ...(binding !== undefined ? { binding } : {}),
     charCount: asU64(obj.charCount) ?? 0,
     maxChars: asU64(obj.maxChars) ?? 0,
     snapshotAt: typeof obj.snapshotAt === 'string' ? obj.snapshotAt : '',
@@ -180,7 +243,11 @@ export function getMemoryKernelSnapshot(db: SqlExecutor, sessionId: string): Mem
   return parseMemoryKernelSnapshot(metadataOf(session)[MEMORY_KERNEL_SNAPSHOT_KEY]);
 }
 
-/** First-write-wins session freeze: preserves byte-identical `stableSystem` across all turns of a session. */
+/**
+ * First-write-wins within a single context generation: preserves byte-identical `stableSystem`
+ * across all turns while authorization boundary is unchanged, while allowing a newer generation
+ * (e.g. moving from Space A to isolated Space B) to replace the frozen snapshot cleanly.
+ */
 export function freezeMemoryKernelSnapshot(
   db: SqlExecutor,
   sessionId: string,
@@ -190,10 +257,134 @@ export function freezeMemoryKernelSnapshot(
   if (!session) return snapshot;
   const metadata = metadataOf(session);
   const existing = parseMemoryKernelSnapshot(metadata[MEMORY_KERNEL_SNAPSHOT_KEY]);
-  if (existing !== null) return existing;
+  if (existing !== null && snapshot.generation <= existing.generation) return existing;
   metadata[MEMORY_KERNEL_SNAPSHOT_KEY] = snapshot;
   updateSession(db, { ...session, metadata });
   return snapshot;
+}
+
+export function getSessionInferenceBoundary(db: SqlExecutor, sessionId: string): SessionInferenceBoundary | null {
+  const session = getSession(db, sessionId);
+  if (!session) return null;
+  return parseSessionInferenceBoundary(metadataOf(session)[SESSION_INFERENCE_BOUNDARY_KEY]);
+}
+
+/**
+ * Reconciles the session's authorization boundary before history loading & prompt construction.
+ * Keeps learner-visible SQLite rows untouched, keeps Turn-1 prefix byte-identical when `(spaceId, memoryScope)`
+ * is unchanged (including folder/space renames), and advances `contextGeneration` + excludes pre-boundary
+ * messages/summaries/anchors when crossing an isolated Study Space boundary.
+ */
+export function reconcileSessionInferenceBoundary(
+  db: SqlExecutor,
+  sessionId: string,
+  target: {
+    spaceId: string | null;
+    memoryScope: 'space_isolated' | 'space_and_global' | 'global_only';
+  },
+  currentTurnMessageIds: readonly string[] = [],
+): ReconciledInferenceBoundary {
+  const targetSpaceId = target.spaceId?.trim() || null;
+  const targetScope = targetSpaceId === null ? 'global_only' : target.memoryScope;
+  const session = getSession(db, sessionId);
+  if (!session) {
+    return {
+      contextGeneration: 1,
+      spaceId: targetSpaceId,
+      memoryScope: targetScope,
+      excludedMessageIds: [],
+      boundaryCreatedAtMs: 0,
+      advanced: false,
+      isolatedTransition: false,
+    };
+  }
+
+  const metadata = metadataOf(session);
+  const existingBoundary = parseSessionInferenceBoundary(metadata[SESSION_INFERENCE_BOUNDARY_KEY]);
+  const existingKernel = parseMemoryKernelSnapshot(metadata[MEMORY_KERNEL_SNAPSHOT_KEY]);
+  const currentSet = new Set(currentTurnMessageIds);
+  const priorIds = getSessionMessageIds(db, sessionId).filter(id => !currentSet.has(id));
+
+  if (existingBoundary === null) {
+    let changed = false;
+    let isolatedTransition = false;
+    if (existingKernel !== null) {
+      if (existingKernel.binding !== undefined) {
+        const prevSpaceId = existingKernel.binding.spaceId;
+        const prevScope = existingKernel.binding.memoryScope;
+        changed = prevSpaceId !== targetSpaceId || prevScope !== targetScope;
+        isolatedTransition = changed && (
+          (targetSpaceId !== null && targetScope === 'space_isolated')
+          || (prevSpaceId !== null && prevScope === 'space_isolated')
+        );
+      } else if (targetSpaceId !== null && targetScope === 'space_isolated') {
+        changed = true;
+        isolatedTransition = true;
+      } else if (targetSpaceId !== null) {
+        changed = true;
+      }
+    }
+
+    if (!changed) {
+      const initial: SessionInferenceBoundary = {
+        contextGeneration: existingKernel?.generation ?? 1,
+        spaceId: targetSpaceId,
+        memoryScope: targetScope,
+        excludedMessageIds: [],
+        boundaryCreatedAtMs: 0,
+      };
+      metadata[SESSION_INFERENCE_BOUNDARY_KEY] = initial;
+      updateSession(db, { ...session, metadata });
+      return { ...initial, advanced: false, isolatedTransition: false };
+    }
+
+    const nextGen = (existingKernel?.generation ?? 1) + 1;
+    const excluded = isolatedTransition ? [...new Set(priorIds)] : [];
+    const updated: SessionInferenceBoundary = {
+      contextGeneration: nextGen,
+      spaceId: targetSpaceId,
+      memoryScope: targetScope,
+      excludedMessageIds: excluded,
+      boundaryCreatedAtMs: Date.now(),
+    };
+    metadata[SESSION_INFERENCE_BOUNDARY_KEY] = updated;
+    if (isolatedTransition) {
+      delete metadata[MICROCOMPACT_ANCHOR_KEY];
+      if (snapshotOf(metadata) !== null) {
+        metadata[AVAILABLE_SKILLS_SNAPSHOT_PENDING_GENERATION_KEY] = snapshotGeneration(metadata) + 1;
+      }
+    }
+    updateSession(db, { ...session, metadata });
+    return { ...updated, advanced: true, isolatedTransition };
+  }
+
+  const changed = existingBoundary.spaceId !== targetSpaceId || existingBoundary.memoryScope !== targetScope;
+  if (!changed) {
+    return { ...existingBoundary, advanced: false, isolatedTransition: false };
+  }
+
+  const isolatedTransition = (targetSpaceId !== null && targetScope === 'space_isolated')
+    || (existingBoundary.spaceId !== null && existingBoundary.memoryScope === 'space_isolated');
+  const nextGen = Math.max(existingBoundary.contextGeneration, existingKernel?.generation ?? 1) + 1;
+  const excluded = isolatedTransition
+    ? [...new Set([...existingBoundary.excludedMessageIds, ...priorIds])]
+    : [...existingBoundary.excludedMessageIds];
+  const updated: SessionInferenceBoundary = {
+    contextGeneration: nextGen,
+    spaceId: targetSpaceId,
+    memoryScope: targetScope,
+    excludedMessageIds: excluded,
+    boundaryCreatedAtMs: Date.now(),
+  };
+  metadata[SESSION_INFERENCE_BOUNDARY_KEY] = updated;
+  if (isolatedTransition) {
+    delete metadata[MICROCOMPACT_ANCHOR_KEY];
+    if (snapshotOf(metadata) !== null) {
+      metadata[AVAILABLE_SKILLS_SNAPSHOT_PENDING_GENERATION_KEY] = snapshotGeneration(metadata) + 1;
+    }
+  }
+  updateSession(db, { ...session, metadata });
+  return { ...updated, advanced: true, isolatedTransition };
 }
 
 export interface ToolFacePrefixSnapshot {

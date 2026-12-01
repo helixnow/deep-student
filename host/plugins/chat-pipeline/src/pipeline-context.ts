@@ -3,6 +3,7 @@ import type {
   CanonicalContentPart, ContextSnapshot, MessageBlock, MessageSources,
   ModelExecutionSnapshot, ToolResultInfo,
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import type { StudyContextResolution, TurnStudyContext } from '../../chat/api.ts';
 import type { SendContextRef, SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import { buildRuntimeFactsBlock } from './context.ts';
 import type { ChatV2StreamingAdapter } from './llm-adapter.ts';
@@ -73,6 +74,8 @@ export class PipelineContext {
   modelDisplayName: string | null = null;
   lastBlockEndedAt: number | null = null;
   workspaceId: string | null;
+  studyContext: TurnStudyContext | null = null;
+  studyContextResolution: StudyContextResolution | null = null;
   workspaceInjectionCount = 0;
   /**
    * Mid-loop and idle workspace injections anchored at the tool call that preceded

@@ -13,6 +13,7 @@ import {
   type AnchorEdgeWireInput,
   type AnchorEdgesDeleteResult,
   type AnchorEdgesUpsertResult,
+  type BindStudySpaceMemoryFolderInput,
   type CreateSpaceMountInput,
   type ListSpaceMountsFilter,
   type RemoveSpaceMountInput,
@@ -51,7 +52,7 @@ const ALLOWED_MOUNT_ITEM_TYPES = new Set([
   'folder',
 ]);
 
-const PROFILE_COLUMNS = `space_id, root_folder_id, exam_date, daily_budget_minutes, target_retention,
+const PROFILE_COLUMNS = `space_id, root_folder_id, memory_folder_id, exam_date, daily_budget_minutes, target_retention,
   workbench_layout_preset, default_deck_id, memory_scope, created_at, updated_at`;
 
 const MOUNT_COLUMNS = 'id, space_id, target_folder_id, item_type, item_id, created_at';
@@ -119,6 +120,7 @@ function rowToProfile(row: Row): StudySpaceProfile {
   return {
     spaceId: asString(row['space_id']),
     rootFolderId: asString(row['root_folder_id']),
+    memoryFolderId: asNullableString(row['memory_folder_id']),
     examDate: asNullableString(row['exam_date']),
     dailyBudgetMinutes: asInt(row['daily_budget_minutes'], 45),
     targetRetention: asFloat(row['target_retention'], 0.9),
@@ -637,11 +639,30 @@ export class StudySpaceRepo implements StudySpaceRepository {
     const defaultDeckId = input.defaultDeckId !== null && input.defaultDeckId !== undefined && input.defaultDeckId.trim() !== ''
       ? input.defaultDeckId.trim()
       : null;
+    const memoryFolderId = input.memoryFolderId !== undefined
+      ? (input.memoryFolderId !== null && input.memoryFolderId.trim() !== '' ? input.memoryFolderId.trim() : null)
+      : (previous?.memoryFolderId ?? null);
 
     return databaseResult(() => withSavepoint(conn, 'vfs_study_space_upsert_tx', () => {
       if (rootFolderId === 'fld_inbox') throw validationError('收件箱不能用作学习空间根目录');
       if (!conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [rootFolderId])) {
         throw folderNotFound(rootFolderId);
+      }
+      if (memoryFolderId !== null) {
+        if (memoryFolderId === 'fld_inbox' || memoryFolderId === rootFolderId) {
+          throw validationError('记忆目录必须独立于收件箱和学习空间资料根目录');
+        }
+        if (!conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [memoryFolderId])) {
+          throw folderNotFound(memoryFolderId);
+        }
+        const conflicting = conn.get<Row>(
+          `SELECT space_id FROM vfs_study_space_profiles
+           WHERE memory_folder_id = ?1 AND space_id <> ?2 AND deleted_at IS NULL`,
+          [memoryFolderId, spaceId],
+        );
+        if (conflicting !== undefined) {
+          throw validationError(`memoryFolderId 已绑定到其他学习空间: ${asString(conflicting['space_id'])}`);
+        }
       }
       if (previous && previous.rootFolderId !== rootFolderId) {
         conn.run(`UPDATE vfs_space_mounts SET target_folder_id = ?3,
@@ -651,15 +672,16 @@ export class StudySpaceRepo implements StudySpaceRepository {
       }
       conn.run(
         `INSERT INTO vfs_study_space_profiles (
-           space_id, root_folder_id, exam_date, daily_budget_minutes, target_retention,
+           space_id, root_folder_id, memory_folder_id, exam_date, daily_budget_minutes, target_retention,
            workbench_layout_preset, default_deck_id, memory_scope,
            local_version, created_at, updated_at, deleted_at
          ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
            1, datetime('now'), datetime('now'), NULL
          )
          ON CONFLICT(space_id) DO UPDATE SET
            root_folder_id = excluded.root_folder_id,
+           memory_folder_id = excluded.memory_folder_id,
            exam_date = excluded.exam_date,
            daily_budget_minutes = excluded.daily_budget_minutes,
            target_retention = excluded.target_retention,
@@ -672,6 +694,7 @@ export class StudySpaceRepo implements StudySpaceRepository {
         [
           spaceId,
           rootFolderId,
+          memoryFolderId,
           examDate,
           budget,
           retention,
@@ -685,6 +708,33 @@ export class StudySpaceRepo implements StudySpaceRepository {
         throw new VfsRepositoryError('VFS_STORAGE', 'INTERNAL_ERROR: upserted profile not found');
       }
       return profile;
+    }));
+  }
+
+  bindMemoryFolder(conn: SqlExecutor, input: BindStudySpaceMemoryFolderInput): StudySpaceProfile {
+    const spaceId = input.spaceId.trim();
+    const candidateFolderId = input.memoryFolderId.trim();
+    if (spaceId === '' || candidateFolderId === '') {
+      throw validationError('spaceId 与 memoryFolderId 不能为空');
+    }
+    return databaseResult(() => withSavepoint(conn, 'vfs_study_space_bind_memory_tx', () => {
+      const existing = this.getProfile(conn, spaceId, false);
+      if (existing?.memoryFolderId) {
+        const liveBound = conn.get('SELECT id FROM folders WHERE id = ?1 AND deleted_at IS NULL', [existing.memoryFolderId]);
+        if (liveBound !== undefined) {
+          return existing;
+        }
+      }
+      const rootFolderId = (existing?.rootFolderId ?? input.rootFolderId ?? '').trim();
+      if (rootFolderId === '') {
+        throw validationError(`学习空间 ${spaceId} 缺少有效 rootFolderId，无法绑定记忆目录`);
+      }
+      return this.upsertProfile(conn, {
+        spaceId,
+        rootFolderId,
+        memoryFolderId: candidateFolderId,
+        memoryScope: existing?.memoryScope ?? input.memoryScope ?? 'space_and_global',
+      });
     }));
   }
 

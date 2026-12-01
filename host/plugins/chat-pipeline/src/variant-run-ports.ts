@@ -70,7 +70,7 @@ export interface VariantDependencies {
   /** Optional owner effects: Rust Option providers / non-fatal side effects. */
   incrementResourceRefsWithinSave(ids: readonly string[]): void;
   triggerAutoMemoryExtraction(memoryEnabled: boolean | null | undefined, userContent: string, assistant: string,
-    results: readonly ToolResultInfo[]): void;
+    results: readonly ToolResultInfo[], turnIdentity?: { sessionId: string; messageId: string; variantId?: string | null }): void;
   /** ChatV2Repo::update_session_skill_state_v2 (L04); Rust discards the result. */
   updateSessionSkillState(sessionId: string, state: RestoredSkillState): void;
   missing(capability: string, consequence: string): void;

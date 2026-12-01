@@ -125,14 +125,56 @@ it('numbered_sources_carry_media_time_fields_only_for_media_hits', () => withLed
   expect(rows[0]).toMatchObject({ timeRange: { startMs: 90_000 }, mediaCitation: '[媒体@file_lecture:01:30]' });
   expect(rows[1]).not.toHaveProperty('timeRange'); expect(rows[1]).not.toHaveProperty('mediaCitation');
 }));
-it('dedup_removes_memory_notes_from_kb_results', () => {
+it('dedup_removes_memory_notes_from_kb_results_by_entity_id_only', () => {
   expect(dedupKbAgainstMemory([kb('DocA'), kb('DocB')], [memory('用户偏好', 'note_DocA')], silentDebug).map(s => s.title)).toEqual(['DocB']);
 });
-it('dedup_uses_source_note_ids_for_compressed_memory_entries', () => {
+it('dedup_preserves_kb_note_and_memory_note_sharing_same_title_and_assigns_distinct_citations', () => withLedger(ledger => {
+  const kbCollision: SourceInfo = {
+    title: '本周错因',
+    snippet: '线代特征值方向判断失误',
+    score: Math.fround(0.88),
+    metadata: { sourceType: 'text_search', resourceType: 'note', resourceId: 'res_kb_weekly', sourceId: 'note_kb_weekly' },
+  };
+  const memCollision: SourceInfo = {
+    title: '本周错因',
+    snippet: '高数换元积分漏写微元',
+    score: Math.fround(0.91),
+    metadata: { sourceType: 'memory', noteId: 'note_mem_weekly', folderPath: '经历/学科状态' },
+  };
+  const dedupedKb = dedupKbAgainstMemory([kbCollision], [memCollision], silentDebug);
+  expect(dedupedKb).toHaveLength(1);
+  const numbered = buildNumberedSources([...dedupedKb, memCollision], ledger);
+  expect(numbered).toHaveLength(2);
+  expect(numbered[0]).toMatchObject({ title: '本周错因', sourceId: 'note_kb_weekly', citationTag: '[知识库-1]' });
+  expect(numbered[1]).toMatchObject({ title: '本周错因', noteId: 'note_mem_weekly', citationTag: '[记忆-1]' });
+}));
+it('dedup_never_suppresses_constituent_kb_notes_for_compressed_memory_entries', () => withLedger(ledger => {
   const compressed: SourceInfo = { title: '用户记忆摘要', snippet: 'compressed summary', score: .9,
     metadata: { sourceType: 'memory', noteId: null, sourceNoteIds: ['note_DocA', 'note_DocB'], folderPath: '' } };
-  expect(dedupKbAgainstMemory([kb('DocA'), kb('DocC')], [compressed], silentDebug).map(s => s.title)).toEqual(['DocC']);
-});
+  const deduped = dedupKbAgainstMemory([kb('DocA'), kb('DocC')], [compressed], silentDebug);
+  expect(deduped.map(s => s.title)).toEqual(['DocA', 'DocC']);
+  const numbered = buildNumberedSources([deduped[0]!, compressed], ledger);
+  expect(numbered[0]).toMatchObject({ sourceId: 'note_DocA', citationTag: '[知识库-1]' });
+  expect(numbered[1]).toMatchObject({ noteId: null, citationTag: '[记忆-1]' });
+}));
+it('citation_ledger_distinguishes_two_notes_sharing_a_content_resource_and_unidentified_hits', () => withLedger(ledger => {
+  const sharedA: SourceInfo = {
+    title: '本周错因',
+    snippet: 'shared body',
+    score: Math.fround(0.85),
+    metadata: { sourceType: 'text_search', resourceType: 'note', resourceId: 'res_shared_1', sourceId: 'note_entity_a' },
+  };
+  const sharedB: SourceInfo = {
+    title: '本周错因',
+    snippet: 'shared body',
+    score: Math.fround(0.84),
+    metadata: { sourceType: 'text_search', resourceType: 'note', resourceId: 'res_shared_1', sourceId: 'note_entity_b' },
+  };
+  const noIdA: SourceInfo = { title: '同名无ID', snippet: 'same', score: Math.fround(0.5), metadata: { sourceType: 'text_search' } };
+  const noIdB: SourceInfo = { title: '同名无ID', snippet: 'same', score: Math.fround(0.4), metadata: { sourceType: 'text_search' } };
+  const numbered = buildNumberedSources([sharedA, sharedB, noIdA, noIdB], ledger);
+  expect(numbered.map(item => item.citationTag)).toEqual(['[知识库-1]', '[知识库-2]', '[知识库-3]', '[知识库-4]']);
+}));
 it('test_route_to_unified_search', () => {
   for (const name of ['rag_search', 'multimodal_search', 'unified_search']) expect(shouldRouteToUnifiedSearch(name)).toBe(true);
   for (const name of ['web_search', 'memory_search']) expect(shouldRouteToUnifiedSearch(name)).toBe(false);
@@ -166,9 +208,13 @@ it('test_preferred_read_resource_id', () => {
 });
 it('scope_is_a_hard_filter_that_model_args_can_only_narrow', () => {
   const scope = ['fld_course', 'fld_ch1'];
-  expect(scopeFolderIds([], ['x'])).toEqual(['x']); expect(scopeFolderIds([], null)).toBeNull();
-  expect(scopeFolderIds(scope, null)).toEqual(scope); expect(scopeFolderIds(scope, ['fld_ch1'])).toEqual(['fld_ch1']);
-  expect(scopeFolderIds(scope, ['fld_other'])).toEqual(scope);
+  expect(scopeFolderIds(null, ['x'])).toEqual(['x']);
+  expect(scopeFolderIds(null, null)).toBeNull();
+  expect(scopeFolderIds([], ['x'])).toEqual([]);
+  expect(scopeFolderIds([], null)).toEqual([]);
+  expect(scopeFolderIds(scope, null)).toEqual(scope);
+  expect(scopeFolderIds(scope, ['fld_ch1'])).toEqual(['fld_ch1']);
+  expect(scopeFolderIds(scope, ['fld_other'])).toEqual([]);
 });
 
 it('emits rag/web_search error events when execution throws after emitStart', async () => {

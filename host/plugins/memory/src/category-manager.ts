@@ -10,6 +10,7 @@ import {
 import type { EvolutionLogger } from './evolution-cycle.ts';
 import { callMemoryDecisionRawPromptWithOpts } from './llm-decision.ts';
 import { errorText } from './memory-utils.ts';
+import { SPACES_CONTAINER_TITLE } from './namespace-scope.ts';
 
 const CATEGORY_NOTE_PREFIX = '__cat_';
 const CATEGORY_NOTE_SUFFIX = '__';
@@ -125,8 +126,10 @@ const SEED_CATEGORIES: ReadonlyArray<readonly [string, string]> = [
 export interface CategoryRefreshHost {
   readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
+  readonly namespaceKey?: string;
   getTree(): Record<string, unknown> | null;
   listShallow(folderPath: string, limit: number, offset: number): MemoryListItem[];
+  findSystemFolderId?(): string | null;
   systemFolderId(): string;
   /** Throws when no memory-decision model is available; Rust fails the same way at call time. */
   completion(): MemoryDecisionCompletion;
@@ -166,6 +169,7 @@ function collectFolderCategories(children: readonly FolderTreeNode[], parentPath
   for (const child of children) {
     const title = child.folder.title;
     if (title.startsWith('__')) continue;
+    if (parentPath === '' && title === SPACES_CONTAINER_TITLE) continue;
     const path = parentPath === '' ? title : `${parentPath}/${title}`;
     if (!out.some(([, existing]) => existing === path)) out.push([title, path]);
     if (child.children.length > 0) collectFolderCategories(child.children, path, out);
@@ -178,14 +182,20 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
     .filter(memory => !memory.title.startsWith('__') && !memory.isStale && !memory.isArchived);
   const categoryKey = encodeCategoryKey(categoryName, folderPath);
   const title = categoryNoteTitle(categoryKey);
-  const fpKey = `${CATEGORY_FINGERPRINT_KEY_PREFIX}${categoryKey}`;
+  const fpPrefix = host.namespaceKey
+    ? `${CATEGORY_FINGERPRINT_KEY_PREFIX}${host.namespaceKey}:`
+    : CATEGORY_FINGERPRINT_KEY_PREFIX;
+  const fpKey = `${fpPrefix}${categoryKey}`;
 
   if (memories.length === 0) {
     host.log.debug(`[CategoryManager] No memories in '${folderPath}', deleting stale category file if exists`);
-    const existing = findNoteByTitle(host.db, host.systemFolderId(), title);
-    if (existing !== undefined) {
-      deleteNoteWithFolderItem(host.deps, host.db, existing.id);
-      host.log.debug(`[CategoryManager] Deleted empty category note: ${title}`);
+    const existingSysId = host.findSystemFolderId ? host.findSystemFolderId() : host.systemFolderId();
+    if (existingSysId !== null) {
+      const existing = findNoteByTitle(host.db, existingSysId, title);
+      if (existing !== undefined) {
+        deleteNoteWithFolderItem(host.deps, host.db, existing.id);
+        host.log.debug(`[CategoryManager] Deleted empty category note: ${title}`);
+      }
     }
     if (readCategoryFingerprint(host.db, fpKey) !== null) {
       writeCategoryFingerprint(host.db, fpKey, '');

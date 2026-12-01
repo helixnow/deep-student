@@ -33,13 +33,48 @@ export interface CompressedRetrievalMemory {
   sourceNoteIds: string[];
 }
 
+export type MemoryIsolationMode = 'space_isolated' | 'space_and_global' | 'global_only';
+
+export interface MemoryOperationScope {
+  readonly sessionId?: string | null;
+  readonly messageId?: string | null;
+  readonly spaceId: string | null;
+  readonly namespaceFolderId?: string | null;
+  readonly workspaceId?: string | null;
+  readonly rootFolderId?: string | null;
+  readonly contextLabel?: string | null;
+  readonly memoryScope: MemoryIsolationMode;
+  readonly unavailable?: boolean;
+  readonly unavailableReason?: string | null;
+  readonly targetPool?: 'default' | 'space' | 'global';
+}
+
+export interface MemoryExtractionProvenance {
+  readonly sessionId?: string | null;
+  readonly messageId?: string | null;
+  readonly variantId?: string | null;
+  readonly spaceId?: string | null;
+  readonly namespaceFolderId?: string | null;
+  readonly workspaceId?: string | null;
+  readonly rootFolderId?: string | null;
+  readonly contextLabel?: string | null;
+  readonly memoryScope?: MemoryIsolationMode | null;
+  readonly unavailable?: boolean;
+  readonly unavailableReason?: string | null;
+}
+
 /**
  * L13 `MemoryRetrievalPort`. `signal` must stop in-flight work: the memory
  * search only records hits and returns after the owner confirms completion.
  */
 export interface MemoryRetrievalService {
   getRootFolderId(): string | null;
-  search(query: string, topK: number, signal: AbortSignal | null): Promise<MemorySearchResult[]>;
+  search(
+    query: string,
+    topK: number,
+    signal: AbortSignal | null,
+    scope?: MemoryOperationScope | null,
+  ): Promise<MemorySearchResult[]>;
   /** Rust `MemoryCompressor::compress` via the L02 memory-decision role. */
   compress(query: string, results: MemorySearchResult[]): Promise<CompressedRetrievalMemory[]>;
 }
@@ -82,14 +117,17 @@ export const insightService = { name: 'insight', version: '1.0.0' } as const;
 export const masteryProfileSinkService = { name: 'masteryProfileSink', version: '1.0.0' } as const;
 
 export type {
-  HardRuleOrigin, HardRuleUpsertInput, HardRulesDocument, MemoryHardRule,
+  HardRuleOrigin, HardRuleUpsertInput, HardRulesDocument, MemoryBindingKind,
+  MemoryHardRule, MemoryScopeBinding,
 } from './src/hard-rules.ts';
 export {
   HARD_RULES_DEFAULT_MAX_CHARS, HARD_RULES_NOTE_TITLE,
-  LEARNER_PROFILE_KERNEL_DEFAULT_MAX_CHARS,
+  LEARNER_PROFILE_KERNEL_DEFAULT_MAX_CHARS, MAX_STORED_HARD_RULES_PER_BINDING,
+  fitHardRulesWithinBudget, formatScopeBinding, parseScopeBinding,
 } from './src/hard-rules.ts';
 export type {
-  LearningSignal, MemoryBudgetSnapshot, MemoryInspectionView, MemoryProvider,
+  LearningSignal, MemoryBudgetSnapshot, MemoryInspectionScope, MemoryInspectionView,
+  MemoryKernelSnapshotBinding, MemoryProvider,
   MemorySessionSnapshot, SessionSnapshotRequest, UserMemoryMutation,
 } from './src/memory-provider.ts';
 export { LOCAL_MEMORY_PROVIDER_ID } from './src/memory-provider.ts';
@@ -178,6 +216,8 @@ export interface FlushApplyOptions {
   /** Ledger segment id; when null the fact writes are not idempotent (Rust `flush_segment`). */
   segmentId: string | null;
   sessionId: string | null;
+  /** Originating memory namespace scope recorded when compaction was enqueued. */
+  scope?: MemoryOperationScope | null;
   /** Chat ledger progress already committed by L03; skipped items are not replayed. */
   factsCompleted?: number;
   activitiesCompleted?: number;
@@ -237,9 +277,16 @@ export interface MemoryService {
    * Rust `memory_search`: unified VFS retrieval + memory time-decay/tag weighting.
    * `signal` aborts the in-flight route before any hit is recorded.
    */
-  search(query: string, topK: number, signal?: AbortSignal | null): Promise<MemorySearchResult[]>;
+  search(
+    query: string,
+    topK: number,
+    signal?: AbortSignal | null,
+    scope?: MemoryOperationScope | null,
+  ): Promise<MemorySearchResult[]>;
   /** Configured memory root id without creating a folder (Rust `get_root_folder_id`). */
   getRootFolderId(): string | null;
+  /** Resolve or inspect the bound physical memory folder for a Study Space without creating folders. */
+  getSpaceMemoryFolderId?(spaceId: string): string | null;
   /** Rust `MemoryCompressor::compress`; failures fall back to the original results. */
   compress(query: string, results: MemorySearchResult[]): Promise<CompressedRetrievalMemory[]>;
   /** Rust `insight_run_jobs`: drain one consolidation batch; returns the processed count. */
@@ -258,7 +305,7 @@ export interface MemoryService {
    * but only `applyFlushExtraction` writes receipts for the L03 ledger worker.
    */
   flushSegment(segmentText: string, sessionId: string | null, segmentId?: string | null,
-    signal?: AbortSignal | null): Promise<FlushReport>;
+    signal?: AbortSignal | null, scope?: MemoryOperationScope | null): Promise<FlushReport>;
   /** Receipts for `compaction_flush:<segmentId>:fact:*`, ordered by creation. */
   queryFlushReceipts(segmentId: string): FlushReceipt[];
   /** One fact receipt (including an in-progress lease), for crash diagnostics. */
@@ -294,22 +341,26 @@ export interface MemoryService {
   extractMemoryCandidates(userContent: string, assistantContent: string,
     existingProfile: string | null, signal?: AbortSignal | null): Promise<ExtractionResult>;
   /** Rust `MemoryAutoExtractor::extract_and_store`; returns the stored candidate count. */
-  extractAndStoreMemory(userContent: string, assistantContent: string,
-    signal?: AbortSignal | null): Promise<number>;
+  extractAndStoreMemory(
+    userContent: string,
+    assistantContent: string,
+    signal?: AbortSignal | null,
+    provenance?: MemoryExtractionProvenance | null,
+  ): Promise<number>;
   /**
    * Rust `MemoryCategoryManager::load_all_category_summaries` (system folder first, then
    * root; first title wins; empty contents skipped). `[]` without a memory root.
    */
-  listCategorySummaries(): MemoryProfileSection[];
+  listCategorySummaries(scope?: MemoryOperationScope | null): MemoryProfileSection[];
   /**
    * Rust `load_all_category_summaries_with_members` (prompt.rs `load_user_profile`): the same
    * sections plus each category note's `_member:<noteId>` ids, for `recordInjectionPresence`.
    */
-  listCategorySummariesWithMembers(): MemoryCategorySummary[];
+  listCategorySummariesWithMembers(scope?: MemoryOperationScope | null): MemoryCategorySummary[];
   /** Rust `get_profile_summary`: legacy `__user_profile__` note content, `null` when absent or empty. */
-  getProfileSummary(): string | null;
+  getProfileSummary(scope?: MemoryOperationScope | null): string | null;
   /** Rust `learner_profile::load_profile`; `null` when no profile has been written. */
-  loadProfile(): LearnerProfile | null;
+  loadProfile(scope?: MemoryOperationScope | null): LearnerProfile | null;
   /** Rust `LearnerProfile::render_markdown` (prompt_builder.rs `load_learner_profile_block`). */
   renderLearnerProfile(profile: LearnerProfile): string;
   /** Rust `LearnerProfile::is_content_empty`. */

@@ -44,23 +44,43 @@ export function citationGroup(type: string): string {
   if (type === 'memory' || type === 'insight') return type;
   return type === 'academic_search' || type === 'web_search' ? 'web' : 'rag';
 }
+const unidentifiedObjectKeys = new WeakMap<SourceInfo, string>();
+let nextUnidentifiedOccurrence = 1;
+function unidentifiedOccurrenceKey(source: SourceInfo): string {
+  let existing = unidentifiedObjectKeys.get(source);
+  if (existing === undefined) {
+    existing = `unidentified:${nextUnidentifiedOccurrence++}`;
+    unidentifiedObjectKeys.set(source, existing);
+  }
+  return existing;
+}
 function citationIdentity(source: SourceInfo, group: string): string {
   const meta = objectOf(source.metadata), str = (key: string) => stringOf(meta[key]);
   const key = (name: string) => meta[name] == null ? '' : JSON.stringify(meta[name]);
   if (group === 'memory') {
-    const note = str('noteId'); if (note !== null) return `note:${note}`;
+    const note = str('noteId');
+    if (note !== null) return `note:${note}`;
+    if (Array.isArray(meta.sourceNoteIds)) {
+      const constituentIds = meta.sourceNoteIds.filter((id): id is string => typeof id === 'string' && id !== '');
+      if (constituentIds.length > 0) return `compressed:${[...new Set(constituentIds)].sort().join(',')}`;
+    }
+  } else if (group === 'insight') {
+    if (source.title) return `title:${source.title}`;
+    const insightId = str('insightId');
+    if (insightId) return `insight:${insightId}`;
   } else if (group === 'multimodal') {
-    const resource = str('resourceId'), blob = str('blobHash'), page = key('pageIndex');
+    const id = str('sourceId'), resource = str('resourceId'), blob = str('blobHash'), page = key('pageIndex');
+    if (id) return `src:${id}|p:${page}`;
     if (resource) return `res:${resource}|p:${page}`;
     if (blob) return `blob:${blob}|p:${page}`;
   } else {
     const resource = str('resourceId'), id = str('sourceId');
-    if (resource) return `res:${resource}|c:${key('chunkIndex')}`;
-    if (id) return `src:${id}|c:${key('chunkIndex')}`;
+    const loc = `c:${key('chunkIndex')}|p:${key('pageIndex')}|t:${key('timeRange')}`;
+    if (id) return `src:${id}|${loc}`;
+    if (resource) return `res:${resource}|${loc}`;
   }
   if (source.url) return `url:${source.url}`;
-  if (source.title) return `title:${source.title}`;
-  return `snippet:${source.snippet ?? ''}`;
+  return unidentifiedOccurrenceKey(source);
 }
 const DIRECT_PREFIXES = ['note_', 'tb_', 'file_', 'att_', 'exam_', 'essay_', 'essay_session_', 'es_', 'tr_', 'mm_'];
 export function preferredReadResourceId(resourceId: string | null, sourceId: string | null): string | null {
@@ -97,35 +117,34 @@ export function buildNumberedSources(sources: readonly SourceInfo[], ledger: Pic
   });
 }
 export function dedupKbAgainstMemory(kb: SourceInfo[], memory: readonly SourceInfo[], log: { debug(message: string, ...args: unknown[]): void }): SourceInfo[] {
-  const ids = new Set<string>(), titles = new Set<string>();
+  const ids = new Set<string>();
   for (const source of memory) {
     const meta = objectOf(source.metadata), note = stringOf(meta.noteId);
-    if (note !== null) ids.add(note);
-    if (Array.isArray(meta.sourceNoteIds)) for (const id of meta.sourceNoteIds) if (typeof id === 'string') ids.add(id);
-    if (source.title != null) titles.add(source.title);
+    if (note !== null && note !== '') ids.add(note);
   }
+  if (ids.size === 0) return kb;
   const filtered = kb.filter(source => {
     const meta = objectOf(source.metadata);
     if (meta.resourceType !== 'note') return true;
     const id = stringOf(meta.sourceId) ?? '';
-    if (id !== '' && ids.has(id)) return false;
-    return source.title == null || !titles.has(source.title);
+    return id === '' || !ids.has(id);
   });
-  if (filtered.length < kb.length) log.debug('[BuiltinRetrievalExecutor] Deduped %d memory notes from KB results (noteId+title match)', kb.length - filtered.length);
+  if (filtered.length < kb.length) log.debug('[BuiltinRetrievalExecutor] Deduped %d memory notes from KB results (entity noteId match)', kb.length - filtered.length);
   return filtered;
 }
 export function shouldRouteToUnifiedSearch(name: string): boolean { return ['rag_search', 'multimodal_search', 'unified_search'].includes(name); }
-export function plannedSearchScope(name: string): 'multimodal_only' | 'unified' { return name === 'multimodal_search' ? 'multimodal_only' : 'unified'; }
+export function plannedSearchScope(name: string): 'multimodal_only' | 'unified' { return name === 'multimodal_only' || name === 'multimodal_search' ? 'multimodal_only' : 'unified'; }
 export function selectRerankerKind(mode: QueryModality, candidates: readonly SourceInfo[]): 'text' | 'multimodal' {
   return mode !== 'text' || candidates.some(source => {
     const meta = objectOf(source.metadata); return meta.blobHash != null || meta.sourceType === 'multimodal_search';
   }) ? 'multimodal' : 'text';
 }
-export function scopeFolderIds(scope: readonly string[], modelIds: string[] | null): string[] | null {
-  if (scope.length === 0) return modelIds;
+export function scopeFolderIds(scope: readonly string[] | null, modelIds: string[] | null): string[] | null {
+  if (scope === null) return modelIds;
+  if (scope.length === 0) return [];
   if (modelIds !== null && modelIds.length > 0) {
-    const allowed = new Set(scope), narrowed = modelIds.filter(id => allowed.has(id));
-    if (narrowed.length > 0) return narrowed;
+    const allowed = new Set(scope);
+    return modelIds.filter(id => allowed.has(id));
   }
   return [...scope];
 }

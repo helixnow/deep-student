@@ -12,6 +12,7 @@ export const HARD_RULES_DEFAULT_MAX_CHARS = 1500;
 export const HARD_RULES_MIN_MAX_CHARS = 800;
 export const HARD_RULES_MAX_MAX_CHARS = 3000;
 export const MAX_HARD_RULES = 24;
+export const MAX_STORED_HARD_RULES_PER_BINDING = 128;
 export const MAX_SINGLE_RULE_CHARS = 260;
 
 export const HARD_RULES_MAX_CHARS_CONFIG_KEY = 'hard_rules_max_chars';
@@ -21,13 +22,24 @@ export const LEARNER_PROFILE_KERNEL_MIN_MAX_CHARS = 1500;
 export const LEARNER_PROFILE_KERNEL_MAX_MAX_CHARS = 5000;
 
 export type HardRuleOrigin = 'user_explicit' | 'chat_correction' | 'dialectic_promoted';
+export type MemoryBindingKind = 'global' | 'space' | 'workspace' | 'folder' | 'mode' | 'topic';
+
+export interface MemoryScopeBinding {
+  kind: MemoryBindingKind;
+  /** Opaque case-preserved ID for `space`/`workspace`/`folder`, normalized key for `mode`/`topic`. */
+  id?: string | null;
+  /** Learner-entered or live display label preserved verbatim. */
+  label?: string | null;
+}
 
 export interface MemoryHardRule {
   id: string;
   /** Concrete instruction, e.g. "每次回答结束后附带 1 道变式自测题，先不给答案". */
   instruction: string;
-  /** 'global' | 'subject:<name>' | 'mode:<name>'. */
+  /** 'global' | 'space:<id>' | 'workspace:<id>' | 'folder:<id>' | 'mode:<name>' | 'subject:<topic>'. */
   scope: string;
+  /** Structural scope binding preserving opaque IDs and verbatim learner labels. */
+  binding?: MemoryScopeBinding;
   origin: HardRuleOrigin;
   pinned: boolean;
   createdAt: string;
@@ -44,6 +56,7 @@ export interface HardRuleUpsertInput {
   id?: string | null;
   instruction: string;
   scope?: string | null;
+  binding?: MemoryScopeBinding | null;
   origin?: HardRuleOrigin;
   pinned?: boolean;
 }
@@ -96,23 +109,99 @@ export function isChineseDominantText(text: string): boolean {
   return hanCount * 2.5 >= nonHanLetters;
 }
 
-export function normalizeRuleScope(raw: string | null | undefined): string {
-  const trimmed = (raw ?? '').trim().replaceAll('：', ':').toLowerCase();
-  if (GLOBAL_SCOPE_ALIASES.has(trimmed)) return 'global';
-  if (trimmed.startsWith('学科:')) {
-    const rest = trimmed.slice('学科:'.length).trim();
-    return GLOBAL_SCOPE_ALIASES.has(rest) ? 'global' : `subject:${rest}`;
+export function parseScopeBinding(
+  rawScope: string | null | undefined,
+  explicitBinding?: MemoryScopeBinding | null,
+): MemoryScopeBinding {
+  if (explicitBinding && typeof explicitBinding === 'object') {
+    const kind = explicitBinding.kind;
+    if (kind === 'global') return { kind: 'global' };
+    const rawId = typeof explicitBinding.id === 'string' ? explicitBinding.id.trim() : '';
+    const rawLabel = typeof explicitBinding.label === 'string' && explicitBinding.label.trim() !== ''
+      ? explicitBinding.label.trim()
+      : null;
+    if (kind === 'space' || kind === 'workspace' || kind === 'folder') {
+      if (rawId === '') return { kind: 'global' };
+      return { kind, id: rawId, ...(rawLabel !== null ? { label: rawLabel } : {}) };
+    }
+    if (kind === 'mode' || kind === 'topic') {
+      const source = rawId || rawLabel || '';
+      if (source === '' || GLOBAL_SCOPE_ALIASES.has(source.toLowerCase())) {
+        return { kind: 'global' };
+      }
+      return {
+        kind,
+        id: source.toLowerCase(),
+        label: rawLabel ?? source,
+      };
+    }
   }
-  if (trimmed.startsWith('模式:')) {
-    const rest = trimmed.slice('模式:'.length).trim();
-    return GLOBAL_SCOPE_ALIASES.has(rest) ? 'global' : `mode:${rest}`;
+
+  const rawTrimmed = (rawScope ?? '').trim().replaceAll('：', ':');
+  const lower = rawTrimmed.toLowerCase();
+  if (GLOBAL_SCOPE_ALIASES.has(lower)) {
+    return { kind: 'global' };
   }
-  if (trimmed.startsWith('subject:') || trimmed.startsWith('mode:')) {
-    const colon = trimmed.indexOf(':');
-    const rest = trimmed.slice(colon + 1).trim();
-    return GLOBAL_SCOPE_ALIASES.has(rest) ? 'global' : `${trimmed.slice(0, colon + 1)}${rest}`;
+
+  const colon = rawTrimmed.indexOf(':');
+  if (colon !== -1) {
+    const prefixLower = rawTrimmed.slice(0, colon).trim().toLowerCase();
+    const restExact = rawTrimmed.slice(colon + 1).trim();
+    const restLower = restExact.toLowerCase();
+    if (GLOBAL_SCOPE_ALIASES.has(restLower)) {
+      return { kind: 'global' };
+    }
+    if (prefixLower === 'space' || prefixLower === '空间') {
+      return { kind: 'space', id: restExact };
+    }
+    if (prefixLower === 'workspace' || prefixLower === '工作区') {
+      return { kind: 'workspace', id: restExact };
+    }
+    if (prefixLower === 'folder' || prefixLower === '文件夹' || prefixLower === '目录') {
+      return { kind: 'folder', id: restExact };
+    }
+    if (prefixLower === 'mode' || prefixLower === '模式') {
+      return { kind: 'mode', id: restLower, label: restExact };
+    }
+    if (prefixLower === 'subject' || prefixLower === 'topic' || prefixLower === '学科' || prefixLower === '主题') {
+      return { kind: 'topic', id: restLower, label: restExact };
+    }
   }
-  return `subject:${trimmed}`;
+
+  return { kind: 'topic', id: lower, label: rawTrimmed };
+}
+
+export function formatScopeBinding(binding: MemoryScopeBinding): string {
+  switch (binding.kind) {
+    case 'global':
+      return 'global';
+    case 'space':
+      return binding.id ? `space:${binding.id}` : 'global';
+    case 'workspace':
+      return binding.id ? `workspace:${binding.id}` : 'global';
+    case 'folder':
+      return binding.id ? `folder:${binding.id}` : 'global';
+    case 'mode':
+      return binding.id ? `mode:${binding.id.toLowerCase()}` : 'global';
+    case 'topic':
+      return binding.id ? `subject:${binding.id.toLowerCase()}` : 'global';
+  }
+}
+
+export function bindingKeyOf(binding: MemoryScopeBinding | undefined, rawScope?: string): string {
+  const resolved = binding ?? parseScopeBinding(rawScope);
+  if (resolved.kind === 'global') return 'global';
+  if (resolved.kind === 'space' || resolved.kind === 'workspace' || resolved.kind === 'folder') {
+    return `${resolved.kind}:${resolved.id ?? ''}`;
+  }
+  return `${resolved.kind}:${(resolved.id ?? '').toLowerCase()}`;
+}
+
+export function normalizeRuleScope(
+  raw: string | null | undefined,
+  explicitBinding?: MemoryScopeBinding | null,
+): string {
+  return formatScopeBinding(parseScopeBinding(raw, explicitBinding));
 }
 
 export function normalizeRuleInstruction(raw: string): string {
@@ -125,6 +214,29 @@ export function ruleCharLength(text: string): number {
 
 function isOrigin(value: unknown): value is HardRuleOrigin {
   return value === 'user_explicit' || value === 'chat_correction' || value === 'dialectic_promoted';
+}
+
+function parsePersistedBinding(raw: unknown): MemoryScopeBinding | null {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const kind = obj.kind;
+  if (
+    kind !== 'global'
+    && kind !== 'space'
+    && kind !== 'workspace'
+    && kind !== 'folder'
+    && kind !== 'mode'
+    && kind !== 'topic'
+  ) {
+    return null;
+  }
+  return parseScopeBinding(null, {
+    kind,
+    id: typeof obj.id === 'string' ? obj.id : null,
+    label: typeof obj.label === 'string' ? obj.label : null,
+  });
 }
 
 export function hardRulesFromJson(json: string): HardRulesDocument | null {
@@ -145,10 +257,14 @@ export function hardRulesFromJson(json: string): HardRulesDocument | null {
     const instruction = typeof rec.instruction === 'string' ? normalizeRuleInstruction(rec.instruction) : '';
     if (id === '' || instruction === '' || seenIds.has(id)) continue;
     seenIds.add(id);
+    const persistedBinding = parsePersistedBinding(rec.binding);
+    const binding = parseScopeBinding(typeof rec.scope === 'string' ? rec.scope : 'global', persistedBinding);
+    const scope = formatScopeBinding(binding);
     rules.push({
       id,
       instruction,
-      scope: normalizeRuleScope(typeof rec.scope === 'string' ? rec.scope : 'global'),
+      scope,
+      binding,
       origin: isOrigin(rec.origin) ? rec.origin : 'user_explicit',
       pinned: rec.pinned === true,
       createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : updated_at,
@@ -163,7 +279,7 @@ export function hardRulesToJson(doc: HardRulesDocument): string {
 }
 
 /**
- * Upserts a rule by id (or case-insensitive instruction + scope match).
+ * Upserts a rule by id (or case-insensitive instruction + canonical scope match).
  * Returns `{ doc, rule, changed }`.
  */
 export function upsertHardRule(
@@ -179,9 +295,10 @@ export function upsertHardRule(
   if (ruleCharLength(instruction) > MAX_SINGLE_RULE_CHARS) {
     throw new Error(`Invalid hard rule: single rule exceeds ${MAX_SINGLE_RULE_CHARS} chars`);
   }
-  const scope = normalizeRuleScope(input.scope);
+  const binding = parseScopeBinding(input.scope, input.binding);
+  const scope = formatScopeBinding(binding);
   const origin: HardRuleOrigin = input.origin ?? 'user_explicit';
-  const rules = current.rules.map(r => ({ ...r }));
+  const rules = current.rules.map(r => ({ ...r, ...(r.binding ? { binding: { ...r.binding } } : {}) }));
 
   const targetId = input.id?.trim() || null;
   let existingIndex = targetId !== null ? rules.findIndex(r => r.id === targetId) : -1;
@@ -194,8 +311,13 @@ export function upsertHardRule(
     const prev = rules[existingIndex]!;
     const nextPinned = input.pinned !== undefined ? input.pinned : prev.pinned;
     const nextOrigin = input.origin !== undefined ? input.origin : prev.origin;
+    const mergedBinding: MemoryScopeBinding = {
+      ...binding,
+      label: binding.label ?? prev.binding?.label ?? undefined,
+    };
     const same = prev.instruction === instruction
       && prev.scope === scope
+      && (prev.binding?.label ?? null) === (mergedBinding.label ?? null)
       && prev.pinned === nextPinned
       && prev.origin === nextOrigin;
     if (same) {
@@ -205,6 +327,7 @@ export function upsertHardRule(
       ...prev,
       instruction,
       scope,
+      binding: mergedBinding,
       origin: nextOrigin,
       pinned: nextPinned,
       updatedAt: nowRfc3339,
@@ -221,6 +344,7 @@ export function upsertHardRule(
     id: targetId ?? generateId(),
     instruction,
     scope,
+    binding,
     origin,
     pinned: input.pinned ?? (origin === 'user_explicit'),
     createdAt: nowRfc3339,
@@ -252,47 +376,113 @@ export function removeHardRule(
   };
 }
 
-/** An unbound session keeps subject rules as conditional instructions. */
+export interface HardRuleSelectionContext {
+  spaceId?: string | null;
+  workspaceId?: string | null;
+  folderIds?: readonly string[] | null;
+  mode?: string | null;
+  subject?: string | null;
+  contextLabel?: string | null;
+  /** When true, treat all rules in `rules` as already owned by the active Space namespace. */
+  ownedByActiveSpace?: boolean;
+}
+
+function ruleBindingRank(rule: MemoryHardRule): number {
+  const b = rule.binding ?? parseScopeBinding(rule.scope);
+  switch (b.kind) {
+    case 'folder':
+      return 0;
+    case 'space':
+      return 1;
+    case 'workspace':
+      return 2;
+    case 'mode':
+      return 3;
+    case 'topic':
+      return 4;
+    case 'global':
+      return 5;
+  }
+}
+
+/**
+ * Selects and ranks L1 HardRules matching `filter`.
+ * Unbound queries include ONLY `global` (and matching `mode`/`workspace`/`folder` when supplied),
+ * never leaking unrelated `space:*` or unrelated `subject:*` scopes.
+ * Exact structural bindings rank ahead of `global`.
+ */
 export function filterHardRulesForScope(
   rules: readonly MemoryHardRule[],
-  filter?: { subject?: string | null; mode?: string | null },
+  filter?: HardRuleSelectionContext,
 ): MemoryHardRule[] {
-  const subjectKey = filter?.subject?.trim() ? `subject:${filter.subject.trim().toLowerCase()}` : null;
-  const modeKey = filter?.mode?.trim() ? `mode:${filter.mode.trim().toLowerCase()}` : null;
+  const spaceId = filter?.spaceId?.trim() || null;
+  const workspaceId = filter?.workspaceId?.trim() || null;
+  const folderSet = filter?.folderIds && filter.folderIds.length > 0
+    ? new Set(filter.folderIds)
+    : null;
+  const modeLower = filter?.mode?.trim() ? filter.mode.trim().toLowerCase() : null;
+  const topicCandidates = new Set<string>();
+  if (filter?.subject?.trim()) topicCandidates.add(filter.subject.trim().toLowerCase());
+  if (filter?.contextLabel?.trim()) topicCandidates.add(filter.contextLabel.trim().toLowerCase());
+
   const matched = rules.filter((r) => {
-    const normalized = normalizeRuleScope(r.scope);
-    return normalized === 'global'
-      || (subjectKey === null ? normalized.startsWith('subject:') : normalized === subjectKey)
-      || (modeKey !== null && normalized === modeKey);
+    const b = r.binding ?? parseScopeBinding(r.scope);
+    switch (b.kind) {
+      case 'global':
+        return true;
+      case 'space':
+        return (spaceId !== null && b.id === spaceId) || (filter?.ownedByActiveSpace === true && !b.id);
+      case 'workspace':
+        return workspaceId !== null && b.id === workspaceId;
+      case 'folder':
+        return folderSet !== null && Boolean(b.id && folderSet.has(b.id));
+      case 'mode':
+        return modeLower !== null && (b.id ?? '').toLowerCase() === modeLower;
+      case 'topic':
+        return topicCandidates.size > 0 && topicCandidates.has((b.id ?? '').toLowerCase());
+    }
   });
-  // Pinned & user_explicit rules come first, then newest updatedAt.
+
   return matched.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const bDiff = ruleBindingRank(a) - ruleBindingRank(b);
+    if (bDiff !== 0) return bDiff;
     const rank = (origin: HardRuleOrigin) => (origin === 'user_explicit' ? 0 : origin === 'chat_correction' ? 1 : 2);
     const rDiff = rank(a.origin) - rank(b.origin);
     if (rDiff !== 0) return rDiff;
-    return b.updatedAt.localeCompare(a.updatedAt);
+    const tDiff = b.updatedAt.localeCompare(a.updatedAt);
+    if (tDiff !== 0) return tDiff;
+    return a.id.localeCompare(b.id);
   });
 }
 
 function subjectScopeInstruction(chinese: boolean): string {
   return chinese
-    ? '学科标签仅适用于相关子问题'
-    : 'subject tags apply only to matching parts of the request';
+    ? '作用域标签仅适用于对应学习场景，不得遗漏任何子问题'
+    : 'scope tags apply to matching context; never omit any sub-question';
+}
+
+function displayScopeBadge(rule: MemoryHardRule): string {
+  const b = rule.binding ?? parseScopeBinding(rule.scope);
+  if (b.kind === 'global') return '';
+  if (b.kind === 'space') return b.label ? `[space:${b.label}] ` : `[${rule.scope}] `;
+  if (b.kind === 'workspace') return b.label ? `[workspace:${b.label}] ` : `[${rule.scope}] `;
+  if (b.kind === 'folder') return b.label ? `[folder:${b.label}] ` : `[${rule.scope}] `;
+  return `[${rule.scope}] `;
 }
 
 export function renderHardRules(rules: readonly MemoryHardRule[]): string {
   if (rules.length === 0) return '';
-  const chinese = isChineseDominantText(rules.map(r => `${r.instruction} ${r.scope}`).join(' '));
+  const chinese = isChineseDominantText(rules.map(r => `${r.instruction} ${r.scope} ${r.binding?.label ?? ''}`).join(' '));
   const lines = rules.map(rule => {
-    const scopeTag = rule.scope === 'global' ? '' : `[${rule.scope}] `;
+    const scopeTag = displayScopeBadge(rule);
     const pinTag = rule.pinned ? (chinese ? '[必遵] ' : '[REQUIRED] ') : '';
     return `- ${pinTag}${scopeTag}${rule.instruction} (id:${rule.id})`;
   });
-  const hasSubjectRules = rules.some(rule => rule.scope.startsWith('subject:'));
+  const hasScopedRules = rules.some(rule => rule.scope !== 'global');
   const heading = chinese
-    ? `## 互动硬性规则（${hasSubjectRules ? subjectScopeInstruction(true) : '规范格式与语气，不得遗漏任何子问题'}）`
-    : `## Hard Interaction Rules (${hasSubjectRules ? subjectScopeInstruction(false) : 'govern format/tone per part; never omit any sub-question'})`;
+    ? `## 互动硬性规则（${hasScopedRules ? subjectScopeInstruction(true) : '规范格式与语气，不得遗漏任何子问题'}）`
+    : `## Hard Interaction Rules (${hasScopedRules ? subjectScopeInstruction(false) : 'govern format/tone per part; never omit any sub-question'})`;
   return `${heading}\n${lines.join('\n')}`;
 }
 
@@ -300,23 +490,113 @@ export function renderedHardRulesCharCount(doc: HardRulesDocument): number {
   return ruleCharLength(renderHardRules(doc.rules));
 }
 
-/** Drops lowest-priority unpinned rules when `limitPolicy === 'enforce'` exceeds budget. */
-export function enforceHardRulesCharLimit(doc: HardRulesDocument, maxChars: number): HardRulesDocument {
-  let rules = [...doc.rules];
-  // Enforce count ceiling first, dropping oldest unpinned first.
-  const dropOne = () => {
-    let victimIdx = -1;
-    for (let i = rules.length - 1; i >= 0; i -= 1) {
-      if (!rules[i]!.pinned) { victimIdx = i; break; }
-    }
-    if (victimIdx === -1) victimIdx = rules.length - 1;
-    rules.splice(victimIdx, 1);
-  };
-  while (rules.length > MAX_HARD_RULES) dropOne();
-  while (rules.length > 0 && ruleCharLength(renderHardRules(rules)) > maxChars) {
-    dropOne();
+/**
+ * Fits whole rules within `maxChars` without EVER truncating a rule mid-sentence
+ * or silently evicting an applicable explicit pin (`pinned === true` fits first).
+ */
+export function fitHardRulesWithinBudget(
+  orderedRules: readonly MemoryHardRule[],
+  maxChars: number,
+): { selected: MemoryHardRule[]; omitted: MemoryHardRule[]; rendered: string } {
+  if (orderedRules.length === 0) {
+    return { selected: [], omitted: [], rendered: '' };
   }
-  return { ...doc, rules };
+  const pinned = orderedRules.filter(r => r.pinned);
+  const unpinned = orderedRules.filter(r => !r.pinned);
+
+  const selected: MemoryHardRule[] = [];
+  const omitted: MemoryHardRule[] = [];
+
+  for (const pin of pinned) {
+    const next = [...selected, pin];
+    if (ruleCharLength(renderHardRules(next)) <= maxChars || selected.length === 0) {
+      selected.push(pin);
+    } else {
+      omitted.push(pin);
+    }
+  }
+  for (const rule of unpinned) {
+    const next = [...selected, rule];
+    if (ruleCharLength(renderHardRules(next)) <= maxChars) {
+      selected.push(rule);
+    } else {
+      omitted.push(rule);
+    }
+  }
+  return {
+    selected,
+    omitted,
+    rendered: renderHardRules(selected),
+  };
+}
+
+/**
+ * Enforces per-binding storage capacity (`MAX_STORED_HARD_RULES_PER_BINDING = 128`)
+ * without ever evicting an existing `pinned` rule.
+ */
+export function enforceHardRulesStorageCapacity(
+  doc: HardRulesDocument,
+  maxPerBinding = MAX_STORED_HARD_RULES_PER_BINDING,
+): HardRulesDocument {
+  const rules = [...doc.rules];
+  const byBinding = new Map<string, number[]>();
+  rules.forEach((rule, idx) => {
+    const key = bindingKeyOf(rule.binding, rule.scope);
+    const list = byBinding.get(key) ?? [];
+    list.push(idx);
+    byBinding.set(key, list);
+  });
+
+  const droppedIndices = new Set<number>();
+  for (const indices of byBinding.values()) {
+    if (indices.length <= maxPerBinding) continue;
+    let excess = indices.length - maxPerBinding;
+    // Drop oldest unpinned rules in this binding first; NEVER drop a pinned rule silently.
+    const unpinnedByOldest = indices
+      .filter(i => !rules[i]!.pinned)
+      .sort((i, j) => rules[i]!.updatedAt.localeCompare(rules[j]!.updatedAt));
+    for (const victim of unpinnedByOldest) {
+      if (excess <= 0) break;
+      droppedIndices.add(victim);
+      excess -= 1;
+    }
+    if (excess > 0) {
+      throw new Error(
+        `Invalid argument 'hard_rules': Pinned hard rules in binding exceed ${maxPerBinding} capacity; unpin or remove an existing pinned rule first.`,
+      );
+    }
+  }
+  if (droppedIndices.size === 0) return doc;
+  return {
+    ...doc,
+    rules: rules.filter((_, idx) => !droppedIndices.has(idx)),
+  };
+}
+
+/** Drops lowest-priority unpinned rules when `limitPolicy === 'enforce'` exceeds budget, never evicting pins silently. */
+export function enforceHardRulesCharLimit(doc: HardRulesDocument, maxChars: number): HardRulesDocument {
+  const capped = enforceHardRulesStorageCapacity(doc);
+  let rules = [...capped.rules];
+  const dropUnpinned = (): boolean => {
+    let victimIdx = -1;
+    for (let i = 0; i < rules.length; i += 1) {
+      if (!rules[i]!.pinned) {
+        if (victimIdx === -1 || rules[i]!.updatedAt < rules[victimIdx]!.updatedAt) {
+          victimIdx = i;
+        }
+      }
+    }
+    if (victimIdx === -1) return false;
+    rules.splice(victimIdx, 1);
+    return true;
+  };
+  while (rules.length > MAX_STORED_HARD_RULES_PER_BINDING && dropUnpinned()) {
+    // continue dropping unpinned
+  }
+  while (rules.length > 0 && ruleCharLength(renderHardRules(rules)) > maxChars) {
+    if (!dropUnpinned()) break;
+  }
+  return { ...capped, rules };
 }
 
 export interface FrozenRuleSnapshotRef {

@@ -209,7 +209,13 @@ export class VariantPipeline {
       log.info(`[ChatV2::pipeline] Multi-variant pipeline completed in ${duration}ms`);
       const activeCtx = active === null ? undefined : contexts.find(([ctx]) => ctx.variantId() === active)?.[0];
       if (activeCtx !== undefined) {
-        this.deps.triggerAutoMemoryExtraction(options.memoryEnabled, userContent, activeCtx.getAccumulatedContent(), activeCtx.getToolResults());
+        this.deps.triggerAutoMemoryExtraction(
+          options.memoryEnabled,
+          userContent,
+          activeCtx.getAccumulatedContent(),
+          activeCtx.getToolResults(),
+          { sessionId, messageId: assistantMessageId, variantId: activeCtx.variantId() },
+        );
         this.deps.missing('llm.callAgentChatTitleRawPrompt + chatSession session-metadata writer', 'session title/tags are not generated');
       }
       return assistantMessageId;

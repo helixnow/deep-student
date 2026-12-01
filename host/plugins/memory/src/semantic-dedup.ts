@@ -18,6 +18,7 @@ import {
 import type { EvolutionLogger } from './evolution-cycle.ts';
 import { enhancedCleanJsonResponse, extractJsonObject } from './json.ts';
 import { CONTENT_LIMITS, TAG_IMPORTANT, TAG_NEEDS_DEDUP_REVIEW, errorText, memoryTypeFromTags } from './memory-utils.ts';
+import { TAG_AUTO_IMPORTANT } from './namespace-scope.ts';
 
 export const TAG_HITS_PREFIX = '_hits:';
 export const TAG_USED_PREFIX = '_used:';
@@ -152,6 +153,8 @@ export const LAST_SEMANTIC_DEDUP_MS_KEY = 'last_semantic_dedup_ms';
 export interface SemanticDedupHost {
   readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
+  readonly namespaceKey?: string;
+  isCandidateInNamespace?(noteId: string): boolean;
   getConfig(): Pick<MemoryConfigOutput, 'privacyMode'>;
   getConfigValue?(key: string): string | null;
   setConfigValue?(key: string, value: string): void;
@@ -174,8 +177,10 @@ export interface SemanticDedupService {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
   readonly config?: { get(key: string): string | null; set(key: string, value: string): void };
+  readonly namespaceKey?: string;
   rootId(): string;
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
+  isNoteWritableInActiveScope?(noteId: string): boolean;
   getConfig(): MemoryConfigOutput;
   getEvolutionTuning(): EvolutionTuning;
   searchForPurpose(query: string, topK: number, purpose: 'internal_dedup'): Promise<MemorySearchResult[]>;
@@ -193,6 +198,12 @@ export function createSemanticDedupHost(service: SemanticDedupService): Semantic
   return {
     get db() { return service.db; },
     get deps() { return service.deps; },
+    namespaceKey: service.namespaceKey,
+    isCandidateInNamespace: noteId => (
+      service.isNoteWritableInActiveScope
+        ? service.isNoteWritableInActiveScope(noteId)
+        : true
+    ),
     getConfig: () => service.getConfig(),
     getConfigValue: key => service.config ? service.config.get(key) : getConfigValue(service.db, key),
     setConfigValue: (key, value) => {
@@ -201,9 +212,12 @@ export function createSemanticDedupHost(service: SemanticDedupService): Semantic
     },
     getEvolutionTuning: () => service.getEvolutionTuning(),
     read: noteId => {
-      const rootId = service.rootId();
       const note = getNote(service.deps, service.db, noteId);
-      if (note === undefined || !service.isNoteInMemoryRoot(noteId, rootId)) return null;
+      if (note === undefined) return null;
+      const writable = service.isNoteWritableInActiveScope
+        ? service.isNoteWritableInActiveScope(noteId)
+        : service.isNoteInMemoryRoot(noteId, service.rootId());
+      if (!writable) return null;
       return { note, content: getNoteContent(service.deps, service.db, noteId) };
     },
     searchForPurpose: (query, topK, purpose) => service.searchForPurpose(query, topK, purpose),
@@ -235,27 +249,33 @@ export function parsePersistedMs(raw: string | null | undefined): number {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function semanticDedupConfigKey(host: SemanticDedupHost): string {
+  return host.namespaceKey ? `${LAST_SEMANTIC_DEDUP_MS_KEY}:${host.namespaceKey}` : LAST_SEMANTIC_DEDUP_MS_KEY;
+}
+
 function readPersistedSemanticDedupMs(host: SemanticDedupHost): number {
+  const key = semanticDedupConfigKey(host);
   try {
     if (typeof host.getConfigValue === 'function') {
-      return parsePersistedMs(host.getConfigValue(LAST_SEMANTIC_DEDUP_MS_KEY));
+      return parsePersistedMs(host.getConfigValue(key));
     }
-    return parsePersistedMs(getConfigValue(host.db, LAST_SEMANTIC_DEDUP_MS_KEY));
+    return parsePersistedMs(getConfigValue(host.db, key));
   } catch {
     return 0;
   }
 }
 
 function writePersistedSemanticDedupMs(host: SemanticDedupHost, ms: number): void {
+  const key = semanticDedupConfigKey(host);
   try {
     const serialized = String(Math.trunc(ms));
     if (typeof host.setConfigValue === 'function') {
-      host.setConfigValue(LAST_SEMANTIC_DEDUP_MS_KEY, serialized);
+      host.setConfigValue(key, serialized);
     } else {
-      setConfigValue(host.db, LAST_SEMANTIC_DEDUP_MS_KEY, serialized);
+      setConfigValue(host.db, key, serialized);
     }
   } catch (error) {
-    host.log.debug(`[SemanticDedup] Failed to persist ${LAST_SEMANTIC_DEDUP_MS_KEY} (in-memory throttle active): ${errorText(error)}`);
+    host.log.debug(`[SemanticDedup] Failed to persist ${key} (in-memory throttle active): ${errorText(error)}`);
   }
 }
 
@@ -310,7 +330,13 @@ export async function runSemanticDedupPass(host: SemanticDedupHost): Promise<Sem
   const llmBudget = Math.min(tuning.semantic_merge_max_pairs, MAX_LLM_CALLS_PER_ROUND);
   const minScore = tuning.semantic_merge_min_score;
 
-  let candidates = listDedupReviewBacklog(host.db, REVIEW_BATCH_LIMIT);
+  const rawBacklog = listDedupReviewBacklog(
+    host.db,
+    host.isCandidateInNamespace ? REVIEW_BATCH_LIMIT * 8 : REVIEW_BATCH_LIMIT,
+  );
+  let candidates = host.isCandidateInNamespace
+    ? rawBacklog.filter(id => host.isCandidateInNamespace!(id)).slice(0, REVIEW_BATCH_LIMIT)
+    : rawBacklog;
   const fromBacklog = candidates.length > 0;
   if (!fromBacklog) candidates = sampleRecentFacts(host, ROUTINE_SAMPLE_LIMIT);
   if (candidates.length === 0) return report;
@@ -453,6 +479,9 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
   const mergedHits = Math.max(extractTagCount(keeper.tags, TAG_HITS_PREFIX), extractTagCount(loser.tags, TAG_HITS_PREFIX));
   const mergedUsed = Math.max(extractTagCount(keeper.tags, TAG_USED_PREFIX), extractTagCount(loser.tags, TAG_USED_PREFIX));
   const mergedImportant = keeper.tags.includes(TAG_IMPORTANT) || loser.tags.includes(TAG_IMPORTANT);
+  const explicitImportant = (keeper.tags.includes(TAG_IMPORTANT) && !keeper.tags.includes(TAG_AUTO_IMPORTANT))
+    || (loser.tags.includes(TAG_IMPORTANT) && !loser.tags.includes(TAG_AUTO_IMPORTANT));
+  const mergedAutoImportant = mergedImportant && !explicitImportant;
 
   try {
     host.updateById(keeper.id, null, mergedContent, 'semantic_dedup');
@@ -468,7 +497,7 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
     return ['skipped', true];
   }
 
-  mergeKeeperTags(host, keeper.id, mergedHits, mergedUsed, mergedImportant);
+  mergeKeeperTags(host, keeper.id, mergedHits, mergedUsed, mergedImportant, mergedAutoImportant);
   logMergeAudit(host, keeper, loser, mergedContent, true, null);
   host.log.info(`[SemanticDedup] Merged duplicate: kept '${keeper.title}' (${keeper.id}), deleted '${loser.title}' (${loser.id})`);
   return ['merged', true];
@@ -497,15 +526,18 @@ function removeReviewTag(host: SemanticDedupHost, noteId: string): void {
 
 /** Rust `merge_keeper_tags`: `_hits`/`_used` take the larger count, `_important` if either had it. */
 function mergeKeeperTags(host: SemanticDedupHost, noteId: string, mergedHits: number, mergedUsed: number,
-  mergedImportant: boolean): void {
+  mergedImportant: boolean, mergedAutoImportant = false): void {
   try {
     const current = readNoteTags(host.db, noteId);
     if (current === null) return;
     const tags = current.filter(tag => !tag.startsWith(TAG_HITS_PREFIX) && !tag.startsWith(TAG_USED_PREFIX)
-      && tag !== TAG_NEEDS_DEDUP_REVIEW && tag !== TAG_IMPORTANT);
+      && tag !== TAG_NEEDS_DEDUP_REVIEW && tag !== TAG_IMPORTANT && tag !== TAG_AUTO_IMPORTANT);
     if (mergedHits > 0) tags.push(`${TAG_HITS_PREFIX}${mergedHits}`);
     if (mergedUsed > 0) tags.push(`${TAG_USED_PREFIX}${mergedUsed}`);
-    if (mergedImportant) tags.push(TAG_IMPORTANT);
+    if (mergedImportant) {
+      tags.push(TAG_IMPORTANT);
+      if (mergedAutoImportant) tags.push(TAG_AUTO_IMPORTANT);
+    }
     rewriteNoteTags(host.deps, host.db, noteId, tags);
   } catch (error) {
     host.log.warn(`[SemanticDedup] Failed to merge keeper tags for ${noteId}: ${errorText(error)}`);

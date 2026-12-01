@@ -408,7 +408,7 @@ export const entries: TableClassification[] = [
         business_unique_keys: "",
         has_json_blobs: false,
         merge_notes:
-          "1:1 study space profile keyed by SessionGroup id; row-level LWW",
+          "1:1 study space profile keyed by SessionGroup id; memory_folder_id (unique per active profile when non-null) uses row-level LWW",
       },
   {
         database: "vfs",
