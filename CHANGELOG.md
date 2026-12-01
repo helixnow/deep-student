@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.18](https://github.com/helixnow/deep-student/compare/v0.20.17...v0.20.18) (2026-12-01)
+
+
+### Bug Fixes
+
+* harden cloud sync, backup restore, editor sanitizer, and mobile layouts ([#597](https://github.com/helixnow/deep-student/issues/597)) ([218e176](https://github.com/helixnow/deep-student/commit/218e1769922c28f38fe90529f8e21ef65ee4fca4))
+
 ## [0.20.17](https://github.com/helixnow/deep-student/compare/v0.20.16...v0.20.17) (2026-11-30)
 
 
