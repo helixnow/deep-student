@@ -367,8 +367,10 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         if (docs === undefined) throw new Error('L18 docs service is not available: is_plain_text_code_extension requires DocumentParser');
         return docs;
       },
-      bindImportedSubtitle: (id, name, bytes) =>
-        (ctx.get('docs') as DocsService | undefined)?.bindImportedSubtitle?.(id, name, bytes) ?? false,
+      get bindImportedSubtitle() {
+        const docs = ctx.reflect.get('docs', false) as DocsService | undefined;
+        return docs?.bindImportedSubtitle?.bind(docs);
+      },
       log: ctx.logger,
     });
     ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', async ({ params }) => {

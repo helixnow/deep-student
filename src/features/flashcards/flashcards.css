@@ -705,7 +705,7 @@
 }
 
 .wb-fc-summary-stat-bolt {
-  color: hsl(41 85% 45%);
+  color: hsl(var(--muted-foreground));
 }
 
 .wb-fc-summary-stat-label {
@@ -890,11 +890,21 @@
 
   .wb-fc-card-stage {
     min-height: 0;
+    overflow: hidden;
   }
 
   .wb-fc-card {
     min-height: 0;
     border-radius: 12px;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .wb-fc-card [data-overlayscrollbars-viewport],
+  .wb-fc-card [data-scroll-area-viewport] {
+    overflow-y: auto;
+    scroll-padding-bottom: 24px;
+    -webkit-overflow-scrolling: touch;
   }
 
   .wb-fc-edit-panel {
@@ -904,11 +914,11 @@
 
   /* 模板模式下模板背景铺满舞台，不加内边距（否则又多出一圈「框」） */
   .wb-fc-card-content:not([data-template-mode]) {
-    padding: 16px;
+    padding: 16px 16px 2.5rem;
   }
 
   .wb-fc-card-content[data-flipped='true'] {
-    padding-bottom: 5rem;
+    padding-bottom: calc(6.5rem + var(--mobile-safe-area-bottom, 0px));
   }
 
   .wb-fc-card [data-render-mode='plain'] > div > .text-sm {

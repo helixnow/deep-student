@@ -208,44 +208,68 @@ export interface FileUploadDeps {
 const SUBTITLE_EXTENSION = /\.(?:srt|vtt)$/i;
 const MAX_SIBLING_SUBTITLE_BYTES = 20 * 1024 * 1024;
 
-function siblingStem(name: string, subtitle: boolean): string {
-  const stem = name.slice(0, name.lastIndexOf('.')).normalize('NFC').toLowerCase();
+function fileStem(name: string): string {
+  const extension = name.lastIndexOf('.');
+  return (extension < 0 ? name : name.slice(0, extension)).normalize('NFC').toLowerCase();
+}
+
+function siblingStem(stem: string, subtitle: boolean): string {
   return stem.replace(subtitle ? /[ _-]+(?:同步字幕|字幕|subtitles?)$/ : /[ _-]+(?:真人口语|audio|video)$/, '');
 }
 
+/** Finds one same-name counterpart across canonical folder entries and space mounts. */
+export function findSiblingMediaFile(conn: SqlExecutor, repos: VfsReposService, fileId: string, name: string,
+  folderIds: readonly (string | null)[], mediaKind: MediaKindFn = ownerMediaKind()): VfsFile | null {
+  const subtitle = SUBTITLE_EXTENSION.test(name);
+  const rawStem = fileStem(name);
+  const stem = siblingStem(rawStem, subtitle);
+  if (!stem) return null;
+
+  const exact = new Map<string, VfsFile>();
+  const related = new Map<string, VfsFile>();
+  const collect = (item: VfsFile, canonicalFolderId?: string): void => {
+    if (item.id === fileId || item.status !== 'active' || item.deletedAt) return;
+    const eligible = subtitle
+      ? mediaKind(item.mimeType ?? '', item.fileName) != null
+      : SUBTITLE_EXTENSION.test(item.fileName);
+    if (!eligible) return;
+    const itemStem = fileStem(item.fileName);
+    const matches = itemStem === rawStem ? exact : siblingStem(itemStem, !subtitle) === stem ? related : null;
+    if (matches === null || matches.has(item.id)) return;
+    if (canonicalFolderId !== undefined
+      && repos.folders.getFolderItemByItemId(conn, 'file', item.id)?.folderId !== canonicalFolderId) return;
+    matches.set(item.id, item);
+  };
+
+  const pageSize = 200;
+  for (const folderId of new Set(folderIds)) {
+    if (!folderId || !repos.folders.folderExists(conn, folderId)) continue;
+    for (let offset = 0; ; offset += pageSize) {
+      const siblings = repos.files.listFilesByFolder(conn, folderId, pageSize, offset);
+      for (const item of siblings) collect(item, folderId);
+      if (siblings.length < pageSize) break;
+    }
+    for (const mount of repos.studySpaces.listMounts(conn, { targetFolderId: folderId, itemType: 'file' })) {
+      if (mount.itemId === fileId) continue;
+      const item = repos.files.getFile(conn, mount.itemId);
+      if (item !== null) collect(item);
+    }
+  }
+  const matches = exact.size ? exact : related;
+  return matches.size === 1 ? matches.values().next().value ?? null : null;
+}
+
 async function bindSiblingSubtitle(deps: FileUploadDeps, file: VfsFile, originalName: string,
-  folderId: string | null, bytes: Uint8Array | null, media: boolean): Promise<void> {
+  folderIds: readonly (string | null)[], bytes: Uint8Array | null, media: boolean): Promise<void> {
   const bind = deps.bindImportedSubtitle;
   const subtitle = SUBTITLE_EXTENSION.test(originalName);
-  if (!bind || folderId === null || (!subtitle && !media)) return;
+  if (!bind || (!subtitle && !media)) return;
   if (subtitle && (!bytes || bytes.byteLength > MAX_SIBLING_SUBTITLE_BYTES)) return;
-  const stem = siblingStem(originalName, subtitle);
-  if (!stem) return;
 
   const { repos } = deps;
   const conn = deps.conn();
-  const mediaKind = deps.mediaKind ?? ownerMediaKind();
-  const exact: VfsFile[] = [];
-  const related: VfsFile[] = [];
-  const rawStem = originalName.slice(0, originalName.lastIndexOf('.')).normalize('NFC').toLowerCase();
-  const pageSize = 200;
-  for (let offset = 0; ; offset += pageSize) {
-    const siblings = repos.files.listFilesByFolder(conn, folderId, pageSize, offset);
-    for (const item of siblings) {
-      if (item.id === file.id) continue;
-      const eligible = subtitle
-        ? mediaKind(item.mimeType ?? '', item.fileName) != null
-        : SUBTITLE_EXTENSION.test(item.fileName);
-      if (!eligible) continue;
-      const itemStem = item.fileName.slice(0, item.fileName.lastIndexOf('.')).normalize('NFC').toLowerCase();
-      if (itemStem === rawStem) exact.push(item);
-      else if (siblingStem(item.fileName, !subtitle) === stem) related.push(item);
-    }
-    if (siblings.length < pageSize) break;
-  }
-  const candidates = exact.length ? exact : related;
-  if (candidates.length !== 1) return;
-  const sibling = candidates[0]!;
+  const sibling = findSiblingMediaFile(conn, repos, file.id, originalName, folderIds, deps.mediaKind);
+  if (sibling === null) return;
   if (subtitle && bytes) {
     bind(sibling.id, originalName, bytes);
   } else if (sibling.blobHash && sibling.size <= MAX_SIBLING_SUBTITLE_BYTES) {
@@ -491,10 +515,10 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         reusedFile = repos.files.getFile(conn, existing.id) ?? existing;
       }
     }
-    const siblingFolder = placementReceipt?.folderId
-      ?? repos.folders.getFolderItemByItemId(conn, 'file', existing.id)?.folderId
-      ?? null;
-    try { await bindSiblingSubtitle(deps, reusedFile, params.name, siblingFolder, content, isMedia); }
+    const siblingFolders = placementReceipt === null
+      ? [repos.folders.getFolderItemByItemId(conn, 'file', existing.id)?.folderId ?? null]
+      : [placementReceipt.folderId, placementReceipt.canonicalFolderId];
+    try { await bindSiblingSubtitle(deps, reusedFile, params.name, siblingFolders, content, isMedia); }
     catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
     return {
       sourceId: existing.id,
@@ -663,7 +687,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     indexStatus = { queued: indexQueued, unitsCreated: indexUnitsCreated, message: msg };
   }
 
-  try { await bindSiblingSubtitle(deps, file, params.name, targetFolderId, content, isMedia); }
+  try { await bindSiblingSubtitle(deps, file, params.name, [targetFolderId], content, isMedia); }
   catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
 
   if (created && isMedia) {

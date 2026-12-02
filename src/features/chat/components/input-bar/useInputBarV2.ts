@@ -22,6 +22,7 @@ import {
   getMissingInjectModesForAttachment,
   getMediaTypeForAttachment,
   hasAnySelectedInjectModeReady,
+  isTerminalProcessingStage,
   resolveExplicitInjectModes,
 } from './injectModeUtils';
 import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsModels } from '@/features/chat/readiness/readinessGate';
@@ -431,6 +432,9 @@ export function useInputBarV2(
         return false;
       }
       const status = getAttachmentStatus(attachment);
+      if (isTerminalProcessingStage(status?.stage)) {
+        return false;
+      }
       return !hasAnySelectedInjectModeReady(attachment, status);
     });
 
@@ -462,7 +466,7 @@ export function useInputBarV2(
       );
     }
 
-    // 只发送 ready 状态，或 processing 但所选模式已就绪的附件。
+    // 只发送 ready 状态，或 processing 但所选模式已就绪 / 已达终端态（如扫描件 completed_with_issues）的附件。
     const readyAttachments = effectiveAttachments.filter((attachment) => {
       const isMedia = getMediaTypeForAttachment(attachment) !== null;
 
@@ -475,6 +479,9 @@ export function useInputBarV2(
       }
 
       const status = getAttachmentStatus(attachment);
+      if (status?.stage === 'completed' || status?.stage === 'completed_with_issues') {
+        return true;
+      }
       return hasAnySelectedInjectModeReady(attachment, status);
     });
 

@@ -156,12 +156,8 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
   const title = result.name;
   deps.log.info('[PDF_DEBUG] calling get_resource_content_with_conn: source_id=%s, type=%s', id, ref.type);
   const imageRef = ref.type === 'image' || (ref.type === 'file' && info.table === 'files'
-    && (/\.(?:jpe?g|png|webp|gif|bmp)$/i.test(title)
-      || deps.repos.files.getFile(conn, id)?.mimeType?.toLowerCase().startsWith('image/')));
-  const raw = imageRef
-    ? await repo.getImageResourceContent(conn, deps.blobsDir(), deps.repos.files, deps.repos.blobs, id, deps.log, deps.readBytes)
-    : repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
-  deps.log.info('[PDF_DEBUG] raw_content result: source_id=%s, has_content=%s, content_len=%d', id, raw !== null, utf8ByteLength(raw ?? ''));
+    && repo.getAttachmentType(conn, id) === 'image');
+  const raw = imageRef ? null : repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
   deps.log.info('[PDF_DEBUG] processing content by type: source_id=%s, resource_type=%s, inject_modes=%s', ref.sourceId, ref.type, ref.injectModes ?? null);
   let content = raw;
   let warning: string | undefined;
@@ -172,18 +168,21 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
     deps.log.info('[OCR_DIAG] Image: resolved modes: include_image=%s, include_ocr=%s', modes.includeImage, modes.includeOcr);
     deps.log.info('[OCR_DIAG] Image type: include_image=%s, include_ocr=%s, source_id=%s', modes.includeImage, modes.includeOcr, ref.sourceId);
     const parts: string[] = [];
-    if (modes.includeImage && raw !== null) {
-      deps.log.info('[PDF_DEBUG] Image type: adding raw base64, len=%d', utf8ByteLength(raw));
-      const inline = /^data:image\/[^;]+;base64,/i.exec(raw);
+    if (modes.includeImage) {
+      const image = deps.image;
       try {
-        const bytes = fromBase64(raw.slice(inline?.[0].length ?? 0).replace(/\s/g, ''));
-        const payload = await prepareChatImage(bytes, deps.image);
-        if (payload !== null) {
+        const candidates = repo.getImageResourceContent(conn, deps.blobsDir(), deps.repos.files,
+          deps.repos.blobs, id, deps.log, deps.readBytes, image !== undefined);
+        for await (const candidate of candidates) {
+          const inline = /^data:image\/[^;]+;base64,/i.exec(candidate);
+          const bytes = fromBase64(candidate.slice(inline?.[0].length ?? 0).replace(/\s/g, ''));
+          const payload = await prepareChatImage(bytes, image);
+          if (payload === null) continue;
           const base64 = toBase64(payload.bytes);
           blocks = [{ type: 'image' as const, mediaType: payload.mimeType, base64 }];
-          if (ref.type === 'image') {
-            parts.push(payload.bytes === bytes && !inline ? base64 : `data:${payload.mimeType};base64,${base64}`);
-          }
+          parts.push(id.startsWith('file_') || payload.bytes !== bytes || inline
+            ? `data:${payload.mimeType};base64,${base64}` : base64);
+          break;
         }
       } catch (error) {
         deps.log.warn('Failed to prepare chat image %s: %s', id, String(error));

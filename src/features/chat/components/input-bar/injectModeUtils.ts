@@ -186,6 +186,13 @@ export function areAttachmentInjectModesReady(
   return getMissingInjectModesForAttachment(attachment, status).length === 0;
 }
 
+export function isTerminalProcessingStage(stage?: string): boolean {
+  return stage === 'completed'
+    || stage === 'completed_with_issues'
+    || stage === 'error'
+    || stage === 'failed';
+}
+
 export function hasAnySelectedInjectModeReady(
   attachment: AttachmentMeta,
   status?: PdfProcessingStatus

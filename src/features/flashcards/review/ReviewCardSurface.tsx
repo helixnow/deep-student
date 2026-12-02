@@ -305,7 +305,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
             className={cn(
               'wb-fc-card-content relative flex min-h-full flex-col',
               !templateMode && 'px-6 py-8 sm:px-10 sm:py-10',
-              flipped && 'pb-20 sm:pb-24',
+              flipped && 'pb-24 sm:pb-24',
             )}
             data-template-mode={templateMode ? 'true' : undefined}
             data-flipped={flipped ? 'true' : undefined}

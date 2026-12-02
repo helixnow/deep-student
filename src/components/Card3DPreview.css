@@ -447,10 +447,12 @@
 
 .card-3d-flat-item {
   width: 100%;
-  border: 1px solid hsl(var(--border) / 0.6);
+  max-height: min(70vh, 560px);
+  border: 1px solid hsl(var(--border) / 60%);
   border-radius: 12px;
   background: hsl(var(--card));
-  overflow: hidden;
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
   cursor: pointer;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
@@ -485,7 +487,7 @@
   min-width: 0;
   margin-left: 0;
   position: relative;
-  overflow: hidden;
+  overflow: hidden visible;
 }
 
 .chat-card3d-compact .card-3d-preview-container {

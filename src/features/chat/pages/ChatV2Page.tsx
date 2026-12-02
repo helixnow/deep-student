@@ -63,6 +63,8 @@ import {
 } from '../navigation/pendingChatNavigation';
 import { displayQuickLearningLabel } from '@/quick-assistant/displayName';
 import { useUIStore } from '@/stores/uiStore';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 
 // 懒加载统一应用面板
 const UnifiedAppPanel = lazy(() => import('@/features/learning-hub/apps/UnifiedAppPanel').then(m => ({ default: m.UnifiedAppPanel })));
@@ -429,9 +431,12 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
     displayGroups.forEach((group) => {
-      // 判断 icon 是预设图标名称还是 emoji，只有 emoji 才添加到标签前面
-      const presetIcon = group.icon ? PRESET_ICONS.find(p => p.name === group.icon) : null;
-      const label = (group.icon && !presetIcon) ? `${group.icon} ${group.name}` : group.name;
+      // 图标名称（含 PRESET_ICONS 及任意 ASCII 图标标识如 cpu / function / translate / circuit / network）
+      // 均不拼入空间文本名称，避免在顶栏徽章或列表中露出裸英文标识
+      const rawIcon = group.icon?.trim() ?? '';
+      const isAsciiToken = /^[A-Za-z0-9_-]+$/.test(rawIcon);
+      const presetIcon = rawIcon ? PRESET_ICONS.find((p) => p.name === rawIcon) : null;
+      const label = (rawIcon && !presetIcon && !isAsciiToken) ? `${rawIcon} ${group.name}` : group.name;
       map.set(group.id, label);
     });
     return map;
@@ -654,9 +659,14 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   }, [currentSessionId, setSessions]);
 
   // ========== 移动端统一顶栏配置 ==========
+  const activeSpaceId = useStudySpaceStore((s) => s.activeSpaceId);
   const currentSession = sessions.find(s => s.id === currentSessionId);
-  const currentSessionGroupName = currentSession?.groupId
-    ? groupNameMap.get(currentSession.groupId) ?? null
+  const effectiveSpaceGroupId = currentSession?.groupId
+    ?? ((!currentSession || !currentSessionHasMessages) && activeSpaceId && activeSpaceId !== INBOX_SPACE_ID
+      ? activeSpaceId
+      : null);
+  const currentSessionGroupName = effectiveSpaceGroupId
+    ? groupNameMap.get(effectiveSpaceGroupId) ?? null
     : null;
 
   // ===== 会话编辑 hook =====

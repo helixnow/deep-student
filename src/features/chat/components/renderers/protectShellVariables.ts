@@ -19,15 +19,19 @@ const applyReplacements = (text: string, replacements: Replacement[]): string =>
  * 跳过代码块、行内反引号代码段以及 $$...$$ 块级数学区，同时放行合法数学如 $0$、$0 < x$、$1 + 2 = 3$。
  */
 // 仅匹配至少含 2 个连续大写字母且不以 `_` 结尾的环境变量（如 $HOME、$PATH、$MY_VAR、$NF），
-// 绝不误伤 LaTeX 数学下标如 $E_{max}$、$R_1$、$V_{out}$。
+// 绝不误伤 LaTeX 数学下标/转置/矩阵符号如 $E_{max}$、$R_1$、$V_{out}$、$AA^T$、$AA^T\succeq 0$、$QK^T$。
 const SHELL_ENV_VAR_RE =
-  /(?<![\\$A-Za-z0-9_])\$(?=(?:[A-Z]{2,}(?:[A-Z0-9_]*[A-Z0-9])?(?![A-Za-z0-9_${])|[?#*@!](?![A-Za-z0-9_$])|\{[A-Za-z_][A-Za-z0-9_:-]*\}))/g;
+  /(?<![\\$A-Za-z0-9_])\$(?=(?:[A-Z]{2,}(?:[A-Z0-9_]*[A-Z0-9])?(?![A-Za-z0-9_${^\\])|[?#*@!](?![A-Za-z0-9_$])|\{[A-Za-z_][A-Za-z0-9_:-]*\}))/g;
 
+// 匹配 Shell 位置参数（$0、$1、$2 等），放行紧接小数点、反斜杠、花括号或算符的数学表达（如 $0.40\ \mathrm{m}$、$3.7\sim 4.0$、$4\ \mathrm{mL}$）。
 const SHELL_POS_VAR_RE =
-  /(^|[\s,，、。；：:;([{'""「（/=+~!&|])\$(?=[0-9](?![0-9A-Za-z_$])(?:\s*(?:==|!=|!~|~)|(?![0-9A-Za-z_$])(?!\s*[+\-*/=<>^_\\|])))/gm;
+  /(^|[\s,，、。；：:;([{'""「（/=+~!&|])\$(?=[0-9](?![0-9A-Za-z_$.\\{}])(?:\s*(?:==|!=|!~|~)|(?![0-9A-Za-z_$.\\{}])(?!\s*[+\-*/=<>^_\\|{}])))/gm;
 
 const AWK_SCRIPT_LINE_RE = /\b(?:g?awk|mawk|nawk|perl|sed)\b/;
 const AWK_FIELD_IN_SCRIPT_RE = /(?<![\\$A-Za-z0-9_])\$(?=(?:[0-9]+|NF|NR|FNR|FS|OFS)(?![A-Za-z0-9_$]))/g;
+
+const INLINE_LATEX_MATH_INDICATOR_RE =
+  /\\(?:[a-z]+|Delta|Gamma|Lambda|Omega|Phi|Pi|Psi|Sigma|Theta|Upsilon|Xi|[,;:! ])|\^|_(?:\{|[0-9]|[a-z])/;
 
 const computeDisplayMathRanges = (content: string, codeExcluded: Range[]): Range[] => {
   const ranges: Range[] = [];
@@ -51,21 +55,39 @@ const computeDisplayMathRanges = (content: string, codeExcluded: Range[]): Range
   return ranges;
 };
 
-/** 判断从 dollarIndex 起向后到行尾是否存在不含引号/代码语法的简洁行内数学闭合（如 $0, 1, 2$） */
-const looksLikeCleanInlineNumericMath = (content: string, dollarIndex: number): boolean => {
+/** 查找从 dollarIndex 起同行首个未转义的闭合 `$` 在 rest 中的索引 */
+const findClosingInlineDollar = (rest: string): number => {
+  for (let i = 0; i < rest.length; i += 1) {
+    if (rest[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (rest[i] === '$') {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/** 判断从 dollarIndex 起向后到行尾是否存在合法的行内数学闭合（如 $0, 1, 2$、$0.40\ \mathrm{m}$、$3.7\sim 4.0$、$AA^T\succeq 0$） */
+const looksLikeCleanInlineMath = (content: string, dollarIndex: number): boolean => {
   const lineEnd = content.indexOf('\n', dollarIndex + 1);
   const rest = lineEnd === -1 ? content.slice(dollarIndex + 1) : content.slice(dollarIndex + 1, lineEnd);
-  const closeIdx = rest.indexOf('$');
+  const closeIdx = findClosingInlineDollar(rest);
   if (closeIdx <= 0) return false;
   const afterClose = rest[closeIdx + 1] ?? '';
   if (/[0-9A-Z_?#@*!]/.test(afterClose)) return false;
   const inner = rest.slice(0, closeIdx);
-  if (/['"`{};]/.test(inner)) return false;
+  if (/['"`;]/.test(inner)) return false;
   if (/\b(?:awk|printf|print|index|substr|gsub|sub|split|match|tolower|toupper|length|grep|sed|echo)\b/.test(inner)) {
     return false;
   }
   const prevChar = dollarIndex > 0 ? content[dollarIndex - 1] : '';
   if (prevChar === '(' && inner.startsWith('0,')) return false;
+  if (INLINE_LATEX_MATH_INDICATOR_RE.test(inner)) {
+    return true;
+  }
+  if (/[{}]/.test(inner)) return false;
   return /^[0-9\s,+\-*/=<>^_.,:()[\]]+$/.test(inner.trim());
 };
 
@@ -79,7 +101,7 @@ export const protectShellVariablesFromMath = (content: string): string => {
   SHELL_ENV_VAR_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = SHELL_ENV_VAR_RE.exec(content)) !== null) {
-    if (!isIndexExcluded(match.index, excluded)) {
+    if (!isIndexExcluded(match.index, excluded) && !looksLikeCleanInlineMath(content, match.index)) {
       escapeIndices.add(match.index);
     }
   }
@@ -87,7 +109,7 @@ export const protectShellVariablesFromMath = (content: string): string => {
   SHELL_POS_VAR_RE.lastIndex = 0;
   while ((match = SHELL_POS_VAR_RE.exec(content)) !== null) {
     const dollarIndex = match.index + match[1].length;
-    if (!isIndexExcluded(dollarIndex, excluded) && !looksLikeCleanInlineNumericMath(content, dollarIndex)) {
+    if (!isIndexExcluded(dollarIndex, excluded) && !looksLikeCleanInlineMath(content, dollarIndex)) {
       escapeIndices.add(dollarIndex);
     }
   }

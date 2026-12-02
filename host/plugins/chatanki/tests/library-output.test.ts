@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { toWireJson } from '../../../kernel/json.ts';
-import type { AnkiCard } from '../api.ts';
+import type { AnkiCard, ToolExecutionContext } from '../api.ts';
 import { CHATANKI_CARD_FIELD_LIMIT, convertCardForTool } from '../src/executor-args.ts';
+import { executeChatAnkiGetCards } from '../src/get-cards-executor.ts';
+import { ChatAnkiLibraryListExecutor } from '../src/library-list-executor.ts';
 import {
   agentReviewChangedState, attachReviewStates, buildAgentReviewChangedPayload, chatankiLibraryReviewMutationConflictPayload,
   chatankiLibraryVersionConflictPayload, chatankiReviewMutationBlockedPayload,
   chatankiReviewMutationConflictPayload, chatankiReviewMutationOkPayload, convertLibraryRecordForTool,
   type AnkiLibraryCardRecord, type FsrsAgentReviewStateSnapshot,
 } from '../src/library-output.ts';
+import { CardStoreDouble } from './chatanki-card-double.ts';
 
 function makeCard(id: string, front: string, back: string): AnkiCard {
   return {
@@ -56,6 +59,47 @@ function makeAgentReviewSnapshot(
 }
 
 describe('chatanki_executor.rs (library output and review payloads)', () => {
+  it('reads the definition instead of a historical UUID through both card tools', async () => {
+    const uuid = 'd24ddc5f-d0e4-4e42-b2e8-70779a9196de';
+    const card = makeCard('imported-card', 'exemplar', uuid);
+    card.extra_fields = { Meaning: 'A model', dEfInItIoN: 'A typical or excellent example.' };
+    const cards = new CardStoreDouble();
+    const sessionId = 'session-reader';
+    const documentId = 'imported-document';
+    cards.seedDocument(documentId, sessionId, card.task_id);
+    cards.insertCard(card);
+    const { libraryCard: { card: content, ...state }, locator } = makeLibraryRecord(card, documentId, sessionId);
+    const ctx: ToolExecutionContext = {
+      sessionId, messageId: 'message', blockId: 'block', cards,
+      emitToolCallStart() {}, emitToolCallEnd() {}, emitToolCallError() {}, saveToolBlock() {}, warn() {},
+      libraryCards: { listAnkiAgentLibraryPage: () => ({
+        items: [{ libraryCard: { ...content, ...state, sourceRef: null, dueMs: null }, locator }],
+        page: 1, pageSize: 20, total: 1n,
+      }) },
+      libraryReviewStates: { getReviewStatesForLibrary: () => [] },
+      reviewStates: { getReviewStatesForSession: () => [] },
+    };
+    const library = await new ChatAnkiLibraryListExecutor().execute({
+      id: 'list', name: 'builtin-chatanki_list_library_cards', arguments: {},
+    }, ctx);
+    const document = await executeChatAnkiGetCards({
+      id: 'get', name: 'builtin-chatanki_get_cards', arguments: { documentId },
+    }, ctx);
+    for (const result of [library, document]) {
+      expect(result).toMatchObject({ success: true, output: { cards: [expect.objectContaining({
+        id: card.id, front: 'exemplar', back: 'A typical or excellent example.',
+      })] } });
+    }
+    expect(cards.getCardsForDocument(documentId)[0]?.back).toBe(uuid);
+  });
+
+  it('uses readable unnamed fields for empty backs and preserves existing answers', () => {
+    const card = makeCard('card', 'exemplar', '');
+    card.extra_fields = { Term: 'exemplar', Link: 'https://example.com', Rank: '456', Detail: 'A representative example' };
+    expect(convertCardForTool(card, 1).back).toBe('A representative example');
+    expect(convertCardForTool({ ...card, back: 'An existing answer' }, 1).back).toBe('An existing answer');
+  });
+
   it('D3 keeps full-i64 review tokens in projections and events until the wire boundary', () => {
     for (const token of [9007199254740993n, 9223372036854774785n, 9223372036854775807n]) {
       const state = makeAgentReviewSnapshot('card-exact', 'state-exact', token);

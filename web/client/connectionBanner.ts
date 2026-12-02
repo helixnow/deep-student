@@ -5,7 +5,7 @@
  * 1. 顶部连接状态胶囊：断线重连中（琥珀色 6px 点 + 第几次 + 倒计时 + 立即重连）、恢复连接后短暂闪出绿色提示。
  * 2. 首屏离线闸门：初始握手因离线 / 宿主不可达失败时占据整屏，避免 `src/main.tsx` 的 startup_preflight
  *    苦等 135 秒后误报「桌面数据库恢复」。
- * 3. 右下角提示堆叠：Service Worker 新版本（刷新启用）、PWA 安装入口（可永久关闭）。
+ * 3. 顶部安全区提示堆叠：Service Worker 新版本（刷新启用）、PWA 安装入口（可永久关闭）。
  *
  * 全部文案中文、无 emoji；颜色走 CSS 变量（`--background` / `--foreground` / `--card` / `--border`），
  * 边框 1px，圆点 6px，数字用 `tabular-nums`。
@@ -70,19 +70,24 @@ function ensureStyles(): void {
     }
     .ds-webui-pill-stack {
       position: fixed;
-      right: max(12px, env(safe-area-inset-right));
-      bottom: calc(max(12px, env(safe-area-inset-bottom)) + var(--keyboard-inset, 0px));
+      top: max(12px, env(safe-area-inset-top));
+      right: max(16px, env(safe-area-inset-right));
+      bottom: auto;
       z-index: 99999;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 8px;
       pointer-events: none;
-      transition: bottom 150ms ease;
+      transition: top 150ms ease;
     }
-    @media (max-width: 767.98px), (pointer: coarse) {
+    @media (max-width: 767.98px) {
       .ds-webui-pill-stack {
-        bottom: calc(max(12px, env(safe-area-inset-bottom)) + var(--keyboard-inset, 0px) + var(--ds-mobile-composer-clearance, 84px));
+        top: calc(var(--mobile-safe-area-top, 0px) + 60px);
+        left: 12px;
+        right: 12px;
+        bottom: auto;
+        align-items: center;
       }
     }
     .ds-webui-dot {
@@ -423,7 +428,7 @@ export function hideOfflineBootOverlay(): void {
   }
 }
 
-// ---------------------------------------------------------------- 右下角提示堆叠
+// ---------------------------------------------------------------- 顶部安全区提示堆叠
 
 let pillStack: HTMLDivElement | null = null;
 let swPill: HTMLDivElement | null = null;

@@ -538,6 +538,11 @@ export const preprocessContent = (content: string, isStreaming = false): string 
     );
   }
   if (hasBackslash && processedContent.includes('\\[')) {
+    // 先将转义的内部引用标记（如 \[PDF@file_xxx:90\]）还原为普通 [...]，避免后续被当作块级数学公式转成 $$...$$
+    processedContent = processedContent.replace(
+      /(?<!\\)\\\[((?:PDF@|媒体@|知识库-|记忆-|搜索-|图片-|灵感-|思维导图:|题目集:|题库:)[^\]\n]+?)(?<!\\)\\\]/g,
+      '[$1]',
+    );
     processedContent = processedContent.replace(
       /(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g,
       (match, math: string) => {

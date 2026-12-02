@@ -1643,8 +1643,8 @@
   display: block;
   max-width: 100%;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: auto hidden;
+  -webkit-overflow-scrolling: touch;
   margin: 0.75em 0;
   padding-top: 0.35em;
   padding-bottom: 0.35em;

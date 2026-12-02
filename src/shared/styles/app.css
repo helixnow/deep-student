@@ -1469,6 +1469,9 @@ main {
 .katex-display {
   margin: 0.5em 0;
   text-align: center;
+  max-width: 100%;
+  overflow: auto hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 .katex-error {

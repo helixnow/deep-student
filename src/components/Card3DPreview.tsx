@@ -499,24 +499,37 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
           {cards.map((card, index) => {
             const cardTemplate = resolveTemplate(card);
             const flipped = flippedCards.has(index);
+            const toggleFlatCard = () => {
+              if (onCardClick) onCardClick(card, index);
+              else {
+                setFlippedCards((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(index)) next.delete(index);
+                  else next.add(index);
+                  return next;
+                });
+              }
+            };
+            const handleFlatFrameWheel = (deltaY: number, deltaMode: number) => {
+              if (!deltaY || !containerRef.current) return;
+              const itemEl = containerRef.current.querySelector<HTMLElement>(
+                `.card-3d-flat-item[data-flat-index="${index}"]`,
+              );
+              if (!itemEl) return;
+              const factor = deltaMode === 1 ? 16 : deltaMode === 2 ? itemEl.clientHeight : 1;
+              if (itemEl.scrollHeight > itemEl.clientHeight + 1) {
+                itemEl.scrollBy(0, deltaY * factor);
+              }
+            };
             return (
               <div
                 key={card.id ?? `flat-${index}`}
+                data-flat-index={index}
                 className={`card-3d-flat-item${flipped ? ' card-3d-flat-flipped' : ''}`}
                 role="button"
                 tabIndex={0}
                 title={t('card3DPreview.flipCard')}
-                onClick={() => {
-                  if (onCardClick) onCardClick(card, index);
-                  else {
-                    setFlippedCards((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(index)) next.delete(index);
-                      else next.add(index);
-                      return next;
-                    });
-                  }
-                }}
+                onClick={toggleFlatCard}
                 onKeyDown={(e) => {
                   if (e.key !== 'Enter' && e.key !== ' ') return;
                   e.preventDefault();
@@ -529,6 +542,8 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                   fidelity="anki"
                   darkMode={darkMode}
                   trustedCss={katexCss ?? undefined}
+                  onFrameClick={toggleFlatCard}
+                  onFrameWheel={handleFlatFrameWheel}
                 />
               </div>
             );

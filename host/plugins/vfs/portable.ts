@@ -26,7 +26,7 @@ export {
   setMetadataCommand,
   setNoteReviewDateCommand,
 } from './src/dstu-metadata.ts';
-export { ensureVfsItemFolderPlacement } from './src/upload-file.ts';
+export { ensureVfsItemFolderPlacement, findSiblingMediaFile } from './src/upload-file.ts';
 export type { VfsItemPlacementKind, VfsItemPlacementReceipt } from './src/upload-file.ts';
 export {
   DroppedDirectoryGrantRegistry,

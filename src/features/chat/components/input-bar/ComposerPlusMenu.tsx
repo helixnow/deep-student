@@ -191,7 +191,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
       {activeSkillCount}
     </span>
   ) : hasLoadedSkills ? (
-    <Lightning className="h-3 w-3 shrink-0 text-warning" weight="fill" />
+    <Lightning className="h-3 w-3 shrink-0 text-muted-foreground" weight="regular" aria-hidden="true" />
   ) : null;
 
   const connectorsBadge = selectedMcpServerCount > 0 ? (

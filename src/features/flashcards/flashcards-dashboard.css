@@ -302,10 +302,13 @@ span.wb-fcx-deck-toggle {
   align-items: flex-start;
   justify-content: center;
   min-width: 0;
+  overflow: hidden;
   text-align: left;
 }
 
 .wb-fcx-deck-name {
+  display: block;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -316,6 +319,11 @@ span.wb-fcx-deck-toggle {
 }
 
 .wb-fcx-deck-counts {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   line-height: 1.35;
   color: hsl(var(--muted-foreground));
@@ -325,6 +333,7 @@ span.wb-fcx-deck-toggle {
 .wb-fcx-deck-action,
 .wb-fcx-deck-library {
   flex: none;
+  flex-shrink: 0;
 }
 
 /* ==== 进度环 =========================================================== */

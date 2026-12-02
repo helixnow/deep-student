@@ -249,12 +249,12 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('delivers file-typed library photos as bounded JPEG blocks without parsing text', async () => {
+  it.each(['jpeg', 'png'] as const)('resolves an original library %s as a bounded JPEG in both content and multimodal blocks', async (format) => {
     const conn = vfs.storage.database('vfs');
     const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
     const blobsDir = vfsDatabase.blobsDir();
-    const width = 2300;
-    const height = 900;
+    const width = 3000;
+    const height = 1600;
     const rgba = new Uint8Array(width * height * 4);
     for (let i = 0, seed = 9; i < rgba.length; i += 4) {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -263,14 +263,23 @@ describe('reference command integration', { timeout: 120_000 }, () => {
       rgba[i + 2] = seed >>> 8;
       rgba[i + 3] = 255;
     }
-    const bytes = await nativeImage.encode({ width, height, rgba }, { format: 'jpeg', quality: 100 });
-    expect(bytes.byteLength).toBeGreaterThan(1_200_000);
-    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'image/jpeg', 'jpg');
-    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'Library Photo.jpg', bytes.length,
+    const bytes = await nativeImage.encode({ width, height, rgba }, { format, quality: 100 });
+    expect(bytes.byteLength).toBeGreaterThan(3_000_000);
+    const ext = format === 'jpeg' ? 'jpg' : format;
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, `image/${format}`, ext);
+    const thumbnail = await nativeImage.encode({ width: 576, height: 768, rgba: new Uint8Array(576 * 768 * 4).fill(255) },
+      { format: 'jpeg', quality: 80 });
+    const thumbnailBlob = repos.blobs.storeBlob(conn, blobsDir, thumbnail, 'image/jpeg', 'jpg');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, `Library Photo.${ext}`, bytes.length,
       'document', 'application/octet-stream', blob.hash, null, null, null, null, null);
-    const [resolved] = await resolveResourceRefs({
+    repos.files.updateCompressedBlobHash(conn, file.id, thumbnailBlob.hash);
+    const ref = await invoke<VfsContextRefData>('vfs_get_resource_refs', { params: { sourceIds: [file.id] } });
+    expect(ref.refs[0]).toMatchObject({ sourceId: file.id, type: 'image' });
+
+    const deps: RefDeps = {
       conn: () => conn, repos, blobsDir: () => blobsDir, readBytes: readFile, log, image: nativeImage,
-    }, [{ sourceId: file.id, resourceHash: blob.hash, type: 'file', name: file.fileName }]);
+    };
+    const [resolved] = await resolveResourceRefs(deps, [{ ...ref.refs[0]!, type: 'file' }]);
     expect(resolved).toMatchObject({ found: true, type: 'file' });
     expect(resolved?.warning).toBeUndefined();
     const block = resolved?.multimodalBlocks?.[0];
@@ -279,6 +288,33 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     const payload = Buffer.from(block.base64!, 'base64');
     expect(payload.byteLength).toBeLessThanOrEqual(1_200_000);
     expect((await nativeImage.dimensions(payload)).width).toBe(2048);
+    expect(resolved?.content).toBe(`data:image/jpeg;base64,${block.base64}`);
+
+    const [withoutCodec] = await resolveResourceRefs({ ...deps, image: undefined }, ref.refs);
+    expect(withoutCodec?.content).toBe(`data:image/jpeg;base64,${Buffer.from(thumbnail).toString('base64')}`);
+    const originalPath = repos.blobs.getBlobPath(conn, blobsDir, blob.hash);
+    const [unreadableOriginal] = await resolveResourceRefs({ ...deps, readBytes: async path => {
+      if (path === originalPath) throw new Error('Original photo is unavailable');
+      return readFile(path);
+    } }, ref.refs);
+    expect(unreadableOriginal?.multimodalBlocks).toEqual(withoutCodec?.multimodalBlocks);
+  });
+
+  it('passes through a supported small image when the codec cannot inspect it', async () => {
+    const conn = vfs.storage.database('vfs');
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const blobsDir = vfsDatabase.blobsDir();
+    const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const bytes = Buffer.from(base64, 'base64');
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'image/png', 'png');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'Screenshot.png', bytes.length,
+      'image', 'image/png', blob.hash, null, null, null, null, null);
+    const [resolved] = await resolveResourceRefs({
+      conn: () => conn, repos, blobsDir: () => blobsDir, readBytes: readFile, log,
+      image: { ...nativeImage, async dimensions() { throw new Error('Codec unavailable'); } },
+    }, [repo.getResourceRef(conn, file.id)!]);
+    expect(resolved?.content).toBe(`data:image/png;base64,${base64}`);
+    expect(resolved?.multimodalBlocks).toEqual([{ type: 'image', mediaType: 'image/png', base64 }]);
   });
 
   it('resolves image refs from blob bytes instead of short-circuiting on non-image JSON in resources.data (G20)', async () => {

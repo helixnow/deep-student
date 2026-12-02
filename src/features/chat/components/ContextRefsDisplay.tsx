@@ -72,6 +72,51 @@ export interface ContextRefsDisplayProps {
 // 辅助函数
 // ============================================================================
 
+const INTERNAL_RESOURCE_ID_EXACT_RE = /^(?:file|res|att|note|tb|exam|tr|essay|mm)_[A-Za-z0-9_-]{4,}$/;
+const INTERNAL_RESOURCE_ID_TOKEN_RE = /(?<=^|[\s([（:：/\\-])(?:file|res|att)_[A-Za-z0-9_-]{4,}(?=$|[\s)\]）:：/\\-])/g;
+const HOST_ABSOLUTE_PATH_RE = /^(?:[A-Za-z]:[\\/]|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|mnt|root|Library|System|Applications|data|storage)\b)/i;
+
+/**
+ * 脱敏展示名称/提示文案：剥离宿主机绝对路径及内部资源 ID（file_xxx / res_xxx / att_xxx 等），
+ * 仅保留面向用户的可读文档名或标题。
+ */
+export function sanitizeAttachmentDisplayLabel(raw: string | undefined | null, fallback: string): string {
+  if (!raw) return fallback;
+  let value = raw.trim();
+  if (!value) return fallback;
+
+  if (HOST_ABSOLUTE_PATH_RE.test(value)) {
+    const segments = value.split(/[\\/]+/).filter(Boolean);
+    value = segments[segments.length - 1] ?? '';
+  }
+
+  if (INTERNAL_RESOURCE_ID_EXACT_RE.test(value)) {
+    return fallback;
+  }
+
+  // 若是 VFS 逻辑路径，去除含内部 ID 的路径段，仅保留可读文件名/标题
+  if (value.includes('/') || value.includes('\\')) {
+    const readableSegments = value
+      .split(/[\\/]+/)
+      .map((seg) => seg.trim())
+      .filter((seg) => seg.length > 0 && !INTERNAL_RESOURCE_ID_EXACT_RE.test(seg));
+    value = readableSegments[readableSegments.length - 1] ?? '';
+  }
+
+  value = value
+    .replace(INTERNAL_RESOURCE_ID_TOKEN_RE, ' ')
+    .replace(/\(\s*\)|\[\s*\]|（\s*）/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s:：/-]+|[\s:：/-]+$/g, '')
+    .trim();
+
+  if (!value || INTERNAL_RESOURCE_ID_EXACT_RE.test(value)) {
+    return fallback;
+  }
+
+  return value;
+}
+
 /**
  * 判断文件是否为富文档（需要在学习资源管理器中打开）
  * PDF、Word、Excel、PowerPoint 等需要专门的预览器
@@ -166,17 +211,22 @@ const ContextRefItem: React.FC<ContextRefItemProps> = ({
   // 使用 ResourceIcons 获取统一的方形图标
   const IconComponent = getResourceIconComponent(ref_.typeId);
 
-  const displayText = ref_.displayName || typeLabel;
+  const displayText = useMemo(
+    () => sanitizeAttachmentDisplayLabel(ref_.displayName, typeLabel),
+    [ref_.displayName, typeLabel],
+  );
 
   const tooltipText = useMemo(() => {
-    if (path) {
-      return `${typeLabel}: ${path}`;
+    const cleanName = sanitizeAttachmentDisplayLabel(ref_.displayName, '');
+    if (cleanName) {
+      return `${typeLabel}: ${cleanName}`;
     }
-    if (ref_.displayName) {
-      return `${typeLabel}: ${ref_.displayName}`;
+    const cleanPath = sanitizeAttachmentDisplayLabel(path, '');
+    if (cleanPath) {
+      return `${typeLabel}: ${cleanPath}`;
     }
-    return `${typeLabel}: ${ref_.resourceId}`;
-  }, [typeLabel, path, ref_.displayName, ref_.resourceId]);
+    return typeLabel;
+  }, [typeLabel, path, ref_.displayName]);
 
   return (
     // ★ 低-13：div+onClick → button，补齐键盘可达与语义
@@ -213,8 +263,14 @@ interface ImageRefItemProps {
 }
 
 const ImageRefItem: React.FC<ImageRefItemProps> = ({ preview, onClick }) => {
+  const { t } = useTranslation('chatV2');
+  const displayName = useMemo(
+    () => sanitizeAttachmentDisplayLabel(preview.name, t('contextDef.image.label', { defaultValue: '图片' })),
+    [preview.name, t],
+  );
+
   return (
-    // ★ 低-13：div+onClick → button，补齐键盘可达与语义
+    // 低-13：div+onClick -> button，补齐键盘可达与语义
     <button
       type="button"
       className={cn(
@@ -223,14 +279,14 @@ const ImageRefItem: React.FC<ImageRefItemProps> = ({ preview, onClick }) => {
         "group cursor-pointer shrink-0",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       )}
-      title={preview.name}
-      aria-label={preview.name}
+      title={displayName}
+      aria-label={displayName}
       onClick={onClick}
     >
       {/* 64px 格子只解码缩略图；原图（previewUrl）留给全屏查看器 */}
       <img
         src={preview.thumbnailUrl || preview.previewUrl}
-        alt={preview.name}
+        alt={displayName}
         decoding="async"
         className="w-full h-full object-cover"
       />
@@ -252,10 +308,15 @@ interface FileRefItemProps {
 }
 
 const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick }) => {
+  const { t } = useTranslation('chatV2');
   const FileIcon = getFileTypeIconByMime(preview.mimeType);
+  const displayName = useMemo(
+    () => sanitizeAttachmentDisplayLabel(preview.name, t('contextDef.file.label', { defaultValue: '文件' })),
+    [preview.name, t],
+  );
 
   return (
-    // ★ 低-13：div+onClick → button，补齐键盘可达与语义
+    // 低-13：div+onClick -> button，补齐键盘可达与语义
     <button
       type="button"
       className={cn(
@@ -265,15 +326,15 @@ const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick }) => {
         "group shrink-0 text-left",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       )}
-      title={preview.name}
-      aria-label={preview.name}
+      title={displayName}
+      aria-label={displayName}
       onClick={onClick}
     >
       <div className="shrink-0 drop-shadow-sm mt-1">
         <FileIcon size={32} />
       </div>
       <span className="text-2xs text-foreground/80 font-medium truncate w-full text-center px-1 mt-0.5">
-        {preview.name}
+        {displayName}
       </span>
     </button>
   );

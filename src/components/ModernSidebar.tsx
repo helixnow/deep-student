@@ -15,27 +15,40 @@ import {
   Camera,
   CaretDoubleDown,
   CaretDoubleUp,
+  ChartLine,
+  Circuitry,
   Code,
+  Cpu,
+  Database,
   Desktop,
+  Dna,
   FileText,
   Flask,
   Folder,
   FolderPlus,
   FolderOpen,
+  Function as FunctionIcon,
   Globe,
   GraduationCap,
+  Graph,
   Heart,
   Translate,
   Lightbulb,
+  MathOperations,
+  Microscope,
   CircleNotch,
   Chat,
   MagnifyingGlass,
   MusicNote,
+  Network,
   Palette,
   Rocket,
+  Scales,
+  Sigma,
   Sparkle,
   Star,
   Target,
+  Terminal,
   Trophy,
   X,
 } from '@phosphor-icons/react';
@@ -137,6 +150,21 @@ const RECENT_GROUP_PRESET_ICONS: Record<string, Icon> = {
   atom: Atom,
   globe: Globe,
   languages: Translate,
+  translate: Translate,
+  cpu: Cpu,
+  function: FunctionIcon,
+  circuit: Circuitry,
+  circuitry: Circuitry,
+  network: Network,
+  graph: Graph,
+  math: MathOperations,
+  sigma: Sigma,
+  terminal: Terminal,
+  database: Database,
+  microscope: Microscope,
+  dna: Dna,
+  scales: Scales,
+  chart: ChartLine,
   music: MusicNote,
   palette: Palette,
   camera: Camera,
@@ -1178,20 +1206,26 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const renderRecentGroupIcon = useCallback((group: RecentSessionGroup) => {
     const iconColorClass = group.color ? '' : '!text-[color:var(--shell-navigation-foreground)]';
     const iconStyle = group.color ? { color: group.color } : undefined;
+    const rawIcon = group.icon?.trim();
 
-    if (!group.icon) {
+    if (!rawIcon) {
       return <Folder className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
     }
 
-    const PresetIcon = RECENT_GROUP_PRESET_ICONS[group.icon];
+    const PresetIcon = RECENT_GROUP_PRESET_ICONS[rawIcon] ?? RECENT_GROUP_PRESET_ICONS[rawIcon.toLowerCase()];
     if (PresetIcon) {
-      const Icon = PresetIcon;
-      return <Icon className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
+      const IconComponent = PresetIcon;
+      return <IconComponent className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
+    }
+
+    // 任意未知英文 token（纯 ASCII 词）一律回退标准单色 Folder 图标，避免裸渲染成文字叠在空间名上
+    if (/^[A-Za-z0-9_-]+$/.test(rawIcon)) {
+      return <Folder className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
     }
 
     return (
       <span aria-hidden="true" className={`text-sm leading-none ${iconColorClass}`} style={iconStyle}>
-        {group.icon}
+        {rawIcon}
       </span>
     );
   }, []);

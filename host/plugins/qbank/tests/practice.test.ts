@@ -96,6 +96,47 @@ async function createPractice(host: Awaited<ReturnType<typeof fixture>>['host'],
 }
 
 describe('qbank_practice.rs', () => {
+  it('reuses one unanswered blank draft and preserves it once answered', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const draft = await createPractice(f.host, [question.id]);
+      const reopened = await createPractice(f.host, [question.id], { id: 'practice_reopened' });
+      expect(reopened).toEqual(draft);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(1);
+
+      const answered = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 0 },
+      });
+      const fresh = await createPractice(f.host, [question.id], { id: 'practice_fresh' });
+      expect(fresh).toMatchObject({ id: 'practice_fresh', answers: {} });
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(2);
+      expect(await f.host.invoke('qbank_get_practice', { id: draft.id, submitted: false })).toEqual(answered);
+    } finally { await f.dispose(); }
+  });
+
+  it('creates separate drafts for a changed question order or timer progress', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const second = await f.host.invoke('qbank_create_question', { params: params('2+2=?') }) as Question;
+      const ids = [first.id, second.id];
+      const draft = await createPractice(f.host, ids);
+      const reordered = await createPractice(f.host, [second.id, first.id], { id: 'practice_reordered' });
+      expect(reordered.id).toBe('practice_reordered');
+      await f.host.invoke('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: {},
+          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+      });
+      const timed = await createPractice(f.host, ids, { id: 'practice_timed', duration_seconds: 60 });
+      expect(timed).toMatchObject({ id: 'practice_timed', duration_seconds: 60, deadline: expect.any(String) });
+      const blank = await createPractice(f.host, ids, { id: 'practice_blank' });
+      expect(blank.id).toBe('practice_blank');
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(4);
+    } finally { await f.dispose(); }
+  });
+
   it('drafts_do_not_grade_or_create_learning_signals_and_submit_is_idempotent', async () => {
     const f = await fixture();
     try {

@@ -358,8 +358,8 @@ export const FsrsParamsPanel: React.FC = () => {
             <div className="flex min-w-0 items-center gap-2">
               <span className="shrink-0 text-muted-foreground">
                 {customWeights.length === 21
-                  ? t('stats.fsrsParams.weightsCustom', { defaultValue: 'FSRS-6 personalized parameters' })
-                  : t('stats.fsrsParams.weightsDefault', { defaultValue: 'FSRS-6 default parameters' })}
+                  ? t('stats.fsrsParams.weightsCustom', { defaultValue: 'Adaptive Memory Scheduler personalized parameters' })
+                  : t('stats.fsrsParams.weightsDefault', { defaultValue: 'Adaptive Memory Scheduler default parameters' })}
               </span>
               <code className="truncate font-mono text-xs tabular-nums text-foreground/80">
                 {vectorPreview}

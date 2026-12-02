@@ -283,7 +283,8 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   resolveCanonicalImagePayloads: ChatPipelineService['resolveCanonicalImagePayloads'] = (parts, fileBlob) =>
     resolveCanonicalImagePayloads(parts, this.ctx.get('vfs')?.database ?? null,
       this.ctx.get('vfsRepo')?.blobs ?? null, fileBlob, this.ctx.logger, () => this.platformFiles(),
-      this.ctx.get('nativeImage') ?? (typeof createImageBitmap === 'function' ? webImage : undefined));
+      (this.ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+        ?? (typeof createImageBitmap === 'function' ? webImage : undefined));
   freezeExecutionContext: ChatPipelineService['freezeExecutionContext'] = (execution, buildCanonical) => {
     const manager = this.ctx.get('llm'), ocr = this.ctx.get('llmOcrModels');
     if (!manager || !ocr) throw new Error('Request execution requires llm and llmOcrModels services');

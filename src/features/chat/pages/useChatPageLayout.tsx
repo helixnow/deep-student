@@ -226,33 +226,33 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
     if (isMinimalChatHeader) {
       if (!trimmedSpaceName) return <></>;
       return (
-        <div className="flex min-w-0 items-center justify-center">
+        <div className="flex min-w-0 w-full max-w-full items-center justify-center overflow-hidden">
           <span
             data-testid="chat-header-space-badge"
             title={trimmedSpaceName}
-            className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2.5 py-0.5 text-2xs font-medium text-muted-foreground"
+            className="inline-flex max-w-[160px] max-[420px]:max-w-[140px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2.5 py-0.5 text-2xs font-medium text-muted-foreground"
           >
             <FolderSimple size={11} className="shrink-0" aria-hidden="true" />
-            <span className="truncate">{trimmedSpaceName}</span>
+            <span className="min-w-0 truncate">{trimmedSpaceName}</span>
           </span>
         </div>
       );
     }
     if (!trimmedSpaceName) return undefined;
     return (
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 w-full max-w-full items-center gap-1.5 overflow-hidden">
         {headerTitle ? (
-          <span className="min-w-0 truncate text-sm font-medium text-foreground">
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
             {headerTitle}
           </span>
         ) : null}
         <span
           data-testid="chat-header-space-badge"
           title={trimmedSpaceName}
-          className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+          className="inline-flex max-w-[120px] max-[420px]:max-w-[96px] max-[420px]:px-1.5 shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2 py-0.5 text-2xs font-medium text-muted-foreground"
         >
           <FolderSimple size={11} className="shrink-0" aria-hidden="true" />
-          <span className="truncate">{trimmedSpaceName}</span>
+          <span className="min-w-0 truncate">{trimmedSpaceName}</span>
         </span>
       </div>
     );

@@ -38,6 +38,7 @@ import {
   getAttachmentMediaType,
   getMediaTypeForAttachment,
   buildDefaultInjectModes,
+  isTerminalProcessingStage,
 } from './injectModeUtils';
 import { INPUT_BAR_CONFIG, getFileExtension } from './inputBarConfig';
 import {
@@ -418,10 +419,9 @@ export function useComposerAttachmentPipeline({
             const VALID_MODES = new Set(['text', 'ocr', 'image']);
             const readyModes = (uploadResult.readyModes || []).filter((m) => VALID_MODES.has(m)) as ('text' | 'image' | 'ocr')[];
             const isCompleted = stage === 'completed' || stage === 'completed_with_issues';
-            const hasUsableMode = readyModes.length > 0;
 
             onUpdateAttachment(attachmentId, {
-              status: isCompleted && hasUsableMode ? 'ready' : 'processing',
+              status: isCompleted ? 'ready' : 'processing',
               previewUrl: blobPreviewUrl,
               resourceId: result.resourceId,
               sourceId: uploadResult.sourceId,
@@ -460,10 +460,9 @@ export function useComposerAttachmentPipeline({
               readyModes.push('image');
             }
             const isCompleted = stage === 'completed' || stage === 'completed_with_issues';
-            const hasUsableMode = readyModes.length > 0;
 
             onUpdateAttachment(attachmentId, {
-              status: isCompleted && hasUsableMode ? 'ready' : 'processing',
+              status: isCompleted ? 'ready' : 'processing',
               previewUrl: blobPreviewUrl,
               resourceId: result.resourceId,
               sourceId: uploadResult.sourceId,
@@ -1423,10 +1422,8 @@ export function useComposerAttachmentPipeline({
           mediaType: isPdf ? 'pdf' : 'image',
           readyModes: status.readyModes,
         });
-        const completedAndUsable = (status.stage === 'completed' || status.stage === 'completed_with_issues')
-          && (status.readyModes?.length ?? 0) > 0;
         onUpdateAttachment(att.id, {
-          status: completedAndUsable ? 'ready' : 'processing',
+          status: 'ready',
           processingStatus: {
             stage: status.stage,
             percent: 100,
@@ -1577,6 +1574,9 @@ export function useComposerAttachmentPipeline({
 
       if (att.status !== 'ready' && att.status !== 'processing') return false;
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
+      if (status?.stage === 'completed' || status?.stage === 'completed_with_issues') {
+        return true;
+      }
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
       return hasAnyReadyMode(selectedModes, readyModes);
     });
@@ -1589,6 +1589,7 @@ export function useComposerAttachmentPipeline({
       if (att.status === 'uploading' || att.status === 'pending' || att.status === 'error') return false;
       const selectedModes = getSelectedModes(att, mediaType === 'pdf', mediaType === 'image');
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
+      if (isTerminalProcessingStage(status?.stage)) return false;
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
       return !hasAnyReadyMode(selectedModes, readyModes);
     });
@@ -1601,6 +1602,7 @@ export function useComposerAttachmentPipeline({
       if (att.status === 'uploading' || att.status === 'pending' || att.status === 'error') continue;
       const selectedModes = getSelectedModes(att, mediaType === 'pdf', mediaType === 'image');
       const status = att.sourceId ? (pdfStatusMap.get(att.sourceId) || att.processingStatus) : att.processingStatus;
+      if (isTerminalProcessingStage(status?.stage)) continue;
       const readyModes = getEffectiveReadyModes(status, mediaType, att);
       if (!hasAnyReadyMode(selectedModes, readyModes)) {
         const missingModes = getMissingModes(selectedModes, readyModes);

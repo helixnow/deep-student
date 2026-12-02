@@ -4,6 +4,9 @@ import cfb from 'cfb';
 import { DocumentParser } from '../../media/src/document-parser.ts';
 // boundary-allow cross-plugin-impl: verify the media-side transcript write behind the document port
 import { bindImportedSubtitle } from '../../media/src/media-commands.ts';
+// boundary-allow cross-plugin-impl: exercise the shared media transcript command against real VFS imports
+import { registerPortableMediaCommands } from '../../media/src/register-media-portable.ts';
+import type { TranscriptView } from '../../media/api.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher, type Dispatcher } from 'undici';
@@ -12,6 +15,7 @@ import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { append, beginIn, STAGED_UPLOAD_MAX_BYTES, stagingDir } from '../../../platform/storage/staged-upload.ts';
 import { createHttpService } from '../../../platform/http/index.ts';
+import { createNodeFiles } from '../../../platform/files/index.ts';
 import * as vfsReposApi from '../../vfs-repos/api.ts';
 import plugin from '../index.ts';
 import indexPlugin from '../../vfs-index/index.ts';
@@ -52,6 +56,7 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
     expect(report.success, report.error ?? '').toBe(true);
     host = await createTestHost({ plugins: [pathsPlugin, notesPlugin, reposPlugin, indexPlugin, plugin], provide: {
       storage,
+      files: createNodeFiles({ roots: [{ name: 'appData', path: root }] }),
       memoryConfig: { get: (key: string) => config.get(key) ?? null, set: (key: string, value: string) => { config.set(key, value); } },
       settings: { get: (key: string) => settings.get(key) ?? null },
       docs: {
@@ -69,6 +74,11 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
         }),
       }),
     }, app: { dataDir: root } });
+    registerPortableMediaCommands(host.ctx, {
+      vfsDatabase: () => host.ctx.vfsDatabase,
+      vfsRepo: () => host.ctx.vfsRepo,
+      pdfService: () => host.ctx.vfsIndex.pdf,
+    });
     previousDispatcher = getGlobalDispatcher();
     mock = new MockAgent();
     mock.disableNetConnect();
@@ -122,6 +132,56 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
     expect(host.ctx.vfsRepo.mediaTranscripts.listSegments(db, audio.sourceId)).toEqual([
       expect.objectContaining({ startMs: 12000, endMs: 14000, text: 'Discuss the example.', source: 'import' }),
     ]);
+  });
+
+  it.each(['canonical folder', 'destination mount'])('binds a re-imported subtitle to media in its %s', async (location) => {
+    const { id: canonical } = await host.invoke<{ id: string }>('dstu_folder_create', { title: `Subtitles for ${location}` });
+    const { id: destination } = await host.invoke<{ id: string }>('dstu_folder_create', { title: `Shared ${location}` });
+    const { id: recordings } = await host.invoke<{ id: string }>('dstu_folder_create', { title: `Recordings for ${location}` });
+    const subtitleParams = { name: 'Lecture_同步字幕.srt', mimeType: 'text/plain',
+      base64Content: Buffer.from(`1\n00:00:07,000 --> 00:00:09,000\nTiming from ${location}.\n`).toString('base64') };
+    const mediaParams = { name: 'Lecture_真人口语.mp3', mimeType: 'audio/mpeg',
+      base64Content: Buffer.from(`ID3 audio for ${location}`).toString('base64') };
+    const subtitle = await upload({ ...subtitleParams, folderId: canonical });
+    const audio = await upload({ ...mediaParams, folderId: recordings });
+    const db = host.ctx.vfsDatabase.getConnSafe();
+    const { folders, studySpaces, mediaTranscripts } = host.ctx.vfsRepo;
+    if (location === 'canonical folder') {
+      folders.moveItemToFolder(db, 'file', audio.sourceId, canonical);
+    } else {
+      expect(await upload({ ...mediaParams, folderId: destination })).toMatchObject({ isNew: false, sourceId: audio.sourceId });
+      expect(studySpaces.listMounts(db, { itemId: audio.sourceId, targetFolderId: destination })).toHaveLength(1);
+    }
+    expect(mediaTranscripts.listSegments(db, audio.sourceId)).toEqual([]);
+    expect(await upload({ ...subtitleParams, folderId: destination })).toMatchObject({ isNew: false, sourceId: subtitle.sourceId });
+    expect(studySpaces.listMounts(db, { itemId: subtitle.sourceId, targetFolderId: destination })).toHaveLength(1);
+    expect(mediaTranscripts.listSegments(db, audio.sourceId)).toEqual([expect.objectContaining({
+      startMs: 7000, endMs: 9000, text: `Timing from ${location}.`, source: 'import',
+    })]);
+  });
+
+  it('binds a previously imported VTT on media open when both files share a mount folder', async () => {
+    const { id: recordings } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Legacy recordings' });
+    const { id: captions } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Legacy captions' });
+    const { id: shared } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Legacy shared files' });
+    const audio = await upload({ folderId: recordings, name: 'Legacy.mp4', mimeType: 'video/mp4',
+      base64Content: Buffer.from('Previously imported video').toString('base64') });
+    const subtitle = await upload({ folderId: captions, name: 'Legacy.vtt', mimeType: 'text/vtt',
+      base64Content: Buffer.from('WEBVTT\n\n00:00:02.000 --> 00:00:04.500\nA caption for the video.\n').toString('base64') });
+    const db = host.ctx.vfsDatabase.getConnSafe();
+    const { studySpaces, mediaTranscripts } = host.ctx.vfsRepo;
+    for (const itemId of [audio.sourceId, subtitle.sourceId]) {
+      studySpaces.addMount(db, { spaceId: `folder:${shared}`, targetFolderId: shared, itemType: 'file', itemId });
+    }
+    expect(mediaTranscripts.listSegments(db, audio.sourceId)).toEqual([]);
+    const open = () => host.invoke<TranscriptView>('media_transcript_get', { resourceId: audio.sourceId });
+    const [view, concurrent] = await Promise.all([open(), open()]);
+    expect(view).toMatchObject({ status: 'completed', segments: [expect.objectContaining({
+      startMs: 2000, endMs: 4500, text: 'A caption for the video.',
+    })] });
+    expect(concurrent).toEqual(view);
+    expect(await open()).toEqual(view);
+    expect(mediaTranscripts.listSegments(db, audio.sourceId)).toHaveLength(1);
   });
 
   it('extracts a legacy Word document through vfs_upload_file', async () => {

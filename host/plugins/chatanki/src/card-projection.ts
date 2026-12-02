@@ -5,6 +5,36 @@ export type ChatAnkiCardsFilter = 'all' | 'error_only' | 'edited_only';
 
 export const CHATANKI_CARD_FIELD_LIMIT = 2_000;
 
+const GUID_VALUE = /^(?:urn:uuid:)?(?:\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})$/i;
+const GUID_FIELD = /^(?:(?:anki|note|card)?guid|uuid)$/;
+const ANSWER_FIELDS = ['definition', 'meaning', 'answer', 'translation', 'back'];
+const ANKI_METADATA_FIELD = /^anki(?:(?:note|card|deck|model)id|cardord|modelname)$/;
+const URL_VALUE = /^(?:[a-z][a-z\d+.-]*:\/\/|mailto:|data:|www\.)\S+$/i;
+const NUMERIC_VALUE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+
+function readableBack(card: AnkiCard): string {
+  const back = card.back.trim();
+  if (back && !GUID_VALUE.test(back) && !Object.entries(card.extra_fields).some(([key, value]) =>
+    GUID_FIELD.test(key.trim().toLowerCase()) && value.trim() === back)) return card.back;
+
+  const front = card.front.trim();
+  const fields = Object.entries(card.extra_fields).filter(([, value]) => {
+    const text = value.trim();
+    return text !== '' && text !== front && text !== back && !GUID_VALUE.test(text);
+  });
+  for (const name of ANSWER_FIELDS) {
+    const preferred = fields.find(([key]) => key.trim().toLowerCase() === name);
+    if (preferred !== undefined) return preferred[1];
+  }
+  const fallback = fields.find(([key, value]) => {
+    const field = key.trim().toLowerCase();
+    const text = value.trim();
+    return field !== 'id' && !GUID_FIELD.test(field) && !ANKI_METADATA_FIELD.test(field)
+      && !URL_VALUE.test(text) && !NUMERIC_VALUE.test(text);
+  });
+  return fallback?.[1] ?? card.back;
+}
+
 function safeTruncateChars(value: string, maxChars: number): string {
   const chars = [...value];
   return chars.length <= maxChars ? value : chars.slice(0, maxChars).join('');
@@ -24,7 +54,7 @@ export function convertCardForTool(
 ): Record<string, unknown> {
   const truncatedFields: string[] = [];
   const front = truncateCardField(card.front, 'front', truncatedFields);
-  const back = truncateCardField(card.back, 'back', truncatedFields);
+  const back = truncateCardField(readableBack(card), 'back', truncatedFields);
   const text = card.text === null
     ? null
     : truncateCardField(card.text, 'text', truncatedFields);

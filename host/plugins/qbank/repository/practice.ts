@@ -16,6 +16,24 @@ export function loadDraft(db: SqlExecutor, id: string): PracticeDraft | null {
   return raw === undefined ? null : json(raw, practiceDraft);
 }
 
+export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string | null, mode: string,
+  questionIds: readonly string[]): PracticeDraft | null {
+  const rows = db.all<{ document_json: string }>(
+    `SELECT document_json FROM qbank_practice_drafts
+     WHERE scope_id = ?1 AND paper_id IS ?2 AND json_extract(document_json, '$.mode') = ?3
+       AND json_extract(document_json, '$.elapsed_seconds') = 0
+       AND COALESCE(json_extract(document_json, '$.duration_seconds'), 0) = 0
+       AND json_extract(document_json, '$.deadline') IS NULL
+       AND NOT EXISTS (SELECT 1 FROM json_each(document_json, '$.answers'))
+       AND json_array_length(document_json, '$.questions') = ?4
+     ORDER BY updated_at DESC, id DESC`, [scopeId, paperId, mode, questionIds.length]);
+  for (const row of rows) {
+    const draft = json(row.document_json, practiceDraft);
+    if (draft.questions.every((question, index) => question.id === questionIds[index])) return draft;
+  }
+  return null;
+}
+
 export function loadAttempt(db: SqlExecutor, id: string): PracticeAttempt | null {
   const raw = db.pluck<string>(
     'SELECT document_json FROM qbank_practice_attempts WHERE id = ?1 AND deleted_at IS NULL', [id]);
