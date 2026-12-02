@@ -1370,13 +1370,10 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
       {!editing ? (
         <>
-          {/* 悬浮在评分栏上方：出现/消失不再推挤卡面 */}
           <div className="wb-fc-undo-anchor">
             <UndoNudge
               receiptId={lastReview?.logId ?? null}
               rating={lastReview?.rating ?? null}
-              busy={ratingBusy}
-              onUndo={handleUndoWithFeedback}
               secondaryAction={lastAgainCard ? (
                 <div className="flex flex-wrap items-center gap-1">
                   {lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null}

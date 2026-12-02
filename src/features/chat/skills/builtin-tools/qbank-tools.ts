@@ -406,11 +406,13 @@ user_answer统一字符串：判断题"true"/"false"；数值"3.14"；多空填�
     },
     {
       name: 'builtin-qbank_batch_import',
-      description: '提交当前对话模型的v2文档，原子保存材料/题组/子题，最多200题。needs_review 不自动提交；仅 committed=true 表示成功。',
+      description: '提交当前对话模型的v2文档，原子保存材料/题组/子题，最多200题。needs_review 不自动提交；仅 committed=true 表示成功。新建题目集默认存到当前学习空间，告诉用户在资料库打开该学习空间并选择题目集。',
       inputSchema: {
         type: 'object',
         properties: {
           session_id: { type: 'string', description: '省略则新建题目集' },
+          folder_id: { type: 'string', description: '新建题目集的目标文件夹，可省略' },
+          space_id: { type: 'string', description: '新建题目集的目标学习空间，省略时使用当前空间' },
           name: { type: 'string' },
           mode: {type:'string',enum:['extract','generate'],description:'extract=已有题抽取，禁止解题补答案；generate=新命题'},
           schema_version: {type:'integer',enum:[2]},
@@ -559,6 +561,7 @@ user_answer统一字符串：判断题"true"/"false"；数值"3.14"；多空填�
           name: { type: 'string' },
           session_id: { type: 'string', description: '省略则新建题目集' },
           folder_id: { type: 'string' },
+          space_id: { type: 'string', description: '新建题目集的目标学习空间，省略时使用当前空间' },
           source_ranges: {type:'array',description:'仅用户选定的原文范围，含必要材料/答案；未选页保留partial，不静默拆分。',items:{type:'object',properties:{source_id:{type:'string'},start_page:{type:'integer',minimum:1},end_page:{type:'integer',minimum:1}},required:['source_id']}},
         },
       },

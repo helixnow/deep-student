@@ -685,6 +685,7 @@ it('treats whitespace-only answers as unanswered, clears them before submit, and
     await screen.findByText('未作答', { selector: 'span' });
 
     expect(saved.answers).toEqual({});
+    expect(mocks.notify).not.toHaveBeenCalledWith('success', '交卷成功');
     expect(refreshEvents).toEqual(['learning-today:refresh']);
 
     const statusBanner = screen.getByText('未作答', { selector: 'span' }).closest('div');

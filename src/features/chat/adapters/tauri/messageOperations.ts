@@ -186,55 +186,25 @@ export async function abortStream(host: TauriAdapterHost): Promise<void> {
   }
 }
 
-/**
- * 执行中断操作（内部方法，供 callback 使用）
- * 仅通知后端取消，不更新本地状态（由 Store 的 abortStream 处理）
- * 
- * 包含超时保护机制：如果后端取消请求超过 10 秒未响应，
- * 静默超时让调用方继续执行。
- */
+/** Stop the session even when a reload left the local message ID unknown. */
 export async function executeAbort(host: TauriAdapterHost): Promise<void> {
-  console.log(LOG_PREFIX, 'Execute abort (backend only)...');
-
-  // 🔧 2026-01-15: 超时机制已移除
-
-  // 获取当前流式消息 ID（使用 getCurrentState 获取最新状态）
-  const currentMessageId = host.getCurrentState().currentStreamingMessageId;
-  if (!currentMessageId) {
-    console.warn(LOG_PREFIX, 'No streaming message to abort');
-    host.clearStreamExpectation();
-    return;
-  }
-
+  const messageId = host.getCurrentState().currentStreamingMessageId ?? '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // 带超时保护地通知后端取消
-    const backendAbort = invoke('chat_v2_cancel_stream', {
-      sessionId: host.sessionId,
-      messageId: currentMessageId,
-    });
-
-    // 创建超时 Promise
-    const timeout = new Promise<'timeout'>((resolve) => {
-      setTimeout(() => resolve('timeout'), ABORT_TIMEOUT_MS);
-    });
-
-    // 使用 Promise.race 实现超时保护
-    const result = await Promise.race([
-      backendAbort.then(() => 'success' as const),
-      timeout,
+    await Promise.race([
+      invoke('chat_v2_cancel_stream', { sessionId: host.sessionId, messageId }).catch(async (error: unknown) => {
+        // Completion can win the race with Stop.
+        if (await invoke<boolean>('chat_v2_has_active_stream', { sessionId: host.sessionId }) !== false) throw error;
+      }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Stream cancellation timed out')), ABORT_TIMEOUT_MS);
+      }),
     ]);
-
-    if (result === 'timeout') {
-      console.warn(
-        LOG_PREFIX,
-        `Abort backend timeout after ${ABORT_TIMEOUT_MS}ms`
-      );
-    } else {
-      console.log(LOG_PREFIX, 'Backend abort successful');
-    }
   } catch (error) {
-    console.error(LOG_PREFIX, 'Backend abort failed:', getErrorMessage(error));
-    // 不抛出错误，让 Store 继续更新本地状态
+    showGlobalNotification('error', i18n.t('chatV2:error.abortFailed'));
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

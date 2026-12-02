@@ -18,6 +18,7 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  max-inline-size: 100%;
   box-sizing: border-box;
   border-top: 1px solid hsl(var(--border) / 80%);
   background: hsl(var(--background) / 86%);
@@ -107,7 +108,7 @@
   min-width: 0;
   overflow: auto hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 0 12px 0 0;
+  padding-inline-end: 1rem;
   overscroll-behavior-x: contain;
 
   /* 横向滚动右缘渐隐，提示可滑 */

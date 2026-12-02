@@ -1,3 +1,5 @@
+import { extractLegacyWordText } from '../../../platform/native/office/legacy-word.ts';
+import { extractInternetShortcutText } from '../../../platform/util/internet-shortcut.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Commands } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import { CommandError } from '../../../kernel/api.ts';
@@ -86,6 +88,8 @@ async function extractText(fileName: string, bytes: Uint8Array): Promise<string>
   if (isPlainTextCodeExtension(ext.slice(1))) return officeText.extractPlainText(bytes);
   switch (ext) {
     case '.txt': case '.md': case '.markdown': return officeText.extractPlainText(bytes);
+    case '.doc': return extractLegacyWordText(bytes);
+    case '.url': return extractInternetShortcutText(fileName, bytes);
     case '.csv': return officeText.extractCsv(bytes);
     case '.html': case '.htm': return htmlToText(officeText.extractPlainText(bytes));
     case '.json': case '.xml': return officeText.extractPlainText(bytes);

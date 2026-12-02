@@ -276,7 +276,7 @@ async function importDocument(env: QbankToolEnv, resolved: ResolvedImportInput, 
   const { args, ctx } = env;
   const name = trimmedArg(args, 'name') ?? resolved.defaultName;
   const sessionId = trimmedArg(args, 'session_id');
-  const folderId = trimmedArg(args, 'folder_id');
+  const folderId = sessionId === null ? env.resolveAuthoringFolder() : null;
   const host = env.deps.documentImport();
   if (host === null) throw new Error('LLM Manager not available');
   env.vfs();

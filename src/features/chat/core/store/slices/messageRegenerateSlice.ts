@@ -672,6 +672,10 @@ export function createMessageRegenerateSlice(
           await abortCallback();
         } catch (error) {
           console.error('[ChatStore] Abort callback failed:', error);
+          if (getState().sessionStatus === 'aborting') {
+            set({ sessionStatus: 'streaming', activeBlockIds: new Set(activeBlockIds) });
+          }
+          return;
         }
       } else if (!IS_VITEST) {
         console.warn(

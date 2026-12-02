@@ -98,9 +98,8 @@ export function PromptInputTextarea({
   }, [value, maxHeight, disableAutosize]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const anyNative: any = e.nativeEvent as any;
-    const composing = Boolean((e as any).isComposing || (anyNative && anyNative.isComposing) || (e as any).which === 229);
-    if (e.key === 'Enter' && !e.shiftKey && !composing) {
+    const composing = e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229;
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !composing && onSubmit) {
       e.preventDefault();
       onSubmit?.();
     }

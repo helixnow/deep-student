@@ -199,7 +199,7 @@ export const ChatAnkiProgressCompact: React.FC<{
 
   const ankiConnectMeta = useMemo(() => getAnkiConnectState(ankiConnect), [ankiConnect]);
   // 仅凭 mediaReport 挂载时没有连接检测上下文，不显示误导性的“检查中”。
-  const showAnkiConnectState = ankiConnect !== undefined || progress !== undefined;
+  const showAnkiConnectState = typeof ankiConnect?.available === 'boolean';
   const cardsGenerated = typeof progress?.cardsGenerated === 'number' ? progress.cardsGenerated : cardsCount;
   const parsedCounts = useMemo(() => parseAnkiSegmentCounts(progress?.counts), [progress?.counts]);
   const segTotal = parsedCounts?.total;
@@ -382,7 +382,6 @@ export const ChatAnkiProgressCompact: React.FC<{
               variant={ankiConnectMeta.variant}
               className={cn('max-w-[180px] truncate whitespace-nowrap rounded-md px-2 py-0.5 text-xs sm:max-w-[220px]', ankiConnectMeta.className)}
               data-testid="chatanki-progress-anki-connect"
-              title={ankiConnect?.error ?? undefined}
             >
               {t('blocks.ankiCards.progress.ankiConnect.label')}:{' '}
               {t(ANKI_CONNECT_LABEL_KEYS[ankiConnectMeta.label])}
@@ -548,11 +547,6 @@ export const ChatAnkiProgressCompact: React.FC<{
       {/* APKG 媒体导入报告：进度/完成态均展示跳过原因（若 tool_output 有） */}
       {mediaReport && <AnkiMediaReportView report={mediaReport} />}
 
-      {ankiConnectMeta.state === 'not_connected' && ankiConnect?.error && (
-        <div className="mt-1 text-xs leading-snug text-warning">
-          {ankiConnect.error}
-        </div>
-      )}
     </section>
   );
 };

@@ -79,6 +79,16 @@ it('resource_read_disables_outer_result_budget', () => {
   expect(executor().resultCharBudget('builtin-resource_read')).toBeNull();
   expect(executor().resultCharBudget('builtin-resource_list')).toBe(DEFAULT_TOOL_RESULT_CHAR_BUDGET);
 });
+it('snaps arbitrary CJK offsets to a whole code point and returns a usable resume offset', () => {
+  const text = 'a你𠀀z';
+  for (const offset of [2, 3]) {
+    expect(pageUtf8Text(text, offset, 1)).toMatchObject({ offset: 1, next_offset: 4, content: '你' });
+  }
+  for (const offset of [4, 5, 6, 7]) {
+    expect(pageUtf8Text(text, offset, 1)).toMatchObject({ offset: 4, next_offset: 8, content: '𠀀' });
+  }
+  expect(pageUtf8Text(text, 500, 1)).toMatchObject({ offset: 9, next_offset: 9, content: '', eof: true });
+});
 it('resource_page_hash_covers_page_range_logical_content', () => {
   const logical = '第1页\n第2页你好', hash = sha256Hex(Buffer.from(logical));
   const page = pageUtf8Text(logical, 0, 4);

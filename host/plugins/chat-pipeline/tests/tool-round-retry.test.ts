@@ -126,5 +126,26 @@ describe('ToolRounds transient retry event metadata', () => {
     expect(startedPayloads).toHaveLength(2);
     expect(startedPayloads[0]).not.toHaveProperty('retry');
     expect(startedPayloads[1]).toMatchObject({ retry: true, retryAttempt: 1 });
+
+    const stopped = new AbortController();
+    let begin!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const hung = new ToolRounds({
+      ...ports,
+      execute: () => {
+        begin();
+        return new Promise(() => {});
+      },
+    }).executeToolCalls(
+      [{ id: 'call_hung', name: 'builtin-note_read', arguments: { id: 'n1' } }],
+      emitter,
+      { sessionId: 's1', messageId: 'm1', variantId: null, options: {} as never, cancellation: stopped.signal },
+      'round_1',
+      null,
+      new Map(),
+    );
+    await started;
+    stopped.abort();
+    await expect(hung).rejects.toMatchObject({ kind: 'Cancelled' });
   });
 });

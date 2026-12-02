@@ -1,3 +1,4 @@
+import { normalizeReviewBackPunctuation } from '../reviewCardEditFields';
 import { describe, expect, it } from 'vitest';
 import builtinTemplates from '@/data/anki/builtin-templates.json';
 import { TemplateRenderService } from '@/services/templateRenderService';
@@ -287,4 +288,8 @@ describe('review card template-aware editing', () => {
 
     expect(edit0.front).not.toBe(edit1.front);
   });
+});
+
+it('removes a sentence stop immediately before a Chinese list separator', () => {
+  expect(normalizeReviewBackPunctuation('第一段。；第二段. ；3.5；最后一段。')).toBe('第一段；第二段；3.5；最后一段。');
 });

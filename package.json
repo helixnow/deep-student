@@ -81,6 +81,7 @@
     "ajv": "8.20.0",
     "apache-arrow": "18.1.0",
     "better-sqlite3": "13.0.3",
+    "cfb": "1.2.2",
     "docx": "^9.15.2",
     "esbuild": "0.25.12",
     "exceljs": "^4.4.0",

@@ -1034,7 +1034,7 @@
         "apkgExportedWithHint": "APKG 已导出。下一步：在 Anki 中打开文件导入。",
         "exportFailedWithHint": "导出失败。请检查磁盘权限或稍后重试。",
         "syncFailed": "同步失败",
-        "syncFailedDetail": "同步失败：未导入任何卡片（请检查 AnkiConnect/笔记类型/重复卡片）",
+        "syncFailedDetail": "同步未完成。请确认 Anki 已打开并启用了 AnkiConnect 插件，然后重试。",
         "syncPartialTitle": "部分同步到 Anki",
         "syncPartialDetail": "已导入 {{added}} 张，{{failed}} 张失败。请检查 AnkiConnect / 笔记类型 / 重复卡片 / 字段映射。",
         "syncAllDuplicatesTitle": "卡片均已存在",

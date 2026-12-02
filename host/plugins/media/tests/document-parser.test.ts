@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import cfb from 'cfb';
 import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +23,37 @@ async function errorOf(run: () => unknown): Promise<ParsingError> {
 async function kindOf(run: () => unknown): Promise<ParsingErrorKind> {
   return (await errorOf(run)).kind;
 }
+
+it('extracts the main text from compressed and UTF-16LE legacy Word pieces', async () => {
+  const word = Buffer.alloc(1024);
+  word.writeUInt16LE(0xa5ec, 0);
+  word.writeUInt16LE(0x00c1, 2);
+  word.writeUInt16LE(14, 32);
+  word.writeUInt16LE(22, 62);
+  word.writeUInt32LE(8, 76);
+  word.writeUInt16LE(93, 152);
+  word.writeUInt32LE(33, 422);
+  word.write('Café ', 900, 'latin1');
+  word.write('年报\r', 910, 'utf16le');
+  const table = Buffer.alloc(33);
+  table[0] = 2;
+  table.writeUInt32LE(28, 1);
+  table.writeUInt32LE(5, 9);
+  table.writeUInt32LE(8, 13);
+  table.writeUInt32LE(0x40000000 + 900 * 2, 19);
+  table.writeUInt32LE(910, 27);
+  const compound = cfb.utils.cfb_new();
+  cfb.utils.cfb_add(compound, 'WordDocument', word);
+  cfb.utils.cfb_add(compound, '0Table', table);
+  const bytes = Uint8Array.from(cfb.write(compound, { type: 'array' }) as Uint8Array);
+  await expect(new DocumentParser().extractTextFromBytes('report.doc', bytes)).resolves.toBe('Café 年报');
+});
+
+it('extracts a web shortcut title and its full episode URL', async () => {
+  const url = 'https://www.bilibili.com/video/BV1xx411c7mD/?p=7';
+  const bytes = Buffer.from(`[InternetShortcut]\r\nTitle=课程第三章\r\nURL=${url}\r\n`);
+  await expect(new DocumentParser().extractTextFromBytes('lecture.url', bytes)).resolves.toBe(`课程第三章\n${url}`);
+});
 
 it('test_document_parser_creation', async () => {
   const parser = new DocumentParser();

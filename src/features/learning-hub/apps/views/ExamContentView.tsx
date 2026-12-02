@@ -693,6 +693,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     }
   }, [practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
 
+  const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
+
   useEffect(() => {
     if (viewMode !== 'practice' || gradingMode !== 'on_submit' || batchRequest || batchRecord || !practiceQuestions.length) return;
     let selected = [...practiceQuestions];
@@ -707,7 +709,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setBatchRequest({
       id: newPracticeId(),
       scope_id: sessionId,
-      title: activeGeneratedPaper && practiceMode === 'paper' ? activeGeneratedPaper.title : t(MODE_LABEL_KEYS[practiceMode]),
+      title: (practiceMode === 'paper' ? activeGeneratedPaper?.title.trim() : null) || examTitle || t(MODE_LABEL_KEYS[practiceMode]),
       mode: groupPracticeIds ? 'group' : practiceMode,
       question_ids: selected.map(q => q.id),
       paper_id: practiceMode === 'paper' ? activeGeneratedPaper?.id : undefined,
@@ -717,7 +719,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
     if (timed) setTimedSession(null);
     if (mock) setMockExamSession(null);
-  }, [viewMode, gradingMode, batchRequest, batchRecord, practiceQuestions, practiceMode, activeTimedSession, activeMockExamSession, activeGeneratedPaper, sessionId, groupPracticeIds, t, setTimedSession, setMockExamSession]);
+  }, [viewMode, gradingMode, batchRequest, batchRecord, practiceQuestions, practiceMode, activeTimedSession, activeMockExamSession, activeGeneratedPaper, sessionId, groupPracticeIds, examTitle, currentIndex, questions, t, setTimedSession, setMockExamSession]);
 
   useEffect(() => {
     if (viewMode !== 'practice' || practiceMode !== 'sequential') setGroupPracticeIds(null);
@@ -1215,7 +1217,6 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     agentFlashRootRef,
   });
 
-  const examTitle = sessionDetail?.summary?.exam_name || node.name;
 
   const activeQuestionId = useMemo(() => {
     if (viewMode === 'browse') {

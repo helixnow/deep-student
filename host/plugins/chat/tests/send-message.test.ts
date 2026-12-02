@@ -75,11 +75,20 @@ describe('send_message.rs caller and owned stream execution', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(host.ctx.chatState.registrationGeneration('sess_s')).toBe(2n);
     expect(calls[1]!.options?.streamGeneration).toBe(2n);
-    expect(settled).toEqual(['paused:sess_s']);
+    expect(settled).toEqual([]);
     finishes[1]!.reject(new ChatV2Error('Llm', 'provider failed'));
     expect(await host.ctx.chatState.shutdownTasks(1000)).toBe(true);
     expect(host.ctx.chatState.hasActiveStream('sess_s')).toBe(false);
-    expect(settled).toEqual(['paused:sess_s', 'blocked:sess_s']);
+    expect(settled).toEqual(['blocked:sess_s']);
+  });
+  it('releases admission after an unexpected tool exception and accepts the next turn', async () => {
+    const sessionId = 'sess_tool_error';
+    await sender.send({ sessionId, content: 'first' }, window);
+    finishes[0]!.reject(new TypeError('Tool execution failed'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(host.ctx.chatState.hasActiveStream(sessionId)).toBe(false);
+    await expect(sender.send({ sessionId, content: 'second' }, window)).resolves.toMatch(/^msg_/);
+    expect(calls[1]?.options?.streamGeneration).toBe(2n);
   });
   it('kill switch rejects before model audit and execute', async () => {
     host.ctx.chatState.killSwitch.trip('stop');

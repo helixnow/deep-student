@@ -34,9 +34,9 @@ export function checkExpectedHash(expected: string, actual: string): void {
 }
 export function pageUtf8Text(text: string, offset: number, maxBytes: number): Utf8Page {
   const bytes = Buffer.from(text); const total = bytes.length;
-  if (offset > total) throw new Error(`offset ${offset} exceeds content length ${total}`);
+  offset = Math.max(0, Math.min(offset, total));
+  while (offset > 0 && offset < total && isContinuationByte(bytes[offset]!)) offset--;
   if (offset === total) return { content: '', offset, returned_bytes: 0, next_offset: offset, eof: true, truncated: false };
-  if (isContinuationByte(bytes[offset]!)) throw new Error(`offset ${offset} is not a UTF-8 character boundary`);
   let end = Math.min(offset + Math.max(maxBytes, 1), total);
   while (end > 0 && end < total && isContinuationByte(bytes[end]!)) end--;
   if (end <= offset) {

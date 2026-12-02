@@ -237,15 +237,25 @@ function setFallbackField(
   extraFields[fieldName] = value;
 }
 
+export function normalizeReviewBackPunctuation(text: string): string {
+  return text.replace(/[。.][ \t]*(?=；)/g, '');
+}
+
 export function toRenderableReviewCard(card: EditableReviewCard): AnkiCard {
   const extraFields = { ...(card.extraFields ?? {}) };
   setFallbackField(extraFields, 'Front', card.front);
-  setFallbackField(extraFields, 'Back', card.back);
+  const back = normalizeReviewBackPunctuation(card.back);
+  for (const [field, value] of Object.entries(extraFields)) {
+    if (BACK_FIELD_ALIASES.includes(normalizeFieldName(field))) {
+      extraFields[field] = normalizeReviewBackPunctuation(value);
+    }
+  }
+  setFallbackField(extraFields, 'Back', back);
   setFallbackField(extraFields, 'Text', card.text);
   return {
     id: card.ankiCardId,
     front: card.front,
-    back: card.back,
+    back,
     text: card.text,
     tags: [...(card.tags ?? [])],
     images: [...(card.images ?? [])],

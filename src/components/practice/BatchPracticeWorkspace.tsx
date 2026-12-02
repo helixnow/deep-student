@@ -403,7 +403,6 @@ export default function BatchPracticeWorkspace({
       setFilter('all');
       setError(null);
       callbackRef.current?.();
-      showGlobalNotification('success', t('batch.submitted'));
     } catch (error) {
       // The deadline task can commit before this surface flushes its last position.
       // Reconcile a clean draft; keep locally unsaved answers visible on conflict.

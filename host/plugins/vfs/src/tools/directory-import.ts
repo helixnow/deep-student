@@ -7,8 +7,9 @@
  * and path manipulation through `../../../../platform/util/path.ts` (0 Node runtime imports).
  */
 import * as path from '../../../../platform/util/path.ts';
-import { utf8Decode } from '../../../../platform/crypto/encoding.ts';
+import { toBase64, utf8Decode } from '../../../../platform/crypto/encoding.ts';
 import { rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
+import { parseInternetShortcut } from '../../../../platform/util/internet-shortcut.ts';
 import { CommandError } from '../../../../kernel/api.ts';
 import type { VfsDatabase, VfsFolder } from '../../api.ts';
 import type { VfsUploadFileParams, VfsUploadFileResult } from '../upload-file.ts';
@@ -55,6 +56,8 @@ const EXTENDED_MIME: Record<string, string> = {
   heif: 'image/heif',
   pdf: 'application/pdf',
   epub: 'application/epub+zip',
+  doc: 'application/msword',
+  url: 'application/internet-shortcut',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   xls: 'application/vnd.ms-excel',
@@ -146,7 +149,7 @@ export interface TextbookDirectoryImportItemReceipt {
 }
 
 export interface TextbookDirectoryImporterPort {
-  addTextbooksWithReceipts(args: {
+  addTextbooksWithReceipts?(args: {
     sources: string[];
     folderId?: string | null;
     spaceId?: string | null;
@@ -176,13 +179,8 @@ export interface BilibiliDirectoryImporterPort {
 
 export function extractUrlFromShortcutBytes(name: string, bytes: Uint8Array): string | null {
   const ext = asciiLower(path.extname(name).slice(1));
+  if (ext === 'url') return parseInternetShortcut(name, bytes)?.url ?? null;
   const text = utf8Decode(bytes);
-  if (ext === 'url') {
-    const match = /^\s*URL\s*=\s*(.+?)\s*$/im.exec(text);
-    if (!match?.[1]) return null;
-    const candidate = rustTrim(match[1]).replace(/^["']|["']$/g, '');
-    return candidate || null;
-  }
   if (ext === 'webloc') {
     const match = /<key>\s*URL\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i.exec(text);
     if (!match?.[1]) return null;
@@ -328,6 +326,7 @@ export interface DirectoryEntryReceipt {
   placement?: 'canonical' | 'mounted';
   mountId?: string;
   reason?: string;
+  bookmark?: { title: string; url: string; bvid?: string; page?: number };
 }
 
 export interface DirectoryImportSummary {
@@ -439,8 +438,8 @@ function inferCategory(
   if (URL_SHORTCUT_EXTENSIONS.has(ext)) {
     const hasBiliImporter = typeof deps.bilibiliImporter?.()?.addBilibiliLinkWithReceipt === 'function';
     return {
-      category: hasBiliImporter ? 'media' : 'unsupported',
-      mimeType: 'text/uri-list',
+      category: hasBiliImporter ? 'media' : ext === 'url' ? 'document' : 'unsupported',
+      mimeType: ext === 'url' ? 'application/internet-shortcut' : 'text/uri-list',
       ext,
     };
   }
@@ -803,6 +802,8 @@ async function importSingleFileEntry(
     };
   }
 
+  let bookmark: DirectoryEntryReceipt['bookmark'];
+  let bookmarkBytes: Uint8Array | undefined;
   try {
     if (URL_SHORTCUT_EXTENSIONS.has(ext)) {
       if (source.size > MAX_URL_SHORTCUT_BYTES) {
@@ -827,54 +828,51 @@ async function importSingleFileEntry(
         shortcutBytes = await fs.readFileBounded(source.localPath!, MAX_URL_SHORTCUT_BYTES);
       }
       const shortcutUrl = extractUrlFromShortcutBytes(source.name, shortcutBytes);
-      if (!shortcutUrl || !isBilibiliLectureShortcutUrl(shortcutUrl)) {
-        return {
-          relativePath,
-          name: source.name,
-          kind: 'file',
-          size: source.size,
-          inferredCategory: 'unsupported',
-          disposition: 'rejected',
-          targetFolderId,
-          reason: 'non_bilibili_url_shortcut',
-        };
-      }
+      const internetShortcut = ext === 'url' ? parseInternetShortcut(source.name, shortcutBytes) : null;
+      const isBilibili = shortcutUrl !== null && isBilibiliLectureShortcutUrl(shortcutUrl);
       const bilibiliImporter = deps.bilibiliImporter?.();
-      if (typeof bilibiliImporter?.addBilibiliLinkWithReceipt !== 'function') {
+      if (internetShortcut) {
+        const url = new URL(internetShortcut.url);
+        const bvid = isBilibili ? /^\/video\/(BV[0-9a-z]{10})(?:\/|$)/i.exec(url.pathname)?.[1] : undefined;
+        const rawPage = url.searchParams.get('p');
+        const page = rawPage !== null && /^\d+$/.test(rawPage) ? Number(rawPage) : 0;
+        bookmark = {
+          ...internetShortcut,
+          ...(bvid ? { bvid, ...(page > 0 && page <= 0xffff_ffff ? { page } : {}) } : {}),
+        };
+        bookmarkBytes = shortcutBytes;
+      }
+      if (isBilibili && typeof bilibiliImporter?.addBilibiliLinkWithReceipt === 'function') {
+        try {
+          const receipt = await bilibiliImporter.addBilibiliLinkWithReceipt({
+            input: shortcutUrl,
+            folderId: targetFolderId,
+            spaceId,
+            sessionId,
+            windowLabel: windowLabel ?? toolContext?.tauri_window?.window ?? null,
+            allowWithoutSubtitle: true,
+          });
+          recordSessionImportedResourceIds(sessionId, [receipt.fileId, receipt.resourceId]);
+          return {
+            relativePath, name: source.name, kind: 'file', size: source.size, inferredCategory: 'media',
+            disposition: receipt.status, entityType: 'file', entityId: receipt.fileId, resourceId: receipt.resourceId,
+            targetFolderId, placement: receipt.placement ?? 'canonical',
+            ...(receipt.mountId ? { mountId: receipt.mountId } : {}),
+            ...(receipt.subtitleNotice ? { reason: receipt.subtitleNotice } : {}),
+            ...(bookmark ? { bookmark } : {}),
+          };
+        } catch (error) {
+          if (!bookmarkBytes) throw error;
+          deps.log.warn('[VFS::directory-import] video import failed, saving the shortcut: %s', errorMessage(error));
+        }
+      }
+      if (!bookmarkBytes) {
         return {
-          relativePath,
-          name: source.name,
-          kind: 'file',
-          size: source.size,
-          inferredCategory: 'media',
-          disposition: 'failed',
-          targetFolderId,
-          reason: 'bilibili_link_importer_unavailable',
+          relativePath, name: source.name, kind: 'file', size: source.size, inferredCategory: 'unsupported',
+          disposition: isBilibili ? 'failed' : 'rejected', targetFolderId,
+          reason: isBilibili ? 'bilibili_link_importer_unavailable' : 'non_bilibili_url_shortcut',
         };
       }
-      const biliReceipt = await bilibiliImporter.addBilibiliLinkWithReceipt({
-        input: shortcutUrl,
-        folderId: targetFolderId,
-        spaceId,
-        sessionId,
-        windowLabel: windowLabel ?? toolContext?.tauri_window?.window ?? null,
-        allowWithoutSubtitle: true,
-      });
-      return {
-        relativePath,
-        name: source.name,
-        kind: 'file',
-        size: source.size,
-        inferredCategory: 'media',
-        disposition: biliReceipt.status,
-        entityType: 'file',
-        entityId: biliReceipt.fileId,
-        resourceId: biliReceipt.resourceId,
-        targetFolderId,
-        placement: biliReceipt.placement ?? 'canonical',
-        ...(biliReceipt.mountId ? { mountId: biliReceipt.mountId } : {}),
-        ...(biliReceipt.subtitleNotice ? { reason: biliReceipt.subtitleNotice } : {}),
-      };
     }
 
     if (category === 'note' && source.size <= MAX_NOTE_IMPORT_BYTES) {
@@ -978,7 +976,7 @@ async function importSingleFileEntry(
 
     if (category === 'textbook') {
       const textbookImporter = deps.textbookImporter?.();
-      if (textbookImporter !== undefined) {
+      if (typeof textbookImporter?.addTextbooksWithReceipts === 'function') {
         const sourceSpec = source.kind === 'staged' && source.stagedUploadId
           ? `dstu-staged:${source.stagedUploadId}`
           : source.localPath!;
@@ -1067,7 +1065,7 @@ async function importSingleFileEntry(
       {
         name: source.name,
         mimeType,
-        ...(source.kind === 'staged'
+        ...(bookmarkBytes ? { base64Content: toBase64(bookmarkBytes) } : source.kind === 'staged'
           ? { stagedUploadId: source.stagedUploadId ?? null }
           : { localSourcePath: source.localPath ?? null }),
         fileType: null,
@@ -1087,7 +1085,8 @@ async function importSingleFileEntry(
       name: source.name,
       kind: 'file',
       size: uploadResult.file.size,
-      inferredCategory: category,
+      inferredCategory: bookmark ? 'document' : category,
+      ...(bookmark ? { bookmark } : {}),
       disposition: uploadResult.isNew ? 'imported' : 'reused',
       entityType: 'file',
       entityId: uploadResult.sourceId,
@@ -1208,7 +1207,7 @@ export async function executeDirectoryImport(
         try {
           const shortcutBytes = await fs.readFileBounded(item.fullPath, MAX_URL_SHORTCUT_BYTES);
           const shortcutUrl = extractUrlFromShortcutBytes(item.name, shortcutBytes);
-          if (!shortcutUrl || !isBilibiliLectureShortcutUrl(shortcutUrl)) {
+          if (!shortcutUrl || (ext !== 'url' && !isBilibiliLectureShortcutUrl(shortcutUrl))) {
             receipts.push({
               relativePath: item.relativePath,
               name: item.name,

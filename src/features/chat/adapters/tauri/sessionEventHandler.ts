@@ -332,6 +332,12 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         break;
 
       case 'stream_complete':
+        host.streamTerminalRevision++;
+        if (host.getCurrentState().sessionStatus === 'streaming'
+          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
+          host.store.completeStream('success');
+          break;
+        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -360,6 +366,12 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         break;
 
       case 'stream_error': {
+        host.streamTerminalRevision++;
+        if (host.getCurrentState().sessionStatus === 'streaming'
+          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
+          host.store.completeStream('error');
+          break;
+        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -421,6 +433,12 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
       }
 
       case 'stream_cancelled':
+        host.streamTerminalRevision++;
+        if (host.getCurrentState().sessionStatus === 'streaming'
+          && !host.getCurrentState().currentStreamingMessageId && !host.streamExpectation) {
+          host.store.completeStream('cancelled');
+          break;
+        }
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,

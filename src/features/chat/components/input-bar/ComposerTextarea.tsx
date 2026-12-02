@@ -158,16 +158,10 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   // 判断是否应该发送
   const shouldSendOnEnter = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      // C-11: 移动端软键盘没有 Shift+Enter，Enter 应为换行，发送只走按钮
-      //（与微信/Telegram 移动端心智一致）
-      if (isMobile) return false;
-      const mode = sendShortcut || 'enter';
-      if (mode === 'enter') {
-        return e.key === 'Enter' && !e.shiftKey && !isImeComposing(e);
-      }
-      return e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !isImeComposing(e);
+      return e.key === 'Enter' && !e.shiftKey && !e.altKey && !isImeComposing(e)
+        && (e.metaKey || e.ctrlKey || sendShortcut !== 'mod-enter');
     },
-    [isMobile, sendShortcut, isImeComposing]
+    [sendShortcut, isImeComposing]
   );
 
   return (
@@ -241,6 +235,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             }
           }}
           placeholder={placeholder}
+          enterKeyHint={sendShortcut === 'mod-enter' ? 'enter' : 'send'}
           onKeyDown={(e) => {
             const liveComposing = isLiveImeComposing(e);
             if (liveComposing) {

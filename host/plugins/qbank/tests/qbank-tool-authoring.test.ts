@@ -5,7 +5,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import files from '../../../platform/files/index.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import type { AgentToolExecutor } from '../../agent-skills/api.ts';
-import type { ExecutionContext, ToolExecutor, ToolResultInfo } from '../../chat/api.ts';
+import type { ExecutionContext, ToolExecutor, ToolResultInfo, TurnStudyContext } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
@@ -63,10 +63,11 @@ async function fixture(extraProvide: Record<string, unknown> = {}) {
 }
 
 async function call(executor: ToolExecutor, name: string, args: unknown,
-  options: { windowed?: boolean; config?: ApiConfig | null } = {}) {
+  options: { windowed?: boolean; config?: ApiConfig | null; study?: TurnStudyContext } = {}) {
   const errors: string[] = [];
   const ctx = {
     session_id: 'sess', message_id: 'msg', block_id: 'blk', tool_call_id: 'call_q', cancellation_token: null,
+    study_context: options.study,
     question_authoring_config: options.config === undefined ? AUTHORING_CONFIG : options.config,
     tryWindow: () => (options.windowed ?? true ? { window: 'main', webview: 'main' } : null),
     runId: () => 'call_q',
@@ -119,6 +120,30 @@ describe('normalizeAuthoringDocument (qbank_executor.rs:916)', () => {
 });
 
 describe('qbank_batch_import', () => {
+  it('creates one canonical exam placement in the current space, with an explicit nested override', async () => {
+    const { host, executor, db } = await fixture();
+    const repos = host.ctx.vfsRepo;
+    for (const [id, parentId] of [['fld_space', null], ['fld_unit', 'fld_space']] as const) {
+      repos.folders.createFolder(db, { id, parentId: parentId ?? undefined, title: id, sortOrder: 0, isExpanded: false,
+        isFavorite: false, createdAt: 1, updatedAt: 1 });
+    }
+    repos.studySpaces.upsertProfile(db, { spaceId: 'space_course', rootFolderId: 'fld_space' });
+    const study: TurnStudyContext = {
+      sessionId: 'sess', spaceId: 'space_course', rootFolderId: 'fld_space',
+      workspaceId: null, runtimeRootId: null, folderIds: ['fld_space', 'fld_unit'],
+      spaceRootFolderPath: null, contextLabel: null, memoryScope: 'space_isolated',
+    };
+    const questions = [{ content: '2+2=?', answer: '4', question_type: 'short_answer' }];
+    const defaults = await call(executor, 'qbank_batch_import', { name: 'Default space', questions }, { study });
+    const nested = await call(executor, 'qbank_batch_import',
+      { name: 'Inside unit', questions, space_id: 'space_course', folder_id: 'fld_unit' });
+    for (const [result, folderId] of [[defaults, 'fld_space'], [nested, 'fld_unit']] as const) {
+      expect(result.result.success).toBe(true);
+      const placement = db.all('SELECT folder_id FROM folder_items WHERE item_type = ?1 AND item_id = ?2',
+        ['exam', result.output.session_id as string]);
+      expect(placement).toEqual([{ folder_id: folderId }]);
+    }
+  });
   it('creates a bank, commits the legacy flat form and replays idempotently into the same bank', async () => {
     const { executor, db } = await fixture();
     const args = { name: ' 新题集 ', questions: [{ content: '2+2=?', answer: '4', question_type: 'short_answer' }] };

@@ -17,6 +17,7 @@ import reposPlugin from '../../vfs-repos/index.ts';
 import indexPlugin from '../../vfs-index/index.ts';
 import pathsPlugin from '../../../platform/paths/index.ts';
 import type { DstuUploadPort, MindmapXmlNode, MindmapXmlParser } from '../api.ts';
+import { executeDirectoryImport } from '../src/tools/directory-import.ts';
 import { fs as vfsLocalFs } from '../src/local-runtime.ts';
 import { DstuToolExecutor, DSTU_TOOL_NAMES, requiredUploadLocator, mimeTypeFromName,
   invalidArgs, parseTrashPagination, rejectUnknownArgs, requiredString } from '../src/tools/dstu-executor.ts';
@@ -137,6 +138,29 @@ it('folder_create_and_trash_listing_use_real_migrated_vfs_repository', async () 
   expect((listed.output as { items: { id: string; path: string }[] }).items.find(n => n.id === output.folder.id)?.path).toBe(`/_trash/${output.folder.id}`);
 });
 
+it('imports a Bilibili shortcut with its requested episode intact', async () => {
+  const source = path.join(root, 'video-shortcuts');
+  fs.mkdirSync(source);
+  const url = 'https://www.bilibili.com/video/BV1xx411c7mD/?p=7';
+  fs.writeFileSync(path.join(source, 'Lecture.url'), `[InternetShortcut]\nURL=${url}\n`);
+  const importer = vi.fn(async () => ({
+    status: 'imported' as const, fileId: 'file_episode', resourceId: null,
+    placement: 'canonical' as const, subtitleImported: false, subtitleNotice: null,
+  }));
+  const result = await executeDirectoryImport({
+    database: host.ctx.vfsDatabase, repos: host.ctx.vfsRepo, log: host.ctx.logger,
+    emit: (name, value) => host.ctx.backendEvents.emit(name, value),
+    roots: { rootById: (id) => ({ id, kind: 'authorized', path: source, label: 'Videos', description: '',
+      access: 'read_only', session_scoped: false, configured: true }), revalidate: () => fs.realpathSync(source) },
+    bilibiliImporter: () => ({ addBilibiliLinkWithReceipt: importer }),
+  }, { rootId: 'video-shortcuts', relativePath: '.', mode: 'import', sessionId: 'sess_shortcut' });
+  expect(importer).toHaveBeenCalledWith(expect.objectContaining({ input: url, allowWithoutSubtitle: true }));
+  expect(result.entries).toContainEqual(expect.objectContaining({
+    name: 'Lecture.url', entityId: 'file_episode', disposition: 'imported',
+    bookmark: { title: 'Lecture', url, bvid: 'BV1xx411c7mD', page: 7 },
+  }));
+});
+
 it('streams local media in dstu_upload_file without readFileBounded and imports a 72-entry mixed directory idempotently', async () => {
   const courseDir = path.join(root, 'course-pack-72');
   fs.mkdirSync(path.join(courseDir, 'lectures'), { recursive: true });
@@ -210,6 +234,7 @@ it('streams local media in dstu_upload_file without readFileBounded and imports 
       }),
       revalidate: () => fs.realpathSync(courseDir),
     },
+    textbookImporter: () => ({}),
     mindmapXml: () => xmlParser,
     isPlainTextCodeExtension: () => false,
     log: host.ctx.logger,
@@ -371,7 +396,7 @@ it('streams local media in dstu_upload_file without readFileBounded and imports 
   // Mindmaps (.xmind & .mm), PDF, and video all created canonical records
   expect(impOut.entries.find((e) => e.relativePath === 'maps/chapter1.xmind')?.disposition).toBe('imported');
   expect(impOut.entries.find((e) => e.relativePath === 'maps/chapter2.mm')?.disposition).toBe('imported');
-  expect(impOut.entries.find((e) => e.relativePath === 'textbooks/calculus-ch1.pdf')?.disposition).toBe('imported');
+  expect(impOut.entries.find((e) => e.relativePath === 'textbooks/calculus-ch1.pdf')).toMatchObject({ disposition: 'imported', entityType: 'file' });
   expect(impOut.entries.find((e) => e.relativePath === 'lectures/week01-intro.mp4')?.disposition).toBe('imported');
   expect(impOut.entries.find((e) => e.relativePath === 'bin/installer.exe')?.disposition).toBe('rejected');
   expect(impOut.entries.find((e) => e.relativePath === 'outside-link.txt')?.disposition).toBe('skipped');

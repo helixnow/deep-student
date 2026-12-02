@@ -121,6 +121,8 @@ export function isImportActionInFlight(isMountedRef: object): boolean {
 }
 
 const UPLOAD_MIME_FALLBACKS: Record<string, string> = {
+  doc: 'application/msword',
+  url: 'application/internet-shortcut',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   xls: 'application/vnd.ms-excel',

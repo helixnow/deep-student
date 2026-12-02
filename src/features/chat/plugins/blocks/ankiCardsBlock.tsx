@@ -9,7 +9,6 @@
  * 自执行注册：import 即注册
  */
 
-import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
@@ -312,14 +311,6 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
     return false;
   }, [data?.progress]);
 
-  const hasAnkiConnect = useMemo(() => {
-    if (!data?.ankiConnect) return false;
-    if (typeof data.ankiConnect.available === 'boolean') return true;
-    if (typeof data.ankiConnect.error === 'string' && data.ankiConnect.error.trim()) return true;
-    if (typeof data.ankiConnect.checkedAt === 'string') return true;
-    return false;
-  }, [data?.ankiConnect]);
-
   // APKG 媒体导入报告（tool_output.mediaReport）：解析失败/缺失时为 null
   const mediaReport = useMemo(() => parseAnkiMediaReport(data?.mediaReport), [data?.mediaReport]);
 
@@ -342,33 +333,7 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
     [cards],
   );
 
-  const shouldShowChatAnkiProgress = hasProgress || hasAnkiConnect || mediaReport !== null;
-
-  // 刷新 AnkiConnect 状态：调用后端重新检测，更新 block 数据
-  // 注意：从 store 读取最新 block 数据，避免 stale closure 导致覆盖并发更新
-  const handleRefreshAnkiConnect = useCallback(async () => {
-    if (!store) return;
-    try {
-      const available = await invoke<boolean>('check_anki_connect_status');
-      const latestBlock = store.getState().blocks.get(block.id);
-      const latestData = latestBlock?.toolOutput as AnkiCardsBlockData | undefined;
-      if (!latestData) return;
-      const newData = {
-        ...latestData,
-        ankiConnect: {
-          ...latestData.ankiConnect,
-          available,
-          checkedAt: new Date().toISOString(),
-          error: available ? undefined : latestData.ankiConnect?.error,
-        },
-      };
-      store.getState().updateBlock(block.id, { toolOutput: newData });
-    } catch (err) {
-      console.warn('[AnkiCardsBlock] Failed to refresh AnkiConnect status:', err);
-    }
-  }, [store, block.id]);
-
-  useRefreshOnReturn(handleRefreshAnkiConnect, hasAnkiConnect && data?.ankiConnect?.available !== true);
+  const shouldShowChatAnkiProgress = hasProgress || mediaReport !== null;
 
   // Zombie block watchdog: 如果 block 持续处于 running 状态超过 5 分钟无更新，自动标记为 error
   const lastActivityRef = useRef(Date.now());
@@ -1094,7 +1059,6 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
           {shouldShowChatAnkiProgress && (
             <ChatAnkiProgressCompact
               progress={data?.progress}
-              ankiConnect={data?.ankiConnect}
               warnings={data?.warnings}
               mediaReport={mediaReport}
               cardsCount={cards.length}

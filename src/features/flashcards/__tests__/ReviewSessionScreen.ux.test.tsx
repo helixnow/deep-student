@@ -173,6 +173,7 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
       expect(refreshEvents.length).toBeGreaterThanOrEqual(1);
 
       const askAiBtn = await screen.findByTestId('fc-nudge-ask-ai');
+      expect(screen.getAllByRole('button', { name: '撤销评分' })).toHaveLength(1);
       fireEvent.click(askAiBtn);
       const prefillCall = dispatchMock.mock.calls.find(([name]) => name === 'PREFILL_CHAT_INPUT');
       expect(prefillCall?.[1].content).toContain('难卡正面');

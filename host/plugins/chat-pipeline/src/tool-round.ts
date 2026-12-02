@@ -1,5 +1,6 @@
 /** tool_loop.rs:1823–2442 (tool-call round) + 2781–3585 (execute_tool_calls / retry / execute_single_tool). */
 import type { Context } from '@deepseek-ai/cordis';
+import { ChatV2Error } from '../../chat/api.ts';
 import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, StudyContextResolution, ToolResultInfo, TurnStudyContext, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
@@ -155,6 +156,21 @@ function wrapRetryEmitter(emitter: ChatV2Emitter, retryAttempt: number): ChatV2E
       variantId, skillStateVersion, roundId,
     );
   return wrapped;
+}
+
+async function waitForTool<T>(signal: AbortSignal | null, run: () => Promise<T>): Promise<T> {
+  if (!signal) return run();
+  if (signal.aborted) throw new ChatV2Error('Cancelled');
+  let abort: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(new ChatV2Error('Cancelled'));
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([cancelled, run()]);
+  } finally {
+    signal.removeEventListener('abort', abort!);
+  }
 }
 
 export class ToolRounds implements ToolRoundRunner {
@@ -449,8 +465,12 @@ export class ToolRounds implements ToolRoundRunner {
       let info: ToolResultInfo;
       const attemptEmitter = retries > 0 ? wrapRetryEmitter(emitter, retries) : emitter;
       try {
-        info = pinToolResultToBlock(await this.executeSingleTool(call, this.initFor(scope, attemptEmitter, call, blockId, roundId, authoring)), blockId);
+        const result = await waitForTool(signal, () =>
+          this.executeSingleTool(call, this.initFor(scope, attemptEmitter, call, blockId, roundId, authoring)));
+        if (signal?.aborted) throw new ChatV2Error('Cancelled');
+        info = pinToolResultToBlock(result, blockId);
       } catch (error) {
+        if (signal?.aborted) throw new ChatV2Error('Cancelled');
         const message = error instanceof Error ? error.message : String(error);
         log.error(`[ChatV2::pipeline] Unexpected tool call error for ${call.name}: ${message}`);
         info = { toolCallId: call.id, blockId, toolName: call.name, input: call.arguments, output: null, success: false, error: message };
@@ -467,10 +487,7 @@ export class ToolRounds implements ToolRoundRunner {
         const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(false); }, backoff);
         signal?.addEventListener('abort', abort, { once: true });
       });
-      if (cancelled) {
-        log.info(`[ChatV2::pipeline] Auto-retry aborted by cancellation: ${call.name}`);
-        return annotateAutoRetry(info, retries - 1);
-      }
+      if (cancelled) throw new ChatV2Error('Cancelled');
     }
   }
 
@@ -515,12 +532,14 @@ export class ToolRounds implements ToolRoundRunner {
     let result: ToolResultInfo;
     try { result = await this.ports.execute(call, contextInit); }
     catch (error) {
+      if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');
       const message = error instanceof Error ? error.message : String(error);
       init.emitter.emitErrorWithMeta('tool_call', init.blockId, message, init.variantId, init.skillStateVersion, init.roundId);
       log.error(`[ChatV2::pipeline] Executor error for tool ${call.name}: ${message}`);
       return { toolCallId: call.id, blockId: init.blockId, toolName: call.name,
         input: this.ports.gate.redactForDisplay(call.name, call.arguments), output: null, success: false, error: message };
     }
+    if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');
     taskAuditAfterTool(hook, admission, result, log);
     return result;
   }

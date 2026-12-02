@@ -1671,7 +1671,7 @@ export function FinderFileList({
           {/* ★ 网格模式虚拟滚动：外层容器用于 ResizeObserver */}
           <div 
             ref={gridContainerRef}
-            className="w-full"
+            className="w-full min-w-0 max-w-full [contain:inline-size]"
           >
             {/* ★ 虚拟滚动容器 */}
             <div
@@ -1698,7 +1698,7 @@ export function FinderFileList({
                       height: `${GRID_ROW_HEIGHT}px`,
                       gridTemplateColumns: isSmallScreen
                         ? `repeat(${gridColumns}, minmax(0, 1fr))`
-                        : `repeat(${gridColumns}, ${GRID_ITEM_WIDTH}px)`,
+                        : `repeat(${gridColumns}, min(100%, ${GRID_ITEM_WIDTH}px))`,
                     }}
                   >
                     {rowItems.map(item => (

@@ -1034,7 +1034,7 @@
         "apkgExportedWithHint": "APKG exported. Next: open the file in Anki to import.",
         "exportFailedWithHint": "Export failed. Check disk permissions or try again.",
         "syncFailed": "Sync failed",
-        "syncFailedDetail": "Sync failed: no cards imported (check AnkiConnect/note type/duplicates)",
+        "syncFailedDetail": "Sync did not finish. Open Anki, make sure the AnkiConnect add-on is enabled, and try again.",
         "syncPartialTitle": "Partial sync to Anki",
         "syncPartialDetail": "Imported {{added}} cards, {{failed}} failed. Check AnkiConnect, note type, duplicates, or field mapping.",
         "syncAllDuplicatesTitle": "Cards already exist",

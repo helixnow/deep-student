@@ -57,13 +57,15 @@ export function resourceFolderId(
   db: SqlExecutor,
   resourceId: string,
   sourceId: string | null,
+  folderIds: readonly string[] | null = null,
 ): string | null {
   const source = sourceId ?? resourceId;
   const row = db.get(
     `SELECT folder_id FROM folder_items
      WHERE deleted_at IS NULL AND (item_id = ?1 OR item_id = ?2)
+       AND (?3 IS NULL OR folder_id IN (SELECT value FROM json_each(?3)))
      ORDER BY created_at DESC, id DESC LIMIT 1`,
-    [resourceId, source],
+    [resourceId, source, folderIds === null ? null : JSON.stringify(folderIds)],
   );
   return row === undefined ? null : nullableText(row['folder_id']);
 }
@@ -443,10 +445,11 @@ export function lexicalCandidateRows(
       WHEN lower(r.type) IN ('note', 'textbook', 'exam', 'translation', 'essay',
            'image', 'file', 'retrieval', 'mindmap', 'insight_card') THEN lower(r.type)
       ELSE 'file' END`;
-  const folderSql = `(SELECT fi.folder_id FROM folder_items fi
-      WHERE fi.deleted_at IS NULL
-        AND (fi.item_id = r.id OR fi.item_id = COALESCE(r.source_id, r.id))
+  const folderMembership = `fi.deleted_at IS NULL AND (fi.item_id = r.id OR fi.item_id = r.source_id)`;
+  const selectFolder = (predicate = '') => `(SELECT fi.folder_id FROM folder_items fi
+      WHERE ${folderMembership} ${predicate}
       ORDER BY fi.created_at DESC, fi.id DESC LIMIT 1)`;
+  let folderSql = selectFolder();
   let scopeSql = '';
   for (const [values, expression] of [
     [resourceIds, 'r.id'],
@@ -460,12 +463,14 @@ export function lexicalCandidateRows(
   if (folderIds !== null) {
     parameters.push(JSON.stringify(folderIds));
     const folderIdx = parameters.length;
+    const scopedFolder = selectFolder(`AND fi.folder_id IN (SELECT value FROM json_each(?${folderIdx}))`);
+    folderSql = `COALESCE(${scopedFolder}, ${folderSql})`;
     if (mountedResourceIds !== null && mountedResourceIds !== undefined && mountedResourceIds.length > 0) {
       parameters.push(JSON.stringify(mountedResourceIds));
       const mountIdx = parameters.length;
-      scopeSql += ` AND ((${folderSql}) IN (SELECT value FROM json_each(?${folderIdx})) OR r.id IN (SELECT value FROM json_each(?${mountIdx})))`;
+      scopeSql += ` AND (${scopedFolder} IS NOT NULL OR r.id IN (SELECT value FROM json_each(?${mountIdx})))`;
     } else {
-      scopeSql += ` AND (${folderSql}) IN (SELECT value FROM json_each(?${folderIdx}))`;
+      scopeSql += ` AND ${scopedFolder} IS NOT NULL`;
     }
   }
   parameters.push(scanLimit);

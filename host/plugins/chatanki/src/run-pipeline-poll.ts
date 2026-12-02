@@ -27,7 +27,7 @@ function nonFinished(task: DocumentTask, withPaused: boolean): boolean {
 
 export async function pollUntilTerminal(
   params: BackgroundParams, documentId: string, route: string, warnings: Record<string, unknown>[],
-  ankiAvailable: boolean | null, ankiError: string | null, debugRef: unknown,
+  debugRef: unknown,
 ): Promise<void> {
   const { clock } = params;
   const seenCards = new Set<string>();
@@ -170,7 +170,7 @@ export async function pollUntilTerminal(
     if (!isInProgress && !isPaused) {
       finishGeneration(params, {
         documentId, route, warnings, tasks, cards, visibleCardCount, globalCardLimit, hasUserCancelled,
-        hasLimitCancelled, counts: counts.counts, ratio, ankiAvailable, ankiError, debugRef, timeoutInfo,
+        hasLimitCancelled, counts: counts.counts, ratio, debugRef, timeoutInfo,
       });
       return;
     }
@@ -190,8 +190,6 @@ interface TerminalState {
   hasLimitCancelled: boolean;
   counts: Record<string, number>;
   ratio: number;
-  ankiAvailable: boolean | null;
-  ankiError: string | null;
   debugRef: unknown;
   timeoutInfo: Record<string, unknown> | null;
 }
@@ -266,7 +264,6 @@ function finishGeneration(params: BackgroundParams, state: TerminalState): void 
       completedRatio: state.ratio,
       lastUpdatedAt: now().rfc3339,
     },
-    ankiConnect: { available: state.ankiAvailable, error: state.ankiError, checkedAt: now().rfc3339 },
     debug: params.debugEnabled ? state.debugRef : null,
   };
   finalOutput = deepMergeValue(finalOutput, structuredClone(projection.outputPatch)) as Record<string, unknown>;

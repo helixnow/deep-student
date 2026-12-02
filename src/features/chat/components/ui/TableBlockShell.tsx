@@ -195,6 +195,7 @@ export const TableBlockShell: React.FC<TableBlockShellProps> = ({
     <div ref={wrapperRef} className={cn('table-wrapper', 'min-w-0 max-w-full', className)} {...props}>
       <div
         ref={scrollerRef}
+        tabIndex={0}
         data-orientation="horizontal"
         data-native-scrollbars="true"
         className="table-scroll-area scroll-area--native min-w-0 max-w-full overflow-x-auto overflow-y-hidden"

@@ -40,6 +40,7 @@ vi.mock('@/utils/stagedUpload', () => ({
 }));
 
 vi.mock('@/hooks/useTauriDragAndDrop', () => ({
+  lookupDroppedPathKind: () => 'file',
   mimeTypeFromFileName: (name: string) => {
     if (name.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     if (name.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -224,6 +225,8 @@ describe('S1-01(a) docx / xlsx import fallback & visible notifications', () => {
   });
 
   it('normalizes generic browser MIME types (octet-stream / zip / empty) to canonical Office & document MIMEs', () => {
+    expect(resolveUploadMimeType('guide.doc', 'application/octet-stream')).toBe('application/msword');
+    expect(resolveUploadMimeType('lecture.url', '')).toBe('application/internet-shortcut');
     expect(resolveUploadMimeType('guide.docx', '')).toBe(
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     );

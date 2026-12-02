@@ -117,6 +117,17 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
     vi.useRealTimers();
   });
 
+  it('submits plain, Cmd, and Ctrl Enter in a narrow composer while preserving Shift and IME', () => {
+    const { textarea, onSend } = renderComposerTextarea({ isMobile: true });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true, isComposing: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true, keyCode: 229 });
+    expect(onSend).toHaveBeenCalledTimes(3);
+  });
+
   it('blocks Enter during live IME signals (isComposing, keyCode 229, key=Process, compositionUpdate)', () => {
     const { textarea, onSend } = renderComposerTextarea({ inputValue: 'ni' });
 

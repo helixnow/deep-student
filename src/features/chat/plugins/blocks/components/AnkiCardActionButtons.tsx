@@ -474,15 +474,6 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
         ? 'success'
         : saveStatus;
   const showRetryFailedSegments = retryableTaskCount > 0;
-  const isAnkiConnectAvailable = data?.ankiConnect?.available === true;
-  const syncDisabledReason = !isAnkiConnectAvailable
-    ? t(
-        `blocks.ankiCards.progress.ankiConnect.${
-          data?.ankiConnect?.available === false ? 'notConnected' : 'checking'
-        }` as const
-      )
-    : undefined;
-
   const renderIcon = (status: ActionStatus, DefaultIcon: React.ComponentType<{ className?: string; size?: string | number }>) => {
     switch (status) {
       case 'loading':
@@ -688,10 +679,9 @@ export const AnkiCardActionButtons: React.FC<AnkiCardActionButtonsProps> = ({
                 <AppMenuItem
                   icon={renderIcon(syncStatus, PaperPlaneRight)}
                   onClick={() => void handleSync()}
-                  disabled={isDisabled || syncStatus === 'loading' || !isAnkiConnectAvailable}
+                  disabled={isDisabled || syncStatus === 'loading'}
                 >
                   {t('blocks.ankiCards.sync')}
-                  {syncDisabledReason ? ` · ${syncDisabledReason}` : ''}
                 </AppMenuItem>
               </AppMenuGroup>
             </AppMenuContent>

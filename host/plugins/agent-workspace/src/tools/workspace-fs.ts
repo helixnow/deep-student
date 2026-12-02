@@ -520,52 +520,39 @@ export class WorkspaceFsExecutor {
         throw new Error(`workspace_file_read refuses files larger than ${MAX_FILE_SOURCE_BYTES / (1024 * 1024)} MiB`);
       }
 
-      const offsetU64 = offset;
-      let visible = Buffer.alloc(0);
+      // Include the preceding three bytes and one full code point of lookahead.
+      const windowStart = Math.max(0, offset - 3);
+      const windowEnd = offset + Math.max(maxBytes, 4);
+      const chunks: Buffer[] = [];
       const hasher = createHash('sha256');
       let total = 0;
       const buffer = Buffer.alloc(READ_BUFFER_BYTES);
       for (;;) {
         const read = io('Failed to read file', () => file.read(buffer));
         if (read === 0) break;
+        const chunkStart = total;
         total += read;
-        if (!Number.isSafeInteger(total)) {
-          throw new Error('File length overflow while reading');
-        }
         if (total > MAX_FILE_SOURCE_BYTES) {
           throw new Error(`workspace_file_read stopped because the file grew beyond ${MAX_FILE_SOURCE_BYTES / (1024 * 1024)} MiB`);
         }
-        const chunk = Buffer.from(buffer.subarray(0, read));
+        const chunk = buffer.subarray(0, read);
         hasher.update(chunk);
-        const bufferStart = total - read;
-        if (total <= offsetU64) continue;
-        const startInBuffer = offsetU64 > bufferStart ? offsetU64 - bufferStart : 0;
-        if (startInBuffer >= read) continue;
-        if (visible.length === 0 && offset > 0 && isContinuationByte(chunk[startInBuffer]!)) {
-          throw new Error(`offset ${offset} is not a UTF-8 character boundary`);
-        }
-        const available = chunk.subarray(startInBuffer);
-        if (visible.length < maxBytes) {
-          const take = Math.min(available.length, maxBytes - visible.length);
-          visible = Buffer.concat([visible, available.subarray(0, take)]);
-          if (take < available.length && firstCharIncomplete(visible)) {
-            const extra = countContinuationBytes(available.subarray(take));
-            visible = Buffer.concat([visible, available.subarray(take, take + extra)]);
-          }
-        } else if (firstCharIncomplete(visible)) {
-          const extra = countContinuationBytes(available);
-          visible = Buffer.concat([visible, available.subarray(0, extra)]);
-        }
+        const start = Math.max(chunkStart, windowStart);
+        const end = Math.min(total, windowEnd);
+        if (start < end) chunks.push(Buffer.from(chunk.subarray(start - chunkStart, end - chunkStart)));
       }
 
-      if (offsetU64 > total) {
-        throw new Error(`offset ${offset} exceeds content length ${total}`);
-      }
-      if (offsetU64 < total && visible.length === 0 && offset > 0) {
-        throw new Error(`offset ${offset} is not a UTF-8 character boundary`);
-      }
+      const sha256 = hasher.digest('hex');
+      if (offset >= total) return { visible: Buffer.alloc(0), bytes: total, sha256, offset: total };
 
-      return { visible, bytes: total, sha256: hasher.digest('hex'), offset };
+      const window = Buffer.concat(chunks);
+      let start = offset - windowStart;
+      while (start > 0 && isContinuationByte(window[start]!)) start--;
+      let end = Math.min(start + maxBytes, window.length);
+      if (firstCharIncomplete(window.subarray(start, end))) {
+        end += countContinuationBytes(window.subarray(end));
+      }
+      return { visible: window.subarray(start, end), bytes: total, sha256, offset: windowStart + start };
     } finally {
       file.close();
     }
