@@ -6,6 +6,7 @@ import { AnkiCard, AnkiCardTemplate, CustomAnkiTemplate } from '../types';
 import { TemplateRenderService } from '../services/templateRenderService';
 import { ShadowDomPreview } from './ShadowDomPreview'; // 导入新的 ShadowDomPreview 组件
 import { cardHtmlNeedsKatex, renderCardTemplateMath } from './anki/utils/cardFaceLatex';
+import { CARD_FACE_HELPER_SCRIPT } from './anki/utils/cardMedia';
 import { useKatexSandboxCss } from './anki/utils/katexSandboxCss';
 import { buildCardFaceCss, useCardFaceSurfaceColor, useDocumentDarkMode } from './anki/utils/cardFaceStyles';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -273,7 +274,7 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
       containerEl?.removeEventListener('shadowContentLoaded', handleShadowContentLoaded as EventListener);
       resizeObserver.disconnect();
     };
-  }, [cards, currentIndex, template, templateMap, isFlatLayout]);
+  }, [cards, currentIndex, flippedCards, template, templateMap, isFlatLayout]);
 
   /**
    * 根据卡片的 template_id 解析出对应的模板对象
@@ -347,8 +348,11 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
   });
   const katexCss = useKatexSandboxCss(needsKatex);
   const katexOutput = katexCss ? 'htmlAndMathml' : 'mathml';
-  const renderFaceWithMath = (rawHtml: string) =>
-    rawHtml ? renderCardTemplateMath(rawHtml, katexOutput) : '';
+  const renderFaceWithMath = (rawHtml: string, includeHelper = true) => {
+    if (!rawHtml) return '';
+    const rendered = renderCardTemplateMath(rawHtml, katexOutput);
+    return includeHelper ? `${rendered}${CARD_FACE_HELPER_SCRIPT}` : rendered;
+  };
 
   const handleFlipCurrent = () => {
     setFlippedCards((prev) => {
@@ -502,6 +506,10 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
             const toggleFlatCard = () => {
               if (onCardClick) onCardClick(card, index);
               else {
+                const itemEl = containerRef.current?.querySelector<HTMLElement>(
+                  `.card-3d-flat-item[data-flat-index="${index}"]`,
+                );
+                if (itemEl) itemEl.scrollTop = 0;
                 setFlippedCards((prev) => {
                   const next = new Set(prev);
                   if (next.has(index)) next.delete(index);
@@ -517,8 +525,23 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
               );
               if (!itemEl) return;
               const factor = deltaMode === 1 ? 16 : deltaMode === 2 ? itemEl.clientHeight : 1;
-              if (itemEl.scrollHeight > itemEl.clientHeight + 1) {
-                itemEl.scrollBy(0, deltaY * factor);
+              const maxScroll = itemEl.scrollHeight - itemEl.clientHeight;
+              if (maxScroll > 1) {
+                const canScrollDown = deltaY > 0 && itemEl.scrollTop < maxScroll - 1;
+                const canScrollUp = deltaY < 0 && itemEl.scrollTop > 1;
+                if (canScrollDown || canScrollUp) {
+                  itemEl.scrollBy(0, deltaY * factor);
+                }
+              }
+            };
+            const handleFlatItemWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+              const el = e.currentTarget;
+              const maxScroll = el.scrollHeight - el.clientHeight;
+              if (maxScroll <= 1) return;
+              const canScrollDown = e.deltaY > 0 && el.scrollTop < maxScroll - 1;
+              const canScrollUp = e.deltaY < 0 && el.scrollTop > 1;
+              if (canScrollDown || canScrollUp) {
+                e.stopPropagation();
               }
             };
             return (
@@ -530,6 +553,7 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                 tabIndex={0}
                 title={t('card3DPreview.flipCard')}
                 onClick={toggleFlatCard}
+                onWheel={handleFlatItemWheel}
                 onKeyDown={(e) => {
                   if (e.key !== 'Enter' && e.key !== ' ') return;
                   e.preventDefault();
@@ -616,6 +640,15 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                         fidelity="anki"
                         darkMode={darkMode}
                         trustedCss={katexCss ?? undefined}
+                        onFrameClick={() => {
+                          if (Date.now() - lastSwipeAtRef.current < 350) return;
+                          if (index !== currentIndex) {
+                            setCurrentIndex(index);
+                            return;
+                          }
+                          if (onCardClick) onCardClick(card, index);
+                          else handleFlipCurrent();
+                        }}
                       />
                     )}
                   </div>
@@ -629,6 +662,31 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                         fidelity="anki"
                         darkMode={darkMode}
                         trustedCss={katexCss ?? undefined}
+                        onFrameClick={() => {
+                          if (Date.now() - lastSwipeAtRef.current < 350) return;
+                          if (index !== currentIndex) {
+                            setCurrentIndex(index);
+                            return;
+                          }
+                          if (onCardClick) onCardClick(card, index);
+                          else handleFlipCurrent();
+                        }}
+                        onFrameWheel={(deltaY, deltaMode) => {
+                          if (!deltaY || !containerRef.current) return;
+                          const backEl = containerRef.current.querySelector<HTMLElement>(
+                            `.card-3d[data-card-index="${index}"] .card-3d-back`,
+                          );
+                          if (!backEl) return;
+                          const factor = deltaMode === 1 ? 16 : deltaMode === 2 ? backEl.clientHeight : 1;
+                          const maxScroll = backEl.scrollHeight - backEl.clientHeight;
+                          if (maxScroll > 1) {
+                            const canScrollDown = deltaY > 0 && backEl.scrollTop < maxScroll - 1;
+                            const canScrollUp = deltaY < 0 && backEl.scrollTop > 1;
+                            if (canScrollDown || canScrollUp) {
+                              backEl.scrollBy(0, deltaY * factor);
+                            }
+                          }
+                        }}
                       />
                     )}
                   </div>

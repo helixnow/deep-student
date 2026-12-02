@@ -6,8 +6,9 @@ import { noteToDstuNode, textbookToDstuNode, examToDstuNode, essayToDstuNode,
   sessionToDstuNode, translationToDstuNode, fileToDstuNode, mindmapToDstuNode } from '../node-converters.ts';
 import { searchAll } from '../dstu-search.ts';
 import {
-  defaultResourceTurnScope,
   filterDstuNodesForScope,
+  resourceReadScope,
+  unassignedResourceHint,
   type ResolvedResourceTurnScope,
 } from './resource-scope.ts';
 import { toolNotes, toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
@@ -26,6 +27,11 @@ export function parseResourceType(type: string): DstuNodeType | null {
   }
 }
 const SENSITIVE = ['score', 'gradingResult', 'grading_result', 'latestScore', 'latest_score', 'gradeLevel', 'grade_level'];
+function isFavorite(node: DstuNode): boolean {
+  return typeof node.metadata === 'object' && node.metadata !== null && !Array.isArray(node.metadata)
+    && (node.metadata as Record<string, unknown>).isFavorite === true;
+}
+
 export function sanitizeEssayNodesForList(nodes: DstuNode[], log: Context['logger']): void {
   for (const node of nodes) {
     if (node.type !== 'essay' || typeof node.metadata !== 'object' || node.metadata === null || Array.isArray(node.metadata)) continue;
@@ -85,8 +91,7 @@ export function listResourcesByToolType(ctx: Context, type: string, options: Dst
     nodes = listOneType(ctx, parsed, folder, limit, offset, false);
   }
   if (favorite) {
-    nodes = nodes.filter(node => node.metadata !== null && typeof node.metadata === 'object' && !Array.isArray(node.metadata)
-      && (node.metadata as Record<string, unknown>).isFavorite === true);
+    nodes = nodes.filter(isFavorite);
     ctx.logger.debug('[BuiltinResourceExecutor] Filtered to %d favorites', nodes.length);
   }
   return [nodes, errors];
@@ -97,7 +102,7 @@ export function executeResourceList(
   scope?: ResolvedResourceTurnScope,
 ): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
-  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
+  const effectiveScope = resourceReadScope(ctx, scope, args.include_unassigned);
   const type = typeof args.type === 'string' ? args.type : 'all';
   const rawFolder = typeof args.folder_id === 'string' ? rustTrim(args.folder_id) : '';
   const folder = rawFolder !== '' ? rawFolder : null;
@@ -106,33 +111,33 @@ export function executeResourceList(
   const limit = Math.min(100, Math.max(1, rawLimit)), favorite = args.favorites_only === true;
   ctx.logger.debug('[BuiltinResourceExecutor] resource_list: type=%s, folder_id=%s, search=%s, limit=%d, favorites_only=%s', type, folder, search, limit, favorite);
   const start = performance.now();
-  if (folder !== null) {
-    if (folder !== 'root' && effectiveScope.excludedFolderIds.has(folder)) {
-      return { success: true, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
-    }
-    if (effectiveScope.allowedFolderIds !== null && (folder === 'root' || !effectiveScope.allowedFolderIds.has(folder))) {
-      return { success: true, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
-    }
-  }
+  const scoped = effectiveScope.allowedFolderIds !== null;
+  const folderAllowed = folder === null || (!effectiveScope.excludedFolderIds.has(folder)
+    && (!scoped || effectiveScope.allowedFolderIds?.has(folder)));
   const parsed = type === 'all' ? null : parseResourceType(type);
   const needExpandedFetch =
     (folder === null || folder === 'root')
     && (effectiveScope.excludedFolderIds.size > 0 || effectiveScope.allowedFolderIds !== null);
   const fetchLimit = needExpandedFetch ? Math.max(limit * 8, 200) : limit;
-  const options = DstuListOptions.from({ folderId: folder ?? 'root', types: parsed === null ? undefined : [parsed],
+  const options = DstuListOptions.from({ folderId: folder ?? undefined, types: parsed === null ? undefined : [parsed],
     isFavorite: favorite ? true : undefined, limit: fetchLimit, sortBy: 'updatedAt', sortOrder: 'desc', search: search ?? undefined });
-  const [rawResults, errors]: [DstuNode[], string[]] = search !== null
-    ? [searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, search, options), []]
+  const fetchResults = (): [DstuNode[], string[]] => search !== null
+    ? [searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, search, options)
+      .filter(node => (parsed === null || node.type === parsed) && (!favorite || isFavorite(node))), []]
     : listResourcesByToolType(ctx, type, options);
+  const [rawResults, errors] = folderAllowed ? fetchResults() : [[], []];
   const results = filterDstuNodesForScope(
     toolVfsDatabase(ctx).getConnSafe(),
     rawResults,
     effectiveScope,
   ).slice(0, limit);
+  const unassignedHint = scoped && args.include_unassigned !== true && results.length === 0
+    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawResults : fetchResults()[0]) : undefined;
   sanitizeEssayNodesForList(results, ctx.logger);
   const durationMs = Math.floor(performance.now() - start);
   const items = results.map(node => ({ id: node.id, name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, size: node.size ?? null,
-    isFavorite: typeof node.metadata === 'object' && node.metadata !== null && !Array.isArray(node.metadata) && (node.metadata as Record<string, unknown>).isFavorite === true }));
+    isFavorite: isFavorite(node) }));
   ctx.logger.debug('[BuiltinResourceExecutor] resource_list completed: %d items, %d partial_errors in %dms', items.length, errors.length, durationMs);
-  return { success: true, items, count: items.length, durationMs, ...(errors.length === 0 ? {} : { partial_errors: errors, partial_success: true }) };
+  return { success: true, items, count: items.length, durationMs, ...(unassignedHint ? { unassignedHint } : {}),
+    ...(errors.length === 0 ? {} : { partial_errors: errors, partial_success: true }) };
 }

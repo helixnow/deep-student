@@ -17,12 +17,14 @@ import {
   loadExcludedSystemAndMemoryFolderIdsWithConn,
   loadItemFolderIdsMapIncludingDeletedWithConn,
   loadItemFolderIdsMapWithConn,
+  loadUnassignedRootFolderIdsWithConn,
   type ReadEntityInspection,
 } from '../../repository/resource-scope.ts';
 import { resolveNoteEntitiesForResourcesWithConn } from '../../repository/retrieval-tools.ts';
 import { isSessionImportedResource } from './mindmap-import.ts';
 import type { ResourceToolContext } from './resource-executor.ts';
 import type { ResolvedReadTarget } from './resource-read.ts';
+import { toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
 
 export interface ResourceStudyContextLike {
   readonly spaceId: string | null;
@@ -172,6 +174,45 @@ export function resolveResourceTurnScope(ctx: ResourceToolContext, includeExplic
     }
   }
   return { ...scope, explicitReadIds };
+}
+
+export function resourceReadScope(ctx: Context, scope: ResolvedResourceTurnScope | undefined,
+  includeUnassigned: unknown): ResolvedResourceTurnScope {
+  const effective = scope ?? defaultResourceTurnScope(ctx);
+  if (effective.allowedFolderIds === null || includeUnassigned !== true) return effective;
+  const unassigned = loadUnassignedRootFolderIdsWithConn(toolVfsDatabase(ctx).getConnSafe(), effective.excludedFolderIds);
+  return { ...effective, allowedFolderIds: new Set([...effective.allowedFolderIds, ...unassigned]) };
+}
+
+export function unassignedResourceHint(ctx: Context, scope: ResolvedResourceTurnScope, folder: string | null,
+  candidates: () => readonly DstuNode[]): { count: number; folders: string[]; hint: string } | undefined {
+  const conn = toolVfsDatabase(ctx).getConnSafe();
+  const unassigned = loadUnassignedRootFolderIdsWithConn(conn, scope.excludedFolderIds);
+  if (unassigned.size === 0 || (folder !== null && !unassigned.has(folder))) return undefined;
+  const matches = filterDstuNodesForScope(conn, candidates(), {
+    ...scope, allowedFolderIds: unassigned, mountedResourceIds: new Set(), sessionId: '',
+  });
+  if (matches.length === 0) return undefined;
+  const itemIds = matches.flatMap(node => [node.id, ...(node.sourceId ? [node.sourceId] : [])]);
+  const foldersById = new Map(toolVfsRepos(ctx).folders.listAllFolders(conn).map(row => [row.id, row]));
+  const placementIds = [
+    ...loadItemFolderIdsMapWithConn(conn, itemIds).values(),
+    ...loadEssaySessionFolderIdsMapWithConn(conn, matches.filter(node => node.type === 'essay').map(node => node.id)).values(),
+  ].flat();
+  const names = new Set<string>();
+  for (const id of new Set(placementIds)) {
+    let placement = foldersById.get(id);
+    while (placement && unassigned.has(placement.id)) {
+      if (placement.parentId == null) {
+        names.add(placement.title);
+        break;
+      }
+      placement = foldersById.get(placement.parentId);
+    }
+  }
+  const count = new Set(matches.map(node => node.id)).size;
+  return { count, folders: [...names].sort(),
+    hint: `当前学习空间内未找到匹配项，但在未归属空间的根目录文件夹中发现 ${count} 项匹配。可传 include_unassigned: true 检索未归类资料。` };
 }
 
 export function filterDstuNodesForScope(

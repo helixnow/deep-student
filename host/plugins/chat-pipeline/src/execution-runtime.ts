@@ -476,8 +476,7 @@ function composeToolRounds(ctx: Context, missing: MissingCapabilityLog, persiste
       toolResults: execution.toolResults.map(result => ({ toolName: result.toolName, success: result.success,
         input: result.input, output: result.output })), logger: log }),
     saveIntermediateResultsWithRetry: (execution, stage) => persistence.saveIntermediateResultsWithRetry(execution, stage),
-    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget,
-      ctx.get('vfs')?.database ?? null, ctx.get('vfsRepo')?.blobs ?? null, log),
+    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget, ctx),
     buildBrowserScreenshotImageInjection: createBrowserScreenshotInjector(ctx, log),
     resolveActiveApiConfig: execution => resolveActiveApiConfig(llm, execution),
     resolveStudyContext: sessionId => resolveSessionStudyContext(ctx, sessionId),
@@ -994,8 +993,7 @@ export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execut
     prompt: execution.prompt,
     loadEffectiveSkillState: execution.loadEffectiveSkillState,
     compactForRequest,
-    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget,
-      ctx.get('vfs')?.database ?? null, ctx.get('vfsRepo')?.blobs ?? null, log),
+    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget, ctx),
     buildBrowserScreenshotImageInjection: createBrowserScreenshotInjector(ctx, log),
     incrementResourceRefsWithinSave: ids => {
       const vfs = ctx.get('vfs'), repo = ctx.get('vfsRepo');

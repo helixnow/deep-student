@@ -8,9 +8,10 @@ import { inferTypeFromId } from './resource-read-helpers.ts';
 import { resolveReadTarget } from './resource-read.ts';
 import { parseResourceType } from './resource-list.ts';
 import {
-  defaultResourceTurnScope,
   filterDstuNodesForScope,
   isHiddenResourceTitle,
+  resourceReadScope,
+  unassignedResourceHint,
   type ResolvedResourceTurnScope,
 } from './resource-scope.ts';
 import { toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
@@ -104,7 +105,7 @@ export function executeResourceSearch(
 ): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
   if (typeof args.query !== 'string') throw new Error('Missing \'query\' parameter. 请提供搜索关键词，例如 resource_search(query="关键词")。');
-  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
+  const effectiveScope = resourceReadScope(ctx, scope, args.include_unassigned);
   const query = args.query, types = Array.isArray(args.types) ? args.types.filter((t): t is string => typeof t === 'string') : null;
   const rawFolder = typeof args.folder_id === 'string' ? rustTrim(args.folder_id) : '';
   const folder = rawFolder !== '' ? rawFolder : null;
@@ -112,14 +113,9 @@ export function executeResourceSearch(
   const topK = Math.min(50, Math.max(1, limit));
   ctx.logger.debug('[BuiltinResourceExecutor] resource_search: query=%s, types=%o, folder_id=%s, top_k=%d', query, types, folder, topK);
   const start = performance.now();
-  if (folder !== null) {
-    if (folder !== 'root' && effectiveScope.excludedFolderIds.has(folder)) {
-      return { success: true, query, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
-    }
-    if (effectiveScope.allowedFolderIds !== null && (folder === 'root' || !effectiveScope.allowedFolderIds.has(folder))) {
-      return { success: true, query, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
-    }
-  }
+  const scoped = effectiveScope.allowedFolderIds !== null;
+  const folderAllowed = folder === null || (!effectiveScope.excludedFolderIds.has(folder)
+    && (!scoped || effectiveScope.allowedFolderIds?.has(folder)));
   const parsed = (types ?? []).flatMap(type => { const value = parseResourceType(type); return value === null ? [] : [value]; });
   const needExpandedFetch =
     (folder === null || folder === 'root')
@@ -127,13 +123,16 @@ export function executeResourceSearch(
   const fetchLimit = needExpandedFetch ? Math.max(topK * 10, 200) : topK;
   const options = DstuListOptions.from({ folderId: folder ?? undefined, types: parsed.length === 0 ? undefined : parsed, limit: fetchLimit,
     sortBy: 'updatedAt', sortOrder: 'desc', search: query });
-  const rawNodes = searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, query, options);
+  const fetchNodes = () => searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, query, options)
+    .filter(node => parsed.length === 0 || parsed.includes(node.type));
+  const rawNodes = folderAllowed ? fetchNodes() : [];
   const nodes = filterDstuNodesForScope(
     toolVfsDatabase(ctx).getConnSafe(),
     rawNodes,
     effectiveScope,
   ).slice(0, topK);
-  const durationMs = Math.floor(performance.now() - start);
+  const unassignedHint = scoped && args.include_unassigned !== true && nodes.length === 0
+    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawNodes : fetchNodes()) : undefined;
   const snippetCache = new Map<string, string | null>();
   const items = nodes.map(node => {
     const compatible = ['file', 'image', 'textbook'].includes(node.type);
@@ -147,8 +146,9 @@ export function executeResourceSearch(
       chatankiCompatible: compatible, chatankiTargetId: compatible ? node.id : null,
     };
   });
+  const durationMs = Math.floor(performance.now() - start);
   ctx.logger.debug('[BuiltinResourceExecutor] resource_search completed: %d results in %dms', items.length, durationMs);
-  return { success: true, query, items, count: items.length, durationMs };
+  return { success: true, query, items, count: items.length, durationMs, ...(unassignedHint ? { unassignedHint } : {}) };
 }
 
 function batchFolderItemCounts(ctx: Context, folderIds: readonly string[]): Map<string, number> {
@@ -266,7 +266,7 @@ export function executeFolderList(
   scope?: ResolvedResourceTurnScope,
 ): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
-  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
+  const effectiveScope = resourceReadScope(ctx, scope, args.include_unassigned);
   const parent = typeof args.parent_id === 'string' && args.parent_id !== 'root' && args.parent_id !== '' ? args.parent_id : null;
   const includeCount = typeof args.include_count === 'boolean' ? args.include_count : true, recursive = args.recursive === true;
   ctx.logger.debug('[BuiltinResourceExecutor] folder_list: parent_id=%s, include_count=%s, recursive=%s', parent, includeCount, recursive);

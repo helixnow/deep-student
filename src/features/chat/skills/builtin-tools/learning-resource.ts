@@ -31,9 +31,10 @@ export const learningResourceSkill: SkillDefinition = {
 - **builtin-resource_search**: 在资源中全文搜索
 - **builtin-folder_list**: 列出文件夹结构，了解资源组织方式
 
-> 💡 如需创建/编辑思维导图，请加载 **mindmap-tools** 技能
+> 提示：如需创建/编辑思维导图，请加载 **mindmap-tools** 技能；
 > 资源库组织写入（创建文件夹、移动、重命名、删除/恢复、收藏、上传）请加载
 > **dstu-tools**；本技能只负责发现与读取。
+> 当在当前学习空间内未搜到结果且返回了未归属根目录提示（\`unassignedHint\`）时，可传 \`include_unassigned: true\` 检索或读取未归类到具体空间的根目录导入资料（不会越界访问其他学习空间）。
 
 ## 工具参数格式
 
@@ -119,6 +120,7 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           search: { type: 'string', description: '按标题/名称过滤的关键词' },
           limit: { type: 'integer', description: '返回数量限制。参数名是 limit，不是 max_results/top_k。', default: 20, minimum: 1, maximum: 100 },
           favorites_only: { type: 'boolean', description: '只返回收藏的资源' },
+          include_unassigned: { type: 'boolean', description: '是否同时包含未归属任何学习空间的根目录文件夹资料，默认 false' },
         },
       },
     },
@@ -167,6 +169,10 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
             type: 'string',
             description: '上次返回的 sha256；不匹配则拒绝，需从 offset=0 重读',
           },
+          include_unassigned: {
+            type: 'boolean',
+            description: '是否允许读取未归属任何学习空间的根目录文件夹资料，默认 false',
+          },
         },
         required: ['resource_id'],
       },
@@ -188,6 +194,7 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           },
           folder_id: { type: 'string', description: '限制搜索到指定文件夹' },
           top_k: { type: 'integer', description: '返回结果数量。参数名是 top_k，不是 limit/max_results。', default: 10, minimum: 1, maximum: 50 },
+          include_unassigned: { type: 'boolean', description: '是否同时检索未归属任何学习空间的根目录文件夹资料，默认 false' },
         },
         required: ['query'],
       },
@@ -209,6 +216,10 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           recursive: {
             type: 'boolean',
             description: '递归列出子文件夹，默认 false',
+          },
+          include_unassigned: {
+            type: 'boolean',
+            description: '是否同时列出未归属任何学习空间的根目录文件夹，默认 false',
           },
         },
       },

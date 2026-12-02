@@ -4,6 +4,62 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import native from '../index.ts';
 
 describe('docx_handout.rs production generator', () => {
+  it('writes editable Word equations for display blocks and inline study text', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: [
+        { type: 'math', text: '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}' },
+        { type: 'paragraph', text: 'A matrix satisfies $AA^T \\succeq 0$ in this example.' },
+        { type: 'table', rows: [['Use $pK_a \\approx 3.9$ here.']] },
+        { type: 'heading', level: 2, text: 'Limits $$\\lim_{x\\to 0} x$$' },
+        { type: 'list', items: ['$\\left[\\sum_{i=1}^n x_i^2+\\int_0^1 t\\,dt+\\sqrt[3]{x}\\right]$'] },
+      ] });
+      const xml = readZip(bytes).read('word/document.xml').toString();
+      expect(xml.match(/<m:oMath>/g)).toHaveLength(5);
+      for (const tag of ['f', 'rad', 'sSup', 'sSub', 'sSubSup', 'limLow', 'nary', 'd']) {
+        expect(xml).toContain('<m:' + tag + '>');
+      }
+      expect(xml).toContain('w:jc w:val="center"');
+      expect(xml).toMatch(/<w:t[^>]*>A matrix satisfies <\/w:t>.*?<m:oMath>.*?<\/m:oMath>.*?<w:t[^>]*> in this example\.<\/w:t>/);
+      expect(xml).toMatch(/<w:tc>.*?<w:t[^>]*>Use <\/w:t>.*?<m:oMath>.*?<\/m:oMath>.*?<w:t[^>]*> here\.<\/w:t>.*?<\/w:tc>/);
+    } finally { await host.dispose(); }
+  });
+
+  it('keeps currency, escaped dollars, and code literal', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: [
+        { type: 'paragraph', text: 'Price is $100' },
+        { type: 'paragraph', text: 'Prices are $100 and $200.' },
+        { type: 'paragraph', text: 'Escaped \\$x\\$ remains text.' },
+        { type: 'code', text: '$HOME and $PATH$' },
+      ] });
+      const xml = readZip(bytes).read('word/document.xml').toString();
+      expect(xml).not.toContain('<m:oMath>');
+      expect(xml).toContain('>Price is $100</w:t>');
+      expect(xml).toContain('>Prices are $100 and $200.</w:t>');
+      expect(xml).toContain('>Escaped \\$x\\$ remains text.</w:t>');
+      expect(xml).toContain('>$HOME and $PATH$</w:t>');
+    } finally { await host.dispose(); }
+  });
+
+  it('preserves malformed or unsupported LaTeX in readable math runs', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: [
+        { type: 'math', text: '\\frac{a}{b' },
+        { type: 'paragraph', text: 'Unknown $\\notARealCommand{x}$' },
+        { type: 'math', text: '\\Alpha + \\Omega + \\varepsilon + \\varphi + \\boxed{\\operatorname{rank}}' },
+      ] });
+      const xml = readZip(bytes).read('word/document.xml').toString();
+      expect(xml.match(/<m:oMath>/g)).toHaveLength(3);
+      for (const literal of ['\\frac{a}{b', '\\notARealCommand{x}', 'Α', 'Ω', 'ε', 'φ', 'rank']) {
+        expect(xml).toContain(literal);
+      }
+      expect(xml).not.toContain('\\boxed');
+    } finally { await host.dispose(); }
+  });
+
   it('embeds a fixed PNG input instead of silently replacing it with an image placeholder', async () => {
     // Independent input: one red RGBA pixel with alpha 0, not produced by nativeImage.encode.
     const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DAAAAEAQEARwbK3gAAAABJRU5ErkJggg==';

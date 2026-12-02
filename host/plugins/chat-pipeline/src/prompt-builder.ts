@@ -25,6 +25,12 @@ Match the language of the user's latest message across all languages (e.g., Engl
 回复及所有记忆写入（硬规则正文与 subject:/mode: 作用域后缀、学习者画像字段、记忆笔记标题/正文/目录与学习日志）均严格跟随用户最新一条消息所使用的语言，严禁擅自翻译成其他语言。
 </response_language>`;
 
+export const LEARNER_COMMUNICATION_RULES = `<learner_communication_rules>
+Use plain, natural study language. Refer to files and other study materials by readable title. Describe scheduling in everyday terms such as “复习队列” or “智能记忆排期”. Keep internal IDs (file_*, note_*, res_*, att_*, exam_*, q_*, rp_*, essay_session_*) and engineering jargon (FSRS, VFS, backlog, enqueued=false, reviewState=null, mutationApplied, hasImageOcr, none_confirmed, ASR_NOT_CONFIGURED) out of learner-facing explanations. Translate tool outcomes into what happened and what the learner can do next.
+Use decorative emoji only when explicitly requested.
+For note export or printing, use the built-in option names in the learner's language: 导出 PDF / 打印预览 (Export PDF / Print Preview), Word (.docx), and Markdown (.md).
+</learner_communication_rules>`;
+
 /** Compact completeness-first pacing guidance injected when `<memory_kernel>` is non-empty (Chinese-dominant kernel). */
 export const MEMORY_KERNEL_PACING_RULE =
   '完整性优先：须完整回答用户每个问题与子问题，严禁遗漏或中途截断；记忆规则仅规范各部分格式、语气与结构。';
@@ -591,14 +597,14 @@ export class PromptBuilder {
 
   /**
    * Stable system prefix: LaTeX rules, enabled renderer contracts,
-   * system_instructions, response-language rule, AGENTS.md, user preferences,
+   * system_instructions, learner communication rules, AGENTS.md, user preferences,
    * Super router, fixed citation guide. Ordered and byte-stable.
    */
   build(): string {
     const parts: string[] = [LATEX_RULES];
     parts.push(...enabledRendererRules(this.rendererCapabilities));
     parts.push(`<system_instructions>\n${this.basePrompt}\n</system_instructions>`);
-    parts.push(RESPONSE_LANGUAGE_RULE);
+    parts.push(RESPONSE_LANGUAGE_RULE, LEARNER_COMMUNICATION_RULES);
     if (this.projectAgentsInstructions !== null) {
       parts.push('<project_agents_instructions>\n'
         + `${escapeXmlContent(this.projectAgentsInstructions)}\n</project_agents_instructions>`);

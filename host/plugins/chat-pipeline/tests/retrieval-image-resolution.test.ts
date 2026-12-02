@@ -35,7 +35,7 @@ describe('retrieval_images.rs:288–366 production blob resolution', () => {
         `[ChatV2::ContextCompiler] skipping oversized retrieval page image (${MAX_RETRIEVAL_PAGE_IMAGE_BYTES + 1} bytes, blob hash prefix ${oversized.hash.slice(0, 12)})`);
       const budget = pipeline.createRetrievalPageImageBudget(8, 0, new Set());
       const info = vi.spyOn(host.ctx.logger, 'info');
-      const message = pipeline.buildRetrievalPageImageInjection([result(hashes)], budget)!;
+      const message = (await pipeline.buildRetrievalPageImageInjection([result(hashes)], budget))!;
       expect(message.multimodal_content).toContainEqual({
         type: 'image_url', mediaType: 'image/png', base64: png.toString('base64'),
       });
@@ -44,7 +44,7 @@ describe('retrieval_images.rs:288–366 production blob resolution', () => {
       expect(budget.remaining()).toBe(3);
       expect(info).toHaveBeenCalledWith(
         '[ChatV2::ContextCompiler] injecting 1 retrieval page image(s) for multimodal model (3 remaining in turn budget)');
-      expect(pipeline.buildRetrievalPageImageInjection([result([image.hash])], budget)).toBeNull();
+      expect(await pipeline.buildRetrievalPageImageInjection([result([image.hash])], budget)).toBeNull();
     } finally { await host.dispose(); }
   });
 
@@ -57,13 +57,13 @@ describe('retrieval_images.rs:288–366 production blob resolution', () => {
       const image = vfsRepo.blobs.storeBlob(db, dir, Buffer.from([255, 216, 255]), null, null);
       const lookup = vi.spyOn(vfsRepo.blobs, 'getBlobPath');
       const budget = pipeline.createRetrievalPageImageBudget(2, 1, new Set());
-      expect(pipeline.buildRetrievalPageImageInjection([result(['missing1', 'missing2', image.hash])], budget)).toBeNull();
+      expect(await pipeline.buildRetrievalPageImageInjection([result(['missing1', 'missing2', image.hash])], budget)).toBeNull();
       expect(lookup.mock.calls.map(call => call[2])).toEqual(['missing1', 'missing2']);
       expect(budget.remaining()).toBe(1);
-      expect(pipeline.buildRetrievalPageImageInjection([result(['missing1', image.hash])], budget)).not.toBeNull();
+      expect(await pipeline.buildRetrievalPageImageInjection([result(['missing1', image.hash])], budget)).not.toBeNull();
       expect(budget.remaining()).toBe(0);
       lookup.mockClear();
-      expect(pipeline.buildRetrievalPageImageInjection([result([image.hash])], budget)).toBeNull();
+      expect(await pipeline.buildRetrievalPageImageInjection([result([image.hash])], budget)).toBeNull();
       expect(lookup).not.toHaveBeenCalled();
       const candidates = pipeline.collectRetrievalPageImageCandidates([result([image.hash])]);
       await vfs.database.enterMaintenanceMode();

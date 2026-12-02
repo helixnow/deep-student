@@ -5,6 +5,10 @@ import { formatDistanceToNow } from 'date-fns';
 import { zhCN, enUS } from 'date-fns/locale';
 import { Star, DotsThree, Check, ArrowCounterClockwise, Trash } from '@phosphor-icons/react';
 import {
+  AudioFileIcon,
+  DocxFileIcon,
+  GenericFileIcon,
+  ImageFileIcon,
   IllustratedNoteIcon,
   IllustratedTextbookIcon,
   IllustratedExamIcon,
@@ -14,6 +18,12 @@ import {
   IllustratedFolderIcon,
   IllustratedImageIcon,
   IllustratedGenericFileIcon,
+  NoteIcon,
+  PdfFileIcon,
+  PptxFileIcon,
+  VideoFileIcon,
+  XlsxFileIcon,
+  getFileTypeIconByMime,
   type ResourceIconProps,
 } from '../../icons';
 import { cn } from '@/lib/utils';
@@ -110,6 +120,73 @@ const TYPE_CUSTOM_ICONS: Record<DstuNodeType, React.FC<ResourceIconProps>> = {
   mindmap: IllustratedMindmapIcon,
 };
 
+const FILE_EXT_ICONS: ReadonlyArray<[RegExp, React.FC<ResourceIconProps>]> = [
+  [/\.pdf$/i, PdfFileIcon],
+  [/\.(?:docx?|rtf|odt)$/i, DocxFileIcon],
+  [/\.(?:pptx?|key|odp)$/i, PptxFileIcon],
+  [/\.(?:xlsx?|csv|tsv|ods)$/i, XlsxFileIcon],
+  [/\.(?:mp3|wav|m4a|aac|ogg|oga|opus|flac|wma)$/i, AudioFileIcon],
+  [/\.(?:mp4|mov|mkv|webm|avi|m4v|flv|bilibili)$/i, VideoFileIcon],
+  [/\.(?:png|jpe?g|gif|webp|svg|bmp|avif|heic)$/i, IllustratedImageIcon],
+  [/\.(?:srt|vtt|ass|ssa|lrc|txt|md|markdown)$/i, NoteIcon],
+];
+
+/**
+ * 为资源节点解析对应图标：
+ * 普通 `file` 节点按预览类型、扩展名与 MIME 分流到专用格式图标，
+ * 避免音视频、字幕、表格与 Office 文档在网格/列表中全部撞脸。
+ */
+export function resolveFinderItemIcon(item: DstuNode): React.FC<ResourceIconProps> {
+  if (item.type !== 'file') {
+    return TYPE_CUSTOM_ICONS[item.type] || IllustratedGenericFileIcon;
+  }
+
+  switch (item.previewType) {
+    case 'pdf':
+      return PdfFileIcon;
+    case 'docx':
+      return DocxFileIcon;
+    case 'pptx':
+      return PptxFileIcon;
+    case 'xlsx':
+      return XlsxFileIcon;
+    case 'audio':
+      return AudioFileIcon;
+    case 'video':
+      return VideoFileIcon;
+    case 'image':
+      return IllustratedImageIcon;
+    default:
+      break;
+  }
+
+  const candidateNames = [
+    item.name,
+    typeof item.metadata?.fileName === 'string' ? item.metadata.fileName : '',
+    typeof item.metadata?.originalName === 'string' ? item.metadata.originalName : '',
+  ];
+  for (const rawName of candidateNames) {
+    const trimmed = rawName.trim();
+    if (!trimmed) continue;
+    for (const [pattern, icon] of FILE_EXT_ICONS) {
+      if (pattern.test(trimmed)) return icon;
+    }
+  }
+
+  const rawMime =
+    (typeof item.metadata?.mimeType === 'string' && item.metadata.mimeType)
+    || (typeof item.metadata?.mime_type === 'string' && item.metadata.mime_type)
+    || '';
+  if (rawMime) {
+    if (rawMime.toLowerCase().includes('csv')) return XlsxFileIcon;
+    const byMime = getFileTypeIconByMime(rawMime);
+    if (byMime === ImageFileIcon) return IllustratedImageIcon;
+    if (byMime !== GenericFileIcon) return byMime;
+  }
+
+  return IllustratedGenericFileIcon;
+}
+
 const MIDDLE_ELLIPSIS_EXT_RE = /^(.*?)(\.[a-zA-Z0-9]{1,8})$/;
 const MIDDLE_ELLIPSIS_TAIL_NUM_RE = /([_-]?v?\d{1,4})$/i;
 
@@ -205,7 +282,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
 
   const permanentDeleteLabel = t('common:delete_permanently', { defaultValue: '彻底删除' });
   const cancelLabel = t('common:cancel', { defaultValue: '取消' });
-  const CustomIcon = TYPE_CUSTOM_ICONS[item.type] || IllustratedGenericFileIcon;
+  const CustomIcon = resolveFinderItemIcon(item);
   const isFavorite = Boolean(item.metadata?.isFavorite);
   const snippet = item.metadata?.snippet as string | undefined;
   const matchSource = item.metadata?.matchSource as string | undefined;

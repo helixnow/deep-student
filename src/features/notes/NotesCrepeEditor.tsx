@@ -74,6 +74,7 @@ import { buildMobileEditorCommands } from './mobileEditorCommands';
 import { applyNoteFormat, applyReviewedNote, bindNoteEditorHost, readNoteFormat, resetNoteUndo } from './noteEditorHost';
 import { NoteFormatGate } from './NoteFormatGate';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
+import { NotePrintPreviewDialog } from './components/NotePrintPreviewDialog';
 import { noteHostCoordinator } from './noteHostCoordinator';
 import { resolveNoteReviewScope, saveReviewAs } from './noteReviewHost';
 import { useNotesChromeSlot, useNotesChromeSlotVisible } from './notesChromeSlot';
@@ -292,6 +293,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [charCount, setCharCount] = useState<number | undefined>(undefined);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
   const [generatingCards, setGeneratingCards] = useState(false);
   const [generatingMindmap, setGeneratingMindmap] = useState(false);
   const [syncingHandout, setSyncingHandout] = useState(false);
@@ -1251,7 +1253,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !isReviewShortcut(event) || save.isComposingRef.current) return;
       if (!notesShellRef.current?.contains(document.activeElement) && !focus.focusMode) return;
-      if (historyOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
+      if (historyOpen || printPreviewOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
       if (isFindReplaceOpen) return;
       if (templateMenuOpen) { event.preventDefault(); setTemplateMenuOpen(false); return; }
       if (conflict.conflictDiffOpen) { event.preventDefault(); conflict.setConflictDiffOpen(false); return; }
@@ -1260,7 +1262,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focus.focusMode, focus.setFocusMode, historyOpen, pageActionsOpen, isFindReplaceOpen, templateMenuOpen, aiReview, conflict.conflictDiffOpen, conflict.setConflictDiffOpen, save.isComposingRef]);
+  }, [focus.focusMode, focus.setFocusMode, historyOpen, printPreviewOpen, pageActionsOpen, isFindReplaceOpen, templateMenuOpen, aiReview, conflict.conflictDiffOpen, conflict.setConflictDiffOpen, save.isComposingRef]);
 
   const [agentWrite, setAgentWrite] = useState<{ before: string; after: string; stale: boolean } | null>(null);
   useEffect(() => { setAgentWrite(null); }, [noteId]);
@@ -1701,6 +1703,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       generatingMindmap={generatingMindmap} onGenerateMindmap={handleGenerateMindmap}
       syncingHandout={syncingHandout} onSyncHandoutToMindmap={handleSyncHandoutToMindmap}
       onOpenHistory={() => setHistoryOpen(true)}
+      onOpenPrintPreview={() => setPrintPreviewOpen(true)}
       isFindReplaceOpen={isFindReplaceOpen}
       onToggleFindReplace={() => {
         if (sourceModeRef.current) {
@@ -2032,7 +2035,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             onCopy={() => { void copyAICandidate(); }}
             onDecideGroup={decideAIReviewGroup}
             readOnly={effectiveReadOnly} isApplying={isAIEditApplying}
-            suspendShortcuts={historyOpen || isFindReplaceOpen || templateMenuOpen || pageActionsOpen || conflict.conflictDiffOpen}
+            suspendShortcuts={historyOpen || printPreviewOpen || isFindReplaceOpen || templateMenuOpen || pageActionsOpen || conflict.conflictDiffOpen}
             canHandleShortcut={() => !save.isComposingRef.current && !!notesShellRef.current?.contains(document.activeElement)}
           />
         )}
@@ -2223,6 +2226,16 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             beforeOverwrite={async () => { await noteHostCoordinator.flushPendingSaves([noteId]); return true; }}
             onRestoredCurrent={async () => { noteHostCoordinator.invalidateNotes([noteId]); await noteHostCoordinator.refreshNotes([noteId]); }}
             onRestoredCopy={() => { void refreshWikilinkNotesCache(); }}
+          />
+        )}
+
+        {noteId && (
+          <NotePrintPreviewDialog
+            open={printPreviewOpen}
+            onOpenChange={setPrintPreviewOpen}
+            noteId={noteId}
+            noteTitle={initialTitle}
+            windowId={acrWindowId}
           />
         )}
 

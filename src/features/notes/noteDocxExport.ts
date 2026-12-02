@@ -25,7 +25,7 @@ export function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-async function readNoteMarkdown(noteId: string, windowId?: string): Promise<string> {
+export async function readNoteMarkdown(noteId: string, windowId?: string): Promise<string> {
   const { getNoteEditor } = await import('@/features/workbench/agent/drivers/noteDriver');
   const editor = getNoteEditor(noteId, windowId);
   if (editor?.getFullDocument) {

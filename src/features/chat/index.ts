@@ -82,6 +82,11 @@ export {
   ContextualMiniChat,
 } from './components';
 
+/** 按需加载 MarkdownRenderer（动态 import 保持启动闭包轻量） */
+export function loadMarkdownRenderer() {
+  return import('./components/renderers/MarkdownRenderer').then((mod) => mod.MarkdownRenderer);
+}
+
 export type {
   ChatContainerProps,
   MessageListProps,

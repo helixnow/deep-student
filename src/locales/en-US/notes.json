@@ -8,6 +8,7 @@
     "note_tools": "Note tools",
     "view": "View",
     "export": "Export",
+    "export_pdf_print": "Export PDF / Print Preview",
     "export_plain": "Plain Markdown",
     "export_layout": "Markdown with layout",
     "export_docx": "Word document (.docx)",
@@ -2352,5 +2353,28 @@
   },
   "companion": {
     "ambiguousSelect": "Several open documents match ({{titles}}). Focus the one you want or send it to chat to choose the review target."
+  },
+  "printPreview": {
+    "title": "Export PDF / A4 Print Preview",
+    "margins_label": "Margins",
+    "margin_standard": "Standard (18mm)",
+    "margin_compact": "Compact (12mm)",
+    "margin_cram": "2-Page Cram (10mm)",
+    "font_size_label": "Font size",
+    "font_sm": "Small (9.5pt)",
+    "font_md": "Medium (10.5pt)",
+    "font_lg": "Large (11.5pt)",
+    "hr_page_break": "Use horizontal rules (---) as page breaks",
+    "estimated_pages": "Est. {{count}} A4 pages",
+    "page_break_marker": "Page break",
+    "page_end_guide": "End of page {{page}}",
+    "save_pdf_hint": "Choose \"Save as PDF\" in the print dialog for crisp vector math PDF.",
+    "print_action": "Print / Save as PDF",
+    "printing": "Preparing print…",
+    "loading": "Loading note content…",
+    "empty": "This note has no content to print yet.",
+    "load_failed": "Failed to load note content",
+    "print_failed": "Failed to open print dialog",
+    "retry": "Retry"
   }
 }

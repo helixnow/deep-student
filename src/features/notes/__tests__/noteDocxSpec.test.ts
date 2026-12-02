@@ -73,6 +73,30 @@ describe('markdownToDocxBlocks', () => {
   it('strips YAML front matter', () => {
     expect(stripFrontMatter('---\na: 1\n---\nbody')).toBe('body');
   });
+
+  it('emits dedicated math blocks for display equations and preserves $...$ delimiters for inline math', () => {
+    const md = [
+      '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。',
+      '',
+      '$$',
+      '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}',
+      '$$',
+      '',
+      '- 列表行内公式 $E = mc^2$',
+      '',
+      '| 符号 | 定义 |',
+      '| --- | --- |',
+      '| $\\nabla f$ | 梯度 |',
+    ].join('\n');
+
+    const blocks = markdownToDocxBlocks(md);
+    expect(blocks).toEqual([
+      { type: 'paragraph', text: '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。' },
+      { type: 'math', text: '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}' },
+      { type: 'list', ordered: false, items: ['列表行内公式 $E = mc^2$'] },
+      { type: 'table', header: true, rows: [['符号', '定义'], ['$\\nabla f$', '梯度']] },
+    ]);
+  });
 });
 
 describe('markdownToDocxSpec', () => {

@@ -119,6 +119,28 @@ export function loadExcludedSystemAndMemoryFolderIdsWithConn(
   return expanded;
 }
 
+export function loadUnassignedRootFolderIdsWithConn(
+  conn: SqlExecutor,
+  excludedFolderIds: ReadonlySet<string>,
+): Set<string> {
+  if (!hasTable(conn, 'folders')) return new Set();
+  const profileCols = tableColumns(conn, 'vfs_study_space_profiles');
+  const assigned = ['root_folder_id', 'memory_folder_id'].filter(column => profileCols.has(column));
+  const rows = conn.all<{ id: string }>(
+    `WITH RECURSIVE blocked(id) AS (
+       SELECT value FROM json_each(?1)
+       ${assigned.map(column => `UNION SELECT ${column} FROM vfs_study_space_profiles WHERE ${column} IS NOT NULL`).join('\n')}
+     ), unassigned(id) AS (
+       SELECT id FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL AND id NOT IN (SELECT id FROM blocked)
+       UNION ALL
+       SELECT f.id FROM folders f JOIN unassigned u ON f.parent_id = u.id
+       WHERE f.deleted_at IS NULL AND f.id NOT IN (SELECT id FROM blocked)
+     ) SELECT id FROM unassigned`,
+    [JSON.stringify([...excludedFolderIds])],
+  );
+  return new Set(rows.map(row => row.id));
+}
+
 export function loadItemFolderIdsMapWithConn(conn: SqlExecutor, itemIds: readonly string[]): Map<string, string[]> {
   const out = new Map<string, string[]>();
   const uniqueIds = [...new Set(itemIds.filter((id) => id !== ''))];

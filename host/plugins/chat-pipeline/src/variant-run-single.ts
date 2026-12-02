@@ -488,7 +488,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         const last = results.at(-1)?.toolCallId;
         if (last != null && last !== '') {
           if (pageBudget !== null) {
-            const page = deps.buildRetrievalPageImageInjection(results, pageBudget);
+            const page = await deps.buildRetrievalPageImageInjection(results, pageBudget);
             if (page !== null) insertRetrievalPageImageMessage(messages, last, page);
           }
           const nonScreenshotImages = countRequestImages(

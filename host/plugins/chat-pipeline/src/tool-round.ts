@@ -76,7 +76,8 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
   finalizeTaskCompletion(ctx: PipelineContext): void;
   onTaskFinalized(ctx: PipelineContext): void;
   saveIntermediateResultsWithRetry(ctx: PipelineContext, stage: string): Promise<boolean>;
-  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget): LegacyChatMessage | null;
+  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget):
+    LegacyChatMessage | null | Promise<LegacyChatMessage | null>;
   buildBrowserScreenshotImageInjection?(results: readonly ToolResultInfo[],
     budget: { imageBudget: number; imagesInRequest: number }): Promise<LegacyChatMessage | null>;
   resolveActiveApiConfig(ctx: PipelineContext): Promise<ApiConfig | null>;
@@ -312,7 +313,7 @@ export class ToolRounds implements ToolRoundRunner {
           state.retrievalPageImageBudget = new RetrievalPageImageBudget(snapshot.generationPlan.imageBudget, baseImages,
             canonicalImageBlobHashes(ctx.canonicalContent));
         }
-        const page = this.ports.buildRetrievalPageImageInjection(withReasoning,
+        const page = await this.ports.buildRetrievalPageImageInjection(withReasoning,
           state.retrievalPageImageBudget as RetrievalPageImageBudget);
         if (page !== null) state.retrievalPageImageBatches.push([lastId, page]);
 

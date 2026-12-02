@@ -105,6 +105,89 @@ function makeFolder(id: string, title: string, parentId?: string): string {
 }
 
 describe('[P1-1] BuiltinResourceExecutor system/memory exclusion and Study Space scope isolation', () => {
+  it('finds unassigned folders on request without opening other Study Spaces or reserved folders', async () => {
+    const db = host.ctx.vfsDatabase.getConnSafe();
+    const raw = makeFolder('fld_raw_drop', 'raw-drop');
+    const inbox = makeFolder('fld_raw_inbox', 'Incoming worksheets', raw);
+    const spaceA = makeFolder('fld_raw_space_a', 'Space A', raw);
+    const spaceASub = makeFolder('fld_raw_space_a_child', 'Space A assignments', spaceA);
+    const spaceB = makeFolder('fld_raw_space_b', 'Space B');
+    const memory = makeFolder('fld_raw_memory', 'Private memory', raw);
+    const system = makeFolder('fld_raw_system', '__system__', raw);
+    host.ctx.vfsRepo.studySpaces.upsertProfile(db, {
+      spaceId: 'space_raw_a', rootFolderId: spaceA, memoryFolderId: memory, memoryScope: 'space_isolated',
+    });
+    host.ctx.vfsRepo.studySpaces.upsertProfile(db, {
+      spaceId: 'space_raw_b', rootFolderId: spaceB, memoryScope: 'space_isolated',
+    });
+    const note = (folder: string, title: string) => host.ctx.notes.repository.createNoteInFolder({
+      title, content: title, tags: [],
+    }, folder, db);
+    const worksheet = note(inbox, 'calculus handout');
+    const blocked = [note(spaceASub, 'calculus Space A'), note(memory, 'calculus memory'), note(system, 'calculus system')];
+    const ctx = makeResourceCtx({
+      study_context: {
+        sessionId: 'sess_res_b', workspaceId: null, runtimeRootId: null, spaceRootFolderPath: null, contextLabel: null,
+        memoryScope: 'space_isolated', spaceId: 'space_raw_b', rootFolderId: spaceB, folderIds: [spaceB], kbRestricted: true,
+      },
+    });
+    const executor = resourceExecutor();
+    const invoke = (name: string, args: Record<string, string | boolean>) =>
+      executor.execute({ id: name, name: 'builtin-' + name, arguments: args }, ctx);
+    for (const [tool, args] of [
+      ['resource_search', { query: 'calculus' }],
+      ['resource_list', { type: 'note', search: 'calculus' }],
+      ['resource_list', { type: 'note', folder_id: inbox }],
+    ] as const) {
+      const result = await invoke(tool, args);
+      expect(result.success, result.error ?? '').toBe(true);
+      expect(result.output).toMatchObject({ count: 0, items: [],
+        unassignedHint: { count: 1, folders: ['raw-drop'], hint: expect.stringContaining('include_unassigned: true') },
+      });
+      expect(JSON.stringify(result.output)).not.toContain(worksheet.title);
+      const expanded = await invoke(tool, { ...args, include_unassigned: true });
+      expect(expanded.output).toMatchObject({ count: 1, items: [{ id: worksheet.id, name: worksheet.title }] });
+      expect(expanded.output).not.toHaveProperty('unassignedHint');
+    }
+
+    expect((await invoke('resource_read', { resource_id: worksheet.id })).success).toBe(false);
+    expect((await invoke('resource_read', { resource_id: worksheet.id, include_unassigned: true })).output)
+      .toMatchObject({ content: worksheet.title });
+    for (const item of blocked) {
+      expect((await invoke('resource_read', { resource_id: item.id, include_unassigned: true })).success).toBe(false);
+    }
+    const folderTree = await invoke('folder_list', { include_unassigned: true, recursive: true });
+    expect(folderTree.output).toMatchObject({ folders: expect.arrayContaining([
+      expect.objectContaining({ id: spaceB }),
+      expect.objectContaining({ id: raw, children: [expect.objectContaining({ id: inbox })] }),
+    ]) });
+    expect((await invoke('folder_list', { parent_id: spaceA, include_unassigned: true })).output)
+      .toMatchObject({ folders: [], count: 0 });
+  });
+
+  it('offers the original library image when OCR text is unavailable', async () => {
+    const vfs = host.ctx.vfsDatabase;
+    const db = vfs.getConnSafe();
+    const folder = makeFolder('fld_worksheets', 'Worksheets');
+    const repos = host.ctx.vfsRepo;
+    const original = repos.blobs.storeBlob(db, vfs.blobsDir(), new Uint8Array([1]), 'image/png', null);
+    const compressed = repos.blobs.storeBlob(db, vfs.blobsDir(), new Uint8Array([2]), 'image/jpeg', null);
+    const file = repos.files.createFileWithDocDataInFolder(db, original.hash, 'Worksheet.png',
+      1, 'image', 'image/png', original.hash, null, folder, null, null, null);
+    repos.files.updateCompressedBlobHash(db, file.id, compressed.hash);
+    const result = await resourceExecutor().execute({
+      id: 'read_worksheet', name: 'builtin-resource_read', arguments: { resource_id: file.id },
+    }, makeResourceCtx());
+    expect(result.success, result.error ?? '').toBe(true);
+    expect(result.output).toMatchObject({
+      type: 'files',
+      content: '',
+      hint: expect.stringContaining('暂无 OCR 文本'),
+      previewImages: [{ pageIndex: 0, blobHash: original.hash, imagePath: expect.any(String) }],
+      metadata: { hasPreviewImages: true, fileType: 'image' },
+    });
+  });
+
   it('reads explicitly attached cross-space PDFs without granting search or other sessions access', async () => {
     const own = makeFolder('fld_read_home', 'Current Space');
     const other = makeFolder('fld_read_other', 'Other Space');

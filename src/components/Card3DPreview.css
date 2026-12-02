@@ -169,10 +169,24 @@
   bottom: 0;
   background: var(--surface-elevated);
   transform: rotateY(180deg);
-  overflow: auto;
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
 }
 
-/* 翻转状态 */
+/* 翻转状态：背面撑开自然高度（最高 min(70vh, 560px) 后内部滚动），避免长答案被正面高度截断 */
+.card-3d-flipped .card-3d-front {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.card-3d-flipped .card-3d-back {
+  position: relative;
+  bottom: auto;
+  max-height: min(70vh, 560px);
+}
+
 .card-3d-flipped .card-3d-inner {
   transform: rotateY(180deg);
 }
@@ -453,6 +467,8 @@
   background: hsl(var(--card));
   overflow: hidden auto;
   overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
   cursor: pointer;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }

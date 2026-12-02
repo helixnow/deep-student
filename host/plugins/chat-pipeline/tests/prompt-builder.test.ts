@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SourceInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import {
   buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHEMISTRY_RENDERING_RULES,
-  CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, LATEX_RULES,
+  CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, LATEX_RULES, LEARNER_COMMUNICATION_RULES,
   MAX_NOTE_HEADING_CHARS, MAX_NOTE_HEADING_COUNT,
   MEMORY_KERNEL_PACING_RULE, MEMORY_KERNEL_PACING_RULE_EN,
   parseRendererCapabilities, PromptBuilder, RESPONSE_LANGUAGE_RULE, sourceTypeLabel,
@@ -168,6 +168,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
 
     const expected = `${LATEX_RULES}\n\n${CHEMISTRY_RENDERING_RULES}\n\n`
       + `<system_instructions>\nBASE-SYS\n</system_instructions>\n\n${RESPONSE_LANGUAGE_RULE}\n\n`
+      + `${LEARNER_COMMUNICATION_RULES}\n\n`
       + '<project_agents_instructions>\nAGENTS 常驻指令\n</project_agents_instructions>\n\n'
       + '<user_preferences>\n请用中文回答\n</user_preferences>\n\n'
       + CITATION_GUIDE;

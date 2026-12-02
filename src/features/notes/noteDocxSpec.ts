@@ -22,6 +22,7 @@ export type DocxBlock =
   | { type: 'list'; ordered: boolean; items: string[] }
   | { type: 'table'; rows: string[][]; header?: boolean; caption?: string }
   | { type: 'code'; text: string }
+  | { type: 'math'; text: string }
   | { type: 'image'; src?: string; data?: string; caption?: string; alt?: string };
 
 export interface DocxSpec {
@@ -60,8 +61,10 @@ function phrasingText(nodes: PhrasingContent[]): string {
         out += n.value.replace(/<[^>]+>/g, '');
         break;
       default:
-        if ('value' in n && typeof (n as { value?: unknown }).value === 'string') {
-          out += (n as { value: string }).value; // inlineMath 等
+        if ((n as { type?: string }).type === 'inlineMath' && 'value' in n && typeof (n as { value?: unknown }).value === 'string') {
+          out += `$${(n as { value: string }).value}$`;
+        } else if ('value' in n && typeof (n as { value?: unknown }).value === 'string') {
+          out += (n as { value: string }).value;
         } else if ('children' in n) {
           out += phrasingText((n as { children: PhrasingContent[] }).children);
         }
@@ -184,7 +187,7 @@ export function markdownToDocxBlocks(markdown: string): DocxBlock[] {
         blocks.push({ type: 'code', text: node.value });
         break;
       case 'math':
-        blocks.push({ type: 'code', text: node.value });
+        blocks.push({ type: 'math', text: node.value });
         break;
       case 'html': {
         const text = cleanText(node.value.replace(/<[^>]+>/g, ''));

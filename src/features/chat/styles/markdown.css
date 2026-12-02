@@ -759,7 +759,7 @@
   max-width: 100%;
   margin: calc(var(--chat-md-table-gap) * 0.5) 0;
   margin-block: calc(var(--chat-md-table-gap) * 0.575) calc(var(--chat-md-table-gap) * 0.8);
-  overflow: visible;
+  overflow: hidden visible;
 }
 
 /* 只做表格区块与相邻正文的外部间距强化，不引入任何内部 padding。
@@ -787,7 +787,7 @@
 
 /* Native horizontal scroll container for tables — keeps a visible thin scrollbar
    when overflowing and avoids OverlayScrollbars theme re-init overhead */
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native {
+.markdown-content .table-scroll-area.scroll-area--native {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -796,7 +796,7 @@
   overscroll-behavior-x: contain;
   overflow-x: auto;
   overflow-y: hidden;
-  padding-bottom: 4px;
+  padding-bottom: 6px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
@@ -804,32 +804,38 @@
 
 /* Always-visible thin horizontal scrollbar thumb when wide tables or display KaTeX overflow,
    extending the canonical .scroll-area--native fallback so users never mistake overflow for hard clipping. */
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar {
   height: 8px;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-track,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-track {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-track,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
+.table-wrapper[data-scroll-overflow-right='true'] .table-scroll-area::-webkit-scrollbar-track,
+.table-wrapper[data-scroll-overflow-left='true'] .table-scroll-area::-webkit-scrollbar-track {
+  background: hsl(var(--muted) / 45%);
+  border-radius: 999px;
+}
+
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover {
   background-color: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active {
   background-color: var(--scrollbar-thumb-active);
   background-clip: padding-box;
 }
@@ -1667,6 +1673,33 @@
   display: inline-block;
   max-width: none;
   white-space: nowrap;
+}
+
+/* KaTeX 右侧公式编号（\tag{...} / align 编号）防碰撞布局：
+   KaTeX 默认对 .tag 使用 position: absolute; right: 0，在长公式或 inline-block .katex 下
+   会直接压在居中公式本体上。改为流式弹性行 + 首尾 auto margin，窄公式仍居中、宽公式
+   至少保留 1.25em 间距永不重叠。选择器特异性保持 (0,4,1) 以同时胜过 KaTeX (0,4,0) 并守住 stylelint 上限。 */
+.markdown-content .katex-display > span.katex:has(.tag) {
+  display: block;
+  min-width: 100%;
+}
+
+.markdown-content .katex-display span.katex-html:has(> .tag) {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  min-width: 100%;
+}
+
+.katex-display .katex-html:has(> .tag) > span:first-child {
+  margin-left: auto;
+}
+
+.katex-display .katex-html:has(> .tag) > span.tag {
+  position: static;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 1.25em;
 }
 
 /* 正文内联分子结构：与文字同一排版节奏，不使用独立图表容器。 */

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ToolResultInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { fromBase64 } from '../../../platform/crypto/encoding.ts';
+import { createPipelineHost } from './chat-host.ts';
 import { parseCanonicalContent, type ResolvedCanonicalImage } from '../src/images.ts';
 import {
   buildRetrievalPageImageMessage, canonicalImageBlobHashes,
@@ -77,6 +79,53 @@ describe('chat_v2/pipeline/context_compiler/retrieval_images.rs::tests', () => {
     result.success = false;
     expect(collectRetrievalPageImageCandidates([result])).toEqual([]);
   });
+
+  it('attaches an unmounted OCR-free library image as a bounded transient JPEG', async () => {
+    const host = await createPipelineHost({ vfs: true });
+    try {
+      const { nativeImage, vfs, vfsRepo, chatPipeline } = host.ctx;
+      const width = 2304, height = 512;
+      const rgba = new Uint8Array(width * height * 4);
+      let noise = 12345;
+      for (let index = 0; index < rgba.length; index += 4) {
+        noise ^= noise << 13;
+        noise ^= noise >>> 17;
+        noise ^= noise << 5;
+        rgba[index] = noise & 255;
+        rgba[index + 1] = (noise >>> 8) & 255;
+        rgba[index + 2] = (noise >>> 16) & 255;
+        rgba[index + 3] = 255;
+      }
+      const png = await nativeImage.encode({ width, height, rgba }, { format: 'png' });
+      expect(png.length).toBeGreaterThan(3_000_000);
+      const { hash } = vfsRepo.blobs.storeBlob(vfs.database.getConnSafe(), vfs.database.blobsDir(), png, 'image/png', null);
+      const preview = { blobHash: hash, pageIndex: 0 };
+      const result: ToolResultInfo = {
+        success: true, toolCallId: 'call_read', toolName: 'builtin-resource_read', input: {},
+        output: {
+          type: 'files', content: '', resourceId: 'res_worksheet', resolvedResourceId: 'file_worksheet',
+          metadata: { fileName: 'Worksheet.png', fileType: 'image', mimeType: 'image/png' },
+          previewImages: [preview, preview],
+        },
+      };
+      const candidates = collectRetrievalPageImageCandidates([result]);
+      expect(candidates).toEqual([{
+        toolCallId: 'call_read', blobHash: hash, citationTag: null, title: 'Worksheet.png',
+        pageIndex: 0, resourceId: 'res_worksheet', sourceId: 'file_worksheet',
+      }]);
+      const budget = chatPipeline.createRetrievalPageImageBudget(4, 0, new Set());
+      const message = await chatPipeline.buildRetrievalPageImageInjection([result], budget);
+      expect(message?.metadata).toMatchObject({ kind: 'retrieval_page_images', hidden: true });
+      const image = message?.multimodal_content?.find(part => part.type === 'image_url');
+      expect(image?.mediaType).toBe('image/jpeg');
+      const bytes = fromBase64(image!.base64);
+      expect(bytes).toBeInstanceOf(Uint8Array);
+      expect(bytes.length).toBeLessThanOrEqual(1_200_000);
+      const dimensions = await nativeImage.dimensions(bytes);
+      expect(Math.max(dimensions.width, dimensions.height)).toBeLessThanOrEqual(2048);
+      expect(budget.remaining()).toBe(3);
+    } finally { await host.dispose(); }
+  }, 30_000);
 
   it('budget_respects_total_image_budget_turn_cap_and_dedupe', () => {
     // Total budget 8, request already has 6 images → 2 left.

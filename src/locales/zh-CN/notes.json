@@ -8,6 +8,7 @@
     "note_tools": "笔记工具",
     "view": "查看",
     "export": "导出",
+    "export_pdf_print": "导出 PDF / 打印预览",
     "export_plain": "普通 Markdown",
     "export_layout": "Markdown（保留布局）",
     "export_docx": "Word 文档（.docx）",
@@ -2351,5 +2352,28 @@
   },
   "companion": {
     "ambiguousSelect": "检测到多个打开的伴随文档（{{titles}}），请点击目标窗口或使用“发送到对话”指定要审阅的内容。"
+  },
+  "printPreview": {
+    "title": "导出 PDF / A4 打印预览",
+    "margins_label": "页边距",
+    "margin_standard": "标准 (18mm)",
+    "margin_compact": "紧凑 (12mm)",
+    "margin_cram": "两页急救 (10mm)",
+    "font_size_label": "字号",
+    "font_sm": "小 (9.5pt)",
+    "font_md": "中 (10.5pt)",
+    "font_lg": "大 (11.5pt)",
+    "hr_page_break": "将水平分割线（---）作为手动分页符",
+    "estimated_pages": "预计约 {{count}} 页 A4",
+    "page_break_marker": "手动分页",
+    "page_end_guide": "第 {{page}} 页底线",
+    "save_pdf_hint": "在打印窗口中选择「另存为 PDF」即可导出矢量公式 PDF。",
+    "print_action": "打印 / 另存为 PDF",
+    "printing": "正在准备打印…",
+    "loading": "正在读取笔记全文…",
+    "empty": "当前笔记暂无可打印内容。",
+    "load_failed": "读取笔记内容失败",
+    "print_failed": "启动打印失败",
+    "retry": "重试"
   }
 }

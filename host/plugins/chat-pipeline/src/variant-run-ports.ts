@@ -66,7 +66,8 @@ export interface VariantDependencies {
   loadEffectiveSkillState(sessionId: string, options: PipelineContext['options']): SessionSkillState;
   compactForRequest(sessionId: string, options: PipelineContext['options'], excludeIds: readonly string[],
     emitter: ChatV2Emitter, signal: AbortSignal | null, error: unknown): Promise<boolean>;
-  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget): LegacyChatMessage | null;
+  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget):
+    LegacyChatMessage | null | Promise<LegacyChatMessage | null>;
   /** Optional owner effects: Rust Option providers / non-fatal side effects. */
   incrementResourceRefsWithinSave(ids: readonly string[]): void;
   triggerAutoMemoryExtraction(memoryEnabled: boolean | null | undefined, userContent: string, assistant: string,
