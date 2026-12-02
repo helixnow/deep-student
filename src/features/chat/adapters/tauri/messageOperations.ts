@@ -757,9 +757,8 @@ export async function continueMessage(
   } catch (error) {
     host.clearStreamExpectation(messageId);
     const errorMsg = getErrorMessage(error);
-    const isTodoFallback = errorMsg.includes('No incomplete TODO list found');
     const storeApiForRollback = host.storeApi ?? sessionManager.get(host.sessionId);
-    if (!isTodoFallback && storeApiForRollback && clearedStoppedRollback) {
+    if (storeApiForRollback && clearedStoppedRollback) {
       const latestState = storeApiForRollback.getState();
       const latestMsg = latestState.messageMap.get(messageId);
       let messagesChanged = false;
@@ -835,29 +834,23 @@ export async function continueMessage(
         });
       }
     }
-    if (isTodoFallback) {
-      // 无可续跑的 TODO 列表时仅记录 debug 日志，交由 store.continueMessage 决定兜底策略，不触发 console.error
-      console.debug(LOG_PREFIX, 'Continue message fallback (no incomplete TODO list):', errorMsg);
-      host.store.completeStream('success');
-    } else {
-      console.error(LOG_PREFIX, 'Continue message failed:', errorMsg);
-      host.store.completeStream('error', normalizeStreamTerminalError(error));
-      reportAdapterError({
-        code: 'stream_error',
-        level: 'user',
-        sessionId: host.sessionId,
-        message: formatUserFacingErrorWithThinkingBudgetHint(
-          error,
-          'chatV2:messageItem.actions.continueFailed',
-          'Continue failed',
-        ),
-        title: i18n.t('chatV2:messageItem.actions.continueFailed'),
-        cause: error,
-        retryable: true,
-        notify: false,
-        storeApi: host.getErrorStoreApi?.(),
-      });
-    }
+    console.error(LOG_PREFIX, 'Continue message failed:', errorMsg);
+    host.store.completeStream('error', normalizeStreamTerminalError(error));
+    reportAdapterError({
+      code: 'stream_error',
+      level: 'user',
+      sessionId: host.sessionId,
+      message: formatUserFacingErrorWithThinkingBudgetHint(
+        error,
+        'chatV2:messageItem.actions.continueFailed',
+        'Continue failed',
+      ),
+      title: i18n.t('chatV2:messageItem.actions.continueFailed'),
+      cause: error,
+      retryable: true,
+      notify: false,
+      storeApi: host.getErrorStoreApi?.(),
+    });
     host.store.setCurrentStreamingMessage(null);
     throw error;
   }

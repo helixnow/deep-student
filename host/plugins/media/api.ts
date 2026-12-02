@@ -139,6 +139,7 @@ export interface DocsService {
   extractTextFromPath(filePath: string): Promise<string>;
   /** `DocumentParser::extract_text_from_bytes`. */
   extractTextFromBytes(fileName: string, bytes: Uint8Array): Promise<string>;
+  bindImportedSubtitle?(mediaFileId: string, fileName: string, bytes: Uint8Array): boolean;
   /** `DocumentParser::extract_text_from_base64`. */
   extractTextFromBase64(fileName: string, base64Content: string): Promise<string>;
   /** `DocumentParser::extract_paged_text_from_bytes`: pptx per slide, epub per chapter, otherwise `null`. */

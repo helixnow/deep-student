@@ -36,6 +36,7 @@ import {
   directoryMimeTypeFromName,
   executeDirectoryImport,
   type BilibiliDirectoryImporterPort,
+  type DirectoryImportDeps,
   type TextbookDirectoryImporterPort,
 } from './directory-import.ts';
 import type { MindmapXmlParser } from './mindmap-import-xml.ts';
@@ -213,6 +214,7 @@ export interface DstuToolDeps extends DstuTrashDeps {
   repos?: VfsReposService;
   mindmapXml?: () => MindmapXmlParser | undefined;
   textbookImporter?: () => TextbookDirectoryImporterPort | undefined;
+  apkgImporter?: DirectoryImportDeps['apkgImporter'];
   bilibiliImporter?: () => BilibiliDirectoryImporterPort | undefined;
   isPlainTextCodeExtension?: (ext: string) => boolean;
 }
@@ -614,6 +616,7 @@ export class DstuToolExecutor implements ToolExecutor {
           mindmapXml: this.deps.mindmapXml,
           textbookImporter: this.deps.textbookImporter,
           bilibiliImporter: this.deps.bilibiliImporter,
+          apkgImporter: this.deps.apkgImporter,
           isPlainTextCodeExtension: this.deps.isPlainTextCodeExtension,
         },
         {

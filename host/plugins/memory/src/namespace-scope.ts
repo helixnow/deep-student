@@ -20,7 +20,7 @@ import {
   type MemoryVfsDependencies,
   type VfsNote,
 } from '../repository/vfs.ts';
-import { isReservedSystemName, normalizeFolderSegments, TAG_ARCHIVED, TAG_IMPORTANT } from './memory-utils.ts';
+import { isReservedSystemName, normalizeFolderSegments, TAG_ARCHIVED } from './memory-utils.ts';
 
 export const SPACES_CONTAINER_TITLE = 'Spaces';
 export const TAG_AUTO_IMPORTANT = '_auto_important';
@@ -48,22 +48,6 @@ export interface ResolvedMemoryNamespace {
   readonly globalPoolFolderIds: ReadonlySet<string>;
   readonly spaceSubtreeIds: ReadonlySet<string>;
   readonly allMemoryFolderIds: ReadonlySet<string>;
-  readonly allowExplicitGlobalPinsOnRead: boolean;
-}
-
-export function isExplicitGlobalPin(note: Pick<VfsNote, 'isFavorite' | 'tags'>): boolean {
-  if (note.isFavorite) return true;
-  if (
-    note.tags.includes(TAG_PINNED)
-    || note.tags.includes('pinned')
-    || note.tags.includes('global_pin')
-  ) {
-    return true;
-  }
-  if (note.tags.includes(TAG_IMPORTANT) && !note.tags.includes(TAG_AUTO_IMPORTANT)) {
-    return true;
-  }
-  return false;
 }
 
 export function sanitizeSpaceFolderLabel(
@@ -133,7 +117,6 @@ function unavailableNamespace(
     globalPoolFolderIds: new Set(),
     spaceSubtreeIds: new Set(),
     allMemoryFolderIds: new Set(),
-    allowExplicitGlobalPinsOnRead: false,
   };
 }
 
@@ -238,7 +221,6 @@ export function resolveMemoryNamespaceReadOnly(params: {
       globalPoolFolderIds,
       spaceSubtreeIds: new Set(),
       allMemoryFolderIds,
-      allowExplicitGlobalPinsOnRead: false,
     };
   }
 
@@ -256,7 +238,6 @@ export function resolveMemoryNamespaceReadOnly(params: {
       globalPoolFolderIds,
       spaceSubtreeIds: new Set(),
       allMemoryFolderIds,
-      allowExplicitGlobalPinsOnRead: false,
     };
   }
 
@@ -289,7 +270,6 @@ export function resolveMemoryNamespaceReadOnly(params: {
       globalPoolFolderIds,
       spaceSubtreeIds,
       allMemoryFolderIds,
-      allowExplicitGlobalPinsOnRead: effectiveMode === 'space_isolated',
     };
   }
 
@@ -319,7 +299,6 @@ export function resolveMemoryNamespaceReadOnly(params: {
       globalPoolFolderIds,
       spaceSubtreeIds,
       allMemoryFolderIds,
-      allowExplicitGlobalPinsOnRead: effectiveMode === 'space_isolated',
     };
   }
 
@@ -340,7 +319,6 @@ export function resolveMemoryNamespaceReadOnly(params: {
     globalPoolFolderIds,
     spaceSubtreeIds,
     allMemoryFolderIds,
-    allowExplicitGlobalPinsOnRead: effectiveMode === 'space_isolated',
   };
 }
 
@@ -514,16 +492,7 @@ export function isNoteReadableInNamespace(
     case 'space_and_global':
       return ns.spaceSubtreeIds.has(loc.folderId) || ns.globalPoolFolderIds.has(loc.folderId);
     case 'space_isolated':
-      if (ns.spaceSubtreeIds.has(loc.folderId)) return true;
-      if (
-        ns.allowExplicitGlobalPinsOnRead
-        && ns.globalPoolFolderIds.has(loc.folderId)
-        && !note.title.startsWith('__')
-        && isExplicitGlobalPin(note)
-      ) {
-        return true;
-      }
-      return false;
+      return ns.spaceSubtreeIds.has(loc.folderId);
   }
 }
 
@@ -617,13 +586,11 @@ export function collectEligibleSearchNotes(
   const addFromFolders = (
     folderIds: Iterable<string>,
     namespaceRootId: string | null,
-    predicate?: (note: VfsNote) => boolean,
   ) => {
     if (namespaceRootId === null) return;
     const placed = listLiveNotesInFolders(db, [...folderIds], { excludeSystemNotes: true });
     for (const { note, folderId } of placed) {
       if (note.tags.includes(TAG_ARCHIVED)) continue;
-      if (predicate && !predicate(note)) continue;
       out.set(note.id, { note, folderId, namespaceRootId });
     }
   };
@@ -649,9 +616,6 @@ export function collectEligibleSearchNotes(
       break;
     case 'space_isolated':
       addFromFolders(ns.spaceSubtreeIds, ns.spaceMemoryFolderId);
-      if (purpose === 'user_retrieval' && ns.allowExplicitGlobalPinsOnRead) {
-        addFromFolders(ns.globalPoolFolderIds, ns.globalRootId, isExplicitGlobalPin);
-      }
       break;
   }
 

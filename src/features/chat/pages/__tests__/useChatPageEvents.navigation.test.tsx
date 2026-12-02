@@ -159,25 +159,33 @@ describe('useChatPageEvents navigation handshake', () => {
     }
   });
 
-  it('still opens attachment preview on pdf-ref:open in classic shell mode', async () => {
+  it('still opens file preview on pdf-ref:open in classic shell mode', async () => {
     const isEnabledSpy = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(false);
     const previewDetails: Array<{ id?: string; type?: string }> = [];
     const offPreview = addTypedEventListener<{ id?: string; type?: string }>(
       'CHAT_OPEN_ATTACHMENT_PREVIEW',
       (detail) => { previewDetails.push(detail); },
     );
+    const focus = vi.fn((event: Event) => {
+      (event as CustomEvent).detail.acknowledge(true);
+    });
+    document.addEventListener('pdf-ref:focus', focus);
     try {
       render(<Harness deps={makeDeps({ isInitialLoading: false })} />);
       await act(async () => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', {
-          detail: { sourceId: 'att_pdf1', pageNumber: 3 },
+          detail: { sourceId: 'file_pdf1', pageNumber: 76 },
         }));
       });
       await waitFor(() => {
         expect(previewDetails).toHaveLength(1);
+        expect(focus.mock.calls[0]?.[0]).toMatchObject({
+          detail: { sourceId: 'file_pdf1', pageNumber: 76 },
+        });
       });
-      expect(previewDetails[0]).toMatchObject({ id: 'att_pdf1', type: 'file' });
+      expect(previewDetails[0]).toMatchObject({ id: 'file_pdf1', type: 'file' });
     } finally {
+      document.removeEventListener('pdf-ref:focus', focus);
       offPreview();
       isEnabledSpy.mockRestore();
     }

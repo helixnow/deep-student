@@ -118,7 +118,12 @@ export class PipelinePersistence {
     const inserts = anki
       .filter(([, id]) => !ids.has(id) && !siblingVariantBlockIds.has(id))
       .sort(([a], [b]) => a - b);
-    const indexed: [number, string][] = execution.interleavedBlocks.map((block, index) => [index, block.id]);
+    const priorIds = execution.options.isContinue === true
+      ? (existingMessage?.variants?.find(variant => variant.id === targetVariantId)?.blockIds ?? existingMessage?.blockIds ?? [])
+          .filter(id => !ids.has(id) && !siblingVariantBlockIds.has(id))
+      : [];
+    const indexed: [number, string][] = priorIds.map((id, index) => [index, id]);
+    indexed.push(...execution.interleavedBlocks.map((block, index): [number, string] => [priorIds.length + index, block.id]));
     indexed.push(...inserts);
     indexed.sort(([a], [b]) => a - b);
     const blockIds = [...new Set(indexed.map(([, id]) => id))];
@@ -183,7 +188,7 @@ export class PipelinePersistence {
     }
     execution.interleavedBlocks.forEach((block, index) => {
       if (execution.intermediateSaveCommitted && !execution.dirtyInterleavedBlockIds.has(block.id)) return;
-      this.store.createBlockWithConn(conn, { ...cloneAgentJson(block), blockIndex: index });
+      this.store.createBlockWithConn(conn, { ...cloneAgentJson(block), blockIndex: priorIds.length + index });
     });
     persistReplaySidecar(conn, execution, userBlockId,
       execution.intermediateSaveCommitted ? execution.dirtyInterleavedBlockIds : null, this.store);

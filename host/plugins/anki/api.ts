@@ -440,6 +440,11 @@ export interface AnkiApkgVfs {
   readFile(path: string): Uint8Array;
 }
 
+export interface AnkiApkgImportOptions {
+  enqueueForReview?: boolean;
+  deduplicateExisting?: boolean;
+}
+
 /** L16 APKG importer as consumed by chatanki (keeps internal `cardIds`). */
 export interface AnkiApkgImporter {
   importBytes(
@@ -448,9 +453,9 @@ export interface AnkiApkgImporter {
   importPath(path: string, sessionId: string | null): ApkgImportResult;
   /** F7 `nativeCompression` zstd path; sync wrappers above remain for L24. */
   importBytesAsync(
-    bytes: Uint8Array, sourceName: string | null, sessionId: string | null,
+    bytes: Uint8Array, sourceName: string | null, sessionId: string | null, options?: AnkiApkgImportOptions,
   ): Promise<ApkgImportResult>;
-  importPathAsync(path: string, sessionId: string | null): Promise<ApkgImportResult>;
+  importPathAsync(path: string, sessionId: string | null, options?: AnkiApkgImportOptions): Promise<ApkgImportResult>;
 }
 
 /** anki 服务。后续迁移仅增补方法；服务错误与 Rust Result 的 Err 值相同。 */

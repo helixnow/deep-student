@@ -340,11 +340,12 @@ export const WorkbenchEventBridge: React.FC = () => {
       // 不是资源 id 的旧引用要扫描会话附件解析，由对话页处理（解析失败它自己提示）。
       // 这里再开一扇 'file' 窗会和对话页的右侧面板各开一份，或开出打不开的窗。
       if (!sourceId || !isKnownResourceId(sourceId)) return;
-      launchResourceWindow(sourceId, undefined, undefined, besidePlacement(sourceWindowId));
-      // 带回执重发直到阅读器真的跳了页：资源窗冷开要先加载 chunk 与 PDF，常超过 800ms，
-      // 固定三连发会全部落空。学习桌面里对话页不再为这类引用另开右侧面板（见
-      // useChatPageEvents 的 pdf-ref:open），这扇窗是唯一的阅读器，不能停在第 1 页。
-      dispatchPdfFocusUntilHandled(sourceId, pageNumber as number, quote);
+      const placement = besidePlacement(sourceWindowId);
+      setTimeout(() => {
+        launchResourceWindow(sourceId, undefined, undefined, placement);
+        dispatchPdfFocusUntilHandled(sourceId, pageNumber as number, quote);
+      }, 0);
+
     };
 
     const onMediaRefOpen = (e: Event) => {

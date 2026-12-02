@@ -217,7 +217,7 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
     return { cancelled: wasCancelled, responseBytes };
   } finally {
     if (reader) {
-      try { await reader.cancel(); } catch (error) { logDebug(`流释放完成: ${String(error)}`); }
+      void reader.cancel().catch(error => logDebug(`流释放完成: ${String(error)}`));
       reader.releaseLock();
     }
     await manager.clearCancelStream(input.streamEvent);

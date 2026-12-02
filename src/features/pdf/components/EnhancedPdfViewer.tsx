@@ -1196,6 +1196,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       onRegisterCommands({
         jumpToPage: (pageIndex: number) => {
           const targetPage = Math.max(1, Math.min(pageIndex + 1, numPagesRef.current));
+          initialScrollDoneRef.current = true;
           const previousPage = currentPageRef.current;
           if (targetPage !== previousPage && previousPage >= 1) {
             setJumpHistory((prev) => {
@@ -4709,8 +4710,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         }
 
         const rowPages = getRowPages(activeRow.index);
-        // 双页模式取行首页作为当前页（与页码输入/书签/大纲高亮语义一致）
-        const visiblePage = rowPages[0];
+        const current = currentPageRef.current;
+        const visiblePage = rowPages.includes(current) ? current : rowPages[0];
         if (visiblePage && visiblePage !== currentPageRef.current) {
           currentPageRef.current = visiblePage;
           setCurrentPage(visiblePage);

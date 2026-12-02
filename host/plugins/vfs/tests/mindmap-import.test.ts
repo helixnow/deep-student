@@ -89,6 +89,7 @@ it('imports XMind JSON relationships and reports exactly the unsupported feature
   const imported = await importFile('sample.xmind', bytes);
   expect(imported.result.success).toBe(true); expect(imported.output!.importStats).toMatchObject({ format: 'xmind', nodeCount: 2, associationCount: 1,
     droppedImages: 1, droppedSummaries: 1, droppedBoundaries: 2, droppedHyperlinks: 1 });
+  expect(imported.result.output).toMatchObject({ mindmap: { title: 'sample' } });
   expect(imported.doc!.root).toMatchObject({ note: 'note', children: [{ completed: true }] });
   expect(imported.doc!.associations).toEqual([{ id: 'assoc_1', source: 'root', target: 'n1', label: 'Link' }]);
 });
@@ -192,12 +193,12 @@ it('admits Study Space canonical and mounted resources while rejecting unauthori
   // 1. Canonical resource inside Space A succeeds without userRefs
   const resCanonical = await runInSpaceA(canonicalInA.file.resourceId!);
   expect(resCanonical.success).toBe(true);
-  expect((resCanonical.output as { mindmap: { title: string } }).mindmap.title).toBe('Space A Map');
+  expect((resCanonical.output as { mindmap: { title: string } }).mindmap.title).toBe('canonical-a');
 
   // 2. Mounted resource inside Space A succeeds without userRefs
   const resMounted = await runInSpaceA(mountedFromShared.file.resourceId!);
   expect(resMounted.success).toBe(true);
-  expect((resMounted.output as { mindmap: { title: string } }).mindmap.title).toBe('Mounted Root');
+  expect((resMounted.output as { mindmap: { title: string } }).mindmap.title).toBe('mounted-shared');
 
   // 3. Resource in Space B is rejected BEFORE reading blob bytes (even if its blob file is deleted from disk!)
   const secretBlobPrefix = isolatedInB.blob.hash.slice(0, 2);

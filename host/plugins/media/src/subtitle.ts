@@ -5,9 +5,15 @@
 import type { MediaSegmentRow, PlannedSpan } from '../api.ts';
 import { decodeUtf8Lossy, rustTrim, rustTrimStart } from '../../../platform/util/portable.ts';
 import { MediaError } from './errors.ts';
-import { buildTranscriptText } from './transcript.ts';
+import { buildTranscriptText, formatLine } from './transcript.ts';
 
 export const MAX_SUBTITLE_BYTES = 20 * 1024 * 1024;
+export function subtitleDocumentText(fileName: string, bytes: Uint8Array): string {
+  return parseSubtitle(fileName, bytes)
+    .map(([span, text]) => formatLine(span.start_ms, text))
+    .join('\n');
+}
+
 export type SubtitleFormat = 'srt' | 'vtt' | 'bcc';
 export type ExportFormat = 'srt' | 'vtt' | 'txt';
 

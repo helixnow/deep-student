@@ -9,6 +9,7 @@
  */
 
 import React from 'react';
+import { ClozeText } from '../plugins/blocks/components/AnkiClozeText';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -707,8 +708,12 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
               role={!disabled && (onCardClick || onClick) ? 'button' : undefined}
               tabIndex={!disabled && (onCardClick || onClick) ? 0 : undefined}
             >
-              <div className="text-sm font-medium truncate">{card.front || t('chatV2.frontContent')}</div>
-              <div className="text-xs text-muted-foreground truncate mt-1">{card.back || t('chatV2.backContent')}</div>
+              <div className="text-sm font-medium whitespace-pre-line line-clamp-2 break-words">
+                {card.front ? <ClozeText text={card.front} revealed={false} /> : t('chatV2.frontContent')}
+              </div>
+              <div className="text-xs text-muted-foreground whitespace-pre-line line-clamp-3 break-words mt-1">
+                {card.back ? <ClozeText text={card.back} revealed /> : t('chatV2.backContent')}
+              </div>
             </div>
           ))}
           {cards.length > 5 && (
@@ -718,7 +723,7 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
           )}
         </div>
       )}
-      {/* 底部：总数 + 编辑入口 */}
+      {/* 底部：总数（编辑入口统一由卡片底部动作条单一承载，避免同卡出现双「编辑」按钮） */}
       <div className="flex items-center justify-between mt-2 gap-2 min-w-0">
         <div className="text-xs text-muted-foreground truncate min-w-0">
           {cards.length > 0 && t('chatV2.totalCards', { count: cards.length })}
@@ -726,12 +731,6 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
             <span className="text-success ml-1 sm:ml-2">{t('chatV2.saved')}</span>
           )}
         </div>
-        {cards.length > 0 && !disabled && (
-          // 视觉不变（负 margin 抵消 padding），实际命中区扩大满足触控目标
-          <DsButton variant="ghost" size="sm" onClick={onClick} className="!min-h-10 [@media(pointer:coarse)]:!min-h-11 !px-2 text-xs text-muted-foreground hover:text-foreground">
-            {t('chatV2.clickToEdit')} →
-          </DsButton>
-        )}
       </div>
     </div>
   );

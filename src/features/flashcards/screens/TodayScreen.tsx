@@ -171,13 +171,36 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     }
   }, []);
 
+  // 新生成的卡默认停在卡片库「待入队」，不进复习统计：单独取卡片库总数，
+  // 否则有卡却显示「卡片库还是空的」，学习者以为卡片丢了。同一请求顺带取牌组计数。
+  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
+  const [decks, setDecks] = useState<AnkiLibraryDeckCount[] | null>(null);
+  const libraryRequestRef = useRef(0);
+
+  const loadLibrarySnapshot = useCallback(async () => {
+    const requestId = ++libraryRequestRef.current;
+    try {
+      const res = await invoke<{ total?: number; decks?: AnkiLibraryDeckCount[] }>('list_anki_library_cards', {
+        request: { page: 1, pageSize: 1, includeDecks: true },
+      });
+      if (requestId !== libraryRequestRef.current) return;
+      setLibraryTotal(typeof res?.total === 'number' ? res.total : null);
+      setDecks(Array.isArray(res?.decks) ? res.decks : null);
+    } catch {
+      if (requestId !== libraryRequestRef.current) return;
+      // 请求异常时保留已有有效计数，避免瞬时错误把有卡库误判为空
+    }
+  }, []);
+
   useEffect(() => {
     void loadDue();
     void loadStats();
+    void loadLibrarySnapshot();
     return () => {
       statsRequestRef.current += 1;
+      libraryRequestRef.current += 1;
     };
-  }, [loadDue, loadStats]);
+  }, [loadDue, loadStats, loadLibrarySnapshot]);
 
   // 他窗评分 / 库操作后保持计数新鲜（去抖合并连发事件）
   const reloadActivity = activity.reload;
@@ -189,6 +212,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
         timer = null;
         void loadDue();
         void loadStats();
+        void loadLibrarySnapshot();
         reloadActivity(true);
       }, 200);
     });
@@ -196,7 +220,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       unsubscribe();
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [loadDue, loadStats, reloadActivity]);
+  }, [loadDue, loadStats, loadLibrarySnapshot, reloadActivity]);
 
 
   const activeDays = useMemo(
@@ -223,31 +247,27 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     : stats == null
       ? displayDueCount
       : (stats.dueReview ?? Math.max(0, displayDueCount - (dueNewCount ?? 0) - (dueLearningCount ?? 0)));
-  // 新生成的卡默认停在卡片库「待入队」，不进复习统计：单独取卡片库总数，
-  // 否则有卡却显示「卡片库还是空的」，学习者以为卡片丢了。同一请求顺带取牌组计数。
-  // 依赖整个 stats：每次评分 / 刷新后重取，牌组到期数跟着变
-  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
-  const [decks, setDecks] = useState<AnkiLibraryDeckCount[] | null>(null);
+  // 每次评分 / 统计变更后重取卡片库与牌组计数，保持顶部汇总与空态判断一致
   useEffect(() => {
-    let cancelled = false;
-    invoke<{ total?: number; decks?: AnkiLibraryDeckCount[] }>('list_anki_library_cards', {
-      request: { page: 1, pageSize: 1, includeDecks: true },
-    })
-      .then((res) => {
-        if (cancelled) return;
-        setLibraryTotal(typeof res?.total === 'number' ? res.total : null);
-        setDecks(Array.isArray(res?.decks) ? res.decks : null);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setLibraryTotal(null);
-        setDecks(null);
-      });
-    return () => { cancelled = true; };
-  }, [stats]);
-  const pendingEnqueue = stats != null && libraryTotal != null ? Math.max(0, libraryTotal - stats.total) : 0;
-  // 卡库为空：走建库引导，而不是「今日全部完成」
-  const libraryEmpty = stats != null && stats.total === 0 && pendingEnqueue === 0;
+    if (stats == null) return;
+    void loadLibrarySnapshot();
+  }, [stats, loadLibrarySnapshot]);
+
+  const decksTotalCards = useMemo(
+    () => (decks ? decks.reduce((sum, deck) => sum + (deck.all ?? 0), 0) : null),
+    [decks],
+  );
+  const effectiveLibraryTotal = libraryTotal ?? decksTotalCards;
+  const pendingEnqueue = stats != null && effectiveLibraryTotal != null
+    ? Math.max(0, effectiveLibraryTotal - stats.total)
+    : 0;
+  // 卡库为空：必须等卡片库计数真正落定且确认为 0，严禁在 libraryTotal === null 加载竞态期误判为空
+  const libraryEmpty =
+    stats != null &&
+    stats.total === 0 &&
+    effectiveLibraryTotal !== null &&
+    effectiveLibraryTotal === 0 &&
+    pendingEnqueue === 0;
   const showDoneState = doneToday > 0 && !libraryEmpty;
 
   const handleMobileNewCard = useCallback(() => {
@@ -487,21 +507,9 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </p>
                 </div>
                 <div className="wb-fcx-empty-actions">
-                  {libraryEmpty && onQuickNewCard ? (
-                    <DsButton
-                      type="button"
-                      variant="primary"
-                      onClick={onQuickNewCard}
-                      data-testid="fc-today-empty-new-card"
-                      className="wb-fcx-empty-cta text-sm"
-                    >
-                      <Plus size={15} weight="bold" />
-                      {t('library.create.new')}
-                    </DsButton>
-                  ) : null}
                   <DsButton
                     type="button"
-                    variant={(libraryEmpty && !onQuickNewCard) || pendingEnqueue > 0 ? 'primary' : 'default'}
+                    variant={libraryEmpty || pendingEnqueue > 0 ? 'primary' : 'default'}
                     onClick={() => setScreen('library')}
                     className="wb-fcx-empty-cta text-sm"
                   >

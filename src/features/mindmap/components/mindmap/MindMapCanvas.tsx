@@ -190,6 +190,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     );
     const isCanvasActive = useMindMapIsActive();
 
+    const READABLE_FIT_MIN_ZOOM = 0.55;
+
     const fitVisibleNodes = useCallback(
       (duration: number, padding = 0.2): boolean => {
         const rect = canvasContainerRef.current?.getBoundingClientRect();
@@ -203,9 +205,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           return false;
         }
         autoFitViewportRef.current = null;
-        const visibleNodeCount = reactFlowInstance.getNodes().length;
-        const readableMinZoom = visibleNodeCount > 60 ? 0.45 : 0.25;
-        void Promise.resolve(fitView({ padding, duration, minZoom: readableMinZoom, maxZoom: 1 })).then((fitted) => {
+        void Promise.resolve(fitView({ padding, duration, minZoom: READABLE_FIT_MIN_ZOOM, maxZoom: 1 })).then((fitted) => {
           if (fitted) {
             autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
           }
@@ -638,7 +638,26 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         const bounds = computeLayoutNodesBounds(layoutNodes);
         if (bounds) {
           void Promise.resolve(reactFlowInstance.fitBounds(bounds, { padding: 0.2, duration: 0 })).then(() => {
-            autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
+            const fittedViewport = normalizeMindMapViewport(reactFlowInstance.getViewport());
+            if (fittedViewport && fittedViewport.zoom < READABLE_FIT_MIN_ZOOM) {
+              const rootLayoutNode =
+                layoutNodes.find((n) => n.id === effectiveRootId) ?? layoutNodes[0];
+              if (rootLayoutNode) {
+                const nodeWidth = rootLayoutNode.measured?.width ?? rootLayoutNode.width ?? 140;
+                const nodeHeight = rootLayoutNode.measured?.height ?? rootLayoutNode.height ?? 44;
+                void Promise.resolve(
+                  reactFlowInstance.setCenter(
+                    rootLayoutNode.position.x + nodeWidth / 2,
+                    rootLayoutNode.position.y + nodeHeight / 2,
+                    { zoom: READABLE_FIT_MIN_ZOOM, duration: 0 },
+                  ),
+                ).then(() => {
+                  autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
+                });
+                return;
+              }
+            }
+            autoFitViewportRef.current = fittedViewport;
           });
           hasFitView.current = true;
         }
@@ -649,7 +668,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         if (!hasFitView.current && fitVisibleNodes(0)) hasFitView.current = true;
       }, 50);
       return () => clearTimeout(timer);
-    }, [nodes.length, isCanvasReady, isLargeGraph, progressiveGraph.isComplete, layoutNodes, reactFlowInstance, fitVisibleNodes]);
+    }, [nodes.length, isCanvasReady, isLargeGraph, progressiveGraph.isComplete, layoutNodes, effectiveRootId, reactFlowInstance, fitVisibleNodes]);
 
     useViewportFollowContainerResize({
       containerRef: canvasContainerRef,

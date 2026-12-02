@@ -1,4 +1,9 @@
 import fs from 'node:fs';
+import cfb from 'cfb';
+// boundary-allow cross-plugin-impl: exercise the desktop document parsing port with the real parser
+import { DocumentParser } from '../../media/src/document-parser.ts';
+// boundary-allow cross-plugin-impl: verify the media-side transcript write behind the document port
+import { bindImportedSubtitle } from '../../media/src/media-commands.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher, type Dispatcher } from 'undici';
@@ -49,8 +54,11 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
       storage,
       memoryConfig: { get: (key: string) => config.get(key) ?? null, set: (key: string, value: string) => { config.set(key, value); } },
       settings: { get: (key: string) => settings.get(key) ?? null },
-      // L18 docs double: only is_plain_text_code_extension is consulted (extensions outside the handler list)
-      docs: { isPlainTextCodeExtension: (ext: string) => ['ts', 'py', 'rs'].includes(ext) },
+      docs: {
+        isPlainTextCodeExtension: (ext: string) => ['ts', 'py', 'rs'].includes(ext),
+        extractTextFromBytes: (name: string, bytes: Uint8Array) => new DocumentParser().extractTextFromBytes(name, bytes),
+        bindImportedSubtitle: (id: string, name: string, bytes: Uint8Array) => bindImportedSubtitle(host.ctx, id, name, bytes),
+      },
       // 下载走 ctx.http；传输层用全局 fetch，undici MockAgent 才能拦截
       http: createHttpService({
         transport: (url, init) => fetch(url, {
@@ -80,6 +88,44 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
       .rejects.toContain('Base64 decode failed');
     await expect(upload({ name: 'a.exe', mimeType: 'application/x-msdownload', base64Content: 'AAAA' }))
       .rejects.toBe("Invalid argument 'mime_type': UNSUPPORTED_FILE_TYPE: 不支持的文件类型 .exe (文件: a.exe, MIME: application/x-msdownload)");
+  });
+
+  it('extracts timestamped SRT and binds it when a matching sibling MP3 is uploaded', async () => {
+    const { id: folderId } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Lecture files' });
+    const subtitle = await upload({ folderId, name: 'Oxford_同步字幕.srt', mimeType: 'text/plain',
+      base64Content: Buffer.from('1\n00:00:03,000 --> 00:00:05,000\nReview the proof.\n').toString('base64') });
+    expect(subtitle.file.extractedText).toBe('[00:03] Review the proof.');
+    const audio = await upload({ folderId, name: 'Oxford_真人口语.mp3', mimeType: 'audio/mpeg',
+      base64Content: Buffer.from('ID3 recording for subtitle matching').toString('base64') });
+    const segments = host.ctx.vfsRepo.mediaTranscripts.listSegments(host.ctx.vfsDatabase.getConnSafe(), audio.sourceId);
+    expect(segments).toEqual([expect.objectContaining({
+      startMs: 3000, endMs: 5000, text: 'Review the proof.', source: 'import',
+    })]);
+    expect(host.ctx.vfsRepo.files.getFile(host.ctx.vfsDatabase.getConnSafe(), audio.sourceId)?.extractedText)
+      .toBe('[00:03] Review the proof.');
+  });
+
+  it('extracts a legacy Word document through vfs_upload_file', async () => {
+    const word = Buffer.alloc(1024);
+    word.writeUInt16LE(0xa5ec, 0);
+    word.writeUInt16LE(0x00c1, 2);
+    word.writeUInt16LE(14, 32);
+    word.writeUInt16LE(22, 62);
+    word.writeUInt32LE(5, 76);
+    word.writeUInt16LE(93, 152);
+    word.writeUInt32LE(21, 422);
+    word.write('Proof', 900, 'latin1');
+    const table = Buffer.alloc(21);
+    table[0] = 2;
+    table.writeUInt32LE(16, 1);
+    table.writeUInt32LE(5, 9);
+    table.writeUInt32LE(0x40000000 + 900 * 2, 15);
+    const compound = cfb.utils.cfb_new();
+    cfb.utils.cfb_add(compound, 'WordDocument', word);
+    cfb.utils.cfb_add(compound, '0Table', table);
+    const content = Buffer.from(cfb.write(compound, { type: 'array' }) as Uint8Array).toString('base64');
+    const result = await upload({ name: 'proof.doc', mimeType: 'application/msword', base64Content: content });
+    expect(result.file.extractedText).toBe('Proof');
   });
 
   it('accepts .xmind and .vtt uploads and stores blobs with their real extensions', async () => {

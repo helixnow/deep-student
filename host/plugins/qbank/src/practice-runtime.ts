@@ -30,7 +30,7 @@ export function createPracticeRuntime(ctx: Context, loadHost: () => Promise<Prac
     // Rust DEADLINES is a single registry, not one registry per racing IPC call.
     scheduler ??= loadHost().then(host => new DeadlineScheduler({
       loadDeadlineDrafts: async () => practice.resumeDeadlineDrafts(host),
-      submitLatestRevision: async id => practice.submitDraft(host, id, null).attempt,
+      submitLatestRevision: async id => submitAndNotify(host, id, null),
       emitUpdated: attemptId => ctx.backendEvents.emit('qbank-practice-updated', attemptId),
       startGrading,
       log,
@@ -60,6 +60,14 @@ export function createPracticeRuntime(ctx: Context, loadHost: () => Promise<Prac
     });
     return gradingQueue;
   };
+
+  function submitAndNotify(host: PracticeServiceHost, id: string, revision: number | null) {
+    const { attempt, outcome } = practice.submitDraft(host, id, revision);
+    if (outcome !== null) {
+      ctx.backendEvents.emit('qbank://changed', { exam_id: attempt.scope_id, reason: 'practice_submitted' });
+    }
+    return attempt;
+  }
 
   function startGrading(): void {
     if (disposed) return;
@@ -96,5 +104,5 @@ export function createPracticeRuntime(ctx: Context, loadHost: () => Promise<Prac
     startGrading();
   }
 
-  return { start, startGrading, resumeDeadlines, scheduleDeadline, dispose };
+  return { start, submitAndNotify, startGrading, resumeDeadlines, scheduleDeadline, dispose };
 }

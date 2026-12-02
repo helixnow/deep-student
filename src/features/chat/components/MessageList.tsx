@@ -1537,6 +1537,8 @@ const MessageListInner: React.FC<MessageListProps> = ({
           </React.Suspense>
         )}
       </div>
+      {/* 底部安全留白：确保消息流末行（如工具完成徽章）滚动到底后不被悬浮「回到底部」圆钮压住 */}
+      <div aria-hidden="true" data-testid="message-list-bottom-clearance" className="pointer-events-none h-14 shrink-0" />
     </CustomScrollArea>
     {/* 回到底部浮动按钮（P0-4: 键盘/输入栏遮挡时整体上抬，始终锚定在输入栏上沿） */}
     <div

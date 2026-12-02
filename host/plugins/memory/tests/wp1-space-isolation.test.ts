@@ -220,7 +220,7 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     expect(h.repos.studySpaces.getProfile(h.db, 'grp_A')?.memoryFolderId).toBe(memFolderA);
   });
 
-  it('enforces space_isolated pre-topK filtering, stale-index re-verification, KB mount non-leak, explicit global pin read-only access, and isolated maintenance', async () => {
+  it('enforces space_isolated pre-topK filtering, stale-index re-verification, KB mount non-leak, global pin isolation, and isolated maintenance', async () => {
     const groups = new Map<string, InspectedSpaceGroup>();
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({ action: 'ADD', confidence: 0.95, reason: 'distinct' }),
@@ -284,19 +284,19 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     const spaceBNote = svc.scoped(scopeB).write('经历', '本周错因', '推导约定 本周错因 空间B洛伦兹力方向判错', 'create');
     insertLexicalUnit(h, spaceBNote.resourceId, '推导约定 本周错因 空间B洛伦兹力方向判错');
 
-    // Search in isolated Space B with topK=1: pre-top-K resourceIds must ONLY contain Space B + explicit Global pin!
+    // Isolated retrieval only sends Space B resource IDs to the index.
     h.retrieval.requests.length = 0;
     const isolatedHits = await svc.search('推导约定', 2, null, scopeB);
     const hitIds = isolatedHits.map(item => item.noteId);
     expect(hitIds).toContain(spaceBNote.noteId);
-    expect(hitIds).toContain(globalExplicitPin.noteId);
+    expect(hitIds).not.toContain(globalExplicitPin.noteId);
     expect(hitIds).not.toContain(globalAutoImp.noteId);
     expect(hitIds).not.toContain(globalUnpinned.noteId);
     for (const a of spaceANotes) expect(hitIds).not.toContain(a.noteId);
 
     const lastSearchReq = h.retrieval.requests.at(-1)!;
     expect(lastSearchReq.resourceIds).toEqual(
-      expect.arrayContaining([spaceBNote.resourceId, globalExplicitPin.resourceId]),
+      [spaceBNote.resourceId],
     );
     expect(lastSearchReq.resourceIds).not.toContain(spaceANotes[0]!.resourceId);
     expect(lastSearchReq.resourceIds).not.toContain(globalUnpinned.resourceId);
@@ -339,8 +339,7 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     expect(reverified.map(item => item.noteId)).toEqual([spaceBNote.noteId]);
     h.retrieval.responder = null;
 
-    // Read-does-not-grant-write: inside isolated Space B, MemoryToolExecutor can read explicit Global pin,
-    // but CANNOT overwrite, delete, move, retag, or relate it!
+    // Explicit global pins are outside the isolated tool namespace.
     const toolExec = new MemoryToolExecutor({
       service: () => svc,
       llmAvailable: () => true,
@@ -366,7 +365,8 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
       execCtxB,
     );
     expect(readGlobalPin.success).toBe(true);
-    const pinUpdatedAt = (readGlobalPin.output as { updated_at: string }).updated_at;
+    expect(readGlobalPin.output).toEqual({ found: false, note_id: globalExplicitPin.noteId });
+    const pinUpdatedAt = svc.read(globalExplicitPin.noteId)?.updatedAt;
 
     const readSpaceASecret = await toolExec.execute(
       { id: 'c2', name: 'builtin-memory_read', arguments: { note_id: spaceANotes[0]!.noteId } },

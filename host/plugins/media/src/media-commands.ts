@@ -3,13 +3,15 @@
  * view assembly, subtitle import/export and progress persistence. Transactional
  * writes are delegated to the L11 `vfsRepo.mediaTranscripts` service.
  */
+import type { Context } from '@deepseek-ai/cordis';
+import type { VfsIndexService } from '../../vfs-index/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { StorageError } from '../../../platform/storage/errors.ts';
 import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
 import { VfsError, type VfsDatabase } from '../../vfs/api.ts';
 import {
   VfsRepositoryError,
-  type FileRepository, type MediaProgressRow, type MediaTranscriptRepository,
+  type FileRepository, type MediaProgressRow, type MediaTranscriptRepository, type VfsReposService,
 } from '../../vfs-repos/api.ts';
 import type {
   BiliLinkDescriptor, MediaChapter, MediaProgressRow as WireMediaProgressRow, TranscriptView,
@@ -179,6 +181,27 @@ export function exportTranscript(
     plan_version: segment.planVersion,
   })), format);
   return { format, content, segments: done };
+}
+
+export function bindImportedSubtitle(ctx: Context,
+  mediaFileId: string, fileName: string, bytes: Uint8Array): boolean {
+  const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;
+  const repos = ctx.get('vfsRepo') as VfsReposService | undefined;
+  if (!database || !repos) return false;
+  const index = ctx.get('vfsIndex') as VfsIndexService | undefined;
+  const conn = database.getConnSafe();
+  const info = loadMediaFile(conn, mediaFileId);
+  if (index?.pdf.isRunning(info.fileId)) return false;
+  const imported = conn.transaction(tx => {
+    if (repos.mediaTranscripts.listSegments(tx, info.fileId).some(segment => segment.source === 'import')) return false;
+    importSubtitle(tx, repos.mediaTranscripts, repos.files, info, fileName, bytes);
+    return true;
+  });
+  if (imported && info.resourceId && index) {
+    void index.indexing.indexResource(info.resourceId).catch(error =>
+      ctx.logger('media').warn('Failed to index imported subtitles for %s: %s', info.fileId, String(error)));
+  }
+  return imported;
 }
 
 /** `commands.rs::import_subtitle_impl`：替换为导入段并写回转写文本投影。 */

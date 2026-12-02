@@ -279,7 +279,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     [isUser, messageId],
   );
   const isFirstAssistantTurn = useStore(store, isFirstAssistantTurnSelector);
-  const streamReconnectState = isUser ? undefined : message?._meta?.streamReconnect;
+  const streamReconnectState =
+    isUser || sessionStatus !== 'streaming'
+      ? undefined
+      : message?._meta?.streamReconnect;
   const reconnectInlineText = streamReconnectState
     ? t('messageItem.reconnect.inline', {
         attempt: streamReconnectState.retryAttempt,
@@ -1543,15 +1546,20 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     }
 
                     // 渲染所有段落
-                    return segments.map((segment) => {
+                    return segments.map((segment, segmentIndex) => {
                       if (segment.type === 'timeline') {
+                        const isLastSegmentInMessage = segmentIndex === segments.length - 1;
+                        // 仅当该时间线是本消息最后一段且非只读会话时才允许展示内联「继续执行」，
+                        // 防止继续生成产出后续内容后历史 tool_limit 块仍残留「继续执行」按钮。
+                        const timelineOnContinue =
+                          !isReadOnlySession && isLastSegmentInMessage ? handleContinue : undefined;
                         // 🔧 P0修复：使用 ActivityTimelineWithStore 响应式订阅块状态变化
                         return (
                           <React.Fragment key={segment.key}>
                             <ActivityTimelineWithStore
                               store={store}
                               blockIds={segment.blockIds}
-                              onContinue={handleContinue}
+                              onContinue={timelineOnContinue}
                               onOpenNote={handleOpenNote}
                             />
                             {/* 🔧 P4修复：渲染流式空 content 块（正常显示），BlockRenderer 内部订阅 chunk 更新 */}

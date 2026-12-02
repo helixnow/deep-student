@@ -1651,20 +1651,22 @@ interface ToolLimitNodeContentProps {
 
 const ToolLimitNodeContentInner: React.FC<ToolLimitNodeContentProps> = ({ isFirst, isLast, onContinue }) => {
   const { t } = useTranslation('chatV2');
-  // 🔧 竞态修复：添加本地防抖，防止 invoke 返回后、stream_start 到达前的窗口期重复点击
+  // 竞态修复：添加本地防抖 + 触发成功后立即隐藏，避免历史消息流残留死按钮
   const [isContinuing, setIsContinuing] = useState(false);
+  const [hasContinued, setHasContinued] = useState(false);
 
   const handleContinue = useCallback(async () => {
-    if (isContinuing || !onContinue) return;
+    if (isContinuing || hasContinued || !onContinue) return;
     setIsContinuing(true);
     try {
       await onContinue();
+      setHasContinued(true);
     } catch {
       // 错误由上层 handleContinue 处理
     } finally {
       setIsContinuing(false);
     }
-  }, [isContinuing, onContinue]);
+  }, [hasContinued, isContinuing, onContinue]);
 
   return (
     <TimelineNode
@@ -1686,8 +1688,8 @@ const ToolLimitNodeContentInner: React.FC<ToolLimitNodeContentProps> = ({ isFirs
           </span>
         </div>
 
-        {/* 🔧 继续按钮 */}
-        {onContinue && (
+        {/* 继续按钮（仅未恢复且无底部接管条时渲染单一入口） */}
+        {onContinue && !hasContinued && (
           <DsButton
             variant="outline"
             size="sm"
@@ -1943,14 +1945,20 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
                 />
               );
             } else if (node.type === 'limit') {
-              // 🔧 工具递归限制节点（带继续按钮）
+              // 工具递归限制节点：
+              // 1. 当输入栏 BlockingToolLimitBar 正在接管同一 blockId 时不重复渲染第二个「继续执行」按钮；
+              // 2. 流式恢复中或后续已有新节点时（非末项）视为已恢复，立刻隐藏按钮不留在历史流里。
+              const handledByBlockingBar =
+                pendingBlockingInteraction?.kind === 'tool_limit' &&
+                pendingBlockingInteraction.blockId === node.block.id;
+              const canShowInlineContinue = !handledByBlockingBar && !isStreaming && isLast;
               return (
                 <ToolLimitNodeContent
                   key={node.id}
                   node={node}
                   isFirst={isFirst}
                   isLast={isLast}
-                  onContinue={onContinue}
+                  onContinue={canShowInlineContinue ? onContinue : undefined}
                 />
               );
             } else if (node.type === 'askUser') {

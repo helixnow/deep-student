@@ -49,6 +49,24 @@ it('extracts the main text from compressed and UTF-16LE legacy Word pieces', asy
   await expect(new DocumentParser().extractTextFromBytes('report.doc', bytes)).resolves.toBe('Café 年报');
 });
 
+it('extracts binary PowerPoint text atoms and plain MDX', async () => {
+  const textAtom = (type: number, text: Buffer) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(type, 2);
+    header.writeUInt32LE(text.byteLength, 4);
+    return Buffer.concat([header, text]);
+  };
+  const compound = cfb.utils.cfb_new();
+  cfb.utils.cfb_add(compound, 'PowerPoint Document', Buffer.concat([
+    textAtom(0x0fa0, Buffer.from('课程\r提纲', 'utf16le')),
+    textAtom(0x0fa8, Buffer.from('Study guide', 'ascii')),
+  ]));
+  const ppt = Uint8Array.from(cfb.write(compound, { type: 'array' }) as Uint8Array);
+  const parser = new DocumentParser();
+  await expect(parser.extractTextFromBytes('course.ppt', ppt)).resolves.toBe('课程\n提纲\nStudy guide');
+  await expect(parser.extractTextFromBytes('course.mdx', Buffer.from('# Notes\n<Example />'))).resolves.toBe('# Notes\n<Example />');
+});
+
 it('extracts a web shortcut title and its full episode URL', async () => {
   const url = 'https://www.bilibili.com/video/BV1xx411c7mD/?p=7';
   const bytes = Buffer.from(`[InternetShortcut]\r\nTitle=课程第三章\r\nURL=${url}\r\n`);

@@ -10,7 +10,7 @@ import {
   ArrowLeft,
   CircleNotch,
 } from '@phosphor-icons/react';
-import { practiceApi, type PracticeSummary } from '@/api/practiceApi';
+import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
 import type { GeneratedPaper } from '@/stores/questionBankStore';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
@@ -32,6 +32,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
   const [papers, setPapers] = useState<GeneratedPaper[]>([]);
   const [records, setRecords] = useState<PracticeSummary[]>([]);
   const [revision, setRevision] = useState(0);
+  useEffect(() => onPracticeSubmitted(examId, () => setRevision(value => value + 1)), [examId]);
   const [selected, setSelected] = useState<GeneratedPaper | null>(null);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);

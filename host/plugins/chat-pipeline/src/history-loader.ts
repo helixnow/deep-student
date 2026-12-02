@@ -223,8 +223,12 @@ export class PipelineHistoryLoader {
       log.debug(`[ChatV2::pipeline] No chat history found for session=${ctx.sessionId}`);
       ctx.chatHistory = []; return;
     }
-    const [summary, ids, activeCompactionId] = this.compactionView(conn, ctx.sessionId,
-      allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId));
+    const continuing = ctx.options.isContinue === true;
+    const targetIndex = allIds.indexOf(ctx.assistantMessageId);
+    const historyIds = continuing && targetIndex >= 0
+      ? allIds.slice(0, targetIndex + 1)
+      : allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId);
+    const [summary, ids, activeCompactionId] = this.compactionView(conn, ctx.sessionId, historyIds);
     if (!ids.length) {
       log.debug(`[ChatV2::pipeline] No chat history after excluding current messages for session=${ctx.sessionId}`);
       ctx.chatHistory = summary === null ? [] : [summary]; return;
@@ -239,7 +243,12 @@ export class PipelineHistoryLoader {
     const history: LegacyChatMessage[] = [];
     let lastUser: number | null = null;
     for (const message of messages) {
-      const blocks = filterBlocksForActiveVariant(message, byMessage.get(message.id) ?? []);
+      const resumingMessage = continuing && message.id === ctx.assistantMessageId;
+      const resumeVariantId = resumingMessage ? ctx.options.continueVariantId : null;
+      const blocks = filterBlocksForActiveVariant(
+        resumeVariantId ? { ...message, activeVariantId: resumeVariantId } : message,
+        byMessage.get(message.id) ?? [],
+      );
       const wsInjections = message.role === 'assistant' ? partitionWorkspaceInjections(blocks) : null;
       if (wsInjections !== null && wsInjections.legacy.length > 0) {
         for (const wsMsg of wsInjections.legacy) {
@@ -271,7 +280,11 @@ export class PipelineHistoryLoader {
       for (const block of blocks) {
         if (block.type === 'thinking') {
           if (block.content != null && block.content !== '') pendingThinking = pendingThinking === null ? block.content : `${pendingThinking}\n${block.content}`;
-        } else if (isToolCallBlock(block)) { tools.push([pendingThinking, block]); pendingThinking = null; }
+        } else if (isToolCallBlock(block)
+          && (!resumingMessage || block.status === 'success' || block.toolOutput != null)) {
+          tools.push([pendingThinking, block]);
+          pendingThinking = null;
+        }
       }
       const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking').map(b => b.content ?? '').join('') || null;
       let override: string | null = null;

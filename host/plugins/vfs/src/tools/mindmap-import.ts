@@ -391,7 +391,7 @@ export async function importMindmapBytesToFolder(
       format = detected === 'text' ? 'text' : 'markdown';
   }
 
-  const title = customTitle || rustTrim(valueString(root.text) ?? '') || fallback;
+  const title = customTitle || fallback;
   const doc = {
     version: '1.0',
     root,

@@ -113,6 +113,8 @@ export interface BatchPracticeWorkspaceProps {
   practiceId?: string;
   submitted?: boolean;
   onBack: () => void;
+  /** 外层宿主（如错题重做弹窗）已承载返回/关闭入口时隐藏重复返回键 */
+  hideBackButton?: boolean;
   onChanged?: () => void;
   onFlushReady?: (flush: (() => Promise<void>) | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
@@ -126,6 +128,7 @@ export default function BatchPracticeWorkspace({
   practiceId,
   submitted,
   onBack,
+  hideBackButton = false,
   onChanged,
   onFlushReady,
   onDirtyChange,
@@ -1085,21 +1088,23 @@ export default function BatchPracticeWorkspace({
           data-testid="batch-desktop-toolbar"
           className="@container flex h-9 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto scrollbar-none border-b border-border/35 bg-background/95 px-2.5 backdrop-blur-sm"
         >
-          <DsButton
-            variant="ghost"
-            size="icon"
-            iconOnly
-            aria-label={t('common:back')}
-            title={t('common:back')}
-            disabled={busy || uploading}
-            onClick={() => void leave()}
-            className={cn(
-              '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
-              coarseHitClassFor28,
-            )}
-          >
-            <ArrowLeft size={16} />
-          </DsButton>
+          {!hideBackButton && (
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              aria-label={t('common:back')}
+              title={t('common:back')}
+              disabled={busy || uploading}
+              onClick={() => void leave()}
+              className={cn(
+                '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
+                coarseHitClassFor28,
+              )}
+            >
+              <ArrowLeft size={16} />
+            </DsButton>
+          )}
           <span
             className="min-w-[4.5rem] max-w-[9.5rem] @[860px]:max-w-[15rem] shrink truncate text-sm font-medium text-foreground"
             title={attempt?.title ?? draft?.title}

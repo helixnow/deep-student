@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 
 import { UnifiedPreviewToolbar, type ToolbarPreviewType, type SlideNavInfo } from './UnifiedPreviewToolbar';
@@ -32,6 +32,10 @@ interface RichDocumentPreviewProps {
   bodyClassName?: string;
   /** 资源 id：DOCX / PPTX 提供时启用划词（解释 / 翻译 / 存为笔记 / 制卡 / 添加到聊天） */
   resourceId?: string;
+  /** 下载当前文件到本地（由宿主提供真实落盘实现） */
+  onDownload?: () => void | Promise<void>;
+  /** 下载进行中状态 */
+  isDownloading?: boolean;
 }
 
 /** 选区所在的幻灯片 / 节（与工作台 FilePreviewAppWindow 同一口径） */
@@ -74,6 +78,8 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
   rootClassName,
   bodyClassName,
   resourceId,
+  onDownload,
+  isDownloading = false,
 }) => {
   const [slideNav, setSlideNav] = useState<SlideNavState>(null);
   const isNarrow = useIsMobile();
@@ -226,8 +232,8 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
   }, []);
 
   return (
-    <div ref={rootRef} className={cn('relative flex h-full min-h-0 flex-col overflow-hidden', rootClassName)}>
-      <div className={cn('min-h-0 flex-1 overflow-hidden', bodyClassName)}>
+    <div ref={rootRef} className={cn('relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden', rootClassName)}>
+      <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden', bodyClassName)}>
         <Suspense fallback={fallback}>
           {kind === 'docx' && (
             <DocxPreview
@@ -245,6 +251,8 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
               className="h-full"
               zoomScale={zoomScale}
               fontScale={fontScale}
+              onDownload={onDownload}
+              isDownloading={isDownloading}
             />
           )}
           {kind === 'pptx' && (
@@ -268,6 +276,8 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
           onZoomReset={onZoomReset}
           onFontReset={onFontReset}
           slideNav={slideNav}
+          onDownload={onDownload}
+          isDownloading={isDownloading}
         />
       )}
       {selectionEnabled && (

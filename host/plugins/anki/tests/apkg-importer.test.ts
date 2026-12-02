@@ -325,31 +325,40 @@ function makeModernCollection(
           factor INTEGER NOT NULL DEFAULT 0, reps INTEGER NOT NULL DEFAULT 0,
           lapses INTEGER NOT NULL DEFAULT 0
       );
-      CREATE TABLE notetypes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, config BLOB NOT NULL);
-      CREATE TABLE decks (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE notetypes (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, config BLOB NOT NULL);
+      CREATE TABLE decks (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
       CREATE TABLE fields (
-          ntid INTEGER NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL,
-          PRIMARY KEY (ntid, ord)
-      );
+          ntid INTEGER NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+          PRIMARY KEY (ntid, ord), UNIQUE (ntid, name)
+      ) WITHOUT ROWID;
     `);
-    handle.run('INSERT INTO decks (id, name) VALUES (1, ?1)', ['Parent\u001fChild']);
-    for (const [id, name, kind, fields] of notetypes) {
-      const config = kind === 1 ? Buffer.from([0x08, 0x01]) : Buffer.alloc(0);
-      handle.run('INSERT INTO notetypes (id, name, config) VALUES (?1, ?2, ?3)', [id, name, config]);
-      fields.forEach((fieldName, ord) => {
-        handle.run('INSERT INTO fields (ntid, ord, name) VALUES (?1, ?2, ?3)', [id, ord, fieldName]);
-      });
-    }
-    for (const [id, mid, tags, fields] of notes) {
-      handle.run('INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)', [id, mid, tags, fields]);
-    }
-    for (const [id, nid, ord, sched] of cards) {
-      handle.run(
-        `INSERT INTO cards (id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses)
-         VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
-        [id, nid, ord, sched.type, sched.queue, sched.due, sched.ivl, sched.factor, sched.reps, sched.lapses],
-      );
-    }
+    handle.transaction(tx => {
+      tx.run('INSERT INTO decks (id, name) VALUES (1, ?1)', ['Parent\u001fChild']);
+      for (const [id, name, kind, fields] of notetypes) {
+        const config = kind === 1 ? Buffer.from([0x08, 0x01]) : Buffer.alloc(0);
+        tx.run('INSERT INTO notetypes (id, name, config) VALUES (?1, ?2, ?3)', [id, name, config]);
+        fields.forEach((fieldName, ord) => {
+          tx.run('INSERT INTO fields (ntid, ord, name) VALUES (?1, ?2, ?3)', [id, ord, fieldName]);
+        });
+      }
+      for (const [id, mid, tags, fields] of notes) {
+        tx.run('INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)', [id, mid, tags, fields]);
+      }
+      for (const [id, nid, ord, sched] of cards) {
+        tx.run(
+          `INSERT INTO cards (id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses)
+           VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
+          [id, nid, ord, sched.type, sched.queue, sched.due, sched.ivl, sched.factor, sched.reps, sched.lapses],
+        );
+      }
+    }, { behavior: 'immediate' });
+    // Build indexes with a registered collation, then reopen the fixture with Anki's schema.
+    handle.exec(`
+      PRAGMA writable_schema = ON;
+      UPDATE sqlite_schema SET sql = replace(sql, 'COLLATE NOCASE', 'COLLATE unicase')
+      WHERE name IN ('decks', 'notetypes', 'fields');
+      PRAGMA writable_schema = OFF;
+    `);
   } finally {
     env.storage.close(handle);
   }
@@ -996,7 +1005,7 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     expect(documentSessionSource(result.documentId)).toBeNull();
   });
 
-  it('modern_anki21b_package_imports_cards_media_and_schedule', () => {
+  it('modern_anki21b_package_with_unicase_schema_imports_cards_media_and_schedule', () => {
     const mediaDir = tempDir('modern-media');
     const collection = makeModernCollection(
       [
@@ -1047,6 +1056,26 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     expect(cloze!.text).toBe('A {{c1::cloze}} note');
     expect(Object.hasOwn(cloze!.extra_fields, 'AnkiIvl')).toBe(false);
   });
+
+  it('imports 21,788 modern cards in batches and keeps every new card in state zero', () => {
+    const cardCount = 21_788;
+    const ids = Array.from({ length: cardCount }, (_, index) => index + 1);
+    const collection = makeModernCollection(
+      [[100, 'Basic', 0, ['Front', 'Back']]],
+      ids.map(id => [id, 100, '', `Question ${id}\u001fAnswer`]),
+      ids.map(id => [id, id, 0, sch()]),
+    );
+    const apkg = makeApkg([['collection.anki21b', zstdBytes(collection)]]);
+    const result = service().withReviewEnqueue().importBytes(apkg, 'large.apkg', null);
+    expect(result.importedCards).toBe(cardCount);
+    expect(result.reviewEnqueue).toEqual({ enqueued: cardCount, withHistory: 0, suspended: 0 });
+    expect(db.pluck<number>(
+      `SELECT COUNT(*) FROM fsrs_card_states s
+       JOIN anki_cards ac ON ac.id = s.anki_card_id
+       WHERE ac.source_id = ?1 AND s.state = ?2 AND s.reps = 0`,
+      [result.documentId, FSRS_STATE_NEW],
+    )).toBe(cardCount);
+  }, 30_000);
 
   it('async_import_uses_native_compression_for_collection_manifest_and_media', async () => {
     const mediaDir = tempDir('native-media');

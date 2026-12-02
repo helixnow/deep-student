@@ -50,14 +50,15 @@ export function renderCardPreviewMathHtml(text: string, options: { inline?: bool
   return html;
 }
 
-const SAFE_ANKI_HTML_RE = /<\/?(?:b|strong|i|em|u|s|del|sub|sup|br|p|div|span|font|center|ul|ol|li|hr|h[1-6]|blockquote|img|audio|video)\b[^>]*>|\[sound:[^\]]+\]|&(?:nbsp|amp|lt|gt|quot|#39);/i;
+const SAFE_ANKI_HTML_RE = /<\/?(?:b|strong|i|em|u|s|del|sub|sup|br|p|div|span|font|center|ul|ol|li|hr|h[1-6]|blockquote|img|audio|video|html|body|head|script|style|link|meta|code|pre|a|table|thead|tbody|tfoot|tr|td|th)\b[^>]*>|<!--|<!doctype\b|\[sound:[^\]]+\]|&(?:nbsp|amp|lt|gt|quot|#39);/i;
+const DISCARD_HTML_RE = /<(head|style|script)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<!doctype\b[^>]*>|<(?:link|meta)\b[^>]*>/gi;
 const IMG_TAG_RE = /<img\b([^>]*?)\/?>/gi;
 const AUDIO_TAG_RE = /<audio\b[^>]*>[\s\S]*?<\/audio>|<audio\b[^>]*\/?>/gi;
 const VIDEO_TAG_RE = /<video\b[^>]*>[\s\S]*?<\/video>|<video\b[^>]*\/?>/gi;
 const SOUND_TOKEN_RE = /\[sound:([^\]]+)\]/gi;
 const SAFE_INLINE_TAG_RE = /<(\/?)(b|strong|i|em|u|s|del|sub|sup|br)\b[^>]*>/gi;
-const STRIP_WRAPPER_TAG_RE = /<\/?(?:span|font|center)\b[^>]*>/gi;
-const BLOCK_BREAK_TAG_RE = /<\/?(?:p|div|ul|ol|li|hr|h[1-6]|blockquote)\b[^>]*>/gi;
+const STRIP_WRAPPER_TAG_RE = /<\/?(?:span|font|center|html|body|code|a)\b[^>]*>/gi;
+const BLOCK_BREAK_TAG_RE = /<\/?(?:p|div|ul|ol|li|hr|h[1-6]|blockquote|pre|table|thead|tbody|tfoot|tr|td|th)\b[^>]*>/gi;
 const MEDIA_FILENAME_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|tiff?|mp3|ogg|oga|opus|wav|m4a|aac|flac|webm|mp4)(?:$|[?#])/i;
 const IMAGE_FILENAME_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|tiff?)(?:$|[?#])/i;
 const AUDIO_FILENAME_EXT_RE = /\.(?:mp3|ogg|oga|opus|wav|m4a|aac|flac|webm)(?:$|[?#])/i;
@@ -214,9 +215,10 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
 
   let sawImg = false;
   let sawAudio = false;
+  const body = text.replace(DISCARD_HTML_RE, '');
   let prepared: string;
   if (inline) {
-    prepared = text
+    prepared = body
       .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
         if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
         sawImg = true;
@@ -241,7 +243,7 @@ export function renderAnkiCardPreviewHtml(text: string | null | undefined, optio
       else if (sawAudio) prepared = '[音频]';
     }
   } else {
-    prepared = text
+    prepared = body
       .replace(IMG_TAG_RE, (fullMatch, attrs: string) => {
         if (!isValidCardImageSrc(extractImgSrc(attrs))) return fullMatch;
         return formatImgPlaceholder(attrs);
@@ -297,7 +299,7 @@ export const CardMathText: React.FC<CardMathTextProps> = ({
     if (html) ensureKatexStyles();
   }, [html]);
 
-  if (!html) return className ? <span className={className}>{text}</span> : <>{text}</>;
+  if (html === null) return className ? <span className={className}>{text}</span> : <>{text}</>;
   return (
     <span
       className={className}

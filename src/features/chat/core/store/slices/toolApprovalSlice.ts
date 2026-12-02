@@ -1,4 +1,3 @@
-import i18n from 'i18next';
 import { invoke } from '@tauri-apps/api/core';
 import type { AttachmentMeta } from '../../types/message';
 import type { ContextRef } from '../../../resources/types';
@@ -500,102 +499,14 @@ export function createToolApprovalSlice(
         }
       };
 
-      const resolveInheritedSourceBundle = async (targetId: string) => {
-        const currentState = getState();
-        const origMsg = currentState.messageMap?.get?.(targetId);
-        if (!origMsg) return null;
-        const existingInherited = origMsg._meta?.inheritedSourceBundle as { total?: number } | undefined;
-        try {
-          const { extractSourcesFromMessageBlocks, extractSourcesFromSharedContext } = await import(
-            '../../../components/panels/sourceAdapter'
-          );
-          const origBlocks = (origMsg.blockIds ?? [])
-            .map((id) => currentState.blocks?.get?.(id))
-            .filter((block): block is NonNullable<typeof block> => Boolean(block));
-          const fromBlocks = extractSourcesFromMessageBlocks(origBlocks);
-          if (fromBlocks && fromBlocks.total > 0) return fromBlocks;
-          if (origMsg.sharedContext) {
-            const fromShared = extractSourcesFromSharedContext(origMsg.sharedContext);
-            if (fromShared && fromShared.total > 0) return fromShared;
-          }
-        } catch {
-          // ignore dynamic import errors in isolated unit tests
-        }
-        return existingInherited && (existingInherited.total ?? 0) > 0 ? existingInherited : null;
-      };
-
+      const continueCallback = getState()._continueMessageCallback;
+      if (!continueCallback) return;
       const stoppedRollback = clearStoppedMarkers(messageId, variantId);
-
-      const { inputValue: preservedDraft, inputValueDirty: preservedDraftDirty } = getState();
-      const continueCallback = (getState() as ChatStoreState & ChatStore & {
-        _continueMessageCallback?: ((messageId: string, variantId?: string) => Promise<void>) | null;
-      })._continueMessageCallback;
-
-      if (continueCallback) {
-        try {
-          await continueCallback(messageId, variantId);
-          console.log('[ChatStore] continueMessage succeeded (same-message continue):', messageId);
-          return;
-        } catch (error) {
-          const errorMsg = getErrorMessage(error);
-          const isStreamConflict = errorMsg.includes('register stream') ||
-            errorMsg.includes('already') ||
-            getState().sessionStatus === 'streaming';
-          const isTodoFallback = errorMsg.includes('No incomplete TODO list found');
-          if (isStreamConflict || !isTodoFallback) {
-            restoreStoppedMarkers(stoppedRollback);
-            console.warn(
-              '[ChatStore] continueMessage failed, NOT falling back to sendMessage:',
-              errorMsg,
-            );
-            throw error;
-          }
-          console.debug(
-            '[ChatStore] continueMessage callback returned TODO fallback, falling back to sendMessage:',
-            errorMsg,
-          );
-        }
-      }
-
-      const inheritedSourceBundle = await resolveInheritedSourceBundle(messageId);
-      const origSharedContext = getState().messageMap?.get?.(messageId)?.sharedContext;
-      const existingMessageIds = new Set(getState().messageOrder ?? []);
       try {
-        await getState().sendMessage(i18n.t('chatV2:store.continueMessage'));
-        if (inheritedSourceBundle || origSharedContext) {
-          const afterState = getState();
-          const streamingId = afterState.currentStreamingMessageId;
-          const newAssistantId =
-            (streamingId && streamingId !== messageId && !existingMessageIds.has(streamingId) ? streamingId : null)
-            ?? [...(afterState.messageOrder ?? [])]
-              .reverse()
-              .find((id) => {
-                if (id === messageId || existingMessageIds.has(id)) return false;
-                return afterState.messageMap?.get?.(id)?.role === 'assistant';
-              })
-            ?? null;
-
-          if (newAssistantId && afterState.messageMap?.has?.(newAssistantId)) {
-            const targetAssistant = afterState.messageMap.get(newAssistantId)!;
-            const nextMessages = new Map(afterState.messageMap);
-            nextMessages.set(newAssistantId, {
-              ...targetAssistant,
-              ...(origSharedContext && !targetAssistant.sharedContext ? { sharedContext: origSharedContext } : {}),
-              _meta: {
-                ...targetAssistant._meta,
-                ...(inheritedSourceBundle ? { inheritedSourceBundle } : {}),
-              },
-            });
-            set({ messageMap: nextMessages });
-          }
-        }
+        await continueCallback(messageId, variantId);
       } catch (error) {
         restoreStoppedMarkers(stoppedRollback);
         throw error;
-      } finally {
-        if (preservedDraft !== '' && getState().inputValue === '') {
-          set({ inputValue: preservedDraft, inputValueDirty: preservedDraftDirty });
-        }
       }
     },
 

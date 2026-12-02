@@ -3456,6 +3456,8 @@
       "upload_failed": "上传失败",
       "unknown_error_occurred": "发生了未知错误",
       "unsupported_on_platform": "当前设备暂不支持此功能，请在桌面端使用。",
+      "asr_not_configured": "语音转写尚未配置，请在设置中完成语音服务配置后重试。",
+      "network_fetch_failed": "网络连接暂时中断，可点击重试。",
       "unserializable_error": "发生了无法序列化的错误",
       "tts_unavailable": "语音合成不可用",
       "tts_not_supported": "当前环境不支持语音合成"

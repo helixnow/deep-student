@@ -194,15 +194,20 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         return null;
       }));
     ctx.inject(['chatSession'], linked => {
-      linked.chatSession.createStudySpaceGroup = (request) =>
-        createGroupAction(db(), vfs(), request, runtimeRoots, log);
+      linked.chatSession.createStudySpaceGroup = (request) => {
+        const group = createGroupAction(db(), vfs(), request, runtimeRoots, log);
+        ctx.backendEvents.emit('chat-v2:groups-updated', group.id);
+        return group;
+      };
       linked.chatSession.updateStudySpaceGroup = (request) => {
         const withId = request as UpdateGroupRequest & { groupId?: string; id?: string };
         const targetGroupId = rustTrim(withId.groupId ?? withId.id ?? '');
         if (targetGroupId === '') {
           throw new ChatV2Error('Validation', 'groupId is required to update a Study Space group');
         }
-        return updateGroupAction(db(), vfs(), targetGroupId, request, runtimeRoots);
+        const group = updateGroupAction(db(), vfs(), targetGroupId, request, runtimeRoots);
+        ctx.backendEvents.emit('chat-v2:groups-updated', group.id);
+        return group;
       };
     });
 

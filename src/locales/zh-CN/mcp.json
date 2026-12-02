@@ -356,7 +356,7 @@
     "role_pack_get": "获取角色包",
     "role_pack_list": "列出角色包",
     "role_pack_validate": "校验角色包",
-    "runtime_root_request": "请求运行时目录授权",
+    "runtime_root_request": "授权读取本地资料文件夹",
     "scholar_search": "学术搜索",
     "self_inspect": "环境自检",
     "session_archive": "归档会话",

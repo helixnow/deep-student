@@ -237,6 +237,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
       const masteryStates: unknown[] = [];
       const wrongQuestions: Array<{ questionId: string; examId: string }> = [];
       const correctQuestionIds: string[] = [];
+      const affectedExamIds = new Set<string>();
       for (const question of draft.questions) {
         const live = host.questions.getQuestion(tx, question.id);
         const rawAnswer = draft.answers[question.id];
@@ -252,7 +253,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
             manual ? 'ai' : 'auto', `practice:${draft.id}:${question.id}`,
             practiceQuestionSnapshot(question), materialSnapshotJson(question.materials));
           host.questions.submitAnswer(tx, question.id, answer, isCorrect, manual);
-          host.questions.refreshStats(tx, live.exam_id);
+          affectedExamIds.add(live.exam_id);
           if (isCorrect !== null) {
             const state = requireMastery(host).recordQbankAnswerWithConn(
               tx, submissionId, question.id, question.tags, isCorrect);
@@ -271,6 +272,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
           source_available: live !== null, grading_diagnostics: null, grading_drafts: [],
         });
       }
+      for (const examId of affectedExamIds) host.questions.refreshStats(tx, examId);
       const elapsedSeconds = draft.duration_seconds !== null && draft.deadline !== null
         ? (() => {
           const parsedDeadline = parseRfc3339(draft.deadline);

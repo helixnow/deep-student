@@ -246,8 +246,8 @@ export const BlockingAskUserBar: React.FC<BlockingAskUserBarProps> = React.memo(
     if (hasResponded) {
       return (
         <div className="flex items-center gap-2 px-3 py-2.5 text-sm text-muted-foreground">
-          <Check size={16} className="text-[color:var(--button-primary-foreground)]" />
-          <span>{t('askUser.responded')}</span>
+          <Check size={16} className="shrink-0 text-[color:var(--button-primary-foreground)]" />
+          <span className="whitespace-nowrap">{t('askUser.responded')}</span>
         </div>
       );
     }

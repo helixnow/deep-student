@@ -287,20 +287,29 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         }
 
         if (messageExists && payload.messageId && payload.modelId) {
-          // 普通会话：消息已存在，仅更新 modelId
+          // 普通会话：消息已存在，仅更新 modelId（并清理上一次残留的重连进度）
           logMultiVariant('adapter', 'stream_start_update_meta', {
             messageId: payload.messageId,
             modelId: payload.modelId,
           }, 'success');
-          host.store.updateMessageMeta(payload.messageId, { modelId: payload.modelId });
+          host.store.updateMessageMeta(payload.messageId, {
+            modelId: payload.modelId,
+            ...clearStreamReconnectMetaPatch(),
+          });
         } else if (messageExists && payload.messageId && fallbackModelId) {
           // 🔧 回退：stream_start 未携带 modelId 时使用当前模型
           logMultiVariant('adapter', 'stream_start_fallback_model', {
             messageId: payload.messageId,
             modelId: fallbackModelId,
           }, 'warning');
-          host.store.updateMessageMeta(payload.messageId, { modelId: fallbackModelId });
+          host.store.updateMessageMeta(payload.messageId, {
+            modelId: fallbackModelId,
+            ...clearStreamReconnectMetaPatch(),
+          });
         } else if (messageExists) {
+          if (payload.messageId) {
+            host.store.updateMessageMeta(payload.messageId, clearStreamReconnectMetaPatch());
+          }
           logMultiVariant('adapter', 'stream_start_no_modelId', {
             messageId: payload.messageId,
             hasMessageId: !!payload.messageId,

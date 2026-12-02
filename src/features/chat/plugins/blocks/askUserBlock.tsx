@@ -421,15 +421,17 @@ const AskUserAnswerSummary: React.FC<AskUserAnswerSummaryProps> = ({
   <div
     data-testid={testId}
     className={cn(
-      'flex items-center gap-2 px-3 py-2.5 text-sm',
+      'flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-2.5 text-sm',
       borderedFooter && 'border-t border-border/30 bg-muted/20'
     )}
   >
-    {showCheckIcon && <Check size={14} className="flex-shrink-0 text-success" />}
-    <span className="text-muted-foreground">{label}:</span>
-    <span className="font-medium text-foreground">{value}</span>
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
+      {showCheckIcon && <Check size={14} className="flex-shrink-0 text-success" />}
+      <span>{label}:</span>
+    </span>
+    <span className="min-w-0 break-words font-medium text-foreground">{value}</span>
     {sourceLabel && (
-      <span className="text-xs text-muted-foreground">({sourceLabel})</span>
+      <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">({sourceLabel})</span>
     )}
   </div>
 );

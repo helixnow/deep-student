@@ -27,6 +27,7 @@ export interface DecodedUserReplayLlmContent {
  *   history reconstructs byte-identical content block arrays for KV-cache stability.
  */
 export function encodeUserReplayLlmContent(execution: PipelineContext): string | null {
+  if (execution.options.isContinue === true) return null;
   const compiled = execution.compiledCurrentUserMessage;
   if (compiled === null) return null;
   const parts = compiled.multimodal_content;

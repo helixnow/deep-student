@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { create } from 'zustand';
 import { SESSION_LIST_PAGE_SIZE } from '../core/constants';
@@ -239,12 +240,15 @@ function installGlobalListeners(): () => void {
   };
   window.addEventListener('chat-v2:sessions-updated', handleMutation);
   window.addEventListener('chat-v2:groups-updated', handleMutation);
+  const stopHostListener = listen('chat-v2:groups-updated', handleMutation);
+  void stopHostListener.catch(() => {});
   document.addEventListener('visibilitychange', handleVisibilityChange);
   return () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = null;
     window.removeEventListener('chat-v2:sessions-updated', handleMutation);
     window.removeEventListener('chat-v2:groups-updated', handleMutation);
+    void stopHostListener.then(unlisten => unlisten(), () => {});
     document.removeEventListener('visibilitychange', handleVisibilityChange);
   };
 }

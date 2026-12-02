@@ -297,7 +297,7 @@
     "truncation": {
       "banner": "回复可能因长度限制未完整输出",
       "stoppedBanner": "已暂停生成，可继续补充后续内容",
-      "interruptedBanner": "连接中途中断，回复尚未完整生成，可从当前位置继续",
+      "interruptedBanner": "连接中途中断，回复尚未完整生成",
       "continue": "继续生成",
       "continuing": "正在继续…"
     },
@@ -1321,7 +1321,7 @@
     "archiveGroupDesc": "归档后该分组会从当前分组列表中隐藏，其中的会话不会被删除。确定要归档“{{name}}”吗？",
     "archiveGroupConfirm": "确认归档",
     "groupName": "分组名称",
-    "groupNamePlaceholder": "一句话描述要完成的任务",
+    "groupNamePlaceholder": "例如：法考商经 / 408 操作系统",
     "groupIcon": "分组图标",
     "groupIconPlaceholder": "如：book 或 folder",
     "groupColor": "分组颜色",
@@ -1337,6 +1337,8 @@
     "groupDefaultRuntimeRootAuthorizeFailed": "绑定关联学习文件夹失败",
     "groupDefaultRuntimeRootLoadFailed": "加载可绑定目录失败",
     "groupDefaultSkills": "默认技能",
+    "groupAdvancedSkills": "高级能力配置",
+    "groupAdvancedSkillsHint": "按需为本空间预选内置能力；留空时由 AI 自动按需调用。",
     "groupPinnedResources": "关联来源",
     "groupPinnedResourcePlaceholder": "输入资源 ID（如 note_xxx、tb_xxx）后回车添加",
     "groupPinnedResourcesHint": "关联的来源资料会在该分组下的所有会话中自动注入为上下文",
@@ -2066,6 +2068,12 @@
     "userReasonLabel": "用户说明",
     "runtimeRoot": "运行目录",
     "runtimeCwd": "工作目录",
+    "workspaceRootLabel": "默认学习文件夹",
+    "localFolderLabel": "本地资料文件夹",
+    "complexCommand": "复合脚本命令",
+    "shellFlagNet": "允许联网",
+    "shellFlagOps": "多步命令",
+    "shellFlagRunner": "运行脚本",
     "timeout": "审批超时",
     "timedOutWaiting": "已超时，等待系统自动拒绝",
     "resolution": {
@@ -2170,7 +2178,11 @@
       "customAgentRemoveWithTitle": "将删除自定义子代理 persona：{{fileName}}（{{title}}，不可恢复）",
       "modelProfileAdd": "将在已有供应商下新增模型配置：{{model}}",
       "modelProfileAddWithBaseUrl": "将新增模型配置：{{model}}（供应商地址 {{baseUrl}}；密钥已脱敏，确认后加密保存）",
-      "generic": "将执行工具：{{tool}}"
+      "runtimeRootRequest": "授权读取本地资料文件夹",
+      "runtimeRootRequestWithPath": "授权读取本地资料文件夹：{{path}}",
+      "runtimeRootRequestWrite": "授权读写本地资料文件夹",
+      "runtimeRootRequestWriteWithPath": "授权读写本地资料文件夹：{{path}}",
+      "generic": "将执行操作：{{tool}}"
     }
   },
   "skillInstall": {

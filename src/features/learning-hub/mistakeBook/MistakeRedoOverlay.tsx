@@ -126,6 +126,7 @@ export default function MistakeRedoOverlay({
             submitted={submitted}
             onFlushReady={installFlush}
             onBack={() => void close()}
+            hideBackButton
             isActive
           />
         </div>

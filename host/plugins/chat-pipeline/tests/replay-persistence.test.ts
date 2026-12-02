@@ -71,6 +71,23 @@ describe('persistence.rs:423–537 L03 orchestration with requested L04 writer',
     expect(() => host.ctx.chatPipeline.persistUserLlmContentEarly(execution('wrapped'), store)).toThrow('write failed');
   });
 
+  it('preserves the original user replay while recording tool calls during continuation', () => {
+    const pipeline = host.ctx.chatPipeline;
+    const store = host.ctx.get('replayWriter') as ReplaySidecarWriter;
+    const update = vi.mocked(writer.updateBlockReplayWithConn);
+    update.mockClear();
+    const ctx = execution('recompiled user text');
+    ctx.options.isContinue = true;
+    ctx.toolResults = [{ blockId: 'blk_resumed', toolCallId: 'tc_resumed', toolName: 't',
+      input: {}, output: 'done', success: true }];
+    const conn = host.ctx.chatSession.database.getConnSafe();
+    pipeline.persistUserLlmContentEarly(ctx, store);
+    pipeline.persistReplaySidecar(conn, ctx, 'blk_first', null, store);
+    expect(update.mock.calls).toEqual([
+      [conn, 'blk_resumed', { llmContent: null, toolCallId: 'tc_resumed', roundText: null }],
+    ]);
+  });
+
   it('persist_replay_sidecar writes user then eligible dirty tool results using the caller connection', () => {
     const store = host.ctx.get('replayWriter') as ReplaySidecarWriter;
     const update = vi.mocked(writer.updateBlockReplayWithConn);

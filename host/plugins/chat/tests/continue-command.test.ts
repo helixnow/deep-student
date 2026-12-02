@@ -82,8 +82,9 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(streaming).toBe(true);
     expect(window).toEqual({ window: 'main', webview: 'main' });
     expect(request).toMatchObject({ sessionId: SESSION, content: 'question ', assistantMessageId: 'msg_a1',
-      userMessageId: null, pathMap: null, workspaceId: null });
+      userMessageId: 'msg_u1', pathMap: null, workspaceId: null });
     expect(request.options).toEqual({ modelId: 'cfg_vision', temperature: Math.fround(0.3), isContinue: true, continueVariantId: 'var_p',
+      targetVariantId: 'var_p', skipUserMessageSave: true, skipAssistantMessageSave: true, parallelModelIds: null,
       streamGeneration: request.options!.streamGeneration });
     expect(typeof request.options!.streamGeneration).toBe('bigint');
     expect(host.ctx.chatState.hasActiveStream(SESSION)).toBe(false);
@@ -91,6 +92,21 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(logs).toContain('[ChatV2::handlers] Found incomplete TODO list: id=todo_c, title=Continue task, progress=1/2');
     expect(logs).toContain('[ChatV2::handlers] Continue: model_id=Some("cfg_vision"), is_multimodal=true');
     expect(logs).toContain(`[ChatV2::handlers] Continue execution completed: session_id=${SESSION}, message_id=msg_a1`);
+  });
+
+  it('resumes a stopped turn with a completed tool receipt and completed todo list', async () => {
+    message('msg_u1', 'user', 1, 'Choose a study plan');
+    message('msg_a1', 'assistant', 2, 'I can adapt the plan.', { _meta: { stoppedByUser: true } });
+    todo('msg_a1', null, DONE);
+    createBlock(f.db, {
+      id: 'blk_answer', messageId: 'msg_a1', type: 'ask_user', status: 'success',
+      toolName: 'builtin-ask_user', toolOutput: { selected: ['Evening sessions'] }, blockIndex: 1,
+    });
+    expect(await invoke('msg_a1')).toBe('msg_a1');
+    expect(requests[0]!.request).toMatchObject({
+      userMessageId: 'msg_u1', assistantMessageId: 'msg_a1',
+      options: { isContinue: true, skipUserMessageSave: true, skipAssistantMessageSave: true },
+    });
   });
 
   it('continues the selected message and leaves another message’s unfinished list untouched', async () => {
@@ -104,7 +120,7 @@ describe('send_message.rs chat_v2_continue_message', () => {
     await host.ctx.chatState.shutdownTasks(1000);
     expect(requests).toHaveLength(1);
     expect(requests[0]!.request).toMatchObject({ assistantMessageId: 'msg_a2', content: 'second question',
-      userMessageId: null, options: { isContinue: true, continueVariantId: null } });
+      userMessageId: 'msg_u2', options: { isContinue: true, continueVariantId: null } });
     expect(getTodoList(SESSION)).toBeNull();
 
     expect(await invoke('msg_a1', 'var_p')).toBe('msg_a1');
@@ -254,7 +270,7 @@ describe('send_message.rs chat_v2_continue_message', () => {
       sessionId: SESSION,
       content: 'explain quantum tunneling',
       assistantMessageId: 'msg_a1',
-      userMessageId: null,
+      userMessageId: 'msg_u1',
     });
     expect(requests[0]!.request.options).toMatchObject({
       modelId: 'cfg_vision',
@@ -275,7 +291,7 @@ describe('send_message.rs chat_v2_continue_message', () => {
     expect(requests[0]!.request).toMatchObject({
       sessionId: SESSION,
       assistantMessageId: 'msg_a1',
-      userMessageId: null,
+      userMessageId: 'msg_u1',
     });
     expect(requests[0]!.request.options).toMatchObject({
       isContinue: true,
@@ -290,7 +306,7 @@ describe('send_message.rs chat_v2_continue_message', () => {
     await host.ctx.chatState.shutdownTasks(1000);
     expect(requests).toHaveLength(1);
     expect(requests[0]!.request.assistantMessageId).toBe('msg_a1');
-    expect(requests[0]!.request.userMessageId).toBeNull();
+    expect(requests[0]!.request.userMessageId).toBe('msg_u1');
     expect(requests[0]!.request.options).toMatchObject({ isContinue: true });
   });
 
@@ -310,7 +326,7 @@ describe('send_message.rs chat_v2_continue_message', () => {
       sessionId: SESSION,
       content: 'derive Maxwell equations',
       assistantMessageId: 'msg_a1',
-      userMessageId: null,
+      userMessageId: 'msg_u1',
     });
     expect(requests[0]!.request.options).toMatchObject({
       modelId: 'cfg_vision',

@@ -337,7 +337,7 @@ export function parseCollectionDatabase(
 
   try {
     try {
-      prepareReadOnlyCollection(db);
+      prepareReadOnlyCollection(db, modernSchema);
     } catch (error) {
       throw collectionSqlError(error);
     }

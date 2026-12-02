@@ -462,14 +462,14 @@ export const InlineCardItem: React.FC<InlineCardItemProps> = ({
         <span className="flex-shrink-0 h-6 min-w-6 px-1 rounded-md bg-muted flex items-center justify-center text-xs font-medium text-muted-foreground tabular-nums mt-0.5">
           {index + 1}
         </span>
-        {/* 内容（cloze 挖空高亮：正面隐藏、背面显示答案） */}
+        {/* 内容（cloze 挖空高亮 + 行内公式 + 保留多行脚注换行） */}
         <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium truncate">
+          <div className="text-sm font-medium whitespace-pre-line line-clamp-2 break-words">
             {front
               ? <ClozeText text={front} revealed={false} />
               : <span className="text-muted-foreground italic">{t('chatV2.noContent')}</span>}
           </div>
-          <div className="text-xs text-muted-foreground truncate mt-0.5">
+          <div className="text-xs text-muted-foreground whitespace-pre-line line-clamp-3 break-words mt-0.5">
             {back
               ? <ClozeText text={back} revealed />
               : <span className="italic">{t('chatV2.noContent')}</span>}

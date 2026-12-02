@@ -57,7 +57,7 @@ export interface UpdateFileContentDeps {
 const MIB = 1024 * 1024;
 const PARSEABLE_EXTENSIONS = new Set([
   'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx', 'epub', 'rtf',
-  'txt', 'md', 'markdown', 'html', 'htm', 'csv', 'json', 'xml', 'vtt',
+  'txt', 'md', 'mdx', 'markdown', 'html', 'htm', 'csv', 'json', 'xml', 'vtt',
 ]);
 const VIRTUAL_SCHEMES = ['content://', 'asset://', 'ph://', 'image://', 'camera://', 'tauri://'];
 const SAF_PREFIXES = ['primary:', 'secondary:', 'raw:'];
@@ -78,6 +78,7 @@ function inferMimeFromName(fileName: string): string {
     case 'epub': return 'application/epub+zip';
     case 'csv': return 'text/csv';
     case 'md':
+    case 'mdx':
     case 'markdown': return 'text/markdown';
     case 'txt': return 'text/plain';
     case 'json': return 'application/json';

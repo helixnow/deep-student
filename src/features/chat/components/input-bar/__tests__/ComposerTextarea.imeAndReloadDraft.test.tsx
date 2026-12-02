@@ -63,7 +63,7 @@ vi.mock('../../../skills/hooks/useLoadedSkills', () => ({
   useLoadedSkills: () => ({ loadedSkillIds: new Set<string>() }),
 }));
 
-function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}) {
+function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}, parentKeydown?: () => void) {
   const onSend = vi.fn();
   const onStop = vi.fn();
   const onInputChange = vi.fn();
@@ -102,7 +102,7 @@ function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}) 
     ...overrides,
   };
 
-  const view = render(<ComposerTextarea {...props} />);
+  const view = render(<div onKeyDown={parentKeydown}><ComposerTextarea {...props} /></div>);
   const textarea = screen.getByTestId('input-bar-v2-textarea') as HTMLTextAreaElement;
   return { ...view, textarea, onSend: props.onSend, onStop: props.onStop, onInputChange: props.onInputChange };
 }
@@ -126,6 +126,16 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
     fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true, isComposing: true });
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true, keyCode: 229 });
     expect(onSend).toHaveBeenCalledTimes(3);
+  });
+
+  it('handles multiline Enter once before a parent shortcut and ignores key repeats', () => {
+    const parentKeydown = vi.fn();
+    const { textarea, onSend } = renderComposerTextarea({ inputValue: 'line one\nline two' }, parentKeydown);
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    fireEvent.keyDown(textarea, { key: 'Enter', repeat: true });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(parentKeydown).not.toHaveBeenCalled();
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 
   it('blocks Enter during live IME signals (isComposing, keyCode 229, key=Process, compositionUpdate)', () => {

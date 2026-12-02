@@ -5,7 +5,8 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { CreateTemplateRequest } from '../../../../contracts/ipc/generated/L16-anki.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import {
-  insertApkgCard,
+  insertApkgCards,
+  type ApkgCardInsert,
   insertApkgDocumentTask,
   listExistingApkgCardFingerprints,
 } from '../repository/apkg-import.ts';
@@ -220,28 +221,35 @@ export function persistPackage(
         } catch (error) {
           throw databaseError(`Failed to create APKG document task: ${errorMessage(error)}`);
         }
+        // Keep each statement below SQLite's legacy 999-parameter limit.
+        // The enclosing transaction keeps the task, cards and review scheduling atomic.
+        const batchSize = 75;
+        let batch: ApkgCardInsert[] = [];
+        const flush = () => {
+          try { insertApkgCards(tx, batch); }
+          catch (error) {
+            const firstCard = batch[0]?.cardOrderInTask ?? 0;
+            throw databaseError(`Failed to insert APKG cards starting at ${firstCard + 1} of ${importedCards}: ${errorMessage(error)}`);
+          }
+          batch = [];
+        };
         cardsToInsert.forEach((card, index) => {
           const cardId = globalThis.crypto.randomUUID();
-          try {
-            insertApkgCard(tx, {
-              id: cardId,
-              taskId,
-              front: card.front,
-              back: card.back,
-              text: card.text,
-              tagsJson: JSON.stringify(card.tags),
-              imagesJson: JSON.stringify(card.images),
-              cardOrderInTask: index,
-              now,
-              extraFieldsJson: JSON.stringify(card.extraFields),
-              templateId: card.templateId,
-              documentId: effectiveDocumentId,
-            });
-          } catch (error) {
-            throw databaseError(
-              `Failed to insert APKG card ${index + 1} of ${importedCards}: ${errorMessage(error)}`,
-            );
-          }
+          batch.push({
+            id: cardId,
+            taskId,
+            front: card.front,
+            back: card.back,
+            text: card.text,
+            tagsJson: JSON.stringify(card.tags),
+            imagesJson: JSON.stringify(card.images),
+            cardOrderInTask: index,
+            now,
+            extraFieldsJson: JSON.stringify(card.extraFields),
+            templateId: card.templateId,
+            documentId: effectiveDocumentId,
+          });
+          if (batch.length === batchSize) flush();
           if (enqueueForReview) {
             reviewSeeds.push({
               cardId,
@@ -255,6 +263,7 @@ export function persistPackage(
           }
           cardIds.push(cardId);
         });
+        if (batch.length > 0) flush();
       }
 
       if (!enqueueForReview) {

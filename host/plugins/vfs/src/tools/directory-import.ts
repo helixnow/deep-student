@@ -13,6 +13,7 @@ import { parseInternetShortcut } from '../../../../platform/util/internet-shortc
 import { CommandError } from '../../../../kernel/api.ts';
 import type { VfsDatabase, VfsFolder } from '../../api.ts';
 import type { VfsUploadFileParams, VfsUploadFileResult } from '../upload-file.ts';
+import type { AnkiApkgImportOptions } from '../../../anki/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import { fs } from '../local-runtime.ts';
 import { createFolderCommand, type FolderCommandDeps } from '../folders.ts';
@@ -31,6 +32,8 @@ export const VFS_IMPORT_DIRECTORY_COMMAND = 'vfs_import_directory';
 
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 500;
+const DEFAULT_TOOL_IMPORT_BATCH = 12;
+const TOOL_IMPORT_BUDGET_MS = 75_000;
 const MAX_WALK_DEPTH = 32;
 const MAX_SCAN_ENTRIES = 10_000;
 const MAX_NOTE_IMPORT_BYTES = 1024 * 1024;
@@ -39,7 +42,7 @@ const MAX_DROPPED_DIR_GRANTS = 128;
 
 const OS_METADATA_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const MINDMAP_EXTENSIONS = new Set(['xmind', 'mmap', 'opml', 'mm']);
-const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown']);
+const MARKDOWN_EXTENSIONS = new Set(['md', 'mdx', 'markdown']);
 const TEXTBOOK_EXTENSIONS = new Set(['pdf', 'epub']);
 const URL_SHORTCUT_EXTENSIONS = new Set(['url', 'webloc']);
 const MAX_URL_SHORTCUT_BYTES = 16 * 1024;
@@ -63,9 +66,11 @@ const EXTENDED_MIME: Record<string, string> = {
   xls: 'application/vnd.ms-excel',
   xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
   ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  ppt: 'application/vnd.ms-powerpoint',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   txt: 'text/plain',
   md: 'text/markdown',
+  mdx: 'text/markdown',
   markdown: 'text/markdown',
   csv: 'text/csv',
   tsv: 'text/tab-separated-values',
@@ -122,7 +127,12 @@ const EXTENDED_MIME: Record<string, string> = {
 };
 
 const asciiLower = (value: string) => value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
-const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const errorMessage = (error: unknown): string => {
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message;
+  }
+  return String(error);
+};
 
 export function directoryMimeTypeFromName(name: string, isPlainTextCodeExtension?: (ext: string) => boolean): string {
   const ext = asciiLower(path.extname(name).slice(1));
@@ -309,6 +319,7 @@ export type DirectoryInferredCategory =
   | 'textbook'
   | 'media'
   | 'image'
+  | 'flashcards'
   | 'document'
   | 'unsupported';
 
@@ -319,7 +330,8 @@ export interface DirectoryEntryReceipt {
   size: number;
   inferredCategory: DirectoryInferredCategory;
   disposition: DirectoryEntryDisposition;
-  entityType?: 'folder' | 'note' | 'mindmap' | 'textbook' | 'file';
+  entityType?: 'folder' | 'note' | 'mindmap' | 'textbook' | 'file' | 'flashcards';
+  importedCards?: number;
   entityId?: string | null;
   resourceId?: string | null;
   targetFolderId?: string | null;
@@ -357,6 +369,13 @@ export interface DirectoryImportResult {
   entityIds: string[];
 }
 
+interface ApkgDirectoryImporterPort {
+  importPathAsync(path: string, sessionId: string | null, options: AnkiApkgImportOptions):
+    Promise<{ documentId: string; importedCards: number }>;
+  importBytesAsync(bytes: Uint8Array, name: string, sessionId: string | null, options: AnkiApkgImportOptions):
+    Promise<{ documentId: string; importedCards: number }>;
+}
+
 export interface DirectoryImportDeps {
   database: VfsDatabase;
   repos: VfsReposService;
@@ -367,6 +386,7 @@ export interface DirectoryImportDeps {
     upload(params: VfsUploadFileParams, context?: DstuRuntimeRootContext): Promise<VfsUploadFileResult>;
   };
   mindmapXml?: () => MindmapXmlParser | undefined;
+  apkgImporter?: () => ApkgDirectoryImporterPort | undefined;
   textbookImporter?: () => TextbookDirectoryImporterPort | undefined;
   bilibiliImporter?: () => BilibiliDirectoryImporterPort | undefined;
   isPlainTextCodeExtension?: (ext: string) => boolean;
@@ -443,6 +463,7 @@ function inferCategory(
       ext,
     };
   }
+  if (ext === 'apkg') return { category: 'flashcards', mimeType: 'application/zip', ext };
   const mimeType = directoryMimeTypeFromName(name, deps.isPlainTextCodeExtension);
   if (mimeType.startsWith('audio/') || mimeType.startsWith('video/')) {
     return { category: 'media', mimeType, ext };
@@ -1017,6 +1038,32 @@ async function importSingleFileEntry(
       // Fallback to canonical VFS file upload when L18 media textbook service is not mounted.
     }
 
+    if (ext === 'apkg') {
+      const importer = deps.apkgImporter?.();
+      if (!importer) throw new Error('anki_import_service_unavailable');
+      const importOptions = { enqueueForReview: true, deduplicateExisting: true };
+      const imported = source.kind === 'local'
+        ? await importer.importPathAsync(source.localPath!, sessionId, importOptions)
+        : await (async () => {
+            const staged = fs.takeStagedUpload(source.stagedUploadId!);
+            try {
+              return await importer.importBytesAsync(
+                staged.readBounded(deps.upload?.maxUploadSizeBytes('application/zip') ?? 50 * 1024 * 1024),
+                source.name,
+                sessionId,
+                importOptions,
+              );
+            } finally {
+              staged.dispose();
+            }
+          })();
+      return {
+        relativePath, name: source.name, kind: 'file', size: source.size,
+        inferredCategory: 'flashcards', disposition: imported.importedCards > 0 ? 'imported' : 'reused',
+        entityType: 'flashcards', entityId: imported.documentId, importedCards: imported.importedCards,
+      };
+    }
+
     const upload = deps.upload;
     if (!upload) {
       disposeStagedIfUnused();
@@ -1150,7 +1197,10 @@ export async function executeDirectoryImport(
   if (mode !== 'inspect' && mode !== 'import') {
     throw new Error("INVALID_ARGS: mode must be 'inspect' or 'import'");
   }
-  const [limit, offset] = parsePagination(request.limit, request.offset);
+  const batchToolImport = mode === 'import' && request.toolContext !== undefined;
+  const [limit, offset] = parsePagination(
+    request.limit ?? (batchToolImport ? DEFAULT_TOOL_IMPORT_BATCH : undefined), request.offset,
+  );
   const spaceId = typeof request.spaceId === 'string' && rustTrim(request.spaceId) !== '' ? rustTrim(request.spaceId) : null;
   const sessionId = typeof request.sessionId === 'string' && rustTrim(request.sessionId) !== ''
     ? rustTrim(request.sessionId)
@@ -1298,7 +1348,10 @@ export async function executeDirectoryImport(
     return parentFolderId;
   };
 
-  for (const item of scanned) {
+  const deadline = performance.now() + TOOL_IMPORT_BUDGET_MS;
+  const importEntries = batchToolImport ? scanned.slice(offset, offset + limit) : scanned;
+  for (const item of importEntries) {
+    if (batchToolImport && receipts.length > 0 && performance.now() >= deadline) break;
     if (request.toolContext?.isCancelled?.() === true) {
       receipts.push({
         relativePath: item.relativePath,
@@ -1397,8 +1450,9 @@ export async function executeDirectoryImport(
   }
 
   const summary = summarizeReceipts(receipts);
-  const page = receipts.slice(offset, offset + limit);
-  const hasMore = offset + page.length < receipts.length;
+  const page = batchToolImport ? receipts : receipts.slice(offset, offset + limit);
+  const totalEntries = batchToolImport ? scanned.length : receipts.length;
+  const hasMore = offset + page.length < totalEntries;
   return {
     success: summary.failed === 0,
     mode: 'import',
@@ -1406,7 +1460,7 @@ export async function executeDirectoryImport(
     rootFolderId: baseTarget.folderId,
     rootFolderTitle: baseTarget.folderTitle,
     rootFolderPath: baseTarget.folderPath,
-    totalEntries: summary.total,
+    totalEntries,
     summary,
     limit,
     offset,

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, startTransition } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -640,6 +640,8 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         return null;
       };
 
+      // Defer preview state changes until after the citation click handler releases the main thread.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
       const sourceId = (await resolvePdfSourceId(rawSourceId)) || undefined;
       if (!sourceId) {
         showGlobalNotification(
@@ -655,18 +657,20 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         const isAttachmentLike = sourceId.startsWith('att_') || sourceId.startsWith('file_');
         // 教材同样在聊天右侧面板打开：旧实现派发 NAVIGATE_TO_VIEW 把学习者踢出聊天页
         //（且 openResource 延迟 150ms 才打开，冷启动时跳页事件可能落空）
-        const isTextbook = sourceId.startsWith('tb_') || sourceId.startsWith('file_');
+        const isTextbook = sourceId.startsWith('tb_');
 
 
         if (isAttachmentLike || isTextbook) {
           // 走附件预览通道（与"点击附件"一致），留在聊天页
-          window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-            detail: {
-              id: sourceId,
-              type: isTextbook ? 'textbook' : 'file',
-              title: 'PDF',
-            },
-          }));
+          startTransition(() => {
+            window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+              detail: {
+                id: sourceId,
+                type: isTextbook ? 'textbook' : 'file',
+                title: 'PDF',
+              },
+            }));
+          });
           requestPdfFocusUntilHandled({
             sourceId,
             pageNumber,
@@ -916,7 +920,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         }
       },
       // AI 继续（幽灵命令补活：chat.ai-continue）——继续最后一条 AI 回复，
-      // 复用消息级 continueMessage（后端同消息继续，失败自动 fallback sendMessage）
+      // 复用消息级 continueMessage，沿用原消息
       [COMMAND_EVENTS.CHAT_AI_CONTINUE]: async () => {
         console.log('[ChatV2Page] CHAT_AI_CONTINUE triggered');
         const store = getCurrentStore();

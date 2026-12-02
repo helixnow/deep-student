@@ -9,6 +9,7 @@
  * Thread semantics: Rust runs the body in `spawn_blocking`; this runs on the host
  * event loop with the async F7 renderer awaited before the savepoint (see SPEC).
  */
+import type { DocsService } from '../../media/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { createWebCrypto } from '../../../platform/crypto/web.ts';
 import { toHex } from '../../../platform/crypto/encoding.ts';
@@ -201,6 +202,56 @@ export interface FileUploadDeps {
   docs(): PlainTextCodeExtensions;
   log: Context['logger'];
   mediaKind?: MediaKindFn;
+  bindImportedSubtitle?: DocsService['bindImportedSubtitle'];
+}
+
+const SUBTITLE_EXTENSION = /\.(?:srt|vtt)$/i;
+const MAX_SIBLING_SUBTITLE_BYTES = 20 * 1024 * 1024;
+
+function siblingStem(name: string, subtitle: boolean): string {
+  const stem = name.slice(0, name.lastIndexOf('.')).normalize('NFC').toLowerCase();
+  return subtitle ? stem.replace(/_(?:同步字幕|字幕)$/, '') : stem.replace(/_(?:真人口语|audio)$/, '');
+}
+
+async function bindSiblingSubtitle(deps: FileUploadDeps, file: VfsFile, originalName: string,
+  folderId: string | null, bytes: Uint8Array | null, media: boolean): Promise<void> {
+  const bind = deps.bindImportedSubtitle;
+  const subtitle = SUBTITLE_EXTENSION.test(originalName);
+  if (!bind || folderId === null || (!subtitle && !media)) return;
+  if (subtitle && (!bytes || bytes.byteLength > MAX_SIBLING_SUBTITLE_BYTES)) return;
+  const stem = siblingStem(originalName, subtitle);
+  if (!stem) return;
+
+  const { repos } = deps;
+  const conn = deps.conn();
+  const mediaKind = deps.mediaKind ?? ownerMediaKind();
+  const exact: VfsFile[] = [];
+  const related: VfsFile[] = [];
+  const rawStem = originalName.slice(0, originalName.lastIndexOf('.')).normalize('NFC').toLowerCase();
+  const pageSize = 200;
+  for (let offset = 0; ; offset += pageSize) {
+    const siblings = repos.files.listFilesByFolder(conn, folderId, pageSize, offset);
+    for (const item of siblings) {
+      if (item.id === file.id) continue;
+      const eligible = subtitle
+        ? mediaKind(item.mimeType ?? '', item.fileName) != null
+        : SUBTITLE_EXTENSION.test(item.fileName);
+      if (!eligible) continue;
+      const itemStem = item.fileName.slice(0, item.fileName.lastIndexOf('.')).normalize('NFC').toLowerCase();
+      if (itemStem === rawStem) exact.push(item);
+      else if (siblingStem(item.fileName, !subtitle) === stem) related.push(item);
+    }
+    if (siblings.length < pageSize) break;
+  }
+  const candidates = exact.length ? exact : related;
+  if (candidates.length !== 1) return;
+  const sibling = candidates[0]!;
+  if (subtitle && bytes) {
+    bind(sibling.id, originalName, bytes);
+  } else if (sibling.blobHash && sibling.size <= MAX_SIBLING_SUBTITLE_BYTES) {
+    const blobPath = repos.blobs.getBlobPath(conn, deps.blobsDir(), sibling.blobHash);
+    if (blobPath) bind(file.id, sibling.fileName, await fs.readFileBounded(blobPath, MAX_SIBLING_SUBTITLE_BYTES));
+  }
 }
 
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -316,8 +367,8 @@ export async function uploadFileCommand(deps: FileUploadDeps, params: VfsUploadF
   catch (error) { throw error instanceof CommandError ? error : new CommandError(message(error)); }
 }
 
-const SUPPORTED_EXTENSIONS = ['docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx', 'epub', 'rtf', 'txt', 'md',
-  'markdown', 'html', 'htm', 'csv', 'json', 'xml', 'vtt'];
+const SUPPORTED_EXTENSIONS = ['doc', 'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'ppt', 'pptx', 'epub',
+  'rtf', 'txt', 'md', 'mdx', 'markdown', 'html', 'htm', 'csv', 'json', 'xml', 'srt', 'vtt'];
 
 async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Promise<VfsUploadFileResult> {
   const { log, repos } = deps;
@@ -424,6 +475,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         '[VFS::handlers] Starting media pipeline for reused file: %s (pdf=%s, image=%s)', [reusedPdf, reusedImage],
         '[VFS::handlers] Failed to start media pipeline for reused file %s: %s');
     }
+    try { await bindSiblingSubtitle(deps, existing, params.name, folderIdParam, content, isMedia); }
+    catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
     return {
       sourceId: existing.id,
       resourceHash: sha256,
@@ -588,6 +641,9 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         : indexQueued ? '已加入索引队列' : '未创建索引';
     indexStatus = { queued: indexQueued, unitsCreated: indexUnitsCreated, message: msg };
   }
+
+  try { await bindSiblingSubtitle(deps, file, params.name, targetFolderId, content, isMedia); }
+  catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
 
   if (created && isMedia) {
     deps.hooks.notify(file.id);

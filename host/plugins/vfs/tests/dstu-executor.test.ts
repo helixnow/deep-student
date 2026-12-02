@@ -161,6 +161,31 @@ it('imports a Bilibili shortcut with its requested episode intact', async () => 
   }));
 });
 
+it('imports directory pages without reprocessing earlier APKG or MDX files', async () => {
+  const source = path.join(root, 'paged-course');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'a.apkg'), 'Anki package');
+  fs.writeFileSync(path.join(source, 'b.mdx'), '# Study guide');
+  const importPath = vi.fn(async () => ({ documentId: 'apkg-course', importedCards: 42 }));
+  const deps = {
+    database: host.ctx.vfsDatabase, repos: host.ctx.vfsRepo, log: host.ctx.logger,
+    roots: { rootById: (id: string) => ({ id, kind: 'authorized' as const, path: source, label: 'Course',
+      description: '', access: 'read_only' as const, session_scoped: false, configured: true }),
+    revalidate: () => fs.realpathSync(source) },
+    apkgImporter: () => ({ importPathAsync: importPath, importBytesAsync: importPath }),
+  };
+  const request = { rootId: 'paged-course', mode: 'import' as const, limit: 1,
+    toolContext: { session_id: 'sess_course', isCancelled: () => false } };
+  const first = await executeDirectoryImport(deps, request);
+  expect(first.nextOffset).toBe(1);
+  expect(first.entries).toEqual([expect.objectContaining({ name: 'a.apkg', entityType: 'flashcards', importedCards: 42 })]);
+  const second = await executeDirectoryImport(deps, { ...request, offset: first.nextOffset });
+  expect(second.nextOffset).toBeNull();
+  expect(second.entries).toEqual([expect.objectContaining({ name: 'b.mdx', entityType: 'note', disposition: 'imported' })]);
+  expect(second.rootFolderId).toBe(first.rootFolderId);
+  expect(importPath).toHaveBeenCalledTimes(1);
+});
+
 it('streams local media in dstu_upload_file without readFileBounded and imports a 72-entry mixed directory idempotently', async () => {
   const courseDir = path.join(root, 'course-pack-72');
   fs.mkdirSync(path.join(courseDir, 'lectures'), { recursive: true });

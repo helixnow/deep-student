@@ -206,15 +206,16 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
     matchedTakeoverBlock = candidateBlock;
   }
 
+  const resumable = original !== null && isResumableAssistantMessage(original, targetVariantId, variantBlocks);
   if (todoInfo !== null) {
     const todoList = todoInfo.list;
-    if (todoIsAllDone(todoList) && matchedTakeoverBlock === null) {
+    if (todoIsAllDone(todoList) && matchedTakeoverBlock === null && !resumable) {
       // boundary-allow todo-marker: Rust error text verbatim (send_message.rs:2063).
       throw new ChatV2Error('Validation', 'TODO list is already complete. No need to continue.');
     }
     log.info(`[ChatV2::handlers] Found incomplete TODO list: id=${todoList.id}, title=${todoList.title}, progress=${todoCompletedCount(todoList)}/${todoTotalCount(todoList)}`);
   } else if (matchedTakeoverBlock === null) {
-    if (original === null || !isResumableAssistantMessage(original, targetVariantId, allBlocks)) {
+    if (!resumable) {
       // boundary-allow todo-marker: Rust error text verbatim (send_message.rs:2044).
       throw new ChatV2Error('Validation', 'No incomplete TODO list found. Cannot continue execution.');
     }
@@ -290,11 +291,19 @@ export async function continueMessageAction(deps: ContinueCommandDeps, sessionId
       : await restoreContextRefsFromSnapshot(deps.contextRefs, user.contextSnapshot, multimodal, log);
     const restoredPathMap = filterPathMapForSendRefs(user.contextSnapshot?.pathMap, restoredRefs);
 
-    const merged = { ...(cleanOptions ?? {}), isContinue: true, continueVariantId: targetVariantId,
-      streamGeneration: registration.generation };
+    const merged = {
+      ...(cleanOptions ?? {}),
+      isContinue: true,
+      continueVariantId: targetVariantId,
+      targetVariantId,
+      skipUserMessageSave: true,
+      skipAssistantMessageSave: true,
+      parallelModelIds: null,
+      streamGeneration: registration.generation,
+    };
     const request: BackendSendRequest = {
       sessionId, content: user.content, assistantMessageId: messageId, userContextRefs: restoredRefs,
-      options: merged as BackendSendRequest['options'], userMessageId: null, pathMap: restoredPathMap, workspaceId: null,
+      options: merged as BackendSendRequest['options'], userMessageId: user.messageId, pathMap: restoredPathMap, workspaceId: null,
     };
 
     const { pipeline } = deps;

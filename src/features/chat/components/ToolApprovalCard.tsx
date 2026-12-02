@@ -147,21 +147,31 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   );
 
   const shellScope = request.runtimeScope?.kind === 'shell' ? request.runtimeScope : null;
+  const shellRootLabel = useMemo(() => {
+    if (!shellScope) return '';
+    if (shellScope.rootId === 'workspace') {
+      return t('approval.workspaceRootLabel', { defaultValue: '默认学习文件夹' });
+    }
+    if (/^(fld|file)_[A-Za-z0-9_-]+$/i.test(shellScope.rootId)) {
+      return t('approval.localFolderLabel', { defaultValue: '本地资料文件夹' });
+    }
+    return shellScope.rootId;
+  }, [shellScope, t]);
   const shellCommandLabel = useMemo(() => {
     if (!shellScope) return '';
     if (shellScope.hasShellOperators || shellScope.usesScriptRunner) {
-      return `hash:${shellScope.commandHash.slice(0, 8)}`;
+      return shellScope.commandPrefix || t('approval.complexCommand', { defaultValue: '复合脚本命令' });
     }
     return shellScope.commandPrefix;
-  }, [shellScope]);
+  }, [shellScope, t]);
   const shellFlags = useMemo(() => {
     if (!shellScope) return [] as string[];
     const flags: string[] = [];
-    if (shellScope.networkAllowed) flags.push('net');
-    if (shellScope.hasShellOperators) flags.push('ops');
-    if (shellScope.usesScriptRunner) flags.push('runner');
+    if (shellScope.networkAllowed) flags.push(t('approval.shellFlagNet', { defaultValue: '允许联网' }));
+    if (shellScope.hasShellOperators) flags.push(t('approval.shellFlagOps', { defaultValue: '多步命令' }));
+    if (shellScope.usesScriptRunner) flags.push(t('approval.shellFlagRunner', { defaultValue: '运行脚本' }));
     return flags;
-  }, [shellScope]);
+  }, [shellScope, t]);
 
   // 发送响应到后端（必须在 useEffect 之前定义）
 
@@ -364,12 +374,14 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
 
         {shellScope && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-            <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={t('approval.runtimeRoot')}>
-              {shellScope.rootId}
+            <span className="rounded bg-muted px-1.5 py-0.5" title={t('approval.runtimeRoot')}>
+              {shellRootLabel}
             </span>
-            <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={t('approval.runtimeCwd')}>
-              {shellScope.cwd}
-            </span>
+            {shellScope.cwd && shellScope.cwd !== '.' && (
+              <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={t('approval.runtimeCwd')}>
+                {shellScope.cwd}
+              </span>
+            )}
             <span
               className="max-w-[14rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
               title={shellScope.commandPrefix}

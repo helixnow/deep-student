@@ -39,6 +39,7 @@ describe('WorkbenchEventBridge opens cited resources beside their source window'
           detail: { sourceId: 'file_paper', pageNumber: 2, sourceWindowId: 'win_chat' },
         }));
       });
+      act(() => { vi.advanceTimersByTime(0); });
       expect(launch).toHaveBeenCalledWith(expect.objectContaining({
         instanceKey: 'file_paper',
         placement: { mode: 'beside', anchorWindowId: 'win_chat' },
@@ -55,6 +56,7 @@ describe('WorkbenchEventBridge opens cited resources beside their source window'
       act(() => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', { detail: { sourceId: 'tb_1', pageNumber: 5 } }));
       });
+      act(() => { vi.advanceTimersByTime(0); });
       expect(launch).toHaveBeenCalledWith(expect.objectContaining({
         placement: { mode: 'beside', anchorWindowId: null },
       }));

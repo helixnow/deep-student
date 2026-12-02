@@ -36,6 +36,25 @@ function put(session: string, id: string, role: 'user' | 'assistant', values: Pe
 const data = (value: Partial<BlockReplayData>): BlockReplayData => ({ llmContent: null, toolCallId: null, roundText: null, ...value });
 
 describe('history.rs replay_consistency_tests through L03 production loader (external L04 port)', () => {
+  it('resumes from the selected reply with its completed ask_user receipt and original user message', async () => {
+    const { session, ctx, loader } = turn();
+    ctx.options.isContinue = true;
+    const answer = { ...content(ctx.assistantMessageId, '', 0), type: 'ask_user',
+      toolName: 'builtin-ask_user', toolOutput: { selected: ['Evening sessions'] } };
+    const pending = { ...content(ctx.assistantMessageId, '', 1), type: 'mcp_tool',
+      toolName: 'builtin-group_create', status: 'running' };
+    put(session, ctx.userMessageId, 'user', [content(ctx.userMessageId, 'Choose a study plan')]);
+    put(session, ctx.assistantMessageId, 'assistant', [answer, pending, content(ctx.assistantMessageId, 'Partial reply', 2)]);
+    put(session, 'later_user', 'user', [content('later_user', 'Unrelated later turn')]);
+
+    await loader.loadChatHistory(ctx);
+    expect(ctx.chatHistory.filter(message => message.role === 'user').map(message => message.content))
+      .toEqual(['Choose a study plan']);
+    expect(ctx.chatHistory.filter(message => message.role === 'tool').map(message => message.tool_result?.data_json))
+      .toEqual([{ selected: ['Evening sessions'] }]);
+    expect(ctx.chatHistory.at(-1)?.content).toBe('Partial reply');
+  });
+
   it('history_keeps_more_than_four_hundred_short_messages', async () => {
     const { session, ctx, loader } = turn();
     for (let i = 0; i < 450; i++) put(session, `${session}_${i}`, 'user', [content(`${session}_${i}`, `turn ${i}`)]);

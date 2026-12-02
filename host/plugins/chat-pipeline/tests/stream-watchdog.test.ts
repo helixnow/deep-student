@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadStreamIdleConfig } from '../src/tool-loop.ts';
 import {
   STREAM_WATCHDOG_STALL_GAP_MS, STREAM_WATCHDOG_TICK_MS, StreamIdleTracker,
   runStreamWithWatchdog, sinkUntilAbandoned, waitLlmStreamWithIdleTimeout,
@@ -101,6 +102,21 @@ function cancellableProvider() {
 }
 
 describe('runStreamWithWatchdog (shared provider-call race)', () => {
+  it('times out a round with no first byte after 90 seconds by default', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { idleMs, cancelOnIdle } = loadStreamIdleConfig(() => null);
+    const provider = cancellableProvider();
+    const task = runStreamWithWatchdog({ ...provider.run, idleLimitMs: idleMs,
+      totalLimitMs: 7_200_000, cancelOnIdle });
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(provider.signal().aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(provider.signal().aborted).toBe(true);
+    provider.settle();
+    expect(await task).toEqual({ kind: 'idleTimeout', idleSecs: 90 });
+  });
+
   it('idle timeout abandons the call once, cancels upstream and drains the provider before returning', async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
     const p = cancellableProvider();

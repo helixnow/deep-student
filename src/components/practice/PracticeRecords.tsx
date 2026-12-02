@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowClockwise, Play, Trash, ListChecks } from '@phosphor-icons/react';
-import { practiceApi, type PracticeSummary } from '@/api/practiceApi';
+import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
 import { DsButton } from '@/components/ui/DsButton';
 import { getErrorMessage } from '@/utils/errorUtils';
 
@@ -17,6 +17,7 @@ export default function PracticeRecords({ scopeId, onOpen, paperId, readOnly }: 
   const [attempts, setAttempts] = useState<PracticeSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [revision, setRevision] = useState(0);
+  useEffect(() => onPracticeSubmitted(scopeId, () => setRevision(value => value + 1)), [scopeId]);
   const [error, setError] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);

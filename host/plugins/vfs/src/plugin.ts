@@ -8,6 +8,8 @@
  * - `mindmap_edit_nodes` 的前端 ACR 委托走 `./workbench-bridge.ts` 端口；移动端没有前端窗口，双重开关视为关闭。
  */
 import { definePlugin } from '../../../kernel/api.ts';
+import type { DocsService } from '../../media/api.ts';
+import type { AnkiService } from '../../anki/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { HostPlugin, PluginPlatform } from '../../../kernel/core.ts';
 import type { VfsService } from '../api.ts';
@@ -312,6 +314,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
         textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
         bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
+        apkgImporter: () => (ctx.get('anki') as Pick<AnkiService, 'apkgImporter'> | undefined)?.apkgImporter,
         isPlainTextCodeExtension: (ext) =>
           (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
       })]);
@@ -364,6 +367,8 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         if (docs === undefined) throw new Error('L18 docs service is not available: is_plain_text_code_extension requires DocumentParser');
         return docs;
       },
+      bindImportedSubtitle: (id, name, bytes) =>
+        (ctx.get('docs') as DocsService | undefined)?.bindImportedSubtitle?.(id, name, bytes) ?? false,
       log: ctx.logger,
     });
     ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', async ({ params }) => {
@@ -754,6 +759,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
       textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
       bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
+      apkgImporter: () => (ctx.get('anki') as Pick<AnkiService, 'apkgImporter'> | undefined)?.apkgImporter,
       isPlainTextCodeExtension: (ext) =>
         (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
       droppedGrants,

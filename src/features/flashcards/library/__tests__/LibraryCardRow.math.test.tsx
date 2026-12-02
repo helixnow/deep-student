@@ -17,6 +17,17 @@ vi.mock('@/components/anki/AnkiCardPreviewPanel', () => ({
 vi.mock('@/utils/lazyStyles', () => ({ ensureKatexStyles: vi.fn() }));
 
 describe('renderCardPreviewMathHtml', () => {
+  it('strips Anki document metadata and code wrappers while keeping the card text and math', () => {
+    const front = '<!DOCTYPE html><!--metadata--><link href="neetcode.css" rel="stylesheet">'
+      + '<head><style>.card { color: red; }</style><meta name="author"></head>'
+      + '<h3 id="q">Find Target</h3><pre><code>def f(): pass</code></pre><script>ignored()</script> $x$';
+    const html = renderAnkiCardPreviewHtml(front, { inline: true })!;
+    expect(html).toContain('Find Target def f(): pass');
+    expect(html).toContain('katex');
+    expect(html).not.toMatch(/link|<h3|<pre|<code|ignored\(\)|stylesheet/);
+    expect(renderAnkiCardPreviewHtml('<link rel="stylesheet">', { inline: true })).toBe('');
+  });
+
   it('returns null for plain text (zero-cost path)', () => {
     expect(renderCardPreviewMathHtml('拉格朗日中值定理的条件')).toBeNull();
     expect(renderCardPreviewMathHtml('价格 $5 到 $10')).toBeNull();
@@ -62,7 +73,7 @@ describe('renderCardPreviewMathHtml', () => {
     expect(blockHtml).not.toContain('[sound:');
     expect(blockHtml).not.toContain('<img');
     expect(blockHtml).not.toContain('<script>');
-    expect(blockHtml).toContain('&lt;script&gt;');
+    expect(blockHtml).not.toContain('&lt;script&gt;');
 
     const inlineHtml = renderAnkiCardPreviewHtml(raw, { inline: true })!;
     expect(inlineHtml).toContain('Card #763');
@@ -77,7 +88,7 @@ describe('renderCardPreviewMathHtml', () => {
     expect(renderAnkiCardPreviewHtml('<img src="qa_img_63.png">[sound:qa_audio_01.mp3]', { inline: true })).toBe('[图片 · 音频]');
 
     // Pure HTML without LaTeX must NOT crash when renderLatexToHtml returns null
-    const htmlOnly = renderAnkiCardPreviewHtml('<b>Amoxicillin</b><br><img src="rx.png" alt="Molecule diagram"> <script>x()</script>', { inline: false })!;
+    const htmlOnly = renderAnkiCardPreviewHtml('<b>Amoxicillin</b><br><img src="rx.png" alt="Molecule diagram"> &lt;script&gt;x()&lt;/script&gt;', { inline: false })!;
     expect(htmlOnly).toContain('<b>Amoxicillin</b>');
     expect(htmlOnly).toContain('<br />');
     expect(htmlOnly).toContain('[图片: Molecule diagram]');

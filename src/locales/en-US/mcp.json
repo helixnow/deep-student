@@ -356,7 +356,7 @@
     "role_pack_get": "Get Role Pack",
     "role_pack_list": "List Role Packs",
     "role_pack_validate": "Validate Role Pack",
-    "runtime_root_request": "Request Runtime Root Access",
+    "runtime_root_request": "Authorize Local Study Folder Access",
     "scholar_search": "Scholar Search",
     "self_inspect": "Self Inspect",
     "session_archive": "Archive Session",

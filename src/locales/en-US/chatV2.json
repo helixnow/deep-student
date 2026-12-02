@@ -1321,7 +1321,7 @@
     "archiveGroupDesc": "Archiving hides this group from the active group list. Its sessions will not be deleted. Archive \"{{name}}\"?",
     "archiveGroupConfirm": "Archive",
     "groupName": "Group name",
-    "groupNamePlaceholder": "Describe the task in one sentence",
+    "groupNamePlaceholder": "e.g. Bar Exam / Operating Systems",
     "groupIcon": "Group icon",
     "groupIconPlaceholder": "e.g. book or folder",
     "groupColor": "Group color",
@@ -1337,6 +1337,8 @@
     "groupDefaultRuntimeRootAuthorizeFailed": "Failed to link study folder",
     "groupDefaultRuntimeRootLoadFailed": "Failed to load bindable folders",
     "groupDefaultSkills": "Default skills",
+    "groupAdvancedSkills": "Advanced capabilities",
+    "groupAdvancedSkillsHint": "Optionally pre-select built-in capabilities for this space; leave empty to let AI pick automatically.",
     "groupPinnedResources": "Pinned Resources",
     "groupPinnedResourcePlaceholder": "Enter resource ID (e.g. note_xxx, tb_xxx) and press Enter",
     "groupPinnedResourcesHint": "Pinned resources are automatically injected as context in all sessions of this group",
@@ -2066,6 +2068,12 @@
     "userReasonLabel": "User feedback",
     "runtimeRoot": "Runtime root",
     "runtimeCwd": "Working directory",
+    "workspaceRootLabel": "Default study folder",
+    "localFolderLabel": "Local study folder",
+    "complexCommand": "Composite script command",
+    "shellFlagNet": "Network access",
+    "shellFlagOps": "Chained commands",
+    "shellFlagRunner": "Script runner",
     "timeout": "Approval Timeout",
     "timedOutWaiting": "Timed out — auto-rejecting",
     "resolution": {
@@ -2170,7 +2178,11 @@
       "customAgentRemoveWithTitle": "Will delete custom subagent persona: {{fileName}} ({{title}}; cannot be undone)",
       "modelProfileAdd": "Will add a model configuration under an existing vendor: {{model}}",
       "modelProfileAddWithBaseUrl": "Will add a model configuration: {{model}} (vendor URL {{baseUrl}}; key redacted here and encrypted on save)",
-      "generic": "Will execute tool: {{tool}}"
+      "runtimeRootRequest": "Authorize read access to a local study folder",
+      "runtimeRootRequestWithPath": "Authorize read access to local study folder: {{path}}",
+      "runtimeRootRequestWrite": "Authorize read and write access to a local study folder",
+      "runtimeRootRequestWriteWithPath": "Authorize read and write access to local study folder: {{path}}",
+      "generic": "Will run action: {{tool}}"
     }
   },
   "skillInstall": {

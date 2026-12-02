@@ -3513,6 +3513,8 @@
       "upload_failed": "Upload failed",
       "unknown_error_occurred": "An unknown error occurred",
       "unsupported_on_platform": "This feature is not supported on this device. Please use the desktop app.",
+      "asr_not_configured": "Speech transcription is not configured yet. Please configure a speech service in Settings and try again.",
+      "network_fetch_failed": "Network connection was temporarily interrupted. Please try again.",
       "unserializable_error": "An unserializable error occurred",
       "tts_unavailable": "Text-to-speech unavailable",
       "tts_not_supported": "Text-to-speech not supported in current environment"

@@ -15,7 +15,7 @@ import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { MessageBlock } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import type {
   AnkiApkgExporter,
-  AnkiApkgImporter,
+  AnkiApkgImporter, AnkiApkgImportOptions,
   AnkiApkgVfs,
   AnkiCardRepository,
   AnkiChatBlock,
@@ -263,17 +263,22 @@ function orphanSessionId(messageId: string): string {
 
 /** L16 `ApkgImporterService` bound to the real mistakes DB and `anki_media/`. */
 export function createAnkiApkgImporter(options: AnkiHostAdaptersOptions): AnkiApkgImporter {
-  const importer = (): ApkgImporterService => new ApkgImporterService({
-    db: options.db(),
-    logger: options.logger,
-    mediaDir: options.mediaDir,
-    tempDir: options.tempDir,
-    fsrsOwner: options.fsrsOwner(),
-    compression: options.compression(),
-    openDatabase: (filePath) => options.openDatabase(filePath),
-    closeDatabase: (handle) => options.closeDatabase(handle),
-    now: () => (options.now?.() ?? new Date()).getTime(),
-  });
+  const importer = (settings?: AnkiApkgImportOptions): ApkgImporterService => {
+    const service = new ApkgImporterService({
+      db: options.db(),
+      logger: options.logger,
+      mediaDir: options.mediaDir,
+      tempDir: options.tempDir,
+      fsrsOwner: options.fsrsOwner(),
+      compression: options.compression(),
+      openDatabase: (filePath) => options.openDatabase(filePath),
+      closeDatabase: (handle) => options.closeDatabase(handle),
+      now: () => (options.now?.() ?? new Date()).getTime(),
+    });
+    if (settings?.enqueueForReview) service.withReviewEnqueue();
+    if (settings?.deduplicateExisting) service.withDeduplicateExisting();
+    return service;
+  };
   return {
     importBytes: (
       bytes: Uint8Array, sourceName: string | null, sessionId: string | null,
@@ -281,12 +286,12 @@ export function createAnkiApkgImporter(options: AnkiHostAdaptersOptions): AnkiAp
     importPath: (sourcePath: string, sessionId: string | null): ApkgImportResult =>
       importer().importPath(sourcePath, sessionId),
     importBytesAsync: (
-      bytes: Uint8Array, sourceName: string | null, sessionId: string | null,
+      bytes: Uint8Array, sourceName: string | null, sessionId: string | null, settings?: AnkiApkgImportOptions,
     ): Promise<ApkgImportResult> =>
-      importer().importBytesAsync(new Uint8Array(bytes), sourceName, sessionId),
+      importer(settings).importBytesAsync(bytes, sourceName, sessionId),
     importPathAsync: (
-      sourcePath: string, sessionId: string | null,
-    ): Promise<ApkgImportResult> => importer().importPathAsync(sourcePath, sessionId),
+      sourcePath: string, sessionId: string | null, settings?: AnkiApkgImportOptions,
+    ): Promise<ApkgImportResult> => importer(settings).importPathAsync(sourcePath, sessionId),
   };
 }
 

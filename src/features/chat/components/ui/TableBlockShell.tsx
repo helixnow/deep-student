@@ -200,7 +200,7 @@ export const TableBlockShell: React.FC<TableBlockShellProps> = ({
         data-native-scrollbars="true"
         className="table-scroll-area scroll-area--native min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
       >
-        <table className={cn('markdown-table', tableClassName)} {...tableProps}>
+        <table className={cn('markdown-table w-max min-w-full max-w-none', tableClassName)} {...tableProps}>
           {children}
         </table>
       </div>

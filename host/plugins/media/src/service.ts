@@ -18,6 +18,7 @@ import {
   buildImageGenerationUrl, decodeBase64ImagePayload, imageSizeForConfig,
   isImageGenerationConfig, parseImageGenerationResponse,
 } from './image-generation.ts';
+import { bindImportedSubtitle } from './media-commands.ts';
 import { exportSegments, parseSubtitle } from './subtitle.ts';
 import { DocumentParser, isPlainTextCodeExtension } from './document-parser.ts';
 import type {
@@ -149,6 +150,9 @@ export class DocsCordisService extends Service implements DocsService {
   }
   async extractTextFromBytes(fileName: string, bytes: Uint8Array): Promise<string> {
     return this.parser.extractTextFromBytes(fileName, bytes);
+  }
+  bindImportedSubtitle(mediaFileId: string, fileName: string, bytes: Uint8Array): boolean {
+    return bindImportedSubtitle(this._ctx, mediaFileId, fileName, bytes);
   }
   async extractTextFromBase64(fileName: string, base64Content: string): Promise<string> {
     return this.parser.extractTextFromBase64(fileName, base64Content);

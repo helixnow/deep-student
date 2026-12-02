@@ -333,31 +333,46 @@ const QUESTION_MATH_RE = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
 const escapePreviewHtml = (str: string) =>
   str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** 题干文本 → HTML（公式经 KaTeX，其余转义）；无公式返回 null */
+/** 转义普通文本片段并渲染常见行内加粗（**text**），避免题库列表裸露原始星号 */
+const formatPreviewSegmentHtml = (segment: string): string => {
+  const escaped = escapePreviewHtml(segment);
+  if (!escaped.includes('**')) return escaped;
+  return escaped.replace(/\*\*([^*\n]+?)\*\*/g, '<strong class="font-semibold text-foreground">$1</strong>');
+};
+
+/** 清理题干预览中的 Markdown 加粗标记（用于搜索高亮纯文本路径） */
+const stripPreviewMarkdownBold = (text: string): string =>
+  text.includes('**') ? text.replace(/\*\*([^*\n]+?)\*\*/g, '$1') : text;
+
+/** 题干文本 → HTML（公式经 KaTeX、**加粗** 转 <strong>，其余转义）；无公式且无加粗返回 null */
 function renderQuestionPreviewHtml(text: string): string | null {
-  if (!text || !text.includes('$')) return null;
+  if (!text || (!text.includes('$') && !text.includes('**'))) return null;
   let html = '';
   let last = 0;
-  let matched = false;
-  for (const match of text.matchAll(QUESTION_MATH_RE)) {
-    const latex = (match[1] ?? match[2] ?? '').trim();
-    if (!latex) continue;
-    matched = true;
-    html += escapePreviewHtml(text.slice(last, match.index));
-    // 预览是两行截断的卡片摘要：块公式一律按行内渲染，避免撑高卡片
-    html += katex.renderToString(latex, { throwOnError: false, strict: false, trust: false, displayMode: false });
-    last = match.index! + match[0].length;
+  let hasMath = false;
+  if (text.includes('$')) {
+    for (const match of text.matchAll(QUESTION_MATH_RE)) {
+      const latex = (match[1] ?? match[2] ?? '').trim();
+      if (!latex) continue;
+      hasMath = true;
+      html += formatPreviewSegmentHtml(text.slice(last, match.index));
+      // 预览是两行截断的卡片摘要：块公式一律按行内渲染，避免撑高卡片
+      html += katex.renderToString(latex, { throwOnError: false, strict: false, trust: false, displayMode: false });
+      last = match.index! + match[0].length;
+    }
   }
-  if (!matched) return null;
-  return html + escapePreviewHtml(text.slice(last));
+  const tail = formatPreviewSegmentHtml(text.slice(last));
+  if (!hasMath && !tail.includes('<strong')) return null;
+  return html + tail;
 }
 
-/** 题干预览：渲染公式（数学/物理题干几乎全是 LaTeX，显示源码不可读） */
+/** 题干预览：渲染公式与加粗（避免显示原始 LaTeX 与 ** 源码） */
 const MathPreviewText: React.FC<{ text: string }> = ({ text }) => {
   const html = useMemo(() => renderQuestionPreviewHtml(text), [text]);
+  const hasMath = Boolean(html && text.includes('$'));
   useEffect(() => {
-    if (html) ensureKatexStyles();
-  }, [html]);
+    if (hasMath) ensureKatexStyles();
+  }, [hasMath]);
   if (!html) return <>{text}</>;
   return <span dangerouslySetInnerHTML={{ __html: html }} />;
 };
@@ -365,8 +380,9 @@ const MathPreviewText: React.FC<{ text: string }> = ({ text }) => {
 const HighlightText: React.FC<{ text: string; query?: string }> = ({ text, query }) => {
   const trimmed = query?.trim();
   if (!trimmed) return <MathPreviewText text={text} />;
-  const parts = text.split(new RegExp(`(${escapeRegExp(trimmed)})`, 'ig'));
-  if (parts.length === 1) return <>{text}</>;
+  const cleanText = stripPreviewMarkdownBold(text);
+  const parts = cleanText.split(new RegExp(`(${escapeRegExp(trimmed)})`, 'ig'));
+  if (parts.length === 1) return <MathPreviewText text={text} />;
   return (
     <>
       {parts.map((part, i) =>

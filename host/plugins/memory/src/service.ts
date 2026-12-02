@@ -63,7 +63,6 @@ import {
 import {
   ensureNoteReadableInNamespace,
   ensureNoteWritableInNamespace,
-  isExplicitGlobalPin,
   isNoteReadableInNamespace,
   isNoteWritableInNamespace,
   normalizeScopedRelativeFolderPath,
@@ -131,7 +130,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   private isScopedView = false;
   readonly activeScope: MemoryOperationScope | null | undefined = undefined;
   readonly namespaceKey: string | undefined = undefined;
-  private excludePinsForMaintenance = false;
 
   constructor(ctx: Context) {
     super(ctx, 'memory');
@@ -157,7 +155,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
    */
   scoped(
     scope: MemoryOperationScope | null | undefined,
-    opts?: { namespaceKey?: string; excludePinsForMaintenance?: boolean },
+    opts?: { namespaceKey?: string },
   ): MemoryServiceImpl {
     if (scope === undefined && opts === undefined && this.activeScope === undefined) {
       return this;
@@ -183,7 +181,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       isScopedView: true,
       activeScope: scope,
       namespaceKey: opts?.namespaceKey,
-      excludePinsForMaintenance: opts?.excludePinsForMaintenance ?? false,
     });
     view.profiles = new MemoryProfileStore(view);
     view.dailyLog = new MemoryDailyLogStore(view);
@@ -772,7 +769,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     );
     if (globalRootId !== null && folderExists(this.db, globalRootId)) {
       const globalTarget = bindings.length > 0
-        ? this.scoped({ spaceId: null, memoryScope: 'global_only' }, { excludePinsForMaintenance: true })
+        ? this.scoped({ spaceId: null, memoryScope: 'global_only' })
         : this;
       await this.runNamespaceMaintenancePass(globalTarget, globalRootId, {
         evolution: this.evolutionThrottle,
@@ -798,7 +795,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
         },
         {
           namespaceKey: `space:${spaceId}`,
-          excludePinsForMaintenance: true,
         },
       );
       await this.runNamespaceMaintenancePass(spaceTarget, spaceFolderId, {
@@ -929,7 +925,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       rootId: string | null,
       allowedFolders: ReadonlySet<string>,
       subPath: string | null | undefined,
-      predicate?: (note: VfsNote) => boolean,
     ) => {
       if (rootId === null) return;
       let targetId = rootId;
@@ -941,7 +936,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       const folderIds = getFolderIdsRecursive(this.db, targetId).filter(fid => allowedFolders.has(fid));
       if (folderIds.length === 0) return;
       for (const { note } of listLiveNotesInFolders(this.db, folderIds, { excludeSystemNotes: true })) {
-        if (predicate && !predicate(note)) continue;
         candidates.set(note.id, { note, ownerRootId: rootId });
       }
     };
@@ -953,13 +947,6 @@ export class MemoryServiceImpl extends Service implements MemoryService {
         ? normalizeScopedRelativeFolderPath(folderPath, this.db, ns.spaceMemoryFolderId, this.activeScope)
         : folderPath;
       addSubtreeNotes(ns.spaceMemoryFolderId, ns.spaceSubtreeIds, normalizedSpacePath);
-      if (
-        !this.excludePinsForMaintenance
-        && ns.allowExplicitGlobalPinsOnRead
-        && (normalizedSpacePath === null || normalizedSpacePath === undefined || normalizedSpacePath === '')
-      ) {
-        addSubtreeNotes(ns.globalRootId, ns.globalPoolFolderIds, null, isExplicitGlobalPin);
-      }
     } else if (ns.mode === 'space_and_global') {
       const normalizedSpacePath = ns.spaceMemoryFolderId !== null
         ? normalizeScopedRelativeFolderPath(folderPath, this.db, ns.spaceMemoryFolderId, this.activeScope)

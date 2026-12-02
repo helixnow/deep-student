@@ -119,6 +119,9 @@ describe('qbank_practice.rs', () => {
 
       const submitted = await f.host.invoke('qbank_submit_practice', { id: 'practice_1', revision: 2 }) as PracticeAttempt;
       expect(submitted.status).toBe('completed');
+      expect(f.host.eventsNamed('qbank://changed')).toContainEqual({ exam_id: 'exam_1', reason: 'practice_submitted' });
+      expect(await f.host.invoke('qbank_list_practices', { scopeId: 'exam_1', submitted: false })).toEqual([]);
+      expect(await f.host.invoke('qbank_get_stats', { examId: 'exam_1' })).toMatchObject({ total_attempts: 1, total_correct: 1, in_progress_count: 1 });
       expect(submitted.results).toEqual([expect.objectContaining({
         question_id: question.id, status: 'correct', is_correct: true, score: 100, source_available: true,
       })]);
@@ -140,6 +143,15 @@ describe('qbank_practice.rs', () => {
       expect(await f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: true })).toEqual(submitted);
       await expect(f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: false }))
         .rejects.toMatchObject({ error_type: 'NotFound', message: 'Practice draft not found' });
+      const second = await createPractice(f.host, [question.id], { id: 'practice_2' });
+      const answered = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: second.id, revision: second.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 2 },
+      });
+      await f.host.invoke('qbank_submit_practice', { id: second.id, revision: answered.revision });
+      expect(await f.host.invoke('qbank_get_stats', { examId: 'exam_1' })).toMatchObject({
+        total_attempts: 2, total_correct: 2, mastered_count: 1,
+      });
       await f.host.invoke('qbank_delete_practice', { id: 'practice_1', submitted: true });
       await expect(f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: true }))
         .rejects.toMatchObject({ error_type: 'NotFound', message: 'Practice attempt not found' });
