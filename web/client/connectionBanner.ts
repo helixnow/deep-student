@@ -21,6 +21,7 @@ const DOT_COLORS: Record<ConnectionBannerTone, string> = {
 };
 
 const STYLE_ID = 'ds-webui-banner-styles';
+const SW_UPDATE_DISMISSED_KEY = 'ds_sw_update_dismissed';
 const RECONNECTED_VISIBLE_MS = 1800;
 const FADE_MS = 180;
 
@@ -36,18 +37,17 @@ function ensureStyles(): void {
     .ds-webui-pill {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      max-width: min(92vw, 560px);
-      padding: 8px 12px;
+      gap: 6px;
+      max-width: min(92vw, 520px);
+      padding: 5px 10px;
       border-radius: 9999px;
       border: 1px solid hsl(var(--border, 0 0% 88%) / 0.35);
       background: hsl(var(--card, 0 0% 99%));
       color: hsl(var(--foreground, 220 9% 18%));
       font-family: var(--app-font-family, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif);
-      font-size: 13px;
-      line-height: 1.4;
+      font-size: 12.5px;
+      line-height: 1.35;
       font-variant-numeric: tabular-nums;
-      font-family: var(--font-mono, ui-monospace, monospace);
       box-shadow: 0 4px 16px hsl(0 0% 0% / 0.12);
       box-sizing: border-box;
       transition: opacity ${FADE_MS}ms ease, transform ${FADE_MS}ms ease;
@@ -70,24 +70,30 @@ function ensureStyles(): void {
     }
     .ds-webui-pill-stack {
       position: fixed;
-      top: max(12px, env(safe-area-inset-top));
+      top: max(54px, calc(env(safe-area-inset-top) + 54px));
       right: max(16px, env(safe-area-inset-right));
       bottom: auto;
       z-index: 99999;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
-      gap: 8px;
+      gap: 6px;
       pointer-events: none;
       transition: top 150ms ease;
     }
     @media (max-width: 767.98px) {
       .ds-webui-pill-stack {
-        top: calc(var(--mobile-safe-area-top, 0px) + 60px);
-        left: 12px;
-        right: 12px;
+        top: calc(var(--mobile-safe-area-top, 0px) + 56px);
+        left: auto;
+        right: max(8px, env(safe-area-inset-right));
         bottom: auto;
-        align-items: center;
+        align-items: flex-end;
+        max-width: calc(100vw - 16px);
+      }
+      .ds-webui-pill-stack .ds-webui-pill {
+        max-width: 100%;
+        padding: 4px 8px;
+        font-size: 12px;
       }
     }
     .ds-webui-dot {
@@ -102,8 +108,8 @@ function ensureStyles(): void {
     }
     .ds-webui-action {
       flex-shrink: 0;
-      min-height: 32px;
-      padding: 2px 10px;
+      min-height: 26px;
+      padding: 2px 9px;
       border-radius: 9999px;
       border: 1px solid hsl(var(--border, 0 0% 88%) / 0.35);
       background: transparent;
@@ -452,9 +458,26 @@ function dropPill(pill: HTMLDivElement | null): void {
   }
 }
 
-/** Service Worker 有新版本：`[刷新启用]` 触发 SKIP_WAITING + 重载，`[稍后]` 收起。 */
+function isSwUpdateDismissed(): boolean {
+  try {
+    return window.sessionStorage?.getItem(SW_UPDATE_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSwUpdateDismissed(): void {
+  try {
+    window.sessionStorage?.setItem(SW_UPDATE_DISMISSED_KEY, '1');
+  } catch {
+    // 隐私模式或禁用存储时忽略
+  }
+}
+
+/** Service Worker 有新版本：`[刷新启用]` 触发 SKIP_WAITING + 重载，`[稍后]` 收起并在本会话内不再复弹。 */
 export function showSwUpdateAvailable(onReload: () => void): void {
   if (!hasDom()) return;
+  if (isSwUpdateDismissed()) return;
   ensureStyles();
   if (swPill && swPill.isConnected) return;
 
@@ -473,6 +496,7 @@ export function showSwUpdateAvailable(onReload: () => void): void {
     text,
     createAction('刷新启用', onReload),
     createAction('稍后', () => {
+      markSwUpdateDismissed();
       dropPill(pill);
       swPill = null;
     }),

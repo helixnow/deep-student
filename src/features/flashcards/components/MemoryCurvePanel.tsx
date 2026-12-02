@@ -12,6 +12,7 @@ import type { TFunction } from 'i18next';
 import { CaretLeft, CaretRight, ChartLineDown } from '@phosphor-icons/react';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cardDisplayFront } from '../cardDisplay';
+import { CardMathText } from '../cardMathPreview';
 import { FSRS_STATS_REFRESH_EVENT, subscribeFlashcardsDueRefresh } from '../events';
 import {
   MS_PER_DAY,
@@ -54,6 +55,59 @@ const RATING_KEY: Record<MemoryRating, string> = {
 type Status = 'loading' | 'ready' | 'unavailable';
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;
+
+const PLAIN_MATH_SYMBOLS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\\(?:mathrm|text|operatorname|mathbf|mathit|mathbb|mathcal)\{([^{}]*)\}/g, '$1'],
+  [/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, '$1/$2'],
+  [/\\(?:left|right)\b/g, ''],
+  [/\\pi\b/g, 'π'],
+  [/\\alpha\b/g, 'α'],
+  [/\\beta\b/g, 'β'],
+  [/\\gamma\b/g, 'γ'],
+  [/\\delta\b/g, 'δ'],
+  [/\\(?:var)?epsilon\b/g, 'ε'],
+  [/\\theta\b/g, 'θ'],
+  [/\\lambda\b/g, 'λ'],
+  [/\\mu\b/g, 'μ'],
+  [/\\sigma\b/g, 'σ'],
+  [/\\omega\b/g, 'ω'],
+  [/\\sim\b/g, '~'],
+  [/\\succeq\b/g, '≽'],
+  [/\\preceq\b/g, '≼'],
+  [/\\leq?\b/g, '≤'],
+  [/\\geq?\b/g, '≥'],
+  [/\\neq?\b/g, '≠'],
+  [/\\approx\b/g, '≈'],
+  [/\\pm\b/g, '±'],
+  [/\\times\b/g, '×'],
+  [/\\cdot\b/g, '·'],
+  [/\\top\b/g, '⊤'],
+  [/\\infty\b/g, '∞'],
+  [/\\(?:to|rightarrow)\b/g, '→'],
+  [/\\in\b/g, '∈'],
+];
+
+const MATH_DELIM_RE = /\$\$([\s\S]+?)\$\$|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g;
+
+function simplifyMathExpr(expr: string): string {
+  let out = expr;
+  for (const [pattern, replacement] of PLAIN_MATH_SYMBOLS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out.replace(/\{([^{}]*)\}/g, '$1').replace(/\{([^{}]*)\}/g, '$1').replace(/\s+/g, ' ').trim();
+}
+
+function formatPlainMathLabel(text: string): string {
+  if (!text.includes('$') && !text.includes('\\')) return text;
+  return text
+    .replace(
+      MATH_DELIM_RE,
+      (_match, dd?: string, paren?: string, bracket?: string, inline?: string) =>
+        simplifyMathExpr(dd ?? paren ?? bracket ?? inline ?? ''),
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 function cardTitle(card: MemoryCard, t: TFunction): string {
   return cardDisplayFront(card).replace(/\s+/g, ' ').trim() || t('card.untitled');
@@ -353,7 +407,11 @@ const RecentView: React.FC<{
           <label className="wb-fcx-memory-select">
             <span>{t('stats.memory.selectCard')}</span>
             <select value={selected.cardStateId} onChange={(event) => setCardId(event.currentTarget.value)}>
-              {cards.map((card) => <option key={card.cardStateId} value={card.cardStateId}>{cardTitle(card, t)}</option>)}
+              {cards.map((card) => (
+                <option key={card.cardStateId} value={card.cardStateId}>
+                  {formatPlainMathLabel(cardTitle(card, t))}
+                </option>
+              ))}
             </select>
           </label>
         )}
@@ -365,7 +423,7 @@ const RecentView: React.FC<{
         )}
         {!comparing && (
           <button type="button" className="wb-fcx-memory-back"
-            aria-label={t('stats.memory.openHistory', { title: cardTitle(selected, t) })}
+            aria-label={t('stats.memory.openHistory', { title: formatPlainMathLabel(cardTitle(selected, t)) })}
             onClick={() => onOpen(selected.cardStateId)}>
             {t('stats.memory.historyAction')} <CaretRight size={12} aria-hidden="true" />
           </button>
@@ -421,7 +479,7 @@ const RecentView: React.FC<{
                 className="wb-fcx-memory-row"
                 data-series={item.series}
                 data-active={active === item.card.cardStateId ? 'true' : undefined}
-                aria-label={t('stats.memory.openHistory', { title: item.title })}
+                aria-label={t('stats.memory.openHistory', { title: formatPlainMathLabel(item.title) })}
                 onMouseEnter={() => setActive(item.card.cardStateId)}
                 onMouseLeave={() => setActive(null)}
                 onFocus={() => setActive(item.card.cardStateId)}
@@ -429,7 +487,9 @@ const RecentView: React.FC<{
                 onClick={() => onOpen(item.card.cardStateId)}
               >
                 <span className="wb-fcx-legend-dot" />
-                <span className="wb-fcx-memory-row-title">{item.title}</span>
+                <span className="wb-fcx-memory-row-title">
+                  <CardMathText text={item.title} inline />
+                </span>
                 {item.card.lastRating ? (
                   <span className="wb-fcx-memory-rating" data-tone={TONE[item.card.lastRating]}>
                     {t(RATING_KEY[item.card.lastRating])}
@@ -572,7 +632,9 @@ const HistoryView: React.FC<{
           <CaretLeft size={12} aria-hidden="true" />
           {t('stats.memory.back')}
         </button>
-        <span className="wb-fcx-memory-history-title" title={title}>{title}</span>
+        <span className="wb-fcx-memory-history-title" title={formatPlainMathLabel(title)}>
+          <CardMathText text={title} inline />
+        </span>
         {history ? (
           <span className="wb-fcx-memory-history-facts">
             {t('stats.memory.historyFacts', { reps: history.card.reps, lapses: history.card.lapses })}
@@ -699,7 +761,7 @@ export const MemoryCurvePanel: React.FC = () => {
         <h3 className="wb-fcx-panel-title">
           <ChartLineDown size={14} weight="duotone" />
           {t('stats.memory.title')}
-          <span className="wb-fcx-memory-tag">{overview && 'model' in overview.curve ? 'FSRS-7' : 'FSRS'}</span>
+          <span className="wb-fcx-memory-tag">{t('stats.memory.badge')}</span>
         </h3>
         <p className="wb-fcx-panel-sub">{t('stats.memory.subtitle')}</p>
       </div>

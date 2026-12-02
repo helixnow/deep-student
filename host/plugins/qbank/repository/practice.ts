@@ -21,10 +21,10 @@ export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string
   const rows = db.all<{ document_json: string }>(
     `SELECT document_json FROM qbank_practice_drafts
      WHERE scope_id = ?1 AND paper_id IS ?2 AND json_extract(document_json, '$.mode') = ?3
-       AND json_extract(document_json, '$.elapsed_seconds') = 0
        AND COALESCE(json_extract(document_json, '$.duration_seconds'), 0) = 0
        AND json_extract(document_json, '$.deadline') IS NULL
        AND NOT EXISTS (SELECT 1 FROM json_each(document_json, '$.answers'))
+       AND COALESCE(json_array_length(document_json, '$.marked_ids'), 0) = 0
        AND json_array_length(document_json, '$.questions') = ?4
      ORDER BY updated_at DESC, id DESC`, [scopeId, paperId, mode, questionIds.length]);
   for (const row of rows) {

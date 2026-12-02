@@ -116,7 +116,24 @@ describe('qbank_practice.rs', () => {
     } finally { await f.dispose(); }
   });
 
-  it('creates separate drafts for a changed question order or timer progress', async () => {
+  it('reuses an unanswered and unmarked untimed draft after saving elapsed time', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const draft = await createPractice(f.host, [question.id]);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: {},
+          marked_ids: [], current_index: 0, elapsed_seconds: 5 },
+      });
+
+      const reopened = await createPractice(f.host, [question.id], { id: 'practice_reopened' });
+      expect(reopened).toEqual(saved);
+      expect(reopened).toMatchObject({ id: draft.id, elapsed_seconds: 5 });
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
+  it('creates separate drafts for a changed question order, marked questions or a timer', async () => {
     const f = await fixture();
     try {
       const first = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
@@ -127,7 +144,7 @@ describe('qbank_practice.rs', () => {
       expect(reordered.id).toBe('practice_reordered');
       await f.host.invoke('qbank_save_practice', {
         request: { id: draft.id, revision: draft.revision, answers: {},
-          marked_ids: [], current_index: 0, elapsed_seconds: 1 },
+          marked_ids: [first.id], current_index: 0, elapsed_seconds: 0 },
       });
       const timed = await createPractice(f.host, ids, { id: 'practice_timed', duration_seconds: 60 });
       expect(timed).toMatchObject({ id: 'practice_timed', duration_seconds: 60, deadline: expect.any(String) });

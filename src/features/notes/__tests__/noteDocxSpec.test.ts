@@ -83,6 +83,21 @@ describe('markdownToDocxSpec', () => {
     expect(spec.blocks[0]).toEqual({ type: 'paragraph', text: '概述段落。' });
   });
 
+  it('de-duplicates leading H1 when punctuation, brackets, underscores, or trailing version marker differ', () => {
+    const md = '# 新版临床切点急救单（48h）\n\n正文第一段。';
+    const spec = markdownToDocxSpec(md, { title: '新版临床切点急救单_48h版', template: 'default' });
+    expect(spec.title).toBe('新版临床切点急救单_48h版');
+    expect(spec.blocks).toEqual([{ type: 'paragraph', text: '正文第一段。' }]);
+
+    const prefixMd = '# 新版临床切点急救单\n\n正文第一段。';
+    const prefixSpec = markdownToDocxSpec(prefixMd, { title: '新版临床切点急救单_48h版', template: 'default' });
+    expect(prefixSpec.blocks).toEqual([{ type: 'paragraph', text: '正文第一段。' }]);
+
+    const distinctMd = '# 高数第一章：极限与连续\n\n正文第一段。';
+    const distinctSpec = markdownToDocxSpec(distinctMd, { title: '高数', template: 'default' });
+    expect(distinctSpec.blocks[0]).toEqual({ type: 'heading', level: 1, text: '高数第一章：极限与连续' });
+  });
+
   it('handout template promotes headings so sections are level 1', () => {
     const spec = markdownToDocxSpec(handoutMd, { title: '机器学习讲义', template: 'handout', date: '2026年10月4日' });
     expect(spec.template).toBe('handout');

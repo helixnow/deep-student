@@ -578,6 +578,7 @@
     },
     "memory": {
       "title": "Memory curves",
+      "badge": "Smart Schedule",
       "historyEstimate": "Curves and recall estimates use current parameters. Ratings and times are from the review log.",
       "learningHint": "Learning steps are due at their scheduled time, even when predicted recall is still high.",
       "wasDue": "Due · {{value}}",

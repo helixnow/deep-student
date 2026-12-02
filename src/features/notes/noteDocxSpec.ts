@@ -200,8 +200,29 @@ export function markdownToDocxBlocks(markdown: string): DocxBlock[] {
   return blocks;
 }
 
+function normalizeTitleForDedup(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s()（）[\]【】《》_—–\-－|｜:：·]+/g, '')
+    .replace(/版本?$/, '');
+}
+
+function isDuplicateLeadingHeading(headingText: string, docTitle: string): boolean {
+  if (headingText === docTitle) return true;
+  const normHeading = normalizeTitleForDedup(headingText);
+  const normTitle = normalizeTitleForDedup(docTitle);
+  if (!normHeading || !normTitle) return false;
+  if (normHeading === normTitle) return true;
+  const [shorter, longer] = normHeading.length <= normTitle.length
+    ? [normHeading, normTitle]
+    : [normTitle, normHeading];
+  if (shorter.length < 4 || !longer.startsWith(shorter)) return false;
+  return longer.length - shorter.length <= Math.max(4, Math.ceil(shorter.length * 0.45));
+}
+
 /**
- * 组装 spec。文档标题优先用笔记标题；正文首个一级标题与之相同则去重。
+ * 组装 spec。文档标题优先用笔记标题；正文首个一级标题与之相同或归一化等价则去重。
  */
 export function markdownToDocxSpec(
   markdown: string,
@@ -210,7 +231,7 @@ export function markdownToDocxSpec(
   let blocks = markdownToDocxBlocks(markdown);
   const title = opts.title.trim();
   const first = blocks[0];
-  if (first?.type === 'heading' && first.level === 1 && (first.text === title || !title)) {
+  if (first?.type === 'heading' && first.level === 1 && (!title || isDuplicateLeadingHeading(first.text, title))) {
     blocks = blocks.slice(1);
   }
   const resolvedTitle = title || (first?.type === 'heading' ? first.text : '');

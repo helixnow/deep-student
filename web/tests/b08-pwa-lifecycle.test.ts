@@ -186,3 +186,29 @@ it('keeps the login gate pending through slow health and session responses and p
   await pending;
   expect(form.isConnected).toBe(false);
 });
+
+it('remembers SW update dismissal in sessionStorage so clicking later suppresses re-showing in the same session', async () => {
+  const actual = await vi.importActual<typeof import('../client/connectionBanner.ts')>('../client/connectionBanner.ts');
+  window.sessionStorage.removeItem('ds_sw_update_dismissed');
+  actual.hideSwUpdateAvailable();
+  try {
+    const onReload = vi.fn();
+    actual.showSwUpdateAvailable(onReload);
+    const pill = document.getElementById('ds-webui-sw-update');
+    expect(pill).not.toBeNull();
+
+    const laterBtn = Array.from(pill!.querySelectorAll('button')).find((b) => b.textContent === '稍后');
+    expect(laterBtn).toBeDefined();
+    laterBtn!.click();
+
+    expect(document.getElementById('ds-webui-sw-update')).toBeNull();
+    expect(window.sessionStorage.getItem('ds_sw_update_dismissed')).toBe('1');
+
+    actual.showSwUpdateAvailable(onReload);
+    expect(document.getElementById('ds-webui-sw-update')).toBeNull();
+    expect(onReload).not.toHaveBeenCalled();
+  } finally {
+    window.sessionStorage.removeItem('ds_sw_update_dismissed');
+    actual.hideSwUpdateAvailable();
+  }
+});

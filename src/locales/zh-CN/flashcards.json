@@ -578,6 +578,7 @@
     },
     "memory": {
       "title": "记忆曲线",
+      "badge": "智能排期",
       "historyEstimate": "曲线和复习前回忆率是用当前参数估算的；评分和时间来自原始记录。",
       "learningHint": "学习步按设定时间到期，即使预计仍能想起。",
       "wasDue": "已到期 · {{value}}",
