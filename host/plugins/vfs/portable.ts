@@ -31,10 +31,14 @@ export type { VfsItemPlacementKind, VfsItemPlacementReceipt } from './src/upload
 export {
   DroppedDirectoryGrantRegistry,
   executeDirectoryImport,
+  extractUrlFromShortcutBytes,
+  isBilibiliLectureShortcutUrl,
   VFS_IMPORT_DIRECTORY_COMMAND,
   vfsImportDirectoryCommand,
 } from './src/tools/directory-import.ts';
 export type {
+  BilibiliDirectoryImporterPort,
+  BilibiliDirectoryImportItemReceipt,
   DirectoryEntryDisposition,
   DirectoryEntryReceipt,
   DirectoryImportDeps,
@@ -143,7 +147,7 @@ import type { DstuParsedPath } from '../../../contracts/ipc/generated/L13-vfs-ap
 export type VfsResult<T> = T;
 export type VfsPooledConnection = DatabaseHandle;
 /** dstu-storage/src/migration/vfs.rs; verified against the shipped migration set. */
-export const CURRENT_SCHEMA_VERSION = 20261129;
+export const CURRENT_SCHEMA_VERSION = 20261202;
 
 export interface VfsDatabaseStats {
   resource_count: number;

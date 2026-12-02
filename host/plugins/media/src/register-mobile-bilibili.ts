@@ -4,6 +4,8 @@ import { CommandError } from '../../../kernel/api.ts';
 import type { HttpService } from '../../../platform/http/api.ts';
 import type { SecretsService } from '../../../platform/secrets/api.ts';
 import type { VfsIndexService } from '../../vfs-index/api.ts';
+import type { AgentToolsService } from '../../agent-skills/api.ts';
+import type { MediaService } from '../api.ts';
 import { BILIBILI_API_BASE, BiliLookupClient, descriptorFromLookup } from './bilibili-client.ts';
 import { findLinkItem, linkItemRepos, upsertLinkItem } from './bilibili-link-items.ts';
 import { descriptorToBytes, pageUrl, pickTrack } from './bilibili-links.ts';
@@ -17,6 +19,11 @@ import { buildTranscriptView, importSubtitle, isLinkItem, loadMediaFile, readLin
 import type { PortableMediaDeps } from './register-media-portable.ts';
 import { MediaError } from './errors.ts';
 import { attachmentToDstuNode, createdEvent } from '../../vfs/api.ts';
+import {
+  addBilibiliLinkWithReceipt,
+  BilibiliToolExecutor,
+  type BilibiliToolExecutorDeps,
+} from './tools/bilibili-tool-executor.ts';
 
 export function registerMobileBilibili(ctx: Context, deps: Pick<PortableMediaDeps, 'vfsDatabase' | 'vfsRepo'>): void {
   const tasks = new Map<string, AbortController>();
@@ -174,4 +181,66 @@ export function registerMobileBilibili(ctx: Context, deps: Pick<PortableMediaDep
         return readLinkDescriptor(conn, deps.vfsRepo().files, db.blobsDir(), info);
       } catch (error) { return fail(error); }
     });
+
+  const biliLog = ctx.logger('media.bilibili');
+  const buildMobileToolDeps = (): BilibiliToolExecutorDeps => ({
+    database: deps.vfsDatabase,
+    repos: deps.vfsRepo,
+    withLookup: async (run) => {
+      const controller = new AbortController();
+      const epoch = currentAuthEpoch();
+      const session = await loadSession(store());
+      const client = new BiliLookupClient(BILIBILI_API_BASE, {
+        attempt: attempt(controller.signal, session?.cookie ?? null, epoch),
+        cookie: session?.cookie ?? null,
+      });
+      return run(async (input, page) => {
+        const lookup = await client.lookup(input, page);
+        return {
+          lookup,
+          client,
+          route: 'native',
+          verifyIdentity: async () => { await client.attempt?.verifyIdentity(); },
+        };
+      });
+    },
+    persistDescriptorBlob: async (bytes) => {
+      const db = deps.vfsDatabase();
+      return await deps.vfsRepo().blobs.persistBlob(
+        db.getConnSafe(),
+        db.blobsDir(),
+        bytes,
+        BILIBILI_LINK_EXTENSION,
+      );
+    },
+    onItemSaved: (info) => {
+      index(info.resourceId);
+    },
+    emitCreated: (attachment, windowLabel) => {
+      const node = attachmentToDstuNode(attachment);
+      const event = createdEvent(node.path, node);
+      if (windowLabel && windowLabel.trim() !== '') {
+        const target = { kind: 'Window' as const, label: windowLabel };
+        ctx.backendEvents.emitTo(target, 'dstu:change', event);
+        ctx.backendEvents.emitTo(target, `dstu:change:${node.path}`, event);
+      } else {
+        ctx.backendEvents.emit('dstu:change', event);
+        ctx.backendEvents.emit(`dstu:change:${node.path}`, event);
+      }
+    },
+    log: biliLog,
+  });
+
+  const mediaService = ctx.get('media') as MediaService | undefined;
+  if (mediaService) {
+    mediaService.addBilibiliLinkWithReceipt = (args) => addBilibiliLinkWithReceipt(buildMobileToolDeps(), args);
+  }
+
+  ctx.inject(['agentTools'], (scoped) => {
+    const tools = scoped.get('agentTools') as AgentToolsService;
+    const registration = tools.registerToolExecutors([
+      new BilibiliToolExecutor(buildMobileToolDeps()),
+    ]);
+    return () => registration.dispose();
+  });
 }

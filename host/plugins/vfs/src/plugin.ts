@@ -102,6 +102,7 @@ import { DstuToolExecutor, type DstuUploadPort } from './tools/dstu-executor.ts'
 import {
   DroppedDirectoryGrantRegistry,
   vfsImportDirectoryCommand,
+  type BilibiliDirectoryImporterPort,
   type DirectoryImportDeps,
   type DirectoryImportRequest,
   type DroppedDirectoryGrantEntry,
@@ -306,6 +307,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         upload: scoped.get('dstuUpload') as DstuUploadPort,
         mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
         textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+        bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
         isPlainTextCodeExtension: (ext) =>
           (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
       })]);
@@ -747,6 +749,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       upload: dstuUploadPort,
       mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
       textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+      bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
       isPlainTextCodeExtension: (ext) =>
         (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
       droppedGrants,

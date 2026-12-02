@@ -62,7 +62,7 @@ export const studyCoachSkill: SkillDefinition = {
   - 目录导入整理：手输本地路径先用 \`root-request-tools\` 申请授权；再用 \`dstu-tools\`（\`dstu_import_directory\` 先预览后导入、建夹与移动）及 \`learning-resource\`。
   - 教材与导图：\`textbook-pdf-tools\`（\`textbooks_add\` 导教材、书签高亮与页图）、\`mindmap-tools\`（\`mindmap_import\` 导导图与节点审阅）。
   - 每日规划复习：\`review-planning\`（\`daily_sprint_get\`、\`daily_sprint_build\`、\`note_set_review_date\`、错题排期）。
-  - 网课、刷题与制卡：\`course-study\`、\`media-tools\`（转写）、\`qbank-tools\`、\`chatanki\`。
+  - 网课、刷题与制卡：\`course-study\`、\`media-tools\`（\`media_bilibili_add\` 导 B 站网课链接，或转写音视频）、\`qbank-tools\`、\`chatanki\`。
   - 笔记与分屏审阅：\`canvas-note\`（可见窗口演示同载 \`workbench-tools\`）；审阅保留原文不直接覆写，支持逐条采纳或另存副本。
   - 网页共视：\`browser-tools\`（仅受支持的桌面或远程桥接且开启共享标签页后可用；遇登录或验证暂停交学习者手动完成后点「我已完成，继续」交回；当前端不支持或未开启时如实说明）。
 

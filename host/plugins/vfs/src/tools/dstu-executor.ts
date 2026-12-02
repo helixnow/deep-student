@@ -24,6 +24,7 @@ import { parseSerdeJson } from '../../repository/json.ts';
 import {
   directoryMimeTypeFromName,
   executeDirectoryImport,
+  type BilibiliDirectoryImporterPort,
   type TextbookDirectoryImporterPort,
 } from './directory-import.ts';
 import type { MindmapXmlParser } from './mindmap-import-xml.ts';
@@ -188,6 +189,7 @@ export interface DstuToolDeps extends DstuTrashDeps {
   repos?: VfsReposService;
   mindmapXml?: () => MindmapXmlParser | undefined;
   textbookImporter?: () => TextbookDirectoryImporterPort | undefined;
+  bilibiliImporter?: () => BilibiliDirectoryImporterPort | undefined;
   isPlainTextCodeExtension?: (ext: string) => boolean;
 }
 
@@ -483,6 +485,7 @@ export class DstuToolExecutor implements ToolExecutor {
           upload,
           mindmapXml: this.deps.mindmapXml,
           textbookImporter: this.deps.textbookImporter,
+          bilibiliImporter: this.deps.bilibiliImporter,
           isPlainTextCodeExtension: this.deps.isPlainTextCodeExtension,
         },
         {

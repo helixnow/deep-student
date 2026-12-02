@@ -93,7 +93,7 @@ describe('Unified Slash Command Suite', () => {
         tokenBudget: 50000,
       });
       expect(parseRememberRuleArgs('数学：先画几何直觉图再写严格推导')).toEqual({
-        scope: 'subject:math',
+        scope: 'topic:数学',
         instruction: '先画几何直觉图再写严格推导',
       });
       expect(parseRememberRuleArgs('[essay] 批改时指出中式英语替换表达')).toEqual({
@@ -287,7 +287,7 @@ describe('Unified Slash Command Suite', () => {
         kind: 'upsert_rule',
         input: {
           instruction: '先画图再写公式',
-          scope: 'subject:math',
+          scope: 'topic:数学',
           origin: 'user_explicit',
           pinned: true,
         },

@@ -72,6 +72,17 @@ export type CommandError = {
   data?: unknown | null;
   traceId?: string | null;
 };
+/** dstu_agent::chat_v2::types::CompanionDescriptor */
+export type CompanionDescriptor = {
+  kind: CompanionKind;
+  id: string;
+  selectedNodeId?: string | null;
+  revision?: string | null;
+  dirty?: boolean | null;
+  selectionText?: string | null;
+};
+/** dstu_agent::chat_v2::types::CompanionKind */
+export type CompanionKind = "note" | "mindmap";
 /** dstu_core::resource_types::ContentBlock */
 export type ContentBlock__De = {
   type: "text";
@@ -374,6 +385,7 @@ export type SendOptions = {
   parallelModelIds?: string[] | null;
   maxVariantsPerMessage?: number | null;
   canvasNoteId?: string | null;
+  companion?: CompanionDescriptor | null;
   userContextRefs?: SendContextRef[] | null;
   schemaToolIds?: string[] | null;
   contextTypeHints?: string[] | null;

@@ -274,6 +274,14 @@
       "dangers": []
     },
     {
+      "database": "chat_v2",
+      "version": 20261202,
+      "name": "compaction_memory_flush_scope",
+      "path": "chat_v2/V20261202__compaction_memory_flush_scope.sql",
+      "sha256": "efe5f936f0b62ea3af3dd047d3de0fffe265bf66aaaf07080d9ceee0c4d5e14b",
+      "dangers": []
+    },
+    {
       "database": "llm_usage",
       "version": 20260130,
       "name": "init",
@@ -1191,6 +1199,14 @@
       "name": "sync_conflicts",
       "path": "vfs/V20261129__sync_conflicts.sql",
       "sha256": "641581b2549b151961edae64fb733463b60e0fc8ea7d67d84af759c43b43d411",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261202,
+      "name": "study_space_memory_folder",
+      "path": "vfs/V20261202__study_space_memory_folder.sql",
+      "sha256": "2ddc9c177b45952ab17b1a2be9b5bebf440289eb0509e4e4898fc0e2fc046f36",
       "dangers": []
     }
   ]

@@ -466,7 +466,7 @@
     "template-designer": "Design and manage reusable document templates.",
     "workbench-tools": "Workbench window control: list windows, open/focus apps, send window commands, close windows, and query state. Use domain tools for data edits.",
     "generative-ui": "Render clean interactive cards, progress views, and action buttons directly in chat.",
-    "media-tools": "Transcribe managed audio through the configured external ASR provider and write an auditable transcript artifact.",
+    "media-tools": "Import Bilibili lecture links and subtitles, or transcribe managed audio through the configured external ASR provider.",
     "office-fidelity-tools": "Inspect managed DOCX, XLSX, PPTX, and PDF files for fidelity risks without executing macros, decrypting files, or claiming unsupported preservation.",
     "automation-tools": "Create and manage scheduled automations: reminders, or AI tasks that run in the background on schedule.",
     "browser-tools": "Browse and operate web pages in a shared built-in browser tab, pausing for manual sign-in until you hand control back.",

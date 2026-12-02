@@ -3,8 +3,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SecretsService } from '../../../platform/secrets/api.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
+import type { AgentToolsService } from '../../agent-skills/api.ts';
 import { attachmentToDstuNode, createdEvent } from '../../vfs/api.ts';
 import type { VfsAttachment } from '../../vfs-repos/api.ts';
+import type { MediaService } from '../api.ts';
 import { accountStatus, loadSession, loginQrPoll, logout, startLoginQr } from './bilibili-account.ts';
 import { AttemptLock, BiliAttempt, type BiliAttemptDeps } from './bilibili-attempt.ts';
 import { AuthClient } from './bilibili-auth.ts';
@@ -25,6 +27,11 @@ import { importSubtitle, isLinkItem, loadMediaFile, readLinkDescriptor } from '.
 import type { MediaPluginDeps } from './plugin-deps.ts';
 import { cancelMedia, mediaFailure } from './plugin-deps.ts';
 import { parseSubtitle } from './subtitle.ts';
+import {
+  addBilibiliLinkWithReceipt,
+  BilibiliToolExecutor,
+  type BilibiliToolExecutorDeps,
+} from './tools/bilibili-tool-executor.ts';
 
 export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): void {
   const { vfsDatabase, vfsRepo } = deps;
@@ -396,5 +403,68 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
   ctx.commands.register('media_bilibili_bridge_disconnect', () => {
     bridgeHub.revoke();
     return null;
+  });
+
+  const buildToolDeps = (): BilibiliToolExecutorDeps => ({
+    database: vfsDatabase,
+    repos: vfsRepo,
+    withLookup: async (run) => {
+      const started = await taskClient(null);
+      try {
+        return await run(async (input, page) => {
+          const found = await lookupWithFallback(started.attempt, input, page);
+          return {
+            lookup: found.lookup,
+            client: new BiliLookupClient(BILIBILI_API_BASE, { attempt: found.attempt }),
+            route: found.attempt.route,
+            verifyIdentity: () => found.attempt.verifyIdentity(),
+          };
+        });
+      } finally {
+        started.done();
+      }
+    },
+    withCreateLock: async (run) => {
+      const started = await taskClient(null);
+      const release = await started.attempt.waitCreate(biliCreateLock);
+      try {
+        return await run();
+      } finally {
+        release();
+        started.done();
+      }
+    },
+    onItemSaved: async (info, hasImportedSubtitle) => {
+      deps.scheduleMediaIndex(deps.vfsIndex(), info);
+      if (hasImportedSubtitle) {
+        await deps.startMediaPipeline(deps.pdfService(), info, false);
+      }
+    },
+    emitCreated: (attachment, windowLabel) => {
+      if (windowLabel && windowLabel.trim() !== '') {
+        emitBiliCreated(attachment, { window: windowLabel });
+        return;
+      }
+      const node = attachmentToDstuNode(attachment);
+      const event = createdEvent(node.path, node);
+      try { ctx.backendEvents.emit(`dstu:change:${node.path}`, event); }
+      catch (error) { biliLog.warn(`[media::bilibili] emit dstu:change:${node.path} failed: ${error instanceof Error ? error.message : String(error)}`); }
+      try { ctx.backendEvents.emit('dstu:change', event); }
+      catch (error) { biliLog.warn(`[media::bilibili] emit dstu:change failed: ${error instanceof Error ? error.message : String(error)}`); }
+    },
+    log: biliLog,
+  });
+
+  const mediaService = ctx.get('media') as MediaService | undefined;
+  if (mediaService) {
+    mediaService.addBilibiliLinkWithReceipt = (args) => addBilibiliLinkWithReceipt(buildToolDeps(), args);
+  }
+
+  ctx.inject(['agentTools'], (scoped) => {
+    const tools = scoped.get('agentTools') as AgentToolsService;
+    const registration = tools.registerToolExecutors([
+      new BilibiliToolExecutor(buildToolDeps()),
+    ]);
+    return () => registration.dispose();
   });
 }

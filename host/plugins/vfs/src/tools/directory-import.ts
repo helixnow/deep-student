@@ -40,6 +40,8 @@ const OS_METADATA_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const MINDMAP_EXTENSIONS = new Set(['xmind', 'mmap', 'opml', 'mm']);
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown']);
 const TEXTBOOK_EXTENSIONS = new Set(['pdf', 'epub']);
+const URL_SHORTCUT_EXTENSIONS = new Set(['url', 'webloc']);
+const MAX_URL_SHORTCUT_BYTES = 16 * 1024;
 
 const EXTENDED_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
@@ -149,6 +151,53 @@ export interface TextbookDirectoryImporterPort {
     folderId?: string | null;
     spaceId?: string | null;
   }): Promise<{ receipts: TextbookDirectoryImportItemReceipt[] }>;
+}
+
+export interface BilibiliDirectoryImportItemReceipt {
+  status: 'imported' | 'reused';
+  fileId: string;
+  resourceId: string | null;
+  placement: 'canonical' | 'mounted' | null;
+  mountId?: string;
+  subtitleImported: boolean;
+  subtitleNotice: string | null;
+}
+
+export interface BilibiliDirectoryImporterPort {
+  addBilibiliLinkWithReceipt?(args: {
+    input: string;
+    folderId?: string | null;
+    spaceId?: string | null;
+    sessionId?: string | null;
+    windowLabel?: string | null;
+    allowWithoutSubtitle?: boolean;
+  }): Promise<BilibiliDirectoryImportItemReceipt>;
+}
+
+export function extractUrlFromShortcutBytes(name: string, bytes: Uint8Array): string | null {
+  const ext = asciiLower(path.extname(name).slice(1));
+  const text = utf8Decode(bytes);
+  if (ext === 'url') {
+    const match = /^\s*URL\s*=\s*(.+?)\s*$/im.exec(text);
+    if (!match?.[1]) return null;
+    const candidate = rustTrim(match[1]).replace(/^["']|["']$/g, '');
+    return candidate || null;
+  }
+  if (ext === 'webloc') {
+    const match = /<key>\s*URL\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i.exec(text);
+    if (!match?.[1]) return null;
+    const candidate = rustTrim(match[1]).replace(/&amp;/g, '&');
+    return candidate || null;
+  }
+  return null;
+}
+
+export function isBilibiliLectureShortcutUrl(rawUrl: string): boolean {
+  const trimmed = rustTrim(rawUrl);
+  return (
+    /^https?:\/\/(?:(?:www|m)\.)?bilibili\.com\/video\/(?:BV[0-9A-Za-z]{10}|av\d+)/i.test(trimmed) ||
+    /^https?:\/\/(?:www\.)?(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z_-]+/i.test(trimmed)
+  );
 }
 
 export interface DroppedDirectoryGrantEntry {
@@ -320,6 +369,7 @@ export interface DirectoryImportDeps {
   };
   mindmapXml?: () => MindmapXmlParser | undefined;
   textbookImporter?: () => TextbookDirectoryImporterPort | undefined;
+  bilibiliImporter?: () => BilibiliDirectoryImporterPort | undefined;
   isPlainTextCodeExtension?: (ext: string) => boolean;
   droppedGrants?: DroppedDirectoryGrantRegistry;
 }
@@ -373,7 +423,7 @@ function isOsMetadataJunk(name: string): boolean {
 
 function inferCategory(
   name: string,
-  deps: Pick<DirectoryImportDeps, 'upload' | 'isPlainTextCodeExtension'>,
+  deps: Pick<DirectoryImportDeps, 'upload' | 'isPlainTextCodeExtension' | 'bilibiliImporter'>,
 ): { category: DirectoryInferredCategory; mimeType: string; ext: string } {
   const ext = asciiLower(path.extname(name).slice(1));
   if (MARKDOWN_EXTENSIONS.has(ext)) {
@@ -385,6 +435,14 @@ function inferCategory(
   if (TEXTBOOK_EXTENSIONS.has(ext)) {
     const mimeType = ext === 'pdf' ? 'application/pdf' : 'application/epub+zip';
     return { category: 'textbook', mimeType, ext };
+  }
+  if (URL_SHORTCUT_EXTENSIONS.has(ext)) {
+    const hasBiliImporter = typeof deps.bilibiliImporter?.()?.addBilibiliLinkWithReceipt === 'function';
+    return {
+      category: hasBiliImporter ? 'media' : 'unsupported',
+      mimeType: 'text/uri-list',
+      ext,
+    };
   }
   const mimeType = directoryMimeTypeFromName(name, deps.isPlainTextCodeExtension);
   if (mimeType.startsWith('audio/') || mimeType.startsWith('video/')) {
@@ -701,8 +759,9 @@ async function importSingleFileEntry(
   spaceId: string | null,
   sessionId: string | null,
   toolContext?: DstuToolContext,
+  windowLabel?: string | null,
 ): Promise<DirectoryEntryReceipt> {
-  const { category, mimeType: inferredMime } = inferCategory(source.name, deps);
+  const { category, mimeType: inferredMime, ext } = inferCategory(source.name, deps);
   const mimeType = source.explicitMimeType && rustTrim(source.explicitMimeType) !== ''
     ? asciiLower(rustTrim(source.explicitMimeType))
     : inferredMime;
@@ -732,6 +791,79 @@ async function importSingleFileEntry(
   }
 
   try {
+    if (URL_SHORTCUT_EXTENSIONS.has(ext)) {
+      if (source.size > MAX_URL_SHORTCUT_BYTES) {
+        disposeStagedIfUnused();
+        return {
+          relativePath,
+          name: source.name,
+          kind: 'file',
+          size: source.size,
+          inferredCategory: 'unsupported',
+          disposition: 'rejected',
+          targetFolderId,
+          reason: `shortcut_exceeds_limit: max ${MAX_URL_SHORTCUT_BYTES} bytes`,
+        };
+      }
+      let shortcutBytes: Uint8Array;
+      if (source.kind === 'staged' && source.stagedUploadId) {
+        const staged = fs.takeStagedUpload(source.stagedUploadId);
+        try { shortcutBytes = staged.readBounded(MAX_URL_SHORTCUT_BYTES); }
+        finally { staged.dispose(); }
+      } else {
+        shortcutBytes = await fs.readFileBounded(source.localPath!, MAX_URL_SHORTCUT_BYTES);
+      }
+      const shortcutUrl = extractUrlFromShortcutBytes(source.name, shortcutBytes);
+      if (!shortcutUrl || !isBilibiliLectureShortcutUrl(shortcutUrl)) {
+        return {
+          relativePath,
+          name: source.name,
+          kind: 'file',
+          size: source.size,
+          inferredCategory: 'unsupported',
+          disposition: 'rejected',
+          targetFolderId,
+          reason: 'non_bilibili_url_shortcut',
+        };
+      }
+      const bilibiliImporter = deps.bilibiliImporter?.();
+      if (typeof bilibiliImporter?.addBilibiliLinkWithReceipt !== 'function') {
+        return {
+          relativePath,
+          name: source.name,
+          kind: 'file',
+          size: source.size,
+          inferredCategory: 'media',
+          disposition: 'failed',
+          targetFolderId,
+          reason: 'bilibili_link_importer_unavailable',
+        };
+      }
+      const biliReceipt = await bilibiliImporter.addBilibiliLinkWithReceipt({
+        input: shortcutUrl,
+        folderId: targetFolderId,
+        spaceId,
+        sessionId,
+        windowLabel: windowLabel ?? toolContext?.tauri_window?.window ?? null,
+        allowWithoutSubtitle: true,
+      });
+      return {
+        relativePath,
+        name: source.name,
+        kind: 'file',
+        size: source.size,
+        inferredCategory: 'media',
+        disposition: biliReceipt.status,
+        entityType: 'file',
+        entityId: biliReceipt.fileId,
+        resourceId: biliReceipt.resourceId,
+        targetFolderId,
+        placement: biliReceipt.placement ?? 'canonical',
+        ...(biliReceipt.mountId ? { mountId: biliReceipt.mountId } : {}),
+        ...(biliReceipt.subtitleNotice ? { reason: biliReceipt.subtitleNotice } : {}),
+      };
+    }
+
     if (category === 'note' && source.size <= MAX_NOTE_IMPORT_BYTES) {
       let bytes: Uint8Array;
       if (source.kind === 'staged' && source.stagedUploadId) {
@@ -1021,9 +1153,10 @@ export async function executeDirectoryImport(
   const scanned = scanLocalDirectory(directoryPath);
 
   if (mode === 'inspect') {
-    const receipts: DirectoryEntryReceipt[] = scanned.map((item) => {
+    const receipts: DirectoryEntryReceipt[] = [];
+    for (const item of scanned) {
       if (item.preSkipReason !== undefined) {
-        return {
+        receipts.push({
           relativePath: item.relativePath,
           name: item.name,
           kind: item.kind,
@@ -1031,20 +1164,63 @@ export async function executeDirectoryImport(
           inferredCategory: item.kind === 'directory' ? 'folder' : 'unsupported',
           disposition: 'skipped',
           reason: item.preSkipReason,
-        };
+        });
+        continue;
       }
       if (item.kind === 'directory') {
-        return {
+        receipts.push({
           relativePath: item.relativePath,
           name: item.name,
           kind: 'directory',
           size: 0,
           inferredCategory: 'folder',
           disposition: 'inspected',
-        };
+        });
+        continue;
       }
-      const { category } = inferCategory(item.name, deps);
-      return {
+      const { category, ext } = inferCategory(item.name, deps);
+      if (URL_SHORTCUT_EXTENSIONS.has(ext)) {
+        if (item.size > MAX_URL_SHORTCUT_BYTES) {
+          receipts.push({
+            relativePath: item.relativePath,
+            name: item.name,
+            kind: 'file',
+            size: item.size,
+            inferredCategory: 'unsupported',
+            disposition: 'rejected',
+            reason: `shortcut_exceeds_limit: max ${MAX_URL_SHORTCUT_BYTES} bytes`,
+          });
+          continue;
+        }
+        try {
+          const shortcutBytes = await fs.readFileBounded(item.fullPath, MAX_URL_SHORTCUT_BYTES);
+          const shortcutUrl = extractUrlFromShortcutBytes(item.name, shortcutBytes);
+          if (!shortcutUrl || !isBilibiliLectureShortcutUrl(shortcutUrl)) {
+            receipts.push({
+              relativePath: item.relativePath,
+              name: item.name,
+              kind: 'file',
+              size: item.size,
+              inferredCategory: 'unsupported',
+              disposition: 'rejected',
+              reason: 'non_bilibili_url_shortcut',
+            });
+            continue;
+          }
+        } catch (error) {
+          receipts.push({
+            relativePath: item.relativePath,
+            name: item.name,
+            kind: 'file',
+            size: item.size,
+            inferredCategory: 'unsupported',
+            disposition: 'failed',
+            reason: errorMessage(error),
+          });
+          continue;
+        }
+      }
+      receipts.push({
         relativePath: item.relativePath,
         name: item.name,
         kind: 'file',
@@ -1052,8 +1228,8 @@ export async function executeDirectoryImport(
         inferredCategory: category,
         disposition: category === 'unsupported' ? 'rejected' : 'inspected',
         ...(category === 'unsupported' ? { reason: `unsupported_file_type: ${item.name}` } : {}),
-      };
-    });
+      });
+    }
     const summary = summarizeReceipts(receipts);
     const page = receipts.slice(offset, offset + limit);
     const hasMore = offset + page.length < receipts.length;
@@ -1202,6 +1378,7 @@ export async function executeDirectoryImport(
       spaceId,
       sessionId,
       request.toolContext,
+      request.windowLabel ?? null,
     );
     if (receipt.entityId) entityIds.push(receipt.entityId);
     receipts.push(receipt);
@@ -1374,6 +1551,7 @@ async function executeStagedDirectoryImport(
       spaceId,
       sessionId,
       request.toolContext,
+      request.windowLabel ?? null,
     );
     if (receipt.entityId) entityIds.push(receipt.entityId);
     receipts.push(receipt);

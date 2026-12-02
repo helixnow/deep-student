@@ -336,6 +336,45 @@ export interface TextbookImportItemReceipt {
   error?: string;
 }
 
+export interface BilibiliLinkImportArgs {
+  input: string;
+  page?: number | null;
+  lan?: string | null;
+  folderId?: string | null;
+  spaceId?: string | null;
+  sessionId?: string | null;
+  windowLabel?: string | null;
+  allowWithoutSubtitle?: boolean;
+}
+
+export interface BilibiliLinkImportReceipt {
+  ok: true;
+  action: 'media_bilibili_add';
+  status: 'imported' | 'reused';
+  fileId: string;
+  resourceId: string | null;
+  name: string;
+  bvid: string;
+  page: number;
+  pageCount: number;
+  title: string;
+  part: string;
+  owner: string | null;
+  durationMs: number;
+  url: string;
+  folderId: string | null;
+  placement: 'canonical' | 'mounted' | null;
+  mountId?: string;
+  subtitleImported: boolean;
+  segments: number;
+  lan: string | null;
+  lanDoc: string | null;
+  aiSubtitle: boolean;
+  subtitleState: 'available' | 'none_confirmed' | 'login_required' | 'unsupported' | 'failed';
+  subtitleNotice: string | null;
+  citationFormat: string;
+}
+
 export interface MediaService {
   readonly version: 1;
   addTextbooksWithReceipts?(args: {
@@ -346,6 +385,7 @@ export interface MediaService {
     textbooks: Commands['textbooks_add']['result'];
     receipts: TextbookImportItemReceipt[];
   }>;
+  addBilibiliLinkWithReceipt?(args: BilibiliLinkImportArgs): Promise<BilibiliLinkImportReceipt>;
   formatTimestamp(ms: number): string;
   parseTimestamp(input: string): number | null;
   buildTranscriptText(segments: readonly MediaSegmentRow[]): string;
