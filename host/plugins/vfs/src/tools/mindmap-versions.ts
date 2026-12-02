@@ -3,6 +3,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { VfsMindMapVersion } from '../../../vfs-repos/api.ts';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { collectMindmapNodes, parseMindmapDocument, valueString, type MindmapNodeSnapshot } from './mindmap-document.ts';
+import {
+  defaultResourceTurnScope,
+  enforceScopedMindmapTarget,
+  type ResolvedResourceTurnScope,
+} from './resource-scope.ts';
 import { toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
 const detail = (error: unknown) => error instanceof Error ? error.message : String(error);
 const limitOf = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 2 ** 64 ? Math.min(100, Math.max(1, value)) : 20;
@@ -10,23 +15,34 @@ function stage<T>(prefix: string, work: () => T): T { try { return work(); } cat
 const versionRef = (version: VfsMindMapVersion) => ({ type: 'version', versionId: version.versionId, mindmapId: version.mindmapId,
   title: version.title, createdAt: version.createdAt, citation: `[思维导图:${version.versionId}:${version.title}（${version.createdAt}）]` });
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-export function listToolMindmapVersions(ctx: Context, args: Record<string, unknown>): Record<string, unknown> {
+export function listToolMindmapVersions(
+  ctx: Context,
+  args: Record<string, unknown>,
+  scope: ResolvedResourceTurnScope = defaultResourceTurnScope(ctx),
+): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
   const id = valueString(args.mindmap_id);
   if (id === null) throw new Error("Missing 'mindmap_id' parameter");
-  const versions = stage('Failed to list mindmap versions', () => toolVfsRepos(ctx).mindmaps.getVersions(toolVfsDatabase(ctx).getConnSafe(), id));
+  const db = toolVfsDatabase(ctx).getConnSafe();
+  enforceScopedMindmapTarget(db, id, scope, true);
+  const versions = stage('Failed to list mindmap versions', () => toolVfsRepos(ctx).mindmaps.getVersions(db, id));
   const items = versions.slice(0, limitOf(args.limit)).map(version => ({ versionId: version.versionId, mindmapId: version.mindmapId,
     title: version.title, label: version.label ?? null, source: version.source ?? null, createdAt: version.createdAt,
     citation: `[思维导图:${version.versionId}:${version.title}（${version.createdAt}）]` }));
   return { success: true, mindmapId: id, count: items.length, versions: items };
 }
-export function diffToolMindmapVersions(ctx: Context, args: Record<string, unknown>): Record<string, unknown> {
+export function diffToolMindmapVersions(
+  ctx: Context,
+  args: Record<string, unknown>,
+  scope: ResolvedResourceTurnScope = defaultResourceTurnScope(ctx),
+): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
   const id = valueString(args.mindmap_id);
   if (id === null) throw new Error("Missing 'mindmap_id' parameter");
   if (!id.startsWith('mm_')) throw new Error(`Invalid mindmap_id: ${id}`);
   const limit = limitOf(args.detail_limit), fromId = rustTrim(valueString(args.from_version_id) ?? ''), toId = rustTrim(valueString(args.to_version_id) ?? '') || 'current';
   const repo = toolVfsRepos(ctx).mindmaps, db = toolVfsDatabase(ctx).getConnSafe();
+  enforceScopedMindmapTarget(db, id, scope, true);
   const versions = stage('Failed to list mindmap versions', () => repo.getVersions(db, id));
   const from = fromId === '' ? versions[0] : versions.find(v => v.versionId === fromId);
   if (from === undefined) throw new Error(fromId === '' ? `No historical version found for ${id}. 请先进行一次更新再执行 diff。` : `from_version_id not found: ${fromId}`);

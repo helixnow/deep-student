@@ -83,10 +83,12 @@ export function loadExcludedSystemAndMemoryFolderIdsWithConn(
     predicates.push('is_system = 1');
   }
   if (predicates.length > 0) {
+    // Include both active and soft-deleted system/hidden folders so trashed system subtrees remain excluded.
     const sysRows = conn.all<{ id: unknown }>(
-      `SELECT id FROM folders WHERE ${activeClause} AND (${predicates.join(' OR ')})`,
+      `SELECT id FROM folders WHERE (${predicates.join(' OR ')})`,
     );
     for (const row of sysRows) addSeed(row.id);
+    void activeClause;
   }
 
   if (seedRoots.size === 0) return new Set();
@@ -95,16 +97,14 @@ export function loadExcludedSystemAndMemoryFolderIdsWithConn(
   if (folderCols.has('parent_id')) {
     const seeds = [...seedRoots];
     const placeholders = seeds.map(() => '?').join(', ');
-    const activeFilter = folderCols.has('deleted_at') ? ' AND deleted_at IS NULL' : '';
-    const activeJoinFilter = folderCols.has('deleted_at') ? ' AND f.deleted_at IS NULL' : '';
     const rows = conn.all<{ id: unknown }>(
       `WITH RECURSIVE excluded_tree(id, depth) AS (
-         SELECT id, 0 FROM folders WHERE id IN (${placeholders})${activeFilter}
+         SELECT id, 0 FROM folders WHERE id IN (${placeholders})
          UNION ALL
          SELECT f.id, et.depth + 1
          FROM folders f
          JOIN excluded_tree et ON f.parent_id = et.id
-         WHERE et.depth < 64${activeJoinFilter}
+         WHERE et.depth < 64
        )
        SELECT DISTINCT id FROM excluded_tree`,
       seeds,
@@ -187,6 +187,146 @@ export function getActiveNoteFolderIdWithConn(conn: SqlExecutor, noteId: string)
     [noteId],
   );
   return typeof row?.folder_id === 'string' && row.folder_id !== '' ? row.folder_id : null;
+}
+
+export function loadItemFolderIdsMapIncludingDeletedWithConn(
+  conn: SqlExecutor,
+  itemIds: readonly string[],
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const uniqueIds = [...new Set(itemIds.filter((id) => id !== ''))];
+  const fiCols = tableColumns(conn, 'folder_items');
+  if (uniqueIds.length === 0 || !fiCols.has('item_id') || !fiCols.has('folder_id')) return out;
+
+  const CHUNK_SIZE = 200;
+  for (let start = 0; start < uniqueIds.length; start += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(start, start + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = conn.all<{ item_id: unknown; folder_id: unknown }>(
+      `SELECT item_id, folder_id FROM folder_items
+       WHERE item_id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      if (typeof row.item_id !== 'string' || typeof row.folder_id !== 'string' || row.folder_id === '') continue;
+      const list = out.get(row.item_id) ?? [];
+      if (!list.includes(row.folder_id)) list.push(row.folder_id);
+      out.set(row.item_id, list);
+    }
+  }
+  return out;
+}
+
+export function inspectDstuEntityAnyStateWithConn(
+  conn: SqlExecutor,
+  resourceType: string,
+  entityId: string,
+): ReadEntityInspection {
+  if (resourceType === 'folders' || resourceType === 'folder') {
+    const folderCols = tableColumns(conn, 'folders');
+    if (folderCols.size === 0) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds: [] };
+    const selectParent = folderCols.has('parent_id') ? 'parent_id' : 'NULL AS parent_id';
+    const row = conn.get<{ title: unknown; parent_id: unknown }>(
+      `SELECT title, ${selectParent} FROM folders WHERE id = ?1`,
+      [entityId],
+    );
+    if (!row) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds: [] };
+    const folderIds = [entityId];
+    if (typeof row.parent_id === 'string' && row.parent_id !== '' && !folderIds.includes(row.parent_id)) {
+      folderIds.push(row.parent_id);
+    }
+    return {
+      exists: true,
+      title: typeof row.title === 'string' ? row.title : null,
+      resourceId: null,
+      extraIds: [],
+      folderIds,
+    };
+  }
+
+  const folderIds = [...(loadItemFolderIdsMapIncludingDeletedWithConn(conn, [entityId]).get(entityId) ?? [])];
+  const lookup = (table: string, titleCol: string): ReadEntityInspection => {
+    const cols = tableColumns(conn, table);
+    if (cols.size === 0) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds };
+    const selectRes = cols.has('resource_id') ? 'resource_id' : 'NULL AS resource_id';
+    const row = conn.get<Record<string, unknown>>(
+      `SELECT ${titleCol} AS title, ${selectRes} FROM ${table} WHERE id = ?1`,
+      [entityId],
+    );
+    if (!row) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds };
+    return {
+      exists: true,
+      title: typeof row.title === 'string' ? row.title : null,
+      resourceId: typeof row.resource_id === 'string' ? row.resource_id : null,
+      extraIds: [],
+      folderIds,
+    };
+  };
+
+  if (resourceType === 'notes' || resourceType === 'note') return lookup('notes', 'title');
+  if (resourceType === 'mindmaps' || resourceType === 'mindmap') return lookup('mindmaps', 'title');
+  if (resourceType === 'translations' || resourceType === 'translation') return lookup('translations', 'title');
+  if (resourceType === 'exams' || resourceType === 'exam') return lookup('exam_sheets', 'exam_name');
+  if (resourceType === 'textbooks' || resourceType === 'textbook' || entityId.startsWith('tb_')) {
+    return lookup('textbooks', 'file_name');
+  }
+  if (
+    resourceType === 'files'
+    || resourceType === 'file'
+    || resourceType === 'images'
+    || resourceType === 'image'
+    || resourceType === 'attachments'
+    || resourceType === 'attachment'
+  ) {
+    return lookup('files', 'file_name');
+  }
+  if (resourceType === 'essays' || resourceType === 'essay') {
+    if (hasTable(conn, 'essay_sessions') && entityId.startsWith('essay_session_')) {
+      const row = conn.get<{ title: unknown }>('SELECT title FROM essay_sessions WHERE id = ?1', [entityId]);
+      if (row) {
+        const cols = tableColumns(conn, 'essays');
+        if (cols.has('session_id')) {
+          const roundRows = conn.all<{ id: unknown }>('SELECT id FROM essays WHERE session_id = ?1', [entityId]);
+          const roundIds = roundRows.flatMap((r) => (typeof r.id === 'string' ? [r.id] : []));
+          for (const [, fids] of loadItemFolderIdsMapIncludingDeletedWithConn(conn, roundIds)) {
+            for (const fid of fids) if (!folderIds.includes(fid)) folderIds.push(fid);
+          }
+        }
+        return {
+          exists: true,
+          title: typeof row.title === 'string' ? row.title : null,
+          resourceId: null,
+          extraIds: [],
+          folderIds,
+        };
+      }
+    }
+    const cols = tableColumns(conn, 'essays');
+    if (cols.size === 0) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds };
+    const selectRes = cols.has('resource_id') ? 'resource_id' : 'NULL AS resource_id';
+    const selectSess = cols.has('session_id') ? 'session_id' : 'NULL AS session_id';
+    const row = conn.get<{ title: unknown; resource_id: unknown; session_id: unknown }>(
+      `SELECT title, ${selectRes}, ${selectSess} FROM essays WHERE id = ?1`,
+      [entityId],
+    );
+    if (!row) return { exists: false, title: null, resourceId: null, extraIds: [], folderIds };
+    const extraIds: string[] = [];
+    if (typeof row.session_id === 'string' && row.session_id !== '') {
+      extraIds.push(row.session_id);
+      for (const fid of loadItemFolderIdsMapIncludingDeletedWithConn(conn, [row.session_id]).get(row.session_id) ?? []) {
+        if (!folderIds.includes(fid)) folderIds.push(fid);
+      }
+    }
+    return {
+      exists: true,
+      title: typeof row.title === 'string' ? row.title : null,
+      resourceId: typeof row.resource_id === 'string' ? row.resource_id : null,
+      extraIds,
+      folderIds,
+    };
+  }
+
+  return { exists: false, title: null, resourceId: null, extraIds: [], folderIds };
 }
 
 export function inspectReadEntityWithConn(

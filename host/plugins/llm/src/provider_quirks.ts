@@ -1,5 +1,6 @@
 /** Centralized provider/model dialect decisions (provider_quirks.rs). */
 import type { ApiConfig } from '../api.ts';
+import { isMistralChatDialectConfig } from './adapters/mistral.ts';
 import { getPassbackPolicy, type ReasoningPassbackPolicy } from './reasoning_policy.ts';
 
 export type MaxTokensField = 'max_tokens' | 'max_completion_tokens';
@@ -99,12 +100,7 @@ export function resolveQuirks(config: ApiConfig): ProviderQuirks {
     || config.modelAdapter.toLowerCase() === 'mimo'
     || config.baseUrl.toLowerCase().includes('xiaomimimo.com')
     || model.startsWith('mimo-v');
-  const isMistral = providerFieldMatches(config.providerScope, 'mistral')
-    || providerFieldMatches(config.providerType, 'mistral')
-    || config.modelAdapter.toLowerCase() === 'mistral'
-    || config.baseUrl.toLowerCase().includes('mistral.ai')
-    || modelSlug.startsWith('mistral-')
-    || modelSlug.startsWith('magistral-');
+  const isMistral = isMistralChatDialectConfig(config, config.baseUrl);
 
   const maxTokensField: MaxTokensField = isMimo
     ? 'max_completion_tokens'

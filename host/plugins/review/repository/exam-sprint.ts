@@ -640,3 +640,45 @@ export function queryFallbackGroupMaterialRows(
     [groupId],
   );
 }
+
+export function listAllowedExamIdsInScopeWithConn(
+  vfsDb: SqlExecutor,
+  folderIds: readonly string[],
+  mountedResourceIds: readonly string[] = [],
+): Set<string> {
+  const out = new Set<string>();
+  const uniqueFolders = [...new Set(folderIds.filter((id) => id !== ''))];
+  const uniqueMounted = [...new Set(mountedResourceIds.filter((id) => id !== ''))];
+  for (const id of uniqueMounted) {
+    if (id.startsWith('exam_')) out.add(id);
+  }
+  if (uniqueFolders.length > 0) {
+    const placeholders = uniqueFolders.map(() => '?').join(', ');
+    const rows = vfsDb.all<{ item_id: unknown }>(
+      `SELECT DISTINCT fi.item_id AS item_id
+       FROM folder_items fi
+       JOIN exam_sheets es ON es.id = fi.item_id AND es.deleted_at IS NULL
+       WHERE fi.item_type = 'exam'
+         AND fi.deleted_at IS NULL
+         AND fi.folder_id IN (${placeholders})`,
+      uniqueFolders,
+    );
+    for (const row of rows) {
+      if (typeof row.item_id === 'string' && row.item_id !== '') out.add(row.item_id);
+    }
+  }
+  const mountedResIds = uniqueMounted.filter((id) => !id.startsWith('exam_'));
+  if (mountedResIds.length > 0) {
+    const placeholders = mountedResIds.map(() => '?').join(', ');
+    const rows = vfsDb.all<{ id: unknown }>(
+      `SELECT id FROM exam_sheets
+       WHERE deleted_at IS NULL
+         AND (id IN (${placeholders}) OR resource_id IN (${placeholders}))`,
+      [...mountedResIds, ...mountedResIds],
+    );
+    for (const row of rows) {
+      if (typeof row.id === 'string' && row.id !== '') out.add(row.id);
+    }
+  }
+  return out;
+}

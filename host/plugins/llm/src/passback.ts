@@ -3,6 +3,7 @@ import type { ApiConfig } from '../api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
 import type { PassbackPolicy } from './adapters/base.ts';
 import { isOfficialDeepseekV4 } from './adapters/deepseek.ts';
+import { isMistralChatDialectConfig } from './adapters/mistral.ts';
 import { parseKVersion } from './adapters/moonshot.ts';
 import { effectiveApiProtocolForConfig } from './protocol.ts';
 
@@ -14,18 +15,7 @@ function asObject(value: unknown): JsonObject | null {
 }
 
 function isMistralConfig(config: ApiConfig): boolean {
-  const provider = (config.providerType ?? '').toLowerCase();
-  const scope = (config.providerScope ?? '').toLowerCase();
-  const adapter = config.modelAdapter.toLowerCase();
-  const baseUrl = config.baseUrl.toLowerCase();
-  const model = config.model.toLowerCase();
-  const slug = model.split('/').at(-1) ?? model;
-  return provider === 'mistral'
-    || scope === 'mistral'
-    || adapter === 'mistral'
-    || baseUrl.includes('mistral.ai')
-    || slug.startsWith('mistral-')
-    || slug.startsWith('magistral-');
+  return isMistralChatDialectConfig(config, config.baseUrl);
 }
 
 function isKimiThinkingToolPassbackModel(config: ApiConfig): boolean {

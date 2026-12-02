@@ -23,6 +23,7 @@ import { ReviewSchedulerRegistry } from './src/scheduler-registry.ts';
 import { appError } from './src/errors.ts';
 import { ReviewToolExecutor } from './src/review-tool-executor.ts';
 import { EssayGradingExecutor } from './src/essay-tool-executor.ts';
+import { listAllowedExamIdsInScopeWithConn } from './repository/exam-sprint.ts';
 import { setNoteReviewDateCommand, type VfsDatabase } from '../vfs/api.ts';
 import type { StudySpaceProfile } from '../vfs-repos/api.ts';
 import type { BackgroundTasks } from '../../platform/diagnostics/api.ts';
@@ -275,6 +276,8 @@ function applyReview(ctx: Context, trialV7 = false): void {
     },
     questionBank: () => (ctx.get('qbank') as QbankService | undefined) ?? null,
     dailySprint: () => reviewSvc,
+    listAllowedExamIds: (folderIds, mountedResourceIds) =>
+      listAllowedExamIdsInScopeWithConn(ctx.storage.database('vfs'), folderIds, mountedResourceIds),
     setNoteReviewDate: (args, execCtx) => {
       const vfsDb = (ctx.get('vfsDatabase') as VfsDatabase | undefined) ?? null;
       if (vfsDb === null) throw new Error('VFS database not available');

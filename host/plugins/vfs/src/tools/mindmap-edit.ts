@@ -159,7 +159,12 @@ async function tryFrontend(ctx: ResourceToolContext, toolCallId: string, id: str
   log.info('[BuiltinResourceExecutor] mindmap_edit_nodes delegated to frontend: id=%s, ops=%d', id, operations.length);
   return receipt;
 }
-export async function editToolMindmap(ctx: ResourceToolContext, toolCallId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function editToolMindmap(
+  ctx: ResourceToolContext,
+  toolCallId: string,
+  args: Record<string, unknown>,
+  scope?: import('./resource-scope.ts').ResolvedResourceTurnScope,
+): Promise<Record<string, unknown>> {
   const services = ctx.services;
   if (!services.get('vfsDatabase')) throw new Error('VFS database not available');
   const id = valueString(args.mindmap_id);
@@ -170,6 +175,9 @@ export async function editToolMindmap(ctx: ResourceToolContext, toolCallId: stri
   if (associations === undefined) throw new Error("Invalid 'associations' parameter: expected an array of {source, target, label?} objects");
   const summaries = args.summaries == null ? null : Array.isArray(args.summaries) ? structuredClone(args.summaries) : undefined;
   if (summaries === undefined) throw new Error("Invalid 'summaries' parameter: expected an array of {parentId, startChildId, endChildId, label, id?} objects");
+  const { enforceScopedMindmapTarget, resolveResourceTurnScope } = await import('./resource-scope.ts');
+  const effectiveScope = scope ?? resolveResourceTurnScope(ctx);
+  enforceScopedMindmapTarget(toolVfsDatabase(services).getConnSafe(), id, effectiveScope, false);
   if (operations.length === 0 && associations === null && summaries === null) return { success: true, appliedCount: 0, totalOperations: 0 };
   services.logger.info('[BuiltinResourceExecutor] mindmap_edit_nodes: id=%s, ops=%d, associations=%s, summaries=%s', id, operations.length, associations?.length ?? null, summaries?.length ?? null);
   if (associations === null && summaries === null) { const frontend = await tryFrontend(ctx, toolCallId, id, operations); if (frontend !== null) return frontend; }

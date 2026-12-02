@@ -57,15 +57,40 @@ export class BuiltinResourceExecutor implements ToolExecutor {
           output = executeFolderList(ctx.services, args, scope);
           break;
         }
-        case 'mindmap_create': output = createToolMindmap(ctx.services, args); break;
-        case 'mindmap_update': output = updateToolMindmap(ctx.services, args); break;
-        case 'mindmap_delete': output = await deleteToolMindmap(ctx.services, args); break;
-        case 'mindmap_versions': output = listToolMindmapVersions(ctx.services, args); break;
-        case 'mindmap_diff_versions': output = diffToolMindmapVersions(ctx.services, args); break;
-        case 'mindmap_edit_nodes': output = await editToolMindmap(ctx, call.id, args); break;
+        case 'mindmap_create': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = createToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_update': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = updateToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_delete': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = await deleteToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_versions': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = listToolMindmapVersions(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_diff_versions': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = diffToolMindmapVersions(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_edit_nodes': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = await editToolMindmap(ctx, call.id, args, scope);
+          break;
+        }
         case 'mindmap_import': {
           if (this.xml === null) throw new Error('Unknown builtin resource tool: mindmap_import');
-          output = await importToolMindmap(ctx, args, this.xml); break;
+          const scope = resolveResourceTurnScope(ctx);
+          output = await importToolMindmap(ctx, args, this.xml, scope); break;
         }
         default: throw new Error(`Unknown builtin resource tool: ${name}`);
       }

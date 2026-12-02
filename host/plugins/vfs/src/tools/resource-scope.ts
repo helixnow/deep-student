@@ -7,12 +7,14 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
-import type { ChatRetrievalScope, StudyContextResolution, TurnStudyContext } from '../../../chat/api.ts';
+import type { ChatRetrievalScope, ExecutionContext, StudyContextResolution, TurnStudyContext } from '../../../chat/api.ts';
 import type { DstuNode } from '../dstu-types.ts';
 import {
+  inspectDstuEntityAnyStateWithConn,
   inspectReadEntityWithConn,
   loadEssaySessionFolderIdsMapWithConn,
   loadExcludedSystemAndMemoryFolderIdsWithConn,
+  loadItemFolderIdsMapIncludingDeletedWithConn,
   loadItemFolderIdsMapWithConn,
   type ReadEntityInspection,
 } from '../../repository/resource-scope.ts';
@@ -34,6 +36,7 @@ export type ResourceStudyContextResolutionLike =
   | { readonly kind: 'unavailable'; readonly reason: string };
 
 export interface ResolvedResourceTurnScope {
+  readonly rootFolderId: string | null;
   readonly excludedFolderIds: ReadonlySet<string>;
   readonly allowedFolderIds: ReadonlySet<string> | null;
   readonly mountedResourceIds: ReadonlySet<string>;
@@ -66,6 +69,7 @@ export function defaultResourceTurnScope(services: Context): ResolvedResourceTur
     ? loadExcludedSystemAndMemoryFolderIdsWithConn(vfsDb.getConnSafe(), extraMemoryRootsFromServices(services))
     : new Set<string>();
   return {
+    rootFolderId: null,
     excludedFolderIds,
     allowedFolderIds: null,
     mountedResourceIds: new Set(),
@@ -74,9 +78,22 @@ export function defaultResourceTurnScope(services: Context): ResolvedResourceTur
   };
 }
 
-export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedResourceTurnScope {
+export interface DstuScopeContextInput {
+  readonly services?: Context;
+  readonly chat_v2_db?: ExecutionContext['chat_v2_db'];
+  readonly session_id?: string;
+  readonly study_context?: TurnStudyContext | ResourceStudyContextLike | null;
+  readonly study_context_resolution?: StudyContextResolution | ResourceStudyContextResolutionLike | null;
+  readonly canvas_note_id?: string | null;
+}
+
+export function resolveTurnScopeWithConn(
+  conn: SqlExecutor,
+  ctx: DstuScopeContextInput,
+  extraMemoryRootIds: readonly (string | null | undefined)[] = [],
+): ResolvedResourceTurnScope {
   let study: TurnStudyContext | ResourceStudyContextLike | null = null;
-  const resolution = ctx.study_context_resolution as StudyContextResolution | ResourceStudyContextResolutionLike | null | undefined;
+  const resolution = ctx.study_context_resolution;
 
   if (resolution !== undefined && resolution !== null) {
     if (resolution.kind === 'unavailable') {
@@ -86,7 +103,7 @@ export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedReso
   } else if (ctx.study_context !== undefined && ctx.study_context !== null) {
     study = ctx.study_context;
   } else if (ctx.chat_v2_db != null && ctx.session_id !== undefined && rustTrim(ctx.session_id) !== '') {
-    const scopePort = ctx.services.get('chatRetrievalScope') as ChatRetrievalScope | undefined;
+    const scopePort = ctx.services?.get('chatRetrievalScope') as ChatRetrievalScope | undefined;
     if (typeof scopePort?.resolveTurnStudyContext === 'function') {
       const resolved = scopePort.resolveTurnStudyContext(ctx.chat_v2_db, rustTrim(ctx.session_id));
       if (resolved.kind === 'resolved') {
@@ -97,27 +114,40 @@ export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedReso
     }
   }
 
-  const vfsDb = ctx.services.get('vfsDatabase') as { getConnSafe(): SqlExecutor } | undefined;
-  const excludedFolderIds = vfsDb
-    ? loadExcludedSystemAndMemoryFolderIdsWithConn(vfsDb.getConnSafe(), extraMemoryRootsFromServices(ctx.services))
-    : new Set<string>();
+  const mergedSeeds = [...extraMemoryRootsFromServices(ctx.services), ...extraMemoryRootIds];
+  const excludedFolderIds = loadExcludedSystemAndMemoryFolderIdsWithConn(conn, mergedSeeds);
 
   const kbRestricted =
     study !== null && (study.kbRestricted ?? (study.spaceId !== null || study.folderIds.length > 0));
   const allowedFolderIds = kbRestricted
     ? new Set(study!.folderIds.filter((id) => !excludedFolderIds.has(id)))
     : null;
+  const rawRoot = study?.rootFolderId ? rustTrim(study.rootFolderId) : '';
+  const rootFolderId = rawRoot !== '' && !excludedFolderIds.has(rawRoot) ? rawRoot : null;
   const mountedResourceIds = new Set(study?.mountedResourceIds ?? []);
   const companionNoteId = typeof ctx.canvas_note_id === 'string' ? rustTrim(ctx.canvas_note_id) : '';
   const sessionId = typeof ctx.session_id === 'string' ? rustTrim(ctx.session_id) : '';
 
   return {
+    rootFolderId,
     excludedFolderIds,
     allowedFolderIds,
     mountedResourceIds,
     companionNoteId,
     sessionId,
   };
+}
+
+export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedResourceTurnScope {
+  const vfsDb = ctx.services.get('vfsDatabase') as { getConnSafe(): SqlExecutor } | undefined;
+  if (!vfsDb) {
+    const resolution = ctx.study_context_resolution as StudyContextResolution | ResourceStudyContextResolutionLike | null | undefined;
+    if (resolution?.kind === 'unavailable') {
+      throw new Error(`学习空间上下文当前不可用（${resolution.reason}），已拒绝执行资源操作`);
+    }
+    return defaultResourceTurnScope(ctx.services);
+  }
+  return resolveTurnScopeWithConn(vfsDb.getConnSafe(), ctx);
 }
 
 export function filterDstuNodesForScope(
@@ -255,4 +285,150 @@ export function enforceScopedReadTarget(
   throw new Error(
     `Resource '${resolved.requestedId}' not found or not accessible in current Study Space.`,
   );
+}
+
+export function enforceScopedTargetFolder(
+  requestedFolderId: string | null | undefined,
+  scope: ResolvedResourceTurnScope,
+): string | null {
+  const normalized =
+    requestedFolderId == null || rustTrim(requestedFolderId) === '' || rustTrim(requestedFolderId) === 'root'
+      ? null
+      : rustTrim(requestedFolderId);
+  const effective = normalized ?? scope.rootFolderId ?? null;
+  if (effective !== null && scope.excludedFolderIds.has(effective)) {
+    throw new Error(`Target folder '${effective}' is reserved for system or memory data and cannot be modified.`);
+  }
+  if (scope.allowedFolderIds !== null) {
+    if (effective === null || !scope.allowedFolderIds.has(effective)) {
+      throw new Error(
+        effective === null
+          ? 'Current isolated Study Space has no accessible root folder for writing.'
+          : `Target folder '${effective}' is outside the current Study Space.`,
+      );
+    }
+  }
+  return effective;
+}
+
+export function enforceScopedMindmapTarget(
+  conn: SqlExecutor,
+  mindmapId: string,
+  scope: ResolvedResourceTurnScope,
+  allowMountedRead = false,
+): void {
+  const inspection = inspectReadEntityWithConn(conn, 'mindmaps', mindmapId);
+  if (!inspection.exists) {
+    if (scope.allowedFolderIds !== null) {
+      throw new Error(`Mindmap '${mindmapId}' not found or not accessible in current Study Space.`);
+    }
+    return;
+  }
+  if (isHiddenResourceTitle(inspection.title) || inspection.folderIds.some((fid) => scope.excludedFolderIds.has(fid))) {
+    throw new Error(`Mindmap '${mindmapId}' not found or not accessible in current Study Space.`);
+  }
+  if (scope.allowedFolderIds !== null) {
+    if (inspection.folderIds.some((fid) => scope.allowedFolderIds!.has(fid))) return;
+    const candidateIds = [mindmapId, inspection.resourceId, ...inspection.extraIds].filter(
+      (id): id is string => typeof id === 'string' && id !== '',
+    );
+    if (isSessionImportedResource(scope.sessionId, candidateIds)) return;
+    if (allowMountedRead && candidateIds.some((id) => scope.mountedResourceIds.has(id))) return;
+    throw new Error(`Mindmap '${mindmapId}' not found or not accessible in current Study Space.`);
+  }
+}
+
+export function enforceScopedDstuEntity(
+  conn: SqlExecutor,
+  resourceType: string,
+  entityId: string,
+  scope: ResolvedResourceTurnScope,
+): void {
+  if (resourceType === 'folders' || resourceType === 'folder') {
+    if (scope.excludedFolderIds.has(entityId)) {
+      throw new Error(`Folder '${entityId}' is reserved for system or memory data and cannot be accessed.`);
+    }
+    const inspection = inspectDstuEntityAnyStateWithConn(conn, 'folders', entityId);
+    if (!inspection.exists) {
+      if (scope.allowedFolderIds !== null) {
+        throw new Error(`Folder '${entityId}' not found or not accessible in current Study Space.`);
+      }
+      return;
+    }
+    if (isHiddenResourceTitle(inspection.title) || inspection.folderIds.some((fid) => scope.excludedFolderIds.has(fid))) {
+      throw new Error(`Folder '${entityId}' is reserved for system or memory data and cannot be accessed.`);
+    }
+    if (scope.allowedFolderIds !== null && !scope.allowedFolderIds.has(entityId)) {
+      throw new Error(`Folder '${entityId}' is outside the current Study Space.`);
+    }
+    return;
+  }
+
+  const inspection = inspectDstuEntityAnyStateWithConn(conn, resourceType, entityId);
+  if (!inspection.exists) {
+    if (scope.allowedFolderIds !== null) {
+      throw new Error(`Resource '${entityId}' not found or not accessible in current Study Space.`);
+    }
+    return;
+  }
+  if (isHiddenResourceTitle(inspection.title) || inspection.folderIds.some((fid) => scope.excludedFolderIds.has(fid))) {
+    throw new Error(`Resource '${entityId}' not found or not accessible in current Study Space.`);
+  }
+  if (scope.allowedFolderIds !== null) {
+    if (inspection.folderIds.some((fid) => scope.allowedFolderIds!.has(fid))) return;
+    const candidateIds = [entityId, inspection.resourceId, ...inspection.extraIds].filter(
+      (id): id is string => typeof id === 'string' && id !== '',
+    );
+    if (isSessionImportedResource(scope.sessionId, candidateIds)) return;
+    throw new Error(`Resource '${entityId}' not found or not accessible in current Study Space.`);
+  }
+}
+
+export function filterTrashedNodesForScope(
+  conn: SqlExecutor,
+  nodes: readonly DstuNode[],
+  scope: ResolvedResourceTurnScope,
+): DstuNode[] {
+  if (nodes.length === 0) return [];
+  const candidateItemIds: string[] = [];
+  for (const node of nodes) {
+    candidateItemIds.push(node.id);
+    if (typeof node.sourceId === 'string' && node.sourceId !== '') candidateItemIds.push(node.sourceId);
+  }
+  const needFolderCheck = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+  const itemFolders = needFolderCheck
+    ? loadItemFolderIdsMapIncludingDeletedWithConn(conn, candidateItemIds)
+    : new Map<string, string[]>();
+
+  return nodes.filter((node) => {
+    if (isHiddenResourceTitle(node.name)) return false;
+    if (node.type === 'folder') {
+      if (scope.excludedFolderIds.has(node.id)) return false;
+      if (scope.allowedFolderIds !== null) {
+        const meta = node.metadata as Record<string, unknown> | undefined;
+        const parentId = typeof meta?.parentId === 'string' ? meta.parentId : null;
+        return scope.allowedFolderIds.has(node.id) || (parentId !== null && scope.allowedFolderIds.has(parentId));
+      }
+      return true;
+    }
+    if (needFolderCheck) {
+      const folders = new Set<string>(itemFolders.get(node.id) ?? []);
+      if (typeof node.sourceId === 'string' && node.sourceId !== '') {
+        for (const fid of itemFolders.get(node.sourceId) ?? []) folders.add(fid);
+      }
+      for (const fid of folders) {
+        if (scope.excludedFolderIds.has(fid)) return false;
+      }
+      if (scope.allowedFolderIds !== null) {
+        for (const fid of folders) {
+          if (scope.allowedFolderIds.has(fid)) return true;
+        }
+        const candidateIds = [node.id, node.sourceId, node.resourceId].filter(
+          (id): id is string => typeof id === 'string' && id !== '',
+        );
+        return isSessionImportedResource(scope.sessionId, candidateIds);
+      }
+    }
+    return true;
+  });
 }

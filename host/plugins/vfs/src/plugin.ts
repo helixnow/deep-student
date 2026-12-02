@@ -111,6 +111,7 @@ import {
 import { BuiltinRetrievalExecutor, type ChatRetrievalScopePort, type MemoryRetrievalPort } from './tools/retrieval-executor.ts';
 import type { RetrievalRerankerPort } from './tools/retrieval-rerank.ts';
 import { BuiltinResourceExecutor } from './tools/resource-executor.ts';
+import { extraMemoryRootsFromServices } from './tools/resource-scope.ts';
 import type { MindmapXmlParser } from './tools/mindmap-import-xml.ts';
 import {
   addSpaceMountCommand,
@@ -303,6 +304,8 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     ctx.inject(['agentTools', 'runtimeRoots', 'dstuUpload'], scoped => {
       scoped.agentTools.registerToolExecutors([new DstuToolExecutor({
         ...trashDeps(),
+        services: ctx,
+        extraMemoryRoots: () => extraMemoryRootsFromServices(ctx),
         repos: ctx.vfsRepo,
         roots: scoped.runtimeRoots,
         upload: scoped.get('dstuUpload') as DstuUploadPort,

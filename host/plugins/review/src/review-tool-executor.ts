@@ -8,7 +8,7 @@
 import {
   getSessionWithConn,
   type ChatRetrievalScope,
-  type ExecutionContext, type StudyContextResolution, type ToolCall, type ToolConcurrency, type ToolExecutor, type ToolResultInfo, type ToolSensitivity,
+  type ExecutionContext, type StudyContextResolution, type TurnStudyContext, type ToolCall, type ToolConcurrency, type ToolExecutor, type ToolResultInfo, type ToolSensitivity,
 } from '../../chat/api.ts';
 import { get_string_array_arg, strip_tool_namespace, with_localized_message, type JsonValue } from '../../../platform/errors/api.ts';
 import { rustTrim, takeChars } from '../../../platform/util/portable.ts';
@@ -65,6 +65,8 @@ export interface ReviewToolDeps {
   questionBank(): ReviewToolQuestionBank | null;
   /** Unified Daily Sprint & Exam-Horizon readiness service (`review@1`). */
   dailySprint?(): ReviewToolSprintPort | null;
+  /** Allowed `exam_sheets.id` set when `study_context.kbRestricted === true`. */
+  listAllowedExamIds?(folderIds: readonly string[], mountedResourceIds: readonly string[]): Set<string>;
   /** Owner-backed note review date setter (`setNoteReviewDateCommand`). */
   setNoteReviewDate?(args: SetNoteReviewDateArgs, ctx: ExecutionContext): SetNoteReviewDateResult;
   /** Tauri `Emitter::emit` (broadcast to every webview). */
@@ -233,11 +235,11 @@ export class ReviewToolExecutor implements ToolExecutor {
     return runToolWithEvents(this.name(), toolName, call, ctx, this.deps.log, async () => {
       const args = argsObject(call.arguments);
       switch (toolName) {
-        case 'review_get_due': return this.getDue(args);
+        case 'review_get_due': return this.getDue(args, ctx);
         case 'review_schedule': return this.schedule(args, ctx);
         case 'review_plan_generate': return this.planGenerate(args, ctx);
         case 'review_submit': return this.submit(args, ctx);
-        case 'review_stats': return this.stats(args);
+        case 'review_stats': return this.stats(args, ctx);
         case 'review_suspend': return this.mutate(args, ctx, 'suspend');
         case 'review_resume': return this.mutate(args, ctx, 'resume');
         case 'review_delete': return this.mutate(args, ctx, 'delete');
@@ -254,6 +256,56 @@ export class ReviewToolExecutor implements ToolExecutor {
     return sprint;
   }
 
+  private resolveReviewTurnScope(
+    ctx: ExecutionContext,
+    actionLabel: string,
+  ): {
+    study: TurnStudyContext | null;
+    kbRestricted: boolean;
+    allowedExams: Set<string> | null;
+  } {
+    let study: TurnStudyContext | null = null;
+    const resolution: StudyContextResolution | null | undefined = ctx.study_context_resolution;
+    if (resolution !== undefined && resolution !== null) {
+      if (resolution.kind === 'unavailable') {
+        throw new Error(`学习空间上下文当前不可用（${resolution.reason}），已拒绝${actionLabel}`);
+      }
+      study = resolution.value;
+    } else if (ctx.study_context !== undefined && ctx.study_context !== null) {
+      study = ctx.study_context;
+    } else if (
+      ctx.chat_v2_db != null
+      && typeof ctx.session_id === 'string'
+      && rustTrim(ctx.session_id) !== ''
+    ) {
+      const scopePort = ctx.services?.get('chatRetrievalScope') as ChatRetrievalScope | undefined;
+      if (typeof scopePort?.resolveTurnStudyContext === 'function') {
+        const resolved = scopePort.resolveTurnStudyContext(ctx.chat_v2_db, rustTrim(ctx.session_id));
+        if (resolved.kind === 'unavailable' && resolved.reason !== 'session_not_found') {
+          throw new Error(`学习空间上下文当前不可用（${resolved.reason}），已拒绝${actionLabel}`);
+        }
+        if (resolved.kind === 'resolved') {
+          study = resolved.value;
+        }
+      }
+    }
+
+    const kbRestricted =
+      study !== null && (study.kbRestricted ?? (study.spaceId !== null || study.folderIds.length > 0));
+    const allowedExams =
+      kbRestricted && typeof this.deps.listAllowedExamIds === 'function'
+        ? this.deps.listAllowedExamIds(study!.folderIds, study!.mountedResourceIds ?? [])
+        : null;
+
+    return { study, kbRestricted, allowedExams };
+  }
+
+  private assertExamAllowedInScope(examId: string, allowedExams: Set<string> | null): void {
+    if (allowedExams !== null && !allowedExams.has(examId)) {
+      throw new Error(`题目集 '${examId}' 不在当前学习空间范围内`);
+    }
+  }
+
   private resolveSprintScope(
     args: Args,
     ctx: ExecutionContext,
@@ -264,6 +316,7 @@ export class ReviewToolExecutor implements ToolExecutor {
     sprintBudgetMinutesOverride: number | null;
     defaultDeckIdOverride: string | null;
   } {
+    const { study, kbRestricted } = this.resolveReviewTurnScope(ctx, '执行冲刺计划操作');
     const hasExplicitSpace = Object.hasOwn(args, 'space_id') || Object.hasOwn(args, 'spaceId');
     let spaceId: string | null = null;
     if (hasExplicitSpace) {
@@ -276,8 +329,13 @@ export class ReviewToolExecutor implements ToolExecutor {
       } else {
         throw new Error("参数 'space_id' 必须是字符串或 null");
       }
+      if (kbRestricted && spaceId !== (study?.spaceId ?? null)) {
+        throw new Error('当前对话处于独立隔离学习空间，禁止跨空间读取或构建其他空间的冲刺计划');
+      }
+    } else if (kbRestricted) {
+      spaceId = study?.spaceId ?? null;
     } else {
-      const turnSpace = ctx.study_context?.spaceId ? rustTrim(ctx.study_context.spaceId) : '';
+      const turnSpace = study?.spaceId ? rustTrim(study.spaceId) : '';
       if (turnSpace !== '') {
         spaceId = turnSpace;
       } else if (ctx.chat_v2_db !== null && ctx.chat_v2_db !== undefined) {
@@ -292,11 +350,17 @@ export class ReviewToolExecutor implements ToolExecutor {
     }
 
     const explicitRoot = trimmedRequired(args, 'root_folder_id', 'rootFolderId');
+    if (kbRestricted && explicitRoot !== null && !(study?.folderIds.includes(explicitRoot) ?? false)) {
+      throw new Error(`目标文件夹 '${explicitRoot}' 不在当前学习空间范围内`);
+    }
     const rootFolderId =
       explicitRoot
-      ?? (spaceId !== null && ctx.study_context?.spaceId === spaceId
-        ? (ctx.study_context.rootFolderId ?? null)
-        : null);
+      ?? (kbRestricted
+        ? (study?.rootFolderId ?? null)
+        : (spaceId !== null && study?.spaceId === spaceId ? (study.rootFolderId ?? null) : null));
+    if (kbRestricted && rootFolderId === null) {
+      throw new Error('当前隔离学习空间尚未绑定资源文件夹，已拒绝回退读取全局冲刺队列');
+    }
 
     const examDateOverride = trimmedRequired(args, 'exam_date', 'examDate');
     if (examDateOverride !== null) validateReviewDate(examDateOverride, 'exam_date');
@@ -591,9 +655,11 @@ export class ReviewToolExecutor implements ToolExecutor {
     return new Error(`复习计划${action}失败: ${text}`);
   }
 
-  private getDue(args: Args): unknown {
+  private getDue(args: Args, ctx: ExecutionContext): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '查询到期复习');
     const service = this.service();
     const examId = asStr(args.exam_id);
+    if (examId !== null) this.assertExamAllowedInScope(examId, allowedExams);
     const untilDate = asStr(args.until_date);
     if (untilDate !== null) validateReviewDate(untilDate, 'until_date');
     const difficultOnly = asBool(args.difficult_only);
@@ -601,6 +667,45 @@ export class ReviewToolExecutor implements ToolExecutor {
     const limit = rawLimit === null ? 20 : Math.min(MAX_DUE_LIMIT, Math.max(1, u64AsU32(rawLimit)));
     const rawOffset = asU64(args.offset);
     const offset = rawOffset === null ? 0 : u64AsU32(rawOffset);
+    if (examId === null && allowedExams !== null) {
+      if (allowedExams.size === 0) {
+        return {
+          total: 0,
+          has_more: false,
+          due_reviews: [],
+          limit,
+          offset,
+          hint: '当前学习空间暂无到期复习题目。',
+        };
+      }
+      const allScopedPlans: ReviewPlan[] = [];
+      for (const scopedExamId of allowedExams) {
+        let sub;
+        try {
+          sub = service.getDueReviewsWithFilter({
+            exam_id: scopedExamId,
+            until_date: untilDate,
+            status: parseReviewStatusFilter(args),
+            difficult_only: difficultOnly,
+            limit: 1000,
+            offset: 0,
+          });
+        } catch (error) {
+          throw new Error(`查询到期复习失败: ${toolErrorText(error)}`);
+        }
+        allScopedPlans.push(...sub.plans);
+      }
+      allScopedPlans.sort((a, b) => compareRustStrings(a.next_review_date, b.next_review_date) || compareRustStrings(a.id, b.id));
+      const paged = allScopedPlans.slice(offset, offset + limit);
+      return {
+        total: allScopedPlans.length,
+        has_more: offset + paged.length < allScopedPlans.length,
+        due_reviews: paged.map(plan => this.planToJson(plan, true)),
+        limit,
+        offset,
+        hint: '可用 qbank_get_question 取题目完整内容出题给用户练习；用户作答后调用 review_submit 提交 0-5 质量评分，FSRS 会根据回忆表现自动计算下次复习时间。',
+      };
+    }
     const filter: DueReviewsFilter = {
       exam_id: examId, until_date: untilDate, status: parseReviewStatusFilter(args),
       difficult_only: difficultOnly, limit, offset,
@@ -619,9 +724,11 @@ export class ReviewToolExecutor implements ToolExecutor {
   }
 
   private schedule(args: Args, ctx: ExecutionContext): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '安排复习计划');
     const service = this.service();
     const examId = asStr(args.exam_id);
     if (examId === null) throw new Error("Missing 'exam_id' parameter（题目集 ID，即 qbank 工具返回的 session_id）");
+    this.assertExamAllowedInScope(examId, allowedExams);
     const questionIds = get_string_array_arg(args as JsonValue, 'question_ids') ?? [];
     const cardIds = get_string_array_arg(args as JsonValue, 'card_ids') ?? [];
     if (questionIds.length === 0 && cardIds.length === 0) {
@@ -670,9 +777,11 @@ export class ReviewToolExecutor implements ToolExecutor {
   }
 
   private planGenerate(args: Args, ctx: ExecutionContext): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '生成复习计划');
     const service = this.service();
     const examId = asStr(args.exam_id);
     if (examId === null) throw new Error("Missing 'exam_id' parameter（题目集 ID，即 qbank 工具返回的 session_id）");
+    this.assertExamAllowedInScope(examId, allowedExams);
     let result;
     try { result = service.createPlansForExam(examId); }
     catch (error) { throw new Error(`生成复习计划失败: ${toolErrorText(error)}`); }
@@ -696,6 +805,7 @@ export class ReviewToolExecutor implements ToolExecutor {
   }
 
   private submit(args: Args, ctx: ExecutionContext): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '提交复习评分');
     const service = this.service();
     const qualityRaw = asI64(args.quality);
     if (qualityRaw === null) throw new Error("Missing 'quality' parameter（0-5 整数评分）");
@@ -711,7 +821,13 @@ export class ReviewToolExecutor implements ToolExecutor {
       try { plan = service.getPlanByQuestion(questionId); }
       catch (error) { throw new Error(`查询复习计划失败: ${toolErrorText(error)}`); }
       if (plan === null) throw new Error(`题目 ${questionId} 尚无复习计划，请先用 review_schedule 创建`);
+      this.assertExamAllowedInScope(plan.exam_id, allowedExams);
       planId = plan.id;
+    } else if (allowedExams !== null) {
+      const targetPlan = service.getPlan(planId);
+      if (targetPlan === null || !allowedExams.has(targetPlan.exam_id)) {
+        throw new Error(`Review plan '${planId}' not found in current Study Space`);
+      }
     }
     const userAnswer = asStr(args.user_answer);
     const rawSeconds = asU64(args.time_spent_seconds);
@@ -742,9 +858,88 @@ export class ReviewToolExecutor implements ToolExecutor {
     return payload;
   }
 
-  private stats(args: Args): unknown {
+  private stats(args: Args, ctx: ExecutionContext): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '查询复习统计');
     const service = this.service();
     const examId = asStr(args.exam_id);
+    if (examId !== null) this.assertExamAllowedInScope(examId, allowedExams);
+    if (examId === null && allowedExams !== null) {
+      const aggregated = {
+        total_plans: 0,
+        new_count: 0,
+        learning_count: 0,
+        reviewing_count: 0,
+        graduated_count: 0,
+        suspended_count: 0,
+        due_today: 0,
+        overdue_count: 0,
+        difficult_count: 0,
+        total_reviews: 0,
+        total_correct: 0,
+        ease_sum: 0,
+        ease_weight: 0,
+        updated_at: '',
+      };
+      for (const scopedExamId of allowedExams) {
+        let sub;
+        try { sub = service.getReviewStats(scopedExamId); }
+        catch (error) { throw new Error(`获取复习统计失败: ${toolErrorText(error)}`); }
+        aggregated.total_plans += sub.total_plans;
+        aggregated.new_count += sub.new_count;
+        aggregated.learning_count += sub.learning_count;
+        aggregated.reviewing_count += sub.reviewing_count;
+        aggregated.graduated_count += sub.graduated_count;
+        aggregated.suspended_count += sub.suspended_count;
+        aggregated.due_today += sub.due_today;
+        aggregated.overdue_count += sub.overdue_count;
+        aggregated.difficult_count += sub.difficult_count;
+        aggregated.total_reviews += sub.total_reviews;
+        aggregated.total_correct += sub.total_correct;
+        if (sub.total_plans > 0) {
+          aggregated.ease_sum += sub.avg_ease_factor * sub.total_plans;
+          aggregated.ease_weight += sub.total_plans;
+        }
+        if (sub.updated_at > aggregated.updated_at) aggregated.updated_at = sub.updated_at;
+      }
+      const payload: Record<string, unknown> = {
+        exam_id: null,
+        total_plans: aggregated.total_plans,
+        by_status: {
+          new: aggregated.new_count,
+          learning: aggregated.learning_count,
+          reviewing: aggregated.reviewing_count,
+          graduated: aggregated.graduated_count,
+          suspended: aggregated.suspended_count,
+        },
+        due_today: aggregated.due_today,
+        overdue: aggregated.overdue_count,
+        difficult: aggregated.difficult_count,
+        total_reviews: aggregated.total_reviews,
+        total_correct: aggregated.total_correct,
+        avg_correct_rate: aggregated.total_reviews > 0 ? aggregated.total_correct / aggregated.total_reviews : 0,
+        avg_ease_factor: aggregated.ease_weight > 0 ? aggregated.ease_sum / aggregated.ease_weight : 2.5,
+        updated_at: aggregated.updated_at,
+      };
+      if (asBool(args.include_calendar) ?? false) {
+        const startDate = asStr(args.start_date);
+        const endDate = asStr(args.end_date);
+        if (startDate !== null) validateReviewDate(startDate, 'start_date');
+        if (endDate !== null) validateReviewDate(endDate, 'end_date');
+        const byDate = new Map<string, number>();
+        for (const scopedExamId of allowedExams) {
+          let subCal;
+          try { subCal = service.getCalendarData(startDate, endDate, scopedExamId); }
+          catch (error) { throw new Error(`获取日历数据失败: ${toolErrorText(error)}`); }
+          for (const entry of subCal) {
+            byDate.set(entry.date, (byDate.get(entry.date) ?? 0) + entry.count);
+          }
+        }
+        payload.calendar = [...byDate.entries()]
+          .sort(([a], [b]) => compareRustStrings(a, b))
+          .map(([date, count]) => ({ date, count }));
+      }
+      return payload;
+    }
     let stats;
     try { stats = service.getReviewStats(examId); }
     catch (error) { throw new Error(`获取复习统计失败: ${toolErrorText(error)}`); }
@@ -778,9 +973,16 @@ export class ReviewToolExecutor implements ToolExecutor {
   }
 
   private mutate(args: Args, ctx: ExecutionContext, action: 'suspend' | 'resume' | 'delete'): unknown {
+    const { allowedExams } = this.resolveReviewTurnScope(ctx, '更新复习计划');
     const service = this.service();
     const planId = requiredPlanId(args);
     const expectedUpdatedAt = requiredExpectedUpdatedAt(args);
+    if (allowedExams !== null) {
+      const targetPlan = service.getPlan(planId);
+      if (targetPlan === null || !allowedExams.has(targetPlan.exam_id)) {
+        throw new Error(`Review plan '${planId}' not found in current Study Space`);
+      }
+    }
     const run = () => {
       switch (action) {
         case 'suspend': return this.suspendPlan(service, planId, expectedUpdatedAt);

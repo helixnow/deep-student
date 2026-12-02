@@ -13,7 +13,7 @@ import { AppError } from '../../../platform/errors/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
 import { normalizeDeepseekChatRequest } from './adapters/deepseek.ts';
 import { normalizeErnieChatRequest } from './adapters/ernie.ts';
-import { normalizeMistralChatRequest } from './adapters/mistral.ts';
+import { isMistralChatDialectConfig, normalizeMistralChatRequest } from './adapters/mistral.ts';
 import { buildMoonshotPromptCacheOptions } from './adapters/moonshot.ts';
 import {
   VENDOR_ID, PROVIDER_TYPE, TASK_SESSION_ID, identityHeaders, isOpencodeGoConfig,
@@ -310,7 +310,7 @@ export function preparePlainProviderRequest(
   normalizeDeepseekChatRequest(prepared.body, effectiveConfig);
   normalizeErnieChatRequest(prepared.body, effectiveConfig);
   if (effectiveProtocol === 'openai_chat_completions'
-    && (effectiveConfig.providerType?.toLowerCase() === 'mistral' || baseUrlHost(effectiveBaseUrl) === 'api.mistral.ai')) {
+    && isMistralChatDialectConfig(effectiveConfig, effectiveBaseUrl)) {
     normalizeMistralChatRequest(prepared.body);
   }
   if (effectiveProtocol === 'openai_chat_completions' && !allowChatCacheControl) {

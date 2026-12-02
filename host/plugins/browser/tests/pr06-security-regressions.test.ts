@@ -280,8 +280,21 @@ describe('PR-06-1: browser untrusted nonce boundary & ephemeral context partitio
     fs.writeFileSync(join(uploadDir, 'hw.txt'), 'homework submission');
 
     let snapshotShouldFail = false;
+    const unsharedSecretTabUrl = 'https://mail.google.com/mail/u/0/#inbox/secret_thread_999';
     Object.assign(surface, {
-      listTabs: async () => [{ tabId: 'tab_user_1', url: rawSecretUrl, title: 'Canvas Course', active: true }],
+      listTabs: async () => [
+        { tabId: 'tab_user_1', url: rawSecretUrl, title: 'Canvas Course', active: true },
+        { tabId: 'tab_unshared_bg', url: unsharedSecretTabUrl, title: 'Private Inbox', active: false },
+      ],
+      switchTab: async () => ({ tabId: 'tab_user_1', url: rawSecretUrl, title: 'Canvas Course', active: true }),
+      closeTab: async () => ({
+        closed: true,
+        activeTabId: 'tab_unshared_bg',
+        remainingCount: 1,
+        activeTab: { tabId: 'tab_unshared_bg', url: unsharedSecretTabUrl, title: 'Private Inbox', active: true },
+      }),
+      consoleLogs: async () => [{ level: 'warn', text: `Loaded ${rawSecretUrl} ok`, sourceUrl: rawSecretUrl }],
+      networkLogs: async () => [{ method: 'GET', status: 200, url: rawSecretUrl }],
       snapshot: async () => {
         if (snapshotShouldFail) throw new Error('simulated bridge snapshot timeout');
         return { tree: 'Course syllabus', epoch: 2, url: rawSecretUrl, title: 'Canvas Course' };
@@ -364,7 +377,7 @@ describe('PR-06-1: browser untrusted nonce boundary & ephemeral context partitio
       ['browser_press_key', { key: 'Enter', include_snapshot: false }],
       ['browser_select_option', { ref: 'e1', values: ['opt1'], include_snapshot: false }],
       ['browser_wait_for', { load_state: 'load', include_snapshot: false }],
-      ['browser_observe', { kind: 'console' }],
+      ['browser_observe', { kind: 'both' }],
       ['browser_extract_content', {}],
       ['browser_file_upload', { ref: 'e1', files: [{ root_id: 'artifacts', relative_path: 'hw.txt' }], include_snapshot: false }],
       ['browser_scroll', { direction: 'down', include_snapshot: false }],
@@ -375,6 +388,31 @@ describe('PR-06-1: browser untrusted nonce boundary & ephemeral context partitio
       expect((res.output as { url?: string }).url).toBe(expectedOrigin);
       assertNoRawLeak(toolName, res.output);
     }
+
+    // Verify browser_tabs (list / switch / close) and browser_close on user_tab
+    const tabsListRes = await executor.execute({ id: 'call-tabs-list', name: 'browser_tabs', arguments: { action: 'list' } }, ctx);
+    expect(tabsListRes.success).toBe(true);
+    assertNoRawLeak('browser_tabs(list)', tabsListRes.output);
+    expect(JSON.stringify(tabsListRes.output)).not.toContain('secret_thread_999');
+    expect(JSON.stringify(tabsListRes.output)).not.toContain('tab_unshared_bg');
+
+    const tabsSwitchRes = await executor.execute(
+      { id: 'call-tabs-switch', name: 'browser_tabs', arguments: { action: 'switch', tab_id: 'tab_user_1' } },
+      ctx,
+    );
+    expect(tabsSwitchRes.success).toBe(true);
+    assertNoRawLeak('browser_tabs(switch)', tabsSwitchRes.output);
+
+    const tabsCloseRes = await executor.execute(
+      { id: 'call-tabs-close', name: 'browser_tabs', arguments: { action: 'close', tab_id: 'tab_user_1' } },
+      ctx,
+    );
+    expect(tabsCloseRes.success).toBe(false);
+    expect(String(tabsCloseRes.error)).toContain('BROWSER_UNAUTHORIZED');
+
+    const closeSessionRes = await executor.execute({ id: 'call-browser-close', name: 'browser_close', arguments: {} }, ctx);
+    expect(closeSessionRes.success).toBe(false);
+    expect(String(closeSessionRes.error)).toContain('BROWSER_UNAUTHORIZED');
 
     // Verify navigate & back fallback paths when post-navigation snapshot throws
     snapshotShouldFail = true;

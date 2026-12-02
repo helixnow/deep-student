@@ -197,8 +197,13 @@ function resolveMindmapSessionScope(
           }
           addFolder(resolved.value.rootFolderId);
           for (const fid of resolved.value.folderIds) addFolder(fid);
+        } else if (resolved.reason !== 'session_not_found') {
+          throw new Error(`学习空间上下文当前不可用（${resolved.reason}），已拒绝导入思维导图`);
         }
       } catch (error) {
+        if (error instanceof Error && error.message.includes('学习空间上下文当前不可用')) {
+          throw error;
+        }
         services.logger('vfs.mindmap-import').debug(
           'resolveTurnStudyContext fallback for %s: %s',
           sessionId,
@@ -459,14 +464,20 @@ export async function importToolMindmap(
   ctx: ResourceToolContext,
   args: Record<string, unknown>,
   parser: MindmapXmlParser,
+  turnScope?: import('./resource-scope.ts').ResolvedResourceTurnScope,
 ): Promise<Record<string, unknown>> {
   const services = ctx.services;
   if (!services.get('vfsDatabase')) throw new Error('VFS database not available');
+  const { enforceScopedTargetFolder, isHiddenResourceTitle, resolveResourceTurnScope } = await import('./resource-scope.ts');
+  const effectiveTurnScope = turnScope ?? resolveResourceTurnScope(ctx);
   const rawId = rustTrim(valueString(Object.hasOwn(args, 'resourceId') ? args.resourceId : args.resource_id) ?? '');
   if (rawId === '') {
     throw new Error("Missing required parameter 'resourceId'. 请传入当前会话附件或当前学习空间内的思维导图资源 ID（file_/att_/res_）。");
   }
   const customTitle = rustTrim(valueString(args.title) ?? '');
+  if (customTitle !== '' && isHiddenResourceTitle(customTitle)) {
+    throw new Error('思维导图标题不允许使用系统保留前缀后缀（__*__）。');
+  }
   const rawFolder = valueString(Object.hasOwn(args, 'targetFolderId') ? args.targetFolderId : args.folder_id);
   const requestedFolder = rawFolder === undefined || rawFolder === null || rustTrim(rawFolder) === '' || rustTrim(rawFolder) === 'root'
     ? null
@@ -474,6 +485,10 @@ export async function importToolMindmap(
 
   const start = performance.now();
   const [file, ids] = resolveFile(services, rawId);
+  const vfsDb = toolVfsDatabase(services).getConnSafe();
+  if (isHiddenResourceTitle(file.fileName)) {
+    throw new Error(`Resource '${rawId}' is reserved for system data.`);
+  }
   if (ctx.chat_v2_db == null) throw new Error('Chat database not available for import resource ownership check');
   stage('Failed to open chat database', () => ctx.chat_v2_db!.getConnSafe());
 
@@ -492,9 +507,8 @@ export async function importToolMindmap(
     );
   }
 
-  const vfsDb = toolVfsDatabase(services).getConnSafe();
   const foldersRepo = toolVfsRepos(services).folders;
-  let effectiveFolder = requestedFolder ?? scope.spaceRootFolderId ?? null;
+  const effectiveFolder = enforceScopedTargetFolder(requestedFolder ?? scope.spaceRootFolderId ?? null, effectiveTurnScope);
   if (effectiveFolder !== null) {
     if (!foldersRepo.folderExists(vfsDb, effectiveFolder)) {
       throw new Error(`Target folder not found: ${effectiveFolder}`);

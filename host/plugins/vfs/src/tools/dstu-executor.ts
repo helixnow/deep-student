@@ -1,4 +1,5 @@
 /** chat_v2/tools/dstu_executor.rs. Mutations delegate to the same DSTU command cores. */
+import type { Context } from '@deepseek-ai/cordis';
 import * as path from '../../../../platform/util/path.ts';
 import type { ExecutionContext, ToolCall, ToolExecutor, ToolResultInfo } from '../../../chat/api.ts';
 import { stripToolNamespace } from '../../../agent-skills/portable.ts';
@@ -19,8 +20,18 @@ import { setFavoriteCommand } from '../dstu-favorite.ts';
 import { createFolderNode, createdEvent, updatedEvent } from '../dstu-types.ts';
 import { fileToDstuNode } from '../node-converters.ts';
 import { emitDstuWatchEvent } from '../locations.ts';
+import { extractResourceInfo } from '../path-utils.ts';
 import { vfsRepositories } from '../../repository/services.ts';
 import { parseSerdeJson } from '../../repository/json.ts';
+import {
+  enforceScopedDstuEntity,
+  enforceScopedTargetFolder,
+  extraMemoryRootsFromServices,
+  filterTrashedNodesForScope,
+  isHiddenResourceTitle,
+  resolveTurnScopeWithConn,
+  type ResolvedResourceTurnScope,
+} from './resource-scope.ts';
 import {
   directoryMimeTypeFromName,
   executeDirectoryImport,
@@ -187,9 +198,16 @@ export type DstuToolContext = Pick<
   ExecutionContext,
   'message_id' | 'block_id' | 'variant_id' | 'skill_state_version' | 'round_id' | 'emitter' | 'emitToolCallStart' | 'saveToolBlock' | 'isCancelled'
 > &
-  Partial<Pick<ExecutionContext, 'session_id' | 'skill_package_roots' | 'tauri_window' | 'study_context'>>;
+  Partial<
+    Pick<
+      ExecutionContext,
+      'services' | 'chat_v2_db' | 'session_id' | 'skill_package_roots' | 'tauri_window' | 'study_context' | 'study_context_resolution' | 'canvas_note_id'
+    >
+  >;
 
 export interface DstuToolDeps extends DstuTrashDeps {
+  services?: Context;
+  extraMemoryRoots?: () => readonly (string | null | undefined)[];
   roots?: DstuUploadRoots;
   upload?: DstuUploadPort;
   repos?: VfsReposService;
@@ -253,16 +271,30 @@ export class DstuToolExecutor implements ToolExecutor {
       },
     };
   }
+  private resolveScope(ctx: DstuToolContext): ResolvedResourceTurnScope {
+    return resolveTurnScopeWithConn(
+      this.deps.database.getConnSafe(),
+      { ...ctx, services: ctx.services ?? this.deps.services },
+      this.deps.extraMemoryRoots?.() ?? [],
+    );
+  }
   private async dispatch(name: string, args: unknown, ctx: DstuToolContext): Promise<unknown> {
     const deps = this.deps;
+    const scope = await operation('resolve study space scope', () => this.resolveScope(ctx));
     switch (name) {
       case 'dstu_folder_create': {
         rejectUnknownArgs(args, ['title', 'parent_id', 'icon', 'color']);
         const title = requiredString(args, 'title');
+        if (isHiddenResourceTitle(title)) {
+          return fail(invalidArgs('folder title is reserved for system data', 'Choose a normal user-visible folder title.'));
+        }
         const parent = optionalString(args, 'parent_id');
+        const effectiveParent = await operation('validate parent folder scope', () =>
+          enforceScopedTargetFolder(parent, scope),
+        );
         const icon = optionalString(args, 'icon');
         const color = optionalString(args, 'color');
-        const folder = await operation('create folder', () => createFolderCommand(deps, title, parent, icon, color));
+        const folder = await operation('create folder', () => createFolderCommand(deps, title, effectiveParent, icon, color));
         const node = await this.folderNode(folder);
         emitDstuWatchEvent(deps, createdEvent(node.path, node));
         return { success: true, action: 'folder_create', folder, node, path: node.path, entity_ids: [node.id] };
@@ -271,6 +303,12 @@ export class DstuToolExecutor implements ToolExecutor {
         rejectUnknownArgs(args, ['folder_id', 'title']);
         const id = requiredString(args, 'folder_id');
         const title = requiredString(args, 'title');
+        if (isHiddenResourceTitle(title)) {
+          return fail(invalidArgs('folder title is reserved for system data', 'Choose a normal user-visible folder title.'));
+        }
+        await operation('validate folder scope', () =>
+          enforceScopedDstuEntity(deps.database.getConnSafe(), 'folders', id, scope),
+        );
         await operation('rename folder', () => renameFolderCommand(deps, id, title));
         const folder = await operation('read renamed folder', () =>
           vfsRepositories().folders.getFolder(deps.database.getConnSafe(), id),
@@ -293,6 +331,13 @@ export class DstuToolExecutor implements ToolExecutor {
         rejectUnknownArgs(args, ['path', 'new_name']);
         const source = requiredString(args, 'path');
         const newName = requiredString(args, 'new_name');
+        if (isHiddenResourceTitle(newName)) {
+          return fail(invalidArgs('new_name is reserved for system data', 'Choose a normal user-visible title.'));
+        }
+        await operation('validate resource scope', () => {
+          const parsed = extractResourceInfo(source);
+          enforceScopedDstuEntity(deps.database.getConnSafe(), parsed.resourceType, parsed.id, scope);
+        });
         const node = await operation('rename resource', () => renameCommand(deps, source, newName));
         return { success: true, action: 'rename', previous_path: source, path: node.path, node, entity_ids: [node.id] };
       }
@@ -300,6 +345,26 @@ export class DstuToolExecutor implements ToolExecutor {
         rejectUnknownArgs(args, ['src', 'dst']);
         const src = requiredString(args, 'src');
         const dst = requiredString(args, 'dst');
+        await operation('validate move scope', () => {
+          const conn = deps.database.getConnSafe();
+          const parsedSrc = extractResourceInfo(src);
+          enforceScopedDstuEntity(conn, parsedSrc.resourceType, parsedSrc.id, scope);
+          if (parsedSrc.resourceType === 'folders' && scope.rootFolderId !== null && parsedSrc.id === scope.rootFolderId) {
+            throw new Error(`Cannot move Study Space root folder '${scope.rootFolderId}'.`);
+          }
+          const trimmedDst = rustTrim(dst);
+          if (trimmedDst === '' || trimmedDst === '/') {
+            if (scope.allowedFolderIds !== null) {
+              throw new Error('Cannot move resource out of the current isolated Study Space to global root.');
+            }
+          } else {
+            const parsedDst = extractResourceInfo(dst);
+            if (parsedDst.resourceType !== 'folders') {
+              throw new Error('Destination must be a folder');
+            }
+            enforceScopedTargetFolder(parsedDst.id, scope);
+          }
+        });
         const node = await operation('move resource', () => moveCommand(deps, src, dst));
         return { success: true, action: 'move', source_path: src, destination_path: dst, path: node.path, node, entity_ids: [node.id] };
       }
@@ -308,49 +373,95 @@ export class DstuToolExecutor implements ToolExecutor {
         rejectUnknownArgs(args, ['path']);
         const source = requiredString(args, 'path');
         const action = name === 'dstu_delete' ? 'delete' : 'purge';
+        await operation('validate delete scope', () => {
+          const parsed = extractResourceInfo(source);
+          enforceScopedDstuEntity(deps.database.getConnSafe(), parsed.resourceType, parsed.id, scope);
+          if (parsed.resourceType === 'folders' && scope.allowedFolderIds !== null && scope.rootFolderId !== null && parsed.id === scope.rootFolderId) {
+            throw new Error(`Cannot ${action} active Study Space root folder '${scope.rootFolderId}'.`);
+          }
+        });
         await operation(`${action} resource`, () => (name === 'dstu_delete' ? deleteCommand(deps, source) : purgeCommand(deps, source)));
         return { success: true, action, path: source };
       }
       case 'dstu_restore': {
         rejectUnknownArgs(args, ['path']);
         const source = requiredString(args, 'path');
+        await operation('validate restore scope', () => {
+          const parsed = extractResourceInfo(source);
+          enforceScopedDstuEntity(deps.database.getConnSafe(), parsed.resourceType, parsed.id, scope);
+        });
         const node = await operation('restore resource', () => restoreCommand(deps, source));
         return { success: true, action: 'restore', path: node.path, trash_path: source, node, entity_ids: [node.id] };
       }
       case 'dstu_list_trash': {
         const [limit, offset] = parseTrashPagination(args);
-        const items = await operation('list trash', () => listTrashCommand(deps, limit + 1, offset, null));
-        const has_more = items.length > limit;
-        if (has_more) items.length = limit;
+        const needScopeFilter = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+        if (!needScopeFilter) {
+          const items = await operation('list trash', () => listTrashCommand(deps, limit + 1, offset, null));
+          const has_more = items.length > limit;
+          if (has_more) items.length = limit;
+          return {
+            success: true,
+            action: 'list_trash',
+            items,
+            count: items.length,
+            limit,
+            offset,
+            has_more,
+            next_offset: has_more ? Math.min(4294967295, offset + items.length) : null,
+          };
+        }
+        const filtered = await operation('list scoped trash', () => {
+          const conn = deps.database.getConnSafe();
+          const collected: DstuNode[] = [];
+          const targetCount = offset + limit + 1;
+          const batchSize = 100;
+          let rawOffset = 0;
+          for (let page = 0; page < 50 && collected.length < targetCount; page += 1) {
+            const batch = listTrashCommand(deps, batchSize, rawOffset, null);
+            if (batch.length === 0) break;
+            collected.push(...filterTrashedNodesForScope(conn, batch, scope));
+            if (batch.length < batchSize) break;
+            rawOffset += batch.length;
+          }
+          return collected;
+        });
+        const sliced = filtered.slice(offset, offset + limit + 1);
+        const has_more = sliced.length > limit;
+        if (has_more) sliced.length = limit;
         return {
           success: true,
           action: 'list_trash',
-          items,
-          count: items.length,
+          items: sliced,
+          count: sliced.length,
           limit,
           offset,
           has_more,
-          next_offset: has_more ? Math.min(4294967295, offset + items.length) : null,
+          next_offset: has_more ? Math.min(4294967295, offset + sliced.length) : null,
         };
       }
       case 'dstu_set_favorite': {
         rejectUnknownArgs(args, ['path', 'favorite']);
         const source = requiredString(args, 'path');
         const favorite = requiredBool(args, 'favorite');
+        await operation('validate favorite scope', () => {
+          const parsed = extractResourceInfo(source);
+          enforceScopedDstuEntity(deps.database.getConnSafe(), parsed.resourceType, parsed.id, scope);
+        });
         await operation('set favorite', () => setFavoriteCommand(deps, { path: source, favorite }));
         return { success: true, action: 'set_favorite', path: source, favorite };
       }
       case 'dstu_upload_file':
-        return this.uploadFile(args, ctx);
+        return this.uploadFile(args, ctx, scope);
       case 'dstu_import_directory':
-        return this.importDirectory(args, ctx);
+        return this.importDirectory(args, ctx, scope);
       default:
         return fail(
           dstuToolError('UNKNOWN_TOOL', `unsupported DSTU tool: ${name}`, 'Use one of the registered builtin-dstu_* tools.', false),
         );
     }
   }
-  private async uploadFile(args: unknown, ctx: DstuToolContext): Promise<unknown> {
+  private async uploadFile(args: unknown, ctx: DstuToolContext, scope: ResolvedResourceTurnScope): Promise<unknown> {
     rejectUnknownArgs(args, ['root_id', 'relative_path', 'folder_id', 'name', 'mime_type']);
     const [rootId, relativePath] = requiredUploadLocator(args);
     const roots = this.deps.roots ?? unavailable('runtime roots');
@@ -383,6 +494,9 @@ export class DstuToolExecutor implements ToolExecutor {
       return fail(invalidArgs('upload source has no valid UTF-8 file name', 'Provide an explicit name or select a normally named file.'));
     }
     const name = optionalString(args, 'name') ?? sourceName;
+    if (isHiddenResourceTitle(name)) {
+      return fail(invalidArgs('name is reserved for system data', 'Choose a normal user-visible file name.'));
+    }
     const components = name.split(path.sep).filter((p, index) => p !== '' && (p !== '.' || index === 0));
     const componentCount = components.length + (path.isAbsolute(name) ? 1 : 0);
     if (utf8ByteLength(name) > 255 || /\p{Cc}/u.test(name) || componentCount !== 1) {
@@ -400,7 +514,9 @@ export class DstuToolExecutor implements ToolExecutor {
         ),
       );
     }
-    const folderId = optionalString(args, 'folder_id') ?? ctx.study_context?.rootFolderId ?? null;
+    const folderId = await operation('validate target folder scope', () =>
+      enforceScopedTargetFolder(optionalString(args, 'folder_id'), scope),
+    );
     const stat = await operation('stat upload source', () => fs.statBig(source));
     if (!stat.isFile()) {
       return fail(dstuToolError('INVALID_UPLOAD_SOURCE', 'upload source is not a regular file', 'Choose a supported file rather than a directory or device.', false));
@@ -454,7 +570,7 @@ export class DstuToolExecutor implements ToolExecutor {
       entity_ids: [node.id],
     };
   }
-  private async importDirectory(args: unknown, ctx: DstuToolContext): Promise<unknown> {
+  private async importDirectory(args: unknown, ctx: DstuToolContext, scope: ResolvedResourceTurnScope): Promise<unknown> {
     rejectUnknownArgs(args, [
       'root_id',
       'relative_path',
@@ -471,9 +587,15 @@ export class DstuToolExecutor implements ToolExecutor {
     if (rawMode !== 'inspect' && rawMode !== 'import') {
       return fail(invalidArgs("mode must be 'inspect' or 'import'", "Pass mode: 'inspect' to preview or 'import' to ingest."));
     }
-    const folderId = optionalString(args, 'folder_id') ?? ctx.study_context?.rootFolderId ?? null;
-    const createSubfolder = optionalBool(args, 'create_subfolder');
     const folderTitle = optionalString(args, 'subfolder_title');
+    if (folderTitle !== null && isHiddenResourceTitle(folderTitle)) {
+      return fail(invalidArgs('subfolder_title is reserved for system data', 'Choose a normal user-visible folder title.'));
+    }
+    const rawRequestedFolder = optionalString(args, 'folder_id');
+    const folderId = rawMode === 'import' || rawRequestedFolder !== null
+      ? await operation('validate target folder scope', () => enforceScopedTargetFolder(rawRequestedFolder, scope))
+      : scope.rootFolderId;
+    const createSubfolder = optionalBool(args, 'create_subfolder');
     const limit = optionalInt(args, 'limit', 1, 500);
     const offset = optionalInt(args, 'offset', 0, 0xffff_ffff);
     const roots = this.deps.roots ?? unavailable('runtime roots');

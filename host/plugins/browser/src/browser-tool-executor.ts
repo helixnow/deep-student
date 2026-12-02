@@ -184,6 +184,38 @@ export function exposedStateUrl(state: BrowserSessionState): string {
     : state.url;
 }
 
+const INLINE_HTTP_URL_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+function redactInlineUrlsToOrigin(text: string): string {
+  return text.replace(INLINE_HTTP_URL_RE, (matched) => {
+    const trimmed = matched.replace(/[.,;:!?]+$/, '');
+    const suffix = matched.slice(trimmed.length);
+    const origin = sanitizeSharedOrigin(trimmed);
+    return `${origin ?? '[REDACTED_URL]'}${suffix}`;
+  });
+}
+
+function redactUrlsInJsonValue(value: JsonValue): JsonValue {
+  if (typeof value === 'string') {
+    const directOrigin = (value.startsWith('http://') || value.startsWith('https://')) && !/\s/.test(value)
+      ? sanitizeSharedOrigin(value)
+      : null;
+    if (directOrigin !== null) return directOrigin;
+    return redactInlineUrlsToOrigin(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => redactUrlsInJsonValue(entry));
+  }
+  if (isObject(value)) {
+    const out: Record<string, JsonValue> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = redactUrlsInJsonValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
 function isTruthy(raw: string): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
@@ -446,6 +478,12 @@ export class BrowserToolExecutor {
             );
           }
         }
+        if (toolName === CLOSE_TOOL) {
+          throw formatToolError(
+            'BROWSER_UNAUTHORIZED',
+            '当前仅授权协作查看与操作该用户共享标签页，禁止由智能体关闭用户浏览器会话',
+          );
+        }
         if (toolName === TABS_TOOL) {
           const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
           if (action === 'new') {
@@ -454,12 +492,18 @@ export class BrowserToolExecutor {
               '当前仅授权单标签页共享，禁止在用户共享会话中自动新建其他标签页',
             );
           }
-          if (action === 'switch' || action === 'close') {
+          if (action === 'close') {
+            throw formatToolError(
+              'BROWSER_UNAUTHORIZED',
+              '当前仅授权协作查看与操作该用户共享标签页，禁止由智能体关闭用户标签页',
+            );
+          }
+          if (action === 'switch') {
             const requestedTabId = typeof args.tab_id === 'string' ? args.tab_id.trim() : '';
             if (requestedTabId !== '' && requestedTabId !== shared.tabId) {
               throw formatToolError(
                 'BROWSER_UNAUTHORIZED',
-                '禁止切换到或关闭未授权的其他浏览器标签页',
+                '禁止切换到未授权的其他浏览器标签页',
               );
             }
           }
@@ -996,11 +1040,20 @@ export class BrowserToolExecutor {
       }
       const tabs = await service.listTabs(state.id);
       this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
-      const sanitizedTabs = tabs.map(tab => ({
-        ...tab,
-        title: boundSharedTitle(tab.title),
-        origin: sanitizeSharedOrigin(tab.url),
-      }));
+      const latestForList = service.getActiveState() ?? state;
+      const isUserTabList = latestForList.sharedTab?.kind === 'user_tab';
+      const visibleTabs = isUserTabList
+        ? tabs.filter(tab => tab.tabId === latestForList.sharedTab!.tabId)
+        : tabs;
+      const sanitizedTabs = visibleTabs.map(tab => {
+        const origin = sanitizeSharedOrigin(tab.url) ?? (isUserTabList ? latestForList.sharedTab!.origin : null);
+        return {
+          ...tab,
+          url: isUserTabList ? (origin ?? '') : tab.url,
+          title: boundSharedTitle(tab.title),
+          origin,
+        };
+      });
       return {
         ok: true,
         action: 'tabs',
@@ -1038,17 +1091,27 @@ export class BrowserToolExecutor {
       }
       const tab = await service.switchTab(state.id, tabId);
       this.assertNotTakenOver(service, TABS_TOOL, initialGeneration);
+      const latestForSwitch = service.getActiveState() ?? state;
+      const isUserTabSwitch = latestForSwitch.sharedTab?.kind === 'user_tab';
+      const switchOrigin = sanitizeSharedOrigin(tab.url) ?? (isUserTabSwitch ? latestForSwitch.sharedTab!.origin : null);
       return {
         ok: true,
         action: 'tabs',
         tab_action: 'switch',
         tab: {
           ...tab,
+          url: isUserTabSwitch ? (switchOrigin ?? '') : tab.url,
           title: boundSharedTitle(tab.title),
-          origin: sanitizeSharedOrigin(tab.url),
+          origin: switchOrigin,
         } as unknown as JsonValue,
         session_id: state.id,
       };
+    }
+    if (state.sharedTab?.kind === 'user_tab') {
+      throw formatToolError(
+        'BROWSER_UNAUTHORIZED',
+        '当前仅授权协作查看与操作该用户共享标签页，禁止由智能体关闭用户标签页',
+      );
     }
     if (typeof service.closeTab !== 'function') {
       throw formatToolError('BROWSER_BRIDGE_UNSUPPORTED', '当前浏览器面不支持关闭标签页');
@@ -1095,14 +1158,18 @@ export class BrowserToolExecutor {
         : [];
       this.assertNotTakenOver(service, OBSERVE_TOOL, initialGeneration);
     }
-    const exposedUrl = exposedStateUrl(state);
+    const latestState = service.getActiveState() ?? state;
+    const exposedUrl = exposedStateUrl(latestState);
+    const sanitizedPayload = latestState.sharedTab?.kind === 'user_tab'
+      ? redactUrlsInJsonValue(payload)
+      : payload;
     return {
       ok: true,
       action: 'observe',
       kind,
       url: exposedUrl,
       session_id: state.id,
-      observations: wrapUntrustedContent(exposedUrl, JSON.stringify(payload, null, 2), this.now(), 'browser_observe'),
+      observations: wrapUntrustedContent(exposedUrl, JSON.stringify(sanitizedPayload, null, 2), this.now(), 'browser_observe'),
     };
   }
 
@@ -1261,7 +1328,10 @@ export class BrowserToolExecutor {
     return output;
   }
 
-  private async executeDownloads(args: Record<string, JsonValue>): Promise<Record<string, JsonValue>> {
+  private async executeDownloads(
+    args: Record<string, JsonValue>,
+    chatSessionId: string,
+  ): Promise<Record<string, JsonValue>> {
     const service = this.service();
     const state = service.getActiveState();
     if (state === null) throw formatToolError('BROWSER_NO_CONTEXT', '请先调用 browser_open');
@@ -1275,7 +1345,17 @@ export class BrowserToolExecutor {
     const deadline = performance.now() + timeoutMs;
     for (;;) {
       this.assertNotTakenOver(service, DOWNLOADS_TOOL);
-      const downloads = service.listDownloads(state.id);
+      const latestState = service.getActiveState() ?? state;
+      const isUserTab = latestState.sharedTab?.kind === 'user_tab';
+      const rawDownloads = service.listDownloads(state.id);
+      const downloads = isUserTab
+        ? rawDownloads
+            .filter(item => item.chatSessionId === chatSessionId)
+            .map(item => ({
+              ...item,
+              url: sanitizeSharedOrigin(item.url) ?? latestState.sharedTab!.origin,
+            }))
+        : rawDownloads;
       const pending = downloads.some(item => item.state === 'started' || item.state === 'processing');
       const timedOut = wait && pending && performance.now() >= deadline;
       if (!wait || !pending || timedOut) {
@@ -1668,7 +1748,7 @@ export class BrowserToolExecutor {
       case SCREENSHOT_TOOL: return this.executeScreenshot(args, ctx.ids.sessionId, initialGeneration);
       case WAIT_FOR_TOOL: return this.executeWaitFor(args);
       case EXTRACT_CONTENT_TOOL: return this.executeExtractContent(args, initialGeneration);
-      case DOWNLOADS_TOOL: return this.executeDownloads(args);
+      case DOWNLOADS_TOOL: return this.executeDownloads(args, ctx.ids.sessionId);
       case OBSERVE_TOOL: return this.executeObserve(args, initialGeneration);
       case TABS_TOOL: return this.executeTabs(args, initialGeneration);
       default:
