@@ -11,8 +11,8 @@ import {
 import { cn } from '@/lib/utils';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
-import { StreamingMarkdownRenderer } from '@/features/chat/components/renderers';
-import { LatexText } from '@/components/LatexText';
+import { MarkdownRenderer, StreamingMarkdownRenderer } from '@/features/chat/components/renderers';
+import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
 import { GradingDiagnosticsView } from '@/components/practice/GradingDiagnosticsView';
 import { QuestionFollowUpBar } from '@/components/practice/QuestionFollowUpBar';
 import { ImageAnswerDisplay } from '@/components/question-types';
@@ -148,9 +148,12 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </CustomScrollArea>
               )}
               {submitResult.correctAnswer && (
-                <p className="text-sm text-muted-foreground pl-7.5">
-                  {t('editor.referenceAnswerLabel')}<LatexText content={submitResult.correctAnswer} className="inline font-medium text-foreground" />
-                </p>
+                <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
+                  <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
+                  <div className="min-w-0 font-medium text-foreground">
+                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                  </div>
+                </div>
               )}
               {canManualGrade && (
                 <div className="flex gap-2 pt-1">
@@ -190,9 +193,12 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
                 </div>
               </div>
               {submitResult.correctAnswer && (
-                <p className="text-sm text-muted-foreground pl-7.5">
-                  {t('editor.referenceAnswerLabel')}<LatexText content={submitResult.correctAnswer} className="inline font-medium text-foreground" />
-                </p>
+                <div className="min-w-0 space-y-1 pl-7.5 text-sm text-muted-foreground">
+                  <div className="text-xs font-medium text-muted-foreground">{t('editor.referenceAnswerLabel')}</div>
+                  <div className="min-w-0 font-medium text-foreground">
+                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                  </div>
+                </div>
               )}
               {canManualGrade && (
                 <div className="flex gap-2 pt-1">
@@ -294,9 +300,12 @@ export const QuestionSubmitResultCard: React.FC<QuestionSubmitResultCardProps> =
               )}
               {/* 结构化题型的标准答案由作答组件内联揭示，这里不再重复展示原始 JSON */}
               {submitResult.correctAnswer && !submitResult.isCorrect && !structuredRevealsAnswer && (
-                <span className="text-sm text-muted-foreground">
-                  · {t('editor.correctAnswerLabel')}<LatexText content={submitResult.correctAnswer} className="inline font-medium text-foreground" />
-                </span>
+                <div className="min-w-0 w-full pt-1 text-sm text-muted-foreground">
+                  <span className="text-xs font-medium text-muted-foreground">{t('editor.correctAnswerLabel')}</span>
+                  <div className="mt-1 min-w-0 font-medium text-foreground">
+                    <MarkdownRenderer content={formatAnswerMathMarkdown(submitResult.correctAnswer)} />
+                  </div>
+                </div>
               )}
             </div>
             {/* 重做按钮 */}

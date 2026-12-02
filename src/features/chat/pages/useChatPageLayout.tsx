@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useCallback } from 'react';
-import { ArrowSquareOut, ListChecks, MagnifyingGlass, Plus, SidebarSimple } from '@phosphor-icons/react';
+import { ArrowSquareOut, FolderSimple, ListChecks, MagnifyingGlass, Plus, SidebarSimple } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { shellIconButtonClassName } from '@/components/ui/buttonPrimitiveContract';
 import { useMobileHeader } from '@/components/layout';
@@ -63,6 +63,8 @@ export interface UseChatPageLayoutDeps {
   groupEditorMode: 'create' | 'edit';
   /** 正在编辑的学习空间名称（用于桌面端经典壳面包屑） */
   editingGroupName?: string | null;
+  /** 当前会话所属学习空间名称（仅归属具体空间时传入；收件箱/未分组为 null） */
+  currentSessionGroupName?: string | null;
   /** 是否处于小屏移动布局 */
   isSmallScreen?: boolean;
   /** 关闭分组编辑器（顶栏返回箭头 / Android 返回键） */
@@ -81,7 +83,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
     setMobileResourcePanelOpen, setSessionSheetOpen, setViewMode,
     mobileSandboxOpen, closeMobileSandbox, sandboxOwnerKey,
     openAppTitle, closeMobileOpenApp,
-    groupEditorOpen, groupEditorMode, editingGroupName, isSmallScreen = false, closeGroupEditor,
+    groupEditorOpen, groupEditorMode, editingGroupName, currentSessionGroupName = null, isSmallScreen = false, closeGroupEditor,
     resourceMultiSelectActive, resourceMultiSelectToggleRef,
   } = deps;
   const hasDesktopHeaderHost = useHasDesktopHeaderHost();
@@ -217,6 +219,44 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
   }, [finderJumpToBreadcrumb]);
 
   const isMinimalChatHeader = viewMode !== 'browser' && isEmptyNewChat;
+  const trimmedSpaceName = currentSessionGroupName?.trim() || null;
+
+  const chatHeaderTitleNode = useMemo(() => {
+    if (viewMode === 'browser') return undefined;
+    if (isMinimalChatHeader) {
+      if (!trimmedSpaceName) return <></>;
+      return (
+        <div className="flex min-w-0 items-center justify-center">
+          <span
+            data-testid="chat-header-space-badge"
+            title={trimmedSpaceName}
+            className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2.5 py-0.5 text-2xs font-medium text-muted-foreground"
+          >
+            <FolderSimple size={11} className="shrink-0" aria-hidden="true" />
+            <span className="truncate">{trimmedSpaceName}</span>
+          </span>
+        </div>
+      );
+    }
+    if (!trimmedSpaceName) return undefined;
+    return (
+      <div className="flex min-w-0 items-center gap-1.5">
+        {headerTitle ? (
+          <span className="min-w-0 truncate text-sm font-medium text-foreground">
+            {headerTitle}
+          </span>
+        ) : null}
+        <span
+          data-testid="chat-header-space-badge"
+          title={trimmedSpaceName}
+          className="inline-flex max-w-[120px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+        >
+          <FolderSimple size={11} className="shrink-0" aria-hidden="true" />
+          <span className="truncate">{trimmedSpaceName}</span>
+        </span>
+      </div>
+    );
+  }, [headerTitle, isMinimalChatHeader, trimmedSpaceName, viewMode]);
 
   // 顶栏分支与移动端可见内容一一对应：
   // 右屏（沙箱 > 资源预览 > 资源库列表）→ 中屏子屏（分组编辑器）→ 默认（浏览视图/聊天）
@@ -318,7 +358,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
     ),
   } : {
     title: isMinimalChatHeader ? undefined : headerTitle,
-    titleNode: isMinimalChatHeader ? <></> : undefined,
+    titleNode: chatHeaderTitleNode,
     showMenu: viewMode !== 'browser',
     showBackArrow: viewMode === 'browser',
     onMenuClick: viewMode === 'browser'
@@ -340,7 +380,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
           </>
         ),
   }, [
-    currentSessionId, homepageNewChatAction, sessionSearchAction, sessionNewChatAction, browserNewChatAction, headerTitle, mobileResourcePanelOpen, viewMode, isMinimalChatHeader,
+    currentSessionId, homepageNewChatAction, sessionSearchAction, sessionNewChatAction, browserNewChatAction, headerTitle, chatHeaderTitleNode, mobileResourcePanelOpen, viewMode, isMinimalChatHeader,
     finderBreadcrumbs, handleFinderBreadcrumbNavigate, t,
     mobileSandboxOpen, closeMobileSandbox, openAppTitle, closeMobileOpenApp,
     sandboxOwnerKey, sandboxInspectorOpen, refreshSandboxSession, setSandboxInspectorOpen,

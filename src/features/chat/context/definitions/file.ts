@@ -410,6 +410,14 @@ export const fileDefinition: ContextTypeDefinition = {
         return blocks;
       }
 
+      const imageBlocks = resolved.multimodalBlocks?.filter(block => block.type === 'image') ?? [];
+      if (imageBlocks.length > 0) {
+        return [
+          createXmlTextBlock('attachment', resolved.content ?? '', { name, source_id: sourceId }),
+          ...imageBlocks.map(convertMultimodalBlock),
+        ];
+      }
+
       // 非 PDF 文件：使用原有逻辑
       // 构建属性（★ 2026-02 修复：添加 source_id，使 LLM 可通过 DOCX 工具操作文件）
       const attrs: Record<string, string | undefined> = { name, source_id: sourceId };

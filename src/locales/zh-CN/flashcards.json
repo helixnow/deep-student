@@ -40,7 +40,7 @@
     "streakHint": "按本地日历日的复习活动计算；后端日志不可用时回退到最近复习记录估算",
     "libSummary": "卡片库共 {{count}} 张",
     "allDone": "今日复习全部完成",
-    "allDoneHint": "今天已完成 {{count}} 次复习，FSRS 已为你排好后续巩固节奏。",
+    "allDoneHint": "今天已完成 {{count}} 次复习，智能记忆曲线已为你排好后续巩固节奏。",
     "emptyHint": "去卡片库入队新卡，或在聊天里生成一批闪卡，保持每天的复习节奏。",
     "pendingEnqueue": "{{count}} 张新卡还没加入复习",
     "pendingEnqueueHint": "新生成的卡片先放在卡片库的「待入队」里，加入复习后才会出现在每天的复习中。",

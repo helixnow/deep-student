@@ -90,6 +90,27 @@ import type { VfsResourceRef } from '../../context/vfsRefTypes';
 import { skillRegistry, subscribeToSkillRegistry } from '../../skills/registry';
 import type { CreateGroupRequest, SessionGroup, UpdateGroupRequest } from '../../types/group';
 
+function formatCompactFolderName(rawPath: string | null | undefined): string {
+  if (!rawPath) return '';
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  return segments[segments.length - 1] || trimmed;
+}
+
+function formatCompactRuntimeRootOption(
+  baseLabel: string,
+  accessSuffix: string,
+  rawPath: string | null | undefined,
+): string {
+  const leaf = formatCompactFolderName(rawPath);
+  const labelWithAccess = `${baseLabel}${accessSuffix}`;
+  if (!leaf || leaf.toLowerCase() === baseLabel.trim().toLowerCase()) {
+    return labelWithAccess;
+  }
+  return `${labelWithAccess} (${leaf})`;
+}
+
 interface RuntimeRootEntry {
   id: string;
   kind: string;
@@ -1284,7 +1305,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         {defaultRuntimeRootId &&
                           !runtimeRoots.some((root) => root.id === defaultRuntimeRootId) && (
                             <option value={defaultRuntimeRootId}>
-                              {selectedRuntimeRootPath || defaultRuntimeRootId}
+                              {formatCompactFolderName(selectedRuntimeRootPath) || t('studySpace.fields.runtimeRootWorkspaceLabel')}
                             </option>
                           )}
                         {runtimeRoots.map((root) => {
@@ -1294,16 +1315,14 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               ? t('studySpace.fields.runtimeRootWorkspaceLabel')
                               : root.id === 'host' && (!rawLabel || rawLabel === 'Host cwd')
                                 ? t('studySpace.fields.runtimeRootHostLabel')
-                                : rawLabel || root.id;
+                                : rawLabel || formatCompactFolderName(root.path) || root.id;
                           const accessSuffix =
                             root.access === 'read_only'
                               ? t('studySpace.fields.runtimeRootReadOnlySuffix')
                               : '';
                           return (
                             <option key={root.id} value={root.id}>
-                              {baseLabel}
-                              {accessSuffix}
-                              {root.path ? ` - ${root.path}` : ''}
+                              {formatCompactRuntimeRootOption(baseLabel, accessSuffix, root.path)}
                             </option>
                           );
                         })}
@@ -1339,11 +1358,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       ) : null}
                     </div>
                     {selectedRuntimeRootPath ? (
-                      <div
-                        className="truncate font-mono text-xs text-muted-foreground"
-                        title={selectedRuntimeRootPath}
-                      >
-                        {selectedRuntimeRootPath}
+                      <div className="truncate font-mono text-xs text-muted-foreground">
+                        {formatCompactFolderName(selectedRuntimeRootPath)}
                       </div>
                     ) : null}
                     <p className="text-xs leading-relaxed text-muted-foreground/60">

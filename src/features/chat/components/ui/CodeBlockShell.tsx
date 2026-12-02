@@ -113,7 +113,7 @@ export const CodeBlockShell: React.FC<CodeBlockShellProps> = ({
   }, [stickyHeader]);
 
   return (
-    <div ref={wrapperRef} className={cn('code-block-wrapper', className)} {...props}>
+    <div ref={wrapperRef} className={cn('code-block-wrapper w-full min-w-0 max-w-full', className)} {...props}>
       {header ? (
         <div
           ref={stickyHeaderRef}
@@ -129,7 +129,7 @@ export const CodeBlockShell: React.FC<CodeBlockShellProps> = ({
           {header}
         </div>
       ) : null}
-      <div className={cn(bodyClassName, bodyClassNameFromProps)} {...restBodyProps}>
+      <div className={cn('min-w-0 max-w-full [contain:inline-size]', bodyClassName, bodyClassNameFromProps)} {...restBodyProps}>
         {children}
       </div>
     </div>

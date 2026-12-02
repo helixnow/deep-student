@@ -10,6 +10,9 @@ import type { DocsService } from '../../media/api.ts';
 import type { GetResourceRefsInput, ResolvedResource, VfsContextRefData, VfsResourceRef,
   VfsResourceRef__De } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import type { QbankRefReader } from './ref-needs.ts';
+import type { NativeImage } from '../../../platform/native/image/api.ts';
+import { prepareChatImage } from '../../../platform/native/image/chat-payload.ts';
+import { fromBase64, toBase64 } from '../../../platform/crypto/encoding.ts';
 import * as repo from '../repository/refs.ts';
 
 export interface RefDeps {
@@ -20,6 +23,7 @@ export interface RefDeps {
   repos: VfsReposService;
   docs?: Pick<DocsService, 'extractTextFromBase64'>;
   qbank?: QbankRefReader;
+  image?: NativeImage;
   log: Context['logger'];
 }
 
@@ -151,13 +155,18 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
     path: repo.getResourcePath(conn, id, ref.type) };
   const title = result.name;
   deps.log.info('[PDF_DEBUG] calling get_resource_content_with_conn: source_id=%s, type=%s', id, ref.type);
-  const raw = repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
+  const imageRef = ref.type === 'image' || (ref.type === 'file' && info.table === 'files'
+    && (/\.(?:jpe?g|png|webp|gif|bmp)$/i.test(title)
+      || deps.repos.files.getFile(conn, id)?.mimeType?.toLowerCase().startsWith('image/')));
+  const raw = imageRef
+    ? await repo.getImageResourceContent(conn, deps.blobsDir(), deps.repos.files, deps.repos.blobs, id, deps.log, deps.readBytes)
+    : repo.getRawResourceContent(conn, deps.blobsDir(), deps.repos.files, id, ref.type, deps.log);
   deps.log.info('[PDF_DEBUG] raw_content result: source_id=%s, has_content=%s, content_len=%d', id, raw !== null, utf8ByteLength(raw ?? ''));
   deps.log.info('[PDF_DEBUG] processing content by type: source_id=%s, resource_type=%s, inject_modes=%s', ref.sourceId, ref.type, ref.injectModes ?? null);
   let content = raw;
   let warning: string | undefined;
   let blocks;
-  if (ref.type === 'image') {
+  if (imageRef) {
     deps.log.info('[OCR_DIAG] Image branch entered: source_id=%s, inject_modes=%s, image_modes=%s', ref.sourceId, ref.injectModes ?? null, ref.injectModes?.image ?? null);
     const modes = repo.resolveImageInjectModes(ref.injectModes?.image, true);
     deps.log.info('[OCR_DIAG] Image: resolved modes: include_image=%s, include_ocr=%s', modes.includeImage, modes.includeOcr);
@@ -165,10 +174,23 @@ async function resolveOne(deps: RefDeps, ref: VfsResourceRef): Promise<ResolvedR
     const parts: string[] = [];
     if (modes.includeImage && raw !== null) {
       deps.log.info('[PDF_DEBUG] Image type: adding raw base64, len=%d', utf8ByteLength(raw));
-      parts.push(raw);
+      const inline = /^data:image\/[^;]+;base64,/i.exec(raw);
+      try {
+        const bytes = fromBase64(raw.slice(inline?.[0].length ?? 0).replace(/\s/g, ''));
+        const payload = await prepareChatImage(bytes, deps.image);
+        if (payload !== null) {
+          const base64 = toBase64(payload.bytes);
+          blocks = [{ type: 'image' as const, mediaType: payload.mimeType, base64 }];
+          if (ref.type === 'image') {
+            parts.push(payload.bytes === bytes && !inline ? base64 : `data:${payload.mimeType};base64,${base64}`);
+          }
+        }
+      } catch (error) {
+        deps.log.warn('Failed to prepare chat image %s: %s', id, String(error));
+      }
     }
     if (modes.includeOcr) {
-      const ocr = repo.getImageOcrText(conn, ref.sourceId, deps.log);
+      const ocr = repo.getImageOcrText(conn, id, deps.log);
       if (ocr !== null) {
         deps.log.info('[PDF_DEBUG] Image type: adding OCR text, len=%d', utf8ByteLength(ocr));
         parts.push(`<image_ocr name="${repo.escapeXmlAttr(title)}">${repo.escapeXmlContent(ocr)}</image_ocr>`);

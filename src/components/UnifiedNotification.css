@@ -344,10 +344,10 @@
 }
 
 /* 响应式设计 - 移动端优化
-   置于底部操作条上方居中，彻底避开顶部 UnifiedMobileHeader、分数摘要条与「更多」菜单 */
+   置于顶部安全区与 UnifiedMobileHeader 下方居中，绝不压盖底部聊天输入框、资源选择框或侧栏底部导航 */
 @media (max-width: 767.98px) {
   .notification-container {
-    inset: auto auto calc(72px + var(--mobile-safe-area-bottom, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))) 50%;
+    inset: calc(var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px))) + 56px) auto auto 50%;
     width: calc(100vw - 20px);
     transform: translateX(-50%);
     align-items: center;

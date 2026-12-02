@@ -28,7 +28,7 @@
     "learningWaitingHint": "{{count}} learning card(s) waiting for the next step",
     "goLibrary": "Open library",
     "errors": {
-      "invalidResponse": "fsrs_get_due returned an invalid response"
+      "invalidResponse": "Review service returned invalid due card data"
     },
     "refresh": "Refresh due queue",
     "progressCaption": "Today's progress",
@@ -40,7 +40,7 @@
     "streakHint": "Calculated by local calendar day; falls back to latest-review estimates when review logs are unavailable",
     "libSummary": "{{count}} cards in library",
     "allDone": "All reviews done for today",
-    "allDoneHint": "{{count}} reviews completed today — FSRS has scheduled your next intervals.",
+    "allDoneHint": "{{count}} reviews completed today — the smart memory curve has scheduled your next intervals.",
     "emptyHint": "Enqueue new cards from the library, or generate a batch in chat, to keep your daily rhythm.",
     "pendingEnqueue": "{{count}} new cards are not in review yet",
     "pendingEnqueueHint": "Newly generated cards wait in the library inbox. Add them to review to see them in your daily queue.",

@@ -38,6 +38,7 @@ import {
 import { decodeAnkiCardRow, decodeDocumentTaskRow } from './anki-cards.ts';
 import {
   getCardsForDocumentForSession as getCardRowsForDocumentForSession,
+  pageCardsForDocumentForSession,
   listCardsForDocument,
   listTasksForDocument,
   loadExportProgress,
@@ -87,6 +88,13 @@ export function createAnkiCards(options: AnkiHostAdaptersOptions): AnkiCardRepos
     getCardsForDocumentForSession: (documentId, sessionId) => {
       const rows = getCardRowsForDocumentForSession(db(), documentId, sessionId);
       return rows === null ? null : rows.map(decodeAnkiCardRow);
+    },
+    pageCardsForDocumentForSession: (documentId, sessionId, filter, page, pageSize) => {
+      const result = pageCardsForDocumentForSession(db(), documentId, sessionId, filter, page, pageSize);
+      return result === null ? null : {
+        total: result.total,
+        items: result.rows.map(row => ({ card: decodeAnkiCardRow(row), index: row.card_index })),
+      };
     },
     getCardsForDocument: (documentId) =>
       listCardsForDocument(db(), documentId).map(decodeAnkiCardRow),

@@ -1374,6 +1374,9 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             <UndoNudge
               receiptId={lastReview?.logId ?? null}
               rating={lastReview?.rating ?? null}
+              currentCardId={current?.id ?? null}
+              ratedCardId={lastReview?.cardStateId ?? null}
+              flipped={flipped}
               secondaryAction={lastAgainCard ? (
                 <div className="flex flex-wrap items-center gap-1">
                   {lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null}

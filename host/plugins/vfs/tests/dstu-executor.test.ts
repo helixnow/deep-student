@@ -17,6 +17,8 @@ import reposPlugin from '../../vfs-repos/index.ts';
 import indexPlugin from '../../vfs-index/index.ts';
 import pathsPlugin from '../../../platform/paths/index.ts';
 import type { DstuUploadPort, MindmapXmlNode, MindmapXmlParser } from '../api.ts';
+import { enforceScopedTargetFolder, resolveTurnScopeWithConn } from '../src/tools/resource-scope.ts';
+import { executeFolderList } from '../src/tools/resource-search-folders.ts';
 import { executeDirectoryImport } from '../src/tools/directory-import.ts';
 import { fs as vfsLocalFs } from '../src/local-runtime.ts';
 import { DstuToolExecutor, DSTU_TOOL_NAMES, requiredUploadLocator, mimeTypeFromName,
@@ -136,6 +138,32 @@ it('folder_create_and_trash_listing_use_real_migrated_vfs_repository', async () 
   const listed = await value.execute({ id: 'l', name: 'dstu_list_trash', arguments: {} }, context);
   expect(listed.success).toBe(true);
   expect((listed.output as { items: { id: string; path: string }[] }).items.find(n => n.id === output.folder.id)?.path).toBe(`/_trash/${output.folder.id}`);
+});
+
+it('puts a new folder below the Study Space root and accepts it under the unchanged turn snapshot', async () => {
+  const { id: spaceRoot } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Scoped workspace' });
+  const context = {
+    services: host.ctx, message_id: 'm', block_id: 'b', variant_id: null,
+    skill_state_version: null, round_id: null,
+    emitter: new ChatV2Emitter(new NoopEventSink(), 'dstu-scope'),
+    emitToolCallStart() {}, saveToolBlock() {}, isCancelled: () => false,
+    study_context_resolution: {
+      kind: 'resolved' as const,
+      value: { sessionId: 'sess_res_b', workspaceId: null, runtimeRootId: null,
+          spaceRootFolderPath: null, contextLabel: null, memoryScope: 'space_isolated' as const, spaceId: 'space', rootFolderId: spaceRoot, folderIds: [spaceRoot], kbRestricted: true },
+    },
+  };
+  const tool = executor();
+  const created = await tool.execute({ id: 'create', name: 'dstu_folder_create', arguments: { title: 'Exercises' } }, context);
+  expect(created.success, created.error ?? '').toBe(true);
+  const { folder, path: folderPath } = created.output as { folder: { id: string; parentId: string }; path: string };
+  expect(folder.parentId).toBe(spaceRoot);
+  const scope = resolveTurnScopeWithConn(host.ctx.vfsDatabase.getConnSafe(), context);
+  expect(enforceScopedTargetFolder(folder.id, scope)).toBe(folder.id);
+  expect(executeFolderList(host.ctx, { parent_id: spaceRoot, include_count: false }, scope))
+    .toMatchObject({ folders: [{ id: folder.id, parent_id: spaceRoot }] });
+  const deleted = await tool.execute({ id: 'delete', name: 'dstu_delete', arguments: { path: folderPath } }, context);
+  expect(deleted.success, deleted.error ?? '').toBe(true);
 });
 
 it('imports a Bilibili shortcut with its requested episode intact', async () => {

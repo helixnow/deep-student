@@ -12,6 +12,8 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { ShadowDomPreview } from '@/components/ShadowDomPreview';
+import { cardHtmlNeedsKatex, renderCardTemplateMath } from '@/components/anki/utils/cardFaceLatex';
+import { useKatexSandboxCss } from '@/components/anki/utils/katexSandboxCss';
 import { TemplateRenderService } from '@/services/templateRenderService';
 import type { TemplateRenderIssue } from '@/services/ankiTemplateEngine';
 import type { CustomAnkiTemplate } from '@/types';
@@ -205,6 +207,11 @@ interface CardSideProps {
 }
 
 const CardSide: React.FC<CardSideProps> = ({ label, htmlContent, cssContent }) => {
+  const katexCss = useKatexSandboxCss(cardHtmlNeedsKatex(htmlContent));
+  const renderedHtml = useMemo(
+    () => (htmlContent ? renderCardTemplateMath(htmlContent, katexCss ? 'htmlAndMathml' : 'mathml') : ''),
+    [htmlContent, katexCss],
+  );
   return (
     <div className="flex-1 min-w-0">
       <div className="text-xs font-medium text-muted-foreground mb-1.5">{label}</div>
@@ -214,7 +221,13 @@ const CardSide: React.FC<CardSideProps> = ({ label, htmlContent, cssContent }) =
           'bg-background'
         )}
       >
-        <ShadowDomPreview htmlContent={htmlContent} cssContent={cssContent} compact fidelity="anki" />
+        <ShadowDomPreview
+          htmlContent={renderedHtml}
+          cssContent={cssContent}
+          compact
+          fidelity="anki"
+          trustedCss={katexCss ?? undefined}
+        />
       </div>
     </div>
   );
@@ -248,6 +261,16 @@ const DiffView: React.FC<DiffViewProps> = ({ before, after, sampleData }) => {
 
   const beforeHtml = side === 'front' ? beforeRendered.front : beforeRendered.back;
   const afterHtml = side === 'front' ? afterRendered.front : afterRendered.back;
+  const katexCss = useKatexSandboxCss(cardHtmlNeedsKatex(beforeHtml) || cardHtmlNeedsKatex(afterHtml));
+  const katexOutput = katexCss ? 'htmlAndMathml' : 'mathml';
+  const beforeMathHtml = useMemo(
+    () => (beforeHtml ? renderCardTemplateMath(beforeHtml, katexOutput) : ''),
+    [beforeHtml, katexOutput],
+  );
+  const afterMathHtml = useMemo(
+    () => (afterHtml ? renderCardTemplateMath(afterHtml, katexOutput) : ''),
+    [afterHtml, katexOutput],
+  );
 
   return (
     <div>
@@ -277,10 +300,11 @@ const DiffView: React.FC<DiffViewProps> = ({ before, after, sampleData }) => {
             )}
           >
             <ShadowDomPreview
-              htmlContent={beforeHtml}
+              htmlContent={beforeMathHtml}
               cssContent={before.cssStyle || ''}
               compact
               fidelity="anki"
+              trustedCss={katexCss ?? undefined}
             />
           </div>
         </div>
@@ -296,10 +320,11 @@ const DiffView: React.FC<DiffViewProps> = ({ before, after, sampleData }) => {
             )}
           >
             <ShadowDomPreview
-              htmlContent={afterHtml}
+              htmlContent={afterMathHtml}
               cssContent={after.cssStyle || ''}
               compact
               fidelity="anki"
+              trustedCss={katexCss ?? undefined}
             />
           </div>
         </div>

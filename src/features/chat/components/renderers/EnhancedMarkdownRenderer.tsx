@@ -7,8 +7,10 @@ import { FlowTokenMarkdownRenderer } from './FlowTokenMarkdownRenderer';
 import { canUseDirectFlowTokenMarkdown } from './flowTokenEligibility';
 import { shallowEqualSpans, makeUncertaintyHighlightPlugin } from './rendererUtils';
 import { sanitizeDanglingMarkdown, computeExcludedRanges, isIndexExcluded } from './sanitizeDanglingMarkdown';
-import type { Range } from './sanitizeDanglingMarkdown';
+import { protectShellVariablesFromMath } from './protectShellVariables';
 import './streaming.css';
+
+export { protectShellVariablesFromMath };
 
 interface BaseStreamingProps {
   content: string;
@@ -178,71 +180,6 @@ const sanitizeDanglingMath = (content: string, streaming: boolean) => {
 
   const sanitized = applyReplacements(content, replacements);
   return { text: sanitized, hasPartialMath };
-};
-
-/**
- * 保护正文与思考块中的 Shell 变量（$0、$1、$2、$HOME、$PATH、${VAR}、$?、$#、$@、$*），
- * 避免同一行出现多个未包裹在反引号里的 Shell 变量时被 remark-math 误配对为行内公式导致 KaTeX 报红。
- * 跳过代码块、行内反引号代码段以及 $$...$$ 块级数学区，同时放行合法单变量数学如 $0$、$0 < x$。
- */
-const SHELL_ENV_VAR_RE =
-  /(?<![\\$A-Za-z0-9_])\$(?=(?:[A-Z][A-Z0-9_]{1,}(?![A-Za-z0-9_$])|[?#*@!](?![A-Za-z0-9_$])|\{[A-Za-z0-9_][A-Za-z0-9_:-]*\}))/g;
-
-const SHELL_POS_VAR_RE =
-  /(^|[\s,，、。；：:([{'"「（/=+])\$(?=[0-9](?![0-9A-Za-z_$])(?!\s*[+\-*/=<>^_\\|]))/gm;
-
-const computeDisplayMathRanges = (content: string, codeExcluded: Range[]): Range[] => {
-  const ranges: Range[] = [];
-  let openStart: number | null = null;
-  for (let i = 0; i < content.length - 1; i++) {
-    if (isIndexExcluded(i, codeExcluded)) continue;
-    if (content[i] === '\\') {
-      i += 1;
-      continue;
-    }
-    if (content[i] === '$' && content[i + 1] === '$') {
-      if (openStart === null) {
-        openStart = i;
-      } else {
-        ranges.push({ start: openStart, end: i + 2 });
-        openStart = null;
-      }
-      i += 1;
-    }
-  }
-  return ranges;
-};
-
-export const protectShellVariablesFromMath = (content: string): string => {
-  if (!content || !content.includes('$')) return content;
-  const codeExcluded = computeExcludedRanges(content);
-  const mathExcluded = computeDisplayMathRanges(content, codeExcluded);
-  const excluded: Range[] = [...codeExcluded, ...mathExcluded];
-  const escapeIndices = new Set<number>();
-
-  SHELL_ENV_VAR_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = SHELL_ENV_VAR_RE.exec(content)) !== null) {
-    if (!isIndexExcluded(match.index, excluded)) {
-      escapeIndices.add(match.index);
-    }
-  }
-
-  SHELL_POS_VAR_RE.lastIndex = 0;
-  while ((match = SHELL_POS_VAR_RE.exec(content)) !== null) {
-    const dollarIndex = match.index + match[1].length;
-    if (!isIndexExcluded(dollarIndex, excluded)) {
-      escapeIndices.add(dollarIndex);
-    }
-  }
-
-  if (escapeIndices.size === 0) return content;
-  const replacements: Replacement[] = Array.from(escapeIndices).map((idx) => ({
-    start: idx,
-    end: idx + 1,
-    value: '\\$',
-  }));
-  return applyReplacements(content, replacements);
 };
 
 const prepareContent = (content: string, streaming: boolean): PrepareResult => {

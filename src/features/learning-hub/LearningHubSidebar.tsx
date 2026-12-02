@@ -275,7 +275,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
             setSearchQuery={setSearchQuery}
             searchPlaceholder={searchPlaceholder}
             canSearchInCurrentView={canSearchInCurrentView}
-            canCreateInCurrentView={canCreateInCurrentView}
+            canCreateInCurrentView={canCreateInCurrentView && !isInMemoryFolder}
             handleNewFolder={handleNewFolder}
             handleRefresh={handleRefresh}
             quickAccessPortalTarget={quickAccessPortalTarget}

@@ -256,11 +256,12 @@ export class DstuToolExecutor implements ToolExecutor {
     return stripToolNamespace(name) === 'dstu_list_trash' ? 'read_only' : 'serial';
   }
   private async folderNode(folder: VfsFolder): Promise<DstuNode> {
-    const folderPath = await operation('build folder path', () =>
-      vfsRepositories().folders.buildFolderPath(this.deps.database.getConnSafe(), folder.id),
+    const parentId = folder.parentId;
+    const parentPath = parentId == null ? '' : await operation('build folder path', () =>
+      vfsRepositories().folders.buildFolderPath(this.deps.database.getConnSafe(), parentId),
     );
     return {
-      ...createFolderNode(folder.id, `/${folderPath.replace(/^\/+|\/+$/g, '')}`, folder.title),
+      ...createFolderNode(folder.id, `${parentPath.replace(/\/+$/, '')}/${folder.id}`, folder.title),
       createdAt: folder.createdAt,
       updatedAt: folder.updatedAt,
       metadata: {

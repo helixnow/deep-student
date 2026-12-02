@@ -9,7 +9,7 @@
  * Thread semantics: Rust runs the body in `spawn_blocking`; this runs on the host
  * event loop with the async F7 renderer awaited before the savepoint (see SPEC).
  */
-import type { DocsService } from '../../media/api.ts';
+import { subtitleDocumentText, type DocsService } from '../../media/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { createWebCrypto } from '../../../platform/crypto/web.ts';
 import { toHex } from '../../../platform/crypto/encoding.ts';
@@ -210,7 +210,7 @@ const MAX_SIBLING_SUBTITLE_BYTES = 20 * 1024 * 1024;
 
 function siblingStem(name: string, subtitle: boolean): string {
   const stem = name.slice(0, name.lastIndexOf('.')).normalize('NFC').toLowerCase();
-  return subtitle ? stem.replace(/_(?:同步字幕|字幕)$/, '') : stem.replace(/_(?:真人口语|audio)$/, '');
+  return stem.replace(subtitle ? /[ _-]+(?:同步字幕|字幕|subtitles?)$/ : /[ _-]+(?:真人口语|audio|video)$/, '');
 }
 
 async function bindSiblingSubtitle(deps: FileUploadDeps, file: VfsFile, originalName: string,
@@ -251,6 +251,14 @@ async function bindSiblingSubtitle(deps: FileUploadDeps, file: VfsFile, original
   } else if (sibling.blobHash && sibling.size <= MAX_SIBLING_SUBTITLE_BYTES) {
     const blobPath = repos.blobs.getBlobPath(conn, deps.blobsDir(), sibling.blobHash);
     if (blobPath) bind(file.id, sibling.fileName, await fs.readFileBounded(blobPath, MAX_SIBLING_SUBTITLE_BYTES));
+  }
+}
+
+function extractSubtitle(deps: FileUploadDeps, name: string, bytes: Uint8Array): string | null {
+  try { return subtitleDocumentText(name, bytes) || null; }
+  catch (error) {
+    deps.log.warn('[VFS::handlers] Failed to extract subtitle text from %s: %s', name, message(error));
+    return null;
   }
 }
 
@@ -475,13 +483,24 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         '[VFS::handlers] Starting media pipeline for reused file: %s (pdf=%s, image=%s)', [reusedPdf, reusedImage],
         '[VFS::handlers] Failed to start media pipeline for reused file %s: %s');
     }
-    try { await bindSiblingSubtitle(deps, existing, params.name, folderIdParam, content, isMedia); }
+    let reusedFile = existing;
+    if (content !== null && SUBTITLE_EXTENSION.test(params.name) && !existing.extractedText?.trim()) {
+      const text = extractSubtitle(deps, params.name, content);
+      if (text !== null) {
+        repos.files.backfillExtractedText(conn, existing.id, text);
+        reusedFile = repos.files.getFile(conn, existing.id) ?? existing;
+      }
+    }
+    const siblingFolder = placementReceipt?.folderId
+      ?? repos.folders.getFolderItemByItemId(conn, 'file', existing.id)?.folderId
+      ?? null;
+    try { await bindSiblingSubtitle(deps, reusedFile, params.name, siblingFolder, content, isMedia); }
     catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
     return {
       sourceId: existing.id,
       resourceHash: sha256,
       isNew: false,
-      file: existing,
+      file: reusedFile,
       ...(placementReceipt === null
         ? {}
         : {
@@ -515,7 +534,9 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     const extension = extensionOf(params.name)?.toLowerCase() ?? null;
     const isZipArchive = extension === 'zip'
       || ['application/zip', 'application/x-zip-compressed'].includes(params.mimeType.trim().toLowerCase());
-    if (isZipArchive) {
+    if (SUBTITLE_EXTENSION.test(params.name)) {
+      extractedText = extractSubtitle(deps, params.name, content);
+    } else if (isZipArchive) {
       const manifest = processing.buildZipManifest(params.name, content);
       if (manifest !== null) {
         log.info('[VFS::handlers] Built zip manifest for %s: %d chars', params.name, utf8ByteLength(manifest));

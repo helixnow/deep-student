@@ -35,6 +35,11 @@ function isCoreCardField(modelType: number, name: string): boolean {
     || (modelType === 1 && eqIgnoreAsciiCase(name, 'Text'));
 }
 
+const UUID_VALUE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const ID_FIELD = /^(?:id|guid|uuid|(?:anki|card|note|entry|record|unique)(?:id|guid|uuid)|identifier)$/;
+const QUESTION_FIELD = /^(?:front|question|prompt|headword|word|term|vocabulary|expression|单词|词条|问题)$/;
+const ANSWER_FIELD = /^(?:back|answer|definition|meaning|translation|gloss|释义|定义|答案|翻译)s?\d*$/;
+
 /** `map_card`：字段解析（Front/Back/Text 按 ord 大小写不敏感查找）、extras、标签、媒体。 */
 export function mapCard(
   model: ModelDefinition,
@@ -64,8 +69,20 @@ export function mapCard(
     return undefined;
   };
 
-  const front = namedValue('Front') ?? values[0] ?? '';
-  const back = namedValue('Back') ?? values[1] ?? '';
+  const populated = values.flatMap((value, index) => {
+    const name = (model.fieldsByOrd.get(index) ?? '').toLowerCase().replace(/[\s_-]/g, '');
+    return value.trim() && !UUID_VALUE.test(value.trim()) && !ID_FIELD.test(name)
+      ? [{ value, index, name }] : [];
+  });
+  const frontField = populated.find(field => field.name === 'front')
+    ?? populated.find(field => QUESTION_FIELD.test(field.name))
+    ?? populated.find(field => !ANSWER_FIELD.test(field.name))
+    ?? populated[0];
+  const answerCandidates = populated.filter(field => field.index !== frontField?.index);
+  const front = namedValue('Front') === '' ? '' : frontField?.value ?? '';
+  const back = answerCandidates.find(field => field.name === 'back')?.value
+    ?? answerCandidates.find(field => ANSWER_FIELD.test(field.name))?.value
+    ?? answerCandidates[0]?.value ?? '';
   const text = model.modelType === 1 ? (namedValue('Text') ?? values[0] ?? '') : null;
 
   const extraFields: Record<string, string> = {};

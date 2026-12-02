@@ -105,6 +105,25 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
       .toBe('[00:03] Review the proof.');
   });
 
+  it('backfills and binds a same-hash SRT imported before a sibling audio file', async () => {
+    const { id: oldFolder } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Old lessons' });
+    const { id: folderId } = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Current lessons' });
+    const params = { name: 'foo_同步字幕.srt', mimeType: 'text/plain',
+      base64Content: Buffer.from('1\n00:00:12,000 --> 00:00:14,000\nDiscuss the example.\n').toString('base64') };
+    const fresh = await upload({ ...params, folderId: oldFolder });
+    expect(fresh.file.extractedText).toBe('[00:12] Discuss the example.');
+    const db = host.ctx.vfsDatabase.getConnSafe();
+    db.run('UPDATE files SET extracted_text = NULL WHERE id = ?1', [fresh.sourceId]);
+    const audio = await upload({ folderId, name: 'foo_真人口语.mp3', mimeType: 'audio/mpeg',
+      base64Content: Buffer.from('ID3 second lecture for subtitle matching').toString('base64') });
+    const reused = await upload({ ...params, folderId });
+    expect(reused).toMatchObject({ isNew: false, sourceId: fresh.sourceId,
+      file: { extractedText: '[00:12] Discuss the example.' } });
+    expect(host.ctx.vfsRepo.mediaTranscripts.listSegments(db, audio.sourceId)).toEqual([
+      expect.objectContaining({ startMs: 12000, endMs: 14000, text: 'Discuss the example.', source: 'import' }),
+    ]);
+  });
+
   it('extracts a legacy Word document through vfs_upload_file', async () => {
     const word = Buffer.alloc(1024);
     word.writeUInt16LE(0xa5ec, 0);

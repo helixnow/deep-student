@@ -18,6 +18,7 @@ import { BuiltinResourceExecutor, type ResourceToolContext } from '../src/tools/
 import { recordSessionImportedResourceIds } from '../src/tools/mindmap-import.ts';
 import { retrievalHost } from './retrieval-host.ts';
 
+const attachedResources = new Map<string, string[]>();
 let root: string;
 let host: TestHost;
 let storage: ReturnType<typeof createStorageService>;
@@ -34,12 +35,18 @@ beforeAll(async () => {
   });
   host = await createTestHost({
     app: { dataDir: root },
-    provide: { storage, settings },
+    provide: { storage, settings, chatSession: {
+      getSessionMessages: (sessionId: string) => [{
+        role: 'user',
+        _meta: { contextSnapshot: { userRefs: (attachedResources.get(sessionId) ?? []).map(resourceId => ({ resourceId })) } },
+      }],
+    } },
     plugins: [pathsPlugin, agentPlugin, agentWorkspacePlugin, notesPlugin, reposPlugin, indexPlugin, vfsPlugin],
   });
 }, 120_000);
 
 beforeEach(() => {
+  attachedResources.clear();
   const db = host.ctx.vfsDatabase.getConnSafe();
   db.exec(`PRAGMA foreign_keys=OFF;
     DELETE FROM vfs_study_space_profiles;
@@ -98,6 +105,34 @@ function makeFolder(id: string, title: string, parentId?: string): string {
 }
 
 describe('[P1-1] BuiltinResourceExecutor system/memory exclusion and Study Space scope isolation', () => {
+  it('reads explicitly attached cross-space PDFs without granting search or other sessions access', async () => {
+    const own = makeFolder('fld_read_home', 'Current Space');
+    const other = makeFolder('fld_read_other', 'Other Space');
+    const db = host.ctx.vfsDatabase.getConnSafe();
+    const doc = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'external-pdf', 'external.pdf',
+      450, 'document', 'application/pdf', null, null, other, null, 'Cross-space proof text.', 65);
+    const alias = host.ctx.vfsRepo.resources.createOrReuse(db, 'file', '{"refs":[]}', doc.id, 'files', null);
+    attachedResources.set('sess_res_b', [alias.resourceId]);
+    const ctx = {
+      ...makeResourceCtx(),
+      study_context_resolution: { kind: 'resolved' as const,
+        value: { sessionId: 'sess_res_b', workspaceId: null, runtimeRootId: null,
+          spaceRootFolderPath: null, contextLabel: null, memoryScope: 'space_isolated' as const, spaceId: 'group_b', rootFolderId: own, folderIds: [own], kbRestricted: true } },
+    };
+    const executor = resourceExecutor();
+    for (const id of [alias.resourceId, doc.id]) {
+      const read = await executor.execute({ id: 'read', name: 'resource_read', arguments: { resource_id: id } }, ctx);
+      expect(read.success, read.error ?? '').toBe(true);
+      expect(JSON.stringify(read.output)).toContain('Cross-space proof text.');
+    }
+    const blocked = await executor.execute({ id: 'other', name: 'resource_read', arguments: { resource_id: doc.id } },
+      { ...ctx, session_id: 'sess_unattached' });
+    expect(blocked.success).toBe(false);
+    const listed = await executor.execute({ id: 'list', name: 'resource_list', arguments: {} }, ctx);
+    expect(listed.success, listed.error ?? '').toBe(true);
+    expect(JSON.stringify(listed.output)).not.toContain(doc.id);
+  });
+
   it('excludes system/memory subtrees unconditionally, isolates space_isolated Session B across resource_*/folder_list, rebinds shared res_ hash, and fails closed on unavailable', async () => {
     const db = host.ctx.vfsDatabase.getConnSafe();
     const sysFolder = makeFolder('fld_vfs_sys', '__system__');

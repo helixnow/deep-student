@@ -23,6 +23,7 @@ import { manifestHasherOf, withRequestManifest } from './request-manifest.ts';
 import { freezeExecutionContext } from './freeze-execution.ts';
 import { compileFrozenContext } from './context-compiler.ts';
 import { bindContextCompilationPorts, type ContextCompilerTempFiles } from './context-compiler-owner.ts';
+import { webImage } from '../../../platform/native/image/web.ts';
 import { resolveCanonicalImagePayloads, type CanonicalImageFiles } from './canonical-image-payloads.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
@@ -281,7 +282,8 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   }
   resolveCanonicalImagePayloads: ChatPipelineService['resolveCanonicalImagePayloads'] = (parts, fileBlob) =>
     resolveCanonicalImagePayloads(parts, this.ctx.get('vfs')?.database ?? null,
-      this.ctx.get('vfsRepo')?.blobs ?? null, fileBlob, this.ctx.logger, () => this.platformFiles());
+      this.ctx.get('vfsRepo')?.blobs ?? null, fileBlob, this.ctx.logger, () => this.platformFiles(),
+      this.ctx.get('nativeImage') ?? (typeof createImageBitmap === 'function' ? webImage : undefined));
   freezeExecutionContext: ChatPipelineService['freezeExecutionContext'] = (execution, buildCanonical) => {
     const manager = this.ctx.get('llm'), ocr = this.ctx.get('llmOcrModels');
     if (!manager || !ocr) throw new Error('Request execution requires llm and llmOcrModels services');

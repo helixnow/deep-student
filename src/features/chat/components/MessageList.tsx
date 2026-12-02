@@ -33,7 +33,7 @@ import {
   registerChatMessageListScrollHandle,
   type ChatMessageScrollResult,
 } from './messageListScrollRegistry';
-import { ArrowDown, MagnifyingGlass } from '@phosphor-icons/react';
+import { ArrowDown, FolderSimple, MagnifyingGlass } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { useDesktopHeader } from '@/components/layout/DesktopHeaderContext';
@@ -371,9 +371,20 @@ const MessageListInner: React.FC<MessageListProps> = ({
     && !isSearchOpen
     && !forceEmptyPreview
     && messageOrder.length > 0;
+  const trimmedSpaceBadgeName = emptyStateGroupName?.trim() || null;
   useDesktopHeader(
     'chat-v2',
     {
+      meta: trimmedSpaceBadgeName ? (
+        <span
+          data-testid="chat-header-space-badge"
+          title={trimmedSpaceBadgeName}
+          className="inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full border border-border/50 bg-muted/65 px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+        >
+          <FolderSimple size={11} className="shrink-0" aria-hidden="true" />
+          <span className="truncate">{trimmedSpaceBadgeName}</span>
+        </span>
+      ) : undefined,
       actions: canShowChatHeaderSearchTrigger ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -394,7 +405,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
         </Tooltip>
       ) : undefined,
     },
-    [canShowChatHeaderSearchTrigger, t],
+    [canShowChatHeaderSearchTrigger, trimmedSpaceBadgeName, t],
     !isSmallScreen && Boolean(desktopChatHeaderTarget),
   );
   const [searchQuery, setSearchQuery] = useState('');

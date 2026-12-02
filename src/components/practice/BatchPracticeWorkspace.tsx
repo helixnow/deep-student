@@ -1381,7 +1381,7 @@ export default function BatchPracticeWorkspace({
             {!!question.materials?.length && (
               <QuestionMaterialView materials={question.materials} />
             )}
-            <div className="max-w-[74ch] text-[16px] sm:text-[17px] leading-[1.72] text-foreground">
+            <div className="w-full min-w-0 max-w-[74ch] text-[16px] sm:text-[17px] leading-[1.72] text-foreground">
               <MarkdownRenderer content={question.content} />
             </div>
             {(current.images ?? [])

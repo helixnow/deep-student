@@ -85,6 +85,20 @@ describe('ensureActiveChatSession anti-hijack', () => {
     expect(createSessionWithDefaultsMock).not.toHaveBeenCalled();
   });
 
+  it('creates a draft in the requested Study Space even when another space has an empty session', async () => {
+    const existing = sessionManager.getOrCreate('sess_space_a', { mode: 'chat' });
+    existing.setState({ groupId: 'space-a' });
+    sessionManager.setCurrentSessionId('sess_space_a');
+    createSessionWithDefaultsMock.mockResolvedValueOnce(makeSession({
+      id: 'sess_space_b', groupId: 'space-b',
+      metadata: buildHiddenDraftSessionMetadata(null, getDraftSessionScope('chat', 'space-b')),
+    }));
+
+    expect(await ensureActiveChatSession({ groupId: 'space-b' })).toBe('sess_space_b');
+    expect(createSessionWithDefaultsMock).toHaveBeenCalledWith(expect.objectContaining({ groupId: 'space-b' }));
+    expect(sessionManager.peek('sess_space_b')?.getState().groupId).toBe('space-b');
+  });
+
   it('keeps the active non-empty session when preferFreshDraft is false', async () => {
     const existingStore = sessionManager.getOrCreate('sess_existing', { mode: 'chat' });
     existingStore.setState({ messageOrder: ['msg_1'] });

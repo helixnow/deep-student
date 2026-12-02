@@ -110,6 +110,51 @@ const TYPE_CUSTOM_ICONS: Record<DstuNodeType, React.FC<ResourceIconProps>> = {
   mindmap: IllustratedMindmapIcon,
 };
 
+const MIDDLE_ELLIPSIS_EXT_RE = /^(.*?)(\.[a-zA-Z0-9]{1,8})$/;
+const MIDDLE_ELLIPSIS_TAIL_NUM_RE = /([_-]?v?\d{1,4})$/i;
+
+const MIDDLE_ELLIPSIS_NODE_TYPES: ReadonlySet<DstuNodeType> = new Set([
+  'file',
+  'image',
+  'textbook',
+]);
+
+/**
+ * 将长文件名拆分为可中间省略的「前缀 + 保留尾段（尾号/版本 + 扩展名）」，
+ * 避免拍题 `_01.jpg`/`_02.jpg` 与论文 `v1.pdf`/`v3.pdf` 在窄列下被尾部截断后撞脸。
+ */
+export function splitFilenameForMiddleEllipsis(
+  name: string,
+): { head: string; tail: string } | null {
+  const trimmed = name.trim();
+  if (trimmed.length < 14) return null;
+
+  const extMatch = MIDDLE_ELLIPSIS_EXT_RE.exec(trimmed);
+  if (extMatch) {
+    const stem = extMatch[1];
+    const ext = extMatch[2];
+    if (stem.length < 6) return null;
+    const suffixMatch = MIDDLE_ELLIPSIS_TAIL_NUM_RE.exec(stem);
+    const tailStem =
+      suffixMatch && suffixMatch[1].length <= 6 && stem.length - suffixMatch[1].length >= 4
+        ? suffixMatch[1]
+        : stem.slice(-Math.min(4, Math.max(2, Math.floor(stem.length / 3))));
+    const tail = `${tailStem}${ext}`;
+    const head = trimmed.slice(0, trimmed.length - tail.length);
+    if (head.length < 4 || tail.length < 2) return null;
+    return { head, tail };
+  }
+
+  const noExtSuffix = /([_-]v?\d{1,4})$/i.exec(trimmed);
+  if (noExtSuffix && trimmed.length - noExtSuffix[1].length >= 6) {
+    const tail = noExtSuffix[1];
+    const head = trimmed.slice(0, trimmed.length - tail.length);
+    return { head, tail };
+  }
+
+  return null;
+}
+
 /**
  * FinderFileItem - 文件列表项组件
  * 
@@ -227,6 +272,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   // 仅展示用名称（重命名编辑框仍用库内原名 item.name）：调用方传入的显示名（如记忆系统文件夹本地化）优先；
   // 旧作文标题里落库的中文预置模式名按界面语言显示
   const shownName = displayName || (item.type === 'essay' ? localizeEssayTitle(item.name, t) : item.name);
+  const middleEllipsisParts = useMemo(
+    () => (MIDDLE_ELLIPSIS_NODE_TYPES.has(item.type) ? splitFilenameForMiddleEllipsis(shownName) : null),
+    [item.type, shownName],
+  );
   const rowTitle = snippet
     ? `${shownName}\n${matchSource === 'index' ? `${t('learningHub:finder.matchFromIndex')} ` : ''}${snippet}`
     : shownName;
@@ -302,27 +351,41 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         {/* 名称 + 收藏（窄屏/触屏下第二行紧凑展示类型与修改时间，避免右侧元数据挤压主标题） */}
         <div className="flex-1 min-w-0 flex flex-col justify-center gap-0.5" title={isEditing ? undefined : rowTitle}>
           <div className="min-w-0 flex items-center gap-1.5">
-            <InlineEditText
-              value={item.name}
-              displayValue={shownName}
-              isEditing={isEditing}
-              onConfirm={handleEditConfirm}
-              onCancel={handleEditCancel}
-              selectNameOnly={item.type !== 'folder'}
-              ariaLabel={
-                item.type === 'folder' && !item.name.trim()
-                  ? t('learningHub:finder.toolbar.newFolder')
-                  : t('learningHub:contextMenu.rename')
-              }
-              placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
-              textClassName={cn(
-                'min-w-0 flex-1 truncate block text-ui font-normal',
-                'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
-                isSelected ? 'text-primary-foreground' : 'text-foreground/90'
-              )}
-              // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
-              inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
-            />
+            {!isEditing && middleEllipsisParts ? (
+              <span
+                data-middle-ellipsis="true"
+                className={cn(
+                  'min-w-0 flex-1 inline-flex items-baseline text-ui font-normal',
+                  'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
+                  isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+                )}
+              >
+                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
+                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
+              </span>
+            ) : (
+              <InlineEditText
+                value={item.name}
+                displayValue={shownName}
+                isEditing={isEditing}
+                onConfirm={handleEditConfirm}
+                onCancel={handleEditCancel}
+                selectNameOnly={item.type !== 'folder'}
+                ariaLabel={
+                  item.type === 'folder' && !item.name.trim()
+                    ? t('learningHub:finder.toolbar.newFolder')
+                    : t('learningHub:contextMenu.rename')
+                }
+                placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
+                textClassName={cn(
+                  'min-w-0 flex-1 truncate block text-ui font-normal',
+                  'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
+                  isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+                )}
+                // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
+                inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
+              />
+            )}
             {isFavorite && (
               <Star size={useComfortableList ? 14 : 12} className="text-warning shrink-0" />
             )}
@@ -507,8 +570,8 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       className={cn(
         "group relative flex flex-col items-center cursor-default select-none",
         isTrashView
-          ? "p-[6px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
-          : "p-[8px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] min-h-[104px] h-[116px] shrink-0",
+          ? "p-[6px] box-border w-full max-w-[168px] h-[116px] shrink-0"
+          : "p-[8px] box-border w-full max-w-[168px] min-h-[104px] h-[116px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -621,13 +684,21 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         ) : (
           <span
             title={rowTitle}
+            data-middle-ellipsis={middleEllipsisParts ? 'true' : undefined}
             className={cn(
-              'mx-auto block w-fit max-w-full overflow-hidden rounded px-1 text-xs leading-[1.35] font-normal break-words [overflow-wrap:anywhere]',
-              isTrashView ? 'line-clamp-1' : 'line-clamp-2',
+              'mx-auto w-fit max-w-full overflow-hidden rounded px-1 text-xs leading-[1.35] font-normal',
+              middleEllipsisParts
+                ? 'inline-flex items-baseline justify-center'
+                : cn('block break-words [overflow-wrap:anywhere]', isTrashView ? 'line-clamp-1' : 'line-clamp-2'),
               isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground/85'
             )}
           >
-            {shownName}
+            {middleEllipsisParts ? (
+              <>
+                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
+                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
+              </>
+            ) : shownName}
           </span>
         )}
       </div>
@@ -784,7 +855,7 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
       tabIndex={0}
       aria-selected={props.isSelected}
       aria-label={props.displayName || props.item.name || undefined}
-      className={props.viewMode === 'grid' ? 'flex w-full max-w-[108px] justify-center md:block md:w-[88px] md:max-w-[88px] min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
+      className={props.viewMode === 'grid' ? 'flex w-full max-w-[168px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
     >
       <FinderFileItem
         {...props}

@@ -251,7 +251,6 @@ export function useInputBarV2(
       return;
     }
 
-    const rawContent = state.inputValue.trim();
     const initialOpts = optionsRef.current;
     const precheckAgents = initialOpts?.getSelectedAgents ? initialOpts.getSelectedAgents() : [];
     const precheckModels = initialOpts?.getSelectedModels ? initialOpts.getSelectedModels() : [];
@@ -308,7 +307,7 @@ export function useInputBarV2(
       : null;
     
     // ========== 多变体支持（chips 模式） ==========
-    const content = latestState.inputValue.trim() || rawContent; // 输入内容已是纯文本（不含 @模型）
+    const content = latestState.inputValue.trim(); // 输入内容已是纯文本（不含 @模型）
     const opts = optionsRef.current;
     
     // 🔧 Feature Flag：检查多模型选择是否启用
@@ -522,14 +521,7 @@ export function useInputBarV2(
     const allAttachments = [...readyAttachments];
 
     // 内容检查
-    if (!finalContent && allAttachments.length === 0) {
-      console.warn('[useInputBarV2] Cannot send: no content');
-      showGlobalNotification(
-        'warning',
-        i18n.t('common:messages.error.empty_input', '请输入内容')
-      );
-      return;
-    }
+    if (!finalContent && allAttachments.length === 0) return;
 
     // 正文已拷贝到 finalContent。先清草稿（sessionStorage + 内存 LRU）+ 乐观清空输入框：
     // 1) 避免异步 prep 期间 debounce 又把正文写回 sessionStorage

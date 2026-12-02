@@ -46,10 +46,9 @@ const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error'>;
 const LOG_PREFIX = '[ensureActiveChatSession]';
 
 /** 并发调用共享同一个 Promise，避免连点创建出多个孤儿 draft */
-let inFlight: Promise<string | null> | null = null;
+const inFlight = new Map<string, Promise<string | null>>();
 
-async function resolveDraftSession(): Promise<ChatSession> {
-  const scope = getDraftSessionScope('chat', null);
+async function resolveDraftSession(groupId: string | null, scope: string): Promise<ChatSession> {
 
   // 1. 优先复用 localStorage 记录的同 scope 隐藏 draft
   const storedDraftId = getStoredDraftSessionId(scope);
@@ -58,7 +57,7 @@ async function resolveDraftSession(): Promise<ChatSession> {
       const storedDraft = await invoke<ChatSession | null>('chat_v2_get_session', {
         sessionId: storedDraftId,
       });
-      if (storedDraft && getHiddenDraftSessionScope(storedDraft.metadata) === scope) {
+      if (storedDraft && (storedDraft.groupId ?? null) === groupId && getHiddenDraftSessionScope(storedDraft.metadata) === scope) {
         return storedDraft;
       }
     } catch (error) {
@@ -72,7 +71,7 @@ async function resolveDraftSession(): Promise<ChatSession> {
     mode: 'chat',
     title: null,
     metadata: buildHiddenDraftSessionMetadata(null, scope),
-    groupId: null,
+    groupId,
   });
   persistHiddenDraftSessionId(scope, session.id);
   return session;
@@ -84,6 +83,7 @@ export interface EnsureActiveChatSessionOptions {
    * 默认开启或复用一个干净的隐藏草稿，避免把无关文档塞进当前对话。
    */
   preferFreshDraft?: boolean;
+  groupId?: string | null;
 }
 
 /**
@@ -96,7 +96,10 @@ export async function ensureActiveChatSession(
   const preferFreshDraft = options?.preferFreshDraft !== false;
   // 快路径：仅当当前活动会话尚无已提交消息（或调用方显式允许沿用非空会话）时直接复用
   const currentId = sessionManager.getCurrentSessionId();
-  if (currentId && sessionManager.has(currentId)) {
+  const currentGroup = currentId ? sessionManager.peek(currentId)?.getState().groupId ?? null : null;
+  const groupId = options?.groupId === undefined ? currentGroup : options.groupId;
+  const scope = getDraftSessionScope('chat', groupId);
+  if (currentId && currentGroup === groupId && sessionManager.has(currentId)) {
     const currentState = sessionManager.peek(currentId)?.getState();
     const hasCommittedMessages = (currentState?.messageOrder.length ?? 0) > 0;
     if (!preferFreshDraft || !hasCommittedMessages) {
@@ -104,11 +107,12 @@ export async function ensureActiveChatSession(
     }
   }
 
-  if (inFlight) return inFlight;
+  const pending = inFlight.get(scope);
+  if (pending) return pending;
 
-  inFlight = (async (): Promise<string | null> => {
+  const activation = (async (): Promise<string | null> => {
     try {
-      const session = await resolveDraftSession();
+      const session = await resolveDraftSession(groupId, scope);
 
       const alreadyCached = sessionManager.has(session.id);
       const store = sessionManager.getOrCreate(session.id, { mode: session.mode ?? 'chat' });
@@ -126,6 +130,7 @@ export async function ensureActiveChatSession(
         }
       }
 
+      store.setState({ groupId: session.groupId ?? groupId });
       sessionManager.setCurrentSessionId(session.id);
 
       // 聊天页已挂载时同步其 React 状态（会话列表 + 当前会话）；未挂载时无监听者
@@ -141,11 +146,12 @@ export async function ensureActiveChatSession(
       console.error(LOG_PREFIX, 'Failed to ensure active session:', getErrorMessage(error));
       return null;
     } finally {
-      inFlight = null;
+      inFlight.delete(scope);
     }
   })();
 
-  return inFlight;
+  inFlight.set(scope, activation);
+  return activation;
 }
 
 export default ensureActiveChatSession;

@@ -53,6 +53,7 @@ export interface VfsInjectParams {
   resourceHash?: string;
   /** 添加后是否展开附件面板（默认展开） */
   openAttachmentPanel?: boolean;
+  sessionId?: string;
 }
 
 /**
@@ -117,7 +118,7 @@ export function useVfsContextInject(): UseVfsContextInjectReturn {
       debugLog.log(LOG_PREFIX, 'injectToChat:', { sourceId, sourceType, name });
 
       // 1. 检查是否有活跃会话
-      const activeSessionId = sessionManager.getCurrentSessionId();
+      const activeSessionId = params.sessionId ?? sessionManager.getCurrentSessionId();
       if (!activeSessionId || !sessionManager.has(activeSessionId)) {
         const errorMsg = t('notes:reference.no_active_session');
         showGlobalNotification('warning', errorMsg);

@@ -92,6 +92,14 @@ function isVisualizedElsewhere(typeId: string): boolean {
 
 const NEUTRAL_CHIP_COLOR_CLASS = 'bg-muted/70 text-foreground border-border/40';
 
+const INTERNAL_RESOURCE_ID_RE =
+  /^(?:note|file|tb|textbook|exam|essay|trans|translation|mm|mindmap|att|res|doc|folder|card|vfs)[_-][a-zA-Z0-9_-]{4,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isInternalResourceId(value: string | undefined): boolean {
+  if (!value) return false;
+  return INTERNAL_RESOURCE_ID_RE.test(value.trim());
+}
+
 /**
  * 根据类型 ID 获取 Chip 颜色样式（统一中性语义 token，以图标区分类型）
  */
@@ -131,10 +139,13 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
         {displayRefs.map((ref) => {
           const Icon = getTypeIcon(ref.typeId);
           const labelKey = getTypeLabelKey(ref.typeId);
-          // 优先使用 displayName，否则使用翻译或 typeId
-          const label = ref.displayName 
-            ? ref.displayName 
-            : (labelKey.startsWith('chatV2:') ? t(labelKey) : labelKey);
+          const fallbackTypeLabel = labelKey.startsWith('chatV2:') ? t(labelKey) : labelKey;
+          // 优先使用人类可读 displayName，若缺失或为内部 ID（note_* / file_* / UUID）则回退为本地化类型名
+          const rawDisplayName = ref.displayName?.trim();
+          const label =
+            rawDisplayName && !isInternalResourceId(rawDisplayName)
+              ? rawDisplayName
+              : fallbackTypeLabel;
           const colorClass = getTypeColorClass(ref.typeId);
           const isSticky = ref.isSticky;
 

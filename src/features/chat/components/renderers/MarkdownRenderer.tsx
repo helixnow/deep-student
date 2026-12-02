@@ -11,6 +11,7 @@ import { CodeBlock } from './CodeBlock';
 import { TableBlockShell, useHorizontalScrollCue } from '../ui/TableBlockShell';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
 import { sanitizeDanglingMarkdown } from './sanitizeDanglingMarkdown';
+import { protectShellVariablesFromMath } from './protectShellVariables';
 import { openUrl } from '@/utils/urlOpener';
 import { ensureCitationPlaceholderStyles } from '../../utils/citationRemarkPlugin';
 import { CitationBadgeWithPopover } from '../../plugins/blocks/components/CitationPopover';
@@ -375,15 +376,39 @@ const MarkdownImage: React.FC<{
 // 东亚文字检测：连续 2+ 个 CJK 表意文字 / 日文假名 / 韩文时视为自然语言而非数学
 const CJK_CONSECUTIVE_RE = /[\u3040-\u9fff\uac00-\ud7af]{2,}/;
 const CJK_CHAR_CLASS = '\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af';
+const PUNCT_OR_SYMBOL_CHAR_RE = /^[\p{P}\p{S}]$/u;
+const NON_SPACE_NON_PUNCT_CHAR_RE = /^[^\s\p{P}\p{S}]$/u;
+const STRONG_ASTERISK_RE = /(?<!\*)\*\*(?![\s*])((?:[^*\n]|\*(?!\*))*?(?<![\s*]))\*\*(?!\*)/gu;
 
-const fixCjkAdjacentBoldSyntax = (content: string): string => {
-  // 兼容「汉字**加粗**汉字」与「汉字__加粗__汉字」：
-  // 在两侧中文之间补空格，避免被 markdown 解析为普通文本。
-  const strongAsterisk = new RegExp(`([${CJK_CHAR_CLASS}])(\\*\\*[^\\n*]+?\\*\\*)([${CJK_CHAR_CLASS}])`, 'g');
-  const strongUnderscore = new RegExp(`([${CJK_CHAR_CLASS}])(__[^\\n_]+?__)([${CJK_CHAR_CLASS}])`, 'g');
-  return content
-    .replace(strongAsterisk, '$1 $2 $3')
-    .replace(strongUnderscore, '$1 $2 $3');
+const fixPunctuationAdjacentBoldOnSegment = (segment: string, isTableRow: boolean): string => {
+  // 1) CommonMark 6.2 标点紧邻规则修复：
+  //    当 ** 内侧首/尾字符为标点或符号（如 “、《、(、+、）、”、$），
+  //    而外侧紧邻非空白非标点字符（如中文/字母）时，补一个空格使左/右翼定界符成立，
+  //    避免 **“丢包一律打回 1”...**、**《企业会计准则解释第 16 号》（财会〔2022〕31 号）**、**(a)** 等粗体断裂裸露 **。
+  let next = segment.replace(STRONG_ASTERISK_RE, (full, inner: string, offset: number, source: string) => {
+    if (isTableRow && inner.includes('|')) return full;
+    const prev = offset > 0 ? source[offset - 1] : '';
+    const after = source[offset + full.length] ?? '';
+    // NUL 字节开头的数学占位符（\x00MB0\x00）还原后首尾是 $（符号），按符号边界处理
+    const firstIsPunct = inner.startsWith('\x00MB') || PUNCT_OR_SYMBOL_CHAR_RE.test(inner[0] ?? '');
+    const mathTailStart = inner.endsWith('\x00') ? inner.lastIndexOf('\x00MB') : -1;
+    const endsWithMathPlaceholder =
+      mathTailStart >= 0 && /^\d+$/.test(inner.slice(mathTailStart + 3, -1));
+    const lastIsPunct = endsWithMathPlaceholder
+      ? true
+      : PUNCT_OR_SYMBOL_CHAR_RE.test(inner[inner.length - 1] ?? '');
+    const needSpaceBefore = Boolean(prev) && NON_SPACE_NON_PUNCT_CHAR_RE.test(prev) && firstIsPunct;
+    const needSpaceAfter = Boolean(after) && NON_SPACE_NON_PUNCT_CHAR_RE.test(after) && lastIsPunct;
+    if (!needSpaceBefore && !needSpaceAfter) return full;
+    return `${needSpaceBefore ? ' ' : ''}${full}${needSpaceAfter ? ' ' : ''}`;
+  });
+
+  // 2) 兼容「汉字__加粗__汉字」（下划线粗体在非空白间无法闭合）
+  if (!isTableRow && next.includes('__')) {
+    const strongUnderscore = new RegExp(`([${CJK_CHAR_CLASS}])(__[^\\n_]+?__)([${CJK_CHAR_CLASS}])`, 'g');
+    next = next.replace(strongUnderscore, '$1 $2 $3');
+  }
+  return next;
 };
 
 const isLikelyMarkdownTableLine = (line: string): boolean => {
@@ -397,11 +422,27 @@ const isLikelyMarkdownTableLine = (line: string): boolean => {
 };
 
 const fixCjkAdjacentBoldSyntaxSafely = (content: string): string => {
-  // Avoid touching table rows; aggressive CJK fixes can break emphasis parsing in GFM tables.
-  return content
+  // 跳过公式区间（$$...$$ / $...$）内部内容，防止改写数学符号里的星号
+  const mathTokens: string[] = [];
+  const masked = content.includes('$')
+    ? content.replace(/\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?:[^$\n]*?(?<!\s))(?<!\\)\$(?!\d)/g, (match) => {
+        mathTokens.push(match);
+        return `\x00MB${mathTokens.length - 1}\x00`;
+      })
+    : content;
+
+  const fixed = masked
     .split('\n')
-    .map((line) => (isLikelyMarkdownTableLine(line) ? line : fixCjkAdjacentBoldSyntax(line)))
+    .map((line) => (
+      line.includes('**') || line.includes('__')
+        ? fixPunctuationAdjacentBoldOnSegment(line, isLikelyMarkdownTableLine(line))
+        : line
+    ))
     .join('\n');
+
+  if (mathTokens.length === 0) return fixed;
+  // eslint-disable-next-line no-control-regex
+  return fixed.replace(/\x00MB(\d+)\x00/g, (_m, idx) => mathTokens[Number(idx)]);
 };
 
 /**
@@ -477,7 +518,11 @@ export const preprocessContent = (content: string, isStreaming = false): string 
       return `\x00CB${codeBlockPlaceholders.length - 1}\x00`;
     });
   }
-  // CJK 紧邻加粗修复：仅在存在加粗语法时逐行处理
+  // 保护正文与思考块中的 Shell / awk 变量（如 awk 'index($0,"Erratum")'），避免被 remark-math 误判为行内公式标红
+  if (processedContent.includes('$')) {
+    processedContent = protectShellVariablesFromMath(processedContent);
+  }
+  // CJK / 标点紧邻加粗修复：仅在存在加粗语法时逐行处理（内部跳过数学公式区间）
   if (processedContent.includes('**') || processedContent.includes('__')) {
     processedContent = fixCjkAdjacentBoldSyntaxSafely(processedContent);
   }
@@ -739,12 +784,12 @@ const DisplayMathScrollShell: React.FC<{ children: React.ReactNode }> = ({ child
   useHorizontalScrollCue(wrapperRef, scrollerRef, true);
 
   return (
-    <div ref={wrapperRef} data-slot="math-scroll" className="math-scroll-wrapper min-w-0 max-w-full">
+    <div ref={wrapperRef} data-slot="math-scroll" className="math-scroll-wrapper w-full min-w-0 max-w-full overflow-x-hidden">
       <div
         ref={scrollerRef}
         data-orientation="horizontal"
         data-native-scrollbars="true"
-        className="math-scroll-area scroll-area--native min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
+        className="math-scroll-area scroll-area--native w-full min-w-0 max-w-full [contain:inline-size] overflow-x-auto overflow-y-hidden"
       >
         {children}
       </div>

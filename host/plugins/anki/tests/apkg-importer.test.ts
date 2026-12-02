@@ -1,3 +1,4 @@
+import { pageCardsForDocumentForSession } from '../repository/anki-cards.ts';
 /**
  * `crates/dstu-anki/src/apkg_importer_service.rs::tests` 的全量移植。
  *
@@ -1057,6 +1058,29 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     expect(Object.hasOwn(cloze!.extra_fields, 'AnkiIvl')).toBe(false);
   });
 
+  it('uses named definitions over positional GUIDs in modern packages and pages untitled-template cards', () => {
+    const guid = '1b4e28ba-2fa1-4c26-bb4f-6e6f6347a08a';
+    const collection = makeModernCollection(
+      [[100, 'Vocabulary', 0, ['Headword', 'GUID', 'Example', 'Definition']]],
+      [
+        [1, 100, '', ['perennial', guid, 'a perennial debate', 'lasting for a long time'].join('\u001f')],
+        [2, 100, '', ['zephyr', guid, 'a cool zephyr', 'a gentle breeze'].join('\u001f')],
+      ],
+      [[10, 1, 0, sch()], [20, 2, 0, sch()]],
+    );
+    const result = service().importBytes(makeApkg([['collection.anki21b', zstdBytes(collection)]]),
+      'vocabulary.apkg', 'vocabulary-session');
+    const cards = cardsOf(result.documentId);
+    expect(cards).toEqual([
+      expect.objectContaining({ front: 'perennial', back: 'lasting for a long time', template_id: null }),
+      expect.objectContaining({ front: 'zephyr', back: 'a gentle breeze', template_id: null }),
+    ]);
+    const db = env.storage.database('mistakes');
+    expect(pageCardsForDocumentForSession(db, result.documentId, 'vocabulary-session', 'all', 2, 1))
+      .toMatchObject({ total: 2, rows: [{ card_index: 2, front: 'zephyr', template_id: null }] });
+    expect(pageCardsForDocumentForSession(db, result.documentId, 'different-session', 'all', 1, 1)).toBeNull();
+  });
+
   it('imports 21,788 modern cards in batches and keeps every new card in state zero', () => {
     const cardCount = 21_788;
     const ids = Array.from({ length: cardCount }, (_, index) => index + 1);
@@ -1066,9 +1090,13 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
       ids.map(id => [id, id, 0, sch()]),
     );
     const apkg = makeApkg([['collection.anki21b', zstdBytes(collection)]]);
-    const result = service().withReviewEnqueue().importBytes(apkg, 'large.apkg', null);
+    const result = service().withReviewEnqueue().importBytes(apkg, 'large.apkg', 'large-deck-session');
     expect(result.importedCards).toBe(cardCount);
     expect(result.reviewEnqueue).toEqual({ enqueued: cardCount, withHistory: 0, suspended: 0 });
+    const page = pageCardsForDocumentForSession(db, result.documentId, 'large-deck-session', 'all', 1000, 20);
+    expect(page?.total).toBe(cardCount);
+    expect(page?.rows).toHaveLength(20);
+    expect(page?.rows[0]).toMatchObject({ card_index: 19981, front: 'Question 19981', back: 'Answer' });
     expect(db.pluck<number>(
       `SELECT COUNT(*) FROM fsrs_card_states s
        JOIN anki_cards ac ON ac.id = s.anki_card_id

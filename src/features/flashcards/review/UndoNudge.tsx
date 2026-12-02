@@ -19,6 +19,12 @@ export interface UndoNudgeProps {
   receiptId: string | null;
   /** 刚评的档位；外部 reconcile 剔除回执后可能缺失，此时显示通用文案 */
   rating: FsrsRating | null;
+  /** 当前展示中的卡片 ID；切到另一张新卡且进入作答/翻面后立即隐藏上一张卡的旧评分提示 */
+  currentCardId?: string | null;
+  /** 刚评分的卡片 ID */
+  ratedCardId?: string | null;
+  /** 当前卡片是否已翻面 */
+  flipped?: boolean;
   /** 评分后可用的附加操作（如评「重来」后回看课程片段） */
   secondaryAction?: React.ReactNode;
 }
@@ -26,6 +32,9 @@ export interface UndoNudgeProps {
 export const UndoNudge: React.FC<UndoNudgeProps> = ({
   receiptId,
   rating,
+  currentCardId,
+  ratedCardId,
+  flipped = false,
   secondaryAction,
 }) => {
   const { t } = useTranslation('flashcards');
@@ -58,6 +67,13 @@ export const UndoNudge: React.FC<UndoNudgeProps> = ({
     }, ttl);
     return () => window.clearTimeout(timer);
   }, [receiptId, rating]);
+
+  React.useEffect(() => {
+    if (!shownId) return;
+    if (flipped && currentCardId && ratedCardId && currentCardId !== ratedCardId) {
+      setShownId(null);
+    }
+  }, [shownId, flipped, currentCardId, ratedCardId]);
 
   if (!shownId || shownId !== receiptId) return null;
 

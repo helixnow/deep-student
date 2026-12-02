@@ -188,15 +188,16 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     selectionEpochRef.current += 1;
     clearLastActiveSessionId(LAST_SESSION_KEY);
 
+    const targetGroupId = groupId ?? useStudySpaceStore.getState().activeSpaceId ?? undefined;
     const currentDraftScope = getCurrentHiddenDraftSessionScope();
-    const targetDraftScope = getDraftSessionScope('chat', groupId ?? null);
+    const targetDraftScope = getDraftSessionScope('chat', targetGroupId ?? null);
     if (currentDraftScope === targetDraftScope) {
       return;
     }
 
     setIsLoading(true);
     try {
-      const session = await getOrCreateHiddenDraftSession(groupId);
+      const session = await getOrCreateHiddenDraftSession(targetGroupId);
       setCurrentSessionId(session.id);
       requestChatInputFocus(session.id);
     } catch (error) {

@@ -5,6 +5,8 @@ import { Pause, Play, ArrowsClockwise, CaretLeft, CaretRight } from '@phosphor-i
 import { AnkiCard, AnkiCardTemplate, CustomAnkiTemplate } from '../types';
 import { TemplateRenderService } from '../services/templateRenderService';
 import { ShadowDomPreview } from './ShadowDomPreview'; // 导入新的 ShadowDomPreview 组件
+import { cardHtmlNeedsKatex, renderCardTemplateMath } from './anki/utils/cardFaceLatex';
+import { useKatexSandboxCss } from './anki/utils/katexSandboxCss';
 import { buildCardFaceCss, useCardFaceSurfaceColor, useDocumentDarkMode } from './anki/utils/cardFaceStyles';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import './Card3DPreview.css';
@@ -338,6 +340,16 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
     }
   };
 
+  // 为所有内联沙箱卡面（含历史会话折叠预览）注入 KaTeX 排版与内联字体，避免原始 `$` 裸露
+  const needsKatex = cards.some((card, index) => {
+    if (!isFlatLayout && Math.abs(index - currentIndex) > 4) return false;
+    return cardHtmlNeedsKatex(renderCardFront(card)) || cardHtmlNeedsKatex(renderCardBack(card));
+  });
+  const katexCss = useKatexSandboxCss(needsKatex);
+  const katexOutput = katexCss ? 'htmlAndMathml' : 'mathml';
+  const renderFaceWithMath = (rawHtml: string) =>
+    rawHtml ? renderCardTemplateMath(rawHtml, katexOutput) : '';
+
   const handleFlipCurrent = () => {
     setFlippedCards((prev) => {
       const next = new Set(prev);
@@ -512,9 +524,11 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                 }}
               >
                 <ShadowDomPreview
-                  htmlContent={flipped ? renderCardBack(card) : renderCardFront(card)}
+                  htmlContent={renderFaceWithMath(flipped ? renderCardBack(card) : renderCardFront(card))}
                   cssContent={buildCardFaceCss((cardTemplate as { css_style?: string } | undefined)?.css_style, { darkMode, surfaceColor })}
                   fidelity="anki"
+                  darkMode={darkMode}
+                  trustedCss={katexCss ?? undefined}
                 />
               </div>
             );
@@ -582,9 +596,11 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                   <div className="card-3d-content-wrapper">
                     {isNearViewport && (
                       <ShadowDomPreview
-                        htmlContent={renderCardFront(card)}
+                        htmlContent={renderFaceWithMath(renderCardFront(card))}
                         cssContent={buildCardFaceCss((cardTemplate as { css_style?: string } | undefined)?.css_style, { darkMode, surfaceColor })}
                         fidelity="anki"
+                        darkMode={darkMode}
+                        trustedCss={katexCss ?? undefined}
                       />
                     )}
                   </div>
@@ -593,9 +609,11 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({ cards, template, t
                   <div className="card-3d-content-wrapper">
                     {isNearViewport && (
                       <ShadowDomPreview
-                        htmlContent={renderCardBack(card)}
+                        htmlContent={renderFaceWithMath(renderCardBack(card))}
                         cssContent={buildCardFaceCss((cardTemplate as { css_style?: string } | undefined)?.css_style, { darkMode, surfaceColor })}
                         fidelity="anki"
+                        darkMode={darkMode}
+                        trustedCss={katexCss ?? undefined}
                       />
                     )}
                   </div>

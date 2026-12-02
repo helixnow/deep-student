@@ -7,7 +7,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../../platform/util/portable.ts';
-import type { ChatRetrievalScope, ExecutionContext, StudyContextResolution, TurnStudyContext } from '../../../chat/api.ts';
+import type { ChatRetrievalScope, ChatSessionService, ExecutionContext, StudyContextResolution, TurnStudyContext } from '../../../chat/api.ts';
+import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import type { DstuNode } from '../dstu-types.ts';
 import {
   inspectDstuEntityAnyStateWithConn,
@@ -41,6 +42,7 @@ export interface ResolvedResourceTurnScope {
   readonly allowedFolderIds: ReadonlySet<string> | null;
   readonly mountedResourceIds: ReadonlySet<string>;
   readonly companionNoteId: string;
+  readonly explicitReadIds?: ReadonlySet<string>;
   readonly sessionId: string;
 }
 
@@ -124,6 +126,13 @@ export function resolveTurnScopeWithConn(
     : null;
   const rawRoot = study?.rootFolderId ? rustTrim(study.rootFolderId) : '';
   const rootFolderId = rawRoot !== '' && !excludedFolderIds.has(rawRoot) ? rawRoot : null;
+  // The turn context predates folders created by tools during this turn.
+  if (rootFolderId !== null && allowedFolderIds?.has(rootFolderId)) {
+    const repos = ctx.services?.get('vfsRepo') as VfsReposService | undefined;
+    for (const id of repos?.folders.getFolderIdsRecursive(conn, rootFolderId) ?? []) {
+      if (!excludedFolderIds.has(id)) allowedFolderIds.add(id);
+    }
+  }
   const mountedResourceIds = new Set(study?.mountedResourceIds ?? []);
   const companionNoteId = typeof ctx.canvas_note_id === 'string' ? rustTrim(ctx.canvas_note_id) : '';
   const sessionId = typeof ctx.session_id === 'string' ? rustTrim(ctx.session_id) : '';
@@ -138,7 +147,7 @@ export function resolveTurnScopeWithConn(
   };
 }
 
-export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedResourceTurnScope {
+export function resolveResourceTurnScope(ctx: ResourceToolContext, includeExplicitReads = false): ResolvedResourceTurnScope {
   const vfsDb = ctx.services.get('vfsDatabase') as { getConnSafe(): SqlExecutor } | undefined;
   if (!vfsDb) {
     const resolution = ctx.study_context_resolution as StudyContextResolution | ResourceStudyContextResolutionLike | null | undefined;
@@ -147,7 +156,22 @@ export function resolveResourceTurnScope(ctx: ResourceToolContext): ResolvedReso
     }
     return defaultResourceTurnScope(ctx.services);
   }
-  return resolveTurnScopeWithConn(vfsDb.getConnSafe(), ctx);
+  const scope = resolveTurnScopeWithConn(vfsDb.getConnSafe(), ctx);
+  if (!includeExplicitReads || scope.allowedFolderIds === null || !ctx.session_id) return scope;
+  const chat = ctx.services.get('chatSession') as ChatSessionService | undefined;
+  const explicitReadIds = new Set<string>();
+  const repos = ctx.services.get('vfsRepo') as VfsReposService | undefined;
+  for (const message of chat?.getSessionMessages(ctx.session_id) ?? []) {
+    if (message.role !== 'user') continue;
+    for (const ref of message._meta?.contextSnapshot?.userRefs ?? []) {
+      explicitReadIds.add(ref.resourceId);
+      if (ref.resourceId.startsWith('res_')) {
+        const sourceId = repos?.resources.getLiveResource(vfsDb.getConnSafe(), ref.resourceId)?.sourceId;
+        if (sourceId) explicitReadIds.add(sourceId);
+      }
+    }
+  }
+  return { ...scope, explicitReadIds };
 }
 
 export function filterDstuNodesForScope(
@@ -226,6 +250,7 @@ function isEntityAllowedInResourceScope(
     (id): id is string => typeof id === 'string' && id !== '',
   );
   if (candidateIds.some((id) => scope.mountedResourceIds.has(id))) return true;
+  if (resourceType === 'files' && candidateIds.some(id => scope.explicitReadIds?.has(id))) return true;
   if (isSessionImportedResource(scope.sessionId, candidateIds)) return true;
   if (resourceType === 'notes' && scope.companionNoteId !== '' && scope.companionNoteId === readId) {
     return true;

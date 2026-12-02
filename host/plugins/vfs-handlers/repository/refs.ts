@@ -655,6 +655,19 @@ function readBlobBase64(
   })();
 }
 
+export async function getImageResourceContent(
+  conn: SqlExecutor, blobsDir: string, files: FileRepository, blobs: BlobRepository,
+  sourceId: string, log: Context['logger'], readBytes: (path: string) => Promise<Uint8Array>,
+): Promise<string | null> {
+  const file = files.getFile(conn, sourceId);
+  for (const hash of [file?.compressedBlobHash, file?.blobHash]) {
+    if (!hash) continue;
+    const encoded = await readBlobBase64(conn, blobs, blobsDir, hash, readBytes);
+    if (encoded !== null) return encoded;
+  }
+  return getRawResourceContent(conn, blobsDir, files, sourceId, 'image', log);
+}
+
 /** ref_handlers.rs:1638-1690 exam multimodal blocks (canonical, then preview). */
 export async function getExamMultimodalBlocks(
   conn: SqlExecutor,

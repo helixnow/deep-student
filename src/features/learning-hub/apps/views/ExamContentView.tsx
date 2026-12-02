@@ -239,8 +239,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   }, []);
 
   const handleClearBatchState = useCallback(() => {
-    setBatchRequest(null);
-    setBatchRecord(null);
+    startTransition(() => {
+      setBatchRequest(null);
+      setBatchRecord(null);
+    });
   }, []);
 
   const handleResetPendingSettings = useCallback(() => {
@@ -1464,7 +1466,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       ref={agentFlashRootRef}
       onPointerDownCapture={handleRootPointerDownCapture}
       onDragStart={handleRootDragStart}
-      className="relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-hidden bg-background"
+      className="@container/exam-content relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-x-hidden overflow-y-hidden bg-background"
     >
       <ExamHeaderAndTabs
         sessionId={sessionId}
@@ -1561,9 +1563,11 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                   practiceId={batchRecord?.id}
                   submitted={batchRecord?.submitted}
                   onBack={() => {
-                    setBatchRequest(null);
-                    setBatchRecord(null);
-                    switchViewMode('launcher');
+                    startTransition(() => {
+                      setBatchRequest(null);
+                      setBatchRecord(null);
+                      setViewMode('launcher');
+                    });
                   }}
                   onFlushReady={setBatchFlush}
                   onNavigateReady={setBatchNavigate}

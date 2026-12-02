@@ -532,6 +532,8 @@ interface FinderFileListProps {
   isTrashView?: boolean;
   onRestoreItem?: (id: string, itemType: string) => void;
   onPermanentDeleteItem?: (id: string, itemType: string) => void;
+  /** 外部已有权威新建入口（如记忆目录横幅）时隐藏空状态里的重复新建/导入按钮 */
+  hideEmptyCreate?: boolean;
 }
 
 export function FinderFileList({
@@ -576,6 +578,7 @@ export function FinderFileList({
   isTrashView = false,
   onRestoreItem,
   onPermanentDeleteItem,
+  hideEmptyCreate = false,
 }: FinderFileListProps) {
   // columns（Finder 分栏视图）的专属 UI 尚未落地：在本组件内统一回退为 grid 渲染，
   // 保证持久化的 viewMode='columns' 不会落入既非 list 也非 grid 的悬空分支
@@ -598,13 +601,23 @@ export function FinderFileList({
   const gridDomReady =
     viewMode === 'grid' && !isLoading && !error && items.length > 0;
 
-  // ★ 计算网格列数（固定卡片宽度，右侧留白）
+  // 按容器实宽自适应列数：<540px 保持 2–3 列，避免窄分屏/手机挤成 5–7 列无法辨识文件名
   const gridColumns = useMemo(() => {
     const availableWidth = gridContainerWidth;
     if (availableWidth <= 0) return 1;
-    const cols = Math.floor((availableWidth + GRID_GAP) / (GRID_ITEM_WIDTH + GRID_GAP));
-    return Math.max(1, cols);
+    if (availableWidth < 360) return 2;
+    if (availableWidth < 540) return 3;
+    if (availableWidth < 720) return 4;
+    return Math.max(4, Math.min(6, Math.floor((availableWidth + GRID_GAP) / (132 + GRID_GAP))));
   }, [gridContainerWidth]);
+
+  const effectiveGridItemWidth = useMemo(() => {
+    if (gridContainerWidth <= 0 || gridColumns <= 0) return GRID_ITEM_WIDTH;
+    return Math.max(
+      GRID_ITEM_WIDTH,
+      Math.floor((gridContainerWidth - (gridColumns - 1) * GRID_GAP) / gridColumns),
+    );
+  }, [gridContainerWidth, gridColumns]);
   
   // ★ 网格模式虚拟滚动：网格真正挂载后再量宽
   // 依赖 gridDomReady：loading→有数据时 viewMode 不变，必须重跑，否则列数会卡在 1
@@ -680,7 +693,7 @@ export function FinderFileList({
     const indices = hitTestGridSelection(clientBox, {
       itemCount: items.length,
       columns: gridColumns,
-      itemWidth: GRID_ITEM_WIDTH,
+      itemWidth: effectiveGridItemWidth,
       rowHeight: GRID_ROW_HEIGHT,
       itemHeight: gridItemHeight,
       gap: GRID_GAP,
@@ -692,7 +705,7 @@ export function FinderFileList({
       viewportLeft: viewportRect.left,
     });
     return indicesToIds(indices, items);
-  }, [items, viewMode, gridColumns, gridContainerWidth, listItemHeight]);
+  }, [items, viewMode, gridColumns, gridContainerWidth, effectiveGridItemWidth, listItemHeight]);
 
   // ★ 框选：hook 在 Shift 时已合并 baseline，此处不再二次 union selectedIds
   const handleBoxSelectionChange = useCallback((ids: Set<string>) => {
@@ -1455,7 +1468,7 @@ export function FinderFileList({
         )}
 
         {/* ★ 可操作的导入与新建入口 */}
-        {canCreate && (onImportFiles || onContainerContextMenu) && (
+        {canCreate && !hideEmptyCreate && (onImportFiles || onContainerContextMenu) && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <DsButton
               variant="default"
@@ -1668,10 +1681,11 @@ export function FinderFileList({
         role="listbox"
         aria-multiselectable={true}
       >
-          {/* ★ 网格模式虚拟滚动：外层容器用于 ResizeObserver */}
+          {/* 网格模式虚拟滚动：外层容器用于 ResizeObserver 与容器查询 */}
           <div 
             ref={gridContainerRef}
-            className="w-full min-w-0 max-w-full [contain:inline-size]"
+            data-grid-columns={gridColumns}
+            className="@container/finder-grid w-full min-w-0 max-w-full [contain:inline-size]"
           >
             {/* ★ 虚拟滚动容器 */}
             <div
@@ -1688,17 +1702,12 @@ export function FinderFileList({
                 return (
                   <div
                     key={virtualRow.key}
-                    className={cn(
-                      'absolute top-0 left-0 right-0 grid gap-2',
-                      isSmallScreen ? 'justify-items-center' : 'justify-items-start',
-                    )}
+                    className="absolute top-0 left-0 right-0 grid justify-items-center gap-2"
                     style={{
                       // 与列表模式一致：用 transform 定位虚拟行，避免 top 变化触发布局
                       transform: `translateY(${virtualRow.start}px)`,
                       height: `${GRID_ROW_HEIGHT}px`,
-                      gridTemplateColumns: isSmallScreen
-                        ? `repeat(${gridColumns}, minmax(0, 1fr))`
-                        : `repeat(${gridColumns}, min(100%, ${GRID_ITEM_WIDTH}px))`,
+                      gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
                     }}
                   >
                     {rowItems.map(item => (

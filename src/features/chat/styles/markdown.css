@@ -31,6 +31,33 @@
   text-autospace: normal;
 }
 
+/* 非 .chat-v2 宿主（如题库、解析、练习）中的通用窄屏横向溢出兜底 */
+.markdown-content {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
+.markdown-content .code-block-wrapper,
+.markdown-content .table-wrapper,
+.markdown-content .math-scroll-wrapper {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.markdown-content .code-block-scroll-area,
+.markdown-content .table-scroll-area,
+.markdown-content .math-scroll-area {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  contain: inline-size;
+  overflow-x: auto;
+}
+
 .chat-v2 .markdown-content {
   box-sizing: border-box;
   line-height: var(--chat-md-line-height);
@@ -264,6 +291,9 @@
 .chat-v2 .markdown-content .code-block-wrapper {
   position: relative;
   box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   margin: calc(var(--chat-md-block-gap) * 0.5) 0;
   border: 1px solid var(--chat-block-border);
   border-radius: var(--chat-block-radius);
@@ -312,6 +342,7 @@
   width: 100%;
   max-width: 100%;
   min-width: 0;
+  contain: inline-size;
   overflow: hidden;
   /* 内层裁剪圆角 = 外框圆角 - 1px 边框，与边框内沿严丝合缝 */
   border-radius: 0 0 calc(var(--chat-block-radius) - 1px) calc(var(--chat-block-radius) - 1px);

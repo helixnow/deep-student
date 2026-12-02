@@ -47,6 +47,7 @@ import { createEmpty, dstu, type CreatableResourceType } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { VfsErrorCode } from '@/shared/result';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
+import { getMemoryConfig } from '@/api/memoryApi';
 import type { ResourceListItem, ResourceType } from './types';
 import { DotsThree, Gear, ChatCircle, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import {
@@ -927,6 +928,26 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // 之前顶栏始终显示根标题「学习资源」，用户无法得知当前所在视图。
   // 这里按当前快捷入口类型映射视图标题（与左屏 DstuAppLauncher 菜单文案一致）。
   const finderQuickAccessType = getQuickAccessTypeFromPath(finderCurrentPath);
+  const [memoryRootFolderId, setMemoryRootFolderId] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    getMemoryConfig()
+      .then((cfg) => {
+        if (!cancelled) setMemoryRootFolderId(cfg.memoryRootFolderId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [finderCurrentPath.viewKind]);
+
+  const isInMemoryFolder = useMemo(
+    () =>
+      memoryRootFolderId != null &&
+      (finderCurrentPath.folderId === memoryRootFolderId ||
+        finderBreadcrumbs.some((crumb) => crumb.id === memoryRootFolderId)),
+    [finderBreadcrumbs, finderCurrentPath.folderId, memoryRootFolderId],
+  );
   const centerViewTitle = useMemo(() => {
     const labelMap: Partial<Record<QuickAccessType, string>> = {
       desktop: t('learningHub:finder.quickAccess.desktop'),
@@ -998,7 +1019,8 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const mobileHeaderRightActions = useMemo(() => {
     if (screenPosition === 'center') {
       const canSearch = finderViewCapabilities.canSearch;
-      const canCreate = finderViewCapabilities.canCreate;
+      // 记忆文件夹内由 MemoryFolderBanner 承担唯一权威新建入口，避免顶栏/横幅/空态出现多个重复「新建」按钮
+      const canCreate = finderViewCapabilities.canCreate && !isInMemoryFolder;
       if (!canSearch && !canCreate) {
         return undefined;
       }
@@ -1163,6 +1185,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     activeTab,
     finderViewCapabilities.canSearch,
     finderViewCapabilities.canCreate,
+    isInMemoryFolder,
     mobileCreateMenuOpen,
     openActiveTabSettings,
     canInject,

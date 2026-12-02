@@ -19,7 +19,6 @@ import { addTypedEventListener } from '@/events';
 import type { ChatSession } from '../types/session';
 import { useViewStore } from '@/stores/viewStore';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
-import { INBOX_FOLDER_ID, INBOX_SPACE_FILTER_KEY } from '@/shared/study-space/types';
 import { APP_EVENTS } from '@/events/app';
 import { CHAT_PANEL_PDF_FOCUS_SCOPE, requestPdfFocusUntilHandled } from './chatPdfFocus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -748,23 +747,6 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     if (!sessionId) return null;
     return sessionManager.get(sessionId);
   }, []);
-  const getCurrentSessionGroupId = useCallback(() => {
-    const groupId = getCurrentStore()?.getState().groupId;
-    if (typeof groupId === 'string' && groupId.trim()) {
-      return groupId.trim();
-    }
-    const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
-    if (
-      typeof activeSpaceId === 'string' &&
-      activeSpaceId.trim() &&
-      activeSpaceId !== INBOX_FOLDER_ID &&
-      activeSpaceId !== INBOX_SPACE_FILTER_KEY &&
-      activeSpaceId !== 'ungrouped'
-    ) {
-      return activeSpaceId.trim();
-    }
-    return undefined;
-  }, [getCurrentStore]);
 
   // 注册命令面板事件监听
   useCommandEvents(
@@ -781,7 +763,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         // 事件已被直接消费：清掉握手挂起意图，避免就绪后重复创建
         invalidatePendingChatNavigation();
         onBeforeSessionReveal?.();
-        createSession(getCurrentSessionGroupId());
+        createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined);
       },
       // P1-06: 新建分析会话
       [COMMAND_EVENTS.CHAT_NEW_ANALYSIS_SESSION]: () => {

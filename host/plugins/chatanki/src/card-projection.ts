@@ -47,7 +47,7 @@ export function convertCardForTool(
     back,
     text,
     tags,
-    templateId: card.template_id,
+    templateId: card.template_id ?? null,
     extraFields,
     isErrorCard: card.is_error_card,
     errorContent,

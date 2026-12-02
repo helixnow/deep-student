@@ -2457,8 +2457,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         currentPageRef.current = targetPage;
         setCurrentPage(targetPage);
         onPageChange?.(targetPage - 1);
-        scrollToPageRef.current?.(targetPage);
       }
+      scrollToPageRef.current(targetPage);
     },
     [numPages, onPageChange],
   );
@@ -3370,9 +3370,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
   const [pageJumpError, setPageJumpError] = useState<string | null>(null);
 
-  const handlePageInputSubmit = useCallback(() => {
-    const pageNum = parseInt(pageInputValue, 10);
-    if (Number.isNaN(pageNum)) {
+  const handlePageInputSubmit = useCallback((value: string) => {
+    const pageNum = Number(value.trim());
+    if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(pageNum)) {
       setPageJumpError(t('pdf:toolbar.pageJumpInvalid', { defaultValue: '请输入有效页码' }));
       setPageInputValue('');
       return;
@@ -3392,7 +3392,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setPageJumpError(null);
     goToPage(pageNum);
     setPageInputValue('');
-  }, [pageInputValue, goToPage, numPages, t]);
+  }, [goToPage, numPages, t]);
 
   // ========== 缩放 ==========
   // applyScale：手动缩放统一入口（切到 custom 模式）。
@@ -4164,6 +4164,12 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const pageWidth = viewMode === 'dual'
     ? (containerWidth * scale) / 2 - DUAL_PAGE_GAP
     : containerWidth * scale;
+  const intrinsicPageWidth = rotation % 180 === 0 ? basePageSize?.width : basePageSize?.height;
+  const zoomReadout = intrinsicPageWidth && containerWidth > 0
+    ? (pendingScale === null ? pageWidth : (viewMode === 'dual'
+      ? containerWidth * pendingScale / 2 - DUAL_PAGE_GAP
+      : containerWidth * pendingScale)) / intrinsicPageWidth
+    : pendingScale ?? scale;
   const themeClass = isDarkMode ? 'dark-mode' : '';
 
   // 移动 WebView（Android/iOS）多不支持 Fullscreen API：隐藏全屏入口
@@ -4450,10 +4456,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           return;
         }
         const now = performance.now();
-        if (!shouldSuppressScrollPageSync(lock, now) || lock.attempts >= 12) {
-          releaseProgrammaticJumpLock();
-          return;
-        }
+        if (!shouldSuppressScrollPageSync(lock, now) || lock.attempts >= 12) return;
         lock.attempts += 1;
 
         const targetEl = container.querySelector(`[data-page-number="${lock.targetPage}"]`);
@@ -4469,10 +4472,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           if (delta <= 24 && scrollStable) {
             lock.stableFrames += 1;
             needsRealign = false;
-            if (lock.stableFrames >= 2) {
-              releaseProgrammaticJumpLock();
-              return;
-            }
+            if (lock.stableFrames >= 2) return;
           } else {
             lock.stableFrames = 0;
           }
@@ -4540,11 +4540,18 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
     container.addEventListener('wheel', cancelLockOnUserScroll, { passive: true });
     container.addEventListener('touchstart', cancelLockOnUserScroll, { passive: true });
+    const cancelLockOnKeyboardScroll = (event: KeyboardEvent) => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+        cancelLockOnUserScroll();
+      }
+    };
     container.addEventListener('pointerdown', cancelLockOnUserScroll, { passive: true });
+    container.addEventListener('keydown', cancelLockOnKeyboardScroll);
     return () => {
       container.removeEventListener('wheel', cancelLockOnUserScroll);
       container.removeEventListener('touchstart', cancelLockOnUserScroll);
       container.removeEventListener('pointerdown', cancelLockOnUserScroll);
+      container.removeEventListener('keydown', cancelLockOnKeyboardScroll);
     };
   }, [fileSourceKey, numPages, releaseProgrammaticJumpLock]);
 
@@ -4672,13 +4679,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       // 程序化跳页稳定期内，虚拟列表测高触发的 scroll 回弹不得覆写 currentPage，
       // 也不触发滚动 DPR 降级重绘；交由跳页稳定器把目标行对齐到视口顶。
-      const activeLock = programmaticJumpRef.current;
-      if (activeLock) {
-        if (shouldSuppressScrollPageSync(activeLock, performance.now())) {
-          return;
-        }
-        releaseProgrammaticJumpLock();
-      }
+      // Layout corrections can scroll again after settling. Only user navigation yields the selected page.
+      if (programmaticJumpRef.current) return;
 
       if (scrollIdleTimerRef.current !== null) {
         window.clearTimeout(scrollIdleTimerRef.current);
@@ -4691,9 +4693,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
-        if (shouldSuppressScrollPageSync(programmaticJumpRef.current, performance.now())) {
-          return;
-        }
+        if (programmaticJumpRef.current) return;
         const items = pageVirtualizer.getVirtualItems();
         if (items.length === 0) return;
 
@@ -4730,7 +4730,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
       setScrollingState(false);
     };
-  }, [getRowPages, numPages, pageVirtualizer, releaseProgrammaticJumpLock, setScrollingState, scrollDprDowngradeEnabled]);
+  }, [getRowPages, numPages, pageVirtualizer, setScrollingState, scrollDprDowngradeEnabled]);
 
   // 缩略图宽度与 DPR 从设置读取
   const thumbnailWidth = pdfSettings.thumbnailWidth;
@@ -5398,7 +5398,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         <div className="ds-pdf__toolbar-right">
           <div className="ds-zoom-menu" ref={zoomMenuRef}>
             <DsButton variant="ghost" size="sm" className="ds-btn" onClick={() => setShowZoomMenu(!showZoomMenu)} title={t('pdf:toolbar.zoom_level')} aria-label={t('pdf:toolbar.zoom_level')} aria-expanded={showZoomMenu}>
-              <span className="ds-zoom-readout font-mono tabular-nums">{Math.round((pendingScale ?? scale) * 100)}%</span>
+              <span className="ds-zoom-readout font-mono tabular-nums">{Math.round(zoomReadout * 100)}%</span>
               <CaretDown size={12} />
             </DsButton>
             {showZoomMenu && (
@@ -6813,7 +6813,12 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                 setPageJumpError(null);
                 setPageInputValue(e.target.value);
               }}
-              onKeyDown={(e) => e.key === 'Enter' && handlePageInputSubmit()}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                e.stopPropagation();
+                handlePageInputSubmit(e.currentTarget.value);
+              }}
               // 失焦不提交：未经 Enter 确认的输入还原显示为当前页，
               // 避免误触（点击空白处收起键盘）触发意外跳页
               onBlur={() => {

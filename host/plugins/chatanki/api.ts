@@ -229,6 +229,7 @@ export type AnkiCardVersionDelete =
 export interface ChatAnkiCardRepository {
   isDocumentOwnedBySession(documentId: string, sessionId: string): boolean;
   getCardsForDocumentForSession(documentId: string, sessionId: string): AnkiCard[] | null;
+  pageCardsForDocumentForSession?: import('../anki/api.ts').AnkiCardRepository['pageCardsForDocumentForSession'];
   getCardsForDocument(documentId: string): AnkiCard[];
   getCardWithDocument(cardId: string): { card: AnkiCard; documentId: string } | null;
   getCardForSession(cardId: string, sessionId: string): { card: AnkiCard; documentId: string } | null;

@@ -23,6 +23,11 @@ function readAutoCollapseSetting(): boolean {
   return document.documentElement.getAttribute('data-auto-collapse-thinking') !== 'false';
 }
 
+function isNarrowThinkingViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(max-width: 639.98px)').matches;
+}
+
 const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStreaming }) => {
   const { t } = useTranslation('chatV2');
   const contentId = useId();
@@ -41,8 +46,10 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
   }, []);
 
   const autoCollapseEnabled = readAutoCollapseSetting();
+  const isNarrowViewport = isNarrowThinkingViewport();
 
   const [isExpanded, setIsExpanded] = useState(() => {
+    if (isNarrowThinkingViewport()) return false;
     if (isStreaming) return true;
     return !readAutoCollapseSetting();
   });
@@ -51,12 +58,14 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
   useEffect(() => {
     if (isManuallyControlled.current) return;
 
-    if (isStreaming) {
+    if (isNarrowViewport) {
+      setIsExpanded(false);
+    } else if (isStreaming) {
       setIsExpanded(true);
     } else if (autoCollapseEnabled) {
       setIsExpanded(false);
     }
-  }, [isStreaming, autoCollapseEnabled]);
+  }, [isStreaming, autoCollapseEnabled, isNarrowViewport]);
 
   const toggleExpanded = useCallback(() => {
     isManuallyControlled.current = true;
@@ -65,6 +74,10 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
 
   const content = block.content || '';
   const hasContent = content.trim().length > 0;
+  const durationSeconds =
+    typeof block.startedAt === 'number' && typeof block.endedAt === 'number' && block.endedAt >= block.startedAt
+      ? Math.max(1, Math.round((block.endedAt - block.startedAt) / 1000))
+      : null;
 
   if (!hasContent && !isStreaming) {
     return null;
@@ -85,7 +98,11 @@ const ThinkingBlock: React.FC<BlockComponentProps> = React.memo(({ block, isStre
         className="think-header [@media(pointer:coarse)]:min-h-11"
       >
         <Brain size={15} className="think-header-icon" weight="duotone" />
-        <span className="think-header-title">{t('blocks.thinking.title')}</span>
+        <span className="think-header-title">
+          {!isStreaming && durationSeconds != null
+            ? t('timeline.thinking.completed', { seconds: durationSeconds })
+            : t('blocks.thinking.title')}
+        </span>
 
         {isStreaming && (
           <span className="think-status-pulse">

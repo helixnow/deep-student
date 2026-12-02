@@ -561,7 +561,7 @@ export function useLearningHubSidebarController(props: LearningHubSidebarProps) 
     notifyMarkdownImportResult,
   }, folderId), [currentCreatableFolderId, ensureCreatableView, handleRefresh, importMarkdownPathNotes, importMarkdownFileObjects, notifyMarkdownImportResult, openImportedMarkdownNote, t]);
 
-  const handleReferenceToChat = useSidebarReferenceToChat({ canInject, injectToChat, onReferenceToChat, t });
+  const handleReferenceToChat = useSidebarReferenceToChat({ folderId: effectivePath.folderId, injectToChat, onReferenceToChat, t });
 
   const handleQuickAccessNavigate = useQuickAccessNavigation({ enterFolder, quickAccessNavigate, t, mode, sessionActive });
 

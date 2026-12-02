@@ -21,6 +21,7 @@ export type { SourceImageRef, PermilleCropRegion, PageTextItem } from './src/sou
 export { extractBilibiliTargetFromShareText, classifyBilibiliResolveError } from './src/bilibili-links.ts';
 export { selectProgressiveCompatibleVideoTrack } from './src/bilibili-policy.ts';
 export * from './src/bilibili-dmview-subtitle.ts';
+export { subtitleDocumentText } from './src/subtitle.ts';
 export * from './src/audio-resilience-and-vad.ts';
 
 export const mediaService = { name: 'media', version: '1.0.0' } as const;

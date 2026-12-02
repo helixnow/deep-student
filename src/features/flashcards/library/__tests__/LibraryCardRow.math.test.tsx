@@ -28,6 +28,13 @@ describe('renderCardPreviewMathHtml', () => {
     expect(renderAnkiCardPreviewHtml('<link rel="stylesheet">', { inline: true })).toBe('');
   });
 
+  it('decodes hexadecimal and decimal numeric entities in a card preview', () => {
+    const html = renderAnkiCardPreviewHtml('<p>It&#x27;s &#39;quoted&#39; &#233; &#x1D11E;</p>', { inline: true })!;
+    const node = document.createElement('div');
+    node.innerHTML = html;
+    expect(node.textContent).toBe("It's 'quoted' é 𝄞");
+  });
+
   it('returns null for plain text (zero-cost path)', () => {
     expect(renderCardPreviewMathHtml('拉格朗日中值定理的条件')).toBeNull();
     expect(renderCardPreviewMathHtml('价格 $5 到 $10')).toBeNull();

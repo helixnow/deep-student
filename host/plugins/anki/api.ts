@@ -259,6 +259,9 @@ export type AnkiRetemplateBatchResult =
 export interface AnkiCardRepository {
   isDocumentOwnedBySession(documentId: string, sessionId: string): boolean;
   getCardsForDocumentForSession(documentId: string, sessionId: string): AnkiCard[] | null;
+  pageCardsForDocumentForSession?(
+    documentId: string, sessionId: string, filter: 'all' | 'error_only' | 'edited_only', page: number, pageSize: number,
+  ): { total: number; items: Array<{ card: AnkiCard; index: number }> } | null;
   getCardsForDocument(documentId: string): AnkiCard[];
   getCardWithDocument(cardId: string): { card: AnkiCard; documentId: string } | null;
   getCardForSession(cardId: string, sessionId: string): { card: AnkiCard; documentId: string } | null;

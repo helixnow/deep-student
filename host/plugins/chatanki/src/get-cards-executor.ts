@@ -11,6 +11,7 @@ import { parseChatAnkiGetCardsArgs, selectChatankiCardsPage } from './executor-a
 import {
   FIELD_LIMIT_HINT, chatankiSensitivityForCall, computeFieldLimitWarnings,
 } from './executor-helpers.ts';
+import { convertCardForTool, type ChatAnkiCardsPage } from './card-projection.ts';
 import { attachReviewStates } from './library-output.ts';
 import { errorText, stripToolNamespace } from './execution.ts';
 import {
@@ -83,16 +84,25 @@ export async function executeChatAnkiGetCards(
   try { readSession = resolveChatankiReadSession(repo, documentId, ctx.sessionId, ctx.warn, ctx.info); }
   catch (caught) { return finishFailure(call, ctx, startedAt, errorText(caught)); }
 
-  let snapshot;
-  try { snapshot = repo.getCardsForDocumentForSession(documentId, readSession); }
+  const filter = args.filter;
+  let selection: ChatAnkiCardsPage | null;
+  try {
+    if (repo.pageCardsForDocumentForSession) {
+      const result = repo.pageCardsForDocumentForSession(documentId, readSession, filter, page, pageSize);
+      selection = result === null ? null : {
+        total: result.total,
+        items: result.items.map(({ card, index }) => convertCardForTool(card, index)),
+      };
+    } else {
+      const snapshot = repo.getCardsForDocumentForSession(documentId, readSession);
+      selection = snapshot === null ? null : selectChatankiCardsPage(snapshot, filter, page, pageSize);
+    }
+  }
   catch (caught) {
     return finishFailure(call, ctx, startedAt,
       `Failed to load cards for document: ${errorText(caught)}`);
   }
-  if (snapshot === null) return finishFailure(call, ctx, startedAt, STATUS_NOT_FOUND);
-
-  const filter = args.filter;
-  const selection = selectChatankiCardsPage(snapshot, filter, page, pageSize);
+  if (selection === null) return finishFailure(call, ctx, startedAt, STATUS_NOT_FOUND);
   const pageCardIds = selection.items
     .map((card) => card.id)
     .filter((id): id is string => typeof id === 'string');

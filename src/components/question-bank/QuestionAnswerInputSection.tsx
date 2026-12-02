@@ -6,6 +6,8 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { LatexText } from '@/components/LatexText';
+import { MarkdownRenderer } from '@/features/chat/components/renderers';
+import { formatAnswerMathMarkdown } from '@/components/practice/practiceAnswerText';
 import {
   IMAGE_ANSWER_MAX_IMAGES,
   IMAGE_ANSWER_MIME_TYPES,
@@ -332,7 +334,9 @@ export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> =
             </span>
           </div>
           {structuredAnswerSummaryNode ?? (
-            <LatexText content={currentQuestion.answer!} className="text-sm" />
+            <div className="min-w-0 text-sm text-foreground">
+              <MarkdownRenderer content={formatAnswerMathMarkdown(currentQuestion.answer!)} />
+            </div>
           )}
         </div>
       )}

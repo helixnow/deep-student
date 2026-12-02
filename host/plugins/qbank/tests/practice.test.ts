@@ -107,13 +107,18 @@ describe('qbank_practice.rs', () => {
         duration_seconds: null, deadline: null,
       });
       expect(draft.questions.map(item => item.id)).toEqual([question.id]);
+      const resumed = await f.host.invoke<PracticeDraft>('qbank_get_practice', { id: draft.id, submitted: false });
+      expect(resumed.id).toBe(draft.id);
+      expect(await createPractice(f.host, [question.id], { id: resumed.id })).toEqual(resumed);
 
       const saved = await f.host.invoke('qbank_save_practice', {
-        request: { id: 'practice_1', revision: 1, answers: { [question.id]: 'A' },
+        request: { id: resumed.id, revision: resumed.revision, answers: { [question.id]: 'A' },
           marked_ids: [question.id], current_index: 0, elapsed_seconds: 5 },
       }) as PracticeDraft;
       expect(saved).toMatchObject({ revision: 2, elapsed_seconds: 5, marked_ids: [question.id] });
       expect(saved.answers).toEqual({ [question.id]: 'A' });
+      expect(await f.host.invoke('qbank_list_practices', { scopeId: 'exam_1', submitted: false }))
+        .toEqual([expect.objectContaining({ id: resumed.id, answered_count: 1 })]);
       expect(f.db.pluck<number>('SELECT COUNT(*) FROM answer_submissions')).toBe(0);
       expect((await f.host.invoke('qbank_get_question', { questionId: question.id }) as Question).attempt_count).toBe(0);
 

@@ -365,6 +365,16 @@ describe('Reload draft clearing & Turn 1 image ContextRef readiness (G20)', () =
       await result.current.sendMessage();
     });
     expect(sendMessageSpy).toHaveBeenCalledWith('请分析这张图', [imageAttachment]);
+
+    showGlobalNotificationMock.mockClear();
+    await act(async () => {
+      await result.current.sendMessage();
+      store.setState({ attachments: [], pendingContextRefs: [] });
+      await result.current.sendMessage();
+    });
+    expect(sendMessageSpy).toHaveBeenNthCalledWith(2, '', [imageAttachment]);
+    expect(sendMessageSpy).toHaveBeenCalledTimes(2);
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 
   it('InputBarUI disables Send when pendingContextRefs is passed but an image attachment ContextRef is missing', () => {

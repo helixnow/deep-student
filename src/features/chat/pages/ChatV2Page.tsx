@@ -1213,6 +1213,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     groupEditorOpen,
     groupEditorMode: editingGroup ? 'edit' : 'create',
     editingGroupName: editingGroup ? displayQuickLearningLabel(editingGroup.name) : null,
+    currentSessionGroupName,
     isSmallScreen,
     closeGroupEditor: handleMobileHeaderCloseGroupEditor,
     resourceMultiSelectActive,

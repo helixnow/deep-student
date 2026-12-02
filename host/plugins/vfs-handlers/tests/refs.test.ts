@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { ResolvedResource, VfsContextRefData, VfsResourceRef } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
+import { image as nativeImage } from '../../../platform/native/image/index.ts';
 import * as repo from '../repository/refs.ts';
 import { extractFileText, resolveResourceRefs, type RefDeps } from '../src/refs.ts';
 import { createVfsHost, type VfsHost } from './harness.ts';
@@ -246,6 +247,38 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     db.run('UPDATE files SET extracted_text=?1 WHERE id=?2', ['中'.repeat(334), 'file_parser']);
     expect(await extractFileText(deps, 'file_parser', 'test.pdf', 'AAAA')).toBe('中'.repeat(334));
     expect(calls).toHaveLength(1);
+  });
+
+  it('delivers file-typed library photos as bounded JPEG blocks without parsing text', async () => {
+    const conn = vfs.storage.database('vfs');
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const blobsDir = vfsDatabase.blobsDir();
+    const width = 2300;
+    const height = 900;
+    const rgba = new Uint8Array(width * height * 4);
+    for (let i = 0, seed = 9; i < rgba.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      rgba[i] = seed >>> 24;
+      rgba[i + 1] = seed >>> 16;
+      rgba[i + 2] = seed >>> 8;
+      rgba[i + 3] = 255;
+    }
+    const bytes = await nativeImage.encode({ width, height, rgba }, { format: 'jpeg', quality: 100 });
+    expect(bytes.byteLength).toBeGreaterThan(1_200_000);
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'image/jpeg', 'jpg');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'Library Photo.jpg', bytes.length,
+      'document', 'application/octet-stream', blob.hash, null, null, null, null, null);
+    const [resolved] = await resolveResourceRefs({
+      conn: () => conn, repos, blobsDir: () => blobsDir, readBytes: readFile, log, image: nativeImage,
+    }, [{ sourceId: file.id, resourceHash: blob.hash, type: 'file', name: file.fileName }]);
+    expect(resolved).toMatchObject({ found: true, type: 'file' });
+    expect(resolved?.warning).toBeUndefined();
+    const block = resolved?.multimodalBlocks?.[0];
+    expect(block).toMatchObject({ type: 'image', mediaType: 'image/jpeg' });
+    if (block?.type !== 'image') throw new Error('Expected an image block');
+    const payload = Buffer.from(block.base64!, 'base64');
+    expect(payload.byteLength).toBeLessThanOrEqual(1_200_000);
+    expect((await nativeImage.dimensions(payload)).width).toBe(2048);
   });
 
   it('resolves image refs from blob bytes instead of short-circuiting on non-image JSON in resources.data (G20)', async () => {

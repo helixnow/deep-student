@@ -532,6 +532,11 @@ function readAutoCollapseSetting(): boolean {
   return document.documentElement.getAttribute('data-auto-collapse-thinking') !== 'false';
 }
 
+function isNarrowTimelineViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(max-width: 639.98px)').matches;
+}
+
 /**
  * 判定思考链或工具调用组在流式完成时是否应该自动折叠收起：
  * - 当内部存在错误（hasError === true，例如工具执行失败 status === 'error'）时，绝不自动折叠（返回 false）；
@@ -597,8 +602,11 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
     : (node.durationSeconds ?? liveDurationSeconds);
   const hasError = Boolean(hasTimelineError || node.block.status === 'error' || node.block.error);
   const autoCollapseEnabled = readAutoCollapseSetting();
+  const isNarrowViewport = isNarrowTimelineViewport();
   const [isExpanded, setIsExpanded] = useState(() => {
-    if (node.isThinking || hasError) return true;
+    if (hasError) return true;
+    if (isNarrowTimelineViewport()) return false;
+    if (node.isThinking) return true;
     return !autoCollapseEnabled;
   });
   const isManuallyControlled = useRef(false);
@@ -610,15 +618,18 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
 
   useEffect(() => {
     if (isManuallyControlled.current) return;
-    if (node.isThinking || node.isAborted) {
+    if (hasError) {
+      setIsExpanded(true);
+    } else if (isNarrowViewport) {
+      // 窄屏（<640px）默认折叠为单行「已思考用时 X 秒」，不霸占首屏正文视口
+      setIsExpanded(false);
+    } else if (node.isThinking || node.isAborted) {
       // 用户主动「停止生成」时保留已流式展示的思考内容，不自动折叠成孤立的「已停止思考」一行
       setIsExpanded(true);
     } else if (autoCollapseEnabled && shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
       setIsExpanded(false);
-    } else if (hasError) {
-      setIsExpanded(true);
     }
-  }, [node.isThinking, node.isAborted, autoCollapseEnabled, hasError]);
+  }, [node.isThinking, node.isAborted, autoCollapseEnabled, hasError, isNarrowViewport]);
 
   const toggleExpanded = useCallback(() => {
     isManuallyControlled.current = true;

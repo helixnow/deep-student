@@ -14,6 +14,7 @@ import {
 import { addTypedEventListener } from '@/events';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
+import { sessionManager } from '../../core/session/sessionManager';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { INBOX_SPACE_ID } from '@/shared/study-space/types';
 
@@ -191,17 +192,20 @@ describe('useChatPageEvents navigation handshake', () => {
     }
   });
 
-  it('falls back to activeSpaceId when creating a new session via CHAT_NEW_SESSION and invokes onBeforeSessionReveal', async () => {
+  it('uses the active space when a different group is cached in the current session', async () => {
     useStudySpaceStore.getState().resetForTests();
     useStudySpaceStore.getState().setActiveSpace('grp_physics');
     const createSession = vi.fn().mockResolvedValue(undefined);
     const onBeforeSessionReveal = vi.fn();
+    const peek = vi.spyOn(sessionManager, 'get').mockReturnValue({
+      getState: () => ({ groupId: 'grp_background' }),
+    } as ReturnType<typeof sessionManager.get>);
 
     render(
       <Harness
         deps={makeDeps({
           isInitialLoading: false,
-          currentSessionId: null,
+          currentSessionId: 'sess_background',
           createSession,
           onBeforeSessionReveal,
         })}
@@ -222,6 +226,7 @@ describe('useChatPageEvents navigation handshake', () => {
       window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_NEW_SESSION));
     });
     expect(createSession).toHaveBeenCalledWith(undefined);
+    peek.mockRestore();
     useStudySpaceStore.getState().resetForTests();
   });
 });

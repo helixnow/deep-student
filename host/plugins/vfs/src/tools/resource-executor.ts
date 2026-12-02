@@ -38,7 +38,7 @@ export class BuiltinResourceExecutor implements ToolExecutor {
       let output: Record<string, unknown>;
       switch (name) {
         case 'resource_read': {
-          const scope = resolveResourceTurnScope(ctx);
+          const scope = resolveResourceTurnScope(ctx, true);
           output = executeResourceRead(ctx.services, call.arguments, scope);
           break;
         }
