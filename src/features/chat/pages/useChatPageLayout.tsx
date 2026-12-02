@@ -3,6 +3,11 @@ import { ArrowSquareOut, ListChecks, MagnifyingGlass, Plus, SidebarSimple } from
 import { DsButton } from '@/components/ui/DsButton';
 import { shellIconButtonClassName } from '@/components/ui/buttonPrimitiveContract';
 import { useMobileHeader } from '@/components/layout';
+import {
+  useDesktopHeader,
+  useHasDesktopHeaderHost,
+  type DesktopBreadcrumbItem,
+} from '@/components/layout/DesktopHeaderContext';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { MobileBreadcrumb } from '@/features/learning-hub/components/MobileBreadcrumb';
 import { GoalStatusChip } from '../components/GoalStatusChip';
@@ -12,7 +17,7 @@ import {
   selectSandboxWorkbenchOwnerState,
   useSandboxWorkbenchStore,
 } from '@/features/sandbox/store/useSandboxWorkbenchStore';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import type { TFunction } from 'i18next';
 import type { ChatSession } from '../types/session';
 import type { BreadcrumbItem } from '@/features/learning-hub/stores/finderStore';
@@ -56,6 +61,10 @@ export interface UseChatPageLayoutDeps {
   groupEditorOpen: boolean;
   /** 分组编辑器模式（决定顶栏标题） */
   groupEditorMode: 'create' | 'edit';
+  /** 正在编辑的学习空间名称（用于桌面端经典壳面包屑） */
+  editingGroupName?: string | null;
+  /** 是否处于小屏移动布局 */
+  isSmallScreen?: boolean;
   /** 关闭分组编辑器（顶栏返回箭头 / Android 返回键） */
   closeGroupEditor: () => void;
   /** 移动端右屏资源库：多选模式是否激活（全局顶栏勾选按钮高亮） */
@@ -72,9 +81,10 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
     setMobileResourcePanelOpen, setSessionSheetOpen, setViewMode,
     mobileSandboxOpen, closeMobileSandbox, sandboxOwnerKey,
     openAppTitle, closeMobileOpenApp,
-    groupEditorOpen, groupEditorMode, closeGroupEditor,
+    groupEditorOpen, groupEditorMode, editingGroupName, isSmallScreen = false, closeGroupEditor,
     resourceMultiSelectActive, resourceMultiSelectToggleRef,
   } = deps;
+  const hasDesktopHeaderHost = useHasDesktopHeaderHost();
 
   // 沙箱右屏顶栏动作：嵌入形态 hideToolbar 后，Surface 自绘工具栏的
   // 刷新/检查器入口上移到全局顶栏（与 SandboxWorkbenchPage 独立视图对齐）
@@ -94,16 +104,49 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
   // 有消息则可以新建对话，避免创建多个空对话
   const isEmptyNewChat = !currentSessionId || !currentSessionHasMessages;
 
+  const isGroupEditorActive = groupEditorOpen && viewMode !== 'browser';
+  const groupEditorTitle = groupEditorMode === 'edit'
+    ? t('page.editGroup')
+    : t('page.createGroup');
+
   // 根据视图模式配置顶栏
   const headerTitle = useMemo(() => {
     if (viewMode === 'browser') {
       return t('browser.titleWithCount', { count: sessionCount });
     }
+    if (isGroupEditorActive) {
+      return groupEditorTitle;
+    }
     return currentSession?.title?.trim() || undefined;
-  }, [viewMode, currentSession?.title, t, sessionCount]);
+  }, [viewMode, isGroupEditorActive, groupEditorTitle, currentSession?.title, t, sessionCount]);
 
   // 同步窗口标题栏
-  useDocumentTitle(currentSession?.title);
+  useDocumentTitle(isGroupEditorActive ? groupEditorTitle : currentSession?.title);
+
+  // 经典壳桌面端：创建/编辑学习空间时同步顶部面包屑，避免继续残留旧会话标题
+  const groupEditorDesktopBreadcrumbs = useMemo<DesktopBreadcrumbItem[]>(() => [
+    {
+      id: 'chat-root',
+      label: t('sidebar:navigation.sessions', { defaultValue: '会话' }),
+      onClick: closeGroupEditor,
+    },
+    ...(groupEditorMode === 'edit' && editingGroupName
+      ? [{ id: 'chat-group', label: editingGroupName }]
+      : []),
+    {
+      id: 'chat-group-editor',
+      label: groupEditorTitle,
+    },
+  ], [closeGroupEditor, editingGroupName, groupEditorMode, groupEditorTitle, t]);
+
+  useDesktopHeader(
+    'chat-v2',
+    {
+      breadcrumbs: groupEditorDesktopBreadcrumbs,
+    },
+    [groupEditorDesktopBreadcrumbs],
+    !isSmallScreen && hasDesktopHeaderHost && isGroupEditorActive,
+  );
 
   const homepageNewChatAction = useMemo(() => (
     <DsButton

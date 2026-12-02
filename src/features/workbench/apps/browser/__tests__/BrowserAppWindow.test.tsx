@@ -291,7 +291,9 @@ describe('BrowserAppWindow chrome & host modes', () => {
     fireEvent.click(reloadBtn);
     expect(mockSession.reload).toHaveBeenCalledTimes(1);
 
-    // New tab button on toolbar right when <= 1 tab
+    // Single active tab renders in TabStrip alongside its single new-tab button
+    expect(container.querySelector('[data-wb-browser-tab-strip]')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Example' })).toHaveAttribute('aria-selected', 'true');
     const newTabBtn = screen.getByRole('button', { name: 'browser.newTab' });
     fireEvent.click(newTabBtn);
     expect(mockSession.createTab).toHaveBeenCalledTimes(1);
@@ -597,13 +599,22 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
   });
 
-  it('renders ended-session cold-reload notice and dismisses cleanly', () => {
+  it('renders ended-session cold-reload notice and dismisses cleanly, while keeping share-tab and new-tab controls visible on empty session', () => {
     mockSession.sessionId = null;
     mockSession.currentUrl = '';
+    mockSession.tabs = [];
     mockSession.endedHandoffNotice = true;
 
     render(<BrowserAppWindow {...baseProps} />);
     expect(screen.getByTestId('wb-browser-session-ended-notice')).toBeTruthy();
+
+    const shareBtn = screen.getByRole('button', { name: 'browser.shareCurrentTab' });
+    expect(shareBtn).toBeDisabled();
+
+    const newTabBtn = screen.getByRole('button', { name: 'browser.newTab' });
+    expect(newTabBtn).not.toBeDisabled();
+    fireEvent.click(newTabBtn);
+    expect(mockSession.createTab).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'browser.dismissEndedBanner' }));
     expect(mockSession.dismissEndedHandoffNotice).toHaveBeenCalledTimes(1);

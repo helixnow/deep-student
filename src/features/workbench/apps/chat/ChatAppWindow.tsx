@@ -47,10 +47,13 @@ export const ChatAppWindow: React.FC<AppWindowProps> = ({
   isSuspended = false,
   onTitleChange,
 }) => {
-  const { t } = useTranslation('workbench');
+  const { t } = useTranslation(['workbench', 'chatV2']);
   const { ref, sizeClass } = useWbSysSize();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [groupEditorTitle, setGroupEditorTitle] = useState<string | null>(null);
+  const groupEditorTitleRef = useRef<string | null>(null);
+  groupEditorTitleRef.current = groupEditorTitle;
   const [titlebarTarget, setTitlebarTarget] = useState<HTMLElement | null>(null);
   const compact = sizeClass === 'compact';
   const navigationVisible = compact ? drawerOpen : !sidebarCollapsed;
@@ -109,6 +112,10 @@ export const ChatAppWindow: React.FC<AppWindowProps> = ({
     storeUnsubscribeRef.current = null;
 
     const fallback = t('workbench:apps.chat.untitledSession');
+    if (groupEditorTitleRef.current) {
+      onTitleChange(groupEditorTitleRef.current);
+      return;
+    }
     if (!sessionId) {
       onTitleChange(fallback);
       return;
@@ -139,6 +146,10 @@ export const ChatAppWindow: React.FC<AppWindowProps> = ({
     }
 
     const applyTitle = () => {
+      if (groupEditorTitleRef.current) {
+        onTitleChange(groupEditorTitleRef.current);
+        return;
+      }
       const st = store.getState();
       onTitleChange(resolveEffectiveTitle(st.title, st.sessionMetadata));
     };
@@ -174,7 +185,54 @@ export const ChatAppWindow: React.FC<AppWindowProps> = ({
       storeUnsubscribeRef.current?.();
       storeUnsubscribeRef.current = null;
     };
-  }, [activeSessionId, syncWindowTitle]);
+  }, [activeSessionId, groupEditorTitle, syncWindowTitle]);
+
+  useEventRegistry(
+    [
+      {
+        target: 'window' as const,
+        type: 'chat-v2:group-editor-state',
+        listener: (event) => {
+          const detail = (event as CustomEvent<{
+            open?: boolean;
+            mode?: 'create' | 'edit';
+          }>).detail;
+          if (detail?.open) {
+            setGroupEditorTitle(
+              detail.mode === 'edit'
+                ? t('chatV2:page.editGroup')
+                : t('chatV2:page.createGroup'),
+            );
+          } else {
+            setGroupEditorTitle(null);
+          }
+        },
+      },
+      {
+        target: 'window' as const,
+        type: 'modern-sidebar:group-action',
+        listener: (event) => {
+          const action = (event as CustomEvent<{ action?: string }>).detail?.action;
+          if (
+            action === 'create-group'
+            || action === 'edit-group'
+            || action === 'rename-group'
+            || action === 'create-session'
+          ) {
+            setDrawerOpen(false);
+          }
+        },
+      },
+      {
+        target: 'window' as const,
+        type: 'navigate-to-session',
+        listener: () => {
+          setDrawerOpen(false);
+        },
+      },
+    ],
+    [t],
+  );
 
   useEffect(() => sessionManager.subscribe((event) => {
     if (event.type === 'current-session-changed') {

@@ -23,7 +23,7 @@ import { callNoteRepository, notesRepository, vfsRepositories } from '../../repo
 import { normalizeRuntimeRelativePath } from './runtime-relative-path.ts';
 import { importMindmapBytesToFolder, recordSessionImportedResourceIds } from './mindmap-import.ts';
 import type { MindmapXmlParser } from './mindmap-import-xml.ts';
-import type { DstuToolContext, DstuUploadPort, DstuUploadRoots } from './dstu-executor.ts';
+import type { DstuRuntimeRootContext, DstuUploadPort, DstuUploadRoots } from './dstu-executor.ts';
 import { MAX_IMPORT_BYTES as MAX_MINDMAP_IMPORT_BYTES } from './mindmap-import-formats.ts';
 
 export const VFS_IMPORT_DIRECTORY_COMMAND = 'vfs_import_directory';
@@ -365,7 +365,7 @@ export interface DirectoryImportDeps {
   emit?: (event: string, payload: unknown) => void;
   roots?: DstuUploadRoots;
   upload?: DstuUploadPort & {
-    upload(params: VfsUploadFileParams, context?: DstuToolContext): Promise<VfsUploadFileResult>;
+    upload(params: VfsUploadFileParams, context?: DstuRuntimeRootContext): Promise<VfsUploadFileResult>;
   };
   mindmapXml?: () => MindmapXmlParser | undefined;
   textbookImporter?: () => TextbookDirectoryImporterPort | undefined;
@@ -388,7 +388,7 @@ export interface DirectoryImportRequest {
   limit?: number | null;
   offset?: number | null;
   windowLabel?: string | null;
-  toolContext?: DstuToolContext;
+  toolContext?: DstuRuntimeRootContext;
 }
 
 function sanitizeFolderTitle(rawTitle: string): string {
@@ -546,7 +546,20 @@ function resolveAuthorizedLocalDirectory(
     if (rawRel !== '' && rawRel !== '.') {
       relative = normalizeRuntimeRelativePath(rawRel);
     }
-    const root = deps.roots.rootById(rootId, request.toolContext as DstuToolContext);
+    const effectiveSessionId =
+      typeof request.toolContext?.session_id === 'string' && rustTrim(request.toolContext.session_id) !== ''
+        ? rustTrim(request.toolContext.session_id)
+        : (typeof request.sessionId === 'string' && rustTrim(request.sessionId) !== ''
+          ? rustTrim(request.sessionId)
+          : '');
+    if (effectiveSessionId === '') {
+      throw new Error(`VALIDATION_ERROR: runtime root '${rootId}' requires a session_id`);
+    }
+    const safeRootContext: DstuRuntimeRootContext = {
+      ...(request.toolContext ?? {}),
+      session_id: effectiveSessionId,
+    };
+    const root = deps.roots.rootById(rootId, safeRootContext);
     const base = deps.roots.revalidate(root);
     let current = base;
     if (relative !== '') {
@@ -758,7 +771,7 @@ async function importSingleFileEntry(
   targetFolderId: string | null,
   spaceId: string | null,
   sessionId: string | null,
-  toolContext?: DstuToolContext,
+  toolContext?: DstuRuntimeRootContext,
   windowLabel?: string | null,
 ): Promise<DirectoryEntryReceipt> {
   const { category, mimeType: inferredMime, ext } = inferCategory(source.name, deps);
@@ -1251,7 +1264,7 @@ export async function executeDirectoryImport(
     };
   }
 
-  if (request.toolContext?.isCancelled()) {
+  if (request.toolContext?.isCancelled?.() === true) {
     throw new Error('CANCELLED: directory import cancelled before VFS mutation');
   }
 
@@ -1287,7 +1300,7 @@ export async function executeDirectoryImport(
   };
 
   for (const item of scanned) {
-    if (request.toolContext?.isCancelled()) {
+    if (request.toolContext?.isCancelled?.() === true) {
       receipts.push({
         relativePath: item.relativePath,
         name: item.name,

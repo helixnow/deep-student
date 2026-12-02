@@ -10,6 +10,11 @@ import { ocrJsonForResource, sourceIdForResource } from '../../repository/resour
 import { readTranscriptRange, formatMediaTimestamp, mediaCitation, type TranscriptRead } from '../media-index.ts';
 import { buildDegradationInfo, collectReadAvailability, fitResourceReadResult, inferTypeFromId, pickResourceReadId,
   sanitizeReadResourceId, type ReadResourceType } from './resource-read-helpers.ts';
+import {
+  defaultResourceTurnScope,
+  enforceScopedReadTarget,
+  type ResolvedResourceTurnScope,
+} from './resource-scope.ts';
 import { toolNotes, toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -121,11 +126,18 @@ function pagedContent(ctx: Context, type: string, id: string, pageStart: number,
   }
   return [getContentByType({ database: toolVfsDatabase(ctx) }, type, id), 0];
 }
-export function executeResourceRead(ctx: Context, argumentsValue: unknown): Record<string, unknown> {
+export function executeResourceRead(
+  ctx: Context,
+  argumentsValue: unknown,
+  scope?: ResolvedResourceTurnScope,
+): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
+  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
   const picked = pickResourceReadId(argumentsValue);
   if (picked === null) throw new Error('Missing resource identifier. 请传入 resource_id/readResourceId/sourceId/resourceId，并可先调用 resource_list 或 unified_search 获取可用 ID。');
-  const resolved = resolveReadTarget(ctx, picked[0]), args = object(argumentsValue);
+  const rawResolved = resolveReadTarget(ctx, picked[0]);
+  const resolved = enforceScopedReadTarget(toolVfsDatabase(ctx).getConnSafe(), rawResolved, effectiveScope);
+  const args = object(argumentsValue);
   const includeMetadata = typeof args.include_metadata === 'boolean' ? args.include_metadata : true;
   ctx.logger.debug('[BuiltinResourceExecutor] resource_read: requested_id=%s, resolved_id=%s, type=%s, include_metadata=%s', resolved.requestedId, resolved.readId, resolved.resourceType, includeMetadata);
   const startTime = performance.now();

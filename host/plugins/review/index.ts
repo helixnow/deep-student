@@ -279,6 +279,17 @@ function applyReview(ctx: Context, trialV7 = false): void {
       const vfsDb = (ctx.get('vfsDatabase') as VfsDatabase | undefined) ?? null;
       if (vfsDb === null) throw new Error('VFS database not available');
       const window = execCtx.tryWindow();
+      const extraMemoryRootIds: (string | null | undefined)[] = [
+        ...(args.extraMemoryRootIds ?? []),
+      ];
+      const memRetrieval = ctx.get('memoryRetrieval') as { getRootFolderId?(): string | null } | undefined;
+      if (typeof memRetrieval?.getRootFolderId === 'function') {
+        extraMemoryRootIds.push(memRetrieval.getRootFolderId());
+      }
+      const memSvc = ctx.get('memory') as { getConfig?(): { memoryRootFolderId?: string | null } } | undefined;
+      if (typeof memSvc?.getConfig === 'function') {
+        extraMemoryRootIds.push(memSvc.getConfig()?.memoryRootFolderId);
+      }
       return setNoteReviewDateCommand(
         {
           database: vfsDb,
@@ -288,7 +299,7 @@ function applyReview(ctx: Context, trialV7 = false): void {
             ? undefined
             : (event, payload) => ctx.backendEvents.emitTo({ kind: 'Window', label: window.window }, event, payload),
         },
-        args,
+        { ...args, extraMemoryRootIds },
       );
     },
     emit: (event, payload) => ctx.backendEvents.emit(event, payload),

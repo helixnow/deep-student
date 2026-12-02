@@ -57,7 +57,11 @@ import { DESKTOP_SHELL } from '@/app/shell/desktopShell';
 // P1-07: 导入 sessionManager 以访问当前会话 store
 import { sessionManager } from '../core/session/sessionManager';
 import { rebuildSessionBranchIndex } from '../core/session/sessionBranchIndex';
-import { invalidatePendingChatNavigation } from '../navigation/pendingChatNavigation';
+import {
+  invalidatePendingChatGroupAction,
+  invalidatePendingChatNavigation,
+} from '../navigation/pendingChatNavigation';
+import { displayQuickLearningLabel } from '@/quick-assistant/displayName';
 import { useUIStore } from '@/stores/uiStore';
 
 // 懒加载统一应用面板
@@ -684,6 +688,24 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     }
   }, [groupEditorOpen]);
 
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('chat-v2:group-editor-state', {
+      detail: {
+        open: groupEditorOpen,
+        mode: editingGroup ? 'edit' : 'create',
+        groupName: editingGroup ? displayQuickLearningLabel(editingGroup.name) : null,
+      },
+    }));
+  }, [editingGroup, groupEditorOpen]);
+
+  useEffect(() => () => {
+    if (groupEditorOpenRef.current) {
+      window.dispatchEvent(new CustomEvent('chat-v2:group-editor-state', {
+        detail: { open: false, mode: 'create', groupName: null },
+      }));
+    }
+  }, []);
+
   const requestCloseGroupEditor = useCallback((options?: { force?: boolean }) => {
     if (
       options?.force !== true &&
@@ -719,6 +741,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   // ===== 左侧主导航栏分组操作事件监听 =====
   useEffect(() => {
     const handler = (event: Event) => {
+      invalidatePendingChatGroupAction();
       const { action, groupId, group } = (event as CustomEvent).detail ?? {};
       switch (action) {
         case 'create-group':
@@ -1189,6 +1212,8 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     closeMobileOpenApp,
     groupEditorOpen,
     groupEditorMode: editingGroup ? 'edit' : 'create',
+    editingGroupName: editingGroup ? displayQuickLearningLabel(editingGroup.name) : null,
+    isSmallScreen,
     closeGroupEditor: handleMobileHeaderCloseGroupEditor,
     resourceMultiSelectActive,
     resourceMultiSelectToggleRef,

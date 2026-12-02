@@ -188,6 +188,9 @@ function applySnapshot(
   if (pendingHandoff !== null) {
     writePersistedPendingHandoff(pendingHandoff);
   }
+  const localizedError = snapshot.error
+    ? browserApi.localizeBrowserGateMessage(snapshot.error)
+    : null;
   return {
     sessionId: snapshot.sessionId,
     currentUrl: snapshot.currentUrl,
@@ -200,9 +203,9 @@ function applySnapshot(
     history: snapshot.history,
     historyIndex: snapshot.historyIndex,
     agentAutomationSupported: snapshot.agentAutomationSupported,
-    error: snapshot.error,
+    error: localizedError,
     addressDraft: snapshot.currentUrl || '',
-    lastError: snapshot.error,
+    lastError: localizedError,
     userTakeover: snapshot.userTakeover ?? false,
     takeoverReason: snapshot.takeoverReason ?? null,
     ...(snapshot.activeTabId !== undefined ? { activeTabId: snapshot.activeTabId } : {}),

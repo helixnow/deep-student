@@ -188,8 +188,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         // 多选模式或回收站：触屏单击只切换选中，不触发打开
         onSelect('toggle');
       } else {
-        // 移动端范式：单击 = 打开（文件夹进入 / 文件打开），选中态同步更新
-        onSelect('single');
+        // 移动端范式：单击 = 打开（文件夹进入 / 文件打开），活跃态由 activeFileId 表达，不残留单选批量栏
         onOpen();
       }
     } else {

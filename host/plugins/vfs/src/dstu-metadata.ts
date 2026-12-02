@@ -1,7 +1,7 @@
 /** dstu/handlers.rs `dstu_set_metadata` (handlers.rs:3349-4225). */
 import { CommandError } from '../../../kernel/api.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
-import { rustTrim } from '../../../platform/util/portable.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsDatabase, VfsNote } from '../api.ts';
 import { DstuFailure } from './dstu-error.ts';
 import { getFileNode } from './dstu-get.ts';
@@ -32,6 +32,10 @@ import {
   getFolderWithConn,
   updateFolderWithConn,
 } from '../repository/folders.ts';
+import {
+  getActiveNoteFolderIdWithConn,
+  loadExcludedSystemAndMemoryFolderIdsWithConn,
+} from '../repository/resource-scope.ts';
 import {
   getEssaySessionWithConn,
   getEssayWithConn,
@@ -614,10 +618,26 @@ export function isValidStudyCalendarDate(value: string): boolean {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
+export interface NoteReviewStudyContextLike {
+  readonly spaceId: string | null;
+  readonly rootFolderId: string | null;
+  readonly folderIds: readonly string[];
+  readonly kbRestricted?: boolean;
+  readonly mountedResourceIds?: readonly string[];
+}
+
+export type NoteReviewStudyContextResolutionLike =
+  | { readonly kind: 'resolved'; readonly value: NoteReviewStudyContextLike }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
 export interface SetNoteReviewDateArgs {
   noteId: string;
   reviewDate: string | null;
   expectedUpdatedAt: string;
+  studyContext?: NoteReviewStudyContextLike | null;
+  studyContextResolution?: NoteReviewStudyContextResolutionLike | null;
+  canvasNoteId?: string | null;
+  extraMemoryRootIds?: readonly (string | null | undefined)[];
 }
 
 export interface SetNoteReviewDateResult {
@@ -641,10 +661,21 @@ export class NoteReviewDateConflictError extends Error {
   }
 }
 
+function isHiddenSystemNoteTitle(title: string | null | undefined): boolean {
+  if (typeof title !== 'string') return false;
+  const trimmed = rustTrim(title);
+  return utf8ByteLength(trimmed) > 4 && trimmed.startsWith('__') && trimmed.endsWith('__');
+}
+
 export function setNoteReviewDateCommand(
   deps: DstuSetMetadataDeps,
   args: SetNoteReviewDateArgs,
 ): SetNoteReviewDateResult {
+  if (args.studyContextResolution?.kind === 'unavailable') {
+    throw new Error(
+      `STUDY_CONTEXT_UNAVAILABLE: 学习空间上下文当前不可用（${args.studyContextResolution.reason}），已拒绝设置笔记复习日期`,
+    );
+  }
   const rawNoteId = rustTrim(args.noteId);
   if (rawNoteId === '') {
     throw new Error('INVALID_ARGS: note_id must be a non-empty string');
@@ -668,6 +699,39 @@ export function setNoteReviewDateCommand(
   const current = getNoteWithConn(conn, noteId);
   if (current === undefined || current.deletedAt !== undefined) {
     throw new Error(`NOT_FOUND: Note not found: ${noteId}`);
+  }
+
+  // Enforce unconditional system/memory subtree exclusion and TurnStudyContext scope
+  // BEFORE comparing expectedUpdatedAt so unauthorized callers cannot probe timestamps.
+  const excludedFolderIds = loadExcludedSystemAndMemoryFolderIdsWithConn(
+    conn,
+    args.extraMemoryRootIds ?? [],
+  );
+  const folderId = getActiveNoteFolderIdWithConn(conn, noteId);
+  if (isHiddenSystemNoteTitle(current.title) || (folderId !== null && excludedFolderIds.has(folderId))) {
+    throw new Error(
+      'PERMISSION_DENIED: 系统或记忆笔记受保护，禁止通过 note_set_review_date 设置复习日期；请改用 memory_* 工具',
+    );
+  }
+
+  const study =
+    args.studyContextResolution?.kind === 'resolved'
+      ? args.studyContextResolution.value
+      : (args.studyContext ?? null);
+  const kbRestricted =
+    study !== null && (study.kbRestricted ?? (study.spaceId !== null || study.folderIds.length > 0));
+  if (kbRestricted) {
+    const allowedFolderIds = new Set(study!.folderIds.filter((id) => !excludedFolderIds.has(id)));
+    const mountedIds = new Set(study!.mountedResourceIds ?? []);
+    const companionId = typeof args.canvasNoteId === 'string' ? rustTrim(args.canvasNoteId) : '';
+    const allowed =
+      (folderId !== null && allowedFolderIds.has(folderId))
+      || mountedIds.has(noteId)
+      || (typeof current.resourceId === 'string' && mountedIds.has(current.resourceId))
+      || (companionId !== '' && companionId === noteId);
+    if (!allowed) {
+      throw new Error(`NOT_FOUND: Note not found: ${noteId}`);
+    }
   }
 
   let effectiveExpected = expected;

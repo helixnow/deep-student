@@ -292,6 +292,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   const sizeClassRef = useRef<WbSysSizeClass>('wide');
   sizeClassRef.current = sizeClass;
   const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const prevWorkspaceWidthRef = useRef(0);
   const [titlebarTarget, setTitlebarTarget] = useState<HTMLElement | null>(null);
   const [notesChromeSlot, setNotesChromeSlot] = useState<HTMLDivElement | null>(null);
   const [status, setStatus] = useState(() => t('notesWorkspace.status.ready', 'Ready'));
@@ -1242,14 +1243,24 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    if (host.clientWidth > 0 && prevWorkspaceWidthRef.current === 0) {
+      prevWorkspaceWidthRef.current = host.clientWidth;
+    }
     const observer = new ResizeObserver(([entry]) => {
       const width = entry.contentRect.width;
+      const prevWidth = prevWorkspaceWidthRef.current;
+      if (width > 0) {
+        prevWorkspaceWidthRef.current = width;
+      }
       setWorkspaceWidth(width);
       if (width > 0 && !hasMeasuredInitialWidthRef.current) {
         hasMeasuredInitialWidthRef.current = true;
         if (!userToggledBacklinksRef.current) {
           setBacklinksOpen((open) => resolveBacklinksOpenForInitialWidth(open, width));
         }
+      } else if (prevWidth > 560 && width > 0 && width <= 560) {
+        // 宽窗缩窄至 <= 560px 分屏容器时自动收起笔记信息面板，避免挤裁标题；窄态内用户手动打开则保持不覆盖
+        setBacklinksOpen(false);
       }
       const nextSizeClass = classifyWbSysWidth(width);
       const prevSizeClass = sizeClassRef.current;

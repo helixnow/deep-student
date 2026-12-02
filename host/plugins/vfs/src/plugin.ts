@@ -200,6 +200,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       ...folderCommands, ...locationCommands, ...listCommands, ...contentCommands, ...crudCommands,
       ...trashCommands, ...exportCommands,
       'vfs_upload_attachment', 'vfs_upload_file', 'vfs_update_file_content', 'vfs_download_paper',
+      'vfs_import_directory',
     ],
     provides: ['vfsDatabase', 'vfs', 'dstu', 'dstuUpload', 'paperLibrary'],
   },
@@ -754,13 +755,32 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
       droppedGrants,
     });
-    registerHostNative<DirectoryImportRequest>(
+    ctx.commands.register<DirectoryImportRequest>(
       'vfs_import_directory',
-      (args, call) =>
-        vfsImportDirectoryCommand(directoryImportDeps(), {
-          ...(args ?? {}),
-          windowLabel: call.source.window,
-        }),
+      (args, call) => {
+        const {
+          toolContext: _ignoredToolContext,
+          windowLabel: _ignoredWindowLabel,
+          ...safeArgs
+        } = (args ?? {}) as Record<string, unknown>;
+        const windowLabel =
+          (call as { window?: { label?: string | null } }).window?.label
+          ?? call.source?.window
+          ?? null;
+        const rawSessionId = safeArgs.sessionId;
+        const trustedSessionId =
+          typeof rawSessionId === 'string' && rawSessionId.trim() !== ''
+            ? rawSessionId.trim()
+            : undefined;
+        return vfsImportDirectoryCommand(directoryImportDeps(), {
+          ...(safeArgs as DirectoryImportRequest),
+          windowLabel,
+          toolContext: {
+            session_id: trustedSessionId,
+            isCancelled: () => Boolean(call.signal?.aborted),
+          },
+        });
+      },
     );
 
     ctx.effect(() => () => {

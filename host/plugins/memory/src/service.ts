@@ -1125,9 +1125,10 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       .filter(tag => tag.startsWith(TAG_REF_PREFIX))
       .map(tag => tag.slice(TAG_REF_PREFIX.length))
       .filter(refId => {
-        if (ns.mode === 'unscoped') return true;
         const target = getNote(this.deps, this.db, refId);
-        return target !== undefined && isNoteReadableInNamespace(this.db, target, ns);
+        if (target === undefined) return false;
+        if (ns.mode === 'unscoped') return true;
+        return isNoteReadableInNamespace(this.db, target, ns);
       });
   }
   getRelatedIds(noteId: string): string[] { return this.getRelated(noteId); }

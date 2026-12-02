@@ -681,13 +681,15 @@ function DesktopWorkspaceLeading({
       ]
     : [{ id: 'view-root', label: desktopShellViewLabel }];
 
+  const hasRegisteredBreadcrumbs = Boolean(
+    registeredConfig?.breadcrumbs && registeredConfig.breadcrumbs.length > 0,
+  );
   const breadcrumbs =
+    (hasRegisteredBreadcrumbs ? registeredConfig!.breadcrumbs! : null) ??
     chatBreadcrumbs ??
-    (registeredConfig?.breadcrumbs && registeredConfig.breadcrumbs.length > 0
-      ? registeredConfig.breadcrumbs
-      : fallbackBreadcrumbs);
+    fallbackBreadcrumbs;
 
-  const meta = chatBreadcrumbs ? (
+  const meta = !hasRegisteredBreadcrumbs && chatBreadcrumbs ? (
     <>
       <GoalStatusChip sessionId={currentChatHeaderSessionId!} />
       {registeredConfig?.meta}

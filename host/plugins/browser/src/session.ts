@@ -181,6 +181,26 @@ export class BrowserSession {
     return copy;
   }
 
+  /** Restore navigation/history fields without clobbering ownership, takeover, or tab-share state. */
+  restoreNavigationFrom(other: BrowserSession): void {
+    const copy = other.clone();
+    this.title = copy.title;
+    this.url = copy.url;
+    this.history = copy.history;
+    this.historyIndex = copy.historyIndex;
+    this.loading = copy.loading;
+    this.refEpoch = copy.refEpoch;
+    this.updatedAt = copy.updatedAt;
+    if (this.sharedTab === null && copy.sharedTab !== null) {
+      const restoredOrigin = sanitizeSharedOrigin(copy.url);
+      if (restoredOrigin !== null && restoredOrigin === copy.sharedTab.origin && this.activeTabId === copy.sharedTab.tabId) {
+        this.sharedTab = { ...copy.sharedTab };
+      }
+    } else if (this.sharedTab?.kind === 'user_tab') {
+      this.invalidateUserShareOnTabOrOriginChange(this.activeTabId, this.url, this.updatedAt);
+    }
+  }
+
   /** In-place replacement matching Rust `*session = other.clone()`. */
   restoreFrom(other: BrowserSession): void {
     const copy = other.clone();

@@ -93,6 +93,7 @@ function createFixture() {
   const surface = new RecordingSurface();
   const db = {
     activeDir: () => dir,
+    isOpen: () => false,
     ensureOpen: () => {},
     execute: () => ({ changes: 0 }),
     query: () => [],
@@ -121,7 +122,7 @@ function createFixture() {
     isCancelled: () => false,
   } as unknown as ExecutionContext;
 
-  return { surface, service, executor, ctx };
+  return { surface, service, settings, executor, ctx };
 }
 
 afterEach(() => {
@@ -266,5 +267,125 @@ describe('PR-06-1: browser untrusted nonce boundary & ephemeral context partitio
     expect(resumed.snapshot).toMatch(/^<untrusted_web_content\b[^>]*\bnonce="[0-9a-f]{24}"/i);
     expect(resumed.snapshot?.match(/<\s*\/\s*untrusted_web_content/gi)).toHaveLength(1);
     expect(resumed.snapshot).toContain('&lt;/untrusted_web_content>');
+  });
+
+  it('[P1-2] redacts raw user_tab URLs (query tokens, paths, fragments) across handback snapshots, browser actions, and screenshot handles', async () => {
+    const { surface, service, settings, ctx } = createFixture();
+    const rawSecretUrl = 'https://canvas.instructure.com/courses/777/grades?access_token=oauth_secret_xyz987#private_anchor';
+    const expectedOrigin = 'https://canvas.instructure.com';
+    const artifactDir = fs.mkdtempSync(join(tmpdir(), 'dstu-browser-shot-'));
+    tempDirs.push(artifactDir);
+    const uploadDir = fs.mkdtempSync(join(tmpdir(), 'dstu-browser-upload-'));
+    tempDirs.push(uploadDir);
+    fs.writeFileSync(join(uploadDir, 'hw.txt'), 'homework submission');
+
+    let snapshotShouldFail = false;
+    Object.assign(surface, {
+      listTabs: async () => [{ tabId: 'tab_user_1', url: rawSecretUrl, title: 'Canvas Course', active: true }],
+      snapshot: async () => {
+        if (snapshotShouldFail) throw new Error('simulated bridge snapshot timeout');
+        return { tree: 'Course syllabus', epoch: 2, url: rawSecretUrl, title: 'Canvas Course' };
+      },
+      extractContent: async () => ({ markdown: 'Assignment instructions', title: 'Canvas Course', url: rawSecretUrl }),
+      hover: async () => ({ ok: true }),
+      pressKey: async () => ({ ok: true }),
+      selectOption: async () => ({ ok: true }),
+      waitFor: async () => ({ ok: true }),
+      goBack: async () => ({ ok: true }),
+      screenshot: async () => ({
+        available: true as const,
+        capability: 'browser_visible_webview_screenshot',
+        mimeType: 'image/png' as const,
+        width: 800,
+        height: 600,
+        dataBase64: Buffer.from('fake-png-bytes').toString('base64'),
+      }),
+    });
+
+    const executor = new BrowserToolExecutor({
+      service: () => service,
+      settings: settings as unknown as SettingsStore,
+      featureFlagEnabled: () => true,
+      artifactRoot: () => artifactDir,
+      runtimeRoots: () => ({
+        rootById: () => ({
+          id: 'artifacts',
+          label: 'Artifacts',
+          description: 'Session artifacts',
+          configured: true,
+          kind: 'artifact',
+          path: uploadDir,
+          access: 'read_write',
+          session_scoped: true,
+        }),
+        revalidate: () => fs.realpathSync(uploadDir),
+      }),
+      now: () => new Date('2026-12-02T00:00:00.000Z'),
+    });
+
+    // User opens a tab directly (`fromAgent: false`, `chatSessionId: null`), then hands control to Agent (`grantKind === 'user_tab'`)
+    const userOpened = await service.openSession({
+      url: rawSecretUrl,
+      displayName: null,
+      chatSessionId: null,
+      width: null,
+      height: null,
+      focused: true,
+      reuseExisting: false,
+      fromAgent: false,
+    });
+    await service.navigate(userOpened.id, rawSecretUrl, false, false);
+    service.takeOverWithReason('login_required');
+    const handoffId = service.getState(userOpened.id)?.pendingHandoff?.handoffId;
+    expect(handoffId).toBeTruthy();
+
+    const resumed = await service.resumeAgentControl({
+      sessionId: userOpened.id,
+      handoffId: handoffId!,
+      chatSessionId: 'chat-pr06',
+    });
+    expect(resumed.origin).toBe(expectedOrigin);
+    expect(resumed.snapshot).toContain(`source="${expectedOrigin}"`);
+    expect(resumed.snapshot).not.toContain('oauth_secret_xyz987');
+    expect(resumed.snapshot).not.toContain('private_anchor');
+    expect(resumed.snapshot).not.toContain('/courses/777');
+
+    const assertNoRawLeak = (label: string, payload: unknown): void => {
+      const serialized = JSON.stringify(payload);
+      expect(serialized, `${label} leaked token`).not.toContain('oauth_secret_xyz987');
+      expect(serialized, `${label} leaked fragment`).not.toContain('private_anchor');
+      expect(serialized, `${label} leaked path`).not.toContain('/courses/777');
+    };
+
+    for (const [toolName, toolArgs] of [
+      ['browser_click', { ref: 'e1', include_snapshot: false }],
+      ['browser_type', { ref: 'e1', text: 'answer', include_snapshot: false }],
+      ['browser_hover', { ref: 'e1', include_snapshot: false }],
+      ['browser_press_key', { key: 'Enter', include_snapshot: false }],
+      ['browser_select_option', { ref: 'e1', values: ['opt1'], include_snapshot: false }],
+      ['browser_wait_for', { load_state: 'load', include_snapshot: false }],
+      ['browser_observe', { kind: 'console' }],
+      ['browser_extract_content', {}],
+      ['browser_file_upload', { ref: 'e1', files: [{ root_id: 'artifacts', relative_path: 'hw.txt' }], include_snapshot: false }],
+      ['browser_scroll', { direction: 'down', include_snapshot: false }],
+      ['browser_screenshot', {}],
+    ] as const) {
+      const res = await executor.execute({ id: `call-${toolName}`, name: toolName, arguments: toolArgs as Record<string, JsonValue> }, ctx);
+      expect(res.success, `${toolName} failed: ${String(res.error)}`).toBe(true);
+      expect((res.output as { url?: string }).url).toBe(expectedOrigin);
+      assertNoRawLeak(toolName, res.output);
+    }
+
+    // Verify navigate & back fallback paths when post-navigation snapshot throws
+    snapshotShouldFail = true;
+    for (const [toolName, toolArgs] of [
+      ['browser_navigate', { url: 'https://canvas.instructure.com/ assignments'.replace(' ', '') }],
+      ['browser_back', {}],
+    ] as const) {
+      const res = await executor.execute({ id: `call-fb-${toolName}`, name: toolName, arguments: toolArgs as Record<string, JsonValue> }, ctx);
+      expect(res.success, `${toolName} fallback failed: ${String(res.error)}`).toBe(true);
+      expect((res.output as { url?: string }).url).toBe(expectedOrigin);
+      assertNoRawLeak(`${toolName}-fallback`, res.output);
+    }
   });
 });

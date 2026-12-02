@@ -950,7 +950,7 @@
     "extractFailed": "提取网页正文失败：{{error}}",
     "headlessHint": "当前浏览器会话正在后台无头模式运行",
     "promoteForeground": "切换到前台显示",
-    "unsupportedHint": "当前运行环境暂不支持本地内嵌浏览器，建议使用远程 CDP 连接或桌面端模式。",
+    "unsupportedHint": "当前运行环境暂不支持本地内嵌浏览器，请在桌面客户端中使用内置浏览器，或连接受管浏览器服务后重试。",
     "remoteConnecting": "正在连接远程浏览器画面…",
     "remoteViewportHint": "远程浏览器交互视图（可直接点击、滚动和输入）",
     "resumeAgentControl": "我已完成，继续",

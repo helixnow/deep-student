@@ -29,6 +29,10 @@ export const browserMessages = {
     i18n.t('settings:browserRuntime.unsupported', {
       defaultValue: '内置浏览器不可用：当前运行环境不支持内置浏览器或未配置远程浏览器连接',
     }),
+  webuiRuntimeUnavailable: (): string =>
+    i18n.t('settings:browserRuntime.webuiRuntimeUnavailable', {
+      defaultValue: '当前网页版环境暂不支持直接打开外部网页，请在桌面客户端中使用内置浏览器，或在连接受管浏览器服务后重试。',
+    }),
   userTakeoverBlocked: (): string =>
     i18n.t('settings:browserRuntime.userTakeoverBlocked', {
       defaultValue: '当前浏览器处于手动接管状态，请在完成登录或验证后点击「我已完成，继续」',

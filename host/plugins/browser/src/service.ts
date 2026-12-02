@@ -493,7 +493,7 @@ export function applyPendingNavigation(
 }
 
 export function rollbackPendingNavigation(session: BrowserSession, attempt: PendingNavigation): void {
-  session.restoreFrom(attempt.rollback);
+  session.restoreNavigationFrom(attempt.rollback);
   session.markLoaded();
 }
 

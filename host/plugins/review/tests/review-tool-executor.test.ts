@@ -492,5 +492,121 @@ describe('ReviewToolExecutor service failure text', () => {
       study_mastery: 0.75,
       custom_badge: 'important',
     });
+
+    // 4. [P1-1] System/memory exclusion, cross-space denial without OCC timestamp leak, and fail-closed on unavailable
+    const nowMs = Date.now();
+    for (const [fid, title, parentId] of [
+      ['fld_rev_sys', '__system__', undefined],
+      ['fld_rev_mem_a', 'space_a_mem', 'fld_rev_sys'],
+      ['fld_rev_kb_a', 'Space A KB', undefined],
+      ['fld_rev_kb_b', 'Space B KB', undefined],
+    ] as const) {
+      host.ctx.vfsRepo.folders.createFolder(vfsDb, {
+        id: fid,
+        parentId,
+        title,
+        isExpanded: true,
+        isFavorite: false,
+        sortOrder: 0,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    }
+    host.ctx.vfsRepo.studySpaces.upsertProfile(vfsDb, {
+      spaceId: 'grp_rev_a',
+      rootFolderId: 'fld_rev_kb_a',
+      memoryFolderId: 'fld_rev_mem_a',
+      memoryScope: 'space_isolated',
+    });
+
+    const memNote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Memory Private Note', content: 'Private memory content', tags: [] },
+      'fld_rev_mem_a',
+    );
+    const spaceANote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Space A Physics Note', content: 'Space A content', tags: [] },
+      'fld_rev_kb_a',
+    );
+    const spaceBNote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Space B Chemistry Note', content: 'Space B content', tags: [] },
+      'fld_rev_kb_b',
+    );
+
+    const callScoped = async (args: unknown, studyOverrides: Partial<ExecutionContext>) => {
+      const { ctx, recorded } = executionContext(true);
+      Object.assign(ctx, studyOverrides);
+      const result = await executor.execute(
+        { id: 'call_scoped_rev', name: 'builtin-note_set_review_date', arguments: args },
+        ctx,
+      );
+      return { result, recorded };
+    };
+
+    // Unconditional denial on memory note even with unscoped context AND stale expected_updated_at (must NOT leak current_updated_at)
+    const memDenied = await callScoped(
+      { note_id: memNote.id, date: '2026-12-25', expected_updated_at: '2020-01-01T00:00:00.000Z' },
+      { study_context: null, study_context_resolution: null },
+    );
+    expect(memDenied.result.success).toBe(false);
+    expect(memDenied.result.error).not.toContain('NOTE_REVIEW_DATE_CONFLICT');
+    expect(memDenied.result.error).not.toContain(memNote.updatedAt);
+
+    const spaceBCtxOverrides: Partial<ExecutionContext> = {
+      study_context: {
+        sessionId: 'sess_rev_b',
+        spaceId: 'grp_rev_b',
+        workspaceId: null,
+        runtimeRootId: null,
+        rootFolderId: 'fld_rev_kb_b',
+        spaceRootFolderPath: null,
+        folderIds: ['fld_rev_kb_b'],
+        mountedResourceIds: [],
+        memoryFolderId: null,
+        contextLabel: 'Space B KB',
+        memoryScope: 'space_isolated',
+        kbRestricted: true,
+      },
+      study_context_resolution: {
+        kind: 'resolved',
+        value: {
+          sessionId: 'sess_rev_b',
+          spaceId: 'grp_rev_b',
+          workspaceId: null,
+          runtimeRootId: null,
+          rootFolderId: 'fld_rev_kb_b',
+          spaceRootFolderPath: null,
+          folderIds: ['fld_rev_kb_b'],
+          mountedResourceIds: [],
+          memoryFolderId: null,
+          contextLabel: 'Space B KB',
+          memoryScope: 'space_isolated',
+          kbRestricted: true,
+        },
+      },
+    };
+
+    // Session B cannot set review date on Space A's KB note (and must not leak Space A's updatedAt via conflict error)
+    const crossSpaceDenied = await callScoped(
+      { note_id: spaceANote.id, date: '2026-12-25', expected_updated_at: '2020-01-01T00:00:00.000Z' },
+      spaceBCtxOverrides,
+    );
+    expect(crossSpaceDenied.result.success).toBe(false);
+    expect(crossSpaceDenied.result.error).not.toContain('NOTE_REVIEW_DATE_CONFLICT');
+    expect(crossSpaceDenied.result.error).not.toContain(spaceANote.updatedAt);
+
+    // Session B CAN set review date on Space B's own KB note
+    const inScopeAllowed = await callScoped(
+      { note_id: spaceBNote.id, date: '2026-12-25', expected_updated_at: spaceBNote.updatedAt },
+      spaceBCtxOverrides,
+    );
+    expect(inScopeAllowed.result.success).toBe(true);
+
+    // Unavailable study_context_resolution fails closed
+    const unavailableDenied = await callScoped(
+      { note_id: spaceBNote.id, date: '2026-12-26', expected_updated_at: spaceBNote.updatedAt },
+      { study_context_resolution: { kind: 'unavailable', reason: 'group_not_found' } },
+    );
+    expect(unavailableDenied.result.success).toBe(false);
+    expect(unavailableDenied.result.error).toContain('group_not_found');
   });
 });

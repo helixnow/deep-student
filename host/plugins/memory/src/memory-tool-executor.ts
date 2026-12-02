@@ -307,11 +307,11 @@ export class MemoryToolExecutor implements ToolExecutor {
       const usedId = note.noteId;
       queueMicrotask(() => service.recordUsed([usedId]));
     }
-    const tags = service.getTags(note.noteId);
-    const references = tags.filter(tag => tag.startsWith('_ref:')).map(tag => tag.slice('_ref:'.length));
-    let related = references;
-    try { related = service.filterAlive(references); }
-    catch (error) { this.deps.log.warn(`[MemoryToolExecutor] Failed to filter dangling _ref targets: ${errorText(error)}`); }
+    const rawTags = service.getTags(note.noteId);
+    const tags = rawTags.filter(tag => !tag.startsWith('_ref:'));
+    let related: string[] = [];
+    try { related = service.getRelated(note.noteId); }
+    catch (error) { this.deps.log.warn(`[MemoryToolExecutor] Failed to resolve scoped _ref targets: ${errorText(error)}`); }
     return {
       found: true, note_id: note.noteId, title: note.title, content: note.content, folder_path: note.folderPath,
       tags, related_note_ids: related, updated_at: note.updatedAt,

@@ -323,7 +323,7 @@ const TabStrip: React.FC<{
   onNewTab: () => void;
 }> = ({ tabs, activeTabId, inTitlebar = false, onSelectTab, onCloseTab, onNewTab }) => {
   const { t } = useTranslation('workbench');
-  if (tabs.length <= 1) return null;
+  if (tabs.length === 0) return null;
 
   return (
     <div
@@ -1705,11 +1705,13 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     void refreshTabs();
   }, [refreshTabs, session.sessionId, session.currentUrl, session.title]);
 
+  const visibleTabs = !gatesDisabled && session.sessionId ? session.tabs : [];
+
   return (
     <>
       {titlebarTarget ? createPortal(
         <TabStrip
-          tabs={session.tabs}
+          tabs={visibleTabs}
           activeTabId={session.activeTabId}
           inTitlebar
           onSelectTab={handleSelectTab}
@@ -1728,7 +1730,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       >
         {!titlebarTarget ? (
           <TabStrip
-            tabs={session.tabs}
+            tabs={visibleTabs}
             activeTabId={session.activeTabId}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
@@ -1756,13 +1758,13 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           onSubmit={handleNavigate}
         />
         <div className="wb-browser-toolbar-actions">
-          {!gatesDisabled && session.sessionId ? (
+          {!gatesDisabled ? (
             <>
               <DsButton
                 variant="ghost"
                 size="sm"
                 iconOnly
-                disabled={sharingBusy}
+                disabled={!session.sessionId || sharingBusy}
                 aria-pressed={session.sharedTab?.kind === 'user_tab'}
                 className={cn(session.sharedTab?.kind === 'user_tab' && 'wb-browser-share-active')}
                 onClick={handleToggleShareTab}
@@ -1783,18 +1785,20 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                   <ShareNetwork size={16} weight="bold" aria-hidden />
                 )}
               </DsButton>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                iconOnly
-                disabled={extracting}
-                onClick={handleExtractContent}
-                aria-label={t('browser.extractContent')}
-                title={t('browser.extractContent')}
-              >
-                <FileText size={16} weight="bold" aria-hidden />
-              </DsButton>
-              {session.tabs.length <= 1 ? (
+              {session.sessionId ? (
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  disabled={extracting}
+                  onClick={handleExtractContent}
+                  aria-label={t('browser.extractContent')}
+                  title={t('browser.extractContent')}
+                >
+                  <FileText size={16} weight="bold" aria-hidden />
+                </DsButton>
+              ) : null}
+              {visibleTabs.length === 0 ? (
                 <DsButton
                   variant="ghost"
                   size="sm"

@@ -178,6 +178,12 @@ function formatToolError(code: string, message: string): string {
   return `[${code}] ${message}`;
 }
 
+export function exposedStateUrl(state: BrowserSessionState): string {
+  return state.sharedTab?.kind === 'user_tab'
+    ? (state.sharedTab.origin || sanitizeSharedOrigin(state.url) || '')
+    : state.url;
+}
+
 function isTruthy(raw: string): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
@@ -539,9 +545,9 @@ export class BrowserToolExecutor {
     const latestState = service.getActiveState() ?? state;
     const shared = latestState.sharedTab ?? state.sharedTab ?? null;
     const isUserSharedTab = shared?.kind === 'user_tab';
-    const sanitizedOrigin = shared?.origin ?? sanitizeSharedOrigin(data.url || latestState.url);
-    const exposedUrl = isUserSharedTab && sanitizedOrigin !== null
-      ? sanitizedOrigin
+    const sanitizedOrigin = shared?.origin || sanitizeSharedOrigin(data.url || latestState.url);
+    const exposedUrl = isUserSharedTab
+      ? (sanitizedOrigin || '')
       : (data.url || latestState.url);
     const exposedTitle = boundSharedTitle(data.title || latestState.title);
     const activeTabId = shared?.tabId ?? latestState.activeTabId ?? latestState.id;
@@ -591,14 +597,17 @@ export class BrowserToolExecutor {
       headless,
       ...(ephemeral ? { ephemeral: true } : {}),
     });
+    const exposedSession = state.sharedTab?.kind === 'user_tab'
+      ? { ...state, url: exposedStateUrl(state) }
+      : state;
     try {
       const snapshot = await this.takeSnapshot(service, state, snapshotArgs({}));
-      return { ...snapshot, opened: true, session: state as unknown as JsonValue };
+      return { ...snapshot, opened: true, session: exposedSession as unknown as JsonValue };
     } catch (error) {
       return {
         ok: true,
         opened: true,
-        session: state as unknown as JsonValue,
+        session: exposedSession as unknown as JsonValue,
         snapshot: null,
         bridge_warning: mapAnyError(error),
       };
@@ -616,7 +625,7 @@ export class BrowserToolExecutor {
     } catch (error) {
       return {
         ok: true,
-        url: state.url,
+        url: exposedStateUrl(state),
         title: state.title,
         session_id: state.id,
         snapshot: null,
@@ -683,7 +692,7 @@ export class BrowserToolExecutor {
       ...('ref' in target ? { ref: target.ref } : { x: target.x, y: target.y }),
       element: args.element ?? null,
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -723,7 +732,7 @@ export class BrowserToolExecutor {
       element: args.element ?? null,
       submit,
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -757,7 +766,7 @@ export class BrowserToolExecutor {
       ...('ref' in target ? { ref: target.ref } : { x: target.x, y: target.y }),
       element: args.element ?? null,
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -798,7 +807,7 @@ export class BrowserToolExecutor {
       key,
       modifiers: modifiers ?? [],
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -838,7 +847,7 @@ export class BrowserToolExecutor {
       values: rawValues,
       element: args.element ?? null,
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -885,7 +894,7 @@ export class BrowserToolExecutor {
       ok: true,
       action: 'wait_for',
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -927,8 +936,8 @@ export class BrowserToolExecutor {
     const effectiveTruncated = typeof obj.truncated === 'boolean' ? obj.truncated : truncated;
     const rawPageUrl = typeof obj.url === 'string' ? obj.url : state.url;
     const isUserSharedTab = state.sharedTab?.kind === 'user_tab';
-    const sanitizedOrigin = state.sharedTab?.origin ?? sanitizeSharedOrigin(rawPageUrl);
-    const pageUrl = isUserSharedTab && sanitizedOrigin !== null ? sanitizedOrigin : rawPageUrl;
+    const sanitizedOrigin = state.sharedTab?.origin || sanitizeSharedOrigin(rawPageUrl);
+    const pageUrl = isUserSharedTab ? (sanitizedOrigin || '') : rawPageUrl;
     const pageTitle = boundSharedTitle(typeof obj.title === 'string' ? obj.title : state.title);
     return {
       ok: true,
@@ -1086,9 +1095,7 @@ export class BrowserToolExecutor {
         : [];
       this.assertNotTakenOver(service, OBSERVE_TOOL, initialGeneration);
     }
-    const exposedUrl = state.sharedTab?.kind === 'user_tab'
-      ? state.sharedTab.origin
-      : state.url;
+    const exposedUrl = exposedStateUrl(state);
     return {
       ok: true,
       action: 'observe',
@@ -1237,7 +1244,7 @@ export class BrowserToolExecutor {
       element: args.element ?? null,
       files: resultFiles,
       result: bridgeResult,
-      url: active.url,
+      url: exposedStateUrl(active),
       session_id: active.id,
       submitted: false,
     };
@@ -1298,7 +1305,7 @@ export class BrowserToolExecutor {
       ok: true,
       action: 'scroll',
       result,
-      url: state.url,
+      url: exposedStateUrl(state),
       session_id: state.id,
     };
     if (includeSnapshot) {
@@ -1326,7 +1333,7 @@ export class BrowserToolExecutor {
     } catch (error) {
       return {
         ok: true,
-        url: state.url,
+        url: exposedStateUrl(state),
         title: state.title,
         session_id: state.id,
         snapshot: null,
@@ -1373,6 +1380,8 @@ export class BrowserToolExecutor {
     const state = service.getActiveState();
     if (state === null) throw formatToolError('BROWSER_NO_SESSION', '浏览器未打开');
     this.assertNotTakenOver(service, SCREENSHOT_TOOL, initialGeneration);
+    const exposedUrl = exposedStateUrl(state);
+    const handleSourceUri = exposedUrl || 'about:blank';
     if (typeof service.screenshot !== 'function') {
       return {
         ok: true,
@@ -1382,7 +1391,7 @@ export class BrowserToolExecutor {
         reasonCode: 'PLATFORM_API_UNAVAILABLE',
         reason: '当前 Tauri/Wry 平台未提供嵌入式 WebView 可见区域截图接口',
         session_id: state.id,
-        url: state.url,
+        url: exposedUrl,
         object_handle: null,
       };
     }
@@ -1410,7 +1419,7 @@ export class BrowserToolExecutor {
         reasonCode,
         reason,
         session_id: state.id,
-        url: state.url,
+        url: exposedUrl,
         object_handle: null,
       };
     }
@@ -1423,7 +1432,7 @@ export class BrowserToolExecutor {
         reasonCode: 'PLATFORM_API_UNAVAILABLE',
         reason: '截图返回空数据',
         session_id: state.id,
-        url: state.url,
+        url: exposedUrl,
         object_handle: null,
       };
     }
@@ -1449,12 +1458,12 @@ export class BrowserToolExecutor {
         objectHandle = new TaskObjectHandleBuilder(
           `browser_screenshot:${uuid}`, 'file', fileName, 'browser_screenshot',
         )
-          .sourceUri(state.url)
+          .sourceUri(handleSourceUri)
           .tool('browser_screenshot')
           .derivedEdge(withParamsHash(
-            derivedEdge(state.url, 'browser.screenshot'),
+            derivedEdge(handleSourceUri, 'browser.screenshot'),
             hashTransformParams({
-              url: state.url,
+              url: exposedUrl,
               mime_type: shot.mimeType,
               width: shot.width,
               height: shot.height,
@@ -1489,7 +1498,7 @@ export class BrowserToolExecutor {
       available: true,
       capability: shot.capability,
       session_id: state.id,
-      url: state.url,
+      url: exposedUrl,
       width: shot.width,
       height: shot.height,
       mime_type: shot.mimeType,

@@ -147,7 +147,7 @@ export {
 } from './src/grants.ts';
 export type { DelegatedGrant, GrantDenial, ToolScope, ObjectScope } from './src/grants.ts';
 export type {
-  ToolFacePrefixSnapshot, MicrocompactAnchor, MemoryKernelFrozenBinding, MemoryKernelFrozenRecord,
+  ToolFacePrefixSnapshot, MicrocompactAnchor, MemoryKernelFrozenBinding, MemoryKernelFrozenPreferences, MemoryKernelFrozenRecord,
   ReconciledInferenceBoundary, SessionInferenceBoundary,
 } from './src/session-metadata.ts';
 export {

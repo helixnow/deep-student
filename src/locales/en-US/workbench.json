@@ -950,7 +950,7 @@
     "extractFailed": "Failed to extract page text: {{error}}",
     "headlessHint": "This browser session is running in background headless mode",
     "promoteForeground": "Show in foreground",
-    "unsupportedHint": "The local embedded browser is unavailable in this runtime. Use Remote CDP or desktop mode instead.",
+    "unsupportedHint": "The local embedded browser is unavailable in this environment. Use the desktop app's built-in browser or connect a managed browser runtime.",
     "remoteConnecting": "Connecting to remote browser stream...",
     "remoteViewportHint": "Interactive remote browser view (click, scroll, and type directly)",
     "resumeAgentControl": "Done, continue",

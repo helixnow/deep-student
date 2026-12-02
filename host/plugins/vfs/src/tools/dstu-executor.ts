@@ -165,9 +165,15 @@ export function mimeTypeFromName(name: string): string {
   return directoryMimeTypeFromName(name);
 }
 
+export type DstuRuntimeRootContext = Partial<
+  Pick<ExecutionContext, 'session_id' | 'skill_package_roots' | 'tauri_window' | 'study_context'>
+> & {
+  isCancelled?: () => boolean;
+};
+
 /** L05 runtime authorization; no local root whitelist is substituted. */
 export interface DstuUploadRoots {
-  rootById(rootId: string, context: DstuToolContext): RuntimeRoot;
+  rootById(rootId: string, context: DstuRuntimeRootContext): RuntimeRoot;
   revalidate(root: RuntimeRoot): string;
 }
 /** L11 policy + L13b vfs_upload_file business entry, including all indexing/OCR side effects. */
@@ -175,7 +181,7 @@ export interface DstuUploadPort {
   isSupportedUploadType(name: string, mimeType: string): boolean;
   maxUploadSizeBytes(mimeType: string): number;
   stageFromPath?(sourcePath: string, name: string, maxBytes: number): Promise<{ uploadId: string; size: number }>;
-  upload(params: VfsUploadFileParams, context?: DstuToolContext): Promise<VfsUploadFileResult>;
+  upload(params: VfsUploadFileParams, context?: DstuRuntimeRootContext): Promise<VfsUploadFileResult>;
 }
 export type DstuToolContext = Pick<
   ExecutionContext,

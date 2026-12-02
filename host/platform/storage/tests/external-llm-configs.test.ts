@@ -177,4 +177,39 @@ describe('externalLlmConfigs platform reader', () => {
     expect(singleFile.kind).toBe('sqlite-rows');
     expect(singleFile.sqliteTables?.providers).toHaveLength(1);
   });
+
+  it('does not let an empty opencode.jsonc stub shadow a populated opencode.json in the same directory', async () => {
+    const root = makeTempRoot();
+    const home = path.join(root, 'home-shadow');
+    const opencodeDir = path.join(home, '.config', 'opencode');
+    fs.mkdirSync(opencodeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(opencodeDir, 'opencode.jsonc'),
+      '{\n  "$schema": "https://opencode.ai/config.json"\n}\n',
+    );
+    fs.writeFileSync(
+      path.join(opencodeDir, 'opencode.json'),
+      JSON.stringify({
+        provider: {
+          deepseek: {
+            options: { baseURL: 'https://api.deepseek.com/v1', apiKey: 'sk-test-shadow-8888' },
+          },
+        },
+      }),
+    );
+
+    const service = createExternalLlmConfigsService({
+      home,
+      config: path.join(home, 'Library', 'Application Support'),
+      data: path.join(home, '.local', 'share'),
+      dataLocal: path.join(home, '.local', 'share'),
+      temp: path.join(root, 'tmp-shadow'),
+      env: {},
+    });
+
+    const scanned = await service.scanDefaultSources();
+    const opencodeSources = scanned.sources.filter((s) => s.source === 'opencode');
+    expect(opencodeSources.length).toBeGreaterThanOrEqual(2);
+    expect(opencodeSources.some((s) => s.text?.includes('sk-test-shadow-8888'))).toBe(true);
+  });
 });

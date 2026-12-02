@@ -203,6 +203,17 @@ export const entries: TableClassification[] = [
       },
   {
         database: "chat_v2",
+        table_name: "chat_v2_compaction_memory_flushes",
+        primary_key: "segment_id",
+        category: "LocalRuntime",
+        conflict_policy: "NoConflict",
+        business_unique_keys: "",
+        has_json_blobs: true,
+        merge_notes:
+          "Local compaction memory-flush extraction ledger keyed by segment_id (FK compaction_id); must not trigger duplicate memory extraction across devices",
+      },
+  {
+        database: "chat_v2",
         table_name: "sleep_block",
         primary_key: "id",
         category: "LocalRuntime",

@@ -1,7 +1,7 @@
 /** 通用 OpenAI 兼容适配器（adapters/generic_openai.rs）。 */
 import type { ApiConfig } from '../../api.ts';
 import { baseUrlHost, resolvesToOfficialOpenai, shouldUseOpenaiResponsesForConfig } from '../protocol.ts';
-import { resolveAlwaysThinkingFallback } from '../reasoning_level_map.ts';
+import { findReasoningLevelProfile, resolveAlwaysThinkingFallback } from '../reasoning_level_map.ts';
 import {
   BaseAdapter, getTrimmedEffort, mergeExtraBody, resolveEnableThinking, type JsonObject,
 } from './base.ts';
@@ -88,7 +88,29 @@ function normalizeEffortForModel(config: ApiConfig, effort: string): string | nu
   if (effort.trim().toLowerCase() === 'max' && (isMaxCapableGptFamily(config) || isRelayHost(config))) {
     return 'max';
   }
-  return normalizeStandardEffort(effort);
+  const std = normalizeStandardEffort(effort);
+  if (std === null) return null;
+  if (std !== 'max' && std !== 'xhigh') {
+    const profile = findReasoningLevelProfile(config);
+    if (profile !== null && !profile.levels.includes(std)) {
+      const aliased = profile.levelAliases[std];
+      if (aliased !== undefined && profile.levels.includes(aliased)) {
+        return aliased;
+      }
+    }
+  }
+  return std;
+}
+
+function defaultEnabledEffortForModel(config: ApiConfig): string {
+  const profile = findReasoningLevelProfile(config);
+  if (profile === null || profile.levels.includes('medium')) return 'medium';
+  if (profile.defaultLevel !== null && profile.levels.includes(profile.defaultLevel)) {
+    return profile.defaultLevel;
+  }
+  const aliased = profile.levelAliases.medium;
+  if (aliased !== undefined && profile.levels.includes(aliased)) return aliased;
+  return 'high';
 }
 
 function effortFromBudget(budget: number): string {
@@ -271,7 +293,8 @@ export class GenericOpenAIAdapter extends BaseAdapter {
       const enableThinkingValue = resolveEnableThinking(config, enableThinking);
       const normalized = enableThinkingValue
         ? (config.thinkingBudget !== null && config.thinkingBudget !== undefined
-          ? effortFromBudget(config.thinkingBudget) : 'medium')
+          ? (normalizeEffortForModel(config, effortFromBudget(config.thinkingBudget)) ?? defaultEnabledEffortForModel(config))
+          : defaultEnabledEffortForModel(config))
         : (forcedFallback?.reasoningEffort ?? 'none');
       if (!(isNvidia && normalized === 'none' && config.reasoningEffort === null)) {
         insertReasoningEffort(body, config, normalized);

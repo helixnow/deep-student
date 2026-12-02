@@ -83,8 +83,26 @@ export function isCommandMissingError(err: unknown): boolean {
 /** Map Rust/English gate internals to user-facing copy in the current UI language. */
 export function localizeBrowserGateMessage(message: string): string {
   const raw = message.trim();
-  const stripped = raw.replace(/^GATES_CLOSED:\s*/i, '').trim();
+  if (!raw) return raw;
+  const withoutGenericPrefix = raw
+    .replace(/^(?:(?:Validation error|Runtime error|Browser error|Error)\s*:\s*)+/i, '')
+    .trim();
+  const stripped = withoutGenericPrefix.replace(/^GATES_CLOSED:\s*/i, '').trim();
   const lower = stripped.toLowerCase();
+  if (
+    lower.includes('remote cdp') ||
+    lower.includes('webui mode') ||
+    lower.includes('web ui mode') ||
+    (lower.includes('managed browser') && lower.includes('not configured')) ||
+    (lower.includes('browser runtime') &&
+      (lower.includes('not configured') ||
+        lower.includes('not attached') ||
+        lower.includes('unavailable'))) ||
+    /^UNSUPPORTED:/i.test(withoutGenericPrefix) ||
+    lower.startsWith('unsupported:')
+  ) {
+    return browserMessages.webuiRuntimeUnavailable();
+  }
   if (lower.includes('workbenchmode') || lower.includes('workbench mode')) {
     return browserMessages.needWorkbench();
   }
@@ -94,16 +112,16 @@ export function localizeBrowserGateMessage(message: string): string {
   if (lower.includes('ui.workbench_browser') || lower.includes('feature flag')) {
     return browserMessages.flagDisabled();
   }
-  if (/^GATES_CLOSED:/i.test(raw) || lower.startsWith('browser disabled')) {
+  if (/^GATES_CLOSED:/i.test(withoutGenericPrefix) || lower.startsWith('browser disabled')) {
     return browserMessages.disabled();
   }
-  if (/^USER_TAKEOVER:/i.test(raw) || lower.startsWith('user_takeover')) {
+  if (/^USER_TAKEOVER:/i.test(withoutGenericPrefix) || lower.startsWith('user_takeover')) {
     return browserMessages.userTakeoverBlocked();
   }
-  if (/^HANDOFF_NOT_PENDING:/i.test(raw) || lower.startsWith('handoff_not_pending')) {
+  if (/^HANDOFF_NOT_PENDING:/i.test(withoutGenericPrefix) || lower.startsWith('handoff_not_pending')) {
     return browserMessages.handbackNotPending();
   }
-  if (/^NAVIGATION_BLOCKED:/i.test(raw) || lower.startsWith('navigation_blocked')) {
+  if (/^NAVIGATION_BLOCKED:/i.test(withoutGenericPrefix) || lower.startsWith('navigation_blocked')) {
     return browserMessages.handbackOriginBlocked();
   }
   return raw;

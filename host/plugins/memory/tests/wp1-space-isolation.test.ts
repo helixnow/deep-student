@@ -949,4 +949,184 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     expect(persistedBoundary?.memoryScope).toBe('space_isolated');
     expect(persistedBoundary?.excludedMessageIds).toEqual(expect.arrayContaining(['msg_u1', 'msg_a1']));
   });
+
+  it('[P2-1] preserves includedPreferences across DB snapshot round-trip so Turn 2+ emits SUPERSEDED PREFERENCE delta', async () => {
+    const h = (current = await setupMemoryHost());
+    const provider = providerOf(h);
+    const chatDb = h.storage.database('chat_v2');
+    const kbRoot = makeFolder(h, 'fld_p21_kb', '英语阅读');
+    h.repos.studySpaces.upsertProfile(h.db, {
+      spaceId: 'grp_p21',
+      rootFolderId: kbRoot,
+      memoryScope: 'space_isolated',
+    });
+    createSessionWithConn(chatDb, {
+      id: 'sess_p21_pref',
+      groupId: 'grp_p21',
+      mode: 'chat',
+      titleLocked: false,
+      persistStatus: 'active',
+      createdAt: '2026-12-02T00:00:00Z',
+      updatedAt: '2026-12-02T00:00:00Z',
+    });
+
+    // Seed an L2 profile preference in Space grp_p21 before Turn 1 freezes `<memory_kernel>`
+    provider.mutateFromUser(
+      {
+        kind: 'update_profile',
+        update: {
+          weak_points_add: [],
+          weak_points_remove: [],
+          preferences: {
+            explanation_style: 'detailed step-by-step derivations',
+            language: 'English',
+            others_add: ['include historical etymology notes'],
+            others_remove: [],
+          },
+          goals_add: [],
+          goals_remove: [],
+        },
+      },
+      { spaceId: 'grp_p21', memoryScope: 'space_isolated', contextLabel: '英语阅读' },
+    );
+
+    const store = {
+      load: () => getMemoryKernelSnapshotWithConn(chatDb, 'sess_p21_pref'),
+      freeze: (snap: Parameters<typeof freezeMemoryKernelSnapshotWithConn>[2]) =>
+        freezeMemoryKernelSnapshotWithConn(chatDb, 'sess_p21_pref', snap),
+    };
+
+    const turn1 = provider.buildSessionPrompt(
+      {
+        sessionId: 'sess_p21_pref',
+        memoryEnabled: true,
+        spaceId: 'grp_p21',
+        memoryScope: 'space_isolated',
+        rootFolderId: kbRoot,
+        contextLabel: '英语阅读',
+        contextGeneration: 1,
+      },
+      store,
+    );
+    expect(turn1.kernel).toContain('detailed step-by-step derivations');
+    const roundTripped = getMemoryKernelSnapshotWithConn(chatDb, 'sess_p21_pref');
+    expect(roundTripped?.includedPreferences).toEqual({
+      explanation_style: 'detailed step-by-step derivations',
+      language: 'English',
+      pace: null,
+      others: ['include historical etymology notes'],
+    });
+
+    // Add a contradicting L1 rule + remove `others` item after Turn 1 so L2 `explanation_style` and `others` are cleared
+    provider.mutateFromUser(
+      {
+        kind: 'upsert_rule',
+        input: {
+          instruction: 'Never use detailed step-by-step derivations; give brief bullet answers only.',
+          scope: 'space:grp_p21',
+          binding: { kind: 'space', id: 'grp_p21', label: '英语阅读' },
+          pinned: true,
+        },
+      },
+      { spaceId: 'grp_p21', memoryScope: 'space_isolated', contextLabel: '英语阅读' },
+    );
+    provider.mutateFromUser(
+      {
+        kind: 'update_profile',
+        update: {
+          weak_points_add: [],
+          weak_points_remove: [],
+          preferences: {
+            explanation_style: '',
+            others_add: [],
+            others_remove: ['include historical etymology notes'],
+          },
+          goals_add: [],
+          goals_remove: [],
+        },
+      },
+      { spaceId: 'grp_p21', memoryScope: 'space_isolated', contextLabel: '英语阅读' },
+    );
+
+    const turn2 = provider.buildSessionPrompt(
+      {
+        sessionId: 'sess_p21_pref',
+        memoryEnabled: true,
+        spaceId: 'grp_p21',
+        memoryScope: 'space_isolated',
+        rootFolderId: kbRoot,
+        contextLabel: '英语阅读',
+        contextGeneration: 1,
+      },
+      store,
+    );
+    expect(turn2.kernel).toBe(turn1.kernel);
+    expect(turn2.delta).toContain('[SUPERSEDED PREFERENCE]');
+    expect(turn2.delta).toContain('explanation_style');
+    expect(turn2.delta).toContain('include historical etymology notes');
+  });
+
+  it('[P2-3] memory_read strips internal _ref: tags and filters related_note_ids by active namespace scope', async () => {
+    const h = (current = await setupMemoryHost());
+    const svc = serviceOf(h);
+    const kbRootA = makeFolder(h, 'fld_p23_a', '空间A');
+    const kbRootB = makeFolder(h, 'fld_p23_b', '空间B');
+    h.repos.studySpaces.upsertProfile(h.db, {
+      spaceId: 'grp_p23_a',
+      rootFolderId: kbRootA,
+      memoryScope: 'space_isolated',
+    });
+    h.repos.studySpaces.upsertProfile(h.db, {
+      spaceId: 'grp_p23_b',
+      rootFolderId: kbRootB,
+      memoryScope: 'space_isolated',
+    });
+
+    const noteA = svc.scoped({ spaceId: 'grp_p23_a', rootFolderId: kbRootA, memoryScope: 'space_isolated' })
+      .write('事实', '空间A私密节点', '空间A内容', 'create');
+    const noteBPeer = svc.scoped({ spaceId: 'grp_p23_b', rootFolderId: kbRootB, memoryScope: 'space_isolated' })
+      .write('事实', '空间B同域节点', '空间B关联内容', 'create');
+    const noteBMain = svc.scoped({ spaceId: 'grp_p23_b', rootFolderId: kbRootB, memoryScope: 'space_isolated' })
+      .write('事实', '空间B主节点', '空间B主内容', 'create');
+
+    // Inject both an in-scope `_ref:<noteBPeer>` and a cross-space `_ref:<noteA>` tag on `noteBMain`
+    const existingTags = h.notes.repository.getNote(noteBMain.noteId, h.db)?.tags ?? [];
+    h.notes.repository.rewriteTagsWithoutTouchingUpdatedAtWithConn!(
+      h.db,
+      noteBMain.noteId,
+      JSON.stringify([...existingTags, 'user_topic', `_ref:${noteBPeer.noteId}`, `_ref:${noteA.noteId}`]),
+    );
+
+    const toolExec = new MemoryToolExecutor({
+      service: () => svc,
+      llmAvailable: () => true,
+      emit: () => {},
+      log: { debug() {}, info() {}, warn() {} },
+    });
+    const ctxB = makeToolCtx(h, 'sess_p23_b', {
+      sessionId: 'sess_p23_b',
+      spaceId: 'grp_p23_b',
+      workspaceId: null,
+      runtimeRootId: null,
+      rootFolderId: kbRootB,
+      spaceRootFolderPath: null,
+      folderIds: [kbRootB],
+      mountedResourceIds: [],
+      memoryFolderId: h.repos.studySpaces.getProfile(h.db, 'grp_p23_b')?.memoryFolderId ?? null,
+      contextLabel: '空间B',
+      memoryScope: 'space_isolated',
+      kbRestricted: true,
+    });
+
+    const readRes = await toolExec.execute(
+      { id: 'tc_p23_read', name: 'builtin-memory_read', arguments: { note_id: noteBMain.noteId } },
+      ctxB,
+    );
+    expect(readRes.success).toBe(true);
+    const out = readRes.output as { tags: string[]; related_note_ids: string[] };
+    expect(out.tags).toContain('user_topic');
+    expect(out.tags.some((t) => t.startsWith('_ref:'))).toBe(false);
+    expect(out.related_note_ids).toEqual([noteBPeer.noteId]);
+    expect(out.related_note_ids).not.toContain(noteA.noteId);
+  });
 });

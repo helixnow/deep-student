@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { WorkbenchSidebarRow, WorkbenchSidebarRowLabel } from '@/features/workbench/components/sidebar';
 import { SessionGroupActions } from '../SessionGroupActions';
 import type { SessionGroup } from '../../types/group';
 
@@ -160,5 +161,60 @@ describe('SessionGroupActions', () => {
     fireEvent.click(screen.getByRole('button', { name: labels.groupActions }));
     fireEvent.click(await screen.findByRole('menuitem', { name: labels.archiveGroup }));
     expect(onArchiveGroup).toHaveBeenCalledWith(group);
+  });
+
+  it('mounts group quick actions as a sibling of SidebarRow with zero nested buttons and no click-bubbling to row toggle', async () => {
+    const modernSidebarSource = readFileSync(
+      resolve(process.cwd(), 'src/components/ModernSidebar.tsx'),
+      'utf-8',
+    );
+    expect(modernSidebarSource).toContain('space-countdown-${group.id}');
+    expect(modernSidebarSource).not.toMatch(/rightSlot=\{\s*<span data-sidebar-row-actions/);
+
+    const onRowClick = vi.fn();
+    const onEditGroup = vi.fn();
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { container } = render(
+        <SessionGroupActions
+          group={group}
+          labels={labels}
+          onCreateSession={vi.fn()}
+          onRenameGroup={vi.fn()}
+          onEditGroup={onEditGroup}
+          onArchiveGroup={vi.fn()}
+        >
+          {({ quickAction, onContextMenu, menuOpen }) => (
+            <div className="group/sidebar-section relative" data-menu-open={menuOpen ? 'true' : 'false'}>
+              <WorkbenchSidebarRow
+                rowType="nav"
+                onClick={onRowClick}
+                onContextMenu={onContextMenu}
+                aria-label={group.name}
+                rightSlot={<span data-testid={`space-countdown-${group.id}`}>D-18</span>}
+              >
+                <WorkbenchSidebarRowLabel>{group.name}</WorkbenchSidebarRowLabel>
+              </WorkbenchSidebarRow>
+              <div data-sidebar-row-actions>{quickAction}</div>
+            </div>
+          )}
+        </SessionGroupActions>,
+      );
+
+      expect(container.querySelectorAll('button button')).toHaveLength(0);
+      expect(screen.getByTestId(`space-countdown-${group.id}`)).toHaveTextContent('D-18');
+
+      fireEvent.click(screen.getByRole('button', { name: labels.groupActions }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: labels.editGroup }));
+
+      expect(onEditGroup).toHaveBeenCalledWith(group);
+      expect(onRowClick).not.toHaveBeenCalled();
+      const domNestingWarnings = consoleErrorSpy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === 'string' && arg.includes('validateDOMNesting')),
+      );
+      expect(domNestingWarnings).toHaveLength(0);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

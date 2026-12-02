@@ -7,7 +7,8 @@
  */
 import {
   getSessionWithConn,
-  type ExecutionContext, type ToolCall, type ToolConcurrency, type ToolExecutor, type ToolResultInfo, type ToolSensitivity,
+  type ChatRetrievalScope,
+  type ExecutionContext, type StudyContextResolution, type ToolCall, type ToolConcurrency, type ToolExecutor, type ToolResultInfo, type ToolSensitivity,
 } from '../../chat/api.ts';
 import { get_string_array_arg, strip_tool_namespace, with_localized_message, type JsonValue } from '../../../platform/errors/api.ts';
 import { rustTrim, takeChars } from '../../../platform/util/portable.ts';
@@ -436,6 +437,33 @@ export class ReviewToolExecutor implements ToolExecutor {
     if (this.deps.setNoteReviewDate === undefined) {
       throw new Error('VFS database not available');
     }
+    let effectiveResolution: StudyContextResolution | null | undefined = ctx.study_context_resolution;
+    if (effectiveResolution?.kind === 'unavailable') {
+      throw new Error(
+        `学习空间上下文当前不可用（${effectiveResolution.reason}），已拒绝设置笔记复习日期`,
+      );
+    }
+    if (
+      (effectiveResolution === undefined || effectiveResolution === null)
+      && (ctx.study_context === undefined || ctx.study_context === null)
+      && ctx.chat_v2_db != null
+      && typeof ctx.session_id === 'string'
+      && rustTrim(ctx.session_id) !== ''
+    ) {
+      const scopePort = ctx.services?.get('chatRetrievalScope') as ChatRetrievalScope | undefined;
+      if (typeof scopePort?.resolveTurnStudyContext === 'function') {
+        const resolved = scopePort.resolveTurnStudyContext(ctx.chat_v2_db, rustTrim(ctx.session_id));
+        if (resolved.kind === 'unavailable' && resolved.reason !== 'session_not_found') {
+          throw new Error(
+            `学习空间上下文当前不可用（${resolved.reason}），已拒绝设置笔记复习日期`,
+          );
+        }
+        if (resolved.kind === 'resolved') {
+          effectiveResolution = resolved;
+        }
+      }
+    }
+
     const noteId = trimmedRequired(args, 'note_id', 'noteId');
     if (noteId === null) throw new Error('Missing required parameter: note_id');
     const expectedUpdatedAt = requiredExpectedUpdatedAt(args);
@@ -457,7 +485,17 @@ export class ReviewToolExecutor implements ToolExecutor {
     }
 
     try {
-      const result = this.deps.setNoteReviewDate({ noteId, reviewDate, expectedUpdatedAt }, ctx);
+      const result = this.deps.setNoteReviewDate(
+        {
+          noteId,
+          reviewDate,
+          expectedUpdatedAt,
+          studyContext: ctx.study_context ?? null,
+          studyContextResolution: effectiveResolution ?? null,
+          canvasNoteId: ctx.canvas_note_id ?? null,
+        },
+        ctx,
+      );
       return {
         success: true,
         note_id: result.note.id,

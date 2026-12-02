@@ -884,6 +884,7 @@ export class BrowserRuntimeService {
       ? this.requireLiveSurfaceSession(options.sessionId)
       : this.requireActiveSession();
     if (options.revoke === true) {
+      this.settlePendingNavigation(session.id);
       session.revokeShareGrant(this.now());
       const state = this.snapshotOf(session);
       this.emitEvent('browser:tab-share-changed', {
@@ -911,6 +912,7 @@ export class BrowserRuntimeService {
     if (sanitizedOrigin === null) {
       throw validation('navigation_blocked: unsupported origin for tab sharing');
     }
+    this.settlePendingNavigation(session.id);
     session.url = liveTab.url;
     session.title = liveTab.title;
     session.clearManualTakeoverIfNoPendingHandoff(this.now());
@@ -972,6 +974,7 @@ export class BrowserRuntimeService {
       const effectiveChatId = boundChatId ?? requestedChatId;
 
       if (options.cancel === true) {
+        this.settlePendingNavigation(session.id);
         const cancelled = session.cancelPendingHandoff(this.now());
         if (cancelled?.handoffId) {
           this.recordConsumedHandoff(cancelled.handoffId);
@@ -1033,6 +1036,7 @@ export class BrowserRuntimeService {
       }
       const boundedTitle = boundSharedTitle(liveTab.title);
 
+      this.settlePendingNavigation(session.id);
       session.url = liveTab.url;
       session.title = liveTab.title;
       const grantKind = session.sharedTab?.kind ?? (session.chatSessionId !== null ? 'agent_session' : 'user_tab');
@@ -1058,8 +1062,9 @@ export class BrowserRuntimeService {
       this.recordChatSessionFacts();
 
       const rawSnapshot = await this.snapshot(session.id, 8_000, true);
+      const handbackExposedUrl = grantKind === 'user_tab' ? finalOrigin : liveTab.url;
       const wrappedSnapshot = wrapUntrustedHandbackSnapshot(
-        liveTab.url,
+        handbackExposedUrl,
         rawSnapshot.snapshot,
         this.now(),
       );
@@ -1775,6 +1780,7 @@ export class BrowserRuntimeService {
 
   private takeOverLocked(session: BrowserSession, reason = 'user_takeover'): BrowserSessionState {
     this.takeoverGeneration += 1;
+    this.settlePendingNavigation(session.id);
     this.policy.setAgentPrivateNetworkGuard(false);
     session.takeOver(this.now(), reason);
     this.factsTracker.recordTakeover();
@@ -1850,6 +1856,17 @@ export class BrowserRuntimeService {
       return true;
     }
     return false;
+  }
+
+  private settlePendingNavigation(sessionId: string): void {
+    const pending = this.pending;
+    if (pending !== null && pending.sessionId === sessionId) {
+      this.clearNavigation(pending.id);
+    }
+    const session = this.session;
+    if (session !== null && session.alive && session.id === sessionId) {
+      session.markLoaded(null, this.now());
+    }
   }
 
   private cancelPendingNavigation(sessionId: string): void {

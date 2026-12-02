@@ -199,7 +199,7 @@ export async function textbooksAddWithReceipts(
 
   const emitProgress = (fileName: string, stage: string, currentPage: number | null,
     totalPages: number | null, progress: number, error: string | null): void => {
-    log.info(`📤 [Textbook] 发送进度事件: file=${fileName}, stage=${stage}, page=${
+    log.info(`[Textbook] 发送进度事件: file=${fileName}, stage=${stage}, page=${
       debugOptionNumber(currentPage)}/${debugOptionNumber(totalPages)}, progress=${progress}%`);
     const payload: TextbookImportProgress = {
       file_name: fileName,

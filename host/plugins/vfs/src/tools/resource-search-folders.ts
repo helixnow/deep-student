@@ -7,6 +7,12 @@ import { getContentByType } from '../dstu-content.ts';
 import { inferTypeFromId } from './resource-read-helpers.ts';
 import { resolveReadTarget } from './resource-read.ts';
 import { parseResourceType } from './resource-list.ts';
+import {
+  defaultResourceTurnScope,
+  filterDstuNodesForScope,
+  isHiddenResourceTitle,
+  type ResolvedResourceTurnScope,
+} from './resource-scope.ts';
 import { toolVfsDatabase, toolVfsRepos } from './tool-services.ts';
 import type { VfsFolder } from '../../../vfs-repos/api.ts';
 import type { ReadResourceType } from './resource-read-helpers.ts';
@@ -91,18 +97,42 @@ export function searchSnippet(ctx: Context, id: string, query: string, sourceIdH
   return formatSnippet(content, query);
 }
 
-export function executeResourceSearch(ctx: Context, args: Record<string, unknown>): Record<string, unknown> {
+export function executeResourceSearch(
+  ctx: Context,
+  args: Record<string, unknown>,
+  scope?: ResolvedResourceTurnScope,
+): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
   if (typeof args.query !== 'string') throw new Error('Missing \'query\' parameter. 请提供搜索关键词，例如 resource_search(query="关键词")。');
+  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
   const query = args.query, types = Array.isArray(args.types) ? args.types.filter((t): t is string => typeof t === 'string') : null;
-  const folder = typeof args.folder_id === 'string' ? args.folder_id : null;
+  const rawFolder = typeof args.folder_id === 'string' ? rustTrim(args.folder_id) : '';
+  const folder = rawFolder !== '' ? rawFolder : null;
   const limit = typeof args.top_k === 'number' && Number.isInteger(args.top_k) && args.top_k >= 0 && args.top_k < 2 ** 64 ? args.top_k : 10;
   const topK = Math.min(50, Math.max(1, limit));
   ctx.logger.debug('[BuiltinResourceExecutor] resource_search: query=%s, types=%o, folder_id=%s, top_k=%d', query, types, folder, topK);
-  const start = performance.now(), parsed = (types ?? []).flatMap(type => { const value = parseResourceType(type); return value === null ? [] : [value]; });
-  const options = DstuListOptions.from({ folderId: folder ?? undefined, types: parsed.length === 0 ? undefined : parsed, limit: topK,
+  const start = performance.now();
+  if (folder !== null) {
+    if (folder !== 'root' && effectiveScope.excludedFolderIds.has(folder)) {
+      return { success: true, query, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
+    }
+    if (effectiveScope.allowedFolderIds !== null && (folder === 'root' || !effectiveScope.allowedFolderIds.has(folder))) {
+      return { success: true, query, items: [], count: 0, durationMs: Math.floor(performance.now() - start) };
+    }
+  }
+  const parsed = (types ?? []).flatMap(type => { const value = parseResourceType(type); return value === null ? [] : [value]; });
+  const needExpandedFetch =
+    (folder === null || folder === 'root')
+    && (effectiveScope.excludedFolderIds.size > 0 || effectiveScope.allowedFolderIds !== null);
+  const fetchLimit = needExpandedFetch ? Math.max(topK * 10, 200) : topK;
+  const options = DstuListOptions.from({ folderId: folder ?? undefined, types: parsed.length === 0 ? undefined : parsed, limit: fetchLimit,
     sortBy: 'updatedAt', sortOrder: 'desc', search: query });
-  const nodes = searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, query, options);
+  const rawNodes = searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, query, options);
+  const nodes = filterDstuNodesForScope(
+    toolVfsDatabase(ctx).getConnSafe(),
+    rawNodes,
+    effectiveScope,
+  ).slice(0, topK);
   const durationMs = Math.floor(performance.now() - start);
   const snippetCache = new Map<string, string | null>();
   const items = nodes.map(node => {
@@ -176,20 +206,47 @@ function buildFolderTree(
   });
 }
 
-function listFolders(ctx: Context, parent: string | null, count: boolean, recursive: boolean): Record<string, unknown>[] {
+function isFolderVisibleInScope(folder: VfsFolder, scope: ResolvedResourceTurnScope): boolean {
+  if (isHiddenResourceTitle(folder.title)) return false;
+  if (scope.excludedFolderIds.has(folder.id)) return false;
+  if (scope.allowedFolderIds !== null && !scope.allowedFolderIds.has(folder.id)) return false;
+  return true;
+}
+
+function listFolders(
+  ctx: Context,
+  parent: string | null,
+  count: boolean,
+  recursive: boolean,
+  scope: ResolvedResourceTurnScope,
+): Record<string, unknown>[] {
+  if (parent !== null) {
+    if (scope.excludedFolderIds.has(parent)) return [];
+    if (scope.allowedFolderIds !== null && !scope.allowedFolderIds.has(parent)) return [];
+  }
   const conn = toolVfsDatabase(ctx).getConnSafe();
   const foldersRepo = toolVfsRepos(ctx).folders;
   const childrenByParent = new Map<string | null, VfsFolder[]>();
   try {
-    if (recursive) {
+    if (recursive || (parent === null && scope.allowedFolderIds !== null)) {
       for (const folder of foldersRepo.listAllFolders(conn)) {
-        const key = folder.parentId ?? null;
+        if (!isFolderVisibleInScope(folder, scope)) continue;
+        const rawParent = folder.parentId ?? null;
+        // When kbRestricted and listing top-level roots (`parent === null`), any allowed folder
+        // whose parent is outside `allowedFolderIds` (e.g. a mounted deep folder) surfaces at root.
+        const key =
+          parent === null && scope.allowedFolderIds !== null && rawParent !== null && !scope.allowedFolderIds.has(rawParent)
+            ? null
+            : rawParent;
         const list = childrenByParent.get(key);
         if (list !== undefined) list.push(folder);
         else childrenByParent.set(key, [folder]);
       }
     } else {
-      childrenByParent.set(parent, foldersRepo.listFoldersByParent(conn, parent));
+      childrenByParent.set(
+        parent,
+        foldersRepo.listFoldersByParent(conn, parent).filter((folder) => isFolderVisibleInScope(folder, scope)),
+      );
     }
   } catch (error) {
     throw new Error(`Failed to list folders: ${detail(error)}`);
@@ -203,12 +260,17 @@ function listFolders(ctx: Context, parent: string | null, count: boolean, recurs
   return buildFolderTree(ctx, childrenByParent, parent, count, recursive, 0, countsByFolder);
 }
 
-export function executeFolderList(ctx: Context, args: Record<string, unknown>): Record<string, unknown> {
+export function executeFolderList(
+  ctx: Context,
+  args: Record<string, unknown>,
+  scope?: ResolvedResourceTurnScope,
+): Record<string, unknown> {
   if (!ctx.get('vfsDatabase')) throw new Error('VFS database not available');
+  const effectiveScope = scope ?? defaultResourceTurnScope(ctx);
   const parent = typeof args.parent_id === 'string' && args.parent_id !== 'root' && args.parent_id !== '' ? args.parent_id : null;
   const includeCount = typeof args.include_count === 'boolean' ? args.include_count : true, recursive = args.recursive === true;
   ctx.logger.debug('[BuiltinResourceExecutor] folder_list: parent_id=%s, include_count=%s, recursive=%s', parent, includeCount, recursive);
-  const start = performance.now(), folders = listFolders(ctx, parent, includeCount, recursive), durationMs = Math.floor(performance.now() - start);
+  const start = performance.now(), folders = listFolders(ctx, parent, includeCount, recursive, effectiveScope), durationMs = Math.floor(performance.now() - start);
   ctx.logger.debug('[BuiltinResourceExecutor] folder_list completed: %d folders in %dms', folders.length, durationMs);
   return { success: true, parent_id: parent ?? 'root', folders, count: folders.length, recursive, durationMs };
 }

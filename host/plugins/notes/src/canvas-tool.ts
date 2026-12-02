@@ -7,6 +7,14 @@ import type {} from '../../vfs-repos/api.ts';
 import { noteRepository } from '../repository/notes.ts';
 import { noteReviewRepository } from '../repository/review.ts';
 import { listNotesMeta } from '../repository/notes-manager.ts';
+import {
+  getMindmapScopePlacement,
+  getNoteScopePlacement,
+  getNotesPlacementMap,
+  isHiddenSystemTitle,
+  loadExcludedSystemAndMemoryFolderIds,
+  type ScopedEntityPlacement,
+} from '../repository/scope-guard.ts';
 import { notesLog } from '../repository/log.ts';
 import { NoteDatabaseError, NoteDocumentError } from '../repository/errors.ts';
 import {
@@ -204,11 +212,178 @@ function noteWatchNode(note: import('../api.ts').VfsNote): Record<string, unknow
   };
 }
 
+interface CanvasStudyContextLike {
+  readonly spaceId: string | null;
+  readonly rootFolderId: string | null;
+  readonly folderIds: readonly string[];
+  readonly kbRestricted?: boolean;
+  readonly mountedResourceIds?: readonly string[];
+}
+
+type CanvasStudyContextResolutionLike =
+  | { readonly kind: 'resolved'; readonly value: CanvasStudyContextLike }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
+interface CanvasExecutionContextCompat {
+  readonly session_id?: string;
+  readonly message_id?: string;
+  readonly canvas_note_id?: string | null;
+  readonly services?: Context;
+  readonly chat_v2_db?: unknown;
+  readonly study_context?: CanvasStudyContextLike | null;
+  readonly study_context_resolution?: CanvasStudyContextResolutionLike | null;
+}
+
+interface ResolvedCanvasTurnScope {
+  readonly excludedFolderIds: ReadonlySet<string>;
+  readonly allowedFolderIds: ReadonlySet<string> | null;
+  readonly mountedResourceIds: ReadonlySet<string>;
+  readonly companionNoteId: string;
+  readonly rootFolderId: string | null;
+  readonly spaceId: string | null;
+}
+
+function contextSessionId(ctx: ExecutionContext): string {
+  const fromIds = typeof ctx.ids?.sessionId === 'string' ? ctx.ids.sessionId : '';
+  if (fromIds !== '') return fromIds;
+  const compat = ctx as ExecutionContext & CanvasExecutionContextCompat;
+  return typeof compat.session_id === 'string' ? compat.session_id : '';
+}
+
+function contextMessageId(ctx: ExecutionContext): string {
+  const fromIds = typeof ctx.ids?.messageId === 'string' ? ctx.ids.messageId : '';
+  if (fromIds !== '') return fromIds;
+  const compat = ctx as ExecutionContext & CanvasExecutionContextCompat;
+  return typeof compat.message_id === 'string' ? compat.message_id : '';
+}
+
+function companionCanvasNoteId(ctx: ExecutionContext): string {
+  const fromRequest = typeof ctx.request?.canvasNoteId === 'string' ? rustTrim(ctx.request.canvasNoteId) : '';
+  if (fromRequest !== '') return fromRequest;
+  const compat = ctx as ExecutionContext & CanvasExecutionContextCompat;
+  return typeof compat.canvas_note_id === 'string' ? rustTrim(compat.canvas_note_id) : '';
+}
+
+function extraMemoryRootsFromServices(services: Context | undefined): string[] {
+  if (!services || typeof services.get !== 'function') return [];
+  const out: string[] = [];
+  const memRetrieval = services.get('memoryRetrieval') as { getRootFolderId?(): string | null } | undefined;
+  const rootId = typeof memRetrieval?.getRootFolderId === 'function' ? memRetrieval.getRootFolderId() : null;
+  if (typeof rootId === 'string' && rustTrim(rootId) !== '') out.push(rustTrim(rootId));
+
+  const memSvc = services.get('memory') as { getConfig?(): { memoryRootFolderId?: string | null } } | undefined;
+  const cfgRootId = typeof memSvc?.getConfig === 'function' ? memSvc.getConfig()?.memoryRootFolderId : null;
+  if (typeof cfgRootId === 'string' && rustTrim(cfgRootId) !== '') out.push(rustTrim(cfgRootId));
+  return out;
+}
+
+function resolveCanvasTurnScope(conn: SqlExecutor, ctx: ExecutionContext): ResolvedCanvasTurnScope {
+  const compat = ctx as ExecutionContext & CanvasExecutionContextCompat;
+  let study: CanvasStudyContextLike | null = null;
+
+  if (compat.study_context_resolution !== undefined && compat.study_context_resolution !== null) {
+    if (compat.study_context_resolution.kind === 'unavailable') {
+      throw new Error(
+        `学习空间上下文当前不可用（${compat.study_context_resolution.reason}），已拒绝执行笔记操作`,
+      );
+    }
+    study = compat.study_context_resolution.value;
+  } else if (compat.study_context !== undefined && compat.study_context !== null) {
+    study = compat.study_context;
+  } else if (compat.chat_v2_db != null && compat.services && typeof compat.services.get === 'function') {
+    const sessionId = rustTrim(contextSessionId(ctx));
+    if (sessionId !== '') {
+      const scopePort = compat.services.get('chatRetrievalScope') as {
+        resolveTurnStudyContext?: (db: unknown, sid: string) => CanvasStudyContextResolutionLike;
+      } | undefined;
+      if (typeof scopePort?.resolveTurnStudyContext === 'function') {
+        const resolved = scopePort.resolveTurnStudyContext(compat.chat_v2_db, sessionId);
+        if (resolved.kind === 'resolved') {
+          study = resolved.value;
+        } else if (resolved.reason !== 'session_not_found') {
+          throw new Error(`学习空间上下文当前不可用（${resolved.reason}），已拒绝执行笔记操作`);
+        }
+      }
+    }
+  }
+
+  const excludedFolderIds = loadExcludedSystemAndMemoryFolderIds(
+    conn,
+    extraMemoryRootsFromServices(compat.services),
+  );
+  const kbRestricted =
+    study !== null && (study.kbRestricted ?? (study.spaceId !== null || study.folderIds.length > 0));
+  const allowedFolderIds = kbRestricted
+    ? new Set(study!.folderIds.filter((id) => !excludedFolderIds.has(id)))
+    : null;
+  const mountedResourceIds = new Set(study?.mountedResourceIds ?? []);
+  const rawCompanionId = companionCanvasNoteId(ctx);
+  const rootFolderId =
+    study?.rootFolderId !== null && study?.rootFolderId !== undefined && rustTrim(study.rootFolderId) !== ''
+      ? rustTrim(study.rootFolderId)
+      : null;
+
+  return {
+    excludedFolderIds,
+    allowedFolderIds,
+    mountedResourceIds,
+    companionNoteId: rawCompanionId,
+    rootFolderId,
+    spaceId: study?.spaceId ?? null,
+  };
+}
+
+function isNoteExcludedFromCanvas(
+  scope: ResolvedCanvasTurnScope,
+  placement: ScopedEntityPlacement,
+): boolean {
+  if (isHiddenSystemTitle(placement.title)) return true;
+  if (placement.folderId !== null && scope.excludedFolderIds.has(placement.folderId)) return true;
+  return false;
+}
+
+function isNoteAllowedInCanvasScope(
+  scope: ResolvedCanvasTurnScope,
+  noteId: string,
+  placement: ScopedEntityPlacement,
+  allowCompanion: boolean,
+): boolean {
+  if (!placement.exists) return false;
+  if (isNoteExcludedFromCanvas(scope, placement)) return false;
+  if (scope.allowedFolderIds === null) return true;
+  if (placement.folderId !== null && scope.allowedFolderIds.has(placement.folderId)) return true;
+  if (scope.mountedResourceIds.has(noteId)) return true;
+  if (placement.resourceId !== null && scope.mountedResourceIds.has(placement.resourceId)) return true;
+  if (allowCompanion && scope.companionNoteId !== '' && scope.companionNoteId === noteId) return true;
+  return false;
+}
+
+function assertNoteWritableInCanvasScope(
+  conn: SqlExecutor,
+  noteId: string,
+  scope: ResolvedCanvasTurnScope,
+): void {
+  const placement = getNoteScopePlacement(conn, noteId);
+  if (!placement.exists) return;
+  if (isNoteExcludedFromCanvas(scope, placement)) {
+    throw new Error('系统或记忆笔记受保护，禁止通过 note_* 工具修改或删除；请改用 memory_* 工具');
+  }
+  if (scope.allowedFolderIds !== null && !isNoteAllowedInCanvasScope(scope, noteId, placement, true)) {
+    throw new Error('笔记不存在或无权在当前学习空间修改');
+  }
+}
+
 function emitDstuWatch(ctx: ExecutionContext, event: Record<string, unknown>): void {
   const path = typeof event.path === 'string' ? event.path : '';
   try {
-    ctx.host.emit(`dstu:change:${path}`, event);
-    ctx.host.emit('dstu:change', event);
+    if (ctx.host && typeof ctx.host.emit === 'function') {
+      ctx.host.emit(`dstu:change:${path}`, event);
+      ctx.host.emit('dstu:change', event);
+      return;
+    }
+    const compat = ctx as ExecutionContext & CanvasExecutionContextCompat;
+    compat.services?.backendEvents?.emit(`dstu:change:${path}`, event);
+    compat.services?.backendEvents?.emit('dstu:change', event);
   } catch (error) {
     notesLog.warn(`[CanvasToolExecutor] Failed to emit dstu:change: ${toolErrorText(error)}`);
   }
@@ -345,9 +520,11 @@ export class CanvasToolExecutor {
 
   private async run(call: AgentToolCall, args: Args, ctx: ExecutionContext): Promise<unknown> {
     const ports = this.requirePorts();
+    const conn = ports.conn();
+    const scope = resolveCanvasTurnScope(conn, ctx);
     const stripped = stripCanvasBuiltinPrefix(call.name);
     if (stripped === canvasToolNames.NOTE_REVIEW) {
-      return this.review(ports, args, ctx);
+      return this.review(ports, args, ctx, scope);
     }
     const noNoteIdRequired = stripped === canvasToolNames.NOTE_LIST
       || stripped === canvasToolNames.NOTE_SEARCH
@@ -359,36 +536,39 @@ export class CanvasToolExecutor {
       || stripped === canvasToolNames.NOTE_DELETE
       || stripped === canvasToolNames.NOTE_UPDATE_TAGS;
     if (requiresExplicitTarget && cleanedExplicitId.length === 0) {
-      const inferred = typeof ctx.request.canvasNoteId === 'string'
-        ? rustTrim(ctx.request.canvasNoteId)
-        : '';
+      const inferred = companionCanvasNoteId(ctx);
       if (inferred.length > 0) {
         throw new Error(companionImplicitWriteDenied(stripped, inferred));
       }
     }
     const noteId = noNoteIdRequired ? '' : (cleanedExplicitId.length > 0
       ? cleanedExplicitId
-      : (ctx.request.canvasNoteId ?? ''));
+      : companionCanvasNoteId(ctx));
     if (!noNoteIdRequired && noteId.length === 0) {
       throw new Error('Canvas 工具缺少必需参数: noteId（请确保已选择笔记或在工具参数中指定）');
     }
     switch (stripped) {
-      case canvasToolNames.NOTE_READ: return this.read(ports, noteId, args);
-      case canvasToolNames.NOTE_LIST: return this.list(ports, args);
-      case canvasToolNames.NOTE_SEARCH: return this.search(ports, args);
-      case canvasToolNames.NOTE_CREATE: return this.create(ports, args, ctx);
-      case canvasToolNames.NOTE_DELETE: return this.remove(ports, noteId, args, ctx);
-      case canvasToolNames.NOTE_UPDATE_TAGS: return this.updateTags(ports, noteId, args, ctx);
+      case canvasToolNames.NOTE_READ: return this.read(ports, noteId, args, scope);
+      case canvasToolNames.NOTE_LIST: return this.list(ports, args, scope);
+      case canvasToolNames.NOTE_SEARCH: return this.search(ports, args, scope);
+      case canvasToolNames.NOTE_CREATE: return this.create(ports, args, ctx, scope);
+      case canvasToolNames.NOTE_DELETE: return this.remove(ports, noteId, args, ctx, scope);
+      case canvasToolNames.NOTE_UPDATE_TAGS: return this.updateTags(ports, noteId, args, ctx, scope);
       case canvasToolNames.NOTE_APPEND:
       case canvasToolNames.NOTE_REPLACE:
       case canvasToolNames.NOTE_SET:
-        return this.writeWithAcr(ports, call, stripped, noteId, args, ctx);
+        return this.writeWithAcr(ports, call, stripped, noteId, args, ctx, scope);
       default:
         throw new Error(`未知的 Canvas 工具: ${call.name}`);
     }
   }
 
-  private review(ports: CanvasToolExecutorPorts, args: Args, ctx: ExecutionContext): Record<string, unknown> {
+  private review(
+    ports: CanvasToolExecutorPorts,
+    args: Args,
+    ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
+  ): Record<string, unknown> {
     const rawKind = stringArg(args, 'target_kind') ?? stringArg(args, 'targetKind');
     const explicitMindmapId = stringArg(args, 'mindmap_id') ?? stringArg(args, 'mindmapId');
     const targetKind: 'note' | 'mindmap' = rawKind === 'mindmap' || (rawKind === null && explicitMindmapId !== null)
@@ -397,11 +577,12 @@ export class CanvasToolExecutor {
         ? 'note'
         : (() => { throw new Error(`不支持的审阅目标类型: ${rawKind}`); })();
 
+    const inferredNoteId = companionCanvasNoteId(ctx);
     const rawTargetId = stringArg(args, 'target_id')
       ?? stringArg(args, 'targetId')
       ?? (targetKind === 'mindmap'
         ? explicitMindmapId
-        : (stringArg(args, 'note_id') ?? stringArg(args, 'noteId') ?? ctx.request.canvasNoteId ?? null));
+        : (stringArg(args, 'note_id') ?? stringArg(args, 'noteId') ?? (inferredNoteId !== '' ? inferredNoteId : null)));
     const targetId = rawTargetId !== null ? rustTrim(rawTargetId) : '';
     if (targetId.length === 0) {
       throw new Error(targetKind === 'mindmap'
@@ -424,9 +605,14 @@ export class CanvasToolExecutor {
     const conn = ports.conn();
 
     if (targetKind === 'note') {
+      const placement = getNoteScopePlacement(conn, targetId);
+      if (!isNoteAllowedInCanvasScope(scope, targetId, placement, true)) {
+        throw new Error('笔记不存在或已被删除');
+      }
       const found = noteRepository.getNoteWithContent(targetId, conn);
       if (found === null) throw new Error('笔记不存在或已被删除');
       const [note, body] = found;
+      if (isHiddenSystemTitle(note.title)) throw new Error('笔记不存在或已被删除');
       const baselineOutdated = expectedRevision !== null && expectedRevision !== note.updatedAt;
       let candidateMarkdown = body;
       let appliedSuggestionCount = 0;
@@ -481,6 +667,28 @@ export class CanvasToolExecutor {
     }
 
     // targetKind === 'mindmap'
+    const mapPlacement = getMindmapScopePlacement(conn, targetId);
+    if (mapPlacement.exists) {
+      if (
+        isHiddenSystemTitle(mapPlacement.title)
+        || (mapPlacement.folderId !== null && scope.excludedFolderIds.has(mapPlacement.folderId))
+      ) {
+        throw new Error(`思维导图不存在或已被删除: ${targetId}`);
+      }
+      if (
+        scope.allowedFolderIds !== null
+        && !(
+          (mapPlacement.folderId !== null && scope.allowedFolderIds.has(mapPlacement.folderId))
+          || scope.mountedResourceIds.has(targetId)
+          || (mapPlacement.resourceId !== null && scope.mountedResourceIds.has(mapPlacement.resourceId))
+        )
+      ) {
+        throw new Error(`思维导图不存在或已被删除: ${targetId}`);
+      }
+    } else if (scope.allowedFolderIds !== null && !scope.mountedResourceIds.has(targetId)) {
+      throw new Error(`思维导图不存在或已被删除: ${targetId}`);
+    }
+
     const services = (ctx as ExecutionContext & { services?: Context }).services;
     const vfsMindmaps = services?.get('vfsRepo')?.mindmaps;
     let mapSnapshot: { id: string; title: string; updatedAt: string; content: string } | null = null;
@@ -493,7 +701,7 @@ export class CanvasToolExecutor {
     } else {
       mapSnapshot = noteReviewRepository.readMindmapForReview(conn, targetId);
     }
-    if (mapSnapshot === null) {
+    if (mapSnapshot === null || isHiddenSystemTitle(mapSnapshot.title)) {
       throw new Error(`思维导图不存在或已被删除: ${targetId}`);
     }
 
@@ -546,10 +754,21 @@ export class CanvasToolExecutor {
     };
   }
 
-  private read(ports: CanvasToolExecutorPorts, noteId: string, args: Args): Record<string, unknown> {
-    const found = noteRepository.getNoteWithContent(noteId, ports.conn());
+  private read(
+    ports: CanvasToolExecutorPorts,
+    noteId: string,
+    args: Args,
+    scope: ResolvedCanvasTurnScope,
+  ): Record<string, unknown> {
+    const conn = ports.conn();
+    const placement = getNoteScopePlacement(conn, noteId);
+    if (!isNoteAllowedInCanvasScope(scope, noteId, placement, true)) {
+      throw new Error('笔记不存在或已被删除');
+    }
+    const found = noteRepository.getNoteWithContent(noteId, conn);
     if (found === null) throw new Error('笔记不存在或已被删除');
     const [note, body] = found;
+    if (isHiddenSystemTitle(note.title)) throw new Error('笔记不存在或已被删除');
     const section = stringArg(args, 'section');
     let content: string;
     if (section !== null) {
@@ -579,14 +798,26 @@ export class CanvasToolExecutor {
     };
   }
 
-  private list(ports: CanvasToolExecutorPorts, args: Args): Record<string, unknown> {
+  private list(
+    ports: CanvasToolExecutorPorts,
+    args: Args,
+    scope: ResolvedCanvasTurnScope,
+  ): Record<string, unknown> {
     const conn = ports.conn();
     const page = positiveInteger(args.page, 1);
     const pageSize = canvasPageSize(args, DEFAULT_PAGE_SIZE);
     const tags = stringArrayArg(args.tags);
     const favoritesOnly = (args.favoritesOnly ?? args.favorites_only) === true;
     const rawFolder = args.folderId ?? args.folder_id;
-    const folderId = typeof rawFolder === 'string' && rawFolder.length > 0 ? rawFolder : undefined;
+    const folderId = typeof rawFolder === 'string' && rustTrim(rawFolder).length > 0 ? rustTrim(rawFolder) : undefined;
+    if (folderId !== undefined) {
+      if (folderId !== 'root' && scope.excludedFolderIds.has(folderId)) {
+        return { notes: [], total: 0, page, pageSize, hasMore: false };
+      }
+      if (scope.allowedFolderIds !== null && (folderId === 'root' || !scope.allowedFolderIds.has(folderId))) {
+        return { notes: [], total: 0, page, pageSize, hasMore: false };
+      }
+    }
     const notes = folderId !== undefined
       ? noteRepository.listNotesByFolder(folderId === 'root' ? null : folderId, 0xFFFF_FFFF, 0, conn)
         .map((note) => ({
@@ -597,7 +828,16 @@ export class CanvasToolExecutor {
         id: note.id, title: note.title, tags: note.tags,
         isFavorite: note.is_favorite, updatedAt: note.updated_at,
       }));
+    const needPlacements = scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+    const placements = needPlacements ? getNotesPlacementMap(conn, notes.map((note) => note.id)) : null;
     const filtered = notes.filter((note) => {
+      if (isHiddenSystemTitle(note.title)) return false;
+      if (placements !== null) {
+        const meta = placements.get(note.id) ?? { resourceId: null, folderId: null };
+        if (!isNoteAllowedInCanvasScope(scope, note.id, { exists: true, title: note.title, ...meta }, false)) {
+          return false;
+        }
+      }
       if (favoritesOnly && !note.isFavorite) return false;
       if (tags !== undefined && !tags.every((tag) => note.tags.includes(tag))) return false;
       return true;
@@ -642,7 +882,11 @@ export class CanvasToolExecutor {
    * folder membership, snippet truncation to 2,000 chars, and repository
    * errors surfacing as "搜索笔记失败: …".
    */
-  private search(ports: CanvasToolExecutorPorts, args: Args): Record<string, unknown> {
+  private search(
+    ports: CanvasToolExecutorPorts,
+    args: Args,
+    scope: ResolvedCanvasTurnScope,
+  ): Record<string, unknown> {
     const rawQuery = args.query;
     if (typeof rawQuery !== 'string') throw new Error('缺少必需参数: query');
     if (rustTrim(rawQuery).length === 0) throw new Error('搜索关键词不能为空');
@@ -651,18 +895,43 @@ export class CanvasToolExecutor {
     const pageSize = canvasPageSize(args, DEFAULT_SEARCH_PAGE_SIZE);
     const searchLimit = Math.min(page * pageSize + 1, MAX_SEARCH_FANOUT);
     const rawFolder = args.folder_id ?? args.folderId;
-    const folderId = typeof rawFolder === 'string' && rawFolder.length > 0 ? rawFolder : undefined;
+    const folderId = typeof rawFolder === 'string' && rustTrim(rawFolder).length > 0 ? rustTrim(rawFolder) : undefined;
+    if (folderId !== undefined) {
+      if (folderId !== 'root' && scope.excludedFolderIds.has(folderId)) {
+        return { results: [], count: 0, page, pageSize, hasMore: false, total: 0, totalExact: true };
+      }
+      if (scope.allowedFolderIds !== null && (folderId === 'root' || !scope.allowedFolderIds.has(folderId))) {
+        return { results: [], count: 0, page, pageSize, hasMore: false, total: 0, totalExact: true };
+      }
+    }
+    const needExpandedFetch =
+      folderId !== undefined || scope.excludedFolderIds.size > 0 || scope.allowedFolderIds !== null;
+    const fetchLimit = needExpandedFetch ? MAX_SEARCH_FANOUT : searchLimit;
     let hits;
     try {
-      hits = noteRepository.searchNotesWithSnippets(rawQuery, searchLimit, conn);
+      hits = noteRepository.searchNotesWithSnippets(rawQuery, fetchLimit, conn);
     } catch (error) {
       throw new Error(`搜索笔记失败: ${toolErrorText(error)}`);
     }
-    const filtered = hits.filter(([note]) => {
-      if (folderId === undefined) return true;
-      const location = noteRepository.getNoteLocation(note.id, conn);
-      return location !== null && location.folderId === folderId;
+    const placements = needExpandedFetch
+      ? getNotesPlacementMap(conn, hits.map(([note]) => note.id))
+      : null;
+    const filteredAll = hits.filter(([note]) => {
+      if (isHiddenSystemTitle(note.title)) return false;
+      if (placements !== null) {
+        const meta = placements.get(note.id) ?? { resourceId: note.resourceId ?? null, folderId: null };
+        if (!isNoteAllowedInCanvasScope(scope, note.id, { exists: true, title: note.title, ...meta }, false)) {
+          return false;
+        }
+        if (folderId !== undefined) {
+          const expectedFolder = folderId === 'root' ? null : folderId;
+          return meta.folderId === expectedFolder;
+        }
+        return true;
+      }
+      return true;
     });
+    const filtered = filteredAll.slice(0, searchLimit);
     const items = filtered.map(([, snippet]) => {
       const text = snippet ?? '';
       const [bounded, truncated] = takeChars(text, READ_TRUNCATE_CHARS);
@@ -694,19 +963,44 @@ export class CanvasToolExecutor {
     ports: CanvasToolExecutorPorts,
     args: Args,
     ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
   ): Record<string, unknown> {
     const rawTitle = args.title;
     if (typeof rawTitle !== 'string') throw new Error('缺少必需参数: title');
     if (rustTrim(rawTitle).length === 0) throw new Error('笔记标题不能为空');
+    if (isHiddenSystemTitle(rawTitle)) {
+      throw new Error('禁止通过 note_create 创建系统保留命名（__*__）的笔记');
+    }
     const content = stringArg(args, 'content') ?? '';
     const tags = stringArrayArg(args.tags) ?? [];
     const rawFolder = args.folder_id ?? args.folderId;
-    const folderId = typeof rawFolder === 'string' && rustTrim(rawFolder).length > 0
-      ? rustTrim(rawFolder) : null;
+    const explicitFolderArg = typeof rawFolder === 'string' && rustTrim(rawFolder).length > 0
+      ? rustTrim(rawFolder)
+      : null;
+
+    let folderId: string | null;
+    if (explicitFolderArg !== null) {
+      folderId = explicitFolderArg === 'root' ? null : explicitFolderArg;
+      if (folderId !== null && scope.excludedFolderIds.has(folderId)) {
+        throw new Error('目标文件夹属于系统或记忆目录，禁止通过 note_create 写入');
+      }
+      if (scope.allowedFolderIds !== null && (folderId === null || !scope.allowedFolderIds.has(folderId))) {
+        throw new Error('目标文件夹不在当前学习空间允许范围内，禁止跨空间创建笔记');
+      }
+    } else {
+      folderId = scope.rootFolderId;
+      if (folderId !== null && scope.excludedFolderIds.has(folderId)) {
+        throw new Error('目标文件夹属于系统或记忆目录，禁止通过 note_create 写入');
+      }
+      if (scope.allowedFolderIds !== null && (folderId === null || !scope.allowedFolderIds.has(folderId))) {
+        throw new Error('当前学习空间未绑定可用的根文件夹，请显式指定学习空间内的 folder_id');
+      }
+    }
+
     const origin = {
       kind: 'chat',
-      sessionId: ctx.ids.sessionId,
-      messageId: ctx.ids.messageId,
+      sessionId: contextSessionId(ctx),
+      messageId: contextMessageId(ctx),
     };
     const { payload, noteId } = createNoteInVfs(
       ports.conn(), rawTitle, content, tags, folderId, origin);
@@ -719,10 +1013,12 @@ export class CanvasToolExecutor {
     noteId: string,
     args: Args,
     ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
   ): Record<string, unknown> {
+    const conn = ports.conn();
+    assertNoteWritableInCanvasScope(conn, noteId, scope);
     const expected = requireExpectedRevision(
       args, '软删除笔记前必须提供 note_read 返回的 expected_updated_at');
-    const conn = ports.conn();
     const note = noteRepository.getNote(noteId, conn);
     if (note === null) throw new Error(`笔记不存在: ${noteId}`);
     noteRepository.deleteNoteIfVersion(noteId, expected, conn);
@@ -742,7 +1038,10 @@ export class CanvasToolExecutor {
     noteId: string,
     args: Args,
     ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
   ): Record<string, unknown> {
+    const conn = ports.conn();
+    assertNoteWritableInCanvasScope(conn, noteId, scope);
     const expected = requireExpectedRevision(
       args, '更新笔记标签前必须提供 note_read 返回的 expected_updated_at');
     const rawTags = args.tags;
@@ -753,7 +1052,6 @@ export class CanvasToolExecutor {
     if (tags.some((tag) => rustTrim(tag).length === 0)) {
       throw new Error('tags 不允许包含空字符串');
     }
-    const conn = ports.conn();
     const previous = noteRepository.getNote(noteId, conn);
     if (previous === null) throw new Error(`笔记不存在: ${noteId}`);
     const updated = noteRepository.updateNote(noteId, { tags, expectedUpdatedAt: expected }, conn);
@@ -775,7 +1073,9 @@ export class CanvasToolExecutor {
     noteId: string,
     args: Args,
     ctx: ExecutionContext,
+    scope: ResolvedCanvasTurnScope,
   ): Promise<Record<string, unknown>> {
+    assertNoteWritableInCanvasScope(ports.conn(), noteId, scope);
     const receipt = await this.tryFrontendDelegate(ports, call, stripped, noteId, args, ctx);
     if (receipt !== null) return receipt;
     const output = await this.writeBackend(ports, stripped, noteId, args, ctx);
@@ -913,7 +1213,7 @@ export class CanvasToolExecutor {
         'ACR 前端委托缺少发起工具调用的窗口（ExecutionContext.window_ref）'));
     }
     const bridgeCtx = {
-      sessionId: ctx.ids.sessionId,
+      sessionId: contextSessionId(ctx),
       toolCallId: call.id,
       events,
       cancel: ctx.cancel,
@@ -957,7 +1257,7 @@ export class CanvasToolExecutor {
     if (windowId === null) {
       throw new Error(destructiveProbeUnavailable('probe 声称可前端委托，但未返回精确 windowId'));
     }
-    if (ctx.isCancelled()) {
+    if (typeof ctx.isCancelled === 'function' && ctx.isCancelled()) {
       return cancelledReceipt(
         noteId, '用户在提交写入前取消；未改动笔记，不可自动重试。', { retryable: false });
     }

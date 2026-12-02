@@ -103,6 +103,7 @@ function toMemoryOperationScope(ctx: RetrievalToolContext, study: TurnStudyConte
     spaceId: study.spaceId,
     workspaceId: study.workspaceId,
     rootFolderId: study.rootFolderId,
+    namespaceFolderId: study.memoryFolderId ?? null,
     contextLabel: study.contextLabel,
     memoryScope: study.memoryScope,
   };

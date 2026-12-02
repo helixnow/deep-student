@@ -106,6 +106,8 @@ export type { DstuSetFavoriteArgs, DstuSetFavoriteDeps } from './src/dstu-favori
 export type {
   DstuSetMetadataArgs,
   DstuSetMetadataDeps,
+  NoteReviewStudyContextLike,
+  NoteReviewStudyContextResolutionLike,
   SetNoteReviewDateArgs,
   SetNoteReviewDateResult,
 } from './src/dstu-metadata.ts';
@@ -130,7 +132,7 @@ export type { AttachmentConfigStore } from './src/attachment-config.ts';
 export type { ResourceCreatedHook, ResourceCreatedHooks } from './src/resource-created-hooks.ts';
 /** Pending L07/L17 ports; the executor stays unregistered until its runtime dependencies are published. */
 export type { GenerativeResearchPort, VfsToolRegistrationPort } from './src/tools/generative-ui.ts';
-export type { DstuUploadRoots, DstuUploadPort } from './src/tools/dstu-executor.ts';
+export type { DstuRuntimeRootContext, DstuUploadRoots, DstuUploadPort } from './src/tools/dstu-executor.ts';
 /** L04 shared attachment errors are required before L07 can register attachment tools. */
 export type { AttachmentErrorPort } from './src/tools/attachment-executor.ts';
 /** Rust `builtin_retrieval_executor.rs::build_numbered_sources`, shared with memory's research executors. */
