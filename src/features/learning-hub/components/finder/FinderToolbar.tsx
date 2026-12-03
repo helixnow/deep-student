@@ -545,16 +545,18 @@ export const FinderToolbar = React.memo(function FinderToolbar({
         className="finder-toolbar pointer-events-none relative h-full shrink-0 bg-transparent py-0 pl-1 pr-2"
       >
         <div className="relative z-10 flex h-full min-w-0 items-center gap-1.5">
-          {/* 左侧：导航 + 功能（原右侧按钮） */}
+          {/* 左侧：导航 + 左对齐面包屑（标准 macOS Finder 重心分布） */}
           <div className="flex shrink-0 items-center gap-1.5">
             {navButtons}
-            {utilityButtons}
           </div>
-          <div className="flex min-w-0 flex-1 justify-center overflow-hidden px-1">
+          <div className="flex min-w-0 flex-1 items-center justify-start overflow-hidden px-1">
             {breadcrumbCenter}
           </div>
-          {/* 右侧：搜索（访达常见） */}
-          {searchField}
+          {/* 右侧：功能操作 + 搜索 */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {utilityButtons}
+            {searchField}
+          </div>
         </div>
       </div>
     );

@@ -647,8 +647,8 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       className={cn(
         "group relative flex flex-col items-center cursor-default select-none",
         isTrashView
-          ? "p-[6px] box-border w-full max-w-[168px] h-[116px] shrink-0"
-          : "p-[8px] box-border w-full max-w-[168px] min-h-[104px] h-[116px] shrink-0",
+          ? "p-[6px] box-border w-full max-w-[136px] h-[112px] shrink-0"
+          : "p-[8px] box-border w-full max-w-[136px] min-h-[104px] h-[112px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -688,15 +688,26 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       >
         {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
       </button>
-      {/* 已关联标记 */}
+      {/* 已关联标记（触屏态放图标右下角避免与右上角更多钮撞车） */}
       {isHighlighted && (
-        <div className="absolute top-1 right-7 flex items-center justify-center w-4 h-4 rounded-full bg-primary text-primary-foreground z-10">
+        <div
+          className={cn(
+            'absolute z-10 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground',
+            isTouchPrimary ? 'bottom-9 right-2' : 'top-1.5 right-6',
+          )}
+        >
           <Check size={10} strokeWidth={3} />
         </div>
       )}
       {/* 收藏星标 */}
       {isFavorite && (
-        <Star size={12} className={cn('absolute top-1.5 text-warning fill-current', isTouchPrimary ? 'right-9' : 'right-1.5')} />
+        <Star
+          size={12}
+          className={cn(
+            'absolute text-warning fill-current',
+            isTouchPrimary ? 'bottom-9 left-2' : 'top-1.5 right-1.5',
+          )}
+        />
       )}
       {/* 触屏更多操作入口（N-4）：网格模式无 hover/双指，常显右上角 */}
       {isTouchPrimary && !isEditing && onContextMenu && (
@@ -761,21 +772,13 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         ) : (
           <span
             title={rowTitle}
-            data-middle-ellipsis={middleEllipsisParts ? 'true' : undefined}
             className={cn(
-              'mx-auto w-fit max-w-full overflow-hidden rounded px-1 text-xs leading-[1.35] font-normal',
-              middleEllipsisParts
-                ? 'inline-flex items-baseline justify-center'
-                : cn('block break-words [overflow-wrap:anywhere]', isTrashView ? 'line-clamp-1' : 'line-clamp-2'),
+              'mx-auto block w-fit max-w-full overflow-hidden rounded px-1 text-xs leading-[1.35] font-normal break-words [overflow-wrap:anywhere]',
+              isTrashView ? 'line-clamp-1' : 'line-clamp-2',
               isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground/85'
             )}
           >
-            {middleEllipsisParts ? (
-              <>
-                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
-                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
-              </>
-            ) : shownName}
+            {shownName}
           </span>
         )}
       </div>
