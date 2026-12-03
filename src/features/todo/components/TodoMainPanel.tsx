@@ -1356,6 +1356,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             viewportClassName="pb-[calc(1.5rem+var(--keyboard-inset,0px))]"
             viewportRef={setScrollViewport}
           >
+            <div className="mx-auto w-full max-w-[780px]">
             {showQuickAdd && (
               <>
                 <TodoQuickAdd defaultDueDate={quickAddDefaultDueDate} />
@@ -1602,6 +1603,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                 onRename={handleRename}
               />
             )}
+            </div>
           </CustomScrollArea>
           )}
         </div>
