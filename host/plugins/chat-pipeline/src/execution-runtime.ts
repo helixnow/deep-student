@@ -344,7 +344,7 @@ function resolveSessionStudyContext(ctx: Context, sessionId: string): StudyConte
 }
 
 function ensureExecutionStudyContext(ctx: Context, execution: PipelineContext): StudyContextResolution | null {
-  if (execution.studyContextResolution !== null) return execution.studyContextResolution;
+  if (execution.studyContextResolution != null) return execution.studyContextResolution;
   const resolved = resolveSessionStudyContext(ctx, execution.sessionId);
   execution.studyContextResolution = resolved;
   execution.studyContext = resolved?.kind === 'resolved' ? resolved.value : null;

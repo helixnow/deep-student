@@ -125,7 +125,7 @@ describe('phase 2 DSTU organization tool contracts', () => {
       properties: {
         root_id: { type: 'string', minLength: 1 },
         mode: { type: 'string', enum: ['inspect', 'import'] },
-        limit: { type: 'integer', minimum: 1, maximum: 500, default: 100 },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
         offset: { type: 'integer', minimum: 0, default: 0 },
       },
     });

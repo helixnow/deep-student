@@ -50,8 +50,10 @@ interface FrozenSessionSystemPrefix {
   mode: string;
   proactiveKbEnabled: boolean;
   groupSystemPromptKey: string;
+  selectedExternalServersKey: string;
   groupSystemPrompt?: string;
   proactiveKbPrompt?: string;
+  externalMcpCatalogPrompt?: string;
 }
 
 /**
@@ -107,13 +109,16 @@ function resolveSessionSystemPrefixParts(args: {
   mode: string;
   proactiveKbEnabled: boolean;
   groupSystemPromptKey: string;
+  selectedExternalServersKey: string;
   computeFresh: () => {
     groupSystemPrompt?: string;
     proactiveKbPrompt?: string;
+    externalMcpCatalogPrompt?: string;
   };
 }): {
   groupSystemPrompt?: string;
   proactiveKbPrompt?: string;
+  externalMcpCatalogPrompt?: string;
 } {
   const {
     sessionId,
@@ -122,6 +127,7 @@ function resolveSessionSystemPrefixParts(args: {
     mode,
     proactiveKbEnabled,
     groupSystemPromptKey,
+    selectedExternalServersKey,
     computeFresh,
   } = args;
   if (!sessionId) {
@@ -134,7 +140,8 @@ function resolveSessionSystemPrefixParts(args: {
     existing.groupId === groupId &&
     existing.mode === mode &&
     existing.proactiveKbEnabled === proactiveKbEnabled &&
-    existing.groupSystemPromptKey === groupSystemPromptKey;
+    existing.groupSystemPromptKey === groupSystemPromptKey &&
+    existing.selectedExternalServersKey === selectedExternalServersKey;
   const shouldReuseFrozen = hasPriorTurns && sameContext;
 
   if (shouldReuseFrozen && existing) {
@@ -142,6 +149,7 @@ function resolveSessionSystemPrefixParts(args: {
     return {
       groupSystemPrompt: existing.groupSystemPrompt,
       proactiveKbPrompt: existing.proactiveKbPrompt,
+      externalMcpCatalogPrompt: existing.externalMcpCatalogPrompt,
     };
   }
 
@@ -151,8 +159,10 @@ function resolveSessionSystemPrefixParts(args: {
     mode,
     proactiveKbEnabled,
     groupSystemPromptKey,
+    selectedExternalServersKey,
     groupSystemPrompt: fresh.groupSystemPrompt,
     proactiveKbPrompt: fresh.proactiveKbPrompt,
+    externalMcpCatalogPrompt: fresh.externalMcpCatalogPrompt,
   });
   return fresh;
 }
@@ -248,6 +258,12 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     : (typeof sessionMetadata?.groupSystemPromptSnapshot === 'string'
         ? sessionMetadata.groupSystemPromptSnapshot
         : '');
+  const externalTools = await collectExternalToolSchemas(chatParams.selectedMcpServers);
+  const selectedExternalServersKey = Array.from(
+    new Set((chatParams.selectedMcpServers ?? []).filter((id) => Boolean(id) && id !== BUILTIN_SERVER_ID)),
+  )
+    .sort(compareCodePoints)
+    .join(',');
   const frozenPrefixParts = resolveSessionSystemPrefixParts({
     sessionId: effectiveSessionId,
     hasPriorTurns,
@@ -255,6 +271,7 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     mode,
     proactiveKbEnabled,
     groupSystemPromptKey: liveGroupSystemPrompt,
+    selectedExternalServersKey,
     computeFresh: () => {
       let groupSystemPrompt: string | undefined;
       if (groupId) {
@@ -272,7 +289,11 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
         ? PROACTIVE_KB_SYSTEM_PROMPT
         : undefined;
 
-      return { groupSystemPrompt, proactiveKbPrompt };
+      // 外部 MCP 工具超过内联阈值时，在首轮冻结的 system prompt 中声明发现入口，
+      // 避免动态改写 tools[] 打碎 KV Cache，同时保证模型知晓 `__external_mcp__` 可按需加载。
+      const externalMcpCatalogPrompt = buildDeferredExternalMcpCatalogPrompt(externalTools);
+
+      return { groupSystemPrompt, proactiveKbPrompt, externalMcpCatalogPrompt };
     },
   });
 
@@ -301,6 +322,13 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     systemPromptOverride = systemPromptOverride
       ? `${systemPromptOverride}\n\n${frozenPrefixParts.proactiveKbPrompt}`
       : frozenPrefixParts.proactiveKbPrompt;
+  }
+
+  // 4) 外部 MCP 延迟目录发现提示（仅工具数 > 15 时出现，按会话与所选服务器冻结）
+  if (frozenPrefixParts.externalMcpCatalogPrompt) {
+    systemPromptOverride = systemPromptOverride
+      ? `${systemPromptOverride}\n\n${frozenPrefixParts.externalMcpCatalogPrompt}`
+      : frozenPrefixParts.externalMcpCatalogPrompt;
   }
 
   // pendingParallelModelIds 也从 currentState 获取（保持一致性）
@@ -398,7 +426,6 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     );
   }
 
-  const externalTools = await collectExternalToolSchemas(chatParams.selectedMcpServers);
   const allSkills = skillRegistry.getAll();
   const availableEngines = getAvailableSearchEngines();
   const { mcpToolSchemas, skillContents, skillEmbeddedTools } =
@@ -645,6 +672,24 @@ async function collectExternalToolSchemas(selectedServerIds?: string[]): Promise
     external.push(...tools.map(tool => externalToolSchema(serverId, tool)));
   }
   return external;
+}
+
+export function buildDeferredExternalMcpCatalogPrompt(
+  externalTools: readonly McpToolSchema[],
+): string | undefined {
+  if (externalTools.length <= EXTERNAL_MCP_INLINE_TOOL_THRESHOLD) {
+    return undefined;
+  }
+  const serverIds = Array.from(
+    new Set(externalTools.map((tool) => tool.serverId).filter((id): id is string => Boolean(id))),
+  ).sort(compareCodePoints);
+  const serverList = serverIds.length > 0 ? ` (servers: ${serverIds.join(', ')})` : '';
+  return [
+    '<external_mcp_catalog>',
+    `There are ${externalTools.length} deferred external MCP tools${serverList}.`,
+    `Call \`builtin-load_skills\` with \`skills: ["${EXTERNAL_MCP_SKILL_ID}"]\` to inspect their exact tool names, server_id values, and parameter schemas, then execute them via \`builtin-invoke_tool\` with \`server_id\`, \`tool\`, and \`args\`.`,
+    '</external_mcp_catalog>',
+  ].join('\n');
 }
 
 export function buildToolCatalog(

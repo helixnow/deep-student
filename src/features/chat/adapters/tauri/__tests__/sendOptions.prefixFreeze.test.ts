@@ -433,6 +433,7 @@ describe('frozen live and original-replay tool schemas', () => {
   const builtinSkills = getBuiltinToolSkills();
 
   afterEach(() => {
+    invalidateFrozenSessionSystemPrefix(sessionId);
     clearSessionSkills(sessionId);
     clearSearchEnginesCache();
     McpService.dispose();
@@ -514,8 +515,39 @@ describe('frozen live and original-replay tool schemas', () => {
     if (count === 16) {
       expect(live.skillContents?.[EXTERNAL_MCP_SKILL_ID]).toContain('["a","shared"]');
       expect(live.replaySkillContents?.[EXTERNAL_MCP_SKILL_ID]).toEqual(live.skillContents?.[EXTERNAL_MCP_SKILL_ID]);
+      expect(live.systemPromptOverride).toContain('<external_mcp_catalog>');
+      expect(live.systemPromptOverride).toContain('16 deferred external MCP tools (servers: a, z)');
+      expect(live.systemPromptOverride).toContain(`skills: ["${EXTERNAL_MCP_SKILL_ID}"]`);
+      expect(live.systemPromptOverride).toContain('builtin-invoke_tool');
+
+      // Turn 2 with the same selectedMcpServers keeps the frozen discovery notice byte-identical
+      // even if a server refreshes its tool list in the background.
+      const hostTurn2 = makeHost({
+        sessionId,
+        groupId: null,
+        kbProactive: false,
+        messagesCount: 2,
+        selectedMcpServers: ['a', 'z'],
+      });
+      vi.spyOn(McpService, 'getCachedToolsFor').mockImplementation(id =>
+        id === 'z' ? [...cached, { name: 'late_added_tool' }] : [{ name: 'shared' }],
+      );
+      const turn2 = await buildSendOptions(hostTurn2);
+      expect(turn2.systemPromptOverride).toBe(live.systemPromptOverride);
+
+      // Explicitly changing selectedMcpServers invalidates the frozen notice immediately.
+      const hostServerRemoved = makeHost({
+        sessionId,
+        groupId: null,
+        kbProactive: false,
+        messagesCount: 4,
+        selectedMcpServers: ['a'],
+      });
+      const turnAfterRemoval = await buildSendOptions(hostServerRemoved);
+      expect(turnAfterRemoval.systemPromptOverride).toBeUndefined();
     } else {
       expect(deferred).toBeUndefined();
+      expect(live.systemPromptOverride).toBeUndefined();
     }
     expect(await collectMcpToolSchemas(host, selectedMcpServers)).toEqual(live.mcpToolSchemas);
     host.resolveReplaySkillSnapshot = () => ({

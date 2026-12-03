@@ -137,7 +137,7 @@ describe('execution-runtime against the official desktop profile', () => {
     memory.getOrCreateRootFolder();
     memory.write(null, '学习偏好', '用户偏好用图示理解线性代数中的矩阵变换', 'create');
     memory.refreshProfileSummary();
-    const profile = await deps.prompt.userProfile(execution('prod-profile', '讲讲矩阵变换'));
+    const profile = await deps.prompt.userProfile(execution(session('prod-profile'), '讲讲矩阵变换'));
     expect(profile).toContain('用户偏好用图示理解线性代数中的矩阵变换');
     expect(notedMissing('memory category summaries / profile summary')).toBe(false);
   });
@@ -150,7 +150,7 @@ describe('execution-runtime against the official desktop profile', () => {
   });
 
   it('learner profile (memory learner_profile) reaches the prompt source', () => {
-    expect(deps.prompt.learnerProfile(execution('prod-learner', '复习特征值'))).toContain('特征值分解');
+    expect(deps.prompt.learnerProfile(execution(session('prod-learner'), '复习特征值'))).toContain('特征值分解');
   });
 
   it('injected category members get the memory owner _last_injected tag (prompt.rs:350 record_injection_presence)', async () => {
@@ -165,7 +165,7 @@ describe('execution-runtime against the official desktop profile', () => {
     [JSON.stringify(['_system', `_member:${member.noteId}`])]);
     vfs.run(`INSERT INTO folder_items (id, folder_id, item_type, item_id, sort_order, created_at)
       VALUES ('fi_cat_prod', ?, 'note', 'note_cat_prod', 0, 1)`, [rootId]);
-    expect(await deps.prompt.userProfile(execution('prod-presence', '讲讲矩阵乘法'))).toContain('### 学习偏好\n偏好几何直观');
+    expect(await deps.prompt.userProfile(execution(session('prod-presence'), '讲讲矩阵乘法'))).toContain('### 学习偏好\n偏好几何直观');
     const tags = await vi.waitFor(() => {
       const parsed = JSON.parse(vfs.get<{ tags: string }>('SELECT tags FROM notes WHERE id = ?', [member.noteId])!.tags) as string[];
       if (!parsed.some(tag => tag.startsWith('_last_injected:'))) throw new Error('presence not recorded yet');
@@ -179,7 +179,7 @@ describe('execution-runtime against the official desktop profile', () => {
     memory.getOrCreateRootFolder();
     const written = memory.write(null, '求逆技巧', '先用行列式判断是否可逆再求逆矩阵', 'create') as { noteId: string };
     const effects = (deps.finalPersistence as unknown as { effects: PipelinePostCommitEffects }).effects;
-    effects.triggerAutoMemoryExtraction({ ...execution('prod-used', '矩阵求逆怎么做'),
+    effects.triggerAutoMemoryExtraction({ ...execution(session('prod-used'), '矩阵求逆怎么做'),
       options: { memoryEnabled: true, autoMemoryExtraction: true },
       finalContent: '根据 [记忆-1]，先判断可逆性。',
       toolResults: [{ toolName: 'builtin-memory_search', input: {}, success: true,
@@ -247,8 +247,9 @@ describe('execution-runtime against the official desktop profile', () => {
       expect(chatRequests).toHaveLength(before + 1);
       return chatRequests.at(-1)!.messages;
     };
+    const globalRule = '讲解概念时先给直观例子再给定义';
     const mathRule = '讲解数学时用数轴表示区间';
-    const englishRule = '讲解英语时标注动词时态';
+    const laterGlobalRule = '结尾附一句核心结论总结';
     const weakPoint = '区间端点的开闭';
     const insightTitle = '在数轴上先标出区间端点';
     const setPrivacy = (enabled: boolean) => activeHost.invoke('memory_set_privacy_mode', { enabled });
@@ -259,22 +260,24 @@ describe('execution-runtime against the official desktop profile', () => {
       situation: '用数轴理解实数区间', stuck_point: '混淆区间端点的开闭', turning_point: '先找到两个端点',
       rule: insightTitle, validity_conditions: '实数区间', ownership: 'self_reported' as never, evidence: [] });
     await activeHost.ctx.insight.confirm(card.id, null);
+    await saveRule(globalRule, 'global');
     await saveRule(mathRule, 'subject:math');
 
     const first = await turn(1, '怎样理解实数区间？');
     const firstSystem = first.find(message => message.role === 'system')?.content;
     const firstSystemText = JSON.stringify(firstSystem);
     expect(firstSystemText).toContain('<memory_kernel>');
-    expect(firstSystemText).toContain('学科标签仅适用于相关子问题');
-    expect(firstSystemText).toContain(`[subject:math] ${mathRule}`);
+    expect(firstSystemText).toContain(globalRule);
+    // Unbound sessions must not leak unrelated subject-scoped rules.
+    expect(firstSystemText).not.toContain(`[subject:math] ${mathRule}`);
     expect(firstSystemText).toContain(weakPoint);
     expect(deps.prompt.insightHints(execution(id, insightTitle))).toContain(insightTitle);
-    await saveRule(englishRule, 'subject:english');
+    await saveRule(laterGlobalRule, 'global');
 
     const expectPrivateRequest = (messages: unknown) => {
       const body = JSON.stringify(messages);
       for (const text of ['<memory_kernel>', '<memory_delta>', '<user_profile>', '<learner_profile>', '<insight_hints>',
-        mathRule, englishRule, weakPoint, insightTitle]) {
+        globalRule, mathRule, laterGlobalRule, weakPoint, insightTitle]) {
         expect(body).not.toContain(text);
       }
     };
@@ -299,7 +302,7 @@ describe('execution-runtime against the official desktop profile', () => {
     const restored = await turn(4, '怎么区分一般过去时和现在完成时？');
     expect(JSON.stringify(restored.find(message => message.role === 'system')?.content)).toBe(firstSystemText);
     expect(JSON.stringify(restored)).toContain('<memory_delta>');
-    expect(JSON.stringify(restored)).toContain(`[subject:english] ${englishRule}`);
+    expect(JSON.stringify(restored)).toContain(laterGlobalRule);
   });
 
   it('memoryKernel and pluginExtensions resolve real session mode via chat_v2_sessions and safely fall back to null', async () => {
