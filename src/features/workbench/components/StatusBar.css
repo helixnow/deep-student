@@ -744,7 +744,12 @@
 .wb-menubar-rhythm {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 48%, transparent 52%);
+  border-radius: 12px;
+  background: color-mix(in hsl, hsl(var(--card)) 36%, transparent 64%);
 }
 
 .wb-menubar-rhythm-row {
@@ -753,11 +758,10 @@
   gap: 10px;
   width: 100%;
   margin: 0;
-  padding: 10px;
-  border: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 55%, transparent 45%);
-  border-radius: 12px;
-  background: color-mix(in hsl, hsl(var(--card)) 42%, transparent 58%);
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: inherit;
   cursor: pointer;
   font: inherit;
@@ -767,8 +771,13 @@
     transform var(--wb-press-duration, 90ms) var(--wb-press-ease, ease-in);
 }
 
+.wb-menubar-rhythm-row + .wb-menubar-rhythm-row {
+  border-top: 1px solid
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 40%, transparent 60%);
+}
+
 .wb-menubar-rhythm-row:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
 }
 
 .wb-menubar-rhythm-row:active {
@@ -777,25 +786,24 @@
 
 .wb-menubar-rhythm-row:focus-visible {
   outline: var(--wb-focus-ring-width, 2px) solid
-    var(--wb-focus-ring-color, hsl(var(--primary) / 0.85));
-  outline-offset: 1px;
+    var(--wb-focus-ring-color, hsl(var(--primary) / 85%));
+  outline-offset: -2px;
 }
 
 .wb-menubar-rhythm-row[data-primary='true'] {
-  border-color: color-mix(in hsl, hsl(var(--primary)) 38%, hsl(var(--border)) 62%);
-  background: color-mix(in hsl, hsl(var(--primary)) 12%, transparent 88%);
+  background: color-mix(in hsl, hsl(var(--primary)) 11%, transparent 89%);
 }
 
 .wb-menubar-rhythm-row[data-primary='true']:hover {
-  background: color-mix(in hsl, hsl(var(--primary)) 18%, transparent 82%);
+  background: color-mix(in hsl, hsl(var(--primary)) 17%, transparent 83%);
 }
 
 .wb-menubar-rhythm-row[data-status='running'] {
-  border-color: color-mix(in hsl, hsl(var(--primary)) 28%, hsl(var(--border)) 72%);
+  background: color-mix(in hsl, hsl(var(--primary)) 7%, transparent 93%);
 }
 
 .wb-menubar-rhythm-row[data-status='error'] {
-  border-color: color-mix(in hsl, hsl(var(--destructive)) 32%, hsl(var(--border)) 68%);
+  background: color-mix(in hsl, hsl(var(--destructive)) 8%, transparent 92%);
 }
 
 .wb-menubar-rhythm-icon {
