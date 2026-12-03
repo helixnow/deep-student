@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.20](https://github.com/helixnow/deep-student/compare/v0.20.19...v0.20.20) (2026-12-03)
+
+
+### Bug Fixes
+
+* **mobile:** resolve app entry chunk via index.html import graph in verify-app-bundle ([#604](https://github.com/helixnow/deep-student/issues/604)) ([73e448a](https://github.com/helixnow/deep-student/commit/73e448acb540c3535b206a9af9774b1d135c7939))
+
 ## [0.20.19](https://github.com/helixnow/deep-student/compare/v0.20.18...v0.20.19) (2026-12-03)
 
 
