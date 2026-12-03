@@ -12,8 +12,9 @@
  * 指针引擎注入点：P2 的 useWindowPointer（components/window-shell/useWindowPointer.ts）
  * 默认经 useWorkbenchWindowPointer 适配器接入；useDefaultWindowPointer 保留为无吸附兜底。
  */
-import React, { memo, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import type {
   DisplayMode,
   Frame,
@@ -414,6 +415,63 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
   const rootRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<Frame>({ x: 0, y: 0, w: 0, h: 0 });
+  const [measuredContentSize, setMeasuredContentSize] = useState<{ w: number; h: number } | null>(null);
+  const hasWindow = Boolean(win);
+
+  useEffect(() => {
+    if (!hasWindow) {
+      setMeasuredContentSize(null);
+      return;
+    }
+    const el = contentRef.current;
+    if (!el) return;
+
+    let rafId = 0;
+    let pendingWidth = 0;
+    let pendingHeight = 0;
+
+    const commitSize = (w: number, h: number) => {
+      const nextW = Math.round(w);
+      const nextH = Math.round(h);
+      if (nextW <= 0) return;
+      setMeasuredContentSize((prev) => {
+        if (prev && prev.w === nextW && prev.h === nextH) return prev;
+        return { w: nextW, h: nextH };
+      });
+    };
+
+    const scheduleCommit = (w: number, h: number) => {
+      pendingWidth = w;
+      pendingHeight = h;
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        commitSize(pendingWidth, pendingHeight);
+      });
+    };
+
+    const initialW = el.clientWidth;
+    const initialH = el.clientHeight;
+    if (initialW > 0) {
+      commitSize(initialW, initialH);
+    }
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width <= 0) return;
+      scheduleCommit(rect.width, rect.height);
+    });
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+  }, [hasWindow, windowId]);
   /** 手势会话：DOM class/style/光标锁直写，0 次 React 重渲染 */
   const gestureRef = useRef<ShellGestureSession | null>(null);
   /** 退出 maximize/tile 的 FLIP settle（拖拽 tear-out 不走此路径） */
@@ -1397,13 +1455,25 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
       <AgentStrip windowId={windowId} />
       <div
         ref={contentRef}
-        className="relative flex min-h-0 w-full flex-1 flex-col overflow-auto"
+        className="@container relative flex min-h-0 w-full flex-1 flex-col overflow-auto"
         data-wb-window-content
-        style={activeGesture ? { pointerEvents: 'none' } : undefined}
+        style={{
+          containerType: 'inline-size',
+          ...(activeGesture ? { pointerEvents: 'none' } : undefined),
+        }}
         onPointerDownCapture={presence ? handleAgentUserPointerDown : undefined}
         onKeyDownCapture={presence ? handleAgentUserKeyDown : undefined}
       >
-        {children ?? <WindowBody windowId={windowId} />}
+        <ContainerSizeProvider
+          width={measuredContentSize && measuredContentSize.w > 0 ? measuredContentSize.w : Math.round(liveFrame.w)}
+          height={
+            measuredContentSize && measuredContentSize.h > 0
+              ? measuredContentSize.h
+              : Math.max(0, Math.round(liveFrame.h - TITLEBAR_HEIGHT))
+          }
+        >
+          {children ?? <WindowBody windowId={windowId} />}
+        </ContainerSizeProvider>
       </div>
       <WindowResizeHandles
         disabled={win.displayMode !== 'floating'}

@@ -181,15 +181,18 @@ function isCacheableMessageBlock(block: JsonObject): boolean {
   return blockType !== 'thinking' && blockType !== 'redacted_thinking';
 }
 
-function findLastCacheableMessageBlock(messages: AnthropicMessage[]): JsonObject | undefined {
-  for (let m = messages.length - 1; m >= 0; m -= 1) {
-    const content = messages[m]!.content;
-    for (let b = content.length - 1; b >= 0; b -= 1) {
-      const block = content[b]!;
-      if (isCacheableMessageBlock(block)) return block;
-    }
+function markRollingMessageBreakpoints(messages: AnthropicMessage[], marker: JsonObject): void {
+  let lastMsgIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]!;
+    if (lastMsgIdx >= 0 && message.role !== 'user') continue;
+    const block = message.content.findLast(isCacheableMessageBlock);
+    if (!block) continue;
+    block.cache_control = structuredClone(marker);
+    if (lastMsgIdx >= 0 || i < 2) return;
+    // Also look up the preceding user or tool-result prefix on long tool turns.
+    lastMsgIdx = i;
   }
-  return undefined;
 }
 
 /** providers/mod.rs:3094 `extract_system_text_blocks`. */
@@ -784,7 +787,6 @@ export class AnthropicAdapter implements ProviderAdapter {
       stripAllBlockCacheControls(tools, systemBlocks, messages);
       topLevelCacheControl = ephemeral();
     } else {
-      // Block-level 3-slot breakpoints (tools[last], system[last], messages[last] skipping thinking).
       if (tools && tools.length > 0 && !tools.some(tool => Object.hasOwn(tool, 'cache_control'))) {
         tools[tools.length - 1]!.cache_control = structuredClone(autoMarker);
       }
@@ -793,10 +795,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       }
       const hasMessageMarker = messages.some(message =>
         message.content.some(block => Object.hasOwn(block, 'cache_control')));
-      if (!hasMessageMarker) {
-        const lastCacheable = findLastCacheableMessageBlock(messages);
-        if (lastCacheable) lastCacheable.cache_control = structuredClone(autoMarker);
-      }
+      if (!hasMessageMarker) markRollingMessageBreakpoints(messages, autoMarker);
       enforceAnthropicCacheBreakpointBudget(tools, systemBlocks, messages, false);
     }
 

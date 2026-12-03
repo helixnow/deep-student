@@ -96,6 +96,64 @@ async function createPractice(host: Awaited<ReturnType<typeof fixture>>['host'],
 }
 
 describe('qbank_practice.rs', () => {
+  it('reuses one unanswered blank draft and preserves it once answered', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const draft = await createPractice(f.host, [question.id]);
+      const reopened = await createPractice(f.host, [question.id], { id: 'practice_reopened' });
+      expect(reopened).toEqual(draft);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(1);
+
+      const answered = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 0 },
+      });
+      const fresh = await createPractice(f.host, [question.id], { id: 'practice_fresh' });
+      expect(fresh).toMatchObject({ id: 'practice_fresh', answers: {} });
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(2);
+      expect(await f.host.invoke('qbank_get_practice', { id: draft.id, submitted: false })).toEqual(answered);
+    } finally { await f.dispose(); }
+  });
+
+  it('reuses an unanswered and unmarked untimed draft after saving elapsed time', async () => {
+    const f = await fixture();
+    try {
+      const question = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const draft = await createPractice(f.host, [question.id]);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: {},
+          marked_ids: [], current_index: 0, elapsed_seconds: 5 },
+      });
+
+      const reopened = await createPractice(f.host, [question.id], { id: 'practice_reopened' });
+      expect(reopened).toEqual(saved);
+      expect(reopened).toMatchObject({ id: draft.id, elapsed_seconds: 5 });
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
+  it('creates separate drafts for a changed question order, marked questions or a timer', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.host.invoke('qbank_create_question', { params: params() }) as Question;
+      const second = await f.host.invoke('qbank_create_question', { params: params('2+2=?') }) as Question;
+      const ids = [first.id, second.id];
+      const draft = await createPractice(f.host, ids);
+      const reordered = await createPractice(f.host, [second.id, first.id], { id: 'practice_reordered' });
+      expect(reordered.id).toBe('practice_reordered');
+      await f.host.invoke('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: {},
+          marked_ids: [first.id], current_index: 0, elapsed_seconds: 0 },
+      });
+      const timed = await createPractice(f.host, ids, { id: 'practice_timed', duration_seconds: 60 });
+      expect(timed).toMatchObject({ id: 'practice_timed', duration_seconds: 60, deadline: expect.any(String) });
+      const blank = await createPractice(f.host, ids, { id: 'practice_blank' });
+      expect(blank.id).toBe('practice_blank');
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(4);
+    } finally { await f.dispose(); }
+  });
+
   it('drafts_do_not_grade_or_create_learning_signals_and_submit_is_idempotent', async () => {
     const f = await fixture();
     try {
@@ -107,18 +165,26 @@ describe('qbank_practice.rs', () => {
         duration_seconds: null, deadline: null,
       });
       expect(draft.questions.map(item => item.id)).toEqual([question.id]);
+      const resumed = await f.host.invoke<PracticeDraft>('qbank_get_practice', { id: draft.id, submitted: false });
+      expect(resumed.id).toBe(draft.id);
+      expect(await createPractice(f.host, [question.id], { id: resumed.id })).toEqual(resumed);
 
       const saved = await f.host.invoke('qbank_save_practice', {
-        request: { id: 'practice_1', revision: 1, answers: { [question.id]: 'A' },
+        request: { id: resumed.id, revision: resumed.revision, answers: { [question.id]: 'A' },
           marked_ids: [question.id], current_index: 0, elapsed_seconds: 5 },
       }) as PracticeDraft;
       expect(saved).toMatchObject({ revision: 2, elapsed_seconds: 5, marked_ids: [question.id] });
       expect(saved.answers).toEqual({ [question.id]: 'A' });
+      expect(await f.host.invoke('qbank_list_practices', { scopeId: 'exam_1', submitted: false }))
+        .toEqual([expect.objectContaining({ id: resumed.id, answered_count: 1 })]);
       expect(f.db.pluck<number>('SELECT COUNT(*) FROM answer_submissions')).toBe(0);
       expect((await f.host.invoke('qbank_get_question', { questionId: question.id }) as Question).attempt_count).toBe(0);
 
       const submitted = await f.host.invoke('qbank_submit_practice', { id: 'practice_1', revision: 2 }) as PracticeAttempt;
       expect(submitted.status).toBe('completed');
+      expect(f.host.eventsNamed('qbank://changed')).toContainEqual({ exam_id: 'exam_1', reason: 'practice_submitted' });
+      expect(await f.host.invoke('qbank_list_practices', { scopeId: 'exam_1', submitted: false })).toEqual([]);
+      expect(await f.host.invoke('qbank_get_stats', { examId: 'exam_1' })).toMatchObject({ total_attempts: 1, total_correct: 1, in_progress_count: 1 });
       expect(submitted.results).toEqual([expect.objectContaining({
         question_id: question.id, status: 'correct', is_correct: true, score: 100, source_available: true,
       })]);
@@ -140,6 +206,15 @@ describe('qbank_practice.rs', () => {
       expect(await f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: true })).toEqual(submitted);
       await expect(f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: false }))
         .rejects.toMatchObject({ error_type: 'NotFound', message: 'Practice draft not found' });
+      const second = await createPractice(f.host, [question.id], { id: 'practice_2' });
+      const answered = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: second.id, revision: second.revision, answers: { [question.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 2 },
+      });
+      await f.host.invoke('qbank_submit_practice', { id: second.id, revision: answered.revision });
+      expect(await f.host.invoke('qbank_get_stats', { examId: 'exam_1' })).toMatchObject({
+        total_attempts: 2, total_correct: 2, mastered_count: 1,
+      });
       await f.host.invoke('qbank_delete_practice', { id: 'practice_1', submitted: true });
       await expect(f.host.invoke('qbank_get_practice', { id: 'practice_1', submitted: true }))
         .rejects.toMatchObject({ error_type: 'NotFound', message: 'Practice attempt not found' });

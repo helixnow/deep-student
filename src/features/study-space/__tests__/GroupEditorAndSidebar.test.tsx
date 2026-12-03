@@ -399,7 +399,7 @@ describe('GroupEditorPanel & SessionSidebarContent Study Space UX', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole('option', { name: '默认学习文件夹（只读） - /study/math' })).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: '默认学习文件夹（只读） (math)' })).toBeInTheDocument();
     });
     expect(screen.getByText('AI 辅导指令')).toBeInTheDocument();
     expect(screen.getByText('关联学习文件夹')).toBeInTheDocument();

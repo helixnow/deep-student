@@ -19,7 +19,39 @@ export { createCommand } from './src/dstu-create.ts';
 export { updateCommand, updateContentByType } from './src/dstu-update.ts';
 export { deleteCommand, deleteResourceByType } from './src/dstu-delete.ts';
 export { moveCommand, renameCommand } from './src/dstu-move.ts';
-export { parseNoteMetadataUpdate, setMetadataCommand } from './src/dstu-metadata.ts';
+export {
+  isValidStudyCalendarDate,
+  NoteReviewDateConflictError,
+  parseNoteMetadataUpdate,
+  setMetadataCommand,
+  setNoteReviewDateCommand,
+} from './src/dstu-metadata.ts';
+export { ensureVfsItemFolderPlacement, findSiblingMediaFile } from './src/upload-file.ts';
+export type { VfsItemPlacementKind, VfsItemPlacementReceipt } from './src/upload-file.ts';
+export {
+  DroppedDirectoryGrantRegistry,
+  executeDirectoryImport,
+  extractUrlFromShortcutBytes,
+  isBilibiliLectureShortcutUrl,
+  VFS_IMPORT_DIRECTORY_COMMAND,
+  vfsImportDirectoryCommand,
+} from './src/tools/directory-import.ts';
+export type {
+  BilibiliDirectoryImporterPort,
+  BilibiliDirectoryImportItemReceipt,
+  DirectoryEntryDisposition,
+  DirectoryEntryReceipt,
+  DirectoryImportDeps,
+  DirectoryImportRequest,
+  DirectoryImportResult,
+  DirectoryImportSummary,
+  DirectoryInferredCategory,
+  DroppedDirectoryGrantEntry,
+  StagedDirectoryEntryInput,
+  TextbookDirectoryImporterPort,
+  TextbookDirectoryImportItemReceipt,
+} from './src/tools/directory-import.ts';
+export { isSessionImportedResource, recordSessionImportedResourceIds } from './src/tools/mindmap-import.ts';
 export { setFavoriteCommand } from './src/dstu-favorite.ts';
 export { getResourceByTypeAndId } from './src/dstu-resource.ts';
 export { buildSnippet, searchAll, searchByIndex, searchCommand, searchInFolderCommand, searchNotes } from './src/dstu-search.ts';
@@ -71,7 +103,14 @@ export { ParsedPath, parseDstuPath, parseRealPath, buildRealPath, buildSimpleRes
 export type { RealParsedPath } from './src/paths.ts';
 export { extractResourceInfo, extractSimpleId, inferResourceTypeFromId, isUuidFormat } from './src/path-utils.ts';
 export type { DstuSetFavoriteArgs, DstuSetFavoriteDeps } from './src/dstu-favorite.ts';
-export type { DstuSetMetadataArgs, DstuSetMetadataDeps } from './src/dstu-metadata.ts';
+export type {
+  DstuSetMetadataArgs,
+  DstuSetMetadataDeps,
+  NoteReviewStudyContextLike,
+  NoteReviewStudyContextResolutionLike,
+  SetNoteReviewDateArgs,
+  SetNoteReviewDateResult,
+} from './src/dstu-metadata.ts';
 export type { ResourceFetchDeps } from './src/dstu-resource.ts';
 export type { DstuDeleteDeps } from './src/dstu-delete.ts';
 export type { DstuUpdateArgs, DstuUpdateDeps } from './src/dstu-update.ts';
@@ -93,7 +132,7 @@ export type { AttachmentConfigStore } from './src/attachment-config.ts';
 export type { ResourceCreatedHook, ResourceCreatedHooks } from './src/resource-created-hooks.ts';
 /** Pending L07/L17 ports; the executor stays unregistered until its runtime dependencies are published. */
 export type { GenerativeResearchPort, VfsToolRegistrationPort } from './src/tools/generative-ui.ts';
-export type { DstuUploadRoots, DstuUploadPort } from './src/tools/dstu-executor.ts';
+export type { DstuRuntimeRootContext, DstuUploadRoots, DstuUploadPort } from './src/tools/dstu-executor.ts';
 /** L04 shared attachment errors are required before L07 can register attachment tools. */
 export type { AttachmentErrorPort } from './src/tools/attachment-executor.ts';
 /** Rust `builtin_retrieval_executor.rs::build_numbered_sources`, shared with memory's research executors. */
@@ -110,7 +149,7 @@ import type { DstuParsedPath } from '../../../contracts/ipc/generated/L13-vfs-ap
 export type VfsResult<T> = T;
 export type VfsPooledConnection = DatabaseHandle;
 /** dstu-storage/src/migration/vfs.rs; verified against the shipped migration set. */
-export const CURRENT_SCHEMA_VERSION = 20261129;
+export const CURRENT_SCHEMA_VERSION = 20261202;
 
 export interface VfsDatabaseStats {
   resource_count: number;

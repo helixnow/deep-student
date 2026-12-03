@@ -4,7 +4,7 @@
 
 源文件：`contracts/ipc/*.json`。生成与校验不读取实现源码，不依赖 Rust 工具链。
 
-命令 1086；事件 128（按所属契约计）；类型定义 1009。
+命令 1089；事件 128（按所属契约计）；类型定义 1015。
 
 | 契约 | 命令 | 事件 | 类型 |
 |---|---:|---:|---:|
@@ -22,13 +22,13 @@
 | L12-vfs-index | 3 | 7 | 5 |
 | L13-vfs-api | 215 | 6 | 153 |
 | L14-qbank | 88 | 10 | 164 |
-| L15-review-analytics | 70 | 1 | 77 |
+| L15-review-analytics | 71 | 1 | 78 |
 | L16-anki | 61 | 2 | 44 |
 | L17-memory-research | 34 | 3 | 14 |
 | L18-media-docs | 78 | 7 | 59 |
-| L19-mcp-browser | 71 | 13 | 37 |
+| L19-mcp-browser | 73 | 13 | 40 |
 | L20-sync | 31 | 1 | 34 |
 | L21-backup-governance | 33 | 2 | 34 |
 | L23-sync-providers | 14 | 1 | 7 |
 | L24-chatanki | 0 | 1 | 0 |
-| _shared | 0 | 0 | 54 |
+| _shared | 0 | 0 | 56 |

@@ -1,12 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  STREAM_WATCHDOG_STALL_GAP_MS, STREAM_WATCHDOG_TICK_MS, StreamIdleTracker,
-  runStreamWithWatchdog, sinkUntilAbandoned, waitLlmStreamWithIdleTimeout,
+  STREAM_WATCHDOG_STALL_GAP_MS, STREAM_WATCHDOG_TICK_MS, StreamActivity, StreamIdleTracker,
+  loadStreamIdleConfig, runStreamWithWatchdog, sinkUntilAbandoned, waitLlmStreamWithIdleTimeout,
 } from '../src/stream-watchdog.ts';
 
 afterEach(() => vi.useRealTimers());
 
 describe('chat_v2/pipeline/helpers.rs::tests', () => {
+  it('counts the first nonempty model delta once and leaves a silent response unmeasured', () => {
+    const activity = new StreamActivity();
+    let now = 100;
+    activity.reset(() => now, new AbortController().signal);
+    const hooks = activity.bind({});
+    now = 103;
+    hooks.onUsage({});
+    hooks.onContentChunk('');
+    hooks.onToolCallArgsDelta('call', '');
+    expect(activity.timingSince(100)).toEqual({ durationMs: 3, firstTokenMs: null });
+    now = 111;
+    hooks.onReasoningChunk('reason');
+    now = 119;
+    hooks.onContentChunk('answer');
+    expect(activity.timingSince(100)).toEqual({ durationMs: 19, firstTokenMs: 11 });
+  });
   it('stream_idle_tracker_restarts_idle_window_after_stall', () => {
     const tick = STREAM_WATCHDOG_TICK_MS;
     const tracker = new StreamIdleTracker();
@@ -101,6 +117,21 @@ function cancellableProvider() {
 }
 
 describe('runStreamWithWatchdog (shared provider-call race)', () => {
+  it('times out a round with no first byte after 90 seconds by default', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { idleMs, cancelOnIdle } = loadStreamIdleConfig(() => null);
+    const provider = cancellableProvider();
+    const task = runStreamWithWatchdog({ ...provider.run, idleLimitMs: idleMs,
+      totalLimitMs: 7_200_000, cancelOnIdle });
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(provider.signal().aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(provider.signal().aborted).toBe(true);
+    provider.settle();
+    expect(await task).toEqual({ kind: 'idleTimeout', idleSecs: 90 });
+  });
+
   it('idle timeout abandons the call once, cancels upstream and drains the provider before returning', async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
     const p = cancellableProvider();

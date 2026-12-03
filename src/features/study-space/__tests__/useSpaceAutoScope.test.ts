@@ -322,14 +322,15 @@ describe('useSpaceAutoScope & sendOptions memory scoping', () => {
 
     // Direct helper unit assertions
     expect(buildStudySpaceMemoryPromptBlock('space_isolated', 'Linear Algebra')).toBe(
-      '[Study Space Memory Scope: Isolated | folderPath="Spaces/Linear Algebra"] Read and write study memories strictly under folderPath "Spaces/Linear Algebra". Do not mix unrelated spaces.',
+      '[Study Space Memory Scope: Isolated | space="Linear Algebra"] Memory reads and writes are physically isolated to this Study Space by the host. Pass relative category folders directly (do not prepend "Spaces/...") and do not mix unrelated spaces.',
     );
     expect(buildStudySpaceMemoryPromptBlock('space_and_global', 'Linear Algebra')).toBe(
-      '[Study Space Memory Scope: Space + Global | preferredFolderPath="Spaces/Linear Algebra"] Prefer folderPath "Spaces/Linear Algebra" for subject-specific notes while consulting global learner profile preferences.',
+      '[Study Space Memory Scope: Space + Global | space="Linear Algebra"] Memory writes belong to this Study Space\'s bound namespace while consulting global learner preferences. Pass relative category folders directly (do not prepend "Spaces/...").',
     );
     expect(buildStudySpaceMemoryPromptBlock('global_only', 'Linear Algebra')).toBeNull();
 
-    // Full buildSendOptions integration for all 3 memoryScope policies
+    // Full buildSendOptions integration: memory scope is enforced physically on the host
+    // from TurnStudyContext rather than injecting name-derived `Spaces/<name>` into systemPromptOverride.
     useStudySpaceStore.setState({
       groupsById: { grp_math: mathGroup },
       profilesBySpaceId: { grp_math: makeProfile('space_isolated') },
@@ -342,9 +343,7 @@ describe('useSpaceAutoScope & sendOptions memory scoping', () => {
       }),
     );
     expect(isolatedOpts.systemPromptOverride).toContain('Base group prompt.');
-    expect(isolatedOpts.systemPromptOverride).toContain(
-      '[Study Space Memory Scope: Isolated | folderPath="Spaces/Linear Algebra"]',
-    );
+    expect(isolatedOpts.systemPromptOverride).not.toContain('Spaces/Linear Algebra');
 
     useStudySpaceStore.setState({
       profilesBySpaceId: { grp_math: makeProfile('space_and_global') },
@@ -356,9 +355,8 @@ describe('useSpaceAutoScope & sendOptions memory scoping', () => {
         memoryEnabled: true,
       }),
     );
-    expect(preferredOpts.systemPromptOverride).toContain(
-      '[Study Space Memory Scope: Space + Global | preferredFolderPath="Spaces/Linear Algebra"]',
-    );
+    expect(preferredOpts.systemPromptOverride).toContain('Base group prompt.');
+    expect(preferredOpts.systemPromptOverride).not.toContain('Spaces/Linear Algebra');
 
     useStudySpaceStore.setState({
       profilesBySpaceId: { grp_math: makeProfile('global_only') },

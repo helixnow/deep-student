@@ -224,6 +224,19 @@
   padding: 9px 18px;
   font-size: 14px;
   font-weight: 600;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border-color: transparent;
+}
+
+.wb-fcx-cta:hover:not(:disabled) {
+  background: hsl(var(--primary) / 0.9);
+  color: hsl(var(--primary-foreground));
+}
+
+.wb-fcx-cta:disabled {
+  background: hsl(var(--muted));
+  color: hsl(var(--muted-foreground));
 }
 
 /* 触屏主 CTA 满足 44px 触控目标；窄屏占满一行不与进度环挤在同一带 */
@@ -302,10 +315,13 @@ span.wb-fcx-deck-toggle {
   align-items: flex-start;
   justify-content: center;
   min-width: 0;
+  overflow: hidden;
   text-align: left;
 }
 
 .wb-fcx-deck-name {
+  display: block;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -316,6 +332,11 @@ span.wb-fcx-deck-toggle {
 }
 
 .wb-fcx-deck-counts {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   line-height: 1.35;
   color: hsl(var(--muted-foreground));
@@ -325,6 +346,7 @@ span.wb-fcx-deck-toggle {
 .wb-fcx-deck-action,
 .wb-fcx-deck-library {
   flex: none;
+  flex-shrink: 0;
 }
 
 /* ==== 进度环 =========================================================== */

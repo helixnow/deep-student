@@ -3,7 +3,7 @@ import type { SqlExecutor } from '../../platform/storage/api.ts';
 import type * as Wire from '../../../contracts/ipc/generated/L15-review-analytics.ts';
 import type {
   FsrsAgentReviewMutationOutcome, FsrsAgentReviewStateSnapshot, FsrsImportEnqueueSummary,
-  FsrsImportedCard, FsrsLibraryEnqueueCard, FsrsLibraryEnqueueOutcome,
+  FsrsImportedCard, FsrsLibraryEnqueueCard, FsrsLibraryEnqueueOutcome, FsrsUndoableReview,
 } from './src/fsrs-types.ts';
 import type { ProcessReviewResult, ReviewPlan, ReviewStats } from './src/review-plan-types.ts';
 import type { RemoteCallMeta } from './src/dailySprintService.ts';
@@ -61,7 +61,7 @@ export type {
 export type {
   FsrsAgentReviewMutationOutcome, FsrsAgentReviewStateSnapshot, FsrsImportEnqueueSummary,
   FsrsImportedCard, FsrsImportedReviewLog, FsrsImportedSchedule, FsrsLibraryEnqueueCard,
-  FsrsLibraryEnqueueOutcome,
+  FsrsLibraryEnqueueOutcome, FsrsUndoableReview,
 } from './src/fsrs-types.ts';
 export type {
   ProcessReviewResult, ReviewHistory, ReviewPlan, ReviewPlanStatus, ReviewStats,
@@ -197,6 +197,7 @@ export interface ReviewService {
   updateSchedulerConfig(update: Wire.FsrsSchedulerConfigUpdate): Wire.FsrsSchedulerConfig;
   suspendCard(stateId: string): Wire.FsrsSuspendResult;
   unsuspendCard(stateId: string): Wire.FsrsSuspendResult;
+  getLastUndoableReview(windowMs?: number): FsrsUndoableReview | null;
   undoLastReview(logId: string, stateId: string): Wire.FsrsUndoResult;
   getExamHorizonConfig(spaceId?: string | null, call?: RemoteCallMeta): ExamHorizonConfig;
   updateExamHorizonConfig(patch: ExamHorizonConfigPatch, call?: RemoteCallMeta): ExamHorizonConfig;

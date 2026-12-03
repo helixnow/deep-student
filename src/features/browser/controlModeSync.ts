@@ -6,7 +6,7 @@
  * 写回 sessionStore，避免 chrome 与 content Webview / Rust 权威漂移。
  */
 import { hubListen } from '@/features/workbench/core/eventHub';
-import { getState as getBrowserState, parseControlMode } from './browserApi';
+import { getState as getBrowserState, parseControlMode, parsePendingHandoffInfo } from './browserApi';
 import { browserMessages } from './browserMessages';
 import {
   __resetClosedBrowserSessionsForTest,
@@ -14,7 +14,9 @@ import {
   invalidateBrowserNavigationSnapshot,
   isBrowserSessionClosed,
   markBrowserSessionClosed,
+  readPersistedPendingHandoff,
   useBrowserSessionStore,
+  writePersistedPendingHandoff,
 } from './sessionStore';
 
 /** 与 Rust `events::EVT_CONTROL_MODE_CHANGED` 对齐 */
@@ -23,6 +25,8 @@ export const BROWSER_NAVIGATED_EVENT = 'browser:navigated';
 export const BROWSER_NAVIGATION_BLOCKED_EVENT = 'browser:navigation-blocked';
 export const BROWSER_TITLE_CHANGED_EVENT = 'browser:title-changed';
 export const BROWSER_CLOSED_EVENT = 'browser:closed';
+export const BROWSER_HANDOFF_UPDATED_EVENT = 'browser:handoff-updated';
+export const BROWSER_TAB_SHARE_CHANGED_EVENT = 'browser:tab-share-changed';
 /** Authenticated native content input; consumed by the Workbench browser shell. */
 export const BROWSER_CONTENT_USER_INPUT_EVENT = 'browser:content-user-input';
 /** Remote CDP screencast frames streamed to WebUI/Workbench browser viewport. */
@@ -77,6 +81,9 @@ async function refreshRuntimeSnapshot(sessionId: string): Promise<void> {
     const current = useBrowserSessionStore.getState();
     if (current.sessionId && current.sessionId !== sessionId) return;
     const syncAddressDraft = !current.addressDraft || current.addressDraft === current.currentUrl;
+    if (snapshot.pendingHandoff) {
+      writePersistedPendingHandoff(snapshot.pendingHandoff);
+    }
     useBrowserSessionStore.setState({
       sessionId: snapshot.sessionId,
       currentUrl: snapshot.currentUrl,
@@ -88,6 +95,11 @@ async function refreshRuntimeSnapshot(sessionId: string): Promise<void> {
       history: snapshot.history,
       historyIndex: snapshot.historyIndex,
       agentAutomationSupported: snapshot.agentAutomationSupported,
+      userTakeover: snapshot.userTakeover ?? false,
+      takeoverReason: snapshot.takeoverReason ?? null,
+      ...(snapshot.activeTabId !== undefined ? { activeTabId: snapshot.activeTabId } : {}),
+      sharedTab: snapshot.sharedTab ?? null,
+      pendingHandoff: snapshot.pendingHandoff ?? null,
       ...(snapshot.sessionId ? {} : { contentVisible: false }),
       ...(syncAddressDraft ? { addressDraft: snapshot.currentUrl } : {}),
     });
@@ -110,8 +122,27 @@ function applyControlModePayload(payload: unknown): void {
     return;
   }
 
-  if (state.controlMode === mode) return;
-  useBrowserSessionStore.setState({ controlMode: mode });
+  const isTakeoverReason =
+    mode === 'user' &&
+    typeof p.reason === 'string' &&
+    (p.reason === 'user_takeover' ||
+      p.reason === 'password_blocked' ||
+      p.reason === 'trusted_content_input' ||
+      p.reason === 'user_navigation');
+  const isResumed = mode === 'agent' && p.reason === 'user_resume';
+
+  useBrowserSessionStore.setState({
+    controlMode: mode,
+    ...(isTakeoverReason
+      ? { userTakeover: true, takeoverReason: p.reason ?? 'user_takeover', endedHandoffNotice: false }
+      : {}),
+    ...(isResumed
+      ? { userTakeover: false, takeoverReason: null, pendingHandoff: null, endedHandoffNotice: false }
+      : {}),
+  });
+  if (sessionId) {
+    void refreshRuntimeSnapshot(sessionId);
+  }
 }
 
 function applyNavigatedPayload(payload: unknown): void {
@@ -202,8 +233,38 @@ function applyClosedPayload(payload: unknown): void {
   }
   if (!currentSessionId) return;
   if (sessionId !== currentSessionId) return;
+  const hadPendingHandoff =
+    useBrowserSessionStore.getState().pendingHandoff !== null ||
+    readPersistedPendingHandoff()?.browserSessionId === sessionId;
   refreshGeneration += 1;
   useBrowserSessionStore.getState().reset();
+  if (hadPendingHandoff) {
+    useBrowserSessionStore.setState({ endedHandoffNotice: true });
+  }
+}
+
+function applyHandoffUpdatedPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as { sessionId?: string; handoff?: unknown };
+  if (isBrowserSessionClosed(p.sessionId)) return;
+  if (!matchesCurrentSession(p.sessionId)) return;
+  const parsed = parsePendingHandoffInfo(p.handoff);
+  if (!parsed) return;
+  writePersistedPendingHandoff(parsed);
+  useBrowserSessionStore.setState({
+    userTakeover: true,
+    takeoverReason: parsed.reason,
+    pendingHandoff: parsed,
+    endedHandoffNotice: false,
+  });
+}
+
+function applyTabShareChangedPayload(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const p = payload as { sessionId?: string };
+  if (!p.sessionId || isBrowserSessionClosed(p.sessionId)) return;
+  if (!matchesCurrentSession(p.sessionId)) return;
+  void refreshRuntimeSnapshot(p.sessionId);
 }
 
 function applyScreencastFramePayload(payload: unknown): void {
@@ -244,6 +305,8 @@ export function ensureBrowserControlModeSync(): () => void {
       hubListen(BROWSER_TITLE_CHANGED_EVENT, applyTitlePayload),
       hubListen(BROWSER_CLOSED_EVENT, applyClosedPayload),
       hubListen(BROWSER_SCREENCAST_FRAME_EVENT, applyScreencastFramePayload),
+      hubListen(BROWSER_HANDOFF_UPDATED_EVENT, applyHandoffUpdatedPayload),
+      hubListen(BROWSER_TAB_SHARE_CHANGED_EVENT, applyTabShareChangedPayload),
     ];
   }
   let disposed = false;

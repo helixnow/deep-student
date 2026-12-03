@@ -5,6 +5,16 @@ import type { AIReviewRequest, OfficialReviewDecision } from './officialDiffCont
 
 export type AIReviewDecision = 'pending' | 'accept' | 'reject';
 export interface AIReviewGroup { id: number; before: string; after: string; changed: boolean; decision: AIReviewDecision }
+export interface StructuredReviewFinding {
+  id: string;
+  severity?: 'error' | 'warning' | 'suggestion';
+  quotedText?: string;
+  blockId?: string;
+  section?: string;
+  nodeId?: string;
+  explanation: string;
+  suggestedReplacement?: string;
+}
 export interface AIReviewSession {
   request: AIReviewRequest;
   /** Last confirmed full document, owned by the host. */
@@ -28,13 +38,60 @@ export interface AIReviewSession {
   restored?: boolean;
   conflict?: boolean;
   resolution?: 'accepted' | 'discarded';
+  /** Non-destructive critique findings preserving the learner's original sentence or node. */
+  findings?: StructuredReviewFinding[];
+  /** Optional high-level summary returned by structured review. */
+  summary?: string;
+  /** Expected storage `updatedAt` of the source note when the review was generated. */
+  sourceExpectedUpdatedAt?: string;
+  /** Optional callback to reread the latest document when `conflict` (outdated baseline) is active. */
+  onReread?: () => void | Promise<void>;
 }
 export function aiReviewError(key: string, fallback: string): string {
   return String(i18n.t(`notes:aiReview.errors.${key}`, { defaultValue: fallback }));
 }
+export function projectStructuredFindingsCandidate(
+  sourceMarkdown: string,
+  findings: readonly StructuredReviewFinding[],
+): { candidate: string; matchedIds: string[]; unmatchedIds: string[] } {
+  let candidate = sourceMarkdown;
+  const matchedIds: string[] = [];
+  const unmatchedIds: string[] = [];
+  for (const finding of findings) {
+    if (!finding.quotedText) {
+      continue;
+    }
+    if (!candidate.includes(finding.quotedText)) {
+      unmatchedIds.push(finding.id);
+      continue;
+    }
+    matchedIds.push(finding.id);
+    if (finding.suggestedReplacement !== undefined) {
+      candidate = candidate.replace(finding.quotedText, finding.suggestedReplacement);
+    }
+  }
+  return { candidate, matchedIds, unmatchedIds };
+}
 export function createAIReviewSession(request: AIReviewRequest, baseline: FullDocumentSnapshot, candidate: string): AIReviewSession {
   return { request, baseline, origin: baseline, candidate, target: candidate, generation: 0, decisions: [], accepted: [],
     groups: [], collapsed: false, wholeDocument: false };
+}
+export function createStructuredNoteReviewSession(params: {
+  request: AIReviewRequest;
+  baseline: FullDocumentSnapshot;
+  findings: readonly StructuredReviewFinding[];
+  summary?: string;
+  sourceExpectedUpdatedAt?: string;
+  onReread?: () => void | Promise<void>;
+}): AIReviewSession {
+  const projected = projectStructuredFindingsCandidate(params.baseline.markdown, params.findings);
+  return {
+    ...createAIReviewSession(params.request, params.baseline, projected.candidate),
+    findings: [...params.findings],
+    ...(params.summary ? { summary: params.summary } : {}),
+    ...(params.sourceExpectedUpdatedAt ? { sourceExpectedUpdatedAt: params.sourceExpectedUpdatedAt } : {}),
+    ...(params.onReread ? { onReread: params.onReread } : {}),
+  };
 }
 /** Derived display/export value; never used to decide or overwrite live content. */
 export function composeAIReview(session: AIReviewSession, acceptPending = false): string {

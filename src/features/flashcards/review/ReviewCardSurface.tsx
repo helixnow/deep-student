@@ -18,7 +18,7 @@ import type {
   SwipeRatingState,
   UseSwipeRatingResult,
 } from '../hooks/useSwipeRating';
-import { toRenderableReviewCard } from '../reviewCardEditFields';
+import { normalizeReviewBackPunctuation, toRenderableReviewCard } from '../reviewCardEditFields';
 import type { ReviewCard } from '../store/fsrsReviewStore';
 
 /** 滑动方向 → 边缘色带视觉（四色语义与评分按钮 tone 对齐） */
@@ -163,7 +163,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
     : null;
   const revealedClozeText = isCloze ? renderClozeText(clozeSource, flipped, activeClozeIndex) : '';
   const clozeExtraText = isCloze && flipped
-    ? (displayCard.extraFields?.Extra ?? displayCard.back ?? '').trim()
+    ? normalizeReviewBackPunctuation(displayCard.extraFields?.Extra ?? displayCard.back ?? '').trim()
     : '';
   const showClozeExtra = Boolean(
     clozeExtraText
@@ -174,7 +174,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
   const fallbackText = isCloze
     ? (showClozeExtra ? `${revealedClozeText}\n\n${clozeExtraText}` : revealedClozeText)
     : flipped
-      ? displayCard.back || displayCard.text || ''
+      ? normalizeReviewBackPunctuation(displayCard.back || displayCard.text || '')
       : displayCard.front || displayCard.text || '';
   const renderCard = React.useMemo(() => toRenderableReviewCard(displayCard), [displayCard]);
   const accessibleFrontSummary = React.useMemo(
@@ -305,7 +305,7 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
             className={cn(
               'wb-fc-card-content relative flex min-h-full flex-col',
               !templateMode && 'px-6 py-8 sm:px-10 sm:py-10',
-              flipped && 'pb-16 sm:pb-20',
+              flipped && 'pb-24 sm:pb-24',
             )}
             data-template-mode={templateMode ? 'true' : undefined}
             data-flipped={flipped ? 'true' : undefined}

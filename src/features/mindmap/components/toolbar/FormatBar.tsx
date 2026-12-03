@@ -127,7 +127,7 @@ const ColorPalettePopover: React.FC<{
             </DsButton>
           </PopoverTrigger>
         </TooltipTrigger>
-        <TooltipContent side="bottom">{label}</TooltipContent>
+        <TooltipContent side="bottom" closeOnScroll>{label}</TooltipContent>
       </Tooltip>
       <PopoverContent
         align="center"
@@ -407,7 +407,7 @@ export const MindMapFormatBar: React.FC = () => {
                   <Icon className="w-4 h-4" />
                 </DsButton>
               </TooltipTrigger>
-              <TooltipContent side="bottom">{label}</TooltipContent>
+              <TooltipContent side="bottom" closeOnScroll>{label}</TooltipContent>
             </Tooltip>
           );
         })}
@@ -439,7 +439,7 @@ export const MindMapFormatBar: React.FC = () => {
                   <Icon className="w-4 h-4" />
                 </DsButton>
               </TooltipTrigger>
-              <TooltipContent side="bottom">{label}</TooltipContent>
+              <TooltipContent side="bottom" closeOnScroll>{label}</TooltipContent>
             </Tooltip>
           );
         })}

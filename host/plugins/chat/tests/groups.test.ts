@@ -51,6 +51,15 @@ describe('chat_v2 topic (group) commands', () => {
   }, 60_000);
   afterEach(async () => { await host.dispose(); f.dispose(); });
 
+  it('publishes group changes after the AI-facing Study Space service writes them', () => {
+    const group = host.ctx.chatSession.createStudySpaceGroup!({ name: 'Physics' });
+    expect(host.eventsNamed('chat-v2:groups-updated')).toEqual([group.id]);
+    const update = { groupId: group.id, name: 'Physics and optics' };
+    host.ctx.chatSession.updateStudySpaceGroup!(update);
+    expect(host.eventsNamed('chat-v2:groups-updated')).toEqual([group.id, group.id]);
+    expect(getGroup(f.db, group.id)?.name).toBe('Physics and optics');
+  });
+
   it('topic_folder_title sanitises control characters, separators and blank names', () => {
     expect(topicFolderTitle('  Maths / Algebra  ')).toBe('Maths _ Algebra');
     expect(topicFolderTitle('__topic__')).toBe('topic');

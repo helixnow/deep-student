@@ -108,13 +108,6 @@ vi.mock('@/utils/stagedUpload', () => ({
   createByteBudgetLimiter: () => <T,>(_size: number, task: () => Promise<T>) => task(),
 }));
 
-vi.mock('@/hooks/useTauriDragAndDrop', () => ({
-  mimeTypeFromFileName: (name: string) => {
-    if (name.endsWith('.csv')) return 'text/csv';
-    if (name.endsWith('.mp3')) return 'audio/mpeg';
-    return undefined;
-  },
-}));
 
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: (...args: unknown[]) => mocks.notify(...args),

@@ -6,7 +6,7 @@
         "title": "Deep Student",
         "width": 1112,
         "height": 773,
-        "minWidth": 980,
+        "minWidth": 320,
         "minHeight": 680,
         "resizable": true,
         "fullscreen": false,

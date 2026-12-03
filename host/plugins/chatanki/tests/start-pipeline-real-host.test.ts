@@ -307,11 +307,11 @@ it('started: block row before return, guard live while the model streams, termin
   expect((final.cards as Array<Record<string, unknown>>).map((c) => c.id)).toEqual(stored.map((c) => c.id));
   expect(final).toMatchObject({
     documentId, status: 'completed', workflowStatus: 'completed', limitReached: false, hiddenOverLimitCount: 0,
-    ankiConnect: { available: false, error: null },
   });
 
+  expect(final).not.toHaveProperty('ankiConnect');
   const kinds = events.map(kindOf);
-  const head = ['start', 'tool_end', 'chunk:ankiConnect,progress', 'chunk:progress', 'chunk:warnings', 'chunk:documentId,progress,debug'];
+  const head = ['start', 'tool_end', 'chunk:progress', 'chunk:progress', 'chunk:warnings', 'chunk:documentId,progress,debug'];
   const tail = ['chunk:documentId,cards,progress', 'event', 'end'];
   expect(kinds.slice(0, head.length)).toEqual(head);
   expect(kinds.slice(-tail.length)).toEqual(tail);

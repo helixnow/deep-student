@@ -11,10 +11,13 @@ export {
   type BrowserControlMode,
   type BrowserHistoryEntry,
   type BrowserLaunchPayload,
+  type BrowserPendingHandoffInfo,
   type BrowserRemoteInputEvent,
+  type BrowserResumeAgentControlResult,
   type BrowserScreencastFrame,
   type BrowserSessionSnapshot,
   type BrowserSessionState,
+  type BrowserSharedTabInfo,
   type BrowserSurfaceHostMode,
   type BrowserTabInfo,
 } from './types';
@@ -42,6 +45,8 @@ export {
   reload as reloadBrowserApi,
   releaseSurfaceFocus as releaseBrowserSurfaceFocusApi,
   remoteInput as browserRemoteInputApi,
+  resumeAgentControl as resumeBrowserAgentControlApi,
+  shareTab as shareBrowserTabApi,
   switchTab as switchBrowserTabApi,
   takeOver as takeOverBrowserApi,
   toBrowserApiError,
@@ -68,8 +73,10 @@ export {
 } from './contentWindow';
 
 export {
+  BROWSER_HANDBACK_RESUME_CHAT_EVENT,
   getBrowserSessionState,
   INITIAL_BROWSER_SESSION_STATE,
+  PENDING_HANDOFF_STORAGE_KEY,
   useBrowserSessionStore,
   type BrowserSessionStore,
 } from './sessionStore';
@@ -87,12 +94,23 @@ export {
   type NavigationDenyReason,
 } from './navigationPolicy';
 
+export { browserMessages } from './browserMessages';
+
 export {
+  activateBrowserCoVision,
   assertBrowserGatesOpen,
+  assertBrowserLaunchable,
+  BROWSER_AGENT_FEATURE_FLAG,
   BrowserGateClosedError,
+  deriveEffectiveBrowserCapability,
   evaluateBrowserSettingsGates,
   interpretBrowserChildGateEnabled,
   peekBrowserParentGateFromCache,
   resolveBrowserGates,
+  resolveBrowserLaunchability,
+  resolveEffectiveBrowserCapability,
+  WORKBENCH_BROWSER_FEATURE_FLAG,
+  type BrowserCapabilityStatus,
+  type BrowserEffectiveCapabilitySnapshot,
   type BrowserGatesSnapshot,
 } from './gates';

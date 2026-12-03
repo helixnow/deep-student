@@ -337,4 +337,29 @@ describe('S1-14(b) Resource Library Trash red permanent delete label + inline co
     fireEvent.click(screen.getByRole('button', { name: '删除' }));
     expect(onBatchDelete).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps narrow 360px FinderBatchToolbar selection actions wrap-safe and compact without nested buttons', () => {
+    const { container } = render(
+      <FinderBatchToolbar
+        selectedCount={1}
+        totalCount={5}
+        onSelectAll={vi.fn()}
+        onClearSelection={vi.fn()}
+        onOpenSelected={vi.fn()}
+        onQuickLookSelected={vi.fn()}
+        onRenameSelected={vi.fn()}
+        onBatchAddToChat={vi.fn()}
+        onBatchMove={vi.fn()}
+        onBatchDelete={vi.fn()}
+      />,
+    );
+
+    const toolbar = screen.getByTestId('finder-batch-toolbar');
+    expect(toolbar.className).toContain('@container/batch-toolbar');
+    expect(toolbar.className).toContain('flex-wrap');
+    expect(toolbar.className).toContain('h-auto');
+    expect(container.querySelectorAll('button button')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: '删除' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '关闭' })).toBeVisible();
+  });
 });

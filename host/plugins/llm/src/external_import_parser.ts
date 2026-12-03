@@ -417,6 +417,7 @@ function modelFromUnknown(entry: unknown): ParsedExternalModel | null {
     return id ? { id, label: id, contextWindow: null, maxOutputTokens: null } : null;
   }
   if (!isRecord(entry)) return null;
+  if (entry.disabled === true || entry.enabled === false) return null;
   const id = asTrimmedString(entry.id ?? entry.model ?? entry.name);
   if (!id) return null;
   const label = asTrimmedString(entry.label ?? entry.displayName ?? entry.display_name ?? entry.name) || id;
@@ -1261,21 +1262,33 @@ function parseOpenCodeDrafts(configText: string, authText?: string | null): RawC
 
   const root = parseJsonLenient(configText);
   const consumedAuthIds = new Set<string>();
-  const providersMap = isRecord(root)
-    ? isRecord(root.provider)
-      ? root.provider
-      : isRecord(root.providers)
-        ? root.providers
-        : null
+  const disabledProviderIds = new Set<string>(
+    isRecord(root) && Array.isArray(root.disabled_providers)
+      ? root.disabled_providers
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      : [],
+  );
+  const providersMap: Record<string, unknown> | null = isRecord(root)
+    ? isRecord(root.providers) || isRecord(root.provider)
+      ? {
+          ...(isRecord(root.providers) ? root.providers : {}),
+          ...(isRecord(root.provider) ? root.provider : {}),
+        }
+      : null
     : null;
 
   if (providersMap) {
     for (const [providerId, rawProvider] of Object.entries(providersMap)) {
       if (!isRecord(rawProvider)) continue;
+      if (rawProvider.disabled === true || rawProvider.enabled === false) continue;
       const lowerId = providerId.trim().toLowerCase();
+      if (disabledProviderIds.has(lowerId)) continue;
       consumedAuthIds.add(lowerId);
       const options = isRecord(rawProvider.options) ? rawProvider.options : {};
-      const npmPkg = asTrimmedString(rawProvider.npm).toLowerCase();
+      const settings = isRecord(rawProvider.settings) ? rawProvider.settings : {};
+      const npmPkg = asTrimmedString(rawProvider.npm ?? rawProvider.package).toLowerCase();
       const known = KNOWN_OPENCODE_DEFAULT_ENDPOINTS[lowerId];
       const protocol: ParsedExternalVendor['apiProtocol'] = npmPkg.includes('anthropic')
         ? 'anthropic_messages'
@@ -1283,9 +1296,22 @@ function parseOpenCodeDrafts(configText: string, authText?: string | null): RawC
           ? 'google_generate_content'
           : (known?.protocol ?? 'openai_chat_completions');
       const rawUrl =
-        asTrimmedString(options.baseURL ?? options.baseUrl ?? rawProvider.baseURL ?? rawProvider.baseUrl) ||
-        (known?.baseUrl ?? '');
-      const inlineKey = asTrimmedString(options.apiKey ?? options.api_key ?? rawProvider.apiKey);
+        asTrimmedString(
+          options.baseURL ??
+            options.baseUrl ??
+            settings.baseURL ??
+            settings.baseUrl ??
+            rawProvider.baseURL ??
+            rawProvider.baseUrl,
+        ) || (known?.baseUrl ?? '');
+      const inlineKey = asTrimmedString(
+        options.apiKey ??
+          options.api_key ??
+          settings.apiKey ??
+          settings.api_key ??
+          rawProvider.apiKey ??
+          rawProvider.api_key,
+      );
       const fallbackAuthKey = authKeysByProvider.get(lowerId) ?? '';
       const keys = [inlineKey, fallbackAuthKey].filter(Boolean);
       const modelsObj = rawProvider.models;
@@ -1308,7 +1334,7 @@ function parseOpenCodeDrafts(configText: string, authText?: string | null): RawC
         rawUrl,
         websiteUrl: null,
         keys,
-        headers: extractHeadersRecord(options.headers ?? rawProvider.headers),
+        headers: extractHeadersRecord(options.headers ?? settings.headers ?? rawProvider.headers),
         models,
       });
     }

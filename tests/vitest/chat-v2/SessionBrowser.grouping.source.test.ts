@@ -26,7 +26,7 @@ describe('SessionBrowser grouping source contract', () => {
     expect(pageSource).toContain('return [...groups, ...staleSessionGroups].map((g) => ({');
     expect(pageSource).toContain('visibleGroups: editableVisibleGroups');
     expect(pageSource).toContain('groups: visibleGroups');
-    expect(pageSource).toContain('groupNameMap.get(currentSession.groupId)');
+    expect(pageSource).toContain('groupNameMap.get(effectiveSpaceGroupId)');
     expect(pageSource).toContain('filteredSessions.filter((s) => !s.groupId)');
   });
 });

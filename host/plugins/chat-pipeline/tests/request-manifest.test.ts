@@ -31,7 +31,9 @@ describe('manifest contents', () => {
     const prompt = new PromptBuilder('基础指令').build()!;
     const sections = topLevelSections(prompt, hasher);
     const names = sections.map(section => section.name);
-    expect(names.slice(names.indexOf('system_instructions'))).toEqual(['system_instructions', 'response_language', 'citation_rules']);
+    expect(names.slice(names.indexOf('system_instructions'))).toEqual([
+      'system_instructions', 'response_language', 'learner_communication_rules', 'citation_rules',
+    ]);
     expect(sections.find(section => section.name === 'system_instructions')).toMatchObject(
       digest('<system_instructions>\n基础指令\n</system_instructions>'));
     expect(sections.find(section => section.name === 'response_language')).toMatchObject(digest(RESPONSE_LANGUAGE_RULE));

@@ -179,7 +179,10 @@ describe('session sidebar typography alignment', () => {
 
     const selectedItem = screen.getByText('Selected session');
     const selectedItemRow = selectedItem.closest('.group');
-    expect(selectedItemRow).toHaveClass('rounded-2xl');
+    expect(selectedItemRow).toHaveClass(
+      'min-h-[2.125rem]', 'rounded-[10px]',
+      '[@media(pointer:coarse)]:min-h-[2.75rem]', '[@media(pointer:coarse)]:rounded-2xl',
+    );
     expect(selectedItemRow).toHaveClass('bg-[var(--sidebar-study-selected)]');
     expect(selectedItemRow).toHaveClass('hover:bg-[var(--sidebar-study-selected)]');
     expect(selectedItemRow).toHaveClass('text-foreground');
@@ -193,7 +196,10 @@ describe('session sidebar typography alignment', () => {
 
     const regularItem = screen.getByText('Regular session');
     const regularItemRow = regularItem.closest('.group');
-    expect(regularItemRow).toHaveClass('rounded-2xl');
+    expect(regularItemRow).toHaveClass(
+      'min-h-[2.125rem]', 'rounded-[10px]',
+      '[@media(pointer:coarse)]:min-h-[2.75rem]', '[@media(pointer:coarse)]:rounded-2xl',
+    );
     expect(regularItemRow).toHaveClass('text-foreground/80');
     expect(regularItemRow).toHaveClass('hover:text-foreground');
     expect(regularItemRow).toHaveClass('hover:bg-[var(--sidebar-study-hover)]');

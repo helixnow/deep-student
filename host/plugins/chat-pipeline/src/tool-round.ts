@@ -1,6 +1,7 @@
 /** tool_loop.rs:1823–2442 (tool-call round) + 2781–3585 (execute_tool_calls / retry / execute_single_tool). */
 import type { Context } from '@deepseek-ai/cordis';
-import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, ToolResultInfo } from '../../chat/api.ts';
+import { ChatV2Error } from '../../chat/api.ts';
+import type { AdmittedToolDispatcher, ChatExecutionContext, ChatV2Emitter, ExecutionContext, StudyContextResolution, ToolResultInfo, TurnStudyContext, WaitingUserToolReason } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
 import { cloneAgentJson, preBudgetOutput } from '../../../kernel/agent-api.ts';
@@ -16,15 +17,29 @@ import {
 } from './parallel-exec.ts';
 import { orderToolCallsForExecution } from './tool-order.ts';
 import { assignToolRoundReasoningItems, requiredFieldsForEmptyToolCall } from './tool-face.ts';
-import { buildInLoopSkillMessages, skillBodyDigest } from './skill-injection.ts';
-import { isLoadSkillsToolName } from './canonical-tools.ts';
+import { buildInLoopSkillMessages, effectiveSkillBody, skillBodyDigest, type SkillToolContractOptions } from './skill-injection.ts';
+import { unwrapInvokeToolCall, type WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
+import { BUILTIN_NAMESPACE, EXTERNAL_MCP_TOOL_PREFIX, isInvokeToolName, isLoadSkillsToolName } from './canonical-tools.ts';
 import {
-  canonicalImageBlobHashes, countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
+  countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
 } from './retrieval-images.ts';
 import { estimateJsonTokens, shouldCompactAfterTool } from './compaction-budget.ts';
 import { pushToolLimitBlock, type ToolRoundInput, type ToolRoundOutcome, type ToolRoundRunner } from './tool-loop.ts';
 
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
+export function hasInvokeToolInSchemas(schemas: readonly McpToolSchema[] | null | undefined): boolean {
+  return Array.isArray(schemas) && schemas.some(tool => tool.serverId == null && isInvokeToolName(tool.name));
+}
+
+export function buildSkillToolContractOptions(options: {
+  mcpToolSchemas?: readonly McpToolSchema[] | null;
+  skillEmbeddedTools?: Readonly<Record<string, readonly McpToolSchema[]>> | null;
+}): SkillToolContractOptions | undefined {
+  if (!hasInvokeToolInSchemas(options.mcpToolSchemas) || options.skillEmbeddedTools == null) return undefined;
+  return { embeddedToolsBySkill: options.skillEmbeddedTools,
+    staticToolNames: new Set((options.mcpToolSchemas ?? []).map(tool => tool.name)) };
+}
+
 export type ToolConcurrency = 'read_only' | 'safe_parallel' | 'serial';
 export interface DispatchToolCall { id: string; name: string; arguments: JsonValue }
 
@@ -38,6 +53,8 @@ export interface ToolContextInit {
   shellAuthorityAdmission: ChatExecutionContext['shell_authority_admission']; skillContents: Record<string, string> | null;
   skillEmbeddedTools: Record<string, McpToolSchema[]> | null; skillAdmissionErrors: Record<string, string> | null;
   cancellation: AbortSignal | null;
+  studyContext?: TurnStudyContext | null;
+  studyContextResolution?: StudyContextResolution | null;
   /** tool_loop.rs:79 AdmittedToolDispatcher: child calls re-enter execute_single_tool. */
   dispatcher: (call: DispatchToolCall, child: ToolContextInit) => Promise<ToolResultInfo>;
   admittedDispatcher: AdmittedToolDispatcher;
@@ -73,10 +90,12 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
   finalizeTaskCompletion(ctx: PipelineContext): void;
   onTaskFinalized(ctx: PipelineContext): void;
   saveIntermediateResultsWithRetry(ctx: PipelineContext, stage: string): Promise<boolean>;
-  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget): LegacyChatMessage | null;
+  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget | null):
+    LegacyChatMessage | null | Promise<LegacyChatMessage | null>;
   buildBrowserScreenshotImageInjection?(results: readonly ToolResultInfo[],
     budget: { imageBudget: number; imagesInRequest: number }): Promise<LegacyChatMessage | null>;
   resolveActiveApiConfig(ctx: PipelineContext): Promise<ApiConfig | null>;
+  resolveStudyContext?(sessionId: string): StudyContextResolution | null;
   log: Log;
 }
 
@@ -87,15 +106,47 @@ export interface ToolCallScope {
   variantId: string | null;
   options: PipelineContext['options'];
   cancellation: AbortSignal | null;
+  studyContext?: TurnStudyContext | null;
+  studyContextResolution?: StudyContextResolution | null;
 }
 export function scopeOf(ctx: PipelineContext): ToolCallScope {
   return { sessionId: ctx.sessionId, messageId: ctx.assistantMessageId, variantId: null, options: ctx.options,
-    cancellation: ctx.cancellationToken() };
+    cancellation: ctx.cancellationToken(), studyContext: ctx.studyContext,
+    studyContextResolution: ctx.studyContextResolution };
 }
 
 const HEARTBEAT_TOOLS = ['coordinator_sleep', 'builtin-coordinator_sleep'];
 const field = (value: unknown, key: string): unknown =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>)[key] : undefined;
+
+export function extractWaitingUserReason(output: unknown): WaitingUserToolReason | null {
+  const candidate = field(output, 'waiting_user_reason') ?? field(field(output, 'result'), 'waiting_user_reason');
+  if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if (obj.kind === 'browser_takeover' && typeof obj.browserSessionId === 'string') {
+      return {
+        kind: 'browser_takeover',
+        browserSessionId: obj.browserSessionId,
+        tabId: typeof obj.tabId === 'string' ? obj.tabId : null,
+        origin: typeof obj.origin === 'string' ? obj.origin : null,
+        message: typeof obj.message === 'string' ? obj.message : null,
+      };
+    }
+  }
+  if (field(output, 'waiting_user') === true || field(output, 'status') === 'waiting_user') {
+    const sid = field(output, 'browserSessionId') ?? field(output, 'session_id');
+    if (typeof sid === 'string') {
+      return {
+        kind: 'browser_takeover',
+        browserSessionId: sid,
+        tabId: typeof field(output, 'tabId') === 'string' ? (field(output, 'tabId') as string) : null,
+        origin: typeof field(output, 'origin') === 'string' ? (field(output, 'origin') as string) : null,
+        message: typeof field(output, 'message') === 'string' ? (field(output, 'message') as string) : null,
+      };
+    }
+  }
+  return null;
+}
 
 function docType(name: string): { type: string; action: string } | null {
   const short = name.startsWith('builtin-') ? name.slice(8) : name.startsWith('mcp_') ? name.slice(4) : name;
@@ -122,6 +173,21 @@ function wrapRetryEmitter(emitter: ChatV2Emitter, retryAttempt: number): ChatV2E
   return wrapped;
 }
 
+async function waitForTool<T>(signal: AbortSignal | null, run: () => Promise<T>): Promise<T> {
+  if (!signal) return run();
+  if (signal.aborted) throw new ChatV2Error('Cancelled');
+  let abort: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(new ChatV2Error('Cancelled'));
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([cancelled, run()]);
+  } finally {
+    signal.removeEventListener('abort', abort!);
+  }
+}
+
 export class ToolRounds implements ToolRoundRunner {
   private readonly ports: ToolExecutionPorts;
   private readonly gate: ApprovalGateHook;
@@ -146,6 +212,8 @@ export class ToolRounds implements ToolRoundRunner {
       memoryEnabled: context.memory_enabled, ragEnabled: context.rag_enabled, webSearchEnabled: context.web_search_enabled,
       skillContents: context.skill_contents, skillEmbeddedTools: context.skill_embedded_tools,
       skillAdmissionErrors: context.skill_admission_errors, cancellation: context.cancellation_token,
+      studyContext: context.study_context ?? null,
+      studyContextResolution: context.study_context_resolution ?? null,
       dispatcher: this.dispatch, admittedDispatcher: this.admittedDispatcher };
   }
 
@@ -182,7 +250,7 @@ export class ToolRounds implements ToolRoundRunner {
     const stopAfterRepeat = [...currentEmpty].some(name => state.previousEmptyRequiredTools.has(name));
     state.previousEmptyRequiredTools = currentEmpty;
     const executed = toExecute.length === 0 ? [] : await this.executeToolCalls(toExecute, emitter, scopeOf(ctx), roundId,
-      await this.ports.resolveToolAuthoringConfig(ctx), input.mcpToolNameMapping);
+      await this.ports.resolveToolAuthoringConfig(ctx), input.mcpToolNameMapping, ctx.wireToolReplayByToolCallId);
     const results = mergeRoundResultsInCallOrder(calls, executed, synthetic);
     log.info(`[ChatV2::pipeline] Tool execution completed: ${results.filter(r => r.success).length}/${results.length} succeeded`);
 
@@ -196,7 +264,11 @@ export class ToolRounds implements ToolRoundRunner {
       const loaded = ids.filter((id): id is string => typeof id === 'string');
       if (loaded.length === 0) continue;
       const embedded = ctx.options.skillEmbeddedTools;
-      if (embedded != null) {
+      const tailProxy = hasInvokeToolInSchemas(ctx.options.mcpToolSchemas);
+      const toolContracts = buildSkillToolContractOptions(ctx.options);
+      if (tailProxy) {
+        log.debug('[ChatV2::pipeline] Deferred tools stay out of frozen tools[] and are delivered via <skill_tools>.');
+      } else if (embedded != null) {
         const fresh = loaded.flatMap(id => embedded[id] ?? []);
         if (fresh.length > 0) {
           const schemas = (ctx.options.mcpToolSchemas ??= []) as McpToolSchema[];
@@ -212,7 +284,7 @@ export class ToolRounds implements ToolRoundRunner {
       const contents = new Map(Object.entries(ctx.options.replaySkillContents ?? ctx.options.skillContents ?? {}));
       const dependencies = ctx.options.skillDependencies == null ? null : new Map(Object.entries(ctx.options.skillDependencies));
       const batch = buildInLoopSkillMessages(loaded, contents, dependencies, ctx.options.contextLimit ?? null,
-        state.injectedSkillIds, ctx.options.skillStateVersion ?? 0);
+        state.injectedSkillIds, ctx.options.skillStateVersion ?? 0, toolContracts);
       state.cumulativeSkillAudit.missingSkillIds.push(...batch.audit.missingSkillIds);
       state.cumulativeSkillAudit.droppedSkillIds.push(...batch.audit.droppedSkillIds);
       if (batch.audit.injectedSkillIds.length === 0) continue;
@@ -226,7 +298,7 @@ export class ToolRounds implements ToolRoundRunner {
         roundLastToolCallId: roundLastId });
       for (const id of batch.audit.injectedSkillIds) {
         const body = contents.get(id);
-        if (body !== undefined) (anchors.skillContentDigests ??= {})[id] = skillBodyDigest(id, body);
+        if (body !== undefined) (anchors.skillContentDigests ??= {})[id] = skillBodyDigest(id, effectiveSkillBody(id, body, toolContracts));
       }
       log.info(`[ChatV2::pipeline] P1-8: anchored ${batch.audit.injectedSkillIds.length} in-loop skill(s) after load_skills tool_call_id=${anchor}`);
       state.inLoopSkillBatches.push([anchor, roundLastId, batch.messages]);
@@ -243,48 +315,46 @@ export class ToolRounds implements ToolRoundRunner {
     const pending = ctx.pendingReasoningForApi;
     const withReasoning = results.map((result, index) => index === 0
       ? { ...result, reasoningContent: pending, thoughtSignature: signature } : result);
+    for (const result of withReasoning) {
+      if (result.toolCallId != null && result.toolCallId !== '') ctx.toolRoundIdByToolCallId.set(result.toolCallId, roundId);
+    }
     const firstId = withReasoning[0]?.toolCallId;
     assignToolRoundReasoningItems(ctx.responseReasoningByToolCallId as Map<string, JsonValue>,
       adapter.getResponseReasoningItems() as [string | null, JsonValue][], firstId == null || firstId === '' ? null : firstId);
     if (roundContent !== '' && firstId != null && firstId !== '') ctx.roundTextByToolCallId.set(firstId, roundContent);
     const snapshot = ctx.executionSnapshot;
-    if (snapshot !== null && snapshot.resolvedModelIsMultimodal) {
-      const lastId = withReasoning.at(-1)?.toolCallId;
-      if (lastId != null && lastId !== '') {
-        let baseImages = countRequestImages(ctx.chatHistory);
-        if (ctx.options.isContinue !== true && ctx.compiledCurrentUserMessage !== null) {
-          baseImages += countRequestImages([ctx.compiledCurrentUserMessage]);
-        }
-        if (state.retrievalPageImageBudget === null) {
-          state.retrievalPageImageBudget = new RetrievalPageImageBudget(snapshot.generationPlan.imageBudget, baseImages,
-            canonicalImageBlobHashes(ctx.canonicalContent));
-        }
-        const page = this.ports.buildRetrievalPageImageInjection(withReasoning,
-          state.retrievalPageImageBudget as RetrievalPageImageBudget);
-        if (page !== null) state.retrievalPageImageBatches.push([lastId, page]);
+    const lastId = withReasoning.at(-1)?.toolCallId;
+    if (lastId) {
+      const baseImages = countRequestImages(ctx.chatHistory)
+        + (ctx.compiledCurrentUserMessage ? countRequestImages([ctx.compiledCurrentUserMessage]) : 0);
+      if (snapshot?.resolvedModelIsMultimodal && state.retrievalPageImageBudget === null) {
+        state.retrievalPageImageBudget = new RetrievalPageImageBudget(snapshot.generationPlan.imageBudget, baseImages,
+          ctx.attachedCanonicalBlobHashes);
+      }
+      const page = await this.ports.buildRetrievalPageImageInjection(results, state.retrievalPageImageBudget);
+      if (page !== null) state.retrievalPageImageBatches.push([lastId, page]);
 
-        if (typeof this.ports.buildBrowserScreenshotImageInjection === 'function') {
-          const retrievalImages = state.retrievalPageImageBatches.reduce(
-            (sum, [, message]) => sum + countRequestImages([message]), 0,
-          );
-          const existingBatches = state.browserScreenshotBatches
-            ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
-          const plan = planBrowserScreenshotBudget(
-            snapshot.generationPlan.imageBudget,
-            baseImages + retrievalImages,
-            existingBatches.map(([, message]) => message),
-          );
-          state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
-          const screenshot = plan.maxBeforeEvict <= 0
-            ? null
-            : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
-              imageBudget: snapshot.generationPlan.imageBudget,
-              imagesInRequest: plan.imagesInRequest,
-            });
-          if (screenshot !== null) {
-            state.browserScreenshotBatch = [lastId, screenshot];
-            (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
-          }
+      if (snapshot?.resolvedModelIsMultimodal && typeof this.ports.buildBrowserScreenshotImageInjection === 'function') {
+        const retrievalImages = state.retrievalPageImageBatches.reduce(
+          (sum, [, message]) => sum + countRequestImages([message]), 0,
+        );
+        const existingBatches = state.browserScreenshotBatches
+          ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
+        const plan = planBrowserScreenshotBudget(
+          snapshot.generationPlan.imageBudget,
+          baseImages + retrievalImages,
+          existingBatches.map(([, message]) => message),
+        );
+        state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
+        const screenshot = plan.maxBeforeEvict <= 0
+          ? null
+          : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
+            imageBudget: snapshot.generationPlan.imageBudget,
+            imagesInRequest: plan.imagesInRequest,
+          });
+        if (screenshot !== null) {
+          state.browserScreenshotBatch = [lastId, screenshot];
+          (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
         }
       }
     }
@@ -303,6 +373,18 @@ export class ToolRounds implements ToolRoundRunner {
       log.info(`[ChatV2::pipeline] Intermediate save completed after tool round ${recursionDepth}, blocks=${ctx.interleavedBlockIds.length}`);
     }
     if (stopAfterRepeat) { ctx.pendingReasoningForApi = null; return 'return'; }
+    for (const result of results) {
+      const waitingReason = extractWaitingUserReason(preBudgetOutput(result)) ?? extractWaitingUserReason(result.output);
+      if (waitingReason !== null) {
+        ctx.pendingReasoningForApi = null;
+        return {
+          kind: 'waiting_user',
+          reason: waitingReason,
+          blockId: result.blockId ?? '',
+          toolCallId: result.toolCallId ?? '',
+        };
+      }
+    }
     input.injectWorkspaceMessages();
     if (taskCompleted) {
       log.info(`[ChatV2::pipeline] Task completed detected via attempt_completion, stopping recursive loop at depth=${recursionDepth}`);
@@ -318,19 +400,59 @@ export class ToolRounds implements ToolRoundRunner {
   /** tool_loop.rs:2781 execute_tool_calls */
   async executeToolCalls(calls: readonly DispatchToolCall[], emitter: ChatV2Emitter, scope: ToolCallScope,
     roundId: string, authoring: ApiConfig | null,
-    mapping: ReadonlyMap<string, { rawToolName: string; preferredServerId: string | null }>): Promise<ToolResultInfo[]> {
+    mapping: ReadonlyMap<string, { rawToolName: string; preferredServerId: string | null }>,
+    wireEnvelopes?: Map<string, WireToolReplayEnvelope>): Promise<ToolResultInfo[]> {
     const { log } = this.ports;
-    const mapped = calls.map(call => {
-      const route = mapping.get(call.name);
-      if (route === undefined) return call;
-      log.debug(`[ChatV2::pipeline] Reverse-mapping tool name: ${call.name} → ${route.rawToolName}`);
-      const args = cloneAgentJson(call.arguments);
-      if (route.preferredServerId !== null && args !== null && typeof args === 'object' && !Array.isArray(args)) {
-        args._serverId = route.preferredServerId;
+    if (scope.studyContextResolution === undefined && typeof this.ports.resolveStudyContext === 'function') {
+      const resolved = this.ports.resolveStudyContext(scope.sessionId);
+      scope = {
+        ...scope,
+        studyContextResolution: resolved,
+        studyContext: resolved?.kind === 'resolved' ? resolved.value : null,
+      };
+    }
+    let candidates: McpToolSchema[] | undefined;
+    const resolveSchema = (name: string, serverId?: string | null): McpToolSchema | null => {
+      candidates ??= [...Object.values(scope.options.skillEmbeddedTools ?? {}).flat(), ...(scope.options.mcpToolSchemas ?? [])];
+      if (serverId != null) {
+        return candidates.find(tool => tool.serverId?.trim() === serverId
+          && (tool.name === name || EXTERNAL_MCP_TOOL_PREFIX + tool.name === name)) ?? null;
       }
-      return { id: call.id, name: route.rawToolName, arguments: args };
-    });
-    const ordered = orderToolCallsForExecution(mapped) as DispatchToolCall[];
+      return candidates.find(tool => tool.serverId == null && (tool.name === name || BUILTIN_NAMESPACE + tool.name === name))
+        ?? candidates.find(tool => tool.name === name) ?? null;
+    };
+    const hasExecutor = (name: string) => this.ports.advertisement?.advertises(name) ?? false;
+    const dispatchable: DispatchToolCall[] = [];
+    const unwrapFailures: ToolResultInfo[] = [];
+    for (const original of calls) {
+      const route = mapping.get(original.name);
+      let call = original;
+      if (route !== undefined) {
+        log.debug(`[ChatV2::pipeline] Reverse-mapping tool name: ${original.name} → ${route.rawToolName}`);
+        const args = cloneAgentJson(original.arguments);
+        if (route.preferredServerId != null && args !== null && typeof args === 'object' && !Array.isArray(args)) {
+          args._serverId = route.preferredServerId;
+        }
+        call = { id: original.id, name: route.rawToolName, arguments: args };
+      }
+      if (field(call.arguments, '_truncation_error') === true || route?.preferredServerId != null || !isInvokeToolName(call.name)) {
+        dispatchable.push(call);
+        continue;
+      }
+      const unwrapped = unwrapInvokeToolCall(call, resolveSchema, hasExecutor);
+      wireEnvelopes?.set(call.id, { ...unwrapped.wireEnvelope, wireToolName: original.name });
+      if (unwrapped.ok) {
+        dispatchable.push(unwrapped.call);
+        continue;
+      }
+      const blockId = ChatV2StreamingAdapter.generateBlockId();
+      emitter.emitStartWithMeta('tool_call', scope.messageId, blockId,
+        { toolName: call.name, toolInput: call.arguments, toolCallId: call.id }, scope.variantId, scope.options.skillStateVersion, roundId);
+      emitter.emitErrorWithMeta('tool_call', blockId, unwrapped.error, scope.variantId, scope.options.skillStateVersion, roundId);
+      unwrapFailures.push({ toolCallId: call.id, blockId, toolName: call.name, input: call.arguments,
+        output: { error: unwrapped.error }, success: false, error: unwrapped.error });
+    }
+    const ordered = orderToolCallsForExecution(dispatchable) as DispatchToolCall[];
     const flags = ordered.map(call => this.isParallelEligible(call));
     const segments = planParallelSegments(flags);
     log.debug(`[ChatV2::pipeline] Executing ${ordered.length} tool calls in ${segments.length} segment(s), ${flags.filter(Boolean).length} parallel-eligible`);
@@ -370,7 +492,7 @@ export class ToolRounds implements ToolRoundRunner {
         results.push(info);
       }
     }
-    return results;
+    return unwrapFailures.length === 0 ? results : mergeRoundResultsInCallOrder(calls, results, unwrapFailures);
   }
 
   /** tool_loop.rs:3071 + hooks.rs:1153 tool_may_require_approval */
@@ -392,12 +514,17 @@ export class ToolRounds implements ToolRoundRunner {
       let info: ToolResultInfo;
       const attemptEmitter = retries > 0 ? wrapRetryEmitter(emitter, retries) : emitter;
       try {
-        info = pinToolResultToBlock(await this.executeSingleTool(call, this.initFor(scope, attemptEmitter, call, blockId, roundId, authoring)), blockId);
+        const result = await waitForTool(signal, () =>
+          this.executeSingleTool(call, this.initFor(scope, attemptEmitter, call, blockId, roundId, authoring)));
+        if (signal?.aborted) throw new ChatV2Error('Cancelled');
+        info = pinToolResultToBlock(result, blockId);
       } catch (error) {
+        if (signal?.aborted) throw new ChatV2Error('Cancelled');
         const message = error instanceof Error ? error.message : String(error);
         log.error(`[ChatV2::pipeline] Unexpected tool call error for ${call.name}: ${message}`);
         info = { toolCallId: call.id, blockId, toolName: call.name, input: call.arguments, output: null, success: false, error: message };
       }
+      if (extractWaitingUserReason(info.output) !== null) return info;
       if (info.success || !allowRetry || retries >= TOOL_TRANSIENT_RETRY_BACKOFF_MS.length) return annotateAutoRetry(info, retries);
       const errorText = info.error ?? '';
       if (!isTransientToolError(errorText) || signal?.aborted) return annotateAutoRetry(info, retries);
@@ -409,10 +536,7 @@ export class ToolRounds implements ToolRoundRunner {
         const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(false); }, backoff);
         signal?.addEventListener('abort', abort, { once: true });
       });
-      if (cancelled) {
-        log.info(`[ChatV2::pipeline] Auto-retry aborted by cancellation: ${call.name}`);
-        return annotateAutoRetry(info, retries - 1);
-      }
+      if (cancelled) throw new ChatV2Error('Cancelled');
     }
   }
 
@@ -429,6 +553,8 @@ export class ToolRounds implements ToolRoundRunner {
       shellAuthorityAdmission: null, skillContents: options.skillContents ?? null,
       skillEmbeddedTools: (options.skillEmbeddedTools ?? null) as Record<string, McpToolSchema[]> | null,
       skillAdmissionErrors: options.skillAdmissionErrors ?? null, cancellation: scope.cancellation,
+      studyContext: scope.studyContext ?? null,
+      studyContextResolution: scope.studyContextResolution ?? null,
       dispatcher: this.dispatch, admittedDispatcher: this.admittedDispatcher };
   }
 
@@ -455,12 +581,14 @@ export class ToolRounds implements ToolRoundRunner {
     let result: ToolResultInfo;
     try { result = await this.ports.execute(call, contextInit); }
     catch (error) {
+      if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');
       const message = error instanceof Error ? error.message : String(error);
       init.emitter.emitErrorWithMeta('tool_call', init.blockId, message, init.variantId, init.skillStateVersion, init.roundId);
       log.error(`[ChatV2::pipeline] Executor error for tool ${call.name}: ${message}`);
       return { toolCallId: call.id, blockId: init.blockId, toolName: call.name,
         input: this.ports.gate.redactForDisplay(call.name, call.arguments), output: null, success: false, error: message };
     }
+    if (init.cancellation?.aborted) throw new ChatV2Error('Cancelled');
     taskAuditAfterTool(hook, admission, result, log);
     return result;
   }

@@ -40,6 +40,8 @@ export interface ExamHeaderAndTabsProps {
   sessionId: string;
   readOnly: boolean;
   isSmallScreen: boolean;
+  /** 容器实宽 <540px 时启用更紧凑的单行顶栏密度 */
+  isCompactContainer?: boolean;
   useShellMobileHeader?: boolean;
   isLoading: boolean;
   hasQuestions: boolean;
@@ -98,6 +100,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
   sessionId,
   readOnly,
   isSmallScreen,
+  isCompactContainer = false,
   useShellMobileHeader = false,
   isLoading,
   hasQuestions,
@@ -471,6 +474,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
     useShellMobileHeader && (viewMode === 'practice' || viewMode === 'browse');
   const showMobileImmediateDrillStrip =
     useShellMobileHeader && viewMode === 'practice' && gradingMode === 'immediate' && hasQuestions;
+  // 窄容器（如 480–701px 学习桌面分屏）收起低频动作（导出 / 统计摘要）进「更多」菜单，保证单行不挤压
+  const collapseSecondaryIntoMore = isSmallScreen && !useShellMobileHeader;
+  const tabPadClass = isCompactContainer ? '!px-2' : '!px-2.5';
 
   return (
     <>
@@ -527,10 +533,15 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
         </div>
       )}
 
-      {/* Tab 栏：收敛为干练单行 h-10 / sm:h-9 导航（text-sm 清晰字号）；移动端做题/看解析时让位给 UnifiedMobileHeader 返回键 */}
+      {/* Tab 栏：收敛为干练单行 h-9 导航（text-sm 清晰字号）；移动端做题/看解析时让位给 UnifiedMobileHeader 返回键 */}
       {!hideMobileOuterTabs && (
-      <div className="flex h-10 flex-shrink-0 items-center border-b border-border/35 bg-background px-2.5 sm:h-9 sm:px-3">
-        <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-2 overflow-x-auto scrollbar-none">
+      <div
+        className={cn(
+          'flex flex-shrink-0 items-center border-b border-border/35 bg-background',
+          useShellMobileHeader ? 'h-10 px-2.5' : isCompactContainer ? 'h-9 px-2' : 'h-9 px-3',
+        )}
+      >
+        <div className="flex w-full min-w-0 flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none">
           {/* 左侧一级 Tab；方向键在一级入口间移动焦点 */}
           <div
             ref={tabListRef}
@@ -538,7 +549,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             aria-label={t('learningHub:exam.shell.primaryNav')}
             aria-orientation="horizontal"
             onKeyDown={handleTabListKeyDown}
-            className="relative flex flex-nowrap items-center gap-1 min-w-0 shrink-0"
+            className="relative flex flex-nowrap items-center gap-0.5 min-w-0 shrink-0"
           >
             {/* 滑动选中指示器（在按钮下层随激活项平移/变宽） */}
             {tabIndicator && (
@@ -561,7 +572,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={activeTopTab === 'list' || undefined}
               aria-pressed={activeTopTab === 'list'}
               className={cn(
-                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                'relative z-10 !min-h-0 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                useShellMobileHeader ? '!h-8' : '!h-7',
+                tabPadClass,
                 coarseHitClassFor32,
                 activeTopTab === 'list'
                   ? 'text-foreground hover:bg-transparent'
@@ -578,7 +591,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={viewMode === 'papers' || undefined}
               aria-pressed={viewMode === 'papers'}
               className={cn(
-                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                'relative z-10 !min-h-0 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                useShellMobileHeader ? '!h-8' : '!h-7',
+                tabPadClass,
                 coarseHitClassFor32,
                 viewMode === 'papers'
                   ? 'text-foreground hover:bg-transparent'
@@ -600,7 +615,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
               data-active={activeTopTab === 'practice' || undefined}
               aria-pressed={activeTopTab === 'practice'}
               className={cn(
-                'relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                'relative z-10 !min-h-0 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 ui-press',
+                useShellMobileHeader ? '!h-8' : '!h-7',
+                tabPadClass,
                 coarseHitClassFor32,
                 activeTopTab === 'practice'
                   ? 'text-foreground hover:bg-transparent'
@@ -622,7 +639,8 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-pressed={activeTopTab === 'more'}
                     aria-label={t('learningHub:exam.tab.more')}
                     className={cn(
-                      'group relative z-10 !h-8 sm:!h-7 !min-h-0 !px-2.5 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press',
+                      'group relative z-10 !h-7 !min-h-0 !py-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0 gap-1 ui-press',
+                      tabPadClass,
                       coarseHitClassFor32,
                       activeTopTab === 'more'
                         ? 'text-foreground hover:bg-transparent'
@@ -660,6 +678,14 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                       {label}
                     </AppMenuItem>
                   ))}
+                  {collapseSecondaryIntoMore && (
+                    <>
+                      <AppMenuSeparator />
+                      <AppMenuItem icon={<Download size={16} />} onClick={onOpenExport}>
+                        {t('learningHub:exam.tab.export')}
+                      </AppMenuItem>
+                    </>
+                  )}
                 </AppMenuContent>
               </AppMenu>
             )}
@@ -736,10 +762,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             )}
           </div>
 
-          {/* 右侧：统计摘要 + 导出 + 添加题目菜单（整卷练习激活时隐藏右侧二级操作噪点） */}
+          {/* 右侧：统计摘要 + 导出 + 添加题目菜单（整卷练习激活时隐藏右侧二级操作噪点；窄容器收起统计与导出） */}
           {!(viewMode === 'practice' && gradingMode === 'on_submit') && (
             <div className="ml-auto flex flex-nowrap items-center justify-end gap-1.5 flex-shrink-0">
-              {hasQuestions && stats && <StatsSummary stats={stats} />}
+              {!isSmallScreen && hasQuestions && stats && <StatsSummary stats={stats} />}
               {!isSmallScreen &&
                 (viewMode === 'practice' || viewMode === 'browse') &&
                 activeDragQuestion &&
@@ -757,10 +783,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-label={t('exam_sheet:interop.dragQuestionHint', {
                       defaultValue: '将当前题目或错题拖入思维导图知识卡片',
                     })}
-                    className="hidden md:inline-flex h-7 cursor-grab items-center gap-1 rounded-md border border-border/35 bg-card/60 px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing"
+                    className="inline-flex h-7 cursor-grab items-center gap-1 rounded-md border border-border/35 bg-card/60 px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing"
                   >
                     <DotsSixVertical size={13} aria-hidden="true" />
-                    <span className="hidden md:inline">
+                    <span>
                       {t('exam_sheet:interop.dragQuestion', { defaultValue: '拖入导图' })}
                     </span>
                     <span className="font-mono text-xs tabular-nums text-foreground/85">
@@ -768,7 +794,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     </span>
                   </button>
                 )}
-              {hasQuestions && !useShellMobileHeader && (
+              {hasQuestions && !useShellMobileHeader && !collapseSecondaryIntoMore && (
                 <DsButton
                   variant="ghost"
                   size="sm"
@@ -776,12 +802,12 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                   aria-label={t('learningHub:exam.tab.export')}
                   title={t('learningHub:exam.tab.export')}
                   className={cn(
-                    '!h-8 sm:!h-7 !min-h-0 gap-1.5 !px-2.5 text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] ui-press',
+                    '!h-7 !min-h-0 gap-1.5 !px-2.5 text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04] ui-press',
                     coarseHitClassFor32,
                   )}
                 >
                   <Download size={14} />
-                  <span className="hidden sm:inline">{t('learningHub:exam.tab.export')}</span>
+                  <span>{t('learningHub:exam.tab.export')}</span>
                 </DsButton>
               )}
               {!readOnly && (
@@ -793,7 +819,9 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                       aria-label={t('learningHub:exam.tab.addQuestion')}
                       title={t('learningHub:exam.tab.addQuestion')}
                       className={cn(
-                        '!h-8 sm:!h-7 !min-h-0 gap-1 !px-2.5 text-sm font-medium rounded-md ui-press',
+                        '!min-h-0 gap-1 text-sm font-medium rounded-md ui-press',
+                        useShellMobileHeader ? '!h-8' : '!h-7',
+                        isSmallScreen ? '!px-2' : '!px-2.5',
                         coarseHitClassFor32,
                         viewMode === 'upload'
                           ? 'bg-primary/12 text-primary hover:bg-primary/18'
@@ -801,7 +829,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                       )}
                     >
                       <Plus size={14} />
-                      <span className="hidden sm:inline">{t('learningHub:exam.tab.addQuestion')}</span>
+                      {!isSmallScreen && <span>{t('learningHub:exam.tab.addQuestion')}</span>}
                       <CaretDown size={11} className="opacity-60" />
                     </DsButton>
                   </AppMenuTrigger>

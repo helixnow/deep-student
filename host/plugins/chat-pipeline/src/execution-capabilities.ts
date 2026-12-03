@@ -3,7 +3,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import { buildGoalUpdatedPayload, getGroupWithConn, getSessionWithConn, goalAddUsageWithConn, goalGetWithConn,
   type ChatV2Emitter, type GoalRecord } from '../../chat/api.ts';
 import type { DatabaseHandle, InjectionBudgetService, LlmUsageService } from '../../../platform/storage/api.ts';
-import type { AutoExtractFrequency, LearnerProfile, MemoryService } from '../../memory/api.ts';
+import type {
+  AutoExtractFrequency,
+  LearnerProfile,
+  MemoryExtractionProvenance,
+  MemoryOperationScope,
+  MemoryService,
+} from '../../memory/api.ts';
 import type { StandardModel2Output } from '../../llm/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
@@ -82,25 +88,24 @@ export function accumulateGoalUsage(connection: Connection, events: GoalUsageEve
 export interface AgentsInstructionsPorts {
   connection: Connection;
   /** runtime_roots::workspace_root; throws when the owner cannot resolve it. */
-  workspaceRoot(): string;
+  workspaceRoot(sessionId: string): { path: string; configured: boolean };
   loadAgentsInstructions(workspaceRoot: string | null): string | null;
   /** `Path::is_dir`: false on any metadata error. */
   isDirectory(path: string): boolean;
-  cwd(): string | null;
   log: Log;
 }
 
-/** prompt.rs:200 resolve_session_workspace_root: group project root → workspace root → cwd. */
+/** prompt.rs:200 resolve_session_workspace_root: only explicitly bound project or workspace roots may supply instructions. */
 export function resolveSessionWorkspaceRoot(ports: AgentsInstructionsPorts, sessionId: string): string | null {
   const preferred = groupPreferredProjectRoot(ports, sessionId);
   if (preferred !== null && ports.isDirectory(preferred)) return preferred;
   try {
-    const root = ports.workspaceRoot();
-    if (ports.isDirectory(root)) return root;
+    const root = ports.workspaceRoot(sessionId);
+    if (root.configured && ports.isDirectory(root.path)) return root.path;
   } catch (error) {
     ports.log.debug(`[ChatV2::pipeline] workspace runtime root unavailable for AGENTS.md (session=${sessionId}): ${errorMessage(error)}`);
   }
-  return ports.cwd();
+  return null;
 }
 
 /** runtime_roots.rs:1429 resolve_group_preferred_runtime_root → project_root_path only. */
@@ -125,16 +130,17 @@ function groupPreferredProjectRoot(ports: AgentsInstructionsPorts, sessionId: st
 
 /** prompt.rs:194 load_project_agents_instructions. */
 export function loadProjectAgentsInstructions(ports: AgentsInstructionsPorts, sessionId: string): string | null {
-  return ports.loadAgentsInstructions(resolveSessionWorkspaceRoot(ports, sessionId));
+  const root = resolveSessionWorkspaceRoot(ports, sessionId);
+  return root === null ? null : ports.loadAgentsInstructions(root);
 }
 
-/** tool_loop.rs:1618/1680 record_llm_usage_cache_ext(CallerType::ChatV2, …, duration None). */
+/** Record a completed provider round through the usage ledger owner. */
 export function recordRoundUsage(usage: Pick<LlmUsageService, 'recordLlmUsageCacheExt'>, record: RoundUsageRecord): void {
   usage.recordLlmUsageCacheExt({
     callerType: 'chat_v2', model: record.model, promptTokens: record.promptTokens,
     completionTokens: record.completionTokens, reasoningTokens: record.reasoningTokens,
     cachedTokens: record.cachedTokens, cacheWriteTokens: record.cacheWriteTokens, sessionId: record.sessionId,
-    durationMs: null, success: record.success, errorMessage: record.errorMessage,
+    durationMs: record.durationMs, success: record.success, errorMessage: record.errorMessage,
     adapter: record.protocol, tokenSource: record.tokenSource,
   });
 }
@@ -238,24 +244,30 @@ function shouldMarkInjectionPresence(sessionId: string): boolean {
 
 /** prompt.rs:236 load_user_profile (category sections, whole-section 2000-char cap, legacy summary fallback). */
 export function loadUserProfile(memory: ProfileMemoryPort, log: Log, sessionId: string,
-  memoryEnabled: boolean | null | undefined): string | null {
+  memoryEnabled: boolean | null | undefined, scope?: MemoryOperationScope | null): string | null {
   if (memoryEnabled === false) return null;
+  if (scope?.unavailable) return null;
   try { if (memory.isPrivacyMode()) return null; }
   catch (error) {
     log.warn(`[ChatV2::pipeline] load_user_profile: failed to read privacy mode (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
     return null;
   }
-  let rootId: string | null;
-  try { rootId = memory.getRootFolderId(); }
-  catch (error) {
-    log.warn(`[ChatV2::pipeline] load_user_profile: failed to resolve memory root folder (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
-    return null;
+  if (scope === undefined || scope === null) {
+    let rootId: string | null;
+    try { rootId = memory.getRootFolderId(); }
+    catch (error) {
+      log.warn(`[ChatV2::pipeline] load_user_profile: failed to resolve memory root folder (session=${sessionId}): ${errorMessage(error)}; skipping profile injection`);
+      return null;
+    }
+    if (rootId === null) return null;
   }
-  if (rootId === null) return null;
   const sections: string[] = [];
   const members: (readonly string[])[] = [];
   try {
-    for (const { category, content, memberIds } of memory.listCategorySummariesWithMembers()) {
+    const summaries = scope === undefined
+      ? memory.listCategorySummariesWithMembers()
+      : memory.listCategorySummariesWithMembers(scope);
+    for (const { category, content, memberIds } of summaries) {
       sections.push(`### ${category}\n${content}`);
       members.push(memberIds);
     }
@@ -263,8 +275,9 @@ export function loadUserProfile(memory: ProfileMemoryPort, log: Log, sessionId: 
     log.warn(`[ChatV2::pipeline] Failed to load category summaries (session=${sessionId}): ${errorMessage(error)}`);
   }
   if (sections.length === 0) {
-    try { return memory.getProfileSummary(); }
-    catch (error) {
+    try {
+      return scope === undefined ? memory.getProfileSummary() : memory.getProfileSummary(scope);
+    } catch (error) {
       log.warn(`[ChatV2::pipeline] Failed to load user profile summary (session=${sessionId}): ${errorMessage(error)}`);
       return null;
     }
@@ -298,15 +311,16 @@ export type LearnerProfileMemoryPort = Pick<MemoryService, 'isPrivacyMode' | 'lo
 /** prompt_builder.rs:1037 load_learner_profile_block: High-priority LearnerProfile budget allocation. */
 export function loadLearnerProfileBlock(memory: LearnerProfileMemoryPort,
   budget: Pick<InjectionBudgetService, 'defaultConfig' | 'createManager' | 'newItem'>, log: Log,
-  memoryEnabled: boolean | null | undefined): string | null {
+  memoryEnabled: boolean | null | undefined, scope?: MemoryOperationScope | null): string | null {
   if (memoryEnabled === false) return null;
+  if (scope?.unavailable) return null;
   try { if (memory.isPrivacyMode()) return null; }
   catch (error) {
     log.warn(`[PromptBuilder] Failed to read privacy mode: ${errorMessage(error)}; skipping learner profile injection`);
     return null;
   }
   let profile: LearnerProfile | null;
-  try { profile = memory.loadProfile(); }
+  try { profile = scope === undefined ? memory.loadProfile() : memory.loadProfile(scope); }
   catch (error) {
     log.warn(`[PromptBuilder] Failed to load learner profile: ${errorMessage(error)}; skipping learner profile injection`);
     return null;
@@ -355,9 +369,14 @@ export function llmWroteFactMemory(results: readonly AutoExtractToolResult[]): b
  */
 export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort, log: Log,
   memoryEnabled: boolean | null | undefined, userContent: string, assistantContent: string,
-  toolResults: readonly AutoExtractToolResult[], logTag: string): Promise<void> | null {
+  toolResults: readonly AutoExtractToolResult[], logTag: string,
+  provenance?: MemoryExtractionProvenance | null): Promise<void> | null {
   if (memoryEnabled === false) {
     log.debug(`[${logTag}] Session memory disabled, skipping auto-extraction`);
+    return null;
+  }
+  if (provenance?.unavailable) {
+    log.debug(`[${logTag}] Turn study context unavailable (${provenance.unavailableReason ?? 'unknown'}), skipping auto-extraction`);
     return null;
   }
   try {
@@ -390,9 +409,12 @@ export function triggerAutoMemoryExtractionForTurn(memory: AutoExtractMemoryPort
     log.debug(`[${logTag}] Skipping auto-extraction: LLM already wrote fact memories this turn`);
     return null;
   }
+  const capturedProvenance = provenance ? { ...provenance } : undefined;
   return (async () => {
     try {
-      const count = await memory.extractAndStoreMemory(userContent, assistantContent);
+      const count = capturedProvenance === undefined
+        ? await memory.extractAndStoreMemory(userContent, assistantContent)
+        : await memory.extractAndStoreMemory(userContent, assistantContent, null, capturedProvenance);
       if (count > 0) {
         log.info(`[${logTag}] Auto-extracted ${count} memories (frequency=${frequency})`);
         await memory.spawnPostWriteMaintenance();

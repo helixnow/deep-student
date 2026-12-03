@@ -14,6 +14,7 @@ import {
   type TriageCandidateInput,
 } from '../index';
 import type { ExamHorizonConfig } from '@/shared/exam-sprint';
+import { createEmptyExamReadiness, sanitizeExamReadinessSnapshot } from '@/components/exam-sprint/sprintBridge';
 import * as hostScheduler from '../../../../../host/plugins/review/src/examHorizonScheduler';
 
 const invokeMock = vi.fn();
@@ -153,10 +154,41 @@ describe('Frontend Exam-Horizon Scheduler & examSprintClient', () => {
     invokeMock.mockReset();
   });
 
+  it('counts down at Shanghai midnight while reviews still roll over at 04:00', () => {
+    const examDate = '2026-12-05';
+    const offsetMinutes = 480;
+    for (const [time, expected] of [
+      ['2026-12-02T23:59:59+08:00', 3],
+      ['2026-12-03T00:00:00+08:00', 2],
+      ['2026-12-03T01:30:00+08:00', 2],
+      ['2026-12-05T01:30:00+08:00', 0],
+      ['2026-12-06T01:30:00+08:00', -1],
+    ] as const) {
+      const nowMs = Date.parse(time);
+      expect(hostScheduler.computeDaysUntilExam(nowMs, examDate, offsetMinutes)).toBe(expected);
+      expect(computeDaysUntilExam(nowMs, examDate, 4, offsetMinutes)).toBe(expected);
+      expect(runExamHorizonTriage({ config: makeConfig({ examDate }), nowMs, offsetMinutes, candidates: [] })
+        .snapshot.daysUntilExam).toBe(expected);
+    }
+    expect(logicalLocalDateKey(Date.parse('2026-12-03T01:30:00+08:00'), 4, offsetMinutes)).toBe('2026-12-02');
+  });
+
+  it('uses the local calendar date for both sprint fallbacks and preserves a supplied host countdown', () => {
+    const examDate = '2026-12-05';
+    const now = new Date(2026, 11, 3, 1, 30);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      expect(createEmptyExamReadiness(null, examDate).daysUntilExam).toBe(2);
+      expect(sanitizeExamReadinessSnapshot({ examDate })?.daysUntilExam).toBe(2);
+      expect(sanitizeExamReadinessSnapshot({ examDate, daysUntilExam: 0 })?.daysUntilExam).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('computes identical phase transitions, rollover day boundaries, retention ramp, and burn-down quotas', () => {
     const preRollover = new Date(2026, 10, 11, 2, 30, 0).getTime();
     expect(logicalLocalDateKey(preRollover, 4)).toBe('2026-11-10');
-    expect(computeDaysUntilExam(preRollover, '2026-11-11', 4)).toBe(1);
+    expect(computeDaysUntilExam(preRollover, '2026-11-11', 4)).toBe(0);
 
     const noon = new Date(2026, 10, 11, 12, 0, 0).getTime();
     expect(resolveExamPhase(computeDaysUntilExam(noon, '2026-12-26', 4))).toBe('foundation');

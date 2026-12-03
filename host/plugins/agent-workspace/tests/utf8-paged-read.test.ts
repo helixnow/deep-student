@@ -4,12 +4,18 @@ import { pageUtf8Text, checkExpectedHash, parseOffset, parseMaxBytes, fitPagedCo
   DEFAULT_READ_MAX_BYTES, MAX_READ_MAX_BYTES, decodeUtf8Window } from '../src/utf8-paged-read.ts';
 import { sha256Hex } from '../src/runtime-paths.ts';
 
-it('page_rejects_mid_char_offset', () => {
+it('page_snaps_mid_char_offset_to_the_start_of_the_character', () => {
   const text = 'ab你cd';
   expect((Buffer.from(text)[3]! & 0xc0) === 0x80).toBe(true);
-  expect(() => pageUtf8Text(text, 3, 8)).toThrow('character boundary');
+  expect(pageUtf8Text(text, 3, 8)).toEqual({
+    content: '你cd', offset: 2, returned_bytes: 5, next_offset: 7, eof: true, truncated: false,
+  });
 });
-it('page_rejects_offset_past_eof', () => { expect(() => pageUtf8Text('hi', 3, 8)).toThrow('exceeds'); });
+it('page_clamps_an_offset_past_eof', () => {
+  expect(pageUtf8Text('hi', 3, 8)).toEqual({
+    content: '', offset: 2, returned_bytes: 0, next_offset: 2, eof: true, truncated: false,
+  });
+});
 it('page_at_eof_returns_empty_block', () => {
   const page = pageUtf8Text('hi', 2, 8);
   expect(page.content).toBe(''); expect(page.returned_bytes).toBe(0); expect(page.next_offset).toBe(2);

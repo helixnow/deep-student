@@ -53,6 +53,7 @@ import {
   isClozeReviewCard,
 } from '../reviewCardEditFields';
 import {
+  PERSISTED_UNDO_WINDOW_MS,
   isReviewSessionDone,
   isReviewSessionEmpty,
   useFsrsReviewStore,
@@ -83,6 +84,21 @@ const PRESS_FLASH_MS = 240;
 const STREAK_BADGE_THRESHOLD = 3;
 /** 本卡用时的显示封顶：超过后定格为「1:00+」。仅影响 UI，落库用时仍走 store 的 MAX_ANSWER_DURATION_MS */
 const CARD_TIMER_DISPLAY_CAP_MS = 60_000;
+
+const RATING_LABEL_KEYS: Record<FsrsRating, string> = {
+  1: 'session.again',
+  2: 'session.hard',
+  3: 'session.good',
+  4: 'session.easy',
+};
+
+function formatReviewedClockTime(reviewedAtMs: number): string {
+  const date = new Date(reviewedAtMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
 
 function ratingFromKey(event: KeyboardEvent): FsrsRating | null {
   if (event.key === '1' || event.key === '2' || event.key === '3' || event.key === '4') {
@@ -157,6 +173,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const sessionStartedAtMs = useFsrsReviewStore((state) => state.sessionStartedAtMs);
   const remainingDueAfterSession = useFsrsReviewStore((state) => state.remainingDueAfterSession);
   const ratingPreviews = useFsrsReviewStore((state) => state.ratingPreviews);
+  const sessionGeneration = useFsrsReviewStore((state) => state.sessionGeneration);
   const current = queue[queueIndex];
 
   const [editing, setEditing] = React.useState(false);
@@ -206,6 +223,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   );
   const flip = useFsrsReviewStore((state) => state.flip);
   const rate = useFsrsReviewStore((state) => state.rate);
+  const hydrateLastUndoableReview = useFsrsReviewStore((state) => state.hydrateLastUndoableReview);
   const undoLastReview = useFsrsReviewStore((state) => state.undoLastReview);
   const updateCurrentCard = useFsrsReviewStore((state) => state.updateCurrentCard);
   const suspendCurrent = useFsrsReviewStore((state) => state.suspendCurrent);
@@ -267,6 +285,91 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const sessionEmpty = isReviewSessionEmpty({ queue, loading });
   const isSessionEnded = sessionEmpty || !current || sessionDone;
   const canUndoInSession = Boolean(lastReview) && !isSessionEnded;
+
+  // 冷启动/刷新/移动端切回前台后恢复 30 分钟内最近一次可撤回误评
+  const [persistedUndoDismissedId, setPersistedUndoDismissedId] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (!isActive || loading) return;
+    if (useFsrsReviewStore.getState().lastReview === null) {
+      void hydrateLastUndoableReview(PERSISTED_UNDO_WINDOW_MS);
+    }
+  }, [isActive, loading, sessionGeneration, hydrateLastUndoableReview]);
+
+  const handleVisibilityHydrateUndo = React.useCallback(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (useFsrsReviewStore.getState().lastReview === null) {
+      void hydrateLastUndoableReview(PERSISTED_UNDO_WINDOW_MS);
+    }
+  }, [hydrateLastUndoableReview]);
+
+  useEventRegistry(
+    isActive && !loading
+      ? [{ target: 'document', type: 'visibilitychange', listener: handleVisibilityHydrateUndo }]
+      : [],
+    [isActive, loading, handleVisibilityHydrateUndo],
+  );
+
+  const persistedUndoSummary = React.useMemo(() => {
+    if (!lastReview?.persisted) return null;
+    const ratingText = lastReview.rating != null
+      ? t('review.undoNudgeRated', {
+          defaultValue: 'Rated {{rating}}',
+          rating: t(RATING_LABEL_KEYS[lastReview.rating]),
+        })
+      : t('review.undoNudgeGeneric', { defaultValue: 'Review recorded' });
+    const timeText = typeof lastReview.reviewedAtMs === 'number'
+      ? formatReviewedClockTime(lastReview.reviewedAtMs)
+      : '';
+    return timeText ? `${ratingText} · ${timeText}` : ratingText;
+  }, [lastReview, t]);
+
+  const showPersistedUndoBanner = Boolean(
+    lastReview?.persisted &&
+    persistedUndoSummary &&
+    persistedUndoDismissedId !== lastReview.logId,
+  );
+
+  const persistedUndoBanner = showPersistedUndoBanner && lastReview ? (
+    <div
+      role="status"
+      data-testid="fc-persisted-undo-banner"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-1.5 text-xs text-foreground"
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <ArrowCounterClockwise size={14} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+        <span className="truncate tabular-nums">{persistedUndoSummary}</span>
+      </span>
+      <div className="flex shrink-0 items-center gap-1">
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={ratingBusy}
+          data-testid="fc-persisted-undo-btn"
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+          }}
+          onClick={handleUndoWithFeedback}
+          className="text-xs text-primary"
+        >
+          {t('session.undo', { defaultValue: 'Undo last review' })}
+        </DsButton>
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          iconOnly
+          aria-label={t('library.dismiss', { defaultValue: 'Dismiss' })}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+          }}
+          onClick={() => setPersistedUndoDismissedId(lastReview.logId)}
+        >
+          <X size={13} aria-hidden="true" />
+        </DsButton>
+      </div>
+    </div>
+  ) : null;
 
   // `?` 键盘快捷键速查弹层
   const [shortcutsOpen, setShortcutsOpen] = React.useState(false);
@@ -870,7 +973,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         ? t('session.batchDoneRemaining', { count: remainingDueAfterSession })
         : t('session.done');
 
-    return (
+    const summaryNode = (
       <SessionSummary
         empty={showAsEmpty}
         headline={headline}
@@ -895,6 +998,17 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         errorBanner={errorBanner}
       />
     );
+
+    if ((showAsEmpty || sessionDone) && persistedUndoBanner) {
+      return (
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="px-4 pt-3 sm:px-5">{persistedUndoBanner}</div>
+          <div className="min-h-0 flex-1">{summaryNode}</div>
+        </div>
+      );
+    }
+
+    return summaryNode;
   }
 
   // 进度按「本轮已评 / (已评 + 剩余)」：学习步骤中的卡会回到队尾，queueIndex 常停在 0，
@@ -1072,7 +1186,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           onClick={handleUndoWithFeedback}
           aria-label={t('session.undo')}
           aria-keyshortcuts="Z Control+Z Meta+Z"
-          title={`${t('session.undo')} · Z`}
+          title={persistedUndoSummary ? `${t('session.undo')} (${persistedUndoSummary}) · Z` : `${t('session.undo')} · Z`}
         >
           <ArrowCounterClockwise size={16} />
         </DsButton>
@@ -1370,13 +1484,14 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
 
       {!editing ? (
         <>
-          {/* 悬浮在评分栏上方：出现/消失不再推挤卡面 */}
+          {persistedUndoBanner}
           <div className="wb-fc-undo-anchor">
             <UndoNudge
               receiptId={lastReview?.logId ?? null}
               rating={lastReview?.rating ?? null}
-              busy={ratingBusy}
-              onUndo={handleUndoWithFeedback}
+              currentCardId={current?.id ?? null}
+              ratedCardId={lastReview?.cardStateId ?? null}
+              flipped={flipped}
               secondaryAction={lastAgainCard ? (
                 <div className="flex flex-wrap items-center gap-1">
                   {lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null}

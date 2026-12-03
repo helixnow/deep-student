@@ -82,18 +82,97 @@ function resolveScope(api: FullDocumentSearchApi, kind: AIReviewScope['kind'], r
 }
 
 export interface ReviewSaveAsResponse { noteId: string; revision: number; markdown: string; updatedAt: string }
+export interface SaveReviewAsOptions {
+  /** Optional source note storage token validated separately from the saved copy's `expectedUpdatedAt`. */
+  expectedSourceUpdatedAt?: string | null;
+}
+export interface SourceBaselineCheckResult {
+  valid: boolean;
+  reason?: 'note_mismatch' | 'revision_changed' | 'updated_at_changed' | 'markdown_changed';
+}
+export function validateReviewSourceBaseline(
+  current: FullDocumentSnapshot & { updatedAt?: string | null },
+  expectedBaseline: FullDocumentSnapshot & { updatedAt?: string | null },
+): SourceBaselineCheckResult {
+  if (current.noteId !== expectedBaseline.noteId) {
+    return { valid: false, reason: 'note_mismatch' };
+  }
+  if (
+    typeof expectedBaseline.updatedAt === 'string'
+    && expectedBaseline.updatedAt.length > 0
+    && typeof current.updatedAt === 'string'
+    && current.updatedAt.length > 0
+    && current.updatedAt !== expectedBaseline.updatedAt
+  ) {
+    return { valid: false, reason: 'updated_at_changed' };
+  }
+  if (current.revision !== expectedBaseline.revision) {
+    return { valid: false, reason: 'revision_changed' };
+  }
+  if (current.markdown !== expectedBaseline.markdown) {
+    return { valid: false, reason: 'markdown_changed' };
+  }
+  return { valid: true };
+}
+export type MindmapReviewApplyResult =
+  | { applied: true }
+  | { applied: false; reason: 'stale_revision' | 'node_not_found' | 'empty_replacement' };
+export function applyMindmapReviewSuggestion(params: {
+  mindmapId: string;
+  expectedUpdatedAt: string;
+  currentUpdatedAt: string;
+  nodeId: string;
+  suggestedReplacement: string;
+  updateNodeText: (nodeId: string, nextText: string) => boolean;
+}): MindmapReviewApplyResult {
+  const cleanExpected = params.expectedUpdatedAt.trim();
+  const cleanCurrent = params.currentUpdatedAt.trim();
+  if (!cleanExpected || cleanExpected !== cleanCurrent) {
+    return { applied: false, reason: 'stale_revision' };
+  }
+  if (!params.suggestedReplacement.trim()) {
+    return { applied: false, reason: 'empty_replacement' };
+  }
+  const ok = params.updateNodeText(params.nodeId, params.suggestedReplacement);
+  return ok ? { applied: true } : { applied: false, reason: 'node_not_found' };
+}
 /** Backend owns operation idempotency and CAS; no create-note fallback. */
-export async function saveReviewAs(markdown: string, operationId: string, sourceNoteId: string,
-  _title: string, baseline?: FullDocumentSnapshot, lease?: NoteLeaseAuth): Promise<ReviewSaveAsResponse> {
-  // Keep the opaque storage token with savedAs in the persisted review session.
-  // Reading a newer token on recovery could silently approve an external edit.
+export async function saveReviewAs(
+  markdown: string,
+  operationId: string,
+  sourceNoteId: string,
+  _title: string,
+  baseline?: FullDocumentSnapshot | ReviewSaveAsResponse,
+  lease?: NoteLeaseAuth,
+  options?: SaveReviewAsOptions,
+): Promise<ReviewSaveAsResponse> {
+  // `baseline` on subsequent saves belongs to the saved copy, never the source note.
+  // If a caller mistakenly passes the source note snapshot (`noteId === sourceNoteId`),
+  // reject instead of forwarding the source's revision as the copy's `expectedUpdatedAt`.
+  if (baseline && baseline.noteId === sourceNoteId) {
+    throw new Error(
+      noteHostError(
+        'review_copy_baseline_is_source',
+        '另存更新基线必须指向已创建的审阅副本，原笔记版本请通过源基线单独校验。',
+      ),
+    );
+  }
   const expectedUpdatedAt = (baseline as Partial<ReviewSaveAsResponse> | undefined)?.updatedAt;
-  if (baseline && !expectedUpdatedAt) throw new Error(noteHostError('review_copy_missing_version', '审阅副本缺少原保存版本，请重新审阅后另存。'));
+  if (baseline && !expectedUpdatedAt) {
+    throw new Error(noteHostError('review_copy_missing_version', '审阅副本缺少原保存版本，请重新审阅后另存。'));
+  }
+  const expectedSourceUpdatedAt = options?.expectedSourceUpdatedAt?.trim() || undefined;
   const result = await invoke<ReviewSaveAsResponse>('notes_review_save_as', {
-    operationId, sourceNoteId, markdown,
-    expectedUpdatedAt: expectedUpdatedAt ?? null, capabilities: ['ds-columns-v1'],
+    operationId,
+    sourceNoteId,
+    markdown,
+    expectedUpdatedAt: expectedUpdatedAt ?? null,
+    capabilities: ['ds-columns-v1'],
+    ...(expectedSourceUpdatedAt ? { expectedSourceUpdatedAt } : {}),
     ...(lease ? { lease } : {}),
   });
-  if (!result?.noteId || !Number.isInteger(result.revision) || typeof result.markdown !== 'string' || !result.updatedAt) throw new Error(noteHostError('save_as_unconfirmed', '另存笔记未得到持久化确认。'));
+  if (!result?.noteId || !Number.isInteger(result.revision) || typeof result.markdown !== 'string' || !result.updatedAt) {
+    throw new Error(noteHostError('save_as_unconfirmed', '另存笔记未得到持久化确认。'));
+  }
   return result;
 }

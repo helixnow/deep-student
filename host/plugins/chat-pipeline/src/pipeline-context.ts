@@ -3,6 +3,7 @@ import type {
   CanonicalContentPart, ContextSnapshot, MessageBlock, MessageSources,
   ModelExecutionSnapshot, ToolResultInfo,
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import type { StudyContextResolution, TurnStudyContext } from '../../chat/api.ts';
 import type { SendContextRef, SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import { buildRuntimeFactsBlock } from './context.ts';
 import type { ChatV2StreamingAdapter } from './llm-adapter.ts';
@@ -11,6 +12,7 @@ import { zero } from './token-usage.ts';
 import { getBlockTypeForToolStatic } from './tool-block-type.ts';
 import type { BackendSendOptions } from './persistence.ts';
 import type { PipelineSendRequest } from '../api.ts';
+import type { WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
 import { allToolResultsToMessages, historyMessage } from './history-replay.ts';
 import type { StreamedTextSegment } from './llm-adapter.ts';
 import { sendContextRefToContextRef } from './context.ts';
@@ -39,6 +41,8 @@ export class PipelineContext {
   canonicalContent: CanonicalContentPart[] = [];
   executionSnapshot: ModelExecutionSnapshot | null = null;
   retrievedSources: MessageSources = {};
+  attachedCanonicalBlobHashes = new Set<string>();
+  continuedUserIndex = -1;
   turnVolatileContext: string | null = null;
   options: BackendSendOptions;
   toolResults: ToolResultInfo[] = [];
@@ -57,12 +61,15 @@ export class PipelineContext {
   /** Epoch counterpart of startTime for owner consumers that need wall-clock start (skill_usage). */
   readonly startedAtEpochMs: number;
   tokenUsage = zero();
+  roundTimings: { durationMs: number; firstTokenMs: number | null }[] = [];
   interleavedBlockIds: string[] = [];
   interleavedBlocks: (MessageBlock & { blockIndex?: number })[] = [];
   dirtyInterleavedBlockIds = new Set<string>();
   intermediateSaveCommitted = false;
   globalBlockIndex = 0;
   pendingReasoningForApi: string | null = null;
+  readonly wireToolReplayByToolCallId = new Map<string, WireToolReplayEnvelope>();
+  readonly toolRoundIdByToolCallId = new Map<string, string>();
   roundTextByToolCallId = new Map<string, string>();
   responseReasoningByToolCallId = new Map<string, unknown>();
   responseWebSearchItems: unknown[] = [];
@@ -73,6 +80,8 @@ export class PipelineContext {
   modelDisplayName: string | null = null;
   lastBlockEndedAt: number | null = null;
   workspaceId: string | null;
+  studyContext: TurnStudyContext | null = null;
+  studyContextResolution: StudyContextResolution | null = null;
   workspaceInjectionCount = 0;
   /**
    * Mid-loop and idle workspace injections anchored at the tool call that preceded
@@ -130,7 +139,8 @@ export class PipelineContext {
   }
 
   allToolResultsToMessages(): LegacyChatMessage[] {
-    return allToolResultsToMessages(this.toolResults, this.roundTextByToolCallId, this.responseReasoningByToolCallId);
+    return allToolResultsToMessages(this.toolResults, this.roundTextByToolCallId, this.responseReasoningByToolCallId,
+      this.wireToolReplayByToolCallId, this.toolRoundIdByToolCallId);
   }
 
   addToolResults(results: readonly ToolResultInfo[]): void {

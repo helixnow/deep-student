@@ -171,4 +171,35 @@ describe('adapters/mistral.rs', () => {
     expect(body.repetition_penalty).toBeUndefined();
     expect(body.safe_prompt).toBe(true);
   });
+
+  it('normalizes assistant reasoning_content into content thinking blocks for custom Mistral relays hosting deepseek-v4-1-flash-1017', () => {
+    const config = makeConfig({
+      model: 'deepseek-v4-1-flash-1017',
+      providerType: 'custom',
+      baseUrl: 'https://relay.example.com/v1',
+      modelAdapter: 'general',
+      apiProtocol: 'openai_chat_completions',
+      isReasoning: true,
+    });
+    const call = { id: 'Mistral02', type: 'function', function: { name: 'load_skill_group', arguments: '{"group":"study"}' } };
+    const request = preparePlainProviderRequest(providerAdapterForConfig(config), config, {
+      messages: [
+        { role: 'user', content: '帮我整理资料' },
+        { role: 'assistant', content: '', reasoning_content: '先加载学习技能组', tool_calls: [call] },
+        { role: 'tool', content: '{"ok":true}', tool_call_id: call.id },
+      ],
+    }, null, null, 'test-relay');
+    expect(request.body).toMatchObject({
+      messages: [
+        { role: 'user', content: '帮我整理资料' },
+        {
+          role: 'assistant',
+          content: [{ type: 'thinking', thinking: [{ type: 'text', text: '先加载学习技能组' }] }],
+          tool_calls: [call],
+        },
+        { role: 'tool', content: '{"ok":true}', tool_call_id: call.id },
+      ],
+    });
+    expect(JSON.stringify(request.body)).not.toContain('reasoning_content');
+  });
 });

@@ -60,6 +60,7 @@ export interface TauriAdapterHost {
   unlisteners: UnlistenFn[];
   isSetup: boolean;
   setupGeneration: number;
+  streamTerminalRevision: number;
   readonly adapterInstanceId: number;
   unregisterStreamingBlockSaver: (() => void) | null;
   cancelScheduledFullHistoryLoad: (() => void) | null;

@@ -139,7 +139,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
             {bestStreak > 1 ? (
               <div className="wb-fc-summary-stat">
                 <span className="wb-fc-summary-stat-value font-mono tabular-nums">
-                  <Lightning size={13} weight="fill" aria-hidden="true" className="wb-fc-summary-stat-bolt" />
+                  <Lightning size={13} weight="regular" aria-hidden="true" className="wb-fc-summary-stat-bolt" />
                   {bestStreak}
                 </span>
                 <span className="wb-fc-summary-stat-label">{t('review.statBestStreak')}</span>

@@ -39,6 +39,8 @@ export interface TabPanelContainerProps {
   onCloseSplitView?: () => void;
   /** 各标签页重载计数，用于强制 remount UnifiedAppPanel */
   tabReloadKeys?: Record<string, number>;
+  /** 宿主面板是否对用户处于前台激活态（移动端滑回中屏/左屏时置 false，抑制右屏 body 级浮层与返回键抢占） */
+  isSurfaceActive?: boolean;
   className?: string;
 }
 
@@ -60,6 +62,7 @@ const PanelLoading: React.FC<{ label?: string }> = ({ label }) => (
 interface TabPanelItemProps {
   tab: OpenTab;
   visible: boolean;
+  interactive: boolean;
   reloadNonce: number;
   loadingLabel: string;
   onClose: (tabId: string) => void;
@@ -72,7 +75,7 @@ interface TabPanelItemProps {
  * 重渲染。抽成 memo 组件 + 稳定回调后，切换只重渲染显隐状态变化的两个面板。
  */
 const TabPanelItem = React.memo<TabPanelItemProps>(({
-  tab, visible, reloadNonce, loadingLabel, onClose, onTitleChange,
+  tab, visible, interactive, reloadNonce, loadingLabel, onClose, onTitleChange,
 }) => {
   const handleClose = useCallback(() => onClose(tab.tabId), [onClose, tab.tabId]);
   const handleTitleChange = useCallback(
@@ -96,8 +99,8 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
           dstuPath={tab.dstuPath}
           onClose={handleClose}
           onTitleChange={handleTitleChange}
-          isActive={visible}
-          focusOnActive={visible}
+          isActive={interactive}
+          focusOnActive={interactive}
           reloadNonce={reloadNonce}
           className="h-full w-full min-h-0 flex-1"
         />
@@ -113,7 +116,7 @@ TabPanelItem.displayName = 'TabPanelItem';
 // ============================================================================
 
 export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
-  tabs, activeTabId, splitView, onClose, onTitleChange, onCloseSplitView, tabReloadKeys, className,
+  tabs, activeTabId, splitView, onClose, onTitleChange, onCloseSplitView, tabReloadKeys, isSurfaceActive = true, className,
 }) => {
   // 同时加载 learningHub 命名空间（分屏标题使用 learningHub:splitView.title）
   const { t } = useTranslation(['common', 'learningHub']);
@@ -160,6 +163,7 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
       key={tab.tabId}
       tab={tab}
       visible={visible}
+      interactive={visible && isSurfaceActive}
       reloadNonce={tabReloadKeys?.[tab.tabId] ?? 0}
       loadingLabel={loadingLabel}
       onClose={handleClose}

@@ -286,14 +286,13 @@ export function createImportSession(host: ImportServiceHost, request: ImportRequ
     // raw_model_response / instructions: None → 省略
     session_id: tempId,
   };
-  const sheet = database(() => host.exams.createExamSheet(host.db, {
+  const sheet = database(() => host.exams.createExamSheetInFolder(host.db, {
     examName: qbankName,
     tempId,
     metadataJson: {},
     previewJson: preview,
     status: 'importing',
-    folderId: request.folder_id,
-  }), '创建题目集失败: ');
+  }, request.folder_id), '创建题目集失败: ');
   return sheet.id;
 }
 

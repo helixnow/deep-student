@@ -9,13 +9,30 @@ function tool(name: string) {
 }
 
 describe('phase 8 textbook/PDF tool contracts', () => {
-  it('keeps progressive disclosure closed over exactly three tools', () => {
+  it('keeps progressive disclosure closed over all four textbook/PDF tools', () => {
     expect(textbookPdfToolsSkill.allowedTools).toEqual(
       textbookPdfToolsSkill.embeddedTools?.map((entry) => entry.name),
     );
-    expect(new Set(textbookPdfToolsSkill.allowedTools).size).toBe(3);
+    expect(new Set(textbookPdfToolsSkill.allowedTools).size).toBe(4);
+    expect(textbookPdfToolsSkill.allowedTools).toContain('builtin-textbooks_add');
     expect(textbookPdfToolsSkill.content).toContain('pdf-annotations:changed');
     expect(textbookPdfToolsSkill.content).toContain('OCC');
+  });
+
+  it('exposes builtin-textbooks_add with authorized locators or staged handles and per-item receipts', () => {
+    const addTool = tool('builtin-textbooks_add');
+    expect(addTool.description).toContain('Medium');
+    expect(addTool.description).toContain('返回');
+    expect(addTool.inputSchema).toMatchObject({
+      additionalProperties: false,
+      properties: {
+        root_id: { type: 'string', minLength: 1 },
+        relative_paths: { type: 'array', minItems: 1 },
+        staged_upload_ids: { type: 'array', minItems: 1 },
+        folder_id: { type: 'string', minLength: 1 },
+      },
+    });
+    expect(addTool.inputSchema.properties).not.toHaveProperty('local_path');
   });
 
   it('uses closed action branches and requires OCC on every bookmark write', () => {

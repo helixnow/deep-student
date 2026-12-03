@@ -751,6 +751,52 @@ function applySingleRecord(
     obj.hash = availableNoteResourceHash(db, recordId, recordId, obj.hash);
   }
 
+  // Prevent partial unique index `idx_vfs_study_space_profiles_memory_folder_unique`
+  // (`WHERE deleted_at IS NULL AND memory_folder_id IS NOT NULL`) from quarantining
+  // active Study Space profile rows without merging distinct `space_id` identities.
+  if (
+    tableName === 'vfs_study_space_profiles'
+    && (obj.deleted_at === null || obj.deleted_at === undefined)
+    && typeof obj.memory_folder_id === 'string'
+    && rustTrim(obj.memory_folder_id) !== ''
+  ) {
+    const incomingFolderId = rustTrim(obj.memory_folder_id);
+    const conflictingRows = allSafe(
+      db,
+      'SELECT space_id FROM vfs_study_space_profiles WHERE memory_folder_id = ?1 AND space_id <> ?2 AND deleted_at IS NULL',
+      [incomingFolderId, recordId],
+    );
+    const incomingTs = cloudUpdatedAtString(obj) ?? changedAt ?? null;
+    for (const conflictRow of conflictingRows) {
+      const otherSpaceId = typeof conflictRow.space_id === 'string' ? conflictRow.space_id : '';
+      if (otherSpaceId === '') continue;
+      const otherData = getRecordData(db, 'vfs_study_space_profiles', otherSpaceId, 'space_id');
+      const otherTs =
+        otherData !== null && typeof otherData === 'object' && !Array.isArray(otherData) && !isJsonFloat(otherData)
+          ? timestampValueToLwwString(otherData.updated_at)
+          : null;
+      if (otherData !== null && otherTs !== null && incomingTs !== null) {
+        const [otherDev, incomingDev] = lwwDevicePair(otherData, obj, null);
+        const order = compareLwwTimestamps(
+          otherTs,
+          otherDev,
+          stringifyJsonLossless(otherData),
+          incomingTs,
+          incomingDev,
+          stringifyJsonLossless(obj),
+        );
+        if (order > 0) {
+          obj.memory_folder_id = null;
+          break;
+        }
+      }
+      db.run(
+        'UPDATE vfs_study_space_profiles SET memory_folder_id = NULL WHERE space_id = ?1 AND deleted_at IS NULL',
+        [otherSpaceId],
+      );
+    }
+  }
+
   const { columns, placeholders, values, columnList } = buildInsertParts(obj);
 
   const localBefore = new Map<string, DbJson>();

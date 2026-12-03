@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { validateCommandArgs } from '../../../../platform/errors/api.ts';
+import { webImage } from '../../../../platform/native/image/web.ts';
 import type { FilesService } from '../../../../platform/files/api.ts';
 import type { LlmEmbeddingModels } from '../../../llm/api.ts';
 import type { VfsDatabase } from '../../../vfs/api.ts';
@@ -84,10 +85,15 @@ export function registerBatchAndSearchHandlers(
     repos,
     log: ctx.logger,
     readBytes: path => filesService().readBytes(path),
+    get image() {
+      return (ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+        ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
+    },
     get docs() {
-      const d = ctx.reflect.get('docs', false) as refs.RefDeps['docs'] | undefined;
-      if (!d) throw new Error('docs service unavailable on this platform');
-      return d;
+      return ctx.reflect.get('docs', false) as refs.RefDeps['docs'];
+    },
+    get pdfium() {
+      return ctx.reflect.get('nativePdfium', false) as refs.RefDeps['pdfium'];
     },
   };
   ctx.inject(['qbank'], scoped => {

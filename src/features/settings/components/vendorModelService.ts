@@ -165,8 +165,9 @@ export function formatVendorModelFetchError(
 
   let raw = '';
   const details = getErrorDetails(error);
-  if (details.message || details.detail || details.code) {
-    raw = getErrorMessage(error).trim();
+  const detail = details.message || details.detail || details.code;
+  if (detail) {
+    raw = detail.trim();
   } else if (typeof error === 'object') {
     const nested = extractNestedCauseDetail(error);
     if (nested) {
@@ -214,7 +215,8 @@ export function formatVendorModelFetchError(
       defaultValue: 'Invalid API response format',
     });
   }
-  return cleaned;
+  // Sanitize once the complete diagnostic (including the transport cause) is available.
+  return getErrorMessage(cleaned);
 }
 
 async function readHttpErrorDetail(response: Response): Promise<string> {

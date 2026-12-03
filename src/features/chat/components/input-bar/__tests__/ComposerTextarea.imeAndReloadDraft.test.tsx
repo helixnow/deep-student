@@ -63,7 +63,7 @@ vi.mock('../../../skills/hooks/useLoadedSkills', () => ({
   useLoadedSkills: () => ({ loadedSkillIds: new Set<string>() }),
 }));
 
-function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}) {
+function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}, parentKeydown?: () => void) {
   const onSend = vi.fn();
   const onStop = vi.fn();
   const onInputChange = vi.fn();
@@ -102,7 +102,7 @@ function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}) 
     ...overrides,
   };
 
-  const view = render(<ComposerTextarea {...props} />);
+  const view = render(<div onKeyDown={parentKeydown}><ComposerTextarea {...props} /></div>);
   const textarea = screen.getByTestId('input-bar-v2-textarea') as HTMLTextAreaElement;
   return { ...view, textarea, onSend: props.onSend, onStop: props.onStop, onInputChange: props.onInputChange };
 }
@@ -115,6 +115,27 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('submits plain, Cmd, and Ctrl Enter in a narrow composer while preserving Shift and IME', () => {
+    const { textarea, onSend } = renderComposerTextarea({ isMobile: true });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true, isComposing: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true, keyCode: 229 });
+    expect(onSend).toHaveBeenCalledTimes(3);
+  });
+
+  it('handles multiline Enter once before a parent shortcut and ignores key repeats', () => {
+    const parentKeydown = vi.fn();
+    const { textarea, onSend } = renderComposerTextarea({ inputValue: 'line one\nline two' }, parentKeydown);
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    fireEvent.keyDown(textarea, { key: 'Enter', repeat: true });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(parentKeydown).not.toHaveBeenCalled();
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 
   it('blocks Enter during live IME signals (isComposing, keyCode 229, key=Process, compositionUpdate)', () => {
@@ -344,6 +365,16 @@ describe('Reload draft clearing & Turn 1 image ContextRef readiness (G20)', () =
       await result.current.sendMessage();
     });
     expect(sendMessageSpy).toHaveBeenCalledWith('请分析这张图', [imageAttachment]);
+
+    showGlobalNotificationMock.mockClear();
+    await act(async () => {
+      await result.current.sendMessage();
+      store.setState({ attachments: [], pendingContextRefs: [] });
+      await result.current.sendMessage();
+    });
+    expect(sendMessageSpy).toHaveBeenNthCalledWith(2, '', [imageAttachment]);
+    expect(sendMessageSpy).toHaveBeenCalledTimes(2);
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 
   it('InputBarUI disables Send when pendingContextRefs is passed but an image attachment ContextRef is missing', () => {

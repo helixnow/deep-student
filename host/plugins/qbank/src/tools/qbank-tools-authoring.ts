@@ -312,14 +312,15 @@ export function executeGenerateQuestions(env: QbankToolEnv): unknown {
 }
 
 /** qbank_executor.rs:1094 `create_empty_exam`. */
-function createEmptyExam(env: QbankToolEnv, name: string | null, folderId: string | null): string {
+function createEmptyExam(env: QbankToolEnv, name: string | null): string {
   const { db, repos } = env.vfs();
+  const folderId = env.resolveAuthoringFolder();
   try {
-    return repos.exams.createExamSheet(db, {
+    return repos.exams.createExamSheetInFolder(db, {
       examName: name ?? '导入的题目集', tempId: `chat_${nanoid(12)}`,
       metadataJson: { created_by: 'chat_qbank_authoring' }, previewJson: { pages: [{ page_index: 0, cards: [] }] },
-      status: 'pending', folderId,
-    }).id;
+      status: 'pending',
+    }, folderId).id;
   } catch (error) {
     throw new Error(`创建题目集失败: ${errorText(error)}`);
   }
@@ -355,7 +356,7 @@ function batchImport(env: QbankToolEnv): unknown {
     }
     examId = existingId;
   } else {
-    examId = createEmptyExam(env, name, asStr(args.folder_id));
+    examId = createEmptyExam(env, name);
   }
 
   const topParentCard = trimmedNonEmpty(args.parent_card_id);

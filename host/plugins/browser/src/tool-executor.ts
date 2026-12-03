@@ -85,8 +85,13 @@ export function browserToolConcurrency(_toolName: string): ToolConcurrency {
   return 'serial';
 }
 
-export function isMutatingBrowserTool(toolName: string): boolean {
-  return BROWSER_MUTATING_TOOLS.includes(strip_tool_namespace(toolName));
+export function isMutatingBrowserTool(toolName: string, args?: Record<string, JsonValue>): boolean {
+  const bare = strip_tool_namespace(toolName);
+  if (bare === 'browser_tabs' && args !== undefined) {
+    const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    if (action === 'list') return false;
+  }
+  return BROWSER_MUTATING_TOOLS.includes(bare);
 }
 
 export function isUploadRootKind(kind: RuntimeRootKind): boolean {
@@ -124,20 +129,74 @@ function bridgeBlockedReason(error: BridgeError): string {
   return typeof reason === 'string' ? reason : '';
 }
 
-/** Bridge `BLOCKED` + `password_field` may return without taking over the session. */
+const PASSWORD_OR_OTP_MESSAGE_RE =
+  /password|passwd|passcode|\botp\b|one[-_ ]?time|\btotp\b|\b2fa\b|\bmfa\b|verification[-_ ]?code|验证码|密码/i;
+
+/** Normalize native or serialized remote bridge errors into a canonical `BridgeError` when recognizable. */
+export function normalizeBridgeErrorCandidate(error: unknown): BridgeError | null {
+  if (error === null || typeof error !== 'object') return null;
+  if ('kind' in error && typeof (error as { kind?: unknown }).kind === 'string') {
+    const kind = (error as { kind: string }).kind;
+    if (
+      kind === 'Bridge' || kind === 'Unsupported' || kind === 'WebviewNotFound'
+      || kind === 'Eval' || kind === 'Timeout' || kind === 'InvalidJson'
+      || kind === 'ChannelClosed' || kind === 'Other'
+    ) {
+      return error as BridgeError;
+    }
+  }
+  const record = error as { code?: unknown; message?: unknown; details?: unknown; data?: unknown };
+  if (record.data !== null && typeof record.data === 'object') {
+    const data = record.data as { code?: unknown; message?: unknown; details?: unknown };
+    if (typeof data.code === 'string' && typeof data.message === 'string') {
+      return {
+        kind: 'Bridge',
+        code: data.code,
+        message: data.message,
+        details: (data.details ?? null) as JsonValue,
+      };
+    }
+  }
+  if (typeof record.code === 'string' && typeof record.message === 'string') {
+    return {
+      kind: 'Bridge',
+      code: record.code,
+      message: record.message,
+      details: (record.details ?? null) as JsonValue,
+    };
+  }
+  if (error instanceof Error) {
+    const match = /^bridge error ([A-Z0-9_]+):\s*(.+)$/i.exec(error.message.trim());
+    if (match !== null) {
+      const code = match[1]!.toUpperCase();
+      const message = match[2]!;
+      return {
+        kind: 'Bridge',
+        code,
+        message,
+        details: PASSWORD_OR_OTP_MESSAGE_RE.test(message) ? { reason: 'password_field' } : null,
+      };
+    }
+  }
+  return null;
+}
+
+/** Bridge `BLOCKED` + `password_field` (or OTP/password rejection) triggers persistent user takeover. */
 export function isPasswordBlockedBridgeError(error: BridgeError): boolean {
   if (error.kind !== 'Bridge') return false;
-  return error.code.toLowerCase() === 'blocked'
-    && (bridgeBlockedReason(error) === 'password_field'
-      || error.message.toLowerCase().includes('password'));
+  const code = error.code.toLowerCase();
+  const reason = bridgeBlockedReason(error).toLowerCase();
+  if (code === 'password_field' || code === 'browser_password_blocked') return true;
+  if (code !== 'blocked') return false;
+  return reason === 'password_field'
+    || reason === 'otp_field'
+    || PASSWORD_OR_OTP_MESSAGE_RE.test(error.message);
 }
 
 /** `BrowserToolExecutor::map_bridge_err`: agent-facing structured bridge errors. */
 export function mapBrowserToolBridgeError(error: BridgeError): string {
   if (error.kind === 'Bridge') {
-    const reason = bridgeBlockedReason(error);
-    if (error.code.toLowerCase() === 'blocked'
-      && (reason === 'password_field' || error.message.toLowerCase().includes('password'))) {
+    if (isPasswordBlockedBridgeError(error)) {
       return formatToolError(
         BROWSER_PASSWORD_BLOCKED,
         '密码/OTP 输入框禁止 Agent 代填，请用户接管后自行输入',

@@ -518,11 +518,11 @@ export function createNotesPlugin(options: NotesPluginOptions = {}): HostPlugin 
       });
 
     ctx.commands.register<Commands['notes_review_save_as']['args'], Commands['notes_review_save_as']['result']>(
-      'notes_review_save_as', ({ operationId, sourceNoteId, markdown, expectedUpdatedAt, capabilities, lease }, call) => {
+      'notes_review_save_as', ({ lease, ...review }, call) => {
         const result = noteStorage(() => writeStorage(call, lease, (conn) => noteReviewRepository.saveAs(conn, {
-          operationId, sourceNoteId, markdown,
-          expectedUpdatedAt: expectedUpdatedAt ?? null,
-          capabilities: capabilities ?? [],
+          ...review,
+          expectedUpdatedAt: review.expectedUpdatedAt ?? null,
+          capabilities: review.capabilities ?? [],
         }))) as Commands['notes_review_save_as']['result'];
         ctx.backendEvents.emit('notes:review-saved', result);
         return result;

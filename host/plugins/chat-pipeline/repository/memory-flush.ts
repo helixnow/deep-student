@@ -12,6 +12,8 @@ export const MEMORY_FLUSH_RETRY_BACKOFF_MS = 30_000;
 export const MEMORY_FLUSH_EXTRACTION_TIMEOUT_SECS = 30;
 export const MEMORY_FLUSH_DRAIN_BATCH_SIZE = 16;
 
+export type MemoryFlushScopeStatus = 'resolved' | 'unavailable' | string;
+
 export interface PendingMemoryFlush {
   segmentId: string;
   compactionId: string;
@@ -21,6 +23,10 @@ export interface PendingMemoryFlush {
   extractionJson: string | null;
   factsCompleted: number;
   activitiesCompleted: number;
+  spaceId?: string | null;
+  namespaceFolderId?: string | null;
+  memoryScope?: string | null;
+  scopeStatus?: MemoryFlushScopeStatus | null;
 }
 
 export type MemoryFlushPolicy =
@@ -48,6 +54,10 @@ export function ensureMemoryFlushLedgerWithConn(db: SqlExecutor): void {
         created_at          INTEGER NOT NULL,
         updated_at          INTEGER NOT NULL,
         completed_at        INTEGER,
+        space_id            TEXT,
+        namespace_folder_id TEXT,
+        memory_scope        TEXT,
+        scope_status        TEXT,
         FOREIGN KEY(compaction_id) REFERENCES chat_v2_compactions(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_chat_v2_compaction_memory_flush_pending
@@ -57,8 +67,8 @@ export function ensureMemoryFlushLedgerWithConn(db: SqlExecutor): void {
   `);
 
   const columns = db.all<{ name: string }>(`PRAGMA table_info(${MEMORY_FLUSH_LEDGER_TABLE})`);
-  const hasSegmentOrdinal = columns.some(column => column.name === 'segment_ordinal');
-  if (!hasSegmentOrdinal) {
+  const columnNames = new Set(columns.map(column => column.name));
+  if (!columnNames.has('segment_ordinal')) {
     db.run(`ALTER TABLE ${MEMORY_FLUSH_LEDGER_TABLE} ADD COLUMN segment_ordinal INTEGER NOT NULL DEFAULT 0`);
     db.run(`
       UPDATE ${MEMORY_FLUSH_LEDGER_TABLE}
@@ -74,6 +84,11 @@ export function ensureMemoryFlushLedgerWithConn(db: SqlExecutor): void {
       )
     `);
   }
+  for (const col of ['space_id', 'namespace_folder_id', 'memory_scope', 'scope_status'] as const) {
+    if (!columnNames.has(col)) {
+      db.run(`ALTER TABLE ${MEMORY_FLUSH_LEDGER_TABLE} ADD COLUMN ${col} TEXT`);
+    }
+  }
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_chat_v2_compaction_memory_flush_order
@@ -88,10 +103,24 @@ export function enqueueMemoryFlushWithConn(db: SqlExecutor, pending: PendingMemo
     INSERT OR IGNORE INTO ${MEMORY_FLUSH_LEDGER_TABLE} (
         segment_id, compaction_id, session_id, segment_ordinal, segment_text,
         extraction_json, facts_completed, activities_completed,
+        space_id, namespace_folder_id, memory_scope, scope_status,
         status, created_at, updated_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, 0, 'pending', ?6, ?6)
-  `, [pending.segmentId, pending.compactionId, pending.sessionId, pending.segmentOrdinal,
-    pending.segmentText, nowMs]);
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?13)
+  `, [
+    pending.segmentId,
+    pending.compactionId,
+    pending.sessionId,
+    pending.segmentOrdinal,
+    pending.segmentText,
+    pending.extractionJson ?? null,
+    pending.factsCompleted ?? 0,
+    pending.activitiesCompleted ?? 0,
+    pending.spaceId ?? null,
+    pending.namespaceFolderId ?? null,
+    pending.memoryScope ?? null,
+    pending.scopeStatus ?? null,
+    nowMs,
+  ]);
   return result.changes === 1;
 }
 
@@ -130,9 +159,17 @@ interface LedgerRow {
   extraction_json: string | null;
   facts_completed: number;
   activities_completed: number;
+  space_id: string | null;
+  namespace_folder_id: string | null;
+  memory_scope: string | null;
+  scope_status: string | null;
 }
 
 function toPending(row: LedgerRow): PendingMemoryFlush {
+  const scopeStatus: MemoryFlushScopeStatus | null =
+    row.scope_status === 'resolved' || row.scope_status === 'unavailable'
+      ? row.scope_status
+      : null;
   return {
     segmentId: row.segment_id,
     compactionId: row.compaction_id,
@@ -142,6 +179,10 @@ function toPending(row: LedgerRow): PendingMemoryFlush {
     extractionJson: row.extraction_json,
     factsCompleted: Math.max(row.facts_completed, 0),
     activitiesCompleted: Math.max(row.activities_completed, 0),
+    spaceId: row.space_id ?? null,
+    namespaceFolderId: row.namespace_folder_id ?? null,
+    memoryScope: row.memory_scope ?? null,
+    scopeStatus,
   };
 }
 
@@ -201,7 +242,8 @@ export function claimNextPendingMemoryFlushWithConn(db: SqlExecutor, sessionId: 
 
   const row = db.get<LedgerRow>(`
     SELECT segment_id, compaction_id, session_id, segment_ordinal, segment_text,
-           extraction_json, facts_completed, activities_completed
+           extraction_json, facts_completed, activities_completed,
+           space_id, namespace_folder_id, memory_scope, scope_status
     FROM ${MEMORY_FLUSH_LEDGER_TABLE}
     WHERE segment_id = ?1 AND status = 'processing' AND lease_owner = ?2
   `, [segmentId, workerId]);
@@ -257,6 +299,16 @@ export function releaseMemoryFlushWithConn(db: SqlExecutor, segmentId: string, w
         lease_expires_at = ?2, last_error = ?1, updated_at = ?3
     WHERE segment_id = ?4 AND status = 'processing' AND lease_owner = ?5
   `, [error, nowMs + MEMORY_FLUSH_RETRY_BACKOFF_MS, nowMs, segmentId, workerId]).changes === 1;
+}
+
+export function skipClaimedMemoryFlushWithConn(db: SqlExecutor, segmentId: string, workerId: string,
+  reason: string, nowMs: number): boolean {
+  return db.run(`
+    UPDATE ${MEMORY_FLUSH_LEDGER_TABLE} SET status = 'skipped', lease_owner = NULL,
+        lease_expires_at = NULL, last_error = ?1, segment_text = '',
+        extraction_json = NULL, updated_at = ?2, completed_at = ?2
+    WHERE segment_id = ?3 AND status = 'processing' AND lease_owner = ?4
+  `, [reason, nowMs, segmentId, workerId]).changes === 1;
 }
 
 /** Marks pending/expired rows as skipped in one transaction and returns their ids. */

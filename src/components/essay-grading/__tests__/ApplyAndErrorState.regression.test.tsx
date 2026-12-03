@@ -69,6 +69,9 @@ describe('Essay grading regressions (apply rendering, radar viewBox, model setti
       />
     );
 
+    const radar = screen.getByRole('button', { name: 'score.view_radar' });
+    expect(radar).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(radar);
     const svg = container.querySelector('svg[viewBox="0 0 360 268"]');
     expect(svg).not.toBeNull();
     expect(svg?.getAttribute('class')).toContain('overflow-visible');

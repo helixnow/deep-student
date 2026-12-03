@@ -350,6 +350,16 @@
     "listLabel": "字幕列表",
     "more": "更多字幕操作",
     "import": "导入字幕文件…",
+    "importFromLibrary": "从资料库选择字幕…",
+    "libraryPickerTitle": "从资料库选择字幕",
+    "libraryPickerSearchPlaceholder": "搜索 .srt / .vtt 字幕文件…",
+    "libraryPickerLoading": "正在加载资料库字幕…",
+    "libraryPickerEmpty": "资料库中暂无字幕文件",
+    "libraryPickerEmptyHint": "支持 .srt、.vtt、.ass 格式；也可以直接从本机导入。",
+    "libraryPickerChooseLocal": "从本机选择文件",
+    "libraryPickerLoadFailed": "无法加载资料库字幕列表",
+    "libraryPickerReadFailed": "无法读取所选字幕文件内容",
+    "libraryPickerNoMatch": "没有匹配的字幕文件",
     "importFilterName": "字幕文件（SRT / VTT / ASS / TXT / B 站 JSON）",
     "importSuccess": "已导入 {{count}} 段字幕",
     "importFailed": "导入字幕失败",
@@ -473,7 +483,10 @@
       "useEmbed": "改用 B 站播放器",
       "quality": "清晰度",
       "qualityDowngraded": "B 站没有给出所选清晰度，当前为 {{quality}}。",
-      "embedGuest": "B 站播放器以游客身份播放，清晰度以 B 站限制为准；应用内播放器可用你的登录切换清晰度。"
+      "embedGuest": "B 站播放器以游客身份播放，清晰度以 B 站限制为准；应用内播放器可用你的登录切换清晰度。",
+      "embedDegradedNotice": "外链播放模式暂不支持截帧与进度同步",
+      "embedPartLabel": "当前分 P：P{{page}}",
+      "embedLastTime": "上次位置 {{time}}"
     }
   },
   "mediaRef": {
@@ -1286,11 +1299,13 @@
       "pinTitle": "勾选后每次新对话都会优先遵循这条要求",
       "addRulePlaceholder": "新增回答偏好，如：每次讲解后附 1 道同类练习题，先不给答案",
       "addRuleButton": "添加规则",
+      "bindingScopeAria": "查看记忆范围",
       "scopeAria": "适用范围",
       "scopeGlobal": "全局通用",
-      "scopeMath": "数学",
-      "scopeEnglish": "英语",
-      "scopeEssay": "作文批改",
+      "scopeCustomOption": "自定义范围…",
+      "customScopePlaceholder": "输入学科或任务标签",
+      "rulesOverflowNotice": "另有 {{count}} 条低优先级规则因会话长度限制暂未自动带入，可在需要时删除旧规则腾出位置",
+      "ruleDeferredBadge": "暂缓带入",
       "deleteRuleTitle": "删除规则",
       "deleteRuleAria": "删除规则：{{preview}}",
       "deletedRuleToast": "已删除规则「{{instruction}}」",
@@ -2000,5 +2015,14 @@
     "todosGlobalFull": "全局今日待办",
     "startSprint": "开始今日冲刺 · 预计 {{minutes}} 分钟",
     "reviewNotes": "复习待看笔记 ({{count}})"
+  },
+  "flashcardsToday": {
+    "dailyNewLimitBadge": "每日新卡上限 {{count}}",
+    "dailyNewLimitOption": "每日 {{count}} 张新卡",
+    "dailyNewLimitUpdated": "已将每日新卡上限调整为 {{count}} 张",
+    "dailyNewLimitFailed": "调整每日新卡上限失败",
+    "dailyNewLimitMore": "更多调度设置…",
+    "unscheduledHint": "卡片库已有 {{count}} 张卡片，加入每日复习计划后即可按记忆曲线自动排期。",
+    "hasCardsNoneDueHint": "卡片库共有 {{count}} 张卡片，今日暂无待复习内容；可随时打开卡片库浏览或调整每日新卡上限。"
   }
 }

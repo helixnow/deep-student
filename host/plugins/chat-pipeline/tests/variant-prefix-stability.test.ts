@@ -3,7 +3,11 @@ import type { LlmStreamHooks, UnifiedModel2StreamInput } from '../../llm/api.ts'
 import type { SharedContext, VariantMeta } from '../../chat/api.ts';
 import { runVariant } from '../src/variant-run-single.ts';
 import type { VariantDependencies, VariantExecution } from '../src/variant-run-ports.ts';
-import { buildSystemPromptWithProfileAndAgents, DEFAULT_RENDERER_CAPABILITIES } from '../src/prompt-builder.ts';
+import {
+  buildSystemPromptWithProfileAndAgents,
+  CanvasNoteInfo,
+  DEFAULT_RENDERER_CAPABILITIES,
+} from '../src/prompt-builder.ts';
 import { SessionToolFaceBaselines } from '../src/execution-runtime.ts';
 import { emptyToolFacePrefixSnapshot, freezeToolFaceForPromptCache } from '../src/tool-face.ts';
 import {
@@ -84,7 +88,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_1', name: 'Test', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: true, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: true, isEmbedding: false, isReranker: false,
     };
 
     const promptSources = {
@@ -231,7 +235,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
     let completed = false;
     const apiConfig = {
       id: 'cfg_1', name: 'Test', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
     };
     const deps: VariantDependencies = {
       llm: {
@@ -318,7 +322,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_mm', name: 'Vision', model: 'vision-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: true, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: true, isReasoning: false, isEmbedding: false, isReranker: false,
     };
 
     // Seed 5 base images in history so with DEFAULT_IMAGE_BUDGET = 8, available screenshot slots = 3.
@@ -473,7 +477,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_var_cache', name: 'VarCache', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
     };
 
     const loadSkillsSchema = {
@@ -618,5 +622,190 @@ describe('variant-run-single KV-cache prefix stability', () => {
     const cachedNames = (toolFace.loadSchemas('sess_var_cache') as { function?: { name?: string } }[])
       .map(tool => tool.function?.name);
     expect(cachedNames).toEqual(['builtin-load_skills', 'builtin-ask_user']);
+  });
+
+  it('injects identical companion snapshots across parallel variants and mutates only the current user message tail across Note A -> Mindmap B -> Close', async () => {
+    const sentByTurn: Array<{ variantId: string; request: UnifiedModel2StreamInput }[]> = [];
+    const registeredHooks = new Map<string, LlmStreamHooks>();
+    const apiConfigs = [
+      {
+        id: 'cfg_v1', name: 'Model 1', model: 'model-v1', baseUrl: 'https://example.invalid/v1',
+        apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      },
+      {
+        id: 'cfg_v2', name: 'Model 2', model: 'model-v2', baseUrl: 'https://example.invalid/v1',
+        apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      },
+    ];
+
+    let activeTurnBucket: { variantId: string; request: UnifiedModel2StreamInput }[] = [];
+    const companionResolver = vi.fn(async (compile: { options: Record<string, unknown> }) => {
+      const comp = compile.options.companion as { kind?: string; id?: string; selectedNodeId?: string; dirty?: boolean } | undefined;
+      if (!comp) return null;
+      if (comp.kind === 'note') {
+        return new CanvasNoteInfo(comp.id!, 'Note A', '错误句：光在水中传播速度大于真空', {
+          kind: 'note',
+          revision: '2026-12-01T08:00:00.000Z',
+          dirty: Boolean(comp.dirty),
+        });
+      }
+      return new CanvasNoteInfo(comp.id!, 'Map B', '{"version":"1.0"}', {
+        kind: 'mindmap',
+        revision: '2026-12-01T08:10:00.000Z',
+        nodeCount: 3,
+        selectedNode: {
+          id: comp.selectedNodeId ?? 'node_b1',
+          text: '折射率越大约等于光速越快',
+          ancestry: [{ id: 'root', text: '几何光学' }],
+        },
+        outlineLines: ['- [root] 几何光学', '  - [node_b1] 折射率越大约等于光速越快'],
+      });
+    });
+
+    let currentVariantTag = 'var_1';
+    const deps: VariantDependencies = {
+      llm: {
+        getApiConfigs: async () => apiConfigs as never,
+        selectModelFor: async () => [apiConfigs[0] as never, false],
+        requestCancelStream: async () => {},
+        clearCancelStream: async () => {},
+        clearCancelArtifacts: async () => {},
+      } as never,
+      ocr: {
+        getFreeTextOcrCandidatesByPriority: async () => [],
+        inspectFreeTextOcrAvailable: async () => false,
+        getAvailableOcrModels: async () => [],
+      } as never,
+      streamEvents: {
+        registerStreamHooks: (event, hooks) => { registeredHooks.set(event, hooks); },
+        unregisterStreamHooks: event => { registeredHooks.delete(event); },
+        unregisterStreamHooksIfOwner: (event, owner) => {
+          if (registeredHooks.get(event) === owner) { registeredHooks.delete(event); return true; }
+          return false;
+        },
+        create: () => ({} as never),
+      },
+      model2: {
+        callUnifiedModel2Stream: async input => {
+          activeTurnBucket.push({
+            variantId: currentVariantTag,
+            request: structuredClone({ ...input, sink: null, window: null }) as unknown as UnifiedModel2StreamInput,
+          });
+          const hooks = registeredHooks.get(input.streamEvent);
+          hooks?.onContentChunk?.('reviewed');
+          hooks?.onComplete?.('reviewed', null);
+          return { assistant_message: 'reviewed', raw_response: null, chain_of_thought_details: null, cancelled: false };
+        },
+        callUnifiedModel2StreamWithConfig: async () => { throw new Error('unused'); },
+      },
+      log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+      readSetting: () => null,
+      owner: { getSessionMessageIdsWithConn: () => [], getMessagesByIdsWithConn: () => [] } as never,
+      createManager: () => ({} as never),
+      history: {
+        loadVariantChatHistory: async () => [{
+          role: 'user',
+          content: '上一轮历史提问（不含伴随注入块）',
+        } as LegacyChatMessage],
+      } as never,
+      compilePorts: {
+        resolveCanonicalImages: async () => [],
+        observeImages: async () => '',
+        ocrImage: async () => '',
+      },
+      toolFace: {} as never,
+      toolRounds: null,
+      connection: () => ({} as never),
+      windowEmitter: () => ({} as never),
+      streamSinkFor: () => ({ emit: () => {} }),
+      rendererCapabilities: () => ({ ...DEFAULT_RENDERER_CAPABILITIES }),
+      prompt: {
+        canvasNote: compile => companionResolver(compile as unknown as { options: Record<string, unknown> }),
+        userProfile: async () => null,
+        learnerProfile: () => null,
+        memoryKernel: async () => ({ kernel: 'L1 rule: keep original sentence visible', delta: null, handled: true }),
+        pluginExtensions: async () => null,
+        agentsInstructions: () => 'PROJECT AGENTS',
+        activeGoal: () => null,
+        insightHints: () => null,
+        rendererCapabilities: () => ({ ...DEFAULT_RENDERER_CAPABILITIES }),
+      },
+      loadEffectiveSkillState: () => ({
+        manualPinnedSkillIds: [], modeRequiredBundleIds: [],
+        agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
+      }),
+      compactForRequest: async () => false,
+      buildRetrievalPageImageInjection: () => null,
+      incrementResourceRefsWithinSave: () => {},
+      triggerAutoMemoryExtraction: () => {},
+      updateSessionSkillState: () => {},
+      missing: () => {},
+    };
+
+    const runTwoVariantsForTurn = async (messageId: string, promptText: string, companionOpt: Record<string, unknown>) => {
+      activeTurnBucket = [];
+      for (const [variantId, cfgId] of [['var_1', 'cfg_v1'], ['var_2', 'cfg_v2']] as const) {
+        currentVariantTag = variantId;
+        const base = makeVariantExecution();
+        const exec: VariantExecution = {
+          ...base,
+          variantId: () => variantId,
+          modelId: () => cfgId,
+          messageId: () => messageId,
+        };
+        await runVariant(
+          deps,
+          exec,
+          cfgId,
+          null,
+          { enableThinking: false, disableTools: true, ...companionOpt } as never,
+          promptText,
+          'sess_multi_comp',
+          {},
+          [],
+          emptyToolFacePrefixSnapshot(),
+          null,
+        );
+      }
+      sentByTurn.push(activeTurnBucket);
+    };
+
+    await runTwoVariantsForTurn('msg_asst_t1', '帮我审阅当前笔记', {
+      canvasNoteId: 'note_a',
+      companion: { kind: 'note', id: 'note_a', dirty: true },
+    });
+    await runTwoVariantsForTurn('msg_asst_t2', '再看看这张导图节点', {
+      canvasNoteId: 'stale_note_a',
+      companion: { kind: 'mindmap', id: 'map_b', selectedNodeId: 'node_b1' },
+    });
+    await runTwoVariantsForTurn('msg_asst_t3', '总结这两个物理概念', {});
+
+    const [t1, t2, t3] = sentByTurn;
+    expect(t1).toHaveLength(2);
+    expect(t2).toHaveLength(2);
+    expect(t3).toHaveLength(2);
+
+    // System prompt is byte-identical across both variants AND across all 3 turns
+    const stablePrefix = t1![0]!.request.systemPromptOverride;
+    for (const turn of [t1!, t2!, t3!]) {
+      for (const entry of turn) {
+        expect(entry.request.systemPromptOverride).toBe(stablePrefix);
+        expect(entry.request.chatHistory[0]?.content).toBe('上一轮历史提问（不含伴随注入块）');
+      }
+    }
+
+    // Both variants see byte-identical current user message tail per turn
+    expect(t1![0]!.request.chatHistory.at(-1)?.content).toBe(t1![1]!.request.chatHistory.at(-1)?.content);
+    expect(t1![0]!.request.chatHistory.at(-1)?.content).toContain('<canvas_note>');
+    expect(t1![0]!.request.chatHistory.at(-1)?.content).toContain('光在水中传播速度大于真空');
+
+    expect(t2![0]!.request.chatHistory.at(-1)?.content).toBe(t2![1]!.request.chatHistory.at(-1)?.content);
+    expect(t2![0]!.request.chatHistory.at(-1)?.content).toContain('<companion_mindmap>');
+    expect(t2![0]!.request.chatHistory.at(-1)?.content).not.toContain('<canvas_note>');
+    expect(t2![0]!.request.chatHistory.at(-1)?.content).toContain('折射率越大约等于光速越快');
+
+    expect(t3![0]!.request.chatHistory.at(-1)?.content).toBe(t3![1]!.request.chatHistory.at(-1)?.content);
+    expect(t3![0]!.request.chatHistory.at(-1)?.content).not.toContain('<canvas_note>');
+    expect(t3![0]!.request.chatHistory.at(-1)?.content).not.toContain('<companion_mindmap>');
   });
 });

@@ -14,6 +14,8 @@
  */
 import type { TFunction } from 'i18next';
 import { isInternalMemoryVfsName, isInternalMemoryVfsNode } from '@/dstu/naming';
+import { groupCache } from '@/shared/study-space/groupCache';
+import type { MemoryScopeBinding } from '@/api/memoryApi';
 
 export { isInternalMemoryVfsName, isInternalMemoryVfsNode };
 
@@ -118,8 +120,8 @@ function humanizeSlug(slug: string, isEn: boolean): string {
 }
 
 /**
- * 将记忆作用域或学科标识（如 `subject:math`、`subject:english`、`mode:essay` 或裸 `math`）
- * 转换为面向学习者的自然语言标签，剥离 `subject:` / `mode:` 内部前缀。
+ * 将记忆作用域或绑定标识（如 `space:<id>`、`topic:<原样标签>`、历史 `subject:math` / `mode:essay`）
+ * 转换为面向学习者的展示标签；学习空间名与学习者自定义标签保持原样，不擅自翻译或篡改大小写。
  */
 export function localizeMemorySubjectLabel(
   raw: string | null | undefined,
@@ -130,16 +132,63 @@ export function localizeMemorySubjectLabel(
   const isEn = (language ?? '').toLowerCase().startsWith('en');
   const dict = isEn ? MEMORY_SUBJECT_LABELS_EN : MEMORY_SUBJECT_LABELS_ZH;
 
+  const spaceMatch = trimmed.match(/^space\s*:\s*(.+)$/i);
+  if (spaceMatch) {
+    const spaceId = spaceMatch[1]!.trim();
+    const cached = groupCache.get(spaceId);
+    if (cached?.name?.trim()) return cached.name.trim();
+    return spaceId;
+  }
+
+  const verbatimMatch = trimmed.match(/^topic\s*:\s*(.+)$/i);
+  if (verbatimMatch) {
+    return verbatimMatch[1]!.trim();
+  }
+
+  const entityMatch = trimmed.match(/^(?:workspace|folder)\s*:\s*(.+)$/i);
+  if (entityMatch) {
+    return entityMatch[1]!.trim();
+  }
+
   const prefixMatch = trimmed.match(/^(?:subject|mode)\s*:\s*(.+)$/i);
   if (prefixMatch) {
     const slug = prefixMatch[1]!.trim();
     const mapped = dict[slug.toLowerCase()];
-    return mapped ?? humanizeSlug(slug, isEn);
+    if (mapped) return mapped;
+    // Preserve learner-entered non-ASCII or custom labels verbatim
+    if ([...slug].some((ch) => ch.charCodeAt(0) > 0x7f)) return slug;
+    return humanizeSlug(slug, isEn);
   }
 
   const direct = dict[trimmed.toLowerCase()];
   if (direct) return direct;
   return trimmed;
+}
+
+/**
+ * 格式化结构化记忆绑定标签：优先使用绑定携带的真实学习空间名或学习者原样输入标签。
+ */
+export function formatMemoryBindingLabel(
+  rawScope: string | null | undefined,
+  options?: {
+    binding?: MemoryScopeBinding | null;
+    spaceLabelsById?: ReadonlyMap<string, string>;
+    language?: string;
+  },
+): string {
+  const explicitLabel = options?.binding?.label?.trim();
+  if (explicitLabel) return explicitLabel;
+
+  const trimmed = (rawScope ?? '').trim();
+  const spaceId = options?.binding?.kind === 'space' && options.binding.id
+    ? options.binding.id
+    : trimmed.match(/^space\s*:\s*(.+)$/i)?.[1]?.trim() ?? null;
+  if (spaceId) {
+    const mappedName = options?.spaceLabelsById?.get(spaceId)?.trim() ?? groupCache.get(spaceId)?.name?.trim();
+    if (mappedName) return mappedName;
+  }
+
+  return localizeMemorySubjectLabel(trimmed, options?.language);
 }
 
 /** 本地化单个记忆文件夹标题（调用方需已确认该文件夹位于记忆根目录内） */

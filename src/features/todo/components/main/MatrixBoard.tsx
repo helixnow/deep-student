@@ -286,7 +286,8 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
       onDragEnd={handleDragEnd}
       onDragCancel={() => setActiveItem(null)}
     >
-      <div data-todo-matrix="" className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto border-t border-[color:var(--border-default)]/35 pb-[var(--keyboard-inset,0px)] md:grid-cols-2 md:grid-rows-2 md:overflow-hidden">
+      <div className="@container/todo-matrix flex min-h-0 flex-1">
+        <div data-todo-matrix="" className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto border-t border-[color:var(--border-default)]/35 pb-[var(--keyboard-inset,0px)] @[640px]/todo-matrix:grid-cols-2 @[640px]/todo-matrix:grid-rows-2 @[640px]/todo-matrix:overflow-hidden">
         {EISENHOWER_QUADRANTS.map((quadrant, index) => {
           const quadItems = quadrants[quadrant];
           return (
@@ -334,6 +335,7 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
             </QuadrantCell>
           );
         })}
+        </div>
       </div>
 
       {/* 拖影：轻微倾斜 + 浮起阴影；落点用签名缓动做弹性归位 */}

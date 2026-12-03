@@ -89,6 +89,25 @@ export class QbankToolEnv {
     return { db: this.deps.db(), repos };
   }
 
+  resolveAuthoringFolder(): string | null {
+    const { args, ctx } = this;
+    const { db, repos } = this.vfs();
+    const study = ctx.study_context ?? (ctx.study_context_resolution?.kind === 'resolved'
+      ? ctx.study_context_resolution.value : null);
+    const spaceId = typeof args.space_id === 'string' ? args.space_id.trim() || null : null;
+    const profile = spaceId === null ? null : repos.studySpaces.getProfile(db, spaceId);
+    if (spaceId !== null && profile === null) {
+      throw qbankFailure('NOT_FOUND', '学习空间不存在', '确认学习空间后重试');
+    }
+    const rootFolderId = profile?.rootFolderId ?? study?.rootFolderId ?? null;
+    const folderId = (typeof args.folder_id === 'string' ? args.folder_id.trim() || null : null) ?? rootFolderId;
+    if (profile && folderId !== null && folderId !== profile.rootFolderId
+      && !repos.folders.getFolderIdsRecursive(db, profile.rootFolderId).includes(folderId)) {
+      throw qbankFailure('INVALID_ARGS', '目标文件夹不在指定的学习空间中', '选择该学习空间中的文件夹');
+    }
+    return folderId;
+  }
+
   /** `ctx.services.get::<QuestionBankService>()`. */
   service(): QuestionServiceHost | null {
     return this.deps.repos() === null ? null : this.deps.questionHost();

@@ -269,6 +269,19 @@ function sanitizeErrorMessage(message: string): string {
       detail,
     });
   }
+  if (/\bASR_NOT_CONFIGURED\b/i.test(out)) {
+    return i18n.t('common:utils.errors.asr_not_configured', {
+      defaultValue: '语音转写尚未配置，请在设置中完成语音服务配置后重试。',
+    });
+  }
+  if (/^\s*(?:(?:模型[一二三\d]*\s*)?API\s*请求失败\s*[:：]\s*)?(?:TypeError:\s*)?(?:fetch failed|failed to fetch)\s*$/i.test(out)) {
+    return i18n.t('common:utils.errors.network_fetch_failed', {
+      defaultValue: '网络连接暂时中断，可点击重试。',
+    });
+  }
+  // 隐藏面向用户的底层实体 ID 与沙箱实现术语（保留可读正文）
+  out = out.replace(/\b(?:fld|file)_[A-Za-z0-9_-]{4,}\b/g, '本地资料');
+  out = out.replace(/\b(?:macos_seatbelt|seatbelt)\b/gi, '安全沙箱');
   // 1) 脱敏常见的 Cargo/Crates 源码路径（index.crates.io/.../crate-x.y.z/src/...）
   out = out.replace(/\/?[A-Za-z]:?[^\s]*?index\.crates\.io[^\s]*/gi, '[crates-src]');
   // 2) 脱敏常见的用户主目录路径（/Users/<name>/..., C:\\Users\\<name>\\...）

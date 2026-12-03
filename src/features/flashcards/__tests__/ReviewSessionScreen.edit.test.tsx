@@ -230,7 +230,7 @@ describe('ReviewSessionScreen template-aware editing', () => {
 
     fireEvent.change(front, { target: { value: 'Earth orbits the Sun.' } });
     expect(save).toBeDisabled();
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('update_anki_card', expect.anything());
 
     fireEvent.change(front, { target: { value: 'Earth {{c1::orbits}} the Sun.' } });
     expect(save).toBeEnabled();

@@ -89,6 +89,7 @@ export class ChatV2TauriAdapter {
   private unlisteners: UnlistenFn[] = [];
   private isSetup = false;
   private setupGeneration = 0;
+  private streamTerminalRevision = 0;
   private readonly adapterInstanceId: number;
   private unregisterStreamingBlockSaver: (() => void) | null = null;
   private cancelScheduledFullHistoryLoad: (() => void) | null = null;

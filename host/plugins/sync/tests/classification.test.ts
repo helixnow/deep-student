@@ -44,3 +44,11 @@ it('anki_cards_export_receipt_columns_are_registered_as_row_level_lww', () => {
   }
   expect(entry.merge_notes).toContain('row-level LWW');
 });
+
+it('[P2-4] chat_v2_compaction_memory_flushes is registered as LocalRuntime / NoConflict and excluded from checksum', () => {
+  const entry = find('chat_v2', 'chat_v2_compaction_memory_flushes');
+  expect(entry.category).toBe('LocalRuntime');
+  expect(entry.conflict_policy).toBe('NoConflict');
+  expect(isExcludedFromChecksum('chat_v2', 'chat_v2_compaction_memory_flushes')).toBe(true);
+  expect(checksumTables('chat_v2').some(candidate => candidate.table_name === 'chat_v2_compaction_memory_flushes')).toBe(false);
+});

@@ -701,6 +701,13 @@ export class FileRepo implements FileRepository {
     });
   }
 
+  backfillExtractedText(conn: SqlExecutor, fileId: string, extractedText: string): void {
+    databaseResult(() => {
+      conn.run(`UPDATE files SET extracted_text = ?1, updated_at = datetime('now')
+        WHERE id = ?2 AND deleted_at IS NULL AND trim(COALESCE(extracted_text, '')) = ''`, [extractedText, fileId]);
+    });
+  }
+
   updatePdfExtractedText(conn: SqlExecutor, fileId: string, extractedText: string,
     pageCount: number | null): void {
     databaseResult(() => {

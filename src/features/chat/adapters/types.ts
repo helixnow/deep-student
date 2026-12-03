@@ -9,10 +9,13 @@ import type { AttachmentMeta, MessageMeta, SourceInfo } from '../core/types/mess
 import type { ChatParams, PanelStates, TokenUsage } from '../core/types/common';
 import type { GoalRecord } from '../core/types/goal';
 import type { SendContextRef, ContentBlock } from '../resources/types';
+import type { CompanionDescriptor, CompanionKind } from '@/shared/study-space/companionContext';
 import {
   isWorkbenchToolName,
   remapWorkbenchBlockType,
 } from '@/features/chat/utils/workbenchBlockRemap';
+
+export type { CompanionDescriptor, CompanionKind };
 
 // ============================================================================
 // 发送选项 - 与后端 SendOptions 对齐
@@ -109,9 +112,11 @@ export interface SendOptions {
   /** 工具递归最大深度（1-100，默认 30） */
   maxToolRecursion?: number;
 
-  // ========== Canvas 智能笔记选项 ==========
-  /** Canvas 模式绑定的笔记 ID */
+  // ========== Canvas 智能笔记与分屏伴随上下文选项 ==========
+  /** Canvas 模式绑定的笔记 ID（仅当伴随对象为笔记时派生，兼容旧调用方） */
   canvasNoteId?: string;
+  /** 发送时刻绑定的分屏伴随学习对象（笔记或思维导图，单次发送内所有变体共享同一快照） */
+  companion?: CompanionDescriptor;
 
   // ========== 统一工具注入选项 ==========
   /**

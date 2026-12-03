@@ -3115,6 +3115,22 @@
           "optional": true
         },
         {
+          "key": "expectedSourceUpdatedAt",
+          "rustName": "expected_source_updated_at",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
+        },
+        {
           "key": "capabilities",
           "rustName": "capabilities",
           "schema": {

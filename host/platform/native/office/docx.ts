@@ -1,10 +1,11 @@
 import {
-  AlignmentType, Document, ImageRun, LineRuleType, Packer, PageBreak, Paragraph,
+  AlignmentType, Document, ExternalHyperlink, ImageRun, LineRuleType, Math as DocxMath, Packer, PageBreak, Paragraph,
   Table, TableCell, TableRow, TextRun, WidthType, type IParagraphOptions, type IRunOptions,
 } from 'docx';
 import { rustTrim } from '../../util/portable.ts';
 import { fromBase64, toBase64 } from '../../crypto/encoding.ts';
 import type { NativeImage, RgbaImage } from '../image/api.ts';
+import { buildRichParagraphChildren, latexToDocxMath } from './docx-math.ts';
 
 type DocxImage = Pick<NativeImage, 'decodeRgba' | 'resizeDimensions' | 'resizeRgba' | 'encode'>;
 
@@ -16,9 +17,15 @@ const fonts = (cn: string): IRunOptions['font'] => ({ ascii: 'Times New Roman', 
 const exact = { line: 560, lineRule: LineRuleType.EXACT };
 const headingLevel = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 1;
 
-function text(value: string, options: IRunOptions = {}): TextRun { return new TextRun({ text: value, ...options }); }
 function paragraph(value: string, run: IRunOptions = {}, options: IParagraphOptions = {}): Paragraph {
-  return new Paragraph({ children: [text(value, run)], ...options });
+  const children = buildRichParagraphChildren(value, run);
+  const spacing = options.spacing;
+  // Let tall inline equations expand the fixed-height lines of handouts.
+  const inlineMath = spacing?.lineRule === LineRuleType.EXACT && children.some(child =>
+    child instanceof DocxMath || (child instanceof ExternalHyperlink && child.options.children.some(run => run instanceof DocxMath)));
+  return new Paragraph({ children, ...options,
+    ...(inlineMath ? { spacing: { ...spacing, lineRule: LineRuleType.AT_LEAST } } : {}),
+  });
 }
 function body(value: string, cn = '仿宋', bold = false, options: IParagraphOptions = {}): Paragraph {
   return paragraph(value, { size: 32, font: fonts(cn), bold }, {
@@ -112,6 +119,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         break;
       }
       case 'image': children.push(...await picture(block, handout, image)); break;
+      case 'math': children.push(new Paragraph({ alignment: AlignmentType.CENTER, children: [latexToDocxMath(content)] })); break;
       case 'table': {
         const caption = rustTrim(str(block.caption));
         if (handout && caption !== '') children.push(centered(caption, '黑体', 24, true));
@@ -132,11 +140,12 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
       case 'code': {
         const lines = handout ? content.split(/\r?\n/u) : [content];
         if (handout && lines.at(-1) === '') lines.pop();
-        for (const line of lines) children.push(paragraph(line, { size: 20, font: handout
-          ? { ascii: 'Courier New', hAnsi: 'Courier New' } : { ascii: 'Courier New' } }));
+        for (const line of lines) children.push(new Paragraph({ children: [new TextRun({ text: line,
+          size: 20, font: handout ? { ascii: 'Courier New', hAnsi: 'Courier New' } : { ascii: 'Courier New' },
+        })] }));
         break;
       }
-      case 'pagebreak': children.push(new Paragraph({ children: [new TextRun({ children: [new PageBreak()] })] })); break;
+      case 'pagebreak': children.push(new Paragraph({ children: [new PageBreak()] })); break;
       default: if (handout ? content !== '' : typeof block.text === 'string') children.push(handout ? body(content) : paragraph(content, { size: 24 }));
     }
   }

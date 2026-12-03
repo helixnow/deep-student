@@ -86,11 +86,11 @@
   padding-block: 12px;
 }
 
-/* 四项数据直接浮于液态玻璃之上，无套娃小框，仅用 Tahoe 式细竖线分隔 */
+/* 2×2 呼吸感网格：单格约 132px，彻底避免 340px 栏内 4 列挤压叠字 */
 .wb-ai-briefing-tiles {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 2px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
 }
 
 .wb-ai-briefing-tile {
@@ -100,7 +100,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 3px;
-  padding: 6px 8px;
+  padding: 7px 10px;
   border: 0;
   border-radius: 12px;
   background: transparent;
@@ -110,11 +110,11 @@
   transition: background-color 150ms ease;
 }
 
-.wb-ai-briefing-tile:not(:last-child)::after {
+.wb-ai-briefing-tile:nth-child(odd)::after {
   content: '';
   position: absolute;
   top: 20%;
-  right: -1px;
+  right: -5px;
   bottom: 20%;
   width: 1px;
   background: hsl(var(--foreground) / 10%);

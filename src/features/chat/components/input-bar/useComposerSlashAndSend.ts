@@ -17,6 +17,7 @@ import {
   type SlashCommandRuntimeStatus,
 } from './SkillSlashPopover';
 import type { InputBarUIProps } from './types';
+import type { SendBlockCode } from './sendAvailability';
 import { INPUT_BAR_CONFIG } from './inputBarConfig';
 import { clearComposerDraft } from './composerDraftStorage';
 import {
@@ -38,8 +39,9 @@ interface UseComposerSlashAndSendOptions {
   queueFull: boolean;
   allowSteer: boolean;
   canAbort: boolean;
-  canSendWithAttachments: boolean;
+  hasSendableAttachments: boolean;
   disabledSend: boolean;
+  sendBlockCode: SendBlockCode | null;
   sendBlockedReason?: string;
   missingApiKey: boolean;
   setMissingApiKeyAttention: (value: boolean) => void;
@@ -99,8 +101,9 @@ export function useComposerSlashAndSend({
   queueFull,
   allowSteer,
   canAbort,
-  canSendWithAttachments,
+  hasSendableAttachments,
   disabledSend,
+  sendBlockCode,
   sendBlockedReason,
   missingApiKey,
   setMissingApiKeyAttention,
@@ -522,7 +525,11 @@ export function useComposerSlashAndSend({
   }, [onInputChange, onSetPanelState, panelStatesRef, pastedPillsRef, sessionId, setLongPasteCandidate, setPastedPills]);
 
   const handleSend = useCallback(() => {
-    const currentRawText = inputValueRef.current;
+    const currentRawText = textareaRef.current?.value ?? inputValueRef.current;
+    if (currentRawText !== inputValueRef.current) {
+      inputValueRef.current = currentRawText;
+      onInputChange(currentRawText);
+    }
     const submittedBuiltin = parseSubmittedBuiltinSlashCommand(currentRawText);
     const submittedPlugin = !submittedBuiltin
       ? matchSubmittedPluginSlashCommand(currentRawText, composerCommandEntries)
@@ -573,10 +580,7 @@ export function useComposerSlashAndSend({
     const bypassMissingKey = isZeroModelSlashSubmission(currentRawText);
     const bypassStreamBlock = Boolean(submittedBuiltin?.spec.allowDuringStream);
 
-    if (!canSendWithAttachments && !submittedBuiltin) {
-      showGlobalNotification('warning', t('common:messages.error.empty_input'));
-      return;
-    }
+    if (!currentRawText.trim() && !hasSendableAttachments && !pastedPillsRef.current.length && !submittedBuiltin) return;
     if (missingApiKey && !bypassMissingKey) {
       setMissingApiKeyAttention(true);
       configureApiKeyBtnRef.current?.focus();
@@ -588,7 +592,7 @@ export function useComposerSlashAndSend({
       );
       return;
     }
-    if (disabledSend && !bypassStreamBlock && !bypassMissingKey) {
+    if (disabledSend && !bypassStreamBlock && !bypassMissingKey && (sendBlockCode !== 'empty' || !currentRawText.trim())) {
       if (sendBlockedReason) {
         showGlobalNotification('info', sendBlockedReason);
       }
@@ -600,7 +604,7 @@ export function useComposerSlashAndSend({
       result.catch(() => {});
     }
   }, [
-    canSendWithAttachments,
+    hasSendableAttachments,
     composerCommandEntries,
     configureApiKeyBtnRef,
     disabledSend,
@@ -609,11 +613,13 @@ export function useComposerSlashAndSend({
     missingApiKey,
     onInputChange,
     onSend,
+    pastedPillsRef,
+    sendBlockCode,
     sendBlockedReason,
     sessionId,
     setComposerCaretPos,
     setMissingApiKeyAttention,
-    t,
+    textareaRef,
     uiKernel,
   ]);
 

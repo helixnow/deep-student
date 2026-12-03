@@ -5,10 +5,15 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
-import type { MemorySearchResult } from '../api.ts';
+import type { MemoryOperationScope, MemorySearchResult } from '../api.ts';
 import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
-  buildFolderPath, getFolderIdsRecursive, getNoteByResourceId, getNoteLocation, markIndexed,
+  buildFolderPath,
+  getFolderIdsRecursive,
+  getNoteLocation,
+  listFoldersByParent,
+  listNotesByResourceId,
+  markIndexed,
   recordSearchHits,
 } from '../repository/vfs.ts';
 import type {
@@ -17,6 +22,14 @@ import type {
 import type { MemoryConfig } from './config.ts';
 import { f32 } from './f32.ts';
 import { rerankShortCircuit } from './reranker.ts';
+import {
+  collectEligibleSearchNotes,
+  isNoteReadableInNamespace,
+  isNoteWritableInNamespace,
+  owningNamespaceRootForNote,
+  SPACES_CONTAINER_TITLE,
+  type ResolvedMemoryNamespace,
+} from './namespace-scope.ts';
 import {
   LOG_TARGET, TAG_ARCHIVED, TIME_DECAY_HALF_LIFE_DAYS, computeTagWeight, ctxGet, errorText,
   relativizeFolderPath,
@@ -62,7 +75,10 @@ export interface SearchStoreHost {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
   readonly config: MemoryConfig;
+  readonly activeScope?: MemoryOperationScope | null;
   rootId(): string;
+  getRootFolderId(): string | null;
+  resolveReadNamespace(scopeOverride?: MemoryOperationScope | null): ResolvedMemoryNamespace;
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
   warn(message: string): void;
   warnOnce(key: string, message: string): void;
@@ -74,9 +90,10 @@ export class MemorySearchStore {
 
   /** Rust `MemoryService::search` (user retrieval purpose). */
   async search(query: string, topK: number,
-    signal: AbortSignal | null = null): Promise<MemorySearchResult[]> {
+    signal: AbortSignal | null = null,
+    scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
     if (signal?.aborted) throw abortError();
-    return this.searchForPurpose(query, topK, 'user_retrieval', signal);
+    return this.searchForPurpose(query, topK, 'user_retrieval', signal, scopeOverride);
   }
 
   /**
@@ -84,7 +101,8 @@ export class MemorySearchStore {
    * `has_reranker_api()` is false and the deterministic short-circuit applies.
    */
   async searchWithRerank(query: string, topK: number,
-    useQueryRewrite: boolean): Promise<MemorySearchResult[]> {
+    useQueryRewrite: boolean,
+    scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
     if (this.host.config.isPrivacyMode()) {
       this.host.warn('[Memory] Privacy mode enabled, skipping search_with_rerank (no external API calls)');
       return [];
@@ -93,7 +111,7 @@ export class MemorySearchStore {
       this.host.warnOnce('query-rewrite',
         '[Memory] Query rewrite skipped: L02 LLM completion API is not published, using the original query');
     }
-    const results = await this.search(query, topK);
+    const results = await this.search(query, topK, null, scopeOverride);
     const reranked = rerankShortCircuit(results, false) ?? results;
     return reranked.slice(0, topK);
   }
@@ -116,17 +134,50 @@ export class MemorySearchStore {
   /** Rust `search_unified_for_purpose`: VFS lexical/vector routes, then memory post-processing. */
   async searchForPurpose(query: string, topK: number,
     purpose: 'user_retrieval' | 'internal_dedup',
-    signal: AbortSignal | null = null): Promise<MemorySearchResult[]> {
+    signal: AbortSignal | null = null,
+    scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
     if (topK === 0) return [];
     if (signal?.aborted) throw abortError();
     if (this.host.config.isPrivacyMode()) {
       this.host.warn('[Memory] Privacy mode enabled, skipping unified retrieval');
       return [];
     }
-    const rootId = this.host.rootId();
-    const folderIds = getFolderIdsRecursive(this.host.db, rootId);
-    if (folderIds.length === 0) return [];
-    const rootPath = buildFolderPath(this.host.db, rootId);
+
+    const effectiveScope = scopeOverride !== undefined ? scopeOverride : this.host.activeScope;
+    const ns = this.host.resolveReadNamespace(effectiveScope);
+    if (ns.status === 'unavailable') return [];
+
+    const hasSpacesPartition = ns.globalRootId !== null && (
+      ns.allMemoryFolderIds.size !== ns.globalPoolFolderIds.size
+      || listFoldersByParent(this.host.db, ns.globalRootId).some(f => f.title === SPACES_CONTAINER_TITLE)
+    );
+    const usePreconstrainedEntityFilter = ns.mode !== 'unscoped' || hasSpacesPartition;
+
+    let requestFolderIds: string[] | null = null;
+    let requestResourceIds: string[] | null = null;
+    let eligibleNotes: Map<string, { note: import('../repository/vfs.ts').VfsNote; folderId: string; namespaceRootId: string }> | null = null;
+
+    if (usePreconstrainedEntityFilter) {
+      eligibleNotes = collectEligibleSearchNotes(
+        this.host.db,
+        ns,
+        purpose,
+        effectiveScope?.targetPool,
+      );
+      if (eligibleNotes.size === 0) return [];
+      requestResourceIds = [
+        ...new Set([...eligibleNotes.values()].map(entry => entry.note.resourceId)),
+      ];
+      if (requestResourceIds.length === 0) return [];
+      requestFolderIds = null;
+    } else {
+      const rootId = ns.globalRootId ?? this.host.rootId();
+      const folderIds = getFolderIdsRecursive(this.host.db, rootId);
+      if (folderIds.length === 0) return [];
+      requestFolderIds = folderIds;
+      requestResourceIds = null;
+    }
+
     const retrieval = ctxGet(this.host.hostContext, 'retrieval') as RetrievalService | undefined;
     if (retrieval === undefined) throw new Error('retrieval is not available');
     const cancellable = ctxGet(this.host.hostContext, 'retrievalCancellable') as
@@ -134,36 +185,59 @@ export class MemorySearchStore {
     const retrievalK = Math.min(Number.MAX_SAFE_INTEGER, topK * 3);
     const request: UnifiedRetrievalRequest = {
       queryText: query, queryImageBase64: null, queryImageMediaType: null,
-      queryModality: 'text', topK: retrievalK, folderIds, resourceIds: null,
+      queryModality: 'text', topK: retrievalK, folderIds: requestFolderIds, resourceIds: requestResourceIds,
       resourceTypes: ['note'],
     };
     const response = cancellable === undefined
       ? await abortable(retrieval.retrieve(request), signal)
       : await abortable(Promise.resolve().then(() => cancellable.search(request, signal)), signal);
     if (signal?.aborted) throw abortError();
+
+    // Re-resolve live namespace state after async retrieval to guard against stale index entries or concurrent moves/unpins.
+    const liveNs = this.host.resolveReadNamespace(effectiveScope);
+    if (liveNs.status === 'unavailable') return [];
+    const rootPathCache = new Map<string, string>();
+    const rootPathOf = (rid: string | null): string => {
+      if (rid === null) return '';
+      let cached = rootPathCache.get(rid);
+      if (cached === undefined) {
+        cached = buildFolderPath(this.host.db, rid);
+        rootPathCache.set(rid, cached);
+      }
+      return cached;
+    };
+
     const bestRrf = response.result.hits[0]?.rrfScore ?? 0;
     const results: MemorySearchResult[] = [];
     const seen = new Set<string>();
     for (const fused of response.result.hits) {
-      const note = getNoteByResourceId(this.host.db, fused.hit.identity.resourceId);
-      if (note === undefined) continue;
-      if (!this.host.isNoteInMemoryRoot(note.id, rootId)) continue;
-      // Archived memories have their vectors purged asynchronously; filter any
-      // stale hit so it cannot refresh `_last_hit` while still archived.
-      if (note.tags.includes(TAG_ARCHIVED)) continue;
-      if (seen.has(note.id)) continue;
-      seen.add(note.id);
-      const folderPath = relativizeFolderPath(
-        getNoteLocation(this.host.db, note.id)?.folderPath ?? '', rootPath);
-      const retrievalScore = Number.isFinite(fused.rrfScore) && Number.isFinite(bestRrf)
-        && bestRrf > 0 ? Math.min(1, Math.max(0, fused.rrfScore / bestRrf)) : 0;
-      results.push({
-        noteId: note.id, noteTitle: note.title, folderPath,
-        chunkText: fused.hit.text,
-        score: f32(retrievalScore * computeTagWeight(note.tags)),
-        updatedAt: note.updatedAt,
-      });
-      // Keep the full retrieval candidate set: time decay must run before truncation.
+      const candidateNotes = listNotesByResourceId(this.host.db, fused.hit.identity.resourceId);
+      if (candidateNotes.length === 0) continue;
+      for (const note of candidateNotes) {
+        if (note.title.startsWith('__')) continue;
+        if (note.tags.includes(TAG_ARCHIVED)) continue;
+        if (seen.has(note.id)) continue;
+        if (eligibleNotes !== null && !eligibleNotes.has(note.id)) continue;
+        const authorized = purpose === 'internal_dedup'
+          ? isNoteWritableInNamespace(this.host.db, note, liveNs, effectiveScope?.targetPool)
+          : isNoteReadableInNamespace(this.host.db, note, liveNs);
+        if (!authorized) continue;
+        seen.add(note.id);
+        const ownerRootId = owningNamespaceRootForNote(this.host.db, note.id, liveNs) ?? liveNs.globalRootId;
+        const folderPath = relativizeFolderPath(
+          getNoteLocation(this.host.db, note.id)?.folderPath ?? '',
+          rootPathOf(ownerRootId),
+        );
+        const retrievalScore = Number.isFinite(fused.rrfScore) && Number.isFinite(bestRrf)
+          && bestRrf > 0 ? Math.min(1, Math.max(0, fused.rrfScore / bestRrf)) : 0;
+        results.push({
+          noteId: note.id, noteTitle: note.title, folderPath,
+          chunkText: fused.hit.text,
+          score: f32(retrievalScore * computeTagWeight(note.tags)),
+          updatedAt: note.updatedAt,
+        });
+        if (results.length >= retrievalK) break;
+      }
       if (results.length >= retrievalK) break;
     }
     this.applyTimeDecay(results);

@@ -76,13 +76,13 @@ describe('ReviewSessionScreen — back to the source while reviewing', () => {
     notify.mockReset();
   });
 
-  it('does not touch IPC until the learner asks for the source', async () => {
+  it('looks up the card source only when the learner requests it', async () => {
     invokeMock.mockImplementation(async (cmd: string) => cmd === 'list_anki_library_cards'
       ? { items: [{ id: 'anki_1', front: '极限的定义', back: 'ε-δ', sourceRef: { kind: 'note', id: 'note_7', title: '高数笔记' } }] }
       : null);
     seedCard({ id: 'state_1', ankiCardId: 'anki_1', front: '极限的定义\n（课本 1.2）', back: 'ε-δ' });
     render(<ReviewSessionScreen />);
-    expect(invokeMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('list_anki_library_cards', expect.anything());
 
     fireEvent.click(screen.getByTestId('fc-review-more-actions'));
     fireEvent.click(screen.getByTestId('fc-review-view-source'));

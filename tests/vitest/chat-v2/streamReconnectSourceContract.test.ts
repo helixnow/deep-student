@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+import { StreamTimeoutError } from '../../../host/plugins/chat-pipeline/src/stream-watchdog';
+import { isRetryableLlmError } from '../../../host/plugins/chat-pipeline/src/parallel-exec';
+
 const repoRoot = process.cwd();
 
 describe('stream reconnect source contract', () => {
@@ -11,11 +14,11 @@ describe('stream reconnect source contract', () => {
     expect(toolLoop).toMatch(/const LLM_MAX_RETRIES\s*=\s*2;/);
   });
 
-  it('treats stream timeout errors as retryable', () => {
-    const toolLoop = readFileSync(join(repoRoot, 'host/plugins/chat-pipeline/src/tool-loop.ts'), 'utf8');
-
-    expect(toolLoop).toContain('LLM stream call timed out');
-    expect(toolLoop).toContain("includes('timed out')");
+  it('retries drained idle timeouts and provider timeouts while respecting the total deadline', () => {
+    expect(isRetryableLlmError(new Error('request timed out'))).toBe(true);
+    expect(isRetryableLlmError(new StreamTimeoutError({ kind: 'idleTimeout', idleSecs: 30 }, false))).toBe(true);
+    expect(isRetryableLlmError(new StreamTimeoutError({ kind: 'idleTimeout', idleSecs: 30, providerDrained: false }, false))).toBe(false);
+    expect(isRetryableLlmError(new StreamTimeoutError({ kind: 'totalTimeout', totalSecs: 120 }, false))).toBe(false);
   });
 
   it('emits a session-level reconnect event that the frontend can toast', () => {

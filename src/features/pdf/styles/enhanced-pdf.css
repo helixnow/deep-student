@@ -1704,7 +1704,7 @@
 .ds-pdf__page-row {
   display: flex;
   justify-content: center;
-  gap: 8px;
+  gap: 16px;
   padding-bottom: 16px;
 }
 
@@ -3245,8 +3245,8 @@
     left: 0;
     bottom: 0;
     z-index: 45;
-    width: min(240px, calc(100cqi - 32px));
-    max-width: min(260px, calc(100cqi - 32px));
+    width: min(224px, calc(100cqi - 32px));
+    max-width: min(240px, calc(100cqi - 32px));
     border-right: 1px solid hsl(var(--border) / 0.55);
     background: hsl(var(--popover));
     box-shadow: 8px 0 24px hsl(var(--ring) / 0.16);
@@ -3288,12 +3288,6 @@
     gap: 1px;
   }
 
-  .ds-pdf__toolbar .ds-btn {
-    min-width: 24px;
-    height: 24px;
-    padding: 2px;
-  }
-
   .ds-pdf__toolbar .ds-toolbar-divider {
     display: none;
   }
@@ -3304,13 +3298,21 @@
     font-size: 11px;
   }
 
-  .ds-pdf__toolbar .ds-input {
-    width: 38px;
-    font-size: 11.5px;
-  }
+  @media (pointer: fine) {
+    .ds-pdf__toolbar .ds-btn {
+      min-width: 26px;
+      height: 26px;
+      padding: 2px;
+    }
 
-  .ds-pdf__toolbar .ds-page-total {
-    font-size: 11.5px;
+    .ds-pdf__toolbar .ds-input {
+      width: 38px;
+      font-size: 11.5px;
+    }
+
+    .ds-pdf__toolbar .ds-page-total {
+      font-size: 11.5px;
+    }
   }
 
   .ds-highlight-menu--action {
@@ -3424,15 +3426,44 @@
     height: calc(48px + var(--ds-pdf-safe-bottom));
   }
 
-  .ds-input {
-    width: 50px;
-    height: 44px;
+  .ds-pdf__toolbar .ds-btn {
+    min-width: 40px;
+    height: 40px;
+    padding: 6px;
+  }
+
+  .ds-input,
+  .ds-pdf__toolbar .ds-input {
+    width: 52px;
+    height: 36px;
     font-size: 16px;
+    line-height: 1;
+  }
+
+  .ds-pdf__toolbar .ds-page-total {
+    font-size: 13px;
   }
 
   .ds-pdf__search-bar .ds-search-input {
     height: 44px;
     font-size: 16px;
+  }
+}
+
+/* 桌面宽容器（>=640px）翻页控件融入顶栏正中，撤除 34px 底部常驻栏还给纸页纵深 */
+.ds-pdf__toolbar-center--top {
+  display: none;
+}
+
+@container (min-width: 640px) {
+  .ds-pdf__toolbar-center--top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ds-pdf__toolbar--bottom {
+    display: none;
   }
 }
 

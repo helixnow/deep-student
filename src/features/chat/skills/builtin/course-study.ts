@@ -34,12 +34,14 @@ export const courseStudySkill: SkillDefinition = {
     'builtin-resource_read',
     'builtin-resource_list',
     'builtin-media_transcribe',
+    'builtin-media_bilibili_probe',
+    'builtin-media_bilibili_add',
     'builtin-chatanki_run',
     'builtin-qbank_generate_questions',
   ],
   content: `# 媒体课程学习
 
-音视频是资源库里的 \`file_*\` 文件，转写字幕每段自带时间（\`[mm:ss] 文本\`）。
+音视频是资源库里的 \`file_*\` 文件，转写字幕每段自带时间（\`[mm:ss] 文本\`）；若用户直接贴出 B 站网课链接、\`b23.tv\` 短链或 \`BV\` 号而尚未入库，先加载 \`media-tools\` 调用 \`builtin-media_bilibili_add\` 导入对应分 P。
 
 ## 检索纪律
 1. 先 \`builtin-unified_search\`，\`resource_ids\` 填该课程的 file id，**query 传关键词或短语，不要传整句问题**。

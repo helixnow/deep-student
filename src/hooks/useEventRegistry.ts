@@ -21,26 +21,28 @@ const resolveTarget = (target: EventRegistryTarget): EventTarget | null => {
   return target;
 };
 
-export function useEventRegistry(entries: EventRegistryEntry[], deps: DependencyList): void {
-  useEffect(() => {
-    const cleanups: Array<() => void> = [];
+export function registerEventEntries(entries: EventRegistryEntry[]): () => void {
+  const cleanups: Array<() => void> = [];
 
-    for (const entry of entries) {
-      const resolvedTarget = resolveTarget(entry.target);
-      if (!resolvedTarget) {
-        continue;
-      }
-
-      resolvedTarget.addEventListener(entry.type, entry.listener, entry.options);
-      cleanups.push(() => {
-        resolvedTarget.removeEventListener(entry.type, entry.listener, entry.options);
-      });
+  for (const entry of entries) {
+    const resolvedTarget = resolveTarget(entry.target);
+    if (!resolvedTarget) {
+      continue;
     }
 
-    return () => {
-      for (const cleanup of cleanups) {
-        cleanup();
-      }
-    };
-  }, deps);
+    resolvedTarget.addEventListener(entry.type, entry.listener, entry.options);
+    cleanups.push(() => {
+      resolvedTarget.removeEventListener(entry.type, entry.listener, entry.options);
+    });
+  }
+
+  return () => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
+}
+
+export function useEventRegistry(entries: EventRegistryEntry[], deps: DependencyList): void {
+  useEffect(() => registerEventEntries(entries), deps);
 }

@@ -11,7 +11,7 @@ import type { SkillDefinition } from '../types';
 export const canvasNoteSkill: SkillDefinition = {
   id: 'canvas-note',
   name: 'canvas-note',
-  description: '智能笔记能力组，包含笔记读取、追加、替换、创建、列表、搜索、标签更新、软删除以及笔记库 zip 导入等工具。当用户需要查看、编辑、创建、管理笔记或导入笔记库备份 zip 时使用；若用户要求“展示/演示/让我看你操作”等可见操作，必须同时加载 workbench-tools，先打开并聚焦已有笔记，再按授权执行可见编辑。',
+  description: '智能笔记与伴随审阅能力组，包含笔记读取、非破坏性审阅批注、追加、替换、创建、列表、搜索、标签更新、软删除以及笔记库 zip 导入等工具。当用户需要审阅分屏笔记/导图、查看、编辑、创建、管理笔记或导入笔记库备份 zip 时使用；若用户要求“展示/演示/让我看你操作”等可见操作，必须同时加载 workbench-tools，先打开并聚焦已有笔记，再按授权执行可见编辑。',
   version: '1.0.0',
   author: 'Deep Student',
   priority: 3,
@@ -22,17 +22,18 @@ export const canvasNoteSkill: SkillDefinition = {
   skillType: 'standalone',
   content: `# 智能笔记技能
 
-当你需要操作笔记时，请根据操作类型选择合适的工具：
+当你需要审阅或操作笔记时，请根据操作类型选择合适的工具：
 
 ## 工具选择指南
 
-### 读取操作
+### 读取与非破坏性审阅（分屏共视首选）
 - **builtin-note_read**: 读取笔记内容，可指定章节只读取部分内容
+- **builtin-note_review**: 对笔记或分屏伴随思维导图生成结构化非破坏性审阅意见（保留学习者原句或原节点不修改，记录原句引用/导图节点 ID、勘误解释及可选修改建议）
 
-### 写入操作
+### 写入操作（须经学习者明确要求）
 - **builtin-note_append**: 追加内容到笔记末尾或指定章节末尾
-- **builtin-note_replace**: 替换笔记中的特定内容（支持正则）
-- **builtin-note_set**: 设置笔记完整内容（⚠️ 会覆盖原有内容）
+- **builtin-note_replace**: 替换笔记中的特定内容（支持正则；须显式传入 note_id 与 expected_updated_at，禁止将分屏共视笔记作为默认覆盖目标）
+- **builtin-note_set**: 设置笔记完整内容（会覆盖原有内容；须显式传入 note_id 与 expected_updated_at，仅用户明确要求完整重写时使用）
 
 ### 创建和管理
 - **builtin-note_create**: 创建新笔记
@@ -67,6 +68,7 @@ export const canvasNoteSkill: SkillDefinition = {
 `,
   allowedTools: [
     'builtin-note_read',
+    'builtin-note_review',
     'builtin-note_append',
     'builtin-note_replace',
     'builtin-note_set',
@@ -84,9 +86,73 @@ export const canvasNoteSkill: SkillDefinition = {
       inputSchema: {
         type: 'object',
         properties: {
-          note_id: { type: 'string', description: '笔记 ID（Canvas 已选中时可省略）' },
+          note_id: { type: 'string', description: '笔记 ID（分屏伴随笔记已打开时可省略）' },
           section: { type: 'string', description: '章节标题；不指定读完整内容' },
         },
+      },
+    },
+    {
+      name: 'builtin-note_review',
+      description:
+        '对笔记或思维导图生成非破坏性结构化审阅发现（Low，只读不改原文）。保留学习者原本写错的句子或导图节点，输出定位引用、错因解释与可选修改建议；支持笔记整组审阅与导图节点级审阅。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          target_kind: {
+            type: 'string',
+            enum: ['note', 'mindmap'],
+            default: 'note',
+            description: '审阅对象类型：note（笔记）或 mindmap（思维导图）',
+          },
+          target_id: {
+            type: 'string',
+            description: '目标笔记 ID 或思维导图 ID（审阅当前分屏笔记时可省略）',
+          },
+          note_id: {
+            type: 'string',
+            description: '目标笔记 ID（target_kind="note" 时的别名）',
+          },
+          mindmap_id: {
+            type: 'string',
+            description: '目标思维导图 ID（target_kind="mindmap" 时的别名）',
+          },
+          expected_updated_at: {
+            type: 'string',
+            minLength: 1,
+            description: '审阅所依据的保存版本 revision / updatedAt（用于在原文更新后标记版本过期提示）',
+          },
+          summary: {
+            type: 'string',
+            description: '整体审阅结论摘要（可选）',
+          },
+          findings: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 50,
+            description: '结构化审阅发现列表，保留原文不直接改动数据源',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', description: '单条发现标识（可选）' },
+                severity: {
+                  type: 'string',
+                  enum: ['error', 'warning', 'suggestion'],
+                  description: '问题级别：error（概念/推导错误）、warning（不严谨/遗漏）、suggestion（表达优化）',
+                },
+                section: { type: 'string', description: '所属章节标题（笔记审阅可选）' },
+                block_id: { type: 'string', description: '所属块标识（笔记审阅可选）' },
+                quoted_text: { type: 'string', description: '原封不动引用的学习者原句或节点文本' },
+                node_id: { type: 'string', description: '思维导图节点 ID（导图审阅必填或提供唯一定位文本）' },
+                explanation: { type: 'string', minLength: 1, description: '具体错因或审阅分析说明' },
+                suggested_replacement: { type: 'string', description: '可选的建议替换表述（仅作审阅参考，不自动覆盖原文）' },
+              },
+              required: ['explanation'],
+            },
+          },
+        },
+        required: ['findings'],
       },
     },
     {
@@ -95,7 +161,7 @@ export const canvasNoteSkill: SkillDefinition = {
       inputSchema: {
         type: 'object',
         properties: {
-          note_id: { type: 'string', description: '笔记 ID（Canvas 已选中时可省略）' },
+          note_id: { type: 'string', description: '笔记 ID（请显式传入目标笔记 ID）' },
           content: { type: 'string', description: '要追加的内容（Markdown）' },
           section: { type: 'string', description: '目标章节标题；不指定追加到末尾' },
           expected_updated_at: { type: 'string', minLength: 1, description: 'note_read 返回的 updatedAt（OCC 基线）' },
@@ -106,28 +172,28 @@ export const canvasNoteSkill: SkillDefinition = {
     },
     {
       name: 'builtin-note_replace',
-      description: '替换笔记内容。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
+      description: '替换笔记内容（须用户明确要求修改正文；分屏审阅请改用 builtin-note_review）。先 note_read 取 updatedAt 传为 expected_updated_at；冲突后重新读取。',
       inputSchema: {
         type: 'object',
         properties: {
-          note_id: { type: 'string', description: '笔记 ID（Canvas 已选中时可省略）' },
+          note_id: { type: 'string', minLength: 1, description: '目标笔记 ID（破坏性修改必须显式指定，不隐式默认分屏笔记）' },
           search: { type: 'string', description: '要查找的文本或正则' },
           replace: { type: 'string', description: '替换后的文本' },
           is_regex: { type: 'boolean', description: '是否正则（默认 false）' },
           expected_updated_at: { type: 'string', minLength: 1, description: 'note_read 返回的 updatedAt（OCC 基线）' },
         },
-        required: ['search', 'replace', 'expected_updated_at'],
+        required: ['note_id', 'search', 'replace', 'expected_updated_at'],
         additionalProperties: false,
       },
     },
     {
       name: 'builtin-note_set',
       description:
-        '覆盖笔记完整内容。仅用户明确要求完整重写时使用；先 note_read 传入 expected_updated_at。界面已单独渲染笔记 title 为顶部文档标题，content 必须直接从正文、导语或二级标题（##）开始，不得在开头重复标题或添加一级标题（# 标题）。',
+        '覆盖笔记完整内容。仅用户明确要求完整重写时使用（分屏审阅严禁调用本工具）；先 note_read 传入 note_id 与 expected_updated_at。界面已单独渲染笔记 title 为顶部文档标题，content 必须直接从正文、导语或二级标题（##）开始，不得在开头重复标题或添加一级标题（# 标题）。',
       inputSchema: {
         type: 'object',
         properties: {
-          note_id: { type: 'string', description: '笔记 ID（Canvas 已选中时可省略）' },
+          note_id: { type: 'string', minLength: 1, description: '目标笔记 ID（破坏性覆盖必须显式指定，不隐式默认分屏笔记）' },
           content: {
             type: 'string',
             description:
@@ -135,7 +201,7 @@ export const canvasNoteSkill: SkillDefinition = {
           },
           expected_updated_at: { type: 'string', minLength: 1, description: 'note_read 返回的 updatedAt（OCC 基线）' },
         },
-        required: ['content', 'expected_updated_at'],
+        required: ['note_id', 'content', 'expected_updated_at'],
         additionalProperties: false,
       },
     },

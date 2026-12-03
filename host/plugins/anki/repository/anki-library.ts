@@ -217,9 +217,14 @@ const LIBRARY_DECK_EXPR = `COALESCE(NULLIF(TRIM(CASE WHEN json_valid(ac.extra_fi
 THEN json_extract(ac.extra_fields_json, '$._deck') END), ''), \
 ${TASK_DECK_EXPR})`;
 
-/** `sql_util::escape_like_pattern`（`database/sql_util.rs:6-11`）。 */
-function escapeLikePattern(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+export function addLibrarySearch(clauses: string[], params: SqlParam[], value: string): void {
+  const pattern = `%${value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`;
+  clauses.push(`(ac.front LIKE ? ESCAPE '\\' OR ac.back LIKE ? ESCAPE '\\'
+    OR ac.text LIKE ? ESCAPE '\\' OR ac.tags_json LIKE ? ESCAPE '\\'
+    OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ac.extra_fields_json)
+      THEN ac.extra_fields_json END) AS field
+      WHERE field.type = 'text' AND field.value LIKE ? ESCAPE '\\'))`);
+  params.push(pattern, pattern, pattern, pattern, pattern);
 }
 
 function trimmedOrNull(value: string | null | undefined): string | null {
@@ -256,9 +261,7 @@ export function listAnkiLibraryCardsFiltered(
 
   const searchValue = trimmedOrNull(search);
   if (searchValue !== null) {
-    clauses.push("(ac.front LIKE ? ESCAPE '\\' OR ac.back LIKE ? ESCAPE '\\' OR ac.text LIKE ? ESCAPE '\\' OR ac.tags_json LIKE ? ESCAPE '\\')");
-    const pattern = `%${escapeLikePattern(searchValue)}%`;
-    params.push(pattern, pattern, pattern, pattern);
+    addLibrarySearch(clauses, params, searchValue);
   }
 
   const deckValue = filter.deck === null || filter.deck === undefined ? null : filter.deck.trim();

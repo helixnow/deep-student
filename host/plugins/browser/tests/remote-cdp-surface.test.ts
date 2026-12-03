@@ -345,6 +345,11 @@ describe('RemoteCdpBrowserSurface', () => {
       code: 'BLOCKED',
       details: { reason: 'password_field', ref: 'e2' },
     });
+    await expect(surface.click('e2')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', ref: 'e2' },
+    });
 
     // Reset to normal input, refresh snapshot, and test selectOption, hover, pressKey, setInputFiles, scroll.
     setDescribedNode('INPUT', ['type', 'file']);
@@ -595,5 +600,23 @@ describe('RemoteCdpBrowserSurface', () => {
       kind: 'Bridge',
       code: 'NOT_INTERACTABLE',
     });
+  });
+
+  it('blocks coordinate clickAt(x, y) when DOM.getNodeForLocation resolves a password or OTP input', async () => {
+    const { surface, sockets } = createHarness(method => {
+      if (method === 'DOM.getNodeForLocation') {
+        return { backendNodeId: 103 };
+      }
+      return undefined as unknown as Record<string, unknown>;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    const beforeMouseCount = sockets[0]!.sent.filter(m => m.method === 'Input.dispatchMouseEvent').length;
+
+    await expect(surface.clickAt(140, 220)).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', x: 140, y: 220 },
+    });
+    expect(sockets[0]!.sent.filter(m => m.method === 'Input.dispatchMouseEvent')).toHaveLength(beforeMouseCount);
   });
 });

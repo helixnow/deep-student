@@ -21,12 +21,15 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Camera,
   ClosedCaptioning,
   DotsThree,
   FileArrowDown,
   FileArrowUp,
+  FileText,
+  MagnifyingGlass,
   Subtitles,
   Waveform,
   X,
@@ -42,6 +45,9 @@ import {
   FolderOpen,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { base64ToBlob, dstu, type DstuNode } from '@/dstu';
+import { useIsMobile } from '@/hooks/useBreakpoint';
+import { useMobileHeader, useMobileHeaderContextSafe } from '@/components/layout/MobileHeaderContext';
 import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
@@ -53,8 +59,19 @@ import {
   UNSUPPORTED_SUBTITLE_FORMAT_ERROR,
 } from './subtitleUploadParser';
 import { DsButton } from '@/components/ui/DsButton';
-import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
-import { DsAlertDialog } from '@/components/ui/DsDialog';
+import {
+  PreviewEmbeddedToolbarActionsSlot,
+  usePreviewToolbarSlots,
+} from '@/components/shared/PreviewToolbarSlotContext';
+import {
+  DsAlertDialog,
+  DsDialog,
+  DsDialogBody,
+  DsDialogHeader,
+  DsDialogTitle,
+} from '@/components/ui/DsDialog';
+import { Input } from '@/components/ui/shad/Input';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import {
   AppMenu,
@@ -119,8 +136,8 @@ import {
 } from './mediaInteropBridge';
 import { resolveCueBranchTintMap, useMediaTintDarkTheme } from './mediaKeyframeExcerpt';
 
-/** 字幕面板放到右侧所需的最小容器宽度 */
-export const SIDE_LAYOUT_MIN_WIDTH = 720;
+/** 字幕面板放到右侧所需的最小容器宽度（>=900px 确保左侧 16:9 视频不被压出 70% 黑边） */
+export const SIDE_LAYOUT_MIN_WIDTH = 900;
 
 /** 「到点暂停作答」偏好（默认只标记不打断） */
 const PAUSE_AT_CHECKPOINTS_KEY = 'media-study.pauseAtCheckpoints';
@@ -164,6 +181,17 @@ function writePauseAtCheckpoints(value: boolean): void {
 const toolbarButtonClass =
   'h-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!min-w-11';
 const WEBUI_CUSTOM_MEDIA_PROTOCOL_RE = /^(filestream|bilistream|asset):\/\/(?:localhost\/)?(.*)$/i;
+const LIBRARY_SUBTITLE_EXT_RE = /\.(srt|vtt|ass|ssa)$/i;
+
+function isLibrarySubtitleNode(node: DstuNode): boolean {
+  return node.type === 'file' && LIBRARY_SUBTITLE_EXT_RE.test(node.name.trim());
+}
+
+function resolveSubtitleMimeType(fileName: string): string {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith('.vtt')) return 'text/vtt;charset=utf-8';
+  return 'text/plain;charset=utf-8';
+}
 
 function normalizeWebUiMediaUrl(rawUrl: string | null | undefined): string {
   if (typeof rawUrl !== 'string') return '';
@@ -250,6 +278,9 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   bilibili = null,
 }) => {
   const { t } = useTranslation(['learningHub', 'common', 'mediaStudio', 'workbench']);
+  const isMobileViewport = useIsMobile();
+  const mobileHeaderCtx = useMobileHeaderContextSafe();
+  const hasPreviewToolbarSlots = Boolean(usePreviewToolbarSlots());
   const tintDark = useMediaTintDarkTheme();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [shellMenuState, setShellMenuState] = useState<{
@@ -335,6 +366,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   segmentsForActiveRef.current = displaySegments;
   const lastTimeRef = useRef(0);
   const lastPlayingRef = useRef(false);
+  const [lastRecordedSeconds, setLastRecordedSeconds] = useState(0);
 
   // 同一条目换播放地址（切清晰度 / 登录换代）：播放器按新地址重建，记下位置与播放状态，
   // 新播放器就绪后恢复。必须在渲染期记录——新播放器挂载时会先回报 0 秒覆盖 lastTimeRef。
@@ -424,6 +456,10 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       const previousTime = lastTimeRef.current;
       lastTimeRef.current = s.currentTime;
       lastPlayingRef.current = s.isPlaying;
+      const flooredSeconds = Math.floor(s.currentTime);
+      if (flooredSeconds > 0) {
+        setLastRecordedSeconds((prev) => (prev === flooredSeconds ? prev : flooredSeconds));
+      }
       setIsReady((prev) => (prev === s.isReady ? prev : s.isReady));
       recomputeActive(s.currentTime);
       onProgressStatus(s);
@@ -634,11 +670,27 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
   // 断点续播提示（一次性）
   const resumeToastShownRef = useRef(false);
   useEffect(() => {
+    setLastRecordedSeconds(0);
+  }, [resourceId]);
+  useEffect(() => {
+    if (!embedPlayback) return;
+    const candidate = Math.floor(
+      lastTimeRef.current > 0 ? lastTimeRef.current : (resumedFromRef.current ?? 0),
+    );
+    if (candidate > 0) {
+      setLastRecordedSeconds((prev) => (prev === candidate ? prev : candidate));
+    }
+  }, [embedPlayback, resumedFromRef]);
+  useEffect(() => {
     if (!isReady || resumeToastShownRef.current) return;
     const timer = window.setTimeout(() => {
       const from = resumedFromRef.current;
       if (from !== null && !resumeToastShownRef.current) {
         resumeToastShownRef.current = true;
+        const floored = Math.floor(from);
+        if (floored > 0) {
+          setLastRecordedSeconds((prev) => (prev > 0 ? prev : floored));
+        }
         showGlobalNotification(
           'info',
           t('learningHub:mediaTranscript.resumed', { time: formatMediaRefTimestamp(from) }),
@@ -648,10 +700,17 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [isReady, resumedFromRef, t]);
 
-  // ---------------------------------------------------------------- 字幕导入覆盖确认
+  // ---------------------------------------------------------------- 字幕导入覆盖确认 & 资料库字幕选择
   const [importOverwriteOpen, setImportOverwriteOpen] = useState(false);
   const pendingImportFileRef = useRef<File | null>(null);
   const pendingImportPathRef = useRef<string | null>(null);
+  const [librarySubtitleOpen, setLibrarySubtitleOpen] = useState(false);
+  const [librarySubtitles, setLibrarySubtitles] = useState<DstuNode[]>([]);
+  const [librarySubtitlesLoading, setLibrarySubtitlesLoading] = useState(false);
+  const [librarySubtitlesError, setLibrarySubtitlesError] = useState<string | null>(null);
+  const [librarySubtitleQuery, setLibrarySubtitleQuery] = useState('');
+  const [importingLibraryNodeId, setImportingLibraryNodeId] = useState<string | null>(null);
+  const librarySubtitleLoadSeqRef = useRef(0);
 
   // ---------------------------------------------------------------- 转写动作
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -760,6 +819,97 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       showGlobalNotification('error', getErrorMessage(err), t('learningHub:mediaTranscript.importFailed'));
     }
   }, [t, displaySegments.length, doImportFromNativePath]);
+
+  const loadLibrarySubtitles = useCallback(async () => {
+    const seq = ++librarySubtitleLoadSeqRef.current;
+    setLibrarySubtitlesLoading(true);
+    setLibrarySubtitlesError(null);
+    try {
+      const result = await dstu.list('/', { typeFilter: 'file', recursive: true });
+      if (seq !== librarySubtitleLoadSeqRef.current) return;
+      if (!result.ok) {
+        setLibrarySubtitlesError(
+          result.error.toUserMessage?.() || t('learningHub:mediaTranscript.libraryPickerLoadFailed'),
+        );
+        return;
+      }
+      const items = (result.value ?? [])
+        .filter(isLibrarySubtitleNode)
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.name.localeCompare(b.name));
+      setLibrarySubtitles(items);
+    } catch (err: unknown) {
+      if (seq !== librarySubtitleLoadSeqRef.current) return;
+      setLibrarySubtitlesError(getErrorMessage(err) || t('learningHub:mediaTranscript.libraryPickerLoadFailed'));
+    } finally {
+      if (seq === librarySubtitleLoadSeqRef.current) {
+        setLibrarySubtitlesLoading(false);
+      }
+    }
+  }, [t]);
+
+  const handleOpenLibrarySubtitles = useCallback(() => {
+    setLibrarySubtitleQuery('');
+    setLibrarySubtitleOpen(true);
+    void loadLibrarySubtitles();
+  }, [loadLibrarySubtitles]);
+
+  const handleSelectLibrarySubtitle = useCallback(async (node: DstuNode) => {
+    if (importingLibraryNodeId) return;
+    setImportingLibraryNodeId(node.id);
+    const mimeType = resolveSubtitleMimeType(node.name);
+    try {
+      let blob: Blob | null = null;
+      try {
+        const direct = await invoke<{ content: string | null; found: boolean }>('vfs_get_file_content', {
+          fileId: node.id,
+        });
+        if (direct?.found && typeof direct.content === 'string') {
+          try {
+            blob = base64ToBlob(direct.content, mimeType);
+          } catch {
+            blob = new Blob([direct.content], { type: mimeType });
+          }
+        }
+      } catch {
+        // 回退 dstu.getContent
+      }
+
+      if (!blob) {
+        const res = await dstu.getContent(node.path || `/${node.id}`);
+        if (res.ok && res.value !== undefined) {
+          blob = typeof res.value === 'string'
+            ? new Blob([res.value], { type: mimeType })
+            : res.value;
+        }
+      }
+
+      if (!blob) {
+        throw new Error(t('learningHub:mediaTranscript.libraryPickerReadFailed'));
+      }
+
+      const subtitleFile = new File([blob], node.name, { type: mimeType });
+      setLibrarySubtitleOpen(false);
+      await importSubtitleFile(subtitleFile);
+    } catch (err: unknown) {
+      showGlobalNotification(
+        'error',
+        getErrorMessage(err),
+        t('learningHub:mediaTranscript.libraryPickerReadFailed'),
+      );
+    } finally {
+      setImportingLibraryNodeId(null);
+    }
+  }, [importSubtitleFile, importingLibraryNodeId, t]);
+
+  const filteredLibrarySubtitles = useMemo(() => {
+    const q = librarySubtitleQuery.trim().toLowerCase();
+    if (!q) return librarySubtitles;
+    return librarySubtitles.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        (item.path ?? '').toLowerCase().includes(q),
+    );
+  }, [librarySubtitles, librarySubtitleQuery]);
 
   const handleOpenAsrSettings = useCallback(() => {
     setConfirmOpen(false);
@@ -1176,6 +1326,185 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
     />
   );
 
+  const showToolbarTranscribe =
+    showTranscribeButton
+    && (!panelOpen || (status !== 'partial' && status !== 'failed'))
+    && !(companion && panelOpen && companion.activeTab === MEDIA_STUDY_TRANSCRIPT_TAB && !hasTranscript);
+  const showToolbarRunning = running && !panelOpen;
+  const showToolbarAutoExcerpt = hasTranscript;
+  const showToolbarCheckpoints = Boolean(companion && checkpoints.length > 0);
+  const showToolbarHandout = !companion;
+  // B 站降级外链模式下：降级提示条已提供唯一权威「在 B 站打开」入口，移动端工具栏不重复摆放
+  const showToolbarBilibiliOpen = isLink && !(embedPlayback && isMobileViewport);
+  const showToolbarBilibiliToggle = isLink && !androidEmbed;
+  const showToolbarBgListen = isVideo && !embedPlayback;
+  const showToolbarCaptureFrame = isVideo && !embedPlayback;
+  const showToolbarPanelToggle = companion ? sideLayout : hasTranscript || running;
+  const showToolbarOpenInStudio = !companion;
+
+  const hasNonOverflowToolbarItems =
+    showToolbarTranscribe
+    || showToolbarRunning
+    || showToolbarAutoExcerpt
+    || showToolbarCheckpoints
+    || showToolbarHandout
+    || showToolbarBilibiliOpen
+    || showToolbarBilibiliToggle
+    || showToolbarBgListen
+    || showToolbarCaptureFrame
+    || showToolbarPanelToggle
+    || showToolbarOpenInStudio
+    || hasPreviewToolbarSlots;
+
+  const renderOverflowMenu = useCallback(
+    (inMobileHeader: boolean) => (
+      <AppMenu mode="dropdown" onOpenChange={(open) => { if (open) syncShellMenuState(); }}>
+        <AppMenuTrigger asChild>
+          <DsButton
+            variant="ghost"
+            size={inMobileHeader ? 'icon' : 'sm'}
+            iconOnly
+            aria-label={t('learningHub:mediaTranscript.more')}
+            title={t('learningHub:mediaTranscript.more')}
+            data-testid={inMobileHeader ? 'media-mobile-header-more' : undefined}
+            className={
+              inMobileHeader
+                ? 'min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)]'
+                : 'h-8 w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11'
+            }
+          >
+            <DotsThree size={inMobileHeader ? 20 : 18} weight="bold" aria-hidden="true" />
+          </DsButton>
+        </AppMenuTrigger>
+        <AppMenuContent align="end" width={236}>
+          <AppMenuItem
+            icon={<FileArrowUp size={15} aria-hidden="true" />}
+            disabled={running}
+            onClick={() => void handleImport()}
+          >
+            {t('learningHub:mediaTranscript.import')}
+          </AppMenuItem>
+          <AppMenuItem
+            icon={<FolderOpen size={15} aria-hidden="true" />}
+            disabled={running}
+            onClick={handleOpenLibrarySubtitles}
+          >
+            {t('learningHub:mediaTranscript.importFromLibrary')}
+          </AppMenuItem>
+          <AppMenuItem
+            icon={<Television size={15} aria-hidden="true" />}
+            disabled={running}
+            onClick={() => setBilibiliDialogOpen(true)}
+          >
+            {isLink ? t('learningHub:mediaBilibili.refetch') : t('learningHub:mediaBilibili.fromLink')}
+          </AppMenuItem>
+          <AppMenuSeparator />
+          {(['srt', 'vtt', 'txt'] as const).map((format) => (
+            <AppMenuItem
+              key={format}
+              icon={<FileArrowDown size={15} aria-hidden="true" />}
+              disabled={!hasDoneSegments}
+              onClick={() => void handleExport(format)}
+            >
+              {t(
+                format === 'srt'
+                  ? 'learningHub:mediaTranscript.exportSrt'
+                  : format === 'vtt'
+                    ? 'learningHub:mediaTranscript.exportVtt'
+                    : 'learningHub:mediaTranscript.exportTxt',
+              )}
+            </AppMenuItem>
+          ))}
+          {shellMenuState && (shellMenuState.saveCollapsed || shellMenuState.hasOpenExternal || shellMenuState.hasReveal) && (
+            <>
+              <AppMenuSeparator />
+              {shellMenuState.saveCollapsed && (
+                <AppMenuItem
+                  icon={<FloppyDisk size={15} aria-hidden="true" />}
+                  disabled={!shellMenuState.canSave}
+                  onClick={() => dispatchShellAction('save')}
+                >
+                  {t('workbench:filePreview.saveAs')}
+                </AppMenuItem>
+              )}
+              {shellMenuState.hasOpenExternal && (
+                <AppMenuItem
+                  icon={<ArrowSquareOut size={15} aria-hidden="true" />}
+                  disabled={!shellMenuState.canOpenExternal}
+                  onClick={() => dispatchShellAction('open')}
+                >
+                  {t('workbench:filePreview.openExternal')}
+                </AppMenuItem>
+              )}
+              {shellMenuState.hasReveal && (
+                <AppMenuItem
+                  icon={<FolderOpen size={15} aria-hidden="true" />}
+                  disabled={!shellMenuState.canReveal}
+                  onClick={() => dispatchShellAction('reveal')}
+                >
+                  {t('workbench:filePreview.showInFolder')}
+                </AppMenuItem>
+              )}
+            </>
+          )}
+        </AppMenuContent>
+      </AppMenu>
+    ),
+    [
+      dispatchShellAction,
+      handleExport,
+      handleImport,
+      handleOpenLibrarySubtitles,
+      hasDoneSegments,
+      isLink,
+      running,
+      shellMenuState,
+      syncShellMenuState,
+      t,
+    ],
+  );
+
+  // <768px 移动端且已有全局 UnifiedMobileHeader 时：若次级工具栏只剩唯一溢出菜单，
+  // 直接并入全局顶栏右侧动作槽，彻底消除顶栏下方的空工具栏
+  const mergeOverflowIntoMobileHeader =
+    isMobileViewport &&
+    isActive &&
+    Boolean(companion) &&
+    !hasNonOverflowToolbarItems &&
+    mobileHeaderCtx !== null;
+
+  const preservedMobileTitle = mobileHeaderCtx?.config.title || fileName;
+  const preservedMobileSubtitle = mobileHeaderCtx?.config.subtitle;
+  const preservedMobileShowMenu = mobileHeaderCtx?.config.showMenu;
+  const preservedMobileShowBackArrow = mobileHeaderCtx?.config.showBackArrow;
+  const preservedMobileOnMenuClick = mobileHeaderCtx?.config.onMenuClick;
+
+  const mobileHeaderRightAction = useMemo(
+    () => (mergeOverflowIntoMobileHeader ? renderOverflowMenu(true) : undefined),
+    [mergeOverflowIntoMobileHeader, renderOverflowMenu],
+  );
+
+  useMobileHeader(
+    'media',
+    {
+      title: preservedMobileTitle,
+      subtitle: preservedMobileSubtitle,
+      showMenu: preservedMobileShowMenu,
+      showBackArrow: preservedMobileShowBackArrow,
+      onMenuClick: preservedMobileOnMenuClick,
+      rightActions: mobileHeaderRightAction,
+    },
+    [
+      preservedMobileTitle,
+      preservedMobileSubtitle,
+      preservedMobileShowMenu,
+      preservedMobileShowBackArrow,
+      preservedMobileOnMenuClick,
+      mobileHeaderRightAction,
+    ],
+    mergeOverflowIntoMobileHeader,
+  );
+
   return (
     <div
       ref={rootRef}
@@ -1194,7 +1523,8 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           if (file) void importSubtitleFile(file);
         }}
       />
-      {/* 工具栏：转写入口 / 进度 / 字幕操作 / 截帧 */}
+      {/* 工具栏：转写入口 / 进度 / 字幕操作 / 截帧（移动端仅剩溢出菜单时并入全局顶栏） */}
+      {!mergeOverflowIntoMobileHeader && (
       <div
         role="toolbar"
         aria-label={t('learningHub:mediaTranscript.toolbarLabel')}
@@ -1206,7 +1536,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             className="flex min-w-0 max-w-[42%] shrink items-center gap-1.5 pr-1 empty:hidden"
           />
         ) : null}
-        {showTranscribeButton && (!panelOpen || (status !== 'partial' && status !== 'failed')) && !(companion && panelOpen && companion.activeTab === MEDIA_STUDY_TRANSCRIPT_TAB && !hasTranscript) && (
+        {showToolbarTranscribe && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1228,7 +1558,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {running && !panelOpen && (
+        {showToolbarRunning && (
           <div className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-muted-foreground" role="status" aria-live="polite">
             <CircleNotch size={14} className="shrink-0 animate-spin text-primary motion-reduce:animate-none" aria-hidden="true" />
             <span className="truncate">
@@ -1259,7 +1589,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </div>
         )}
 
-        {hasTranscript && (
+        {showToolbarAutoExcerpt && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1291,7 +1621,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </span>
         )}
 
-        {companion && checkpoints.length > 0 && (
+        {showToolbarCheckpoints && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1306,7 +1636,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
         )}
 
         {/* 讲义：字幕 → 抽帧/帧说明 → 大纲 → 分节 → 落为笔记（docs/dev/media-learning §3） */}
-        {!companion && (
+        {showToolbarHandout && (
           <HandoutGenerateButton
             resourceId={resourceId}
             kind={contentKind}
@@ -1316,7 +1646,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           />
         )}
 
-        {isLink && (
+        {showToolbarBilibiliOpen && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1331,7 +1661,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {isLink && !androidEmbed && (
+        {showToolbarBilibiliToggle && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1347,7 +1677,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {isVideo && !embedPlayback && (
+        {showToolbarBgListen && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1367,7 +1697,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {isVideo && !embedPlayback && (
+        {showToolbarCaptureFrame && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1386,7 +1716,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {(companion ? sideLayout : hasTranscript || running) && (
+        {showToolbarPanelToggle && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1412,7 +1742,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        {!companion && (
+        {showToolbarOpenInStudio && (
           <DsButton
             variant="ghost"
             size="sm"
@@ -1427,87 +1757,52 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
           </DsButton>
         )}
 
-        <AppMenu mode="dropdown" onOpenChange={(open) => { if (open) syncShellMenuState(); }}>
-          <AppMenuTrigger asChild>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label={t('learningHub:mediaTranscript.more')}
-              title={t('learningHub:mediaTranscript.more')}
-              className="h-8 w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
-            >
-              <DotsThree size={18} weight="bold" aria-hidden="true" />
-            </DsButton>
-          </AppMenuTrigger>
-          <AppMenuContent align="end" width={220}>
-            <AppMenuItem
-              icon={<FileArrowUp size={15} aria-hidden="true" />}
-              disabled={running}
-              onClick={() => void handleImport()}
-            >
-              {t('learningHub:mediaTranscript.import')}
-            </AppMenuItem>
-            <AppMenuItem
-              icon={<Television size={15} aria-hidden="true" />}
-              disabled={running}
-              onClick={() => setBilibiliDialogOpen(true)}
-            >
-              {isLink ? t('learningHub:mediaBilibili.refetch') : t('learningHub:mediaBilibili.fromLink')}
-            </AppMenuItem>
-            <AppMenuSeparator />
-            {(['srt', 'vtt', 'txt'] as const).map((format) => (
-              <AppMenuItem
-                key={format}
-                icon={<FileArrowDown size={15} aria-hidden="true" />}
-                disabled={!hasDoneSegments}
-                onClick={() => void handleExport(format)}
-              >
-                {t(
-                  format === 'srt'
-                    ? 'learningHub:mediaTranscript.exportSrt'
-                    : format === 'vtt'
-                      ? 'learningHub:mediaTranscript.exportVtt'
-                      : 'learningHub:mediaTranscript.exportTxt',
-                )}
-              </AppMenuItem>
-            ))}
-            {shellMenuState && (shellMenuState.saveCollapsed || shellMenuState.hasOpenExternal || shellMenuState.hasReveal) && (
-              <>
-                <AppMenuSeparator />
-                {shellMenuState.saveCollapsed && (
-                  <AppMenuItem
-                    icon={<FloppyDisk size={15} aria-hidden="true" />}
-                    disabled={!shellMenuState.canSave}
-                    onClick={() => dispatchShellAction('save')}
-                  >
-                    {t('workbench:filePreview.saveAs')}
-                  </AppMenuItem>
-                )}
-                {shellMenuState.hasOpenExternal && (
-                  <AppMenuItem
-                    icon={<ArrowSquareOut size={15} aria-hidden="true" />}
-                    disabled={!shellMenuState.canOpenExternal}
-                    onClick={() => dispatchShellAction('open')}
-                  >
-                    {t('workbench:filePreview.openExternal')}
-                  </AppMenuItem>
-                )}
-                {shellMenuState.hasReveal && (
-                  <AppMenuItem
-                    icon={<FolderOpen size={15} aria-hidden="true" />}
-                    disabled={!shellMenuState.canReveal}
-                    onClick={() => dispatchShellAction('reveal')}
-                  >
-                    {t('workbench:filePreview.showInFolder')}
-                  </AppMenuItem>
-                )}
-              </>
-            )}
-          </AppMenuContent>
-        </AppMenu>
+        {renderOverflowMenu(false)}
         <PreviewEmbeddedToolbarActionsSlot />
       </div>
+      )}
+
+      {embedPlayback && bilibili && (
+        <div
+          role="status"
+          data-testid="bilibili-embed-notice"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/35 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <span className="min-w-0 truncate text-foreground/85" data-bilibili-fallback="">
+              {embedFallback
+                ? `${bilibiliQuality.error ?? linkFailure ?? t('learningHub:mediaBilibili.playback.loadFailed')} ${t('learningHub:mediaBilibili.playback.fallback')}`
+                : t('learningHub:mediaBilibili.playback.embedGuest')}
+            </span>
+            <span className="hidden shrink-0 text-muted-foreground/80 sm:inline">
+              · {t('learningHub:mediaBilibili.playback.embedDegradedNotice')}
+            </span>
+            {bilibili.page > 0 && (
+              <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
+                {t('learningHub:mediaBilibili.playback.embedPartLabel', { page: bilibili.page })}
+                {bilibili.part ? ` · ${bilibili.part}` : ''}
+              </span>
+            )}
+            {lastRecordedSeconds > 0 && (
+              <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
+                {t('learningHub:mediaBilibili.playback.embedLastTime', {
+                  time: formatMediaRefTimestamp(lastRecordedSeconds),
+                })}
+              </span>
+            )}
+          </div>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={handleOpenOnBilibili}
+            className="!h-7 !min-h-0 shrink-0 gap-1 !px-2 text-xs text-primary hover:bg-primary/10"
+            data-testid="bilibili-embed-open-original"
+          >
+            <ArrowUpRight size={13} aria-hidden="true" />
+            <span>{t('learningHub:mediaBilibili.openOnBilibili')}</span>
+          </DsButton>
+        </div>
+      )}
 
       {/* 播放器 + 字幕面板 */}
       <div className={cn('flex min-h-0 flex-1', sideLayout ? 'flex-row' : 'flex-col')}>
@@ -1530,13 +1825,6 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             <span className="min-w-0 flex-1 break-words">{bilibiliQuality.error ?? linkFailure}</span>
             <DsButton variant="ghost" size="sm" className="text-white" onClick={() => { setLinkFailure(null); bilibiliQuality.retry(); }}><ArrowClockwise size={14} aria-hidden="true" />{t('learningHub:mediaBilibili.playback.retry')}</DsButton>
           </div>}
-          {embedPlayback && (
-            <p className="absolute inset-x-0 top-0 z-10 bg-black/60 py-1 pl-3 pr-14 text-2xs text-white" role="status" data-bilibili-fallback="">
-              {embedFallback
-                ? `${bilibiliQuality.error ?? linkFailure ?? t('learningHub:mediaBilibili.playback.loadFailed')} ${t('learningHub:mediaBilibili.playback.fallback')}`
-                : t('learningHub:mediaBilibili.playback.embedGuest')}
-            </p>
-          )}
           {player}
         </div>
         {panelOpen && companion && (
@@ -1658,6 +1946,16 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       <FileArrowUp size={14} aria-hidden="true" />
                       {t('learningHub:mediaTranscript.import')}
                     </DsButton>
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={handleOpenLibrarySubtitles}
+                      data-testid="media-import-library-subtitle"
+                      className="gap-1.5"
+                    >
+                      <FolderOpen size={14} aria-hidden="true" />
+                      {t('learningHub:mediaTranscript.importFromLibrary')}
+                    </DsButton>
                     {!isLink && (
                       <DsButton
                         variant="ghost"
@@ -1712,6 +2010,96 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       </div>
 
       <SaveAsNoteFolderPicker {...saveAsNoteFlow.pickerProps} />
+
+      {/* 从当前资料库选择已有字幕文件（.srt / .vtt / .ass） */}
+      <DsDialog open={librarySubtitleOpen} onOpenChange={setLibrarySubtitleOpen}>
+        <DsDialogHeader>
+          <DsDialogTitle>{t('learningHub:mediaTranscript.libraryPickerTitle')}</DsDialogTitle>
+        </DsDialogHeader>
+        <DsDialogBody className="flex flex-col gap-3">
+          <div className="relative">
+            <MagnifyingGlass
+              size={15}
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <Input
+              type="search"
+              value={librarySubtitleQuery}
+              onChange={(e) => setLibrarySubtitleQuery(e.target.value)}
+              placeholder={t('learningHub:mediaTranscript.libraryPickerSearchPlaceholder')}
+              className="pl-9 text-sm [@media(pointer:coarse)]:text-base"
+            />
+          </div>
+
+          {librarySubtitlesLoading ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground" role="status">
+              <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              <span>{t('learningHub:mediaTranscript.libraryPickerLoading')}</span>
+            </div>
+          ) : librarySubtitlesError ? (
+            <div className="flex flex-col items-center gap-2 py-6 text-center" role="alert">
+              <p className="text-xs text-destructive">{librarySubtitlesError}</p>
+              <DsButton variant="ghost" size="sm" onClick={() => void loadLibrarySubtitles()}>
+                <ArrowClockwise size={14} aria-hidden="true" />
+                {t('common:retry')}
+              </DsButton>
+            </div>
+          ) : librarySubtitles.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 py-6 text-center">
+              <FileText size={24} className="text-muted-foreground/50" aria-hidden="true" />
+              <p className="text-sm font-medium text-foreground">
+                {t('learningHub:mediaTranscript.libraryPickerEmpty')}
+              </p>
+              <p className="max-w-xs text-xs text-muted-foreground">
+                {t('learningHub:mediaTranscript.libraryPickerEmptyHint')}
+              </p>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="mt-1 gap-1.5"
+                onClick={() => {
+                  setLibrarySubtitleOpen(false);
+                  void handleImport();
+                }}
+              >
+                <FileArrowUp size={14} aria-hidden="true" />
+                {t('learningHub:mediaTranscript.libraryPickerChooseLocal')}
+              </DsButton>
+            </div>
+          ) : filteredLibrarySubtitles.length === 0 ? (
+            <p className="py-6 text-center text-xs text-muted-foreground">
+              {t('learningHub:mediaTranscript.libraryPickerNoMatch')}
+            </p>
+          ) : (
+            <ScrollArea className="max-h-72">
+              <div className="space-y-1 pr-2">
+                {filteredLibrarySubtitles.map((item) => {
+                  const busy = importingLibraryNodeId === item.id;
+                  return (
+                    <DsButton
+                      key={item.id}
+                      variant="ghost"
+                      size="sm"
+                      disabled={Boolean(importingLibraryNodeId)}
+                      onClick={() => void handleSelectLibrarySubtitle(item)}
+                      data-testid={`library-subtitle-item-${item.id}`}
+                      className="w-full justify-start gap-2.5 px-2.5 text-left font-normal"
+                    >
+                      {busy ? (
+                        <CircleNotch size={15} className="shrink-0 animate-spin text-primary" aria-hidden="true" />
+                      ) : (
+                        <FileText size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate text-sm text-foreground">{item.name}</span>
+                    </DsButton>
+                  );
+                })}
+              </div>
+            </ScrollArea>
+          )}
+        </DsDialogBody>
+      </DsDialog>
 
       <BilibiliLinkDialog
         open={bilibiliDialogOpen}

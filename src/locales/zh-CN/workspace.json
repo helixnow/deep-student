@@ -147,12 +147,12 @@
   "agent": {
     "you": "你",
     "fsrs": {
-      "queue_not_reset": "用户中断，复习队列未重置",
-      "enqueue_requires_session": "无可应用的 fsrs_enqueue（需处于复习 session）",
+      "queue_not_reset": "用户中断，复习队列保持不变",
+      "enqueue_requires_session": "当前不在复习过程中，无需加入本轮队列",
       "enqueued_cards": "入队 {{count}} 张卡片",
       "already_in_queue": "{{kind}}（全部已在队列）",
-      "abort_queue_not_reset": "flashcards 入队已中止（队列未重置）",
-      "abort_run_not_found": "run {{runId}} aborted（flashcards 队列未重置）"
+      "abort_queue_not_reset": "闪卡入队已中断，复习队列保持不变",
+      "abort_run_not_found": "本次任务已中断，复习队列保持不变"
     },
     "pomodoro": {
       "run_aborted": "运行已中止",
@@ -161,7 +161,7 @@
       "pause_noop": "{{label}}（当前状态不可暂停）",
       "resume_noop": "{{label}}（当前状态无需恢复）",
       "stop_noop": "{{label}}（当前未运行番茄钟）",
-      "unsupported_op": "不支持的 pomodoro op: {{kind}}",
+      "unsupported_op": "不支持的番茄钟操作：{{kind}}",
       "persist_failed": "后端记录保存失败: {{error}}",
       "pacing_failed": "节奏控制失败: {{error}}"
     }

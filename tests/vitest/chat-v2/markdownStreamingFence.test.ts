@@ -25,17 +25,17 @@ describe('preprocessContent — streaming unclosed fence', () => {
 
   it('still preprocesses prose outside the unclosed fence', () => {
     const source = [
-      '前言**重点**后记',
+      '前言**《重点》**后记',
       '```openui-lang',
-      'Text("中文**加粗**中文")',
+      'Text("中文**《加粗》**中文")',
     ].join('\n');
 
     const output = preprocessContent(source, true);
 
-    // 正文兜底：CJK 紧邻加粗补空格
-    expect(output).toContain('前言 **重点** 后记');
+    // 正文兜底：带标点的加粗内容与相邻正文之间补空格
+    expect(output).toContain('前言 **《重点》** 后记');
     // 代码块内部原样保留
-    expect(output).toContain('Text("中文**加粗**中文")');
+    expect(output).toContain('Text("中文**《加粗》**中文")');
     expect(output.trimEnd().endsWith('```')).toBe(true);
   });
 

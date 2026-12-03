@@ -133,7 +133,22 @@ export const imageDefinition: ContextTypeDefinition = {
       // 1. 图片模式：保留原始图片，由后端按本轮模型能力编译
       if (includeImage) {
         const content = resolved.content || '';
-        const { base64, mediaType: extractedMediaType } = extractImagePayload(content);
+        const extracted = extractImagePayload(content);
+        let base64 = extracted.base64;
+        let extractedMediaType = extracted.mediaType;
+
+        // 兜底：若 resolved.content 为空但 resolved.multimodalBlocks 含图片块，自动提取生成多模态 image block
+        if (!base64 && resolved.multimodalBlocks?.length) {
+          const fallbackImageBlock = resolved.multimodalBlocks.find(
+            (block) => block.type === 'image' && typeof block.base64 === 'string' && block.base64.trim().length > 0,
+          );
+          if (fallbackImageBlock?.base64) {
+            const parsedFallback = extractImagePayload(fallbackImageBlock.base64);
+            base64 = parsedFallback.base64 || fallbackImageBlock.base64.trim();
+            extractedMediaType = extractedMediaType || fallbackImageBlock.mediaType || parsedFallback.mediaType;
+          }
+        }
+
         if (base64) {
           const resolvedMimeType = (resolved.metadata as ImageMetadata | undefined)?.mimeType;
           const mediaType = extractedMediaType || getMediaType(resolvedMimeType);

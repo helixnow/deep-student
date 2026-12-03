@@ -444,7 +444,7 @@ export interface ChatPipelineService extends ChatPipelineExecution {
   resolveRetrievalPageImages(candidates: readonly RetrievalPageImageCandidate[]):
     (ResolvedCanonicalImage | null)[];
   buildRetrievalPageImageInjection(results: readonly ToolResultInfo[],
-    budget: RetrievalPageImageBudget): LegacyChatMessage | null;
+    budget: RetrievalPageImageBudget): Promise<LegacyChatMessage | null>;
   buildRetrievalPageImageMessage(
     images: readonly (readonly [RetrievalPageImageCandidate, ResolvedCanonicalImage])[]):
     LegacyChatMessage | null;

@@ -1,15 +1,6 @@
-/**
- * 评分后的瞬态撤销提示条：评分落地后在评分栏上方短暂出现，
- * 显示刚才的评分档位并提供一键撤销入口（与工具栏撤销/快捷键 Z 等价）。
- *
- * 纯前端瞬态 UI：TTL 到期自动隐藏；撤销栈栈顶变化（再评一张 / 撤销 / 会话重置）
- * 时重置。文案走 t(key, { defaultValue })，locale 文件里的正式词条见
- * docs/dev/wave2-E-r5-06-review-ux.md。
- */
+/** Brief rating feedback and follow-up actions shown beside the rating dock. */
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowCounterClockwise } from '@phosphor-icons/react';
-import { DsButton } from '@/components/ui/DsButton';
 import type { FsrsRating } from '../store/fsrsReviewStore';
 
 /** 提示条自动隐藏时长；评「重来」带救援按钮时略延长以便点按 */
@@ -28,17 +19,22 @@ export interface UndoNudgeProps {
   receiptId: string | null;
   /** 刚评的档位；外部 reconcile 剔除回执后可能缺失，此时显示通用文案 */
   rating: FsrsRating | null;
-  busy: boolean;
-  onUndo: () => void;
-  /** 撤销按钮前的附加操作（如评「重来」后回看课程片段） */
+  /** 当前展示中的卡片 ID；切到另一张新卡且进入作答/翻面后立即隐藏上一张卡的旧评分提示 */
+  currentCardId?: string | null;
+  /** 刚评分的卡片 ID */
+  ratedCardId?: string | null;
+  /** 当前卡片是否已翻面 */
+  flipped?: boolean;
+  /** 评分后可用的附加操作（如评「重来」后回看课程片段） */
   secondaryAction?: React.ReactNode;
 }
 
 export const UndoNudge: React.FC<UndoNudgeProps> = ({
   receiptId,
   rating,
-  busy,
-  onUndo,
+  currentCardId,
+  ratedCardId,
+  flipped = false,
   secondaryAction,
 }) => {
   const { t } = useTranslation('flashcards');
@@ -72,6 +68,13 @@ export const UndoNudge: React.FC<UndoNudgeProps> = ({
     return () => window.clearTimeout(timer);
   }, [receiptId, rating]);
 
+  React.useEffect(() => {
+    if (!shownId) return;
+    if (flipped && currentCardId && ratedCardId && currentCardId !== ratedCardId) {
+      setShownId(null);
+    }
+  }, [shownId, flipped, currentCardId, ratedCardId]);
+
   if (!shownId || shownId !== receiptId) return null;
 
   const message = rating != null
@@ -89,19 +92,6 @@ export const UndoNudge: React.FC<UndoNudgeProps> = ({
     >
       <span className="min-w-0 truncate">{message}</span>
       {secondaryAction}
-      <DsButton
-        type="button"
-        variant="ghost"
-        size="sm"
-        disabled={busy}
-        onClick={onUndo}
-        aria-keyshortcuts="Z"
-        className="shrink-0 gap-1.5 text-xs"
-      >
-        <ArrowCounterClockwise size={13} aria-hidden="true" />
-        {t('session.undo')}
-        <kbd aria-hidden="true" className="wb-fc-keycap">Z</kbd>
-      </DsButton>
     </div>
   );
 };

@@ -8,7 +8,8 @@ import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import { getBlockTypeForToolStatic } from '../../chat-pipeline/api.ts';
 import type { AdmittedToolDispatcher, AuthorityMode, ChatV2Database, ChatV2EventEmitter,
-  ExecutionContext, McpToolSchema, PermissionPreset, ToolResultInfo } from '../api.ts';
+  ExecutionContext, McpToolSchema, PermissionPreset, StudyContextResolution, ToolResultInfo,
+  TurnStudyContext } from '../api.ts';
 import type { ChatLogger } from './logger.ts';
 import { saveToolBlockRaw } from '../repository/blocks.ts';
 
@@ -43,6 +44,8 @@ export class ChatExecutionContext implements ExecutionContext {
   vfs_db: VfsDatabase | null = null;
   llm_manager: LLMManager | null = null;
   question_authoring_config: ApiConfig | null = null;
+  study_context: TurnStudyContext | null = null;
+  study_context_resolution: StudyContextResolution | null = null;
   skill_contents: Record<string, string> | null = null;
   skill_embedded_tools: Record<string, McpToolSchema[]> | null = null;
   skill_admission_errors: Record<string, string> | null = null;

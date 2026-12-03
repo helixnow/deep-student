@@ -16,7 +16,7 @@ vi.mock('react-i18next', () => {
     }[key] ?? key);
   return {
     initReactI18next: { type: '3rdParty', init: () => undefined },
-    useTranslation: () => ({ t }),
+    useTranslation: () => ({ t, i18n: { language: 'en-US', resolvedLanguage: 'en-US' } }),
   };
 });
 

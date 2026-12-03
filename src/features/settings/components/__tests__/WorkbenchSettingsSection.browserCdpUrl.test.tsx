@@ -16,7 +16,11 @@ const {
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(),
+  invoke: vi.fn(async (command: string) => {
+    if (command === 'is_feature_enabled') return true;
+    if (command === 'browser_get_surface_host_mode') return 'embedded';
+    throw new Error(`Unexpected IPC command: ${command}`);
+  }),
 }));
 
 vi.mock('@/utils/settingsApi', () => ({

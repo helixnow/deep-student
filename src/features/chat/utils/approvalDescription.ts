@@ -300,6 +300,15 @@ export function getLocalizedApprovalDescription(
         summary,
       });
     }
+    case 'runtime_root_request': {
+      const path = stringArg(args, 'path', 'root_path', 'rootPath', 'folder_path', 'folderPath');
+      const access = stringArg(args, 'access', 'mode', 'permission')?.toLowerCase();
+      const isWrite = access === 'read_write' || access === 'write' || access === 'rw';
+      if (path) {
+        return value(isWrite ? 'runtimeRootRequestWriteWithPath' : 'runtimeRootRequestWithPath', { path });
+      }
+      return value(isWrite ? 'runtimeRootRequestWrite' : 'runtimeRootRequest');
+    }
     case 'custom_agent_remove': {
       const title = stringArg(args, 'title');
       return value(title ? 'customAgentRemoveWithTitle' : 'customAgentRemove', {
@@ -307,7 +316,9 @@ export function getLocalizedApprovalDescription(
         title,
       });
     }
-    default:
-      return value('generic', { tool: toolName });
+    default: {
+      const cleanTool = toolName.replace(/^(builtin|mcp|tools)[-:.\s]+/i, '');
+      return value('generic', { tool: cleanTool || toolName });
+    }
   }
 }

@@ -1590,7 +1590,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
   );
 
   const sourceView = (
-    <ScrollArea orientation="both" className="code-block-scroll-area max-w-full overflow-x-auto min-w-0">
+    <ScrollArea orientation="both" className="code-block-scroll-area w-full max-w-full overflow-x-auto min-w-0 [contain:inline-size]">
       <pre className="code-block code-block-inner">
         <HighlightedCode className={className} isStreaming={isStreaming}>{rawChildren}</HighlightedCode>
       </pre>

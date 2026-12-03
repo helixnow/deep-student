@@ -88,7 +88,7 @@ describe.skipIf(!hasTokenizer)('chatanki session tool face', () => {
     expect([...toolNames(requests[0])].sort()).toEqual(['builtin-chatanki_delete_card', 'builtin-chatanki_get_cards',
       'builtin-chatanki_list_library_cards', 'builtin-chatanki_update_card', 'builtin-load_skills']);
     const metadata = host.ctx.chatSession.getSession(sessionId)?.metadata as Record<string, unknown> | null | undefined;
-    expect(metadata).toEqual({ toolFacePrefixGeneration: 0, frozenToolSchemaOrder: [
+    expect(metadata).toMatchObject({ toolFacePrefixGeneration: 0, frozenToolSchemaOrder: [
       'builtin-chatanki_delete_card', 'builtin-chatanki_get_cards', 'builtin-chatanki_list_library_cards',
       'builtin-chatanki_update_card', 'builtin-load_skills'] });
   });

@@ -104,7 +104,7 @@ export class Mastery extends Service implements MasteryService {
   revertFsrsRatingForLog(logId: string): MasteryState | null {
     const id = `me_fsrs_${rustTrim(logId)}`;
     const state = database(() => this._db().transaction(tx => {
-      const concept = repo.eventConcept(tx, id);
+      const concept = repo.activeEventConcept(tx, id);
       if (concept === null) return null;
       repo.tombstone(tx, id, utcNow().rfc); return repo.recomputeStateWithConn(tx, concept);
     }, { behavior: 'immediate' }));

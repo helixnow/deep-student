@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 import {
   buildHtmlSandboxDocument,
@@ -107,8 +107,11 @@ export const HtmlSandboxPreview: React.FC<HtmlSandboxPreviewProps> = ({
     }
   }, []);
 
-  useEventRegistry(
-    shouldListenResize ? [{ target: 'window', type: 'message', listener: handleResizeMessage }] : [],
+  // 使用 useLayoutEffect 在 commit 阶段即同步挂好监听，避免新建 srcdoc iframe 的首帧 sdp-resize 抢在 useEffect 前丢失
+  useLayoutEffect(
+    () => (shouldListenResize
+      ? registerEventEntries([{ target: 'window', type: 'message', listener: handleResizeMessage }])
+      : undefined),
     [shouldListenResize, handleResizeMessage],
   );
 
@@ -141,8 +144,10 @@ export const HtmlSandboxPreview: React.FC<HtmlSandboxPreviewProps> = ({
     }
   }, [onFrameClick, onFrameImageClick, onFrameSoundClick, onFrameWheel]);
 
-  useEventRegistry(
-    shouldListenInteraction ? [{ target: 'window', type: 'message', listener: handleInteractionMessage }] : [],
+  useLayoutEffect(
+    () => (shouldListenInteraction
+      ? registerEventEntries([{ target: 'window', type: 'message', listener: handleInteractionMessage }])
+      : undefined),
     [shouldListenInteraction, handleInteractionMessage],
   );
 

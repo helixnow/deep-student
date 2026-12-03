@@ -156,8 +156,9 @@ export class VfsFullIndexingService {
     resourceId: string,
     folderId: string | null = null,
     progress: EmbeddingProgressCallback | null = null,
+    options?: { recoverOcr: boolean },
   ): Promise<[number, number]> {
-    return this.indexResourceWithOptions(resourceId, folderId, progress, true);
+    return this.indexResourceWithOptions(resourceId, folderId, progress, true, undefined, options?.recoverOcr);
   }
 
   private async indexResourceWithOptions(
@@ -166,6 +167,7 @@ export class VfsFullIndexingService {
     progress: EmbeddingProgressCallback | null,
     refreshCounts: boolean,
     vectorAvailable = this.vectorIndexAvailable(),
+    recoverOcr = true,
   ): Promise<[number, number]> {
     const db = this.db;
     const existingUnits = getUnitsByResource(db, resourceId);
@@ -247,7 +249,7 @@ export class VfsFullIndexingService {
         : !hasValidText(content, 1);
 
     let ocrRecovered = false;
-    if (needsContentRecovery
+    if (recoverOcr && needsContentRecovery
       && (resource.resourceType === 'textbook'
         || resource.resourceType === 'image'
         || resource.resourceType === 'file')) {

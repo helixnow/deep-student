@@ -66,11 +66,12 @@ export interface VariantDependencies {
   loadEffectiveSkillState(sessionId: string, options: PipelineContext['options']): SessionSkillState;
   compactForRequest(sessionId: string, options: PipelineContext['options'], excludeIds: readonly string[],
     emitter: ChatV2Emitter, signal: AbortSignal | null, error: unknown): Promise<boolean>;
-  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget): LegacyChatMessage | null;
+  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget | null):
+    LegacyChatMessage | null | Promise<LegacyChatMessage | null>;
   /** Optional owner effects: Rust Option providers / non-fatal side effects. */
   incrementResourceRefsWithinSave(ids: readonly string[]): void;
   triggerAutoMemoryExtraction(memoryEnabled: boolean | null | undefined, userContent: string, assistant: string,
-    results: readonly ToolResultInfo[]): void;
+    results: readonly ToolResultInfo[], turnIdentity?: { sessionId: string; messageId: string; variantId?: string | null }): void;
   /** ChatV2Repo::update_session_skill_state_v2 (L04); Rust discards the result. */
   updateSessionSkillState(sessionId: string, state: RestoredSkillState): void;
   missing(capability: string, consequence: string): void;

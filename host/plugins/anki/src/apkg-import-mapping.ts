@@ -20,6 +20,7 @@ import {
 import type { LegacyCollectionCardRow } from '../repository/apkg-import.ts';
 import type { AnkiLogger } from './logger.ts';
 import { collectCardMediaPaths } from './apkg-import-media.ts';
+import { isAnkiAnswerField, isAnkiPlaceholder, namedAnkiAnswer } from './card-field-text.ts';
 
 // ============================================================================
 // 卡片字段映射
@@ -34,6 +35,9 @@ function isCoreCardField(modelType: number, name: string): boolean {
     || eqIgnoreAsciiCase(name, 'Back')
     || (modelType === 1 && eqIgnoreAsciiCase(name, 'Text'));
 }
+
+const ID_FIELD = /^(?:id|guid|uuid|(?:anki|card|note|entry|record|unique)(?:id|guid|uuid)|identifier)$/;
+const QUESTION_FIELD = /^(?:front|question|prompt|headword|word|term|vocabulary|expression|单词|词条|问题)$/;
 
 /** `map_card`：字段解析（Front/Back/Text 按 ord 大小写不敏感查找）、extras、标签、媒体。 */
 export function mapCard(
@@ -64,14 +68,25 @@ export function mapCard(
     return undefined;
   };
 
-  const front = namedValue('Front') ?? values[0] ?? '';
-  const back = namedValue('Back') ?? values[1] ?? '';
+  const populated = values.flatMap((value, index) => {
+    const name = (model.fieldsByOrd.get(index) ?? '').toLowerCase().replace(/[\s_-]/g, '');
+    return !ID_FIELD.test(name) && !isAnkiPlaceholder(value)
+      ? [{ value, index, name }] : [];
+  });
+  const frontField = populated.find(field => field.name === 'front')
+    ?? populated.find(field => QUESTION_FIELD.test(field.name))
+    ?? populated.find(field => !isAnkiAnswerField(field.name));
+  const front = namedValue('Front') === '' ? '' : frontField?.value ?? '';
+  const fields = Array.from(model.fieldsByOrd, ([index, name]) => [name, values[index] ?? ''] as const);
+  const back = namedAnkiAnswer(fields)
+    ?? populated.find(field => field.index !== frontField?.index)?.value ?? '';
   const text = model.modelType === 1 ? (namedValue('Text') ?? values[0] ?? '') : null;
 
   const extraFields: Record<string, string> = {};
   values.forEach((value, index) => {
     const baseName = model.fieldsByOrd.get(index) ?? `Field${index + 1}`;
-    if (isCoreCardField(model.modelType, baseName)) return;
+    const placeholderBack = eqIgnoreAsciiCase(baseName, 'Back') && isAnkiPlaceholder(value);
+    if (isCoreCardField(model.modelType, baseName) && !placeholderBack) return;
     // 剥离伪造协议字段：外部包不得携带本机可信凭证键。
     if (isUntrustedImportProtocolField(baseName)) {
       logger.warn(`导入包字段 '${baseName}' 与内部协议字段同名，已剥离（外部来源不可信）`);

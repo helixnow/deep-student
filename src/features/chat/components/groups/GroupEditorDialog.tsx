@@ -13,6 +13,8 @@ import {
   CalendarBlank,
   Camera,
   Cards,
+  CaretDown,
+  CaretRight,
   Chat,
   Check,
   CircleNotch,
@@ -87,6 +89,27 @@ import { getResourceRefsV2 } from '../../context/vfsRefApi';
 import type { VfsResourceRef } from '../../context/vfsRefTypes';
 import { skillRegistry, subscribeToSkillRegistry } from '../../skills/registry';
 import type { CreateGroupRequest, SessionGroup, UpdateGroupRequest } from '../../types/group';
+
+function formatCompactFolderName(rawPath: string | null | undefined): string {
+  if (!rawPath) return '';
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  return segments[segments.length - 1] || trimmed;
+}
+
+function formatCompactRuntimeRootOption(
+  baseLabel: string,
+  accessSuffix: string,
+  rawPath: string | null | undefined,
+): string {
+  const leaf = formatCompactFolderName(rawPath);
+  const labelWithAccess = `${baseLabel}${accessSuffix}`;
+  if (!leaf || leaf.toLowerCase() === baseLabel.trim().toLowerCase()) {
+    return labelWithAccess;
+  }
+  return `${labelWithAccess} (${leaf})`;
+}
 
 interface RuntimeRootEntry {
   id: string;
@@ -258,8 +281,10 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
 
   // General & Prompt state
   const [name, setName] = useState('');
-  // 只在用户碰过名称输入框之后才提示必填，避免打开对话框就红一片
+  // 只在用户实际交互过名称输入框或尝试提交之后才提示必填，避免弹窗挂载时焦点切换误触报错
   const [nameTouched, setNameTouched] = useState(false);
+  const nameInteractedRef = useRef(false);
+  const [advancedSkillsExpanded, setAdvancedSkillsExpanded] = useState(false);
   const [description, setDescription] = useState('');
   const [icon, setIcon] = useState('');
   const [color, setColor] = useState('');
@@ -400,6 +425,9 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   useEffect(() => {
     touchedProfileFieldsRef.current.clear();
     setActiveTab('general');
+    setNameTouched(false);
+    nameInteractedRef.current = false;
+    setAdvancedSkillsExpanded(false);
     if (mode === 'edit' && initial) {
       setName(stripEmojiText(initial.name) || initial.name);
       setDescription(initial.description ?? '');
@@ -471,6 +499,9 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     }
 
     setName('');
+    setNameTouched(false);
+    nameInteractedRef.current = false;
+    setAdvancedSkillsExpanded(false);
     setDescription('');
     setIcon('');
     setColor('');
@@ -1103,8 +1134,21 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   ref={nameInputRef}
                   type="text"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  onBlur={() => setNameTouched(true)}
+                  onPointerDown={() => {
+                    nameInteractedRef.current = true;
+                  }}
+                  onKeyDown={() => {
+                    nameInteractedRef.current = true;
+                  }}
+                  onChange={(e) => {
+                    nameInteractedRef.current = true;
+                    setName(e.target.value);
+                  }}
+                  onBlur={() => {
+                    if (nameInteractedRef.current) {
+                      setNameTouched(true);
+                    }
+                  }}
                   placeholder={t('page.groupNamePlaceholder')}
                   aria-invalid={nameTouched && name.trim() === ''}
                   aria-required
@@ -1261,7 +1305,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         {defaultRuntimeRootId &&
                           !runtimeRoots.some((root) => root.id === defaultRuntimeRootId) && (
                             <option value={defaultRuntimeRootId}>
-                              {selectedRuntimeRootPath || defaultRuntimeRootId}
+                              {formatCompactFolderName(selectedRuntimeRootPath) || t('studySpace.fields.runtimeRootWorkspaceLabel')}
                             </option>
                           )}
                         {runtimeRoots.map((root) => {
@@ -1271,16 +1315,14 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               ? t('studySpace.fields.runtimeRootWorkspaceLabel')
                               : root.id === 'host' && (!rawLabel || rawLabel === 'Host cwd')
                                 ? t('studySpace.fields.runtimeRootHostLabel')
-                                : rawLabel || root.id;
+                                : rawLabel || formatCompactFolderName(root.path) || root.id;
                           const accessSuffix =
                             root.access === 'read_only'
                               ? t('studySpace.fields.runtimeRootReadOnlySuffix')
                               : '';
                           return (
                             <option key={root.id} value={root.id}>
-                              {baseLabel}
-                              {accessSuffix}
-                              {root.path ? ` - ${root.path}` : ''}
+                              {formatCompactRuntimeRootOption(baseLabel, accessSuffix, root.path)}
                             </option>
                           );
                         })}
@@ -1316,11 +1358,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       ) : null}
                     </div>
                     {selectedRuntimeRootPath ? (
-                      <div
-                        className="truncate font-mono text-xs text-muted-foreground"
-                        title={selectedRuntimeRootPath}
-                      >
-                        {selectedRuntimeRootPath}
+                      <div className="truncate font-mono text-xs text-muted-foreground">
+                        {formatCompactFolderName(selectedRuntimeRootPath)}
                       </div>
                     ) : null}
                     <p className="text-xs leading-relaxed text-muted-foreground/60">
@@ -1329,43 +1368,67 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   </div>
                 </PropertyRow>
 
-                <PropertyRow
-                  icon={Lightning}
-                  label={t('page.groupDefaultSkills')}
-                  mobileStacked
-                >
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {skillList.length === 0 ? (
-                      <div className="text-sm text-muted-foreground/50">
-                        {t('page.noSkills')}
+                <div className="py-3">
+                  <DsButton
+                    variant="ghost"
+                    type="button"
+                    data-testid="group-editor-advanced-skills-toggle"
+                    onClick={() => setAdvancedSkillsExpanded((prev) => !prev)}
+                    aria-expanded={advancedSkillsExpanded}
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-0 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-transparent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {advancedSkillsExpanded ? (
+                        <CaretDown size={13} className="shrink-0" aria-hidden="true" />
+                      ) : (
+                        <CaretRight size={13} className="shrink-0" aria-hidden="true" />
+                      )}
+                      <Lightning size={14} className="shrink-0" aria-hidden="true" />
+                      <span>{t('page.groupAdvancedSkills', { defaultValue: '高级能力配置' })}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums text-muted-foreground/75">
+                      {defaultSkillIds.length > 0 ? `${defaultSkillIds.length} / ${skillList.length}` : skillList.length}
+                    </span>
+                  </DsButton>
+                  {advancedSkillsExpanded ? (
+                    <div className="mt-2.5 space-y-2 pl-5" data-testid="group-editor-advanced-skills-panel">
+                      <p className="text-xs leading-relaxed text-muted-foreground/70">
+                        {t('page.groupAdvancedSkillsHint', { defaultValue: '按需为本空间预选内置能力；留空时由 AI 自动按需调用。' })}
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {skillList.length === 0 ? (
+                          <div className="text-sm text-muted-foreground/50">
+                            {t('page.noSkills')}
+                          </div>
+                        ) : (
+                          skillList.map((skill) => {
+                            const checked = defaultSkillIds.includes(skill.id);
+                            const displayName =
+                              t(`skills:builtinNames.${skill.id}`, { defaultValue: '' }) ||
+                              skill.name;
+                            return (
+                              <button
+                                key={skill.id}
+                                type="button"
+                                onClick={() => toggleSkill(skill.id)}
+                                aria-pressed={checked}
+                                className={cn(
+                                  'inline-flex [@media(pointer:coarse)]:min-h-11 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors select-none',
+                                  checked
+                                    ? 'border-primary/30 bg-primary/10 text-primary'
+                                    : 'border-border/35 bg-background text-muted-foreground hover:bg-[var(--interactive-hover)]',
+                                )}
+                              >
+                                {checked ? <Check size={12} /> : null}
+                                <span>{stripEmojiText(displayName) || displayName}</span>
+                              </button>
+                            );
+                          })
+                        )}
                       </div>
-                    ) : (
-                      skillList.map((skill) => {
-                        const checked = defaultSkillIds.includes(skill.id);
-                        const displayName =
-                          t(`skills:builtinNames.${skill.id}`, { defaultValue: '' }) ||
-                          skill.name;
-                        return (
-                          <button
-                            key={skill.id}
-                            type="button"
-                            onClick={() => toggleSkill(skill.id)}
-                            aria-pressed={checked}
-                            className={cn(
-                              'inline-flex [@media(pointer:coarse)]:min-h-11 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors select-none',
-                              checked
-                                ? 'border-primary/30 bg-primary/10 text-primary'
-                                : 'border-border/35 bg-background text-muted-foreground hover:bg-[var(--interactive-hover)]',
-                            )}
-                          >
-                            {checked ? <Check size={12} /> : null}
-                            <span>{stripEmojiText(displayName) || displayName}</span>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </PropertyRow>
+                    </div>
+                  ) : null}
+                </div>
               </div>
 
               {/* Pinned Resources Section */}

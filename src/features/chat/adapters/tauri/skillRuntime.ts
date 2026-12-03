@@ -9,19 +9,11 @@ import type { SendOptions } from '../types';
 import { McpService } from '@/mcp/mcpService';
 import { skillRegistry } from '../../skills/registry';
 import { renderSkillContentWithArtifact } from '../../skills/artifactSkeleton';
-import { getSkillRuntimeAdmissionWithDependencies } from '../../skills/runtimeAdmission';
-import type { SkillDefinition } from '../../skills/types';
-import { BUILTIN_SERVER_ID } from '@/mcp/builtinMcpServer';
-import { LOAD_SKILLS_TOOL_SCHEMA } from '../../skills/progressiveDisclosure';
+import { BUILTIN_SERVER_ID, getAvailableSearchEngines } from '@/mcp/searchEngineAvailability';
+import { EXTERNAL_MCP_SKILL_ID, getRegisteredSkillRuntimeAdmission } from '../../skills/progressiveDisclosure';
+import { buildToolCatalog, externalToolSchema, skillToolSchema } from './sendOptions';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import type { TauriAdapterHost } from './adapterHost';
-
-export function getRegisteredSkillRuntimeAdmission(skill: SkillDefinition) {
-  return getSkillRuntimeAdmissionWithDependencies(
-    skill,
-    (skillId) => skillRegistry.get(skillId),
-  );
-}
 
 export function resolveReplaySkillSnapshot(
   host: TauriAdapterHost,
@@ -92,20 +84,15 @@ export function applyOriginalReplaySkillState(
   // Mark every modern original-replay request as admission-checked, even if
   // the renderer no longer has the historical snapshot locally. This keeps
   // the backend from restoring revoked historical schemas as a fallback.
-  (options as Record<string, unknown>).skillAdmissionErrors = {};
+  options.skillAdmissionErrors = {};
 
   const resolvedReplay = host.resolveReplaySkillSnapshot(messageId, variantId);
   if (!resolvedReplay) {
     return options;
   }
   const { snapshot, runtimeSnapshot } = resolvedReplay;
-  const effectiveSelectedServerIds =
-    (runtimeSnapshot?.selectedMcpServers && runtimeSnapshot.selectedMcpServers.length > 0
-      ? runtimeSnapshot.selectedMcpServers
-      : undefined)
-    ?? (snapshot.effectiveAllowedExternalServers && snapshot.effectiveAllowedExternalServers.length > 0
-      ? snapshot.effectiveAllowedExternalServers
-      : undefined) ?? resolvedReplay.selectedServerIds ?? selectedServerIds;
+  const effectiveSelectedServerIds = runtimeSnapshot?.selectedMcpServers
+    ?? snapshot.effectiveAllowedExternalServers ?? resolvedReplay.selectedServerIds ?? selectedServerIds;
 
   const enabledReplaySkillIds = Array.from(new Set([
     ...(runtimeSnapshot?.activeSkillIds || []),
@@ -125,22 +112,19 @@ export function applyOriginalReplaySkillState(
 
   options.activeSkillIds = replayPinnedSkillIds;
 
-  const skillContents: Record<string, string> = {};
+  const snapshotExternal = [
+    ...(runtimeSnapshot?.mcpToolSchemas ?? []),
+    ...(runtimeSnapshot?.skillEmbeddedTools?.[EXTERNAL_MCP_SKILL_ID] ?? []),
+  ].filter(tool => tool.serverId && tool.serverId !== BUILTIN_SERVER_ID
+    && (!effectiveSelectedServerIds || effectiveSelectedServerIds.includes(tool.serverId)));
+  const externalTools = snapshotExternal.length > 0 ? snapshotExternal
+    : [...new Set(effectiveSelectedServerIds)].filter(id => id !== BUILTIN_SERVER_ID)
+      .flatMap(id => McpService.getCachedToolsFor(id).map(tool => externalToolSchema(id, tool)));
+  const availableEngines = getAvailableSearchEngines();
+  const { mcpToolSchemas, skillContents, skillEmbeddedTools } =
+    buildToolCatalog(skillRegistry.getAll(), availableEngines, externalTools);
   const skillDependencies: Record<string, string[]> = {};
-  const skillEmbeddedTools: Record<string, Array<{ name: string; serverId?: string; description?: string; inputSchema?: unknown }>> = {};
   const skillAdmissionErrors: Record<string, string> = {};
-  const snapshotSkillToolNames = new Set(
-    Object.values(runtimeSnapshot?.skillEmbeddedTools ?? {})
-      .flat()
-      .map((tool) => tool.name)
-      .filter(Boolean),
-  );
-  const replayToolSchemas: Array<{ name: string; serverId?: string; description?: string; inputSchema?: unknown }> = [
-    LOAD_SKILLS_TOOL_SCHEMA,
-    ...((runtimeSnapshot?.mcpToolSchemas ?? []).filter(
-      (schema) => Boolean(schema?.serverId) && !snapshotSkillToolNames.has(schema.name),
-    )),
-  ];
 
   for (const skillId of enabledReplaySkillIds) {
     const skill = skillRegistry.get(skillId);
@@ -164,47 +148,21 @@ export function applyOriginalReplaySkillState(
       skillDependencies[skill.id] = skill.dependencies.filter(Boolean);
     }
     if (skill.embeddedTools && skill.embeddedTools.length > 0) {
-      const embedded = skill.embeddedTools.map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-      }));
-      skillEmbeddedTools[skill.id] = embedded;
-      replayToolSchemas.push(...embedded);
+      skillEmbeddedTools[skill.id] = skill.embeddedTools.map(tool => skillToolSchema(tool, availableEngines));
     }
   }
 
-  (options as Record<string, unknown>).skillContents = skillContents;
-  (options as Record<string, unknown>).replaySkillContents = skillContents;
-  (options as Record<string, unknown>).skillDependencies = skillDependencies;
-  (options as Record<string, unknown>).skillEmbeddedTools = skillEmbeddedTools;
+  options.skillContents = skillContents;
+  options.replaySkillContents = skillContents;
+  options.skillDependencies = skillDependencies;
+  options.skillEmbeddedTools = skillEmbeddedTools;
   // Presence of this field is also the backend contract that the current
   // renderer has re-evaluated replay admission. An empty map is meaningful:
   // the backend must preserve these already-filtered fields instead of
   // restoring older schema/allowlist snapshots over them.
-  (options as Record<string, unknown>).skillAdmissionErrors = skillAdmissionErrors;
+  options.skillAdmissionErrors = skillAdmissionErrors;
 
-  const hasExternalReplaySchemas = replayToolSchemas.some((schema) => Boolean(schema.serverId));
-  if (
-    !hasExternalReplaySchemas
-    && effectiveSelectedServerIds
-    && effectiveSelectedServerIds.length > 0
-  ) {
-    for (const serverId of effectiveSelectedServerIds) {
-      if (serverId === BUILTIN_SERVER_ID) continue;
-      const tools = McpService.getCachedToolsFor(serverId);
-      for (const tool of tools) {
-        replayToolSchemas.push({
-          name: tool.name,
-          serverId,
-          description: tool.description,
-          inputSchema: tool.input_schema,
-        });
-      }
-    }
-  }
-
-  options.mcpToolSchemas = replayToolSchemas;
+  options.mcpToolSchemas = mcpToolSchemas;
   options.mcpTools = effectiveSelectedServerIds;
   return options;
 }

@@ -1,5 +1,7 @@
 import type React from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { lookupDroppedPathKind } from '@/hooks/useTauriDragAndDrop';
 import { nanoid } from 'nanoid';
 import { textbookDstuAdapter } from '@/dstu/adapters/textbookDstuAdapter';
 import { attachmentDstuAdapter } from '@/dstu/adapters/attachmentDstuAdapter';
@@ -119,6 +121,8 @@ export function isImportActionInFlight(isMountedRef: object): boolean {
 }
 
 const UPLOAD_MIME_FALLBACKS: Record<string, string> = {
+  doc: 'application/msword',
+  url: 'application/internet-shortcut',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   xls: 'application/vnd.ms-excel',
@@ -997,13 +1001,67 @@ export async function importPathsIntoLibrary(
 
   debugLog.log('[LearningHub] 导入文件:', paths.length, '个文件');
 
+  const directoryPaths: string[] = [];
+  const filePaths: string[] = [];
+  for (const p of paths) {
+    if (lookupDroppedPathKind(p) === 'directory') {
+      directoryPaths.push(p);
+    } else {
+      filePaths.push(p);
+    }
+  }
+
+  if (directoryPaths.length > 0) {
+    await enqueueImportBatch(
+      isMountedRef,
+      directoryPaths,
+      (dirPath) => `dir::${dirPath}`,
+      async (queuedDirs) => {
+        let importedItems = 0;
+        let skippedItems = 0;
+        for (const dirPath of queuedDirs) {
+          const dirName = extractFileName(dirPath) || 'Folder';
+          try {
+            const res = await invoke<{
+              summary: { imported: number; reused: number; skipped: number; rejected: number; failed: number };
+              rootFolderTitle: string | null;
+            }>('vfs_import_directory', {
+              mode: 'import',
+              droppedDirectoryPath: dirPath,
+              targetFolderId: currentCreatableFolderId,
+              createSubfolder: true,
+            });
+            importedItems += res.summary.imported + res.summary.reused;
+            skippedItems += res.summary.skipped + res.summary.rejected + res.summary.failed;
+          } catch (dirErr) {
+            const errMsg = dirErr instanceof Error ? dirErr.message : String(dirErr);
+            showGlobalNotification(
+              'error',
+              i18n.t('drag_drop:errors.folder_import_failed', { name: dirName, error: errMsg }),
+            );
+          }
+        }
+        if (importedItems > 0) {
+          await handleRefresh();
+          showGlobalNotification(
+            skippedItems > 0 ? 'warning' : 'success',
+            t('finder.dragDrop.importSuccess', { count: importedItems }),
+          );
+        }
+      },
+    );
+    if (filePaths.length === 0) {
+      return;
+    }
+  }
+
   const guidanceNames: Record<'flashcards' | 'mindmap', string[]> = {
     flashcards: [],
     mindmap: [],
   };
   const importablePaths: string[] = [];
 
-  for (const p of paths) {
+  for (const p of filePaths) {
     const name = extractFileName(p);
     const ext = getFileExtension(name);
     if (!MINDMAP_IMPORT_EXTENSIONS.has(ext)) {
@@ -1484,12 +1542,93 @@ export async function importDroppedFiles(
 
   debugLog.log('[LearningHub] 浏览器拖拽导入:', files.length, '个文件');
 
+  const relativeDirGroups = new Map<string, Array<{ file: File; relativePath: string }>>();
+  const flatFiles: File[] = [];
+  for (const file of files) {
+    const rel = typeof file.webkitRelativePath === 'string' ? file.webkitRelativePath.trim() : '';
+    const slashIdx = rel.indexOf('/');
+    if (slashIdx > 0 && slashIdx < rel.length - 1) {
+      const rootName = rel.slice(0, slashIdx);
+      const innerRel = rel.slice(slashIdx + 1);
+      const group = relativeDirGroups.get(rootName) ?? [];
+      group.push({ file, relativePath: innerRel });
+      relativeDirGroups.set(rootName, group);
+    } else {
+      flatFiles.push(file);
+    }
+  }
+
+  if (relativeDirGroups.size > 0) {
+    await enqueueImportBatch(
+      isMountedRef,
+      Array.from(relativeDirGroups.entries()),
+      ([dirName]) => `webdir::${dirName}`,
+      async (queuedDirGroups) => {
+        const { stageBlobUpload, abortStagedUpload } = await import('@/utils/stagedUpload');
+        let importedItems = 0;
+        let skippedItems = 0;
+        for (const [dirName, groupEntries] of queuedDirGroups) {
+          const stagedIds: string[] = [];
+          try {
+            const stagedEntries: Array<{
+              relativePath: string;
+              stagedUploadId: string;
+              name: string;
+              mimeType: string;
+              size: number;
+            }> = [];
+            for (const entry of groupEntries) {
+              const uploadId = await stageBlobUpload(entry.file, { name: entry.file.name });
+              stagedIds.push(uploadId);
+              stagedEntries.push({
+                relativePath: entry.relativePath,
+                stagedUploadId: uploadId,
+                name: entry.file.name,
+                mimeType: resolveUploadMimeType(entry.file.name, entry.file.type, IMAGE_EXTENSIONS.has(getFileExtension(entry.file.name))),
+                size: entry.file.size,
+              });
+            }
+            const res = await invoke<{
+              summary: { imported: number; reused: number; skipped: number; rejected: number; failed: number };
+            }>('vfs_import_directory', {
+              mode: 'import',
+              stagedEntries,
+              folderTitle: dirName,
+              targetFolderId: currentCreatableFolderId,
+              createSubfolder: true,
+            });
+            stagedIds.length = 0;
+            importedItems += res.summary.imported + res.summary.reused;
+            skippedItems += res.summary.skipped + res.summary.rejected + res.summary.failed;
+          } catch (dirErr) {
+            for (const uid of stagedIds) {
+              void abortStagedUpload(uid);
+            }
+            const errMsg = dirErr instanceof Error ? dirErr.message : String(dirErr);
+            showGlobalNotification(
+              'error',
+              i18n.t('drag_drop:errors.folder_import_failed', { name: dirName, error: errMsg }),
+            );
+          }
+        }
+        if (importedItems > 0) {
+          await handleRefresh();
+          showGlobalNotification(
+            skippedItems > 0 ? 'warning' : 'success',
+            t('finder.dragDrop.importSuccess', { count: importedItems }),
+          );
+        }
+      },
+    );
+    if (flatFiles.length === 0) return;
+  }
+
   // ★ P3 引导：apkg/colpkg 等不进资源库，提示到对应模块导入；.xmind/.mmap/.opml/.mm 直接导入为思维导图
   const guidanceNames: Record<'flashcards' | 'mindmap', string[]> = {
     flashcards: [],
     mindmap: [],
   };
-  const importableFiles = files.filter((file) => {
+  const importableFiles = flatFiles.filter((file) => {
     const ext = getFileExtension(file.name);
     if (MINDMAP_IMPORT_EXTENSIONS.has(ext)) {
       return true;

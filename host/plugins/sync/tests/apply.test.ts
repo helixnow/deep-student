@@ -1891,4 +1891,105 @@ suite('apply downloaded changes', () => {
     expect(descriptor.pages[0]?.file_id).toBe('file-new');
     expect(descriptor.pages[0]?.blob_hash).toBe('h1');
   });
+
+  it('[P2-5] resolves vfs_study_space_profiles active memory_folder_id collisions deterministically without quarantine or merging space_id', () => {
+    const db = openTestDatabase();
+    db.exec(`
+      CREATE TABLE vfs_study_space_profiles (
+        space_id TEXT PRIMARY KEY,
+        root_folder_id TEXT,
+        memory_folder_id TEXT,
+        memory_scope TEXT NOT NULL DEFAULT 'space_and_global',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE UNIQUE INDEX idx_vfs_study_space_profiles_memory_folder_unique
+        ON vfs_study_space_profiles(memory_folder_id)
+        WHERE deleted_at IS NULL AND memory_folder_id IS NOT NULL;
+      CREATE TABLE __change_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        operation TEXT NOT NULL CHECK(operation IN ('INSERT', 'UPDATE', 'DELETE')),
+        changed_at TEXT NOT NULL DEFAULT (datetime('now')),
+        sync_version INTEGER DEFAULT 0
+      );
+    `);
+
+    // Case 1: Incoming Space B is newer (`updated_at: 2000` > local Space A `updated_at: 1000`) -> Space B wins `fld_mem_shared`, Space A cleared to NULL
+    db.run(
+      `INSERT INTO vfs_study_space_profiles (space_id, root_folder_id, memory_folder_id, memory_scope, created_at, updated_at, deleted_at)
+       VALUES ('grp_space_a', 'fld_kb_a', 'fld_mem_shared', 'space_isolated', 1000, 1000, NULL)`,
+    );
+    const newerRes = applyDownloadedChanges(
+      db,
+      [
+        change({
+          database_name: 'vfs',
+          table_name: 'vfs_study_space_profiles',
+          record_id: 'grp_space_b',
+          operation: 'Insert',
+          changed_at: '1970-01-01T00:00:02.000Z',
+          source_device_id: 'dev-b',
+          data: {
+            space_id: 'grp_space_b',
+            root_folder_id: 'fld_kb_b',
+            memory_folder_id: 'fld_mem_shared',
+            memory_scope: 'space_isolated',
+            created_at: 2000,
+            updated_at: 2000,
+            deleted_at: null,
+          },
+        }),
+      ],
+      { deviceId: 'dev-a' },
+    );
+    expect(newerRes.failure_count).toBe(0);
+    expect(newerRes.success_count).toBe(1);
+    expect(
+      db.all<{ space_id: string; memory_folder_id: string | null }>(
+        'SELECT space_id, memory_folder_id FROM vfs_study_space_profiles ORDER BY space_id ASC',
+      ),
+    ).toEqual([
+      { space_id: 'grp_space_a', memory_folder_id: null },
+      { space_id: 'grp_space_b', memory_folder_id: 'fld_mem_shared' },
+    ]);
+
+    // Case 2: Incoming Space C is older (`updated_at: 1500` < Space B `updated_at: 2000`) -> Space B keeps `fld_mem_shared`, Space C lands cleanly with `memory_folder_id: null`
+    const olderRes = applyDownloadedChanges(
+      db,
+      [
+        change({
+          database_name: 'vfs',
+          table_name: 'vfs_study_space_profiles',
+          record_id: 'grp_space_c',
+          operation: 'Insert',
+          changed_at: '1970-01-01T00:00:01.500Z',
+          source_device_id: 'dev-c',
+          data: {
+            space_id: 'grp_space_c',
+            root_folder_id: 'fld_kb_c',
+            memory_folder_id: 'fld_mem_shared',
+            memory_scope: 'space_isolated',
+            created_at: 1500,
+            updated_at: 1500,
+            deleted_at: null,
+          },
+        }),
+      ],
+      { deviceId: 'dev-a' },
+    );
+    expect(olderRes.failure_count).toBe(0);
+    expect(olderRes.success_count).toBe(1);
+    expect(
+      db.all<{ space_id: string; memory_folder_id: string | null }>(
+        'SELECT space_id, memory_folder_id FROM vfs_study_space_profiles ORDER BY space_id ASC',
+      ),
+    ).toEqual([
+      { space_id: 'grp_space_a', memory_folder_id: null },
+      { space_id: 'grp_space_b', memory_folder_id: 'fld_mem_shared' },
+      { space_id: 'grp_space_c', memory_folder_id: null },
+    ]);
+  });
 });

@@ -180,6 +180,12 @@ export function resolveIndexableContent(
   return null;
 }
 
+export function nativePdfPages(text: string | null | undefined, pageCount: number | null): string[] | undefined {
+  if (!text || (pageCount !== 1 && !text.includes('\f'))) return undefined;
+  const pages = text.split('\f').map(rustTrim);
+  return !pageCount || pages.length === pageCount ? pages : undefined;
+}
+
 export function resolveIndexablePages(
   db: SqlExecutor,
   resource: VfsResourceRecord,
@@ -197,25 +203,9 @@ export function resolveIndexablePages(
         const pages = parseOcrPagesJsonForPages(pagesJson, sourceId);
         if (pages.length > 0) return pages;
       }
-      const extracted = file.extractedText;
-      const pageCount = file.pageCount;
-      if (extracted !== null && pageCount !== null && pageCount > 0 && rustTrim(extracted) !== '') {
-        const paragraphs = extracted.split('\n\n').filter((part) => rustTrim(part) !== '');
-        if (paragraphs.length > 0) {
-          const perPage = Math.ceil(paragraphs.length / pageCount);
-          const result: PageText[] = [];
-          for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
-            const start = pageIndex * perPage;
-            const end = Math.min((pageIndex + 1) * perPage, paragraphs.length);
-            if (start >= paragraphs.length) break;
-            const pageText = paragraphs.slice(start, end).join('\n\n');
-            if (rustTrim(pageText) !== '') {
-              result.push({ page_index: pageIndex, text: pageText, source_id: sourceId });
-            }
-          }
-          if (result.length > 0) return result;
-        }
-      }
+      const native = nativePdfPages(file.extractedText, file.pageCount);
+      const pages = native?.flatMap((text, page_index) => text ? [{ page_index, text, source_id: sourceId }] : []);
+      if (pages?.length) return pages;
       break;
     }
     case 'exam': {

@@ -47,6 +47,7 @@ import { createEmpty, dstu, type CreatableResourceType } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { VfsErrorCode } from '@/shared/result';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
+import { getMemoryConfig } from '@/api/memoryApi';
 import type { ResourceListItem, ResourceType } from './types';
 import { DotsThree, Gear, ChatCircle, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import {
@@ -101,6 +102,16 @@ import { TabPanelContainer } from './apps/TabPanelContainer';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
 import { confirmTabClose, isTabDirty, requestCloseTabs } from './closeTabGate';
 import { getCreatableFolderId } from './viewGuards';
+import { getMindMapStoreForResource } from '@/features/mindmap';
+import {
+  clearCompanionByResource,
+  clearCompanionBySurface,
+  getActiveChatScope,
+  recordFocusedCompanion,
+  registerClassicCompanionProvider,
+  setExplicitCompanionForSession,
+  type VisibleCompanionEntry,
+} from '@/shared/study-space/companionContext';
 import {
   getQuickAccessTypeFromPath,
   getViewCapabilities,
@@ -416,6 +427,16 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       const existing = prev.find(t => t.resourceId === app.resourceId);
       if (existing) {
         setActiveTabId(existing.tabId);
+        if (existing.type === 'note' || existing.type === 'mindmap') {
+          const scope = getActiveChatScope();
+          recordFocusedCompanion({
+            sessionId: scope.sessionId,
+            spaceId: scope.spaceId,
+            kind: existing.type,
+            id: existing.resourceId,
+            surfaceId: `classic-tab:${existing.tabId}`,
+          });
+        }
         return prev.map(t => t.tabId === existing.tabId ? { ...t, openedAt: Date.now() } : t);
       }
       // 2. 超出上限时 LRU 淘汰最旧的非固定、非活跃 tab
@@ -429,6 +450,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
           .sort((a, b) => a.openedAt - b.openedAt)[0];
         if (toEvict) {
           next = next.filter(t => t.tabId !== toEvict.tabId);
+          clearCompanionBySurface(`classic-tab:${toEvict.tabId}`);
           // ★ r6-review（关标签）：被淘汰的恰是右侧分屏 tab 时同步退出分屏，
           // 避免 splitView.rightTabId 悬空、右侧面板留下空白占位
           setSplitView(prev => (prev?.rightTabId === toEvict.tabId ? null : prev));
@@ -437,6 +459,16 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       // 3. 新建 tab
       const newTab = createTab(app);
       setActiveTabId(newTab.tabId);
+      if (newTab.type === 'note' || newTab.type === 'mindmap') {
+        const scope = getActiveChatScope();
+        recordFocusedCompanion({
+          sessionId: scope.sessionId,
+          spaceId: scope.spaceId,
+          kind: newTab.type,
+          id: newTab.resourceId,
+          surfaceId: `classic-tab:${newTab.tabId}`,
+        });
+      }
       return [...next, newTab];
     });
     // 右侧面板若此前被用户拖压折叠，再次打开/激活任意文件时必须重新弹开
@@ -469,9 +501,14 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // 用户可达入口一律经 closeTabWithSplit → requestCloseTab 过 gate。
   // （dstu deleted/purged 事件通道走自身 setTabs 直删，豁免 gate——实体已删。）
   const closeTab = useCallback((tabId: string) => {
+    clearCompanionBySurface(`classic-tab:${tabId}`);
     setTabs(prev => {
       const idx = prev.findIndex(t => t.tabId === tabId);
       if (idx === -1) return prev;
+      const closing = prev[idx];
+      if (closing && (closing.type === 'note' || closing.type === 'mindmap')) {
+        clearCompanionByResource(closing.type, closing.resourceId);
+      }
       const next = prev.filter(t => t.tabId !== tabId);
       // 激活相邻 tab（避开分屏 tab）
       setActiveTabId(currentId => {
@@ -519,7 +556,15 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const commitCloseTabs = useCallback((tabIds: string[], preferredActiveId: string) => {
     const toClose = new Set(tabIds);
     if (toClose.size === 0) return;
+    for (const id of toClose) {
+      clearCompanionBySurface(`classic-tab:${id}`);
+    }
     setTabs(prev => {
+      for (const tab of prev) {
+        if (toClose.has(tab.tabId) && (tab.type === 'note' || tab.type === 'mindmap')) {
+          clearCompanionByResource(tab.type, tab.resourceId);
+        }
+      }
       const next = prev.filter(t => !toClose.has(t.tabId));
       if (next.length === prev.length) return prev;
       setActiveTabId(currentId => {
@@ -571,6 +616,17 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       return prev;
     });
     setActiveTabId(tabId);
+    const target = tabsRef.current.find(t => t.tabId === tabId);
+    if (target && (target.type === 'note' || target.type === 'mindmap')) {
+      const scope = getActiveChatScope();
+      recordFocusedCompanion({
+        sessionId: scope.sessionId,
+        spaceId: scope.spaceId,
+        kind: target.type,
+        id: target.resourceId,
+        surfaceId: `classic-tab:${target.tabId}`,
+      });
+    }
     setTabs(prev => prev.map(t => t.tabId === tabId ? { ...t, openedAt: Date.now() } : t));
     expandAppPanel();
   }, [expandAppPanel]);
@@ -601,6 +657,77 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // Ctrl+Tab / Ctrl+PageDown → 下一个；Ctrl+Shift+Tab / Ctrl+PageUp → 上一个。
   // 仅在 Learning Hub 视图活跃且有 ≥2 个标签页时拦截按键。
   const { isActive: isLearningHubViewActive } = useViewVisibility('learning-hub');
+  const companionLiveStateRef = useRef({
+    isSmallScreen,
+    isLearningHubViewActive,
+    isAppPanelVisible,
+  });
+  companionLiveStateRef.current = {
+    isSmallScreen,
+    isLearningHubViewActive,
+    isAppPanelVisible,
+  };
+
+  useEffect(() => {
+    const toVisibleEntry = (tab: OpenTab | undefined): VisibleCompanionEntry | null => {
+      if (!tab || (tab.type !== 'note' && tab.type !== 'mindmap')) return null;
+      if (tab.type === 'note') {
+        return {
+          kind: 'note',
+          id: tab.resourceId,
+          title: tab.title,
+          surfaceId: `classic-tab:${tab.tabId}`,
+          source: 'classic',
+          dirty: isTabDirty(tab),
+        };
+      }
+      const store = getMindMapStoreForResource(tab.resourceId);
+      const storeState = store?.getState();
+      return {
+        kind: 'mindmap',
+        id: tab.resourceId,
+        title: storeState?.metadata?.title || tab.title,
+        surfaceId: `classic-tab:${tab.tabId}`,
+        source: 'classic',
+        selectedNodeId: storeState?.focusedNodeId ?? storeState?.selection[0] ?? null,
+        revision: storeState?.metadata?.updatedAt ?? null,
+        dirty: Boolean(storeState?.isDirty || isTabDirty(tab)),
+      };
+    };
+
+    const unregister = registerClassicCompanionProvider({
+      isActive: () => {
+        const live = companionLiveStateRef.current;
+        return !live.isSmallScreen && live.isAppPanelVisible;
+      },
+      listVisibleCompanions: () => {
+        const live = companionLiveStateRef.current;
+        if (live.isSmallScreen || !live.isAppPanelVisible) return [];
+        const currentTabs = tabsRef.current;
+        const currentActiveId = activeTabIdRef.current;
+        const splitRightId = splitViewRef.current?.rightTabId ?? null;
+        const leftTab = currentTabs.find(
+          (tab) => tab.tabId === currentActiveId && tab.tabId !== splitRightId,
+        );
+        const rightTab = splitRightId
+          ? currentTabs.find((tab) => tab.tabId === splitRightId)
+          : undefined;
+        const visible: VisibleCompanionEntry[] = [];
+        const leftEntry = toVisibleEntry(leftTab);
+        if (leftEntry) visible.push(leftEntry);
+        const rightEntry = toVisibleEntry(rightTab);
+        if (rightEntry) visible.push(rightEntry);
+        return visible;
+      },
+    });
+
+    return () => {
+      unregister();
+      for (const tab of tabsRef.current) {
+        clearCompanionBySurface(`classic-tab:${tab.tabId}`);
+      }
+    };
+  }, []);
   useEffect(() => {
     if (!isLearningHubViewActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -801,6 +928,26 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   // 之前顶栏始终显示根标题「学习资源」，用户无法得知当前所在视图。
   // 这里按当前快捷入口类型映射视图标题（与左屏 DstuAppLauncher 菜单文案一致）。
   const finderQuickAccessType = getQuickAccessTypeFromPath(finderCurrentPath);
+  const [memoryRootFolderId, setMemoryRootFolderId] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    getMemoryConfig()
+      .then((cfg) => {
+        if (!cancelled) setMemoryRootFolderId(cfg.memoryRootFolderId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [finderCurrentPath.viewKind]);
+
+  const isInMemoryFolder = useMemo(
+    () =>
+      memoryRootFolderId != null &&
+      (finderCurrentPath.folderId === memoryRootFolderId ||
+        finderBreadcrumbs.some((crumb) => crumb.id === memoryRootFolderId)),
+    [finderBreadcrumbs, finderCurrentPath.folderId, memoryRootFolderId],
+  );
   const centerViewTitle = useMemo(() => {
     const labelMap: Partial<Record<QuickAccessType, string>> = {
       desktop: t('learningHub:finder.quickAccess.desktop'),
@@ -872,7 +1019,8 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
   const mobileHeaderRightActions = useMemo(() => {
     if (screenPosition === 'center') {
       const canSearch = finderViewCapabilities.canSearch;
-      const canCreate = finderViewCapabilities.canCreate;
+      // 记忆文件夹内由 MemoryFolderBanner 承担唯一权威新建入口，避免顶栏/横幅/空态出现多个重复「新建」按钮
+      const canCreate = finderViewCapabilities.canCreate && !isInMemoryFolder;
       if (!canSearch && !canCreate) {
         return undefined;
       }
@@ -1037,6 +1185,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
     activeTab,
     finderViewCapabilities.canSearch,
     finderViewCapabilities.canCreate,
+    isInMemoryFolder,
     mobileCreateMenuOpen,
     openActiveTabSettings,
     canInject,
@@ -1452,7 +1601,7 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       return;
     }
     
-    await injectToChat({
+    const result = await injectToChat({
       sourceId: activeTab.resourceId,
       sourceType,
       name: activeTab.title || t('common:untitled'),
@@ -1460,7 +1609,36 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
         title: activeTab.title,
       },
     });
-  }, [activeTab, injectToChat, t]);
+    if (result.success && (activeTab.type === 'note' || activeTab.type === 'mindmap')) {
+      const scope = getActiveChatScope();
+      if (scope.sessionId) {
+        const store = activeTab.type === 'mindmap' ? getMindMapStoreForResource(activeTab.resourceId) : null;
+        const storeState = store?.getState();
+        setExplicitCompanionForSession(
+          scope.sessionId,
+          {
+            kind: activeTab.type,
+            id: activeTab.resourceId,
+            ...(activeTab.type === 'mindmap'
+              ? {
+                  selectedNodeId: storeState?.focusedNodeId ?? storeState?.selection[0] ?? null,
+                  revision: storeState?.metadata?.updatedAt ?? null,
+                  dirty: Boolean(storeState?.isDirty || isTabDirty(activeTab)),
+                }
+              : {
+                  dirty: isTabDirty(activeTab),
+                }),
+          },
+          {
+            spaceId: scope.spaceId,
+            title: activeTab.title || undefined,
+            surfaceId: `classic-tab:${activeTab.tabId}`,
+            allowSinglePaneDetached: isSmallScreen,
+          },
+        );
+      }
+    }
+  }, [activeTab, injectToChat, isSmallScreen, t]);
 
   const canInjectCurrentResource = useCallback(() => {
     if (!activeTab) return false;

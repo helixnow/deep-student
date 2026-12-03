@@ -124,6 +124,27 @@ export async function consumerMatrix(baseline: boolean, revision?: string, targe
         resolvedType: type, hostWindowId: 'host', isActive: true, focusOnActive: true,
         handleTitleChange: effect('title'), handleSaveStateChange: effect('save'),
         handleCloseApp: effect('close'), setMobileResourcePanelOpen: effect('panel'),
+        pathApi: { getResourceLocation: async (id: string) => {
+          calls.push(['location', id]);
+          return { folderId: 'space-root' };
+        } },
+        useStudySpaceStore: { getState: () => ({
+          groupsById: { space: {} },
+          getStudySpace: () => ({ rootFolderId: 'space-root' }),
+          activeSpaceId: null,
+          setActiveSpace: effect('activeSpace'),
+        }) },
+        require: (id: string) => {
+          if (id !== '@/features/chat') throw new Error(`Unexpected module: ${id}`);
+          return {
+            ensureActiveChatSession: async (options: unknown) => {
+              calls.push(['ensureSession', options]);
+              return 'session';
+            },
+            requestChatSessionNavigation: effect('navigate'),
+          };
+        },
+        getActiveChatScope: () => ({ sessionId: null, spaceId: null }),
         canInject: () => true, injectToChat, activeTab: { type, resourceId: 'resource-id', title: 'Title' },
         setIsInjecting: effect('injecting'), showGlobalNotification: effect('notification'),
         debugLog: { log() {}, error() {}, warn() {} },

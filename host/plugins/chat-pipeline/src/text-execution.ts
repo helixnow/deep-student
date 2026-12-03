@@ -16,9 +16,9 @@ import { buildRunScopedStreamEvent, isRetryableLlmError } from './parallel-exec.
 import { accumulate, fromEstimate, toWireTokenUsage } from './token-usage.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
-import { rustTrim } from '../../../platform/util/index.ts';
-import { parseU64 } from './budget.ts';
-import { runStreamWithWatchdog } from './stream-watchdog.ts';
+import { LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
+import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog,
+  StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
 
 /** L02 unified stream adapter port. Production binding uses llmModel2Streaming, never singleShot. */
 export interface UnifiedTextStream {
@@ -101,7 +101,9 @@ export class TextTurnExecution {
         this.log.info(`[ChatV2::pipeline] Partial results saved on ${reason}: content_len=${utf8ByteLength(ctx.finalContent)}, reasoning_len=${ctx.finalReasoning === null ? 'None' : `Some(${utf8ByteLength(ctx.finalReasoning)})`}`);
       } catch (saveError) { this.log.warn(`[ChatV2::pipeline] Failed to save partial results on ${reason}: ${message(saveError)}`); }
       if (cancelled) emitter.emitStreamCancelled(assistantId);
-      else if (error instanceof ChatV2Error && error.kind === 'ContextWindowExceeded') {
+      else if (error instanceof StreamTimeoutError) {
+        emitter.emitStreamErrorWithDetails(assistantId, error.message, error.code(), error.details);
+      } else if (error instanceof ChatV2Error && error.kind === 'ContextWindowExceeded') {
         const data = error.data as { message: string; details: unknown };
         emitter.emitStreamErrorWithDetails(assistantId, message(error), error.code(), data.details);
       } else emitter.emitStreamError(assistantId, message(error));
@@ -154,22 +156,19 @@ export class TextTurnExecution {
     });
     ctx.currentAdapter = adapter;
     const streamEvent = buildRunScopedStreamEvent(ctx.sessionId, ctx.assistantMessageId, globalThis.crypto.randomUUID(), ctx.options.streamGeneration ?? null);
-    const hooks: LlmStreamHooks = {
+    const activity = new StreamActivity();
+    const hooks: LlmStreamHooks = activity.bind({
       onContentChunk: value => adapter.onContentChunk(value), onReasoningChunk: value => adapter.onReasoningChunk(value),
       onUsage: value => adapter.onUsage(value), onResponseReasoningItem: value => adapter.onResponseReasoningItem(value),
       onThoughtSignature: value => adapter.onThoughtSignature(value), onWebSearch: value => adapter.onWebSearch(value),
       onComplete: () => adapter.onComplete(),
-    };
+    });
     this.events.registerStreamHooks(streamEvent, hooks);
     const guard = new StreamHooksGuard(this.events, this.manager, streamEvent, hooks);
     const messages = [...ctx.chatHistory, ...(ctx.compiledCurrentUserMessage === null ? [] : [ctx.compiledCurrentUserMessage])];
-    const read = (key: string) => { try { return this.readSetting(key); } catch { return null; } }; // helpers.rs:346 .ok().flatten().
-    const rawTimeout = read('chat.stream.timeout_ms');
-    const timeout = rawTimeout === null ? null : parseU64(rawTimeout);
-    // Total limit is 7200s; values beyond it are unreachable by the idle branch.
-    const idleMs = timeout === null || timeout === 0n ? 600_000 : Number(((timeout + 999n) / 1000n) > 7200n ? 7201n : (timeout + 999n) / 1000n) * 1000;
-    const rawCancel = read('chat.stream.auto_cancel_on_timeout');
-    const cancelOnIdle = rawCancel === null || !['0', 'false'].includes(rustTrim(rawCancel).replace(/[A-Z]/g, c => c.toLowerCase()));
+    const idle = loadStreamIdleConfig(this.readSetting,
+      needsExtendedFirstTokenWindow(ctx.options.enableThinking ?? false, messages, turn.config));
+    const hasPartial = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
     try {
       let result: { cancelled: boolean; assistantMessage: string } | undefined;
       for (let retry = 0; ; retry++) {
@@ -180,19 +179,12 @@ export class TextTurnExecution {
               systemPrompt: turn.systemPrompt, streamEvent, messageId: ctx.assistantMessageId, options: ctx.options,
               signal: abandoned, hooks, disableTools: true, sources: ctx.retrievedSources }),
             cancelUpstream: () => { this.events.unregisterStreamHooksIfOwner(streamEvent, hooks); },
-            idleLimitMs: idleMs, totalLimitMs: 7_200_000, cancelOnIdle, idleElapsed: () => adapter.idleElapsedMs() });
+            activity, idleLimitMs: idle.idleMs, firstTokenLimitMs: idle.firstTokenMs,
+            totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idle.cancelOnIdle });
           if (outcome.kind === 'cancelled') throw new ChatV2Error('Cancelled');
-          if (outcome.kind === 'idleTimeout') {
-            this.log.error(retry === 0
-              ? `[ChatV2::pipeline] LLM stream idle timeout after ${outcome.idleSecs}s without data, session=${ctx.sessionId}`
-              : `[ChatV2::pipeline] LLM stream retry idle timeout after ${outcome.idleSecs}s, session=${ctx.sessionId}, retry=${retry}/2`);
-            throw new Error(`LLM stream call timed out: no data received for ${outcome.idleSecs}s`);
-          }
-          if (outcome.kind === 'totalTimeout') {
-            this.log.error(retry === 0
-              ? `[ChatV2::pipeline] LLM stream exceeded absolute limit ${outcome.totalSecs}s, session=${ctx.sessionId}`
-              : `[ChatV2::pipeline] LLM stream retry exceeded absolute limit ${outcome.totalSecs}s, session=${ctx.sessionId}, retry=${retry}/2`);
-            throw new Error(`LLM stream call exceeded absolute time limit (${outcome.totalSecs}s)`);
+          if (outcome.kind !== 'completed') {
+            adapter.flushBuffersSilently();
+            throw new StreamTimeoutError(outcome, hasPartial());
           }
           if (outcome.outcome.ok === false) throw outcome.outcome.error;
           result = outcome.outcome.value;
@@ -200,9 +192,9 @@ export class TextTurnExecution {
           break;
         } catch (error) {
           if (signal.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled')) throw new ChatV2Error('Cancelled');
-          const hasOutput = adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
-          if (hasOutput) this.log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
-          if (hasOutput || retry === 2 || !isRetryableLlmError(message(error))) {
+          if (!(error instanceof StreamTimeoutError)) adapter.flushBuffersSilently();
+          if (hasPartial()) this.log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
+          if (hasPartial() || retry === 2 || !isRetryableLlmError(error)) {
             await guard.cleanup();
             const failedUsage = adapter.getApiUsage();
             if (failedUsage !== null) accumulate(ctx.tokenUsage, failedUsage);

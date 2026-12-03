@@ -53,11 +53,11 @@ describe('full document host service', () => {
   it('counts UTF-8 bytes exactly and retains oversized input without truncation', async () => {
     const { api, replace, retainFailure } = fixture();
     expect(() => assertNoteContentSize('a'.repeat(MAX_NOTE_CONTENT_BYTES))).not.toThrow();
-    expect(() => assertNoteContentSize('🙂'.repeat(MAX_NOTE_CONTENT_BYTES / 4))).not.toThrow();
-    expect(() => assertNoteContentSize('🙂'.repeat(MAX_NOTE_CONTENT_BYTES / 4) + 'a')).toThrow('UTF-8');
+    expect(() => assertNoteContentSize('\u{20000}'.repeat(MAX_NOTE_CONTENT_BYTES / 4))).not.toThrow();
+    expect(() => assertNoteContentSize('\u{20000}'.repeat(MAX_NOTE_CONTENT_BYTES / 4) + 'a')).toThrow(i18n.t('notes:fullDocument.errors.content_too_large'));
     const oversized = '中'.repeat(350000);
     expect(oversized.length).toBeLessThan(MAX_NOTE_CONTENT_BYTES);
-    await expect(api.replaceFullDocument(oversized, api.getFullDocument())).rejects.toThrow('UTF-8');
+    await expect(api.replaceFullDocument(oversized, api.getFullDocument())).rejects.toThrow(i18n.t('notes:fullDocument.errors.content_too_large'));
     expect(replace).not.toHaveBeenCalled();
     expect(retainFailure.mock.calls[0][0]).toBe(oversized);
   });

@@ -13,14 +13,14 @@
   "mobile_drawer": {
     "section_app": "App",
     "section_chat": "Chats",
-    "section_learning": "Learning Resources",
+    "section_learning": "Study Materials",
     "section_study": "Study",
     "section_manage": "Manage"
   },
   "navigation": {
     "batch": "Batch Analysis",
     "textbook_library": "Textbook Library",
-    "rag_query": "RAG Query",
+    "rag_query": "Knowledge Search",
     "anki_generation": "Anki Cards",
     "flashcards": "Flashcards",
     "sessions": "Chats",
@@ -38,7 +38,7 @@
     "translation": "Translation",
     "essay_grading": "Essay Review",
     "canvas_board": "Canvas Board",
-    "learning_hub": "Files",
+    "learning_hub": "Library",
     "media": "Media",
     "extensions": "Extensions",
     "chat_v2": "New Chat",
@@ -57,7 +57,7 @@
     },
     "launcher": {
       "chat_v2": "Chat",
-      "learning_hub": "Hub",
+      "learning_hub": "Library",
       "media": "Media",
       "todo": "Todo",
       "skills_management": "Skills",

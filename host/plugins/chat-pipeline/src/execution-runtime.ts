@@ -5,8 +5,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   BackendEventsSink, ChatV2Emitter, ChatV2Error,
   freezeMemoryKernelSnapshotWithConn, getMemoryKernelSnapshotWithConn,
-  getSessionWithConn,
+  getSessionInferenceBoundaryWithConn, getSessionWithConn,
+  reconcileSessionInferenceBoundaryWithConn,
   type SessionState,
+  type StudyContextResolution,
 } from '../../chat/api.ts';
 import { emitStudyEvent } from '../../plugin-services/api.ts';
 import type { StreamEventSink as LlmStreamEventSink } from '../../llm/api.ts';
@@ -43,8 +45,9 @@ import type { ToolFaceBaselineStore } from './tool-loop.ts';
 import { errorMessage } from './tool-loop.ts';
 import { manifestHasherOf, withRequestManifest } from './request-manifest.ts';
 import { isMultiVariantEnabled, type CompactionRuntime, type ExecutionDependencies } from './execute.ts';
-import { COMPACTION_OWNER_METHODS, type CompactionDependencies, type CompactionOwnerStore } from './compaction-run.ts';
+import { COMPACTION_OWNER_METHODS, type CompactionDependencies, type CompactionFlushScopeSnapshot, type CompactionOwnerStore } from './compaction-run.ts';
 import type { StandardModel2Output } from '../../llm/api.ts';
+import { resolveCompanionPromptBlock } from './companion-context.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { WorkspaceInjectionRuntime } from './workspace-injection.ts';
 import { composeChatToolRuntime } from './tool-runtime.ts';
@@ -52,10 +55,12 @@ import { MemoryFlushRecovery } from './memory-flush-recovery.ts';
 import {
   claimNextPendingMemoryFlushWithConn, completeMemoryFlushWithConn,
   MEMORY_FLUSH_DRAIN_BATCH_SIZE, releaseMemoryFlushWithConn,
-  saveMemoryFlushExtractionWithConn, skipPendingMemoryFlushesWithConn,
-  updateMemoryFlushProgressWithConn,
+  saveMemoryFlushExtractionWithConn, skipClaimedMemoryFlushWithConn,
+  skipPendingMemoryFlushesWithConn, updateMemoryFlushProgressWithConn,
 } from '../repository/memory-flush.ts';
-import type { FlushExtraction } from '../../memory/api.ts';
+import type {
+  FlushExtraction, MemoryExtractionProvenance, MemoryIsolationMode, MemoryOperationScope,
+} from '../../memory/api.ts';
 import { accumulateGoalUsage, createSessionMetadataRuntime, loadActiveGoalSummary, loadLearnerProfileBlock,
   loadProjectAgentsInstructions, loadUserProfile, recordRoundUsage, triggerAutoMemoryExtractionForTurn,
   type AgentsInstructionsPorts } from './execution-capabilities.ts';
@@ -327,6 +332,127 @@ function createBrowserScreenshotInjector(ctx: Context, log: Context['logger']) {
   });
 }
 
+function resolveSessionStudyContext(ctx: Context, sessionId: string): StudyContextResolution | null {
+  const scope = ctx.get('chatRetrievalScope');
+  if (!scope || typeof scope.resolveTurnStudyContext !== 'function') return null;
+  try {
+    return scope.resolveTurnStudyContext(ctx.chatSession.database, sessionId);
+  } catch (error) {
+    ctx.logger.warn(`[ChatV2::pipeline] resolveTurnStudyContext failed (session=${sessionId}): ${errorMessage(error)}`);
+    return { kind: 'unavailable', reason: 'study_context_resolution_threw' };
+  }
+}
+
+function ensureExecutionStudyContext(ctx: Context, execution: PipelineContext): StudyContextResolution | null {
+  if (execution.studyContextResolution != null) return execution.studyContextResolution;
+  const resolved = resolveSessionStudyContext(ctx, execution.sessionId);
+  execution.studyContextResolution = resolved;
+  execution.studyContext = resolved?.kind === 'resolved' ? resolved.value : null;
+  if (execution.workspaceId === null && execution.studyContext?.workspaceId != null) {
+    execution.workspaceId = execution.studyContext.workspaceId;
+  }
+  return resolved;
+}
+
+function toMemoryOperationScope(
+  resolution: StudyContextResolution | null | undefined,
+  sessionId: string,
+  messageId?: string | null,
+): MemoryOperationScope | null {
+  if (resolution === null || resolution === undefined) return null;
+  if (resolution.kind === 'unavailable') {
+    return {
+      sessionId,
+      messageId: messageId ?? null,
+      spaceId: null,
+      memoryScope: 'global_only',
+      unavailable: true,
+      unavailableReason: resolution.reason,
+    };
+  }
+  const sc = resolution.value;
+  return {
+    sessionId,
+    messageId: messageId ?? null,
+    spaceId: sc.spaceId,
+    namespaceFolderId: sc.memoryFolderId ?? null,
+    workspaceId: sc.workspaceId,
+    rootFolderId: sc.rootFolderId,
+    contextLabel: sc.contextLabel,
+    memoryScope: sc.memoryScope,
+  };
+}
+
+function toMemoryExtractionProvenance(
+  resolution: StudyContextResolution | null | undefined,
+  sessionId: string,
+  messageId: string,
+  variantId?: string | null,
+): MemoryExtractionProvenance | null {
+  if (resolution === null || resolution === undefined) return null;
+  if (resolution.kind === 'unavailable') {
+    return {
+      sessionId,
+      messageId,
+      variantId: variantId ?? null,
+      unavailable: true,
+      unavailableReason: resolution.reason,
+    };
+  }
+  const sc = resolution.value;
+  return {
+    sessionId,
+    messageId,
+    variantId: variantId ?? null,
+    spaceId: sc.spaceId,
+    namespaceFolderId: sc.memoryFolderId ?? null,
+    workspaceId: sc.workspaceId,
+    rootFolderId: sc.rootFolderId,
+    contextLabel: sc.contextLabel,
+    memoryScope: sc.memoryScope,
+  };
+}
+
+function wrapHistoryOwnerForBoundary<
+  T extends Pick<PipelineHistoryStore, 'getSessionMessageIdsWithConn' | 'getActiveCompactionWithConn'>,
+>(base: T): T {
+  return {
+    ...base,
+    getSessionMessageIdsWithConn: (conn, sessionId) => {
+      const ids = base.getSessionMessageIdsWithConn(conn, sessionId);
+      let excludedIds: readonly string[] = [];
+      try {
+        excludedIds = getSessionInferenceBoundaryWithConn(conn, sessionId)?.excludedMessageIds ?? [];
+      } catch {
+        excludedIds = [];
+      }
+      if (excludedIds.length === 0) return ids;
+      const excluded = new Set(excludedIds);
+      return ids.filter(id => !excluded.has(id));
+    },
+    getActiveCompactionWithConn: ((conn, sessionId) => {
+      const record = base.getActiveCompactionWithConn(conn, sessionId);
+      if (record === null) return null;
+      let excludedIds: readonly string[] = [];
+      try {
+        excludedIds = getSessionInferenceBoundaryWithConn(conn, sessionId)?.excludedMessageIds ?? [];
+      } catch {
+        excludedIds = [];
+      }
+      if (excludedIds.length === 0) return record;
+      const excluded = new Set(excludedIds);
+      if (
+        excluded.has(record.summaryMessageId)
+        || excluded.has(record.tailStartMessageId)
+        || (record.rangeEndMessageId != null && excluded.has(record.rangeEndMessageId))
+      ) {
+        return null;
+      }
+      return record;
+    }) as T['getActiveCompactionWithConn'],
+  };
+}
+
 /** Resolve the shared runtime, or bind L04/L05/L06 owners in this production composition root. */
 function composeToolRounds(ctx: Context, missing: MissingCapabilityLog, persistence: PipelinePersistence,
   chatDb: () => import('../../../platform/storage/api.ts').DatabaseHandle): ToolRounds | null {
@@ -350,10 +476,10 @@ function composeToolRounds(ctx: Context, missing: MissingCapabilityLog, persiste
       toolResults: execution.toolResults.map(result => ({ toolName: result.toolName, success: result.success,
         input: result.input, output: result.output })), logger: log }),
     saveIntermediateResultsWithRetry: (execution, stage) => persistence.saveIntermediateResultsWithRetry(execution, stage),
-    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget,
-      ctx.get('vfs')?.database ?? null, ctx.get('vfsRepo')?.blobs ?? null, log),
+    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget, ctx),
     buildBrowserScreenshotImageInjection: createBrowserScreenshotInjector(ctx, log),
     resolveActiveApiConfig: execution => resolveActiveApiConfig(llm, execution),
+    resolveStudyContext: sessionId => resolveSessionStudyContext(ctx, sessionId),
   });
 }
 
@@ -402,6 +528,56 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
         const pending = claimNextPendingMemoryFlushWithConn(chatDbHandle, sessionId, workerId, Date.now());
         if (pending === null) break;
         try {
+          let flushScope: MemoryOperationScope | null = null;
+          const skipClaimed = (reason: string): void => {
+            skipClaimedMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, reason, Date.now());
+            try { memory.cleanupFlushReceipts(pending.segmentId); }
+            catch (cleanupErr) { ctx.logger.debug(`[compaction] cleanupFlushReceipts skipped (${pending.segmentId}): ${errorMessage(cleanupErr)}`); }
+            processed += 1;
+          };
+
+          if (pending.scopeStatus !== null && pending.scopeStatus !== undefined && pending.scopeStatus !== 'resolved') {
+            skipClaimed(`unresolvable scope (${pending.scopeStatus})`);
+            continue;
+          }
+          if (pending.scopeStatus === null || pending.scopeStatus === undefined) {
+            const resolved = resolveSessionStudyContext(ctx, pending.sessionId);
+            if (resolved?.kind === 'unavailable') {
+              skipClaimed(`unresolvable pre-upgrade scope (${resolved.reason})`);
+              continue;
+            }
+            flushScope = toMemoryOperationScope(resolved, pending.sessionId);
+          } else {
+            const pendingSpaceId = pending.spaceId ?? null;
+            const pendingFolderId = pending.namespaceFolderId ?? null;
+            if (pendingSpaceId !== null && pendingSpaceId !== '') {
+              const inspectGroup = ctx.get('chatRetrievalScope')?.inspectSpaceGroup;
+              if (typeof inspectGroup === 'function' && inspectGroup(pendingSpaceId) === null) {
+                skipClaimed('originating study space deleted');
+                continue;
+              }
+            }
+            if (pendingFolderId !== null && pendingFolderId !== '') {
+              const vfs = ctx.get('vfs');
+              const folders = ctx.get('vfsRepo')?.folders;
+              if (vfs && folders && !folders.folderExists(vfs.database.getConnSafe(), pendingFolderId)) {
+                skipClaimed('originating memory folder deleted');
+                continue;
+              }
+            }
+            const mode: MemoryIsolationMode = pending.memoryScope === 'space_isolated'
+              || pending.memoryScope === 'space_and_global'
+              || pending.memoryScope === 'global_only'
+              ? pending.memoryScope
+              : (pendingSpaceId ? 'space_and_global' : 'global_only');
+            flushScope = {
+              sessionId: pending.sessionId,
+              spaceId: pendingSpaceId,
+              namespaceFolderId: pendingFolderId,
+              memoryScope: mode,
+            };
+          }
+
           let extraction: FlushExtraction;
           if (pending.extractionJson !== null && pending.extractionJson.trim() !== '') {
             extraction = JSON.parse(pending.extractionJson) as FlushExtraction;
@@ -419,6 +595,7 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
           const applied = await memory.applyFlushExtraction(extraction, {
             segmentId: pending.segmentId,
             sessionId: pending.sessionId,
+            scope: flushScope,
             factsCompleted: pending.factsCompleted,
             activitiesCompleted: pending.activitiesCompleted,
             onProgress: (factsCompleted, activitiesCompleted) => {
@@ -437,7 +614,8 @@ export function composeMemoryFlushRecovery(ctx: Context, missing: MissingCapabil
           }
 
           completeMemoryFlushWithConn(chatDbHandle, pending.segmentId, workerId, Date.now());
-          try { memory.cleanupFlushReceipts(pending.segmentId); } catch { /* non-fatal */ }
+          try { memory.cleanupFlushReceipts(pending.segmentId); }
+          catch (cleanupErr) { ctx.logger.debug(`[compaction] cleanupFlushReceipts failed (${pending.segmentId}): ${errorMessage(cleanupErr)}`); }
           processed += 1;
         } catch (error) {
           const msg = errorMessage(error);
@@ -458,7 +636,7 @@ export function composeCompaction(ctx: Context, missing: MissingCapabilityLog,
   memoryFlushRecovery: MemoryFlushRecovery): CompactionDependencies {
   const llm = ctx.get('llm');
   if (!llm) throw new ChatV2Error('Other', 'compaction requires the llm service');
-  const owner = resolveCompactionOwnerStore(ctx.chatSession);
+  const owner = wrapHistoryOwnerForBoundary(resolveCompactionOwnerStore(ctx.chatSession));
   return {
     llm, owner, log: ctx.logger,
     connection: () => ctx.chatSession.database.getConnSafe(),
@@ -471,6 +649,26 @@ export function composeCompaction(ctx: Context, missing: MissingCapabilityLog,
       return raw.callAgentCompactionRawPrompt(modelConfigId, prompt, sessionId);
     },
     flushPendingMemorySegments: sessionId => memoryFlushRecovery.flushPendingSegments(sessionId),
+    resolveFlushScope: (sessionId): CompactionFlushScopeSnapshot => {
+      const resolved = resolveSessionStudyContext(ctx, sessionId);
+      if (resolved === null) {
+        return { spaceId: null, namespaceFolderId: null, memoryScope: 'global_only', scopeStatus: 'resolved' };
+      }
+      if (resolved.kind === 'unavailable') {
+        return {
+          spaceId: null,
+          namespaceFolderId: null,
+          memoryScope: null,
+          scopeStatus: `unavailable:${resolved.reason}`,
+        };
+      }
+      return {
+        spaceId: resolved.value.spaceId,
+        namespaceFolderId: resolved.value.memoryFolderId ?? null,
+        memoryScope: resolved.value.memoryScope,
+        scopeStatus: 'resolved',
+      };
+    },
   };
 }
 
@@ -490,6 +688,25 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
       return getSessionWithConn(chatDb(), sessionId)?.mode ?? null;
     } catch {
       return null;
+    }
+  };
+  const reconcileExecutionBoundary = (execution: PipelineContext): number => {
+    const resolved = ensureExecutionStudyContext(ctx, execution);
+    if (resolved === null || resolved.kind !== 'resolved') return 1;
+    try {
+      const boundary = reconcileSessionInferenceBoundaryWithConn(
+        chatDb(),
+        execution.sessionId,
+        { spaceId: resolved.value.spaceId, memoryScope: resolved.value.memoryScope },
+        [execution.userMessageId, execution.assistantMessageId],
+      );
+      if (boundary.isolatedTransition) {
+        input.microcompactAnchors?.delete(execution.sessionId);
+      }
+      return boundary.contextGeneration;
+    } catch (error) {
+      log.warn(`[ChatV2::pipeline] reconcileSessionInferenceBoundary failed (session=${execution.sessionId}): ${errorMessage(error)}`);
+      return 1;
     }
   };
   const readSetting = (key: string) => ctx.settings.get(key);
@@ -522,8 +739,10 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
       }
       const memory = ctx.get('memory');
       if (!ctx.get('vfs') || !memory) return;
+      const resolved = ensureExecutionStudyContext(ctx, execution);
+      const provenance = toMemoryExtractionProvenance(resolved, execution.sessionId, execution.assistantMessageId);
       void triggerAutoMemoryExtractionForTurn(memory, log, execution.options.memoryEnabled, execution.userContent,
-        execution.finalContent, execution.toolResults, 'AutoMemory');
+        execution.finalContent, execution.toolResults, 'AutoMemory', provenance);
     },
     onTurnCommitted(execution) {
       void onTurnCommitted(chatDb(), { sessionId: execution.sessionId, assistantMessageId: execution.assistantMessageId,
@@ -538,7 +757,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   };
   const persistence = new PipelinePersistence(chatDb, owner, log);
   const finalPersistence = new PipelineFinalPersistence(chatDb, owner, post, log);
-  const history = new PipelineHistoryLoader(owner, {
+  const historyOwner = wrapHistoryOwnerForBoundary(owner);
+  const history = new PipelineHistoryLoader(historyOwner, {
     getConnection: chatDb,
     getVfsConnection: () => ctx.get('vfs')?.database.getConnSafe() ?? null,
     resolveSnapshot: input.resolveSnapshot,
@@ -550,6 +770,11 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
     logger: log,
     microcompactAnchors: input.microcompactAnchors,
   });
+  const rawLoadChatHistory = history.loadChatHistory.bind(history);
+  history.loadChatHistory = async (execution: PipelineContext): Promise<void> => {
+    reconcileExecutionBoundary(execution);
+    await rawLoadChatHistory(execution);
+  };
   // context_compiler.rs:721–859 owner calls: L02 llmRawPrompt (auxiliary MM) + llmOcrPages (dedicated OCR).
   const raw = ctx.get('llmRawPrompt'), ocrPages = ctx.get('llmOcrPages'), paths = ctx.get('paths');
   const compilePorts: ContextCompilationPorts = raw && ocrPages && paths
@@ -581,14 +806,13 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   if (sessionMetadata === null) missing.note('llmRawPrompt.callAgentChatTitleRawPrompt', 'session title/tags are not generated');
   const agentsPorts: AgentsInstructionsPorts = {
     connection: chatDb, log,
-    workspaceRoot: () => {
+    workspaceRoot: sessionId => {
       const roots = ctx.get('runtimeRoots');
       if (!roots) throw new Error('runtimeRoots service is not available');
-      return roots.rootById('workspace', {}).path;
+      return roots.rootById('workspace', { session_id: sessionId });
     },
     loadAgentsInstructions: root => ctx.chatSession.loadAgentsInstructions(root),
     isDirectory: path => ctx.get('runtimeRoots')?.isDirectory?.(path) ?? false,
-    cwd: () => ctx.get('runtimeRoots')?.currentDir?.() ?? null,
   };
   const memoryPrompt = () => {
     const memory = ctx.get('memory');
@@ -615,18 +839,25 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
 
     persistence, finalPersistence, history, compilePorts,
     prompt: {
-      canvasNote: async () => null,
+      canvasNote: execution => {
+        ensureExecutionStudyContext(ctx, execution);
+        return resolveCompanionPromptBlock(ctx, execution);
+      },
       userProfile: async execution => {
         if (execution.options.memoryEnabled === false) return null;
         const memory = memoryPrompt();
         if (memory === null) return null;
-        return loadUserProfile(memory, log, execution.sessionId, execution.options.memoryEnabled);
+        const resolved = ensureExecutionStudyContext(ctx, execution);
+        const scope = toMemoryOperationScope(resolved, execution.sessionId, execution.userMessageId);
+        return loadUserProfile(memory, log, execution.sessionId, execution.options.memoryEnabled, scope ?? undefined);
       },
       learnerProfile: execution => {
         if (execution.options.memoryEnabled === false) return null;
         const memory = memoryPrompt(), budget = ctx.get('injectionBudget');
         if (memory === null || !budget) return null;
-        return loadLearnerProfileBlock(memory, budget, log, execution.options.memoryEnabled);
+        const resolved = ensureExecutionStudyContext(ctx, execution);
+        const scope = toMemoryOperationScope(resolved, execution.sessionId, execution.userMessageId);
+        return loadLearnerProfileBlock(memory, budget, log, execution.options.memoryEnabled, scope ?? undefined);
       },
       memoryKernel: async execution => {
         const suppressed = { kernel: null, delta: null, handled: true };
@@ -636,10 +867,26 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
           if (!provider || !ctx.get('vfs')) {
             return (provider ?? ctx.get('memory'))?.isPrivacyMode() ? suppressed : { ...suppressed, handled: false };
           }
+          const contextGeneration = reconcileExecutionBoundary(execution);
+          const resolved = execution.studyContextResolution;
+          if (resolved?.kind === 'unavailable') return suppressed;
           const req = {
             sessionId: execution.sessionId,
             memoryEnabled: execution.options.memoryEnabled,
             mode: sessionMode(execution.sessionId),
+            queryHint: execution.userContent,
+            ...(resolved?.kind === 'resolved'
+              ? {
+                  spaceId: resolved.value.spaceId,
+                  memoryScope: resolved.value.memoryScope,
+                  namespaceFolderId: resolved.value.memoryFolderId ?? null,
+                  workspaceId: resolved.value.workspaceId,
+                  rootFolderId: resolved.value.rootFolderId,
+                  folderIds: resolved.value.folderIds,
+                  contextLabel: resolved.value.contextLabel,
+                  contextGeneration,
+                }
+              : {}),
           };
           const prompt = provider.buildSessionPrompt(req, {
             load: () => getMemoryKernelSnapshotWithConn(chatDb(), req.sessionId),
@@ -647,8 +894,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
           });
           return { ...prompt, handled: true };
         } catch (error) {
-          log.warn(`[ChatV2::pipeline] memoryKernel snapshot failed (session=${execution.sessionId}): ${errorMessage(error)}`);
-          return suppressed;
+          log.warn(`[ChatV2::pipeline] memoryKernel snapshot failed (degraded=true, session=${execution.sessionId}): ${errorMessage(error)}`);
+          return { ...suppressed, degraded: true };
         }
       },
       pluginExtensions: async execution => {
@@ -745,8 +992,7 @@ export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execut
     prompt: execution.prompt,
     loadEffectiveSkillState: execution.loadEffectiveSkillState,
     compactForRequest,
-    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget,
-      ctx.get('vfs')?.database ?? null, ctx.get('vfsRepo')?.blobs ?? null, log),
+    buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget, ctx),
     buildBrowserScreenshotImageInjection: createBrowserScreenshotInjector(ctx, log),
     incrementResourceRefsWithinSave: ids => {
       const vfs = ctx.get('vfs'), repo = ctx.get('vfsRepo');
@@ -760,12 +1006,16 @@ export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execut
       }
       log.debug(`[ChatV2::pipeline] Multi-variant: incremented refs for ${ids.length} resources in vfs.db`);
     },
-    triggerAutoMemoryExtraction: (memoryEnabled, userContent, assistantContent, toolResults) => {
+    triggerAutoMemoryExtraction: (memoryEnabled, userContent, assistantContent, toolResults, turnIdentity) => {
       if (memoryEnabled === false) { log.debug('[AutoMemory::MultiVariant] Session memory disabled, skipping auto-extraction'); return; }
       const memory = ctx.get('memory');
       if (!ctx.get('vfs') || !memory) return;
+      const resolved = turnIdentity ? resolveSessionStudyContext(ctx, turnIdentity.sessionId) : null;
+      const provenance = turnIdentity
+        ? toMemoryExtractionProvenance(resolved, turnIdentity.sessionId, turnIdentity.messageId, turnIdentity.variantId ?? null)
+        : undefined;
       void triggerAutoMemoryExtractionForTurn(memory, log, memoryEnabled, userContent, assistantContent,
-        toolResults, 'AutoMemory::MultiVariant');
+        toolResults, 'AutoMemory::MultiVariant', provenance);
     },
     updateSessionSkillState: (sessionId, state) => {
       const update = service.updateSessionSkillStateV2;

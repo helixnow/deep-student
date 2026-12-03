@@ -22,6 +22,7 @@ const DSTU_TOOL_NAMES = [
   'builtin-dstu_set_favorite',
   'builtin-dstu_purge',
   'builtin-dstu_upload_file',
+  'builtin-dstu_import_directory',
 ] as const;
 
 function getTool(skill: SkillDefinition, name: string): ToolSchema {
@@ -109,8 +110,26 @@ describe('phase 2 DSTU organization tool contracts', () => {
     ['builtin-dstu_set_favorite', 'Low'],
     ['builtin-dstu_purge', 'High'],
     ['builtin-dstu_upload_file', 'Medium'],
+    ['builtin-dstu_import_directory', 'Medium'],
   ])('states the authoritative %s risk as %s', (name, risk) => {
     expect(getTool(dstuToolsSkill, name).description).toContain(risk);
+  });
+
+  it('publishes inspect/import directory ingestion with runtime root locators and pagination', () => {
+    const dirTool = getTool(dstuToolsSkill, 'builtin-dstu_import_directory');
+    expect(dirTool.description).toContain('Low');
+    expect(dirTool.description).toContain('Medium');
+    expect(dirTool.inputSchema).toMatchObject({
+      additionalProperties: false,
+      required: ['root_id', 'mode'],
+      properties: {
+        root_id: { type: 'string', minLength: 1 },
+        mode: { type: 'string', enum: ['inspect', 'import'] },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+        offset: { type: 'integer', minimum: 0, default: 0 },
+      },
+    });
+    expect(dirTool.inputSchema.properties).not.toHaveProperty('local_path');
   });
 
   it('describes a usable result for every write instead of claiming only dispatch', () => {

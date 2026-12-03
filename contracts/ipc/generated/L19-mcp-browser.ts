@@ -130,6 +130,53 @@ export type BrowserStateResult = {
   updatedAt: string;
   history: HistoryEntry[];
   agentAutomationSupported: boolean;
+  userTakeover?: boolean;
+  takeoverReason?: string | null;
+  activeTabId?: string | null;
+  refEpoch?: number;
+  sharedTab?: BrowserSharedTabState | null;
+  pendingHandoff?: BrowserPendingHandoffState | null;
+};
+/** BrowserSharedTabState */
+export type BrowserSharedTabState = {
+  kind: "user_tab" | "agent_session";
+  chatSessionId: string;
+  browserSessionId: string;
+  tabId: string;
+  origin: string;
+  title: string;
+  grantedAt: string;
+  refEpoch: number;
+};
+/** BrowserPendingHandoffState */
+export type BrowserPendingHandoffState = {
+  handoffId: string;
+  browserSessionId: string;
+  chatSessionId: string | null;
+  messageId: string | null;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  reason: string;
+  createdAt: string;
+};
+/** BrowserResumeAgentControlResult */
+export type BrowserResumeAgentControlResult = {
+  resumed: boolean;
+  cancelled: boolean;
+  handoffId: string | null;
+  chatSessionId: string | null;
+  messageId: string | null;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string | null;
+  state: BrowserStateResult;
 };
 /** dstu_browser::browser::events::BrowserTitleChangedPayload */
 export type BrowserTitleChangedPayload = {
@@ -539,6 +586,18 @@ export interface Commands {
     result: null;
     error: string;
   };
+  /** host/plugins/browser/index.ts:1 `browser_resume_agent_control` */
+  browser_resume_agent_control: {
+    args: {
+      sessionId?: string | null;
+      handoffId?: string | null;
+      chatSessionId?: string | null;
+      tabId?: string | null;
+      cancel?: boolean | null;
+    };
+    result: BrowserResumeAgentControlResult;
+    error: string;
+  };
   /** host/plugins/browser/index.ts:1 `browser_screenshot` */
   browser_screenshot: {
     args: {
@@ -597,6 +656,17 @@ export interface Commands {
       focus?: boolean | null;
     };
     result: string;
+    error: string;
+  };
+  /** host/plugins/browser/index.ts:1 `browser_share_tab` */
+  browser_share_tab: {
+    args: {
+      sessionId?: string | null;
+      chatSessionId: string;
+      tabId?: string | null;
+      revoke?: boolean | null;
+    };
+    result: BrowserStateResult;
     error: string;
   };
   /** crates/dstu-browser/src/cmd/browser.rs:357 `browser_snapshot` */
@@ -1169,6 +1239,8 @@ export type BrowserReloadCommandArgs = Commands['browser_reload']['args'];
 export type BrowserReloadCommandResult = Commands['browser_reload']['result'];
 export type BrowserRemoteInputCommandArgs = Commands['browser_remote_input']['args'];
 export type BrowserRemoteInputCommandResult = Commands['browser_remote_input']['result'];
+export type BrowserResumeAgentControlCommandArgs = Commands['browser_resume_agent_control']['args'];
+export type BrowserResumeAgentControlCommandResult = Commands['browser_resume_agent_control']['result'];
 export type BrowserScreenshotCommandArgs = Commands['browser_screenshot']['args'];
 export type BrowserScreenshotCommandResult = Commands['browser_screenshot']['result'];
 export type BrowserScrollCommandArgs = Commands['browser_scroll']['args'];
@@ -1179,6 +1251,8 @@ export type BrowserSetSurfaceBoundsCommandArgs = Commands['browser_set_surface_b
 export type BrowserSetSurfaceBoundsCommandResult = Commands['browser_set_surface_bounds']['result'];
 export type BrowserSetSurfaceVisibilityCommandArgs = Commands['browser_set_surface_visibility']['args'];
 export type BrowserSetSurfaceVisibilityCommandResult = Commands['browser_set_surface_visibility']['result'];
+export type BrowserShareTabCommandArgs = Commands['browser_share_tab']['args'];
+export type BrowserShareTabCommandResult = Commands['browser_share_tab']['result'];
 export type BrowserSnapshotCommandArgs = Commands['browser_snapshot']['args'];
 export type BrowserSnapshotCommandResult = Commands['browser_snapshot']['result'];
 export type BrowserSwitchTabCommandArgs = Commands['browser_switch_tab']['args'];

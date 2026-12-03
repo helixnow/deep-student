@@ -8,8 +8,8 @@ import type { BiliLinkDescriptor } from '../api.ts';
 import { BiliAttempt, type BiliAttemptDeps } from './bilibili-attempt.ts';
 import { BiliLookupClient, BILIBILI_API_BASE } from './bilibili-client.ts';
 import {
-  cachedSource, attemptCacheKey, rememberSource, resolvePlayInfo, staleSource,
-  PLAY_SOURCE_TTL_SECONDS, type PlayInfo,
+  cachedSource, attemptCacheKey, rememberSource, resolvePlayInfo, resolvePlayInfoAtQuality, staleSource,
+  PLAY_SOURCE_TTL_SECONDS, PLAYBACK_PROBE_TIMEOUT_MS, type PlaybackProbe, type PlayInfo,
 } from './bilibili-stream.ts';
 import { readLinkDescriptor, type LinkItemRepos } from './bilibili-link-items.ts';
 import { MediaError } from './errors.ts';
@@ -59,8 +59,9 @@ export async function playInfoFor(
   epoch: number,
   attempt: number,
   fresh = false,
+  probe?: PlaybackProbe,
 ): Promise<PlayInfo> {
-  const key = attemptCacheKey(fileId, qn, epoch, attempt);
+  const key = attemptCacheKey(fileId, probe?.sessionQn ?? qn, epoch, attempt);
   const session = await playbackSession(key, deps);
   if (!fresh) {
     const cached = cachedSource(key);
@@ -69,6 +70,11 @@ export async function playInfoFor(
   const descriptor: BiliLinkDescriptor = readLinkDescriptor(
     database.getConnSafe(), repos, database.blobsDir(), fileId);
   const client = new BiliLookupClient(BILIBILI_API_BASE, { attempt: session });
+  if (probe !== undefined) {
+    await session.verifyIdentity(Math.min(probe.deadlineMs, Date.now() + PLAYBACK_PROBE_TIMEOUT_MS));
+    // The range handler commits a candidate only once the CDN serves valid bytes.
+    return await resolvePlayInfoAtQuality(client, descriptor, qn, probe.deadlineMs);
+  }
   await session.verifyIdentity();
   const info = await resolvePlayInfo(client, descriptor, qn);
   const previous = staleSource(key);

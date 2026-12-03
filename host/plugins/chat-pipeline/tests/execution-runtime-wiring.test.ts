@@ -43,7 +43,7 @@ function compose(overrides: Record<string, unknown> = {}) {
     memory, vfs: { database: {} },
     injectionBudget: { defaultConfig: defaultBudgetConfig, newItem: newInjectionItem,
       createManager: (config: ConstructorParameters<typeof InjectionBudgetManager>[0]) => new InjectionBudgetManager(config) },
-    runtimeRoots: { rootById: () => ({ path: workspace }), isDirectory: (target: string) => target === workspace,
+    runtimeRoots: { rootById: () => ({ path: workspace, configured: true }), isDirectory: (target: string) => target === workspace,
       currentDir: () => '/cwd' },
     ...overrides,
   };
@@ -82,7 +82,7 @@ describe('composeExecution wires the pipeline.rs owner capabilities', () => {
   });
   it('usage ledger: rounds go to llmUsage.recordLlmUsageCacheExt', () => {
     const { deps, services, logger } = compose();
-    deps.recordUsage({ model: 'm', promptTokens: 1, completionTokens: 2, reasoningTokens: null, cachedTokens: null,
+    deps.recordUsage({ durationMs: 25, firstTokenMs: 6, model: 'm', promptTokens: 1, completionTokens: 2, reasoningTokens: null, cachedTokens: null,
       cacheWriteTokens: null, sessionId: 'sess', success: true, errorMessage: null, protocol: null, tokenSource: 'api' });
     expect((services.llmUsage as { recordLlmUsageCacheExt: ReturnType<typeof vi.fn> }).recordLlmUsageCacheExt)
       .toHaveBeenCalledWith(expect.objectContaining({ callerType: 'chat_v2', model: 'm', sessionId: 'sess' }));
@@ -93,11 +93,16 @@ describe('composeExecution wires the pipeline.rs owner capabilities', () => {
     expect(await deps.prompt.userProfile(execution())).toBe('### 学习\n偏好图示');
     expect(deps.prompt.agentsInstructions(execution())).toBe(`AGENTS@${workspace}`);
     expect(chatSession.loadAgentsInstructions).toHaveBeenCalledWith(workspace);
-    const fallback = compose({ runtimeRoots: { rootById: () => ({ path: workspace }), isDirectory: () => false, currentDir: () => '/cwd' } });
-    expect(fallback.deps.prompt.agentsInstructions(execution())).toBe('AGENTS@/cwd');
+    const fallback = compose({ runtimeRoots: { rootById: () => ({ path: workspace, configured: true }), isDirectory: () => false, currentDir: () => '/cwd' } });
+    expect(fallback.deps.prompt.agentsInstructions(execution())).toBeNull();
     const absent = compose({ runtimeRoots: undefined });
-    expect(absent.deps.prompt.agentsInstructions(execution())).toBe('AGENTS@null');
+    expect(absent.deps.prompt.agentsInstructions(execution())).toBeNull();
     expect(deps.prompt.activeGoal('sess')).toBe('目标：复习\n状态：active；已用 tokens：0');
+  });
+  it('marks failed memory snapshots as degraded', async () => {
+    const { deps, logger } = compose({ memoryProvider: { buildSessionPrompt() { throw new Error('snapshot unavailable'); } } });
+    expect(await deps.prompt.memoryKernel!(execution())).toEqual({ kernel: null, delta: null, handled: true, degraded: true });
+    expect(warned(logger, 'degraded=true')).toBe(true);
   });
   it('learner profile renders through the memory owner; empty profiles are skipped', () => {
     const { deps, memory, logger } = compose();

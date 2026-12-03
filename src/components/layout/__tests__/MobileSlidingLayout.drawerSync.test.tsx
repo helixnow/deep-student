@@ -1,7 +1,8 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MobileHeaderProvider } from '@/components/layout/MobileHeaderContext';
+import { MobileHeaderProvider, MobileHeaderActiveViewSync, useMobileHeader } from '@/components/layout/MobileHeaderContext';
+import { MobileLayoutProvider } from '@/components/layout/MobileLayoutContext';
 import { MobileSlidingLayout } from '@/components/layout/MobileSlidingLayout';
 import { GlobalPomodoroWidget } from '@/features/pomodoro/components/GlobalPomodoroWidget';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
@@ -133,5 +134,65 @@ describe('MobileSlidingLayout <-> GlobalPomodoroWidget real drawer sync & a11y',
     const confirmBtn = screen.getByTestId('pomodoro-pill-stop-confirm-btn');
     const ariaLabel = confirmBtn.getAttribute('aria-label') ?? '';
     expect(ariaLabel.trim().length).toBeGreaterThan(0);
+  });
+
+  it('keeps MobileInFlowHeader synchronously visible when returning from right panel to center screen', () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 360 });
+    window.dispatchEvent(new Event('resize'));
+    const onScreenPositionChange = vi.fn();
+
+    function LearningHubHeaderProbe({ hideForRightDetail }: { hideForRightDetail: boolean }) {
+      useMobileHeader(
+        'learning-hub',
+        { title: '408 操作系统', showBackButton: true, onBack: vi.fn(), hidden: hideForRightDetail },
+        [hideForRightDetail],
+      );
+      return <div data-testid="center-folder">Folder List</div>;
+    }
+
+    try {
+      const { container, rerender } = render(
+        <MobileLayoutProvider>
+          <MobileHeaderProvider>
+            <MobileHeaderActiveViewSync activeView="learning-hub" />
+            <MobileSlidingLayout
+              sidebar={<div>Sidebar</div>}
+              rightPanel={<div>Note Detail</div>}
+              screenPosition="right"
+              onScreenPositionChange={onScreenPositionChange}
+              showSidebarAppNavigation={false}
+            >
+              <LearningHubHeaderProbe hideForRightDetail={true} />
+            </MobileSlidingLayout>
+          </MobileHeaderProvider>
+        </MobileLayoutProvider>,
+      );
+
+      rerender(
+        <MobileLayoutProvider>
+          <MobileHeaderProvider>
+            <MobileHeaderActiveViewSync activeView="learning-hub" />
+            <MobileSlidingLayout
+              sidebar={<div>Sidebar</div>}
+              rightPanel={<div>Note Detail</div>}
+              screenPosition="center"
+              onScreenPositionChange={onScreenPositionChange}
+              showSidebarAppNavigation={false}
+            >
+              <LearningHubHeaderProbe hideForRightDetail={false} />
+            </MobileSlidingLayout>
+          </MobileHeaderProvider>
+        </MobileLayoutProvider>,
+      );
+
+      const header = container.querySelector('header');
+      expect(header).not.toBeNull();
+      expect(header?.className).not.toContain('opacity-0');
+      expect(screen.getByText('408 操作系统')).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
   });
 });

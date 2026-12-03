@@ -1276,7 +1276,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             }}
             title={t('todo:links.openFromRow', { count: links.length })}
             aria-label={t('todo:links.openFromRow', { count: links.length })}
-            className="hidden @[440px]/todo-row:inline-flex flex-shrink-0 opacity-40 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="hidden @[440px]/todo-row:inline-flex flex-shrink-0 opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-70 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
           >
             <Paperclip size={16} />
           </DsButton>
@@ -1318,7 +1318,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             'hidden @[440px]/todo-row:inline-flex flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
             isSelected
               ? 'text-primary opacity-100'
-              : 'opacity-65 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-85',
+              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-85',
           )}
         >
           <CaretRight size={15} weight="bold" />
@@ -1342,7 +1342,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
               'flex-shrink-0 transition-opacity duration-100 !p-1.5 [@media(pointer:coarse)]:!p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
               isFocusing
                 ? 'text-primary opacity-100'
-                : 'opacity-40 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-75',
+                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-75',
             )}
           >
             {isFocusing ? <Brain size={16} weight="duotone" /> : <Play size={16} />}

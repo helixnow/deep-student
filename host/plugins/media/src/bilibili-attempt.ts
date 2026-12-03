@@ -594,12 +594,13 @@ export class BiliAttempt {
     throw new BiliRequestError('redirect-limit', 'B 站请求跳转次数过多');
   }
 
-  async verifyIdentity(): Promise<void> {
+  async verifyIdentity(deadlineMs?: number): Promise<void> {
     if (this.connection === null) return;
     const response = await this.execute({
       kind: 'api',
       url: new URL('https://api.bilibili.com/x/web-interface/nav'),
       maxBytes: API_LIMIT,
+      deadlineMs,
     });
     const account = decodeAccount({
       status: response.status,

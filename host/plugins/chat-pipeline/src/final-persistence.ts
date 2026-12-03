@@ -191,10 +191,17 @@ export class PipelineFinalPersistence {
         try { return this.store.getMessageWithConn(conn, ctx.assistantMessageId)?.blockIds ?? []; }
         catch { return []; } // Rust optional query/JSON errors ignored at persistence.rs:1301–1325.
       })();
-    for (const id of existingIds) {
+    const originalIds = options.isContinue === true
+      ? existingMessage?.variants?.find(variant => variant.id === targetVariantId)?.blockIds ?? existingIds
+      : existingIds;
+    const continuedIds: string[] = [];
+    for (const id of originalIds) {
       if (preservedIds.has(id) || siblingVariantBlockIds.has(id) || ids.includes(id)) continue;
-      this.log.info(`[ChatV2::pipeline] 🔧 P37: Preserving frontend-appended block_id: ${id}`); ids.push(id);
+      this.log.info(`[ChatV2::pipeline] Preserving existing block_id: ${id}`);
+      if (options.isContinue === true) continuedIds.push(id);
+      else ids.push(id);
     }
+    ids.unshift(...continuedIds);
     for (const block of preserved.filter(b => !ids.includes(b.id)).sort((a, b) => a.blockIndex - b.blockIndex)) {
       if (!ids.includes(block.id)) ids.splice(Math.min(block.blockIndex, ids.length), 0, block.id);
     }
@@ -206,16 +213,24 @@ export class PipelineFinalPersistence {
     const model = ctx.modelDisplayName ?? [options.model2OverrideId, options.modelId].find(id => id != null && !isConfigIdFormat(id));
     const skillSnapshot = buildReplaySkillPayloadSnapshot(options);
     const anchors = options.skillInjectionAnchors;
+    const previousMeta = options.isContinue === true ? { ...existingMessage?._meta } : {};
+    delete previousMeta.stoppedByUser;
+    delete previousMeta.terminalError;
+    const previousParams = previousMeta.chatParams as { roundTimings?: unknown } | null | undefined;
+    if (ctx.roundTimings.length) {
+      chatParams.roundTimings = [...(Array.isArray(previousParams?.roundTimings) ? previousParams.roundTimings : []), ...ctx.roundTimings];
+    }
     const meta = {
+      ...previousMeta,
       ...(model == null ? {} : { modelId: model }),
       ...(ctx.executionSnapshot === null ? {} : { executionSnapshot: structuredClone(ctx.executionSnapshot) }),
       chatParams, usage: toWireTokenUsage(ctx.tokenUsage),
       ...([ctx.retrievedSources.rag, ctx.retrievedSources.memory, ctx.retrievedSources.webSearch].some(v => v != null)
         ? { sources: structuredClone(ctx.retrievedSources) } : {}),
-      ...(ctx.toolResults.length ? { toolResults: cloneAgentJson(ctx.toolResults) } : {}),
+      ...(ctx.toolResults.length ? { toolResults: [...(previousMeta.toolResults ?? []), ...cloneAgentJson(ctx.toolResults)] } : {}),
       ...(ctx.contextSnapshot.userRefs.length || ctx.contextSnapshot.retrievalRefs.length ? { contextSnapshot: structuredClone(ctx.contextSnapshot) } : {}),
       ...(skillSnapshot === null ? {} : { skillRuntimeBefore: structuredClone(skillSnapshot), skillRuntimeAfter: structuredClone(skillSnapshot) }),
-      ...(ctx.responseReasoningByToolCallId.size ? { responseReasoningItems: Object.fromEntries(ctx.responseReasoningByToolCallId) } : {}),
+      ...(ctx.responseReasoningByToolCallId.size ? { responseReasoningItems: { ...previousMeta.responseReasoningItems, ...Object.fromEntries(ctx.responseReasoningByToolCallId) } } : {}),
       ...(anchors != null && ((anchors.turnSkillIds?.length ?? 0) || (anchors.toolAnchored?.length ?? 0)) ? { skillInjectionAnchors: structuredClone(anchors) } : {}),
       ...(ctx.responseWebSearchItems.length ? { openai_responses_web_search_items: structuredClone(ctx.responseWebSearchItems) } : {}),
       ...(ctx.aborted ? { stoppedByUser: true } : {}),

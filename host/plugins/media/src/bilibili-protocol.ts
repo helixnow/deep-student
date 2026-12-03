@@ -4,20 +4,20 @@
  *
  * `main` forwards `bilistream://localhost/{fileId}` here (Windows uses
  * `http://bilistream.localhost/...` and rewrites it).  The handler keeps the
- * Rust Range semantics: 64 KiB for the first chunk, 512 KiB afterwards,
- * one stale-URL refresh, CORS for the WebView origins, and the exact error
- * messages/status codes.
+ * Range semantics: 64 KiB for the first chunk, 512 KiB afterwards, a
+ * stale-URL refresh, and CORS for the WebView origins.
  */
 import type { ProtocolReply, ProtocolRequestInfo } from '../../../kernel/api.ts';
 import {
   INITIAL_CHUNK_BYTES, STREAM_CHUNK_BYTES, PROTOCOL_TIMEOUT_MS,
-  attemptCacheKey, fetchCandidates, parseContentRange,
-  parseStreamPath, parseStreamQuery, queryU32, upstreamRange,
-  type BiliAttemptLike, type PlayInfo, type Representation,
+  attemptCacheKey, canRetryPlayInfo, fetchCandidates, parseContentRange,
+  parseStreamPath, parseStreamQuery, playbackQualities, queryU32, upstreamRange,
+  type BiliAttemptLike, type PlaybackProbe, type PlayInfo, type Representation, type Upstream,
 } from './bilibili-stream.ts';
 
 const DEFAULT_CORS_ORIGIN = 'tauri://localhost';
 const PROTOCOL_DEADLINE_MS = PROTOCOL_TIMEOUT_MS;
+const TIMEOUT_MESSAGE = '视频加载超时，请重试或在 B 站打开';
 
 function isAllowedOrigin(origin: string): boolean {
   return origin === 'tauri://localhost'
@@ -112,6 +112,7 @@ export interface BiliStreamProtocolOperations {
     epoch: number,
     attempt: number,
     fresh: boolean,
+    probe: PlaybackProbe,
   ): Promise<PlayInfo>;
   remember(key: string, info: PlayInfo): void;
   emitError(payload: BiliProtocolErrorPayload): void;
@@ -120,7 +121,7 @@ export interface BiliStreamProtocolOperations {
 }
 
 const gates = new Map<string, Promise<void>>();
-const representations = new Map<string, Representation>();
+const representations = new Map<string, Representation & { quality: number }>();
 
 /** Test hook: clear the per-session gate/representation tables. */
 export function resetBiliStreamProtocolState(): void {
@@ -141,6 +142,27 @@ async function withGate<T>(key: string, operation: () => Promise<T>): Promise<T>
     release();
     if (gates.get(key) === chained) gates.delete(key);
   }
+}
+
+function rangeResponse(
+  request: ProtocolRequestInfo,
+  method: string,
+  upstream: Extract<Upstream, { kind: 'ok' }>,
+  total: number,
+): ProtocolReply {
+  const contentType = upstream.contentType;
+  const headers: Record<string, string> = {
+    'Accept-Ranges': 'bytes',
+    'Content-Type': contentType?.startsWith('video/') || contentType?.startsWith('audio/')
+      ? contentType : 'video/mp4',
+  };
+  if (method === 'HEAD') {
+    headers['Content-Length'] = String(total);
+    return response(request, 200, headers, new Uint8Array(0));
+  }
+  if (upstream.contentRange !== null) headers['Content-Range'] = upstream.contentRange;
+  headers['Content-Length'] = String(upstream.body.length);
+  return response(request, upstream.status, headers, upstream.body);
 }
 
 async function handleInner(
@@ -172,94 +194,77 @@ async function handleInner(
 
   return await withGate(sessionKey, async () => {
     const rangeHeader = header(request, 'range');
-    let range: [number, number] | null;
-    if (rangeHeader !== null && rangeHeader.startsWith('bytes=-')) {
-      // Rust resolves a suffix only from a known total size; otherwise 416.
-      let size: number | null = null;
-      try { size = (await operations.playInfo(fileId, qn, epoch, attempt, false)).size; }
-      catch { size = null; }
-      const suffix = positiveU64(rangeHeader.slice('bytes=-'.length));
-      if (suffix !== null && size !== null && size > 0) {
-        const length = Math.min(suffix, size, STREAM_CHUNK_BYTES);
-        range = [size - length, size - 1];
-      } else {
-        range = null;
-      }
-    } else {
-      range = upstreamRange(rangeHeader);
-    }
-    if (range === null) return textError(request, 416, 'Range Not Satisfiable');
+    const suffix = rangeHeader?.startsWith('bytes=-')
+      ? positiveU64(rangeHeader.slice('bytes=-'.length)) : null;
+    const requestedRange = upstreamRange(rangeHeader);
+    if (suffix === null && requestedRange === null) return textError(request, 416, 'Range Not Satisfiable');
 
-    let [start, end] = range;
-    if (method === 'HEAD') end = start;
-    else if (start === 0) end = Math.min(end, INITIAL_CHUNK_BYTES - 1);
-
-    let fresh = false;
-    let originalQuality: number | null = null;
     const representation = representations.get(sessionKey) ?? null;
+    // Once a range has been served, later ranges must come from the same rendition.
+    const qualities = representation === null ? playbackQualities(qn) : [representation.quality];
+    let refreshed = false;
+    let fresh = false;
+    let failure: string | null = null;
+    const probe = { sessionQn: qn, deadlineMs };
 
-    for (let pass = 0; pass < 2; pass += 1) {
-      let info: PlayInfo;
-      try {
-        info = await operations.playInfo(fileId, qn, epoch, attempt, fresh);
-      } catch (error) {
-        return textError(request, 502, error instanceof Error ? error.message : String(error));
-      }
-      if (fresh && originalQuality !== null && originalQuality !== info.quality) {
-        return textError(request, 502, '视频清晰度已改变，请重新开始播放');
-      }
-      originalQuality = info.quality;
-
-      const [upstream, successfulUrl] = await fetchCandidates(
-        session, info, start, end, deadlineMs, representation);
-      if (successfulUrl !== null && successfulUrl !== info.url) {
-        const previous = info.url;
-        info.url = successfulUrl;
-        info.backup_urls = info.backup_urls.filter(url => url !== successfulUrl);
-        info.backup_urls.push(previous);
-        operations.remember(sessionKey, info);
-      }
-
-      switch (upstream.kind) {
-        case 'ok': {
-          const parsed = upstream.contentRange === null
-            ? null : parseContentRange(upstream.contentRange);
-          if (parsed !== null && !representations.has(sessionKey)) {
-            representations.set(sessionKey, {
-              url: info.url,
-              etag: upstream.etag,
-              total: parsed[2],
-            });
-          }
-          const contentType = upstream.contentType !== null
-            && (upstream.contentType.startsWith('video/')
-              || upstream.contentType.startsWith('audio/'))
-            ? upstream.contentType
-            : 'video/mp4';
-          const headers: Record<string, string> = {
-            'Accept-Ranges': 'bytes',
-            'Content-Type': contentType,
-          };
-          if (method === 'HEAD') {
-            const total = parsed === null ? upstream.body.length : parsed[2];
-            headers['Content-Length'] = String(total);
-            return response(request, 200, headers, new Uint8Array(0));
-          }
-          if (upstream.contentRange !== null) headers['Content-Range'] = upstream.contentRange;
-          headers['Content-Length'] = String(upstream.body.length);
-          return response(request, upstream.status, headers, upstream.body);
+    for (const quality of qualities) {
+      while (Date.now() < deadlineMs) {
+        let info: PlayInfo;
+        try {
+          info = await operations.playInfo(fileId, quality, epoch, attempt, fresh, probe);
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+          if (!canRetryPlayInfo(error)) return textError(request, 502, failure);
+          break;
         }
-        case 'stale':
-          if (!fresh) { fresh = true; break; }
-          return textError(request, 502,
-            `B 站视频服务器拒绝了请求（HTTP ${upstream.status}）`);
-        case 'failed':
-          return textError(request, 502, upstream.message);
-        case 'unsatisfiable':
+        if (representation !== null && info.quality !== representation.quality) {
+          return textError(request, 502, '视频清晰度已改变，请重新开始播放');
+        }
+
+        let range = requestedRange;
+        if (suffix !== null) {
+          const size = representation?.total ?? info.size;
+          if (size === null || size <= 0) break;
+          range = [size - Math.min(suffix, size, STREAM_CHUNK_BYTES), size - 1];
+        }
+        if (range === null) break;
+        const start = range[0];
+        let end = range[1];
+        if (method === 'HEAD') end = start;
+        else if (start === 0) end = Math.min(end, INITIAL_CHUNK_BYTES - 1);
+
+        const [upstream, successfulUrl] = await fetchCandidates(
+          session, info, start, end, deadlineMs, representation);
+        if (Date.now() >= deadlineMs) return textError(request, 504, TIMEOUT_MESSAGE);
+        if (upstream.kind === 'ok') {
+          const total = parseContentRange(upstream.contentRange ?? '')?.[2] ?? upstream.body.length;
+          const url = successfulUrl ?? info.url;
+          if (representation === null) {
+            representations.set(sessionKey, { url, etag: upstream.etag, total, quality: info.quality });
+          }
+          operations.remember(sessionKey, url === info.url ? info : {
+            ...info, url, backup_urls: [...info.backup_urls.filter(backup => backup !== url), info.url],
+          });
+          return rangeResponse(request, method, upstream, total);
+        }
+        if (upstream.kind === 'unsatisfiable') {
           return response(request, 416, { 'Content-Range': upstream.range }, new Uint8Array(0));
+        }
+        if (upstream.kind === 'stale' && !refreshed) {
+          refreshed = true;
+          fresh = true;
+          continue;
+        }
+        failure = upstream.kind === 'stale'
+          ? `B 站视频服务器拒绝了请求（HTTP ${upstream.status}）` : upstream.message;
+        break;
       }
+      fresh = true;
     }
-    return textError(request, 502, 'B 站视频暂时无法播放');
+    if (Date.now() >= deadlineMs) return textError(request, 504, TIMEOUT_MESSAGE);
+    if (failure === null) return textError(request, 416, 'Range Not Satisfiable');
+    return textError(request, 502, representation === null
+      ? `B 站所有可用清晰度均无法播放：${failure}` : failure);
   });
 }
 
@@ -277,7 +282,7 @@ export function createBiliStreamProtocolHandler(
     let result: ProtocolReply;
     try {
       const timeout = new Promise<ProtocolReply>(resolve => {
-        timer = setTimeout(() => resolve(textError(request, 504, '视频加载超时，请重试或在 B 站打开')), timeoutMs);
+        timer = setTimeout(() => resolve(textError(request, 504, TIMEOUT_MESSAGE)), timeoutMs);
       });
       result = await Promise.race([
         handleInner(request, operations, started + timeoutMs)

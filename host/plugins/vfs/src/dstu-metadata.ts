@@ -1,6 +1,8 @@
 /** dstu/handlers.rs `dstu_set_metadata` (handlers.rs:3349-4225). */
 import { CommandError } from '../../../kernel/api.ts';
-import type { VfsDatabase } from '../api.ts';
+import { parseRfc3339 } from '../../../platform/time/index.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
+import type { VfsDatabase, VfsNote } from '../api.ts';
 import { DstuFailure } from './dstu-error.ts';
 import { getFileNode } from './dstu-get.ts';
 import {
@@ -31,11 +33,16 @@ import {
   updateFolderWithConn,
 } from '../repository/folders.ts';
 import {
+  getActiveNoteFolderIdWithConn,
+  loadExcludedSystemAndMemoryFolderIdsWithConn,
+} from '../repository/resource-scope.ts';
+import {
   getEssaySessionWithConn,
   getEssayWithConn,
   getExamWithConn,
   getFileWithConn,
   getMindmapWithConn,
+  getNoteWithConn,
   getTextbookWithConn,
   getTranslationWithConn,
 } from '../repository/resources.ts';
@@ -596,4 +603,204 @@ export function setMetadataCommand(
     emitDstuWatchEvent(deps, updatedEvent(args.path, node));
     return null;
   });
+}
+
+const STUDY_REVIEW_DATE_KEY = 'study_review_date';
+
+export function isValidStudyCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number) as [number, number, number];
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day) || year < 1970 || year > 9999) {
+    return false;
+  }
+  const date = new Date(Date.UTC(0, 0, 1));
+  date.setUTCFullYear(year, month - 1, day);
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+export interface NoteReviewStudyContextLike {
+  readonly spaceId: string | null;
+  readonly rootFolderId: string | null;
+  readonly folderIds: readonly string[];
+  readonly kbRestricted?: boolean;
+  readonly mountedResourceIds?: readonly string[];
+}
+
+export type NoteReviewStudyContextResolutionLike =
+  | { readonly kind: 'resolved'; readonly value: NoteReviewStudyContextLike }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
+export interface SetNoteReviewDateArgs {
+  noteId: string;
+  reviewDate: string | null;
+  expectedUpdatedAt: string;
+  studyContext?: NoteReviewStudyContextLike | null;
+  studyContextResolution?: NoteReviewStudyContextResolutionLike | null;
+  canvasNoteId?: string | null;
+  extraMemoryRootIds?: readonly (string | null | undefined)[];
+}
+
+export interface SetNoteReviewDateResult {
+  note: VfsNote;
+  node: DstuNode;
+  reviewDate: string | null;
+  previousReviewDate: string | null;
+  updatedAt: string;
+}
+
+export class NoteReviewDateConflictError extends Error {
+  readonly currentUpdatedAt: string;
+  readonly expectedUpdatedAt: string;
+  constructor(noteId: string, expectedUpdatedAt: string, currentUpdatedAt: string) {
+    super(
+      `Optimistic lock conflict for note ${noteId}: expected updated_at='${expectedUpdatedAt}', actual='${currentUpdatedAt}'`,
+    );
+    this.name = 'NoteReviewDateConflictError';
+    this.expectedUpdatedAt = expectedUpdatedAt;
+    this.currentUpdatedAt = currentUpdatedAt;
+  }
+}
+
+function isHiddenSystemNoteTitle(title: string | null | undefined): boolean {
+  if (typeof title !== 'string') return false;
+  const trimmed = rustTrim(title);
+  return utf8ByteLength(trimmed) > 4 && trimmed.startsWith('__') && trimmed.endsWith('__');
+}
+
+export function setNoteReviewDateCommand(
+  deps: DstuSetMetadataDeps,
+  args: SetNoteReviewDateArgs,
+): SetNoteReviewDateResult {
+  if (args.studyContextResolution?.kind === 'unavailable') {
+    throw new Error(
+      `STUDY_CONTEXT_UNAVAILABLE: 学习空间上下文当前不可用（${args.studyContextResolution.reason}），已拒绝设置笔记复习日期`,
+    );
+  }
+  const rawNoteId = rustTrim(args.noteId);
+  if (rawNoteId === '') {
+    throw new Error('INVALID_ARGS: note_id must be a non-empty string');
+  }
+  const expected = rustTrim(args.expectedUpdatedAt);
+  if (expected === '') {
+    throw new Error('INVALID_ARGS: expected_updated_at must be a non-empty string');
+  }
+  const normalizedDate = args.reviewDate === null ? null : rustTrim(args.reviewDate);
+  if (normalizedDate !== null && !isValidStudyCalendarDate(normalizedDate)) {
+    throw new Error('INVALID_ARGS: date must be null or a valid YYYY-MM-DD calendar date');
+  }
+
+  const normalizedTarget = rawNoteId.startsWith('/') ? rawNoteId : `/${rawNoteId}`;
+  const resolved = resolveTarget(deps, normalizedTarget);
+  if (resolved.resourceType !== 'notes') {
+    throw new Error(`INVALID_ARGS: resource '${rawNoteId}' is not a note`);
+  }
+  const noteId = resolved.id;
+  const conn = deps.database.getConnSafe();
+  const current = getNoteWithConn(conn, noteId);
+  if (current === undefined || current.deletedAt !== undefined) {
+    throw new Error(`NOT_FOUND: Note not found: ${noteId}`);
+  }
+
+  // Enforce unconditional system/memory subtree exclusion and TurnStudyContext scope
+  // BEFORE comparing expectedUpdatedAt so unauthorized callers cannot probe timestamps.
+  const excludedFolderIds = loadExcludedSystemAndMemoryFolderIdsWithConn(
+    conn,
+    args.extraMemoryRootIds ?? [],
+  );
+  const folderId = getActiveNoteFolderIdWithConn(conn, noteId);
+  if (isHiddenSystemNoteTitle(current.title) || (folderId !== null && excludedFolderIds.has(folderId))) {
+    throw new Error(
+      'PERMISSION_DENIED: 系统或记忆笔记受保护，禁止通过 note_set_review_date 设置复习日期；请改用 memory_* 工具',
+    );
+  }
+
+  const study =
+    args.studyContextResolution?.kind === 'resolved'
+      ? args.studyContextResolution.value
+      : (args.studyContext ?? null);
+  const kbRestricted =
+    study !== null && (study.kbRestricted ?? (study.spaceId !== null || study.folderIds.length > 0));
+  if (kbRestricted) {
+    const allowedFolderIds = new Set(study!.folderIds.filter((id) => !excludedFolderIds.has(id)));
+    const mountedIds = new Set(study!.mountedResourceIds ?? []);
+    const companionId = typeof args.canvasNoteId === 'string' ? rustTrim(args.canvasNoteId) : '';
+    const allowed =
+      (folderId !== null && allowedFolderIds.has(folderId))
+      || mountedIds.has(noteId)
+      || (typeof current.resourceId === 'string' && mountedIds.has(current.resourceId))
+      || (companionId !== '' && companionId === noteId);
+    if (!allowed) {
+      throw new Error(`NOT_FOUND: Note not found: ${noteId}`);
+    }
+  }
+
+  let effectiveExpected = expected;
+  if (effectiveExpected !== current.updatedAt && /^\d{10,16}$/.test(effectiveExpected)) {
+    const currentMillis = parseRfc3339(current.updatedAt)?.millis;
+    if (currentMillis !== undefined && currentMillis === Number(effectiveExpected)) {
+      effectiveExpected = current.updatedAt;
+    }
+  }
+  if (effectiveExpected !== current.updatedAt) {
+    throw new NoteReviewDateConflictError(noteId, expected, current.updatedAt);
+  }
+
+  const currentProps: Record<string, unknown> =
+    current.props !== undefined && typeof current.props === 'object' && current.props !== null && !Array.isArray(current.props)
+      ? { ...(current.props as Record<string, unknown>) }
+      : {};
+
+  if (
+    Object.keys(currentProps).some(
+      (existingKey) => existingKey !== STUDY_REVIEW_DATE_KEY && existingKey.trim().toLowerCase() === STUDY_REVIEW_DATE_KEY,
+    )
+  ) {
+    throw new Error(`INVALID_ARGS: Legacy property key collides with '${STUDY_REVIEW_DATE_KEY}'`);
+  }
+
+  const previousRaw = currentProps[STUDY_REVIEW_DATE_KEY];
+  const previousReviewDate = typeof previousRaw === 'string' && rustTrim(previousRaw) !== '' ? rustTrim(previousRaw) : null;
+
+  const nextProps: Record<string, unknown> = { ...currentProps };
+  if (normalizedDate === null) {
+    delete nextProps[STUDY_REVIEW_DATE_KEY];
+  } else {
+    nextProps[STUDY_REVIEW_DATE_KEY] = normalizedDate;
+  }
+
+  let updated: VfsNote;
+  try {
+    updated = updateNoteMetadataWithConn(conn, noteId, {
+      props: nextProps,
+      expectedUpdatedAt: effectiveExpected,
+    });
+  } catch (error) {
+    const msg = failureMessage(error);
+    if (msg.toLowerCase().includes('conflict') || msg.includes('updated elsewhere')) {
+      const latest = getNoteWithConn(conn, noteId);
+      throw new NoteReviewDateConflictError(noteId, expected, latest?.updatedAt ?? current.updatedAt);
+    }
+    throw error;
+  }
+
+  try {
+    clearFolderItemCachedPathWithConn(conn, noteId, 'note');
+  } catch (error) {
+    deps.log.warn(
+      '[DSTU::handlers] setNoteReviewDateCommand: failed to clear cached_path for %s: %s',
+      noteId,
+      failureMessage(error),
+    );
+  }
+
+  const node = noteToDstuNode(updated);
+  emitDstuWatchEvent(deps, updatedEvent(`/${noteId}`, node));
+
+  return {
+    note: updated,
+    node,
+    reviewDate: normalizedDate,
+    previousReviewDate,
+    updatedAt: updated.updatedAt,
+  };
 }

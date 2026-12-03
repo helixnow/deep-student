@@ -393,10 +393,12 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
       const card = await this.store.read(id);
       if (controller?.signal.aborted || controller && this.jobs.get(id) !== controller
         || ['cancelled', 'revoked'].includes(card.state)) return card;
-      return this.store.update(id, card.revision, { error: reason, buildStage: null, buildStep: null, buildFiles: null,
+      const updated = await this.store.update(id, card.revision, { error: reason, buildStage: null, buildStep: null, buildFiles: null,
         ...(card.state === 'generating' ? { state: 'failed' } : {}),
         ...(card.execution ? { execution: { ...card.execution, stage: 'blocked', reason } } : {}),
         ...(card.validation?.status === 'pending' ? { validation: { ...card.validation, detail: reason } } : {}) });
+      if (controller && this.jobs.get(id) === controller) this.jobs.delete(id);
+      return updated;
     });
   }
   private startVerification(card: WorkshopCard): void {
@@ -530,6 +532,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
         built.sourceDirectory = snapshot;
         await writeFile(join(this.store.directory(card.id), 'candidate.json'), JSON.stringify(built));
       }
+      const willFinishDelegated = card.execution?.mode === 'delegated' && built.check.ok;
       await this.serial(card.id, async () => {
         if (controller.signal.aborted) return;
         const current = await this.status(card.id);
@@ -537,8 +540,9 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
           check: built.check, version: built.manifest?.version ?? null, error: built.check.ok ? null : built.check.errors.join('\n'),
           buildStage: null, buildStep: null, buildFiles: null, ...stats(),
           ...(current.execution ? { execution: { ...current.execution, stage: built.check.ok ? 'installing' : 'blocked', ...(built.check.ok ? {} : { reason: built.check.errors.join('\n') }) } } : {}), ...(built.check.ok ? { declared: built.declared ?? [], places: built.places ?? [] } : {}) });
+        if (!willFinishDelegated && this.jobs.get(card.id) === controller) this.jobs.delete(card.id);
       });
-      if (card.execution?.mode === 'delegated' && built.check.ok && !controller.signal.aborted) {
+      if (willFinishDelegated && !controller.signal.aborted) {
         await this.finishDelegated(await this.status(card.id), controller);
       }
     } catch (error) {
@@ -547,6 +551,7 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
         const current = await this.status(card.id);
         await this.store.update(card.id, current.revision, { state: 'failed', buildStage: null, buildStep: null, buildFiles: null, ...stats(), error: error instanceof Error ? error.message : String(error),
           ...(current.execution ? { execution: { ...current.execution, stage: 'blocked', reason: String(error) } } : {}) });
+        if (this.jobs.get(card.id) === controller) this.jobs.delete(card.id);
       });
     } finally { if (this.jobs.get(card.id) === controller) this.jobs.delete(card.id); }
   }
@@ -734,11 +739,13 @@ export class WorkshopOperations implements Omit<PluginWorkshopService, 'developm
         || installationOf(card)?.state !== 'installed' || card.state === 'cancelled') return null;
       const validation = { ...card.validation, status: effectiveOutcome.ok ? 'passed' as const : 'failed' as const,
         detail: effectiveOutcome.detail, evidence: effectiveOutcome.evidence };
-      return this.store.update(id, card.revision, effectiveOutcome.ok ? {
+      const updated = await this.store.update(id, card.revision, effectiveOutcome.ok ? {
         validation, usableVersion: version, lastGoodPackageDir: join(this.store.directory(id), 'versions', version, 'package'),
         verifiedVersions: { ...card.verifiedVersions, [version]: validation },
         error: null, ...(card.execution ? { execution: { ...card.execution, stage: 'complete' as const, reason: undefined } } : {}),
       } : { validation, error: effectiveOutcome.detail ?? 'Runtime verification failed' });
+      if (effectiveOutcome.ok && controller && this.jobs.get(id) === controller) this.jobs.delete(id);
+      return updated;
     });
     if (!validated) return this.status(id);
     if (effectiveOutcome.ok) {

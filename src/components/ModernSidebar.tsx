@@ -15,27 +15,40 @@ import {
   Camera,
   CaretDoubleDown,
   CaretDoubleUp,
+  ChartLine,
+  Circuitry,
   Code,
+  Cpu,
+  Database,
   Desktop,
+  Dna,
   FileText,
   Flask,
   Folder,
   FolderPlus,
   FolderOpen,
+  Function as FunctionIcon,
   Globe,
   GraduationCap,
+  Graph,
   Heart,
   Translate,
   Lightbulb,
+  MathOperations,
+  Microscope,
   CircleNotch,
   Chat,
   MagnifyingGlass,
   MusicNote,
+  Network,
   Palette,
   Rocket,
+  Scales,
+  Sigma,
   Sparkle,
   Star,
   Target,
+  Terminal,
   Trophy,
   X,
 } from '@phosphor-icons/react';
@@ -47,7 +60,7 @@ import { shellNavigationItems } from '@/ui-plugins/official/shell/navigation';
 import type { SlotEntry } from '@/ui-kernel/slots';
 import { isNavEntryActive, resolveNavEntryClick } from '@/app/navigation/cardsHub';
 import { useIsUILabEnabled } from '../utils/uiLabToggle';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
@@ -76,13 +89,6 @@ import {
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { formatShortcut } from '@/command-palette/registry/shortcutUtils';
-import {
-  AppMenu,
-  AppMenuContent,
-  AppMenuGroup,
-  AppMenuItem,
-  AppMenuTrigger,
-} from '@/components/ui/app-menu/AppMenu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showArchiveSessionToast } from '@/features/chat/utils/archiveSessionToast';
@@ -102,7 +108,9 @@ import {
   WorkbenchSidebarScroll,
 } from '@/features/workbench/components/sidebar';
 import { INBOX_SPACE_ID } from '@/shared/study-space/types';
-import { useStudySpaceStore } from '@/stores/studySpaceStore';
+import { formatSpaceCountdown } from '@/shared/study-space/spaceCountdown';
+import { requestChatGroupAction } from '@/shared/study-space/pendingGroupAction';
+import { projectStudySpace, useStudySpaceStore } from '@/stores/studySpaceStore';
 
 interface ModernSidebarProps {
   currentView: CurrentView;
@@ -142,6 +150,21 @@ const RECENT_GROUP_PRESET_ICONS: Record<string, Icon> = {
   atom: Atom,
   globe: Globe,
   languages: Translate,
+  translate: Translate,
+  cpu: Cpu,
+  function: FunctionIcon,
+  circuit: Circuitry,
+  circuitry: Circuitry,
+  network: Network,
+  graph: Graph,
+  math: MathOperations,
+  sigma: Sigma,
+  terminal: Terminal,
+  database: Database,
+  microscope: Microscope,
+  dna: Dna,
+  scales: Scales,
+  chart: ChartLine,
   music: MusicNote,
   palette: Palette,
   camera: Camera,
@@ -358,6 +381,16 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const blockingSessionIdSet = useMemo(() => new Set(blockingSessionIds), [blockingSessionIds]);
   const unreadSessionIdSet = useMemo(() => new Set(unreadSessionIds), [unreadSessionIds]);
   const activeSpaceId = useStudySpaceStore((s) => s.activeSpaceId);
+  const profilesBySpaceId = useStudySpaceStore((s) => s.profilesBySpaceId);
+  const mountsBySpaceId = useStudySpaceStore((s) => s.mountsBySpaceId);
+
+  useEffect(() => {
+    if (recentGroups.length === 0) return;
+    const state = useStudySpaceStore.getState();
+    if (!state.loading && Object.keys(state.groupsById).length === 0) {
+      void state.hydrateFromGroups(recentGroups.map(normalizeStudySpaceGroup));
+    }
+  }, [recentGroups]);
 
   const uiLabEnabled = useIsUILabEnabled();
   const navEntries = useSlot<ShellNavItem>('nav');
@@ -784,13 +817,11 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [collapsedRecentGroupIds, toggleRecentGroup]);
 
   const handleEditRecentGroup = useCallback((group: SessionGroup) => {
-    handleViewChange('chat-v2');
-    requestAnimationFrame(() => {
-      window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-        detail: { action: 'edit-group', group },
-      }));
-    });
-  }, [handleViewChange]);
+    if (currentView !== 'chat-v2') {
+      handleViewChange('chat-v2');
+    }
+    requestChatGroupAction({ action: 'edit-group', group });
+  }, [currentView, handleViewChange]);
 
   const toggleRecentGroupSessions = useCallback((groupId: string) => {
     setExpandedRecentGroupSessionIds((previous) => {
@@ -817,10 +848,11 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, []);
 
   const handleCreateRecentGroup = useCallback(() => {
-    window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-      detail: { action: 'create-group' },
-    }));
-  }, []);
+    if (currentView !== 'chat-v2') {
+      handleViewChange('chat-v2');
+    }
+    requestChatGroupAction({ action: 'create-group' });
+  }, [currentView, handleViewChange]);
 
   const handleRecentGroupPinToggle = useCallback(async (group: SessionGroup, pinned: boolean) => {
     const nextSortOrder = pinned
@@ -1174,20 +1206,26 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const renderRecentGroupIcon = useCallback((group: RecentSessionGroup) => {
     const iconColorClass = group.color ? '' : '!text-[color:var(--shell-navigation-foreground)]';
     const iconStyle = group.color ? { color: group.color } : undefined;
+    const rawIcon = group.icon?.trim();
 
-    if (!group.icon) {
+    if (!rawIcon) {
       return <Folder className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
     }
 
-    const PresetIcon = RECENT_GROUP_PRESET_ICONS[group.icon];
+    const PresetIcon = RECENT_GROUP_PRESET_ICONS[rawIcon] ?? RECENT_GROUP_PRESET_ICONS[rawIcon.toLowerCase()];
     if (PresetIcon) {
-      const Icon = PresetIcon;
-      return <Icon className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
+      const IconComponent = PresetIcon;
+      return <IconComponent className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
+    }
+
+    // 任意未知英文 token（纯 ASCII 词）一律回退标准单色 Folder 图标，避免裸渲染成文字叠在空间名上
+    if (/^[A-Za-z0-9_-]+$/.test(rawIcon)) {
+      return <Folder className={`size-[16px] ${iconColorClass}`} strokeWidth={2} style={iconStyle} />;
     }
 
     return (
       <span aria-hidden="true" className={`text-sm leading-none ${iconColorClass}`} style={iconStyle}>
-        {group.icon}
+        {rawIcon}
       </span>
     );
   }, []);
@@ -1200,6 +1238,12 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       return null;
     }
     const isPinnedGroup = isSessionGroupPinned(sessionGroup);
+    const spaceForGroup = projectStudySpace(
+      normalizeStudySpaceGroup(sessionGroup),
+      profilesBySpaceId[group.id],
+      mountsBySpaceId[group.id],
+    );
+    const countdown = formatSpaceCountdown(spaceForGroup.examDate, { t });
     const isSessionListExpanded = expandedRecentGroupSessionIds.has(group.id);
     const hasSessionOverflow = group.sessions.length > SIDEBAR_SESSION_PREVIEW_LIMIT;
     const visibleSessions = hasSessionOverflow && !isSessionListExpanded
@@ -1263,65 +1307,79 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
           }}
           isPinned={isPinnedGroup}
           onCreateSession={(groupId) => {
-            window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-              detail: { action: 'create-session', groupId }
-            }));
+            if (currentView !== 'chat-v2') {
+              handleViewChange('chat-v2');
+            }
+            requestChatGroupAction({ action: 'create-session', groupId });
           }}
           onTogglePinGroup={(g, pinned) => {
             void handleRecentGroupPinToggle(g, pinned);
           }}
           onRenameGroup={(g) => {
-            handleViewChange('chat-v2');
-            requestAnimationFrame(() => {
-              window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-                detail: { action: 'rename-group', group: g }
-              }));
-            });
+            if (currentView !== 'chat-v2') {
+              handleViewChange('chat-v2');
+            }
+            requestChatGroupAction({ action: 'rename-group', group: g });
           }}
           onEditGroup={handleEditRecentGroup}
           onArchiveGroup={(g) => {
-            window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-              detail: { action: 'archive-group', group: g }
-            }));
+            if (currentView !== 'chat-v2') {
+              handleViewChange('chat-v2');
+            }
+            requestChatGroupAction({ action: 'archive-group', group: g });
           }}
         >
-          {({ quickAction, onContextMenu }) => (
-            <SidebarRow
-              rowType="nav"
-              onClick={() => handleTopicGroupClick(sessionGroup)}
-              onContextMenu={onContextMenu}
-              onDragEnd={clearRecentGroupDragState}
-              onDragOver={(event) => handleRecentGroupDragOver(event, group.id)}
-              onDragStart={(event) => handleRecentGroupDragStart(event, group.id)}
-              onDrop={(event) => void handleRecentGroupDrop(event, group.id)}
-              aria-label={group.label}
-              aria-expanded={isExpanded}
-              aria-current={isSpaceActive ? 'true' : undefined}
-              data-study-space-active={isSpaceActive ? 'true' : undefined}
-              aria-grabbed={draggedRecentGroupId === group.id}
-              draggable={!isPinnedGroup}
-              isActive={false}
-              className={cn(
-                // 分组 icon 与「课题」分区标题共用左侧基准线，标题和操作区保持原有布局。
-                't-acc-head group/sidebar-section !pl-3 !pr-1 select-none',
-                draggedRecentGroupId === group.id && 'cursor-grabbing opacity-60',
-                dragOverRecentGroupId === group.id && draggedRecentGroupId !== group.id && 'bg-[color:var(--sidebar-quiet-hover)] ring-1 ring-black/8 dark:ring-white/10'
-              )}
-              leftSlot={renderRecentGroupIcon(group)}
-              rightSlot={
-                <span data-sidebar-row-actions className="flex shrink-0 items-center gap-1.5 text-[color:var(--shell-navigation-muted)]">
-                  {quickAction}
-                </span>
-              }
+          {({ quickAction, onContextMenu, menuOpen }) => (
+            <div
+              className="group/sidebar-section relative"
+              data-menu-open={menuOpen ? 'true' : 'false'}
             >
-              <SidebarRowLabel>{group.label}</SidebarRowLabel>
-            </SidebarRow>
+              <SidebarRow
+                rowType="nav"
+                onClick={() => handleTopicGroupClick(sessionGroup)}
+                onContextMenu={onContextMenu}
+                onDragEnd={clearRecentGroupDragState}
+                onDragOver={(event) => handleRecentGroupDragOver(event, group.id)}
+                onDragStart={(event) => handleRecentGroupDragStart(event, group.id)}
+                onDrop={(event) => void handleRecentGroupDrop(event, group.id)}
+                aria-label={group.label}
+                aria-expanded={isExpanded}
+                aria-current={isSpaceActive ? 'true' : undefined}
+                data-study-space-active={isSpaceActive ? 'true' : undefined}
+                aria-grabbed={draggedRecentGroupId === group.id}
+                draggable={!isPinnedGroup}
+                isActive={false}
+                className={cn(
+                  // 分组 icon 与「课题」分区标题共用左侧基准线；操作菜单作为同级兄弟挂载，右侧在展开操作时让出空间
+                  't-acc-head !pl-3 !pr-2 select-none group-hover/sidebar-section:!pr-14 group-focus-within/sidebar-section:!pr-14 group-data-[menu-open=true]/sidebar-section:!pr-14 [@media(pointer:coarse)]:!pr-[5.5rem]',
+                  draggedRecentGroupId === group.id && 'cursor-grabbing opacity-60',
+                  dragOverRecentGroupId === group.id && draggedRecentGroupId !== group.id && 'bg-[color:var(--sidebar-quiet-hover)] ring-1 ring-black/8 dark:ring-white/10'
+                )}
+                leftSlot={renderRecentGroupIcon(group)}
+                rightSlot={countdown ? (
+                  <span
+                    data-testid={`space-countdown-${group.id}`}
+                    className="inline-flex items-center rounded bg-muted/60 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-[color:var(--shell-navigation-muted)] transition-opacity duration-150 group-hover/sidebar-section:opacity-0 group-focus-within/sidebar-section:opacity-0 group-data-[menu-open=true]/sidebar-section:opacity-0 [@media(pointer:coarse)]:opacity-100"
+                  >
+                    <span>{countdown.label}</span>
+                  </span>
+                ) : undefined}
+              >
+                <SidebarRowLabel>{group.label}</SidebarRowLabel>
+              </SidebarRow>
+              <div
+                data-sidebar-row-actions
+                className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 shrink-0 items-center gap-1.5 text-[color:var(--shell-navigation-muted)] group-hover/sidebar-section:pointer-events-auto group-focus-within/sidebar-section:pointer-events-auto group-data-[menu-open=true]/sidebar-section:pointer-events-auto [@media(pointer:coarse)]:pointer-events-auto"
+              >
+                {quickAction}
+              </div>
+            </div>
           )}
         </SessionGroupActions>
         {sessionList}
       </section>
     );
-  }, [activeSpaceId, clearRecentGroupDragState, collapsedRecentGroupIds, dragOverRecentGroupId, draggedRecentGroupId, expandedRecentGroupSessionIds, handleEditRecentGroup, handleRecentGroupDragOver, handleRecentGroupDragStart, handleRecentGroupDrop, handleRecentGroupPinToggle, handleTopicGroupClick, handleViewChange, recentGroups, renderRecentGroupIcon, renderRecentSessionRow, t, toggleRecentGroupSessions]);
+  }, [activeSpaceId, clearRecentGroupDragState, collapsedRecentGroupIds, currentView, dragOverRecentGroupId, draggedRecentGroupId, expandedRecentGroupSessionIds, handleEditRecentGroup, handleRecentGroupDragOver, handleRecentGroupDragStart, handleRecentGroupDrop, handleRecentGroupPinToggle, handleTopicGroupClick, handleViewChange, mountsBySpaceId, profilesBySpaceId, recentGroups, renderRecentGroupIcon, renderRecentSessionRow, t, toggleRecentGroupSessions]);
 
   const hasPinnedContent = Boolean(superSession) || pinnedRecentGroups.length > 0 || pinnedRecentSessions.length > 0;
   const isPinnedSectionCollapsed = collapsedSidebarSectionIds.has('pinned');
@@ -1374,9 +1432,10 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
             if (useStudySpaceStore.getState().activeSpaceId !== INBOX_SPACE_ID) {
               useStudySpaceStore.getState().setActiveSpace(INBOX_SPACE_ID);
             }
-            window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-              detail: { action: 'create-session', groupId: null },
-            }));
+            if (currentView !== 'chat-v2') {
+              handleViewChange('chat-v2');
+            }
+            requestChatGroupAction({ action: 'create-session', groupId: null });
           }}
         >
           <StudyComposeIcon className="w-3.5 h-3.5" />

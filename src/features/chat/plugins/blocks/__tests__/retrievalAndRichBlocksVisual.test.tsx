@@ -324,6 +324,17 @@ describe('ImageGen, PaperSave, TodoList, TemplatePreview & Rich Blocks alignment
     expect(ankiConnectBadge.className).toContain('rounded-md');
   });
 
+  it('hides connection diagnostics from a historical flashcard block', () => {
+    const { container } = render(
+      <ChatAnkiProgressCompact
+        ankiConnect={{ available: false, error: 'Connection refused (os error 61)' }}
+        cardsCount={2}
+        blockStatus="success"
+      />,
+    );
+    expect(container.innerHTML).not.toContain('os error 61');
+  });
+
   it('QbankQuestionsBlock uses collapsible card, Radix Checkbox, and coarse pointer hit targets', () => {
     const { container } = render(
       <QbankQuestionsBlock

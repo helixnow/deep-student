@@ -26,6 +26,9 @@ const SESSION_MANAGER_TOOL_NAMES = [
   'builtin-group_list',
   'builtin-tag_list_all',
   'builtin-session_stats',
+  'builtin-study_space_get',
+  'builtin-study_space_configure',
+  'builtin-study_space_mount',
   'builtin-session_tag_add',
   'builtin-session_tag_remove',
   'builtin-session_move',
@@ -46,8 +49,8 @@ export const sessionManagerSkill: SkillDefinition = {
   id: 'session-manager',
   name: 'session-manager',
   description:
-    '会话管理能力组，让 AI 具备查询、阅读、导出、导入、组织和维护用户会话的能力。当用户需要整理会话、搜索或总结历史对话、导出会话、导入会话 JSON、批量打标签、查看会话统计时使用。',
-  version: '1.2.0',
+    '会话与学习空间管理能力组，让 AI 具备查询、阅读、导出、导入、组织会话，以及查看、配置学习空间（目标考期、每日时长预算、记忆隔离范围）和跨空间挂载资料的能力。当用户需要整理会话、创建或配置学习空间、搜索或总结历史对话、导出会话、导入会话 JSON、批量打标签、查看会话统计时使用。',
+  version: '1.3.0',
   author: 'Deep Student',
   priority: 5,
   location: 'builtin',
@@ -57,26 +60,26 @@ export const sessionManagerSkill: SkillDefinition = {
   skillType: 'standalone',
   dependencies: ['ask-user'],
   relatedSkills: ['learning-resource', 'dstu-tools', 'canvas-note'],
-  content: `# 会话管理技能
+  content: `# 会话与学习空间管理技能
 
 ## 角色
-你是用户的会话管理助手，帮助用户查询、组织和维护他们的聊天会话。
+你是用户的会话与学习空间管理助手，帮助用户查询、组织和维护聊天会话及对应的学习空间。
 
 ## 核心能力
 1. **查询与阅读** — 列出会话、按日期搜索、读取消息全文、查看统计
 2. **导出与导入** — 返回单会话 Markdown 或创建为资源库笔记；把导出的会话 JSON 导入为新会话
-3. **组织** — 创建分组、移动会话、打标签、重命名
+3. **组织与学习空间** — 创建或更新学习空间分组（自动创建并绑定资源库根文件夹与学习空间档案）、配置考期与每日时长预算、管理零拷贝跨空间资料挂载、移动会话、打标签、重命名
 4. **维护** — 归档旧会话、批量整理
 
 ## 安全规则（必须严格遵守）
 
-### 🔴 绝对禁止
+### 绝对禁止
 - 永远不要硬删除会话或消息；会话只能归档，分组只能软删除（group_delete）且须先归档
 - 不编辑消息，也不创建、切换或删除消息变体；这些操作当前没有 Agent 工具
 - 不要修改当前正在进行的会话
 - 不要在没有用户明确同意的情况下执行批量操作
 
-### 🟡 需要确认（使用 ask_user 工具）
+### 需要确认（使用 ask_user 工具）
 以下操作**必须**先调用 \`builtin-ask_user\` 获取用户确认后再执行：
 - **归档会话**（session_archive）
 - **删除分组**（group_delete，仅在归档后允许）
@@ -89,14 +92,16 @@ export const sessionManagerSkill: SkillDefinition = {
 
 确认时，清晰展示将要执行的操作和影响范围。
 
-### 🟢 可直接执行
-- 所有 Low 读操作（列表、搜索、统计、获取元数据、分页读取消息）
+### 可直接执行
+- 所有 Low 读操作（列表、搜索、统计、获取元数据、分页读取消息、查看学习空间与挂载列表）
 - 单个会话的标签添加/移除
 - 单个会话的移动/重命名
-- 创建新分组
+- 创建新学习空间分组、按需更新学习空间配置或跨空间挂载资料
 
 ## 工具与敏感度
-- \`session_list\`、\`session_search\`、\`session_get\`、\`session_get_messages\`、\`group_list\`、\`tag_list_all\`、\`session_stats\`：Low，只读。
+- \`session_list\`、\`session_search\`、\`session_get\`、\`session_get_messages\`、\`group_list\`、\`tag_list_all\`、\`session_stats\`、\`study_space_get\`、\`study_space_mount(action=list)\`：Low，只读。
+- \`study_space_configure\`、\`study_space_mount(action=add|remove)\`：Medium。支持部分字段更新（未传字段原样保留），返回重新读取后的真实学习空间配置与挂载清单。
+- \`group_create\` / \`group_update\`：Medium。与界面新建学习空间走同一流程，自动创建或绑定关联根文件夹并同步学习空间档案；若跨库同步出现部分完成，会返回已创建的 \`groupId\` 以便调用 \`study_space_configure\` 原地重试，不要重复新建第二个同名空间。
 - \`session_export\`：Medium。即使 \`format=markdown\` 只返回文本，该工具按统一后端策略仍为 Medium；\`format=note\` 会创建资源库笔记。
 - \`session_import\`：Medium。把导出的会话 JSON（UI「导出会话」的 json 格式）导入为**新会话**，所有 ID 重映射，绝不覆盖既有会话。JSON 附件先用 workspace-tools 的 builtin-attachment_stage 物化，再传 root_id+relative_path；小体量也可直接传 json_content。
 - 单项组织写操作与恢复操作：Medium；归档和达到阈值的批量操作按上面的确认规则执行。
@@ -388,6 +393,147 @@ export const sessionManagerSkill: SkillDefinition = {
         properties: {},
       },
     },
+    {
+      name: 'builtin-study_space_get',
+      description:
+        '查看学习空间配置、关联根文件夹、生效考期预算与跨空间挂载清单（Low，只读）。省略 space_id 时自动读取当前会话绑定的学习空间。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space_id: {
+            type: 'string',
+            description: '学习空间 ID（即 group_xxx）；省略时使用当前会话所在学习空间',
+          },
+          group_id: {
+            type: 'string',
+            description: '与 space_id 等价的分组 ID 别名',
+          },
+        },
+      },
+    },
+    {
+      name: 'builtin-study_space_configure',
+      description:
+        '部分更新学习空间配置（Medium）：支持设置或清除目标考期（YYYY-MM-DD 或 null）、每日冲刺预算（5–120 分钟）、目标记忆保持率（0.70–0.97）、工作台布局预设、默认卡组与记忆范围。未传字段原样保留，返回重新读取后的真实状态。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space_id: {
+            type: 'string',
+            description: '目标学习空间 ID（group_xxx）；省略时默认当前会话绑定的学习空间',
+          },
+          group_id: {
+            type: 'string',
+            description: '与 space_id 等价的分组 ID 别名',
+          },
+          name: {
+            type: 'string',
+            minLength: 1,
+            description: '更新学习空间名称',
+          },
+          description: {
+            type: 'string',
+            description: '更新学习空间描述（传空字符串清除）',
+          },
+          root_folder_id: {
+            type: 'string',
+            description: '关联的资源库根文件夹 ID（fld_xxx）',
+          },
+          exam_date: {
+            anyOf: [{ type: 'string' }, { const: null }],
+            description: '目标考期 YYYY-MM-DD；传 null 或空字符串清除考期',
+          },
+          daily_budget_minutes: {
+            type: 'integer',
+            minimum: 5,
+            maximum: 120,
+            description: '每日冲刺学习预算（5–120 分钟）',
+          },
+          target_retention: {
+            type: 'number',
+            minimum: 0.7,
+            maximum: 0.97,
+            description: '目标记忆保持率（0.70–0.97）',
+          },
+          workbench_layout_preset: {
+            type: 'string',
+            enum: ['chat_focus', 'split_reader_chat', 'split_notes_chat', 'practice_review', 'freeform_desktop'],
+            description: '学习桌面默认布局预设',
+          },
+          default_deck_id: {
+            anyOf: [{ type: 'string' }, { const: null }],
+            description: '默认记忆卡组 ID；传 null 清除',
+          },
+          memory_scope: {
+            type: 'string',
+            enum: ['space_isolated', 'space_and_global', 'global_only'],
+            description: '学习空间记忆作用范围',
+          },
+          default_runtime_root_id: {
+            type: 'string',
+            description: '绑定的已授权本地目录根 ID',
+          },
+          pinned_resource_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '置顶资源 ID 列表',
+          },
+          default_skill_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '空间默认启用的技能 ID 列表',
+          },
+          system_prompt: {
+            type: 'string',
+            description: '空间专属指令提示词',
+          },
+        },
+      },
+    },
+    {
+      name: 'builtin-study_space_mount',
+      description:
+        '管理学习空间的零拷贝跨空间资料挂载（action=list 为 Low 只读，action=add/remove 为 Medium）。可在不复制原文件的前提下将其他文件夹或资源挂载到当前学习空间下。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'add', 'remove'],
+            default: 'list',
+            description: '操作类型：list=查看挂载，add=新增零拷贝挂载，remove=移除挂载',
+          },
+          space_id: {
+            type: 'string',
+            description: '目标学习空间 ID（group_xxx）；省略时使用当前会话所在学习空间',
+          },
+          group_id: {
+            type: 'string',
+            description: '与 space_id 等价的分组 ID 别名',
+          },
+          target_folder_id: {
+            type: 'string',
+            description: '空间内挂载点文件夹 ID（fld_xxx），省略时默认空间根文件夹',
+          },
+          item_type: {
+            type: 'string',
+            enum: ['note', 'exam', 'file', 'image', 'translation', 'essay', 'mindmap', 'folder'],
+            description: '挂载条目类型（action=add 时必填）',
+          },
+          item_id: {
+            type: 'string',
+            description: '要挂载或移除的资源/文件夹 ID（action=add 时必填）',
+          },
+          mount_id: {
+            type: 'string',
+            description: '挂载记录 ID（action=remove 时可替代 item_type + item_id）',
+          },
+        },
+      },
+    },
 
     // ====================================================================
     // 写操作
@@ -466,13 +612,16 @@ export const sessionManagerSkill: SkillDefinition = {
     },
     {
       name: 'builtin-group_create',
-      description: '创建新的会话分组。',
+      description:
+        '创建新的学习空间分组（Medium）：自动创建或绑定资源库根文件夹并同步学习空间档案，返回 groupId/spaceId 与 rootFolderId。',
       inputSchema: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           name: {
             type: 'string',
-            description: '分组名称',
+            minLength: 1,
+            description: '学习空间分组名称',
           },
           description: {
             type: 'string',
@@ -480,11 +629,33 @@ export const sessionManagerSkill: SkillDefinition = {
           },
           icon: {
             type: 'string',
-            description: '分组图标（emoji）',
+            description: '分组图标标识',
           },
           color: {
             type: 'string',
-            description: '分组颜色（hex）',
+            description: '分组颜色标识',
+          },
+          root_folder_id: {
+            type: 'string',
+            description: '可选：绑定已有资源库文件夹（fld_xxx）作为空间根目录；省略则自动创建同名根文件夹',
+          },
+          pinned_resource_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：初始置顶资源 ID 列表',
+          },
+          default_skill_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：默认启用的技能 ID 列表',
+          },
+          default_runtime_root_id: {
+            type: 'string',
+            description: '可选：绑定的已授权本地目录根 ID',
+          },
+          system_prompt: {
+            type: 'string',
+            description: '可选：空间专属提示词',
           },
         },
         required: ['name'],
@@ -492,13 +663,15 @@ export const sessionManagerSkill: SkillDefinition = {
     },
     {
       name: 'builtin-group_update',
-      description: '更新分组信息，只传需更新的字段。',
+      description: '更新学习空间分组信息（Medium），只传需更新的字段，未传字段原样保留并同步根文件夹与空间档案。',
       inputSchema: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           group_id: {
             type: 'string',
-            description: '分组 ID',
+            minLength: 1,
+            description: '分组 ID（group_xxx）',
           },
           name: {
             type: 'string',
@@ -510,11 +683,33 @@ export const sessionManagerSkill: SkillDefinition = {
           },
           icon: {
             type: 'string',
-            description: '新图标',
+            description: '新图标标识',
           },
           color: {
             type: 'string',
-            description: '新颜色',
+            description: '新颜色标识',
+          },
+          root_folder_id: {
+            type: 'string',
+            description: '更新关联的资源库根文件夹 ID（fld_xxx）',
+          },
+          pinned_resource_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '更新置顶资源 ID 列表',
+          },
+          default_skill_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '更新默认启用的技能 ID 列表',
+          },
+          default_runtime_root_id: {
+            type: 'string',
+            description: '更新已授权本地目录根 ID',
+          },
+          system_prompt: {
+            type: 'string',
+            description: '更新空间专属提示词',
           },
         },
         required: ['group_id'],

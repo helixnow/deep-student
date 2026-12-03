@@ -38,6 +38,7 @@ vi.mock('@/components/layout/MobileLayoutContext', () => ({
 
 function renderInputBar({
   attachments,
+  onSend = vi.fn(),
   inputValue = '',
   canSend = false,
   canAbort = false,
@@ -46,6 +47,7 @@ function renderInputBar({
   onOpenResourceLibrary = vi.fn(),
 }: {
   attachments: AttachmentMeta[];
+  onSend?: () => void;
   inputValue?: string;
   canSend?: boolean;
   canAbort?: boolean;
@@ -62,7 +64,7 @@ function renderInputBar({
       attachments={attachments}
       panelStates={createDefaultPanelStates()}
       onInputChange={vi.fn()}
-      onSend={vi.fn()}
+      onSend={onSend}
       onAbort={vi.fn()}
       onAddAttachment={vi.fn()}
       onUpdateAttachment={vi.fn()}
@@ -76,16 +78,18 @@ function renderInputBar({
 }
 
 describe('InputBarUI attachment preview chips', () => {
-  it('shows a global warning toast when Enter is pressed with no sendable content', () => {
-    renderInputBar({ attachments: [] });
+  it('ignores Enter with an empty composer and keeps Send disabled', () => {
+    const onSend = vi.fn();
+    renderInputBar({ attachments: [], onSend });
 
     fireEvent.keyDown(screen.getByTestId('input-bar-v2-textarea'), {
       key: 'Enter',
       code: 'Enter',
     });
 
-    // 测试环境的 i18n 已同步加载 common 命名空间，断言用户可见的翻译文案而非原始 key
-    expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', '请输入内容');
+    expect(screen.getByTestId('btn-send')).toBeDisabled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(showGlobalNotificationMock).not.toHaveBeenCalled();
   });
 
   it('opens a compact attachment launcher and uses its own resource picker callback', async () => {

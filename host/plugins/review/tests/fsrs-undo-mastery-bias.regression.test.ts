@@ -136,6 +136,40 @@ describe('G16 FSRS undo, mastery rollback, bias floor, and statistics regression
     ).toBe(0);
   });
 
+  it('drains absent chat undo events after an outage and reaches the real event beyond the first 100', async () => {
+    const { db, vfs, service, host } = await setupHost();
+    const card = 'card-outbox';
+    insertCard(db, { documentId: 'doc-outbox', taskId: 'task-outbox', cardId: card });
+    db.run("UPDATE document_tasks SET source_session_id = 'chat' WHERE id = 'task-outbox'");
+    const state = service.enqueueCards([card]).states[0]!;
+    const undo = (logId: string) => {
+      const snapshot = host.ctx.review.getReviewStatesForSession([card], 'chat')[0]!;
+      expect(host.ctx.review.undoLastReviewForSession(card, 'chat', snapshot.reviewVersion, logId).status).toBe('updated');
+    };
+    const countPending = () => Number(db.pluck('SELECT COUNT(*) FROM fsrs_review_logs WHERE mastery_revert_pending = 1'));
+    vfs.exec('ALTER TABLE mastery_events RENAME TO mastery_events_offline');
+    for (let i = 0; i < 100; i++) {
+      undo(service.rate(state.id, 3, null, null).logId);
+    }
+    await host.invoke('fsrs_get_due', {});
+    expect(countPending()).toBe(100);
+    vfs.exec('ALTER TABLE mastery_events_offline RENAME TO mastery_events');
+    const last = service.rate(state.id, 3, null, null).logId;
+    host.ctx.mastery.recordFsrsRatingForLog(last, card, ['outbox'], 3);
+    vfs.exec('ALTER TABLE mastery_events RENAME TO mastery_events_offline');
+    undo(last);
+    expect(countPending()).toBe(101);
+    vfs.exec('ALTER TABLE mastery_events_offline RENAME TO mastery_events');
+
+    await host.invoke('fsrs_get_due', {});
+    expect(countPending()).toBe(1);
+    expect(activeEventConcept(vfs, `me_fsrs_${last}`)).toBe('outbox');
+    await host.invoke('fsrs_rate', { cardStateId: state.id, rating: 3 });
+    expect(countPending()).toBe(0);
+    expect(activeEventConcept(vfs, `me_fsrs_${last}`)).toBeNull();
+    expect(host.ctx.mastery.getState('outbox')?.total).toBe(0);
+  });
+
   it('keeps active mastery_events count aligned with net ratings (6 ratings minus 1 undo = 5)', async () => {
     const { db, vfs, host } = await setupHost();
     const cardIds = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6'];

@@ -10,7 +10,7 @@ import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import { LayoutRegistry } from '../../registry';
 import { ensureInitialized } from '../../init';
 import { REACTFLOW_CONFIG, calculateBaseNodeHeight } from '../../constants';
-import { WHEEL_MODE_PAN_PROPS, WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
+import { WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
 import { nodeTypes as defaultNodeTypes } from './nodes';
 import { edgeTypes as defaultEdgeTypes } from './edges';
 import './edges/associationEdge.css';
@@ -24,7 +24,7 @@ import {
 import { useAnimatedNodes } from '../../hooks/useAnimatedNodes';
 import { computeLayoutNodesBounds, useProgressiveLargeGraph } from '../../hooks/useProgressiveLargeGraph';
 import { useMarqueeSelection } from '../../hooks/useMarqueeSelection';
-import { useCanvasDragMode, useCanvasWheelMode } from '../../hooks/useCanvasDragMode';
+import { useCanvasDragMode } from '../../hooks/useCanvasDragMode';
 import { useMomentumPan } from '../../hooks/useMomentumPan';
 import {
   useViewportFollowContainerResize,
@@ -167,8 +167,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
 
     const isCoarsePointer = useCoarsePointer();
     const [dragMode, setDragMode] = useCanvasDragMode();
-    const [wheelMode, setWheelMode] = useCanvasWheelMode();
-    const wheelProps = wheelMode === 'zoom' ? WHEEL_MODE_ZOOM_PROPS : WHEEL_MODE_PAN_PROPS;
     const marqueeProps = useMarqueeSelection(storeApi, {
       variant: isCoarsePointer || dragMode === 'pan' ? 'conservative' : 'aggressive',
     });
@@ -190,6 +188,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
     );
     const isCanvasActive = useMindMapIsActive();
 
+    const READABLE_FIT_MIN_ZOOM = 0.55;
+
     const fitVisibleNodes = useCallback(
       (duration: number, padding = 0.2): boolean => {
         const rect = canvasContainerRef.current?.getBoundingClientRect();
@@ -203,9 +203,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           return false;
         }
         autoFitViewportRef.current = null;
-        const visibleNodeCount = reactFlowInstance.getNodes().length;
-        const readableMinZoom = visibleNodeCount > 60 ? 0.45 : 0.25;
-        void Promise.resolve(fitView({ padding, duration, minZoom: readableMinZoom, maxZoom: 1 })).then((fitted) => {
+        void Promise.resolve(fitView({ padding, duration, minZoom: READABLE_FIT_MIN_ZOOM, maxZoom: 1 })).then((fitted) => {
           if (fitted) {
             autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
           }
@@ -638,7 +636,26 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         const bounds = computeLayoutNodesBounds(layoutNodes);
         if (bounds) {
           void Promise.resolve(reactFlowInstance.fitBounds(bounds, { padding: 0.2, duration: 0 })).then(() => {
-            autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
+            const fittedViewport = normalizeMindMapViewport(reactFlowInstance.getViewport());
+            if (fittedViewport && fittedViewport.zoom < READABLE_FIT_MIN_ZOOM) {
+              const rootLayoutNode =
+                layoutNodes.find((n) => n.id === effectiveRootId) ?? layoutNodes[0];
+              if (rootLayoutNode) {
+                const nodeWidth = rootLayoutNode.measured?.width ?? rootLayoutNode.width ?? 140;
+                const nodeHeight = rootLayoutNode.measured?.height ?? rootLayoutNode.height ?? 44;
+                void Promise.resolve(
+                  reactFlowInstance.setCenter(
+                    rootLayoutNode.position.x + nodeWidth / 2,
+                    rootLayoutNode.position.y + nodeHeight / 2,
+                    { zoom: READABLE_FIT_MIN_ZOOM, duration: 0 },
+                  ),
+                ).then(() => {
+                  autoFitViewportRef.current = normalizeMindMapViewport(reactFlowInstance.getViewport());
+                });
+                return;
+              }
+            }
+            autoFitViewportRef.current = fittedViewport;
           });
           hasFitView.current = true;
         }
@@ -649,7 +666,7 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         if (!hasFitView.current && fitVisibleNodes(0)) hasFitView.current = true;
       }, 50);
       return () => clearTimeout(timer);
-    }, [nodes.length, isCanvasReady, isLargeGraph, progressiveGraph.isComplete, layoutNodes, reactFlowInstance, fitVisibleNodes]);
+    }, [nodes.length, isCanvasReady, isLargeGraph, progressiveGraph.isComplete, layoutNodes, effectiveRootId, reactFlowInstance, fitVisibleNodes]);
 
     useViewportFollowContainerResize({
       containerRef: canvasContainerRef,
@@ -906,10 +923,10 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           nodesConnectable={REACTFLOW_CONFIG.nodesConnectable}
           elementsSelectable={REACTFLOW_CONFIG.elementsSelectable}
           edgesFocusable={!reciteMode}
-          panOnScroll={wheelProps.panOnScroll}
-          zoomOnScroll={wheelProps.zoomOnScroll}
+          panOnScroll={WHEEL_MODE_ZOOM_PROPS.panOnScroll}
+          zoomOnScroll={WHEEL_MODE_ZOOM_PROPS.zoomOnScroll}
           zoomOnPinch={REACTFLOW_CONFIG.zoomOnPinch}
-          zoomActivationKeyCode={wheelProps.zoomActivationKeyCode}
+          zoomActivationKeyCode={WHEEL_MODE_ZOOM_PROPS.zoomActivationKeyCode}
           zoomOnDoubleClick={false}
           onMoveStart={momentumPan.onMoveStart}
           onMove={momentumPan.onMove}
@@ -936,8 +953,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
             showMobileToolbar={touch.showMobileToolbar}
             dragMode={dragMode}
             setDragMode={setDragMode}
-            wheelMode={wheelMode}
-            setWheelMode={setWheelMode}
             onFitView={handleFitViewAnimated}
             onAddTopic={handleAddTopic}
           />

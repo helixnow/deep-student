@@ -1,18 +1,19 @@
 /**
  * Dev-only 移动端恢复浮层：页面卡住时可热重载、重置导航、打开 DevTools。
- * 仅在 DEV + 小屏时挂载（见 App.tsx）。支持拖动，避免挡住侧栏内容。
+ * 小屏开发环境需显式启用。
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowClockwise, Bug, House } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { toggleDevtools } from '@/dev/devtools';
 import { Z_INDEX } from '@/config/zIndex';
 
 export const LEARNING_HUB_MOBILE_RESET_EVENT = 'learning-hub:mobile-reset';
 export const MOBILE_VIEW_RESET_EVENT = 'deep-student:mobile-view-reset';
 
+const ENABLE_STORAGE_KEY = 'dstu-dev-mobile-recovery';
 const POS_STORAGE_KEY = 'dstu-dev-recovery-fab-pos';
 const FAB_WIDTH = 52;
 const FAB_HEIGHT = 36;
@@ -58,7 +59,7 @@ async function openDevTools() {
   }
 }
 
-export const DevMobileRecoveryFab: React.FC = () => {
+const RecoveryControls: React.FC = () => {
   const { t } = useTranslation('dev');
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<FabPosition>(() => readStoredPosition() ?? defaultPosition());
@@ -208,6 +209,14 @@ export const DevMobileRecoveryFab: React.FC = () => {
       </div>
     </div>
   );
+};
+
+export const DevMobileRecoveryFab: React.FC = () => {
+  try {
+    return localStorage.getItem(ENABLE_STORAGE_KEY) === 'true' ? <RecoveryControls /> : null;
+  } catch {
+    return null;
+  }
 };
 
 export default DevMobileRecoveryFab;

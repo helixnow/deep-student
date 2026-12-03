@@ -146,20 +146,17 @@ it('file_read_streams_full_hash_but_keeps_only_visible_prefix', () => {
   expect(WorkspaceFsExecutor.decodeUtf8Prefix(read.visible, true)).toBe('ab');
 });
 
-it('file_read_rejects_mid_utf8_offset', () => {
-  const tempDir = tmp();
-  const target = path.join(tempDir, 'unicode.txt');
-  fs.writeFileSync(target, 'ab你cd');
-  const error = failure(() => WorkspaceFsExecutor.readFileBounded(target, 3, 8, windowsFiles));
-  expect(error).toContain('character boundary');
-});
-
-it('file_read_rejects_offset_past_eof', () => {
-  const tempDir = tmp();
-  const target = path.join(tempDir, 'short.txt');
-  fs.writeFileSync(target, 'hi');
-  const error = failure(() => WorkspaceFsExecutor.readFileBounded(target, 3, 8, windowsFiles));
-  expect(error).toContain('exceeds');
+it('file_read snaps offsets back to CJK boundaries and clamps past EOF', () => {
+  const target = path.join(tmp(), 'unicode.txt');
+  fs.writeFileSync(target, 'a你𠀀z');
+  for (const [offset, start, expected] of [[2, 1, '你'], [3, 1, '你'], [4, 4, '𠀀'], [5, 4, '𠀀'], [6, 4, '𠀀'], [7, 4, '𠀀']] as const) {
+    const read = WorkspaceFsExecutor.readFileBounded(target, offset, 1, windowsFiles);
+    expect(read.offset).toBe(start);
+    expect(read.visible.toString('utf8')).toBe(expected);
+  }
+  const eof = WorkspaceFsExecutor.readFileBounded(target, 500, 8, windowsFiles);
+  expect(eof.offset).toBe(9);
+  expect(eof.visible.length).toBe(0);
 });
 
 it('file_read_at_eof_returns_empty_visible', () => {

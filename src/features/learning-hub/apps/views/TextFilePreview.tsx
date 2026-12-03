@@ -1219,7 +1219,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({ content, fil
             </div>
           )}
         </div>
-        <div className="px-4 pt-1">
+        <div className="scroll-area--native min-w-0 w-full overflow-x-auto px-4 pt-1">
           <CsvTable
             key={csvHasHeader ? 'with-header' : 'no-header'}
             parsed={parsedCsv}

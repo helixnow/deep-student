@@ -17,6 +17,20 @@
  * 本模块保持零依赖（legacyNavigationMap 亦引用，需维持其轻量约定）。
  */
 
+import {
+  invalidatePendingChatGroupAction,
+  markChatGroupActionReady,
+  requestChatGroupAction,
+  resetPendingChatGroupActionForTest,
+  type PendingChatGroupAction,
+} from '@/shared/study-space/pendingGroupAction';
+
+export {
+  invalidatePendingChatGroupAction,
+  requestChatGroupAction,
+  type PendingChatGroupAction,
+};
+
 export type PendingChatNavigation =
   | { kind: 'session'; sessionId: string }
   | { kind: 'new-session' };
@@ -113,12 +127,14 @@ export function markChatPageReady(): () => void {
   pendingPrefill = null;
   if (nav) dispatchNavigation(nav);
   if (prefill) dispatchPrefill(prefill);
+  const releaseGroupAction = markChatGroupActionReady();
 
   let released = false;
   return () => {
     if (released) return;
     released = true;
     readyCount = Math.max(0, readyCount - 1);
+    releaseGroupAction();
   };
 }
 
@@ -136,5 +152,6 @@ export function peekPendingChatPrefill(): PendingChatPrefill | null {
 export function resetChatNavigationHandshakeForTest(): void {
   pending = null;
   pendingPrefill = null;
+  resetPendingChatGroupActionForTest();
   readyCount = 0;
 }

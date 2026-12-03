@@ -157,9 +157,11 @@ export default definePlugin({
     });
     ctx.provide('runtimeRoots', {
       rootById: (rootId, context) => {
-        if (typeof context.session_id !== 'string') throw new Error('Runtime root lookup requires a session_id');
+        if (!context || typeof context.session_id !== 'string' || rustTrim(context.session_id) === '') {
+          throw new Error('VALIDATION_ERROR: Runtime root lookup requires a session_id');
+        }
         const skillRoots = context.skill_package_roots == null ? null : new Map(Object.entries(context.skill_package_roots));
-        return runtimeRootById(deps(), context.session_id, skillRoots, rootId, false);
+        return runtimeRootById(deps(), rustTrim(context.session_id), skillRoots, rootId, false);
       },
       revalidate: root => revalidateRuntimeRoot(deps().settings, root, ctx.get('nativeWindowsFiles')),
       isDirectory: isDirectoryPath,

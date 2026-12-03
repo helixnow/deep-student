@@ -76,6 +76,11 @@ export function getCardsForDocumentForSession(
   documentId: string,
   sessionId: string,
 ): AnkiCardRow[] | null {
+  if (!hasOwnedDocumentTasks(db, documentId, sessionId)) return null;
+  return listCardsForDocument(db, documentId);
+}
+
+function hasOwnedDocumentTasks(db: SqlExecutor, documentId: string, sessionId: string): boolean {
   const row = db.one<{ task_count: number; owned_task_count: number }>(
     `SELECT COUNT(*) AS task_count,
             COALESCE(SUM(CASE WHEN source_session_id = ?2 THEN 1 ELSE 0 END), 0) AS owned_task_count
@@ -84,10 +89,31 @@ export function getCardsForDocumentForSession(
        AND deleted_at IS NULL`,
     [documentId, sessionId],
   );
-  if (row === undefined || row.task_count === 0 || row.task_count !== row.owned_task_count) {
-    return null;
-  }
-  return listCardsForDocument(db, documentId);
+  return row !== undefined && row.task_count > 0 && row.task_count === row.owned_task_count;
+}
+
+export function pageCardsForDocumentForSession(
+  db: DatabaseHandle, documentId: string, sessionId: string,
+  filter: 'all' | 'error_only' | 'edited_only', page: number, pageSize: number,
+): { total: number; rows: Array<AnkiCardRow & { card_index: number }> } | null {
+  return db.transaction(tx => {
+    if (!hasOwnedDocumentTasks(tx, documentId, sessionId)) return null;
+    const predicate = filter === 'error_only' ? 'ac.is_error_card = 1'
+      : filter === 'edited_only' ? 'ac.updated_at <> ac.created_at' : '1 = 1';
+    const total = tx.pluck<number>(`SELECT COUNT(*) FROM anki_cards ac
+      JOIN document_tasks dt ON ac.task_id = dt.id
+      WHERE dt.document_id = ?1 AND dt.deleted_at IS NULL AND ac.deleted_at IS NULL
+        AND (${predicate})`, [documentId]) ?? 0;
+    const offset = (page - 1) * pageSize;
+    const rows = offset >= total ? [] : tx.all<AnkiCardRow & { card_index: number }>(`
+      SELECT * FROM (
+        SELECT ${CARD_COLUMNS}, ROW_NUMBER() OVER (
+          ORDER BY dt.segment_index, ac.card_order_in_task, ac.created_at, ac.id) AS card_index
+        FROM anki_cards ac JOIN document_tasks dt ON ac.task_id = dt.id
+        WHERE dt.document_id = ?1 AND dt.deleted_at IS NULL AND ac.deleted_at IS NULL
+      ) ac WHERE ${predicate} ORDER BY card_index LIMIT ?2 OFFSET ?3`, [documentId, pageSize, offset]);
+    return { total, rows };
+  });
 }
 
 /** `get_cards_by_ids`（`database/mod.rs:5045-5110`）：按 ID 取活卡，按 `created_at` 排序。 */

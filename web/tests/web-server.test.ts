@@ -565,7 +565,10 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
     expect(traversalRes.status).toBe(403);
   });
 
-  it('completes prepare-save -> save_text_to_file -> /api/files/export browser download flow', async () => {
+  it.each([
+    { fileName: '导出学习笔记.md', fallback: 'deep-student-export.md' },
+    { fileName: '新版临床切点急救单_48h版.docx', fallback: '48h.docx' },
+  ])('downloads $fileName with an ASCII fallback and UTF-8 filename', async ({ fileName, fallback }) => {
     const prepRes = await fetch(`${baseOrigin}/api/files/prepare-save`, {
       method: 'POST',
       headers: {
@@ -573,11 +576,11 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
         Origin: baseOrigin,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ defaultPath: '导出学习笔记.md' }),
+      body: JSON.stringify({ defaultPath: fileName }),
     });
     expect(prepRes.status).toBe(200);
     const prepared = (await prepRes.json()) as { path: string; exportId: string; fileName: string };
-    expect(prepared.fileName).toBe('导出学习笔记.md');
+    expect(prepared.fileName).toBe(fileName);
 
     const wsUrl = `ws://127.0.0.1:${running.port}/api/ws`;
     const tab = await openSimulatedTab(wsUrl, sessionCookie, baseOrigin);
@@ -594,7 +597,9 @@ describe('Deep Student WebUI + PWA Server Gateway', () => {
       headers: { Cookie: sessionCookie },
     });
     expect(downloadRes.status).toBe(200);
-    expect(downloadRes.headers.get('content-disposition')).toContain('attachment');
+    expect(downloadRes.headers.get('content-disposition')).toBe(
+      `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    );
     expect(await downloadRes.text()).toBe('# 深度学习导出笔记\n\nWebUI + PWA 原生导出验证。\n');
   });
 

@@ -144,7 +144,7 @@ export class AttachmentUploadPipeline {
           : buildZipManifestText(params.name, data);
         if (manifest !== null) extractedText = manifest;
       } else if (extension !== null) {
-        const supportedExtensions = ['docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx', 'epub', 'rtf',
+        const supportedExtensions = ['doc', 'url', 'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx', 'epub', 'rtf',
           'txt', 'md', 'markdown', 'html', 'htm', 'csv', 'json', 'xml'];
         const isParseable = supportedExtensions.includes(extension) || isPlainTextCodeExtension(extension);
         if (isParseable && this.host.processing !== null) {

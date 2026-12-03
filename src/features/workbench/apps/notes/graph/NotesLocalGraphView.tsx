@@ -265,8 +265,8 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         maxZoom={2}
         nodesConnectable={false}
         edgesFocusable={false}
-        panOnScroll
-        zoomOnScroll={false}
+        panOnScroll={false}
+        zoomOnScroll
         zoomOnPinch
         proOptions={{ hideAttribution: true }}
       >

@@ -16,6 +16,7 @@ import {
 } from '../../debug/templateDesignerDebug';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { matchesLlmRequestBodySession } from './sessionEvents';
+import { clearStreamReconnectMetaPatch } from './streamLifecycle';
 import type { TauriAdapterHost, LlmRequestBodyEventPayload } from './adapterHost';
 
 /** rawRequests 中保留完整请求体的最近轮次数（更早轮次 body 置为占位符防止内存无上限增长） */
@@ -130,7 +131,16 @@ export function handleBlockEvent(host: TauriAdapterHost, event: BackendEvent): v
     // 🔧 2026-01-18 修复：使用 getCurrentState() 获取最新状态
     // 之前使用 this.store（构造时的快照），导致 tool_call 事件处理时
     // 无法找到刚创建的 preparing 块（因为 blocks Map 是旧的）
-    handleBackendEventWithSequence(host.getCurrentState(), event);
+    const currentState = host.getCurrentState();
+    handleBackendEventWithSequence(currentState, event);
+    // 流式重连后一旦收到新的块级事件（正文/思考/工具），即表明连接已恢复，立即清除过期的重连进度提示
+    if (
+      event.messageId
+      && event.phase !== 'error'
+      && host.getCurrentState().messageMap.get(event.messageId)?._meta?.streamReconnect
+    ) {
+      host.store.updateMessageMeta(event.messageId, clearStreamReconnectMetaPatch());
+    }
   } catch (error) {
     logMultiVariant('adapter', 'event_error', {
       type: event.type,

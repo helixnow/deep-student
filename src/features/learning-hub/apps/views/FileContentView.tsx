@@ -808,6 +808,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       onFontChange={setFontScale}
       onZoomReset={resetZoom}
       onFontReset={resetFont}
+      onDownload={handleSaveFile}
+      isDownloading={isSaving}
       fallback={<div className="flex items-center justify-center h-full"><CircleNotch className="h-6 w-6 animate-spin text-muted-foreground" /></div>}
       rootClassName="bg-background"
     />

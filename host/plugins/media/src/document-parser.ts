@@ -1,3 +1,7 @@
+import { subtitleDocumentText } from './subtitle.ts';
+import { extractLegacyPowerPointText } from '../../../platform/native/office/legacy-powerpoint.ts';
+import { extractLegacyWordText } from '../../../platform/native/office/legacy-word.ts';
+import { extractInternetShortcutText } from '../../../platform/util/internet-shortcut.ts';
 /**
  * `dstu-docs/src/document_parser.rs`: document extraction that does not need the
  * Rust-only OOXML/PDF crates — plain text, code extensions, encoding sniffing,
@@ -368,6 +372,7 @@ export class DocumentParser {
         return this.extractPdfFromPath(filePath, fileName);
       case 'txt':
       case 'md':
+      case 'mdx':
       case 'markdown':
         return this.extractTxtFromBytes(await this.readFileSafely(filePath));
       case 'html':
@@ -405,6 +410,11 @@ export class DocumentParser {
       }
       case 'epub':
         return this.extractEpubFromBytes(await this.readFileSafely(filePath));
+      case 'doc':
+      case 'ppt':
+      case 'srt':
+      case 'vtt':
+      case 'url':
       case 'csv':
       case 'json':
       case 'xml':
@@ -434,6 +444,7 @@ export class DocumentParser {
         return this.extractPdfFromBytes(bytes);
       case 'txt':
       case 'md':
+      case 'mdx':
       case 'markdown':
         return this.extractTxtFromBytes(bytes);
       case 'html':
@@ -461,6 +472,11 @@ export class DocumentParser {
         return this.officeExtract('presentation.pptx', bytes, pptxUnavailable);
       case 'epub':
         return this.extractEpubFromBytes(bytes);
+      case 'doc': return extractLegacyWordText(bytes);
+      case 'ppt': return extractLegacyPowerPointText(bytes);
+      case 'srt':
+      case 'vtt': return subtitleDocumentText(fileName, bytes);
+      case 'url': return extractInternetShortcutText(fileName, bytes);
       case 'csv':
         return this.extractCsvFromBytes(bytes);
       case 'json':

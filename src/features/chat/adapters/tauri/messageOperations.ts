@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
+import { addTypedEventListener } from '@/events';
 import { formatUserFacingErrorWithThinkingBudgetHint, getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { reportAdapterError } from '../errors/adapterErrorChannel';
@@ -29,6 +30,136 @@ import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { normalizeStreamTerminalError } from './errors';
 import { ABORT_TIMEOUT_MS } from './streamLifecycle';
 import type { TauriAdapterHost } from './adapterHost';
+
+export const BROWSER_HANDBACK_RESUME_CHAT_EVENT = 'browser:handback-resume-chat';
+
+export interface BrowserHandbackResumeChatPayload {
+  handoffId: string | null;
+  browserSessionId: string;
+  chatSessionId: string;
+  messageId: string;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string;
+}
+
+export interface BrowserHandbackOptionPayload {
+  handoffId: string | null;
+  browserSessionId: string;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string;
+}
+
+const MAX_TRACKED_RESUMED_HANDOFFS = 64;
+const resumedBrowserHandoffIds = new Set<string>();
+const inFlightBrowserHandbacks = new Set<string>();
+const stagedHandbackByMessage = new Map<string, BrowserHandbackOptionPayload>();
+let browserHandbackListenerInstalled = false;
+
+function recordResumedBrowserHandoff(key: string): void {
+  if (resumedBrowserHandoffIds.has(key)) return;
+  if (resumedBrowserHandoffIds.size >= MAX_TRACKED_RESUMED_HANDOFFS) {
+    const oldest = resumedBrowserHandoffIds.values().next().value;
+    if (oldest !== undefined) resumedBrowserHandoffIds.delete(oldest);
+  }
+  resumedBrowserHandoffIds.add(key);
+}
+
+export function __resetBrowserHandbackTrackingForTest(): void {
+  resumedBrowserHandoffIds.clear();
+  inFlightBrowserHandbacks.clear();
+  stagedHandbackByMessage.clear();
+}
+
+export async function resumeBrowserTakeoverContinuation(
+  payload: BrowserHandbackResumeChatPayload,
+  hostOverride?: TauriAdapterHost,
+): Promise<boolean> {
+  if (!payload || !payload.chatSessionId || !payload.messageId || !payload.snapshot) {
+    return false;
+  }
+  const dedupeKey =
+    payload.handoffId && payload.handoffId.trim() !== ''
+      ? payload.handoffId.trim()
+      : `${payload.chatSessionId}:${payload.messageId}:${payload.blockId ?? ''}`;
+  if (resumedBrowserHandoffIds.has(dedupeKey) || inFlightBrowserHandbacks.has(dedupeKey)) {
+    return false;
+  }
+  inFlightBrowserHandbacks.add(dedupeKey);
+  const receipt: BrowserHandbackOptionPayload = {
+    handoffId: payload.handoffId,
+    browserSessionId: payload.browserSessionId,
+    blockId: payload.blockId,
+    toolCallId: payload.toolCallId,
+    tabId: payload.tabId,
+    origin: payload.origin,
+    title: payload.title,
+    snapshot: payload.snapshot,
+  };
+  const stageKey = `${payload.chatSessionId}:${payload.messageId}`;
+  try {
+    if (hostOverride) {
+      await continueMessage(hostOverride, payload.messageId, payload.variantId ?? undefined, {
+        browserHandback: receipt,
+      });
+      recordResumedBrowserHandoff(dedupeKey);
+      return true;
+    }
+    const storeApi = sessionManager.get(payload.chatSessionId);
+    const continueCallback = storeApi
+      ? (
+          storeApi.getState() as unknown as {
+            _continueMessageCallback?: ((messageId: string, variantId?: string) => Promise<void>) | null;
+          }
+        )._continueMessageCallback
+      : null;
+    if (typeof continueCallback === 'function') {
+      stagedHandbackByMessage.set(stageKey, receipt);
+      try {
+        await continueCallback(payload.messageId, payload.variantId ?? undefined);
+      } finally {
+        stagedHandbackByMessage.delete(stageKey);
+      }
+      recordResumedBrowserHandoff(dedupeKey);
+      return true;
+    }
+    await invoke<string>('chat_v2_continue_message', {
+      sessionId: payload.chatSessionId,
+      messageId: payload.messageId,
+      variantId: payload.variantId,
+      options: { browserHandback: receipt },
+    });
+    recordResumedBrowserHandoff(dedupeKey);
+    return true;
+  } finally {
+    inFlightBrowserHandbacks.delete(dedupeKey);
+    stagedHandbackByMessage.delete(stageKey);
+  }
+}
+
+function ensureBrowserHandbackResumeListener(): void {
+  if (browserHandbackListenerInstalled || typeof window === 'undefined') return;
+  browserHandbackListenerInstalled = true;
+  addTypedEventListener<BrowserHandbackResumeChatPayload>(
+    BROWSER_HANDBACK_RESUME_CHAT_EVENT,
+    (detail) => {
+      if (!detail) return;
+      void resumeBrowserTakeoverContinuation(detail).catch((error: unknown) => {
+        console.error(LOG_PREFIX, 'Browser handback continuation failed:', getErrorMessage(error));
+      });
+    },
+  );
+}
+
+ensureBrowserHandbackResumeListener();
 
 export async function abortStream(host: TauriAdapterHost): Promise<void> {
   console.log(LOG_PREFIX, 'Aborting stream...');
@@ -55,55 +186,25 @@ export async function abortStream(host: TauriAdapterHost): Promise<void> {
   }
 }
 
-/**
- * 执行中断操作（内部方法，供 callback 使用）
- * 仅通知后端取消，不更新本地状态（由 Store 的 abortStream 处理）
- * 
- * 包含超时保护机制：如果后端取消请求超过 10 秒未响应，
- * 静默超时让调用方继续执行。
- */
+/** Stop the session even when a reload left the local message ID unknown. */
 export async function executeAbort(host: TauriAdapterHost): Promise<void> {
-  console.log(LOG_PREFIX, 'Execute abort (backend only)...');
-
-  // 🔧 2026-01-15: 超时机制已移除
-
-  // 获取当前流式消息 ID（使用 getCurrentState 获取最新状态）
-  const currentMessageId = host.getCurrentState().currentStreamingMessageId;
-  if (!currentMessageId) {
-    console.warn(LOG_PREFIX, 'No streaming message to abort');
-    host.clearStreamExpectation();
-    return;
-  }
-
+  const messageId = host.getCurrentState().currentStreamingMessageId ?? '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // 带超时保护地通知后端取消
-    const backendAbort = invoke('chat_v2_cancel_stream', {
-      sessionId: host.sessionId,
-      messageId: currentMessageId,
-    });
-
-    // 创建超时 Promise
-    const timeout = new Promise<'timeout'>((resolve) => {
-      setTimeout(() => resolve('timeout'), ABORT_TIMEOUT_MS);
-    });
-
-    // 使用 Promise.race 实现超时保护
-    const result = await Promise.race([
-      backendAbort.then(() => 'success' as const),
-      timeout,
+    await Promise.race([
+      invoke('chat_v2_cancel_stream', { sessionId: host.sessionId, messageId }).catch(async (error: unknown) => {
+        // Completion can win the race with Stop.
+        if (await invoke<boolean>('chat_v2_has_active_stream', { sessionId: host.sessionId }) !== false) throw error;
+      }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Stream cancellation timed out')), ABORT_TIMEOUT_MS);
+      }),
     ]);
-
-    if (result === 'timeout') {
-      console.warn(
-        LOG_PREFIX,
-        `Abort backend timeout after ${ABORT_TIMEOUT_MS}ms`
-      );
-    } else {
-      console.log(LOG_PREFIX, 'Backend abort successful');
-    }
   } catch (error) {
-    console.error(LOG_PREFIX, 'Backend abort failed:', getErrorMessage(error));
-    // 不抛出错误，让 Store 继续更新本地状态
+    showGlobalNotification('error', i18n.t('chatV2:error.abortFailed'));
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -419,8 +520,19 @@ export async function executeEditAndResend(
   }
 }
 
-export async function continueMessage(host: TauriAdapterHost, messageId: string, variantId?: string): Promise<void> {
+export async function continueMessage(
+  host: TauriAdapterHost,
+  messageId: string,
+  variantId?: string,
+  extraOptions?: { browserHandback?: BrowserHandbackOptionPayload },
+): Promise<void> {
   console.log(LOG_PREFIX, 'Continue message:', messageId, 'variant:', variantId);
+  const stageKey = `${host.sessionId}:${messageId}`;
+  const stagedHandback = stagedHandbackByMessage.get(stageKey);
+  if (stagedHandback) {
+    stagedHandbackByMessage.delete(stageKey);
+  }
+  const browserHandback = extraOptions?.browserHandback ?? stagedHandback;
   let clearedStoppedRollback: {
     hadStoppedByUser: boolean;
     previousStoppedByUser: boolean | undefined;
@@ -546,14 +658,36 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
               updatedBlock = { ...updatedBlock, aborted: false };
               blockChanged = true;
             }
-            if ((updatedBlock.type === 'content' || updatedBlock.type === 'thinking') && updatedBlock.status === 'error') {
+            if (
+              (updatedBlock.type === 'content' ||
+                updatedBlock.type === 'thinking' ||
+                (browserHandback &&
+                  (!browserHandback.blockId || blockId === browserHandback.blockId))) &&
+              updatedBlock.status === 'error'
+            ) {
               erroredBlocks.set(blockId, {
                 hadError: 'error' in updatedBlock,
                 error: updatedBlock.error,
               });
               const { error: _blockError, ...restBlock } = updatedBlock;
               void _blockError;
-              updatedBlock = { ...restBlock, status: 'success' };
+              updatedBlock = {
+                ...restBlock,
+                status: 'success',
+                ...(browserHandback &&
+                (!browserHandback.blockId || blockId === browserHandback.blockId) &&
+                updatedBlock.toolOutput &&
+                typeof updatedBlock.toolOutput === 'object' &&
+                !Array.isArray(updatedBlock.toolOutput)
+                  ? {
+                      toolOutput: {
+                        ...(updatedBlock.toolOutput as Record<string, unknown>),
+                        waiting_user: false,
+                        handback_resumed: true,
+                      },
+                    }
+                  : {}),
+              };
               blockChanged = true;
             }
             if (blockChanged) {
@@ -590,11 +724,15 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
       }
     }
 
+    const invokeOptions = browserHandback
+      ? { ...(options as Record<string, unknown>), browserHandback }
+      : options;
+
     const resultMessageId = await invoke<string>('chat_v2_continue_message', {
       sessionId: host.sessionId,
       messageId,
       variantId,
-      options,
+      options: invokeOptions,
     });
 
     console.log(LOG_PREFIX, 'Continue message initiated:', resultMessageId);
@@ -619,9 +757,8 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
   } catch (error) {
     host.clearStreamExpectation(messageId);
     const errorMsg = getErrorMessage(error);
-    const isTodoFallback = errorMsg.includes('No incomplete TODO list found');
     const storeApiForRollback = host.storeApi ?? sessionManager.get(host.sessionId);
-    if (!isTodoFallback && storeApiForRollback && clearedStoppedRollback) {
+    if (storeApiForRollback && clearedStoppedRollback) {
       const latestState = storeApiForRollback.getState();
       const latestMsg = latestState.messageMap.get(messageId);
       let messagesChanged = false;
@@ -697,29 +834,23 @@ export async function continueMessage(host: TauriAdapterHost, messageId: string,
         });
       }
     }
-    if (isTodoFallback) {
-      // 无可续跑的 TODO 列表时仅记录 debug 日志，交由 store.continueMessage 决定兜底策略，不触发 console.error
-      console.debug(LOG_PREFIX, 'Continue message fallback (no incomplete TODO list):', errorMsg);
-      host.store.completeStream('success');
-    } else {
-      console.error(LOG_PREFIX, 'Continue message failed:', errorMsg);
-      host.store.completeStream('error', normalizeStreamTerminalError(error));
-      reportAdapterError({
-        code: 'stream_error',
-        level: 'user',
-        sessionId: host.sessionId,
-        message: formatUserFacingErrorWithThinkingBudgetHint(
-          error,
-          'chatV2:messageItem.actions.continueFailed',
-          'Continue failed',
-        ),
-        title: i18n.t('chatV2:messageItem.actions.continueFailed'),
-        cause: error,
-        retryable: true,
-        notify: false,
-        storeApi: host.getErrorStoreApi?.(),
-      });
-    }
+    console.error(LOG_PREFIX, 'Continue message failed:', errorMsg);
+    host.store.completeStream('error', normalizeStreamTerminalError(error));
+    reportAdapterError({
+      code: 'stream_error',
+      level: 'user',
+      sessionId: host.sessionId,
+      message: formatUserFacingErrorWithThinkingBudgetHint(
+        error,
+        'chatV2:messageItem.actions.continueFailed',
+        'Continue failed',
+      ),
+      title: i18n.t('chatV2:messageItem.actions.continueFailed'),
+      cause: error,
+      retryable: true,
+      notify: false,
+      storeApi: host.getErrorStoreApi?.(),
+    });
     host.store.setCurrentStreamingMessage(null);
     throw error;
   }

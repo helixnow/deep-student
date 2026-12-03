@@ -5,6 +5,19 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { StorageServiceImpl } from '../../../platform/storage/service.ts';
 import { MigrationCoordinator } from '../../../platform/storage/migration/coordinator.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import { createTestHost } from '../../../kernel/testing.ts';
+import { createSettingsService } from '../../../platform/settings/index.ts';
+import pathsPlugin from '../../../platform/paths/index.ts';
+// boundary-allow cross-plugin-impl: mount real chat/notes/vfs plugins to verify group+Study Space parity
+import chatPlugin from '../../chat/index.ts';
+// boundary-allow cross-plugin-impl: mount real notes plugin for VFS Study Space integration
+import notesPlugin from '../../notes/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs-repos plugin for VFS Study Space integration
+import vfsReposPlugin from '../../vfs-repos/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs-index plugin for VFS Study Space integration
+import vfsIndexPlugin from '../../vfs-index/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs plugin for VFS Study Space integration
+import vfsPlugin from '../../vfs/index.ts';
 import { createSessionWithConn, createMessageWithConn, createBlocksBatchWithConn, getSessionWithConn,
   type ToolResultInfo } from '../../chat/api.ts';
 import { tempRoot } from '../../agent-workspace/api.ts';
@@ -210,5 +223,162 @@ describe('session_executor.rs SessionToolExecutor', () => {
     expect(['session_archive', 'session_export', 'session_list'].map(name => executor.sensitivityLevel(name)))
       .toEqual(['high', 'medium', 'low']);
     expect(['session_stats', 'session_rename'].map(name => executor.concurrencyClass(name))).toEqual(['read_only', 'serial']);
+  });
+
+  it('creates/links VFS root + Study Space profile via canonical chat group actions, recovers cross-DB partial failures, and manages mounts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'w02-study-space-parity-'));
+    const storage = new StorageServiceImpl({ baseDir: root, dataLocalDir: root });
+    const mig = await storage.migrations.runAll();
+    expect(mig.success, mig.error ?? '').toBe(true);
+    const settings = createSettingsService({
+      db: () => storage.database('mistakes'),
+      secureStore: () => null,
+      secrets: { isSensitiveKey: () => false },
+    });
+    const host = await createTestHost({
+      app: { dataDir: root },
+      provide: { storage, settings, memoryConfig: { getRawSetting: (k: string) => settings.get(k) } },
+      plugins: [pathsPlugin, notesPlugin, vfsReposPlugin, vfsIndexPlugin, vfsPlugin, chatPlugin],
+    });
+    disposers.push(() => {
+      void host.dispose();
+      storage.dispose();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const chatDb = storage.database('chat_v2');
+    seed(chatDb, CURRENT, 'Current');
+    const saved: ToolResultInfo[] = [];
+    const hostCtx = {
+      session_id: CURRENT,
+      message_id: 'msg_space',
+      block_id: 'blk_space',
+      tool_call_id: null,
+      chat_v2_db: { getConnSafe: () => chatDb },
+      services: host.ctx,
+      tryWindow: () => null,
+      emitToolCallStart() {},
+      emitToolCallEnd() {},
+      emitToolCallError() {},
+      saveToolBlock: (r: ToolResultInfo) => { saved.push(r); },
+    } as never;
+
+    // 1. Agent group_create creates VFS root folder + Study Space profile identically to UI
+    const created = await run(hostCtx, 'builtin-group_create', {
+      name: 'Linear Algebra',
+      description: 'MIT 18.06',
+    });
+    expect(created.success).toBe(true);
+    const createOut = created.output as {
+      groupId: string;
+      spaceId: string;
+      rootFolderId: string;
+      pinnedResourceIds: string[];
+      profile: { spaceId: string; rootFolderId: string; dailyBudgetMinutes: number };
+    };
+    expect(createOut.spaceId).toBe(createOut.groupId);
+    expect(createOut.rootFolderId).toMatch(/^fld_/);
+    expect(createOut.pinnedResourceIds).toContain(createOut.rootFolderId);
+    expect(createOut.profile).toMatchObject({
+      spaceId: createOut.groupId,
+      rootFolderId: createOut.rootFolderId,
+    });
+
+    // 2. Partial configuration preserves omitted fields and rereads effective state
+    const cfg1 = await run(hostCtx, 'builtin-study_space_configure', {
+      space_id: createOut.spaceId,
+      exam_date: '2026-12-20',
+      daily_budget_minutes: 35,
+      memory_scope: 'space_isolated',
+    });
+    expect(cfg1.success).toBe(true);
+    expect((cfg1.output as { profile: Record<string, unknown> }).profile).toMatchObject({
+      examDate: '2026-12-20',
+      dailyBudgetMinutes: 35,
+      memoryScope: 'space_isolated',
+    });
+
+    const cfg2 = await run(hostCtx, 'builtin-study_space_configure', {
+      space_id: createOut.spaceId,
+      target_retention: 0.92,
+    });
+    expect(cfg2.success).toBe(true);
+    expect((cfg2.output as { profile: Record<string, unknown> }).profile).toMatchObject({
+      examDate: '2026-12-20',
+      dailyBudgetMinutes: 35,
+      memoryScope: 'space_isolated',
+      targetRetention: 0.92,
+    });
+
+    // 3. Zero-copy mounts: add -> list -> remove, plus sensitivity checks
+    expect(executor.sensitivityLevelForCall('builtin-study_space_mount', { action: 'list' })).toBe('low');
+    expect(executor.sensitivityLevelForCall('builtin-study_space_mount', { action: 'add' })).toBe('medium');
+    const sharedFolder = await host.invoke<{ id: string }>('dstu_folder_create', { title: 'Shared Reference' });
+    const mountAdd = await run(hostCtx, 'builtin-study_space_mount', {
+      action: 'add',
+      space_id: createOut.spaceId,
+      item_type: 'folder',
+      item_id: sharedFolder.id,
+    });
+    expect(mountAdd.success).toBe(true);
+    expect((mountAdd.output as { mountCount: number }).mountCount).toBe(1);
+
+    const inspected = await run(hostCtx, 'builtin-study_space_get', { space_id: createOut.spaceId });
+    expect(inspected.success).toBe(true);
+    expect((inspected.output as { mountCount: number; rootFolderId: string })).toMatchObject({
+      mountCount: 1,
+      rootFolderId: createOut.rootFolderId,
+    });
+
+    const mountRemove = await run(hostCtx, 'builtin-study_space_mount', {
+      action: 'remove',
+      space_id: createOut.spaceId,
+      item_type: 'folder',
+      item_id: sharedFolder.id,
+    });
+    expect(mountRemove.success).toBe(true);
+    expect((mountRemove.output as { mountCount: number }).mountCount).toBe(0);
+
+    // 4. Cross-DB partial failure returns created groupId so caller can retry configuration in place
+    const originalCreate = host.ctx.chatSession.createStudySpaceGroup!;
+    host.ctx.chatSession.createStudySpaceGroup = (req) => {
+      const group = originalCreate(req);
+      // Simulate VFS profile drop/failure right after chat_v2 group commit
+      storage.database('vfs').run('DELETE FROM vfs_study_space_profiles WHERE space_id = ?1', [group.id]);
+      const err = new Error('simulated cross-db profile sync error') as Error & { partialGroup?: typeof group };
+      err.partialGroup = group;
+      throw err;
+    };
+    try {
+      const partialRes = await run(hostCtx, 'builtin-group_create', { name: 'Partial Recovery Space' });
+      expect(partialRes.success).toBe(false);
+      const partialPayload = partialRes.output as {
+        partial: boolean;
+        groupId: string;
+        rootFolderId: string;
+        retryWith: string;
+      };
+      expect(partialPayload).toMatchObject({
+        partial: true,
+        retryWith: 'builtin-study_space_configure',
+      });
+      expect(partialPayload.groupId).toMatch(/^group_/);
+
+      // Retry configuration in place without creating a duplicate group!
+      const healed = await run(hostCtx, 'builtin-study_space_configure', {
+        space_id: partialPayload.groupId,
+        exam_date: '2026-12-28',
+        daily_budget_minutes: 25,
+      });
+      expect(healed.success).toBe(true);
+      expect((healed.output as { profile: Record<string, unknown> }).profile).toMatchObject({
+        spaceId: partialPayload.groupId,
+        rootFolderId: partialPayload.rootFolderId,
+        examDate: '2026-12-28',
+        dailyBudgetMinutes: 25,
+      });
+    } finally {
+      host.ctx.chatSession.createStudySpaceGroup = originalCreate;
+    }
   });
 });

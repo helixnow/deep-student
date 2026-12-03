@@ -163,7 +163,7 @@ interface GradingMainProps {
 }
 
 /** 主区宽度 ≤ 560px 时退回上下单栏堆叠，避免桌面窄分屏（440–560px）左右挤压正文与评语 */
-const NARROW_LAYOUT_THRESHOLD = 560;
+const NARROW_LAYOUT_THRESHOLD = 760;
 
 export const GradingMain: React.FC<GradingMainProps> = ({
   inputText,

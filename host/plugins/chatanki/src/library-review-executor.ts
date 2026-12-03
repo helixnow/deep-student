@@ -10,7 +10,7 @@ import type {
 import type { FsrsLibraryEnqueueOutcome } from '../../review/api.ts';
 import { STATUS_NOT_FOUND } from './card-access.ts';
 import {
-  parseChatAnkiEnqueueLibraryReviewArgs, parseChatAnkiSetLibrarySuspendedArgs,
+  parseChatAnkiEnqueueLibraryReviewArgs, parseChatAnkiLibrarySuspensionArgs,
   parseChatAnkiUndoLibraryLastReviewArgs,
 } from './executor-args.ts';
 import { chatankiSensitivityForCall } from './executor-helpers.ts';
@@ -21,7 +21,7 @@ import {
 } from './library-output.ts';
 import { emitAgentReviewChanged, emitEnqueueReviewChanged } from './review-executor.ts';
 import {
-  beginChatAnkiToolCall, finishChatAnkiAppFailure, finishChatAnkiFailure,
+  beginChatAnkiToolCall, finishChatAnkiAppFailure, finishChatAnkiFailure, finishChatAnkiInlineFailure,
   finishChatAnkiSuccess, publishedAppError,
 } from './result.ts';
 
@@ -43,24 +43,26 @@ function libraryReviewService<const M extends LibraryReviewMethod>(
   return { service: service as Required<Pick<ChatAnkiLibraryReviewService, M>> & ChatAnkiLibraryReviewService };
 }
 
+function libraryReviewMutationPayload(cardId: string, outcome: FsrsAgentReviewMutationOutcome) {
+  switch (outcome.status) {
+    case 'updated':
+      return chatankiReviewMutationOkPayload(cardId, outcome.state, outcome.changed);
+    case 'conflict':
+      return chatankiLibraryReviewMutationConflictPayload(cardId, outcome.current);
+    case 'blocked':
+      return chatankiReviewMutationBlockedPayload(cardId, outcome.reason, outcome.current);
+    case 'not_found':
+      return { status: 'not_found', cardId, error: 'card_not_found', mutationApplied: false };
+  }
+}
+
 function finishLibraryAgentReviewMutation(
   call: ToolCall, ctx: ToolExecutionContext, startedAt: number,
   cardId: string, action: string, outcome: FsrsAgentReviewMutationOutcome,
 ): ToolResultInfo {
   emitAgentReviewChanged(ctx, action, outcome);
-  switch (outcome.status) {
-    case 'updated':
-      return finishChatAnkiSuccess(call, ctx, startedAt,
-        chatankiReviewMutationOkPayload(cardId, outcome.state, outcome.changed));
-    case 'conflict':
-      return finishChatAnkiSuccess(call, ctx, startedAt,
-        chatankiLibraryReviewMutationConflictPayload(cardId, outcome.current));
-    case 'blocked':
-      return finishChatAnkiSuccess(call, ctx, startedAt,
-        chatankiReviewMutationBlockedPayload(cardId, outcome.reason, outcome.current));
-    case 'not_found':
-      return finishChatAnkiFailure(call, ctx, startedAt, STATUS_NOT_FOUND);
-  }
+  if (outcome.status === 'not_found') return finishChatAnkiFailure(call, ctx, startedAt, STATUS_NOT_FOUND);
+  return finishChatAnkiSuccess(call, ctx, startedAt, libraryReviewMutationPayload(cardId, outcome));
 }
 
 function serviceFailure(
@@ -157,13 +159,42 @@ async function executeSetLibrarySuspended(
   call: ToolCall, ctx: ToolExecutionContext, startedAt: number,
 ): Promise<ToolResultInfo> {
   let args;
-  try { args = parseChatAnkiSetLibrarySuspendedArgs(call.arguments); }
+  try { args = parseChatAnkiLibrarySuspensionArgs(call.arguments); }
   catch (caught) {
     return finishChatAnkiFailure(call, ctx, startedAt,
       `Invalid chatanki_set_library_suspended arguments: ${errorText(caught)}`);
   }
   const resolved = libraryReviewService(ctx, 'chatanki_set_library_suspended', ['setSuspendedForLibrary']);
   if ('error' in resolved) return finishChatAnkiFailure(call, ctx, startedAt, resolved.error);
+  if ('items' in args) {
+    const { items, suspended } = args;
+    const results = items.map(({ cardId, expectedReviewVersion }) => {
+      let outcome: FsrsAgentReviewMutationOutcome;
+      try {
+        outcome = resolved.service.setSuspendedForLibrary(AGENT_LIBRARY_SCOPE, cardId, expectedReviewVersion, suspended);
+      } catch (caught) {
+        return { status: 'error', cardId, error: publishedAppError(caught) ?? errorText(caught) };
+      }
+      emitAgentReviewChanged(ctx, 'set_suspended', outcome);
+      return libraryReviewMutationPayload(cardId, outcome);
+    });
+    const failures = results.filter(result => result.status !== 'ok');
+    const failed = failures.length;
+    const succeeded = items.length - failed;
+    const receipt = { total: items.length, succeeded, failed, results };
+    if (succeeded === 0) {
+      const errorCode = 'library_suspension_all_failed';
+      const reasons = failures.map(result => `${result.cardId}（${errorText(result.error)}）`);
+      const summary = `全部失败（成功 0 / 失败 ${failed}）。${reasons.join('、')}`;
+      return finishChatAnkiInlineFailure(call, ctx, startedAt, `[${errorCode}] ${summary}`, {
+        status: 'error', errorCode, summary, ...receipt,
+      });
+    }
+    if (failed === 0) return finishChatAnkiSuccess(call, ctx, startedAt, { status: 'ok', ...receipt });
+    return finishChatAnkiSuccess(call, ctx, startedAt, {
+      status: 'partial', summary: `部分完成（成功 ${succeeded} / 失败 ${failed}）`, ...receipt,
+    });
+  }
   let outcome: FsrsAgentReviewMutationOutcome;
   try {
     outcome = resolved.service.setSuspendedForLibrary(

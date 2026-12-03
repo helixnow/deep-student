@@ -5,9 +5,10 @@
  * 支持亮/暗色主题，使用 i18n 国际化。
  */
 
-import React, { memo } from 'react';
+import React, { memo, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { debugMasterSwitch } from '@/debug-panel/debugMasterSwitch';
 import {
   computeCacheHitPercent,
   sanitizeNonNegativeTokens,
@@ -28,9 +29,15 @@ export interface TokenUsageDisplayProps {
   isVariant?: boolean;
   /** 紧凑模式 */
   compact?: boolean;
+  /** 显式强制展示（如消息更多详情或诊断视图内），默认仅在开发者诊断开关开启时显示 */
+  forceShow?: boolean;
   /** 自定义类名 */
   className?: string;
 }
+
+const subscribeDebugSwitch = (onStoreChange: () => void) =>
+  debugMasterSwitch.addListener(() => onStoreChange());
+const getDebugSwitchSnapshot = () => debugMasterSwitch.isEnabled();
 
 // ============================================================================
 // 辅助函数
@@ -134,9 +141,19 @@ function MetaRow({ label, value }: { label: string; value: React.ReactNode }) {
  * TokenUsageDisplay - Token 使用统计显示组件
  */
 export const TokenUsageDisplay: React.FC<TokenUsageDisplayProps> = memo(
-  ({ usage, compact = false, className }) => {
+  ({ usage, compact = false, forceShow = false, className }) => {
     const { t, i18n } = useTranslation('chatV2');
     const locale = i18n.resolvedLanguage ?? i18n.language;
+    const diagnosticEnabled = useSyncExternalStore(
+      subscribeDebugSwitch,
+      getDebugSwitchSnapshot,
+      getDebugSwitchSnapshot,
+    );
+
+    // 默认对普通学习者隐藏 Token 与缓存命中率；仅开发者诊断模式开启或显式详情入口展示
+    if (!forceShow && !diagnosticEnabled) {
+      return null;
+    }
 
     // 没有 token 数据时不渲染
     if (!usage || usage.totalTokens === 0) {

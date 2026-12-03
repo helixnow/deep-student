@@ -249,8 +249,8 @@ export function saveUploadedFile(deps: Pick<UploadFileDeps, 'blobs' | 'files' | 
   return { file, created };
 }
 
-const PARSEABLE_EXTENSIONS = ['docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx', 'epub', 'rtf', 'txt', 'md',
-  'markdown', 'html', 'htm', 'csv', 'json', 'xml'];
+const PARSEABLE_EXTENSIONS = ['doc', 'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'ppt', 'pptx', 'epub', 'rtf', 'txt',
+  'md', 'mdx', 'markdown', 'html', 'htm', 'csv', 'json', 'xml', 'srt', 'vtt'];
 
 function utf8Length(text: string): number { return new TextEncoder().encode(text).length; }
 

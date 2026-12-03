@@ -337,6 +337,7 @@ export function SidebarContentArea({
           isLoading={isLoading}
           error={error}
           canCreate={canCreateInCurrentView}
+          hideEmptyCreate={isInMemoryFolder}
           emptyMessage={
             effectivePath.viewKind === 'favorites'
               ? t('finder.empty.favorites')

@@ -900,3 +900,238 @@ describe('BrowserToolExecutor extended 18-tool surface', () => {
     }
   });
 });
+
+describe('Tab-scoped co-vision and persistent USER_TAKEOVER gating', () => {
+  it('inspects an already-open shared tab via browser_tabs(list) and browser_snapshot without browser_open, sanitizes origin/title, and invalidates on owner/tab/origin changes', async () => {
+    const settings = settingsForAgent(true);
+    const surface = new ExtendedTestSurface();
+    let callbacks: SurfaceEventCallbacks | null = null;
+    surface.subscribe = (cb: SurfaceEventCallbacks) => {
+      callbacks = cb;
+      return () => { callbacks = null; };
+    };
+    surface.tabs = [
+      {
+        tabId: 'tab-course',
+        url: 'https://course.example.edu/week2?token=secret-jwt#quiz',
+        title: `Week 2 Notes ${'A'.repeat(220)}`,
+        active: true,
+      },
+      {
+        tabId: 'tab-private',
+        url: 'https://mail.example.com/inbox?msg=42',
+        title: 'Personal Inbox',
+        active: false,
+      },
+    ];
+    Object.assign(surface, {
+      resolveAgentHost: async () => [{ version: 4 as const, octets: [93, 184, 216, 34] as [number, number, number, number] }],
+    });
+
+    const events: Array<[string, unknown]> = [];
+    const featureFlagEnabled = (name: string): boolean => loadF3Flags(settings).isFeatureEnabled(name);
+    const service = new BrowserRuntimeService({
+      db: fakeDatabase(),
+      settings: settings as unknown as SettingsStore,
+      surface,
+      platform: 'darwin',
+      featureFlags: { isEnabled: featureFlagEnabled },
+      emit: (event, payload) => { events.push([event, payload]); },
+      now: () => new Date('2026-11-28T00:00:00.000Z'),
+    });
+    const executor = new BrowserToolExecutor({
+      service: () => service,
+      settings: settings as unknown as SettingsStore,
+      featureFlagEnabled,
+    });
+    const ctx1 = context(events);
+    const ctx2 = {
+      ...ctx1,
+      ids: { sessionId: 'session-2', messageId: 'm2', blockId: 'b2', toolCallId: 'c2', round: 0 },
+    } as unknown as ExecutionContext;
+
+    const opened = await service.openSession({
+      url: 'https://course.example.edu/week2?token=secret-jwt#quiz',
+      displayName: 'Course',
+    });
+    const openWindowCount = surface.calls.length;
+
+    // Unshared user session rejects Agent inspection
+    const unsharedSnap = await executor.execute(call('browser_snapshot'), ctx1);
+    expect(unsharedSnap.success).toBe(false);
+    expect(String(unsharedSnap.error)).toContain('BROWSER_TAB_NOT_SHARED');
+
+    // Share current live tab with session-1 (without browser_open!)
+    await service.shareTab({ sessionId: opened.id, chatSessionId: 'session-1' });
+    expect(service.getState(opened.id)?.controlMode).toBe('user');
+
+    const tabsRes = await executor.execute(call('browser_tabs', { action: 'list' }), ctx1);
+    expect(tabsRes.success, String(tabsRes.error)).toBe(true);
+    const listed = ((tabsRes.output as Record<string, unknown>).tabs as Array<Record<string, unknown>>);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.tabId).toBe('tab-course');
+    expect(listed[0]?.origin).toBe('https://course.example.edu');
+    expect(listed[0]?.url).toBe('https://course.example.edu');
+    expect(String(listed[0]?.url)).not.toContain('secret-jwt');
+    expect(String(listed[0]?.title).length).toBeLessThanOrEqual(160);
+
+    const snapRes = await executor.execute(call('browser_snapshot'), ctx1);
+    expect(snapRes.success, String(snapRes.error)).toBe(true);
+    const snapOut = snapRes.output as Record<string, unknown>;
+    expect(snapOut.origin).toBe('https://course.example.edu');
+    expect(snapOut.url).toBe('https://course.example.edu');
+    expect(String(snapOut.url)).not.toContain('secret-jwt');
+    expect(String(snapOut.snapshot)).toContain('button "Go"');
+    expect(surface.present).toBe(true);
+    expect(surface.calls.filter(c => c.method !== 'listTabs')).toHaveLength(0);
+
+    // Cross-chat session-2 is rejected
+    const wrongOwner = await executor.execute(call('browser_snapshot'), ctx2);
+    expect(wrongOwner.success).toBe(false);
+    expect(String(wrongOwner.error)).toContain('BROWSER_UNAUTHORIZED');
+
+    // Origin change on active tab invalidates user_tab share grant immediately
+    surface.tabs[0]!.url = 'https://evil-redirect.example/phish';
+    await (callbacks as SurfaceEventCallbacks | null)?.pageFinished('https://evil-redirect.example/phish');
+    const afterOriginChange = await executor.execute(call('browser_snapshot'), ctx1);
+    expect(afterOriginChange.success).toBe(false);
+    expect(String(afterOriginChange.error)).toContain('BROWSER_TAB_NOT_SHARED');
+
+    // Re-share tab-course, then switch active tab to tab-private -> invalidates grant
+    surface.tabs[0]!.url = 'https://course.example.edu/week2';
+    await service.shareTab({ sessionId: opened.id, chatSessionId: 'session-1' });
+    surface.tabs[0]!.active = false;
+    surface.tabs[1]!.active = true;
+    const afterTabSwitch = await executor.execute(call('browser_snapshot'), ctx1);
+    expect(afterTabSwitch.success).toBe(false);
+    expect(String(afterTabSwitch.error)).toContain('BROWSER_TAB_CHANGED');
+  });
+
+  it('keeps USER_TAKEOVER active across 16s/60s/600s and page loads, gates reads + writes + in-flight screenshots, promotes headless, and resumes once without replay', async () => {
+    const { roots, dispose } = await createRootsHost();
+    try {
+      let nowMs = Date.parse('2026-11-29T00:00:00.000Z');
+      const settings = settingsForAgent(true);
+      const surface = new ExtendedTestSurface();
+      let callbacks: SurfaceEventCallbacks | null = null;
+      let promotedCount = 0;
+      let currentMode = 'headless';
+      surface.hostMode = () => currentMode;
+      surface.subscribe = (cb: SurfaceEventCallbacks) => {
+        callbacks = cb;
+        return () => { callbacks = null; };
+      };
+      Object.assign(surface, {
+        promoteToInteractive: async () => {
+          promotedCount += 1;
+          currentMode = 'embedded';
+        },
+        resolveAgentHost: async () => [{ version: 4 as const, octets: [93, 184, 216, 34] as [number, number, number, number] }],
+      });
+
+      const events: Array<[string, unknown]> = [];
+      const featureFlagEnabled = (name: string): boolean => loadF3Flags(settings).isFeatureEnabled(name);
+      const service = new BrowserRuntimeService({
+        db: fakeDatabase(),
+        settings: settings as unknown as SettingsStore,
+        surface,
+        platform: 'darwin',
+        featureFlags: { isEnabled: featureFlagEnabled },
+        emit: (event, payload) => { events.push([event, payload]); },
+        now: () => new Date(nowMs),
+      });
+      const executor = new BrowserToolExecutor({
+        service: () => service,
+        settings: settings as unknown as SettingsStore,
+        featureFlagEnabled,
+        runtimeRoots: () => roots,
+        now: () => new Date(nowMs),
+      });
+      const ctx = context(events);
+
+      // Open headless session -> click hits password_field -> promotes headless to interactive & enters persistent USER_TAKEOVER
+      const opened = await executor.execute(
+        call('browser_open', { url: 'https://course.example.edu/login', headless: true }), ctx,
+      );
+      expect(opened.success, String(opened.error)).toBe(true);
+      const sessionId = String((opened.output as Record<string, unknown>).session_id);
+
+      surface.bridgeFailure = {
+        kind: 'Bridge',
+        code: 'BLOCKED',
+        message: 'password blocked',
+        details: { reason: 'password_field' },
+      };
+      const pwdBlocked = await executor.execute(call('browser_click', { ref: 'e3' }), ctx);
+      surface.bridgeFailure = null;
+
+      expect(pwdBlocked.success).toBe(false);
+      expect(pwdBlocked.error).toBe(PASSWORD_BLOCKED_ERROR);
+      expect(promotedCount).toBe(1);
+      const waitingOut = pwdBlocked.output as { handoff_id?: string; waiting_user_reason?: { kind: string } };
+      expect(waitingOut.waiting_user_reason?.kind).toBe('browser_takeover');
+      const handoffId = waitingOut.handoff_id;
+      expect(handoffId).toMatch(/:handoff:\d+$/);
+
+      // Advance 16s, 60s, and 600s + finish page load: ALL reads and writes remain blocked!
+      for (const deltaMs of [16_000, 44_000, 540_000]) {
+        nowMs += deltaMs;
+        await (callbacks as SurfaceEventCallbacks | null)?.pageFinished('https://course.example.edu/otp');
+        for (const [toolName, toolArgs] of [
+          ['browser_snapshot', {}],
+          ['browser_screenshot', {}],
+          ['browser_extract_content', {}],
+          ['browser_tabs', { action: 'list' }],
+          ['browser_observe', { kind: 'console' }],
+          ['browser_click', { ref: 'e1' }],
+          ['browser_type', { ref: 'e1', text: '123456' }],
+        ] as const) {
+          const gated = await executor.execute(call(toolName, toolArgs), ctx);
+          expect(gated.success).toBe(false);
+          expect(String(gated.error)).toContain('USER_TAKEOVER');
+          expect((gated.output as { waiting_user_reason?: { kind: string } })?.waiting_user_reason?.kind).toBe('browser_takeover');
+        }
+      }
+
+      // Resume explicitly via trusted handback
+      surface.tabs = [{ tabId: 'tab-1', url: 'https://course.example.edu/dashboard', title: 'Dashboard', active: true }];
+      const resumed = await service.resumeAgentControl({
+        sessionId,
+        handoffId: handoffId!,
+        chatSessionId: 'session-1',
+      });
+      expect(resumed.state.controlMode).toBe('agent');
+      expect(resumed.state.userTakeover).toBe(false);
+
+      // Post-resume action executes cleanly once without replaying blocked e3 click
+      surface.clicks.length = 0;
+      const postLoginClick = await executor.execute(
+        call('browser_click', { ref: 'e9', include_snapshot: false }), ctx,
+      );
+      expect(postLoginClick.success, String(postLoginClick.error)).toBe(true);
+      expect(surface.clicks).toEqual(['e9']);
+
+      // In-flight screenshot taken right as user clicks takeOver MUST be discarded before writing any file to disk
+      let releaseShot!: () => void;
+      const shotGate = new Promise<void>(resolve => { releaseShot = resolve; });
+      const origScreenshot = surface.screenshot.bind(surface);
+      surface.screenshot = async (opts) => {
+        await shotGate;
+        return origScreenshot(opts);
+      };
+
+      const inFlightShotPromise = executor.execute(call('browser_screenshot'), ctx);
+      service.takeOverWithReason('user_take_over');
+      releaseShot();
+      const inFlightShot = await inFlightShotPromise;
+
+      expect(inFlightShot.success).toBe(false);
+      expect(String(inFlightShot.error)).toContain('USER_TAKEOVER');
+      const artifactsRoot = roots.rootById('artifacts', { session_id: 'session-1' });
+      const shotsDir = join(artifactsRoot.path, 'browser-screenshots');
+      expect(fs.existsSync(shotsDir) ? fs.readdirSync(shotsDir) : []).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+});

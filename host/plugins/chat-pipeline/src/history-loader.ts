@@ -15,6 +15,7 @@ import { activeVariantArtifactsByUser, buildToolRoundMessages, canonicalContentF
   filterBlocksForActiveVariant, historyMessage, isToolCallBlock, partitionWorkspaceInjections,
   repairToolChain, validateToolChain } from './history-replay.ts';
 import { decodeUserReplayLlmContent, type ReplayMultimodalSkeletonPart } from './replay-persistence.ts';
+import { buildSkillToolContractOptions } from './tool-round.ts';
 import { insertTransientSkillMessages, parseSkillInjectionAnchors, rebuildAnchoredSkillMessagesGated } from './skill-injection.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
 
@@ -33,6 +34,11 @@ export interface HistoryDependencies {
   maxMicrocompactAnchors?: number;
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/** Only remove the generated delta from the stored wrapper; the escaped user query stays verbatim. */
+function withoutReplayedMemoryDelta(text: string): string {
+  return text.replace(/<memory_delta>\n[\s\S]*?\n<\/memory_delta>/g, '');
+}
 
 function reconstructMultimodalParts(
   skeleton: readonly ReplayMultimodalSkeletonPart[] | null,
@@ -223,8 +229,17 @@ export class PipelineHistoryLoader {
       log.debug(`[ChatV2::pipeline] No chat history found for session=${ctx.sessionId}`);
       ctx.chatHistory = []; return;
     }
-    const [summary, ids, activeCompactionId] = this.compactionView(conn, ctx.sessionId,
-      allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId));
+    const continuing = ctx.options.isContinue === true;
+    const targetIndex = allIds.indexOf(ctx.assistantMessageId);
+    const historyIds = continuing && targetIndex >= 0
+      ? allIds.slice(0, targetIndex + 1)
+      : allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId);
+    const [summary, tailIds, activeCompactionId] = this.compactionView(conn, ctx.sessionId, historyIds);
+    let ids = tailIds;
+    if (continuing) {
+      const kept = new Set([...tailIds, ctx.userMessageId, ctx.assistantMessageId]);
+      ids = historyIds.filter(id => kept.has(id));
+    }
     if (!ids.length) {
       log.debug(`[ChatV2::pipeline] No chat history after excluding current messages for session=${ctx.sessionId}`);
       ctx.chatHistory = summary === null ? [] : [summary]; return;
@@ -232,14 +247,21 @@ export class PipelineHistoryLoader {
     const messages = this.store.getMessagesByIdsWithConn(conn, ctx.sessionId, ids);
     const [byMessage, replay] = this.store.getHistoryBlocksWithReplayWithConn(conn, messages.map(m => m.id));
     const activeArtifacts = activeVariantArtifactsByUser(messages);
+    const toolContracts = buildSkillToolContractOptions(ctx.options);
     const mismatches: string[] = [];
     const skillContents = ctx.options.replaySkillContents ?? ctx.options.skillContents;
     const skills = skillContents == null ? null : new Map(Object.entries(skillContents));
     log.debug(`[ChatV2::pipeline] Loading all ${messages.length} unsummarized messages`);
     const history: LegacyChatMessage[] = [];
+    let continuedUser: LegacyChatMessage | null = null;
     let lastUser: number | null = null;
     for (const message of messages) {
-      const blocks = filterBlocksForActiveVariant(message, byMessage.get(message.id) ?? []);
+      const resumingMessage = continuing && message.id === ctx.assistantMessageId;
+      const resumeVariantId = resumingMessage ? ctx.options.continueVariantId : null;
+      const blocks = filterBlocksForActiveVariant(
+        resumeVariantId ? { ...message, activeVariantId: resumeVariantId } : message,
+        byMessage.get(message.id) ?? [],
+      );
       const wsInjections = message.role === 'assistant' ? partitionWorkspaceInjections(blocks) : null;
       if (wsInjections !== null && wsInjections.legacy.length > 0) {
         for (const wsMsg of wsInjections.legacy) {
@@ -250,7 +272,7 @@ export class PipelineHistoryLoader {
       const anchorValue = message.role === 'assistant' ? message._meta?.skillInjectionAnchors : null;
       const anchors = anchorValue == null ? null : parseSkillInjectionAnchors(JSON.stringify(anchorValue));
       if (anchors?.turnSkillIds.length) {
-        const restored = rebuildAnchoredSkillMessagesGated(anchors.turnSkillIds, skills, anchors, mismatches, log);
+        const restored = rebuildAnchoredSkillMessagesGated(anchors.turnSkillIds, skills, anchors, mismatches, log, toolContracts);
         if (restored.length) {
           const at = anchors.beforeTurnUser ? Math.min(lastUser ?? history.length, history.length) : history.length;
           const before = history.length;
@@ -269,11 +291,19 @@ export class PipelineHistoryLoader {
       let pendingThinking: string | null = null;
       const tools: [string | null, typeof blocks[number]][] = [];
       for (const block of blocks) {
-        if (block.type === 'thinking') {
+        if (block.type === 'thinking' && !continuing && block.status !== 'error') {
           if (block.content != null && block.content !== '') pendingThinking = pendingThinking === null ? block.content : `${pendingThinking}\n${block.content}`;
-        } else if (isToolCallBlock(block)) { tools.push([pendingThinking, block]); pendingThinking = null; }
+        } else if (isToolCallBlock(block)) {
+          if (continuing && block.status !== 'success') {
+            const failedReceipt = block.status === 'error' && (block.toolOutput != null
+              || message._meta?.toolResults?.some(result => result.blockId === block.id && !result.success));
+            if (!failedReceipt) continue;
+          }
+          tools.push([pendingThinking, block]);
+          pendingThinking = null;
+        }
       }
-      const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking').map(b => b.content ?? '').join('') || null;
+      const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking' && !continuing && b.status !== 'error').map(b => b.content ?? '').join('') || null;
       let override: string | null = null;
       let replayMultimodalParts: ReplayMultimodalSkeletonPart[] | null = null;
       if (message.role === 'user') {
@@ -282,8 +312,10 @@ export class PipelineHistoryLoader {
           const value = replay.get(block.id)?.llmContent;
           if (value != null) {
             const decoded = decodeUserReplayLlmContent(value);
-            override = decoded.content;
-            replayMultimodalParts = decoded.multimodalParts;
+            const resumeUser = continuing && message.id === ctx.userMessageId;
+            override = resumeUser && decoded.content !== null ? withoutReplayedMemoryDelta(decoded.content) : decoded.content;
+            replayMultimodalParts = resumeUser ? decoded.multimodalParts?.map(part => part.type === 'text'
+              ? { ...part, text: withoutReplayedMemoryDelta(part.text) } : part) ?? null : decoded.multimodalParts;
             break;
           }
         }
@@ -296,13 +328,13 @@ export class PipelineHistoryLoader {
       let pending = anchors?.toolAnchored ?? [];
       if (message.role === 'assistant') {
         for (const [index, [reasoning, tool]] of tools.entries()) {
-          const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, reasoning);
+          const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, reasoning, !continuing);
           history.push(...pair);
           const callId = pair[1].tool_result!.call_id;
           const rest = [];
           for (const anchor of pending) {
             if ((anchor.roundLastToolCallId ?? anchor.toolCallId) !== callId) { rest.push(anchor); continue; }
-            history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
+            history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log, toolContracts));
           }
           pending = rest;
           const anchoredWs = wsInjections?.byToolCallId.get(callId);
@@ -314,7 +346,7 @@ export class PipelineHistoryLoader {
         }
         if (tools.length) for (const anchor of pending) {
           log.warn(`[ChatV2::pipeline] P1-8: tool-anchored skills ${JSON.stringify(anchor.skillIds)} did not match any tool_call_id (anchor=${anchor.toolCallId}); appending after tool messages`);
-          history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
+          history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log, toolContracts));
         }
         if (wsInjections !== null && wsInjections.byToolCallId.size > 0) {
           for (const unmatched of wsInjections.byToolCallId.values()) {
@@ -344,10 +376,13 @@ export class PipelineHistoryLoader {
       if (message.role === 'assistant') {
         if (message._meta?.openai_responses_web_search_items?.length) metadata.openai_responses_web_search_items = structuredClone(message._meta.openai_responses_web_search_items);
         const item = message._meta?.responseReasoningItems?.__final_assistant__;
-        if (item !== undefined) metadata.openai_responses_reasoning_item = structuredClone(item);
+        if (!continuing && item !== undefined) metadata.openai_responses_reasoning_item = structuredClone(item);
       }
       out.metadata = Object.keys(metadata).length ? metadata : null;
-      if (message.role === 'user') lastUser = history.length;
+      if (message.role === 'user') {
+        lastUser = history.length;
+        if (continuing && message.id === ctx.userMessageId) continuedUser = out;
+      }
       history.push(out);
     }
     log.info(`[ChatV2::pipeline] Loaded ${history.length} messages from history for session=${ctx.sessionId}`);
@@ -363,6 +398,7 @@ export class PipelineHistoryLoader {
     if (summary !== null) history.unshift(summary);
     if (!validateToolChain(history, log)) repairToolChain(history, log);
     await this.applyAnchoredMicrocompact(ctx.sessionId, activeCompactionId, history);
+    ctx.continuedUserIndex = continuedUser === null ? -1 : history.indexOf(continuedUser);
     ctx.chatHistory = history;
   }
 

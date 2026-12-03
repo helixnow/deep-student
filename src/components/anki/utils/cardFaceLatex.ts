@@ -47,7 +47,15 @@ export type CardFaceMathOutput = 'htmlAndMathml' | 'mathml';
 
 function renderSegment(latex: string, displayMode: boolean, output: CardFaceMathOutput): string {
   try {
-    return katex.renderToString(latex, { ...KATEX_OPTIONS, displayMode, output });
+    const rendered = katex.renderToString(latex, { ...KATEX_OPTIONS, displayMode, output });
+    if (output === 'mathml') {
+      // DOMPurify strips <semantics>/<annotation> tags while keeping their inner text,
+      // which would leak raw TeX source beside MathML in sandbox iframes.
+      return rendered
+        .replace(/<annotation\b[^>]*>[\s\S]*?<\/annotation>/gi, '')
+        .replace(/<\/?semantics\b[^>]*>/gi, '');
+    }
+    return rendered;
   } catch {
     return `<span class="katex-error">${escapeHtml(latex)}</span>`;
   }
@@ -117,6 +125,29 @@ export function cardHtmlNeedsKatex(html: string): boolean {
 export function renderCardTemplateMath(html: string, output: CardFaceMathOutput = 'htmlAndMathml'): string {
   const template = document.createElement('template');
   template.innerHTML = html;
+
+  // Handle `$<span class="cloze-revealed">...</span>$` produced when a cloze wraps an entire formula.
+  template.content.querySelectorAll('span.cloze-revealed').forEach((span) => {
+    const prev = span.previousSibling;
+    const next = span.nextSibling;
+    if (prev?.nodeType === Node.TEXT_NODE && next?.nodeType === Node.TEXT_NODE) {
+      const prevText = prev.textContent ?? '';
+      const nextText = next.textContent ?? '';
+      const inner = (span.textContent ?? '').trim();
+      if (
+        inner
+        && !inner.includes('$')
+        && /(?<!\\)\$$/.test(prevText)
+        && /^\$(?!\$)/.test(nextText)
+        && !span.querySelector('.katex, math')
+      ) {
+        prev.textContent = prevText.slice(0, -1);
+        next.textContent = nextText.slice(1);
+        span.innerHTML = renderSegment(inner, false, output);
+      }
+    }
+  });
+
   const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
   const replacements: Array<{ node: Node; html: string }> = [];
   let node: Node | null;

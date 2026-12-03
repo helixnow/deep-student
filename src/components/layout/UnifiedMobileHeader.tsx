@@ -191,7 +191,7 @@ export const UnifiedMobileHeader: React.FC<UnifiedMobileHeaderProps> = ({
   const hideChrome = !!config.hidden;
   const chrome = useMotionPresence(!hideChrome, {
     exitMs: readCssDurationMs('--panel-close-dur', 350),
-    enter: 'transition',
+    enter: 'animation',
   });
   const chromeMotionClass = cn(
     'transition-opacity duration-[var(--panel-close-dur,350ms)] ease-[var(--panel-ease,cubic-bezier(0.22,1,0.36,1))] motion-reduce:transition-none',

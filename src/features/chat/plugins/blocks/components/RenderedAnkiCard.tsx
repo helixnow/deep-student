@@ -129,10 +129,10 @@ export const PlainAnkiCard: React.FC<{
   const back = card.back ?? card.fields?.Back ?? '';
   return (
     <div className={className} onClick={onClick}>
-      <div className="truncate text-sm font-medium">
+      <div className="whitespace-pre-line line-clamp-2 break-words text-sm font-medium">
         <ClozeText text={front} revealed={false} />
       </div>
-      <div className="mt-1 truncate text-xs text-muted-foreground">
+      <div className="mt-1 whitespace-pre-line line-clamp-3 break-words text-xs text-muted-foreground">
         <ClozeText text={back} revealed />
       </div>
     </div>

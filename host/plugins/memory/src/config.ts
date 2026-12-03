@@ -58,6 +58,15 @@ export class MemoryConfig {
       this._warn);
   }
   getRootFolderId(): string | null { return this.get(CONFIG_KEYS.rootFolderId); }
+  getConfiguredRootFolderIdWithRepair(): string | null {
+    const db = this._database();
+    const configured = this.getRootFolderId();
+    if (configured !== null && folderExists(db, configured)) {
+      this.repairNestedRootDuplicatesOnce(configured);
+      return configured;
+    }
+    return null;
+  }
   setRootFolderId(folderId: string): void { this.set(CONFIG_KEYS.rootFolderId, folderId); }
   /** Rust `MemoryConfig::get_or_create_root_folder` (J8a synced-root claim included). */
   getOrCreateRootFolder(): string {

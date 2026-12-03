@@ -31,6 +31,26 @@ it('matches actual consumer outputs captured from e73e0d98 (not the new capabili
   const normalized = structuredClone(actual);
   normalized[groupIconKey]!.folder = expected.consumers[groupIconKey].folder;
   normalized[chipColorKey] = expected.consumers[chipColorKey];
+  // A successful sidebar reference now targets the owning space's chat session.
+  // Keep the original type mapping, payload, callback and all rejection rows under comparison.
+  const referenceKey = 'src/features/learning-hub/sidebar/useSidebarChatActions.ts:useSidebarReferenceToChat';
+  for (const input of INPUTS) {
+    const row = expected.consumers[referenceKey][input];
+    if (!row.result) continue;
+    const [[inject, payload], reference] = row.calls;
+    expect(normalized[referenceKey]![input]).toEqual({
+      result: row.result,
+      calls: [
+        ['location', payload.sourceId],
+        ['ensureSession', { groupId: 'space' }],
+        [inject, { ...payload, sessionId: 'session' }],
+        ['activeSpace', 'space'],
+        ['navigate', 'session'],
+        reference,
+      ],
+    });
+    normalized[referenceKey]![input] = row;
+  }
   expect(normalized).toEqual(expected.consumers);
 }, 60_000);
 

@@ -16,7 +16,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import ExcelJS from 'exceljs';
 import DOMPurify from 'dompurify';
-import { CaretLeft, CaretRight, Warning, Table as TableIcon } from '@phosphor-icons/react';
+import { CaretLeft, CaretRight, DownloadSimple, Warning, Table as TableIcon } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -588,6 +588,10 @@ interface XlsxPreviewProps {
   zoomScale?: number;
   /** 外部控制：字号比例（由 FileContentView 管理） */
   fontScale?: number;
+  /** 下载完整文件回调（缺省时回退到浏览器 Blob 下载） */
+  onDownload?: () => void | Promise<void>;
+  /** 下载进行中状态 */
+  isDownloading?: boolean;
 }
 
 interface SheetData extends SheetHtmlResult {
@@ -629,8 +633,40 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   className = '',
   zoomScale = 1,
   fontScale = 1,
+  onDownload,
+  isDownloading = false,
 }) => {
   const { t } = useTranslation(['learningHub']);
+  const [localDownloading, setLocalDownloading] = useState(false);
+
+  const handleDownloadWorkbook = async () => {
+    if (isDownloading || localDownloading) return;
+    if (onDownload) {
+      await onDownload();
+      return;
+    }
+    const normalized = normalizeBase64(base64Content);
+    if (!normalized || typeof document === 'undefined' || typeof URL === 'undefined') return;
+    setLocalDownloading(true);
+    try {
+      const bytes = decodeBase64ToArrayBuffer(normalized);
+      const blob = new Blob([bytes], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = fileName || 'spreadsheet.xlsx';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } finally {
+      setLocalDownloading(false);
+    }
+  };
+  const downloadBusy = isDownloading || localDownloading;
   const [cachedEntry, setCachedEntry] = useState<CachedWorkbook | null>(null);
   const [currentSheetIndex, setCurrentSheetIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -1011,7 +1047,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   // 错误以覆盖层形式展示，结构保持挂载，切换到正常文件后可直接恢复
   return (
     <div
-      className={`relative flex h-full min-h-0 flex-col overflow-hidden ${className}`}
+      className={`relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden ${className}`}
       tabIndex={0}
       onKeyDown={handleKeyDown}
       aria-busy={isLoading && !error}
@@ -1053,7 +1089,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       {/* 截断提示条：固定在表格上方，不随内容滚动 */}
       {isTruncated && currentSheet && (
         <div
-          className="flex flex-shrink-0 items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning"
+          className="flex flex-shrink-0 flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning"
           role="status"
         >
           <Warning size={14} weight="fill" className="flex-shrink-0" aria-hidden="true" />
@@ -1071,14 +1107,26 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                 total: currentSheet.totalCols,
               })}
           </span>
-          <span className="text-warning/80">
+          <span className="min-w-0 flex-1 text-warning/80">
             {t('learningHub:officePreview.truncatedNotice')}
           </span>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="xlsx-truncated-download-btn"
+            disabled={downloadBusy}
+            onClick={() => { void handleDownloadWorkbook(); }}
+            className="ml-auto !h-6 !min-h-0 shrink-0 gap-1 rounded border border-warning/35 bg-background/80 !px-2 text-xs font-medium text-foreground hover:bg-background"
+          >
+            <DownloadSimple size={13} aria-hidden="true" />
+            <span>{t('learningHub:file.saveToDevice')}</span>
+          </DsButton>
         </div>
       )}
 
       {/* 表格内容 */}
-      <CustomScrollArea className="xlsx-scroll-area min-h-0 flex-1" orientation="both" viewportRef={viewportRef}>
+      <CustomScrollArea className="xlsx-scroll-area min-h-0 min-w-0 w-full flex-1" orientation="both" viewportRef={viewportRef}>
         {!isLoading && !error && sheetCount === 0 && (
           <div className="flex flex-col items-center justify-center gap-2 p-12 text-muted-foreground">
             <TableIcon size={24} aria-hidden="true" />

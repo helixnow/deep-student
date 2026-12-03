@@ -799,6 +799,14 @@ export const V20261129_SYNC_CONFLICTS: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261202_STUDY_SPACE_MEMORY_FOLDER: MigrationDefSpec = {
+  refineryVersion: 20261202,
+  name: 'study_space_memory_folder',
+  file: 'vfs/V20261202__study_space_memory_folder.sql',
+  expectedColumns: [['vfs_study_space_profiles', 'memory_folder_id']],
+  expectedIndexes: ['idx_vfs_study_space_profiles_memory_folder_unique'],
+};
+
 export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -876,6 +884,7 @@ export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20261116_REVIEW_PLAN_FSRS_REVISION,
   V20261125_MASTERY_STATES_LIFECYCLE,
   V20261129_SYNC_CONFLICTS,
+  V20261202_STUDY_SPACE_MEMORY_FOLDER,
 ];
 
 export const VFS_SCHEMA_VERSION: number = VFS_MIGRATIONS[VFS_MIGRATIONS.length - 1]!.refineryVersion;

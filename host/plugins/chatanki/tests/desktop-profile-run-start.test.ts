@@ -135,7 +135,7 @@ it('a valid chatanki_start starts the real L16 pipeline; with no Anki model assi
   // The number of 900ms polls that still see the task running depends on timing; the order does not.
   const polls = stages.slice(3, -2);
   expect([...stages.slice(0, 3), ...stages.slice(-2)])
-    .toEqual(['connect:routing', 'stage:generating', 'taskCreated', 'poll:completed', 'terminal']);
+    .toEqual(['stage:routing', 'stage:generating', 'taskCreated', 'poll:completed', 'terminal']);
   expect(polls.filter((stage) => stage !== 'poll:generating')).toEqual([]);
 
   const tasks = (host.ctx.get('anki') as unknown as { documents: { getTasksForDocument(id: string): Array<{ status: string; error_message: string | null }> } })

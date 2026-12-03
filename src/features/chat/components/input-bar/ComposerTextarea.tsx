@@ -158,16 +158,10 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
   // 判断是否应该发送
   const shouldSendOnEnter = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      // C-11: 移动端软键盘没有 Shift+Enter，Enter 应为换行，发送只走按钮
-      //（与微信/Telegram 移动端心智一致）
-      if (isMobile) return false;
-      const mode = sendShortcut || 'enter';
-      if (mode === 'enter') {
-        return e.key === 'Enter' && !e.shiftKey && !isImeComposing(e);
-      }
-      return e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !isImeComposing(e);
+      return e.key === 'Enter' && !e.shiftKey && !e.altKey && !isImeComposing(e)
+        && (e.metaKey || e.ctrlKey || sendShortcut !== 'mod-enter');
     },
-    [isMobile, sendShortcut, isImeComposing]
+    [sendShortcut, isImeComposing]
   );
 
   return (
@@ -241,7 +235,9 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             }
           }}
           placeholder={placeholder}
+          enterKeyHint={sendShortcut === 'mod-enter' ? 'enter' : 'send'}
           onKeyDown={(e) => {
+            if (e.defaultPrevented) return;
             const liveComposing = isLiveImeComposing(e);
             if (liveComposing) {
               return;
@@ -368,6 +364,8 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             // 正常的发送快捷键处理
             if (shouldSendOnEnter(e)) {
               e.preventDefault();
+              e.stopPropagation();
+              if (e.repeat) return;
               // 队列/引导模式下，流式中的 Enter 语义改成“入队”，
               // Stop 只保留给按钮显式点击，避免键盘误中断当前回复。
               if (showStop && !queueEnabled) {

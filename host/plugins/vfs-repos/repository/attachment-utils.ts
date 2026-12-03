@@ -22,12 +22,12 @@ export const ATTACHMENT_COLUMNS = `id, resource_id, blob_hash, type, name, mime_
 
 export const SUPPORTED_EXTENSIONS: readonly string[] = [
   'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'heic', 'heif',
-  'pdf', 'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'pptx',
-  'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonc', 'jsonl', 'xml', 'html', 'htm',
+  'pdf', 'doc', 'docx', 'xlsx', 'xls', 'xlsb', 'ods', 'ppt', 'pptx',
+  'txt', 'md', 'mdx', 'markdown', 'csv', 'tsv', 'json', 'jsonc', 'jsonl', 'xml', 'html', 'htm', 'url',
   'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties', 'log',
   'sql', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'py', 'rs', 'go', 'java',
   'c', 'cpp', 'h', 'hpp', 'ts', 'tsx', 'js', 'jsx', 'css', 'scss', 'less',
-  'epub', 'rtf', 'xmind', 'vtt',
+  'epub', 'rtf', 'xmind', 'srt', 'vtt',
   'mp3', 'wav', 'ogg', 'oga', 'm4a', 'flac', 'aac', 'wma', 'opus',
   'aiff', 'aif', 'caf', 'weba', 'mka',
   'mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg', '3gp',
@@ -37,7 +37,7 @@ export const SUPPORTED_EXTENSIONS: readonly string[] = [
 export const SUPPORTED_MIME_TYPES: readonly string[] = [
   'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/bmp', 'image/webp',
   'image/svg+xml', 'image/heic', 'image/heif',
-  'application/pdf',
+  'application/pdf', 'application/msword', 'application/vnd.ms-powerpoint', 'application/internet-shortcut',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'application/vnd.ms-excel',
@@ -473,6 +473,8 @@ export function inferExtension(mimeType: string, name: string): string | null {
     case 'image/heic': return 'heic';
     case 'image/heif': return 'heif';
     case 'application/pdf': return 'pdf';
+    case 'application/msword': return 'doc';
+    case 'application/internet-shortcut': return 'url';
     case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': return 'docx';
     case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': return 'xlsx';
     case 'application/vnd.ms-excel': return 'xls';

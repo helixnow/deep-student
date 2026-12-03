@@ -31,9 +31,10 @@ export const learningResourceSkill: SkillDefinition = {
 - **builtin-resource_search**: 在资源中全文搜索
 - **builtin-folder_list**: 列出文件夹结构，了解资源组织方式
 
-> 💡 如需创建/编辑思维导图，请加载 **mindmap-tools** 技能
+> 提示：如需创建/编辑思维导图，请加载 **mindmap-tools** 技能；
 > 资源库组织写入（创建文件夹、移动、重命名、删除/恢复、收藏、上传）请加载
 > **dstu-tools**；本技能只负责发现与读取。
+> 核对新旧版本，或搜索结果带有 \`unassignedHint\` 时，即使当前空间已有命中，也要用相同关键词带 \`include_unassigned: true\` 再搜一次。读取未归属目录中的候选资料时同样带上此参数，根据文内版本、日期或修订内容核对后再作答。
 
 ## 工具参数格式
 
@@ -64,7 +65,7 @@ type 可选：note/textbook/file/image/exam/essay/translation/mindmap/all
   "page_end": 57
 }
 \`\`\`
-首次全量读取会返回 \`totalPages\`，后续可用 page_start/page_end 按需读取特定页，节省 token。
+\`totalPages\` 表示已知的文档物理总页数。若返回 \`pageNotIndexed: true\`，\`missingPageRanges\` 中的页码暂无可定位的文字。仅引用请求页已有的文字或实际收到的对应页图。
 
 **大文本续读**：返回 \`sha256\`（page_start/page_end 后的完整逻辑内容）、\`offset\`/\`returned_bytes\`/\`next_offset\`/\`eof\`。续读传上次 \`next_offset\`；可用 \`expected_hash\` 校验内容未变。offset 须落在 UTF-8 字符边界，超出 EOF 会拒绝，offset=EOF 返回空块。
 
@@ -119,6 +120,7 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           search: { type: 'string', description: '按标题/名称过滤的关键词' },
           limit: { type: 'integer', description: '返回数量限制。参数名是 limit，不是 max_results/top_k。', default: 20, minimum: 1, maximum: 100 },
           favorites_only: { type: 'boolean', description: '只返回收藏的资源' },
+          include_unassigned: { type: 'boolean', description: '是否同时包含未归属任何学习空间的根目录文件夹资料，默认 false' },
         },
       },
     },
@@ -167,13 +169,17 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
             type: 'string',
             description: '上次返回的 sha256；不匹配则拒绝，需从 offset=0 重读',
           },
+          include_unassigned: {
+            type: 'boolean',
+            description: '是否允许读取未归属任何学习空间的根目录文件夹资料，默认 false',
+          },
         },
         required: ['resource_id'],
       },
     },
     {
       name: 'builtin-resource_search',
-      description: '在学习资源中全文搜索，返回匹配资源列表与相关片段。',
+      description: '在学习资源中搜索并返回匹配片段。核对新旧版本或遇到 unassignedHint 时，使用相同查询并带 include_unassigned: true 核对未归属目录。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -188,6 +194,7 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           },
           folder_id: { type: 'string', description: '限制搜索到指定文件夹' },
           top_k: { type: 'integer', description: '返回结果数量。参数名是 top_k，不是 limit/max_results。', default: 10, minimum: 1, maximum: 50 },
+          include_unassigned: { type: 'boolean', description: '是否同时检索未归属任何学习空间的根目录文件夹资料，默认 false' },
         },
         required: ['query'],
       },
@@ -209,6 +216,10 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
           recursive: {
             type: 'boolean',
             description: '递归列出子文件夹，默认 false',
+          },
+          include_unassigned: {
+            type: 'boolean',
+            description: '是否同时列出未归属任何学习空间的根目录文件夹，默认 false',
           },
         },
       },

@@ -12,6 +12,12 @@ export interface HeadlessToolSchema {
   inputSchema: Record<string, unknown>;
 }
 
+const includeUnassigned = {
+  type: 'boolean',
+  default: false,
+  description: '是否同时查看未归属学习空间的根目录文件夹及其子文件夹。默认 false。',
+};
+
 export const HEADLESS_TOOL_SCHEMAS: readonly HeadlessToolSchema[] = [
   {
     name: "builtin-unified_search",
@@ -159,6 +165,7 @@ export const HEADLESS_TOOL_SCHEMAS: readonly HeadlessToolSchema[] = [
     inputSchema: {
       type: "object",
       properties: {
+        include_unassigned: includeUnassigned,
         type: {
           type: "string",
           enum: [
@@ -200,6 +207,7 @@ export const HEADLESS_TOOL_SCHEMAS: readonly HeadlessToolSchema[] = [
     inputSchema: {
       type: "object",
       properties: {
+        include_unassigned: includeUnassigned,
         resource_id: {
           type: "string",
           description: "【必填】资源 ID（DSTU 格式）"
@@ -256,6 +264,7 @@ export const HEADLESS_TOOL_SCHEMAS: readonly HeadlessToolSchema[] = [
     inputSchema: {
       type: "object",
       properties: {
+        include_unassigned: includeUnassigned,
         query: {
           type: "string",
           description: "【必填】搜索关键词"
@@ -284,6 +293,7 @@ export const HEADLESS_TOOL_SCHEMAS: readonly HeadlessToolSchema[] = [
     inputSchema: {
       type: "object",
       properties: {
+        include_unassigned: includeUnassigned,
         parent_id: {
           type: "string",
           description: "父文件夹 ID，为空或 \"root\" 时列出根目录"

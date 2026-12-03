@@ -977,7 +977,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
         {/* 主内容区域 - 宽度等于外层容器宽度（视口宽度） */}
         <div
           className={cn(
-            'relative z-[1] flex h-full flex-shrink-0 flex-col overflow-x-hidden bg-[color:var(--shell-workspace-panel)]',
+            'relative z-[1] flex h-full flex-shrink-0 flex-col overflow-hidden bg-[color:var(--shell-workspace-panel)]',
             mainContentClassName,
           )}
           style={{ width: containerWidth || '100vw' }}
@@ -1028,7 +1028,7 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
           <div
             {...inertProps(isRightPanelInert)}
             aria-hidden={isRightPanelInert || undefined}
-            className="flex flex-col bg-background"
+            className="flex flex-col overflow-hidden bg-background"
             style={{ width: containerWidth || '100vw', height: '100%' }}
           >
             {isMobileLayout && isActiveViewLayer && !isRightPanelInert ? <MobileInFlowHeader /> : null}

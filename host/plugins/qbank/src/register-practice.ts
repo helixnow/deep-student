@@ -7,7 +7,7 @@ import { serviceCallAsync, type QbankPluginDeps } from './plugin-deps.ts';
 export function registerPractice(deps: QbankPluginDeps): void {
   const { ctx } = deps;
   const runtime = createPracticeRuntime(ctx, () => deps.practiceHost());
-  const { startGrading, resumeDeadlines, scheduleDeadline } = runtime;
+  const { submitAndNotify, startGrading, resumeDeadlines, scheduleDeadline } = runtime;
   ctx.effect(() => () => runtime.dispose());
   // 官方 profile 中 qbank 先于 vfs-repos、llm 安装（这两者不在顶层 inject 里，拓扑排序不调序），
   // apply 时启动会因取不到 vfsRepo 而失败。Rust 的 AppState 里数据库与 llm_manager 总是就绪，
@@ -35,10 +35,10 @@ export function registerPractice(deps: QbankPluginDeps): void {
       practice.listPractices(await deps.practiceHost(), scopeId, submitted, offset)));
   ctx.commands.register<{ id: string; revision: number }>('qbank_submit_practice', ({ id, revision }) =>
     serviceCallAsync(async () => {
-      const submitted = practice.submitDraft(await deps.practiceHost(), id, revision);
-      ctx.backendEvents.emit('qbank-practice-updated', submitted.attempt.id);
+      const attempt = submitAndNotify(await deps.practiceHost(), id, revision);
+      ctx.backendEvents.emit('qbank-practice-updated', attempt.id);
       startGrading();
-      return submitted.attempt;
+      return attempt;
     }));
   ctx.commands.register<{ id: string; submitted: boolean }>('qbank_delete_practice', ({ id, submitted }) =>
     serviceCallAsync(async () => {

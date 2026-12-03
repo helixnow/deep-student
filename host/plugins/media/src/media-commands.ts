@@ -3,13 +3,16 @@
  * view assembly, subtitle import/export and progress persistence. Transactional
  * writes are delegated to the L11 `vfsRepo.mediaTranscripts` service.
  */
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import type { Context } from '@deepseek-ai/cordis';
+import type { VfsIndexService } from '../../vfs-index/api.ts';
+import type { FilesService } from '../../../platform/files/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { StorageError } from '../../../platform/storage/errors.ts';
 import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
-import { VfsError, type VfsDatabase } from '../../vfs/api.ts';
+import { findSiblingMediaFile, VfsError, type VfsDatabase } from '../../vfs/api.ts';
 import {
   VfsRepositoryError,
-  type FileRepository, type MediaProgressRow, type MediaTranscriptRepository,
+  type FileRepository, type MediaProgressRow, type MediaTranscriptRepository, type VfsReposService,
 } from '../../vfs-repos/api.ts';
 import type {
   BiliLinkDescriptor, MediaChapter, MediaProgressRow as WireMediaProgressRow, TranscriptView,
@@ -19,7 +22,7 @@ import { deriveStatus, isLinkItem as isMediaLinkItem, mediaKind } from './media-
 import {
   loadMediaFileRow, loadMediaTaskRow, type MediaFileRow,
 } from '../repository/media-commands.ts';
-import { exportSegments, parseExportFormat, parseSubtitle } from './subtitle.ts';
+import { exportSegments, MAX_SUBTITLE_BYTES, parseExportFormat, parseSubtitle } from './subtitle.ts';
 import { buildTranscriptText } from './transcript.ts';
 import { parseHandoutChapters } from './ledger.ts';
 import { parseDescriptor } from './bilibili-links.ts';
@@ -64,7 +67,7 @@ function vfsStep<T>(run: () => T): T {
 }
 
 /** `commands.rs:540,555` `db.get_conn_safe().map_err(|e| err(e.into()))`。 */
-export function mediaConn(database: Pick<VfsDatabase, 'getConnSafe'>): SqlExecutor {
+export function mediaConn(database: Pick<VfsDatabase, 'getConnSafe'>): DatabaseHandle {
   return vfsStep(() => database.getConnSafe());
 }
 
@@ -179,6 +182,63 @@ export function exportTranscript(
     plan_version: segment.planVersion,
   })), format);
   return { format, content, segments: done };
+}
+
+export function bindImportedSubtitle(ctx: Context,
+  mediaFileId: string, fileName: string, bytes: Uint8Array): boolean {
+  const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;
+  const repos = ctx.get('vfsRepo') as VfsReposService | undefined;
+  if (!database || !repos) return false;
+  const conn = database.getConnSafe();
+  const info = loadMediaFile(conn, mediaFileId);
+  return bindAutomaticSubtitle(ctx, conn, repos, info, fileName, bytes, false);
+}
+
+function bindAutomaticSubtitle(ctx: Context, conn: DatabaseHandle, repos: VfsReposService,
+  info: MediaFileInfo, fileName: string, bytes: Uint8Array, onlyWhenEmpty: boolean): boolean {
+  const index = ctx.get('vfsIndex') as VfsIndexService | undefined;
+  if (index?.pdf.isRunning(info.fileId)) return false;
+  const imported = conn.transaction(tx => {
+    const hasTranscript = onlyWhenEmpty ? repos.mediaTranscripts.counts(tx, info.fileId).total > 0
+      : repos.mediaTranscripts.listSegments(tx, info.fileId).some(segment => segment.source === 'import');
+    if (hasTranscript) return false;
+    importSubtitle(tx, repos.mediaTranscripts, repos.files, info, fileName, bytes);
+    return true;
+  }, { behavior: 'immediate' });
+  if (imported && info.resourceId && index) {
+    void index.indexing.indexResource(info.resourceId).catch(error =>
+      ctx.logger('media').warn('Failed to index imported subtitles for %s: %s', info.fileId, String(error)));
+  }
+  return imported;
+}
+
+export async function openTranscriptView(ctx: Context, database: VfsDatabase, repos: VfsReposService,
+  resourceId: string, isRunning: (fileId: string) => boolean): Promise<TranscriptView> {
+  const conn = mediaConn(database);
+  const info = loadMediaFile(conn, resourceId);
+  if (!isRunning(info.fileId) && !isLinkItem(info) && repos.mediaTranscripts.counts(conn, info.fileId).total === 0) {
+    try {
+      const files = ctx.reflect.get('files', false) as FilesService | undefined;
+      if (files) {
+        const canonical = repos.folders.getFolderItemByItemId(conn, 'file', info.fileId)?.folderId ?? null;
+        const mounts = repos.studySpaces.listMounts(conn, { itemType: 'file', itemId: info.fileId });
+        const subtitle = findSiblingMediaFile(conn, repos, info.fileId, info.fileName,
+          [canonical, ...mounts.map(mount => mount.targetFolderId)], mediaKind);
+        if (subtitle?.blobHash && subtitle.size <= MAX_SUBTITLE_BYTES) {
+          const path = repos.blobs.getBlobPath(conn, database.blobsDir(), subtitle.blobHash);
+          if (path !== null) {
+            const bytes = await files.readBytes(path, { maxBytes: MAX_SUBTITLE_BYTES });
+            if (!isRunning(info.fileId)) {
+              bindAutomaticSubtitle(ctx, conn, repos, info, subtitle.fileName, bytes, true);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      ctx.logger('media').warn('Failed to attach sibling subtitle for %s: %s', info.fileId, String(error));
+    }
+  }
+  return buildTranscriptView(conn, repos.mediaTranscripts, info, isRunning(info.fileId), true);
 }
 
 /** `commands.rs::import_subtitle_impl`：替换为导入段并写回转写文本投影。 */

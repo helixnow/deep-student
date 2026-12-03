@@ -145,6 +145,7 @@ export const LearningHubPage: React.FC = () => {
                       onClose={closeTabWithSplit}
                       onTitleChange={updateTabTitle}
                       tabReloadKeys={tabReloadKeys}
+                      isSurfaceActive={screenPosition === 'right'}
                       className="h-full"
                     />
                   </div>

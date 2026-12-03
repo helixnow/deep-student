@@ -87,11 +87,11 @@ export const Tooltip: React.FC<TooltipProps>
       setTriggerRect(null);
     }, []);
 
-    // 交互浮层（AppMenu / Popover）打开时抑制提示，并在抑制期间拒绝打开：
-    // 提示盖在菜单上方既挡视线也抢层级。
+    // 交互浮层（AppMenu / Popover）打开或触发器显式 disabled 时立即收起并清零 open，
+    // 防止浮层关闭（disabled 恢复 false）后残留的旧 open=true 状态重新弹出孤立 tooltip。
     useEffect(() => {
-      if (tooltipsSuppressed) dismiss();
-    }, [dismiss, tooltipsSuppressed]);
+      if (disabled || tooltipsSuppressed) dismiss();
+    }, [disabled, dismiss, tooltipsSuppressed]);
 
     // 响应浮层侧的主动收起（AppMenu / Popover 打开会 bump dismissTooltips）。
     // 这里只消费不回调：调用 dismissTooltips 会再次 bump version，形成死循环。
@@ -124,8 +124,10 @@ export interface TooltipTriggerProps extends React.HTMLAttributes<HTMLElement> {
 export const TooltipTrigger: React.FC<TooltipTriggerProps>
   = ({ children, asChild, onMouseEnter, onMouseLeave, onPointerDown, onClick, onFocus, onBlur, ...props }) => {
     const context = useContext(TooltipContext);
-    const { dismissTooltips } = useOverlayCoordinator();
+    const { dismissTooltips, tooltipDismissVersion, tooltipsSuppressed } = useOverlayCoordinator();
     const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const isHoveredRef = useRef(false);
+    const lastPointerDownAtRef = useRef(0);
     // 触屏 tap 会合成 mouseenter/mouseleave，需要按 pointerType 分流
     const lastPointerTypeRef = useRef('');
 
@@ -137,14 +139,27 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
     }, []);
     useEffect(() => clearTimer, [clearTimer]);
 
+    useEffect(() => {
+      if (tooltipsSuppressed) {
+        clearTimer();
+        isHoveredRef.current = false;
+      }
+    }, [clearTimer, tooltipsSuppressed]);
+
+    useEffect(() => {
+      clearTimer();
+      isHoveredRef.current = false;
+    }, [clearTimer, tooltipDismissVersion]);
+
     const show = useCallback((el: HTMLElement) => {
-      if (!context) return;
+      if (!context || !el.isConnected) return;
       context.triggerElRef.current = el;
       context.setTriggerRect(el.getBoundingClientRect());
       context.setOpen(true);
     }, [context]);
 
     const hide = useCallback(() => {
+      isHoveredRef.current = false;
       clearTimer();
       context?.setOpen(false);
     }, [clearTimer, context]);
@@ -155,21 +170,25 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
       : undefined;
     const childHasOwnClick = typeof childOwnProps?.onClick === 'function';
 
-    // 触发器被激活（按下 / 键盘确认）时立刻收起提示：气泡是指路用的，
-    // 用户已经动手就不该继续挂在操作目标上。同时广播关闭，清掉别处的提示。
+    // 触发器被激活（按下 / 键盘确认）时立刻收起提示并取消挂起中的延迟计时器：
+    // 气泡是指路用的，用户已经动手就不该在 500ms 后又孤立弹出来。
     const activate = useCallback(() => {
+      isHoveredRef.current = false;
+      clearTimer();
       context?.dismiss();
       dismissTooltips();
-    }, [context, dismissTooltips]);
+    }, [clearTimer, context, dismissTooltips]);
 
     const handleMouseEnter = (event: React.MouseEvent<HTMLElement>) => {
       if (lastPointerTypeRef.current !== 'touch') {
         const el = event.currentTarget as HTMLElement;
+        isHoveredRef.current = true;
         clearTimer();
         const delay = context?.delayDuration ?? DEFAULT_DELAY_MS;
         if (delay > 0) {
           timerRef.current = setTimeout(() => {
             timerRef.current = null;
+            if (!isHoveredRef.current || !el.isConnected) return;
             show(el);
           }, delay);
         } else {
@@ -184,6 +203,7 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
     };
     const handlePointerDown = (event: React.PointerEvent<HTMLElement>) => {
       lastPointerTypeRef.current = event.pointerType;
+      lastPointerDownAtRef.current = Date.now();
       // 触屏点击纯提示元素时不立即关闭（交由 click 切换显示）
       if (!(event.pointerType === 'touch' && !childHasOwnClick)) {
         activate();
@@ -207,9 +227,12 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
     };
     const handleFocus = (event: React.FocusEvent<HTMLElement>) => {
       // 键盘可达性：仅 :focus-visible（键盘焦点）立即显示，不套用 hover 延迟。
-      // 指针（触屏/鼠标）点按引发的 focus 不在此显示——否则触屏 tap 的
-      // focus→click 序列会先 show 再被 handleClick 的 toggle 分支 hide，
-      // 导致"点一下看提示"永远失效（M-2 残留缺陷）。
+      // 指针（触屏/鼠标）点按引发的 focus 或刚关闭 Popover 归还的焦点不在此显示，
+      // 防止鼠标点击/关闭弹层后孤立 tooltip 悬浮不散。
+      if (Date.now() - lastPointerDownAtRef.current < 400) {
+        (onFocus ?? childOwnProps?.onFocus)?.(event);
+        return;
+      }
       const el = event.currentTarget as HTMLElement;
       let isKeyboardFocus = true;
       try {

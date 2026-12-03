@@ -144,7 +144,7 @@ describe('Essay Grading narrow 440–560px Workbench split-window responsiveness
     delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
   });
 
-  it('stacks essay editor and feedback panes vertically when container width <= 560px on a 1440px desktop', () => {
+  it('stacks essay editor and feedback panes vertically when container width <= 760px on a 1440px desktop', () => {
     observedWidth = 540;
     const { container } = render(<GradingMain {...baseProps()} />);
 
@@ -155,17 +155,17 @@ describe('Essay Grading narrow 440–560px Workbench split-window responsiveness
     expect(screen.queryByTestId('split')).not.toBeInTheDocument();
     expect(container.querySelector('.essay-grading-root')).toHaveAttribute('data-essay-layout', 'stack');
 
-    // Exact boundary: 560px still stacks single-column
+    // Exact boundary: 760px still stacks single-column
     act(() => {
-      observedWidth = 560;
+      observedWidth = 760;
       resizeCallbacks.forEach((cb) => cb());
     });
     expect(screen.getByTestId('stack')).toBeInTheDocument();
     expect(screen.queryByTestId('split')).not.toBeInTheDocument();
 
-    // Wider than 560px switches cleanly back to horizontal split
+    // Wider than 760px switches cleanly back to horizontal split
     act(() => {
-      observedWidth = 640;
+      observedWidth = 761;
       resizeCallbacks.forEach((cb) => cb());
     });
     expect(screen.getByTestId('split')).toBeInTheDocument();

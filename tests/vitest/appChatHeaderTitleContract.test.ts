@@ -228,8 +228,6 @@ describe('app chat header title contract', () => {
     );
     expect(applyGroupsSource).not.toContain('emitGroupListUpdated');
     expect(groupManagementSource.match(/emitGroupListUpdated\(\);/g)?.length).toBeGreaterThan(0);
-    expect(chatPageEventsSource).toContain('const getCurrentSessionGroupId = useCallback(() => {');
-    expect(chatPageEventsSource).toContain('const groupId = getCurrentStore()?.getState().groupId;');
-    expect(chatPageEventsSource).toContain('createSession(getCurrentSessionGroupId());');
+    expect(chatPageEventsSource).toContain('createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined)');
   });
 });

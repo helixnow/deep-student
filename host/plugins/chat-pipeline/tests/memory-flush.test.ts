@@ -10,6 +10,7 @@ import {
   MEMORY_FLUSH_LEDGER_TABLE, MEMORY_FLUSH_SEGMENT_MAX_CHARS, readMemoryFlushPolicyWithConn,
   type PendingMemoryFlush,
 } from '../repository/memory-flush.ts';
+import { composeMemoryFlushRecovery, MissingCapabilityLog } from '../src/execution-runtime.ts';
 import { buildMemoryFlushSegmentId, splitMemoryFlushSegment } from '../src/memory-flush.ts';
 
 let storage: StorageServiceImpl | undefined;
@@ -163,4 +164,144 @@ it('expired_lease_is_recoverable_at_exact_lease_boundary', () => {
   const retry = claimNextPendingMemoryFlushWithConn(db, pending.sessionId, 'worker_2', 1_000 + MEMORY_FLUSH_LEASE_MS)!;
   expect(retry.segmentId).toBe(pending.segmentId);
   expect(retry.segmentOrdinal).toBe(0);
+});
+
+it('compaction_flush_recovery_threads_space_scope_and_skips_deleted_or_unresolvable_rows', async () => {
+  const db = setupMemoryFlushLedger();
+  db.exec(`
+    CREATE TABLE memory_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO memory_config (key, value) VALUES ('privacy_mode', 'false'), ('auto_extract_frequency', 'balanced');
+  `);
+
+  enqueueMemoryFlushWithConn(db, {
+    segmentId: 'seg_space_a',
+    compactionId: 'cmp_test',
+    sessionId: 'sess_flush_a',
+    segmentOrdinal: 0,
+    segmentText: '压缩段内容'.repeat(20),
+    extractionJson: JSON.stringify({
+      facts: [{ title: '压缩恢复事实A', content: '偏好先列边界条件再写积分式', folder: '偏好' }],
+      activities: ['整理了麦克斯韦边界条件练习'],
+    }),
+    factsCompleted: 0,
+    activitiesCompleted: 0,
+    spaceId: 'grp_ext_A',
+    namespaceFolderId: 'fld_mem_A',
+    memoryScope: 'space_isolated',
+    scopeStatus: 'resolved',
+  }, 100);
+
+  enqueueMemoryFlushWithConn(db, {
+    segmentId: 'seg_deleted_space',
+    compactionId: 'cmp_test',
+    sessionId: 'sess_flush_a',
+    segmentOrdinal: 1,
+    segmentText: '已删除空间内容'.repeat(20),
+    extractionJson: JSON.stringify({
+      facts: [{ title: '不应写入全局的孤儿事实', content: '孤儿数据', folder: '偏好' }],
+      activities: [],
+    }),
+    factsCompleted: 0,
+    activitiesCompleted: 0,
+    spaceId: 'grp_vanished',
+    namespaceFolderId: null,
+    memoryScope: 'space_isolated',
+    scopeStatus: 'resolved',
+  }, 101);
+
+  enqueueMemoryFlushWithConn(db, {
+    segmentId: 'seg_pre_upgrade_orphan',
+    compactionId: 'cmp_test',
+    sessionId: 'sess_deleted_orphan',
+    segmentOrdinal: 0,
+    segmentText: '升级前孤儿会话内容'.repeat(20),
+    extractionJson: JSON.stringify({
+      facts: [{ title: '升级前未知来源事实', content: '不应漏入全局', folder: '偏好' }],
+      activities: [],
+    }),
+    factsCompleted: 0,
+    activitiesCompleted: 0,
+    spaceId: null,
+    namespaceFolderId: null,
+    memoryScope: null,
+    scopeStatus: null,
+  }, 102);
+
+  const appliedScopes: unknown[] = [];
+  const fakeMemory = {
+    isPrivacyMode: () => false,
+    getAutoExtractFrequency: () => 'balanced',
+    cleanupFlushReceipts: () => 0,
+    spawnPostWriteMaintenance: async () => undefined,
+    applyFlushExtraction: async (_extraction: unknown, options: { scope?: unknown }) => {
+      appliedScopes.push(options.scope);
+      return {
+        report: { facts_extracted: 1, facts_stored: 1, activities_extracted: 1, activities_stored: 1 },
+        factsCompleted: 1,
+        activitiesCompleted: 1,
+        facts: [],
+        activities: [],
+      };
+    },
+  };
+  const fakeCtx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    chatSession: { database: { getConnSafe: () => db } },
+    get: (key: string) => {
+      if (key === 'memory') return fakeMemory;
+      if (key === 'vfs') return { database: { getConnSafe: () => db } };
+      if (key === 'vfsRepo') {
+        return { folders: { folderExists: (_conn: unknown, fid: string) => fid === 'fld_mem_A' } };
+      }
+      if (key === 'chatRetrievalScope') {
+        return {
+          loadSessionRagScope: () => null,
+          inspectSpaceGroup: (sid: string) => (sid === 'grp_ext_A'
+            ? { id: 'grp_ext_A', name: '电动力学', rootFolderId: 'fld_kb_A', isNameUnique: true }
+            : null),
+          resolveTurnStudyContext: (_chatDb: unknown, sid: string) => (
+            sid === 'sess_deleted_orphan'
+              ? { kind: 'unavailable', reason: 'missing_session' }
+              : {
+                  kind: 'resolved',
+                  value: {
+                    sessionId: sid,
+                    spaceId: 'grp_ext_A',
+                    workspaceId: null,
+                    runtimeRootId: null,
+                    rootFolderId: 'fld_kb_A',
+                    folderIds: ['fld_kb_A'],
+                    spaceRootFolderPath: '/电动力学',
+                    contextLabel: '电动力学',
+                    memoryScope: 'space_isolated',
+                    memoryFolderId: 'fld_mem_A',
+                  },
+                }
+          ),
+        };
+      }
+      return undefined;
+    },
+  };
+
+  const recovery = composeMemoryFlushRecovery(fakeCtx as never, new MissingCapabilityLog(fakeCtx.logger));
+  await recovery.flushPendingSegments('sess_flush_a');
+  await recovery.flushPendingSegments('sess_deleted_orphan');
+
+  const statusRows = db.all<{ segment_id: string; status: string }>(
+    `SELECT segment_id, status FROM ${MEMORY_FLUSH_LEDGER_TABLE} ORDER BY segment_id ASC`,
+  );
+  expect(statusRows).toEqual([
+    { segment_id: 'seg_deleted_space', status: 'skipped' },
+    { segment_id: 'seg_pre_upgrade_orphan', status: 'skipped' },
+    { segment_id: 'seg_space_a', status: 'completed' },
+  ]);
+  expect(appliedScopes).toEqual([
+    {
+      sessionId: 'sess_flush_a',
+      spaceId: 'grp_ext_A',
+      namespaceFolderId: 'fld_mem_A',
+      memoryScope: 'space_isolated',
+    },
+  ]);
 });

@@ -72,12 +72,35 @@ function extractShellErrorData(error: unknown): { code: string; message: string;
       return error.data;
     }
   }
-  if (error !== null && typeof error === 'object' && 'data' in error) {
-    const data = (error as { data?: unknown }).data;
-    if (data !== null && typeof data === 'object'
-      && typeof (data as { code?: unknown }).code === 'string'
-      && typeof (data as { message?: unknown }).message === 'string') {
-      return data as { code: string; message: string; details?: unknown };
+  if (error !== null && typeof error === 'object') {
+    if ('data' in error) {
+      const data = (error as { data?: unknown }).data;
+      if (data !== null && typeof data === 'object'
+        && typeof (data as { code?: unknown }).code === 'string'
+        && typeof (data as { message?: unknown }).message === 'string') {
+        return data as { code: string; message: string; details?: unknown };
+      }
+    }
+    const record = error as { kind?: unknown; code?: unknown; message?: unknown; details?: unknown };
+    if (typeof record.code === 'string' && typeof record.message === 'string') {
+      return {
+        code: record.code,
+        message: record.message,
+        ...(record.details !== undefined ? { details: record.details } : {}),
+      };
+    }
+  }
+  if (error instanceof Error) {
+    const bridgeMatch = /^bridge error ([A-Z0-9_]+):\s*(.+)$/i.exec(error.message.trim());
+    if (bridgeMatch !== null) {
+      const code = bridgeMatch[1]!.toUpperCase();
+      const message = bridgeMatch[2]!;
+      const isPassword = /password|otp|one[-_ ]?time|passcode|验证码|密码/i.test(message);
+      return {
+        code,
+        message,
+        ...(isPassword ? { details: { reason: 'password_field' } } : {}),
+      };
     }
   }
   return null;

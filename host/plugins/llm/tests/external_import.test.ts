@@ -442,4 +442,82 @@ describe('L02 external LLM config import commands', () => {
     // Fallback to /v1/models succeeded AND recommended model sorted first!
     expect(relayProbed.map((m) => m.id)).toEqual(['claude-sonnet-5', 'zzz-legacy-model']);
   });
+
+  it('parses OpenCode configs containing both providers.settings and provider.options while skipping disabled models', async () => {
+    const settings = createInMemorySettings();
+    const externalLlmConfigs: ExternalLlmConfigsService = {
+      scanDefaultSources: async () => ({ supported: true, sources: [] }),
+      readExternalFile: async () => ({
+        source: 'opencode',
+        kind: 'json',
+        pathLabel: '~/.config/opencode/opencode.json',
+        text: '{}',
+        companionText: null,
+        sqliteTables: null,
+        error: null,
+      }),
+    };
+    activeHost = await createTestHost({
+      plugins: [providers, llm],
+      provide: {
+        settings,
+        secrets: createReversibleCrypto(),
+        nativeImage: image,
+        nativeTokenizer: tokenizer,
+        injectionBudget: realInjectionBudget,
+        vfsDatabase: {},
+        vfsRepo: { essays: {} },
+        externalLlmConfigs,
+      },
+    });
+
+    const mixedOpenCodeJson = JSON.stringify({
+      providers: {
+        'mistral-relay': {
+          name: 'Mistral Relay',
+          package: '@opencode/ai/providers/mistral',
+          settings: {
+            baseURL: 'https://relay-mistral.example.com/v1',
+            apiKey: 'sk-mistral-relay-test-123456',
+          },
+          models: {
+            'deepseek-v4-1-flash-1017': {
+              name: 'DeepSeek V4.1 Flash (Relay)',
+              limit: { context: 1048576, output: 128000 },
+            },
+            'disabled-legacy-model': {
+              disabled: true,
+            },
+          },
+        },
+      },
+      provider: {
+        'secondary-relay': {
+          name: 'Secondary Relay',
+          options: {
+            baseURL: 'https://secondary-relay.example.com/v1',
+            apiKey: 'sk-secondary-relay-test-654321',
+          },
+          models: {
+            'glm-5-3-flash': {
+              name: 'GLM 5.3 Flash',
+            },
+          },
+        },
+      },
+    });
+
+    const scanReport = await activeHost.invoke<ExternalLlmScanReport>('scan_external_llm_configs', {
+      textInput: mixedOpenCodeJson,
+    });
+
+    const mistralRelay = scanReport.candidates.find((c) => c.name === 'Mistral Relay');
+    const secondaryRelay = scanReport.candidates.find((c) => c.name === 'Secondary Relay');
+    expect(mistralRelay).toBeDefined();
+    expect(mistralRelay?.baseUrl).toBe('https://relay-mistral.example.com/v1');
+    expect(mistralRelay?.models.map((m) => m.id)).toEqual(['deepseek-v4-1-flash-1017']);
+    expect(secondaryRelay).toBeDefined();
+    expect(secondaryRelay?.baseUrl).toBe('https://secondary-relay.example.com/v1');
+    expect(secondaryRelay?.models.map((m) => m.id)).toEqual(['glm-5-3-flash']);
+  });
 });

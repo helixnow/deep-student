@@ -295,6 +295,24 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     }, { timeout: 10_000 });
   });
 
+  it('persists physical page numbers when previews are truncated and an earlier OCR page is missing', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const pageBlob = storeBlob(new Uint8Array([1, 2, 3]));
+    const preview = { totalPages: 75, renderDpi: 150, renderedAt: 'recorded', isTruncated: true,
+      pages: [ { pageIndex: 0, blobHash: 'missing' }, { pageIndex: 46, blobHash: pageBlob } ].map(p => ({
+        ...p, compressedBlobHash: p.blobHash, width: 2, height: 2, mimeType: 'image/png',
+      })) };
+    db.run("UPDATE files SET page_count = 75, preview_json = ? WHERE id = 'file_pdf'", [JSON.stringify(preview)]);
+    const context = deps(db, { ocrText: 'recognized page forty-seven' });
+    const runtime = new NativePdfStageRuntime(context.deps);
+    await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    const stored = JSON.parse(db.pluck<string>('SELECT ocr_pages_json FROM files WHERE id = ?', ['file_pdf'])!);
+    expect(stored).toMatchObject({ totalPages: 75, pages: [{ pageIndex: 46 }] });
+    expect(db.pluck('SELECT ocr_text FROM resources WHERE id = ?', ['res_pdf']))
+      .toBe('第 47 页\nrecognized page forty-seven');
+  });
+
   it('a backfill whose scope is already aborted hands its task to the scope and renders nothing', async () => {
     const { db, base } = freshDb();
     fs.writeFileSync(path.join(base, 'scan.pdf'), '%PDF-1.4');

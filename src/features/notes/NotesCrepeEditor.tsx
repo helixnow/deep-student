@@ -10,7 +10,7 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowCounterClockwise, BookOpen, CaretDown, ChatTeardropText, CircleNotch, Code, CornersIn, DotsThree, ImageSquare, PencilLine, Robot, TreeStructure, X } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, BookOpen, CaretDown, ChatTeardropText, CircleNotch, Code, CornersIn, DotsThree, ImageSquare, PencilLine, Printer, Robot, TreeStructure, X } from '@phosphor-icons/react';
 import { editorViewCtx } from '@milkdown/kit/core';
 import type { EditorState } from '@milkdown/prose/state';
 import type { CrepeFormattingState } from '@/components/crepe/formattingState';
@@ -25,6 +25,7 @@ import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { ImageOcclusionBuilderModal } from '@/components/anki/occlusion/ImageOcclusionBuilderModal';
 import { dispatchTypedEvent } from '@/events/registry';
 import { useIsMobile } from '@/hooks/useBreakpoint';
@@ -74,6 +75,7 @@ import { buildMobileEditorCommands } from './mobileEditorCommands';
 import { applyNoteFormat, applyReviewedNote, bindNoteEditorHost, readNoteFormat, resetNoteUndo } from './noteEditorHost';
 import { NoteFormatGate } from './NoteFormatGate';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
+import { NotePrintPreviewDialog } from './components/NotePrintPreviewDialog';
 import { noteHostCoordinator } from './noteHostCoordinator';
 import { resolveNoteReviewScope, saveReviewAs } from './noteReviewHost';
 import { useNotesChromeSlot, useNotesChromeSlotVisible } from './notesChromeSlot';
@@ -292,6 +294,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const [charCount, setCharCount] = useState<number | undefined>(undefined);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
   const [generatingCards, setGeneratingCards] = useState(false);
   const [generatingMindmap, setGeneratingMindmap] = useState(false);
   const [syncingHandout, setSyncingHandout] = useState(false);
@@ -1251,7 +1254,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !isReviewShortcut(event) || save.isComposingRef.current) return;
       if (!notesShellRef.current?.contains(document.activeElement) && !focus.focusMode) return;
-      if (historyOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
+      if (historyOpen || printPreviewOpen || pageActionsOpen || document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="menu"]')) return;
       if (isFindReplaceOpen) return;
       if (templateMenuOpen) { event.preventDefault(); setTemplateMenuOpen(false); return; }
       if (conflict.conflictDiffOpen) { event.preventDefault(); conflict.setConflictDiffOpen(false); return; }
@@ -1260,7 +1263,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focus.focusMode, focus.setFocusMode, historyOpen, pageActionsOpen, isFindReplaceOpen, templateMenuOpen, aiReview, conflict.conflictDiffOpen, conflict.setConflictDiffOpen, save.isComposingRef]);
+  }, [focus.focusMode, focus.setFocusMode, historyOpen, printPreviewOpen, pageActionsOpen, isFindReplaceOpen, templateMenuOpen, aiReview, conflict.conflictDiffOpen, conflict.setConflictDiffOpen, save.isComposingRef]);
 
   const [agentWrite, setAgentWrite] = useState<{ before: string; after: string; stale: boolean } | null>(null);
   useEffect(() => { setAgentWrite(null); }, [noteId]);
@@ -1685,6 +1688,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     }
   }, [hostBusy, initialTitle, movingToTrash, noteId, readOnly, save]);
 
+  const showTopBarPrintAction = !isTouchEditingSurface && !hasMobileResourceMenu && Boolean(noteId);
+  const printPreviewLabel = t('notes:chrome.export_pdf_print', '导出 PDF / 打印预览');
+
   const pageActions = (
     <NotesPageActionsMenu
       noteId={noteId} noteTitle={initialTitle} readOnly={readOnly} effectiveReadOnly={effectiveReadOnly} editorReady={!!editorApi}
@@ -1701,6 +1707,8 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       generatingMindmap={generatingMindmap} onGenerateMindmap={handleGenerateMindmap}
       syncingHandout={syncingHandout} onSyncHandoutToMindmap={handleSyncHandoutToMindmap}
       onOpenHistory={() => setHistoryOpen(true)}
+      onOpenPrintPreview={() => setPrintPreviewOpen(true)}
+      hidePrintPreviewAction={showTopBarPrintAction}
       isFindReplaceOpen={isFindReplaceOpen}
       onToggleFindReplace={() => {
         if (sourceModeRef.current) {
@@ -1746,6 +1754,24 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       <NotesSaveIndicator saveStatus={save.saveStatus} lastSaved={save.lastSaved} charCount={charCount}
         readOnly={effectiveReadOnly} onRetrySave={effectiveReadOnly ? undefined : save.handleManualSave} />
       {!isTouchEditingSurface && readingModeAction}
+      {showTopBarPrintAction && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              iconOnly
+              disabled={hostBusy}
+              aria-label={printPreviewLabel}
+              data-testid="notes-topbar-print-button"
+              onClick={() => setPrintPreviewOpen(true)}
+            >
+              <Printer size={16} aria-hidden="true" />
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{printPreviewLabel}</TooltipContent>
+        </Tooltip>
+      )}
       <Popover open={pageActionsOpen} onOpenChange={setPageActionsOpen}>
         <PopoverTrigger asChild>
           <DsButton ref={templateTriggerRef} variant="ghost" size="sm" className="notes-chrome-text-button"
@@ -1801,7 +1827,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const bannerSlots = resolveBannerSlots(activeBannerIds, {
     coVisibleBanners: ['ai-diff', 'agent-write'],
   });
-  const shouldCollapseQueue = bannerSlots.hiddenCount >= 2;
+  const shouldCollapseQueue = bannerSlots.hiddenCount >= 1;
   useEffect(() => {
     if (!shouldCollapseQueue && bannerQueueExpanded) {
       setBannerQueueExpanded(false);
@@ -1810,7 +1836,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const showBanner = (id: BannerId): boolean =>
     bannerSlots.primary === id ||
     bannerSlots.secondary.includes(id) ||
-    (bannerSlots.queued.includes(id) && (!shouldCollapseQueue || bannerQueueExpanded));
+    (bannerSlots.queued.includes(id) && bannerQueueExpanded);
 
   return (
     <ErrorBoundary name="NotesEditor">
@@ -2032,23 +2058,24 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             onCopy={() => { void copyAICandidate(); }}
             onDecideGroup={decideAIReviewGroup}
             readOnly={effectiveReadOnly} isApplying={isAIEditApplying}
-            suspendShortcuts={historyOpen || isFindReplaceOpen || templateMenuOpen || pageActionsOpen || conflict.conflictDiffOpen}
+            suspendShortcuts={historyOpen || printPreviewOpen || isFindReplaceOpen || templateMenuOpen || pageActionsOpen || conflict.conflictDiffOpen}
             canHandleShortcut={() => !save.isComposingRef.current && !!notesShellRef.current?.contains(document.activeElement)}
           />
         )}
         {shouldCollapseQueue && (
           <div className="notes-banner" role="status">
             <div className="notes-column notes-banner-row">
-              <button
-                type="button"
-                className="notes-banner-queue-toggle"
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="notes-banner-queue-toggle text-xs"
                 aria-expanded={bannerQueueExpanded}
                 onClick={() => setBannerQueueExpanded((expanded) => !expanded)}
               >
                 {bannerQueueExpanded
                   ? t('notes:bannerQueue.collapse', '收起其余通知')
                   : t('notes:bannerQueue.more', { defaultValue: '还有 {{count}} 条通知', count: bannerSlots.hiddenCount })}
-              </button>
+              </DsButton>
             </div>
           </div>
         )}
@@ -2223,6 +2250,16 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             beforeOverwrite={async () => { await noteHostCoordinator.flushPendingSaves([noteId]); return true; }}
             onRestoredCurrent={async () => { noteHostCoordinator.invalidateNotes([noteId]); await noteHostCoordinator.refreshNotes([noteId]); }}
             onRestoredCopy={() => { void refreshWikilinkNotesCache(); }}
+          />
+        )}
+
+        {noteId && (
+          <NotePrintPreviewDialog
+            open={printPreviewOpen}
+            onOpenChange={setPrintPreviewOpen}
+            noteId={noteId}
+            noteTitle={initialTitle}
+            windowId={acrWindowId}
           />
         )}
 

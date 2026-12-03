@@ -10,6 +10,7 @@
  */
 
 import React, { useMemo } from 'react';
+import { renderCardFaceLatexHtml } from '@/components/anki/utils/cardFaceLatex';
 import { cn } from '@/utils/cn';
 import './chat-anki-cards.css';
 
@@ -49,6 +50,17 @@ export function parseClozeSegments(text: string): ClozeSegment[] {
   return segments;
 }
 
+const InlineMathOrText: React.FC<{ value: string }> = ({ value }) => {
+  const renderedHtml = useMemo(
+    () => (value.includes('$') || value.includes('\\(') || value.includes('\\[')
+      ? renderCardFaceLatexHtml(value)
+      : null),
+    [value],
+  );
+  if (renderedHtml == null) return <>{value}</>;
+  return <span dangerouslySetInnerHTML={{ __html: renderedHtml }} />;
+};
+
 export const ClozeText: React.FC<{
   text: string;
   /** true（默认）：显示并高亮答案；false：隐藏为提示/省略占位 */
@@ -60,21 +72,23 @@ export const ClozeText: React.FC<{
     [text],
   );
 
-  // 无 cloze：保持原始文本节点（不新增元素层级）
-  if (!segments) return <>{text}</>;
+  // 无 cloze：直接输出（含行内 LaTeX 公式时交由 KaTeX 渲染）
+  if (!segments) return <InlineMathOrText value={text} />;
 
   return (
     <span className={className}>
       {segments.map((segment, index) =>
         segment.kind === 'text' ? (
-          <React.Fragment key={index}>{segment.value}</React.Fragment>
+          <InlineMathOrText key={index} value={segment.value} />
         ) : (
           <mark
             key={index}
             className={cn('canki-cloze', !revealed && 'canki-cloze-hidden')}
             data-cloze-ordinal={segment.ordinal}
           >
-            {revealed ? segment.answer : `[${segment.hint ?? '…'}]`}
+            {revealed
+              ? <InlineMathOrText value={segment.answer} />
+              : `[${segment.hint ?? '…'}]`}
           </mark>
         ),
       )}

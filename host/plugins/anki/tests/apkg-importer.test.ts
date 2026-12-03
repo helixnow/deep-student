@@ -1,3 +1,4 @@
+import { pageCardsForDocumentForSession } from '../repository/anki-cards.ts';
 /**
  * `crates/dstu-anki/src/apkg_importer_service.rs::tests` 的全量移植。
  *
@@ -325,31 +326,40 @@ function makeModernCollection(
           factor INTEGER NOT NULL DEFAULT 0, reps INTEGER NOT NULL DEFAULT 0,
           lapses INTEGER NOT NULL DEFAULT 0
       );
-      CREATE TABLE notetypes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, config BLOB NOT NULL);
-      CREATE TABLE decks (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE notetypes (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, config BLOB NOT NULL);
+      CREATE TABLE decks (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
       CREATE TABLE fields (
-          ntid INTEGER NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL,
-          PRIMARY KEY (ntid, ord)
-      );
+          ntid INTEGER NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+          PRIMARY KEY (ntid, ord), UNIQUE (ntid, name)
+      ) WITHOUT ROWID;
     `);
-    handle.run('INSERT INTO decks (id, name) VALUES (1, ?1)', ['Parent\u001fChild']);
-    for (const [id, name, kind, fields] of notetypes) {
-      const config = kind === 1 ? Buffer.from([0x08, 0x01]) : Buffer.alloc(0);
-      handle.run('INSERT INTO notetypes (id, name, config) VALUES (?1, ?2, ?3)', [id, name, config]);
-      fields.forEach((fieldName, ord) => {
-        handle.run('INSERT INTO fields (ntid, ord, name) VALUES (?1, ?2, ?3)', [id, ord, fieldName]);
-      });
-    }
-    for (const [id, mid, tags, fields] of notes) {
-      handle.run('INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)', [id, mid, tags, fields]);
-    }
-    for (const [id, nid, ord, sched] of cards) {
-      handle.run(
-        `INSERT INTO cards (id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses)
-         VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
-        [id, nid, ord, sched.type, sched.queue, sched.due, sched.ivl, sched.factor, sched.reps, sched.lapses],
-      );
-    }
+    handle.transaction(tx => {
+      tx.run('INSERT INTO decks (id, name) VALUES (1, ?1)', ['Parent\u001fChild']);
+      for (const [id, name, kind, fields] of notetypes) {
+        const config = kind === 1 ? Buffer.from([0x08, 0x01]) : Buffer.alloc(0);
+        tx.run('INSERT INTO notetypes (id, name, config) VALUES (?1, ?2, ?3)', [id, name, config]);
+        fields.forEach((fieldName, ord) => {
+          tx.run('INSERT INTO fields (ntid, ord, name) VALUES (?1, ?2, ?3)', [id, ord, fieldName]);
+        });
+      }
+      for (const [id, mid, tags, fields] of notes) {
+        tx.run('INSERT INTO notes (id, mid, tags, flds) VALUES (?1, ?2, ?3, ?4)', [id, mid, tags, fields]);
+      }
+      for (const [id, nid, ord, sched] of cards) {
+        tx.run(
+          `INSERT INTO cards (id, nid, did, ord, type, queue, due, ivl, factor, reps, lapses)
+           VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
+          [id, nid, ord, sched.type, sched.queue, sched.due, sched.ivl, sched.factor, sched.reps, sched.lapses],
+        );
+      }
+    }, { behavior: 'immediate' });
+    // Build indexes with a registered collation, then reopen the fixture with Anki's schema.
+    handle.exec(`
+      PRAGMA writable_schema = ON;
+      UPDATE sqlite_schema SET sql = replace(sql, 'COLLATE NOCASE', 'COLLATE unicase')
+      WHERE name IN ('decks', 'notetypes', 'fields');
+      PRAGMA writable_schema = OFF;
+    `);
   } finally {
     env.storage.close(handle);
   }
@@ -835,6 +845,61 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     }
   });
 
+  it('preserves Excel exam answers in Back and other explicit answer fields', () => {
+    const exam = modelJson(0, [['Front', 0], ['Example', 1], ['Back', 2]]);
+    const quiz = modelJson(0, [['Question', 0], ['Definition', 1], ['Answer', 2]]);
+    const example = '删除 B 列';
+    const questions = [
+      ['删除引用单元格会得到哪个错误值？', '#REF!'],
+      ['公式使用了无法识别的名称会得到哪个错误值？', '#NAME?'],
+      ['参数类型错误会得到哪个错误值？', '#VALUE!'],
+      ['除以零会得到哪个错误值？', '#DIV/0!'],
+      ['查找值不存在会得到哪个错误值？', '#N/A'],
+      ['无效引用的错误值是什么？', '<b>&#35;REF!</b>'],
+      ['空字符串的 MD5 摘要是什么？', 'd41d8cd98f00b204e9800998ecf8427e'],
+    ] as const;
+    const notes = questions.map(([question, answer], i) => [
+      i + 1, i % 2 === 0 ? 100 : 200, '', [question, example, answer].join('\u001f'),
+    ] as const);
+    const apkg = makeApkg([['collection.anki2', makeCollection({ 100: exam, 200: quiz }, notes,
+      notes.map(([id]) => [id, id, 0] as const))]]);
+    const imported = service().importBytes(apkg, 'spreadsheet-exam.apkg', 'owner-session');
+    const cards = cardsOf(imported.documentId);
+    expect(cards).toHaveLength(questions.length);
+    questions.forEach(([question, back], i) => {
+      expect(cards.find(card => card.extra_fields.AnkiNoteId === String(i + 1))).toMatchObject({
+        front: question, back, extra_fields: i % 2 === 0 ? { Example: example } : { Definition: example, Answer: back },
+      });
+    });
+  });
+
+  it('fills placeholder backs only from answer fields and retains the original fields', () => {
+    const fields = modelJson(0, [['Front', 0], ['Back', 1], ['Example', 2], ['Meaning', 3]]);
+    const uuid = '1b4e28ba-2fa1-4c26-bb4f-6e6f6347a08a';
+    const hidden = '<div><STYLE>.answer { color: red }</STYLE><script>answer()</script>&nbsp;</div>';
+    const cases = [
+      [uuid, '<em>lasting for a long time</em>', '<em>lasting for a long time</em>'],
+      ['', '#REF!', '#REF!'],
+      [hidden, 'a gentle breeze', 'a gentle breeze'],
+      [uuid, '', ''],
+      [uuid, hidden, ''],
+    ] as const;
+    const notes = cases.map(([back, meaning], i) => [
+      i + 1, 100, '', ['term', back, 'An example sentence', meaning].join('\u001f'),
+    ] as const);
+    const apkg = makeApkg([['collection.anki2', makeCollection({ 100: fields }, notes,
+      notes.map(([id]) => [id, id, 0] as const))]]);
+    const imported = service().importBytes(apkg, 'dictionary.apkg', 'owner-session');
+    const cards = cardsOf(imported.documentId);
+    expect(cards).toHaveLength(cases.length);
+    cases.forEach(([original, meaning, expectedBack], i) => {
+      expect(cards.find(card => card.extra_fields.AnkiNoteId === String(i + 1))).toMatchObject({
+        back: expectedBack,
+        extra_fields: { Back: original, Example: 'An example sentence', Meaning: meaning },
+      });
+    });
+  });
+
   it('imports_basic_cloze_and_every_card_row_with_session_ownership', () => {
     const apkg = makeApkg([
       ['collection.anki2', makeMixedCollection()],
@@ -996,7 +1061,7 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     expect(documentSessionSource(result.documentId)).toBeNull();
   });
 
-  it('modern_anki21b_package_imports_cards_media_and_schedule', () => {
+  it('modern_anki21b_package_with_unicase_schema_imports_cards_media_and_schedule', () => {
     const mediaDir = tempDir('modern-media');
     const collection = makeModernCollection(
       [
@@ -1047,6 +1112,53 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     expect(cloze!.text).toBe('A {{c1::cloze}} note');
     expect(Object.hasOwn(cloze!.extra_fields, 'AnkiIvl')).toBe(false);
   });
+
+  it('uses named definitions over positional GUIDs in modern packages and pages untitled-template cards', () => {
+    const guid = '1b4e28ba-2fa1-4c26-bb4f-6e6f6347a08a';
+    const collection = makeModernCollection(
+      [[100, 'Vocabulary', 0, ['Headword', 'GUID', 'Example', 'Definition']]],
+      [
+        [1, 100, '', ['perennial', guid, 'a perennial debate', 'lasting for a long time'].join('\u001f')],
+        [2, 100, '', ['zephyr', guid, 'a cool zephyr', 'a gentle breeze'].join('\u001f')],
+      ],
+      [[10, 1, 0, sch()], [20, 2, 0, sch()]],
+    );
+    const result = service().importBytes(makeApkg([['collection.anki21b', zstdBytes(collection)]]),
+      'vocabulary.apkg', 'vocabulary-session');
+    const cards = cardsOf(result.documentId);
+    expect(cards).toEqual([
+      expect.objectContaining({ front: 'perennial', back: 'lasting for a long time', template_id: null }),
+      expect.objectContaining({ front: 'zephyr', back: 'a gentle breeze', template_id: null }),
+    ]);
+    const db = env.storage.database('mistakes');
+    expect(pageCardsForDocumentForSession(db, result.documentId, 'vocabulary-session', 'all', 2, 1))
+      .toMatchObject({ total: 2, rows: [{ card_index: 2, front: 'zephyr', template_id: null }] });
+    expect(pageCardsForDocumentForSession(db, result.documentId, 'different-session', 'all', 1, 1)).toBeNull();
+  });
+
+  it('imports 21,788 modern cards in batches and keeps every new card in state zero', () => {
+    const cardCount = 21_788;
+    const ids = Array.from({ length: cardCount }, (_, index) => index + 1);
+    const collection = makeModernCollection(
+      [[100, 'Basic', 0, ['Front', 'Back']]],
+      ids.map(id => [id, 100, '', `Question ${id}\u001fAnswer`]),
+      ids.map(id => [id, id, 0, sch()]),
+    );
+    const apkg = makeApkg([['collection.anki21b', zstdBytes(collection)]]);
+    const result = service().withReviewEnqueue().importBytes(apkg, 'large.apkg', 'large-deck-session');
+    expect(result.importedCards).toBe(cardCount);
+    expect(result.reviewEnqueue).toEqual({ enqueued: cardCount, withHistory: 0, suspended: 0 });
+    const page = pageCardsForDocumentForSession(db, result.documentId, 'large-deck-session', 'all', 1000, 20);
+    expect(page?.total).toBe(cardCount);
+    expect(page?.rows).toHaveLength(20);
+    expect(page?.rows[0]).toMatchObject({ card_index: 19981, front: 'Question 19981', back: 'Answer' });
+    expect(db.pluck<number>(
+      `SELECT COUNT(*) FROM fsrs_card_states s
+       JOIN anki_cards ac ON ac.id = s.anki_card_id
+       WHERE ac.source_id = ?1 AND s.state = ?2 AND s.reps = 0`,
+      [result.documentId, FSRS_STATE_NEW],
+    )).toBe(cardCount);
+  }, 30_000);
 
   it('async_import_uses_native_compression_for_collection_manifest_and_media', async () => {
     const mediaDir = tempDir('native-media');

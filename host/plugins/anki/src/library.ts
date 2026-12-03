@@ -4,6 +4,7 @@
  */
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import { decodeExtraFields, decodeJsonStringArray } from './anki-cards.ts';
+import { readableAnkiBack } from './card-field-text.ts';
 import { rfc3339FromMillis } from './time.ts';
 
 /** `AnkiLibraryCard`：`#[serde(flatten)] card` + `rename_all = "camelCase"` 的库字段。 */
@@ -109,7 +110,9 @@ export function decodeAnkiLibraryListRow(row: AnkiLibraryListRow): AnkiLibraryCa
       sourceRef = null;
     }
   }
-  return decodeCardFields(row, sourceRef);
+  const card = decodeCardFields(row, sourceRef);
+  card.back = readableAnkiBack(card.back, Object.entries(card.extra_fields));
+  return card;
 }
 
 /** 卡片库查询的校验 / 未找到 / 数据库错误（由命令层映射为 `AppError`）。 */

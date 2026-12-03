@@ -532,6 +532,11 @@ function readAutoCollapseSetting(): boolean {
   return document.documentElement.getAttribute('data-auto-collapse-thinking') !== 'false';
 }
 
+function isNarrowTimelineViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(max-width: 639.98px)').matches;
+}
+
 /**
  * 判定思考链或工具调用组在流式完成时是否应该自动折叠收起：
  * - 当内部存在错误（hasError === true，例如工具执行失败 status === 'error'）时，绝不自动折叠（返回 false）；
@@ -597,8 +602,11 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
     : (node.durationSeconds ?? liveDurationSeconds);
   const hasError = Boolean(hasTimelineError || node.block.status === 'error' || node.block.error);
   const autoCollapseEnabled = readAutoCollapseSetting();
+  const isNarrowViewport = isNarrowTimelineViewport();
   const [isExpanded, setIsExpanded] = useState(() => {
-    if (node.isThinking || hasError) return true;
+    if (hasError) return true;
+    if (isNarrowTimelineViewport()) return false;
+    if (node.isThinking) return true;
     return !autoCollapseEnabled;
   });
   const isManuallyControlled = useRef(false);
@@ -610,15 +618,18 @@ const ThinkingNodeContentInner: React.FC<ThinkingNodeContentProps> = ({
 
   useEffect(() => {
     if (isManuallyControlled.current) return;
-    if (node.isThinking || node.isAborted) {
+    if (hasError) {
+      setIsExpanded(true);
+    } else if (isNarrowViewport) {
+      // 窄屏（<640px）默认折叠为单行「已思考用时 X 秒」，不霸占首屏正文视口
+      setIsExpanded(false);
+    } else if (node.isThinking || node.isAborted) {
       // 用户主动「停止生成」时保留已流式展示的思考内容，不自动折叠成孤立的「已停止思考」一行
       setIsExpanded(true);
     } else if (autoCollapseEnabled && shouldAutoCollapseTimelineOnComplete(hasError, isManuallyControlled.current)) {
       setIsExpanded(false);
-    } else if (hasError) {
-      setIsExpanded(true);
     }
-  }, [node.isThinking, node.isAborted, autoCollapseEnabled, hasError]);
+  }, [node.isThinking, node.isAborted, autoCollapseEnabled, hasError, isNarrowViewport]);
 
   const toggleExpanded = useCallback(() => {
     isManuallyControlled.current = true;
@@ -1651,20 +1662,22 @@ interface ToolLimitNodeContentProps {
 
 const ToolLimitNodeContentInner: React.FC<ToolLimitNodeContentProps> = ({ isFirst, isLast, onContinue }) => {
   const { t } = useTranslation('chatV2');
-  // 🔧 竞态修复：添加本地防抖，防止 invoke 返回后、stream_start 到达前的窗口期重复点击
+  // 竞态修复：添加本地防抖 + 触发成功后立即隐藏，避免历史消息流残留死按钮
   const [isContinuing, setIsContinuing] = useState(false);
+  const [hasContinued, setHasContinued] = useState(false);
 
   const handleContinue = useCallback(async () => {
-    if (isContinuing || !onContinue) return;
+    if (isContinuing || hasContinued || !onContinue) return;
     setIsContinuing(true);
     try {
       await onContinue();
+      setHasContinued(true);
     } catch {
       // 错误由上层 handleContinue 处理
     } finally {
       setIsContinuing(false);
     }
-  }, [isContinuing, onContinue]);
+  }, [hasContinued, isContinuing, onContinue]);
 
   return (
     <TimelineNode
@@ -1686,8 +1699,8 @@ const ToolLimitNodeContentInner: React.FC<ToolLimitNodeContentProps> = ({ isFirs
           </span>
         </div>
 
-        {/* 🔧 继续按钮 */}
-        {onContinue && (
+        {/* 继续按钮（仅未恢复且无底部接管条时渲染单一入口） */}
+        {onContinue && !hasContinued && (
           <DsButton
             variant="outline"
             size="sm"
@@ -1943,14 +1956,20 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
                 />
               );
             } else if (node.type === 'limit') {
-              // 🔧 工具递归限制节点（带继续按钮）
+              // 工具递归限制节点：
+              // 1. 当输入栏 BlockingToolLimitBar 正在接管同一 blockId 时不重复渲染第二个「继续执行」按钮；
+              // 2. 流式恢复中或后续已有新节点时（非末项）视为已恢复，立刻隐藏按钮不留在历史流里。
+              const handledByBlockingBar =
+                pendingBlockingInteraction?.kind === 'tool_limit' &&
+                pendingBlockingInteraction.blockId === node.block.id;
+              const canShowInlineContinue = !handledByBlockingBar && !isStreaming && isLast;
               return (
                 <ToolLimitNodeContent
                   key={node.id}
                   node={node}
                   isFirst={isFirst}
                   isLast={isLast}
-                  onContinue={onContinue}
+                  onContinue={canShowInlineContinue ? onContinue : undefined}
                 />
               );
             } else if (node.type === 'askUser') {

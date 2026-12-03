@@ -401,6 +401,14 @@ export type FsrsTrueRetentionRow = {
   matureReviews: number;
   maturePassed: number;
 };
+/** FsrsUndoableReview */
+export type FsrsUndoableReview = {
+  reviewLogId: string;
+  cardStateId: string;
+  ankiCardId: string;
+  rating: number;
+  reviewedAtMs: number;
+};
 /** dstu_anki::fsrs_review_service::FsrsUndoResult */
 export type FsrsUndoResult = {
   state: FsrsCardState;
@@ -957,6 +965,14 @@ export interface Commands {
     result: FsrsDueCard[];
     error: Shared.AppError;
   };
+  /** host/plugins/review/src/commands.ts */
+  fsrs_get_last_undoable_review: {
+    args: {
+      windowMs?: number;
+    };
+    result: FsrsUndoableReview | null;
+    error: Shared.AppError;
+  };
   /** src/cmd/fsrs_review.rs:533 `fsrs_get_memory_overview` */
   fsrs_get_memory_overview: {
     args: {
@@ -1410,6 +1426,8 @@ export type FsrsGetCardMemoryHistoryCommandArgs = Commands['fsrs_get_card_memory
 export type FsrsGetCardMemoryHistoryCommandResult = Commands['fsrs_get_card_memory_history']['result'];
 export type FsrsGetDueCommandArgs = Commands['fsrs_get_due']['args'];
 export type FsrsGetDueCommandResult = Commands['fsrs_get_due']['result'];
+export type FsrsGetLastUndoableReviewCommandArgs = Commands['fsrs_get_last_undoable_review']['args'];
+export type FsrsGetLastUndoableReviewCommandResult = Commands['fsrs_get_last_undoable_review']['result'];
 export type FsrsGetMemoryOverviewCommandArgs = Commands['fsrs_get_memory_overview']['args'];
 export type FsrsGetMemoryOverviewCommandResult = Commands['fsrs_get_memory_overview']['result'];
 export type FsrsGetReviewStatisticsCommandArgs = Commands['fsrs_get_review_statistics']['args'];

@@ -3,7 +3,7 @@ import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { LlmRawPrompt } from '../../llm/api.ts';
 import type { QbankService } from '../../qbank/api.ts';
-import type { Question, VfsReposService } from '../../vfs-repos/api.ts';
+import type { Question, StudySpaceProfile, VfsReposService } from '../../vfs-repos/api.ts';
 import type { MasteryService } from '../api.ts';
 import * as examSprintRepo from '../repository/exam-sprint.ts';
 import { loadSchedulerConfig } from '../repository/fsrs.ts';
@@ -36,6 +36,7 @@ import {
   type MindmapTriageCandidate,
   type MistakeTriageCandidate,
   type SettleSprintSessionRequest,
+  type SprintCompletedItemRecord,
   type SprintMindmapBlankRange,
   type SprintMistakeItem,
   type SprintQueueItem,
@@ -822,23 +823,22 @@ export class DailySprintService {
       (msg) => log.debug(msg),
     );
 
-    const rootFolderId = persisted !== null ? persisted.rootFolderId : (profileRow?.rootFolderId ?? null);
-    const rawExamDate = persisted !== null ? persisted.examDate : (profileRow?.examDate ?? null);
-    const examDate = parseExamDateYmd(rawExamDate)?.normalized ?? null;
+    if (normalizedSpaceId !== null && persisted?.profileSyncPending) {
+      this.syncPendingProfile(normalizedSpaceId, persisted, vfsDb);
+    }
+    // A pending local edit stays visible until its profile write succeeds. Otherwise the
+    // space profile owns the shared fields, including explicit clears from other editors.
+    const profile = persisted?.profileSyncPending ? null : profileRow;
+    const rootFolderId = persisted?.rootFolderId === null
+      ? null : (profile?.rootFolderId ?? persisted?.rootFolderId ?? null);
+    const examDate = parseExamDateYmd(profile ? profile.examDate : persisted?.examDate)?.normalized ?? null;
     const sprintBudgetMinutes = sanitizeSprintBudgetMinutes(
-      persisted !== null
-        ? persisted.sprintBudgetMinutes
-        : (profileRow?.dailyBudgetMinutes ?? undefined),
+      profile ? profile.dailyBudgetMinutes : persisted?.sprintBudgetMinutes,
     );
     const baseTargetRetention = sanitizeBaseTargetRetention(
-      persisted !== null
-        ? persisted.baseTargetRetention
-        : (profileRow?.targetRetention ?? DEFAULT_BASE_TARGET_RETENTION),
-      profileRow?.targetRetention ?? DEFAULT_BASE_TARGET_RETENTION,
+      profile ? profile.targetRetention : persisted?.baseTargetRetention, DEFAULT_BASE_TARGET_RETENTION,
     );
-    const defaultDeckId = persisted !== null
-      ? persisted.defaultDeckId
-      : (profileRow?.defaultDeckId ?? null);
+    const defaultDeckId = profile ? profile.defaultDeckId : (persisted?.defaultDeckId ?? null);
 
     return {
       spaceId: normalizedSpaceId,
@@ -849,6 +849,30 @@ export class DailySprintService {
       defaultDeckId,
       dayRolloverHour,
     };
+  }
+
+  private syncPendingProfile(
+    spaceId: string, entry: examSprintRepo.PersistedExamHorizonEntry, vfsDb: DatabaseHandle | null,
+  ): void {
+    const spaces = this.tryVfsRepos()?.studySpaces;
+    try {
+      if (!spaces || !vfsDb) throw new Error('Study Space profile service unavailable');
+      const existing = spaces.getProfile(vfsDb, spaceId);
+      const rootFolderId = entry.rootFolderId ?? existing?.rootFolderId;
+      if (!rootFolderId) throw new Error('Study Space has no root folder');
+      spaces.upsertProfile(vfsDb, {
+        spaceId, rootFolderId, examDate: entry.examDate, dailyBudgetMinutes: entry.sprintBudgetMinutes,
+        targetRetention: entry.baseTargetRetention, defaultDeckId: entry.defaultDeckId,
+        workbenchLayoutPreset: existing?.workbenchLayoutPreset ?? 'chat_focus',
+        memoryScope: existing?.memoryScope ?? 'space_and_global',
+      });
+      const { profileSyncPending: _pending, ...synced } = entry;
+      this.mistakesDb().transaction(tx => {
+        examSprintRepo.writePersistedExamHorizonEntry(tx, spaceId, synced, utcNow().rfc);
+      }, { behavior: 'immediate' });
+    } catch (error) {
+      this.logger().warn(`[exam-sprint] Study Space profile sync pending for ${spaceId}: ${errorText(error)}`);
+    }
   }
 
   updateExamHorizonConfig(
@@ -880,22 +904,50 @@ export class DailySprintService {
         ? nullableTrimmed(safePatch.defaultDeckId)
         : current.defaultDeckId;
 
-    const nowRfc = utcNow().rfc;
-    examSprintRepo.writePersistedExamHorizonEntry(
-      this.mistakesDb(),
-      spaceId,
-      {
+    this.mistakesDb().transaction(tx => {
+      examSprintRepo.writePersistedExamHorizonEntry(tx, spaceId, {
+        ...(spaceId !== null && { profileSyncPending: true }),
         rootFolderId: nextRootFolderId,
         examDate: nextExamDate,
         sprintBudgetMinutes: nextBudget,
         baseTargetRetention: nextRetention,
         defaultDeckId: nextDeckId,
-      },
-      nowRfc,
-      (msg) => this.logger().debug(msg),
-    );
-
+      }, utcNow().rfc);
+    }, { behavior: 'immediate' });
     return this.getExamHorizonConfig(spaceId);
+  }
+
+  /**
+   * Keeps any legacy `mistakes.db` horizon override aligned when `vfs_study_space_profiles`
+   * is updated via VFS commands or Study Space tools, preventing stale overrides from shadowing edits.
+   */
+  reconcileProfileHorizon(profile: StudySpaceProfile): void {
+    const spaceId = nullableTrimmed(profile.spaceId);
+    if (spaceId === null) return;
+    const mistakesDb = this.mistakesDb();
+    const log = this.logger();
+    const existing = examSprintRepo.readPersistedExamHorizonEntry(
+      mistakesDb,
+      spaceId,
+      (msg) => log.debug(msg),
+    );
+    if (existing === null) return;
+    examSprintRepo.writePersistedExamHorizonEntry(
+      mistakesDb,
+      spaceId,
+      {
+        rootFolderId: nullableTrimmed(profile.rootFolderId) ?? existing.rootFolderId,
+        examDate: parseExamDateYmd(profile.examDate)?.normalized ?? null,
+        sprintBudgetMinutes: sanitizeSprintBudgetMinutes(profile.dailyBudgetMinutes),
+        baseTargetRetention: sanitizeBaseTargetRetention(
+          profile.targetRetention,
+          DEFAULT_BASE_TARGET_RETENTION,
+        ),
+        defaultDeckId: nullableTrimmed(profile.defaultDeckId),
+      },
+      utcNow().rfc,
+      (msg) => log.debug(msg),
+    );
   }
 
   private resolveEffectiveConfig(
@@ -1141,7 +1193,7 @@ export class DailySprintService {
     }
 
     const log = this.logger();
-    let activePlans: ReviewPlan[] = [];
+    const activePlans: ReviewPlan[] = [];
     try {
       let offset = 0;
       for (;;) {
@@ -1878,6 +1930,27 @@ export class DailySprintService {
     };
   }
 
+  private inlineSprintVerdict(
+    item: SprintCompletedItemRecord, operationId: string, vfsDb: DatabaseHandle | null, repos: VfsReposService | null,
+  ): boolean | null {
+    if (item.kind === 'fsrs_card') {
+      if (!item.cardStateId) return null;
+      const rating = examSprintRepo.readSprintCardRating(this.mistakesDb(), operationId, item.cardStateId, item.ankiCardId);
+      return rating === null ? null : rating > 1;
+    }
+    if (!vfsDb) return null;
+    if (item.kind === 'mistake_question') {
+      const questionId = item.questionId ?? item.originalQuestionId;
+      if (!questionId) return null;
+      const answer = repos?.questions.getSubmissionByClientRequest?.(vfsDb, questionId, operationId);
+      if (answer) return answer.is_correct === true;
+      return examSprintRepo.readSprintQuestionVerdict(vfsDb, operationId, questionId);
+    }
+    if (!item.mindmapId || !item.nodeId || item.sprintItemId !== `mindmap:${item.mindmapId}:${item.nodeId}`) return null;
+    const signal = examSprintRepo.readSprintMindmapSignal(vfsDb, operationId, item.sprintItemId);
+    return signal === null ? null : signal > 0;
+  }
+
   settleSprintSession(
     request: SettleSprintSessionRequest,
     _call?: RemoteCallMeta,
@@ -1894,11 +1967,7 @@ export class DailySprintService {
     });
 
     const now = utcNow();
-    const daysUntilExam = computeDaysUntilExam(
-      now.ms,
-      config.examDate,
-      config.dayRolloverHour,
-    );
+    const daysUntilExam = computeDaysUntilExam(now.ms, config.examDate);
     const effectiveTargetRetention = computeEffectiveTargetRetention(
       daysUntilExam,
       config.baseTargetRetention,
@@ -1949,33 +2018,28 @@ export class DailySprintService {
     const changedFsrsLogIds: Array<string | null> = [];
 
     const rawCompletedItems = Array.isArray(request.completedItems) ? request.completedItems : [];
-    const hadAgainByItem = new Map<string, boolean>();
+    const againByItem = new Map<string, number>();
     const dedupedMap = new Map<string, (typeof rawCompletedItems)[number]>();
     for (const rawItem of rawCompletedItems) {
       if (rawItem.rating === 1) {
-        againCount += 1;
-        hadAgainByItem.set(rawItem.sprintItemId, true);
+        againByItem.set(rawItem.sprintItemId, (againByItem.get(rawItem.sprintItemId) ?? 0) + 1);
       }
       dedupedMap.set(rawItem.sprintItemId, rawItem);
     }
-    const completedItems = [...dedupedMap.values()];
-    for (const item of completedItems) {
+    const confirmedItems: SprintCompletedItemRecord[] = [];
+    for (const item of dedupedMap.values()) {
       const operationId = `sprint:${request.planSessionId}:${item.sprintItemId}`;
-      const rating: 1 | 2 | 3 | 4 =
-        item.rating === 1 || item.rating === 2 || item.rating === 3 || item.rating === 4
-          ? item.rating
-          : 3;
+      const rating = item.rating;
+      if (!item.alreadyCommittedInline && ![1, 2, 3, 4].includes(rating)) continue;
       const passed = Boolean(item.passed);
-      if (passed) passedCount += 1;
+      let confirmedPass: boolean | null = null;
 
       const rawConceptTags = Array.isArray(item.conceptTags) ? item.conceptTags : [];
-      for (const tag of rawConceptTags) {
-        trackConceptBefore(tag, passed);
-      }
 
-      if (item.kind === 'fsrs_card') {
-        byKind.fsrsCards += 1;
-        if (!item.alreadyCommittedInline && item.cardStateId !== null) {
+      if (item.alreadyCommittedInline) {
+        confirmedPass = this.inlineSprintVerdict(item, operationId, vfsDb, repos);
+      } else if (item.kind === 'fsrs_card') {
+        if (item.cardStateId) {
           try {
             const stateBefore = fsrsSvc.getCardState(item.cardStateId);
             const ankiCardId = item.ankiCardId ?? stateBefore?.ankiCardId ?? null;
@@ -2007,7 +2071,7 @@ export class DailySprintService {
                 effectiveTargetRetention,
                 fsrsParams,
               });
-            if (hadAgainByItem.get(item.sprintItemId) === true && rating >= 2) {
+            if (againByItem.has(item.sprintItemId) && rating >= 2) {
               const lapseRated = fsrsSvc.rateWithMasteryBias(
                 item.cardStateId,
                 1,
@@ -2035,6 +2099,7 @@ export class DailySprintService {
               },
             );
 
+            confirmedPass = rating > 1;
             changedFsrsCards.push([item.cardStateId, rated.cardState.ankiCardId]);
             changedFsrsLogIds.push(rated.logId);
 
@@ -2063,103 +2128,102 @@ export class DailySprintService {
           }
         }
       } else if (item.kind === 'mistake_question') {
-        byKind.mistakes += 1;
-        if (item.isVariant) {
-          byKind.variantsSolved += 1;
-        }
-        if (!item.alreadyCommittedInline) {
-          const resolvedPlanId =
-            nullableTrimmed(item.planId) ??
-            (item.originalQuestionId !== null && reviewPlanSvc !== null
-              ? (reviewPlanSvc.getPlanByQuestion(item.originalQuestionId)?.id ?? null)
-              : null);
-          let planMasteryWritten = false;
-          let rootQuestionId = item.originalQuestionId ?? item.questionId;
+        const resolvedPlanId =
+          nullableTrimmed(item.planId) ??
+          (item.originalQuestionId !== null && reviewPlanSvc !== null
+            ? (reviewPlanSvc.getPlanByQuestion(item.originalQuestionId)?.id ?? null)
+            : null);
+        let planMasteryWritten = false;
+        let rootQuestionId = item.originalQuestionId ?? item.questionId;
 
-          if (resolvedPlanId !== null && reviewPlanSvc !== null) {
-            try {
-              const quality = sm2QualityFromSprintRating(rating, passed);
-              const spentSecs = Number.isFinite(item.elapsedMs)
-                ? Math.max(1, Math.round(item.elapsedMs / 1000))
-                : null;
-              if (vfsDb !== null && repos !== null) {
-                const existingPlan = repos.reviewPlans.getPlan(vfsDb, resolvedPlanId);
-                if (existingPlan !== null) {
-                  rootQuestionId = existingPlan.question_id;
-                  const rootQ = repos.questions.getQuestion(vfsDb, existingPlan.question_id);
-                  if (rootQ !== null) {
-                    for (const tag of rootQ.tags) {
-                      trackConceptBefore(tag, passed);
-                    }
-                    if (mastery !== null) {
-                      planMasteryWritten = true;
-                    }
+        if (resolvedPlanId !== null && reviewPlanSvc !== null) {
+          try {
+            const quality = sm2QualityFromSprintRating(rating, passed);
+            const spentSecs = Number.isFinite(item.elapsedMs)
+              ? Math.max(1, Math.round(item.elapsedMs / 1000))
+              : null;
+            if (vfsDb !== null && repos !== null) {
+              const existingPlan = repos.reviewPlans.getPlan(vfsDb, resolvedPlanId);
+              if (existingPlan !== null) {
+                rootQuestionId = existingPlan.question_id;
+                const rootQ = repos.questions.getQuestion(vfsDb, existingPlan.question_id);
+                if (rootQ !== null) {
+                  for (const tag of rootQ.tags) {
+                    trackConceptBefore(tag, passed);
+                  }
+                  if (mastery !== null) {
+                    planMasteryWritten = true;
                   }
                 }
               }
-              reviewPlanSvc.processReview(resolvedPlanId, quality, null, spentSecs, operationId);
-              if (planMasteryWritten) {
-                masteryEventsWritten += 1;
+            }
+            const reviewed = reviewPlanSvc.processReview(resolvedPlanId, quality, null, spentSecs, operationId);
+            if (!item.isVariant && (!item.questionId || reviewed.history.question_id === item.questionId)) {
+              confirmedPass = reviewed.passed;
+            }
+            if (planMasteryWritten) {
+              masteryEventsWritten += 1;
+            }
+          } catch (error) {
+            log.warn(
+              `[exam-sprint] Failed to advance ReviewPlan ${resolvedPlanId}: ${errorText(error)}`,
+            );
+            throw error;
+          }
+        }
+
+        const qbank = this.ctx.get('qbank') as QbankService | undefined;
+        if (item.questionId !== null && typeof qbank?.submitAnswer === 'function') {
+          // The Sprint is self-rated; do not fabricate an option letter as a user answer.
+          // Advance the root plan first so qbank's practice hook cannot advance it twice.
+          const submitted = qbank.submitAnswer(item.questionId, '', passed, operationId);
+          const submissionId = nullableTrimmed(submitted.submission_id);
+          if (submissionId !== null) confirmedPass = submitted.is_correct === true;
+          // On an original (not variant), the plan receipt already records this exact
+          // recall. Keep that durable receipt and discard the duplicate evidence only.
+          if (planMasteryWritten && item.questionId === rootQuestionId && submissionId !== null && vfsDb !== null) {
+            const state = vfsDb.transaction((tx) => {
+              const id = `me_qbank_${submissionId}`;
+              const concept = eventConcept(tx, id);
+              if (concept === null) return null;
+              tombstone(tx, id, utcNow().rfc);
+              return recomputeStateWithConn(tx, concept);
+            }, { behavior: 'immediate' });
+            if (state !== null) mastery?.syncLearnerProfile(state);
+          }
+        }
+
+        if (mastery !== null) {
+          const targetQid = nullableTrimmed(item.questionId) ?? nullableTrimmed(rootQuestionId);
+          const shouldWriteVariantOrFallbackMastery =
+            targetQid !== null &&
+            typeof qbank?.submitAnswer !== 'function' &&
+            (!planMasteryWritten || (item.isVariant && targetQid !== rootQuestionId)) &&
+            (vfsDb && repos ? repos.questions.getQuestion(vfsDb, targetQid) : qbank?.getQuestion(targetQid)) != null;
+          if (shouldWriteVariantOrFallbackMastery && targetQid !== null) {
+            try {
+              const tags = rawConceptTags
+                .map(normalizeConceptTag)
+                .filter((t): t is string => t !== null);
+              if (tags[0] !== undefined) {
+                trackConceptBefore(tags[0], passed);
+              } else {
+                trackConceptBefore(`item:${targetQid}`, passed);
               }
+              mastery.recordEvent('qbank', tags[0] ?? `item:${targetQid}`, targetQid,
+                passed ? 'correct' : 'wrong', `${operationId}:question`);
+              confirmedPass = vfsDb ? examSprintRepo.readSprintQuestionVerdict(vfsDb, operationId, targetQid) : null;
+              masteryEventsWritten += 1;
             } catch (error) {
               log.warn(
-                `[exam-sprint] Failed to advance ReviewPlan ${resolvedPlanId}: ${errorText(error)}`,
+                `[exam-sprint] Failed to record qbank mastery for ${targetQid}: ${errorText(error)}`,
               );
               throw error;
             }
           }
-
-          const qbank = this.ctx.get('qbank') as QbankService | undefined;
-          if (item.questionId !== null && typeof qbank?.submitAnswer === 'function') {
-            // The Sprint is self-rated; do not fabricate an option letter as a user answer.
-            // Advance the root plan first so qbank's practice hook cannot advance it twice.
-            const submitted = qbank.submitAnswer(item.questionId, '', passed, operationId);
-            // On an original (not variant), the plan receipt already records this exact
-            // recall. Keep that durable receipt and discard the duplicate evidence only.
-            if (planMasteryWritten && item.questionId === rootQuestionId && submitted.submission_id !== null && vfsDb !== null) {
-              const state = vfsDb.transaction((tx) => {
-                const id = `me_qbank_${submitted.submission_id}`;
-                const concept = eventConcept(tx, id);
-                if (concept === null) return null;
-                tombstone(tx, id, utcNow().rfc);
-                return recomputeStateWithConn(tx, concept);
-              }, { behavior: 'immediate' });
-              if (state !== null) mastery?.syncLearnerProfile(state);
-            }
-            planMasteryWritten = true;
-          }
-
-          if (mastery !== null) {
-            const targetQid = nullableTrimmed(item.questionId) ?? nullableTrimmed(rootQuestionId);
-            const shouldWriteVariantOrFallbackMastery =
-              targetQid !== null &&
-              typeof qbank?.submitAnswer !== 'function' &&
-              (!planMasteryWritten || (item.isVariant && targetQid !== rootQuestionId));
-            if (shouldWriteVariantOrFallbackMastery && targetQid !== null) {
-              try {
-                const tags = rawConceptTags
-                  .map(normalizeConceptTag)
-                  .filter((t): t is string => t !== null);
-                if (tags[0] !== undefined) {
-                  trackConceptBefore(tags[0], passed);
-                } else {
-                  trackConceptBefore(`item:${targetQid}`, passed);
-                }
-                mastery.recordEvent('qbank', tags[0] ?? `item:${targetQid}`, targetQid,
-                  passed ? 'correct' : 'wrong', `${operationId}:question`);
-                masteryEventsWritten += 1;
-              } catch (error) {
-                log.warn(
-                  `[exam-sprint] Failed to record qbank mastery for ${targetQid}: ${errorText(error)}`,
-                );
-                throw error;
-              }
-            }
-          }
         }
       } else if (item.kind === 'mindmap_cloze') {
-        byKind.mindmapNodes += 1;
-        if (!item.alreadyCommittedInline && mastery !== null) {
+        if (item.mindmapId && item.nodeId && item.sprintItemId === `mindmap:${item.mindmapId}:${item.nodeId}` && mastery !== null) {
           const normalizedTags = [
             ...new Set(
               rawConceptTags
@@ -2167,16 +2231,7 @@ export class DailySprintService {
                 .filter((t): t is string => t !== null),
             ),
           ];
-          const fallbackConcept =
-            normalizedTags.length > 0
-              ? null
-              : normalizeConceptTag(item.mindmapId ?? item.nodeId ?? 'mindmap_node');
-          const conceptsToRecord =
-            normalizedTags.length > 0
-              ? normalizedTags
-              : fallbackConcept !== null
-                ? [fallbackConcept]
-                : [];
+          const conceptsToRecord = normalizedTags.length ? normalizedTags : [item.mindmapId];
 
           for (const conceptKey of conceptsToRecord) {
             trackConceptBefore(conceptKey, rating >= 3);
@@ -2199,7 +2254,19 @@ export class DailySprintService {
               throw error;
             }
           }
+          confirmedPass = this.inlineSprintVerdict(item, operationId, vfsDb, repos);
         }
+      }
+
+      if (confirmedPass === null) continue;
+      confirmedItems.push(item);
+      if (confirmedPass) passedCount += 1;
+      againCount += againByItem.get(item.sprintItemId) ?? 0;
+      if (item.kind === 'fsrs_card') byKind.fsrsCards += 1;
+      if (item.kind === 'mindmap_cloze') byKind.mindmapNodes += 1;
+      if (item.kind === 'mistake_question') {
+        byKind.mistakes += 1;
+        if (item.isVariant) byKind.variantsSolved += 1;
       }
     }
 
@@ -2207,7 +2274,7 @@ export class DailySprintService {
       ? Math.max(0, Math.round(request.totalElapsedSeconds))
       : 0;
     let studyTimeRecordedSeconds = 0;
-    if (completedItems.length > 0 && totalElapsedSeconds >= 5) {
+    if (confirmedItems.length > 0 && totalElapsedSeconds >= 5) {
       let remaining = totalElapsedSeconds;
       while (remaining > 0) {
         const chunk = Math.min(3600, remaining);
@@ -2252,7 +2319,7 @@ export class DailySprintService {
       }
     }
     const settledAtMs = utcNow().ms;
-    for (const item of completedItems) {
+    for (const item of confirmedItems) {
       if (item.kind !== 'mindmap_cloze') continue;
       const mmId = nullableTrimmed(item.mindmapId);
       const nId = nullableTrimmed(item.nodeId);
@@ -2322,7 +2389,8 @@ export class DailySprintService {
       readinessBefore: request.readinessBefore,
       readinessAfter,
       readinessDeltaPctPoints,
-      totalCompleted: completedItems.length,
+      totalCompleted: confirmedItems.length,
+      unconfirmedCount: dedupedMap.size - confirmedItems.length,
       passedCount,
       againCount,
       totalElapsedSeconds,

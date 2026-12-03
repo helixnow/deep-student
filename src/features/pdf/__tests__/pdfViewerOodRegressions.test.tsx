@@ -347,6 +347,22 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   });
 
   describe('EnhancedPdfViewer interactive regressions', () => {
+    it('commits page 90 on Enter using virtual row 89 and a zero-based callback', async () => {
+      mockState.documentBehavior.numPages = 164;
+      const onPageChange = vi.fn();
+      const { container } = render(
+        <EnhancedPdfViewer data={new Uint8Array([37, 80, 68, 70])}
+          fileName="navigation.pdf" resourcePath="/tb_navigation" initialPage={75} onPageChange={onPageChange} />,
+      );
+      await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(75, { align: 'start' }));
+      const input = container.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!;
+      fireEvent.change(input, { target: { value: '90' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(mockState.scrollToIndex).toHaveBeenCalledWith(89, { align: 'start' });
+      expect(onPageChange).toHaveBeenLastCalledWith(89);
+      expect(input.value).toBe('90');
+    });
+
     it('resets scanned-PDF banner on doc switch and load error, and deduplicates search no-text hint', async () => {
       mockState.documentBehavior = {
         mode: 'scanned',
@@ -531,7 +547,8 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
 
       await waitFor(() => {
         expect(registeredCommands).not.toBeNull();
-        expect(screen.getByText('/ 139')).toBeInTheDocument();
+        const navigation = document.querySelector<HTMLElement>('.ds-pdf__toolbar-center--top')!;
+        expect(within(navigation).getByText('/ 139')).toBeInTheDocument();
       });
 
       // Jump to page 65 (0-based index 64)

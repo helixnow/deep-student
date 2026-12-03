@@ -81,7 +81,7 @@ export class ChatV2State {
   }
   tryRegisterStream(id: string): AbortController | null { return this.tryRegisterStreamOwned(id)?.token ?? null; }
   tryRegisterStreamOwned(id: string): StreamRegistration | null {
-    if (this.killSwitch.isTripped() || this._active.has(id)) return null;
+    if (this.killSwitch.isTripped() || this.hasActiveStream(id)) return null;
     const registration = { token: new AbortController(), generation: this.allocateGeneration() };
     this._active.set(id, registration);
     return registration;
@@ -90,7 +90,7 @@ export class ChatV2State {
   registerExistingTokenOwned(id: string, token: AbortController): StreamRegistration {
     if (this.killSwitch.isTripped()) { token.abort(); return { token, generation: 0n }; }
     const registration = { token, generation: this.allocateGeneration() };
-    this._active.set(id, registration);
+    if (!token.signal.aborted) this._active.set(id, registration);
     return registration;
   }
   cancelStream(id: string): boolean {
@@ -111,7 +111,18 @@ export class ChatV2State {
     if (this._active.get(id)?.generation !== generation) return false;
     return this._active.delete(id);
   }
-  hasActiveStream(id: string): boolean { return this._active.has(id); }
+  hasActiveStream(id: string): boolean {
+    const active = this._active.get(id);
+    if (active?.token.signal.aborted) {
+      this.removeStreamIfGeneration(id, active.generation);
+      return false;
+    }
+    return active !== undefined;
+  }
+  registrationForToken(id: string, token: AbortController): StreamRegistration | null {
+    const active = this._active.get(id);
+    return active?.token === token && !token.signal.aborted ? active : null;
+  }
   activeStreamCount(): number { return this._active.size; }
   registrationGeneration(id: string): bigint | null { return this._active.get(id)?.generation ?? null; }
 }
@@ -125,10 +136,8 @@ export class StreamGuard {
     this._state = state; this._sessionId = sessionId; this.generation = registration.generation;
   }
   static fromRegisteredToken(state: ChatV2State, sessionId: string, token: AbortController): StreamGuard | null {
-    if (token.signal.aborted) return null;
-    const generation = state.registrationGeneration(sessionId);
-    if (generation === null || token.signal.aborted) return null;
-    return new StreamGuard(state, sessionId, { token, generation });
+    const registration = state.registrationForToken(sessionId, token);
+    return registration === null ? null : new StreamGuard(state, sessionId, registration);
   }
   dispose(): void { this._state.removeStreamIfGeneration(this._sessionId, this.generation); }
   [Symbol.dispose](): void { this.dispose(); }

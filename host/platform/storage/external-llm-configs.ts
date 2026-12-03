@@ -21,7 +21,7 @@ import type {
 } from './api.ts';
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_SQLITE_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_SQLITE_FILE_BYTES = 512 * 1024 * 1024;
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
 
 export interface ExternalLlmConfigPathsOverride {
@@ -380,7 +380,6 @@ export function createExternalLlmConfigsService(
               error: null,
             });
             opencodeConfigEmitted = true;
-            break;
           }
         } catch (error) {
           sources.push({
@@ -393,7 +392,6 @@ export function createExternalLlmConfigsService(
             error: errorMessage(error),
           });
           opencodeConfigEmitted = true;
-          break;
         }
       }
       if (!opencodeConfigEmitted && opencodeAuthText !== null && opencodeAuthPath !== null) {

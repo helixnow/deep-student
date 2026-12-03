@@ -209,7 +209,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   // 缩放控制函数
   const handleZoomIn = useCallback(() => zoomIn({ duration: 200 }), [zoomIn]);
   const handleZoomOut = useCallback(() => zoomOut({ duration: 200 }), [zoomOut]);
-  const handleFitView = useCallback(() => fitView({ padding: 0.15, duration: 200 }), [fitView]);
+  const handleFitView = useCallback(() => fitView({ padding: 0.15, duration: 200, minZoom: 0.55, maxZoom: 1 }), [fitView]);
 
   // 计算布局
   const { nodes, edges } = useMemo(() => {
@@ -294,7 +294,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
       hasFitView.current = true;
       // 延迟执行 fitView，确保 ReactFlow 已完成初始化
       const timer = setTimeout(() => {
-        fitView({ padding: 0.15, duration: 0 });
+        fitView({ padding: 0.15, duration: 0, minZoom: 0.55, maxZoom: 1 });
         // 有定位目标：整图 fit 后再居中到目标节点（右下「适应」按钮可回到全图）
         const target = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
         if (target) {
@@ -329,7 +329,7 @@ const MindMapEmbedInner: React.FC<MindMapEmbedInnerProps> = ({
   fitRef.current = () => {
     const target = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     // 有定位目标：只居中到目标（不先缩回全图，否则窄宽度下节点小到看不出定位在哪）
-    if (!target) fitView({ padding: 0.15, duration: 150 });
+    if (!target) fitView({ padding: 0.15, duration: 150, minZoom: 0.55, maxZoom: 1 });
     if (target) {
       const width = target.measured?.width || target.width || 100;
       const height = target.measured?.height || target.height || 36;

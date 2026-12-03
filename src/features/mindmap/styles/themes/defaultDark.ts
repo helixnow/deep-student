@@ -1,4 +1,5 @@
 import type { IStyleTheme } from '../../registry/types';
+import { defaultTheme } from './default';
 import { DARK_SAFE_PALETTE } from './palettes';
 
 /**
@@ -27,7 +28,7 @@ export const defaultDarkTheme: IStyleTheme = {
       foreground: '#DCE5E2',
       border: '1px solid rgba(220, 229, 226, 0.10)',
       borderRadius: 8,
-      fontSize: 15,
+      fontSize: defaultTheme.node!.branch.fontSize,
       fontWeight: '500',
       padding: '7px 14px',
       shadow: '0 2px 6px -1px rgba(0, 0, 0, 0.24)',
@@ -37,8 +38,8 @@ export const defaultDarkTheme: IStyleTheme = {
       foreground: '#9BAFA9',
       border: 'transparent',
       borderRadius: 6,
-      fontSize: 14,
-      padding: '4px 8px',
+      fontSize: defaultTheme.node!.leaf.fontSize,
+      padding: defaultTheme.node!.leaf.padding,
     },
   },
   edge: {

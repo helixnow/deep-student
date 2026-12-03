@@ -139,6 +139,22 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
     ? displayedItems.find((item) => selectedIds.has(item.id)) ?? null
     : null;
 
+  const handleOpenFromFinder = useCallback((item: DstuNode) => {
+    // 小屏移动端在非显式多选模式下打开单个文件进入右屏时，清除单点遗留的单选态，避免返回文件夹后被意外困在批量栏模式
+    if (
+      isSmallScreen
+      && mode === 'fullscreen'
+      && !isMultiSelectMode
+      && !isTrashView
+      && item.type !== 'folder'
+      && selectedIds.size === 1
+      && selectedIds.has(item.id)
+    ) {
+      handleClearSelection();
+    }
+    handleOpen(item);
+  }, [handleClearSelection, handleOpen, isMultiSelectMode, isSmallScreen, isTrashView, mode, selectedIds]);
+
   useCommandEvents(
     {
       'learningHub:new-learning-note': () => {
@@ -259,7 +275,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
             setSearchQuery={setSearchQuery}
             searchPlaceholder={searchPlaceholder}
             canSearchInCurrentView={canSearchInCurrentView}
-            canCreateInCurrentView={canCreateInCurrentView}
+            canCreateInCurrentView={canCreateInCurrentView && !isInMemoryFolder}
             handleNewFolder={handleNewFolder}
             handleRefresh={handleRefresh}
             quickAccessPortalTarget={quickAccessPortalTarget}
@@ -317,7 +333,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
           isTrashView={isTrashView}
           inlineEdit={inlineEdit}
           handleQuickAccessNavigate={handleQuickAccessNavigate}
-          handleOpen={handleOpen}
+          handleOpen={handleOpenFromFinder}
           handleOpenMany={handleOpenMany}
           enterFolder={enterFolder}
           navigateTo={navigateTo}
@@ -358,7 +374,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
             totalCount={items.length}
             onSelectAll={handleSelectAll}
             onClearSelection={handleClearSelection}
-            onOpenSelected={selectedSingleItem && !isTrashView ? () => handleOpen(selectedSingleItem) : undefined}
+            onOpenSelected={selectedSingleItem && !isTrashView ? () => handleOpenFromFinder(selectedSingleItem) : undefined}
             onQuickLookSelected={selectedSingleItem && !isTrashView && !isPendingFolderId(selectedSingleItem.id) ? () => setQuickLookItem(selectedSingleItem) : undefined}
             onRenameSelected={
               selectedSingleItem && !isTrashView && !isPendingFolderId(selectedSingleItem.id)

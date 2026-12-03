@@ -7,12 +7,12 @@
  */
 
 .wb-menubar-stage-slot {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
+  position: relative;
   z-index: 1;
+  justify-self: center;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
   pointer-events: none;
 }
 

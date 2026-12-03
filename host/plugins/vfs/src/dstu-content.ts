@@ -148,7 +148,8 @@ function essaySessionContent(
 }
 
 /** `get_content_by_type` (content_helpers.rs:148-395). */
-export function getContentByType(deps: DstuContentDeps, resourceType: string, id: string): string {
+export function getContentByType(deps: DstuContentDeps, resourceType: string, id: string,
+  options?: { imageTextOnly: boolean }): string {
   const conn = deps.database.getConnSafe();
   switch (resourceType) {
     case 'notes':
@@ -199,6 +200,7 @@ export function getContentByType(deps: DstuContentDeps, resourceType: string, id
       const fileName = file?.fileName ?? 'document.pdf';
       const text = extractFileText(deps, conn, resolvedId);
       if (text !== undefined && text !== '') return text;
+      if (options?.imageTextOnly) return getImageOcrTextWithConn(conn, resolvedId) ?? '';
       return `[文档: ${fileName}]`;
     }
     default:

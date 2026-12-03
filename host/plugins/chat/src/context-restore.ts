@@ -100,6 +100,7 @@ export function locatePrecedingUserMessage(messages: readonly ChatMessage[], ass
 }
 
 export interface UserMessageRestoreResult {
+  messageId: string;
   content: string;
   messageMeta: MessageMeta | null;
   contextSnapshot: ContextSnapshot | null;
@@ -112,7 +113,7 @@ export function findPrecedingUserMessageWithAttachments(db: SqlExecutor, session
   const message = locatePrecedingUserMessage(getSessionMessages(db, sessionId), assistant);
   if (message === undefined) throw new ChatV2Error('Other', 'No preceding user message found');
   const content = getMessageContent(db, message.id);
-  return { content, messageMeta: message._meta ?? null,
+  return { messageId: message.id, content, messageMeta: message._meta ?? null,
     contextSnapshot: message._meta?.contextSnapshot ?? null, timestamp: message.timestamp };
 }
 

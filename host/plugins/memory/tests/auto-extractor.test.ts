@@ -3,9 +3,17 @@ import {
   buildExtractionPrompt, parseExtractionResponseFull, shouldSkipExtraction, truncateExtractionInput,
   valuesToActivities, valuesToCandidates,
 } from '../src/auto-extractor.ts';
+import { parseFlushResponse } from '../src/compaction-flush.ts';
 import { containsSensitivePattern } from '../src/json.ts';
 
 describe('auto_extractor', () => {
+  it('drops file inventory while retaining an independent study preference on both extraction paths', () => {
+    const facts = [{ title: '待导入文件清单', content: '讲义 A、练习 B' },
+      { title: '未入库文件列表', content: '课堂录音' }, { title: '学习偏好', content: '喜欢先复习错题' }];
+    const raw = JSON.stringify({ facts });
+    expect(parseExtractionResponseFull(raw).candidates.map(f => f.title)).toEqual(['学习偏好']);
+    expect(parseFlushResponse(raw).facts.map(f => f.title)).toEqual(['学习偏好']);
+  });
   it('test_extract_json_array', async () => {
     const { extractJsonArray } = await import('../src/json.ts');
     const raw = '以下是提取结果：\n[{"title":"高三","content":"高三理科生","folder":"偏好/个人背景"}]';

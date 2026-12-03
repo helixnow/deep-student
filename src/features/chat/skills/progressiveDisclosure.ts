@@ -9,7 +9,7 @@
  * @see docs/design/Skills渐进披露架构设计.md
  */
 
-import type { ToolSchema } from './types';
+import type { SkillDefinition, ToolSchema } from './types';
 import { skillRegistry } from './registry';
 import { skillDefaults } from './skillDefaults';
 import { getRequiresGate, isSkillRequiresSatisfied } from './requiresGating';
@@ -74,16 +74,34 @@ export function wrapCDATA(content: string): string {
 /** load_skills 元工具名称 */
 export const LOAD_SKILLS_TOOL_NAME = 'load_skills';
 
-// ============================================================================
-// load_skills 元工具 Schema
-// ============================================================================
+export const INVOKE_TOOL_NAME = 'invoke_tool';
+export const INVOKE_TOOL_SCHEMA = {
+  name: INVOKE_TOOL_NAME,
+  description: '调用已解锁的技能工具或延迟加载的外部 MCP 工具。按 <skill_tools> 或外部 MCP 清单填写精确工具名和参数。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      tool: { type: 'string', minLength: 1, description: '<skill_tools> 或外部 MCP 清单中的精确工具名。' },
+      args: { type: 'object', description: '符合目标工具参数定义的 JSON 对象。' },
+      server_id: { type: 'string', description: '外部 MCP 工具所属的服务器 ID，可选。' },
+    },
+    required: ['tool'],
+  },
+} satisfies ToolSchema;
 
-/**
- * load_skills 元工具 Schema
- *
- * 这是渐进披露架构中唯一在首轮请求中预加载的工具。
- * LLM 通过调用此工具来加载所需的技能组。
- */
+export const HOT_CORE_BUILTIN_TOOL_NAMES: readonly string[] = [
+  'builtin-resource_read', 'builtin-resource_list', 'builtin-resource_search',
+  'builtin-folder_list', 'builtin-unified_search', 'builtin-document_parse',
+  'builtin-document_parse_status', 'builtin-study_space_get', 'builtin-note_read',
+  'builtin-note_create', 'builtin-note_append', 'builtin-ask_user',
+];
+export const EXTERNAL_MCP_INLINE_TOOL_THRESHOLD = 15;
+export const EXTERNAL_MCP_SKILL_ID = '__external_mcp__';
+
+const SKILL_TOOL_CALLING_RULE =
+  '顶层工具列表中的常用工具可直接调用。按需加载技能后，参数契约会追加在消息末尾的 <skill_tools> 中。'
+  + '按契约调用 builtin-invoke_tool({ "tool": "<工具名>", "args": { ... } })。';
+
 export const LOAD_SKILLS_TOOL_SCHEMA: {
   name: string;
   description: string;
@@ -96,17 +114,9 @@ export const LOAD_SKILLS_TOOL_SCHEMA: {
   name: LOAD_SKILLS_TOOL_NAME,
   description: `加载指定的技能组以获取对应的工具能力。
 
-当你需要执行某项任务但没有合适的工具时，请先查看 <available_skills> 列表，选择相关的技能并加载。
-加载技能后，你将获得该技能提供的工具，可以用来完成任务。
-
-技能 ID 必须从 <available_skills> 或 load_skills 失败结果中的 available_skill_ids 原样复制。
-不要猜测、翻译、缩写或自行发明 ID；未知 ID 不会被加载，也不存在模糊匹配或别名。
-如果 load_skills 返回失败，请读取其中的 available_skill_ids 并用其中的精确 ID 重试。
-
-【重要】在开始任务前，先判断本任务需要的全部技能，并在第一次工具调用中一次性加载完；
-不要在任务进行到一半时逐个追加加载——中途新增工具会打断上下文复用，显著增加延迟与成本。
-
-可以一次加载多个技能。加载后的技能在整个会话中保持有效。`,
+从 <available_skills> 选择所需技能，可一次加载多个。已选择的外部 MCP 工具采用延迟清单时，加载 ${EXTERNAL_MCP_SKILL_ID} 查看工具名与服务器 ID。
+技能 ID 须原样复制，不要猜测、翻译或缩写。加载失败时从 available_skill_ids 复制精确 ID 重试。
+${SKILL_TOOL_CALLING_RULE}`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -251,6 +261,10 @@ export function isSkillLoaded(sessionId: string, skillId: string): boolean {
   return sessionSkills?.has(skillId) ?? false;
 }
 
+export function getRegisteredSkillRuntimeAdmission(skill: SkillDefinition) {
+  return getSkillRuntimeAdmissionWithDependencies(skill, (id) => skillRegistry.get(id));
+}
+
 /**
  * 返回当前可信运行时中真正可加载的精确 Skill IDs。
  *
@@ -264,7 +278,7 @@ export function getAvailableSkillIdsForDiscovery(): string[] {
     .filter((skill) => !skill.disableAutoInvoke)
     .filter((skill) => isSkillRequiresSatisfied(skill.id))
     .filter((skill) =>
-      getSkillRuntimeAdmissionWithDependencies(skill, (id) => skillRegistry.get(id)).allowed
+      getRegisteredSkillRuntimeAdmission(skill).allowed
     )
     .map((skill) => skill.id)
     .filter((id): id is string => typeof id === 'string' && id.length > 0)
@@ -683,7 +697,7 @@ export function generateAvailableSkillsPrompt(): string {
   lines.push('</available_skills>');
   lines.push('');
   lines.push('当你需要使用某种能力但没有对应工具时，请先通过 load_skills 工具加载相关技能。');
-  lines.push('【重要】开始任务前先判断本任务需要的全部技能，在第一次工具调用中一次性加载完；避免中途逐个追加加载。');
+  lines.push(SKILL_TOOL_CALLING_RULE);
   lines.push('');
   lines.push('<tool_calling_rules>');
   lines.push('【重要】所有技能组中包含的工具必须通过正常的工具调用方式使用，不要直接输出 JSON 文本。调用时请严格遵循技能文档中的参数格式示例。');
@@ -966,16 +980,7 @@ export function setAutoLoadSkills(skillIds: string[]): void {
 }
 
 /**
- * 会话首轮预加载（A2）：把「设为默认」的技能加载进本会话，使工具面从第 1 个
- * 请求就完整。
- *
- * 动机（实测，见 docs/dev/prompt-cache-observation-2026-09-10.md）：任务中途
- * 通过 load_skills 追加工具会让 provider 的前缀缓存整段失效——首次出现新工具面
- * 时 `cached=0`，一次全量重算约 14–16 万 token；把工具面变化提前到会话最早、
- * 且只发生一次，是代价最低的定型方式。
- *
- * 幂等：已加载技能走 `loadSkillsToSession` 的 alreadyLoaded 分支；未通过
- * admission（未信任/已禁用/requires 未满足）的技能由该函数内部过滤，不进入工具面。
+ * 加载用户设为默认的技能，使其指令从首轮起生效。
  *
  * @returns 本次新加载（此前不在本会话内）的技能 ID
  */

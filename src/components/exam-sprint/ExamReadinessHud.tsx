@@ -392,7 +392,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       <section
         data-testid="exam-readiness-hud-mobile"
         className={cn(
-          'flex flex-col gap-2.5 rounded-xl border border-border/45 bg-card/55 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4',
+          'flex flex-col gap-2 border-t border-border/40 bg-transparent px-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4',
           className,
         )}
       >

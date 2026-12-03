@@ -31,6 +31,33 @@
   text-autospace: normal;
 }
 
+/* 非 .chat-v2 宿主（如题库、解析、练习）中的通用窄屏横向溢出兜底 */
+.markdown-content {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
+.markdown-content .code-block-wrapper,
+.markdown-content .table-wrapper,
+.markdown-content .math-scroll-wrapper {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.markdown-content .code-block-scroll-area,
+.markdown-content .table-scroll-area,
+.markdown-content .math-scroll-area {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  contain: inline-size;
+  overflow-x: auto;
+}
+
 .chat-v2 .markdown-content {
   box-sizing: border-box;
   line-height: var(--chat-md-line-height);
@@ -264,6 +291,9 @@
 .chat-v2 .markdown-content .code-block-wrapper {
   position: relative;
   box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   margin: calc(var(--chat-md-block-gap) * 0.5) 0;
   border: 1px solid var(--chat-block-border);
   border-radius: var(--chat-block-radius);
@@ -312,6 +342,7 @@
   width: 100%;
   max-width: 100%;
   min-width: 0;
+  contain: inline-size;
   overflow: hidden;
   /* 内层裁剪圆角 = 外框圆角 - 1px 边框，与边框内沿严丝合缝 */
   border-radius: 0 0 calc(var(--chat-block-radius) - 1px) calc(var(--chat-block-radius) - 1px);
@@ -726,10 +757,9 @@
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  min-width: 0;
   margin: calc(var(--chat-md-table-gap) * 0.5) 0;
   margin-block: calc(var(--chat-md-table-gap) * 0.575) calc(var(--chat-md-table-gap) * 0.8);
-  overflow: visible;
+  overflow: hidden visible;
 }
 
 /* 只做表格区块与相邻正文的外部间距强化，不引入任何内部 padding。
@@ -757,14 +787,16 @@
 
 /* Native horizontal scroll container for tables — keeps a visible thin scrollbar
    when overflowing and avoids OverlayScrollbars theme re-init overhead */
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native {
+.markdown-content .table-scroll-area.scroll-area--native {
   display: block;
   width: 100%;
   max-width: 100%;
   min-width: 0;
+  contain: inline-size;
+  overscroll-behavior-x: contain;
   overflow-x: auto;
   overflow-y: hidden;
-  padding-bottom: 4px;
+  padding-bottom: 6px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
@@ -772,32 +804,32 @@
 
 /* Always-visible thin horizontal scrollbar thumb when wide tables or display KaTeX overflow,
    extending the canonical .scroll-area--native fallback so users never mistake overflow for hard clipping. */
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar {
   height: 8px;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-track,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-track {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-track,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:hover {
   background-color: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
-.chat-v2 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active,
-.chat-v2 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active {
+.markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active,
+.markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb:active {
   background-color: var(--scrollbar-thumb-active);
   background-clip: padding-box;
 }
@@ -953,6 +985,69 @@
   color: hsl(var(--foreground) / 94%);
 }
 
+/* 宽表横向滚动时固定首列行名（指标名），避免窄屏/分屏横滑后找不到行对应关系；
+ * 仅在表格实际出现横向溢出时激活，不干扰普通窄表的外观；背景用不透明 color-mix 防止右侧列文字透出。 */
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true']::before {
+  opacity: 0;
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: hsl(var(--background));
+  box-shadow: inset -1px 0 0 hsl(var(--border) / 55%);
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table thead) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table thead) th:first-child {
+  z-index: 2;
+  background-color: hsl(var(--muted));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 55%, hsl(var(--background)));
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child {
+  background-color: hsl(var(--background));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 28%, hsl(var(--background)));
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child {
+  box-shadow:
+    inset -1px 0 0 hsl(var(--border) / 72%),
+    4px 0 8px -4px hsl(var(--shadow-base) / 14%);
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+  box-shadow: inset -1px 0 0 hsl(var(--foreground) / 18%);
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table thead) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table thead) th:first-child {
+  background-color: hsl(var(--muted));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 85%, hsl(var(--background)));
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child {
+  background-color: hsl(var(--background));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 48%, hsl(var(--background)));
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child {
+  box-shadow:
+    inset -1px 0 0 hsl(var(--foreground) / 24%),
+    4px 0 8px -4px hsl(var(--shadow-base) / 28%);
+}
+
 /* ============================================================================
    流式Markdown样式 - Streaming Markdown Styles
    ============================================================================ */
@@ -1072,6 +1167,13 @@
     font-size: 0.85em;
     min-width: 6rem;
     max-width: 16rem;
+  }
+
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+    max-width: min(10.5rem, 42vw);
   }
   
   .chat-v2 .table-wrapper {
@@ -1611,8 +1713,8 @@
   display: block;
   max-width: 100%;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: auto hidden;
+  -webkit-overflow-scrolling: touch;
   margin: 0.75em 0;
   padding-top: 0.35em;
   padding-bottom: 0.35em;
@@ -1635,6 +1737,33 @@
   display: inline-block;
   max-width: none;
   white-space: nowrap;
+}
+
+/* KaTeX 右侧公式编号（\tag{...} / align 编号）防碰撞布局：
+   KaTeX 默认对 .tag 使用 position: absolute; right: 0，在长公式或 inline-block .katex 下
+   会直接压在居中公式本体上。改为流式弹性行 + 首尾 auto margin，窄公式仍居中、宽公式
+   至少保留 1.25em 间距永不重叠。选择器特异性保持 (0,4,1) 以同时胜过 KaTeX (0,4,0) 并守住 stylelint 上限。 */
+.markdown-content .katex-display > span.katex:has(.tag) {
+  display: block;
+  min-width: 100%;
+}
+
+.markdown-content .katex-display span.katex-html:has(> .tag) {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  min-width: 100%;
+}
+
+.katex-display .katex-html:has(> .tag) > span:first-child {
+  margin-left: auto;
+}
+
+.katex-display .katex-html:has(> .tag) > span.tag {
+  position: static;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 1.25em;
 }
 
 /* 正文内联分子结构：与文字同一排版节奏，不使用独立图表容器。 */

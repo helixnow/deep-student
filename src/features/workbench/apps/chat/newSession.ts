@@ -5,6 +5,7 @@
  * 默认技能激活 + 分组固定资源注入），再打开 Chat 单例并切到该会话。
  */
 import { workbenchBus } from '../../core/workbenchBus';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import type { LaunchReason } from '../../core/types';
 import { createSessionWithDefaults } from '@/features/chat/core/session/createSessionWithDefaults';
 import { requestChatSessionNavigation } from '@/features/chat/navigation/pendingChatNavigation';
@@ -68,7 +69,7 @@ export async function launchNewChatSession(
   const session = await createSessionWithDefaults({
     mode: 'chat',
     title: null,
-    groupId: options.groupId ?? null,
+    groupId: options.groupId === undefined ? useStudySpaceStore.getState().activeSpaceId : options.groupId,
   });
 
   // 会话列表（legacy 侧栏 / files 型浏览器）刷新信号，与现有链路一致

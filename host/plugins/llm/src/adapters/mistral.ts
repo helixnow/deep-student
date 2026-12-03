@@ -21,6 +21,33 @@ function isMistralHostedGlm(model: string): boolean {
   return slug === 'zai-glm-5-3' || slug === 'zai-glm-5-3-flash';
 }
 
+export function isMistralHostedModelSlug(model: string): boolean {
+  const slug = modelSlug(model);
+  return slug.startsWith('mistral-')
+    || slug.startsWith('magistral-')
+    || slug.startsWith('codestral-')
+    || slug.startsWith('ministral-')
+    || slug.startsWith('pixtral-')
+    || slug.startsWith('devstral-')
+    || slug === 'deepseek-v4-1-flash-1017'
+    || isMistralHostedGlm(model);
+}
+
+const NON_MISTRAL_AGGREGATORS = new Set(['openrouter', 'siliconflow', 'together', 'fireworks', 'groq']);
+
+export function isMistralChatDialectConfig(
+  config: Pick<ApiConfig, 'providerType' | 'providerScope' | 'modelAdapter' | 'model'>,
+  effectiveBaseUrl: string,
+): boolean {
+  const provider = (config.providerType ?? '').trim().toLowerCase();
+  const scope = (config.providerScope ?? '').trim().toLowerCase();
+  const adapter = config.modelAdapter.trim().toLowerCase();
+  if (provider === 'mistral' || scope === 'mistral' || adapter === 'mistral') return true;
+  if (baseUrlHost(effectiveBaseUrl) === 'api.mistral.ai') return true;
+  if (NON_MISTRAL_AGGREGATORS.has(provider) || NON_MISTRAL_AGGREGATORS.has(scope)) return false;
+  return isMistralHostedModelSlug(config.model);
+}
+
 function supportsReasoningEffort(model: string): boolean {
   if (isMagistral(model)) return false;
   const slug = modelSlug(model);

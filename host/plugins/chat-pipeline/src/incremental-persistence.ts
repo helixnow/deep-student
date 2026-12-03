@@ -1,5 +1,5 @@
 /** persistence.rs:552–849 — L03 orchestration, L04 message/block ownership, F3 transactions. */
-import { ChatV2Error } from '../../chat/api.ts';
+import { ChatV2Error, lookupToolDescriptor } from '../../chat/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -118,7 +118,12 @@ export class PipelinePersistence {
     const inserts = anki
       .filter(([, id]) => !ids.has(id) && !siblingVariantBlockIds.has(id))
       .sort(([a], [b]) => a - b);
-    const indexed: [number, string][] = execution.interleavedBlocks.map((block, index) => [index, block.id]);
+    const priorIds = execution.options.isContinue === true
+      ? (existingMessage?.variants?.find(variant => variant.id === targetVariantId)?.blockIds ?? existingMessage?.blockIds ?? [])
+          .filter(id => !ids.has(id) && !siblingVariantBlockIds.has(id))
+      : [];
+    const indexed: [number, string][] = priorIds.map((id, index) => [index, id]);
+    indexed.push(...execution.interleavedBlocks.map((block, index): [number, string] => [priorIds.length + index, block.id]));
     indexed.push(...inserts);
     indexed.sort(([a], [b]) => a - b);
     const blockIds = [...new Set(indexed.map(([, id]) => id))];
@@ -183,7 +188,7 @@ export class PipelinePersistence {
     }
     execution.interleavedBlocks.forEach((block, index) => {
       if (execution.intermediateSaveCommitted && !execution.dirtyInterleavedBlockIds.has(block.id)) return;
-      this.store.createBlockWithConn(conn, { ...cloneAgentJson(block), blockIndex: index });
+      this.store.createBlockWithConn(conn, { ...cloneAgentJson(block), blockIndex: priorIds.length + index });
     });
     persistReplaySidecar(conn, execution, userBlockId,
       execution.intermediateSaveCommitted ? execution.dirtyInterleavedBlockIds : null, this.store);
@@ -202,6 +207,13 @@ export class PipelinePersistence {
       return true;
     } catch (error) {
       this.logger.error(`[ChatV2::pipeline] Intermediate save failed after retry at ${stage} (session=${execution.sessionId}, message=${execution.assistantMessageId}): ${text(error)}; continuing without persistence — generated blocks may be lost on refresh until the next save point`);
+      if (stage === 'post-tool-execution') {
+        for (const result of execution.toolResults) {
+          if (result.blockId && execution.intermediateSaveCommitted && !execution.dirtyInterleavedBlockIds.has(result.blockId)) continue;
+          if (lookupToolDescriptor(result.toolName.replace(/^builtin-/, ''))?.readOnly) continue;
+          this.logger.error(`[ChatV2::pipeline] write_receipt_unpersisted session=${execution.sessionId} message=${execution.assistantMessageId} tool=${result.toolName} call=${result.toolCallId ?? result.blockId} recovery=verify_target_before_retry; missing receipt does not establish whether the write took effect`);
+        }
+      }
       return false;
     }
   }

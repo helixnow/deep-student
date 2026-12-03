@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { addTypedEventListener } from '@/events';
 import { guardedListen } from '../utils/guardedListen';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { showGlobalNotification } from '../components/UnifiedNotification';
@@ -9,14 +10,13 @@ import {
 } from '@/features/chat/core/constants';
 import i18n from '@/i18n';
 
-// 扩展名到 MIME 类型映射表（与 UnifiedDragDropZone EXTENSION_TO_MIME 保持一致）
 const EXTENSION_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
   bmp: 'image/bmp', webp: 'image/webp', svg: 'image/svg+xml',
   heic: 'image/heic', heif: 'image/heif',
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xlsx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.sheet',
   xls: 'application/vnd.ms-excel',
   xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
   ods: 'application/vnd.oasis.opendocument.spreadsheet',
@@ -26,7 +26,61 @@ const EXTENSION_TO_MIME: Record<string, string> = {
   html: 'text/html', htm: 'text/html',
   epub: 'application/epub+zip', rtf: 'application/rtf',
   zip: 'application/zip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed',
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+  m4a: 'audio/mp4', m4b: 'audio/mp4', flac: 'audio/flac', aac: 'audio/aac',
+  opus: 'audio/opus', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
+  caf: 'audio/x-caf', weba: 'audio/webm',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+  mkv: 'video/x-matroska', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv',
+  flv: 'video/x-flv', '3gp': 'video/3gpp',
 };
+
+const LIBRARY_MEDIA_EXTENSIONS = new Set([
+  'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf', 'weba',
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'wmv', 'flv', '3gp',
+]);
+
+export const LIBRARY_MEDIA_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const ENTRY_KIND_CACHE_TTL_MS = 10_000;
+
+export interface DroppedNativeEntry {
+  path: string;
+  kind: 'file' | 'directory';
+}
+
+export type DroppedLibraryImportItem =
+  | { source: 'native-directory'; path: string; name: string }
+  | { source: 'native-media'; path: string; name: string; mimeType: string; size: number }
+  | { source: 'web-directory'; dirName: string; files: Array<{ file: File; relativePath: string }> }
+  | { source: 'web-media'; file: File; name: string; mimeType: string; size: number };
+
+const recentDroppedEntryKinds = new Map<string, { kind: 'file' | 'directory'; ts: number }>();
+
+export function recordDroppedEntryKinds(entries?: readonly DroppedNativeEntry[] | null): void {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  const now = Date.now();
+  for (const [key, value] of recentDroppedEntryKinds) {
+    if (now - value.ts > ENTRY_KIND_CACHE_TTL_MS) {
+      recentDroppedEntryKinds.delete(key);
+    }
+  }
+  for (const entry of entries) {
+    if (!entry || typeof entry.path !== 'string') continue;
+    if (entry.kind === 'file' || entry.kind === 'directory') {
+      recentDroppedEntryKinds.set(entry.path, { kind: entry.kind, ts: now });
+    }
+  }
+}
+
+export function lookupDroppedPathKind(targetPath: string): 'file' | 'directory' | undefined {
+  const cached = recentDroppedEntryKinds.get(targetPath);
+  if (!cached) return undefined;
+  if (Date.now() - cached.ts > ENTRY_KIND_CACHE_TTL_MS) {
+    recentDroppedEntryKinds.delete(targetPath);
+    return undefined;
+  }
+  return cached.kind;
+}
 
 /** 按文件名扩展名推断 MIME（未知扩展名返回 undefined） */
 export function mimeTypeFromFileName(name: string | null | undefined): string | undefined {
@@ -34,34 +88,56 @@ export function mimeTypeFromFileName(name: string | null | undefined): string | 
   return match ? EXTENSION_TO_MIME[match[1].toLowerCase()] : undefined;
 }
 
-// ============================================================================
-// 🔧 Windows WebView2 兼容：全局 dragover/drop 事件 preventDefault
-// WebView2 需要 document 级别的 dragover preventDefault 才会允许 drop 事件触发。
-// macOS WebKit 的 Tauri 原生处理绕过了 web 层，但 Windows 必须 web 层也"接受"。
-// ============================================================================
+function isSupportedLibraryMediaFile(fileName: string, mimeType?: string): boolean {
+  const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
+  if (LIBRARY_MEDIA_EXTENSIONS.has(ext)) return true;
+  const normalized = (mimeType ?? '').trim().toLowerCase();
+  return normalized.startsWith('audio/') || normalized.startsWith('video/');
+}
+
 let _globalDragHandlersInstalled = false;
 export function ensureGlobalDragHandlers() {
   if (_globalDragHandlersInstalled) return;
   _globalDragHandlersInstalled = true;
-  document.addEventListener('dragover', (e) => {
-    // 只对文件拖拽生效，不影响内部 drag-and-drop（如列表排序）
-    if (e.dataTransfer?.types?.includes('Files')) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-    }
-  });
-  document.addEventListener('drop', (e) => {
-    // 防止浏览器打开拖入的文件
-    if (e.dataTransfer?.types?.includes('Files')) {
-      e.preventDefault();
-    }
-  });
+  addTypedEventListener(
+    'dragover',
+    (_, rawEvent) => {
+      const e = rawEvent as unknown as DragEvent;
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    },
+    undefined,
+    'document',
+  );
+  addTypedEventListener(
+    'drop',
+    (_, rawEvent) => {
+      const e = rawEvent as unknown as DragEvent;
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    },
+    undefined,
+    'document',
+  );
 }
 
-// 原生 drop 事件去重时间戳（用于避免 native + web 双重处理）
 let _lastNativeDropTs = 0;
-export function markNativeDrop() { _lastNativeDropTs = Date.now(); }
-export function isNativeDropRecent() { return Date.now() - _lastNativeDropTs < 500; }
+let _lastWebDropTs = 0;
+export function markNativeDrop() {
+  _lastNativeDropTs = Date.now();
+}
+export function isNativeDropRecent() {
+  return Date.now() - _lastNativeDropTs < 500;
+}
+function markWebDrop() {
+  _lastWebDropTs = Date.now();
+}
+function isWebDropRecent() {
+  return Date.now() - _lastWebDropTs < 500;
+}
 
 function hasFileDragPayload(dataTransfer?: Pick<DataTransfer, 'types' | 'files'> | null): boolean {
   if (!dataTransfer) return false;
@@ -69,13 +145,65 @@ function hasFileDragPayload(dataTransfer?: Pick<DataTransfer, 'types' | 'files'>
   return Array.from(dataTransfer.files ?? []).length > 0;
 }
 
-// 调试事件发射器（与 UnifiedDragDropZone 保持一致）
+interface WebkitFileSystemEntryLike {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+}
+
+interface WebkitFileEntryLike extends WebkitFileSystemEntryLike {
+  readonly isFile: true;
+  file(success: (file: File) => void, error?: (err: unknown) => void): void;
+}
+
+interface WebkitDirectoryReaderLike {
+  readEntries(success: (entries: WebkitFileSystemEntryLike[]) => void, error?: (err: unknown) => void): void;
+}
+
+interface WebkitDirectoryEntryLike extends WebkitFileSystemEntryLike {
+  readonly isDirectory: true;
+  createReader(): WebkitDirectoryReaderLike;
+}
+
+async function readAllDirectoryEntries(reader: WebkitDirectoryReaderLike): Promise<WebkitFileSystemEntryLike[]> {
+  const all: WebkitFileSystemEntryLike[] = [];
+  for (;;) {
+    const batch = await new Promise<WebkitFileSystemEntryLike[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (!batch || batch.length === 0) break;
+    all.push(...batch);
+  }
+  return all;
+}
+
+async function collectWebkitDirectoryFiles(
+  dirEntry: WebkitDirectoryEntryLike,
+  relativePrefix = '',
+): Promise<Array<{ file: File; relativePath: string }>> {
+  const collected: Array<{ file: File; relativePath: string }> = [];
+  const children = await readAllDirectoryEntries(dirEntry.createReader());
+  for (const child of children) {
+    const relPath = relativePrefix ? `${relativePrefix}/${child.name}` : child.name;
+    if (child.isDirectory) {
+      const nested = await collectWebkitDirectoryFiles(child as WebkitDirectoryEntryLike, relPath);
+      collected.push(...nested);
+    } else if (child.isFile) {
+      const file = await new Promise<File>((resolve, reject) => {
+        (child as WebkitFileEntryLike).file(resolve, reject);
+      });
+      collected.push({ file, relativePath: relPath });
+    }
+  }
+  return collected;
+}
+
 const emitDebugEvent = (
   zoneId: string,
   stage: string,
   level: 'debug' | 'info' | 'warning' | 'error',
   message: string,
-  details?: Record<string, any>
+  details?: Record<string, unknown>,
 ) => {
   try {
     const event = new CustomEvent('unified-drag-drop-debug', {
@@ -103,41 +231,19 @@ export interface DroppedPathFile {
 interface UseTauriDragAndDropProps {
   dropZoneRef: React.RefObject<HTMLElement>;
   onDropFiles: (files: File[]) => void;
-  /**
-   * 可选：对已落盘的拖拽路径直接消费（如 WebUI 已通过 /api/files/stage 暂存），
-   * 返回 true 的文件不再调用 `read_file_bytes` 整包回读到前端内存。
-   */
   canReuseDroppedPath?: (file: DroppedPathFile) => boolean;
   onDropPaths?: (files: DroppedPathFile[]) => void;
+  /**
+   * Optional library-import handler for dropped directories and >200 MiB (<= 4 GiB) supported media.
+   * Partitioned BEFORE count slicing, extension checks, File buffer reads, and name+size deduplication.
+   */
+  onDropLibraryImports?: (items: DroppedLibraryImportItem[]) => void | Promise<void>;
   isEnabled?: boolean;
-  /**
-   * If true, visibility checks will not fail when any ancestor has
-   * pointer-events: none. This is useful for UIs where a fullscreen
-   * container uses pointer-events: none while the inner drop target is
-   * visually visible and should still accept drops (e.g. landing screens).
-   */
   ignorePointerEventsNoneAncestors?: boolean;
-  /**
-   * 可选：调试标识符（用于调试面板区分不同实例）
-   */
   debugZoneId?: string;
-  /**
-   * 可选：最大文件数量限制
-   */
   maxFiles?: number;
-  /**
-   * 可选：单个文件大小限制（字节）
-   */
   maxFileSize?: number;
-  /**
-   * 可选：仅提供拖拽状态反馈，不处理文件上传
-   * 适用于文件处理由其他组件完成的场景（如笔记编辑器）
-   */
   feedbackOnly?: boolean;
-  /**
-   * 可选：仅对特定扩展名的文件显示拖拽反馈
-   * 例如：['png', 'jpg', 'jpeg', 'gif', 'webp'] 表示仅对图片文件显示反馈
-   */
   feedbackExtensions?: string[];
 }
 
@@ -146,6 +252,7 @@ export const useTauriDragAndDrop = ({
   onDropFiles,
   canReuseDroppedPath,
   onDropPaths,
+  onDropLibraryImports,
   isEnabled = true,
   ignorePointerEventsNoneAncestors = false,
   debugZoneId,
@@ -155,19 +262,28 @@ export const useTauriDragAndDrop = ({
   feedbackExtensions,
 }: UseTauriDragAndDropProps) => {
   const [isDragging, setIsDragging] = useState(false);
-  
-  // 检查文件路径是否匹配 feedbackExtensions
-  const matchesFeedbackExtensions = useCallback((paths?: string[]): boolean => {
-    if (!feedbackExtensions || feedbackExtensions.length === 0) return true;
-    if (!paths?.length) return false;
-    return paths.some(path => {
-      const ext = path.split('.').pop()?.toLowerCase();
-      return ext && feedbackExtensions.includes(ext);
-    });
-  }, [feedbackExtensions]);
+
+  const matchesFeedbackExtensions = useCallback(
+    (paths?: string[], entries?: readonly DroppedNativeEntry[]): boolean => {
+      if (!feedbackExtensions || feedbackExtensions.length === 0) return true;
+      if (!paths?.length) return false;
+      const entryMap = new Map<string, 'file' | 'directory'>();
+      entries?.forEach((entry) => {
+        if (entry?.path) entryMap.set(entry.path, entry.kind);
+      });
+      return paths.some((p) => {
+        if ((entryMap.get(p) ?? lookupDroppedPathKind(p)) === 'directory') return true;
+        const ext = p.split('.').pop()?.toLowerCase();
+        return Boolean(ext && feedbackExtensions.includes(ext));
+      });
+    },
+    [feedbackExtensions],
+  );
+
   const onDropFilesRef = useRef(onDropFiles);
   const canReuseDroppedPathRef = useRef(canReuseDroppedPath);
   const onDropPathsRef = useRef(onDropPaths);
+  const onDropLibraryImportsRef = useRef(onDropLibraryImports);
   const zoneId = debugZoneId || 'chat-input-legacy';
 
   useEffect(() => {
@@ -179,80 +295,139 @@ export const useTauriDragAndDrop = ({
   useEffect(() => {
     onDropPathsRef.current = onDropPaths;
   }, [onDropPaths]);
+  useEffect(() => {
+    onDropLibraryImportsRef.current = onDropLibraryImports;
+  }, [onDropLibraryImports]);
 
   const isDropZoneVisible = useCallback(() => {
     if (!dropZoneRef.current) return false;
     const el = dropZoneRef.current;
-    
-    // 检查尺寸
     if (el.offsetWidth === 0 || el.offsetHeight === 0) return false;
-    
-    // 检查自身样式
+
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
-    
-    // 🔥 关键修复：检查祖先容器的 opacity、z-index（页面切换机制）
-    // pointer-events 会继承：只看元素自身的计算值。工作台窗口层把父层设为 none、
-    // 再在窗口上恢复 auto，逐级检查祖先会把可见的输入框误判为不可见。
-    // ⚠️ 不在这里发送调试事件，避免性能问题
     if (!ignorePointerEventsNoneAncestors && style.pointerEvents === 'none') return false;
+
     let current: HTMLElement | null = el;
     while (current) {
       const computedStyle = window.getComputedStyle(current);
-      
-      // 检查 opacity（App.tsx 的页面切换使用 opacity: 0 隐藏）
       const opacity = parseFloat(computedStyle.opacity);
       if (opacity === 0) return false;
-      
-      // 检查 z-index（App.tsx 的页面切换使用 z-index: -1）
       const zIndexValue = parseInt(computedStyle.zIndex, 10);
       if (!isNaN(zIndexValue) && zIndexValue < 0) return false;
-      
       current = current.parentElement;
     }
-    
+
     return true;
   }, [dropZoneRef, ignorePointerEventsNoneAncestors]);
 
   const processFilePaths = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], explicitEntries?: readonly DroppedNativeEntry[]) => {
       const startTime = performance.now();
-      
+
       try {
-        // ⚠️ 可见性检查已在监听器入口完成，这里可以直接处理
-        emitDebugEvent(zoneId, 'drop_received', 'info', `接收到 ${paths.length} 个文件路径`, { 
+        recordDroppedEntryKinds(explicitEntries);
+        emitDebugEvent(zoneId, 'drop_received', 'info', `接收到 ${paths.length} 个文件路径`, {
           filePaths: paths,
           maxFiles: maxFiles || '无限制',
           maxFileSize: maxFileSize ? `${(maxFileSize / (1024 * 1024)).toFixed(1)}MB` : '无限制',
         });
+
+        const { invoke } = await import('@tauri-apps/api/core');
+        const precheckedSizes = new Map<string, number>();
+        let directAttachmentPaths = paths;
+
+        if (onDropLibraryImportsRef.current) {
+          const explicitKindMap = new Map<string, 'file' | 'directory'>();
+          explicitEntries?.forEach((entry) => {
+            if (entry?.path) explicitKindMap.set(entry.path, entry.kind);
+          });
+
+          const libraryImports: DroppedLibraryImportItem[] = [];
+          const remaining: string[] = [];
+
+          for (const itemPath of paths) {
+            const knownKind = explicitKindMap.get(itemPath) ?? lookupDroppedPathKind(itemPath);
+            if (knownKind === 'directory') {
+              const dirName = itemPath.split(/[/\\]/).filter(Boolean).pop() || 'Folder';
+              libraryImports.push({
+                source: 'native-directory',
+                path: itemPath,
+                name: dirName,
+              });
+              continue;
+            }
+
+            const fileName = itemPath.split(/[/\\]/).pop() || 'file';
+            const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : '';
+            const mimeType = EXTENSION_TO_MIME[ext] || 'application/octet-stream';
+
+            if (maxFileSize && isSupportedLibraryMediaFile(fileName, mimeType)) {
+              try {
+                const size = await invoke<number>('get_file_size', { path: itemPath });
+                precheckedSizes.set(itemPath, size);
+                if (size > maxFileSize && size <= LIBRARY_MEDIA_MAX_BYTES) {
+                  libraryImports.push({
+                    source: 'native-media',
+                    path: itemPath,
+                    name: fileName,
+                    mimeType,
+                    size,
+                  });
+                  continue;
+                }
+              } catch {
+                // Defer error handling to the attachment loop below.
+              }
+            }
+
+            remaining.push(itemPath);
+          }
+
+          if (libraryImports.length > 0) {
+            emitDebugEvent(zoneId, 'callback_invoked', 'info', `路由 ${libraryImports.length} 项到资料库流式导入`, {
+              count: libraryImports.length,
+            });
+            void onDropLibraryImportsRef.current(libraryImports);
+          }
+
+          directAttachmentPaths = remaining;
+          if (directAttachmentPaths.length === 0) {
+            return;
+          }
+        }
 
         const acceptedFiles: File[] = [];
         const acceptedPaths: DroppedPathFile[] = [];
         const rejectedFiles: string[] = [];
         let oversizeCount = 0;
         let overLimitCount = 0;
-        
-        // 数量限制检查
-        const pathsToProcess = maxFiles && paths.length > maxFiles 
-          ? (overLimitCount = paths.length - maxFiles, paths.slice(0, maxFiles))
-          : paths;
-        
+
+        const pathsToProcess =
+          maxFiles && directAttachmentPaths.length > maxFiles
+            ? ((overLimitCount = directAttachmentPaths.length - maxFiles), directAttachmentPaths.slice(0, maxFiles))
+            : directAttachmentPaths;
+
         if (overLimitCount > 0) {
-          emitDebugEvent(zoneId, 'validation_failed', 'warning', `文件数量超限: ${paths.length} > ${maxFiles}`, {
-            totalFiles: paths.length,
+          emitDebugEvent(zoneId, 'validation_failed', 'warning', `文件数量超限: ${directAttachmentPaths.length} > ${maxFiles}`, {
+            totalFiles: directAttachmentPaths.length,
             maxFiles,
             rejectedCount: overLimitCount,
           });
-          showGlobalNotification('warning', i18n.t('drag_drop:errors.file_count_exceeded', { max: maxFiles, defaultValue: 'File count exceeds limit. Only processing the first {{max}} files.' }));
+          showGlobalNotification(
+            'warning',
+            i18n.t('drag_drop:errors.file_count_exceeded', {
+              max: maxFiles,
+              defaultValue: 'File count exceeds limit. Only processing the first {{max}} files.',
+            }),
+          );
         }
-        
+
         const supportedTypesText = ATTACHMENT_ALLOWED_EXTENSIONS.join('/');
         emitDebugEvent(zoneId, 'validation_start', 'debug', `开始验证 ${pathsToProcess.length} 个文件`, {
           supportedTypes: supportedTypesText,
         });
-        
-        // 🔧 使用 Tauri IPC 读取文件，避免 asset protocol 在 Windows 上对含中文/空格路径的 fetch 失败
-        const { invoke } = await import('@tauri-apps/api/core');
+
         const imageRegex = new RegExp(`\\.(${ATTACHMENT_IMAGE_EXTENSIONS.join('|')})$`, 'i');
         const allowedRegex = new RegExp(`\\.(${ATTACHMENT_ALLOWED_EXTENSIONS.join('|')})$`, 'i');
 
@@ -260,7 +435,7 @@ export const useTauriDragAndDrop = ({
           const fileName = path.split(/[/\\]/).pop() || 'file';
           const isImage = imageRegex.test(path);
           const isAllowed = allowedRegex.test(path);
-          
+
           if (!isAllowed) {
             rejectedFiles.push(`${fileName}: ${i18n.t('drag_drop:errors.unsupported_type')}`);
             emitDebugEvent(zoneId, 'validation_failed', 'warning', `文件类型不支持: ${fileName}`, {
@@ -269,9 +444,8 @@ export const useTauriDragAndDrop = ({
             });
             continue;
           }
-          
+
           try {
-            // 推断 MIME 类型（使用完整映射表，与 UnifiedDragDropZone 保持一致）
             const ext = fileName.split('.').pop()?.toLowerCase() || '';
             const mimeType = EXTENSION_TO_MIME[ext] || 'application/octet-stream';
             let finalFileName = fileName;
@@ -280,10 +454,8 @@ export const useTauriDragAndDrop = ({
               finalFileName = `${finalFileName}.${fallbackExt}`;
             }
 
-            // 先检查文件大小（避免读入超大文件到内存）
-            // 图片即使入口传 200MB 也按 VFS Image 50MB 拦截。
-            let fileSize: number | undefined;
-            if (maxFileSize || onDropPathsRef.current) {
+            let fileSize = precheckedSizes.get(path);
+            if (fileSize === undefined && (maxFileSize || onDropPathsRef.current)) {
               fileSize = await invoke<number>('get_file_size', { path });
             }
             if (maxFileSize && fileSize !== undefined) {
@@ -326,7 +498,7 @@ export const useTauriDragAndDrop = ({
               type: mimeType,
               lastModified: Date.now(),
             });
-            
+
             acceptedFiles.push(file);
             emitDebugEvent(zoneId, 'file_converted', 'debug', `文件转换成功: ${finalFileName}`, {
               fileName: finalFileName,
@@ -362,17 +534,16 @@ export const useTauriDragAndDrop = ({
         }
 
         if (acceptedFiles.length > 0) {
-          // 去重：同一批次内部按 name+size 去重
           const keyOf = (f: File) => `${f.name}_${f.size}_${f.type}`;
           const uniqMap = new Map<string, File>();
           for (const f of acceptedFiles) {
             const k = keyOf(f);
             if (!uniqMap.has(k)) uniqMap.set(k, f);
           }
-          
+
           const uniqueFiles = Array.from(uniqMap.values());
           const duplicateCount = acceptedFiles.length - uniqueFiles.length;
-          
+
           if (duplicateCount > 0) {
             emitDebugEvent(zoneId, 'validation_start', 'debug', `去重：移除 ${duplicateCount} 个重复文件`, {
               totalFiles: acceptedFiles.length,
@@ -380,13 +551,13 @@ export const useTauriDragAndDrop = ({
               duplicateCount,
             });
           }
-          
+
           emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${uniqueFiles.length} 个文件)`, {
-            fileNames: uniqueFiles.map(f => f.name),
+            fileNames: uniqueFiles.map((f) => f.name),
           });
-          
+
           onDropFilesRef.current(uniqueFiles);
-          
+
           emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成: ${uniqueFiles.length + uniquePaths.length} 个成功, ${rejectedFiles.length} 个失败`, {
             successCount: uniqueFiles.length + uniquePaths.length,
             rejectedCount: rejectedFiles.length,
@@ -403,10 +574,12 @@ export const useTauriDragAndDrop = ({
             processingTime: `${(performance.now() - startTime).toFixed(2)}ms`,
           });
         } else if (rejectedFiles.length > 0) {
-          // 所有文件都失败了，通知用户
-          showGlobalNotification('error', i18n.t('drag_drop:errors.all_files_failed', {
-            reason: rejectedFiles[0],
-          }));
+          showGlobalNotification(
+            'error',
+            i18n.t('drag_drop:errors.all_files_failed', {
+              reason: rejectedFiles[0],
+            }),
+          );
           emitDebugEvent(zoneId, 'complete', 'error', `所有文件处理失败: ${rejectedFiles.length} 个`, {
             rejectedFiles: rejectedFiles.slice(0, 5),
             processingTime: `${(performance.now() - startTime).toFixed(2)}ms`,
@@ -418,16 +591,19 @@ export const useTauriDragAndDrop = ({
         }
       } catch (fatalError: unknown) {
         console.error('[useTauriDragAndDrop] processFilePaths fatal error:', fatalError);
-        showGlobalNotification('error', i18n.t('drag_drop:errors.all_files_failed', {
-          reason: String(fatalError),
-        }));
+        showGlobalNotification(
+          'error',
+          i18n.t('drag_drop:errors.all_files_failed', {
+            reason: String(fatalError),
+          }),
+        );
         emitDebugEvent(zoneId, 'callback_error', 'error', `processFilePaths 致命错误: ${String(fatalError)}`, {
           error: String(fatalError),
           processingTime: `${(performance.now() - startTime).toFixed(2)}ms`,
         });
       }
     },
-    [zoneId, maxFiles, maxFileSize]
+    [zoneId, maxFiles, maxFileSize],
   );
 
   useEffect(() => {
@@ -435,7 +611,6 @@ export const useTauriDragAndDrop = ({
       return;
     }
 
-    // 🔧 Windows WebView2 兼容：确保全局 dragover/drop 处理器已安装
     ensureGlobalDragHandlers();
 
     let unlisten: (() => void) | undefined;
@@ -449,23 +624,44 @@ export const useTauriDragAndDrop = ({
       unlisteners.push(fn);
     };
 
+    const setupPassiveMetadataListeners = async () => {
+      try {
+        registerUnlisten(
+          await guardedListen<{ entries?: DroppedNativeEntry[] }>('tauri://drag-enter', (event) => {
+            recordDroppedEntryKinds(event.payload?.entries);
+          }),
+        );
+        registerUnlisten(
+          await guardedListen<{ entries?: DroppedNativeEntry[] }>('tauri://drag-drop', (event) => {
+            recordDroppedEntryKinds(event.payload?.entries);
+          }),
+        );
+      } catch {
+        // Optional metadata listeners; webview.onDragDropEvent remains authoritative.
+      }
+    };
+
     const setupListeners = async () => {
+      void setupPassiveMetadataListeners();
       try {
         const webview = getCurrentWebview();
         const nextUnlisten = await webview.onDragDropEvent((event) => {
-          // 🔥 提前静默检查可见性，不可见就直接返回，不发送任何日志
+          const payloadWithEntries = event.payload as typeof event.payload & {
+            entries?: DroppedNativeEntry[];
+          };
+          if (payloadWithEntries.entries) {
+            recordDroppedEntryKinds(payloadWithEntries.entries);
+          }
           if (!isEnabled || !isDropZoneVisible()) return;
-          
-          // 类型安全访问 paths（只有 enter 和 drop 事件有 paths）
+
           const paths = 'paths' in event.payload ? event.payload.paths : undefined;
-          
+
           switch (event.payload.type) {
             case 'enter':
               if (!paths?.length) {
                 return;
               }
-              // 如果设置了 feedbackExtensions，只对匹配的文件显示反馈
-              if (feedbackExtensions && !matchesFeedbackExtensions(paths)) {
+              if (feedbackExtensions && !matchesFeedbackExtensions(paths, payloadWithEntries.entries)) {
                 return;
               }
               setIsDragging(true);
@@ -481,14 +677,16 @@ export const useTauriDragAndDrop = ({
               break;
             case 'drop':
               setIsDragging(false);
-              markNativeDrop(); // 标记原生 drop 已处理
-              // feedbackOnly 模式下不处理文件
+              markNativeDrop();
+              if (isWebDropRecent()) {
+                return;
+              }
               if (feedbackOnly) {
                 emitDebugEvent(zoneId, 'drop_received', 'debug', 'feedbackOnly 模式，跳过文件处理', {});
                 return;
               }
               if (paths) {
-                processFilePaths(paths);
+                void processFilePaths(paths, payloadWithEntries.entries);
               }
               break;
           }
@@ -508,76 +706,66 @@ export const useTauriDragAndDrop = ({
         try {
           registerUnlisten(
             await guardedListen('tauri://drag-enter', () => {
-              // 🔥 提前静默检查
               if (!isEnabled || !isDropZoneVisible()) return;
               setIsDragging(true);
               emitDebugEvent(zoneId, 'drag_enter', 'debug', '拖拽进入区域 (兼容模式)', {
                 enabled: isEnabled,
               });
-            })
+            }),
           );
           registerUnlisten(
             await guardedListen('tauri://drag-leave', () => {
-              // 🔥 提前静默检查
               if (!isEnabled || !isDropZoneVisible()) return;
               setIsDragging(false);
               emitDebugEvent(zoneId, 'drag_leave', 'debug', '拖拽离开区域 (兼容模式)', {
                 enabled: isEnabled,
               });
-            })
+            }),
           );
           registerUnlisten(
-            await guardedListen('tauri://drag-drop', (event: any) => {
-              // 🔥 提前静默检查
+            await guardedListen<{ paths?: string[]; entries?: DroppedNativeEntry[] }>('tauri://drag-drop', (event) => {
               if (!isEnabled || !isDropZoneVisible()) return;
               const paths = event.payload?.paths;
               setIsDragging(false);
-              markNativeDrop(); // 标记原生 drop 已处理
-              // feedbackOnly 模式下不处理文件
-              if (feedbackOnly) return;
-              if (paths?.length) processFilePaths(paths);
-            })
+              markNativeDrop();
+              if (isWebDropRecent() || feedbackOnly) return;
+              if (paths?.length) void processFilePaths(paths, event.payload?.entries);
+            }),
           );
-          // 兼容 Tauri file-drop 系列事件
           registerUnlisten(
             await guardedListen('tauri://file-drop-hover', () => {
-              // 🔥 提前静默检查
               if (!isEnabled || !isDropZoneVisible()) return;
               setIsDragging(true);
               emitDebugEvent(zoneId, 'drag_enter', 'debug', '拖拽进入区域 (file-drop-hover)', {
                 enabled: isEnabled,
               });
-            })
+            }),
           );
           registerUnlisten(
             await guardedListen('tauri://file-drop-cancelled', () => {
-              // 🔥 提前静默检查
               if (!isEnabled || !isDropZoneVisible()) return;
               setIsDragging(false);
               emitDebugEvent(zoneId, 'drag_leave', 'debug', '拖拽离开区域 (file-drop-cancelled)', {
                 enabled: isEnabled,
               });
-            })
+            }),
           );
           registerUnlisten(
-            await guardedListen('tauri://file-drop', (event: any) => {
-              // 🔥 提前静默检查
+            await guardedListen<string[] | { paths?: string[] }>('tauri://file-drop', (event) => {
               if (!isEnabled || !isDropZoneVisible()) return;
               const paths = Array.isArray(event?.payload) ? event.payload : event?.payload?.paths;
               setIsDragging(false);
-              markNativeDrop(); // 标记原生 drop 已处理
-              // feedbackOnly 模式下不处理文件
-              if (feedbackOnly) return;
+              markNativeDrop();
+              if (isWebDropRecent() || feedbackOnly) return;
               if (paths?.length) {
-                processFilePaths(paths);
+                void processFilePaths(paths);
               }
-            })
+            }),
           );
           emitDebugEvent(zoneId, 'drag_enter', 'debug', '已注册兼容模式拖拽监听器', {
             api: 'tauri://drag-* + tauri://file-drop*',
           });
         } catch (error: unknown) {
-          console.log('[useTauriDragAndDrop] Tauri drag & drop listeners not available.');
           emitDebugEvent(zoneId, 'callback_error', 'error', 'Tauri 拖拽监听器注册失败', {
             error: String(error),
           });
@@ -585,7 +773,7 @@ export const useTauriDragAndDrop = ({
       }
     };
 
-    setupListeners();
+    void setupListeners();
 
     return () => {
       disposed = true;
@@ -594,6 +782,109 @@ export const useTauriDragAndDrop = ({
       unlisteners = [];
     };
   }, [isEnabled, processFilePaths, isDropZoneVisible, zoneId, feedbackOnly, feedbackExtensions, matchesFeedbackExtensions]);
+
+  const handleWebDrop = useCallback(
+    async (dataTransfer: DataTransfer) => {
+      const libraryHandler = onDropLibraryImportsRef.current;
+      const libraryImports: DroppedLibraryImportItem[] = [];
+      let candidateFiles: File[] = [];
+
+      const rawItems = Array.from(dataTransfer.items ?? []);
+      const webkitEntries = libraryHandler
+        ? rawItems
+            .map((item) => {
+              const withWebkit = item as unknown as {
+                webkitGetAsEntry?: () => WebkitFileSystemEntryLike | null;
+              };
+              return typeof withWebkit.webkitGetAsEntry === 'function' ? withWebkit.webkitGetAsEntry() : null;
+            })
+            .filter((entry): entry is WebkitFileSystemEntryLike => entry !== null)
+        : [];
+
+      if (libraryHandler && webkitEntries.some((entry) => entry.isDirectory)) {
+        for (const entry of webkitEntries) {
+          if (entry.isDirectory) {
+            const nestedFiles = await collectWebkitDirectoryFiles(entry as WebkitDirectoryEntryLike);
+            libraryImports.push({
+              source: 'web-directory',
+              dirName: entry.name || 'Imported Folder',
+              files: nestedFiles,
+            });
+          } else if (entry.isFile) {
+            const file = await new Promise<File>((resolve, reject) => {
+              (entry as WebkitFileEntryLike).file(resolve, reject);
+            });
+            candidateFiles.push(file);
+          }
+        }
+      } else {
+        candidateFiles = Array.from(dataTransfer.files);
+      }
+
+      if (libraryHandler && maxFileSize) {
+        const directFiles: File[] = [];
+        for (const file of candidateFiles) {
+          const mimeType = file.type || mimeTypeFromFileName(file.name) || 'application/octet-stream';
+          if (
+            isSupportedLibraryMediaFile(file.name, mimeType)
+            && file.size > maxFileSize
+            && file.size <= LIBRARY_MEDIA_MAX_BYTES
+          ) {
+            libraryImports.push({
+              source: 'web-media',
+              file,
+              name: file.name,
+              mimeType,
+              size: file.size,
+            });
+          } else {
+            directFiles.push(file);
+          }
+        }
+        candidateFiles = directFiles;
+      }
+
+      if (libraryImports.length > 0 && libraryHandler) {
+        void libraryHandler(libraryImports);
+      }
+
+      if (candidateFiles.length === 0) {
+        return;
+      }
+
+      emitDebugEvent(zoneId, 'drop_received', 'info', `接收到 ${candidateFiles.length} 个文件 (Web fallback)`, {
+        fileCount: candidateFiles.length,
+        fileNames: candidateFiles.map((f) => f.name),
+      });
+
+      const allowedRegex = new RegExp(`\\.(${ATTACHMENT_ALLOWED_EXTENSIONS.join('|')})$`, 'i');
+      const files = candidateFiles.filter(
+        (f) =>
+          ATTACHMENT_ALLOWED_EXTENSIONS.some((ext) => f.name.toLowerCase().endsWith(`.${ext}`))
+          || allowedRegex.test(f.name),
+      );
+
+      const rejectedCount = candidateFiles.length - files.length;
+      if (rejectedCount > 0) {
+        emitDebugEvent(zoneId, 'validation_failed', 'warning', `${rejectedCount} 个文件类型不支持 (Web fallback)`, {
+          rejectedCount,
+        });
+      }
+
+      if (files.length > 0) {
+        emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${files.length} 个文件, Web fallback)`, {
+          fileNames: files.map((f) => f.name),
+        });
+        onDropFilesRef.current(files);
+        emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成 (Web fallback): ${files.length} 个`, {
+          successCount: files.length,
+        });
+      } else if (candidateFiles.length > 0) {
+        showGlobalNotification('warning', i18n.t('drag_drop:errors.unsupported_type'));
+      }
+    },
+    [zoneId, maxFileSize],
+  );
 
   const dropZoneProps = {
     onDragEnter: (e: React.DragEvent) => {
@@ -628,46 +919,16 @@ export const useTauriDragAndDrop = ({
       e.preventDefault();
       e.stopPropagation();
       setIsDragging(false);
-      // 🔧 Windows 兼容：用时间戳去重替代 __TAURI_INTERNALS__ 硬判断
-      // 如果原生 drop 事件刚刚（500ms 内）已处理过，跳过 web 层避免双重处理
-      // 如果原生 drop 没触发（Windows WebView2 场景），web 层作为后备
       if (isNativeDropRecent()) {
         emitDebugEvent(zoneId, 'drop_received', 'debug', '原生 drop 已处理，跳过 Web 后备', {});
         return;
       }
       if (isEnabled && !feedbackOnly) {
-        const allFiles = Array.from(e.dataTransfer.files);
-        emitDebugEvent(zoneId, 'drop_received', 'info', `接收到 ${allFiles.length} 个文件 (Web fallback)`, {
-          fileCount: allFiles.length,
-          fileNames: allFiles.map(f => f.name),
-        });
-        
-        const allowedRegex = new RegExp(`\\.(${ATTACHMENT_ALLOWED_EXTENSIONS.join('|')})$`, 'i');
-        const files = allFiles.filter(
-          (f) => ATTACHMENT_ALLOWED_EXTENSIONS.some((ext) => f.name.toLowerCase().endsWith(`.${ext}`)) || allowedRegex.test(f.name)
-        );
-        
-        const rejectedCount = allFiles.length - files.length;
-        if (rejectedCount > 0) {
-          emitDebugEvent(zoneId, 'validation_failed', 'warning', `${rejectedCount} 个文件类型不支持 (Web fallback)`, {
-            rejectedCount,
-          });
-        }
-        
-        if (files.length > 0) {
-          emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${files.length} 个文件, Web fallback)`, {
-            fileNames: files.map(f => f.name),
-          });
-          onDropFilesRef.current(files as any);
-          emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成 (Web fallback): ${files.length} 个`, {
-            successCount: files.length,
-          });
-        } else if (allFiles.length > 0) {
-          showGlobalNotification('warning', i18n.t('drag_drop:errors.unsupported_type'));
-        }
+        markWebDrop();
+        void handleWebDrop(e.dataTransfer);
       }
     },
   };
 
   return { isDragging, dropZoneProps };
-}; 
+};

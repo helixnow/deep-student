@@ -21,6 +21,7 @@ export type { SourceImageRef, PermilleCropRegion, PageTextItem } from './src/sou
 export { extractBilibiliTargetFromShareText, classifyBilibiliResolveError } from './src/bilibili-links.ts';
 export { selectProgressiveCompatibleVideoTrack } from './src/bilibili-policy.ts';
 export * from './src/bilibili-dmview-subtitle.ts';
+export { subtitleDocumentText } from './src/subtitle.ts';
 export * from './src/audio-resilience-and-vad.ts';
 
 export const mediaService = { name: 'media', version: '1.0.0' } as const;
@@ -139,6 +140,7 @@ export interface DocsService {
   extractTextFromPath(filePath: string): Promise<string>;
   /** `DocumentParser::extract_text_from_bytes`. */
   extractTextFromBytes(fileName: string, bytes: Uint8Array): Promise<string>;
+  bindImportedSubtitle?(mediaFileId: string, fileName: string, bytes: Uint8Array): boolean;
   /** `DocumentParser::extract_text_from_base64`. */
   extractTextFromBase64(fileName: string, base64Content: string): Promise<string>;
   /** `DocumentParser::extract_paged_text_from_bytes`: pptx per slide, epub per chapter, otherwise `null`. */
@@ -321,8 +323,71 @@ export interface ParsedImageGenerationResponse {
   revised_prompt: string | null;
 }
 
+export interface TextbookImportItemReceipt {
+  source: string;
+  fileName: string;
+  status: 'imported' | 'reused' | 'failed';
+  textbookId?: string;
+  resourceId?: string | null;
+  placement?: 'canonical' | 'mounted';
+  mountId?: string;
+  pageCount?: number | null;
+  hasPreview?: boolean;
+  encrypted?: boolean;
+  indexingQueued?: boolean;
+  error?: string;
+}
+
+export interface BilibiliLinkImportArgs {
+  input: string;
+  page?: number | null;
+  lan?: string | null;
+  folderId?: string | null;
+  spaceId?: string | null;
+  sessionId?: string | null;
+  windowLabel?: string | null;
+  allowWithoutSubtitle?: boolean;
+}
+
+export interface BilibiliLinkImportReceipt {
+  ok: true;
+  action: 'media_bilibili_add';
+  status: 'imported' | 'reused';
+  fileId: string;
+  resourceId: string | null;
+  name: string;
+  bvid: string;
+  page: number;
+  pageCount: number;
+  title: string;
+  part: string;
+  owner: string | null;
+  durationMs: number;
+  url: string;
+  folderId: string | null;
+  placement: 'canonical' | 'mounted' | null;
+  mountId?: string;
+  subtitleImported: boolean;
+  segments: number;
+  lan: string | null;
+  lanDoc: string | null;
+  aiSubtitle: boolean;
+  subtitleState: 'available' | 'none_confirmed' | 'login_required' | 'unsupported' | 'failed';
+  subtitleNotice: string | null;
+  citationFormat: string;
+}
+
 export interface MediaService {
   readonly version: 1;
+  addTextbooksWithReceipts?(args: {
+    sources: string[];
+    folderId?: string | null;
+    spaceId?: string | null;
+  }): Promise<{
+    textbooks: Commands['textbooks_add']['result'];
+    receipts: TextbookImportItemReceipt[];
+  }>;
+  addBilibiliLinkWithReceipt?(args: BilibiliLinkImportArgs): Promise<BilibiliLinkImportReceipt>;
   formatTimestamp(ms: number): string;
   parseTimestamp(input: string): number | null;
   buildTranscriptText(segments: readonly MediaSegmentRow[]): string;

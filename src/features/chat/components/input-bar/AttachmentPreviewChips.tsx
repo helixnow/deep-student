@@ -65,6 +65,29 @@ interface ChipStatusInfo {
   totalPages?: number;
 }
 
+const INTERNAL_ATTACHMENT_ID_RE =
+  /^(?:note|file|tb|textbook|exam|essay|trans|translation|mm|mindmap|att|res|doc|folder|card|vfs)[_-][a-zA-Z0-9_-]{4,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function getReadableAttachmentName(
+  attachment: AttachmentMeta,
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string {
+  const rawName = (attachment.name || '').trim();
+  if (rawName && !INTERNAL_ATTACHMENT_ID_RE.test(rawName)) {
+    return rawName;
+  }
+  if (isImageAttachment(attachment)) {
+    return t('chatV2:contextRef.type.image', { defaultValue: '图片' });
+  }
+  if (rawName.startsWith('note_')) {
+    return t('chatV2:contextRef.type.note', { defaultValue: '笔记' });
+  }
+  if (attachment.mimeType === 'application/pdf') {
+    return t('chatV2:contextRef.type.textbook', { defaultValue: 'PDF' });
+  }
+  return t('chatV2:contextRef.type.file', { defaultValue: '文件' });
+}
+
 function getFileExtension(fileName: string): string {
   const extension = fileName.split('.').pop()?.trim().toLowerCase();
   return extension && extension !== fileName.toLowerCase() ? extension : '';
@@ -308,6 +331,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
             ? formatModeSummary(chipStatus.selectedModes)
             : '';
 
+          const displayName = getReadableAttachmentName(attachment, t);
           const statusTitle = isError
             ? (attachment.error || t('chatV2:inputBar.chip.error'))
             : chipStatus.lifecycle === 'uploading'
@@ -318,13 +342,13 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   ? t('chatV2:inputBar.modesNotReady', { modes: formatModeSummary(chipStatus.missingModes) })
                   : chipStatus.lifecycle === 'ready'
                     ? t('chatV2:inputBar.chip.ready')
-                    : attachment.name;
+                    : displayName;
 
           return (
             <div
               key={attachment.id}
               role="listitem"
-              aria-label={attachment.name}
+              aria-label={displayName}
               // ui-rise-in：新添加的 chip 挂载入场（150ms fade+rise，reduced-motion 自动降级）
               className="group/attachment-chip ui-rise-in relative inline-flex min-w-0 shrink-0 items-center"
             >
@@ -343,12 +367,12 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                 title={
                   truncationLikely
                     ? t('chatV2:inputBar.chip.titleTruncated', {
-                        name: attachment.name,
+                        name: displayName,
                         status: statusTitle,
                         truncation: t('chatV2:inputBar.chip.truncatedTitle'),
                       })
                     : t('chatV2:inputBar.chip.title', {
-                        name: attachment.name,
+                        name: displayName,
                         status: statusTitle,
                       })
                 }
@@ -391,8 +415,8 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                         event.stopPropagation();
                         onRemove(attachment.id);
                       }}
-                      aria-label={t('chatV2:common.removeNamed', { name: attachment.name })}
-                      title={t('chatV2:common.removeNamed', { name: attachment.name })}
+                      aria-label={t('chatV2:common.removeNamed', { name: displayName })}
+                      title={t('chatV2:common.removeNamed', { name: displayName })}
                       className="absolute inset-0 flex items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity duration-150 group-hover/attachment-chip:opacity-100 group-focus-within/attachment-chip:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:bg-transparent [@media(pointer:coarse)]:opacity-100 max-sm:min-h-11 max-sm:min-w-11 max-sm:bg-transparent max-sm:opacity-100"
                     >
                       <span className="inline-flex items-center justify-center rounded-full [@media(pointer:coarse)]:h-6 [@media(pointer:coarse)]:w-6 [@media(pointer:coarse)]:bg-black/60 max-sm:h-6 max-sm:w-6 max-sm:bg-black/60">
@@ -412,7 +436,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   className="inline-flex h-full min-w-0 items-center gap-2 rounded-full bg-transparent p-0 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer disabled:cursor-default"
                 >
                   {/* ★ M6：超长文件名截断（完整名在 chip title 中） */}
-                  <span className="max-w-[10rem] truncate [@container_(max-width:380px)]:max-w-[6.5rem]">{attachment.name}</span>
+                  <span className="max-w-[10rem] truncate [@container_(max-width:380px)]:max-w-[6.5rem]">{displayName}</span>
                   {/* PDF 页数徽标（页数已知时显示） */}
                   {typeof chipStatus.totalPages === 'number' && chipStatus.totalPages > 0 && (
                     <span className="rounded-full border border-[color:var(--input-shell-border)] bg-[color:var(--surface-panel-muted)] px-1.5 py-px text-2xs font-medium leading-none tabular-nums text-muted-foreground">
@@ -469,7 +493,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                       variant="ghost"
                       size="sm"
                       data-testid={`attachment-chip-mode-${attachment.id}`}
-                      aria-label={`${attachment.name} · ${t('chatV2:injectMode.label')}: ${modeSummary}`}
+                      aria-label={`${displayName} · ${t('chatV2:injectMode.label')}: ${modeSummary}`}
                       title={
                         isPartial || isBusy
                           ? `${t('chatV2:injectMode.label')}: ${modeSummary} · ${statusTitle}`
@@ -544,7 +568,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                     event.stopPropagation();
                     onRetry(attachment);
                   }}
-                  aria-label={t('chatV2:common.retryNamed', { name: attachment.name })}
+                  aria-label={t('chatV2:common.retryNamed', { name: displayName })}
                   title={t('common:retry')}
                   className={cn(
                     'ml-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition-colors motion-reduce:transition-none',

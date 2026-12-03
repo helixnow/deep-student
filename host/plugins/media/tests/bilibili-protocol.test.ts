@@ -4,7 +4,7 @@ import {
   createBiliStreamProtocolHandler, resetBiliStreamProtocolState,
   type BiliStreamProtocolOperations,
 } from '../src/bilibili-protocol.ts';
-import type { BiliAttemptLike, PlayInfo } from '../src/bilibili-stream.ts';
+import { BiliStreamClient, resolvePlayInfoAtQuality, type BiliAttemptLike, type PlayInfo } from '../src/bilibili-stream.ts';
 import { startServer, type TestServer } from './helpers/http-fixture.ts';
 
 const TOTAL = 200_000;
@@ -178,7 +178,7 @@ it('refreshes a stale CDN URL once and then serves the range', async () => {
   expect(calls).toBe(2);
 });
 
-it('returns 502 with the Rust message when the refreshed URL is stale again', async () => {
+it('returns a clear 502 after the refreshed URL and other tiers are stale', async () => {
   server = await startServer((_incoming, response) => {
     response.writeHead(410);
     response.end();
@@ -189,11 +189,119 @@ it('returns 502 with the Rust message when the refreshed URL is stale again', as
   }));
   const reply = await handler(request(undefined, 'GET', { range: 'bytes=0-9' }));
   expect(reply.status).toBe(502);
-  expect(new TextDecoder().decode(body(reply))).toBe('B 站视频服务器拒绝了请求（HTTP 410）');
+  const message = 'B 站所有可用清晰度均无法播放：B 站视频服务器拒绝了请求（HTTP 410）';
+  expect(new TextDecoder().decode(body(reply))).toBe(message);
   expect(errors).toEqual([{
     fileId: 'file_abc', qn: 80, epoch: 0, attempt: 0,
-    message: 'B 站视频服务器拒绝了请求（HTTP 410）',
+    message,
   }]);
+});
+
+it('keeps qn=80 when the backup CDN answers after a primary 502', async () => {
+  server = await startServer((incoming, response) => {
+    if (incoming.url === '/primary') {
+      response.writeHead(502).end();
+      return;
+    }
+    response.writeHead(206, { 'content-range': 'bytes 0-3/16' }).end('data');
+  });
+  const primary = info(server.url + '/primary', 16);
+  const backup = server.url + '/backup';
+  primary.backup_urls = [backup];
+  const qualities: number[] = [];
+  const remembered: PlayInfo[] = [];
+  const handler = createBiliStreamProtocolHandler(operations({
+    playInfo: async (_file, qn) => { qualities.push(qn); return primary; },
+    remember: (_key, source) => { remembered.push(source); },
+  }));
+
+  const reply = await handler(request(undefined, 'GET', { range: 'bytes=0-3' }));
+  expect(reply.status).toBe(206);
+  expect(new TextDecoder().decode(body(reply))).toBe('data');
+  expect(qualities).toEqual([80]);
+  expect(server.requests.map(incoming => incoming.url)).toEqual(['/primary', '/backup']);
+  expect(remembered).toEqual([{ ...primary, url: backup, backup_urls: [primary.url] }]);
+});
+
+it.each(['playurl', 'cdn'])('falls back to qn=64 after a qn=80 %s failure and pins subsequent ranges', async failure => {
+  const calls: string[] = [];
+  server = await startServer((incoming, response) => {
+    const url = new URL(incoming.url, 'http://localhost');
+    if (url.pathname === '/x/player/playurl') {
+      const qn = url.searchParams.get('qn');
+      calls.push('playurl:' + qn);
+      if (qn === '80' && failure === 'playurl') {
+        response.writeHead(502).end();
+        return;
+      }
+      response.writeHead(200).end(JSON.stringify({
+        code: 0, data: {
+          quality: Number(qn),
+          durl: [{
+            url: 'https://a.bilivideo.com/' + qn, size: qn === '80' ? 32 : 16,
+            backup_url: qn === '80' ? ['https://a.bilivideo.com/80-backup'] : [],
+          }],
+        },
+      }));
+      return;
+    }
+    calls.push(url.pathname);
+    if (url.pathname === '/80') response.writeHead(502).end();
+    else if (url.pathname === '/80-backup') response.writeHead(503).end();
+    else if (incoming.headers.range === 'bytes=0-3') {
+      response.writeHead(206, { 'content-range': 'bytes 0-3/16' }).end('abcd');
+    } else {
+      response.writeHead(206, { 'content-range': 'bytes 4-7/16' }).end('efgh');
+    }
+  });
+  const client = new BiliStreamClient(server.url);
+  const descriptor = { bvid: 'BV1Ss4y1W7KB', cid: 995381097 };
+  const probes: number[] = [];
+  let accepted: PlayInfo | undefined;
+  const handler = createBiliStreamProtocolHandler(operations({
+    session: async () => ({
+      execute: input => client.execute({ ...input, url: server!.url + new URL(input.url).pathname }),
+    }),
+    playInfo: async (_file, qn, _epoch, _attempt, fresh, probe) => {
+      probes.push(qn);
+      expect(probe.sessionQn).toBe(80);
+      if (!fresh && accepted !== undefined) return accepted;
+      return await resolvePlayInfoAtQuality(client, descriptor, qn, probe.deadlineMs);
+    },
+    remember: (_key, source) => { accepted = source; },
+  }));
+  const first = await handler(request(undefined, 'GET', { range: 'bytes=0-3' }));
+  const next = await handler(request(undefined, 'GET', { range: 'bytes=4-7' }));
+  expect(first.status).toBe(206);
+  expect(first.headers['Content-Range']).toBe('bytes 0-3/16');
+  expect(new TextDecoder().decode(body(first))).toBe('abcd');
+  expect(next.status).toBe(206);
+  expect(new TextDecoder().decode(body(next))).toBe('efgh');
+  expect(accepted?.quality).toBe(64);
+  expect(probes).toEqual([80, 64, 64]);
+  expect(calls).toEqual(failure === 'cdn'
+    ? ['playurl:80', '/80', '/80-backup', 'playurl:64', '/64', '/64']
+    : ['playurl:80', 'playurl:64', '/64', '/64']);
+});
+
+it('exhausts each tier once and returns 502 when every CDN node fails', async () => {
+  server = await startServer((_incoming, response) => { response.writeHead(503).end(); });
+  const errors: unknown[] = [];
+  const handler = createBiliStreamProtocolHandler(operations({
+    playInfo: async (_fileId, qn) => ({
+      ...info(server!.url + '/' + qn), quality: qn, backup_urls: [server!.url + '/' + qn + '-backup'],
+    }),
+    remember: () => { throw new Error('Failed nodes cannot be cached'); },
+    emitError: payload => { errors.push(payload); },
+  }));
+
+  const reply = await handler(request('bilistream://localhost/file_abc?qn=64'));
+  expect(reply.status).toBe(502);
+  const message = 'B 站所有可用清晰度均无法播放：B 站视频服务器返回 HTTP 503';
+  expect(new TextDecoder().decode(body(reply))).toBe(message);
+  expect(server.requests.map(incoming => incoming.url))
+    .toEqual(['/64', '/64-backup', '/32', '/32-backup', '/16', '/16-backup']);
+  expect(errors).toEqual([{ fileId: 'file_abc', qn: 64, epoch: 0, attempt: 0, message }]);
 });
 
 it('HEAD returns the total content length without a body', async () => {

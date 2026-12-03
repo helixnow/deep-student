@@ -5,6 +5,7 @@
  * 由 ChatV2TauriAdapter 同名方法委托调用。
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import i18n from 'i18next';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -141,6 +142,7 @@ export async function retrySetupListeners(host: TauriAdapterHost): Promise<boole
     });
 
     await host.waitForListenersReady();
+    await restoreActiveStream(host, currentGeneration);
 
     console.log(LOG_PREFIX, `Retry successful: ${host.unlisteners.length} event listeners registered`);
     clearAdapterErrorFlag(host.sessionId, host.getErrorStoreApi(), [
@@ -175,6 +177,20 @@ export async function retrySetupListeners(host: TauriAdapterHost): Promise<boole
   } finally {
     // 🔧 确保标志在方法结束时被重置
     host.isRetryingListeners = false;
+  }
+}
+
+async function restoreActiveStream(host: TauriAdapterHost, generation: number): Promise<void> {
+  const terminalRevision = host.streamTerminalRevision;
+  try {
+    const active = await invoke<boolean>('chat_v2_has_active_stream', { sessionId: host.sessionId });
+    if (active === true && host.setupGeneration === generation && host.isSessionRuntimeOwner()
+      && terminalRevision === host.streamTerminalRevision && host.getCurrentState().sessionStatus === 'idle') {
+      // History may not contain the in-flight reply yet. Stop is scoped to the session.
+      host.storeApi?.setState({ sessionStatus: 'streaming', currentStreamingMessageId: null });
+    }
+  } catch (error) {
+    console.warn(LOG_PREFIX, 'Unable to restore stream state:', getErrorMessage(error));
   }
 }
 
@@ -374,6 +390,7 @@ export async function setup(host: TauriAdapterHost): Promise<void> {
 
     // setup 的就绪语义与监听真正挂载一致：这里必须等待 listenersReadyPromise
     await host.waitForListenersReady();
+    await restoreActiveStream(host, currentGeneration);
 
     host.isSetup = true;
     console.log(LOG_PREFIX, 'Setup complete');

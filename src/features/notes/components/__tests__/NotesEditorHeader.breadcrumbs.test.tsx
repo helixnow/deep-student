@@ -120,11 +120,11 @@ describe('NotesEditorHeader — DSTU breadcrumbs, Smiley affordance, title & tag
       const nav = screen.getByRole('navigation', { name: '笔记路径' });
       expect(nav).toBeInTheDocument();
 
-      // Breadcrumbs sit below the document title and tags row
+      // Breadcrumbs sit above the document title and tags row
       const titleEl = screen.getByRole('textbox', { name: 'notes:header.documentTitle' });
       const tagsEl = screen.getByTestId('notes-editor-tags');
-      expect(titleEl.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(tagsEl.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(nav.compareDocumentPosition(titleEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(nav.compareDocumentPosition(tagsEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
       const csButton = screen.getByRole('button', { name: 'Computer Science' });
       const algoButton = screen.getByRole('button', { name: 'Algorithms & Data Structures' });

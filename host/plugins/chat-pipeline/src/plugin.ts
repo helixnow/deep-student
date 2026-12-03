@@ -23,6 +23,7 @@ import { manifestHasherOf, withRequestManifest } from './request-manifest.ts';
 import { freezeExecutionContext } from './freeze-execution.ts';
 import { compileFrozenContext } from './context-compiler.ts';
 import { bindContextCompilationPorts, type ContextCompilerTempFiles } from './context-compiler-owner.ts';
+import { webImage } from '../../../platform/native/image/web.ts';
 import { resolveCanonicalImagePayloads, type CanonicalImageFiles } from './canonical-image-payloads.ts';
 import { PipelineHistoryLoader } from './history-loader.ts';
 import { StreamHooksGuard } from './stream-hooks-guard.ts';
@@ -281,7 +282,9 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
   }
   resolveCanonicalImagePayloads: ChatPipelineService['resolveCanonicalImagePayloads'] = (parts, fileBlob) =>
     resolveCanonicalImagePayloads(parts, this.ctx.get('vfs')?.database ?? null,
-      this.ctx.get('vfsRepo')?.blobs ?? null, fileBlob, this.ctx.logger, () => this.platformFiles());
+      this.ctx.get('vfsRepo')?.blobs ?? null, fileBlob, this.ctx.logger, () => this.platformFiles(),
+      (this.ctx.reflect.get('nativeImage', false) as typeof webImage | undefined)
+        ?? (typeof createImageBitmap === 'function' ? webImage : undefined));
   freezeExecutionContext: ChatPipelineService['freezeExecutionContext'] = (execution, buildCanonical) => {
     const manager = this.ctx.get('llm'), ocr = this.ctx.get('llmOcrModels');
     if (!manager || !ocr) throw new Error('Request execution requires llm and llmOcrModels services');
@@ -449,8 +452,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
     resolveRetrievalPageImages(candidates, this.ctx.get('vfs')?.database ?? null,
       this.ctx.get('vfsRepo')?.blobs ?? null, this.ctx.logger);
   buildRetrievalPageImageInjection: ChatPipelineService['buildRetrievalPageImageInjection'] = (results, budget) =>
-    buildRetrievalPageImageInjection(results, budget, this.ctx.get('vfs')?.database ?? null,
-      this.ctx.get('vfsRepo')?.blobs ?? null, this.ctx.logger);
+    buildRetrievalPageImageInjection(results, budget, this.ctx);
   insertRetrievalPageImageMessage = insertRetrievalPageImageMessage;
   resolveBudgetLimits = resolveLimits;
   effectiveBudgetLimits = effectiveBudgetLimits;
@@ -568,7 +570,7 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
 
 type SinglePipelineExecution = ChatPipelineExecution;
 
-/** 平台差异部分：桌面入口注入 `node:fs` 同步端口，移动端入口不注入（产物校验/检索页图片降级）。 */
+/** 桌面入口注入同步文件端口。移动端通过异步文件服务加载聊天图片。 */
 export interface ChatPipelinePluginOptions {
   platforms?: readonly PluginPlatform[];
   /** `() => port` 在 apply 时求值并安装；缺省用无本地文件系统的端口。 */

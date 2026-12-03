@@ -78,11 +78,14 @@ describe('migration/vfs.rs', () => {
     expect(m.expectedTables.length).toBe(25);
     expect(m.expectedQueries.length).toBe(2);
   });
-  it('registers mastery_states lifecycle columns and sync_conflicts as the VFS schema head', () => {
-    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261129);
+  it('registers mastery_states lifecycle columns and study_space_memory_folder as the VFS schema head', () => {
+    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261202);
     expect(vfs.V20260912_QBANK_GENERATION_TASKS.expectedTables).toEqual(['qbank_generation_tasks']);
-    expect(vfs.VFS_MIGRATIONS[vfs.VFS_MIGRATIONS.length - 1]!.name).toBe('sync_conflicts');
+    expect(vfs.VFS_MIGRATIONS[vfs.VFS_MIGRATIONS.length - 1]!.name).toBe('study_space_memory_folder');
     expect(vfs.V20261129_SYNC_CONFLICTS.expectedTables).toEqual(['__sync_conflicts']);
+    expect(vfs.V20261202_STUDY_SPACE_MEMORY_FOLDER.expectedColumns).toEqual([
+      ['vfs_study_space_profiles', 'memory_folder_id'],
+    ]);
     expect(vfs.V20261125_MASTERY_STATES_LIFECYCLE.expectedColumns).toEqual([
       ['mastery_states', 'subject'],
       ['mastery_states', 'error_tag'],
@@ -173,7 +176,7 @@ describe('migration/chat_v2.rs', () => {
   const set = sets.chat_v2;
   it('test_migration_set_structure', () => {
     expect(set.databaseName).toBe('chat_v2');
-    expect(set.count()).toBe(31);
+    expect(set.count()).toBe(32);
   });
   it('test_v20260130_migration', () => {
     const m = def('chat_v2', 20260130);
@@ -268,12 +271,12 @@ describe('migration/chat_v2.rs', () => {
     const expected = [
       20260130, 20260131, 20260201, 20260202, 20260203, 20260204, 20260207, 20260221, 20260301, 20260302, 20260306, 20260502,
       20260510, 20260516, 20260523, 20260524, 20260527, 20260528, 20260711, 20260717, 20260719, 20260720, 20260721, 20260806,
-      20260905, 20260907, 20260908, 20260909, 20260910, 20261111, 20261201,
+      20260905, 20260907, 20260908, 20260909, 20260910, 20261111, 20261201, 20261202,
     ];
     expect(set.pending(0).map((m) => m.refineryVersion)).toEqual(expected);
     expected.forEach((v, i) => expect(set.pending(v).length).toBe(expected.length - i - 1));
-    expect(set.pending(20260910).length).toBe(2);
-    expect(set.pending(20261111).map(m => m.refineryVersion)).toEqual([20261201]);
+    expect(set.pending(20260910).length).toBe(3);
+    expect(set.pending(20261111).map(m => m.refineryVersion)).toEqual([20261201, 20261202]);
   });
   it('test_get_compaction_migration', () => {
     expect(def('chat_v2', 20260510).name).toBe('add_compaction');

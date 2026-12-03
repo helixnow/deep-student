@@ -457,6 +457,13 @@
       "deferredCalmNote": "其余 {{count}} 项待复习内容已按考期优先级平滑排入后续日程",
       "finishReturn": "完成并返回",
       "extraTenMinutes": "再加练 10 分钟"
+    },
+    "toolAction": {
+      "startWithMinutes": "开始今日冲刺 · 约 {{minutes}} 分钟",
+      "startNow": "开始今日冲刺",
+      "queueSummary": "共 {{selected}} 项",
+      "deferredSummary": "顺延 {{deferred}} 项",
+      "caughtUp": "当前范围今日待冲刺条目已完成巩固"
     }
   }
 }

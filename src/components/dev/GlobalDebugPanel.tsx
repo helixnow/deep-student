@@ -18,6 +18,7 @@ type StreamEventDetail = DebugEvent & {
   targetMessageId?: string;
 };
 
+const FLOATING_TOGGLE_STORAGE_KEY = 'dstu-debug-floating-toggle';
 const TOGGLE_POS_STORAGE_KEY = 'dstu-debug-toggle-pos';
 
 interface GlobalDebugPanelProps {
@@ -194,6 +195,11 @@ const GlobalDebugPanel = ({ openRequest = 0 }: GlobalDebugPanelProps) => {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
+    try {
+      if (localStorage.getItem(FLOATING_TOGGLE_STORAGE_KEY) !== 'true') return;
+    } catch {
+      return;
+    }
     const el = document.createElement('div');
     // The shared debug-overlay cleanup CSS intentionally hides generic debug
     // IDs/classes. Keep this portal under the debugger whitelist.
@@ -302,7 +308,7 @@ const GlobalDebugPanel = ({ openRequest = 0 }: GlobalDebugPanelProps) => {
   };
 
   // 面板未显示时显示悬浮球
-  const toggleButton = !visible ? (
+  const toggleButton = togglePortalEl && !visible ? (
     <CommonTooltip content={tooltipContent} className="dstu-dbg-toggle__tooltip">
       <DsButton
         ref={toggleBtnRef}

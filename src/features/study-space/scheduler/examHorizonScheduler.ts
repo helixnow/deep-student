@@ -1,3 +1,4 @@
+import { computeDaysUntilExamLocal, parseExamDateYmd } from '@/components/exam-sprint/sprintBridge';
 import type {
   ExamHorizonConfig,
   ExamPhase,
@@ -11,6 +12,8 @@ import type {
   SprintQueueItem,
   SprintSourceAnchor,
 } from '@/shared/exam-sprint/types';
+
+export { parseExamDateYmd, type ParsedYmd } from '@/components/exam-sprint/sprintBridge';
 
 export type {
   ExamHorizonConfig,
@@ -199,7 +202,6 @@ export interface ExamHorizonTriageResult {
 // Pure Math & Sanitization Helpers
 // ============================================================================
 
-const MS_PER_DAY = 86_400_000;
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_MINUTE = 60_000;
 
@@ -245,37 +247,6 @@ export function sanitizeBaseTargetRetention(
   return round4(clamp(retention, 0.80, 0.97));
 }
 
-export interface ParsedYmd {
-  year: number;
-  month: number;
-  day: number;
-  normalized: string;
-}
-
-export function parseExamDateYmd(examDate: string | null | undefined): ParsedYmd | null {
-  if (typeof examDate !== 'string') return null;
-  const trimmed = examDate.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  if (match === null) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const probe = new Date(0);
-  probe.setUTCHours(0, 0, 0, 0);
-  probe.setUTCFullYear(year, month - 1, day);
-  if (
-    probe.getUTCFullYear() !== year ||
-    probe.getUTCMonth() !== month - 1 ||
-    probe.getUTCDate() !== day
-  ) {
-    return null;
-  }
-  const normalized = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  return { year, month, day, normalized };
-}
-
 export function logicalLocalDateParts(
   nowMs: number,
   dayRolloverHour = DEFAULT_DAY_ROLLOVER_HOUR,
@@ -319,13 +290,7 @@ export function computeDaysUntilExam(
   dayRolloverHour = DEFAULT_DAY_ROLLOVER_HOUR,
   offsetMinutes?: number,
 ): number | null {
-  const parsedExam = parseExamDateYmd(examDate);
-  if (parsedExam === null) return null;
-  const nowParts = logicalLocalDateParts(nowMs, dayRolloverHour, offsetMinutes);
-  const examUtcMs = Date.UTC(parsedExam.year, parsedExam.month - 1, parsedExam.day);
-  const nowUtcMs = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day);
-  const diff = Math.round((examUtcMs - nowUtcMs) / MS_PER_DAY);
-  return Object.is(diff, -0) ? 0 : diff;
+  return computeDaysUntilExamLocal(examDate, dayRolloverHour, nowMs, offsetMinutes);
 }
 
 export function resolveExamPhase(daysUntilExam: number | null): ExamPhase {
@@ -823,7 +788,6 @@ export function summarizeWeakMindmapCandidates(
 
 export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizonTriageResult {
   const safeNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
-  const rolloverHour = sanitizeRolloverHour(input.config.dayRolloverHour);
   const budgetMinutes = sanitizeSprintBudgetMinutes(input.config.sprintBudgetMinutes);
   const budgetSeconds = budgetMinutes * 60;
   const baseRetention = sanitizeBaseTargetRetention(input.config.baseTargetRetention);
@@ -833,7 +797,7 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
   const daysUntilExam = computeDaysUntilExam(
     safeNowMs,
     normalizedExamDate,
-    rolloverHour,
+    input.config.dayRolloverHour,
     input.offsetMinutes,
   );
   const phase = resolveExamPhase(daysUntilExam);

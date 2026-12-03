@@ -207,9 +207,9 @@ export class MessageSender {
       let result: string;
       try { result = await runSendMessagePipelineOwned(pipeline, state, window, request, registration); }
       catch (error) {
-        if (error instanceof ChatV2Error && error.kind === 'Cancelled') {
+        if (registration.token.signal.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled')) {
           this.log.info(`[ChatV2::handlers] ${prefix} cancelled: session_id=${request.sessionId}`);
-          goals.settleActive(window, request.sessionId, 'paused');
+          if (!state.hasActiveStream(request.sessionId)) goals.settleActive(window, request.sessionId, 'paused');
         } else {
           this.log.error(`[ChatV2::handlers] ${prefix} error: session_id=${request.sessionId}, error=${errorText(error)}`);
           goals.settleActive(window, request.sessionId, 'blocked');
@@ -217,7 +217,7 @@ export class MessageSender {
         return;
       }
       this.log.info(`[ChatV2::handlers] ${prefix} completed: session_id=${request.sessionId}, assistant_message_id=${result}`);
-      goals.spawnContinuation(window, request.sessionId);
+      if (!registration.token.signal.aborted) goals.spawnContinuation(window, request.sessionId);
     };
     state.spawnTracked(work());
   }

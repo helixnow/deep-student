@@ -24,7 +24,6 @@ import {
   IndexStatusIcon,
   MemoryIcon,
   AllFilesIcon,
-  DesktopIcon,
   type ResourceIconProps,
 } from '../icons';
 import {
@@ -82,9 +81,8 @@ export const DstuAppLauncher: React.FC<DstuAppLauncherProps> = React.memo(({
     onClose?.();
   };
 
-  // 菜单项配置（与桌面端 FinderQuickAccess 保持一致）
+  // 菜单项配置（直达资料库，不再嵌套“桌面里的桌面视图”冗余入口）
   const quickAccessItems = [
-    { type: 'desktop', CustomIcon: DesktopIcon, label: t('learningHub:finder.quickAccess.desktop') },
     { type: 'allFiles', CustomIcon: AllFilesIcon, label: t('learningHub:apps.allFiles') },
     { type: 'recent', CustomIcon: RecentIcon, label: t('learningHub:apps.recent') },
     { type: 'favorites', CustomIcon: FavoriteIcon, label: t('learningHub:apps.favorites') },

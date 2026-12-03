@@ -2,15 +2,13 @@
  * 画布交互偏好（全局、localStorage 持久化、跨实例实时同步）：
  *
  * - 空白拖拽行为：框选（select）或平移（pan）
- * - 滚轮/触控板语义：滚轮直接缩放（zoom，默认）
- *   或双指平移（pan，对齐 macOS 触控板习惯）
+ * - 滚轮语义固定为直接缩放（不可切换，由 MindMapCanvas 锁死）
  *
  * 实现：useSyncExternalStore + 模块级监听集合，多个画布实例（分屏/多标签）
  * 实时同步。触屏设备由调用方强制平移，偏好只影响鼠标/触控板指针。
  */
 
 import { useCallback, useSyncExternalStore } from 'react';
-import { isMacOS } from '@/utils/platform';
 
 /** 通用的 localStorage 字符串枚举偏好（模块级单例，跨组件实例同步） */
 function createStoredPreference<T extends string>(
@@ -102,45 +100,6 @@ export function useCanvasDragMode(): [CanvasDragMode, (mode: CanvasDragMode) => 
     dragModePreference.getDefault,
   );
   const setMode = useCallback((next: CanvasDragMode) => setCanvasDragMode(next), []);
-  return [mode, setMode];
-}
-
-// ============================================================================
-// 滚轮/触控板语义：macOS 默认双指平移（pan），Windows/Linux 默认滚轮缩放（zoom）
-// ============================================================================
-
-/**
- * - pan（macOS 默认）：双指滑动平移画布，捏合或 Cmd/Ctrl+滚轮缩放
- *   （对齐 macOS 上 XMind / Figma / Whimsical / Heptabase 的触控板平台惯例）
- * - zoom（Windows/Linux 默认）：滚轮直接缩放画布，平移用空白拖拽 / Space / 中键
- */
-export type CanvasWheelMode = 'pan' | 'zoom';
-
-export function getDefaultCanvasWheelMode(): CanvasWheelMode {
-  return isMacOS() ? 'pan' : 'zoom';
-}
-
-const wheelModePreference = createStoredPreference<CanvasWheelMode>(
-  'mindmap:canvas-wheel-mode',
-  getDefaultCanvasWheelMode,
-  (raw): raw is CanvasWheelMode => raw === 'pan' || raw === 'zoom',
-);
-
-export function getCanvasWheelMode(): CanvasWheelMode {
-  return wheelModePreference.get();
-}
-
-export function setCanvasWheelMode(mode: CanvasWheelMode): void {
-  wheelModePreference.set(mode);
-}
-
-export function useCanvasWheelMode(): [CanvasWheelMode, (mode: CanvasWheelMode) => void] {
-  const mode = useSyncExternalStore(
-    wheelModePreference.subscribe,
-    wheelModePreference.get,
-    wheelModePreference.getDefault,
-  );
-  const setMode = useCallback((next: CanvasWheelMode) => setCanvasWheelMode(next), []);
   return [mode, setMode];
 }
 

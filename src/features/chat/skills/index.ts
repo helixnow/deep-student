@@ -146,6 +146,10 @@ export { skillDefaults } from './skillDefaults';
 
 // 渐进披露架构
 export {
+  EXTERNAL_MCP_INLINE_TOOL_THRESHOLD,
+  HOT_CORE_BUILTIN_TOOL_NAMES,
+  INVOKE_TOOL_NAME,
+  INVOKE_TOOL_SCHEMA,
   LOAD_SKILLS_TOOL_NAME,
   LOAD_SKILLS_TOOL_SCHEMA,
   getLoadedSkills,

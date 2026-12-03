@@ -354,7 +354,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
             title={t(stage.hintKey)}
             onClick={() => handleSelectStage(stage.id)}
             className={cn(
-              'wb-stage-pill px-2 text-xs leading-none font-medium rounded-full inline-flex items-center gap-1.5',
+              'wb-stage-pill px-1.5 text-xs leading-none font-medium rounded-full inline-flex items-center gap-1 whitespace-nowrap',
               isActive
                 ? 'bg-primary/14 text-foreground'
                 : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',
@@ -367,7 +367,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
                 aria-hidden="true"
               />
             ) : (
-              <Icon size={13} weight="regular" className="shrink-0 opacity-80" aria-hidden="true" />
+              <Icon size={12} weight="regular" className="shrink-0 opacity-80" aria-hidden="true" />
             )}
             <span>{t(stage.labelKey)}</span>
           </button>

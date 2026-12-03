@@ -32,7 +32,7 @@ import {
 } from '@/api/questionBankApi';
 import { invoke } from '@tauri-apps/api/core';
 import { convertToApiQuestion, useQuestionBankSession, type StoreQuestion } from '@/hooks/useQuestionBankSession';
-import { useIsMobile } from '@/hooks/useBreakpoint';
+import { useBreakpoint, useIsMobile } from '@/hooks/useBreakpoint';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useQuestionBankStore } from '@/stores/questionBankStore';
 import {
@@ -109,7 +109,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   );
 
   const sessionId = node.id;
-  const isSmallScreen = useIsMobile();
+  // 视口级移动判断保留给移动壳顶栏 / Android 硬件返回键；面板内部紧凑排版优先按容器实宽判断
+  const isViewportMobile = useIsMobile();
+  const { isSmallScreen: isSmallContainer, isCompact: isCompactContainer } = useBreakpoint();
+  const isSmallScreen = isViewportMobile;
 
   // 渲染日志放入 effect，保持 render 纯函数（避免 StrictMode 双调用产生重复日志）
   useEffect(() => {
@@ -239,8 +242,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   }, []);
 
   const handleClearBatchState = useCallback(() => {
-    setBatchRequest(null);
-    setBatchRecord(null);
+    startTransition(() => {
+      setBatchRequest(null);
+      setBatchRecord(null);
+    });
   }, []);
 
   const handleResetPendingSettings = useCallback(() => {
@@ -693,6 +698,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     }
   }, [practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
 
+  const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
+
   useEffect(() => {
     if (viewMode !== 'practice' || gradingMode !== 'on_submit' || batchRequest || batchRecord || !practiceQuestions.length) return;
     let selected = [...practiceQuestions];
@@ -707,7 +714,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setBatchRequest({
       id: newPracticeId(),
       scope_id: sessionId,
-      title: activeGeneratedPaper && practiceMode === 'paper' ? activeGeneratedPaper.title : t(MODE_LABEL_KEYS[practiceMode]),
+      title: (practiceMode === 'paper' ? activeGeneratedPaper?.title.trim() : null) || examTitle || t(MODE_LABEL_KEYS[practiceMode]),
       mode: groupPracticeIds ? 'group' : practiceMode,
       question_ids: selected.map(q => q.id),
       paper_id: practiceMode === 'paper' ? activeGeneratedPaper?.id : undefined,
@@ -717,7 +724,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
     if (timed) setTimedSession(null);
     if (mock) setMockExamSession(null);
-  }, [viewMode, gradingMode, batchRequest, batchRecord, practiceQuestions, practiceMode, activeTimedSession, activeMockExamSession, activeGeneratedPaper, sessionId, groupPracticeIds, t, setTimedSession, setMockExamSession]);
+  }, [viewMode, gradingMode, batchRequest, batchRecord, practiceQuestions, practiceMode, activeTimedSession, activeMockExamSession, activeGeneratedPaper, sessionId, groupPracticeIds, examTitle, currentIndex, questions, t, setTimedSession, setMockExamSession]);
 
   useEffect(() => {
     if (viewMode !== 'practice' || practiceMode !== 'sequential') setGroupPracticeIds(null);
@@ -1215,7 +1222,6 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     agentFlashRootRef,
   });
 
-  const examTitle = sessionDetail?.summary?.exam_name || node.name;
 
   const activeQuestionId = useMemo(() => {
     if (viewMode === 'browse') {
@@ -1463,12 +1469,13 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       ref={agentFlashRootRef}
       onPointerDownCapture={handleRootPointerDownCapture}
       onDragStart={handleRootDragStart}
-      className="relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-hidden bg-background"
+      className="@container/exam-content relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-x-hidden overflow-y-hidden bg-background"
     >
       <ExamHeaderAndTabs
         sessionId={sessionId}
         readOnly={readOnly}
-        isSmallScreen={isSmallScreen}
+        isSmallScreen={isSmallContainer}
+        isCompactContainer={isCompactContainer}
         useShellMobileHeader={useShellMobileHeader}
         isLoading={isLoading}
         hasQuestions={hasQuestions}
@@ -1560,9 +1567,11 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                   practiceId={batchRecord?.id}
                   submitted={batchRecord?.submitted}
                   onBack={() => {
-                    setBatchRequest(null);
-                    setBatchRecord(null);
-                    switchViewMode('launcher');
+                    startTransition(() => {
+                      setBatchRequest(null);
+                      setBatchRecord(null);
+                      setViewMode('launcher');
+                    });
                   }}
                   onFlushReady={setBatchFlush}
                   onNavigateReady={setBatchNavigate}
@@ -1812,7 +1821,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
           questions={questions}
           examName={sessionDetail?.summary?.exam_name || node.name}
           examId={sessionId}
-          inline
+          inline={isSmallContainer}
           isActive={isActive}
         />
         <QuestionHistoryView

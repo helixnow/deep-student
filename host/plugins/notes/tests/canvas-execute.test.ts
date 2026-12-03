@@ -8,6 +8,7 @@ import { createSettingsStore } from '../../../platform/settings/index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
 import notes from '../index.ts';
 import { configureNotesRepository, noteRepository } from '../repository/notes.ts';
+import { noteReviewRepository } from '../repository/review.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ExecutionContext } from '../../../kernel/agent-api.ts';
 import type { BridgeEventBus, WorkbenchGateEnvironment } from '../../agent-skills/api.ts';
@@ -42,9 +43,13 @@ afterAll(async () => {
 beforeEach(() => {
   const database = storage.database('vfs');
   database.exec(`PRAGMA foreign_keys=OFF;
+    DELETE FROM note_review_save_receipts;
+    DELETE FROM note_review_save_operations;
     DELETE FROM note_document_revisions;
     DELETE FROM note_document_formats;
     DELETE FROM note_learning_relations;
+    DELETE FROM mindmap_versions;
+    DELETE FROM mindmaps;
     DELETE FROM folder_items;
     DELETE FROM folders;
     DELETE FROM notes;
@@ -389,5 +394,268 @@ describe('canvas ai edit request payload', () => {
     });
     expect(() => buildCanvasAIEditRequest('note_read', 'req', 'note-1', {}))
       .toThrow('未知的 Canvas 写入工具: note_read');
+  });
+});
+
+describe('non-destructive companion review and save-as copy placement (WP-2)', () => {
+  it('reviews an intentionally wrong note sentence and a wrong mindmap node without mutating source bytes or revisions', async () => {
+    const wrongSentence = '牛顿第二定律指出合外力与速度 v 成正比（F = mv）。';
+    const originalNoteMarkdown = `## 运动定律整理\n\n${wrongSentence}\n\n请重点理解加速度的定义。`;
+    const note = noteRepository.createNote({
+      title: '牛顿定律错题笔记',
+      content: originalNoteMarkdown,
+    }, db());
+
+    const noteReview = await executor().execute(
+      call('builtin-note_review', {
+        expected_updated_at: note.updatedAt,
+        summary: '发现 1 处核心物理公式记忆偏差，原句已保留供对照。',
+        findings: [
+          {
+            id: 'f_newton_1',
+            severity: 'error',
+            section: '运动定律整理',
+            quoted_text: wrongSentence,
+            explanation: '合外力与加速度 a 成正比，而不是速度 v；mv 是动量 p。',
+            suggested_replacement: '牛顿第二定律指出合外力与加速度 a 成正比（F = ma）。',
+          },
+        ],
+      }),
+      context({ request: { canvasNoteId: note.id } as never }),
+    );
+
+    expect(noteReview.success).toBe(true);
+    expect(noteReview.output).toMatchObject({
+      success: true,
+      nonDestructive: true,
+      sourcePreserved: true,
+      targetKind: 'note',
+      targetId: note.id,
+      noteId: note.id,
+      baselineRevision: note.updatedAt,
+      currentRevision: note.updatedAt,
+      baselineOutdated: false,
+      findingCount: 1,
+      findings: [
+        {
+          id: 'f_newton_1',
+          severity: 'error',
+          section: '运动定律整理',
+          quotedText: wrongSentence,
+          anchorMatched: true,
+          canApplySuggestion: true,
+          suggestedReplacement: '牛顿第二定律指出合外力与加速度 a 成正比（F = ma）。',
+        },
+      ],
+    });
+    expect((noteReview.output as { candidateMarkdown?: string }).candidateMarkdown)
+      .toContain('F = ma');
+    // Original learner note bytes and revision remain 100% intact
+    const [afterNote, afterNoteBody] = noteRepository.getNoteWithContent(note.id, db())!;
+    expect(afterNoteBody).toBe(originalNoteMarkdown);
+    expect(afterNote.updatedAt).toBe(note.updatedAt);
+
+    // Mindmap review: create mindmap via vfsRepo, review wrong node, verify bytes + node ID untouched
+    const originalMapJson = JSON.stringify({
+      version: '1.0',
+      root: {
+        id: 'root',
+        text: '光合作用',
+        children: [
+          {
+            id: 'node_light',
+            text: '光反应阶段',
+            children: [
+              { id: 'node_wrong_dark', text: '光反应在叶绿体基质中固定 CO2', children: [] },
+            ],
+          },
+        ],
+      },
+    });
+    const mindmap = host.ctx.vfsRepo.mindmaps.createMindmap(db(), {
+      title: '光合作用导图',
+      content: originalMapJson,
+    });
+    const storedMapBefore = host.ctx.vfsRepo.mindmaps.getMindmapContent(db(), mindmap.id)!;
+
+    const mapReview = await executor().execute(
+      call('note_review', {
+        target_kind: 'mindmap',
+        target_id: mindmap.id,
+        expected_updated_at: mindmap.updatedAt,
+        findings: [
+          {
+            id: 'f_map_1',
+            severity: 'error',
+            node_id: 'node_wrong_dark',
+            quoted_text: '光反应在叶绿体基质中固定 CO2',
+            explanation: '固定 CO2 属于暗反应（卡尔文循环），发生在叶绿体基质；光反应发生在类囊体薄膜。',
+            suggested_replacement: '光反应在类囊体薄膜上进行水的光解与 ATP 合成',
+          },
+        ],
+      }),
+      context(),
+    );
+
+    expect(mapReview.success).toBe(true);
+    expect(mapReview.output).toMatchObject({
+      success: true,
+      nonDestructive: true,
+      sourcePreserved: true,
+      targetKind: 'mindmap',
+      targetId: mindmap.id,
+      mindmapId: mindmap.id,
+      baselineRevision: mindmap.updatedAt,
+      currentRevision: mindmap.updatedAt,
+      baselineOutdated: false,
+      findings: [
+        {
+          id: 'f_map_1',
+          nodeId: 'node_wrong_dark',
+          nodeFound: true,
+          originalNodeText: '光反应在叶绿体基质中固定 CO2',
+          canApplySuggestion: true,
+        },
+      ],
+    });
+    expect(host.ctx.vfsRepo.mindmaps.getMindmapContent(db(), mindmap.id)).toBe(storedMapBefore);
+    expect(host.ctx.vfsRepo.mindmaps.getMindmap(db(), mindmap.id)?.updatedAt).toBe(mindmap.updatedAt);
+  });
+
+  it('rejects inferred companion as default target of note_set/note_replace and preserves critique on outdated baseline', async () => {
+    const note = noteRepository.createNote({
+      title: '伴随只读保护测试',
+      content: '原句：熵增定律适用于一切开放系统而不受热量交换影响。',
+    }, db());
+
+    // Implicit co-vision (ctx.request.canvasNoteId without explicit noteId arg) must NOT allow note_set or note_replace
+    const implicitSet = await executor().execute(
+      call('note_set', {
+        content: '试图偷偷覆盖整篇笔记',
+        expected_updated_at: note.updatedAt,
+      }),
+      context({ request: { canvasNoteId: note.id } as never }),
+    );
+    expect(implicitSet.success).toBe(false);
+    expect(JSON.parse(implicitSet.error!) as Record<string, unknown>).toMatchObject({
+      code: 'COMPANION_READ_ONLY',
+      tool: 'note_set',
+      inferredNoteId: note.id,
+    });
+
+    const implicitReplace = await executor().execute(
+      call('note_replace', {
+        search: '开放系统',
+        replace: '孤立系统',
+        expected_updated_at: note.updatedAt,
+      }),
+      context({ request: { canvasNoteId: note.id } as never }),
+    );
+    expect(implicitReplace.success).toBe(false);
+    expect(JSON.parse(implicitReplace.error!) as Record<string, unknown>).toMatchObject({
+      code: 'COMPANION_READ_ONLY',
+      tool: 'note_replace',
+      inferredNoteId: note.id,
+    });
+    expect(noteRepository.getNoteContent(note.id, db())).toBe('原句：熵增定律适用于一切开放系统而不受热量交换影响。');
+
+    // Outdated baseline on note_review keeps critique visible and offers reread while disabling direct suggestion apply
+    const staleReview = await executor().execute(
+      call('note_review', {
+        note_id: note.id,
+        expected_updated_at: '2020-01-01T00:00:00.000Z',
+        findings: [
+          {
+            quoted_text: '开放系统',
+            explanation: '热力学第二定律的孤立系统条件不可省略。',
+            suggested_replacement: '孤立系统',
+          },
+        ],
+      }),
+      context(),
+    );
+    expect(staleReview.success).toBe(true);
+    expect(staleReview.output).toMatchObject({
+      baselineOutdated: true,
+      rereadRecommended: true,
+      findings: [
+        {
+          quotedText: '开放系统',
+          explanation: '热力学第二定律的孤立系统条件不可省略。',
+          canApplySuggestion: false,
+        },
+      ],
+    });
+    expect((staleReview.output as Record<string, unknown>).candidateMarkdown).toBeUndefined();
+  });
+
+  it('places saved review copies in the source note authorized folder with retry idempotency and source/copy revision checks', () => {
+    const nowMs = Date.now();
+    host.ctx.vfsRepo.folders.createFolder(db(), {
+      id: 'fld_physics_authorized',
+      title: '大学物理课题',
+      isExpanded: true,
+      isFavorite: false,
+      sortOrder: 0,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+    const source = noteRepository.createNoteInFolder(
+      { title: '热力学笔记', content: '错误句：孤立系统熵减。', tags: ['physics'] },
+      'fld_physics_authorized',
+      db(),
+    );
+
+    // Stale source revision is rejected cleanly without creating a copy
+    expect(() =>
+      noteReviewRepository.saveAs(db(), {
+        operationId: 'op_folder_copy_stale_src',
+        sourceNoteId: source.id,
+        markdown: '审阅修正版：孤立系统熵永不减少。',
+        expectedUpdatedAt: null,
+        expectedSourceUpdatedAt: '2020-01-01T00:00:00.000Z',
+        capabilities: [],
+      }),
+    ).toThrow(/Stored revision changed/);
+
+    const createReq = {
+      operationId: 'op_folder_copy_1',
+      sourceNoteId: source.id,
+      markdown: '审阅修正版：孤立系统熵永不减少。',
+      expectedUpdatedAt: null,
+      expectedSourceUpdatedAt: source.updatedAt,
+      capabilities: [] as readonly string[],
+    };
+    const first = noteReviewRepository.saveAs(db(), createReq);
+    const retried = noteReviewRepository.saveAs(db(), createReq);
+    expect(retried).toEqual(first);
+
+    // Exactly one copy created (source + 1 copy = 2 notes) and placed in source's authorized folder
+    expect(Number(db().get<{ count: number }>('SELECT COUNT(*) AS count FROM notes')?.count ?? 0)).toBe(2);
+    expect(noteRepository.getNoteLocation(first.noteId, db())?.folderId).toBe('fld_physics_authorized');
+    expect(noteRepository.getNoteContent(source.id, db())).toBe('错误句：孤立系统熵减。');
+
+    // Subsequent update uses the COPY's updatedAt, while rejecting source's updatedAt as expectedUpdatedAt
+    expect(() =>
+      noteReviewRepository.saveAs(db(), {
+        operationId: 'op_folder_copy_1',
+        sourceNoteId: source.id,
+        markdown: '第二次更新',
+        expectedUpdatedAt: source.updatedAt,
+        capabilities: [],
+      }),
+    ).toThrow();
+
+    const updatedCopy = noteReviewRepository.saveAs(db(), {
+      operationId: 'op_folder_copy_1',
+      sourceNoteId: source.id,
+      markdown: '审阅修正版（第二轮）：孤立系统的熵不减少。',
+      expectedUpdatedAt: first.updatedAt,
+      expectedSourceUpdatedAt: source.updatedAt,
+      capabilities: [],
+    });
+    expect(updatedCopy.noteId).toBe(first.noteId);
+    expect(updatedCopy.revision).toBe(2);
+    expect(noteRepository.getNoteLocation(updatedCopy.noteId, db())?.folderId).toBe('fld_physics_authorized');
   });
 });

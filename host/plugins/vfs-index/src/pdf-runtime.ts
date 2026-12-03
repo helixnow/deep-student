@@ -16,14 +16,14 @@ import * as path from '../../../platform/util/path.ts';
 import type { ProcessingIssue, ProcessingProgress, ProcessingStage } from '../api.ts';
 import type { BackfillScope, PdfProgressCallbacks, PdfStageRuntime } from './pdf-service.ts';
 import { parseMediaType } from './pdf-service.ts';
-import { hasValidText, joinOcrPagesText, parseOcrPagesJson } from './indexing-content.ts';
-import { getResourceOcrValue, updateResourceOcrTextIfEmpty } from '../repository/index-content.ts';
+import { hasValidText, OCR_FAILED_MARKER, parseOcrPagesJson } from './indexing-content.ts';
+import { updateResourceOcrTextIfEmpty } from '../repository/index-content.ts';
 import {
-  getPdfRuntimeFileRow, listPdfIdsMissingPreview, updateCompressedBlobHashRow,
+  getPdfRuntimeFileRow, listPdfIdsMissingPreview, updateCompressedBlobHashRow, updateExtractedTextRow,
   updateOcrPagesJsonRow, updatePreviewJsonOnlyRow, updatePreviewJsonRow, updateResourceOcrTextForFileRow,
 } from '../repository/pdf.ts';
 import { getBool } from '../repository/index-state.ts';
-import { getUnitsByResource } from '../repository/index-units.ts';
+import { getResourceOcrText, getUnitsByResource } from '../repository/index-units.ts';
 import { rustTrim, takeChars, utf8ByteLength } from '../../../platform/util/portable.ts';
 import { compressImagePath, imageExtensionForMime, ProcessingSlots } from './pdf-processing.ts';
 import { parsePreviewJson, serializePreviewJson, type PreviewJson, type PreviewPage } from './pdf-preview.ts';
@@ -32,6 +32,7 @@ import {
   type PdfNativeRuntimeDeps, type PdfOcrProvider, type PdfRuntimeFile,
 } from './pdf-runtime-deps.ts';
 import { runMediaStage } from './media-stage.ts';
+import { openPdfWithEmptyPassword, readPdfText } from './pdf-text.ts';
 export { parsePreviewJson, type PreviewJson, type PreviewPage } from './pdf-preview.ts';
 export {
   defaultPdfOcrConfig, type PdfIndexRunner, type PdfNativeRuntimeDeps, type PdfOcrConfig,
@@ -131,7 +132,12 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     const issues: ProcessingIssue[] = [];
     const readyModes: string[] = [];
     const ocrConfig = this.deps.ocrConfig();
-    const totalPages: number | bigint = file.pageCount ?? 0;
+    if (file.previewJson === null && (!hasValidText(file.extractedText, 1) || !file.pageCount)
+      && atOrBefore(startStage, 'ocr_processing') && !signal.aborted) {
+      await this.recoverPdfText(file, signal);
+    }
+    const preview = parsePreviewJson(file.previewJson);
+    const totalPages = file.pageCount || preview?.totalPages || 0;
     const extractedLength = file.extractedText === null
       ? 0
       : Array.from(rustTrim(file.extractedText)).length;
@@ -144,7 +150,6 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
 
     // Text extraction and preview rendering already ran at upload (Rust has no Stage 1/1.5 here).
     const hasPreview = file.previewJson !== null;
-    const preview = parsePreviewJson(file.previewJson);
 
     // Stage 2.5: page compression happens before OCR and gates `image`.
     if (hasPreview && preview !== null) {
@@ -208,16 +213,17 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
           this.deps.logger?.warn(`[PdfProcessingService] No preview_json available for OCR, skipping file: ${file.id}`);
         }
       }
-    } else if (!hasValidOcr && !hasPreview) {
-      if (extractedLength < ocrConfig.pdfTextThreshold) {
-        issues.push({
-          stage: 'ocr_processing',
-          message: 'PDF 页面渲染失败且缺少文本层，无法执行 OCR，内容不可检索。可尝试删除后重新导入，或检查 PDF 是否损坏/加密',
-          retriable: true,
-        });
-      }
+    } else if (!hasValidOcr && !hasPreview && extractedLength === 0) {
+      issues.push({
+        stage: 'ocr_processing',
+        message: 'PDF 页面渲染失败且缺少文本层，无法执行 OCR，内容不可检索。可尝试删除后重新导入，或检查 PDF 是否损坏/加密',
+        retriable: true,
+      });
     }
     if (hasValidOcr && !readyModes.includes('ocr')) readyModes.push('ocr');
+    if (!hasValidOcr && extractedLength === 0 && issues.length === 0) {
+      issues.push({ stage: 'ocr_processing', message: '该 PDF 未提取到可检索的文本', retriable: true });
+    }
 
     // Stage 4: vector indexing. Failures are recorded, never fatal.
     if (atOrBefore(startStage, 'vector_indexing') && !signal.aborted) {
@@ -228,20 +234,32 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     return { readyModes, failedStages: issues.length > 0 ? issues : undefined, totalPages };
   }
 
+  private async recoverPdfText(file: PdfRuntimeFile, signal: AbortSignal): Promise<void> {
+    try {
+      const bytes = await readBlob(this.deps, file.blobHash);
+      if (bytes === null || signal.aborted) return;
+      const result = await readPdfText(bytes, this.deps.pdfium(), this.deps.logger, signal);
+      if (signal.aborted || result.pageCount === 0) return;
+      const extractedText = hasValidText(file.extractedText, 1) ? file.extractedText! : result.text ?? '';
+      if (file.extractedText === extractedText && file.pageCount === result.pageCount) return;
+      updateExtractedTextRow(this.deps.db, file.id, extractedText, result.pageCount);
+      file.extractedText = extractedText;
+      file.pageCount = result.pageCount;
+    } catch (error) {
+      if (!signal.aborted) this.deps.logger?.warn(`Failed to recover PDF text for ${file.id}: ${messageOf(error)}`);
+    }
+  }
+
   private async renderPreview(file: PdfRuntimeFile, signal: AbortSignal): Promise<PreviewJson | null> {
     const repos = this.deps.repositories();
-    const pdfium = this.deps.pdfium();
     if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-    if (pdfium === undefined) {
-      throw new Error('PDF 功能不可用：未找到 pdfium 库。PDF 页面渲染需要 F7 nativePdfium');
-    }
     const bytes = await readBlob(this.deps, file.blobHash);
     if (bytes === null) {
       this.deps.logger?.warn(`[PdfProcessingService] Blob not found for PDF file ${file.id}: ${file.blobHash}`);
       return null;
     }
     if (signal.aborted) return null;
-    const document = await pdfium.open(bytes, null);
+    const document = await openPdfWithEmptyPassword(bytes, this.deps.pdfium());
     try {
       const totalPages = document.pageCount;
       const renderedCount = Math.min(totalPages, PREVIEW_MAX_PAGES);
@@ -375,6 +393,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     }
     const total = preview.pages.length;
     const results: OcrPageResult[] = [];
+    const totalPages = file.pageCount || preview.totalPages;
     const failures: Array<[number | bigint, string]> = [];
     let completed = 0;
     let cursor = 0;
@@ -410,7 +429,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         completed += 1;
         const percent = 20 + (completed / total) * 55;
         this.emit(callbacks, 'ocr_processing', {
-          stage: 'ocr_processing', currentPage: completed, totalPages: total, percent,
+          stage: 'ocr_processing', currentPage: completed, totalPages, percent,
           readyModes: [...readyModes], mediaType: 'pdf',
         });
       }
@@ -426,7 +445,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
       page.blocks.map((block) => rustTrim(block.text)).filter((part) => part !== '').join('\n')
     ))) && successRate >= 0.5;
     const payload = {
-      totalPages: total,
+      totalPages,
       pages: results,
       completedAt: this.nowIso(),
     };
@@ -434,11 +453,11 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     updateOcrPagesJsonRow(this.deps.db, file.id, JSON.stringify(payload,
       (_key, value: unknown) => typeof value === 'bigint' ? json.rawJSON(value.toString()) : value));
 
-    const joined = joinOcrPagesText(
-      results.map((page) => page.blocks.map((block) => block.text).join('\n')),
-      '第', '页',
-    );
-    if (joined !== null && file.resourceId !== null) {
+    const joined = results.map(page => {
+      const number = BigInt(page.pageIndex) + 1n;
+      return `第 ${number} 页\n${rustTrim(page.blocks.map(block => block.text).join('\n'))}`;
+    }).join('\n\n');
+    if (joined && file.resourceId !== null) {
       updateResourceOcrTextIfEmpty(
         this.deps.db, file.resourceId, joined, this.deps.repositories?.(),
       );
@@ -529,7 +548,8 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
 
   private resourceOcrText(resourceId: string | null): string | null {
     if (resourceId === null) return null;
-    return getResourceOcrValue(this.deps.db, resourceId);
+    const text = getResourceOcrText(this.deps.db, resourceId);
+    return text !== null && rustTrim(text) !== OCR_FAILED_MARKER ? text : null;
   }
 
   // ---------------------------------------------------------------- vector
@@ -573,7 +593,9 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     // Rust syncs units here (vfs_index_units only); the full indexer re-syncs inside indexResource.
     this.emit(callbacks, 'vector_indexing', progress(85));
     try {
-      await runner.indexResource(file.resourceId);
+      // OCR decisions belong to the file pipeline. An empty OCR result should
+      // still refresh index units without a second recognition request.
+      await runner.indexResource(file.resourceId, null, null, { recoverOcr: false });
     } catch (error) {
       // Rust :3568-3574: index failures only warn; the file stays usable.
       this.deps.logger?.warn(`[PdfProcessingService] Vector indexing failed for file ${file.id}: ${messageOf(error)}`);

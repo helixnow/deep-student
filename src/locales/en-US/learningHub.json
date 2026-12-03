@@ -350,6 +350,16 @@
     "listLabel": "Transcript lines",
     "more": "More transcript actions",
     "import": "Import subtitle file…",
+    "importFromLibrary": "Choose subtitle from library…",
+    "libraryPickerTitle": "Choose subtitle from library",
+    "libraryPickerSearchPlaceholder": "Search .srt / .vtt subtitle files…",
+    "libraryPickerLoading": "Loading library subtitles…",
+    "libraryPickerEmpty": "No subtitle files in library yet",
+    "libraryPickerEmptyHint": "Supports .srt, .vtt, and .ass formats, or import a file from your device.",
+    "libraryPickerChooseLocal": "Choose local file",
+    "libraryPickerLoadFailed": "Failed to load subtitle files from library",
+    "libraryPickerReadFailed": "Failed to read the selected subtitle file",
+    "libraryPickerNoMatch": "No matching subtitle files",
     "importFilterName": "Subtitle files (SRT / VTT / ASS / TXT / Bilibili JSON)",
     "importSuccess": "Imported {{count}} subtitle lines",
     "importFailed": "Couldn't import subtitles",
@@ -473,7 +483,10 @@
       "useEmbed": "Use the Bilibili player",
       "quality": "Quality",
       "qualityDowngraded": "Bilibili didn't provide the selected quality; playing {{quality}}.",
-      "embedGuest": "The Bilibili player plays as a guest, so its quality options are limited by Bilibili; the in-app player can use your login to switch quality."
+      "embedGuest": "The Bilibili player plays as a guest, so its quality options are limited by Bilibili; the in-app player can use your login to switch quality.",
+      "embedDegradedNotice": "External player mode does not support frame capture or progress sync",
+      "embedPartLabel": "Part P{{page}}",
+      "embedLastTime": "Last position {{time}}"
     }
   },
   "mediaRef": {
@@ -1286,11 +1299,13 @@
       "pinTitle": "When checked, every new chat prioritizes this request",
       "addRulePlaceholder": "Add a preference, e.g. Include 1 practice problem after each explanation without the answer",
       "addRuleButton": "Add rule",
+      "bindingScopeAria": "Inspect memory scope",
       "scopeAria": "Scope",
-      "scopeGlobal": "All subjects",
-      "scopeMath": "Math",
-      "scopeEnglish": "English",
-      "scopeEssay": "Essay grading",
+      "scopeGlobal": "All spaces",
+      "scopeCustomOption": "Custom label…",
+      "customScopePlaceholder": "Enter course or task label",
+      "rulesOverflowNotice": "{{count}} lower-priority rule(s) are saved but deferred from new chats due to prompt length; remove older rules to free space",
+      "ruleDeferredBadge": "Deferred",
       "deleteRuleTitle": "Delete rule",
       "deleteRuleAria": "Delete rule: {{preview}}",
       "deletedRuleToast": "Deleted rule \"{{instruction}}\"",
@@ -2000,5 +2015,14 @@
     "todosGlobalFull": "All today's to-dos",
     "startSprint": "Start Daily Sprint · ~{{minutes}} min",
     "reviewNotes": "Review due notes ({{count}})"
+  },
+  "flashcardsToday": {
+    "dailyNewLimitBadge": "New/day: {{count}}",
+    "dailyNewLimitOption": "{{count}} new cards / day",
+    "dailyNewLimitUpdated": "Daily new-card limit updated to {{count}}",
+    "dailyNewLimitFailed": "Failed to update daily new-card limit",
+    "dailyNewLimitMore": "More scheduling settings…",
+    "unscheduledHint": "You have {{count}} cards ready in your library. Add them to your daily review plan to schedule them automatically.",
+    "hasCardsNoneDueHint": "You have {{count}} cards in your library with nothing due today. Browse your library or adjust your daily new-card limit anytime."
   }
 }

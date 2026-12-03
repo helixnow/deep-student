@@ -154,8 +154,8 @@ export const SettingsGroup = ({
     )}
   >
     <GroupTitle title={title} description={description} actions={actions} />
-    <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]">
-      <div className="space-y-px">
+    <div className="rounded-2xl bg-muted px-3 py-1.5 sm:px-4 [container-type:inline-size]">
+      <div className="divide-y divide-border/45">
         {children}
       </div>
     </div>
@@ -183,12 +183,12 @@ export const SettingsSlider: React.FC<{
       onChange={(e) => onChange(parseFloat(e.target.value))}
       disabled={disabled}
       className={cn(
-        'settings-range-slider flex-1 h-1.5 bg-muted rounded-full appearance-none cursor-pointer',
+        'settings-range-slider flex-1 h-1.5 bg-foreground/15 rounded-full appearance-none cursor-pointer',
         disabled && 'opacity-50 cursor-not-allowed'
       )}
     />
     {showValue && (
-      <span className="text-xs text-muted-foreground/70 min-w-[3.5rem] text-right">
+      <span className="min-w-[3.5rem] text-right text-xs tabular-nums text-muted-foreground/80">
         {value}{suffix}
       </span>
     )}

@@ -713,11 +713,7 @@ export async function lanceRowsToHits(
   const resolvedScope = mountScope !== undefined
     ? mountScope
     : resolveRetrievalMountScope(db, request.folderIds);
-  const folderFilter = resolvedScope !== null
-    ? new Set(resolvedScope.effectiveFolderIds)
-    : request.folderIds === null
-      ? null
-      : new Set(request.folderIds);
+  const folderFilter = resolvedScope?.effectiveFolderIds ?? request.folderIds;
   const mountedResourceSet =
     resolvedScope !== null && resolvedScope.mountedResourceIds.length > 0
       ? new Set(resolvedScope.mountedResourceIds)
@@ -730,14 +726,10 @@ export async function lanceRowsToHits(
     if (resource === undefined) continue;
     const resourceType = canonicalResourceType(resource.resourceType);
     if (typeFilter !== null && !typeFilter.has(resourceType)) continue;
-    const canonicalFolder = resourceFolderId(db, row.resource_id, resource.sourceId);
-    if (
-      folderFilter !== null
-      && !(canonicalFolder !== null && folderFilter.has(canonicalFolder))
-      && !(mountedResourceSet !== null && mountedResourceSet.has(row.resource_id))
-    ) {
-      continue;
-    }
+    const matchingFolder = resourceFolderId(db, row.resource_id, resource.sourceId, folderFilter);
+    if (folderFilter !== null && matchingFolder === null && !mountedResourceSet?.has(row.resource_id)) continue;
+    const canonicalFolder = matchingFolder ?? (folderFilter !== null
+      ? resourceFolderId(db, row.resource_id, resource.sourceId) : null);
     const metadata = parseJsonValue(row.metadata_json);
     const metadataRecord = asRecord(metadata);
     const pageValue = metadataRecord?.['page_index'];

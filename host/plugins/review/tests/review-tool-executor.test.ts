@@ -7,6 +7,16 @@ import { createStorageService } from '../../../platform/storage/service.ts';
 import type { AgentToolExecutor } from '../../agent-skills/api.ts';
 import type { ExecutionContext, ToolExecutor, ToolResultInfo } from '../../chat/api.ts';
 import type { Question } from '../../vfs-repos/api.ts';
+// boundary-allow cross-plugin-impl: mount real notes/vfs-repos/vfs plugins to verify note_set_review_date owner path
+import notesPlugin from '../../notes/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs-repos plugin for note_set_review_date owner path
+import vfsReposPlugin from '../../vfs-repos/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs-index plugin for note_set_review_date owner path
+import vfsIndexPlugin from '../../vfs-index/index.ts';
+// boundary-allow cross-plugin-impl: mount real vfs plugin for note_set_review_date owner path
+import vfsPlugin from '../../vfs/index.ts';
+import pathsPlugin from '../../../platform/paths/index.ts';
+import { createSettingsService } from '../../../platform/settings/index.ts';
 import review from '../index.ts';
 import {
   REVIEW_TOOL_NAMES, ReviewToolExecutor, afterSuccessfulMutation, parseReviewStatusFilter,
@@ -118,8 +128,11 @@ function frontendToolNames(): string[] {
 
 describe('ReviewToolExecutor definition', () => {
   it('handles exactly the published tool set, which is the frontend schema set', () => {
-    expect([...REVIEW_TOOL_NAMES]).toEqual(['review_get_due', 'review_schedule', 'review_plan_generate',
-      'review_submit', 'review_stats', 'review_suspend', 'review_resume', 'review_delete']);
+    expect([...REVIEW_TOOL_NAMES]).toEqual([
+      'review_get_due', 'review_schedule', 'review_plan_generate',
+      'review_submit', 'review_stats', 'review_suspend', 'review_resume', 'review_delete',
+      'daily_sprint_get', 'daily_sprint_build', 'note_set_review_date',
+    ]);
     expect([...REVIEW_TOOL_NAMES].sort()).toEqual(frontendToolNames().sort());
     const executor = new ReviewToolExecutor({
       service: () => null, getQuestion: () => null, questionBank: () => null, emit: () => undefined, log: silentToolLog,
@@ -139,8 +152,12 @@ describe('ReviewToolExecutor definition', () => {
     expect(Object.fromEntries(REVIEW_TOOL_NAMES.map(name => [name, executor.sensitivityLevel(name)]))).toEqual({
       review_get_due: 'low', review_schedule: 'medium', review_plan_generate: 'medium', review_submit: 'medium',
       review_stats: 'low', review_suspend: 'medium', review_resume: 'medium', review_delete: 'high',
+      daily_sprint_get: 'low', daily_sprint_build: 'low', note_set_review_date: 'medium',
     });
     expect(executor.sensitivityLevel('builtin-review_delete')).toBe('high');
+    expect(executor.hasDynamicSensitivity('builtin-daily_sprint_build')).toBe(true);
+    expect(executor.sensitivityLevelForCall('builtin-daily_sprint_build', {})).toBe('low');
+    expect(executor.sensitivityLevelForCall('builtin-daily_sprint_build', { enable_ai_variants: true })).toBe('medium');
   });
 
   it('ports the Rust argument helpers', () => {
@@ -346,9 +363,250 @@ describe('ReviewToolExecutor service failure text', () => {
       }) as never,
       getQuestion: () => null, questionBank: () => null, emit: () => undefined, log: silentToolLog,
     });
-    const stats = await call(executor, 'review_stats', {});
-    expect(stats.result).toMatchObject({ success: false, error: '获取复习统计失败: no such table: review_plans' });
-    const due = await call(executor, 'review_get_due', {});
-    expect(due.result).toMatchObject({ success: false, error: '查询到期复习失败: exam missing' });
+    const due = await call(executor, 'review_stats', {});
+    expect(due.result).toMatchObject({ success: false, error: '获取复习统计失败: no such table: review_plans' });
+    const dueList = await call(executor, 'review_get_due', {});
+    expect(dueList.result).toMatchObject({ success: false, error: '查询到期复习失败: exam missing' });
+  });
+
+  it('executes daily_sprint_get, daily_sprint_build (persisting preloadedPlan via PRE_BUDGET_OUTPUT while bounding model output), and note_set_review_date with OCC + custom prop preservation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'review-sprint-note-tools-'));
+    const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+    const mig = await storage.migrations.runAll();
+    expect(mig.success, mig.error ?? '').toBe(true);
+    const settings = createSettingsService({
+      db: () => storage.database('mistakes'),
+      secureStore: () => null,
+      secrets: { isSensitiveKey: () => false },
+    });
+    const registered: AgentToolExecutor[] = [];
+    const host = await createTestHost({
+      app: { dataDir: root },
+      plugins: [pathsPlugin, notesPlugin, vfsReposPlugin, vfsIndexPlugin, vfsPlugin, review],
+      provide: {
+        storage,
+        settings,
+        memoryConfig: { getRawSetting: (k: string) => settings.get(k) },
+        agentTools: {
+          registerToolExecutors: (executors: readonly AgentToolExecutor[]) => {
+            registered.push(...executors);
+            return { dispose: () => undefined };
+          },
+        },
+      },
+    });
+    cleanups.push(async () => {
+      await host.dispose();
+      storage.dispose();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const executor = registered.find((e) => e.name() === 'ReviewToolExecutor') as ToolExecutor;
+    expect(executor).toBeDefined();
+
+    // Seed due mistake question in vfs so daily_sprint_build has a real non-empty item
+    const vfsDb = storage.database('vfs');
+    insertExam(vfsDb, 'exam_sp');
+    insertQuestion(vfsDb, 'q_sp_1', 'exam_sp', 'card_sp_1', '求极限 lim_{x->0} sin(x)/x');
+    await call(executor, 'builtin-review_schedule', { exam_id: 'exam_sp', question_ids: ['q_sp_1'] });
+    vfsDb.run("UPDATE review_plans SET next_review_date = '2020-01-01', consecutive_failures = 2 WHERE question_id = 'q_sp_1'");
+
+    // 1. daily_sprint_get returns config & readiness
+    const sprintGet = await call(executor, 'builtin-daily_sprint_get', {});
+    expect(sprintGet.result.success).toBe(true);
+    expect(sprintGet.result.output).toMatchObject({
+      success: true,
+      config: { spaceId: null },
+      readiness: { breakdown: { mistakeDueCount: 1 } },
+    });
+
+    // 2. daily_sprint_build returns compact model summary while persisting full preloadedPlan via saveToolBlock & PRE_BUDGET_OUTPUT
+    const sprintBuild = await call(executor, 'builtin-daily_sprint_build', { sprint_budget_minutes: 20 });
+    expect(sprintBuild.result.success).toBe(true);
+    const modelOutput = sprintBuild.result.output as Record<string, unknown>;
+    expect(modelOutput.planSessionId).toEqual(expect.stringMatching(/^sprint_/));
+    expect(modelOutput.selectedCount).toBe(1);
+    expect(modelOutput.empty).toBe(false);
+    expect(modelOutput).not.toHaveProperty('preloadedPlan');
+
+    const preBudget = (sprintBuild.result as unknown as Record<symbol, unknown>)[Symbol.for('dstu.agent.preBudgetOutput')] as {
+      planSessionId: string;
+      preloadedPlan: { planSessionId: string; items: unknown[] };
+    };
+    expect(preBudget.preloadedPlan.planSessionId).toBe(modelOutput.planSessionId);
+    expect(preBudget.preloadedPlan.items).toHaveLength(1);
+    expect((sprintBuild.recorded.saved[0]?.output as { preloadedPlan?: { planSessionId: string } })?.preloadedPlan?.planSessionId)
+      .toBe(modelOutput.planSessionId);
+
+    // 3. note_set_review_date merges props.study_review_date under OCC while preserving study_mastery and custom props
+    const createdNote = host.ctx.notes.repository.createNote({
+      title: 'Taylor Series Summary',
+      content: '# Taylor Series\n\nKey remainder term.',
+      tags: ['calculus'],
+    });
+    vfsDb.run(
+      'UPDATE notes SET props = ?1 WHERE id = ?2',
+      [JSON.stringify({ study_mastery: 0.75, custom_badge: 'important' }), createdNote.id],
+    );
+    const baselineNote = host.ctx.notes.repository.getNote(createdNote.id)!;
+
+    const setDateRes = await call(executor, 'builtin-note_set_review_date', {
+      note_id: createdNote.id,
+      date: '2026-12-18',
+      expected_updated_at: baselineNote.updatedAt,
+    });
+    expect(setDateRes.result.success).toBe(true);
+    const setDateOut = setDateRes.result.output as {
+      review_date: string | null;
+      updatedAt: string;
+      props: Record<string, unknown>;
+    };
+    expect(setDateOut.review_date).toBe('2026-12-18');
+    expect(setDateOut.props).toEqual({
+      study_mastery: 0.75,
+      custom_badge: 'important',
+      study_review_date: '2026-12-18',
+    });
+
+    // Stale expected_updated_at fails closed with structured NOTE_REVIEW_DATE_CONFLICT
+    const staleDateRes = await call(executor, 'builtin-note_set_review_date', {
+      note_id: createdNote.id,
+      date: '2026-12-19',
+      expected_updated_at: '2020-01-01T00:00:00.000Z',
+    });
+    expect(staleDateRes.result.success).toBe(false);
+    expect(JSON.parse(staleDateRes.result.error!)).toMatchObject({
+      code: 'NOTE_REVIEW_DATE_CONFLICT',
+      note_id: createdNote.id,
+      retryable: false,
+    });
+
+    // Clearing with date: null removes study_review_date while preserving study_mastery & custom_badge
+    const clearDateRes = await call(executor, 'builtin-note_set_review_date', {
+      note_id: createdNote.id,
+      date: null,
+      expected_updated_at: setDateOut.updatedAt,
+    });
+    expect(clearDateRes.result.success).toBe(true);
+    expect((clearDateRes.result.output as { props: Record<string, unknown> }).props).toEqual({
+      study_mastery: 0.75,
+      custom_badge: 'important',
+    });
+
+    // 4. [P1-1] System/memory exclusion, cross-space denial without OCC timestamp leak, and fail-closed on unavailable
+    const nowMs = Date.now();
+    for (const [fid, title, parentId] of [
+      ['fld_rev_sys', '__system__', undefined],
+      ['fld_rev_mem_a', 'space_a_mem', 'fld_rev_sys'],
+      ['fld_rev_kb_a', 'Space A KB', undefined],
+      ['fld_rev_kb_b', 'Space B KB', undefined],
+    ] as const) {
+      host.ctx.vfsRepo.folders.createFolder(vfsDb, {
+        id: fid,
+        parentId,
+        title,
+        isExpanded: true,
+        isFavorite: false,
+        sortOrder: 0,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    }
+    host.ctx.vfsRepo.studySpaces.upsertProfile(vfsDb, {
+      spaceId: 'grp_rev_a',
+      rootFolderId: 'fld_rev_kb_a',
+      memoryFolderId: 'fld_rev_mem_a',
+      memoryScope: 'space_isolated',
+    });
+
+    const memNote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Memory Private Note', content: 'Private memory content', tags: [] },
+      'fld_rev_mem_a',
+    );
+    const spaceANote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Space A Physics Note', content: 'Space A content', tags: [] },
+      'fld_rev_kb_a',
+    );
+    const spaceBNote = host.ctx.notes.repository.createNoteInFolder(
+      { title: 'Space B Chemistry Note', content: 'Space B content', tags: [] },
+      'fld_rev_kb_b',
+    );
+
+    const callScoped = async (args: unknown, studyOverrides: Partial<ExecutionContext>) => {
+      const { ctx, recorded } = executionContext(true);
+      Object.assign(ctx, studyOverrides);
+      const result = await executor.execute(
+        { id: 'call_scoped_rev', name: 'builtin-note_set_review_date', arguments: args },
+        ctx,
+      );
+      return { result, recorded };
+    };
+
+    // Unconditional denial on memory note even with unscoped context AND stale expected_updated_at (must NOT leak current_updated_at)
+    const memDenied = await callScoped(
+      { note_id: memNote.id, date: '2026-12-25', expected_updated_at: '2020-01-01T00:00:00.000Z' },
+      { study_context: null, study_context_resolution: null },
+    );
+    expect(memDenied.result.success).toBe(false);
+    expect(memDenied.result.error).not.toContain('NOTE_REVIEW_DATE_CONFLICT');
+    expect(memDenied.result.error).not.toContain(memNote.updatedAt);
+
+    const spaceBCtxOverrides: Partial<ExecutionContext> = {
+      study_context: {
+        sessionId: 'sess_rev_b',
+        spaceId: 'grp_rev_b',
+        workspaceId: null,
+        runtimeRootId: null,
+        rootFolderId: 'fld_rev_kb_b',
+        spaceRootFolderPath: null,
+        folderIds: ['fld_rev_kb_b'],
+        mountedResourceIds: [],
+        memoryFolderId: null,
+        contextLabel: 'Space B KB',
+        memoryScope: 'space_isolated',
+        kbRestricted: true,
+      },
+      study_context_resolution: {
+        kind: 'resolved',
+        value: {
+          sessionId: 'sess_rev_b',
+          spaceId: 'grp_rev_b',
+          workspaceId: null,
+          runtimeRootId: null,
+          rootFolderId: 'fld_rev_kb_b',
+          spaceRootFolderPath: null,
+          folderIds: ['fld_rev_kb_b'],
+          mountedResourceIds: [],
+          memoryFolderId: null,
+          contextLabel: 'Space B KB',
+          memoryScope: 'space_isolated',
+          kbRestricted: true,
+        },
+      },
+    };
+
+    // Session B cannot set review date on Space A's KB note (and must not leak Space A's updatedAt via conflict error)
+    const crossSpaceDenied = await callScoped(
+      { note_id: spaceANote.id, date: '2026-12-25', expected_updated_at: '2020-01-01T00:00:00.000Z' },
+      spaceBCtxOverrides,
+    );
+    expect(crossSpaceDenied.result.success).toBe(false);
+    expect(crossSpaceDenied.result.error).not.toContain('NOTE_REVIEW_DATE_CONFLICT');
+    expect(crossSpaceDenied.result.error).not.toContain(spaceANote.updatedAt);
+
+    // Session B CAN set review date on Space B's own KB note
+    const inScopeAllowed = await callScoped(
+      { note_id: spaceBNote.id, date: '2026-12-25', expected_updated_at: spaceBNote.updatedAt },
+      spaceBCtxOverrides,
+    );
+    expect(inScopeAllowed.result.success).toBe(true);
+
+    // Unavailable study_context_resolution fails closed
+    const unavailableDenied = await callScoped(
+      { note_id: spaceBNote.id, date: '2026-12-26', expected_updated_at: spaceBNote.updatedAt },
+      { study_context_resolution: { kind: 'unavailable', reason: 'group_not_found' } },
+    );
+    expect(unavailableDenied.result.success).toBe(false);
+    expect(unavailableDenied.result.error).toContain('group_not_found');
   });
 });

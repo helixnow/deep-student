@@ -4,7 +4,16 @@
  * Smart/batch writes, curation and learner-profile bodies live in `memory-tools-curation.ts`;
  * argument parsing and routing tables stay in `memory-executor.ts`.
  */
-import type { ExecutionContext, ToolCall, ToolConcurrency, ToolExecutor, ToolResultInfo, ToolSensitivity } from '../../chat/api.ts';
+import type {
+  ExecutionContext,
+  ToolCall,
+  ToolConcurrency,
+  ToolExecutor,
+  ToolResultInfo,
+  ToolSensitivity,
+  TurnStudyContext,
+} from '../../chat/api.ts';
+import type { MemoryOperationScope } from '../api.ts';
 import { containsSensitivePattern } from './json.ts';
 import {
   MEMORY_TOOL_NAMES, listPagination, memoryConcurrency, memorySensitivity, needsRootBootstrap,
@@ -15,6 +24,67 @@ import type { MemoryServiceImpl, WriteMode } from './service.ts';
 
 /** Memory tools with host execution bodies (all of Rust `is_memory_tool`). */
 export const MEMORY_EXECUTABLE_TOOL_NAMES = MEMORY_TOOL_NAMES;
+
+const READ_ONLY_MEMORY_TOOLS = new Set<string>([
+  'memory_search',
+  'memory_read',
+  'memory_list',
+  'memory_export_all',
+  'learner_profile_get',
+  'memory_rule_list',
+]);
+
+function studyContextToMemoryScope(ctx: ExecutionContext, study: TurnStudyContext): MemoryOperationScope {
+  return {
+    sessionId: ctx.session_id,
+    messageId: ctx.message_id,
+    spaceId: study.spaceId,
+    namespaceFolderId: study.memoryFolderId ?? null,
+    workspaceId: study.workspaceId,
+    rootFolderId: study.rootFolderId,
+    contextLabel: study.contextLabel,
+    memoryScope: study.memoryScope,
+  };
+}
+
+function resolveToolMemoryScope(ctx: ExecutionContext): MemoryOperationScope | undefined {
+  if (ctx.study_context_resolution !== undefined && ctx.study_context_resolution !== null) {
+    if (ctx.study_context_resolution.kind === 'unavailable') {
+      return {
+        sessionId: ctx.session_id,
+        messageId: ctx.message_id,
+        spaceId: null,
+        memoryScope: 'global_only',
+        unavailable: true,
+        unavailableReason: ctx.study_context_resolution.reason,
+      };
+    }
+    return studyContextToMemoryScope(ctx, ctx.study_context_resolution.value);
+  }
+  if (ctx.study_context !== undefined && ctx.study_context !== null) {
+    return studyContextToMemoryScope(ctx, ctx.study_context);
+  }
+  if (ctx.chat_v2_db !== null && ctx.chat_v2_db !== undefined && ctx.services && typeof ctx.services.get === 'function') {
+    const scopePort = ctx.services.get('chatRetrievalScope');
+    if (scopePort?.resolveTurnStudyContext && ctx.session_id) {
+      const resolution = scopePort.resolveTurnStudyContext(ctx.chat_v2_db, ctx.session_id);
+      if (resolution.kind === 'resolved') {
+        return studyContextToMemoryScope(ctx, resolution.value);
+      }
+      if (resolution.reason !== 'session_not_found') {
+        return {
+          sessionId: ctx.session_id,
+          messageId: ctx.message_id,
+          spaceId: null,
+          memoryScope: 'global_only',
+          unavailable: true,
+          unavailableReason: resolution.reason,
+        };
+      }
+    }
+  }
+  return undefined;
+}
 
 /** Rust per-tool `ctx.is_cancelled()` errors raised before `get_service`. */
 const CANCELLED_BEFORE_START: Record<string, () => string> = {
@@ -163,10 +233,21 @@ export class MemoryToolExecutor implements ToolExecutor {
       const label = stripped.replace('memory_', '').replace('update_by_id', 'update');
       throw new Error(early === undefined ? `Memory ${label} cancelled before start` : early());
     }
-    const service = this.service();
-    const hint = this.ensureRootConfigured(service);
-    if (hint !== null) return hint;
-    return body(args, service, ctx);
+    const rawService = this.service();
+    const scope = resolveToolMemoryScope(ctx);
+    const readOnly = READ_ONLY_MEMORY_TOOLS.has(stripped);
+    if (scope?.unavailable && !readOnly) {
+      throw new Error(`Memory namespace unavailable: ${scope.unavailableReason ?? 'unavailable'}`);
+    }
+    if (readOnly) {
+      try { rawService.getConfig(); }
+      catch (error) { return { error: '记忆功能配置读取失败', details: errorText(error) }; }
+    } else {
+      const hint = this.ensureRootConfigured(rawService);
+      if (hint !== null) return hint;
+    }
+    const scopedService = scope === undefined ? rawService : rawService.scoped(scope);
+    return body(args, scopedService, ctx);
   }
 
   /** memory_executor.rs:448 `get_service`. */
@@ -226,11 +307,11 @@ export class MemoryToolExecutor implements ToolExecutor {
       const usedId = note.noteId;
       queueMicrotask(() => service.recordUsed([usedId]));
     }
-    const tags = service.getTags(note.noteId);
-    const references = tags.filter(tag => tag.startsWith('_ref:')).map(tag => tag.slice('_ref:'.length));
-    let related = references;
-    try { related = service.filterAlive(references); }
-    catch (error) { this.deps.log.warn(`[MemoryToolExecutor] Failed to filter dangling _ref targets: ${errorText(error)}`); }
+    const rawTags = service.getTags(note.noteId);
+    const tags = rawTags.filter(tag => !tag.startsWith('_ref:'));
+    let related: string[] = [];
+    try { related = service.getRelated(note.noteId); }
+    catch (error) { this.deps.log.warn(`[MemoryToolExecutor] Failed to resolve scoped _ref targets: ${errorText(error)}`); }
     return {
       found: true, note_id: note.noteId, title: note.title, content: note.content, folder_path: note.folderPath,
       tags, related_note_ids: related, updated_at: note.updatedAt,

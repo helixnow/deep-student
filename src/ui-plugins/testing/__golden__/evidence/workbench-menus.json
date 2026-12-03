@@ -38,7 +38,7 @@
             "submenu": false
           },
           {
-            "label": "打开资源库",
+            "label": "打开资料库",
             "testId": null,
             "shortcut": null,
             "disabled": false,
@@ -448,7 +448,7 @@
             "submenu": false
           },
           {
-            "label": "打开资源库",
+            "label": "打开资料库",
             "testId": null,
             "shortcut": null,
             "disabled": false,

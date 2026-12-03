@@ -2,17 +2,24 @@
 export type {
   BrowserStateResult, BrowserSnapshotResult, BrowserDownloadObservation,
   BrowserDownloadState, ControlMode, HistoryEntry, SurfaceCssOcclusion,
+  BrowserSharedTabState, BrowserPendingHandoffState, BrowserResumeAgentControlResult,
 } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 
 import type { JsonValue } from '../mcp/api.ts';
-import type { BrowserSessionState } from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
+import type {
+  BrowserResumeAgentControlResult, BrowserSessionState,
+} from '../../../contracts/ipc/generated/L19-mcp-browser.ts';
 import type { BrowserToolPolicy } from './src/tool-executor.ts';
 import type { IndexWebpageToolPolicy } from './src/index-webpage.ts';
 import type { IpAddress } from '../../platform/net-policy/api.ts';
 import type { WebSearchFallback } from '../llm/api.ts';
 
 /** Settings-side gate used by other lanes (Rust `assert_settings_gates_open`). */
-export { assertSettingsGatesOpen } from './src/service.ts';
+export {
+  assertSettingsGatesOpen, deriveBrowserEffectiveCapability, isBrowserAgentControlEnabled,
+} from './src/service.ts';
+export type { BrowserCapabilityStatus, BrowserEffectiveCapability } from './src/service.ts';
+export { boundSharedTitle, sanitizeSharedOrigin } from './src/session.ts';
 
 /**
  * `BrowserToolExecutor` / `IndexWebpageToolExecutor` 的无副作用策略面。
@@ -210,7 +217,38 @@ export interface BrowserService {
   getHostFactsForChatSession?(chatSessionId: string): BrowserHostFacts | null;
   listDownloads(sessionId: string): import('../../../contracts/ipc/generated/L19-mcp-browser.ts').BrowserDownloadObservation[];
   listTaskDownloads(chatSessionId: string): import('../../../contracts/ipc/generated/L19-mcp-browser.ts').BrowserDownloadObservation[];
-  takeOver(): Promise<BrowserSessionState>;
+  getEffectiveCapability?(): import('./src/service.ts').BrowserEffectiveCapability;
+  shareTab?(options: {
+    sessionId?: string | null;
+    chatSessionId: string;
+    tabId?: string | null;
+    revoke?: boolean | null;
+  }): Promise<BrowserSessionState>;
+  resumeAgentControl?(options?: {
+    sessionId?: string | null;
+    handoffId?: string | null;
+    chatSessionId?: string | null;
+    tabId?: string | null;
+    cancel?: boolean | null;
+  }): Promise<BrowserResumeAgentControlResult>;
+  resolveLiveTab?(sessionId: string): Promise<{
+    tabId: string;
+    url: string;
+    title: string;
+    tabs: BrowserTabInfo[];
+  }>;
+  bindPendingHandoffContext?(context: {
+    chatSessionId: string;
+    messageId?: string | null;
+    variantId?: string | null;
+    blockId?: string | null;
+    toolCallId?: string | null;
+    tabId?: string | null;
+    origin?: string | null;
+    reason?: string;
+  }): import('../../../contracts/ipc/generated/L19-mcp-browser.ts').BrowserPendingHandoffState | null;
+  getTakeoverGeneration?(): number;
+  takeOver(): Promise<BrowserSessionState> | BrowserSessionState;
   takeOverWithReason(reason: string): BrowserSessionState;
   setAgentControl(): BrowserSessionState;
   isBlockedByUserTakeover(): boolean;

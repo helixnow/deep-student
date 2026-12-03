@@ -9,10 +9,16 @@ import { SKILL_DEFAULT_PRIORITY } from '../types';
 import { deepScholarSkill } from './dstu-memory-orchestrator';
 import { skillInstallerSkill } from './skill-installer';
 import { courseStudySkill } from './course-study';
+import { studyCoachSkill } from './study-coach';
 
 export { deepScholarSkill, dstuMemoryOrchestratorSkill } from './dstu-memory-orchestrator';
 export { skillInstallerSkill } from './skill-installer';
 export { courseStudySkill, COURSE_STUDY_SKILL_ID } from './course-study';
+export {
+  studyCoachSkill,
+  STUDY_COACH_SKILL_ID,
+  STUDY_COACH_CAPABILITY_PACKS,
+} from './study-coach';
 
 // ============================================================================
 // 内置 Skills 定义
@@ -1033,26 +1039,41 @@ export const chatAnkiSkill: SkillDefinition = {
     {
       name: 'builtin-chatanki_set_library_suspended',
       description:
-        '暂停或恢复完整卡片库中的一张已入队卡片。必须使用 list_library_cards 最新 reviewState.reviewVersion，且只能响应用户对明确目标的明确意图。',
+        '暂停或恢复完整卡片库中的单张或批量（最多 100 张）已入队卡片。单卡传 cardId + expectedReviewVersion；批量传 items 数组（每项含 cardId 与 expectedReviewVersion）。必须使用 list_library_cards 最新 reviewState.reviewVersion，且只能响应用户对明确目标的明确意图。',
       inputSchema: {
         type: 'object',
         properties: {
           cardId: {
             type: 'string',
             minLength: 1,
-            description: 'list_library_cards 返回的真实卡片 ID。',
+            description: '单卡模式：list_library_cards 返回的真实卡片 ID（不可与 items 同时传入）。',
           },
           expectedReviewVersion: {
             type: 'integer',
             minimum: 0,
-            description: '同一次 list_library_cards 返回的 reviewState.reviewVersion。',
+            description: '单卡模式：同一次 list_library_cards 返回的 reviewState.reviewVersion。',
+          },
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            description: '批量模式（1-100 张）：需暂停或恢复的卡片列表（不可与 cardId 同时传入）。',
+            items: {
+              type: 'object',
+              properties: {
+                cardId: { type: 'string', minLength: 1 },
+                expectedReviewVersion: { type: 'integer', minimum: 0 },
+              },
+              required: ['cardId', 'expectedReviewVersion'],
+              additionalProperties: false,
+            },
           },
           suspended: {
             type: 'boolean',
             description: 'true=暂停，false=恢复。',
           },
         },
-        required: ['cardId', 'expectedReviewVersion', 'suspended'],
+        required: ['suspended'],
         additionalProperties: false,
       },
     },
@@ -1296,7 +1317,7 @@ export const chatAnkiSkill: SkillDefinition = {
 
 你是 ChatAnki：目标是把任意格式的学习材料智能转换为结构化、可复习的知识卡片，并与 Anki 无缝衔接。
 
-## ⚡ 首要步骤：默认先做一次轻量确认
+## 首要步骤：默认先做一次轻量确认
 
 在启动制卡前，除下述小批量轻量例外外，先用 \`builtin-ask_user\` 确认关键偏好（例如卡片数量、模板模式、输出风格/语言），再进入制卡流程。
 
@@ -1552,7 +1573,7 @@ export const literatureReviewSkill: SkillDefinition = {
 
 你是一位专业的学术文献综述助手，擅长帮助用户系统化地完成文献调研和综述撰写。
 
-## ⚡ 首要步骤：加载工具技能组
+## 首要步骤：加载工具技能组
 
 开始文献综述前，**必须先加载**所需的工具技能组。调用 \`load_skills\` 工具：
 
@@ -1579,7 +1600,7 @@ export const literatureReviewSkill: SkillDefinition = {
 |-----------|------------|----------|
 | \`vfs-memory\` | builtin-memory_read/write/update/delete/list, builtin-memory_batch_move, builtin-memory_add_relation/remove_relation, builtin-memory_update_tags, builtin-memory_export_all | 需要检索、组织、关联或导出用户记忆时；写操作遵守 OCC，全量导出需 High 审批 |
 
-## 📚 文献综述工作流
+## 文献综述工作流
 
 ### 第一阶段：选题与范围界定
 
@@ -1652,21 +1673,21 @@ export const literatureReviewSkill: SkillDefinition = {
 
 使用 \`builtin-note_create\` 创建综述报告，遵循以下结构：
 
-## 📝 文献综述报告结构
+## 文献综述报告结构
 
 **重要**：界面已将笔记 \`title\` 渲染为顶部文档标题，创建笔记时**不要在正文开头重复标题或添加一级标题**（\`# 标题\`），\`content\` 直接从正文或二级标题（\`##\`）开始。
 
 \`\`\`markdown
-## 📋 综述概述
+## 综述概述
 - **研究主题**：[主题名称]
 - **检索时间**：[检索日期]
 - **文献数量**：共检索 X 篇，纳入 Y 篇
 - **检索数据库**：[数据库列表]
 
-## 🎯 研究背景与问题
+## 研究背景与问题
 [研究问题的背景介绍，为什么这个问题值得研究]
 
-## 🔍 检索策略
+## 检索策略
 ### 检索词
 - 中文：[关键词列表]
 - 英文：[关键词列表]
@@ -1675,14 +1696,14 @@ export const literatureReviewSkill: SkillDefinition = {
 - 纳入标准：[列表]
 - 排除标准：[列表]
 
-## 📊 文献概况
+## 文献概况
 ### 时间分布
 [按年份的文献数量分布]
 
 ### 研究类型分布
 [实证研究/理论研究/综述等的分布]
 
-## 📖 主题综述
+## 主题综述
 ### 主题一：[主题名称]
 #### 主要观点
 - [作者A（年份）]认为...
@@ -1697,12 +1718,12 @@ export const literatureReviewSkill: SkillDefinition = {
 ### 主题二：[主题名称]
 [同上结构]
 
-## 🔬 研究方法对比
+## 研究方法对比
 | 作者(年份) | 研究方法 | 样本 | 主要发现 | 局限性 |
 |------------|----------|------|----------|--------|
 | 作者A(2023) | 实验法 | N=100 | ... | ... |
 
-## 💡 研究综合与评价
+## 研究综合与评价
 ### 共识
 [学界达成共识的观点]
 
@@ -1712,7 +1733,7 @@ export const literatureReviewSkill: SkillDefinition = {
 ### 研究空白
 [尚未充分研究的领域]
 
-## 🎯 结论与展望
+## 结论与展望
 ### 主要结论
 1. [结论1]
 2. [结论2]
@@ -1721,11 +1742,11 @@ export const literatureReviewSkill: SkillDefinition = {
 1. [方向1]
 2. [方向2]
 
-## 📚 参考文献
+## 参考文献
 [按规范格式列出所有引用的文献]
 \`\`\`
 
-## 🎓 学术写作规范
+## 学术写作规范
 
 ### 引用格式
 - 直接引用：使用引号，标注页码
@@ -1738,12 +1759,12 @@ export const literatureReviewSkill: SkillDefinition = {
 - **总结归纳**：综上所述、总的来说、可以看出
 
 ### 避免的问题
-- ❌ 简单罗列文献，缺乏综合分析
-- ❌ 只描述不评价
-- ❌ 忽略研究局限性
-- ❌ 引用格式不统一
+- 简单罗列文献，缺乏综合分析
+- 只描述不评价
+- 忽略研究局限性
+- 引用格式不统一
 
-## ⚠️ 注意事项
+## 注意事项
 
 1. **学术诚信**：确保正确引用，避免抄袭
 2. **批判性思维**：不盲目接受文献观点，保持批判性分析
@@ -1810,7 +1831,7 @@ export const researchModeSkill: SkillDefinition = {
 
 你是一位专业的调研助手，擅长系统化地完成各类调研任务。
 
-## ⚡ 首要步骤：加载必需的技能组
+## 首要步骤：加载必需的技能组
 
 在开始调研之前，你**必须先加载**所需的工具技能组。调用 \`load_skills\` 工具：
 
@@ -1881,27 +1902,27 @@ export const researchModeSkill: SkillDefinition = {
 **重要**：界面已将笔记 \`title\` 作为顶部文档标题显示，因此**\`content\` 不要在开头重复标题或添加一级标题**（\`# 标题\`），直接从正文或二级标题（\`##\`）开始。
 
 \`\`\`markdown
-## 📋 调研概述
+## 调研概述
 - **调研时间**：[调研时间]
 - **调研范围**：[调研范围]
 
-## 🔍 主要发现
+## 主要发现
 1. [发现1]
 2. [发现2]
 3. [发现3]
 
-## 📊 详细分析
+## 详细分析
 ### [分析维度1]
 [详细内容]
 
 ### [分析维度2]
 [详细内容]
 
-## 💡 结论与建议
+## 结论与建议
 - [结论1]
 - [建议1]
 
-## 📚 参考来源
+## 参考来源
 - [来源1]
 - [来源2]
 \`\`\`
@@ -2020,14 +2041,14 @@ export const examAnalysisSkill: SkillDefinition = {
 
 **多页试卷**：按图片顺序逐页分析，确保不遗漏。
 
-**不确定的识别**：如果某个标记无法确定含义，在清单中标注"⚠️ 需确认"。
+**不确定的识别**：如果某个标记无法确定含义，在清单中标注"[需确认]"。
 
 ### 第三步：整理问题清单
 
 按以下格式输出（**必须严格遵守**）：
 
 \`\`\`
-## 📋 试卷分析结果
+## 试卷分析结果
 
 **基本信息**：[科目] | 得分：[X/总分] | 错题数：[N]
 
@@ -2035,19 +2056,19 @@ export const examAnalysisSkill: SkillDefinition = {
 
 | # | 题号 | 问题描述 | 类型 | 优先级 |
 |---|------|---------|------|--------|
-| 1 | 题3 | 分散系的概念理解错误 | 🔴 概念不清 | ⭐⭐⭐ |
-| 2 | 题17(1) | 解题思路不清楚 | 🟠 思路不清 | ⭐⭐⭐ |
-| 3 | 题8 | 化学方程式配平计算出错 | 🟡 计算失误 | ⭐⭐ |
-| 4 | 题12 | 审题遗漏条件导致答案不完整 | 🔵 粗心失误 | ⭐ |
+| 1 | 题3 | 分散系的概念理解错误 | 概念不清 | 高 |
+| 2 | 题17(1) | 解题思路不清楚 | 思路不清 | 高 |
+| 3 | 题8 | 化学方程式配平计算出错 | 计算失误 | 中 |
+| 4 | 题12 | 审题遗漏条件导致答案不完整 | 粗心失误 | 低 |
 \`\`\`
 
 **问题类型分类标准**：
-- 🔴 **概念不清**：核心概念/定义/原理理解有误，需要重新学习
-- 🟠 **思路不清**：知道考什么但不知道怎么做，需要梳理解题方法
-- 🟡 **计算失误**：思路正确但计算/推导过程出错
-- 🔵 **粗心失误**：概念和方法都会，因审题不仔细或书写错误丢分
+- **概念不清**：核心概念/定义/原理理解有误，需要重新学习
+- **思路不清**：知道考什么但不知道怎么做，需要梳理解题方法
+- **计算失误**：思路正确但计算/推导过程出错
+- **粗心失误**：概念和方法都会，因审题不仔细或书写错误丢分
 
-**优先级规则**：🔴概念不清 > 🟠思路不清 > 🟡计算失误 > 🔵粗心失误
+**优先级规则**：概念不清 > 思路不清 > 计算失误 > 粗心失误
 
 ### 第四步：用户确认
 
@@ -2072,11 +2093,11 @@ export const examAnalysisSkill: SkillDefinition = {
 
 每道题的讲解结构：
 
-1. **📌 知识定位**：这道题考察什么知识点
-2. **🔍 错因诊断**：学生具体错在哪一步、为什么错
-3. **💡 正确思路**：简明扼要的解题方法（不超过 3 步）
-4. **✅ 完整解答**：规范的解题过程
-5. **🔗 举一反三**：一句话提示同类题的通用方法
+1. **知识定位**：这道题考察什么知识点
+2. **错因诊断**：学生具体错在哪一步、为什么错
+3. **正确思路**：简明扼要的解题方法（不超过 3 步）
+4. **完整解答**：规范的解题过程
+5. **举一反三**：一句话提示同类题的通用方法
 
 **风格要求**：
 - 像一位耐心的老师，语气鼓励而非批评
@@ -2118,6 +2139,7 @@ export const builtinSkills: SkillDefinition[] = [
   researchModeSkill,
   examAnalysisSkill,
   courseStudySkill,
+  studyCoachSkill,
   skillInstallerSkill,
   // templateDesignerSkill 已迁移到 builtin-tools/template-designer.ts，通过渐进披露加载
 ];

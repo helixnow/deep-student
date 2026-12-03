@@ -600,13 +600,19 @@
      否则文件路径、会话摘要与命令名同行争抢 ~300px 行宽，
      描述几乎必被省略号吞掉。max-width 保证列向布局下省略号仍生效。 */
   .command-palette-item-left {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
   }
 
-  .command-palette-item-name,
+  .command-palette-item-name {
+    max-width: calc(100% - 28px);
+  }
+
   .command-palette-item-description {
+    flex-basis: 100%;
+    padding-left: 28px;
     max-width: 100%;
   }
 

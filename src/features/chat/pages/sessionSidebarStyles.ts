@@ -19,7 +19,7 @@ export function getSidebarStudyRowClassName({
   dragging = false,
   className,
 }: SidebarStudyRowClassOptions): string {
-  const sharedRowClasses = 'group flex min-h-[2.75rem] w-full min-w-0 shrink-0 items-center rounded-2xl border border-transparent px-2.5 py-1.5 transition-[background-color,color,box-shadow] duration-150';
+  const sharedRowClasses = 'group flex min-h-[2.125rem] w-full min-w-0 shrink-0 items-center rounded-[10px] border border-transparent px-2.5 py-1 transition-[background-color,color,box-shadow] duration-150 [@media(pointer:coarse)]:min-h-[2.75rem] [@media(pointer:coarse)]:rounded-2xl [@media(pointer:coarse)]:py-1.5';
 
   if (variant === 'section') {
     return cn(

@@ -23,7 +23,7 @@ import {
   isOpaqueDocumentId, readAllBytesBounded, resolveFileInfo, takeStagedUpload, type StagedFile,
 } from '../../../platform/storage/node.ts';
 import type { Textbook, TextbookImportProgress } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
-import type { VfsDatabase } from '../../vfs/api.ts';
+import { ensureVfsItemFolderPlacement, type VfsDatabase, type VfsItemPlacementReceipt } from '../../vfs/api.ts';
 import type { PdfProcessingService } from '../../vfs-index/api.ts';
 import {
   DEFAULT_PDF_PREVIEW_CONFIG,
@@ -34,7 +34,7 @@ import {
   type VfsReposService,
   type VfsTextbook,
 } from '../../vfs-repos/api.ts';
-import type { DocsService } from '../api.ts';
+import type { DocsService, TextbookImportItemReceipt } from '../api.ts';
 import { MAX_TEXTBOOK_IMPORT_BYTES, toTextbook } from './textbooks.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 
@@ -63,7 +63,7 @@ export interface TextbooksAddDeps {
   database(): VfsDatabase | undefined;
   /** L11 仓储；index.ts 的 `vfsRepo()` 缺失时抛 configuration CommandError。 */
   repos(): Pick<VfsReposService, 'textbooks' | 'blobs' | 'folders'> &
-    Partial<Pick<VfsReposService, 'attachmentProcessing'>>;
+    Partial<Pick<VfsReposService, 'attachmentProcessing' | 'studySpaces'>>;
   docs: Pick<DocsService,
     'checkPdfEncryptionBytes' | 'extractPagedTextFromBytes' | 'extractTextFromBytes' | 'isPlainTextCodeExtension'>;
   /** `render_pdf_preview_with_progress(conn, blobs_dir, bytes, &PdfPreviewConfig::default(), cb)`。 */
@@ -87,6 +87,11 @@ export interface TextbooksAddDeps {
 export interface TextbooksAddArgs {
   sources: string[];
   folderId?: string | null;
+  spaceId?: string | null;
+}
+
+function isEncryptionErrorMessage(message: string): boolean {
+  return /encrypt|加密|受密码保护|password/i.test(message);
 }
 
 /** Rust `AppError`/`VfsError`/`ParsingError` 的 Display：AppError 是带 message 的普通对象。 */
@@ -172,9 +177,16 @@ function fail(appError: AppError): never {
 }
 
 export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArgs): Promise<Textbook[]> {
+  return (await textbooksAddWithReceipts(deps, args)).textbooks;
+}
+
+export async function textbooksAddWithReceipts(
+  deps: TextbooksAddDeps,
+  args: TextbooksAddArgs,
+): Promise<{ textbooks: Textbook[]; receipts: TextbookImportItemReceipt[] }> {
   const { sources } = args;
   const folderId = args.folderId ?? null;
-  if (sources.length === 0) return [];
+  if (sources.length === 0) return { textbooks: [], receipts: [] };
 
   const database = deps.database();
   if (database === undefined) {
@@ -187,7 +199,7 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
 
   const emitProgress = (fileName: string, stage: string, currentPage: number | null,
     totalPages: number | null, progress: number, error: string | null): void => {
-    log.info(`📤 [Textbook] 发送进度事件: file=${fileName}, stage=${stage}, page=${
+    log.info(`[Textbook] 发送进度事件: file=${fileName}, stage=${stage}, page=${
       debugOptionNumber(currentPage)}/${debugOptionNumber(totalPages)}, progress=${progress}%`);
     const payload: TextbookImportProgress = {
       file_name: fileName,
@@ -203,13 +215,31 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
     }
   };
 
-  /** `attach_textbook_to_folder`（:43-60）：best-effort，失败只 warn。 */
-  const attachTextbookToFolder = (textbookId: string): void => {
-    if (folderId === null) return;
+  /**
+   * Attaches or mounts an existing textbook into `folderId`.
+   * Restored (previously soft-deleted) textbooks rebind canonically; active textbooks already placed
+   * in another folder gain a zero-copy `vfs_space_mounts` link so the first folder keeps its item.
+   */
+  const attachExistingTextbookToFolder = (
+    textbookId: string,
+    wasActive: boolean,
+  ): VfsItemPlacementReceipt | null => {
+    if (folderId === null) return null;
     try {
-      repos.folders.addItemToFolder(database.getConnSafe(), newFolderItem(folderId, textbookId));
+      const conn = database.getConnSafe();
+      if (wasActive && repos.studySpaces) {
+        return ensureVfsItemFolderPlacement(conn, repos as VfsReposService, {
+          itemType: 'file',
+          itemId: textbookId,
+          targetFolderId: folderId,
+          spaceId: args.spaceId ?? null,
+        });
+      }
+      repos.folders.addItemToFolder(conn, newFolderItem(folderId, textbookId));
+      return { placement: 'canonical', folderId, canonicalFolderId: folderId };
     } catch (error) {
       log.warn(`[Textbooks] Failed to attach textbook ${textbookId} to folder ${folderId}: ${errorText(error)}`);
+      return null;
     }
   };
 
@@ -233,6 +263,7 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
 
   const STAGED_PREFIX = 'dstu-staged:';
   const out: Textbook[] = [];
+  const receipts: TextbookImportItemReceipt[] = [];
   const skippedReasons: string[] = [];
 
   for (const rawSrc of sources) {
@@ -252,6 +283,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
           log.warn(`[Textbooks] ${reason}`);
           emitProgress(rawSrc, 'error', null, null, 0, `读取上传文件失败: ${message}`);
           skippedReasons.push(reason);
+          receipts.push({
+            source: rawSrc,
+            fileName: rawSrc,
+            status: 'failed',
+            encrypted: false,
+            error: `读取上传文件失败: ${message}`,
+          });
           continue;
         }
         src = staged.path();
@@ -279,6 +317,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
           log.warn(`[Textbooks] ${reason}`);
           emitProgress(displayName, 'error', null, null, 0, `不支持的文件格式: ${resolvedExt}`);
           skippedReasons.push(reason);
+          receipts.push({
+            source: rawSrc,
+            fileName: displayName,
+            status: 'failed',
+            encrypted: false,
+            error: `不支持的文件格式: ${resolvedExt}`,
+          });
           continue;
         }
       } else {
@@ -286,6 +331,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
         log.warn(`[Textbooks] ${reason}`);
         emitProgress(displayName, 'error', null, null, 0, '无法识别文件格式，请确认文件类型后重试');
         skippedReasons.push(reason);
+        receipts.push({
+          source: rawSrc,
+          fileName: displayName,
+          status: 'failed',
+          encrypted: false,
+          error: '无法识别文件格式，请确认文件类型后重试',
+        });
         continue;
       }
 
@@ -300,6 +352,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
         log.warn(`[Textbooks] ${reason}`);
         emitProgress(displayName, 'error', null, null, 0, `文件过大，上限 ${limitMb}MB`);
         skippedReasons.push(reason);
+        receipts.push({
+          source: rawSrc,
+          fileName: displayName,
+          status: 'failed',
+          encrypted: false,
+          error: `文件过大，上限 ${limitMb}MB`,
+        });
         continue;
       }
 
@@ -313,6 +372,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
         log.warn(`[Textbooks] ${reason}`);
         emitProgress(displayName, 'error', null, null, 0, `读取文件失败: ${message}`);
         skippedReasons.push(reason);
+        receipts.push({
+          source: rawSrc,
+          fileName: displayName,
+          status: 'failed',
+          encrypted: false,
+          error: `读取文件失败: ${message}`,
+        });
         continue;
       }
 
@@ -324,8 +390,9 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
       }
       if (existing !== null) {
         const tb = existing;
+        const wasActive = tb.status === 'active';
         let watchEventType = 'created';
-        if (tb.status !== 'active') {
+        if (!wasActive) {
           try { repos.textbooks.restoreTextbook(database.getConnSafe(), tb.id); }
           catch (error) {
             throw new CommandError(AppError.database(`VFS 恢复教材失败: ${errorText(error)}`));
@@ -364,12 +431,25 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
           }
         }
 
-        attachTextbookToFolder(tb.id);
+        const placementReceipt = attachExistingTextbookToFolder(tb.id, wasActive);
         deps.emitWatchEvent(tb.id, watchEventType);
         startPipelineIfNeeded(tb.id, extension);
         emitProgress(displayName, 'done', null, null, 100, null);
         // Rust 推入的是恢复/重命名之前查到的 `tb` 快照（:362）。
         out.push(toTextbook(tb));
+        receipts.push({
+          source: rawSrc,
+          fileName: displayName,
+          status: 'reused',
+          textbookId: tb.id,
+          resourceId: tb.resourceId ?? null,
+          placement: placementReceipt?.placement ?? 'canonical',
+          ...(placementReceipt?.mountId ? { mountId: placementReceipt.mountId } : {}),
+          pageCount: tb.pageCount ?? null,
+          hasPreview: true,
+          encrypted: false,
+          indexingQueued: extension === 'pdf',
+        });
         continue;
       }
 
@@ -389,6 +469,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
           log.warn(`[Textbooks] Processing task panicked for ${fileName}: ${errorText(error)}`);
           emitProgress(fileName, 'error', null, null, 0, `处理任务异常终止: ${errorText(error)}`);
           skippedReasons.push(`${displayName}: 处理任务异常终止`);
+          receipts.push({
+            source: rawSrc,
+            fileName,
+            status: 'failed',
+            encrypted: false,
+            error: `处理任务异常终止: ${errorText(error)}`,
+          });
           continue;
         }
         heavy = { ok: false, error: error.appError };
@@ -397,6 +484,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
         log.warn(`[Textbooks] Processing failed for ${fileName}: ${heavy.error.message}`);
         emitProgress(fileName, 'error', null, null, 0, heavy.error.message);
         skippedReasons.push(`${displayName}: ${heavy.error.message}`);
+        receipts.push({
+          source: rawSrc,
+          fileName,
+          status: 'failed',
+          encrypted: isEncryptionErrorMessage(heavy.error.message),
+          error: heavy.error.message,
+        });
         continue;
       }
       const { outcome } = heavy;
@@ -427,6 +521,13 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
           log.warn(`[Textbooks] 入库失败，跳过 ${fileName}: ${message}`);
           emitProgress(fileName, 'error', null, null, 0, `入库失败: ${message}`);
           skippedReasons.push(`${fileName}: 入库失败: ${message}`);
+          receipts.push({
+            source: rawSrc,
+            fileName,
+            status: 'failed',
+            encrypted: false,
+            error: `入库失败: ${message}`,
+          });
           break;
         }
       }
@@ -460,6 +561,19 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
       // 阶段5：完成
       emitProgress(fileName, 'done', null, null, 100, null);
       out.push(toTextbook(tb));
+      receipts.push({
+        source: rawSrc,
+        fileName,
+        status: 'imported',
+        textbookId: tb.id,
+        resourceId: tb.resourceId ?? null,
+        placement: 'canonical',
+        pageCount: outcome.pageCount,
+        hasPreview: outcome.previewJsonStr !== null,
+        encrypted: false,
+        indexingQueued: extension === 'pdf',
+        ...(outcome.renderError ? { error: outcome.renderError } : {}),
+      });
     } finally {
       staged?.dispose();
     }
@@ -471,7 +585,7 @@ export async function textbooksAdd(deps: TextbooksAddDeps, args: TextbooksAddArg
     emitProgress('', 'error', null, null, 0, summary);
   }
 
-  return out;
+  return { textbooks: out, receipts };
 }
 
 async function withRenderTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {

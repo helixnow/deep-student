@@ -333,31 +333,46 @@ const QUESTION_MATH_RE = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
 const escapePreviewHtml = (str: string) =>
   str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** 题干文本 → HTML（公式经 KaTeX，其余转义）；无公式返回 null */
+/** 转义普通文本片段并渲染常见行内加粗（**text**），避免题库列表裸露原始星号 */
+const formatPreviewSegmentHtml = (segment: string): string => {
+  const escaped = escapePreviewHtml(segment);
+  if (!escaped.includes('**')) return escaped;
+  return escaped.replace(/\*\*([^*\n]+?)\*\*/g, '<strong class="font-semibold text-foreground">$1</strong>');
+};
+
+/** 清理题干预览中的 Markdown 加粗标记（用于搜索高亮纯文本路径） */
+const stripPreviewMarkdownBold = (text: string): string =>
+  text.includes('**') ? text.replace(/\*\*([^*\n]+?)\*\*/g, '$1') : text;
+
+/** 题干文本 → HTML（公式经 KaTeX、**加粗** 转 <strong>，其余转义）；无公式且无加粗返回 null */
 function renderQuestionPreviewHtml(text: string): string | null {
-  if (!text || !text.includes('$')) return null;
+  if (!text || (!text.includes('$') && !text.includes('**'))) return null;
   let html = '';
   let last = 0;
-  let matched = false;
-  for (const match of text.matchAll(QUESTION_MATH_RE)) {
-    const latex = (match[1] ?? match[2] ?? '').trim();
-    if (!latex) continue;
-    matched = true;
-    html += escapePreviewHtml(text.slice(last, match.index));
-    // 预览是两行截断的卡片摘要：块公式一律按行内渲染，避免撑高卡片
-    html += katex.renderToString(latex, { throwOnError: false, strict: false, trust: false, displayMode: false });
-    last = match.index! + match[0].length;
+  let hasMath = false;
+  if (text.includes('$')) {
+    for (const match of text.matchAll(QUESTION_MATH_RE)) {
+      const latex = (match[1] ?? match[2] ?? '').trim();
+      if (!latex) continue;
+      hasMath = true;
+      html += formatPreviewSegmentHtml(text.slice(last, match.index));
+      // 预览是两行截断的卡片摘要：块公式一律按行内渲染，避免撑高卡片
+      html += katex.renderToString(latex, { throwOnError: false, strict: false, trust: false, displayMode: false });
+      last = match.index! + match[0].length;
+    }
   }
-  if (!matched) return null;
-  return html + escapePreviewHtml(text.slice(last));
+  const tail = formatPreviewSegmentHtml(text.slice(last));
+  if (!hasMath && !tail.includes('<strong')) return null;
+  return html + tail;
 }
 
-/** 题干预览：渲染公式（数学/物理题干几乎全是 LaTeX，显示源码不可读） */
+/** 题干预览：渲染公式与加粗（避免显示原始 LaTeX 与 ** 源码） */
 const MathPreviewText: React.FC<{ text: string }> = ({ text }) => {
   const html = useMemo(() => renderQuestionPreviewHtml(text), [text]);
+  const hasMath = Boolean(html && text.includes('$'));
   useEffect(() => {
-    if (html) ensureKatexStyles();
-  }, [html]);
+    if (hasMath) ensureKatexStyles();
+  }, [hasMath]);
   if (!html) return <>{text}</>;
   return <span dangerouslySetInnerHTML={{ __html: html }} />;
 };
@@ -365,8 +380,9 @@ const MathPreviewText: React.FC<{ text: string }> = ({ text }) => {
 const HighlightText: React.FC<{ text: string; query?: string }> = ({ text, query }) => {
   const trimmed = query?.trim();
   if (!trimmed) return <MathPreviewText text={text} />;
-  const parts = text.split(new RegExp(`(${escapeRegExp(trimmed)})`, 'ig'));
-  if (parts.length === 1) return <>{text}</>;
+  const cleanText = stripPreviewMarkdownBold(text);
+  const parts = cleanText.split(new RegExp(`(${escapeRegExp(trimmed)})`, 'ig'));
+  if (parts.length === 1) return <MathPreviewText text={text} />;
   return (
     <>
       {parts.map((part, i) =>
@@ -1973,11 +1989,11 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
   
   return (
     <div className={cn('flex h-full w-full min-w-0 max-w-full flex-col', className)} aria-busy={isLoading}>
-      {/* 单行/1.5行紧凑轻顶栏：搜索 + 内联不折行状态/难度/题型筛选 + 视图/管理操作 */}
-      <div className="w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background/95 px-3 sm:px-4 py-2 backdrop-blur-sm">
-        <div className="flex w-full min-w-0 max-w-full flex-wrap lg:flex-nowrap items-center gap-x-2 gap-y-1.5">
-          {/* 左侧：紧凑搜索框（窄屏独占首行全宽，避免被工具按钮挤成 ~100px） */}
-          <div className="order-1 relative basis-full sm:basis-auto sm:flex-initial sm:w-52 lg:w-56 min-w-0 sm:max-w-xs">
+      {/* 单行/双行自适应轻顶栏（容器查询驱动，避免 628px 桌面分屏压扁筛选胶囊） */}
+      <div className="@container/qbank-toolbar w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background/95 px-3 @[560px]/qbank-toolbar:px-4 py-2 backdrop-blur-sm">
+        <div className="flex w-full min-w-0 max-w-full flex-wrap @[960px]/qbank-toolbar:flex-nowrap items-center gap-x-2 gap-y-1.5">
+          {/* 左侧：紧凑搜索框（窄容器独占首行全宽，避免被工具按钮挤成 ~100px） */}
+          <div className="order-1 relative basis-full @[560px]/qbank-toolbar:basis-auto @[560px]/qbank-toolbar:flex-initial @[560px]/qbank-toolbar:w-52 @[960px]/qbank-toolbar:w-56 min-w-0 @[560px]/qbank-toolbar:max-w-xs">
             <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
             <Input
               type="search"
@@ -2019,7 +2035,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           </div>
 
           {/* 中间：单行横向不折行滚动的状态/难度/题型微胶囊 + 右侧渐隐滑动提示 + 常驻筛选计数与清空 */}
-          <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 min-w-0 max-w-full flex items-center gap-1.5">
+          <div className="order-3 @[960px]/qbank-toolbar:order-2 w-full @[960px]/qbank-toolbar:w-auto @[960px]/qbank-toolbar:flex-1 min-w-0 max-w-full flex items-center gap-1.5">
             <div className="relative flex min-w-0 max-w-full flex-1 items-center">
               <div
                 ref={filterStripRef}

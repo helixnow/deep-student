@@ -47,6 +47,24 @@
       "notes": "Astra 不接受 none/minimal：官方后端错误文本列出 low,medium,high,xhigh,max。"
     },
     {
+      "id": "openai-gpt61-sol",
+      "family": "openai",
+      "model_contains": ["gpt-6.1-sol"],
+      "levels": ["low", "medium", "high", "xhigh", "max"],
+      "default": "medium",
+      "can_disable": false,
+      "protocol_caps": {
+        "openai_chat_completions": {
+          "max_level": "xhigh",
+          "reason": "同 gpt-6 家族的 Chat Completions max 限制。"
+        }
+      },
+      "source_url": "https://developers.openai.com/api/docs/guides/reasoning",
+      "verified_at": "2026-12-02",
+      "verification": "official",
+      "notes": "gpt-6.1-sol 不接受 none：后端错误文本列出 low, medium, high, xhigh or max。"
+    },
+    {
       "id": "openai-gpt57",
       "family": "openai",
       "model_contains": ["gpt-5.7"],
@@ -396,6 +414,40 @@
       "verified_at": "2026-10-03",
       "verification": "official",
       "notes": "GLM-5.3 系强制思考（传 disabled 报错），effort 仅 low/high/max，其余取值报错。"
+    },
+    {
+      "id": "glm-5-4",
+      "family": "zhipu",
+      "model_contains": ["glm-5-4"],
+      "levels": ["low", "high", "max"],
+      "level_aliases": {
+        "minimal": "low",
+        "medium": "high",
+        "xhigh": "high"
+      },
+      "default": "max",
+      "can_disable": false,
+      "source_url": "https://docs.bigmodel.cn/cn/guide/capabilities/thinking.md",
+      "verified_at": "2026-12-02",
+      "verification": "official",
+      "notes": "GLM-5.4 连字符托管模型 ID 变体（如 zai-glm-5-4），强制思考且仅接受 low/high/max。"
+    },
+    {
+      "id": "glm-5-3",
+      "family": "zhipu",
+      "model_contains": ["glm-5-3"],
+      "levels": ["low", "high", "max"],
+      "level_aliases": {
+        "minimal": "low",
+        "medium": "high",
+        "xhigh": "high"
+      },
+      "default": "max",
+      "can_disable": false,
+      "source_url": "https://docs.bigmodel.cn/cn/guide/capabilities/thinking.md",
+      "verified_at": "2026-12-02",
+      "verification": "official",
+      "notes": "GLM-5.3 连字符托管模型 ID 变体（如 Mistral / 聚合网关上的 zai-glm-5-3、zai-glm-5-3-flash），强制思考且仅接受 low/high/max。"
     },
     {
       "id": "glm-5.2",

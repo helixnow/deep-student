@@ -118,7 +118,6 @@ export interface BackgroundParams {
   settings: ChatAnkiSettingsStore | null;
   preferenceMemory: ChatAnkiPreferenceMemory | null;
   retrievePreferencePrompt: ChatAnkiPreferencePrompt | null;
-  checkAnkiConnect: (() => Promise<boolean>) | null;
   mediaFileName: ((mediaId: string) => string | null) | null;
   emitChunk: (blockId: string, update: Record<string, unknown>) => void;
   emitBlockError: (blockId: string, error: string) => void;
@@ -238,7 +237,6 @@ export async function startChatAnkiPipeline(
       counts: { total: 0, pending: 0, processing: 0, streaming: 0, paused: 0, completed: 0, failed: 0, truncated: 0, cancelled: 0 },
       completedRatio: 0,
     },
-    ankiConnect: { available: null },
     debug: request.debug
       ? { forcedRoute: request.forcedRoute, preferredResourceIds: request.preferredResourceIds } : null,
   };
@@ -297,8 +295,6 @@ export async function startChatAnkiPipeline(
     settings: ctx.settings ?? null,
     preferenceMemory: ctx.preferenceMemory ?? null,
     retrievePreferencePrompt: ctx.retrievePreferencePrompt ?? null,
-    checkAnkiConnect: ctx.ankiConnect === undefined || ctx.ankiConnect === null
-      ? null : () => ctx.ankiConnect!.checkAnkiConnectAvailability(),
     mediaFileName: ctx.mediaFileName ?? null,
     emitChunk: (id, update) => { ctx.emitChunk?.(id, update); },
     emitBlockError: (id, error) => { ctx.emitBlockError?.(id, error); },
@@ -441,17 +437,7 @@ export async function runChatAnkiPipelineBackground(params: BackgroundParams): P
     finishCancelledBeforeGeneration(params);
     return;
   }
-  let ankiAvailable: boolean | null;
-  let ankiError: string | null = null;
-  try {
-    if (params.checkAnkiConnect === null) throw new Error('AnkiConnect service not available');
-    ankiAvailable = await params.checkAnkiConnect();
-  } catch (caught) {
-    ankiAvailable = false;
-    ankiError = errorText(caught);
-  }
   params.emitChunk(params.ankiBlockId, {
-    ankiConnect: { available: ankiAvailable, error: ankiError, checkedAt: now().rfc3339 },
     progress: { stage: 'routing', messageKey: 'blocks.ankiCards.progress.messages.routing' },
   });
 
@@ -583,5 +569,5 @@ export async function runChatAnkiPipelineBackground(params: BackgroundParams): P
   params.emitChunk(params.ankiBlockId, structuredClone(taskCreated));
   persistAnkiCardsRunningPatch(params.blocks, params.messageId, params.ankiBlockId, params.toolName, taskCreated);
 
-  await pollUntilTerminal(params, documentId, route, warnings, ankiAvailable, ankiError, debugRef);
+  await pollUntilTerminal(params, documentId, route, warnings, debugRef);
 }

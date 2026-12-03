@@ -1073,6 +1073,7 @@ export interface Commands {
       sourceNoteId: string;
       markdown: string;
       expectedUpdatedAt?: string | null;
+      expectedSourceUpdatedAt?: string | null;
       capabilities?: string[] | null;
       lease?: Shared.NoteLeaseAuth | null;
     };

@@ -13,7 +13,7 @@ import { defineQuery } from '../../../platform/storage/query.ts';
 import { chronoStamp, civilTime, nowEpochNanos, parseRfc3339 } from '../../../platform/time/index.ts';
 import type { NoteRepository } from '../../notes/api.ts';
 import type {
-  FolderRepository, IndexStateRepository, ResourceRepository, TodoRepository, VfsReposService,
+  FolderRepository, IndexStateRepository, ResourceRepository, StudySpaceRepository, TodoRepository, VfsReposService,
   VfsResourceMetadata, VfsResourceType,
 } from '../../vfs-repos/api.ts';
 
@@ -35,6 +35,7 @@ export interface MemoryVfsDependencies {
       'purgeIndexArtifactsByResource'>;
     readonly todos: Pick<TodoRepository,
       'createTodoList' | 'listTodoLists' | 'createTodoItem' | 'listAllPendingItems'>;
+    readonly studySpaces?: Pick<StudySpaceRepository, 'getProfile' | 'bindMemoryFolder'>;
   };
 }
 
@@ -362,7 +363,11 @@ export function setNoteTagsJson(deps: MemoryVfsDependencies, db: SqlExecutor, no
 
 const getNoteByResourceIdQuery = defineQuery<[string], NoteRow>(
   `SELECT ${noteColumns} FROM notes n WHERE n.resource_id = ?1 AND n.deleted_at IS NULL
-   LIMIT 1`, { name: 'vfs.note.getByResource' });
+   ORDER BY n.created_at ASC, n.id ASC LIMIT 1`, { name: 'vfs.note.getByResource' });
+
+const listNotesByResourceIdQuery = defineQuery<[string], NoteRow>(
+  `SELECT ${noteColumns} FROM notes n WHERE n.resource_id = ?1 AND n.deleted_at IS NULL
+   ORDER BY n.created_at ASC, n.id ASC`, { name: 'vfs.note.listByResource' });
 
 /** Rust `MemoryService::get_note_by_resource_id`. */
 export function getNoteByResourceId(db: SqlExecutor, resourceId: string): VfsNote | undefined {
@@ -373,6 +378,130 @@ export function getNoteByResourceId(db: SqlExecutor, resourceId: string): VfsNot
     // Rust service.rs:3251-3274: query_row(..).ok(), not optional()?. No warning.
     return undefined;
   }
+}
+
+/**
+ * Returns ALL live `notes` rows sharing `resourceId`, avoiding the `LIMIT 1`
+ * ambiguity when two distinct notes (e.g. a KB note and a memory note, or two
+ * space notes) reference the same SHA-256 deduplicated content resource.
+ */
+export function listNotesByResourceId(db: SqlExecutor, resourceId: string): VfsNote[] {
+  try {
+    return db.all(listNotesByResourceIdQuery, [resourceId]).map(toNote);
+  } catch {
+    return [];
+  }
+}
+
+export interface SpaceMemoryBindingRow {
+  spaceId: string;
+  rootFolderId: string;
+  memoryFolderId: string | null;
+  memoryScope: string;
+}
+
+export function listActiveSpaceMemoryBindings(db: SqlExecutor): SpaceMemoryBindingRow[] {
+  try {
+    const rows = db.all<{
+      spaceId: string;
+      rootFolderId: string;
+      memoryFolderId: string | null;
+      memoryScope: string;
+    }>(
+      `SELECT space_id AS spaceId,
+              root_folder_id AS rootFolderId,
+              memory_folder_id AS memoryFolderId,
+              memory_scope AS memoryScope
+       FROM vfs_study_space_profiles
+       WHERE deleted_at IS NULL
+       ORDER BY space_id ASC`,
+    );
+    return rows.map(row => ({
+      spaceId: row.spaceId,
+      rootFolderId: row.rootFolderId,
+      memoryFolderId: typeof row.memoryFolderId === 'string' && row.memoryFolderId.trim() !== ''
+        ? row.memoryFolderId.trim()
+        : null,
+      memoryScope: row.memoryScope,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function getSpaceMemoryBinding(
+  deps: MemoryVfsDependencies,
+  db: SqlExecutor,
+  spaceId: string,
+): SpaceMemoryBindingRow | null {
+  const trimmed = spaceId.trim();
+  if (trimmed === '') return null;
+  if (deps.repos.studySpaces !== undefined) {
+    try {
+      const profile = deps.repos.studySpaces.getProfile(db, trimmed);
+      if (profile === null) return null;
+      return {
+        spaceId: profile.spaceId,
+        rootFolderId: profile.rootFolderId,
+        memoryFolderId: profile.memoryFolderId ?? null,
+        memoryScope: profile.memoryScope,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const all = listActiveSpaceMemoryBindings(db);
+  return all.find(item => item.spaceId === trimmed) ?? null;
+}
+
+export function bindSpaceMemoryFolder(
+  deps: MemoryVfsDependencies,
+  db: SqlExecutor,
+  input: {
+    spaceId: string;
+    rootFolderId: string;
+    memoryFolderId: string;
+    memoryScope?: 'space_isolated' | 'space_and_global' | 'global_only';
+  },
+): string {
+  if (deps.repos.studySpaces === undefined) {
+    throw new Error('vfsRepo.studySpaces is not available to bind Study Space memory folder');
+  }
+  const bound = deps.repos.studySpaces.bindMemoryFolder(db, input);
+  if (!bound.memoryFolderId) {
+    throw new Error(`Failed to bind memory_folder_id for space ${input.spaceId}`);
+  }
+  return bound.memoryFolderId;
+}
+
+export interface PlacedVfsNote {
+  note: VfsNote;
+  folderId: string;
+}
+
+export function listLiveNotesInFolders(
+  db: SqlExecutor,
+  folderIds: readonly string[],
+  options?: { excludeSystemNotes?: boolean },
+): PlacedVfsNote[] {
+  if (folderIds.length === 0) return [];
+  const uniqueFolders = [...new Set(folderIds.filter(id => id !== ''))];
+  if (uniqueFolders.length === 0) return [];
+  const placeholders = uniqueFolders.map((_, index) => `?${index + 1}`).join(', ');
+  const systemClause = options?.excludeSystemNotes
+    ? ` AND n.title NOT LIKE '\\_\\_%\\_\\_%' ESCAPE '\\'`
+    : '';
+  const rows = db.all<NoteRow & { folderId: string }>(
+    `SELECT ${noteColumns}, fi.folder_id AS folderId
+     FROM notes n
+     JOIN folder_items fi ON fi.item_type = 'note' AND fi.item_id = n.id
+     WHERE fi.folder_id IN (${placeholders})
+       AND n.deleted_at IS NULL
+       AND fi.deleted_at IS NULL${systemClause}
+     ORDER BY n.updated_at DESC, n.id ASC`,
+    uniqueFolders,
+  );
+  return rows.map(row => ({ note: toNote(row), folderId: row.folderId }));
 }
 
 /**

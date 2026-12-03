@@ -664,7 +664,7 @@ export function remapInsertPos(
 function readCompleteMarkdown(api: CrepeEditorApi): string {
   if (api.getFullDocument) return api.getFullDocument().markdown;
   if (api.isDocumentWindowed?.() && !api.getFullMarkdown) {
-    throw new Error(tNote('fullReadUnsupported', '长笔记编辑器未提供安全的全文读取 API'));
+    throw new Error(tNote('fullReadUnsupported', '长笔记编辑器暂不支持一次性读取全文'));
   }
   return api.getFullMarkdown?.() ?? api.getMarkdown();
 }
@@ -683,7 +683,7 @@ async function replaceCompleteMarkdown(
   baseline = api.getFullDocument?.(),
 ): Promise<void> {
   if (readCompleteMarkdown(api) !== expectedMarkdown) {
-    throw new Error(tNote('contentChanged', '笔记正文已变化，OCC 校验失败'));
+    throw new Error(tNote('contentChanged', '内容已在其他窗口更新，请刷新后重试'));
   }
 
   const canonical = api.normalizeMarkdown?.(markdown) ?? markdown;
@@ -696,13 +696,13 @@ async function replaceCompleteMarkdown(
     if (!changed) throw new Error(tNote('replaceRejected', '全文替换被编辑器拒绝'));
   } else {
     if (api.isDocumentWindowed?.()) {
-      throw new Error(tNote('fullWriteUnsupported', '长笔记编辑器未提供安全的全文写入 API'));
+      throw new Error(tNote('fullWriteUnsupported', '长笔记编辑器暂不支持一次性写入全文'));
     }
     if (!api.setMarkdown(canonical)) {
-      throw new Error(tNote('setMarkdownRejected', '编辑器拒绝 setMarkdown'));
+      throw new Error(tNote('setMarkdownRejected', '编辑器未能应用更新后的笔记内容'));
     }
     if (api.getMarkdown() !== canonical) {
-      throw new Error(tNote('setMarkdownVerifyFailed', 'setMarkdown 后正文验证失败'));
+      throw new Error(tNote('setMarkdownVerifyFailed', '更新笔记内容后的校验未通过'));
     }
     await flushRequired(api);
   }
@@ -1189,7 +1189,7 @@ function handleDestructiveSuggestion(
     suggestionPending: true,
     message: tNote(
       'suggestionSubmitted',
-      '已提交编辑建议，等待用户在 diff 面板确认（accept/reject）',
+      '已提交编辑建议，请在对比面板确认或放弃',
     ),
   });
 }
@@ -1243,7 +1243,7 @@ async function applyWindowedNoteInsert(
   const computed = computeWindowedInsertion(before, text, parseAnchor(op.anchor));
   if (computed.error) return { ok: false, reason: computed.error };
   if (!api.replaceFullDocument && !api.replaceFullMarkdown) {
-    return { ok: false, reason: tNote('fullWriteUnsupported', '长笔记编辑器未提供安全的全文写入 API') };
+    return { ok: false, reason: tNote('fullWriteUnsupported', '长笔记编辑器暂不支持一次性写入全文') };
   }
 
   try {
@@ -1300,7 +1300,7 @@ async function applyDestructiveDirect(
     computed.content = api.normalizeMarkdown?.(computed.content) ?? computed.content;
     await replaceCompleteMarkdown(api, computed.content, previous, baseline);
   } catch (err) {
-    const reason = err instanceof Error ? err.message : tNote('setMarkdownFailed', 'setMarkdown 失败');
+    const reason = err instanceof Error ? err.message : tNote('setMarkdownFailed', '更新笔记内容失败');
     if (readCompleteMarkdown(api) !== computed.content) {
       return { ok: false, reason };
     }
@@ -1352,7 +1352,7 @@ export const noteDriver: CollabDriver = {
         mode: 'frontend',
         totalOps: ops.length,
         undone: ops.map((o) => o.label),
-        message: tNote('missingResourceId', '缺少 resourceId，无法定位笔记编辑器'),
+        message: tNote('missingResourceId', '缺少笔记标识，无法定位笔记窗口'),
       });
     }
 
@@ -1365,7 +1365,7 @@ export const noteDriver: CollabDriver = {
         undone: ops.map((o) => o.label),
         message: tNote(
           'editorNotMounted',
-          '笔记编辑器未挂载（窗口未打开或未就绪），请改走后端数据面或先 open_app note',
+          '笔记窗口尚未打开或未就绪，请先打开对应笔记后重试',
         ),
       });
     }
@@ -1494,7 +1494,7 @@ export const noteDriver: CollabDriver = {
         run.reportProgress(
           i + 1,
           ops.length,
-          tNote('unsupportedOp', '不支持的 op：{{kind}}', { kind: op.kind }),
+          tNote('unsupportedOp', '不支持的操作类型：{{kind}}', { kind: op.kind }),
           resourceId,
         );
         continue;
@@ -1699,7 +1699,7 @@ export const noteDriver: CollabDriver = {
               : applied > 0
                 ? tNote(
                   'savedSuggestionPending',
-                  '前序内容已保存，编辑建议等待用户在 diff 面板确认（accept/reject）',
+                  '前序内容已保存，编辑建议请在对比面板确认或放弃',
                 )
                 : pendingSuggestion.message
           : status === 'completed'
@@ -1720,7 +1720,7 @@ export const noteDriver: CollabDriver = {
         mode: 'frontend',
         done: [],
         undone: [tNote('remainingAborted', '已中止剩余步骤')],
-        message: tNote('aborted', 'noteDriver 已中止'),
+        message: tNote('aborted', '笔记编辑已中止'),
       }),
       'note',
     );

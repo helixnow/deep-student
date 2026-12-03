@@ -201,7 +201,7 @@ function getCompactThinkingLabel(label?: string): string | undefined {
   return compact || label;
 }
 
-function ResizingThinkingLabel({ text }: { text: string }) {
+function ResizingThinkingLabel({ text, title }: { text: string; title?: string }) {
   const measureRef = useRef<HTMLSpanElement>(null);
   const [labelWidth, setLabelWidth] = useState<number | null>(null);
 
@@ -213,13 +213,14 @@ function ResizingThinkingLabel({ text }: { text: string }) {
   return (
     <span
       data-testid="thinking-runtime-state-label"
-      className="relative inline-block min-w-0 max-w-[4.75rem] min-[420px]:max-w-[6.75rem] sm:max-w-[10.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)]"
+      title={title}
+      className="relative inline-block min-w-0 max-w-[6.5rem] min-[420px]:max-w-[9.5rem] min-[480px]:max-w-[12rem] sm:max-w-[13.5rem] overflow-hidden text-ellipsis whitespace-nowrap text-left font-medium text-[color:var(--text-primary)]"
     >
       <span
         className="t-resize inline-block max-w-full overflow-hidden text-ellipsis whitespace-nowrap align-bottom"
         style={labelWidth ? { width: labelWidth } : undefined}
       >
-        <TextSwap text={text} />
+        <TextSwap text={text} className="block max-w-full truncate" />
       </span>
       <span
         ref={measureRef}
@@ -764,7 +765,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           <span
             ref={runtimeModelTriggerRef}
             className={cn(
-              'relative inline-flex h-8 min-w-0 max-w-[7.25rem] min-[420px]:max-w-[9.5rem] sm:max-w-[15rem] shrink items-center overflow-hidden rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
+              'relative inline-flex h-8 min-w-0 max-w-[8.5rem] min-[420px]:max-w-[12rem] min-[480px]:max-w-[15rem] sm:max-w-[17rem] shrink items-center overflow-hidden rounded-[var(--radius-shell-control)] text-xs font-medium leading-none',
               // coarse 下外壳随内部触发器抬到 44 高，避免子元素纵向溢出行盒
               coarseSolidTouchHeightClass,
               'text-[color:var(--text-primary)]'
@@ -823,7 +824,10 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                         className="shrink-0 text-[color:var(--text-primary)] opacity-90"
                       />
                     )}
-                    <ResizingThinkingLabel text={thinkingRuntimeTriggerLabel} />
+                    <ResizingThinkingLabel
+                      text={thinkingRuntimeTriggerLabel}
+                      title={thinkingRuntimeTitle}
+                    />
                     {runtimeModelUnavailable && (
                       <span
                         data-testid="thinking-runtime-unavailable-badge"
@@ -908,8 +912,8 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
             )}
           </span>
         )}
-        {/* 🆕 媒体处理中提示（P1-5：移动端保留 icon + 短文案，不再整体隐藏文字） */}
-        {hasProcessingMedia && (
+        {/* 媒体处理中提示（仅当存在实际处理中附件时展示，空闲态严禁残留转圈动画） */}
+        {attachmentCount > 0 && hasProcessingMedia && (
           <div className="text-xs text-muted-foreground flex min-w-0 items-center gap-1 mr-1">
             <CircleNotch className="w-3 h-3 shrink-0 animate-spin motion-reduce:animate-none" weight="bold" />
             <span className="min-w-0 max-w-[7rem] truncate sm:max-w-none">

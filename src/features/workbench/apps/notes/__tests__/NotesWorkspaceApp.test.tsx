@@ -988,6 +988,51 @@ describe('NotesWorkspaceApp', () => {
     expect(screen.queryByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeNull();
   });
 
+  it('auto-collapses the open Note info panel when resized from wide (>560px) to narrow split-screen (<=560px) without overriding manual narrow open', async () => {
+    const observers: Array<{ callback: (entries: ResizeObserverEntry[]) => void; targets: Set<Element> }> = [];
+    vi.stubGlobal('ResizeObserver', class {
+      private record: { callback: (entries: ResizeObserverEntry[]) => void; targets: Set<Element> };
+      constructor(callback: (entries: ResizeObserverEntry[]) => void) {
+        this.record = { callback, targets: new Set() };
+        observers.push(this.record);
+      }
+      observe(target: Element) { this.record.targets.add(target); }
+      unobserve(target: Element) { this.record.targets.delete(target); }
+      disconnect() { this.record.targets.clear(); }
+    });
+    const emitWidth = (width: number) => {
+      act(() => {
+        for (const { callback, targets } of observers) {
+          for (const target of targets) {
+            if (target.hasAttribute('data-wb-notes-workspace')) {
+              callback([{ target, contentRect: { width } } as unknown as ResizeObserverEntry]);
+            }
+          }
+        }
+      });
+    };
+
+    render(<NotesWorkspaceApp {...props({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })} />);
+    await screen.findByTestId('note-editor-note_1');
+
+    emitWidth(708);
+
+    dispatchWorkspaceCommand('toggle-backlinks');
+    expect(await screen.findByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeInTheDocument();
+
+    // Shrinking from 708px -> 480px auto-collapses the panel so narrow split-screen titles do not clip
+    emitWidth(480);
+    await waitFor(() => {
+      expect(screen.queryByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeNull();
+    });
+
+    // Explicitly opening while already narrow (480px) stays open across subsequent narrow resize ticks
+    dispatchWorkspaceCommand('toggle-backlinks');
+    expect(await screen.findByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeInTheDocument();
+    emitWidth(478);
+    expect(screen.getByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeInTheDocument();
+  });
+
   it('routes toggle-outline to the Outline tab, syncs manual tab switches, and switches instead of closing on toggle-backlinks', async () => {
     render(<NotesWorkspaceApp {...props({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })} />);
     await screen.findByTestId('note-editor-note_1');

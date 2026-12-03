@@ -355,14 +355,38 @@ export async function getMemoryAuditLogs(params?: {
   return invoke<MemoryAuditLogItem[]>('memory_get_audit_logs', params ?? {});
 }
 
-// ------------------------------------------------------------------ Memory v2 Kernel API (RFC-001 M1/M3)
+// ------------------------------------------------------------------ Memory v2 Kernel API (RFC-001 M1/M3 + WP-1)
 
 export type MemoryHardRuleOrigin = 'user_explicit' | 'chat_correction' | 'dialectic_promoted';
+export type MemoryBindingKind = 'global' | 'space' | 'workspace' | 'folder' | 'mode' | 'topic';
+
+export interface MemoryScopeBinding {
+  kind: MemoryBindingKind;
+  id: string | null;
+  label?: string | null;
+}
+
+export interface MemoryInspectionScope {
+  spaceId?: string | null;
+  memoryScope?: 'space_isolated' | 'space_and_global' | 'global_only';
+  namespaceFolderId?: string | null;
+  workspaceId?: string | null;
+  folderIds?: string[];
+  mode?: string | null;
+  contextLabel?: string | null;
+}
+
+export interface StudySpaceBindingChoice {
+  spaceId: string;
+  name: string;
+  memoryScope: 'space_isolated' | 'space_and_global' | 'global_only';
+}
 
 export interface MemoryHardRule {
   id: string;
   instruction: string;
   scope: string;
+  binding?: MemoryScopeBinding;
   origin: MemoryHardRuleOrigin;
   pinned: boolean;
   createdAt: string;
@@ -382,6 +406,7 @@ export interface LearnerWeakPoint {
   evidence_count: number;
   last_seen?: string | null;
   source?: string | null;
+  binding?: MemoryScopeBinding;
 }
 
 export interface LearnerProfileView {
@@ -401,6 +426,7 @@ export interface LearnerProfileView {
 export interface MemoryInspectionView {
   providerId: string;
   privacyMode: boolean;
+  scope?: MemoryInspectionScope | null;
   hardRules: MemoryHardRulesDocument;
   learnerProfile: LearnerProfileView;
   profileHistory: LearnerProfileView[];
@@ -408,6 +434,8 @@ export interface MemoryInspectionView {
   budgets: {
     rulesChars: number;
     rulesMaxChars: number;
+    rulesOverflowCount?: number;
+    omittedRuleIds?: string[];
     profileChars: number;
     profileMaxChars: number;
   };
@@ -420,6 +448,7 @@ export type MemoryKernelMutation =
       id?: string | null;
       instruction: string;
       scope?: string | null;
+      binding?: MemoryScopeBinding | null;
       origin?: MemoryHardRuleOrigin;
       pinned?: boolean;
     };
@@ -445,12 +474,12 @@ export type MemoryKernelMutation =
   | { kind: 'rollback_profile'; targetVersion: number }
   | { kind: 'set_budgets'; rulesMaxChars?: number; profileMaxChars?: number };
 
-export async function inspectMemoryKernel(): Promise<MemoryInspectionView> {
+export async function inspectMemoryKernel(scope?: MemoryInspectionScope | null): Promise<MemoryInspectionView> {
   return invoke<MemoryInspectionView>('plugin:host|call', {
     caller: 'dstu.memory',
     service: 'memoryProvider',
     method: 'inspect',
-    args: [],
+    args: scope ? [scope] : [],
   });
 }
 
@@ -477,22 +506,60 @@ export interface MemoryDialecticReflectionReport {
   summary: string;
 }
 
-export async function reflectMemoryKernel(): Promise<MemoryDialecticReflectionReport> {
+export async function reflectMemoryKernel(scope?: MemoryInspectionScope | null): Promise<MemoryDialecticReflectionReport> {
   return invoke<MemoryDialecticReflectionReport>('plugin:host|call', {
     caller: 'dstu.memory',
     service: 'memoryProvider',
     method: 'reflect',
-    args: [],
+    args: scope ? [scope] : [],
   });
 }
 
-export async function mutateMemoryKernel(mutation: MemoryKernelMutation): Promise<MemoryInspectionView> {
+export async function mutateMemoryKernel(
+  mutation: MemoryKernelMutation,
+  scope?: MemoryInspectionScope | null,
+): Promise<MemoryInspectionView> {
   return invoke<MemoryInspectionView>('plugin:host|call', {
     caller: 'dstu.memory',
     service: 'memoryProvider',
     method: 'mutateFromUser',
-    args: [mutation],
+    args: scope ? [mutation, scope] : [mutation],
   });
+}
+
+export async function listStudySpaceBindingChoices(): Promise<StudySpaceBindingChoice[]> {
+  try {
+    const [groups, profiles] = await Promise.all([
+      invoke<Array<{ id: string; name: string; persistStatus?: string }>>('chat_v2_list_groups', { status: 'active' }).catch(() => []),
+      invoke<Array<{ spaceId: string; memoryScope?: string }>>('vfs_study_space_list_profiles').catch(() => []),
+    ]);
+    if (!Array.isArray(groups) || groups.length === 0) return [];
+    const scopeBySpaceId = new Map<string, 'space_isolated' | 'space_and_global' | 'global_only'>();
+    if (Array.isArray(profiles)) {
+      for (const p of profiles) {
+        if (!p || typeof p.spaceId !== 'string') continue;
+        if (p.memoryScope === 'space_isolated' || p.memoryScope === 'space_and_global' || p.memoryScope === 'global_only') {
+          scopeBySpaceId.set(p.spaceId, p.memoryScope);
+        }
+      }
+    }
+    const choices: StudySpaceBindingChoice[] = [];
+    for (const g of groups) {
+      if (!g || typeof g.id !== 'string' || typeof g.name !== 'string') continue;
+      if (g.persistStatus === 'deleted') continue;
+      const spaceId = g.id.trim();
+      const name = g.name.trim();
+      if (!spaceId || !name) continue;
+      choices.push({
+        spaceId,
+        name,
+        memoryScope: scopeBySpaceId.get(spaceId) ?? 'space_and_global',
+      });
+    }
+    return choices;
+  } catch {
+    return [];
+  }
 }
 
 // Shared module-level cache so 50 assistant bubbles in a conversation trigger at most 1 RPC.

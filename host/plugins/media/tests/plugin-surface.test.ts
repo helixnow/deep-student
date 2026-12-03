@@ -67,6 +67,7 @@ it('declares and registers exactly the frozen command set, protocol, services an
     expect((host.ctx.protocols as unknown as { has(scheme: string): boolean }).has('bilistream')).toBe(true);
     for (const name of SERVICES) expect(host.ctx.get(name)).toBeDefined();
     expect(executors).toEqual([
+      'TextbooksAddToolExecutor', 'BilibiliToolExecutor',
       'MediaToolExecutor', 'OfficeFidelityExecutor', 'TextbookPdfToolExecutor', 'DocxToolExecutor',
       'PptxToolExecutor', 'XlsxToolExecutor', 'ImageGenerationExecutor', 'DocumentProcessingExecutor',
     ]);

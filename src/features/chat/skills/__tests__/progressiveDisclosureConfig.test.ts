@@ -12,6 +12,7 @@ import {
   handleLoadSkillsToolCall,
   hasSessionAvailableSkillsSnapshot,
   hydrateSessionAvailableSkillsSnapshot,
+  INVOKE_TOOL_SCHEMA,
   LOAD_SKILLS_TOOL_SCHEMA,
   preloadAutoLoadSkillsForSession,
   setAutoLoadSkills,
@@ -428,19 +429,27 @@ describe('first-turn tool face (prompt cache A1/A2)', () => {
     skillDefaults.clear();
   });
 
-  it('advertises the one-shot first-turn load constraint in the tool description', () => {
-    // A1：工具描述是模型最常读的指令位，必须明确「第一次工具调用中一次性加载完」，
-    // 否则模型会中途逐个 load_skills，每次新增工具面都让 provider 前缀缓存整段失效。
-    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('第一次工具调用中一次性加载完');
-    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('不要在任务进行到一半时逐个追加加载');
-    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('available_skill_ids');
-    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('不要猜测');
-  });
-
-  it('advertises the same constraint in the available_skills catalog footer', () => {
+  it('describes the deferred invocation contract in both discovery paths', () => {
     registerBuiltin(SKILL_A);
     const catalog = generateAvailableSkillsPrompt();
-    expect(catalog).toContain('在第一次工具调用中一次性加载完');
+    for (const instructions of [LOAD_SKILLS_TOOL_SCHEMA.description, catalog]) {
+      expect(instructions).toContain('<skill_tools>');
+      expect(instructions).toContain('builtin-invoke_tool({ "tool": "<工具名>", "args": { ... } })');
+      expect(instructions).toContain('顶层工具列表中的常用工具可直接调用');
+    }
+    expect(INVOKE_TOOL_SCHEMA).toMatchObject({
+      name: 'invoke_tool',
+      inputSchema: {
+        required: ['tool'],
+        properties: {
+          tool: { type: 'string', minLength: 1 },
+          args: { type: 'object' },
+          server_id: { type: 'string' },
+        },
+      },
+    });
+    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('available_skill_ids');
+    expect(LOAD_SKILLS_TOOL_SCHEMA.description).toContain('不要猜测');
     expect(catalog).toContain('<user_skill_directive>');
     expect(catalog).toContain('第 1 轮回复起即具强制约束力');
   });

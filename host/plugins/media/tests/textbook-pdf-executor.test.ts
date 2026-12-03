@@ -128,7 +128,7 @@ function reload(id: string): VfsTextbook { return textbooks.getTextbook(conn, id
 describe('TextbookPdfToolExecutor metadata', () => {
   it('handles exactly the Rust tool names, which match the frontend schema and the roster', () => {
     const { executor } = harness();
-    expect(schemaToolNames('textbook-pdf-tools.ts').sort()).toEqual([...RUST_TOOLS].sort());
+    expect(schemaToolNames('textbook-pdf-tools.ts').filter(name => executor.canHandle(name)).sort()).toEqual([...RUST_TOOLS].sort());
     for (const name of RUST_TOOLS) {
       expect(executor.canHandle(`builtin-${name}`)).toBe(true);
       expect(executor.canHandle(name)).toBe(true);

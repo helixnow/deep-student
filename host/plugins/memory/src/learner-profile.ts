@@ -5,7 +5,11 @@
  * Persistence (system notes, CAS retries, history) is not part of this module.
  */
 
-import { isChineseDominantText } from './hard-rules.ts';
+import {
+  isChineseDominantText,
+  parseScopeBinding,
+  type MemoryScopeBinding,
+} from './hard-rules.ts';
 
 export const LEARNER_PROFILE_NOTE_TITLE = '__learner_profile__';
 export const LEARNER_PROFILE_HISTORY_NOTE_TITLE = '__learner_profile_history__';
@@ -24,6 +28,7 @@ export interface WeakPoint {
   evidence_count: number;
   last_seen?: string | null;
   source?: string | null;
+  binding?: MemoryScopeBinding | null;
 }
 
 export interface LearnerPreferences {
@@ -132,6 +137,9 @@ export function mergeLearnerProfileUpdate(profile: LearnerProfile,
       if (incoming.source !== null && incoming.source !== undefined) {
         existing.source = incoming.source;
       }
+      if (incoming.binding !== null && incoming.binding !== undefined) {
+        existing.binding = { ...incoming.binding };
+      }
     } else {
       const copy: WeakPoint = {
         subject: incoming.subject,
@@ -141,6 +149,8 @@ export function mergeLearnerProfileUpdate(profile: LearnerProfile,
         last_seen: incoming.last_seen ?? null,
         ...(incoming.source === null || incoming.source === undefined
           ? {} : { source: incoming.source }),
+        ...(incoming.binding === null || incoming.binding === undefined
+          ? {} : { binding: { ...incoming.binding } }),
       };
       profile.weak_points.push(copy);
     }
@@ -362,6 +372,7 @@ function weakPointJson(wp: WeakPoint): Record<string, unknown> {
     evidence_count: wp.evidence_count,
     last_seen: wp.last_seen ?? null,
     ...(wp.source === null || wp.source === undefined ? {} : { source: wp.source }),
+    ...(wp.binding === null || wp.binding === undefined ? {} : { binding: wp.binding }),
   };
 }
 
@@ -407,6 +418,26 @@ function parseWeakPoint(value: unknown): WeakPoint | null {
   const evidence = value['evidence_count'];
   const lastSeen = optionalString(value['last_seen']);
   const source = optionalString(value['source']);
+  const rawBinding = value['binding'];
+  let parsedBinding: MemoryScopeBinding | undefined;
+  if (rawBinding !== undefined && rawBinding !== null) {
+    if (!isRecord(rawBinding) || typeof rawBinding['kind'] !== 'string') return null;
+    const kind = rawBinding['kind'];
+    if (
+      kind === 'global'
+      || kind === 'space'
+      || kind === 'workspace'
+      || kind === 'folder'
+      || kind === 'mode'
+      || kind === 'topic'
+    ) {
+      parsedBinding = parseScopeBinding(null, {
+        kind,
+        id: typeof rawBinding['id'] === 'string' ? rawBinding['id'] : null,
+        label: typeof rawBinding['label'] === 'string' ? rawBinding['label'] : null,
+      });
+    }
+  }
   if ((subject !== undefined && typeof subject !== 'string')
     || (point !== undefined && typeof point !== 'string')
     || (pattern !== undefined && typeof pattern !== 'string')
@@ -423,6 +454,7 @@ function parseWeakPoint(value: unknown): WeakPoint | null {
     evidence_count: typeof evidence === 'number' ? evidence : 0,
     last_seen: lastSeen ?? null,
     ...(source === null || source === undefined ? {} : { source }),
+    ...(parsedBinding === undefined ? {} : { binding: parsedBinding }),
   };
 }
 
@@ -566,10 +598,13 @@ export function mergeProfilesForSync(a: LearnerProfile, b: LearnerProfile): Lear
   const weakPoints = newer.weak_points.map(wp => ({
     ...wp,
     ...(wp.source === null || wp.source === undefined ? {} : { source: wp.source }),
+    ...(wp.binding === null || wp.binding === undefined ? {} : { binding: { ...wp.binding } }),
   }));
   for (const oldWp of older.weak_points) {
     const existing = weakPoints.find(wp =>
-      weakPointKeyEq(wp.subject, wp.knowledge_point, oldWp.subject, oldWp.knowledge_point));
+      weakPointKeyEq(wp.subject, wp.knowledge_point, oldWp.subject, oldWp.knowledge_point)
+      && (wp.binding?.kind ?? 'global') === (oldWp.binding?.kind ?? 'global')
+      && (wp.binding?.id ?? null) === (oldWp.binding?.id ?? null));
     if (existing !== undefined) {
       if (oldWp.evidence_count > existing.evidence_count) {
         Object.assign(existing, oldWp);
@@ -578,6 +613,7 @@ export function mergeProfilesForSync(a: LearnerProfile, b: LearnerProfile): Lear
       weakPoints.push({
         ...oldWp,
         ...(oldWp.source === null || oldWp.source === undefined ? {} : { source: oldWp.source }),
+        ...(oldWp.binding === null || oldWp.binding === undefined ? {} : { binding: { ...oldWp.binding } }),
       });
     }
   }
@@ -626,4 +662,109 @@ export function learnerProfilePublicJson(profile: LearnerProfile): string {
   const { last_promotion_fingerprint, ...rest } = profile;
   void last_promotion_fingerprint;
   return JSON.stringify(rest);
+}
+
+export interface WeakPointRankingContext {
+  spaceId?: string | null;
+  workspaceId?: string | null;
+  folderIds?: readonly string[] | null;
+  mode?: string | null;
+  subject?: string | null;
+  contextLabel?: string | null;
+  queryHint?: string | null;
+  semanticScores?: ReadonlyMap<string, number> | null;
+}
+
+export function weakPointIdentityKey(wp: WeakPoint): string {
+  const bKind = wp.binding?.kind ?? '';
+  const bId = wp.binding?.id ?? '';
+  return bKind && bKind !== 'global'
+    ? `${bKind}:${bId}:${wp.subject}:${wp.knowledge_point}`
+    : `${wp.subject}:${wp.knowledge_point}`;
+}
+
+function lexicalOverlapScore(wp: WeakPoint, hint: string): number {
+  const cleanHint = hint.trim().toLowerCase();
+  if (cleanHint === '') return 0;
+  const target = `${wp.subject} ${wp.knowledge_point} ${wp.error_pattern}`.toLowerCase();
+  const tokens = cleanHint.match(/[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}/g) ?? [];
+  if (tokens.length === 0) return 0;
+  let hits = 0;
+  for (const tok of tokens) {
+    if (target.includes(tok)) hits += 1;
+  }
+  return hits / tokens.length;
+}
+
+/**
+ * Ranks already-authorized weak points:
+ * 1. Exact structural binding match (`folder` / `space` / `workspace` / `mode` / matching `subject`/`contextLabel`)
+ * 2. Semantic / lexical relevance score (graceful fallback when unavailable)
+ * 3. `evidence_count` DESC
+ * 4. `last_seen` DESC
+ * 5. Deterministic ID tie-breaker
+ */
+export function rankWeakPointsForContext(
+  eligibleWeakPoints: readonly WeakPoint[],
+  context?: WeakPointRankingContext,
+): WeakPoint[] {
+  const spaceId = context?.spaceId?.trim() || null;
+  const workspaceId = context?.workspaceId?.trim() || null;
+  const folderSet = context?.folderIds && context.folderIds.length > 0
+    ? new Set(context.folderIds)
+    : null;
+  const modeLower = context?.mode?.trim().toLowerCase() || null;
+  const labelLower = context?.contextLabel?.trim().toLowerCase() || null;
+  const subjectLower = context?.subject?.trim().toLowerCase() || null;
+  const queryHint = [context?.queryHint ?? '', context?.contextLabel ?? '', context?.subject ?? '']
+    .filter(Boolean)
+    .join(' ');
+
+  const exactTier = (wp: WeakPoint): number => {
+    const b = wp.binding;
+    if (b) {
+      if (b.kind === 'folder' && folderSet && b.id && folderSet.has(b.id)) return 0;
+      if (b.kind === 'space' && spaceId && b.id === spaceId) return 0;
+      if (b.kind === 'workspace' && workspaceId && b.id === workspaceId) return 1;
+      if (b.kind === 'mode' && modeLower && (b.id ?? '').toLowerCase() === modeLower) return 1;
+      if (b.kind === 'topic') {
+        const tid = (b.id ?? '').toLowerCase();
+        if ((subjectLower && tid === subjectLower) || (labelLower && tid === labelLower)) return 1;
+      }
+      if (b.kind !== 'global') {
+        // Bound to a different specific entity -> deprioritize below unbound/exact
+        return 3;
+      }
+    }
+    const wpSubj = wp.subject.trim().toLowerCase();
+    if (wpSubj !== '' && ((subjectLower && wpSubj === subjectLower) || (labelLower && wpSubj === labelLower))) {
+      return 1;
+    }
+    return 2;
+  };
+
+  const relevanceOf = (wp: WeakPoint): number => {
+    const key = weakPointIdentityKey(wp);
+    const plainKey = `${wp.subject}:${wp.knowledge_point}`;
+    const sem = context?.semanticScores?.get(key) ?? context?.semanticScores?.get(plainKey);
+    if (typeof sem === 'number' && Number.isFinite(sem)) return sem;
+    return lexicalOverlapScore(wp, queryHint);
+  };
+
+  return [...eligibleWeakPoints].sort((a, b) => {
+    const tA = exactTier(a);
+    const tB = exactTier(b);
+    if (tA !== tB) return tA - tB;
+
+    const rDiff = relevanceOf(b) - relevanceOf(a);
+    if (Math.abs(rDiff) > 1e-6) return rDiff > 0 ? 1 : -1;
+
+    if (b.evidence_count !== a.evidence_count) return b.evidence_count - a.evidence_count;
+
+    const seenA = a.last_seen ?? '';
+    const seenB = b.last_seen ?? '';
+    if (seenB !== seenA) return seenB.localeCompare(seenA);
+
+    return weakPointIdentityKey(a).localeCompare(weakPointIdentityKey(b));
+  });
 }

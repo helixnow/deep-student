@@ -105,7 +105,7 @@ describe('execution-runtime against the official desktop profile', () => {
   it('round usage lands in llm_usage_logs as a chat_v2 row (tool_loop.rs:1618 record_llm_usage_cache_ext)', async () => {
     deps.recordUsage({ model: 'usage-model', promptTokens: 11, completionTokens: 7, reasoningTokens: 3, cachedTokens: 2,
       cacheWriteTokens: null, sessionId: 'prod-usage', success: true, errorMessage: null,
-      protocol: 'openai_chat_completions', tokenSource: 'api' });
+      protocol: 'openai_chat_completions', tokenSource: 'api', durationMs: 420, firstTokenMs: 85 });
     expect(notedMissing('llmUsage')).toBe(false);
     const usageDb = host!.ctx.storage.database('llm_usage');
     const row = await vi.waitFor(() => {
@@ -118,7 +118,7 @@ describe('execution-runtime against the official desktop profile', () => {
     }, { timeout: 15_000, interval: 250 });
     expect(row).toEqual({ caller_type: 'chat_v2', session_id: 'prod-usage', model: 'usage-model',
       adapter: 'openai_chat_completions', prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, reasoning_tokens: 3,
-      cached_tokens: 2, cache_write_tokens: null, token_source: 'api', duration_ms: null, status: 'success',
+      cached_tokens: 2, cache_write_tokens: null, token_source: 'api', duration_ms: 420, status: 'success',
       error_message: null });
   }, 20_000);
 
@@ -137,7 +137,7 @@ describe('execution-runtime against the official desktop profile', () => {
     memory.getOrCreateRootFolder();
     memory.write(null, '学习偏好', '用户偏好用图示理解线性代数中的矩阵变换', 'create');
     memory.refreshProfileSummary();
-    const profile = await deps.prompt.userProfile(execution('prod-profile', '讲讲矩阵变换'));
+    const profile = await deps.prompt.userProfile(execution(session('prod-profile'), '讲讲矩阵变换'));
     expect(profile).toContain('用户偏好用图示理解线性代数中的矩阵变换');
     expect(notedMissing('memory category summaries / profile summary')).toBe(false);
   });
@@ -150,7 +150,7 @@ describe('execution-runtime against the official desktop profile', () => {
   });
 
   it('learner profile (memory learner_profile) reaches the prompt source', () => {
-    expect(deps.prompt.learnerProfile(execution('prod-learner', '复习特征值'))).toContain('特征值分解');
+    expect(deps.prompt.learnerProfile(execution(session('prod-learner'), '复习特征值'))).toContain('特征值分解');
   });
 
   it('injected category members get the memory owner _last_injected tag (prompt.rs:350 record_injection_presence)', async () => {
@@ -165,7 +165,7 @@ describe('execution-runtime against the official desktop profile', () => {
     [JSON.stringify(['_system', `_member:${member.noteId}`])]);
     vfs.run(`INSERT INTO folder_items (id, folder_id, item_type, item_id, sort_order, created_at)
       VALUES ('fi_cat_prod', ?, 'note', 'note_cat_prod', 0, 1)`, [rootId]);
-    expect(await deps.prompt.userProfile(execution('prod-presence', '讲讲矩阵乘法'))).toContain('### 学习偏好\n偏好几何直观');
+    expect(await deps.prompt.userProfile(execution(session('prod-presence'), '讲讲矩阵乘法'))).toContain('### 学习偏好\n偏好几何直观');
     const tags = await vi.waitFor(() => {
       const parsed = JSON.parse(vfs.get<{ tags: string }>('SELECT tags FROM notes WHERE id = ?', [member.noteId])!.tags) as string[];
       if (!parsed.some(tag => tag.startsWith('_last_injected:'))) throw new Error('presence not recorded yet');
@@ -179,7 +179,7 @@ describe('execution-runtime against the official desktop profile', () => {
     memory.getOrCreateRootFolder();
     const written = memory.write(null, '求逆技巧', '先用行列式判断是否可逆再求逆矩阵', 'create') as { noteId: string };
     const effects = (deps.finalPersistence as unknown as { effects: PipelinePostCommitEffects }).effects;
-    effects.triggerAutoMemoryExtraction({ ...execution('prod-used', '矩阵求逆怎么做'),
+    effects.triggerAutoMemoryExtraction({ ...execution(session('prod-used'), '矩阵求逆怎么做'),
       options: { memoryEnabled: true, autoMemoryExtraction: true },
       finalContent: '根据 [记忆-1]，先判断可逆性。',
       toolResults: [{ toolName: 'builtin-memory_search', input: {}, success: true,
@@ -247,8 +247,9 @@ describe('execution-runtime against the official desktop profile', () => {
       expect(chatRequests).toHaveLength(before + 1);
       return chatRequests.at(-1)!.messages;
     };
+    const globalRule = '讲解概念时先给直观例子再给定义';
     const mathRule = '讲解数学时用数轴表示区间';
-    const englishRule = '讲解英语时标注动词时态';
+    const laterGlobalRule = '结尾附一句核心结论总结';
     const weakPoint = '区间端点的开闭';
     const insightTitle = '在数轴上先标出区间端点';
     const setPrivacy = (enabled: boolean) => activeHost.invoke('memory_set_privacy_mode', { enabled });
@@ -259,22 +260,24 @@ describe('execution-runtime against the official desktop profile', () => {
       situation: '用数轴理解实数区间', stuck_point: '混淆区间端点的开闭', turning_point: '先找到两个端点',
       rule: insightTitle, validity_conditions: '实数区间', ownership: 'self_reported' as never, evidence: [] });
     await activeHost.ctx.insight.confirm(card.id, null);
+    await saveRule(globalRule, 'global');
     await saveRule(mathRule, 'subject:math');
 
     const first = await turn(1, '怎样理解实数区间？');
     const firstSystem = first.find(message => message.role === 'system')?.content;
     const firstSystemText = JSON.stringify(firstSystem);
     expect(firstSystemText).toContain('<memory_kernel>');
-    expect(firstSystemText).toContain('学科标签仅适用于相关子问题');
-    expect(firstSystemText).toContain(`[subject:math] ${mathRule}`);
+    expect(firstSystemText).toContain(globalRule);
+    // Unbound sessions must not leak unrelated subject-scoped rules.
+    expect(firstSystemText).not.toContain(`[subject:math] ${mathRule}`);
     expect(firstSystemText).toContain(weakPoint);
     expect(deps.prompt.insightHints(execution(id, insightTitle))).toContain(insightTitle);
-    await saveRule(englishRule, 'subject:english');
+    await saveRule(laterGlobalRule, 'global');
 
     const expectPrivateRequest = (messages: unknown) => {
       const body = JSON.stringify(messages);
       for (const text of ['<memory_kernel>', '<memory_delta>', '<user_profile>', '<learner_profile>', '<insight_hints>',
-        mathRule, englishRule, weakPoint, insightTitle]) {
+        globalRule, mathRule, laterGlobalRule, weakPoint, insightTitle]) {
         expect(body).not.toContain(text);
       }
     };
@@ -299,7 +302,7 @@ describe('execution-runtime against the official desktop profile', () => {
     const restored = await turn(4, '怎么区分一般过去时和现在完成时？');
     expect(JSON.stringify(restored.find(message => message.role === 'system')?.content)).toBe(firstSystemText);
     expect(JSON.stringify(restored)).toContain('<memory_delta>');
-    expect(JSON.stringify(restored)).toContain(`[subject:english] ${englishRule}`);
+    expect(JSON.stringify(restored)).toContain(laterGlobalRule);
   });
 
   it('memoryKernel and pluginExtensions resolve real session mode via chat_v2_sessions and safely fall back to null', async () => {
@@ -348,5 +351,197 @@ describe('execution-runtime against the official desktop profile', () => {
   it('no memory owner capability is reported missing after exercising every memory prompt/effect path', () => {
     expect(warn.mock.calls.map(([message]) => String(message))
       .filter(message => message.includes('owner capability unavailable: memory'))).toEqual([]);
+  });
+
+  it('resolves Note A -> Mindmap B -> Close into turnVolatile only, enforces TurnStudyContext space boundaries, and keeps provider system prefix byte-identical', async () => {
+    const activeHost = host!;
+    const vfsConn = activeHost.ctx.storage.database('vfs');
+    const nowMs = Date.now();
+    activeHost.ctx.vfsRepo.folders.createFolder(vfsConn, {
+      id: 'fld_wp2_space_a', title: 'Space A Root', isExpanded: true, isFavorite: false,
+      sortOrder: 0, createdAt: nowMs, updatedAt: nowMs,
+    });
+    activeHost.ctx.vfsRepo.folders.createFolder(vfsConn, {
+      id: 'fld_wp2_space_b', title: 'Space B Root', isExpanded: true, isFavorite: false,
+      sortOrder: 1, createdAt: nowMs, updatedAt: nowMs,
+    });
+    activeHost.ctx.vfsRepo.studySpaces.upsertProfile(vfsConn, {
+      spaceId: 'grp_wp2_space_a',
+      rootFolderId: 'fld_wp2_space_a',
+      memoryScope: 'space_isolated',
+    });
+    activeHost.ctx.vfsRepo.studySpaces.upsertProfile(vfsConn, {
+      spaceId: 'grp_wp2_space_b',
+      rootFolderId: 'fld_wp2_space_b',
+      memoryScope: 'space_isolated',
+    });
+
+    const noteA = activeHost.ctx.notes.repository.createNoteInFolder(
+      { title: '牛顿力学笔记', content: '## 定律总结\n牛顿第二定律表明力与速度成正比 <draft>' },
+      'fld_wp2_space_a',
+      vfsConn,
+    );
+    const noteOtherSpace = activeHost.ctx.notes.repository.createNoteInFolder(
+      { title: '他处机密笔记', content: '跨空间隔离测试内容' },
+      'fld_wp2_space_b',
+      vfsConn,
+    );
+    const mindmapB = activeHost.ctx.vfsRepo.mindmaps.createMindmapInFolder(
+      vfsConn,
+      {
+        title: '细胞呼吸导图',
+        content: JSON.stringify({
+          version: '1.0',
+          root: {
+            id: 'root',
+            text: '细胞呼吸',
+            children: [
+              {
+                id: 'branch_1',
+                text: '有氧呼吸三阶段',
+                children: [
+                  { id: 'node_wrong_atp', text: '全部 ATP 均在线粒体基质合成', children: [] },
+                ],
+              },
+            ],
+          },
+        }),
+      },
+      'fld_wp2_space_a',
+    );
+
+    const sessionId = 'prod-wp2-companion';
+    activeHost.ctx.chatSession.createSession({
+      id: sessionId, mode: 'chat', groupId: 'grp_wp2_space_a', titleLocked: false, persistStatus: 'active',
+      createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+    });
+
+    // Cross-space note is rejected both via standalone fallback and via explicit TurnStudyContext
+    const crossSpaceExec = {
+      sessionId,
+      userMessageId: 'u_cross',
+      assistantMessageId: 'a_cross',
+      options: {
+        groupId: 'grp_wp2_space_a',
+        canvasNoteId: noteOtherSpace.id,
+        companion: { kind: 'note' as const, id: noteOtherSpace.id },
+      },
+      userContent: '帮我检查这篇笔记',
+      userContextRefs: [],
+      finalContent: '',
+      toolResults: [],
+    } as unknown as PipelineContext;
+    expect(await deps.prompt.canvasNote(crossSpaceExec)).toBeNull();
+    expect(crossSpaceExec.options.canvasNoteId).toBeUndefined();
+
+    // Also verify WP-1 resolveTurnStudyContext ('unavailable' fails closed; 'resolved' admits in-space entities)
+    const scopeSvc = activeHost.ctx.get('chatRetrievalScope');
+    expect(scopeSvc).toBeDefined();
+    const prevResolver = scopeSvc!.resolveTurnStudyContext;
+    try {
+      scopeSvc!.resolveTurnStudyContext = () => ({ kind: 'unavailable', reason: 'space_deleted' });
+      const unavailExec = {
+        sessionId,
+        userMessageId: 'u_unavail',
+        assistantMessageId: 'a_unavail',
+        options: { companion: { kind: 'note' as const, id: noteA.id } },
+        userContent: '检查',
+        userContextRefs: [],
+        finalContent: '',
+        toolResults: [],
+      } as unknown as PipelineContext;
+      expect(await deps.prompt.canvasNote(unavailExec)).toBeNull();
+
+      scopeSvc!.resolveTurnStudyContext = () => ({
+        kind: 'resolved',
+        value: {
+          sessionId,
+          spaceId: 'grp_wp2_space_a',
+          workspaceId: null,
+          runtimeRootId: null,
+          rootFolderId: 'fld_wp2_space_a',
+          folderIds: ['fld_wp2_space_a'],
+          spaceRootFolderPath: '/Space A Root',
+          contextLabel: 'Space A',
+          memoryScope: 'space_isolated',
+        },
+      });
+
+      const runCompanionTurn = async (turnIndex: number, text: string, companionOpt?: Record<string, unknown>) => {
+        const assistantMessageId = `msg_wp2_asst_${turnIndex}`;
+        const beforeCount = chatRequests.length;
+        await activeHost.ctx.chatPipeline.execute(
+          { window: 'main', webview: 'main' },
+          {
+            sessionId,
+            content: text,
+            userMessageId: `msg_wp2_user_${turnIndex}`,
+            assistantMessageId,
+            options: {
+              modelId: 'cfg-title',
+              groupId: 'grp_wp2_space_a',
+              enableThinking: false,
+              disableTools: true,
+              autoMemoryExtraction: false,
+              ...companionOpt,
+            } as never,
+          },
+          new AbortController().signal,
+          null,
+        );
+        expect(chatRequests).toHaveLength(beforeCount + 1);
+        return chatRequests.at(-1)!.messages;
+      };
+
+      const turn1Messages = await runCompanionTurn(1, '请审阅我旁边的笔记', {
+        canvasNoteId: noteA.id,
+        companion: {
+          kind: 'note',
+          id: noteA.id,
+          revision: noteA.updatedAt,
+          dirty: true,
+          selectionText: '力与速度成正比',
+        },
+      });
+      const turn2Messages = await runCompanionTurn(2, '现在看看这张导图选中节点对不对', {
+        companion: {
+          kind: 'mindmap',
+          id: mindmapB.id,
+          selectedNodeId: 'node_wrong_atp',
+          revision: mindmapB.updatedAt,
+          dirty: false,
+        },
+      });
+      const turn3Messages = await runCompanionTurn(3, '我已经关掉窗口了，总结一下刚才两个易错点', {});
+
+      const sys1 = JSON.stringify(turn1Messages.find(m => m.role === 'system')?.content);
+      const sys2 = JSON.stringify(turn2Messages.find(m => m.role === 'system')?.content);
+      const sys3 = JSON.stringify(turn3Messages.find(m => m.role === 'system')?.content);
+      expect(sys2).toBe(sys1);
+      expect(sys3).toBe(sys1);
+      expect(sys1).not.toContain('<canvas_note>');
+      expect(sys1).not.toContain('<companion_mindmap>');
+
+      const tail1 = JSON.stringify(turn1Messages.at(-1)?.content);
+      expect(tail1).toContain('<canvas_note>');
+      expect(tail1).toContain(noteA.updatedAt);
+      expect(tail1).toContain('dirty_draft status=\\"true\\"');
+      expect(tail1).toContain('牛顿第二定律表明力与速度成正比 &lt;draft&gt;');
+
+      const tail2 = JSON.stringify(turn2Messages.at(-1)?.content);
+      expect(tail2).toContain('<companion_mindmap>');
+      expect(tail2).not.toContain('<canvas_note>');
+      expect(tail2).toContain('<node_id>node_wrong_atp</node_id>');
+      expect(tail2).toContain('[root] 细胞呼吸 -> [branch_1] 有氧呼吸三阶段');
+      // Entire prior request prefix ([system, user_1]) stays 100% byte-identical; ONLY the current user-message tail changes
+      expect(turn2Messages.slice(0, turn1Messages.length)).toEqual(turn1Messages);
+
+      const tail3 = JSON.stringify(turn3Messages.at(-1)?.content);
+      expect(tail3).not.toContain('<canvas_note>');
+      expect(tail3).not.toContain('<companion_mindmap>');
+      expect(turn3Messages.slice(0, turn2Messages.length)).toEqual(turn2Messages);
+    } finally {
+      scopeSvc!.resolveTurnStudyContext = prevResolver;
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import type { MemoryInspectionView, MemoryProvider } from '../api.ts';
@@ -48,6 +48,24 @@ async function callTool(executor: ToolExecutor, name: string, args: unknown, ses
 }
 
 describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and History Rollback', () => {
+  it('expires a stored rule at the deadline and revokes it in an already frozen session', async () => {
+    const { host } = await setup();
+    const provider = providerOf(host);
+    const deadline = Date.now() + 60_000;
+    provider.mutateFromUser({ kind: 'upsert_rule', input: { id: 'temporary', instruction: 'Use short sentences', expiresAt: deadline } });
+    provider.mutateFromUser({ kind: 'upsert_rule', input: { id: 'lasting', instruction: 'Use metric units' } });
+    expect(serviceOf(host).loadHardRules().rules.find(rule => rule.id === 'temporary')?.expiresAt)
+      .toBe(new Date(deadline).toISOString());
+    const request = { sessionId: 'rule_expiry', memoryEnabled: true };
+    const frozen = provider.buildSessionSnapshot(request);
+    expect(frozen.includedRuleIds).toContain('temporary');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline);
+    try {
+      expect(provider.buildSessionSnapshot(request).includedRuleIds).toEqual(['lasting']);
+      expect(provider.buildSessionDelta(request, frozen)).toContain('[REVOKED');
+      expect(renderHardRules(serviceOf(host).loadHardRules().rules)).not.toContain('Use short sentences');
+    } finally { clock.mockRestore(); }
+  });
   it('upserts, lists, filters by scope, and removes L1 HardRules via tools & IPC', async () => {
     const { host } = await setup();
     const service = serviceOf(host);
@@ -76,23 +94,23 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect((listed.output as Record<string, any>).rules).toHaveLength(2);
 
     const provider = providerOf(host);
+    // Unbound sessions only project global rules (no leakage of unrelated subject/space bindings).
     const generalSnap = provider.buildSessionSnapshot({ sessionId: 's1', memoryEnabled: true });
     expect(generalSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
-    expect(generalSnap.renderedKernel).toContain('学科标签仅适用于相关子问题');
-    expect(generalSnap.renderedKernel).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(generalSnap.renderedKernel).not.toContain('几何直观');
     expect(generalSnap.charCount).toBeLessThanOrEqual(generalSnap.maxChars);
 
     const mathSnap = provider.buildSessionSnapshot({ sessionId: 's2', memoryEnabled: true, subject: 'math' });
     expect(mathSnap.renderedKernel).toContain('每次回答结束后附带 1 道变式自测题');
     expect(mathSnap.renderedKernel).toContain('几何直观');
 
-    // This is the shape of a snapshot frozen before unbound sessions included subject rules.
-    const legacySnap = provider.buildSessionSnapshot({ sessionId: 's3', memoryEnabled: true, subject: 'english' });
-    expect(legacySnap.renderedKernel).not.toContain('几何直观');
-    expect(legacySnap.rulesVersion).toBe(generalSnap.rulesVersion);
-    const delta = provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true }, legacySnap);
-    expect(delta).toContain('学科标签仅适用于相关子问题');
-    expect(delta).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    const englishSnap = provider.buildSessionSnapshot({ sessionId: 's3', memoryEnabled: true, subject: 'english' });
+    expect(englishSnap.renderedKernel).not.toContain('几何直观');
+    expect(englishSnap.rulesVersion).toBe(generalSnap.rulesVersion);
+    // Switching subject context to math computes a delta for the newly applicable rule; unbound stays null.
+    const deltaForMath = provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true, subject: 'math' }, englishSnap);
+    expect(deltaForMath).toContain('[subject:math] 讲线代时必须先给几何直观再给代数证明');
+    expect(provider.buildSessionDelta({ sessionId: 's3', memoryEnabled: true }, englishSnap)).toBeNull();
     expect(provider.buildSessionDelta({ sessionId: 's1', memoryEnabled: true }, generalSnap)).toBeNull();
 
     const removed = await callTool(executor, 'builtin-memory_rule_remove', { id: ruleId });
@@ -642,7 +660,7 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect(physicsSnap.renderedKernel).not.toContain('Never use tables');
 
     const generalSnap = provider.buildSessionSnapshot({ sessionId: 's_general', memoryEnabled: true });
-    expect(generalSnap.renderedKernel).toContain('[subject:history] Never use tables');
+    expect(generalSnap.renderedKernel).not.toContain('[subject:history] Never use tables');
     expect(generalSnap.renderedKernel).toContain('Use markdown tables for summaries');
   });
 

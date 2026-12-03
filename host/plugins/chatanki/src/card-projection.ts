@@ -1,5 +1,6 @@
 // Rust: chatanki_executor.rs:12476–12636 工具输出里的卡片投影与分页。
 import type { AnkiCard } from '../api.ts';
+import { ankiCardFieldPlainText, readableAnkiBack } from '../../anki/api.ts';
 
 export type ChatAnkiCardsFilter = 'all' | 'error_only' | 'edited_only';
 
@@ -23,17 +24,19 @@ export function convertCardForTool(
   card: AnkiCard, index: number | null,
 ): Record<string, unknown> {
   const truncatedFields: string[] = [];
-  const front = truncateCardField(card.front, 'front', truncatedFields);
-  const back = truncateCardField(card.back, 'back', truncatedFields);
+  const fields = Object.entries(card.extra_fields);
+  const front = truncateCardField(ankiCardFieldPlainText(card.front), 'front', truncatedFields);
+  const answer = readableAnkiBack(card.back, fields);
+  const back = truncateCardField(ankiCardFieldPlainText(answer), 'back', truncatedFields);
   const text = card.text === null
     ? null
-    : truncateCardField(card.text, 'text', truncatedFields);
+    : truncateCardField(ankiCardFieldPlainText(card.text), 'text', truncatedFields);
   const tags = card.tags.map((value, tagIndex) =>
     truncateCardField(value, `tags[${tagIndex}]`, truncatedFields));
   const extraFields: Record<string, string> = {};
-  for (const [key, value] of Object.entries(card.extra_fields)) {
+  for (const [key, value] of fields) {
     Object.defineProperty(extraFields, key, {
-      value: truncateCardField(value, `extraFields.${key}`, truncatedFields),
+      value: truncateCardField(ankiCardFieldPlainText(value), `extraFields.${key}`, truncatedFields),
       enumerable: true, writable: true, configurable: true,
     });
   }
@@ -47,7 +50,7 @@ export function convertCardForTool(
     back,
     text,
     tags,
-    templateId: card.template_id,
+    templateId: card.template_id ?? null,
     extraFields,
     isErrorCard: card.is_error_card,
     errorContent,

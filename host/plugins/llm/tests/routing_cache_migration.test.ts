@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SettingsStore, SettingRow } from '../../../platform/settings/api.ts';
 import type { CryptoService } from '../../../platform/secrets/api.ts';
-import type { LlmUsageRecorder, VendorConfig } from '../api.ts';
+import type { ApiConfig, LlmUsageRecorder, VendorConfig } from '../api.ts';
 import {
   doubaoModelSupportsOpenaiResponses, effectiveApiProtocolForConfig,
   mistralModelSupportsOpenaiResponses, qwenModelSupportsOpenaiResponses,
@@ -241,6 +241,64 @@ describe('prompt_cache allowlist, affinity headers, cache_control & tool_choice 
     }), tools, false)).toEqual({});
   });
 
+  async function buildChatRequest(overrides: Partial<ApiConfig>, taskContext = 'chat_v2') {
+    const cfg = makeConfig({
+      providerType: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.2',
+      apiProtocol: 'openai_responses', ...overrides,
+    });
+    const body = await buildModel2Request(cfg, {
+      context: {}, chatHistory: [{ role: 'user', content: 'hello' }], subject: '',
+      enableChainOfThought: false, enableThinking: false, taskContext, disableTools: true,
+      sink: { emit: () => {} }, streamEvent: 'evt',
+    }, { get: () => null }, { build: async () => [], preheat: async () => 0, clear: () => {} }, null);
+    const wire = preparePlainProviderRequest(providerAdapterForConfig(cfg), cfg, body, 'k', 'sess', 'test').body;
+    return { body, wire };
+  }
+
+  it.each(['openai_chat_completions', 'openai_responses'] as const)('defaults official GPT-5.2 to 24h on %s', async apiProtocol => {
+    const { body, wire } = await buildChatRequest({ apiProtocol });
+    expect(body.cache_retention).toBe('long');
+    expect(wire).toHaveProperty('prompt_cache_retention', '24h');
+    expect(wire).not.toHaveProperty('prompt_cache_options');
+  });
+
+  it('defaults official GPT-6.2 Responses to 30m short retention, upgrades to 12h on explicit long, and preserves caller-supplied options', async () => {
+    const cfg = { model: 'gpt-6.2' };
+    const { body, wire } = await buildChatRequest(cfg);
+    expect(body.cache_retention).toBe('short');
+    expect(wire).toHaveProperty('prompt_cache_options', { mode: 'automatic', retention: '30m' });
+    expect(wire).not.toHaveProperty('prompt_cache_retention');
+    const longOptIn = await buildChatRequest({ ...cfg, extraBody: { cache_retention: 'long' } });
+    expect(longOptIn.body.cache_retention).toBe('long');
+    expect(longOptIn.wire).toHaveProperty('prompt_cache_options', { mode: 'automatic', retention: '12h' });
+    const options = { mode: 'explicit' };
+    const explicit = await buildChatRequest({ ...cfg, extraBody: { prompt_cache_options: options } });
+    expect(explicit.body).not.toHaveProperty('cache_retention');
+    expect(explicit.wire).toHaveProperty('prompt_cache_options', options);
+  });
+
+  it.each(['short', 'none'])('honors explicit %s on official main chat', async retention => {
+    const { body, wire } = await buildChatRequest({ extraBody: { cache_retention: retention, prompt_cache_retention: '24h' } });
+    expect(body.cache_retention).toBe(retention);
+    expect(wire).not.toHaveProperty('prompt_cache_retention');
+  });
+
+  it('keeps non-main requests uncached even with a long override', async () => {
+    const { body, wire } = await buildChatRequest({ extraBody: { cache_retention: 'long' } }, 'plugin');
+    expect(body.cache_retention).toBe('none');
+    expect(wire).not.toHaveProperty('prompt_cache_retention');
+  });
+
+  it.each([
+    ['anthropic', 'https://api.anthropic.com/v1', 'claude-sonnet-4-5', 'anthropic_messages'],
+    ['openai', 'https://relay.example.com/v1', 'gpt-5.2', 'openai_chat_completions'],
+  ] as const)('defaults %s at %s to short retention', async (providerType, baseUrl, model, apiProtocol) => {
+    const { body, wire } = await buildChatRequest({ providerType, baseUrl, model, apiProtocol });
+    expect(body.cache_retention).toBe('short');
+    expect(wire).not.toHaveProperty('prompt_cache_retention');
+    expect(wire).not.toHaveProperty('prompt_cache_options');
+  });
+
   it('applies DashScope 2-breakpoint, OpenRouter family breakpoints, Ernie normalization, Moonshot cache options, and strips leaked cache_control', () => {
     const baseBody = {
       model: 'placeholder',
@@ -275,6 +333,7 @@ describe('prompt_cache allowlist, affinity headers, cache_control & tool_choice 
     });
     const orClaudeReq = preparePlainProviderRequest(providerAdapterForConfig(orClaude), orClaude, baseBody, 'k', 'sess-or', 'test');
     expect(orClaudeReq.headers).toContainEqual(['x-session-id', 'sess-or']);
+    expect(orClaudeReq.body).not.toHaveProperty('cache_control');
     const orClaudeBody = orClaudeReq.body as { tools: Array<Record<string, unknown>>; messages: Array<{ content: unknown }> };
     expect(orClaudeBody.tools[0]!.cache_control).toEqual({ type: 'ephemeral' });
     expect(orClaudeBody.messages[1]!.content).toEqual([{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral' } }]);

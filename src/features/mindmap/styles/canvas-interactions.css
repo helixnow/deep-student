@@ -10,10 +10,6 @@
   background: var(--mm-border);
 }
 
-.mm-canvas-wheel-toggle {
-  min-width: 0;
-}
-
 .mm-canvas-zoom-indicator {
   min-width: 46px;
   font-variant-numeric: tabular-nums;

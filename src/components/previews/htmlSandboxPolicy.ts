@@ -216,11 +216,13 @@ export function buildHtmlSandboxDocument({
   css,
   mode,
   compact = false,
+  height,
   fidelity = 'default',
   darkMode = false,
   trustedCss = '',
 }: BuildHtmlSandboxDocumentOptions): string {
   const isAnkiFidelity = fidelity === 'anki';
+  const isAutoHeightTemplate = height === undefined && mode === 'template-safe';
   const bodyContent =
     isAnkiFidelity || mode === 'chat-safe'
       ? html
@@ -233,6 +235,19 @@ export function buildHtmlSandboxDocument({
   if (darkMode) bodyClasses.push('nightMode', 'night_mode');
   const bodyClassAttr = bodyClasses.length > 0 ? ` class="${bodyClasses.join(' ')}"` : '';
   const defaultSurface = darkMode ? '#14161a' : 'white';
+  const htmlBodyHeightCss = isAutoHeightTemplate
+    ? `html {
+    height: auto;
+    min-height: 100%;
+  }
+  body {
+    height: auto;
+    min-height: 0;
+  }`
+    : `html, body {
+    height: 100%;
+    min-height: 100%;
+  }`;
 
   return `<!DOCTYPE html>
 <html>
@@ -248,7 +263,6 @@ ${trustedCss ? `<style>${trustedCss.replace(/<\s*\/\s*style/gi, '<\\/style')}</s
   ${!darkMode && !isAnkiFidelity ? ':where(html) {\n    color-scheme: light;\n    background-color: #ffffff;\n    color: #111827;\n  }\n  ' : ''}html, body {
     margin: 0;
     padding: 0;
-    height: 100%;
     background: ${compact || isAnkiFidelity ? 'transparent' : defaultSurface};
     overflow-x: hidden;
     overflow-y: auto;
@@ -257,11 +271,11 @@ ${trustedCss ? `<style>${trustedCss.replace(/<\s*\/\s*style/gi, '<\\/style')}</s
     scrollbar-color: var(--scrollbar-thumb, var(--preview-scrollbar-thumb))
       var(--scrollbar-track, var(--preview-scrollbar-track));
     max-width: 100%;
-    min-height: 100%;
     word-wrap: break-word;
     overflow-wrap: break-word;
     -webkit-overflow-scrolling: touch;
   }
+  ${htmlBodyHeightCss}
   .card-content-container {
     background: ${compact ? 'transparent' : defaultSurface};
     border-radius: ${compact ? '0' : '16px'};

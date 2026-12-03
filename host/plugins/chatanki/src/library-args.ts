@@ -2,7 +2,8 @@
 import { rustTrim } from '../../../platform/util/text.ts';
 import { isJsonNumberAtom, oneOf, unexpectedOf } from '../../../kernel/serde.ts';
 import {
-  deserializeSerdeStruct, isSerdeMap, serdeBool, serdeI64, serdeOption, serdeString, serdeStringMap, serdeU32, serdeVec,
+  deserializeSerdeStruct, isSerdeMap, serdeBool, serdeI64, serdeInvalidType, serdeOption, serdeString,
+  serdeStringMap, serdeU32, serdeVec,
 } from './serde-struct.ts';
 import { type ChatAnkiCardPatch, patchIsEmpty } from './card-patch-args.ts';
 
@@ -183,24 +184,68 @@ export function parseChatAnkiEnqueueLibraryReviewArgs(
   });
 }
 
-export interface ChatAnkiSetLibrarySuspendedArgs {
+interface ChatAnkiLibrarySuspendItem {
   cardId: string;
   expectedReviewVersion: number | bigint;
+}
+
+export interface ChatAnkiSetLibrarySuspendedArgs extends ChatAnkiLibrarySuspendItem {
   suspended: boolean;
+}
+
+interface ChatAnkiBatchSetLibrarySuspendedArgs {
+  items: ChatAnkiLibrarySuspendItem[];
+  suspended: boolean;
+}
+
+const LIBRARY_SUSPEND_ITEM_FIELDS = [
+  { name: 'cardId', read: serdeString },
+  { name: 'expectedReviewVersion', read: serdeI64 },
+];
+
+function librarySuspendItem(rawCardId: string, expectedReviewVersion: number | bigint): ChatAnkiLibrarySuspendItem {
+  const cardId = rustTrim(rawCardId);
+  if (cardId.length === 0 || expectedReviewVersion < 0) {
+    throw new Error('cardId and a non-negative expectedReviewVersion are required');
+  }
+  return { cardId, expectedReviewVersion };
 }
 
 /** Rust :1358-1374. */
 export function parseChatAnkiSetLibrarySuspendedArgs(raw: unknown): ChatAnkiSetLibrarySuspendedArgs {
   const [rawCardId, expectedReviewVersion, suspended] = deserializeSerdeStruct(raw, 'ChatAnkiSetLibrarySuspendedArgs', [
-    { name: 'cardId', read: serdeString },
-    { name: 'expectedReviewVersion', read: serdeI64 },
+    ...LIBRARY_SUSPEND_ITEM_FIELDS,
     { name: 'suspended', read: serdeBool },
   ], true) as [string, number | bigint, boolean];
-  const cardId = rustTrim(rawCardId);
-  if (cardId.length === 0 || expectedReviewVersion < 0) {
-    throw new Error('cardId and a non-negative expectedReviewVersion are required');
+  return { ...librarySuspendItem(rawCardId, expectedReviewVersion), suspended };
+}
+
+function deserializeLibrarySuspendItems(raw: unknown): ChatAnkiLibrarySuspendItem[] {
+  if (!Array.isArray(raw)) serdeInvalidType(raw, 'a sequence');
+  if (raw.length === 0 || raw.length > 100) throw new Error('items must contain 1 to 100 entries');
+  const seen = new Set<string>();
+  return raw.map((entry) => {
+    if (!isSerdeMap(entry)) serdeInvalidType(entry, 'struct ChatAnkiLibrarySuspendItem');
+    const [cardId, version] = deserializeSerdeStruct(entry, 'ChatAnkiLibrarySuspendItem',
+      LIBRARY_SUSPEND_ITEM_FIELDS, true) as [string, number | bigint];
+    const item = librarySuspendItem(cardId, version);
+    if (seen.has(item.cardId)) throw new Error('items must not contain duplicate cardId values');
+    seen.add(item.cardId);
+    return item;
+  });
+}
+
+export function parseChatAnkiLibrarySuspensionArgs(
+  raw: unknown,
+): ChatAnkiSetLibrarySuspendedArgs | ChatAnkiBatchSetLibrarySuspendedArgs {
+  if (!isSerdeMap(raw) || !Object.hasOwn(raw, 'items')) {
+    return parseChatAnkiSetLibrarySuspendedArgs(raw);
   }
-  return { cardId, expectedReviewVersion, suspended };
+  const [items, suspended] = deserializeSerdeStruct(raw, 'ChatAnkiBatchSetLibrarySuspendedArgs', [
+    { name: 'items', read: deserializeLibrarySuspendItems },
+    { name: 'suspended', read: serdeBool },
+  ], true) as [ChatAnkiLibrarySuspendItem[], boolean];
+  return { items, suspended };
 }
 
 export interface ChatAnkiUndoLibraryLastReviewArgs {

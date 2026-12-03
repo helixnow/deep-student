@@ -80,6 +80,30 @@ describe('DesktopHeaderContext', () => {
     expect(screen.getByText('音视频')).toBeInTheDocument();
     expect(screen.queryByText('嵌入窗口')).not.toBeInTheDocument();
   });
+
+  it('preserves child view registration when parent override disables itself on the same viewId', () => {
+    const { rerender } = render(
+      <DesktopHeaderProvider>
+        <DesktopHeaderActiveViewSync activeView="chat-v2" />
+        <ViewProbe viewId="chat-v2" label="编辑学习空间" enabled={true} />
+        <HeaderDisplay />
+      </DesktopHeaderProvider>,
+    );
+
+    expect(screen.getByText('编辑学习空间')).toBeInTheDocument();
+
+    rerender(
+      <DesktopHeaderProvider>
+        <DesktopHeaderActiveViewSync activeView="chat-v2" />
+        <ViewProbe viewId="chat-v2" label="编辑学习空间" enabled={false} />
+        <ViewProbe viewId="chat-v2" label="会话正文动作" enabled={true} />
+        <HeaderDisplay />
+      </DesktopHeaderProvider>,
+    );
+
+    expect(screen.getByRole('navigation', { name: '会话正文动作' })).toBeInTheDocument();
+    expect(screen.queryByRole('navigation', { name: '编辑学习空间' })).not.toBeInTheDocument();
+  });
 });
 
 describe('DesktopBreadcrumbBar', () => {

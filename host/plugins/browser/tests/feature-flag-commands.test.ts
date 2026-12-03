@@ -103,12 +103,21 @@ describe('src/cmd/web_search.rs feature flag commands', () => {
       .rejects.toEqual({ error_type: 'Validation', message: '渐进发布需要提供百分比参数', details: null });
   });
 
-  it('is_feature_enabled honours dependencies and release browser gates', async () => {
+  it('is_feature_enabled honours dependencies, release-discoverable browser UI, and explicit disable overrides', async () => {
     const { host } = await setup({}, false);
+    expect(await host.invoke('is_feature_enabled', { featureName: 'ui.workbench_browser' })).toBe(true);
     expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(false);
     expect(await host.invoke('is_feature_enabled', { featureName: 'tools.workbench_agent' })).toBe(true);
-    expect(await host.invoke('is_feature_enabled', { featureName: 'ui.workbench_browser' })).toBe(false);
     expect(await host.invoke('is_feature_enabled', { featureName: 'unknown.feature' })).toBe(false);
+
+    // Activating tools.browser_agent succeeds when ui.workbench_browser is enabled.
+    await host.invoke('update_feature_flag', { featureName: 'tools.browser_agent', action: 'enable' });
+    expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(true);
+
+    // Explicit administrative/policy disable on ui.workbench_browser also disables dependent tools.browser_agent.
+    await host.invoke('update_feature_flag', { featureName: 'ui.workbench_browser', action: 'disable' });
+    expect(await host.invoke('is_feature_enabled', { featureName: 'ui.workbench_browser' })).toBe(false);
+    expect(await host.invoke('is_feature_enabled', { featureName: 'tools.browser_agent' })).toBe(false);
   });
 
   it('applies user-specific and gradual rollout state loaded from settings', async () => {

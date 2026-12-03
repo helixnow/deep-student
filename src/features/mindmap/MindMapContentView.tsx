@@ -246,7 +246,8 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   // 壳层本地 UI 状态
   const [overlayPanel, setOverlayPanel] = useState<MindMapMobileOverlay>(null);
   const [activePanel, setActivePanel] = useState<MindMapToolbarPanel>(null);
-  const [mobileFormatOpen, setMobileFormatOpen] = useState(true);
+  // 移动端默认收起格式条释放画布纵深，用户点击顶栏样式按钮时按需展开
+  const [mobileFormatOpen, setMobileFormatOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [loadError, setLoadError] = useState<string | null>(null);

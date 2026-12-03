@@ -65,6 +65,7 @@ const loadDue = vi.fn(async () => true);
 function mockBackend(statsPayload: ReturnType<typeof stats>) {
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'fsrs_get_stats') return statsPayload;
+    if (command === 'list_anki_library_cards') return { items: [], total: statsPayload.total, decks: [] };
     if (command === 'fsrs_get_review_statistics') {
       return { dailyReviews: [], ratingDistribution: { again: 0, hard: 0, good: 0, easy: 0, total: 0 } };
     }

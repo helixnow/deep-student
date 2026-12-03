@@ -56,6 +56,27 @@ describe('phase 1 truthfulness contracts', () => {
     expect(reviewPlanningSkill.content).not.toContain('可在复习界面暂停');
   });
 
+  it('describes FSRS truthfully and exposes Daily Sprint and note review date tools without Emoji', () => {
+    expect(reviewPlanningSkill.description).toContain('FSRS');
+    expect(reviewPlanningSkill.description).not.toContain('SM-2');
+    expect(reviewPlanningSkill.content).toContain('FSRS');
+    expect(reviewPlanningSkill.content).not.toContain('SM-2');
+    expect(reviewPlanningSkill.content).not.toContain('1 天 → 6 天');
+    expect(reviewPlanningSkill.content).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+
+    expect(reviewPlanningSkill.allowedTools).toContain('builtin-daily_sprint_get');
+    expect(reviewPlanningSkill.allowedTools).toContain('builtin-daily_sprint_build');
+    expect(reviewPlanningSkill.allowedTools).toContain('builtin-note_set_review_date');
+
+    const noteDate = reviewPlanningSkill.embeddedTools?.find(
+      (candidate) => candidate.name === 'builtin-note_set_review_date',
+    );
+    expect(noteDate?.inputSchema).toMatchObject({
+      additionalProperties: false,
+      required: ['note_id', 'date', 'expected_updated_at'],
+    });
+  });
+
   it('documents the Linux browser fallback', () => {
     expect(workbenchToolsSkill.content).toContain('browser 领域工具当前在 Windows/macOS 暴露');
     expect(workbenchToolsSkill.content).toContain('Linux');

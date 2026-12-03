@@ -123,4 +123,24 @@ describe('phase 3 session tool contracts', () => {
     expect(names).not.toContain('builtin-session_message_edit');
     expect(names).not.toContain('builtin-session_variant_create');
   });
+
+  it('exposes Study Space inspection, partial configuration, and zero-copy mount tools without Emoji', () => {
+    const getSpace = getTool('builtin-study_space_get');
+    const configureSpace = getTool('builtin-study_space_configure');
+    const mountSpace = getTool('builtin-study_space_mount');
+    const createGroup = getTool('builtin-group_create');
+
+    expect(getSpace.description).toContain('Low');
+    expect(configureSpace.description).toContain('Medium');
+    expect(mountSpace.description).toContain('Low');
+    expect(mountSpace.description).toContain('Medium');
+    expect(createGroup.description).toContain('rootFolderId');
+    expect(configureSpace.inputSchema.additionalProperties).toBe(false);
+    expect(mountSpace.inputSchema.additionalProperties).toBe(false);
+    expect(sessionManagerSkill.content).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+    for (const tool of sessionManagerSkill.embeddedTools ?? []) {
+      expect(tool.description).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+      expect(JSON.stringify(tool.inputSchema)).not.toContain('emoji');
+    }
+  });
 });

@@ -29,6 +29,7 @@ type SessionGroupActionLabels = {
 type SessionGroupActionsRenderProps = {
   quickAction: React.ReactNode;
   onContextMenu: React.MouseEventHandler<HTMLElement>;
+  menuOpen: boolean;
 };
 
 interface SessionGroupActionsProps {
@@ -70,6 +71,8 @@ export function SessionGroupActions({
   const quickAction = (
     <div
       data-menu-open={menuOpen ? 'true' : 'false'}
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
       className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/sidebar-section:opacity-100 group-focus-within/sidebar-section:opacity-100 [@media(pointer:coarse)]:opacity-100 data-[menu-open=true]:opacity-100"
     >
       <div
@@ -158,5 +161,5 @@ export function SessionGroupActions({
     </div>
   );
 
-  return <>{children({ quickAction, onContextMenu: handleContextMenu })}</>;
+  return <>{children({ quickAction, onContextMenu: handleContextMenu, menuOpen })}</>;
 }

@@ -435,6 +435,31 @@ describe('Rust vfs/unified_retriever.rs runtime service', () => {
     expect(observedResourceArgs.at(-1)).toEqual(['res_note_1']);
   });
 
+  it('finds nested HTML and a match on page 164 even with a newer placement outside the space', async () => {
+    const { db, blobsDir } = freshDb();
+    db.exec(`INSERT INTO folders (id, parent_id, title, created_at, updated_at) VALUES
+      ('fld_root', NULL, 'Course', 1, 1), ('fld_child', 'fld_root', 'Materials', 1, 1),
+      ('fld_elsewhere', NULL, 'Elsewhere', 1, 1);
+      INSERT INTO resources (id, hash, type, source_id, source_table, storage_mode, ref_count, created_at, updated_at, index_state)
+      VALUES ('res_html', 'hash_html', 'file', 'file_html', 'files', 'inline', 1, 1, 1, 'indexed'),
+             ('res_pdf', 'hash_pdf', 'file', 'file_pdf', 'files', 'inline', 1, 1, 1, 'indexed');
+      INSERT INTO folder_items (id, folder_id, item_type, item_id, created_at) VALUES
+        ('fi_html', 'fld_child', 'file', 'file_html', 1),
+        ('fi_pdf', 'fld_child', 'file', 'file_pdf', 1),
+        ('fi_pdf_other', 'fld_elsewhere', 'file', 'res_pdf', 2);
+      INSERT INTO vfs_index_units (id, resource_id, unit_index, text_content, text_source, text_required, text_state, created_at, updated_at)
+      VALUES ('unit_html', 'res_html', 0, 'deferred income tax', 'native', 1, 'indexed', 1, 1),
+             ('unit_pdf_last', 'res_pdf', 163, 'deferred income tax', 'native', 1, 'indexed', 1, 1)`);
+    const retriever = new VfsUnifiedRetriever({ db, blobsDir, lanceStore: null, runtime: runtime() });
+    const result = await retriever.search({ ...textRequest('deferred income tax'), folderIds: ['fld_root'] });
+    expect(result.result.hits.map(({ hit }) => ({
+      id: hit.identity.resourceId, page: hit.identity.pageIndex, folderId: hit.folderId,
+    }))).toEqual(expect.arrayContaining([
+      { id: 'res_html', page: null, folderId: 'fld_child' },
+      { id: 'res_pdf', page: 163, folderId: 'fld_child' },
+    ]));
+  });
+
   it('expands live canonical and mounted grandchildren in the read-only fallback and scopes ANN candidates before top-K', () => {
     const { db } = freshDb();
     insertLexicalUnit(db);

@@ -54,6 +54,23 @@ describe('Sprint writeback with real QBank and VFS repositories', () => {
       expect(qbank.getQuestion(question.id)?.attempt_count).toBe(1);
       expect(repos.reviewPlans.getPlan(db, reviewPlan.id)?.total_reviews).toBe(1);
       expect(db.pluck<number>('SELECT SUM(seconds) FROM study_time_daily')).toBe(32);
+
+      const inlineSession = 'inline-receipts';
+      const inline = { ...record, alreadyCommittedInline: true };
+      const receipt = qbank.submitAnswer(question.id, '', false, `sprint:${inlineSession}:${inline.sprintItemId}`);
+      expect(receipt.submission_id).toBeTruthy();
+      const missing = { ...inline, sprintItemId: 'missing-receipt' };
+      const noCard = { ...record, sprintItemId: 'no-card', kind: 'fsrs_card' as const, cardStateId: null };
+      const mixed = sprint.settleSprintSession({ ...request, planSessionId: inlineSession,
+        completedItems: [inline, inline, missing, noCard] });
+      expect(mixed).toMatchObject({ totalCompleted: 1, passedCount: 0, unconfirmedCount: 2,
+        byKind: { mistakes: 1, fsrsCards: 0 } });
+      expect(qbank.getQuestion(question.id)?.attempt_count).toBe(2);
+
+      const unconfirmed = sprint.settleSprintSession({ ...request, planSessionId: 'different-session',
+        completedItems: [inline, noCard] });
+      expect(unconfirmed).toMatchObject({ totalCompleted: 0, passedCount: 0, unconfirmedCount: 2,
+        studyTimeRecordedSeconds: 0, masteryEventsWritten: 0 });
     } finally {
       await host.dispose();
       storage.dispose();

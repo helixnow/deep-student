@@ -944,6 +944,36 @@
       "frontend": "app"
     },
     {
+      "name": "fsrs_get_last_undoable_review",
+      "lane": "L15-review-analytics",
+      "source": "host/plugins/review/src/commands.ts",
+      "async": false,
+      "args": [
+        {
+          "key": "windowMs",
+          "schema": {
+            "type": "number"
+          },
+          "optional": true
+        }
+      ],
+      "injected": [],
+      "result": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/FsrsUndoableReview"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "fsrs_get_memory_overview",
       "lane": "L15-review-analytics",
       "rust": {
@@ -5372,6 +5402,34 @@
       ],
       "additionalProperties": false,
       "x-rust": "dstu_anki::fsrs_review_service::FsrsTrueRetentionRow"
+    },
+    "FsrsUndoableReview": {
+      "type": "object",
+      "properties": {
+        "reviewLogId": {
+          "type": "string"
+        },
+        "cardStateId": {
+          "type": "string"
+        },
+        "ankiCardId": {
+          "type": "string"
+        },
+        "rating": {
+          "type": "integer"
+        },
+        "reviewedAtMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reviewLogId",
+        "cardStateId",
+        "ankiCardId",
+        "rating",
+        "reviewedAtMs"
+      ],
+      "additionalProperties": false
     },
     "FsrsUndoResult": {
       "type": "object",

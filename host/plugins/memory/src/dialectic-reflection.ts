@@ -13,8 +13,8 @@
  * Pure deterministic analysis (no LLM required; never mutates silently).
  */
 import {
-  isChineseDominantText, normalizeRuleScope,
-  type HardRulesDocument, type MemoryHardRule,
+  isHardRuleActive, isChineseDominantText, normalizeRuleScope, parseScopeBinding,
+  type HardRulesDocument, type MemoryHardRule, type MemoryScopeBinding,
 } from './hard-rules.ts';
 import type { LearnerProfile } from './learner-profile.ts';
 
@@ -443,25 +443,42 @@ function splitPreferenceClauses(text: string): string[] {
   return byComma.length > 1 ? byComma : [text.trim()];
 }
 
-function shouldRuleReconcilePreference(ruleScope: string, prefText: string): boolean {
-  const normalized = normalizeRuleScope(ruleScope);
-  if (normalized === 'global') return true;
-  const colon = normalized.indexOf(':');
-  const suffix = colon === -1 ? normalized : normalized.slice(colon + 1).trim();
+function shouldRuleReconcilePreference(
+  rule: Pick<MemoryHardRule, 'scope' | 'binding' | 'expiresAt'>,
+  prefText: string,
+  targetBinding?: MemoryScopeBinding | null,
+): boolean {
+  const rb = rule.binding ?? parseScopeBinding(rule.scope);
+  const tb = targetBinding ?? { kind: 'global' as const };
+  if (rb.kind === 'global') {
+    return tb.kind === 'global' || tb.kind === 'space';
+  }
+  if (rb.kind === 'space' || rb.kind === 'workspace' || rb.kind === 'folder') {
+    return tb.kind === rb.kind && Boolean(rb.id) && tb.id === rb.id;
+  }
+  // `mode` or `topic`: reconcile if target profile has the exact same binding OR if the preference clause explicitly names that mode/topic.
+  if (tb.kind === rb.kind && (tb.id ?? '').toLowerCase() === (rb.id ?? '').toLowerCase()) {
+    return true;
+  }
+  if (tb.kind === 'space' && tb.label && rb.label && tb.label.trim().toLowerCase() === rb.label.trim().toLowerCase()) {
+    return true;
+  }
+  const suffix = (rb.label ?? rb.id ?? '').trim().toLowerCase();
   return suffix !== '' && prefText.toLowerCase().includes(suffix);
 }
 
 /**
  * Reconciles L2 `LearnerProfile.preferences` against an active/newly-upserted L1 HardRule.
  * Prunes or clears contradicting clauses/entries while preserving unrelated preferences.
- * When `respectRuleScope` is true (write-time), subject/mode-scoped rules do not wipe
- * global L2 preferences unless those preferences explicitly target the same scope.
+ * When `respectRuleScope` is true (write-time), scoped rules only reconcile preferences
+ * inside the matching binding so a local style correction never rewrites another space's L2 preferences.
  */
 export function reconcileProfilePreferencesWithRule(
   profile: LearnerProfile,
-  rule: Pick<MemoryHardRule, 'id' | 'instruction' | 'scope'>,
-  options: { respectRuleScope?: boolean } = {},
+  rule: Pick<MemoryHardRule, 'id' | 'instruction' | 'scope' | 'binding' | 'expiresAt'>,
+  options: { respectRuleScope?: boolean; targetBinding?: MemoryScopeBinding | null } = {},
 ): ProfileReconciliationResult {
+  if (!isHardRuleActive(rule)) return { changed: false, superseded: [] };
   const respectScope = options.respectRuleScope ?? true;
   const superseded: SupersededPreference[] = [];
   let changed = false;
@@ -478,7 +495,7 @@ export function reconcileProfilePreferencesWithRule(
   for (const { key, checkOpts } of scalarFields) {
     const raw = profile.preferences[key];
     if (raw === null || raw === undefined || raw.trim() === '') continue;
-    if (respectScope && !shouldRuleReconcilePreference(rule.scope, raw)) continue;
+    if (respectScope && !shouldRuleReconcilePreference(rule, raw, options.targetBinding)) continue;
     const wholeConflict = detectTextContradiction(rule.instruction, raw, checkOpts);
     if (wholeConflict === null) continue;
 
@@ -515,7 +532,7 @@ export function reconcileProfilePreferencesWithRule(
   if (profile.preferences.others.length > 0) {
     const keptOthers: string[] = [];
     for (const item of profile.preferences.others) {
-      if (respectScope && !shouldRuleReconcilePreference(rule.scope, item)) {
+      if (respectScope && !shouldRuleReconcilePreference(rule, item, options.targetBinding)) {
         keptOthers.push(item);
         continue;
       }
@@ -642,9 +659,10 @@ export function runDialecticReflection(input: DialecticReflectionInput): Dialect
   const profileBudgetRatio = input.profileMaxChars > 0 ? input.profileChars / input.profileMaxChars : 0;
 
   const proposals: DialecticProposal[] = [];
+  const activeRules = input.hardRules.rules.filter(isHardRuleActive);
 
   // 0. Semantic rule contradictions should surface first as high-priority attention items
-  for (const conflict of detectRuleConflicts(input.hardRules.rules)) {
+  for (const conflict of detectRuleConflicts(activeRules)) {
     proposals.push(conflict);
   }
 
@@ -688,13 +706,13 @@ export function runDialecticReflection(input: DialecticReflectionInput): Dialect
   }
 
   // 3. Explicit preferences in profile that aren't yet promoted to L1 HardRules
-  const existingRuleNorms = new Set(input.hardRules.rules.map(r => normalizeForMatch(r.instruction)));
+  const existingRuleNorms = new Set(activeRules.map(r => normalizeForMatch(r.instruction)));
   for (const pref of input.learnerProfile.preferences.others) {
     const trimmed = pref.trim();
     if (!trimmed || trimmed.length < 6) continue;
     const norm = normalizeForMatch(trimmed);
     const alreadyCovered = [...existingRuleNorms].some(rn => rn.includes(norm) || norm.includes(rn));
-    const contradictingRule = input.hardRules.rules.find(
+    const contradictingRule = activeRules.find(
       rule => detectTextContradiction(rule.instruction, trimmed) !== null,
     );
     if (contradictingRule) {

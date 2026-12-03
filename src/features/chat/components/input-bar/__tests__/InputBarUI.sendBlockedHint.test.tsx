@@ -110,6 +110,32 @@ describe('InputBarUI send-blocked inline hint (sendAvailability selector)', () =
     expect(screen.getByTestId('btn-send')).toBeEnabled();
   });
 
+  it('does not permanently lock send when a scanned PDF reaches completed_with_issues with empty readyModes', () => {
+    const attachments: AttachmentMeta[] = [
+      {
+        id: 'att_scan',
+        sourceId: 'file_scan_1',
+        name: 'scanned-notes.pdf',
+        type: 'document',
+        mimeType: 'application/pdf',
+        size: 4096,
+        status: 'ready',
+        injectModes: { pdf: ['text'] },
+        processingStatus: {
+          stage: 'completed_with_issues',
+          percent: 100,
+          readyModes: [],
+          mediaType: 'pdf',
+        },
+      },
+    ];
+
+    renderInputBar({ attachments, inputValue: '总结这份扫描件', canSend: true });
+
+    expect(screen.queryByTestId('send-blocked-inline-hint')).not.toBeInTheDocument();
+    expect(screen.getByTestId('btn-send')).toBeEnabled();
+  });
+
   it('surfaces the blocked reason as a toast when Enter is pressed while blocked', () => {
     const onSend = vi.fn();
     const attachments: AttachmentMeta[] = [

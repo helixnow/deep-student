@@ -145,6 +145,47 @@ export interface BrowserHistoryEntry {
   seq?: number;
 }
 
+export interface BrowserSharedTabInfo {
+  kind: 'user_tab' | 'agent_session';
+  chatSessionId: string;
+  browserSessionId: string;
+  tabId: string;
+  origin: string;
+  title: string;
+  grantedAt: string;
+  refEpoch: number;
+}
+
+export interface BrowserPendingHandoffInfo {
+  handoffId: string;
+  browserSessionId: string;
+  chatSessionId: string | null;
+  messageId: string | null;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface BrowserResumeAgentControlResult {
+  resumed: boolean;
+  cancelled: boolean;
+  handoffId: string | null;
+  chatSessionId: string | null;
+  messageId: string | null;
+  variantId: string | null;
+  blockId: string | null;
+  toolCallId: string | null;
+  tabId: string | null;
+  origin: string | null;
+  title: string | null;
+  snapshot: string | null;
+  state: BrowserSessionSnapshot;
+}
+
 /**
  * `browser_get_state` / 导航回执的归一化快照。
  * 字段同时兼容 camelCase / snake_case 原始载荷（见 browserApi.parse）。
@@ -162,6 +203,13 @@ export interface BrowserSessionSnapshot {
   /** 当前平台是否支持带结果回执的 Agent 浏览器自动化。 */
   agentAutomationSupported: boolean;
   error: string | null;
+  /** 是否处于显式用户接管锁定态（状态机，不因超时自动解除） */
+  userTakeover?: boolean;
+  takeoverReason?: string | null;
+  activeTabId?: string | null;
+  refEpoch?: number;
+  sharedTab?: BrowserSharedTabInfo | null;
+  pendingHandoff?: BrowserPendingHandoffInfo | null;
 }
 
 export interface BrowserSessionState extends BrowserSessionSnapshot {
@@ -177,6 +225,15 @@ export interface BrowserSessionState extends BrowserSessionSnapshot {
   activeTabId: string | null;
   /** 远程 CDP 模式下最近一帧画面 */
   screencastFrame: BrowserScreencastFrame | null;
+  /** 是否处于持久化 USER_TAKEOVER 状态 */
+  userTakeover: boolean;
+  takeoverReason: string | null;
+  sharedTab: BrowserSharedTabInfo | null;
+  pendingHandoff: BrowserPendingHandoffInfo | null;
+  /** 冷重载或进程退出后，若此前有未交回接管而会话已结束，如实提示学习者 */
+  endedHandoffNotice: boolean;
+  /** 交回/取消操作进行中防重入锁 */
+  handbackBusy: boolean;
 }
 
 export interface BrowserDownloadObservation {
@@ -208,6 +265,8 @@ export type BrowserCommandName =
   | 'browser_focus'
   | 'browser_release_surface_focus'
   | 'browser_take_over'
+  | 'browser_share_tab'
+  | 'browser_resume_agent_control'
   | 'browser_set_surface_bounds'
   | 'browser_set_surface_visibility'
   | 'browser_get_surface_host_mode'

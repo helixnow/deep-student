@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
 import type { Question as StoredQuestion, GeneratedPaper } from '@/stores/questionBankStore';
@@ -94,6 +95,14 @@ export interface PracticeSummary {
   status: string;
   updated_at: string;
 }
+export function onPracticeSubmitted(scopeId: string, refresh: () => void): () => void {
+  const subscription = listen<{ exam_id?: string; reason?: string }>('qbank://changed', ({ payload }) => {
+    if (payload?.exam_id === scopeId && payload.reason === 'practice_submitted') refresh();
+  });
+  void subscription.catch(() => {});
+  return () => { void subscription.then(unlisten => unlisten(), () => {}); };
+}
+
 export const practiceApi = {
   create: (request: CreatePracticeRequest) =>
     invoke<PracticeDraft>('qbank_create_practice', { request }),

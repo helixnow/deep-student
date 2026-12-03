@@ -18,8 +18,11 @@ import type {
   BrowserHostFacts,
   BrowserHostFactsBlockedNavigation,
   BrowserHostFactsScreenshot,
+  BrowserPendingHandoffInfo,
   BrowserRemoteInputEvent,
+  BrowserResumeAgentControlResult,
   BrowserSessionSnapshot,
+  BrowserSharedTabInfo,
   BrowserSurfaceBounds,
   BrowserSurfaceHostMode,
   BrowserTabInfo,
@@ -80,8 +83,26 @@ export function isCommandMissingError(err: unknown): boolean {
 /** Map Rust/English gate internals to user-facing copy in the current UI language. */
 export function localizeBrowserGateMessage(message: string): string {
   const raw = message.trim();
-  const stripped = raw.replace(/^GATES_CLOSED:\s*/i, '').trim();
+  if (!raw) return raw;
+  const withoutGenericPrefix = raw
+    .replace(/^(?:(?:Validation error|Runtime error|Browser error|Error)\s*:\s*)+/i, '')
+    .trim();
+  const stripped = withoutGenericPrefix.replace(/^GATES_CLOSED:\s*/i, '').trim();
   const lower = stripped.toLowerCase();
+  if (
+    lower.includes('remote cdp') ||
+    lower.includes('webui mode') ||
+    lower.includes('web ui mode') ||
+    (lower.includes('managed browser') && lower.includes('not configured')) ||
+    (lower.includes('browser runtime') &&
+      (lower.includes('not configured') ||
+        lower.includes('not attached') ||
+        lower.includes('unavailable'))) ||
+    /^UNSUPPORTED:/i.test(withoutGenericPrefix) ||
+    lower.startsWith('unsupported:')
+  ) {
+    return browserMessages.webuiRuntimeUnavailable();
+  }
   if (lower.includes('workbenchmode') || lower.includes('workbench mode')) {
     return browserMessages.needWorkbench();
   }
@@ -91,8 +112,17 @@ export function localizeBrowserGateMessage(message: string): string {
   if (lower.includes('ui.workbench_browser') || lower.includes('feature flag')) {
     return browserMessages.flagDisabled();
   }
-  if (/^GATES_CLOSED:/i.test(raw) || lower.startsWith('browser disabled')) {
+  if (/^GATES_CLOSED:/i.test(withoutGenericPrefix) || lower.startsWith('browser disabled')) {
     return browserMessages.disabled();
+  }
+  if (/^USER_TAKEOVER:/i.test(withoutGenericPrefix) || lower.startsWith('user_takeover')) {
+    return browserMessages.userTakeoverBlocked();
+  }
+  if (/^HANDOFF_NOT_PENDING:/i.test(withoutGenericPrefix) || lower.startsWith('handoff_not_pending')) {
+    return browserMessages.handbackNotPending();
+  }
+  if (/^NAVIGATION_BLOCKED:/i.test(withoutGenericPrefix) || lower.startsWith('navigation_blocked')) {
+    return browserMessages.handbackOriginBlocked();
   }
   return raw;
 }
@@ -213,6 +243,50 @@ export function normalizeNavigationInput(input: string): string {
   return `https://${trimmed}`;
 }
 
+function parseSharedTabInfo(raw: unknown): BrowserSharedTabInfo | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const chatSessionId = pickString(obj, 'chatSessionId', 'chat_session_id');
+  const browserSessionId = pickString(obj, 'browserSessionId', 'browser_session_id');
+  const tabId = pickString(obj, 'tabId', 'tab_id');
+  const origin = pickString(obj, 'origin');
+  if (!chatSessionId || !browserSessionId || !tabId || !origin) return null;
+  const kindRaw = pickString(obj, 'kind');
+  const kind: BrowserSharedTabInfo['kind'] =
+    kindRaw === 'agent_session' ? 'agent_session' : 'user_tab';
+  return {
+    kind,
+    chatSessionId,
+    browserSessionId,
+    tabId,
+    origin,
+    title: pickString(obj, 'title') ?? '',
+    grantedAt: pickString(obj, 'grantedAt', 'granted_at') ?? '',
+    refEpoch: pickNumber(obj, 'refEpoch', 'ref_epoch') ?? 1,
+  };
+}
+
+export function parsePendingHandoffInfo(raw: unknown): BrowserPendingHandoffInfo | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const handoffId = pickString(obj, 'handoffId', 'handoff_id');
+  const browserSessionId = pickString(obj, 'browserSessionId', 'browser_session_id');
+  if (!handoffId || !browserSessionId) return null;
+  return {
+    handoffId,
+    browserSessionId,
+    chatSessionId: pickString(obj, 'chatSessionId', 'chat_session_id') ?? null,
+    messageId: pickString(obj, 'messageId', 'message_id') ?? null,
+    variantId: pickString(obj, 'variantId', 'variant_id') ?? null,
+    blockId: pickString(obj, 'blockId', 'block_id') ?? null,
+    toolCallId: pickString(obj, 'toolCallId', 'tool_call_id') ?? null,
+    tabId: pickString(obj, 'tabId', 'tab_id') ?? null,
+    origin: pickString(obj, 'origin') ?? null,
+    reason: pickString(obj, 'reason') ?? 'user_takeover',
+    createdAt: pickString(obj, 'createdAt', 'created_at') ?? '',
+  };
+}
+
 /** 将 Rust DTO（camel / snake；id/url 别名）归一为前端快照 */
 export function parseBrowserSessionSnapshot(
   raw: unknown,
@@ -232,6 +306,12 @@ export function parseBrowserSessionSnapshot(
       historyIndex: fallback?.historyIndex ?? -1,
       agentAutomationSupported: fallback?.agentAutomationSupported ?? false,
       error: fallback?.error ?? null,
+      userTakeover: fallback?.userTakeover ?? false,
+      takeoverReason: fallback?.takeoverReason ?? null,
+      activeTabId: fallback?.activeTabId ?? null,
+      refEpoch: fallback?.refEpoch ?? 1,
+      sharedTab: fallback?.sharedTab ?? null,
+      pendingHandoff: fallback?.pendingHandoff ?? null,
     };
   }
 
@@ -250,6 +330,15 @@ export function parseBrowserSessionSnapshot(
     (typeof obj.controlMode === 'string' ? obj.controlMode : undefined) ??
     (typeof obj.control_mode === 'string' ? obj.control_mode : undefined);
 
+  const hasSharedTabKey = 'sharedTab' in obj || 'shared_tab' in obj;
+  const sharedTab = hasSharedTabKey
+    ? parseSharedTabInfo(obj.sharedTab ?? obj.shared_tab)
+    : (fallback?.sharedTab ?? null);
+  const hasPendingHandoffKey = 'pendingHandoff' in obj || 'pending_handoff' in obj;
+  const pendingHandoff = hasPendingHandoffKey
+    ? parsePendingHandoffInfo(obj.pendingHandoff ?? obj.pending_handoff)
+    : (fallback?.pendingHandoff ?? null);
+
   return {
     sessionId: sessionId && sessionId.length > 0 ? sessionId : null,
     currentUrl: pickString(obj, 'currentUrl', 'current_url', 'url') ?? fallback?.currentUrl ?? '',
@@ -267,6 +356,14 @@ export function parseBrowserSessionSnapshot(
       fallback?.agentAutomationSupported ??
       false,
     error: pickString(obj, 'error', 'lastError', 'last_error') ?? fallback?.error ?? null,
+    userTakeover:
+      pickBool(obj, 'userTakeover', 'user_takeover') ?? fallback?.userTakeover ?? false,
+    takeoverReason:
+      pickString(obj, 'takeoverReason', 'takeover_reason') ?? fallback?.takeoverReason ?? null,
+    activeTabId: pickString(obj, 'activeTabId', 'active_tab_id') ?? fallback?.activeTabId ?? null,
+    refEpoch: pickNumber(obj, 'refEpoch', 'ref_epoch') ?? fallback?.refEpoch ?? 1,
+    sharedTab,
+    pendingHandoff,
   };
 }
 
@@ -410,6 +507,61 @@ export async function promoteToInteractive(
 /** 用户接管：打断 agent 控制态 */
 export async function takeOver(): Promise<BrowserSessionSnapshot> {
   return invokeState('browser_take_over');
+}
+
+/** 显式将当前活动标签页共享给指定对话（或撤销共享） */
+export async function shareTab(options: {
+  sessionId?: string | null;
+  chatSessionId: string;
+  tabId?: string | null;
+  revoke?: boolean;
+}): Promise<BrowserSessionSnapshot> {
+  await ensureGatesOpen('browser_share_tab');
+  const args: Record<string, unknown> = {
+    chatSessionId: options.chatSessionId,
+  };
+  if (options.sessionId != null) args.sessionId = options.sessionId;
+  if (options.tabId != null) args.tabId = options.tabId;
+  if (options.revoke != null) args.revoke = options.revoke;
+  return invokeState('browser_share_tab', args);
+}
+
+export function parseResumeAgentControlResult(raw: unknown): BrowserResumeAgentControlResult {
+  const obj = asRecord(raw) ?? {};
+  return {
+    resumed: pickBool(obj, 'resumed') ?? false,
+    cancelled: pickBool(obj, 'cancelled') ?? false,
+    handoffId: pickString(obj, 'handoffId', 'handoff_id') ?? null,
+    chatSessionId: pickString(obj, 'chatSessionId', 'chat_session_id') ?? null,
+    messageId: pickString(obj, 'messageId', 'message_id') ?? null,
+    variantId: pickString(obj, 'variantId', 'variant_id') ?? null,
+    blockId: pickString(obj, 'blockId', 'block_id') ?? null,
+    toolCallId: pickString(obj, 'toolCallId', 'tool_call_id') ?? null,
+    tabId: pickString(obj, 'tabId', 'tab_id') ?? null,
+    origin: pickString(obj, 'origin') ?? null,
+    title: pickString(obj, 'title') ?? null,
+    snapshot: pickString(obj, 'snapshot') ?? null,
+    state: parseBrowserSessionSnapshot(obj.state),
+  };
+}
+
+/** 受信任应用 UI 显式交回控制权（「我已完成，继续」或取消交回） */
+export async function resumeAgentControl(options?: {
+  sessionId?: string | null;
+  handoffId?: string | null;
+  chatSessionId?: string | null;
+  tabId?: string | null;
+  cancel?: boolean;
+}): Promise<BrowserResumeAgentControlResult> {
+  await ensureGatesOpen('browser_resume_agent_control');
+  const args: Record<string, unknown> = {};
+  if (options?.sessionId != null) args.sessionId = options.sessionId;
+  if (options?.handoffId != null) args.handoffId = options.handoffId;
+  if (options?.chatSessionId != null) args.chatSessionId = options.chatSessionId;
+  if (options?.tabId != null) args.tabId = options.tabId;
+  if (options?.cancel != null) args.cancel = options.cancel;
+  const raw = await invokeBrowser<unknown>('browser_resume_agent_control', args);
+  return parseResumeAgentControlResult(raw);
 }
 
 export async function listDownloads(sessionId: string): Promise<BrowserDownloadObservation[]> {
@@ -581,6 +733,8 @@ export const browserApi = {
   getSurfaceHostMode,
   promoteToInteractive,
   takeOver,
+  shareTab,
+  resumeAgentControl,
   listDownloads,
   setInputFiles,
   listTabs,

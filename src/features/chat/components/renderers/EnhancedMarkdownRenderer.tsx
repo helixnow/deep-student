@@ -7,8 +7,10 @@ import { FlowTokenMarkdownRenderer } from './FlowTokenMarkdownRenderer';
 import { canUseDirectFlowTokenMarkdown } from './flowTokenEligibility';
 import { shallowEqualSpans, makeUncertaintyHighlightPlugin } from './rendererUtils';
 import { sanitizeDanglingMarkdown, computeExcludedRanges, isIndexExcluded } from './sanitizeDanglingMarkdown';
-import type { Range } from './sanitizeDanglingMarkdown';
+import { protectShellVariablesFromMath } from './protectShellVariables';
 import './streaming.css';
+
+export { protectShellVariablesFromMath };
 
 interface BaseStreamingProps {
   content: string;
@@ -184,7 +186,7 @@ const prepareContent = (content: string, streaming: boolean): PrepareResult => {
   if (!content) {
     return { content: '', meta: { hasPartialMath: false, touchedMarkdown: false } };
   }
-  const normalized = stripUiPlaceholderTags(baseNormalize(content));
+  const normalized = protectShellVariablesFromMath(stripUiPlaceholderTags(baseNormalize(content)));
   // 悬垂标记补全只应发生在流式期间；对已完成内容补尾会把
   // 正文里合法的单个 `*` / `_`（如 "3 * 4"）改写成带多余闭合符的文本。
   const markdownResult = streaming

@@ -27,6 +27,7 @@ export type SpaceMountItemType =
 export interface StudySpaceProfile {
   spaceId: string;
   rootFolderId: string;
+  memoryFolderId?: string | null;
   examDate: string | null;
   dailyBudgetMinutes: number;
   targetRetention: number;
@@ -40,11 +41,19 @@ export interface StudySpaceProfile {
 export interface UpsertStudySpaceProfileInput {
   spaceId: string;
   rootFolderId: string;
+  memoryFolderId?: string | null;
   examDate?: string | null;
   dailyBudgetMinutes?: number | null;
   targetRetention?: number | null;
   workbenchLayoutPreset?: string | null;
   defaultDeckId?: string | null;
+  memoryScope?: string | null;
+}
+
+export interface BindStudySpaceMemoryFolderInput {
+  spaceId: string;
+  memoryFolderId: string;
+  rootFolderId?: string | null;
   memoryScope?: string | null;
 }
 
@@ -173,6 +182,7 @@ export interface StudySpaceRepository {
   getProfile(conn: SqlExecutor, spaceId: string): StudySpaceProfile | null;
   listProfiles(conn: SqlExecutor): StudySpaceProfile[];
   upsertProfile(conn: SqlExecutor, input: UpsertStudySpaceProfileInput): StudySpaceProfile;
+  bindMemoryFolder(conn: SqlExecutor, input: BindStudySpaceMemoryFolderInput): StudySpaceProfile;
   deleteProfile(conn: SqlExecutor, spaceId: string): boolean;
   listMounts(conn: SqlExecutor, filter?: ListSpaceMountsFilter): StudySpaceMount[];
   addMount(conn: SqlExecutor, input: CreateSpaceMountInput): StudySpaceMount;

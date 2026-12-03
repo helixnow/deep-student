@@ -5,6 +5,7 @@ import type { ExecutionContext, ToolCall, ToolExecutor, ToolResultInfo } from '.
 import { executeResourceRead } from './resource-read.ts';
 import { executeResourceList } from './resource-list.ts';
 import { executeResourceSearch, executeFolderList } from './resource-search-folders.ts';
+import { resolveResourceTurnScope } from './resource-scope.ts';
 import { createToolMindmap, updateToolMindmap, deleteToolMindmap } from './mindmap-crud.ts';
 import { listToolMindmapVersions, diffToolMindmapVersions } from './mindmap-versions.ts';
 import { editToolMindmap } from './mindmap-edit.ts';
@@ -12,7 +13,7 @@ import { importToolMindmap } from './mindmap-import.ts';
 import type { MindmapXmlParser } from './mindmap-import-xml.ts';
 
 export type ResourceToolContext = Pick<ExecutionContext, 'services' | 'message_id' | 'block_id' | 'variant_id' | 'skill_state_version' |
-  'round_id' | 'emitter' | 'emitToolCallStart' | 'saveToolBlock'> & Partial<Pick<ExecutionContext, 'session_id' | 'cancellation_token' | 'isCancelled' | 'chat_v2_db' | 'windowRef'>>;
+  'round_id' | 'emitter' | 'emitToolCallStart' | 'saveToolBlock'> & Partial<Pick<ExecutionContext, 'session_id' | 'cancellation_token' | 'isCancelled' | 'chat_v2_db' | 'windowRef' | 'study_context' | 'study_context_resolution' | 'canvas_note_id'>>;
 export class BuiltinResourceExecutor implements ToolExecutor {
   readonly importOnly: boolean;
   readonly xml: MindmapXmlParser | null;
@@ -36,19 +37,60 @@ export class BuiltinResourceExecutor implements ToolExecutor {
       const args = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments) ? call.arguments as Record<string, unknown> : {};
       let output: Record<string, unknown>;
       switch (name) {
-        case 'resource_read': output = executeResourceRead(ctx.services, call.arguments); break;
-        case 'resource_list': output = executeResourceList(ctx.services, args); break;
-        case 'resource_search': output = executeResourceSearch(ctx.services, args); break;
-        case 'folder_list': output = executeFolderList(ctx.services, args); break;
-        case 'mindmap_create': output = createToolMindmap(ctx.services, args); break;
-        case 'mindmap_update': output = updateToolMindmap(ctx.services, args); break;
-        case 'mindmap_delete': output = await deleteToolMindmap(ctx.services, args); break;
-        case 'mindmap_versions': output = listToolMindmapVersions(ctx.services, args); break;
-        case 'mindmap_diff_versions': output = diffToolMindmapVersions(ctx.services, args); break;
-        case 'mindmap_edit_nodes': output = await editToolMindmap(ctx, call.id, args); break;
+        case 'resource_read': {
+          const scope = resolveResourceTurnScope(ctx, true);
+          output = executeResourceRead(ctx.services, call.arguments, scope);
+          break;
+        }
+        case 'resource_list': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = executeResourceList(ctx.services, args, scope);
+          break;
+        }
+        case 'resource_search': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = executeResourceSearch(ctx.services, args, scope);
+          break;
+        }
+        case 'folder_list': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = executeFolderList(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_create': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = createToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_update': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = updateToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_delete': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = await deleteToolMindmap(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_versions': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = listToolMindmapVersions(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_diff_versions': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = diffToolMindmapVersions(ctx.services, args, scope);
+          break;
+        }
+        case 'mindmap_edit_nodes': {
+          const scope = resolveResourceTurnScope(ctx);
+          output = await editToolMindmap(ctx, call.id, args, scope);
+          break;
+        }
         case 'mindmap_import': {
           if (this.xml === null) throw new Error('Unknown builtin resource tool: mindmap_import');
-          output = await importToolMindmap(ctx, args, this.xml); break;
+          const scope = resolveResourceTurnScope(ctx);
+          output = await importToolMindmap(ctx, args, this.xml, scope); break;
         }
         default: throw new Error(`Unknown builtin resource tool: ${name}`);
       }

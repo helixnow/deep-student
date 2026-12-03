@@ -300,6 +300,9 @@
 .wb-fc-card-stage {
   display: flex;
   flex: 1;
+  width: 100%;
+  max-width: 44rem;
+  margin-inline: auto;
   min-height: 0;
   min-width: 0;
 }
@@ -473,26 +476,17 @@
   }
 }
 
-/* --- 撤销提示：悬浮于评分栏上方，不占布局 --- */
 .wb-fc-undo-anchor {
-  position: relative;
-  height: 0;
-  z-index: 2;
+  display: flex;
+  flex-shrink: 0;
+  justify-content: center;
+  min-width: 0;
 }
 
 .wb-fc-undo-anchor > .wb-fc-undo-nudge {
-  position: absolute;
-  bottom: 8px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: calc(100% - 16px);
-  color: hsl(var(--foreground) / 0.85);
-  background: hsl(var(--popover) / 0.95);
-  border: 1px solid hsl(var(--border) / 0.55);
-  box-shadow: 0 1px 2px hsl(var(--foreground) / 0.06), 0 6px 18px hsl(var(--foreground) / 0.12);
-  backdrop-filter: blur(8px);
-  animation: wb-fc-fade-up 180ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+  max-width: 100%;
+  color: hsl(var(--muted-foreground));
+  margin-block-start: 0.25rem;
 }
 
 /* --- 悬浮胶囊评分坞 --- */
@@ -714,7 +708,7 @@
 }
 
 .wb-fc-summary-stat-bolt {
-  color: hsl(41 85% 45%);
+  color: hsl(var(--muted-foreground));
 }
 
 .wb-fc-summary-stat-label {
@@ -899,11 +893,21 @@
 
   .wb-fc-card-stage {
     min-height: 0;
+    overflow: hidden;
   }
 
   .wb-fc-card {
     min-height: 0;
     border-radius: 12px;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .wb-fc-card [data-overlayscrollbars-viewport],
+  .wb-fc-card [data-scroll-area-viewport] {
+    overflow-y: auto;
+    scroll-padding-bottom: 24px;
+    -webkit-overflow-scrolling: touch;
   }
 
   .wb-fc-edit-panel {
@@ -913,11 +917,11 @@
 
   /* 模板模式下模板背景铺满舞台，不加内边距（否则又多出一圈「框」） */
   .wb-fc-card-content:not([data-template-mode]) {
-    padding: 16px;
+    padding: 16px 16px 2.5rem;
   }
 
   .wb-fc-card-content[data-flipped='true'] {
-    padding-bottom: 4.5rem;
+    padding-bottom: 3rem;
   }
 
   .wb-fc-card [data-render-mode='plain'] > div > .text-sm {

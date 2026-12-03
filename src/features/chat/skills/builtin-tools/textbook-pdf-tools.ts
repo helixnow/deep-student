@@ -79,10 +79,11 @@ export const textbookPdfToolsSkill: SkillDefinition = {
   isBuiltin: true,
   disableAutoInvoke: false,
   skillType: 'standalone',
-  content: `# 教材 PDF 批注与页图
+  content: `# 教材导入、PDF 批注与页图
 
-三个工具均操作真实 VFS/DSTU 数据，不存在模拟结果。
+四个工具均操作真实 VFS/DSTU 数据，不存在模拟结果。
 
+- \`builtin-textbooks_add\`：Medium，把会话授权 runtime root 下的相对路径文件或已暂存句柄（staged_upload_ids）导入为教材（PDF/EPUB/Office/文本等），支持批量导入并逐项返回成功/复用/失败回执（含页数、预览就绪、加密失败与目标目录挂载状态）。
 - \`builtin-textbook_bookmarks\`：get 为 Low；add/remove/update 为 Medium。书签页码是 1-based。
 - \`builtin-textbook_highlights\`：get 为 Low；add/remove/update 为 Medium。高亮沿用 EnhancedPdfViewer 格式，page_index 是 0-based，新增/更新坐标固定为 coordVersion=2。
 - \`builtin-pdf_page_image\`：Low，只读真实 PDF 预渲染页图；优先使用流水线已有压缩 blob，必要时再缩到最长边 2048 并压缩，返回受限 data URL。
@@ -107,11 +108,55 @@ get 单页最多 20 条并返回 total/page/page_size/has_more。任何输出文
 错误统一为 code/message/message_key/hint/retryable。常见 code 包括 INVALID_ARGUMENT、TEXTBOOK_NOT_FOUND、ANNOTATION_NOT_FOUND、ANNOTATION_CONFLICT、ANNOTATION_LIMIT_EXCEEDED、PDF_PAGE_IMAGE_NOT_AVAILABLE、PDF_PAGE_IMAGE_TOO_LARGE。
 `,
   allowedTools: [
+    'builtin-textbooks_add',
     'builtin-textbook_bookmarks',
     'builtin-textbook_highlights',
     'builtin-pdf_page_image',
   ],
   embeddedTools: [
+    {
+      name: 'builtin-textbooks_add',
+      description:
+        '把授权 runtime root 下的相对路径文件（root_id + relative_paths）或已暂存上传句柄（staged_upload_ids）批量导入为教材（Medium）。返回 textbook_ids、每项状态（imported/reused/failed）、页数、预览与加密原因。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root_id: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '会话授权的 runtime root ID（传 relative_paths 时必填）',
+          },
+          relative_paths: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: { type: 'string', minLength: 1, maxLength: 1024 },
+            description: 'root 内相对文件路径列表（禁止绝对路径与 ..）',
+          },
+          staged_upload_ids: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: { type: 'string', minLength: 1, maxLength: 200 },
+            description: '已暂存上传句柄 ID 列表（可选，移动端或已暂存场景使用）',
+          },
+          folder_id: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '目标文件夹 ID；省略时使用当前学习空间根目录',
+          },
+          space_id: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 200,
+            description: '所属学习空间 ID（可选，用于去重跨目录挂载）',
+          },
+        },
+      },
+    },
     {
       name: 'builtin-textbook_bookmarks',
       description:

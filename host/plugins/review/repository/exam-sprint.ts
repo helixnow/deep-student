@@ -27,6 +27,7 @@ export const DEFAULT_SPACE_CONFIG_KEY = '__default__';
 const EXAM_HORIZON_MAP_KEY = 'exam_horizon_by_space';
 
 export interface PersistedExamHorizonEntry {
+  profileSyncPending?: boolean;
   rootFolderId: string | null;
   examDate: string | null;
   sprintBudgetMinutes: number;
@@ -114,6 +115,26 @@ export function spaceScopeKey(spaceId: string | null | undefined): string {
   return normalized ?? DEFAULT_SPACE_CONFIG_KEY;
 }
 
+/** Return the stored outcome for this exact Sprint operation. Null means no active receipt. */
+export function readSprintCardRating(db: SqlExecutor, operationId: string, stateId: string, ankiCardId: string | null): number | null {
+  return db.pluck<number>(`SELECT rating FROM fsrs_review_logs
+    WHERE id = ?1 AND card_state_id = ?2 AND (?3 IS NULL OR anki_card_id = ?3) AND deleted_at IS NULL`,
+  [operationId, stateId, ankiCardId]) ?? null;
+}
+
+export function readSprintQuestionVerdict(db: SqlExecutor, operationId: string, questionId: string): boolean | null {
+  const outcome = db.pluck<string>(`SELECT outcome FROM mastery_events
+    WHERE id IN (?1, ?2) AND source = 'qbank' AND item_id = ?3 AND deleted_at IS NULL
+    AND outcome IN ('correct', 'wrong') LIMIT 1`, [`me_qbank_${operationId}`, `${operationId}:question`, questionId]);
+  return outcome == null ? null : outcome === 'correct';
+}
+
+export function readSprintMindmapSignal(db: SqlExecutor, operationId: string, itemId: string): number | null {
+  return db.pluck<number>(`SELECT signal FROM mastery_events
+    WHERE item_id = ?1 AND source = 'insight' AND outcome = 'rating'
+    AND id = ?2 || ':concept:' || concept_key AND deleted_at IS NULL LIMIT 1`, [itemId, operationId]) ?? null;
+}
+
 export function readSprintSettlement(db: SqlExecutor, sessionId: string): SprintSessionSettlement | null {
   const config = parseJsonRecord(readConfigJsonText(db, DEFAULT_DECK_ID));
   const receipts = config?.sprint_session_receipts;
@@ -139,6 +160,7 @@ function decodePersistedEntry(raw: unknown): PersistedExamHorizonEntry | null {
   const budget = nullableFiniteNumber(raw.sprintBudgetMinutes);
   const retention = nullableFiniteNumber(raw.baseTargetRetention);
   return {
+    ...(raw.profileSyncPending === true && { profileSyncPending: true }),
     rootFolderId: nullableTrimmedString(raw.rootFolderId),
     examDate: nullableTrimmedString(raw.examDate),
     sprintBudgetMinutes: budget ?? 15,
@@ -193,24 +215,7 @@ export function writePersistedExamHorizonEntry(
   const rawText = readConfigJsonText(mistakesDb, DEFAULT_DECK_ID);
   const exactConfig = readConfigObjectExact(rawText);
   const existingMap = readPersistedExamHorizonMap(mistakesDb, debug);
-  const serializedMap: Record<string, Record<string, unknown>> = {};
-  for (const [key, item] of Object.entries(existingMap)) {
-    serializedMap[key] = {
-      rootFolderId: item.rootFolderId,
-      examDate: item.examDate,
-      sprintBudgetMinutes: item.sprintBudgetMinutes,
-      baseTargetRetention: item.baseTargetRetention,
-      defaultDeckId: item.defaultDeckId,
-    };
-  }
-  serializedMap[spaceScopeKey(spaceId)] = {
-    rootFolderId: entry.rootFolderId,
-    examDate: entry.examDate,
-    sprintBudgetMinutes: entry.sprintBudgetMinutes,
-    baseTargetRetention: entry.baseTargetRetention,
-    defaultDeckId: entry.defaultDeckId,
-  };
-  exactConfig[EXAM_HORIZON_MAP_KEY] = serializedMap;
+  exactConfig[EXAM_HORIZON_MAP_KEY] = { ...existingMap, [spaceScopeKey(spaceId)]: entry };
   writeConfigJson(mistakesDb, DEFAULT_DECK_ID, exactConfig, nowRfc);
 }
 
@@ -639,4 +644,46 @@ export function queryFallbackGroupMaterialRows(
      ORDER BY gm.position ASC, gm.id ASC`,
     [groupId],
   );
+}
+
+export function listAllowedExamIdsInScopeWithConn(
+  vfsDb: SqlExecutor,
+  folderIds: readonly string[],
+  mountedResourceIds: readonly string[] = [],
+): Set<string> {
+  const out = new Set<string>();
+  const uniqueFolders = [...new Set(folderIds.filter((id) => id !== ''))];
+  const uniqueMounted = [...new Set(mountedResourceIds.filter((id) => id !== ''))];
+  for (const id of uniqueMounted) {
+    if (id.startsWith('exam_')) out.add(id);
+  }
+  if (uniqueFolders.length > 0) {
+    const placeholders = uniqueFolders.map(() => '?').join(', ');
+    const rows = vfsDb.all<{ item_id: unknown }>(
+      `SELECT DISTINCT fi.item_id AS item_id
+       FROM folder_items fi
+       JOIN exam_sheets es ON es.id = fi.item_id AND es.deleted_at IS NULL
+       WHERE fi.item_type = 'exam'
+         AND fi.deleted_at IS NULL
+         AND fi.folder_id IN (${placeholders})`,
+      uniqueFolders,
+    );
+    for (const row of rows) {
+      if (typeof row.item_id === 'string' && row.item_id !== '') out.add(row.item_id);
+    }
+  }
+  const mountedResIds = uniqueMounted.filter((id) => !id.startsWith('exam_'));
+  if (mountedResIds.length > 0) {
+    const placeholders = mountedResIds.map(() => '?').join(', ');
+    const rows = vfsDb.all<{ id: unknown }>(
+      `SELECT id FROM exam_sheets
+       WHERE deleted_at IS NULL
+         AND (id IN (${placeholders}) OR resource_id IN (${placeholders}))`,
+      [...mountedResIds, ...mountedResIds],
+    );
+    for (const row of rows) {
+      if (typeof row.id === 'string' && row.id !== '') out.add(row.id);
+    }
+  }
+  return out;
 }

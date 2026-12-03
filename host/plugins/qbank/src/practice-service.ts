@@ -150,8 +150,14 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
     }
     if (selected.length === 0) validation('No questions available');
 
-    const createdAt = now();
+    const paperId = request.paper_id ?? null;
     const duration = request.duration_seconds != null && request.duration_seconds > 0 ? request.duration_seconds : null;
+    if (duration === null) {
+      const reusable = repo.findBlankDraft(tx, request.scope_id, paperId, request.mode, selected.map(question => question.id));
+      if (reusable !== null) return reusable;
+    }
+
+    const createdAt = now();
     let deadline: string | null = null;
     if (duration !== null) {
       if (duration > MAX_DURATION_SECONDS) validation('Duration exceeds 480 minutes');
@@ -166,7 +172,7 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
     const draft: PracticeDraft = {
       id: request.id,
       scope_id: request.scope_id,
-      paper_id: request.paper_id ?? null,
+      paper_id: paperId,
       title: [...request.title].slice(0, 200).join(''),
       mode: request.mode,
       questions: selected,
@@ -182,7 +188,7 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
     };
     repo.insertDraft(tx, draft);
     return draft;
-  }));
+  }, { behavior: 'immediate' }));
 }
 
 export function saveDraft(host: PracticeServiceHost, request: SavePracticeRequest): PracticeDraft {
@@ -237,6 +243,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
       const masteryStates: unknown[] = [];
       const wrongQuestions: Array<{ questionId: string; examId: string }> = [];
       const correctQuestionIds: string[] = [];
+      const affectedExamIds = new Set<string>();
       for (const question of draft.questions) {
         const live = host.questions.getQuestion(tx, question.id);
         const rawAnswer = draft.answers[question.id];
@@ -252,7 +259,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
             manual ? 'ai' : 'auto', `practice:${draft.id}:${question.id}`,
             practiceQuestionSnapshot(question), materialSnapshotJson(question.materials));
           host.questions.submitAnswer(tx, question.id, answer, isCorrect, manual);
-          host.questions.refreshStats(tx, live.exam_id);
+          affectedExamIds.add(live.exam_id);
           if (isCorrect !== null) {
             const state = requireMastery(host).recordQbankAnswerWithConn(
               tx, submissionId, question.id, question.tags, isCorrect);
@@ -271,6 +278,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
           source_available: live !== null, grading_diagnostics: null, grading_drafts: [],
         });
       }
+      for (const examId of affectedExamIds) host.questions.refreshStats(tx, examId);
       const elapsedSeconds = draft.duration_seconds !== null && draft.deadline !== null
         ? (() => {
           const parsedDeadline = parseRfc3339(draft.deadline);

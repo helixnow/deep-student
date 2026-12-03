@@ -90,8 +90,8 @@ const resourceRefQuery = defineQuery<[string], { title: string; hash: string | n
   { name: 'vfs.refs.resourceRef' },
 );
 
-const attachmentTypeQuery = defineQuery<[string], { type: string | null }>(
-  'SELECT type FROM files WHERE id = ?1 AND deleted_at IS NULL',
+const attachmentTypeQuery = defineQuery<[string], { type: string | null; mime_type: string | null; file_name: string | null }>(
+  'SELECT type, mime_type, file_name FROM files WHERE id = ?1 AND deleted_at IS NULL',
   { name: 'vfs.refs.attachmentType' },
 );
 
@@ -197,7 +197,8 @@ function tableSql(query: { sql: string }, table: string, title = 'id'): string {
 /** ref_handlers.rs:1553-1570 `get_attachment_type_with_conn`. */
 export function getAttachmentType(conn: SqlExecutor, sourceId: string): RefResourceType {
   const row = conn.get(attachmentTypeQuery, [sourceId]);
-  if (row?.type === 'image') return 'image';
+  if (row?.type === 'image' || row?.mime_type?.toLowerCase().startsWith('image/')
+    || /\.(?:jpe?g|png|webp|gif|bmp)$/i.test(row?.file_name ?? '')) return 'image';
   return 'file';
 }
 
@@ -206,14 +207,13 @@ export function getResourceRef(conn: SqlExecutor, sourceId: string): VfsResource
   const info = getSourceIdType(sourceId);
   if (info === null) return null;
   if (sourceId.startsWith('essay_session_')) return getEssaySessionRef(conn, sourceId);
-  const type = sourceId.startsWith('att_') ? getAttachmentType(conn, sourceId) : info.type;
   const sql = tableSql(resourceRefQuery, info.table, qualifyTitleExpr(info.titleColumn, 't'));
   const row = conn.get<{ title: string; hash: string | null }>(sql, [sourceId]);
   if (row === undefined) return null;
   return {
     sourceId,
     resourceHash: row.hash ?? '',
-    type,
+    type: info.type === 'file' ? getAttachmentType(conn, sourceId) : info.type,
     name: row.title,
   };
 }
@@ -304,7 +304,8 @@ export function getResourcePath(
   sourceId: string,
   type: RefResourceType,
 ): string {
-  const item = conn.get(folderItemForResourceQuery, [sourceId, canonicalFolderItemType(type)]);
+  const itemType = type === 'image' && sourceId.startsWith('file_') ? 'file' : canonicalFolderItemType(type);
+  const item = conn.get(folderItemForResourceQuery, [sourceId, itemType]);
   if (item === undefined || item.folder_id === null) return sourceId;
   const titles = conn.all(folderPathQuery, [item.folder_id]).map(row => row.title);
   return `${titles.join('/')}/${sourceId}`;
@@ -653,6 +654,22 @@ function readBlobBase64(
       return null;
     }
   })();
+}
+
+export async function* getImageResourceContent(
+  conn: SqlExecutor, blobsDir: string, files: FileRepository, blobs: BlobRepository,
+  sourceId: string, log: Context['logger'], readBytes: (path: string) => Promise<Uint8Array>,
+  preferOriginal: boolean,
+): AsyncGenerator<string> {
+  const file = files.getFile(conn, sourceId);
+  const hashes = preferOriginal ? [file?.blobHash, file?.compressedBlobHash] : [file?.compressedBlobHash, file?.blobHash];
+  for (const hash of new Set(hashes)) {
+    if (!hash) continue;
+    const encoded = await readBlobBase64(conn, blobs, blobsDir, hash, readBytes);
+    if (encoded !== null) yield encoded;
+  }
+  const inline = getRawResourceContent(conn, blobsDir, files, sourceId, 'image', log);
+  if (inline !== null) yield inline;
 }
 
 /** ref_handlers.rs:1638-1690 exam multimodal blocks (canonical, then preview). */

@@ -1533,7 +1533,10 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
         return;
       }
 
-      const asciiFallback = entry.fileName.replace(/[^\x20-\x7e]|["\\]/g, '_') || 'download';
+      const asciiName = entry.fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
+      const extension = extname(asciiName);
+      const stem = asciiName.slice(0, asciiName.length - extension.length).replace(/_+/g, '_').replace(/^_|_$/g, '');
+      const asciiFallback = `${/[a-z0-9]/i.test(stem) ? stem : 'deep-student-export'}${extension}`;
       const encodedName = encodeURIComponent(entry.fileName).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',

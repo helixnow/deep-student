@@ -5,6 +5,10 @@ import { formatDistanceToNow } from 'date-fns';
 import { zhCN, enUS } from 'date-fns/locale';
 import { Star, DotsThree, Check, ArrowCounterClockwise, Trash } from '@phosphor-icons/react';
 import {
+  AudioFileIcon,
+  DocxFileIcon,
+  GenericFileIcon,
+  ImageFileIcon,
   IllustratedNoteIcon,
   IllustratedTextbookIcon,
   IllustratedExamIcon,
@@ -14,6 +18,12 @@ import {
   IllustratedFolderIcon,
   IllustratedImageIcon,
   IllustratedGenericFileIcon,
+  NoteIcon,
+  PdfFileIcon,
+  PptxFileIcon,
+  VideoFileIcon,
+  XlsxFileIcon,
+  getFileTypeIconByMime,
   type ResourceIconProps,
 } from '../../icons';
 import { cn } from '@/lib/utils';
@@ -110,6 +120,118 @@ const TYPE_CUSTOM_ICONS: Record<DstuNodeType, React.FC<ResourceIconProps>> = {
   mindmap: IllustratedMindmapIcon,
 };
 
+const FILE_EXT_ICONS: ReadonlyArray<[RegExp, React.FC<ResourceIconProps>]> = [
+  [/\.pdf$/i, PdfFileIcon],
+  [/\.(?:docx?|rtf|odt)$/i, DocxFileIcon],
+  [/\.(?:pptx?|key|odp)$/i, PptxFileIcon],
+  [/\.(?:xlsx?|csv|tsv|ods)$/i, XlsxFileIcon],
+  [/\.(?:mp3|wav|m4a|aac|ogg|oga|opus|flac|wma)$/i, AudioFileIcon],
+  [/\.(?:mp4|mov|mkv|webm|avi|m4v|flv|bilibili)$/i, VideoFileIcon],
+  [/\.(?:png|jpe?g|gif|webp|svg|bmp|avif|heic)$/i, IllustratedImageIcon],
+  [/\.(?:srt|vtt|ass|ssa|lrc|txt|md|markdown)$/i, NoteIcon],
+];
+
+/**
+ * 为资源节点解析对应图标：
+ * 普通 `file` 节点按预览类型、扩展名与 MIME 分流到专用格式图标，
+ * 避免音视频、字幕、表格与 Office 文档在网格/列表中全部撞脸。
+ */
+export function resolveFinderItemIcon(item: DstuNode): React.FC<ResourceIconProps> {
+  if (item.type !== 'file') {
+    return TYPE_CUSTOM_ICONS[item.type] || IllustratedGenericFileIcon;
+  }
+
+  switch (item.previewType) {
+    case 'pdf':
+      return PdfFileIcon;
+    case 'docx':
+      return DocxFileIcon;
+    case 'pptx':
+      return PptxFileIcon;
+    case 'xlsx':
+      return XlsxFileIcon;
+    case 'audio':
+      return AudioFileIcon;
+    case 'video':
+      return VideoFileIcon;
+    case 'image':
+      return IllustratedImageIcon;
+    default:
+      break;
+  }
+
+  const candidateNames = [
+    item.name,
+    typeof item.metadata?.fileName === 'string' ? item.metadata.fileName : '',
+    typeof item.metadata?.originalName === 'string' ? item.metadata.originalName : '',
+  ];
+  for (const rawName of candidateNames) {
+    const trimmed = rawName.trim();
+    if (!trimmed) continue;
+    for (const [pattern, icon] of FILE_EXT_ICONS) {
+      if (pattern.test(trimmed)) return icon;
+    }
+  }
+
+  const rawMime =
+    (typeof item.metadata?.mimeType === 'string' && item.metadata.mimeType)
+    || (typeof item.metadata?.mime_type === 'string' && item.metadata.mime_type)
+    || '';
+  if (rawMime) {
+    if (rawMime.toLowerCase().includes('csv')) return XlsxFileIcon;
+    const byMime = getFileTypeIconByMime(rawMime);
+    if (byMime === ImageFileIcon) return IllustratedImageIcon;
+    if (byMime !== GenericFileIcon) return byMime;
+  }
+
+  return IllustratedGenericFileIcon;
+}
+
+const MIDDLE_ELLIPSIS_EXT_RE = /^(.*?)(\.[a-zA-Z0-9]{1,8})$/;
+const MIDDLE_ELLIPSIS_TAIL_NUM_RE = /([_-]?v?\d{1,4})$/i;
+
+const MIDDLE_ELLIPSIS_NODE_TYPES: ReadonlySet<DstuNodeType> = new Set([
+  'file',
+  'image',
+  'textbook',
+]);
+
+/**
+ * 将长文件名拆分为可中间省略的「前缀 + 保留尾段（尾号/版本 + 扩展名）」，
+ * 避免拍题 `_01.jpg`/`_02.jpg` 与论文 `v1.pdf`/`v3.pdf` 在窄列下被尾部截断后撞脸。
+ */
+export function splitFilenameForMiddleEllipsis(
+  name: string,
+): { head: string; tail: string } | null {
+  const trimmed = name.trim();
+  if (trimmed.length < 14) return null;
+
+  const extMatch = MIDDLE_ELLIPSIS_EXT_RE.exec(trimmed);
+  if (extMatch) {
+    const stem = extMatch[1];
+    const ext = extMatch[2];
+    if (stem.length < 6) return null;
+    const suffixMatch = MIDDLE_ELLIPSIS_TAIL_NUM_RE.exec(stem);
+    const tailStem =
+      suffixMatch && suffixMatch[1].length <= 6 && stem.length - suffixMatch[1].length >= 4
+        ? suffixMatch[1]
+        : stem.slice(-Math.min(4, Math.max(2, Math.floor(stem.length / 3))));
+    const tail = `${tailStem}${ext}`;
+    const head = trimmed.slice(0, trimmed.length - tail.length);
+    if (head.length < 4 || tail.length < 2) return null;
+    return { head, tail };
+  }
+
+  const noExtSuffix = /([_-]v?\d{1,4})$/i.exec(trimmed);
+  if (noExtSuffix && trimmed.length - noExtSuffix[1].length >= 6) {
+    const tail = noExtSuffix[1];
+    const head = trimmed.slice(0, trimmed.length - tail.length);
+    return { head, tail };
+  }
+
+  return null;
+}
+
 /**
  * FinderFileItem - 文件列表项组件
  * 
@@ -160,7 +282,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
 
   const permanentDeleteLabel = t('common:delete_permanently', { defaultValue: '彻底删除' });
   const cancelLabel = t('common:cancel', { defaultValue: '取消' });
-  const CustomIcon = TYPE_CUSTOM_ICONS[item.type] || IllustratedGenericFileIcon;
+  const CustomIcon = resolveFinderItemIcon(item);
   const isFavorite = Boolean(item.metadata?.isFavorite);
   const snippet = item.metadata?.snippet as string | undefined;
   const matchSource = item.metadata?.matchSource as string | undefined;
@@ -188,8 +310,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         // 多选模式或回收站：触屏单击只切换选中，不触发打开
         onSelect('toggle');
       } else {
-        // 移动端范式：单击 = 打开（文件夹进入 / 文件打开），选中态同步更新
-        onSelect('single');
+        // 移动端范式：单击 = 打开（文件夹进入 / 文件打开），活跃态由 activeFileId 表达，不残留单选批量栏
         onOpen();
       }
     } else {
@@ -228,6 +349,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   // 仅展示用名称（重命名编辑框仍用库内原名 item.name）：调用方传入的显示名（如记忆系统文件夹本地化）优先；
   // 旧作文标题里落库的中文预置模式名按界面语言显示
   const shownName = displayName || (item.type === 'essay' ? localizeEssayTitle(item.name, t) : item.name);
+  const middleEllipsisParts = useMemo(
+    () => (MIDDLE_ELLIPSIS_NODE_TYPES.has(item.type) ? splitFilenameForMiddleEllipsis(shownName) : null),
+    [item.type, shownName],
+  );
   const rowTitle = snippet
     ? `${shownName}\n${matchSource === 'index' ? `${t('learningHub:finder.matchFromIndex')} ` : ''}${snippet}`
     : shownName;
@@ -303,27 +428,41 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         {/* 名称 + 收藏（窄屏/触屏下第二行紧凑展示类型与修改时间，避免右侧元数据挤压主标题） */}
         <div className="flex-1 min-w-0 flex flex-col justify-center gap-0.5" title={isEditing ? undefined : rowTitle}>
           <div className="min-w-0 flex items-center gap-1.5">
-            <InlineEditText
-              value={item.name}
-              displayValue={shownName}
-              isEditing={isEditing}
-              onConfirm={handleEditConfirm}
-              onCancel={handleEditCancel}
-              selectNameOnly={item.type !== 'folder'}
-              ariaLabel={
-                item.type === 'folder' && !item.name.trim()
-                  ? t('learningHub:finder.toolbar.newFolder')
-                  : t('learningHub:contextMenu.rename')
-              }
-              placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
-              textClassName={cn(
-                'min-w-0 flex-1 truncate block text-ui font-normal',
-                'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
-                isSelected ? 'text-primary-foreground' : 'text-foreground/90'
-              )}
-              // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
-              inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
-            />
+            {!isEditing && middleEllipsisParts ? (
+              <span
+                data-middle-ellipsis="true"
+                className={cn(
+                  'min-w-0 flex-1 inline-flex items-baseline text-ui font-normal',
+                  'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
+                  isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+                )}
+              >
+                <span className="min-w-0 truncate">{middleEllipsisParts.head}</span>
+                <span className="shrink-0 whitespace-pre">{middleEllipsisParts.tail}</span>
+              </span>
+            ) : (
+              <InlineEditText
+                value={item.name}
+                displayValue={shownName}
+                isEditing={isEditing}
+                onConfirm={handleEditConfirm}
+                onCancel={handleEditCancel}
+                selectNameOnly={item.type !== 'folder'}
+                ariaLabel={
+                  item.type === 'folder' && !item.name.trim()
+                    ? t('learningHub:finder.toolbar.newFolder')
+                    : t('learningHub:contextMenu.rename')
+                }
+                placeholder={item.type === 'folder' ? t('learningHub:finder.toolbar.newFolder') : undefined}
+                textClassName={cn(
+                  'min-w-0 flex-1 truncate block text-ui font-normal',
+                  'max-md:!text-base max-md:leading-5 [@media(pointer:coarse)]:!text-base [@media(pointer:coarse)]:leading-5',
+                  isSelected ? 'text-primary-foreground' : 'text-foreground/90'
+                )}
+                // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
+                inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
+              />
+            )}
             {isFavorite && (
               <Star size={useComfortableList ? 14 : 12} className="text-warning shrink-0" />
             )}
@@ -508,8 +647,8 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       className={cn(
         "group relative flex flex-col items-center cursor-default select-none",
         isTrashView
-          ? "p-[6px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] h-[116px] shrink-0"
-          : "p-[8px] box-border w-full max-w-[108px] md:w-[88px] md:max-w-[88px] min-h-[104px] h-[116px] shrink-0",
+          ? "p-[6px] box-border w-full max-w-[136px] h-[112px] shrink-0"
+          : "p-[8px] box-border w-full max-w-[136px] min-h-[104px] h-[112px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -549,15 +688,26 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       >
         {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
       </button>
-      {/* 已关联标记 */}
+      {/* 已关联标记（触屏态放图标右下角避免与右上角更多钮撞车） */}
       {isHighlighted && (
-        <div className="absolute top-1 right-7 flex items-center justify-center w-4 h-4 rounded-full bg-primary text-primary-foreground z-10">
+        <div
+          className={cn(
+            'absolute z-10 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground',
+            isTouchPrimary ? 'bottom-9 right-2' : 'top-1.5 right-6',
+          )}
+        >
           <Check size={10} strokeWidth={3} />
         </div>
       )}
       {/* 收藏星标 */}
       {isFavorite && (
-        <Star size={12} className={cn('absolute top-1.5 text-warning fill-current', isTouchPrimary ? 'right-9' : 'right-1.5')} />
+        <Star
+          size={12}
+          className={cn(
+            'absolute text-warning fill-current',
+            isTouchPrimary ? 'bottom-9 left-2' : 'top-1.5 right-1.5',
+          )}
+        />
       )}
       {/* 触屏更多操作入口（N-4）：网格模式无 hover/双指，常显右上角 */}
       {isTouchPrimary && !isEditing && onContextMenu && (
@@ -785,7 +935,7 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
       tabIndex={0}
       aria-selected={props.isSelected}
       aria-label={props.displayName || props.item.name || undefined}
-      className={props.viewMode === 'grid' ? 'flex w-full max-w-[108px] justify-center md:block md:w-[88px] md:max-w-[88px] min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
+      className={props.viewMode === 'grid' ? 'flex w-full max-w-[168px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
     >
       <FinderFileItem
         {...props}

@@ -11,8 +11,22 @@ import {
 } from './microcompact.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
+import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { composeSkillBodyWithDeferredTools } from './deferred-tool-contracts.ts';
 
 export const TRANSIENT_REQUEST_ANCHOR_METADATA_KIND = 'request_context_anchor';
+
+export interface SkillToolContractOptions {
+  embeddedToolsBySkill?: Readonly<Record<string, readonly McpToolSchema[]>> | null;
+  staticToolNames?: ReadonlySet<string> | null;
+}
+
+export function effectiveSkillBody(skillId: string, rawBody: string,
+  toolContracts?: SkillToolContractOptions): string {
+  const catalog = toolContracts?.embeddedToolsBySkill;
+  if (!catalog || !Object.hasOwn(catalog, skillId)) return rawBody;
+  return composeSkillBodyWithDeferredTools(rawBody, catalog[skillId], toolContracts?.staticToolNames);
+}
 
 export interface SessionSkillState {
   manualPinnedSkillIds: readonly string[];
@@ -108,7 +122,8 @@ export function insertTransientSkillMessages(messages: LegacyChatMessage[],
 export function buildTransientSkillMessagesWithAudit(skillState: SessionSkillState,
   skillContents: ReadonlyMap<string, string>,
   skillDependencies?: ReadonlyMap<string, readonly string[]> | null,
-  tokenBudget?: number | null, alreadyInjected: ReadonlySet<string> = new Set()):
+  tokenBudget?: number | null, alreadyInjected: ReadonlySet<string> = new Set(),
+  toolContracts?: SkillToolContractOptions):
   TransientSkillMessages {
   const result: TransientSkillMessages = {
     messages: [],
@@ -128,7 +143,7 @@ export function buildTransientSkillMessagesWithAudit(skillState: SessionSkillSta
       result.audit.missingSkillIds.push(skillId);
       continue;
     }
-    const message = makeTransientSkillMessage(skillId, content);
+    const message = makeTransientSkillMessage(skillId, effectiveSkillBody(skillId, content, toolContracts));
     const estimatedTokens = estimateTokens(message.content);
     if (estimatedTokens > remainingBudget) {
       result.audit.droppedSkillIds.push(skillId);
@@ -313,7 +328,8 @@ export function parseSkillInjectionAnchors(raw: string): SkillInjectionAnchors |
 export function rebuildAnchoredSkillMessagesGated(skillIds: readonly string[],
   skillContents: ReadonlyMap<string, string> | null | undefined,
   anchors: SkillInjectionAnchors | null | undefined,
-  mismatchedSkillIds: string[] = [], logger?: { warn(message: string): void }): LegacyChatMessage[] {
+  mismatchedSkillIds: string[] = [], logger?: { warn(message: string): void },
+  toolContracts?: SkillToolContractOptions): LegacyChatMessage[] {
   const restored: LegacyChatMessage[] = [];
   for (const skillId of skillIds) {
     const content = skillContents?.get(skillId);
@@ -322,14 +338,15 @@ export function rebuildAnchoredSkillMessagesGated(skillIds: readonly string[],
       continue;
     }
 
+    const body = effectiveSkillBody(skillId, content, toolContracts);
     const stored = anchors?.skillContentDigests.get(skillId);
-    const current = stored === undefined ? undefined : skillBodyDigest(skillId, content);
+    const current = stored === undefined ? undefined : skillBodyDigest(skillId, body);
     if (stored !== undefined && current !== stored) {
       logger?.warn(`[ChatV2::pipeline] P1-8: anchored skill '${skillId}' content digest mismatch (anchored=${stored}, current=${current}); skipping rebuild instead of forging history with the edited body — replay prefix will drift at its position`);
       if (!mismatchedSkillIds.includes(skillId)) mismatchedSkillIds.push(skillId);
       continue;
     }
-    restored.push(makeTransientSkillMessage(skillId, content));
+    restored.push(makeTransientSkillMessage(skillId, body));
   }
   return restored;
 }
@@ -339,7 +356,7 @@ export function buildInLoopSkillMessages(loadedSkillIds: readonly string[],
   skillContents: ReadonlyMap<string, string>,
   skillDependencies: ReadonlyMap<string, readonly string[]> | null | undefined,
   tokenBudget: number | null | undefined, alreadyInjected: ReadonlySet<string>,
-  skillStateVersion: number): TransientSkillMessages {
+  skillStateVersion: number, toolContracts?: SkillToolContractOptions): TransientSkillMessages {
   const batchState: SessionSkillState = {
     manualPinnedSkillIds: [],
     modeRequiredBundleIds: [],
@@ -348,7 +365,7 @@ export function buildInLoopSkillMessages(loadedSkillIds: readonly string[],
     version: skillStateVersion,
   };
   return buildTransientSkillMessagesWithAudit(batchState, skillContents, skillDependencies,
-    tokenBudget, alreadyInjected);
+    tokenBudget, alreadyInjected, toolContracts);
 }
 
 /**

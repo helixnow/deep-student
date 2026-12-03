@@ -1,4 +1,5 @@
 import type { ToolResultInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { StreamTimeoutError } from './stream-watchdog.ts';
 
 export const PARALLEL_TOOL_CONCURRENCY = 4;
 export const TOOL_TRANSIENT_RETRY_BACKOFF_MS = [500, 2000] as const;
@@ -24,11 +25,14 @@ export function isTransientToolError(error: string): boolean {
     .some(p => lower.includes(p));
 }
 
-export function isRetryableLlmError(error: string): boolean {
-  const lower = error.replace(/[A-Z]/g, char => char.toLowerCase());
+export function isRetryableLlmError(error: unknown): boolean {
+  if (error instanceof StreamTimeoutError) return error.providerDrained && error.details.phase !== 'total';
+  const message = error !== null && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+    ? error.message : String(error);
+  const lower = message.replace(/[A-Z]/g, char => char.toLowerCase());
   return ['connection', 'timeout', 'timed out', 'reset', 'broken pipe', 'connect', 'temporarily unavailable',
     'status: 429', 'status: 502', 'status: 503', 'status: 504', 'empty response'].some(p => lower.includes(p))
-    || error.includes('空响应');
+    || message.includes('空响应');
 }
 
 export function annotateAutoRetry(info: ToolResultInfo, retries: number): ToolResultInfo {

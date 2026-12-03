@@ -458,7 +458,7 @@
       "failedMessage": "The recording could not be transcribed."
     },
     "camera": "Take Photo",
-    "resourceLibrary": "Resources",
+    "resourceLibrary": "Library",
     "plusMenu": {
       "trigger": "Add & session options",
       "attachmentsCount": "Attachments ({{count}})",
@@ -884,6 +884,8 @@
       "export": "Export",
       "sync": "Sync",
       "moreActions": "More card actions",
+      "summaryCount": "{{count}} cards",
+      "reviewNow": "Review now",
       "reviewBatch": "Review batch",
       "reviewBatchNeedsRealIds": "Finish generating and save every card to get real IDs before reviewing this batch",
       "pause": "Pause",
@@ -1034,7 +1036,7 @@
         "apkgExportedWithHint": "APKG exported. Next: open the file in Anki to import.",
         "exportFailedWithHint": "Export failed. Check disk permissions or try again.",
         "syncFailed": "Sync failed",
-        "syncFailedDetail": "Sync failed: no cards imported (check AnkiConnect/note type/duplicates)",
+        "syncFailedDetail": "Sync did not finish. Open Anki, make sure the AnkiConnect add-on is enabled, and try again.",
         "syncPartialTitle": "Partial sync to Anki",
         "syncPartialDetail": "Imported {{added}} cards, {{failed}} failed. Check AnkiConnect, note type, duplicates, or field mapping.",
         "syncAllDuplicatesTitle": "Cards already exist",
@@ -1321,7 +1323,7 @@
     "archiveGroupDesc": "Archiving hides this group from the active group list. Its sessions will not be deleted. Archive \"{{name}}\"?",
     "archiveGroupConfirm": "Archive",
     "groupName": "Group name",
-    "groupNamePlaceholder": "Describe the task in one sentence",
+    "groupNamePlaceholder": "e.g. Bar Exam / Operating Systems",
     "groupIcon": "Group icon",
     "groupIconPlaceholder": "e.g. book or folder",
     "groupColor": "Group color",
@@ -1337,6 +1339,8 @@
     "groupDefaultRuntimeRootAuthorizeFailed": "Failed to link study folder",
     "groupDefaultRuntimeRootLoadFailed": "Failed to load bindable folders",
     "groupDefaultSkills": "Default skills",
+    "groupAdvancedSkills": "Advanced capabilities",
+    "groupAdvancedSkillsHint": "Optionally pre-select built-in capabilities for this space; leave empty to let AI pick automatically.",
     "groupPinnedResources": "Pinned Resources",
     "groupPinnedResourcePlaceholder": "Enter resource ID (e.g. note_xxx, tb_xxx) and press Enter",
     "groupPinnedResourcesHint": "Pinned resources are automatically injected as context in all sessions of this group",
@@ -1437,6 +1441,8 @@
   },
   "contextRef": {
     "type": {
+      "image": "Image",
+      "file": "File",
       "note": "Note",
       "textbook": "Textbook",
       "exam": "Question Set",
@@ -2066,6 +2072,12 @@
     "userReasonLabel": "User feedback",
     "runtimeRoot": "Runtime root",
     "runtimeCwd": "Working directory",
+    "workspaceRootLabel": "Default study folder",
+    "localFolderLabel": "Local study folder",
+    "complexCommand": "Composite script command",
+    "shellFlagNet": "Network access",
+    "shellFlagOps": "Chained commands",
+    "shellFlagRunner": "Script runner",
     "timeout": "Approval Timeout",
     "timedOutWaiting": "Timed out — auto-rejecting",
     "resolution": {
@@ -2170,7 +2182,11 @@
       "customAgentRemoveWithTitle": "Will delete custom subagent persona: {{fileName}} ({{title}}; cannot be undone)",
       "modelProfileAdd": "Will add a model configuration under an existing vendor: {{model}}",
       "modelProfileAddWithBaseUrl": "Will add a model configuration: {{model}} (vendor URL {{baseUrl}}; key redacted here and encrypted on save)",
-      "generic": "Will execute tool: {{tool}}"
+      "runtimeRootRequest": "Authorize read access to a local study folder",
+      "runtimeRootRequestWithPath": "Authorize read access to local study folder: {{path}}",
+      "runtimeRootRequestWrite": "Authorize read and write access to a local study folder",
+      "runtimeRootRequestWriteWithPath": "Authorize read and write access to local study folder: {{path}}",
+      "generic": "Will run action: {{tool}}"
     }
   },
   "skillInstall": {
@@ -2879,7 +2895,7 @@
     "inboxHint": "Ungrouped conversations and quick captures",
     "tabs": {
       "general": "General & Prompt",
-      "goals": "Goals & FSRS",
+      "goals": "Goals & Review",
       "workspace": "Mounts & Workbench"
     },
     "fields": {
@@ -2982,7 +2998,7 @@
     "title": "Quick start",
     "askPromptLabel": "Try a starter question",
     "askPromptText": "Help me outline today's key study topics and give me 1 quick self-check question.",
-    "openResourcesLabel": "Open Learning Resources",
+    "openResourcesLabel": "Open Study Library",
     "openFlashcardsLabel": "Go to Flashcards",
     "dismiss": "Dismiss starter cue"
   },
@@ -3153,13 +3169,13 @@
     },
     "doctor": {
       "label": "System Check",
-      "description": "Inspect model configuration, retrieval switches, memory kernel, and plugin health",
+      "description": "Inspect model configuration, retrieval switches, learning preferences, and plugin health",
       "cardTitle": "Workbench Diagnostics",
       "checkModel": "Chat Model Service",
       "modelMissing": "No eligible chat model configured; check Settings → Model Services",
       "checkRetrieval": "Retrieval & Web",
       "retrievalDetail": "Web: {{web}} · Knowledge Base: {{rag}}",
-      "checkMemory": "Memory Kernel",
+      "checkMemory": "Learning Preferences & Rules",
       "memoryDetail": "{{rules}} hard rules · {{weaknesses}} active weak spots",
       "available": "Ready",
       "checkPlugins": "Plugins & Runtime Mode",
@@ -3215,7 +3231,7 @@
     },
     "anki": {
       "label": "Make Flashcards",
-      "description": "Turn key takeaways or attached study materials into FSRS-6 flashcards",
+      "description": "Turn key takeaways or attached study materials into smart review flashcards",
       "argHint": "[topic or card count]"
     },
     "quiz": {
@@ -3245,16 +3261,16 @@
       }
     },
     "memory": {
-      "label": "Memory Kernel",
+      "label": "Learning Preferences",
       "description": "Inspect active hard rules & weak spots, toggle privacy mode, or run hygiene checks",
-      "cardTitle": "Memory Kernel Snapshot",
+      "cardTitle": "Learning Preferences Snapshot",
       "privacyActiveBadge": "Privacy Mode On",
-      "privacyEnabledToast": "Privacy mode enabled: memory injection and extraction paused",
-      "privacyDisabledToast": "Privacy mode disabled: Memory v2 kernel resumed",
+      "privacyEnabledToast": "Privacy mode enabled: learning preferences and extraction paused",
+      "privacyDisabledToast": "Privacy mode disabled: learning preferences resumed",
       "rulesCount": "Hard rules: {{count}} ({{used}}/{{max}} chars)",
       "weaknessCount": "Active weak spots: {{count}}",
       "hygieneSummary": "Hygiene scan finished: {{count}} optimization suggestion(s) ready in AI Memory.",
-      "unavailable": "Memory kernel unavailable",
+      "unavailable": "Learning preferences unavailable",
       "sub": {
         "inspect": "Inspect Active Memory",
         "inspectDesc": "Preview rule character budget and active weak spots",
@@ -3266,7 +3282,7 @@
     },
     "today": {
       "label": "Today Sprint",
-      "description": "Summarize due FSRS cards, pending mistakes, and weak spots into an actionable plan"
+      "description": "Summarize due flashcards, pending mistakes, and weak spots into an actionable plan"
     },
     "read": {
       "label": "Side-by-Side Reader",

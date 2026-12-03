@@ -1,3 +1,8 @@
+import { bindImportedSubtitle } from './media-commands.ts';
+import { subtitleDocumentText } from './subtitle.ts';
+import { extractLegacyPowerPointText } from '../../../platform/native/office/legacy-powerpoint.ts';
+import { extractLegacyWordText } from '../../../platform/native/office/legacy-word.ts';
+import { extractInternetShortcutText } from '../../../platform/util/internet-shortcut.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Commands } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import { CommandError } from '../../../kernel/api.ts';
@@ -85,7 +90,11 @@ async function extractText(fileName: string, bytes: Uint8Array): Promise<string>
   const ext = posix.extname(fileName).toLowerCase();
   if (isPlainTextCodeExtension(ext.slice(1))) return officeText.extractPlainText(bytes);
   switch (ext) {
-    case '.txt': case '.md': case '.markdown': return officeText.extractPlainText(bytes);
+    case '.txt': case '.md': case '.mdx': case '.markdown': return officeText.extractPlainText(bytes);
+    case '.doc': return extractLegacyWordText(bytes);
+    case '.ppt': return extractLegacyPowerPointText(bytes);
+    case '.srt': case '.vtt': return subtitleDocumentText(fileName, bytes);
+    case '.url': return extractInternetShortcutText(fileName, bytes);
     case '.csv': return officeText.extractCsv(bytes);
     case '.html': case '.htm': return htmlToText(officeText.extractPlainText(bytes));
     case '.json': case '.xml': return officeText.extractPlainText(bytes);
@@ -128,6 +137,7 @@ export function registerMobileDocuments(ctx: Context) {
     isPlainTextCodeExtension,
     checkPdfEncryptionBytes: checkPdfEncryption,
     extractTextFromBytes: extractText,
+    bindImportedSubtitle: bindImportedSubtitle.bind(null, ctx),
     async extractTextFromBase64(name: string, content: string) {
       if (content.length > Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4) throw new Error('文件超过移动端 50 MB 解析上限');
       return extractText(name, fromBase64(content));

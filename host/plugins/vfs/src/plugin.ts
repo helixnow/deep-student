@@ -8,6 +8,8 @@
  * - `mindmap_edit_nodes` 的前端 ACR 委托走 `./workbench-bridge.ts` 端口；移动端没有前端窗口，双重开关视为关闭。
  */
 import { definePlugin } from '../../../kernel/api.ts';
+import type { DocsService } from '../../media/api.ts';
+import type { AnkiService } from '../../anki/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { HostPlugin, PluginPlatform } from '../../../kernel/core.ts';
 import type { VfsService } from '../api.ts';
@@ -99,9 +101,19 @@ import { registerProtocols } from './protocols.ts';
 import { AttachmentToolExecutor, type AttachmentErrorPort } from './tools/attachment-executor.ts';
 import { GenerativeUiExecutor, type GenerativeResearchPort } from './tools/generative-ui.ts';
 import { DstuToolExecutor, type DstuUploadPort } from './tools/dstu-executor.ts';
+import {
+  DroppedDirectoryGrantRegistry,
+  vfsImportDirectoryCommand,
+  type BilibiliDirectoryImporterPort,
+  type DirectoryImportDeps,
+  type DirectoryImportRequest,
+  type DroppedDirectoryGrantEntry,
+  type TextbookDirectoryImporterPort,
+} from './tools/directory-import.ts';
 import { BuiltinRetrievalExecutor, type ChatRetrievalScopePort, type MemoryRetrievalPort } from './tools/retrieval-executor.ts';
 import type { RetrievalRerankerPort } from './tools/retrieval-rerank.ts';
 import { BuiltinResourceExecutor } from './tools/resource-executor.ts';
+import { extraMemoryRootsFromServices } from './tools/resource-scope.ts';
 import type { MindmapXmlParser } from './tools/mindmap-import-xml.ts';
 import {
   addSpaceMountCommand,
@@ -191,6 +203,7 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       ...folderCommands, ...locationCommands, ...listCommands, ...contentCommands, ...crudCommands,
       ...trashCommands, ...exportCommands,
       'vfs_upload_attachment', 'vfs_upload_file', 'vfs_update_file_content', 'vfs_download_paper',
+      'vfs_import_directory',
     ],
     provides: ['vfsDatabase', 'vfs', 'dstu', 'dstuUpload', 'paperLibrary'],
   },
@@ -267,6 +280,22 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       buildNumberedSources } satisfies VfsService);
     ctx.provide('dstu', { version: 1, parsePath: parseDstuPath });
     registerProtocols(ctx, database);
+    const droppedGrants = new DroppedDirectoryGrantRegistry();
+    ctx.backendEvents.listen('host://drag-drop-grant', (payload, source) => {
+      if (source.native !== true) return;
+      const entries =
+        payload !== null && typeof payload === 'object' && Array.isArray((payload as { entries?: unknown }).entries)
+          ? ((payload as { entries: DroppedDirectoryGrantEntry[] }).entries)
+          : [];
+      if (entries.length === 0) return;
+      let forbidden: string[] = [];
+      try {
+        forbidden = [database.appDataDir(), database.blobsDir()];
+      } catch {
+        forbidden = [];
+      }
+      droppedGrants.grantFromNativeDrop(source.window, entries, forbidden);
+    });
     ctx.inject(['agentTools'], scoped => { scoped.agentTools.registerToolExecutors([new BuiltinResourceExecutor()]); });
     ctx.inject(['agentTools', 'chatSession', 'mindmapXml', 'virtualFilePolicy'], scoped => {
       scoped.agentTools.registerToolExecutors([new BuiltinResourceExecutor(scoped.get('mindmapXml') as MindmapXmlParser, true)]);
@@ -275,8 +304,20 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
       scoped.agentTools.registerToolExecutors([new GenerativeUiExecutor(() => scoped.get('hpiasResearch') as GenerativeResearchPort)]);
     });
     ctx.inject(['agentTools', 'runtimeRoots', 'dstuUpload'], scoped => {
-      scoped.agentTools.registerToolExecutors([new DstuToolExecutor({ ...trashDeps(),
-        roots: scoped.runtimeRoots, upload: scoped.get('dstuUpload') as DstuUploadPort })]);
+      scoped.agentTools.registerToolExecutors([new DstuToolExecutor({
+        ...trashDeps(),
+        services: ctx,
+        extraMemoryRoots: () => extraMemoryRootsFromServices(ctx),
+        repos: ctx.vfsRepo,
+        roots: scoped.runtimeRoots,
+        upload: scoped.get('dstuUpload') as DstuUploadPort,
+        mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
+        textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+        bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
+        apkgImporter: () => (ctx.get('anki') as Pick<AnkiService, 'apkgImporter'> | undefined)?.apkgImporter,
+        isPlainTextCodeExtension: (ext) =>
+          (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
+      })]);
     });
     ctx.inject(['agentTools', 'chatAttachmentErrors', 'chatSession', 'docs'], scoped => {
       const errors = scoped.get('chatAttachmentErrors') as AttachmentErrorPort;
@@ -326,9 +367,20 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
         if (docs === undefined) throw new Error('L18 docs service is not available: is_plain_text_code_extension requires DocumentParser');
         return docs;
       },
+      get bindImportedSubtitle() {
+        const docs = ctx.reflect.get('docs', false) as DocsService | undefined;
+        return docs?.bindImportedSubtitle?.bind(docs);
+      },
       log: ctx.logger,
     });
-    ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', ({ params }) => uploadFileCommand(fileUploadDeps(), params));
+    ctx.commands.register<{ params: VfsUploadFileParams }>('vfs_upload_file', async ({ params }) => {
+      const { localSourcePath: _dropLocalSourcePath, ...safeParams } = params;
+      const { placement: _dropPlacement, mountId: _dropMountId, ...wireResult } = await uploadFileCommand(
+        fileUploadDeps(),
+        safeParams,
+      );
+      return wireResult;
+    });
     ctx.commands.register<{ params: VfsUpdateFileContentParams }>('vfs_update_file_content', ({ params }) => updateFileContentCommand({
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
@@ -342,11 +394,12 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     }, params));
     // dstu_executor.rs:685/363 consult VfsAttachmentRepo statics; :724 calls the same vfs_upload_file handler.
     // The Rust context only locates managed state (window_ref), which this host resolves from ctx.
-    ctx.provide('dstuUpload', {
+    const dstuUploadPort: DstuUploadPort = {
       isSupportedUploadType: (name, mimeType) => ctx.vfsRepo.attachments.isSupportedUploadType(name, mimeType),
       maxUploadSizeBytes: mimeType => ctx.vfsRepo.attachments.maxUploadSizeBytes(mimeType),
       upload: params => uploadFileCommand(fileUploadDeps(), params),
-    } satisfies DstuUploadPort);
+    };
+    ctx.provide('dstuUpload', dstuUploadPort);
     ctx.provide('paperLibrary', createPaperLibrary({
       conn: () => database.getConnSafe(),
       blobsDir: () => database.blobsDir(),
@@ -623,7 +676,19 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
     );
     registerHostNative<{ input: UpsertStudySpaceProfileInput }>(
       'vfs_study_space_upsert_profile',
-      (args) => upsertStudySpaceProfileCommand(studySpaceDeps, args.input),
+      (args) => {
+        const profile = upsertStudySpaceProfileCommand(studySpaceDeps, args.input);
+        const reviewSvc = ctx.get('review') as {
+          reconcileProfileHorizon?(p: typeof profile): void;
+        } | undefined;
+        try {
+          reviewSvc?.reconcileProfileHorizon?.(profile);
+        } catch (error) {
+          ctx.logger.warn('[VFS::study-space] Failed to reconcile exam horizon override for %s: %s',
+            profile.spaceId, error instanceof Error ? error.message : String(error));
+        }
+        return profile;
+      },
     );
     registerHostNative<{ spaceId?: string }>(
       'vfs_study_space_delete_profile',
@@ -685,6 +750,48 @@ export function createVfsPlugin(options: VfsPluginOptions = {}): HostPlugin {
           args?.targetResourceIds ?? [],
           args?.targetKind,
         ),
+    );
+    const directoryImportDeps = (): DirectoryImportDeps => ({
+      database,
+      repos: ctx.vfsRepo,
+      log: ctx.logger,
+      emit: (event, payload) => ctx.backendEvents.emit(event, payload),
+      roots: ctx.get('runtimeRoots') as DirectoryImportDeps['roots'] | undefined,
+      upload: dstuUploadPort,
+      mindmapXml: () => ctx.get('mindmapXml') as MindmapXmlParser | undefined,
+      textbookImporter: () => ctx.get('media') as TextbookDirectoryImporterPort | undefined,
+      bilibiliImporter: () => ctx.get('media') as BilibiliDirectoryImporterPort | undefined,
+      apkgImporter: () => (ctx.get('anki') as Pick<AnkiService, 'apkgImporter'> | undefined)?.apkgImporter,
+      isPlainTextCodeExtension: (ext) =>
+        (ctx.get('docs') as PlainTextCodeExtensions | undefined)?.isPlainTextCodeExtension(ext) === true,
+      droppedGrants,
+    });
+    ctx.commands.register<DirectoryImportRequest>(
+      'vfs_import_directory',
+      (args, call) => {
+        const {
+          toolContext: _ignoredToolContext,
+          windowLabel: _ignoredWindowLabel,
+          ...safeArgs
+        } = (args ?? {}) as Record<string, unknown>;
+        const windowLabel =
+          (call as { window?: { label?: string | null } }).window?.label
+          ?? call.source?.window
+          ?? null;
+        const rawSessionId = safeArgs.sessionId;
+        const trustedSessionId =
+          typeof rawSessionId === 'string' && rawSessionId.trim() !== ''
+            ? rawSessionId.trim()
+            : undefined;
+        return vfsImportDirectoryCommand(directoryImportDeps(), {
+          ...(safeArgs as DirectoryImportRequest),
+          windowLabel,
+          toolContext: {
+            session_id: trustedSessionId,
+            isCancelled: () => Boolean(call.signal?.aborted),
+          },
+        });
+      },
     );
 
     ctx.effect(() => () => {

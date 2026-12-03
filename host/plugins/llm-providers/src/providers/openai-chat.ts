@@ -11,6 +11,8 @@ import {
 } from './provider-utils.ts';
 
 export interface SanitizeOpenaiRequestOptions {
+  /** Preserve the automatic breakpoint on OpenRouter Anthropic requests. */
+  preserveTopLevelCacheControl?: boolean;
   /** Preserve block-level `cache_control` on messages/tools (OpenRouter anthropic/qwen, whitelisted Qwen CC). */
   preserveBlockCacheControl?: boolean;
   /** Preserve top-level `prompt_cache_options` (Moonshot CC, OpenAI Responses). */
@@ -144,7 +146,7 @@ export function sanitizeOpenaiRequestBody(body: JsonValue, options: SanitizeOpen
   removeKey(obj, 'max_total_tokens');
   removeKey(obj, 'cache_retention');
   removeKey(obj, 'cacheRetention');
-  removeKey(obj, 'cache_control');
+  if (!options.preserveTopLevelCacheControl) removeKey(obj, 'cache_control');
   if (!preservePromptCacheBreakpoint) removeKey(obj, 'prompt_cache_breakpoint');
   if (!preservePromptCacheOptions) removeKey(obj, 'prompt_cache_options');
 
@@ -247,10 +249,14 @@ export class OpenAIAdapter implements ProviderAdapter {
     const key = rustTrim(apiKey);
     const cacheRetention = normalizeCacheRetention(field(body, 'cache_retention') ?? field(body, 'cacheRetention'));
     const preserveBlockCacheControl = cacheRetention !== 'none' && hostAllowsBlockCacheControl(host, model);
+    const preserveTopLevelCacheControl = cacheRetention !== 'none'
+      && host === 'openrouter.ai'
+      && asciiLowercase(rustTrim(model)).startsWith('anthropic/');
     const preservePromptCacheOptions = cacheRetention !== 'none'
       && isMoonshotHost(host)
       && isMoonshotK3OrNewerModel(model);
     const sanitized = sanitizeOpenaiRequestBody(body, {
+      preserveTopLevelCacheControl,
       preserveBlockCacheControl,
       preservePromptCacheOptions,
     });

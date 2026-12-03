@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback } from 'react';
-import type { DstuNode } from '@/dstu';
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { folderApi, pathApi, type DstuNode } from '@/dstu';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { pLimit } from '@/utils/concurrency';
@@ -16,14 +16,32 @@ type ReferenceToChat = (
   options?: { openAttachmentPanel?: boolean },
 ) => Promise<boolean>;
 
+export async function resolveReferenceGroupId(folderId: string | null | undefined): Promise<string | null> {
+  const spaces = useStudySpaceStore.getState();
+  if (!folderId) return null;
+  const roots = new Map(Object.keys(spaces.groupsById).flatMap(id => {
+    const root = spaces.getStudySpace(id)?.rootFolderId;
+    return root ? [[root, id] as const] : [];
+  }));
+  const directGroup = roots.get(folderId);
+  if (directGroup) return directGroup;
+  const breadcrumbs = await folderApi.getBreadcrumbs(folderId);
+  if (!breadcrumbs.ok) throw breadcrumbs.error;
+  for (const ancestor of [...breadcrumbs.value].reverse()) {
+    const group = roots.get(ancestor.id);
+    if (group) return group;
+  }
+  return null;
+}
+
 /** 右键「引用到对话」→ injectToChat */
 export function useSidebarReferenceToChat({
-  canInject,
+  folderId,
   injectToChat,
   onReferenceToChat,
   t,
 }: {
-  canInject: UseVfsContextInjectReturn['canInject'];
+  folderId?: string | null;
   injectToChat: UseVfsContextInjectReturn['injectToChat'];
   onReferenceToChat: LearningHubSidebarProps['onReferenceToChat'];
   t: SidebarT;
@@ -33,11 +51,6 @@ export function useSidebarReferenceToChat({
     target: ContextMenuTarget,
     options?: { openAttachmentPanel?: boolean },
   ): Promise<boolean> => {
-    if (!canInject()) {
-      showGlobalNotification('warning', t('finder.multiSelect.noChatSession'));
-      return false;
-    }
-
     // Keep the pre-refactor map semantics; changing inherited-key behaviour is
     // a separate behaviour change, not part of the switch migration.
     const typeMap: Record<string, VfsResourceType> = {
@@ -67,18 +80,38 @@ export function useSidebarReferenceToChat({
       return false;
     }
 
+    let groupId: string | null;
+    try {
+      const targetFolderId = target.type === 'folderItem' ? target.item.folderId : folderId;
+      const sourceFolderId = targetFolderId ?? (await pathApi.getResourceLocation(sourceId)).folderId;
+      groupId = await resolveReferenceGroupId(sourceFolderId);
+    } catch {
+      showGlobalNotification('error', t('notes:reference.to_chat_failed'));
+      return false;
+    }
+    const { ensureActiveChatSession, requestChatSessionNavigation } = await import('@/features/chat');
+    const sessionId = await ensureActiveChatSession({ groupId });
+    if (!sessionId) {
+      showGlobalNotification('warning', t('finder.multiSelect.noChatSession'));
+      return false;
+    }
+
     const result = await injectToChat({
+      sessionId,
       sourceId,
       sourceType,
       name,
       metadata: { title: name },
       openAttachmentPanel: options?.openAttachmentPanel,
     });
-    if (result.success && result.contextRef && onReferenceToChat) {
-      onReferenceToChat(result.contextRef);
+    if (result.success) {
+      const spaces = useStudySpaceStore.getState();
+      if (spaces.activeSpaceId !== groupId) spaces.setActiveSpace(groupId);
+      requestChatSessionNavigation(sessionId);
+      if (result.contextRef) onReferenceToChat?.(result.contextRef);
     }
     return result.success;
-  }, [canInject, injectToChat, onReferenceToChat, t]);
+  }, [folderId, injectToChat, onReferenceToChat, t]);
 
   return handleReferenceToChat;
 }
@@ -94,32 +127,13 @@ export function useMakeCardsAction({
   // 资料 → 闪卡一步入口：新开一个对话（不混进正在进行的话题）→ 引用这份资料 →
   // 切到聊天并预填制卡指令（不自动发送，便于改数量/模板）。
   const handleMakeCards = useCallback(async (target: ContextMenuTarget) => {
-    // 动态导入：避免学习资源模块静态依赖整条聊天会话/适配器链
-    const { sessionManager } = await import('@/features/chat/core/session/sessionManager');
-    const previousSessionId = sessionManager.getCurrentSessionId();
-    const newSessionReady = new Promise<boolean>((resolve) => {
-      const timer = window.setTimeout(() => { unsubscribe(); resolve(false); }, 4000);
-      const unsubscribe = sessionManager.subscribe((event) => {
-        if (event.type === 'current-session-changed' && event.sessionId
-          && event.sessionId !== previousSessionId && sessionManager.has(event.sessionId)) {
-          window.clearTimeout(timer);
-          unsubscribe();
-          resolve(true);
-        }
-      });
-    });
-    dispatchAppEvent(APP_EVENTS.CHAT_NEW_SESSION);
-    // 新会话没起来（极少见）就退回当前会话，不让入口失效
-    await newSessionReady;
-    // 输入框里的引用条已经显示这份资料，不再弹附件面板（会盖住空态标题、与引用条重复）
     const ok = await handleReferenceToChat(target, { openAttachmentPanel: false });
     if (!ok) return;
     const name = target.type === 'resource'
       ? target.resource.title
       : target.type === 'folderItem' ? (target.item.itemId || target.item.id) : '';
-    dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
-      content: t('contextMenu.makeCardsPrompt', { name }),
-    });
+    const { requestChatPrefill } = await import('@/features/chat');
+    requestChatPrefill(t('contextMenu.makeCardsPrompt', { name }));
   }, [handleReferenceToChat, t]);
 
   return handleMakeCards;

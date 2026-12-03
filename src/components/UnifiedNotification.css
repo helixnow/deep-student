@@ -344,13 +344,10 @@
 }
 
 /* 响应式设计 - 移动端优化
-   CSS-3: 断点与 shell <768 对齐；top 避让 56px 移动顶栏（--mobile-header-total-height 已含安全区） */
+   置于顶部安全区与 UnifiedMobileHeader 下方居中，绝不压盖底部聊天输入框、资源选择框或侧栏底部导航 */
 @media (max-width: 767.98px) {
   .notification-container {
-    /* 容器挂在 body 上，--mobile-header-total-height（app-shell 作用域）不可见时
-       fallback 必须走 :root 级 --android-safe-area-top 链（Android env() 不可靠）；
-       移动端置于顶栏下方、不压住底部导航栏与软键盘 */
-    inset: calc(var(--mobile-header-total-height, calc(56px + var(--android-safe-area-top, env(safe-area-inset-top, 0px)))) + 8px) auto auto 50%;
+    inset: calc(var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px))) + 56px) auto auto 50%;
     width: calc(100vw - 20px);
     transform: translateX(-50%);
     align-items: center;

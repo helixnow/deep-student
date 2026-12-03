@@ -26,8 +26,8 @@ export const DEFAULT_GRAPH_TOP_K = 10;
 export const DEFAULT_MULTIMODAL_TOP_K = 10;
 /** History context limit when the request does not set one. */
 export const DEFAULT_CONTEXT_LIMIT = 20;
-/** Streaming idle timeout (10 minutes without any chunk). */
-export const LLM_STREAM_TIMEOUT_SECS = 600;
+/** Default time allowed before the first chunk or between chunks. */
+export const LLM_STREAM_TIMEOUT_SECS = 90;
 /** Absolute cap for one streaming call (2 hours). */
 export const LLM_STREAM_MAX_TOTAL_SECS = 7_200;
 /** Non-streaming call timeout used for summaries (2 minutes). */

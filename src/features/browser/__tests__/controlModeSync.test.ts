@@ -29,9 +29,11 @@ import {
   __applyClosedPayloadForTest,
   __resetControlModeSyncForTest,
   BROWSER_CLOSED_EVENT,
+  BROWSER_HANDOFF_UPDATED_EVENT,
   BROWSER_NAVIGATED_EVENT,
   BROWSER_NAVIGATION_BLOCKED_EVENT,
   BROWSER_SCREENCAST_FRAME_EVENT,
+  BROWSER_TAB_SHARE_CHANGED_EVENT,
   BROWSER_TITLE_CHANGED_EVENT,
   ensureBrowserControlModeSync,
 } from '../controlModeSync';
@@ -79,6 +81,8 @@ describe('browser controlModeSync R2-10', () => {
       BROWSER_TITLE_CHANGED_EVENT,
       BROWSER_CLOSED_EVENT,
       BROWSER_SCREENCAST_FRAME_EVENT,
+      BROWSER_HANDOFF_UPDATED_EVENT,
+      BROWSER_TAB_SHARE_CHANGED_EVENT,
     ]);
     dispose();
   });

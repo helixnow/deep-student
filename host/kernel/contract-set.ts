@@ -106,6 +106,7 @@ export function parseContractSource(file: string, text: string, label: string = 
 export class ContractSet {
   readonly commands: ReadonlyMap<string, CommandContract & { file: string }>;
   readonly events: ReadonlyMap<string, EventContract>;
+  private readonly hostNativeCommands: ReadonlyMap<string, CommandContract & { file: string }>;
   private readonly sources: readonly ContractSource[];
   private readonly docs = new Map<string, Record<string, unknown>>();
   private readonly ajv: Ajv2020;
@@ -118,6 +119,7 @@ export class ContractSet {
   constructor(sources: readonly ContractSource[]) {
     this.sources = sources;
     const commands = new Map<string, CommandContract & { file: string }>();
+    const hostNativeCommands = new Map<string, CommandContract & { file: string }>();
     const events = new Map<string, EventContract>();
     for (const { file, contract } of sources) {
       if (file !== '_shared.json') {
@@ -129,11 +131,20 @@ export class ContractSet {
           }
           commands.set(command.name, { ...command, file });
         }
+        const hostNative = (contract as unknown as { hostNative?: { commands?: CommandContract[] } }).hostNative;
+        if (Array.isArray(hostNative?.commands)) {
+          for (const command of hostNative.commands) {
+            if (!commands.has(command.name)) {
+              hostNativeCommands.set(command.name, { ...command, file });
+            }
+          }
+        }
         for (const event of contract.events ?? []) events.set(event.name, event);
       }
       this.docs.set(CONTRACT_BASE + file, { $defs: contract.$defs ?? {} });
     }
     this.commands = commands;
+    this.hostNativeCommands = hostNativeCommands;
     this.events = events;
 
     this.ajv = new Ajv2020({
@@ -196,7 +207,7 @@ export class ContractSet {
   }
 
   get(name: string): (CommandContract & { file: string }) | undefined {
-    return this.commands.get(name);
+    return this.commands.get(name) ?? this.hostNativeCommands.get(name);
   }
 
   /** 命令所在契约文件的基址：其 schema 里的 `$ref` 相对它解析（{@link resolveRef}）。 */
@@ -337,7 +348,10 @@ export class ContractSet {
 
   /** 校验 `CommandError.value`；契约没有 `error` schema（命令不返回 Result）时返回问题描述。 */
   checkError(contract: CommandContract & { file: string }, value: unknown): string | null {
-    if (contract.error === undefined) return `command "${contract.name}" does not return Result in Rust, but the handler threw CommandError`;
+    if (contract.error === undefined) {
+      if ((contract as unknown as Record<string, unknown>)['x-host-native'] === true) return null;
+      return `command "${contract.name}" does not return Result in Rust, but the handler threw CommandError`;
+    }
     const validate = this.compileSchema(contract, 'error');
     if (!validate || validate(value)) return null;
     return describeAjvErrors(validate.errors, value);

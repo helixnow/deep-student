@@ -8,8 +8,9 @@ import type { SettingsService } from '../../../platform/settings/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { LogService } from '../../../platform/log/api.ts';
 import type { NoteRepository, NotesService, VfsNote } from '../../notes/api.ts';
-import type {
-  FolderRepository, IndexStateRepository, ResourceRepository, TodoRepository, VfsReposService,
+import {
+  StudySpaceRepo,
+  type FolderRepository, type IndexStateRepository, type ResourceRepository, type TodoRepository, type VfsReposService,
 } from '../../vfs-repos/api.ts';
 import type {
   FusedRetrievalHit, RetrievalService, UnifiedRetrievalRequest, UnifiedRetrievalResponse,
@@ -263,7 +264,37 @@ function foldersDouble(): FolderRepository & {
       [folder.id, folder.parentId ?? null, folder.title, folder.icon ?? null, folder.color ?? null,
         folder.isExpanded ? 1 : 0, folder.sortOrder, folder.createdAt, folder.updatedAt]);
     },
-    getFolder: () => null,
+    getFolder: (conn, id) => {
+      const row = conn.get<{
+        id: string;
+        parentId: string | null;
+        title: string;
+        icon: string | null;
+        color: string | null;
+        isExpanded: number;
+        sortOrder: number;
+        createdAt: number;
+        updatedAt: number;
+      }>(
+        `SELECT id, parent_id AS parentId, title, icon, color, is_expanded AS isExpanded,
+                sort_order AS sortOrder, created_at AS createdAt, updated_at AS updatedAt
+         FROM folders WHERE id = ?1 AND deleted_at IS NULL`,
+        [id],
+      );
+      if (!row) return null;
+      return {
+        id: row.id,
+        ...(row.parentId !== null ? { parentId: row.parentId } : {}),
+        title: row.title,
+        ...(row.icon !== null ? { icon: row.icon } : {}),
+        ...(row.color !== null ? { color: row.color } : {}),
+        isExpanded: row.isExpanded !== 0,
+        isFavorite: false,
+        sortOrder: row.sortOrder,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+    },
     folderExists: (conn, id) => (conn.get<{ count: number }>('SELECT COUNT(*) AS count FROM folders WHERE id = ?1 AND deleted_at IS NULL', [id])?.count ?? 0) > 0,
     getFolderDepth: (conn, id) => depth(conn, id),
     countAllFolders: (conn) => count(conn),
@@ -278,7 +309,12 @@ function foldersDouble(): FolderRepository & {
     addItemToFolder: (conn, item) => insertFolderItem(conn, item.folderId ?? null, item.itemType, item.itemId),
     moveItemByItemId: () => { throw new Error('vfs-repos double: moveItemByItemId is unused'); },
     moveItemsBatch: () => 0,
-    updateFolder: () => { throw new Error('vfs-repos double: updateFolder is unused'); },
+    updateFolder: (conn, folder) => {
+      conn.run(
+        'UPDATE folders SET title = ?2, parent_id = ?3, updated_at = ?4 WHERE id = ?1',
+        [folder.id, folder.title, folder.parentId ?? null, folder.updatedAt],
+      );
+    },
     renameFolderIfVersion: () => { throw new Error('vfs-repos double: renameFolderIfVersion is unused'); },
     deleteFolder: (conn, folderId) => {
       const now = new Date().toISOString();
@@ -495,6 +531,7 @@ export function createReposDouble(): VfsReposService {
     resources: resourcesDouble(),
     indexStates: indexStatesDouble(),
     todos: todosDouble(),
+    studySpaces: new StudySpaceRepo(),
     // Not exercised by the ordinary memory unit fixture; atomic DELETE replacement is
     // verified with the real L11 owner in note-content-owner.test.ts, not a purge clone.
     embeddingUnits: {
@@ -519,15 +556,30 @@ export function createRetrievalDouble(db: SqlExecutor): RetrievalDouble {
     async retrieve(request: UnifiedRetrievalRequest): Promise<UnifiedRetrievalResponse> {
       requests.push(request);
       if (double.responder !== null) return await double.responder(request);
-      const rows = request.queryText === null ? [] : db.all<{
+      if (request.resourceIds !== undefined && request.resourceIds !== null && request.resourceIds.length === 0) {
+        return {
+          capabilitySnapshot: {} as never,
+          plan: { queryModality: 'text', topK: request.topK, routes: [], imageFallbackChain: [] },
+          result: { hits: [], failures: [] },
+          queryDerivations: [],
+        };
+      }
+      const allowedResourceSet = request.resourceIds !== undefined && request.resourceIds !== null
+        ? new Set(request.resourceIds)
+        : null;
+      const allMatched = request.queryText === null ? [] : db.all<{
         resourceId: string; unitIndex: number; text: string;
       }>(
-        `SELECT u.resource_id AS resourceId, u.unit_index AS unitIndex, u.text_content AS text
+        `SELECT DISTINCT u.resource_id AS resourceId, u.unit_index AS unitIndex, u.text_content AS text
          FROM vfs_index_units u JOIN notes n ON n.resource_id = u.resource_id
          WHERE n.deleted_at IS NULL AND u.text_content LIKE ?1
-         ORDER BY u.unit_index ASC LIMIT ?2`,
-        [`%${request.queryText}%`, request.topK],
+         ORDER BY u.unit_index ASC`,
+        [`%${request.queryText}%`],
       );
+      const rows = (allowedResourceSet === null
+        ? allMatched
+        : allMatched.filter(row => allowedResourceSet.has(row.resourceId))
+      ).slice(0, request.topK);
       const hits: FusedRetrievalHit[] = rows.map((row, index) => ({
         hit: {
           identity: { resourceId: row.resourceId, chunkIndex: row.unitIndex, pageIndex: null, timeRange: null },

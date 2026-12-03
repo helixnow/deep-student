@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { ResolvedResource, VfsContextRefData, VfsResourceRef } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
+import { image as nativeImage } from '../../../platform/native/image/index.ts';
+import { pdfium } from '../../../platform/native/pdfium/index.ts';
 import * as repo from '../repository/refs.ts';
 import { extractFileText, resolveResourceRefs, type RefDeps } from '../src/refs.ts';
 import { createVfsHost, type VfsHost } from './harness.ts';
@@ -10,7 +12,7 @@ import { createVfsHost, type VfsHost } from './harness.ts';
 let vfs: VfsHost;
 let db: DatabaseHandle;
 beforeEach(async () => {
-  vfs = await createVfsHost();
+  vfs = await createVfsHost({ provide: { nativePdfium: pdfium } });
   db = vfs.storage.openFile(join(vfs.root, 'refs-fixture.db'));
   // Match Rust create_test_db exactly; coalesce fixtures deliberately permit NULL titles.
   db.exec(`CREATE TABLE files (id TEXT PRIMARY KEY, file_name TEXT NOT NULL,
@@ -246,6 +248,119 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     db.run('UPDATE files SET extracted_text=?1 WHERE id=?2', ['中'.repeat(334), 'file_parser']);
     expect(await extractFileText(deps, 'file_parser', 'test.pdf', 'AAAA')).toBe('中'.repeat(334));
     expect(calls).toHaveLength(1);
+  });
+
+  it('resolves stored empty-password RC4 PDFs through the PDF reader when the docs parser rejects encryption', async () => {
+    const { vfsRepo, vfsDatabase, docs } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await readFile(new URL('../../vfs-index/tests/support/empty-user-password-rc4.pdf', import.meta.url));
+    const title = 'Owner-protected guideline.pdf';
+    await expect(docs.extractTextFromBase64(title, bytes.toString('base64'))).rejects.toThrow('加密');
+    const blob = vfsRepo.blobs.storeBlob(conn, vfsDatabase.blobsDir(), bytes, 'application/pdf', 'pdf');
+    const file = vfsRepo.files.createFileWithDocDataInFolder(conn, blob.hash, title, bytes.length,
+      'document', 'application/pdf', blob.hash, null, null, null, '', 0);
+    vfsRepo.files.applyProcessingStatus(conn, file.id, 'completed_with_issues', null, Date.now(), Date.now(), 'No text');
+
+    const [resolved] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [repo.getResourceRef(conn, file.id)!],
+    });
+
+    expect(resolved).toMatchObject({ found: true, sourceId: file.id, name: title });
+    expect(resolved?.content).toContain('Page one of the encrypted reference.');
+    expect(resolved?.content).toContain('\fPage two of the encrypted reference.');
+    expect(resolved?.warning).toBeUndefined();
+  });
+
+  it('returns stored PDF page metadata when the text and page images are unavailable', async () => {
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const blobsDir = vfsDatabase.blobsDir();
+    const title = 'Unreadable.pdf';
+    const bytes = Buffer.from('%PDF-1.4 incomplete document');
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'application/pdf', 'pdf');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, title, bytes.length,
+      'document', 'application/pdf', blob.hash, null, null, null, '', 3);
+    repos.files.applyProcessingStatus(conn, file.id, 'completed_with_issues', null, Date.now(), Date.now(), 'No text');
+    const ref = repo.getResourceRef(conn, file.id)!;
+    const deps: RefDeps = { conn: () => conn, repos, blobsDir: () => blobsDir, log, pdfium,
+      readBytes: async () => { throw new Error('PDF file unavailable'); } };
+
+    const resolved = await resolveResourceRefs(deps, [ref, { ...ref, injectModes: { pdf: ['image'] } }]);
+
+    expect(resolved).toHaveLength(2);
+    for (const result of resolved) {
+      expect(result).toMatchObject({ sourceId: file.id, found: true, content: `[文档: ${title}，共 3 页]`,
+        warning: `「${title}」文本提取失败，该文档内容未能送入对话` });
+      expect(result.multimodalBlocks).toBeUndefined();
+    }
+  });
+
+  it.each(['jpeg', 'png'] as const)('resolves an original library %s as a bounded JPEG in both content and multimodal blocks', async (format) => {
+    const conn = vfs.storage.database('vfs');
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const blobsDir = vfsDatabase.blobsDir();
+    const width = 3000;
+    const height = 1600;
+    const rgba = new Uint8Array(width * height * 4);
+    for (let i = 0, seed = 9; i < rgba.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      rgba[i] = seed >>> 24;
+      rgba[i + 1] = seed >>> 16;
+      rgba[i + 2] = seed >>> 8;
+      rgba[i + 3] = 255;
+    }
+    const bytes = await nativeImage.encode({ width, height, rgba }, { format, quality: 100 });
+    expect(bytes.byteLength).toBeGreaterThan(3_000_000);
+    const ext = format === 'jpeg' ? 'jpg' : format;
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, `image/${format}`, ext);
+    const thumbnail = await nativeImage.encode({ width: 576, height: 768, rgba: new Uint8Array(576 * 768 * 4).fill(255) },
+      { format: 'jpeg', quality: 80 });
+    const thumbnailBlob = repos.blobs.storeBlob(conn, blobsDir, thumbnail, 'image/jpeg', 'jpg');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, `Library Photo.${ext}`, bytes.length,
+      'document', 'application/octet-stream', blob.hash, null, null, null, null, null);
+    repos.files.updateCompressedBlobHash(conn, file.id, thumbnailBlob.hash);
+    const ref = await invoke<VfsContextRefData>('vfs_get_resource_refs', { params: { sourceIds: [file.id] } });
+    expect(ref.refs[0]).toMatchObject({ sourceId: file.id, type: 'image' });
+
+    const deps: RefDeps = {
+      conn: () => conn, repos, blobsDir: () => blobsDir, readBytes: readFile, log, image: nativeImage,
+    };
+    const [resolved] = await resolveResourceRefs(deps, [{ ...ref.refs[0]!, type: 'file' }]);
+    expect(resolved).toMatchObject({ found: true, type: 'file' });
+    expect(resolved?.warning).toBeUndefined();
+    const block = resolved?.multimodalBlocks?.[0];
+    expect(block).toMatchObject({ type: 'image', mediaType: 'image/jpeg' });
+    if (block?.type !== 'image') throw new Error('Expected an image block');
+    const payload = Buffer.from(block.base64!, 'base64');
+    expect(payload.byteLength).toBeLessThanOrEqual(1_200_000);
+    expect((await nativeImage.dimensions(payload)).width).toBe(2048);
+    expect(resolved?.content).toBe(`data:image/jpeg;base64,${block.base64}`);
+
+    const [withoutCodec] = await resolveResourceRefs({ ...deps, image: undefined }, ref.refs);
+    expect(withoutCodec?.content).toBe(`data:image/jpeg;base64,${Buffer.from(thumbnail).toString('base64')}`);
+    const originalPath = repos.blobs.getBlobPath(conn, blobsDir, blob.hash);
+    const [unreadableOriginal] = await resolveResourceRefs({ ...deps, readBytes: async path => {
+      if (path === originalPath) throw new Error('Original photo is unavailable');
+      return readFile(path);
+    } }, ref.refs);
+    expect(unreadableOriginal?.multimodalBlocks).toEqual(withoutCodec?.multimodalBlocks);
+  });
+
+  it('passes through a supported small image when the codec cannot inspect it', async () => {
+    const conn = vfs.storage.database('vfs');
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const blobsDir = vfsDatabase.blobsDir();
+    const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const bytes = Buffer.from(base64, 'base64');
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'image/png', 'png');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, 'Screenshot.png', bytes.length,
+      'image', 'image/png', blob.hash, null, null, null, null, null);
+    const [resolved] = await resolveResourceRefs({
+      conn: () => conn, repos, blobsDir: () => blobsDir, readBytes: readFile, log,
+      image: { ...nativeImage, async dimensions() { throw new Error('Codec unavailable'); } },
+    }, [repo.getResourceRef(conn, file.id)!]);
+    expect(resolved?.content).toBe(`data:image/png;base64,${base64}`);
+    expect(resolved?.multimodalBlocks).toEqual([{ type: 'image', mediaType: 'image/png', base64 }]);
   });
 
   it('resolves image refs from blob bytes instead of short-circuiting on non-image JSON in resources.data (G20)', async () => {

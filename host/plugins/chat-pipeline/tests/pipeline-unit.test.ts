@@ -43,7 +43,7 @@ describe('chat_v2/pipeline_tests.rs::tests', () => {
     expect(DEFAULT_CONTEXT_LIMIT).toBe(20);
     expect(DEFAULT_GRAPH_TOP_K).toBe(10);
     expect(DEFAULT_MULTIMODAL_TOP_K).toBe(10);
-    expect(LLM_STREAM_TIMEOUT_SECS).toBe(600);
+    expect(LLM_STREAM_TIMEOUT_SECS).toBe(90);
     expect(LLM_STREAM_MAX_TOTAL_SECS).toBe(7_200);
     expect(LLM_NON_STREAM_TIMEOUT_SECS).toBe(120);
   });

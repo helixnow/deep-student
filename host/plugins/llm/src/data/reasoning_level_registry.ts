@@ -27,6 +27,14 @@ export const REASONING_LEVEL_PROFILES: ReasoningLevelProfile[] = [
     protocolCaps: { "openai_chat_completions": { maxLevel: "xhigh" } },
   },
   {
+    id: "openai-gpt61-sol", family: "openai",
+    modelContains: ["gpt-6.1-sol"],
+    levels: ["low", "medium", "high", "xhigh", "max"],
+    levelAliases: {  },
+    defaultLevel: "medium", canDisable: false,
+    protocolCaps: { "openai_chat_completions": { maxLevel: "xhigh" } },
+  },
+  {
     id: "openai-gpt57", family: "openai",
     modelContains: ["gpt-5.7"],
     levels: ["low", "medium", "high", "xhigh", "max"],
@@ -237,6 +245,22 @@ export const REASONING_LEVEL_PROFILES: ReasoningLevelProfile[] = [
   {
     id: "glm-5.3", family: "zhipu",
     modelContains: ["glm-5.3"],
+    levels: ["low", "high", "max"],
+    levelAliases: { "minimal": "low", "medium": "high", "xhigh": "high" },
+    defaultLevel: "max", canDisable: false,
+    protocolCaps: {  },
+  },
+  {
+    id: "glm-5-4", family: "zhipu",
+    modelContains: ["glm-5-4"],
+    levels: ["low", "high", "max"],
+    levelAliases: { "minimal": "low", "medium": "high", "xhigh": "high" },
+    defaultLevel: "max", canDisable: false,
+    protocolCaps: {  },
+  },
+  {
+    id: "glm-5-3", family: "zhipu",
+    modelContains: ["glm-5-3"],
     levels: ["low", "high", "max"],
     levelAliases: { "minimal": "low", "medium": "high", "xhigh": "high" },
     defaultLevel: "max", canDisable: false,

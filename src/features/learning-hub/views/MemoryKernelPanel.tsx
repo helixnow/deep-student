@@ -31,15 +31,19 @@ import {
   getMemoryAuditLogs,
   inspectMemoryKernel,
   invalidateMemoryKernelAttributionCache,
+  listStudySpaceBindingChoices,
   mutateMemoryKernel,
   reflectMemoryKernel,
   type MemoryAuditLogItem,
   type MemoryDialecticReflectionReport,
   type MemoryHardRule,
   type MemoryHardRuleOrigin,
+  type MemoryInspectionScope,
   type MemoryInspectionView,
+  type MemoryScopeBinding,
+  type StudySpaceBindingChoice,
 } from '@/api/memoryApi';
-import { localizeMemorySubjectLabel } from '../memoryFolderLabels';
+import { formatMemoryBindingLabel, localizeMemorySubjectLabel } from '../memoryFolderLabels';
 
 interface MemoryKernelPanelProps {
   /** External refresh counter bumped when `memory://changed` arrives. */
@@ -51,11 +55,13 @@ interface MemoryKernelPanelProps {
 interface DeletedRuleSnapshot {
   instruction: string;
   scope: string;
+  binding?: MemoryScopeBinding;
   origin: MemoryHardRuleOrigin;
   pinned: boolean;
 }
 
 const RULE_UNDO_DURATION_MS = 5000;
+const CUSTOM_SCOPE_VALUE = '__custom__';
 
 function formatKernelDisplayTitle(rawTitle: string | null | undefined, language?: string): string {
   const trimmed = (rawTitle ?? '').trim();
@@ -76,17 +82,10 @@ function sanitizeKernelPreviewText(text: string | null | undefined, language?: s
 function sanitizeKernelDisplayCopy(text: string | null | undefined, language?: string): string {
   const base = sanitizeKernelPreviewText(text, language);
   if (!base) return '';
-  return base.replace(/\b(?:subject|mode):([a-zA-Z0-9_-]+)\b/gi, (match) =>
+  return base.replace(/\b(?:space|topic|subject|mode):([^\s,，。；;)\]]+)/gi, (match) =>
     localizeMemorySubjectLabel(match, language),
   );
 }
-
-const SCOPE_OPTION_KEYS = [
-  { value: 'global', labelKey: 'learningHub:memory.kernelPanel.scopeGlobal' },
-  { value: 'subject:math', labelKey: 'learningHub:memory.kernelPanel.scopeMath' },
-  { value: 'subject:english', labelKey: 'learningHub:memory.kernelPanel.scopeEnglish' },
-  { value: 'mode:essay', labelKey: 'learningHub:memory.kernelPanel.scopeEssay' },
-] as const;
 
 export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   refreshSignal = 0,
@@ -98,6 +97,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
   const [view, setView] = useState<MemoryInspectionView | null>(null);
   const [auditLogs, setAuditLogs] = useState<MemoryAuditLogItem[]>([]);
+  const [spaceChoices, setSpaceChoices] = useState<StudySpaceBindingChoice[]>([]);
+  const [selectedBindingValue, setSelectedBindingValue] = useState<string>('global');
   const [unavailable, setUnavailable] = useState(false);
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded ?? false);
   const userToggledRef = useRef<boolean>(defaultExpanded !== undefined);
@@ -110,6 +111,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   // Inline preference rule creation state
   const [newRuleText, setNewRuleText] = useState('');
   const [newRuleScope, setNewRuleScope] = useState<string>('global');
+  const [customScopeLabel, setCustomScopeLabel] = useState('');
   const [newRulePinned, setNewRulePinned] = useState(true);
 
   // Inline Goal creation state
@@ -119,13 +121,47 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   const [pendingUndoRule, setPendingUndoRule] = useState<DeletedRuleSnapshot | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const scopeOptions = useMemo(
-    () =>
-      SCOPE_OPTION_KEYS.map((opt) => ({
-        value: opt.value,
-        label: t(opt.labelKey),
+  const spaceLabelsById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sp of spaceChoices) {
+      map.set(sp.spaceId, sp.name);
+    }
+    return map;
+  }, [spaceChoices]);
+
+  const activeInspectionScope = useMemo<MemoryInspectionScope | null>(() => {
+    if (!selectedBindingValue.startsWith('space:')) return null;
+    const spaceId = selectedBindingValue.slice('space:'.length).trim();
+    if (!spaceId) return null;
+    const choice = spaceChoices.find((sp) => sp.spaceId === spaceId);
+    return {
+      spaceId,
+      memoryScope: choice?.memoryScope ?? 'space_and_global',
+      contextLabel: choice?.name ?? null,
+    };
+  }, [selectedBindingValue, spaceChoices]);
+
+  const bindingViewOptions = useMemo(
+    () => [
+      { value: 'global', label: t('learningHub:memory.kernelPanel.scopeGlobal') },
+      ...spaceChoices.map((sp) => ({
+        value: `space:${sp.spaceId}`,
+        label: sp.name,
       })),
-    [t],
+    ],
+    [spaceChoices, t],
+  );
+
+  const scopeOptions = useMemo(
+    () => [
+      { value: 'global', label: t('learningHub:memory.kernelPanel.scopeGlobal') },
+      ...spaceChoices.map((sp) => ({
+        value: `space:${sp.spaceId}`,
+        label: sp.name,
+      })),
+      { value: CUSTOM_SCOPE_VALUE, label: t('learningHub:memory.kernelPanel.scopeCustomOption') },
+    ],
+    [spaceChoices, t],
   );
 
   const clearUndoTimer = useCallback(() => {
@@ -146,12 +182,18 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
   const load = useCallback(async () => {
     try {
-      const [next, logs] = await Promise.all([
-        inspectMemoryKernel(),
+      const [next, logs, spaces] = await Promise.all([
+        activeInspectionScope ? inspectMemoryKernel(activeInspectionScope) : inspectMemoryKernel(),
         typeof getMemoryAuditLogs === 'function'
           ? getMemoryAuditLogs({ limit: 50 }).catch(() => [] as MemoryAuditLogItem[])
           : Promise.resolve([] as MemoryAuditLogItem[]),
+        typeof listStudySpaceBindingChoices === 'function'
+          ? listStudySpaceBindingChoices().catch(() => [] as StudySpaceBindingChoice[])
+          : Promise.resolve([] as StudySpaceBindingChoice[]),
       ]);
+      if (Array.isArray(spaces)) {
+        setSpaceChoices(spaces);
+      }
       if (next && typeof next === 'object' && next.hardRules && next.learnerProfile) {
         setView(next);
         setUnavailable(false);
@@ -170,7 +212,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
         setUnavailable(true);
       }
     }
-  }, []);
+  }, [activeInspectionScope]);
 
   const refreshAuditLogs = useCallback(async () => {
     if (typeof getMemoryAuditLogs !== 'function') return;
@@ -201,23 +243,53 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     });
   }, []);
 
+  const handleSelectBindingView = useCallback((nextBinding: string) => {
+    clearUndoTimer();
+    setPendingUndoRule(null);
+    setReflectionReport(null);
+    setSelectedBindingValue(nextBinding);
+    setNewRuleScope(nextBinding);
+    setCustomScopeLabel('');
+  }, [clearUndoTimer]);
+
   const handleAddRule = useCallback(async () => {
     const instruction = newRuleText.trim();
     if (!instruction || busy) return;
+    const trimmedCustom = customScopeLabel.trim();
+    if (newRuleScope === CUSTOM_SCOPE_VALUE && !trimmedCustom) return;
+
+    let resolvedScope = newRuleScope;
+    let resolvedBinding: MemoryScopeBinding | undefined;
+    if (newRuleScope === CUSTOM_SCOPE_VALUE) {
+      resolvedScope = `topic:${trimmedCustom}`;
+      resolvedBinding = { kind: 'topic', id: trimmedCustom, label: trimmedCustom };
+    } else if (newRuleScope.startsWith('space:')) {
+      const spaceId = newRuleScope.slice('space:'.length).trim();
+      const label = spaceLabelsById.get(spaceId) ?? null;
+      resolvedBinding = { kind: 'space', id: spaceId, label };
+    }
+
+    const mutation = {
+      kind: 'upsert_rule' as const,
+      input: {
+        instruction,
+        scope: resolvedScope,
+        ...(resolvedBinding ? { binding: resolvedBinding } : {}),
+        origin: 'user_explicit' as const,
+        pinned: newRulePinned,
+      },
+    };
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'upsert_rule',
-        input: {
-          instruction,
-          scope: newRuleScope,
-          origin: 'user_explicit',
-          pinned: newRulePinned,
-        },
-      });
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       invalidateMemoryKernelAttributionCache(updated);
       setNewRuleText('');
+      if (newRuleScope === CUSTOM_SCOPE_VALUE) {
+        setCustomScopeLabel('');
+      }
       void refreshAuditLogs();
       showGlobalNotification('success', t('settings:memory.kernel.ruleSaved'));
     } catch (error) {
@@ -225,19 +297,33 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [newRuleText, newRuleScope, newRulePinned, busy, refreshAuditLogs, t]);
+  }, [
+    newRuleText,
+    customScopeLabel,
+    newRuleScope,
+    spaceLabelsById,
+    newRulePinned,
+    busy,
+    activeInspectionScope,
+    refreshAuditLogs,
+    t,
+  ]);
 
   const handleRemoveRule = useCallback(async (rule: MemoryHardRule) => {
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({ kind: 'remove_rule', idOrInstruction: rule.id });
+      const mutation = { kind: 'remove_rule' as const, idOrInstruction: rule.id };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       invalidateMemoryKernelAttributionCache(updated);
       clearUndoTimer();
       setPendingUndoRule({
         instruction: rule.instruction,
         scope: rule.scope,
+        binding: rule.binding,
         origin: rule.origin,
         pinned: rule.pinned,
       });
@@ -251,7 +337,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, clearUndoTimer, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, clearUndoTimer, refreshAuditLogs, t]);
 
   const handleUndoRemoveRule = useCallback(async () => {
     if (!pendingUndoRule || busy) return;
@@ -259,15 +345,19 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     clearUndoTimer();
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'upsert_rule',
+      const mutation = {
+        kind: 'upsert_rule' as const,
         input: {
           instruction: snapshot.instruction,
           scope: snapshot.scope,
+          ...(snapshot.binding ? { binding: snapshot.binding } : {}),
           origin: snapshot.origin,
           pinned: snapshot.pinned,
         },
-      });
+      };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       invalidateMemoryKernelAttributionCache(updated);
       setPendingUndoRule(null);
@@ -277,21 +367,24 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [pendingUndoRule, busy, clearUndoTimer, refreshAuditLogs, t]);
+  }, [pendingUndoRule, busy, activeInspectionScope, clearUndoTimer, refreshAuditLogs, t]);
 
   const handleRemoveWeakPoint = useCallback(async (subject: string, knowledge_point: string) => {
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'update_profile',
+      const mutation = {
+        kind: 'update_profile' as const,
         update: {
           weak_points_add: [],
           weak_points_remove: [{ subject, knowledge_point }],
           goals_add: [],
           goals_remove: [],
         },
-      });
+      };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       void refreshAuditLogs();
     } catch (error) {
@@ -299,22 +392,25 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
 
   const handleAddGoal = useCallback(async () => {
     const goal = newGoalText.trim();
     if (!goal || busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'update_profile',
+      const mutation = {
+        kind: 'update_profile' as const,
         update: {
           weak_points_add: [],
           weak_points_remove: [],
           goals_add: [{ goal, deadline: null }],
           goals_remove: [],
         },
-      });
+      };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       setNewGoalText('');
       void refreshAuditLogs();
@@ -323,21 +419,24 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [newGoalText, busy, refreshAuditLogs, t]);
+  }, [newGoalText, busy, activeInspectionScope, refreshAuditLogs, t]);
 
   const handleRemoveGoal = useCallback(async (goal: string) => {
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'update_profile',
+      const mutation = {
+        kind: 'update_profile' as const,
         update: {
           weak_points_add: [],
           weak_points_remove: [],
           goals_add: [],
           goals_remove: [goal],
         },
-      });
+      };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       void refreshAuditLogs();
     } catch (error) {
@@ -345,13 +444,16 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
 
   const handleRollback = useCallback(async (version: number) => {
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({ kind: 'rollback_profile', targetVersion: version });
+      const mutation = { kind: 'rollback_profile' as const, targetVersion: version };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       invalidateMemoryKernelAttributionCache(updated);
       setShowHistory(false);
@@ -362,7 +464,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
 
   const handleToggleReflection = useCallback(async () => {
     if (reflectionReport) {
@@ -372,26 +474,36 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     if (busy) return;
     setBusy(true);
     try {
-      const report = await reflectMemoryKernel();
+      const report = activeInspectionScope
+        ? await reflectMemoryKernel(activeInspectionScope)
+        : await reflectMemoryKernel();
       setReflectionReport(report);
     } catch (error) {
       showGlobalNotification('error', error instanceof Error ? error.message : t('settings:memory.kernel.reflectionError'));
     } finally {
       setBusy(false);
     }
-  }, [reflectionReport, busy, t]);
+  }, [reflectionReport, busy, activeInspectionScope, t]);
 
   const handlePromoteProposal = useCallback(async (instruction: string, scope: string) => {
     if (busy) return;
     setBusy(true);
     try {
-      const updated = await mutateMemoryKernel({
-        kind: 'upsert_rule',
-        input: { instruction, scope, origin: 'dialectic_promoted', pinned: true },
-      });
+      const mutation = {
+        kind: 'upsert_rule' as const,
+        input: { instruction, scope, origin: 'dialectic_promoted' as const, pinned: true },
+      };
+      const updated = activeInspectionScope
+        ? await mutateMemoryKernel(mutation, activeInspectionScope)
+        : await mutateMemoryKernel(mutation);
       setView(updated);
       invalidateMemoryKernelAttributionCache(updated);
-      setReflectionReport(await reflectMemoryKernel().catch(() => null));
+      setReflectionReport(
+        await (activeInspectionScope
+          ? reflectMemoryKernel(activeInspectionScope)
+          : reflectMemoryKernel()
+        ).catch(() => null),
+      );
       void refreshAuditLogs();
       showGlobalNotification('success', t('settings:memory.kernel.promoteSuccess'));
     } catch (error) {
@@ -399,7 +511,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshAuditLogs, t]);
+  }, [busy, activeInspectionScope, refreshAuditLogs, t]);
 
   if (unavailable || !view) return null;
 
@@ -407,6 +519,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   const profile = view.learnerProfile;
   const historyCount = view.profileHistory.length + auditLogs.length;
   const isEmptyPreferences = rules.length === 0 && profile.goals.length === 0;
+  const rulesOverflowCount = view.budgets.rulesOverflowCount ?? 0;
+  const omittedRuleIdsSet = new Set(view.budgets.omittedRuleIds ?? []);
 
   return (
     <section
@@ -460,6 +574,17 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
         )}
 
         <div className="flex shrink-0 items-center gap-1">
+          {bindingViewOptions.length > 1 && (
+            <AppSelect
+              value={selectedBindingValue}
+              onValueChange={handleSelectBindingView}
+              options={bindingViewOptions}
+              size="sm"
+              disabled={busy}
+              ariaLabel={t('learningHub:memory.kernelPanel.bindingScopeAria')}
+              className="min-w-[6.5rem]"
+            />
+          )}
           {!expanded ? (
             <>
               <DsButton
@@ -621,13 +746,21 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                             if (busy) return;
                             setBusy(true);
                             try {
-                              const updated = await mutateMemoryKernel({
-                                kind: 'remove_rule',
+                              const mutation = {
+                                kind: 'remove_rule' as const,
                                 idOrInstruction: String(p.suggestedPayload?.ruleBId ?? ''),
-                              });
+                              };
+                              const updated = activeInspectionScope
+                                ? await mutateMemoryKernel(mutation, activeInspectionScope)
+                                : await mutateMemoryKernel(mutation);
                               setView(updated);
                               invalidateMemoryKernelAttributionCache(updated);
-                              setReflectionReport(await reflectMemoryKernel().catch(() => null));
+                              setReflectionReport(
+                                await (activeInspectionScope
+                                  ? reflectMemoryKernel(activeInspectionScope)
+                                  : reflectMemoryKernel()
+                                ).catch(() => null),
+                              );
                               void refreshAuditLogs();
                               showGlobalNotification('success', t('settings:memory.kernel.conflictResolved'));
                             } catch (error) {
@@ -681,6 +814,19 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               </span>
             </div>
 
+            {rulesOverflowCount > 0 && (
+              <div
+                role="status"
+                data-testid="memory-kernel-rules-overflow"
+                className="flex items-center gap-1.5 rounded border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
+              >
+                <WarningCircle size={13} className="shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  {t('learningHub:memory.kernelPanel.rulesOverflowNotice', { count: rulesOverflowCount })}
+                </span>
+              </div>
+            )}
+
             {rules.length === 0 ? (
               <p className="text-xs text-muted-foreground/75">
                 {t('learningHub:memory.kernelPanel.noRulesHint')}
@@ -700,9 +846,18 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                           {t('learningHub:memory.kernelPanel.pinnedBadge')}
                         </span>
                       )}
+                      {omittedRuleIdsSet.has(rule.id) && (
+                        <span className="mr-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-2xs text-warning">
+                          {t('learningHub:memory.kernelPanel.ruleDeferredBadge')}
+                        </span>
+                      )}
                       {rule.scope !== 'global' && (
                         <span className="mr-1.5 rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                          {localizeMemorySubjectLabel(rule.scope, i18n.language)}
+                          {formatMemoryBindingLabel(rule.scope, {
+                            binding: rule.binding,
+                            spaceLabelsById,
+                            language: i18n.language,
+                          })}
                         </span>
                       )}
                       <span className="text-foreground">{rule.instruction}</span>
@@ -785,6 +940,23 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   ariaLabel={t('learningHub:memory.kernelPanel.scopeAria')}
                   className="min-w-[6.5rem]"
                 />
+                {newRuleScope === CUSTOM_SCOPE_VALUE && (
+                  <Input
+                    value={customScopeLabel}
+                    onChange={(e) => setCustomScopeLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddRule();
+                      }
+                    }}
+                    placeholder={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
+                    aria-label={t('learningHub:memory.kernelPanel.customScopePlaceholder')}
+                    className="h-8 w-36 min-w-0 text-xs sm:text-sm [@media(pointer:coarse)]:text-base"
+                    disabled={busy}
+                  />
+                )}
                 <label
                   htmlFor={pinCheckboxId}
                   className="inline-flex cursor-pointer select-none items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground"
@@ -802,7 +974,11 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={busy || !newRuleText.trim()}
+                  disabled={
+                    busy
+                    || !newRuleText.trim()
+                    || (newRuleScope === CUSTOM_SCOPE_VALUE && !customScopeLabel.trim())
+                  }
                   onClick={() => void handleAddRule()}
                   className={cn(
                     coarseHitClassFor32,

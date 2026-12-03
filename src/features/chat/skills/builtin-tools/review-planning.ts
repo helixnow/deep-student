@@ -1,9 +1,9 @@
 /**
- * 间隔重复复习计划技能组
+ * 间隔重复与今日冲刺复习计划技能组
  *
- * 调用后端复习计划服务（SM-2 间隔重复算法），支持查询到期复习、
- * 为错题/题目安排复习计划、提交复习结果、查看复习统计。
- * 是"批改/刷题 → 错题入库 → 安排复习"学习闭环的收口环节。
+ * 调用后端 FSRS 智能间隔重复与今日冲刺调度服务，支持查看空间冲刺就绪度、
+ * 编排可执行今日冲刺队列、查询到期题目复习、为错题/题目安排复习计划、
+ * 提交复习结果、查看复习统计，以及为精读笔记设定到期复习日期。
  *
  * @see docs/design/Skills渐进披露架构设计.md
  */
@@ -14,8 +14,8 @@ export const reviewPlanningSkill: SkillDefinition = {
   id: 'review-planning',
   name: 'review-planning',
   description:
-    '间隔重复复习计划能力组（SM-2 算法）：查询今日到期复习项、为题目集/错题安排复习计划、提交复习评分自动排期下次复习、查看复习统计与记忆曲线。当用户说"安排复习/今天该复习什么/帮我制定复习计划/记不住"时使用。上游衔接：qbank-tools 导入的错题（session_id 即 exam_id）、essay-grading 批改后入库的错误点，都可通过本技能组转化为持续复习计划。',
-  version: '1.0.0',
+    '间隔重复与今日冲刺复习能力组（FSRS 记忆调度）：查看学习空间考期就绪度与预算、生成可一键启动的今日冲刺队列（含闪卡、错题与思维导图挖空）、查询到期题目复习项、为题目集/错题安排复习计划、提交复习评分、查看复习统计，以及设置或清除笔记到期复习日期。当用户说“安排复习/今天该复习什么/开始今日冲刺/帮我制定复习计划/记不住”时使用。',
+  version: '1.1.0',
   author: 'Deep Student',
   priority: 7,
   location: 'builtin',
@@ -23,31 +23,39 @@ export const reviewPlanningSkill: SkillDefinition = {
   isBuiltin: true,
   disableAutoInvoke: false,
   skillType: 'standalone',
-  content: `# 间隔重复复习计划技能
+  content: `# 间隔重复与今日冲刺复习技能
 
-基于 SM-2 间隔重复算法为题目安排科学的复习计划：复习通过则间隔逐步拉长
-（1 天 → 6 天 → 按易度因子倍增），失败则重置，确保薄弱题目高频出现。
+系统基于 **FSRS 自适应间隔重复模型**估算每个学习条目的记忆稳定性与难度，在即将遗忘的临界点动态安排下次复习时间（每次调度的真实间隔与下次复习日期以工具返回值为准，严禁向用户承诺固定的硬编码天数序列）。同时提供跨题型**今日冲刺（Daily Sprint）**编排能力，按目标考期与每日时长预算统一筛选高收益闪卡、到期错题与思维导图薄弱节点。
 
 ## 核心概念
 
+- **今日冲刺（Daily Sprint）**：结合学习空间的考期与每日时长预算，筛选最高收益的闪卡、错题与导图挖空节点；调用 \`builtin-daily_sprint_build\` 会生成真实的 \`planSessionId\`，并在消息卡片下方提供「开始今日冲刺」按钮，直接打开同一份预编排队列
 - **exam_id（题目集 ID）**：即 qbank 工具返回的 \`session_id\`，一个题目集对应一批题目
 - **question_id / card_id**：题目的两种 ID；qbank_batch_import 返回 \`new_card_ids\`（card_id），
   review 工具两种都接受
-- **plan_id**：复习计划 ID，来自 review_get_due / review_schedule 的返回
-- **quality（0-5 评分）**：0=完全不记得，1-2=错误，3=勉强正确，4=良好，5=完美回忆
+- **plan_id**：单题复习计划 ID，来自 review_get_due / review_schedule 的返回
+- **quality（0-5 评分）**：0=完全不记得，1-2=错误，3=勉强正确，4=良好，5=完美回忆；提交后 FSRS 会根据历史表现返回真实的 \`new_interval_days\` 与 \`next_review_date\`
+- **笔记到期复习日期（study_review_date）**：通过 \`builtin-note_set_review_date\` 设置在笔记属性上，驱动笔记待复习视图提醒；注意它本身不会自动把笔记变成今日冲刺条目，只有 \`builtin-daily_sprint_build\` 实际返回的条目才属于今日冲刺队列
 
 ## 工具选择指南
 
-### 安排复习（写操作）
-- **builtin-review_schedule**: 为指定题目（question_ids 或 card_ids）创建复习计划
-- **builtin-review_plan_generate**: 为整个题目集一键生成复习计划（阶段复习计划）
+### 今日冲刺与考前就绪度（优先用于“今天练什么 / 考前冲刺”）
+- **builtin-daily_sprint_get**: 查看当前或指定学习空间的生效考期、每日冲刺时长预算、预测提取率与待复习构成（Low，只读）
+- **builtin-daily_sprint_build**: 按生效考期与时长预算生成真实的今日冲刺队列（返回 \`planSessionId\`、预计分钟数、入选与顺延数量，并在界面渲染一键启动按钮；常规预览默认关闭实时变式生成 \`enable_ai_variants=false\`）
 
-### 执行复习（日常）
-- **builtin-review_get_due**: 查询今日/指定日期前到期的复习项（含题目内容预览）
-- **builtin-review_submit**: 提交一次复习结果（0-5 评分），SM-2 自动计算下次复习时间
+### 安排题目复习（写操作）
+- **builtin-review_schedule**: 为指定题目（question_ids 或 card_ids）创建 FSRS 复习计划
+- **builtin-review_plan_generate**: 为整个题目集一键生成复习计划
+
+### 执行单题复习（对话内问答）
+- **builtin-review_get_due**: 查询今日/指定日期前到期的题目复习项（含题目内容预览）
+- **builtin-review_submit**: 提交一次复习结果（0-5 评分），由 FSRS 计算并返回下次复习日期
+
+### 笔记复习提醒（写操作）
+- **builtin-note_set_review_date**: 为指定笔记设置或清除到期复习日期（\`YYYY-MM-DD\` 或 \`null\`），保留原有掌握度与自定义属性
 
 ### 统计概览
-- **builtin-review_stats**: 复习统计（各状态数量、到期/逾期、正确率；可选日历热力图）
+- **builtin-review_stats**: 题目复习统计（各状态数量、到期/逾期、正确率；可选日历热力图）
 
 ### 管理单个计划
 - **builtin-review_suspend**: 暂停计划，之后不再出现在到期队列中
@@ -56,22 +64,25 @@ export const reviewPlanningSkill: SkillDefinition = {
 
 ## 典型工作流
 
-### A. 错题入库后立刻安排复习（🔗 与 qbank-tools / essay-grading 衔接）
+### A. 今日冲刺规划与启动
+1. 先调用 \`builtin-daily_sprint_get\` 查看学习空间的生效考期、每日预算与各题型待复习数量
+2. 需要生成今日可执行队列时，调用 \`builtin-daily_sprint_build\`（默认不开启实时 AI 变式，除非用户明确要求）
+3. 根据返回的真实 \`selectedCount\`、\`totalEstimatedMinutes\`、\`deferredCount\` 向用户说明今日安排：
+   - 若 \`empty=false\`，引导用户直接点击消息下方的「开始今日冲刺」按钮进入练习
+   - 若 \`empty=true\`，如实告知当前范围今日待复习已清零，并给出下一步建议（如导入新资料、从笔记生成卡片或调整学习空间范围）
+
+### B. 错题入库后立刻安排复习（与 qbank-tools / essay-grading 衔接）
 1. 上游产生错题：
    - 试卷分析/刷题错题 → \`builtin-qbank_batch_import\` 返回 \`session_id\` + \`new_card_ids\`
    - 作文批改（essay-grading）→ 把批改指出的错误点整理为改错题后同样经 qbank_batch_import 入库
 2. \`builtin-review_schedule\`（exam_id=session_id, card_ids=new_card_ids）
-3. 告知用户：已安排复习，明天首次复习，可随时问"今天该复习什么"
+3. 根据返回的 \`plans_preview\` 中的真实 \`next_review_date\` 告知用户首次复习时间，可随时问“今天该复习什么”
 
-### B. 每日复习
+### C. 对话内逐题复习
 1. \`builtin-review_get_due\` 查到期项（含题目预览）
 2. 逐题向用户提问（需要完整题面时用 \`builtin-qbank_get_question\`）
-3. 用户作答后按表现调用 \`builtin-review_submit\`（quality 0-5）
+3. 用户作答后按表现调用 \`builtin-review_submit\`（quality 0-5），并按返回的 \`next_review_date\` 反馈排期结果
 4. 全部完成后用 \`builtin-review_stats\` 给出小结
-
-### C. 为整个题目集制定复习计划
-1. \`builtin-review_plan_generate\`（exam_id）
-2. \`builtin-review_stats\` 展示计划全貌（今日到期/总计划数）
 
 ### D. 停止或恢复单题复习
 1. 从 \`review_get_due\` 的结果取得准确 \`plan_id\` 和 \`updatedAt\`
@@ -92,8 +103,8 @@ export const reviewPlanningSkill: SkillDefinition = {
 
 - review_schedule 对已有计划的题目自动跳过（幂等），可放心重复调用
 - 临时停止优先 suspend，不要用 delete 代替；delete 是不可恢复的 High 操作
-- submit/suspend/resume/delete 都必须使用刚读取工具返回的准确 \`plan_id\` 与 \`updatedAt\`；不要猜测 ID 或复用过期版本
-- 日期参数统一使用 YYYY-MM-DD 格式
+- submit/suspend/resume/delete 以及 note_set_review_date 都必须使用刚读取工具返回的准确 ID 与 \`updatedAt\`；不要猜测 ID 或复用过期版本
+- 日期参数统一使用 YYYY-MM-DD 格式；空队列是合法结果，切勿虚构不存在的冲刺条目
 `,
   allowedTools: [
     'builtin-review_get_due',
@@ -104,6 +115,9 @@ export const reviewPlanningSkill: SkillDefinition = {
     'builtin-review_suspend',
     'builtin-review_resume',
     'builtin-review_delete',
+    'builtin-daily_sprint_get',
+    'builtin-daily_sprint_build',
+    'builtin-note_set_review_date',
   ],
   embeddedTools: [
     {
@@ -129,7 +143,7 @@ export const reviewPlanningSkill: SkillDefinition = {
     {
       name: 'builtin-review_schedule',
       description:
-        '为指定题目批量创建复习计划（SM-2，首次复习次日）。question_ids 与 card_ids 至少传一项；已有计划的题目自动跳过。错题入库后应立即调用形成复习闭环。',
+        '为指定题目批量创建 FSRS 复习计划。question_ids 与 card_ids 至少传一项；已有计划的题目自动跳过，返回真实首次复习日期。错题入库后应立即调用形成复习闭环。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -147,7 +161,7 @@ export const reviewPlanningSkill: SkillDefinition = {
     {
       name: 'builtin-review_plan_generate',
       description:
-        '为整个题目集一键生成阶段复习计划；已有计划的题目自动跳过。返回创建统计与今日到期数。',
+        '为整个题目集一键生成 FSRS 复习计划；已有计划的题目自动跳过。返回创建统计与今日到期数。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -159,7 +173,7 @@ export const reviewPlanningSkill: SkillDefinition = {
     {
       name: 'builtin-review_submit',
       description:
-        '提交一次复习结果，SM-2 自动计算下次复习日期。先读取计划并携带其 updatedAt 作 expected_updated_at；plan_id 与 question_id 二选一。',
+        '提交一次复习结果，FSRS 根据回忆质量计算并返回下次复习日期。先读取计划并携带其 updatedAt 作 expected_updated_at；plan_id 与 question_id 二选一。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -185,7 +199,7 @@ export const reviewPlanningSkill: SkillDefinition = {
     {
       name: 'builtin-review_stats',
       description:
-        '复习统计概览：各状态计划数、今日到期/逾期、困难题数、正确率、平均易度因子；include_calendar=true 附带按日日历热力图。',
+        '复习统计概览：各状态计划数、今日到期/逾期、困难题数、正确率；include_calendar=true 附带按日日历热力图。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -236,6 +250,109 @@ export const reviewPlanningSkill: SkillDefinition = {
           expected_updated_at: { type: 'string', minLength: 1, description: '读取计划时返回的 updatedAt' },
         },
         required: ['plan_id', 'expected_updated_at'],
+      },
+    },
+    {
+      name: 'builtin-daily_sprint_get',
+      description:
+        '查看今日冲刺就绪度与生效配置（Low，只读）：返回目标考期、每日冲刺时长预算、预测提取率，以及闪卡、到期错题、思维导图薄弱节点的待复习数量。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space_id: {
+            anyOf: [{ type: 'string' }, { const: null }],
+            description: '学习空间 ID（group_xxx）；省略时使用当前会话所在学习空间，传 null 查看全局汇总',
+          },
+          root_folder_id: {
+            type: 'string',
+            description: '可选：限定统计的资源库根文件夹 ID（fld_xxx）',
+          },
+          exam_date: {
+            type: 'string',
+            description: '可选：临时覆盖考期测算（YYYY-MM-DD，不修改已保存设置）',
+          },
+          sprint_budget_minutes: {
+            type: 'integer',
+            minimum: 5,
+            maximum: 120,
+            description: '可选：临时覆盖每日冲刺时长预算（5–120 分钟）',
+          },
+          default_deck_id: {
+            type: 'string',
+            description: '可选：限定记忆卡组 ID',
+          },
+        },
+      },
+    },
+    {
+      name: 'builtin-daily_sprint_build',
+      description:
+        '按生效考期与每日预算生成真实的今日冲刺队列（默认 Low；enable_ai_variants=true 时为 Medium）。返回真实 planSessionId、预计分钟数、入选/顺延数量，并在聊天卡片中提供一键启动同一份预编排队列的按钮。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          space_id: {
+            anyOf: [{ type: 'string' }, { const: null }],
+            description: '学习空间 ID（group_xxx）；省略时使用当前会话所在学习空间，传 null 跨全部空间编排',
+          },
+          root_folder_id: {
+            type: 'string',
+            description: '可选：限定冲刺范围的根文件夹 ID（fld_xxx）',
+          },
+          exam_date: {
+            type: 'string',
+            description: '可选：本次冲刺临时使用的考期（YYYY-MM-DD）',
+          },
+          sprint_budget_minutes: {
+            type: 'integer',
+            minimum: 5,
+            maximum: 120,
+            description: '可选：本次冲刺时长预算（5–120 分钟）',
+          },
+          default_deck_id: {
+            type: 'string',
+            description: '可选：限定记忆卡组 ID',
+          },
+          enable_ai_variants: {
+            type: 'boolean',
+            default: false,
+            description: '是否为高频错题实时生成变式题（默认 false，仅在用户明确要求变式训练时开启）',
+          },
+          max_live_variants: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 10,
+            description: '实时变式题数量上限',
+          },
+        },
+      },
+    },
+    {
+      name: 'builtin-note_set_review_date',
+      description:
+        '设置或清除精读笔记的到期复习日期（Medium）。须先读取笔记获取最新 updatedAt 作 expected_updated_at；自动保留掌握度与自定义属性。',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          note_id: {
+            type: 'string',
+            minLength: 1,
+            description: '笔记 ID（note_xxx）',
+          },
+          date: {
+            anyOf: [{ type: 'string' }, { const: null }],
+            description: '下次复习日期 YYYY-MM-DD；传 null 清除到期复习提醒',
+          },
+          expected_updated_at: {
+            type: 'string',
+            minLength: 1,
+            description: '读取笔记时返回的最新 updatedAt，用于防止覆盖并发修改',
+          },
+        },
+        required: ['note_id', 'date', 'expected_updated_at'],
       },
     },
   ],

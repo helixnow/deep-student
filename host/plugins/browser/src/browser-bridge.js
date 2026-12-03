@@ -183,11 +183,29 @@
     return tag;
   }
 
+  var PASSWORD_PATTERN =
+    /password|passwd|passcode|otp|one[-_ ]?time|totp|2fa|mfa|verification[-_ ]?code|验证码|密码/i;
+
   function isPasswordField(el) {
-    if (!(el instanceof HTMLInputElement)) return false;
-    if ((el.type || '').toLowerCase() === 'password') return true;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
+    if (el instanceof HTMLInputElement && (el.type || '').toLowerCase() === 'password') return true;
     var autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-    if (autocomplete === 'current-password' || autocomplete === 'new-password') return true;
+    if (
+      autocomplete.indexOf('current-password') >= 0 ||
+      autocomplete.indexOf('new-password') >= 0 ||
+      autocomplete.indexOf('one-time-code') >= 0
+    ) {
+      return true;
+    }
+    var probes = [
+      el.getAttribute('name') || '',
+      el.getAttribute('id') || '',
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('placeholder') || '',
+    ];
+    for (var i = 0; i < probes.length; i++) {
+      if (probes[i] && PASSWORD_PATTERN.test(probes[i])) return true;
+    }
     return false;
   }
 
@@ -402,6 +420,12 @@
     if (typeof target.ref === 'string') {
       var el = resolveRef(target.ref);
       if (!el) return err('STALE_REF', 'ref not found or detached: ' + target.ref);
+      if (isPasswordField(el)) {
+        return err('BLOCKED', 'password or OTP fields cannot be accessed by agent bridge', {
+          reason: 'password_field',
+          ref: target.ref,
+        });
+      }
       /** @type {HTMLElement} */ (el).scrollIntoView({
         block: 'center',
         inline: 'nearest',
@@ -420,6 +444,16 @@
     if (typeof target.x === 'number' && typeof target.y === 'number') {
       var hit = document.elementFromPoint(target.x, target.y);
       if (!hit) return err('NOT_FOUND', 'no element at point');
+      var sensitiveHit =
+        isPasswordField(hit) ||
+        (typeof hit.closest === 'function' && isPasswordField(hit.closest('input,textarea')));
+      if (sensitiveHit) {
+        return err('BLOCKED', 'password or OTP fields cannot be accessed by agent bridge', {
+          reason: 'password_field',
+          x: target.x,
+          y: target.y,
+        });
+      }
       var point2 = pointerClick(hit, !!target.doubleClick);
       showHighlight(boxOf(hit), 600, 'xy');
       return ok({

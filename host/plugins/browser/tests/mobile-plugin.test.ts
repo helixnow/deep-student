@@ -137,6 +137,8 @@ describe('dstu.browser mobile plugin', () => {
       browser_extract_content: { sessionId: 's1' },
       browser_remote_input: { sessionId: 's1', event: { kind: 'key', action: 'press', key: 'Enter' } },
       browser_get_host_facts: { sessionId: 's1' },
+      browser_share_tab: { chatSessionId: 'c1' },
+      browser_resume_agent_control: { sessionId: 's1' },
     };
     for (const cmd of mobileCompat.meta.commands!.filter(name => name.startsWith('browser_'))) {
       await expect(host.invoke(cmd, sampleArgs[cmd] ?? {})).rejects.toMatch(/^UNSUPPORTED_ON_PLATFORM:/);

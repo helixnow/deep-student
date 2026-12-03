@@ -2,10 +2,11 @@
  * WebUI 连接状态提示（纯 DOM，零第三方依赖）。
  *
  * 三块 UI：
- * 1. 顶部连接状态胶囊：断线重连中（琥珀色 6px 点 + 第几次 + 倒计时 + 立即重连）、恢复连接后短暂闪出绿色提示。
+ * 1. 底部非遮挡连接状态细条：仅在断连持续时呈现（琥珀色 6px 点 + 第几次 + 倒计时 + 立即重试），
+ *    不遮挡顶栏、标签栏与搜索框；恢复连接后短暂闪出绿色提示。
  * 2. 首屏离线闸门：初始握手因离线 / 宿主不可达失败时占据整屏，避免 `src/main.tsx` 的 startup_preflight
  *    苦等 135 秒后误报「桌面数据库恢复」。
- * 3. 右下角提示堆叠：Service Worker 新版本（刷新启用）、PWA 安装入口（可永久关闭）。
+ * 3. 右下角克制小胶囊堆叠：Service Worker 新版本（刷新启用 / 稍后忽略）、PWA 安装入口（可永久关闭）。
  *
  * 全部文案中文、无 emoji；颜色走 CSS 变量（`--background` / `--foreground` / `--card` / `--border`），
  * 边框 1px，圆点 6px，数字用 `tabular-nums`。
@@ -21,6 +22,8 @@ const DOT_COLORS: Record<ConnectionBannerTone, string> = {
 };
 
 const STYLE_ID = 'ds-webui-banner-styles';
+const SW_UPDATE_DISMISSED_KEY = 'ds_sw_update_dismissed';
+const RECONNECT_GRACE_MS = 1200;
 const RECONNECTED_VISIBLE_MS = 1800;
 const FADE_MS = 180;
 
@@ -36,53 +39,66 @@ function ensureStyles(): void {
     .ds-webui-pill {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      max-width: min(92vw, 560px);
-      padding: 8px 12px;
+      gap: 6px;
+      max-width: min(92vw, 480px);
+      padding: 4px 10px;
       border-radius: 9999px;
-      border: 1px solid hsl(var(--border, 0 0% 88%) / 0.35);
-      background: hsl(var(--card, 0 0% 99%));
+      border: 1px solid hsl(var(--border, 0 0% 88%) / 0.4);
+      background: hsl(var(--card, 0 0% 99%) / 0.96);
       color: hsl(var(--foreground, 220 9% 18%));
       font-family: var(--app-font-family, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif);
-      font-size: 13px;
-      line-height: 1.4;
+      font-size: 12px;
+      line-height: 1.35;
       font-variant-numeric: tabular-nums;
-      font-family: var(--font-mono, ui-monospace, monospace);
-      box-shadow: 0 4px 16px hsl(0 0% 0% / 0.12);
+      box-shadow: 0 2px 10px hsl(0 0% 0% / 0.08);
       box-sizing: border-box;
       transition: opacity ${FADE_MS}ms ease, transform ${FADE_MS}ms ease;
       pointer-events: auto;
     }
     .ds-webui-pill[data-hidden='true'] {
       opacity: 0;
-      transform: translateY(-6px);
+      transform: translateY(6px);
       pointer-events: none;
     }
     .ds-webui-pill--top {
       position: fixed;
-      top: max(12px, env(safe-area-inset-top));
+      top: auto;
+      bottom: max(12px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 12px));
       left: 50%;
       transform: translateX(-50%);
-      z-index: 99999;
+      z-index: 60;
+      max-width: min(calc(100vw - 24px), 520px);
+      padding: 3px 10px;
     }
     .ds-webui-pill--top[data-hidden='true'] {
-      transform: translate(-50%, -6px);
+      transform: translate(-50%, 6px);
     }
     .ds-webui-pill-stack {
       position: fixed;
-      right: max(12px, env(safe-area-inset-right));
-      bottom: calc(max(12px, env(safe-area-inset-bottom)) + var(--keyboard-inset, 0px));
-      z-index: 99999;
+      top: auto;
+      right: max(16px, env(safe-area-inset-right));
+      bottom: max(16px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px));
+      z-index: 40;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
-      gap: 8px;
+      gap: 6px;
       pointer-events: none;
       transition: bottom 150ms ease;
     }
-    @media (max-width: 767.98px), (pointer: coarse) {
+    @media (max-width: 767.98px) {
       .ds-webui-pill-stack {
-        bottom: calc(max(12px, env(safe-area-inset-bottom)) + var(--keyboard-inset, 0px) + var(--ds-mobile-composer-clearance, 84px));
+        top: auto;
+        left: auto;
+        right: max(12px, env(safe-area-inset-right));
+        bottom: max(16px, calc(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)) + 16px));
+        align-items: flex-end;
+        max-width: calc(100vw - 24px);
+      }
+      .ds-webui-pill-stack .ds-webui-pill {
+        max-width: 100%;
+        padding: 4px 8px;
+        font-size: 12px;
       }
     }
     .ds-webui-dot {
@@ -97,8 +113,8 @@ function ensureStyles(): void {
     }
     .ds-webui-action {
       flex-shrink: 0;
-      min-height: 32px;
-      padding: 2px 10px;
+      min-height: 26px;
+      padding: 2px 9px;
       border-radius: 9999px;
       border: 1px solid hsl(var(--border, 0 0% 88%) / 0.35);
       background: transparent;
@@ -236,10 +252,11 @@ function createAction(label: string, onClick: () => void): HTMLButtonElement {
   return button;
 }
 
-// ---------------------------------------------------------------- 顶部连接状态胶囊
+// ---------------------------------------------------------------- 连接状态细条（不遮挡顶栏控件）
 
 let topPill: HTMLDivElement | null = null;
 let topPillTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
 function ensureTopPill(): HTMLDivElement {
   if (topPill && topPill.isConnected) return topPill;
@@ -260,6 +277,13 @@ function clearTopPillTimer(): void {
   }
 }
 
+function clearReconnectGraceTimer(): void {
+  if (reconnectGraceTimer !== null) {
+    clearTimeout(reconnectGraceTimer);
+    reconnectGraceTimer = null;
+  }
+}
+
 function fillTopPill(
   pill: HTMLDivElement,
   tone: ConnectionBannerTone,
@@ -277,27 +301,39 @@ function fillTopPill(
 
 function removeTopPill(): void {
   clearTopPillTimer();
+  clearReconnectGraceTimer();
   if (topPill) {
     topPill.remove();
     topPill = null;
   }
 }
 
-/** 断线重连中：`attempt` 为第几次重连，`nextRetryMs` 为本次等待时长。 */
+/** 断线重连中：短暂抖动先静默宽限，断连持续（attempt >= 2 或超宽限期）时再以细条呈现。 */
 export function showReconnecting(attempt: number, nextRetryMs: number, onRetryNow: () => void): void {
   if (!hasDom()) return;
   ensureStyles();
   clearTopPillTimer();
-  const pill = ensureTopPill();
+  clearReconnectGraceTimer();
   const seconds = (Math.max(0, nextRetryMs) / 1000).toFixed(1);
   const message =
     attempt >= 2
       ? `与服务器连接已断开，正在重连（第 ${attempt} 次，${seconds}s）· 请检查电脑端桌面服务与同一 Wi-Fi`
       : `与服务器连接已断开，正在重连（第 ${attempt} 次，${seconds}s）`;
-  fillTopPill(pill, 'warning', message, {
-    label: '立即重试',
-    onClick: onRetryNow,
-  });
+  const render = () => {
+    const pill = ensureTopPill();
+    fillTopPill(pill, 'warning', message, {
+      label: '立即重试',
+      onClick: onRetryNow,
+    });
+  };
+  if (attempt <= 1 && !(topPill && topPill.isConnected)) {
+    reconnectGraceTimer = setTimeout(() => {
+      reconnectGraceTimer = null;
+      render();
+    }, RECONNECT_GRACE_MS);
+    return;
+  }
+  render();
 }
 
 /** 浏览器明确处于离线态：暂停后台退避轮询，等待网络恢复或手动重连。 */
@@ -305,6 +341,7 @@ export function showOfflineWaiting(onRetryNow: () => void): void {
   if (!hasDom()) return;
   ensureStyles();
   clearTopPillTimer();
+  clearReconnectGraceTimer();
   const pill = ensureTopPill();
   fillTopPill(pill, 'warning', '网络已断开，恢复在线后将自动重连 · 请确认手机与电脑在同一 Wi-Fi 且电脑端服务已开启', {
     label: '立即重试',
@@ -312,11 +349,16 @@ export function showOfflineWaiting(onRetryNow: () => void): void {
   });
 }
 
-/** 已恢复：绿色点短暂显示后淡出。 */
+/** 已恢复：若之前确实展示过断连提示，则绿色点短暂显示后淡出；瞬时抖动静默收起。 */
 export function showReconnected(): void {
   if (!hasDom()) return;
-  ensureStyles();
   clearTopPillTimer();
+  if (reconnectGraceTimer !== null && !(topPill && topPill.isConnected)) {
+    clearReconnectGraceTimer();
+    return;
+  }
+  clearReconnectGraceTimer();
+  ensureStyles();
   const pill = ensureTopPill();
   fillTopPill(pill, 'success', '已恢复服务器连接');
   topPillTimer = setTimeout(() => {
@@ -330,7 +372,7 @@ export function showReconnected(): void {
   }, RECONNECTED_VISIBLE_MS);
 }
 
-/** 立即收起顶部胶囊（连接正常时不该有残留）。 */
+/** 立即收起连接状态细条（连接正常时不该有残留）。 */
 export function hideConnectionBanner(): void {
   removeTopPill();
 }
@@ -423,7 +465,7 @@ export function hideOfflineBootOverlay(): void {
   }
 }
 
-// ---------------------------------------------------------------- 右下角提示堆叠
+// ---------------------------------------------------------------- 顶部安全区提示堆叠
 
 let pillStack: HTMLDivElement | null = null;
 let swPill: HTMLDivElement | null = null;
@@ -447,9 +489,26 @@ function dropPill(pill: HTMLDivElement | null): void {
   }
 }
 
-/** Service Worker 有新版本：`[刷新启用]` 触发 SKIP_WAITING + 重载，`[稍后]` 收起。 */
+function isSwUpdateDismissed(): boolean {
+  try {
+    return window.sessionStorage?.getItem(SW_UPDATE_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSwUpdateDismissed(): void {
+  try {
+    window.sessionStorage?.setItem(SW_UPDATE_DISMISSED_KEY, '1');
+  } catch {
+    // 隐私模式或禁用存储时忽略
+  }
+}
+
+/** Service Worker 有新版本：`[刷新启用]` 触发 SKIP_WAITING + 重载，`[稍后]` 收起并在本会话内不再复弹。 */
 export function showSwUpdateAvailable(onReload: () => void): void {
   if (!hasDom()) return;
+  if (isSwUpdateDismissed()) return;
   ensureStyles();
   if (swPill && swPill.isConnected) return;
 
@@ -468,6 +527,7 @@ export function showSwUpdateAvailable(onReload: () => void): void {
     text,
     createAction('刷新启用', onReload),
     createAction('稍后', () => {
+      markSwUpdateDismissed();
       dropPill(pill);
       swPill = null;
     }),

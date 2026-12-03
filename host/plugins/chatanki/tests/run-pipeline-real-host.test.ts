@@ -185,6 +185,7 @@ afterAll(async () => {
 
 type Event = [string, ...unknown[]];
 let warns: string[] = [];
+let ankiProbes = 0;
 
 beforeEach(() => {
   streamPrompts = [];
@@ -192,6 +193,7 @@ beforeEach(() => {
   plannerAnswer = '';
   vlmAnswer = '';
   warns = [];
+  ankiProbes = 0;
 });
 
 function context(sessionId: string, events: Event[]): ToolExecutionContext {
@@ -208,7 +210,7 @@ function context(sessionId: string, events: Event[]): ToolExecutionContext {
     emitBlockStart: (id, payload) => { events.push(['start', id, payload]); },
     emitBlockEnd: (id, result) => { events.push(['end', id, result]); },
     emitEvent: (event, payload) => { events.push(['event', event, payload]); },
-    ankiConnect: { checkAnkiConnectAvailability: async () => false },
+    ankiConnect: { checkAnkiConnectAvailability: async () => { ankiProbes++; return false; } },
   };
 }
 
@@ -306,6 +308,8 @@ it('session file ref: the LLM route plan picks simple_text and the generator rec
   const terminal = blockOutput(blockId);
   expect(terminal.status).toBe('success');
   expect(terminal.output).toMatchObject({ status: 'completed', debug });
+  expect(terminal.output).not.toHaveProperty('ankiConnect');
+  expect(ankiProbes).toBe(0);
   expect(ankiSurface().cards.getCardsForDocument(documentId).map((card) => card.front)).toEqual(['问题1']);
 });
 

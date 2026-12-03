@@ -5,6 +5,7 @@ import type {
   AnkiAgentLibraryPage, AnkiAgentLibraryPageRequest, AnkiAgentLibraryRecord,
 } from '../api.ts';
 import { decodeAnkiLibraryCardRow, type AnkiLibraryCardRow } from '../src/library.ts';
+import { addLibrarySearch } from './anki-library.ts';
 
 interface AgentRow extends Omit<AnkiLibraryCardRow, 'due_ms'> {
   due_ms: string | null;
@@ -49,9 +50,7 @@ export function listAnkiAgentLibraryPage(
   }
   const search = nonBlank(request.search);
   if (search !== null) {
-    clauses.push("(ac.front LIKE ? ESCAPE '\\' OR ac.back LIKE ? ESCAPE '\\' OR ac.text LIKE ? ESCAPE '\\' OR ac.tags_json LIKE ? ESCAPE '\\')");
-    const pattern = `%${search.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`;
-    params.push(pattern, pattern, pattern, pattern);
+    addLibrarySearch(clauses, params, search);
   }
   switch (request.schedule ?? 'all') {
     case 'all': break;

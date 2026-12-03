@@ -207,6 +207,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   // N-1: 与 App shell 的 <768 断点对齐（useIsMobile 为 min-width:768 的精确取反）
   const contentHostRef = useRef<HTMLDivElement>(null);
   const [contentWidth, setContentWidth] = useState(0);
+  const prevContentWidthRef = useRef(0);
   const isViewportMobile = useIsMobile();
   // 「手机交互」只看真实移动视口；桌面窗口里的窄笔记栏（分栏/右侧栏）仍是桌面交互，
   // 只在布局上收窄——否则会拿到手机端的菜单项文案、全屏子页与返回键接管（窄栏下按钮图文挤压的根因）。
@@ -376,9 +377,21 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   useLayoutEffect(() => {
     const host = contentHostRef.current;
     if (!host) return;
-    const update = () => { if (host.clientWidth > 0) setContentWidth(host.clientWidth); };
-    update();
-    const observer = new ResizeObserver(update);
+    const applyMeasuredWidth = (measuredWidth: number) => {
+      if (measuredWidth <= 0) return;
+      const prevWidth = prevContentWidthRef.current;
+      prevContentWidthRef.current = measuredWidth;
+      setContentWidth(measuredWidth);
+      if (prevWidth > 560 && measuredWidth <= 560) {
+        setRightPanelVisible(false);
+      }
+    };
+    applyMeasuredWidth(host.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      const entryWidth = entries[0]?.contentRect?.width;
+      const nextWidth = typeof entryWidth === 'number' && entryWidth > 0 ? entryWidth : host.clientWidth;
+      applyMeasuredWidth(nextWidth);
+    });
     observer.observe(host);
     return () => observer.disconnect();
   }, [isLoading]);

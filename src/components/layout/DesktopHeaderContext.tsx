@@ -54,8 +54,8 @@ export interface DesktopHeaderConfig {
 interface DesktopHeaderContextValue {
   config: DesktopHeaderConfig | null;
   activeView: string;
-  setConfig: (viewId: string, config: DesktopHeaderConfig) => void;
-  clearConfig: (viewId: string) => void;
+  setConfig: (viewId: string, config: DesktopHeaderConfig, ownerId?: symbol) => void;
+  clearConfig: (viewId: string, ownerId?: symbol) => void;
   setActiveView: (viewId: string) => void;
 }
 
@@ -71,16 +71,21 @@ export const DesktopHeaderProvider: React.FC<{ children: ReactNode }> = ({ child
   const [config, setConfigState] = useState<DesktopHeaderConfig | null>(null);
   const [activeView, setActiveViewState] = useState<string>('');
   const activeViewRef = useRef<string>('');
-  const configCacheRef = useRef<Map<string, DesktopHeaderConfig>>(new Map());
+  const configCacheRef = useRef<Map<string, { config: DesktopHeaderConfig; ownerId?: symbol }>>(new Map());
 
-  const setConfig = useCallback((viewId: string, nextConfig: DesktopHeaderConfig) => {
-    configCacheRef.current.set(viewId, nextConfig);
+  const setConfig = useCallback((viewId: string, nextConfig: DesktopHeaderConfig, ownerId?: symbol) => {
+    configCacheRef.current.set(viewId, { config: nextConfig, ownerId });
     if (activeViewRef.current === viewId) {
       setConfigState(nextConfig);
     }
   }, []);
 
-  const clearConfig = useCallback((viewId: string) => {
+  const clearConfig = useCallback((viewId: string, ownerId?: symbol) => {
+    const cached = configCacheRef.current.get(viewId);
+    if (!cached) return;
+    if (ownerId !== undefined && cached.ownerId !== undefined && cached.ownerId !== ownerId) {
+      return;
+    }
     configCacheRef.current.delete(viewId);
     if (activeViewRef.current === viewId) {
       setConfigState(null);
@@ -93,7 +98,7 @@ export const DesktopHeaderProvider: React.FC<{ children: ReactNode }> = ({ child
     }
     activeViewRef.current = viewId;
     setActiveViewState(viewId);
-    const cached = configCacheRef.current.get(viewId) ?? null;
+    const cached = configCacheRef.current.get(viewId)?.config ?? null;
     setConfigState((prev) => (prev === cached ? prev : cached));
   }, []);
 
@@ -141,6 +146,11 @@ export function useDesktopHeader(
   enabled: boolean = true,
 ): void {
   const ctx = useContext(DesktopHeaderActionsContext);
+  const ownerIdRef = useRef<symbol | null>(null);
+  if (ownerIdRef.current === null) {
+    ownerIdRef.current = Symbol(viewId);
+  }
+  const ownerId = ownerIdRef.current;
   const configRef = useRef(config);
   configRef.current = config;
   const viewIdRef = useRef(viewId);
@@ -152,10 +162,10 @@ export function useDesktopHeader(
   useLayoutEffect(() => {
     if (!ctx) return;
     if (enabled) {
-      ctx.setConfig(viewId, configRef.current);
+      ctx.setConfig(viewId, configRef.current, ownerId);
       hasWrittenRef.current = true;
     } else if (hasWrittenRef.current) {
-      ctx.clearConfig(viewId);
+      ctx.clearConfig(viewId, ownerId);
       hasWrittenRef.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -165,11 +175,11 @@ export function useDesktopHeader(
     const registeredViewId = viewId;
     return () => {
       if (hasWrittenRef.current) {
-        ctx?.clearConfig(registeredViewId);
+        ctx?.clearConfig(registeredViewId, ownerId);
         hasWrittenRef.current = false;
       }
     };
-  }, [ctx, viewId]);
+  }, [ctx, ownerId, viewId]);
 }
 
 /** 在 DesktopHeaderProvider 内部同步当前活跃视图 */

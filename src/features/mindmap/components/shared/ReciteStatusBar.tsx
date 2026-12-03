@@ -112,9 +112,9 @@ export const ReciteStatusBar: React.FC = () => {
 
   // 顶部内联占位条：占用文档流（父容器 flex-col），不再作为悬浮层遮挡画布顶部节点
   return (
-    <div ref={barRef} className="mm-recite-status-bar shrink-0 z-30 flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] ui-drop-in">
-      <BookOpen className="w-4 h-4 text-[var(--mm-warning)] shrink-0" />
-      <span className="text-sm font-medium whitespace-nowrap">{t('recite.title')}</span>
+    <div ref={barRef} className="mm-recite-status-bar shrink-0 z-30 flex flex-nowrap items-center gap-x-2 overflow-x-auto scrollbar-none px-3 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] ui-drop-in">
+      <BookOpen className="w-3.5 h-3.5 text-[var(--mm-warning)] shrink-0" />
+      <span className="text-xs font-medium whitespace-nowrap">{t('recite.title')}</span>
 
       {progress.total > 0 ? (
         <div

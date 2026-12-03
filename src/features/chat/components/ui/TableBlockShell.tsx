@@ -192,14 +192,15 @@ export const TableBlockShell: React.FC<TableBlockShellProps> = ({
   useHorizontalScrollCue(wrapperRef, scrollerRef);
 
   return (
-    <div ref={wrapperRef} className={cn('table-wrapper', 'min-w-0 max-w-full', className)} {...props}>
+    <div ref={wrapperRef} className={cn('table-wrapper', 'w-full min-w-0 max-w-full overflow-x-hidden', className)} {...props}>
       <div
         ref={scrollerRef}
+        tabIndex={0}
         data-orientation="horizontal"
         data-native-scrollbars="true"
-        className="table-scroll-area scroll-area--native min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
+        className="table-scroll-area scroll-area--native w-full min-w-0 max-w-full [contain:inline-size] overflow-x-auto overflow-y-hidden"
       >
-        <table className={cn('markdown-table', tableClassName)} {...tableProps}>
+        <table className={cn('markdown-table w-max min-w-full max-w-none', tableClassName)} {...tableProps}>
           {children}
         </table>
       </div>

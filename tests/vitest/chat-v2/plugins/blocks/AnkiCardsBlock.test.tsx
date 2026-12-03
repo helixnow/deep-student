@@ -24,10 +24,10 @@ vi.mock('react-i18next', () => ({
         'blocks.ankiCards.save': 'Save',
         'blocks.ankiCards.addToLibrary': 'Add to card library',
         'blocks.ankiCards.addedToLibrary': 'Added to card library',
-        'blocks.ankiCards.export': 'Export',
-        'blocks.ankiCards.sync': 'Sync',
+        'chatBlock.exportApkg': 'Export APKG',
+        'blocks.ankiCards.syncToAnki': 'Sync to Anki',
         'blocks.ankiCards.moreActions': 'More card actions',
-        'blocks.ankiCards.reviewBatch': 'Review batch',
+        'blocks.ankiCards.reviewNow': 'Review now',
         'blocks.ankiCards.reviewBatchNeedsRealIds': 'Save every card to get real IDs before reviewing',
         'blocks.ankiCards.retryFailedSegments': 'Retry failed segments',
         'blocks.ankiCards.progress.segments.completedWithErrors': 'Completed with some failed segments',
@@ -121,6 +121,10 @@ function createData(overrides?: Partial<AnkiCardsBlockData>): AnkiCardsBlockData
     messageStableId: 'stable-1',
     ...overrides,
   };
+}
+
+function openCardActions() {
+  fireEvent.click(screen.getByRole('button', { name: 'More card actions' }));
 }
 
 describe('AnkiCardsBlock', () => {
@@ -269,13 +273,12 @@ describe('AnkiCardsBlock', () => {
     const preview = screen.getByTestId('anki-preview');
     expect(preview).toHaveAttribute('data-status', 'error');
 
-    // Error 状态但有卡片时，操作按钮不应被错误地禁用（只有流式时才禁用）
-    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Add to card library' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'More card actions' }));
-    expect(screen.getByRole('menuitem', { name: 'Export' })).toBeEnabled();
-    // 未提供 ankiConnect 状态时，同步按钮应禁用
-    expect(screen.getByRole('menuitem', { name: 'Sync · checking' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Review now' })).toBeEnabled();
+    openCardActions();
+    expect(screen.getByRole('menuitem', { name: 'Edit' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Add to card library' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Export APKG' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Sync to Anki' })).toBeEnabled();
   });
 
   it('should keep browsing unlocked while streaming but gate batch delivery actions', () => {
@@ -284,53 +287,28 @@ describe('AnkiCardsBlock', () => {
 
     render(<AnkiCardsBlock block={{ ...block, toolOutput: data }} isStreaming={true} />);
 
-    // 生成中允许展开浏览（按动作粒度解锁）
-    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
-    // 整批交付动作（加入卡片库/导出/同步）仍等终态
-    expect(screen.getByRole('button', { name: 'Add to card library' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'More card actions' }));
-    expect(screen.getByRole('menuitem', { name: 'Export' })).toBeDisabled();
-    expect(screen.getByRole('menuitem', { name: 'Sync · checking' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Review now' })).toBeDisabled();
+    openCardActions();
+    expect(screen.getByRole('menuitem', { name: 'Edit' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Add to card library' })).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: 'Export APKG' })).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: 'Sync to Anki' })).toBeDisabled();
   });
 
-  it('should disable batch review when any card is missing a real id', () => {
-    const block = createBlock({ status: 'success' });
-    const data = createData({
-      cards: [
-        { id: 'card-1', front: 'Q1', back: 'A1' } as any,
-        { front: 'Q2', back: 'A2' } as any,
-      ],
-    });
-
-    render(<AnkiCardsBlock block={{ ...block, toolOutput: data }} />);
-
-    const reviewButton = screen.getByRole('button', { name: 'Review batch' });
-    expect(reviewButton).toBeDisabled();
-    expect(reviewButton).toHaveAttribute(
-      'title',
-      'Save every card to get real IDs before reviewing',
-    );
-    fireEvent.click(reviewButton);
-    expect(mockWorkbenchActivate).not.toHaveBeenCalled();
-  });
-
-  it.each(['anki_synthetic_msg-1-0', 'chat-batch-anki-block-1-0'])(
-    'should disable batch review for non-persisted id %s',
-    (syntheticId) => {
+  it.each([undefined, 'anki_synthetic_msg-1-0', 'chat-batch-anki-block-1-0'])(
+    'saves before review and keeps the batch closed if ID %s remains unresolved',
+    async (id) => {
       const block = createBlock({ status: 'success' });
       const data = createData({
-        cards: [{ id: syntheticId, front: 'Q1', back: 'A1' } as any],
+        cards: [{ id: 'card-1', front: 'Q1', back: 'A1' }, { id, front: 'Q2', back: 'A2' }],
       });
-
+      mockSaveCardsToLibrary.mockResolvedValue({ success: true, savedCount: 0, cardIdMappings: [] });
       render(<AnkiCardsBlock block={{ ...block, toolOutput: data }} />);
 
-      const reviewButton = screen.getByRole('button', { name: 'Review batch' });
-      expect(reviewButton).toBeDisabled();
-      expect(reviewButton).toHaveAttribute(
-        'title',
-        'Save every card to get real IDs before reviewing',
-      );
+      const reviewButton = screen.getByRole('button', { name: 'Review now' });
       fireEvent.click(reviewButton);
+      expect(mockSaveCardsToLibrary).toHaveBeenCalledWith(expect.objectContaining({ cards: data.cards }));
+      await waitFor(() => expect(reviewButton).toBeEnabled());
       expect(mockWorkbenchActivate).not.toHaveBeenCalled();
     },
   );
@@ -346,7 +324,7 @@ describe('AnkiCardsBlock', () => {
 
     render(<AnkiCardsBlock block={{ ...block, toolOutput: data }} />);
 
-    const reviewButton = screen.getByRole('button', { name: 'Review batch' });
+    const reviewButton = screen.getByRole('button', { name: 'Review now' });
     expect(reviewButton).toBeEnabled();
     fireEvent.click(reviewButton);
 
@@ -424,11 +402,13 @@ describe('AnkiCardsBlock', () => {
     const view = render(
       <AnkiCardsBlock block={{ ...block, toolOutput: staleData }} store={store} />,
     );
-    expect(screen.getByRole('button', { name: 'Review batch' })).toBeDisabled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Add to card library' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Review now' }));
     await waitFor(() => expect(updateBlock).toHaveBeenCalledTimes(1));
 
+    await waitFor(() => expect(mockWorkbenchActivate).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'startReview',
+      payload: expect.objectContaining({ cardIds: ['durable-1', 'durable-2'] }),
+    })));
     const persistedData = storeBlock.toolOutput as AnkiCardsBlockData;
     expect(persistedData.cards).toEqual([
       expect.objectContaining({ id: 'durable-1', front: 'Q1' }),
@@ -453,7 +433,7 @@ describe('AnkiCardsBlock', () => {
     ]);
 
     view.rerender(<AnkiCardsBlock block={storeBlock} store={store} />);
-    const reviewButton = screen.getByRole('button', { name: 'Review batch' });
+    const reviewButton = screen.getByRole('button', { name: 'Review now' });
     expect(reviewButton).toBeEnabled();
     fireEvent.click(reviewButton);
 
@@ -469,7 +449,7 @@ describe('AnkiCardsBlock', () => {
     expect(JSON.stringify(mockWorkbenchActivate.mock.calls.at(-1))).not.toContain('chat-batch-');
   });
 
-  it('keeps synthetic ids and batch review disabled when durable-id persistence fails', async () => {
+  it('keeps synthetic ids and allows retry without opening review when persistence fails', async () => {
     const staleData = createData({
       cards: [{ id: 'anki_synthetic_msg-1-0', front: 'Q1', back: 'A1' } as any],
     });
@@ -503,10 +483,9 @@ describe('AnkiCardsBlock', () => {
       return undefined;
     });
 
-    const view = render(
-      <AnkiCardsBlock block={{ ...block, toolOutput: staleData }} store={store} />,
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Add to card library' }));
+    render(<AnkiCardsBlock block={{ ...block, toolOutput: staleData }} store={store} />);
+    const reviewButton = screen.getByRole('button', { name: 'Review now' });
+    fireEvent.click(reviewButton);
 
     await waitFor(() =>
       expect(mockInvoke).toHaveBeenCalledWith(
@@ -519,10 +498,7 @@ describe('AnkiCardsBlock', () => {
       'anki_synthetic_msg-1-0',
     );
 
-    view.rerender(<AnkiCardsBlock block={storeBlock} store={store} />);
-    const reviewButton = screen.getByRole('button', { name: 'Review batch' });
-    expect(reviewButton).toBeDisabled();
-    fireEvent.click(reviewButton);
+    await waitFor(() => expect(reviewButton).toBeEnabled());
     expect(mockWorkbenchActivate).not.toHaveBeenCalled();
   });
 
@@ -538,7 +514,7 @@ describe('AnkiCardsBlock', () => {
     expect(screen.getAllByRole('button', { name: 'blocks.ankiCards.collapse' }).length).toBeGreaterThan(0);
   });
 
-  it('should render progress and AnkiConnect status when provided', () => {
+  it('renders generation progress independently of stored AnkiConnect status', () => {
     const block = createBlock({ status: 'running' });
     const data = createData({
       cards: [],
@@ -549,7 +525,7 @@ describe('AnkiCardsBlock', () => {
     render(<AnkiCardsBlock block={{ ...block, toolOutput: data }} />);
 
     expect(screen.getByTestId('chatanki-progress')).toBeInTheDocument();
-    expect(screen.getByTestId('chatanki-progress-anki-connect')).toBeInTheDocument();
+    expect(screen.queryByTestId('chatanki-progress-anki-connect')).not.toBeInTheDocument();
     expect(screen.getByTestId('chatanki-progress-percent')).toHaveTextContent('25%');
     expect(screen.getByTestId('chatanki-progress-metrics')).toHaveTextContent('10');
     expect(screen.getByTestId('chatanki-progress-message')).toHaveTextContent('Routing...');
@@ -825,7 +801,8 @@ describe('AnkiCardsBlock', () => {
 
     render(<AnkiCardsBlock block={blockWithOutput} store={store} />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    openCardActions();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
     fireEvent.click(screen.getByText('{"Question":"旧问题","optiona":"A","optionb":"B","correct":"B"}'));
 
     expect(screen.getByDisplayValue('旧问题')).toBeInTheDocument();
@@ -888,7 +865,8 @@ describe('AnkiCardsBlock', () => {
     render(<AnkiCardsBlock block={{ ...block, toolOutput: staleData }} store={store} />);
 
     // Expand + enter edit on the only card visible from stale props
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    openCardActions();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
     fireEvent.click(screen.getByText('Q1'));
 
     // Simulate streaming update landing in store while editor still holds stale closure
@@ -941,7 +919,8 @@ describe('AnkiCardsBlock', () => {
 
     render(<AnkiCardsBlock block={blockWithOutput} store={store} />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    openCardActions();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
     fireEvent.click(screen.getByText('Q1'));
     fireEvent.change(screen.getByDisplayValue('Q1'), {
       target: { value: 'Q1-edited' },

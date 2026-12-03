@@ -77,6 +77,40 @@ describe('llm_manager/mod.rs', () => {
     }
   });
 
+  it.each([
+    { label: 'parallel calls in one round', roundIds: [' tool-round-0 ', 'tool-round-0'] },
+    { label: 'legacy calls without round metadata', roundIds: [] },
+  ])('groups $label before their ordered results', ({ roundIds }) => {
+    const calls = ['a', 'b'].map((id, index) => {
+      const message = toolCallMessage(id);
+      const roundId = roundIds[index];
+      if (roundId !== undefined) message.metadata = { tool_round_id: roundId };
+      return message;
+    });
+    const a = { role: 'tool', content: 'result a' };
+    const b = { role: 'tool', content: 'result b' };
+    expect(mergeConsecutiveToolCalls([calls[0]!, a, calls[1]!, b])).toMatchObject([
+      { kind: 'mergedToolCalls', toolCalls: [{ id: 'a' }, { id: 'b' }] },
+      { kind: 'regular', message: a },
+      { kind: 'regular', message: b },
+    ]);
+  });
+
+  it.each([null, 'step 1'])('keeps sequential rounds separate with initial reasoning %s', reasoning => {
+    const first = toolCallMessage('a', reasoning);
+    first.metadata = { tool_round_id: 'tool-round-0' };
+    const second = toolCallMessage('b');
+    second.metadata = { tool_round_id: 'tool-round-1' };
+    const a = { role: 'tool', content: 'result a' };
+    const b = { role: 'tool', content: 'result b' };
+    expect(mergeConsecutiveToolCalls([first, a, second, b])).toMatchObject([
+      { kind: 'mergedToolCalls', thinkingContent: reasoning, toolCalls: [{ id: 'a' }] },
+      { kind: 'regular', message: a },
+      { kind: 'mergedToolCalls', thinkingContent: null, toolCalls: [{ id: 'b' }] },
+      { kind: 'regular', message: b },
+    ]);
+  });
+
   it('merge_consecutive_tool_calls_preserves_empty_reasoning_content', () => {
     const history = [toolCallMessage('call_empty_reasoning', '')];
 

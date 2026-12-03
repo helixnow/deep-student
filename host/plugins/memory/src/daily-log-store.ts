@@ -26,7 +26,9 @@ export interface DailyLogAppendOutcome {
 export interface DailyLogStoreHost {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
+  /** Lazily provisions the active namespace root on write. */
   rootId(): string;
+  /** Read-only lookup of the active namespace root (`null` if not yet provisioned). */
   getRootFolderId(): string | null;
   markPendingBestEffort(resourceId: string): void;
 }
@@ -35,9 +37,11 @@ export class MemoryDailyLogStore {
   private readonly host: DailyLogStoreHost;
   constructor(host: DailyLogStoreHost) { this.host = host; }
 
-  /** Rust `daily_log::find_log_folder_id`. */
+  /** Rust `daily_log::find_log_folder_id` — read-only, never creates a namespace root. */
   findDailyLogFolderId(): string | null {
-    return listFoldersByParent(this.host.db, this.host.rootId())
+    const rootId = this.host.getRootFolderId();
+    if (rootId === null) return null;
+    return listFoldersByParent(this.host.db, rootId)
       .find(folder => folder.title === DAILY_LOG_FOLDER_TITLE)?.id ?? null;
   }
 
@@ -54,7 +58,8 @@ export class MemoryDailyLogStore {
    * on optimistic-concurrency conflicts.
    */
   appendDailyLog(date: string, entry: string,
-    beforeFirstCommit?: () => void): DailyLogAppendOutcome {
+    beforeFirstCommit?: () => void,
+    provenanceTags?: readonly string[]): DailyLogAppendOutcome {
     const trimmed = entry.trim();
     if (trimmed === '') {
       return { noteId: '', resourceId: null, appended: false, reason: '空条目，跳过' };
@@ -66,6 +71,7 @@ export class MemoryDailyLogStore {
     const newLine = formatDailyLogEntry(trimmed, time);
     const entryBody = stripEntryPrefix(newLine);
     let hook = beforeFirstCommit;
+    const extraTags = (provenanceTags ?? []).filter(tag => tag.trim() !== '');
 
     for (let attempt = 0; attempt < DAILY_LOG_CAS_MAX_RETRIES; attempt += 1) {
       const note = findSystemNoteSnapshot(this.host.db, folderId, title);
@@ -99,8 +105,8 @@ export class MemoryDailyLogStore {
       if (findSystemNoteSnapshot(this.host.db, folderId, title) !== undefined) continue;
       const created = createNote(this.host.deps, this.host.db, {
         title, content: newLine,
-        tags: [DAILY_LOG_TAG, `${TAG_DAILY_LOG_DATE_PREFIX}${date}`,
-          ...memoryTags('study', 'systemic')],
+        tags: [...new Set([DAILY_LOG_TAG, `${TAG_DAILY_LOG_DATE_PREFIX}${date}`,
+          ...memoryTags('study', 'systemic'), ...extraTags])],
       }, folderId);
       this.host.markPendingBestEffort(created.resourceId);
       return { noteId: created.id, resourceId: created.resourceId, appended: true,

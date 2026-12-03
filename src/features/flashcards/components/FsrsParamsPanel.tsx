@@ -164,24 +164,24 @@ export const FsrsParamsPanel: React.FC = () => {
 
   const stabilityBuckets = useMemo<Bucket[]>(() => {
     const buckets: Array<{ key: string; label: string; test: (v: number) => boolean }> = [
-      { key: 'lt1d', label: '<1d', test: (v) => v < 1 },
-      { key: '1to7d', label: '1–7d', test: (v) => v >= 1 && v < 7 },
-      { key: '7to30d', label: '7–30d', test: (v) => v >= 7 && v < 30 },
-      { key: 'gte30d', label: '≥30d', test: (v) => v >= 30 },
+      { key: 'lt1d', label: t('stats.fsrsParams.bucketLt1d', { defaultValue: '<1d' }), test: (v) => v < 1 },
+      { key: '1to7d', label: t('stats.fsrsParams.bucket1to7d', { defaultValue: '1–7d' }), test: (v) => v >= 1 && v < 7 },
+      { key: '7to30d', label: t('stats.fsrsParams.bucket7to30d', { defaultValue: '7–30d' }), test: (v) => v >= 7 && v < 30 },
+      { key: 'gte30d', label: t('stats.fsrsParams.bucketGte30d', { defaultValue: '≥30d' }), test: (v) => v >= 30 },
     ];
     return buckets.map((bucket) => ({
       key: bucket.key,
       label: bucket.label,
       count: stabilityValues.filter(bucket.test).length,
     }));
-  }, [stabilityValues]);
+  }, [stabilityValues, t]);
 
   const difficultyBuckets = useMemo<Bucket[]>(() => {
-    // FSRS difficulty 定义域 [1,10]；按低/中/高三段聚合
+    // 题目难度定义域 [1,10]；按低/中/高三段聚合
     const buckets: Array<{ key: string; label: string; test: (v: number) => boolean }> = [
-      { key: 'low', label: t('stats.fsrsParams.difficultyLow', { defaultValue: 'Easier (difficulty <4)' }), test: (v) => v < 4 },
-      { key: 'mid', label: t('stats.fsrsParams.difficultyMid', { defaultValue: 'Moderate (difficulty 4–7)' }), test: (v) => v >= 4 && v < 7 },
-      { key: 'high', label: t('stats.fsrsParams.difficultyHigh', { defaultValue: 'Harder (difficulty ≥7)' }), test: (v) => v >= 7 },
+      { key: 'low', label: t('stats.fsrsParams.difficultyLow', { defaultValue: 'Easier (<4)' }), test: (v) => v < 4 },
+      { key: 'mid', label: t('stats.fsrsParams.difficultyMid', { defaultValue: 'Moderate (4–7)' }), test: (v) => v >= 4 && v < 7 },
+      { key: 'high', label: t('stats.fsrsParams.difficultyHigh', { defaultValue: 'Harder (≥7)' }), test: (v) => v >= 7 },
     ];
     return buckets.map((bucket) => ({
       key: bucket.key,
@@ -199,50 +199,71 @@ export const FsrsParamsPanel: React.FC = () => {
     defaultValue: 'Summarized locally from your due queue; nothing is uploaded',
   });
 
-  let body: React.ReactNode;
+  const formatDurationLocalized = useCallback((days: number): string => {
+    if (days < 1) {
+      const hours = Math.max(0.1, Math.round(days * 24 * 10) / 10);
+      return t('stats.memory.span.hours', { value: hours, defaultValue: `${hours} h` });
+    }
+    const rounded = days < 100 ? Math.round(days * 10) / 10 : Math.round(days);
+    return t('stats.memory.span.days', { value: rounded, defaultValue: `${rounded} d` });
+  }, [t]);
+
+  let summaryLine: React.ReactNode;
+  let advancedBody: React.ReactNode = null;
   if (status === 'loading') {
-    body = (
+    summaryLine = (
       <p className="wb-fcx-note">
         {t('stats.fsrsParams.loading', { defaultValue: 'Reading the due queue…' })}
       </p>
     );
   } else if (status === 'unavailable') {
-    body = (
+    summaryLine = (
       <p className="wb-fcx-note">
         {t('stats.fsrsParams.unavailable', {
-          defaultValue: 'Memory profile unavailable (requires a backend with FSRS scheduling)',
+          defaultValue: 'Memory profile unavailable on this backend',
         })}
       </p>
     );
   } else if (sampled === 0) {
-    body = (
+    summaryLine = (
       <p className="wb-fcx-note">
         {t('stats.fsrsParams.emptyQueue', {
-          defaultValue: 'No cards are due right now, so there is no memory stability or difficulty to summarize',
+          defaultValue: 'No cards are due right now, so there is no memory profile to summarize',
         })}
       </p>
     );
   } else if (!stability || !difficulty) {
-    body = (
+    summaryLine = (
       <p className="wb-fcx-note">
         {t('stats.fsrsParams.allNew', {
           defaultValue: sampled === 1
-            ? 'The due queue has {{count}} new card with no reviews yet, so memory stability (Stability) and item difficulty (Difficulty) have not been estimated'
-            : 'The due queue has {{count}} new cards with no reviews yet, so memory stability (Stability) and item difficulty (Difficulty) have not been estimated',
+            ? 'The due queue has {{count}} new card with no reviews yet; intervals will calibrate automatically after your first review'
+            : 'The due queue has {{count}} new cards with no reviews yet; intervals will calibrate automatically after your first review',
           count: sampled,
         })}
       </p>
     );
   } else {
+    summaryLine = (
+      <p className="wb-fcx-note">
+        {t('stats.fsrsParams.overviewLine', {
+          defaultValue: 'Memory stability average: {{stability}} · {{withParams}} / {{sampled}} profiled cards',
+          stability: formatDurationLocalized(stability.mean),
+          withParams,
+          sampled,
+        })}
+      </p>
+    );
+
     const metrics = [
       {
         key: 'stabilityMedian',
-        label: t('stats.fsrsParams.stabilityMedian', { defaultValue: 'Memory stability median (Stability)' }),
+        label: t('stats.fsrsParams.stabilityMedian', { defaultValue: 'Memory stability median' }),
         value: formatStabilityDays(stability.median),
       },
       {
         key: 'stabilityMean',
-        label: t('stats.fsrsParams.stabilityMean', { defaultValue: 'Memory stability mean (Stability)' }),
+        label: t('stats.fsrsParams.stabilityMean', { defaultValue: 'Memory stability mean' }),
         value: formatStabilityDays(stability.mean),
       },
       {
@@ -252,12 +273,12 @@ export const FsrsParamsPanel: React.FC = () => {
       },
       {
         key: 'difficultyMedian',
-        label: t('stats.fsrsParams.difficultyMedian', { defaultValue: 'Item difficulty median (Difficulty)' }),
+        label: t('stats.fsrsParams.difficultyMedian', { defaultValue: 'Item difficulty median' }),
         value: formatDifficulty(difficulty.median),
       },
       {
         key: 'difficultyMean',
-        label: t('stats.fsrsParams.difficultyMean', { defaultValue: 'Item difficulty mean (Difficulty)' }),
+        label: t('stats.fsrsParams.difficultyMean', { defaultValue: 'Item difficulty mean' }),
         value: formatDifficulty(difficulty.mean),
       },
       {
@@ -267,7 +288,7 @@ export const FsrsParamsPanel: React.FC = () => {
       },
     ];
 
-    body = (
+    advancedBody = (
       <>
         <dl className="wb-fcx-metrics">
           {metrics.map((metric) => (
@@ -278,7 +299,7 @@ export const FsrsParamsPanel: React.FC = () => {
           ))}
         </dl>
 
-        <div className="wb-fcx-bars" aria-label={t('stats.fsrsParams.stabilityHistogram', { defaultValue: 'Memory stability (Stability) distribution' })}>
+        <div className="wb-fcx-bars" aria-label={t('stats.fsrsParams.stabilityHistogram', { defaultValue: 'Memory stability distribution' })}>
           {stabilityBuckets.map((bucket) => (
             <div
               key={bucket.key}
@@ -341,60 +362,64 @@ export const FsrsParamsPanel: React.FC = () => {
       <div className="wb-fcx-panel-head">
         <h3 className="wb-fcx-panel-title">
           <Brain size={14} weight="duotone" />
-          {t('stats.fsrsParams.title', { defaultValue: 'Memory Stability & Difficulty (Due Sample)' })}
+          {t('stats.fsrsParams.title', { defaultValue: 'Memory stability & review pacing' })}
         </h3>
         <p className="wb-fcx-panel-sub">
           {t('stats.fsrsParams.subtitle', {
-            defaultValue: 'Distribution of memory stability (S) and item difficulty (D) in the due sample (not model weights)',
+            defaultValue: 'Automatically calibrates review intervals from your review history',
           })}
           {' · '}
           {localNote}
         </p>
       </div>
       <div className="wb-fcx-panel-body">
-        {body}
-        <div className="mt-3 border-t border-border/40 pt-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="shrink-0 text-muted-foreground">
-                {customWeights.length === 21
-                  ? t('stats.fsrsParams.weightsCustom', { defaultValue: 'FSRS-6 personalized parameters' })
-                  : t('stats.fsrsParams.weightsDefault', { defaultValue: 'FSRS-6 default parameters' })}
-              </span>
-              <code className="truncate font-mono text-xs tabular-nums text-foreground/80">
-                {vectorPreview}
-              </code>
-            </div>
-            <DsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-expanded={weightsExpanded}
-              onClick={() => setWeightsExpanded((prev) => !prev)}
-              className="!h-auto !border-0 !bg-transparent !px-1 !py-0.5 gap-1 text-xs font-normal text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <span>
-                {weightsExpanded
-                  ? t('stats.fsrsParams.collapseWeights', { defaultValue: 'Hide 21-parameter details' })
-                  : t('stats.fsrsParams.expandWeights', { defaultValue: 'Show 21-parameter details' })}
-              </span>
-              {weightsExpanded ? <CaretUp size={12} /> : <CaretDown size={12} />}
-            </DsButton>
-          </div>
-          {weightsExpanded ? (
-            <div
-              className="mt-2 grid grid-cols-3 gap-x-3 gap-y-1 rounded-lg bg-foreground/[0.025] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-7"
-              data-testid="fsrs-weights-detail"
-            >
-              {activeWeights.map((weight, index) => (
-                <div key={index} className="flex items-baseline justify-between gap-1">
-                  <span className="text-muted-foreground">w[{index}]</span>
-                  <span className="text-foreground/90">{weight.toFixed(4)}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">{summaryLine}</div>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-expanded={weightsExpanded}
+            onClick={() => setWeightsExpanded((prev) => !prev)}
+            className="gap-1 text-xs font-normal text-muted-foreground"
+          >
+            <span>
+              {weightsExpanded
+                ? t('stats.fsrsParams.collapseWeights', { defaultValue: 'Hide advanced algorithm parameters' })
+                : t('stats.fsrsParams.expandWeights', { defaultValue: 'Show advanced algorithm parameters' })}
+            </span>
+            {weightsExpanded ? <CaretUp size={12} /> : <CaretDown size={12} />}
+          </DsButton>
         </div>
+
+        {weightsExpanded ? (
+          <div className="mt-3 space-y-3 border-t border-border/40 pt-3">
+            {advancedBody}
+            <div className="border-t border-border/40 pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="shrink-0 text-muted-foreground">
+                  {customWeights.length === 21
+                    ? t('stats.fsrsParams.weightsCustom', { defaultValue: 'Adaptive Memory Scheduler personalized parameters' })
+                    : t('stats.fsrsParams.weightsDefault', { defaultValue: 'Adaptive Memory Scheduler default parameters' })}
+                </span>
+                <code className="truncate font-mono text-2xs tabular-nums text-foreground/80">
+                  w = {vectorPreview}
+                </code>
+              </div>
+              <div
+                className="mt-2 grid grid-cols-3 gap-x-3 gap-y-1 rounded-lg bg-foreground/[0.025] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-7"
+                data-testid="fsrs-weights-detail"
+              >
+                {activeWeights.map((weight, index) => (
+                  <div key={index} className="flex items-baseline justify-between gap-1">
+                    <span className="text-muted-foreground">w[{index}]</span>
+                    <span className="text-foreground/90">{weight.toFixed(4)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     </section>
   );

@@ -3,8 +3,8 @@
  *
  * 两块职责：
  * 1. **临时集合库（只读）**：`collection.anki2`/`anki21`/`anki21b` 解出后的
- *    models/decks/cards/notes/col 结构与卡片联表读取。这里只有 SELECT/PRAGMA 表内省，
- *    不写集合库（Rust 侧同样以 `SQLITE_OPEN_READ_ONLY` + `query_only` 打开）。
+ *    models/decks/cards/notes/col 结构与卡片联表读取。为临时副本适配 schema 后，
+ *    使用 query_only 读取卡片。
  * 2. **应用库（mistakes）写入**：`document_tasks`、`anki_cards` 的导入落库。
  *    FSRS 状态/日志由 L15 `review.enqueueImportedCardsInTx` 在同一事务内建档。
  *
@@ -14,10 +14,35 @@ import type { SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 
 // ------------------------------------------------------------------ 集合库内省
 
-/** 集合库只读打开后的 PRAGMA（`SQLITE_OPEN_READ_ONLY` 之外的纵深防御）。 */
-export function prepareReadOnlyCollection(db: SqlExecutor): void {
-  db.exec('PRAGMA query_only = ON');
+/**
+ * The SQLite drivers do not share Anki's application-defined collation.
+ * WITHOUT ROWID tables can require it even for a full scan. Adapt the
+ * extracted copy's schema and keep all subsequent collection access read-only.
+ */
+export function prepareReadOnlyCollection(db: SqlExecutor, modernSchema: boolean): void {
   db.exec('PRAGMA trusted_schema = OFF');
+  if (modernSchema) {
+    const schema = db.all<{ name: string; sql: string }>(
+      `SELECT name, sql FROM sqlite_schema
+       WHERE type IN ('table', 'index') AND tbl_name IN ('notetypes', 'fields', 'decks')
+         AND instr(lower(sql), 'unicase') > 0`,
+    );
+    const definitions = schema.flatMap(({ name, sql }) => {
+      const adapted = sql.replace(/(\bCOLLATE\s+)(?:"unicase"|`unicase`|\[unicase\]|'unicase'|unicase\b)/gi, '$1BINARY');
+      return adapted === sql ? [] : [{ name, adapted }];
+    });
+    if (definitions.length > 0) {
+      db.exec('PRAGMA writable_schema = ON');
+      try {
+        for (const { name, adapted } of definitions) {
+          db.run('UPDATE sqlite_schema SET sql = ?1 WHERE name = ?2', [adapted, name]);
+        }
+      } finally {
+        db.exec('PRAGMA writable_schema = RESET');
+      }
+    }
+  }
+  db.exec('PRAGMA query_only = ON');
   db.exec('PRAGMA temp_store = MEMORY');
 }
 
@@ -179,6 +204,9 @@ export function iterateLegacyCollectionCards(
 
 // ---------------------------------------------------------------- 现代 schema
 
+// Anki indexes names with its own unicase collation. These reads only need a
+// table scan and, for fields, ordering by the numeric primary key.
+
 export interface ModernFieldRow {
   ntid: number;
   ord: number;
@@ -188,7 +216,7 @@ export interface ModernFieldRow {
 /** `SELECT ntid, ord, name FROM fields ORDER BY ntid, ord`。 */
 export function listModernFields(db: SqlExecutor): ModernFieldRow[] {
   return db.all<{ ntid: number; ord: number; name: string }>(
-    'SELECT ntid, ord, name FROM fields ORDER BY ntid, ord',
+    'SELECT ntid, ord, name FROM fields NOT INDEXED ORDER BY ntid, ord',
   ).map((row) => ({ ntid: Number(row.ntid), ord: Number(row.ord), name: String(row.name) }));
 }
 
@@ -201,7 +229,7 @@ export interface ModernNotetypeRow {
 /** `SELECT id, name, config FROM notetypes`。 */
 export function listModernNotetypes(db: SqlExecutor): ModernNotetypeRow[] {
   return db.all<{ id: number; name: string; config: SqlValue }>(
-    'SELECT id, name, config FROM notetypes',
+    'SELECT id, name, config FROM notetypes NOT INDEXED',
   ).map((row) => ({
     id: Number(row.id),
     name: String(row.name),
@@ -216,7 +244,7 @@ export interface ModernDeckRow {
 
 /** `SELECT id, name FROM decks`（现代 schema 的牌组 id 与名，U+001F 层级分隔由调用方转换）。 */
 export function listModernDecks(db: SqlExecutor): ModernDeckRow[] {
-  return db.all<{ id: number; name: string }>('SELECT id, name FROM decks').map((row) => ({
+  return db.all<{ id: number; name: string }>('SELECT id, name FROM decks NOT INDEXED').map((row) => ({
     id: Number(row.id),
     name: String(row.name),
   }));
@@ -224,7 +252,7 @@ export function listModernDecks(db: SqlExecutor): ModernDeckRow[] {
 
 /** `SELECT name FROM decks`（现代 schema 的牌组名，U+001F 层级分隔由调用方转换）。 */
 export function listModernDeckNames(db: SqlExecutor): string[] {
-  return db.all<{ name: string }>('SELECT name FROM decks').map((row) => String(row.name));
+  return db.all<{ name: string }>('SELECT name FROM decks NOT INDEXED').map((row) => String(row.name));
 }
 
 function toBytes(value: SqlValue): Uint8Array {
@@ -281,28 +309,19 @@ export interface ApkgCardInsert {
 }
 
 /** `INSERT INTO anki_cards`（`source_type='apkg_import'`、`source_id=document_id`）。 */
-export function insertApkgCard(db: SqlExecutor, row: ApkgCardInsert): void {
+export function insertApkgCards(db: SqlExecutor, rows: readonly ApkgCardInsert[]): void {
+  if (rows.length === 0) return;
+  const values = rows.map(() => "(?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 'apkg_import', ?)").join(', ');
   db.run(
     `INSERT INTO anki_cards (
         id, task_id, front, back, text, tags_json, images_json,
         is_error_card, error_content, card_order_in_task, created_at, updated_at,
         extra_fields_json, template_id, source_type, source_id
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9, ?9, ?10,
-               ?11, 'apkg_import', ?12)`,
-    [
-      row.id,
-      row.taskId,
-      row.front,
-      row.back,
-      row.text,
-      row.tagsJson,
-      row.imagesJson,
-      row.cardOrderInTask,
-      row.now,
-      row.extraFieldsJson,
-      row.templateId,
-      row.documentId,
-    ],
+     ) VALUES ${values}`,
+    rows.flatMap(row => [
+      row.id, row.taskId, row.front, row.back, row.text, row.tagsJson, row.imagesJson,
+      row.cardOrderInTask, row.now, row.now, row.extraFieldsJson, row.templateId, row.documentId,
+    ]),
   );
 }
 

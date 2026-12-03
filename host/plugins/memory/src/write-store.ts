@@ -27,6 +27,12 @@ import type { VfsIndexService } from '../../vfs-index/api.ts';
 import { containsSensitivePattern } from './json.ts';
 import type { MemoryConfig } from './config.ts';
 import {
+  isNoteReadableInNamespace,
+  owningNamespaceRootForNote,
+  TAG_AUTO_IMPORTANT,
+  type ResolvedMemoryNamespace,
+} from './namespace-scope.ts';
+import {
   CONTENT_LIMITS, MAX_BATCH_ITEMS, TAG_ARCHIVED, TAG_IMPORTANT, TAG_LAST_HIT_PREFIX,
   TAG_LAST_INJECTED_PREFIX, TAG_NEEDS_DEDUP_REVIEW, TAG_PURPOSE_PREFIX, TAG_STALE,
   TAG_TYPE_PREFIX, TAG_REF_PREFIX, codepointLength, errorText, factHardRejectReason,
@@ -68,6 +74,10 @@ export interface WriteStoreHost {
   readonly config: MemoryConfig;
   readonly vfsDatabase: DatabaseHandle;
   rootId(): string;
+  activeWriteRootId(): string | null;
+  inOuterTransaction(): boolean;
+  provenanceTags(): string[];
+  resolveReadNamespace(): ResolvedMemoryNamespace;
   warn(message: string): void;
   info(message: string): void;
   audit(entry: Partial<import('../repository/audit.ts').AuditEntryInput>
@@ -78,7 +88,9 @@ export interface WriteStoreHost {
   markPendingBestEffort(resourceId: string): void;
   markDisabledBestEffort(resourceId: string, reason: string): void;
   ensureNoteInMemoryRoot(noteId: string): VfsNote;
-  noteRelativeFolderPath(noteId: string): string;
+  ensureNoteReadable(noteId: string): VfsNote;
+  ensureNoteWritable(noteId: string): VfsNote;
+  noteRelativeFolderPath(noteId: string, ownerRootId?: string | null): string;
   resolveWriteTargetFolderId(folderPath: string | null | undefined, strictMissing: boolean): string;
   validateFolderPath(path: string | null | undefined): void;
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
@@ -90,12 +102,14 @@ export class MemoryWriteStore {
   private readonly host: FactDecisionHost;
   constructor(host: FactDecisionHost) { this.host = host; }
   read(noteId: string): MemoryReadOutput | null {
-    const rootId = this.host.rootId();
+    const ns = this.host.resolveReadNamespace();
+    if (ns.status === 'unavailable') return null;
     const note = getNote(this.host.deps, this.host.db, noteId);
-    if (note === undefined || !this.host.isNoteInMemoryRoot(noteId, rootId)) return null;
+    if (note === undefined || !isNoteReadableInNamespace(this.host.db, note, ns)) return null;
+    const ownerRootId = owningNamespaceRootForNote(this.host.db, noteId, ns);
     return {
       noteId: note.id, title: note.title, content: getNoteContent(this.host.deps, this.host.db, noteId),
-      folderPath: this.host.noteRelativeFolderPath(noteId), updatedAt: note.updatedAt,
+      folderPath: this.host.noteRelativeFolderPath(noteId, ownerRootId), updatedAt: note.updatedAt,
     };
   }
 
@@ -112,13 +126,15 @@ export class MemoryWriteStore {
       throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: fact）`);
     }
     const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
+    const provTags = this.host.provenanceTags();
     if (mode === 'create') {
-      const note = createNote(this.host.deps, this.host.db, { title, content, tags: [] }, folderId);
+      const note = createNote(this.host.deps, this.host.db, { title, content, tags: provTags }, folderId);
       this.host.markPendingBestEffort(note.resourceId);
       return { noteId: note.id, isNew: true, resourceId: note.resourceId };
     }
     const existing = findNoteByTitle(this.host.db, folderId, title);
     if (existing !== undefined) {
+      this.host.ensureNoteWritable(existing.id);
       const finalContent = mode === 'append'
         ? `${getNoteContent(this.host.deps, this.host.db, existing.id)}\n\n${content}` : content;
       const updated = updateNote(this.host.deps, this.host.db, existing.id, {
@@ -127,12 +143,13 @@ export class MemoryWriteStore {
       this.host.markPendingBestEffort(updated.resourceId);
       return { noteId: existing.id, isNew: false, resourceId: updated.resourceId };
     }
-    const note = createNote(this.host.deps, this.host.db, { title, content, tags: [] }, folderId);
+    const note = createNote(this.host.deps, this.host.db, { title, content, tags: provTags }, folderId);
     this.host.markPendingBestEffort(note.resourceId);
     return { noteId: note.id, isNew: true, resourceId: note.resourceId };
   }
 
   appendById(noteId: string, title: string, content: string): MemoryWriteOutput {
+    this.host.ensureNoteWritable(noteId);
     const current = getNoteContent(this.host.deps, this.host.db, noteId);
     const finalContent = current.length === 0 ? content : `${current}\n\n${content}`;
     return this.updateById(noteId, title, finalContent);
@@ -145,7 +162,7 @@ export class MemoryWriteStore {
     }
     // Rust OpTimer (Instant) starts here, service.rs:3323.
     const startedAt = performance.now();
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     const memoryType = memoryTypeFromTags(note.tags);
     if (title !== null) {
       if (title.trim().length === 0) throw new Error("Invalid argument 'title': 标题不能为空");
@@ -163,11 +180,20 @@ export class MemoryWriteStore {
         throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
       }
     }
-    const updated = updateNote(this.host.deps, this.host.db, noteId, {
-      ...(title === null ? {} : { title }),
-      ...(content === null ? {} : { content }),
-      expectedUpdatedAt: note.updatedAt,
-    });
+    const mutate = () => {
+      this.host.ensureNoteWritable(noteId);
+      return updateNote(this.host.deps, this.host.db, noteId, {
+        ...(title === null ? {} : { title }),
+        ...(content === null ? {} : { content }),
+        expectedUpdatedAt: note.updatedAt,
+      });
+    };
+    const updated = this.host.inOuterTransaction()
+      ? mutate()
+      : this.host.vfsDatabase.transaction(
+          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
+          { behavior: 'immediate' },
+        );
     this.host.markPendingBestEffort(updated.resourceId);
     this.host.audit({ source, operation: 'update', success: true, noteId: note.id, title,
       contentPreview: content, event: 'UPDATE', sessionId, durationMs: elapsedMs(startedAt) });
@@ -177,8 +203,19 @@ export class MemoryWriteStore {
   async delete(noteId: string, source: SmartWriteSource | 'semantic_dedup' = 'handler',
     sessionId: string | null = null): Promise<void> {
     const startedAt = performance.now();
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
-    deleteNoteWithFolderItem(this.host.deps, this.host.db, noteId);
+    const note = this.host.ensureNoteWritable(noteId);
+    const performDelete = () => {
+      this.host.ensureNoteWritable(noteId);
+      deleteNoteWithFolderItem(this.host.deps, this.host.db, noteId);
+    };
+    if (this.host.inOuterTransaction()) {
+      performDelete();
+    } else {
+      this.host.vfsDatabase.transaction(
+        tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
+        { behavior: 'immediate' },
+      );
+    }
     // Rust deletes the main storage first, then the index side, so a vector
     // failure cannot strand a note whose vectors were already gone.
     const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
@@ -204,18 +241,40 @@ export class MemoryWriteStore {
   }
 
   updateTags(noteId: string, userTags: readonly string[]): void {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     this.updateTagsWithOcc(noteId, note.updatedAt, userTags);
   }
 
   updateTagsWithOcc(noteId: string, expectedUpdatedAt: string,
     userTags: readonly string[], source: SmartWriteSource = 'handler',
     sessionId: string | null = null): [VfsNote, VfsNote] {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     validateExpectedVersion(note, expectedUpdatedAt);
-    const systemTags = note.tags.filter(tag => tag.startsWith('_'));
-    const merged = [...systemTags, ...userTags.filter(tag => !tag.startsWith('_'))];
-    const updated = updateNote(this.host.deps, this.host.db, noteId, { tags: merged, expectedUpdatedAt: expectedUpdatedAt.trim() });
+    const explicitPinRequested = userTags.some(
+      tag => tag === 'pinned' || tag === 'global_pin',
+    );
+    const systemTags = note.tags.filter(
+      tag => tag.startsWith('_') && !(explicitPinRequested && tag === TAG_AUTO_IMPORTANT),
+    );
+    const merged = [
+      ...new Set([
+        ...systemTags,
+        ...userTags.filter(tag => !tag.startsWith('_')),
+      ]),
+    ];
+    const mutate = () => {
+      this.host.ensureNoteWritable(noteId);
+      return updateNote(this.host.deps, this.host.db, noteId, {
+        tags: merged,
+        expectedUpdatedAt: expectedUpdatedAt.trim(),
+      });
+    };
+    const updated = this.host.inOuterTransaction()
+      ? mutate()
+      : this.host.vfsDatabase.transaction(
+          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
+          { behavior: 'immediate' },
+        );
     this.host.audit({ source, operation: 'update_tags', success: true, noteId, sessionId });
     return [note, updated];
   }
@@ -225,6 +284,7 @@ export class MemoryWriteStore {
    * `update_tags_with_occ`, dropping `_stale` plus stale `_last_hit:`/`_last_injected:` stamps.
    */
   removeStaleTag(note: VfsNote, sessionId: string | null): VfsNote {
+    this.host.ensureNoteWritable(note.id);
     const tags = note.tags.filter(tag => tag !== TAG_STALE
       && !tag.startsWith(TAG_LAST_HIT_PREFIX) && !tag.startsWith(TAG_LAST_INJECTED_PREFIX));
     const updated = updateNote(this.host.deps, this.host.db, note.id, { tags, expectedUpdatedAt: note.updatedAt });
@@ -233,10 +293,10 @@ export class MemoryWriteStore {
     return updated;
   }
 
-  getTags(noteId: string): string[] { return this.host.ensureNoteInMemoryRoot(noteId).tags; }
+  getTags(noteId: string): string[] { return this.host.ensureNoteReadable(noteId).tags; }
 
   restoreStale(noteId: string): boolean {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     if (!note.tags.includes(TAG_STALE)) return false;
     const tags = note.tags.filter(tag => tag !== TAG_STALE
       && !tag.startsWith(TAG_LAST_HIT_PREFIX) && !tag.startsWith(TAG_LAST_INJECTED_PREFIX));
@@ -247,7 +307,7 @@ export class MemoryWriteStore {
   }
 
   restoreArchived(noteId: string): boolean {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     if (!note.tags.includes(TAG_ARCHIVED)) return false;
     const tags = note.tags.filter(tag => tag !== TAG_ARCHIVED && tag !== TAG_STALE
       && !tag.startsWith(TAG_LAST_HIT_PREFIX) && !tag.startsWith(TAG_LAST_INJECTED_PREFIX));
@@ -259,7 +319,7 @@ export class MemoryWriteStore {
   }
 
   moveToFolder(noteId: string, targetFolderPath: string): void {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const note = this.host.ensureNoteWritable(noteId);
     this.moveToFolderWithOcc(noteId, note.updatedAt, targetFolderPath);
   }
 
@@ -267,18 +327,22 @@ export class MemoryWriteStore {
     targetFolderPath: string, source: SmartWriteSource = 'handler',
     sessionId: string | null = null): [VfsNote, string] {
     this.host.validateFolderPath(targetFolderPath);
-    const rootId = this.host.rootId();
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
+    const ns = this.host.resolveReadNamespace();
+    const note = this.host.ensureNoteWritable(noteId);
     validateExpectedVersion(note, expectedUpdatedAt);
-    const previousFolderPath = this.host.noteRelativeFolderPath(noteId);
-    const targetId = targetFolderPath === '' ? rootId : this.host.ensureFolder(rootId, targetFolderPath);
-    const updated = this.host.db.transaction(scope => {
-      const current = getNote(this.host.deps, scope, noteId);
-      if (current === undefined) throw new Error(`MemoryNote not found: ${noteId}`);
-      const result = updateNote(this.host.deps, scope, noteId, { expectedUpdatedAt: expectedUpdatedAt.trim() });
-      moveItemToFolder(this.host.deps, scope, 'note', noteId, targetId);
-      return result;
-    }, { behavior: 'immediate' });
+    const ownerRootId = owningNamespaceRootForNote(this.host.db, noteId, ns) ?? this.host.rootId();
+    const previousFolderPath = this.host.noteRelativeFolderPath(noteId, ownerRootId);
+    const targetId = targetFolderPath === '' ? ownerRootId : this.host.ensureFolder(ownerRootId, targetFolderPath);
+    const updated = this.host.vfsDatabase.transaction(scope => (
+      this.host.withDbOverride(scope as unknown as DatabaseHandle, () => {
+        this.host.ensureNoteWritable(noteId);
+        const current = getNote(this.host.deps, scope, noteId);
+        if (current === undefined) throw new Error(`MemoryNote not found: ${noteId}`);
+        const result = updateNote(this.host.deps, scope, noteId, { expectedUpdatedAt: expectedUpdatedAt.trim() });
+        moveItemToFolder(this.host.deps, scope, 'note', noteId, targetId);
+        return result;
+      })
+    ), { behavior: 'immediate' });
     this.host.audit({ source, operation: 'move', success: true, noteId, folder: targetFolderPath, sessionId });
     return [updated, previousFolderPath];
   }
@@ -468,7 +532,7 @@ export class MemoryWriteStore {
     this.host.auditWriteSmart(source, title, content, folderPath, output, sessionId, elapsedMs(startedAt));
     if (plan.needsDedupReview && output.event === 'ADD' && output.noteId !== '') {
       try {
-        const note = this.host.ensureNoteInMemoryRoot(output.noteId);
+        const note = this.host.ensureNoteWritable(output.noteId);
         if (!note.tags.includes(TAG_NEEDS_DEDUP_REVIEW)) {
           updateNote(this.host.deps, this.host.db, note.id, {
             tags: [...note.tags, TAG_NEEDS_DEDUP_REVIEW], expectedUpdatedAt: note.updatedAt,
@@ -501,12 +565,13 @@ export class MemoryWriteStore {
     purpose: MemoryPurpose | null, source: SmartWriteSource, sessionId: string | null,
     decision: MemoryDecisionResponse, candidates: ReadonlySet<string>, firstNoteId: string,
     reservation: Reservation | undefined): Promise<SmartWriteOutput> {
+    const provTags = this.host.provenanceTags();
     const create = (event: string, reason: string): SmartWriteOutput => {
       // Rust resolves folders before the idempotent mutation transaction (service.rs:1224).
       const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
       return this.commitFact(reservation, () => {
         const note = createNote(this.host.deps, this.host.db,
-          { title, content, tags: memoryTags('fact', purpose) }, folderId);
+          { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, folderId);
         if (reservation !== undefined) markPending(this.host.deps, this.host.db, note.resourceId);
         else this.host.markPendingBestEffort(note.resourceId);
         return { noteId: note.id, resourceId: note.resourceId, isNew: true, event,
@@ -528,16 +593,16 @@ export class MemoryWriteStore {
       }
       let deletedResourceId = '';
       // Rust resolves the destination before the idempotent transaction.
-      this.host.ensureNoteInMemoryRoot(target);
+      this.host.ensureNoteWritable(target);
       const replacementFolderId = this.host.resolveWriteTargetFolderId(folderPath, true);
       const output = this.commitFact(reservation, () => {
-        const note = this.host.ensureNoteInMemoryRoot(target);
+        const note = this.host.ensureNoteWritable(target);
         deletedResourceId = note.resourceId;
         deleteNoteWithFolderItem(this.host.deps, this.host.db, target);
         this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId);
         markDisabled(this.host.deps, this.host.db, note.resourceId, 'note deleted');
         const replacement = createNote(this.host.deps, this.host.db,
-          { title, content, tags: memoryTags('fact', purpose) }, replacementFolderId);
+          { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, replacementFolderId);
         markPending(this.host.deps, this.host.db, replacement.resourceId);
         return { noteId: replacement.id, resourceId: replacement.resourceId, event: 'DELETE',
           isNew: true, confidence: decision.confidence,
@@ -553,7 +618,7 @@ export class MemoryWriteStore {
     }
     try {
       return this.commitFact(reservation, () => {
-        const note = this.host.ensureNoteInMemoryRoot(target);
+        const note = this.host.ensureNoteWritable(target);
         const existingType = memoryTypeFromTags(note.tags);
         const maxChars = CONTENT_LIMITS[existingType];
         const finalContent = decision.event === 'APPEND'
@@ -579,8 +644,8 @@ export class MemoryWriteStore {
           }
           const updated = updateNote(this.host.deps, this.host.db, target, {
             ...(decision.event === 'UPDATE' ? { title } : {}), content: finalContent,
-            tags: [...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
-              && !tag.startsWith(TAG_PURPOSE_PREFIX)), ...memoryTags('fact', purpose)],
+            tags: [...new Set([...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
+              && !tag.startsWith(TAG_PURPOSE_PREFIX)), ...memoryTags('fact', purpose), ...provTags])],
             expectedUpdatedAt: note.updatedAt,
           });
           markPending(this.host.deps, this.host.db, updated.resourceId);
@@ -644,7 +709,13 @@ export class MemoryWriteStore {
       throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
     }
     const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
-    const note = createNote(this.host.deps, this.host.db, { title, content, tags: memoryTags(memoryType, purpose) }, folderId);
+    const provTags = this.host.provenanceTags();
+    const note = createNote(
+      this.host.deps,
+      this.host.db,
+      { title, content, tags: [...new Set([...memoryTags(memoryType, purpose), ...provTags])] },
+      folderId,
+    );
     this.host.markPendingBestEffort(note.resourceId);
     return { noteId: note.id, isNew: true, resourceId: note.resourceId };
   }
@@ -659,12 +730,15 @@ export class MemoryWriteStore {
 
   private syncNoteSystemTags(noteId: string, memoryType: MemoryType,
     purpose: MemoryPurpose | null): void {
-    const note = this.host.ensureNoteInMemoryRoot(noteId);
-    const merged = note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
-      && !tag.startsWith(TAG_PURPOSE_PREFIX));
+    const note = this.host.ensureNoteWritable(noteId);
+    const merged = [...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
+      && !tag.startsWith(TAG_PURPOSE_PREFIX))];
     const tag = typeTag(memoryType);
     if (tag !== null) merged.push(tag);
     if (purpose !== null) merged.push(`${TAG_PURPOSE_PREFIX}${purpose}`);
+    for (const provTag of this.host.provenanceTags()) {
+      if (!merged.includes(provTag)) merged.push(provTag);
+    }
     updateNote(this.host.deps, this.host.db, noteId, { tags: merged, expectedUpdatedAt: note.updatedAt });
   }
 

@@ -64,6 +64,13 @@ export const COMPACTION_OWNER_METHODS = ['getSession', 'getSessionMessageIdsWith
   'createCompactionWithConn', 'setSessionLastCompactionWithConn', 'markAvailableSkillsSnapshotStaleWithConn',
 ] as const satisfies readonly (keyof CompactionOwnerStore)[];
 
+export interface CompactionFlushScopeSnapshot {
+  spaceId: string | null;
+  namespaceFolderId: string | null;
+  memoryScope: 'space_isolated' | 'space_and_global' | 'global_only' | null;
+  scopeStatus: string;
+}
+
 export interface CompactionDependencies {
   llm: LLMManager;
   connection(): DatabaseHandle;
@@ -72,6 +79,8 @@ export interface CompactionDependencies {
   summarize(modelConfigId: string, prompt: string, sessionId: string): Promise<StandardModel2Output>;
   /** compaction/memory_flush.rs worker drain after commit. */
   flushPendingMemorySegments(sessionId: string): Promise<void>;
+  /** Captures the originating Study Space scope when compaction enqueues pending memory flushes. */
+  resolveFlushScope?(sessionId: string): CompactionFlushScopeSnapshot;
   log: Log;
 }
 
@@ -330,8 +339,11 @@ export class CompactionRunner {
       const auditIdentifiers = extractOpaqueIdentifiers(escapeUntrustedPromptData(renderMessagesForPrompt(messages,
         blocksByMsg, recentStart, middleEnd, perMsgCap, modelForTokens)), IDENTIFIER_AUDIT_MAX);
       let flushSegments: [number, string, string][] = [];
+      const flushScope = deps.resolveFlushScope ? deps.resolveFlushScope(sessionId) : null;
       if (memoryEnabled === false) {
         log.info(`[compaction] session memory disabled; skip memory flush enqueue: session=${sessionId}`);
+      } else if (flushScope !== null && flushScope.scopeStatus !== 'resolved') {
+        log.info(`[compaction] session scope unavailable (${flushScope.scopeStatus}); skip memory flush enqueue: session=${sessionId}`);
       } else if (middleStart < middleEnd) {
         const flushText = renderMessagesForPrompt(messages, blocksByMsg, middleStart, middleEnd, perMsgCap, modelForTokens);
         flushSegments = splitMemoryFlushSegment(flushText).map((segment, ordinal) => [ordinal,
@@ -439,8 +451,22 @@ export class CompactionRunner {
                 modelConfigId: effectiveModelId },
               startedAt: now, endedAt: now, firstChunkAt: now, blockIndex: 0 },
             record, summaryTokens,
-            memoryFlushes: flushSegments.map(([ordinal, segmentId, segmentText]) => ({ segmentId, compactionId, sessionId,
-              segmentOrdinal: ordinal, segmentText, extractionJson: null, factsCompleted: 0, activitiesCompleted: 0 })),
+            memoryFlushes: flushSegments.map(([ordinal, segmentId, segmentText]) => ({
+              segmentId,
+              compactionId,
+              sessionId,
+              segmentOrdinal: ordinal,
+              segmentText,
+              extractionJson: null,
+              factsCompleted: 0,
+              activitiesCompleted: 0,
+              ...(flushScope === null ? {} : {
+                spaceId: flushScope.spaceId,
+                namespaceFolderId: flushScope.namespaceFolderId,
+                memoryScope: flushScope.memoryScope,
+                scopeStatus: flushScope.scopeStatus,
+              }),
+            })),
           } };
         }, prepared => {
           try {

@@ -19,7 +19,7 @@ import { cardTallies, checkpointsWithConn, questionTallies } from '../repository
 import { MediaError } from './errors.ts';
 import { assembleLedgers, normalizeIds } from './ledger.ts';
 import {
-  buildTranscriptView, getProgress, listMediaChapters, loadMediaFile, mediaConn, setProgress,
+  getProgress, listMediaChapters, mediaConn, openTranscriptView, setProgress,
 } from './media-commands.ts';
 import {
   listMediaLibrary, listMediaRelatedNotes, type MediaBlobReader,
@@ -100,13 +100,10 @@ export function registerPortableMediaCommands(ctx: Context, deps: PortableMediaD
     });
   ctx.commands.register<Commands['media_transcript_get']['args'], Commands['media_transcript_get']['result']>(
     'media_transcript_get',
-    ({ resourceId }) => {
+    async ({ resourceId }) => {
       try {
-        const conn = vfsDatabase().getConnSafe();
-        const info = loadMediaFile(conn, resourceId);
-        const pdf = pdfService();
-        return buildTranscriptView(conn, vfsRepo().mediaTranscripts, info,
-          pdf?.isRunning(info.fileId) ?? false, true);
+        return await openTranscriptView(ctx, vfsDatabase(), vfsRepo(), resourceId,
+          fileId => pdfService()?.isRunning(fileId) ?? false);
       } catch (error) { return mediaFailure(error); }
     });
   ctx.commands.register<Commands['media_chapters']['args'], Commands['media_chapters']['result']>(

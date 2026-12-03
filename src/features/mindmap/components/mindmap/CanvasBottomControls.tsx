@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Controls,
+  useReactFlow,
   ViewportPortal,
   type Node,
   type OnSelectionChangeParams,
@@ -11,7 +12,7 @@ import {
   CornersOut,
   Hand,
   House,
-  MouseScroll,
+  Minus,
   Pencil,
   Plus,
   Selection,
@@ -25,7 +26,7 @@ import { cn } from '@/utils/cn';
 import { isMacOS } from '@/utils/platform';
 import { prefersReducedMotion } from '@/styles/motion-springs';
 import { normalizeMindMapViewport } from '../../utils/viewport';
-import type { CanvasDragMode, CanvasWheelMode } from '../../hooks/useCanvasDragMode';
+import type { CanvasDragMode } from '../../hooks/useCanvasDragMode';
 import type { IStyleTheme } from '../../registry/types';
 import type { LayoutDirection, MindMapNode, MindMapSummaryBrace } from '../../types';
 import type { MindMapStoreApi } from '../../store';
@@ -905,16 +906,14 @@ export interface CanvasBottomControlsProps {
   showMobileToolbar: boolean;
   dragMode: CanvasDragMode;
   setDragMode: (mode: CanvasDragMode) => void;
-  wheelMode: CanvasWheelMode;
-  setWheelMode: (mode: CanvasWheelMode) => void;
   onFitView: () => void;
   onAddTopic: () => void;
 }
 
 /**
  * 画布内底部控制区（须渲染在 `<ReactFlow>` 子树内）：
- * - `<Controls>`（隐藏重复的 FitView，统一收敛到右侧控制胶囊）
- * - 触屏快捷栏 / 桌面端右下角模式切换 + 缩放指示 + 适应视图
+ * - `<Controls>`（触屏端保留，桌面端缩放已收敛到右下控制胶囊）
+ * - 触屏快捷栏 / 桌面端右下角模式切换 + 缩放控制 + 适应视图
  */
 export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
   isCoarsePointer,
@@ -923,22 +922,24 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
   showMobileToolbar,
   dragMode,
   setDragMode,
-  wheelMode,
-  setWheelMode,
   onFitView,
   onAddTopic,
 }) => {
   const { t } = useTranslation('mindmap');
+  const { zoomIn, zoomOut } = useReactFlow();
   const fitShortcut = isMacOS() ? '⌘0' : 'Ctrl+0';
+  const zoomDuration = prefersReducedMotion() ? 0 : 180;
 
   return (
     <>
-      <Controls
-        showInteractive={false}
-        showFitView={false}
-        aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
-        className="mm-canvas-controls"
-      />
+      {isCoarsePointer && (
+        <Controls
+          showInteractive={false}
+          showFitView={false}
+          aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
+          className="mm-canvas-controls"
+        />
+      )}
       {!presentationMode && isCoarsePointer && !reciteMode && !showMobileToolbar && (
         <div
           className="mm-canvas-touch-actions"
@@ -1019,31 +1020,34 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className={cn(
-                  'mm-canvas-mode-button mm-canvas-wheel-toggle',
-                  wheelMode === 'zoom' && 'is-active',
-                )}
-                onClick={() => setWheelMode(wheelMode === 'zoom' ? 'pan' : 'zoom')}
-                aria-label={t('canvas.wheelZoom', { defaultValue: '滚轮缩放' })}
-                aria-pressed={wheelMode === 'zoom'}
+                className="mm-canvas-mode-button !min-w-0 !px-1.5"
+                onClick={() => void zoomOut({ duration: zoomDuration })}
+                aria-label={t('embed.zoomOut', { defaultValue: '缩小' })}
               >
-                <MouseScroll size={15} weight={wheelMode === 'zoom' ? 'fill' : 'regular'} />
-                <span>{t('canvas.wheelZoom', { defaultValue: '滚轮缩放' })}</span>
+                <Minus size={13} />
               </DsButton>
             </TooltipTrigger>
             <TooltipContent side="top">
-              {wheelMode === 'zoom'
-                ? t('canvas.wheelModeZoom', {
-                    defaultValue: '滚轮缩放（默认）：滚轮/双指滑动直接缩放；点击切换为双指平移',
-                  })
-                : t('canvas.wheelModePan', {
-                    defaultValue:
-                      '双指平移（已开启）：滚轮/双指滑动平移，捏合或 Cmd/Ctrl+滚轮缩放；点击切换为滚轮缩放',
-                  })}
+              {t('embed.zoomOut', { defaultValue: '缩小' })}
             </TooltipContent>
           </Tooltip>
-          <span className="mm-canvas-mode-divider" aria-hidden="true" />
           <CanvasZoomIndicator />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="mm-canvas-mode-button !min-w-0 !px-1.5"
+                onClick={() => void zoomIn({ duration: zoomDuration })}
+                aria-label={t('embed.zoomIn', { defaultValue: '放大' })}
+              >
+                <Plus size={13} />
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              {t('embed.zoomIn', { defaultValue: '放大' })}
+            </TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
               <DsButton

@@ -42,22 +42,20 @@ describe('messageOperations continueMessage', () => {
     vi.clearAllMocks();
   });
 
-  it('does not emit console.error on TODO fallback and completes stream cleanly', async () => {
+  it('reports a rejected continuation as an error without sending a fresh turn', async () => {
     const errorSpy = vi.spyOn(adapterConsole, 'error').mockImplementation(() => {});
-    const debugSpy = vi.spyOn(adapterConsole, 'debug').mockImplementation(() => {});
     vi.mocked(invoke).mockRejectedValueOnce(new Error('No incomplete TODO list found. Cannot continue execution.'));
 
     const host = createHost();
     await expect(continueMessage(host, 'msg_a1')).rejects.toThrow('No incomplete TODO list found');
 
-    expect(errorSpy).not.toHaveBeenCalled();
-    expect(debugSpy).toHaveBeenCalled();
-    expect(host.store.completeStream).toHaveBeenCalledWith('success');
+    expect(errorSpy).toHaveBeenCalled();
+    expect(host.store.completeStream).toHaveBeenCalledWith('error', expect.stringContaining('No incomplete TODO list found'));
     expect(host.store.setCurrentStreamingMessage).toHaveBeenLastCalledWith(null);
-    expect(reportAdapterError).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(reportAdapterError).toHaveBeenCalledWith(expect.objectContaining({ retryable: true }));
 
     errorSpy.mockRestore();
-    debugSpy.mockRestore();
   });
 
   it('logs console.error and reports genuine continue failures to UI error state', async () => {

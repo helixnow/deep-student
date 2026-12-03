@@ -12,7 +12,7 @@ import type {
   GetExamReadinessRequest,
   SettleSprintSessionRequest,
 } from './src/examHorizonScheduler.ts';
-import { registerFsrsCommands } from './src/commands.ts';
+import { reconcileMasteryRevert, registerFsrsCommands } from './src/commands.ts';
 import { registerReviewPlanCommands } from './src/review-plan-commands.ts';
 import { ReviewPlanService, defaultReviewPlanConfig } from './src/review-plan.ts';
 import { registerEssayGradingCommands } from './src/essay-grading-commands.ts';
@@ -23,6 +23,9 @@ import { ReviewSchedulerRegistry } from './src/scheduler-registry.ts';
 import { appError } from './src/errors.ts';
 import { ReviewToolExecutor } from './src/review-tool-executor.ts';
 import { EssayGradingExecutor } from './src/essay-tool-executor.ts';
+import { listAllowedExamIdsInScopeWithConn } from './repository/exam-sprint.ts';
+import { setNoteReviewDateCommand, type VfsDatabase } from '../vfs/api.ts';
+import type { StudySpaceProfile } from '../vfs-repos/api.ts';
 import type { BackgroundTasks } from '../../platform/diagnostics/api.ts';
 import type { EssayGradingService } from '../llm/api.ts';
 import type {} from '../agent-skills/api.ts';
@@ -103,16 +106,22 @@ class Review extends Service implements ReviewService {
   undoLastReviewForSession(
     cardId: string, sessionId: string, expectedReviewVersion: number | bigint, expectedLogId: string,
   ) {
-    return this.svc().undoLastReviewForSession(
+    const svc = this.svc();
+    const result = svc.undoLastReviewForSession(
       cardId, sessionId, expectedReviewVersion, expectedLogId,
     );
+    if (result.status === 'updated') reconcileMasteryRevert(this.ctx, svc, expectedLogId, 'fsrs_undo');
+    return result;
   }
   undoLastReviewForLibrary(
     scope: string, cardId: string, expectedReviewVersion: number | bigint, expectedLogId: string,
   ) {
-    return this.svc().undoLastReviewForLibrary(
+    const svc = this.svc();
+    const result = svc.undoLastReviewForLibrary(
       scope, cardId, expectedReviewVersion, expectedLogId,
     );
+    if (result.status === 'updated') reconcileMasteryRevert(this.ctx, svc, expectedLogId, 'fsrs_undo');
+    return result;
   }
   cleanupCardDeletionInTx(
     conn: Parameters<FsrsReviewService['cleanupCardDeletionInTx']>[0],
@@ -143,12 +152,24 @@ class Review extends Service implements ReviewService {
   }
   suspendCard(stateId: string) { return this.svc().suspendCard(stateId); }
   unsuspendCard(stateId: string) { return this.svc().unsuspendCard(stateId); }
-  undoLastReview(logId: string, stateId: string) { return this.svc().undoLastReview(logId, stateId); }
+  getLastUndoableReview(windowMsOrCall?: number | RemoteCallMeta) {
+    // With no UI arguments the Host passes call metadata in the first slot.
+    return this.svc().getLastUndoableReview(typeof windowMsOrCall === 'number' ? windowMsOrCall : undefined);
+  }
+  undoLastReview(logId: string, stateId: string) {
+    const svc = this.svc();
+    const result = svc.undoLastReview(logId, stateId);
+    reconcileMasteryRevert(this.ctx, svc, logId, 'fsrs_undo');
+    return result;
+  }
   getExamHorizonConfig(spaceId: string | null = null, call?: RemoteCallMeta) {
     return this.sprintSvc.getExamHorizonConfig(spaceId, call);
   }
   updateExamHorizonConfig(patch: ExamHorizonConfigPatch, call?: RemoteCallMeta) {
     return this.sprintSvc.updateExamHorizonConfig(patch, call);
+  }
+  reconcileProfileHorizon(profile: StudySpaceProfile) {
+    this.sprintSvc.reconcileProfileHorizon(profile);
   }
   getExamReadiness(
     spaceIdOrRequest: string | null | GetExamReadinessRequest = null,
@@ -203,7 +224,7 @@ const reviewPlugin = definePlugin({
     commands: [
       'study_time_add', 'study_time_range', 'mastery_get_overview',
       'fsrs_enqueue_cards', 'fsrs_get_due', 'fsrs_preview_intervals', 'fsrs_rate',
-      'fsrs_undo_last_review', 'fsrs_suspend_card', 'fsrs_bury_card', 'fsrs_unbury_card',
+      'fsrs_get_last_undoable_review', 'fsrs_undo_last_review', 'fsrs_suspend_card', 'fsrs_bury_card', 'fsrs_unbury_card',
       'fsrs_unsuspend_card', 'fsrs_get_stats', 'fsrs_get_review_statistics',
       'fsrs_get_memory_overview', 'fsrs_get_card_memory_history',
       'fsrs_get_scheduler_config', 'fsrs_update_scheduler_config', 'fsrs_optimize_parameters',
@@ -230,6 +251,7 @@ const reviewPlugin = definePlugin({
     provides: ['mastery', 'review', 'reviewPlan', 'reviewSchedulers'],
     remote: {
       review: [
+        'getLastUndoableReview',
         'getExamHorizonConfig',
         'updateExamHorizonConfig',
         'getExamReadiness',
@@ -253,7 +275,7 @@ export function createReviewTrialPlugin(): typeof reviewPlugin {
 
 function applyReview(ctx: Context, trialV7 = false): void {
   const mastery = new Mastery(ctx);
-  new Review(ctx, trialV7);
+  const reviewSvc = new Review(ctx, trialV7);
   new ReviewPlan(ctx);
   const schedulerRegistry = new ReviewSchedulerRegistry(message => ctx.logger('review').warn(message));
   ctx.provide('reviewSchedulers', schedulerRegistry);
@@ -269,6 +291,36 @@ function applyReview(ctx: Context, trialV7 = false): void {
       return repos === undefined ? null : repos.questions.getQuestion(ctx.storage.database('vfs'), questionId);
     },
     questionBank: () => (ctx.get('qbank') as QbankService | undefined) ?? null,
+    dailySprint: () => reviewSvc,
+    listAllowedExamIds: (folderIds, mountedResourceIds) =>
+      listAllowedExamIdsInScopeWithConn(ctx.storage.database('vfs'), folderIds, mountedResourceIds),
+    setNoteReviewDate: (args, execCtx) => {
+      const vfsDb = (ctx.get('vfsDatabase') as VfsDatabase | undefined) ?? null;
+      if (vfsDb === null) throw new Error('VFS database not available');
+      const window = execCtx.tryWindow();
+      const extraMemoryRootIds: (string | null | undefined)[] = [
+        ...(args.extraMemoryRootIds ?? []),
+      ];
+      const memRetrieval = ctx.get('memoryRetrieval') as { getRootFolderId?(): string | null } | undefined;
+      if (typeof memRetrieval?.getRootFolderId === 'function') {
+        extraMemoryRootIds.push(memRetrieval.getRootFolderId());
+      }
+      const memSvc = ctx.get('memory') as { getConfig?(): { memoryRootFolderId?: string | null } } | undefined;
+      if (typeof memSvc?.getConfig === 'function') {
+        extraMemoryRootIds.push(memSvc.getConfig()?.memoryRootFolderId);
+      }
+      return setNoteReviewDateCommand(
+        {
+          database: vfsDb,
+          log: ctx.logger,
+          emit: (event, payload) => ctx.backendEvents.emit(event, payload),
+          emitToWindow: window === null
+            ? undefined
+            : (event, payload) => ctx.backendEvents.emitTo({ kind: 'Window', label: window.window }, event, payload),
+        },
+        { ...args, extraMemoryRootIds },
+      );
+    },
     emit: (event, payload) => ctx.backendEvents.emit(event, payload),
     log: toolLog,
   });

@@ -16,7 +16,7 @@
 import React from 'react';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
-import { MagnifyingGlassPlus, MagnifyingGlassMinus, ArrowCounterClockwise, Minus, Plus, TextT, CaretLeft, CaretRight, CaretUp, SidebarSimple } from '@phosphor-icons/react';
+import { MagnifyingGlassPlus, MagnifyingGlassMinus, ArrowCounterClockwise, Minus, Plus, TextT, CaretLeft, CaretRight, CaretUp, SidebarSimple, DownloadSimple } from '@phosphor-icons/react';
 import {
   AppMenu,
   AppMenuTrigger,
@@ -71,6 +71,10 @@ export interface UnifiedPreviewToolbarProps {
   onFontReset?: () => void;
   /** 幻灯片导航信息（仅 pptx 使用） */
   slideNav?: SlideNavInfo | null;
+  /** 下载完整文件回调 */
+  onDownload?: () => void | Promise<void>;
+  /** 下载进行中状态 */
+  isDownloading?: boolean;
   /** 自定义类名 */
   className?: string;
 }
@@ -130,6 +134,8 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
   onFontReset,
   className = '',
   slideNav,
+  onDownload,
+  isDownloading = false,
 }) => {
   const { t } = useTranslation(['learningHub']);
 
@@ -299,6 +305,28 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
                 <ArrowCounterClockwise size={14} />
               </DsButton>
             )}
+          </div>
+        </>
+      )}
+
+      {/* 下载文件按钮（富文档预览统一入口） */}
+      {onDownload && (
+        <>
+          <div className="modern-viewer-divider" />
+          <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:file.saveToDevice')}>
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
+              data-testid="preview-toolbar-download-btn"
+              className="modern-viewer-icon-button"
+              onClick={() => { void onDownload(); }}
+              disabled={isDownloading}
+              title={t('learningHub:file.saveToDevice')}
+              aria-label={t('learningHub:file.saveToDevice')}
+            >
+              <DownloadSimple size={16} />
+            </DsButton>
           </div>
         </>
       )}

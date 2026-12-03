@@ -42,14 +42,16 @@ function logBreaker(host: FactDecisionHost, opened: boolean, source: SmartWriteS
 }
 
 function detectNotReady(host: FactDecisionHost): number | null {
+  const rootId = host.activeWriteRootId();
+  if (rootId === null) return null;
   let active: number;
-  try { active = countActiveMemories(host.db, host.rootId()); }
+  try { active = countActiveMemories(host.db, rootId); }
   catch (error) {
     host.debug(`[Memory] 索引就绪性判定失败（统计活跃记忆）: ${errorText(error)}`);
     return null;
   }
   if (active < 3) return null;
-  try { return countIndexedMemoryUnits(host.db, host.rootId()) === 0 ? active : null; }
+  try { return countIndexedMemoryUnits(host.db, rootId) === 0 ? active : null; }
   catch (error) {
     host.debug(`[Memory] 索引就绪性判定失败（统计索引单元）: ${errorText(error)}`);
     return null;

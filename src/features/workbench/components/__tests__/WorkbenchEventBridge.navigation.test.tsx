@@ -122,6 +122,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
       act(() => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', { detail: { sourceId: 'tb_42', pageNumber: 12, quote: '特征值' } }));
       });
+      act(() => { vi.advanceTimersByTime(0); });
       expect(launch).toHaveBeenCalledTimes(1);
       expect(launch).toHaveBeenCalledWith(expect.objectContaining({ typeId: 'textbook', instanceKey: 'tb_42' }));
 
@@ -184,6 +185,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
         }));
       });
 
+      act(() => { vi.advanceTimersByTime(0); });
       expect(resourceTypeToAppTypeIdMock).toHaveBeenCalledWith('file');
       expect(launch).toHaveBeenCalledTimes(1);
       expect(launch).toHaveBeenCalledWith(expect.objectContaining({

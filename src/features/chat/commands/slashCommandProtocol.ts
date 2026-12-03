@@ -6,6 +6,8 @@
  * - Headless / Remote IM channels (e.g. WeChat `ilinkbot`)
  */
 
+import { groupCache } from '@/shared/study-space/groupCache';
+
 export type SlashCommandCategory = 'control' | 'study' | 'skill' | 'plugin';
 
 export type SlashCommandExecutionKind =
@@ -761,31 +763,72 @@ export function parseGoalCommandArgs(rawArgs: string): {
   return tokenBudget !== undefined ? { objective: stripped, tokenBudget } : { objective: stripped };
 }
 
+const BUILTIN_MODE_SCOPE_ALIASES: Readonly<Record<string, string>> = {
+  essay: 'mode:essay',
+  作文: 'mode:essay',
+  作文批改: 'mode:essay',
+  feynman: 'mode:feynman',
+  费曼: 'mode:feynman',
+  tutor: 'mode:tutor',
+  导师: 'mode:tutor',
+  quiz: 'mode:quiz',
+  测验: 'mode:quiz',
+};
+
 /**
- * Parses optional scope prefix from `/remember` arguments:
- * Supports `[math] ...`, `math: ...`, `数学：...`, `英语：...`, `作文：...`
+ * Parses optional scope prefix from `/remember` arguments using real Study Space bindings
+ * or verbatim learner-entered tags (e.g. `[Linear Algebra] ...`, `[space:grp_1] ...`, `[essay] ...`).
  */
-export function parseRememberRuleArgs(rawArgs: string): {
-  scope: 'global' | 'subject:math' | 'subject:english' | 'mode:essay';
+export function parseRememberRuleArgs(
+  rawArgs: string,
+  spaces?: ReadonlyArray<{ id: string; name: string }>,
+): {
+  scope: string;
   instruction: string;
 } {
   const trimmed = rawArgs.trim();
-  const prefixMatch = /^(?:\[(global|math|english|essay|全局|数学|英语|作文|作文批改)\]|(global|math|english|essay|全局|数学|英语|作文|作文批改)\s*[:：])\s*([\s\S]+)$/i.exec(trimmed);
-  if (!prefixMatch) {
+  const bracketMatch = /^\[([^[\]\r\n]{1,48})\]\s*([\s\S]+)$/.exec(trimmed);
+  const colonMatch = bracketMatch
+    ? null
+    : /^([^\s[\]:：，,。！？!?；;]{1,20})\s*[:：]\s*([\s\S]+)$/.exec(trimmed);
+  const activeMatch = bracketMatch ?? colonMatch;
+  if (!activeMatch) {
     return { scope: 'global', instruction: trimmed };
   }
-  const tag = (prefixMatch[1] ?? prefixMatch[2] ?? '').toLowerCase();
-  const instruction = (prefixMatch[3] ?? '').trim();
-  if (tag === 'math' || tag === '数学') {
-    return { scope: 'subject:math', instruction };
+
+  const rawTag = (activeMatch[1] ?? '').trim();
+  const instruction = (activeMatch[2] ?? '').trim();
+  if (!rawTag || !instruction) {
+    return { scope: 'global', instruction: trimmed };
   }
-  if (tag === 'english' || tag === '英语') {
-    return { scope: 'subject:english', instruction };
+
+  const lowerTag = rawTag.toLowerCase();
+  if (lowerTag === 'global' || rawTag === '全局') {
+    return { scope: 'global', instruction };
   }
-  if (tag === 'essay' || tag === '作文' || tag === '作文批改') {
-    return { scope: 'mode:essay', instruction };
+
+  const knownSpaces = spaces ?? [...groupCache.values()];
+  const matchedSpace = knownSpaces.find(
+    (sp) => sp.id === rawTag || sp.name.trim().toLowerCase() === lowerTag,
+  );
+  if (matchedSpace) {
+    return { scope: `space:${matchedSpace.id}`, instruction };
   }
-  return { scope: 'global', instruction };
+
+  const structuredMatch = /^(space|workspace|folder|mode|subject|topic)\s*:\s*(.+)$/i.exec(rawTag);
+  if (structuredMatch) {
+    return {
+      scope: `${structuredMatch[1]!.toLowerCase()}:${structuredMatch[2]!.trim()}`,
+      instruction,
+    };
+  }
+
+  const modeScope = BUILTIN_MODE_SCOPE_ALIASES[lowerTag] ?? BUILTIN_MODE_SCOPE_ALIASES[rawTag];
+  if (modeScope) {
+    return { scope: modeScope, instruction };
+  }
+
+  return { scope: `topic:${rawTag}`, instruction };
 }
 
 /**

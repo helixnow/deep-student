@@ -70,7 +70,9 @@ describe('Linux window chrome contract (#65/#66)', () => {
     const minWidth = linuxWindow.minWidth as number;
     const minHeight = linuxWindow.minHeight as number;
 
-    expect(minWidth).toBeGreaterThanOrEqual(640);
+    // A narrow split may resize to 320px. The X11 regression concerned the initial window.
+    expect(minWidth).toBe(320);
+    expect(width).toBeGreaterThanOrEqual(640);
     expect(minHeight).toBeGreaterThanOrEqual(480);
     expect(width).toBeGreaterThanOrEqual(minWidth);
     expect(height).toBeGreaterThanOrEqual(minHeight);

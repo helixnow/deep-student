@@ -85,4 +85,35 @@ describe('multi-variant progressive disclosure', () => {
     expect(toolNames(requests[0])).not.toContain('builtin-ask_user');
     expect(toolNames(requests[1])).toContain('builtin-ask_user');
   }, 40_000);
+
+  it('keeps the variant header frozen and executes the tool disclosed in the skill instructions', async () => {
+    const sessionId = 'variant_tail', assistantId = 'msg_variant_tail', variantId = 'var_tail';
+    const now = new Date().toISOString();
+    host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: false, persistStatus: 'active',
+      createdAt: now, updatedAt: now });
+    host.ctx.chatSession.createMessage({ id: assistantId, sessionId, role: 'assistant', blockIds: [], timestamp: Date.now(),
+      activeVariantId: variantId, variants: [{ id: variantId, modelId: 'model-skill', configId: 'cfg-skill', blockIds: [],
+        status: 'pending', createdAt: Date.now() }] });
+    requests.length = 0;
+    responses = [
+      toolCallTurn('variant-load', 'builtin-load_skills', { skills: ['sessions'] }),
+      toolCallTurn('variant-read', 'builtin-invoke_tool', { tool: 'builtin-session_get', args: { session_id: sessionId } }),
+      answerTurn('Session found.'),
+    ];
+    await host.ctx.chatPipeline.executeVariantRetry({ window: 'main', webview: 'main' }, sessionId, assistantId, variantId,
+      'cfg-skill', 'Read my session.', [], {}, { enableThinking: false, memoryEnabled: false,
+        mcpToolSchemas: [schema('builtin-load_skills', { skills: { type: 'array' } }, ['skills']),
+          schema('builtin-invoke_tool', { tool: { type: 'string' }, args: { type: 'object' } }, ['tool'])],
+        skillContents: { sessions: 'Read sessions.' },
+        skillEmbeddedTools: { sessions: [schema('builtin-session_get', { session_id: { type: 'string' } }, ['session_id'])] },
+      }, new AbortController().signal);
+    expect(requests).toHaveLength(3);
+    expect(toolNames(requests[0])).toContain('builtin-invoke_tool');
+    expect(toolNames(requests[0])).not.toContain('builtin-session_get');
+    for (const req of requests.slice(1)) expect(JSON.stringify(req.tools)).toBe(JSON.stringify(requests[0]!.tools));
+    const messages = requests[1]!.messages as { content?: string }[];
+    expect(messages.find(m => m.content?.includes('<skill_tools>'))?.content).toContain('builtin-session_get(session_id: string)');
+    const result = (requests[2]!.messages as { tool_call_id?: string; content?: string }[]).find(m => m.tool_call_id === 'variant-read');
+    expect(JSON.parse(result!.content!)).toMatchObject({ id: sessionId, persistStatus: 'active' });
+  }, 40_000);
 });
