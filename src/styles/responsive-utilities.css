@@ -77,15 +77,15 @@
      启用 inline-size 容器查询，让字体、图标、行高与底部 Dock 按抽屉实际宽度等比缩放。 */
   [data-mobile-unified-drawer] {
     container-type: inline-size;
-    --md-brand-size: clamp(22px, 6.8cqi, 26px);
-    --md-brand-mark: clamp(28px, 8.5cqi, 32px);
-    --md-row-size: clamp(17.5px, 5.4cqi, 20px);
-    --md-row-icon: clamp(22px, 6.6cqi, 25px);
-    --md-meta-size: clamp(14px, 4.3cqi, 16px);
-    --md-row-height: clamp(48px, 14.5cqi, 54px);
-    --md-dock-icon: clamp(25px, 7.6cqi, 29px);
-    --md-dock-label: clamp(14px, 4.3cqi, 16px);
-    --md-dock-tile-height: clamp(64px, 19.5cqi, 74px);
+    --md-brand-size: 18px;
+    --md-brand-mark: 22px;
+    --md-row-size: 15px;
+    --md-row-icon: 18px;
+    --md-meta-size: 12px;
+    --md-row-height: 44px;
+    --md-dock-icon: 20px;
+    --md-dock-label: 12px;
+    --md-dock-tile-height: 52px;
     background: var(--shell-navigation-surface) !important;
     color: var(--shell-navigation-foreground) !important;
     border-right: 1px solid var(--shell-navigation-border) !important;

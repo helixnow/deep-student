@@ -329,13 +329,13 @@
   --primary-color: hsl(var(--primary));
 }
 
-/* 6. 明亮粉 (bright-pink) —— #fb7299 */
+/* 6. 明亮粉 (bright-pink) —— 亮色模式收紧明度保障浅底文字 >=4.5:1 对比度 */
 :root[data-theme-palette='bright-pink'] {
-  --primary: 346 94% 72%;
-  --primary-foreground: 220 30% 10%;
-  --ring: 346 86% 64%;
+  --primary: 346 82% 54%;
+  --primary-foreground: 0 0% 100%;
+  --ring: 346 82% 58%;
   --brand-primary: var(--primary);
-  --brand-primary-dark: 346 82% 56%;
+  --brand-primary-dark: 346 82% 44%;
   --primary-color: hsl(var(--primary));
 }
 :root.dark[data-theme-palette='bright-pink'] {

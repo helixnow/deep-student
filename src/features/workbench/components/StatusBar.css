@@ -13,10 +13,10 @@
   right: 0;
   height: var(--wb-menubar-height, 34px);
   z-index: var(--wb-z-menubar, 9050);
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   padding: 0 12px;
   box-sizing: border-box;
   pointer-events: none;
