@@ -543,24 +543,36 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
   });
 
   describe('5. Controls dedup & canvas contracts', () => {
-    it('hides duplicate FitView on <Controls> and does not render the bottom-left shortcut hint pill', () => {
-      const { getByTestId, container } = render(
+    it('folds zoom into the bottom-right capsule on desktop, removes wheel toggle, and hides duplicate FitView on coarse <Controls>', () => {
+      const { queryByTestId, getByTestId, container, rerender } = render(
         <CanvasBottomControls
           isCoarsePointer={false}
           reciteMode={false}
           showMobileToolbar={false}
           dragMode="select"
           setDragMode={vi.fn()}
-          wheelMode="zoom"
-          setWheelMode={vi.fn()}
           onFitView={vi.fn()}
           onAddTopic={vi.fn()}
         />,
       );
 
-      expect(getByTestId('mock-rf-controls').getAttribute('data-show-fit-view')).toBe('false');
+      expect(queryByTestId('mock-rf-controls')).toBeNull();
+      expect(container.querySelector('.mm-canvas-wheel-toggle')).toBeNull();
       expect(container.querySelector('.mm-shortcut-hint-pill')).toBeNull();
       expect(container.querySelector('[data-testid="mm-shortcut-hint-pill"]')).toBeNull();
+
+      rerender(
+        <CanvasBottomControls
+          isCoarsePointer
+          reciteMode={false}
+          showMobileToolbar={false}
+          dragMode="select"
+          setDragMode={vi.fn()}
+          onFitView={vi.fn()}
+          onAddTopic={vi.fn()}
+        />,
+      );
+      expect(getByTestId('mock-rf-controls').getAttribute('data-show-fit-view')).toBe('false');
     });
 
     it('satisfies MindMapCanvas modular size (<1100 lines), multi-select menu retention, MiniMap glass, and Background dots contracts', () => {
@@ -598,8 +610,6 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
           showMobileToolbar={false}
           dragMode="select"
           setDragMode={vi.fn()}
-          wheelMode="zoom"
-          setWheelMode={vi.fn()}
           onFitView={vi.fn()}
           onAddTopic={vi.fn()}
         />,
@@ -616,8 +626,6 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
           showMobileToolbar={false}
           dragMode="select"
           setDragMode={vi.fn()}
-          wheelMode="zoom"
-          setWheelMode={vi.fn()}
           onFitView={vi.fn()}
           onAddTopic={vi.fn()}
         />,

@@ -10,7 +10,7 @@ import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import { LayoutRegistry } from '../../registry';
 import { ensureInitialized } from '../../init';
 import { REACTFLOW_CONFIG, calculateBaseNodeHeight } from '../../constants';
-import { WHEEL_MODE_PAN_PROPS, WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
+import { WHEEL_MODE_ZOOM_PROPS } from '../../constants/layout';
 import { nodeTypes as defaultNodeTypes } from './nodes';
 import { edgeTypes as defaultEdgeTypes } from './edges';
 import './edges/associationEdge.css';
@@ -24,7 +24,7 @@ import {
 import { useAnimatedNodes } from '../../hooks/useAnimatedNodes';
 import { computeLayoutNodesBounds, useProgressiveLargeGraph } from '../../hooks/useProgressiveLargeGraph';
 import { useMarqueeSelection } from '../../hooks/useMarqueeSelection';
-import { useCanvasDragMode, useCanvasWheelMode } from '../../hooks/useCanvasDragMode';
+import { useCanvasDragMode } from '../../hooks/useCanvasDragMode';
 import { useMomentumPan } from '../../hooks/useMomentumPan';
 import {
   useViewportFollowContainerResize,
@@ -167,8 +167,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
 
     const isCoarsePointer = useCoarsePointer();
     const [dragMode, setDragMode] = useCanvasDragMode();
-    const [wheelMode, setWheelMode] = useCanvasWheelMode();
-    const wheelProps = wheelMode === 'zoom' ? WHEEL_MODE_ZOOM_PROPS : WHEEL_MODE_PAN_PROPS;
     const marqueeProps = useMarqueeSelection(storeApi, {
       variant: isCoarsePointer || dragMode === 'pan' ? 'conservative' : 'aggressive',
     });
@@ -925,10 +923,10 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           nodesConnectable={REACTFLOW_CONFIG.nodesConnectable}
           elementsSelectable={REACTFLOW_CONFIG.elementsSelectable}
           edgesFocusable={!reciteMode}
-          panOnScroll={wheelProps.panOnScroll}
-          zoomOnScroll={wheelProps.zoomOnScroll}
+          panOnScroll={WHEEL_MODE_ZOOM_PROPS.panOnScroll}
+          zoomOnScroll={WHEEL_MODE_ZOOM_PROPS.zoomOnScroll}
           zoomOnPinch={REACTFLOW_CONFIG.zoomOnPinch}
-          zoomActivationKeyCode={wheelProps.zoomActivationKeyCode}
+          zoomActivationKeyCode={WHEEL_MODE_ZOOM_PROPS.zoomActivationKeyCode}
           zoomOnDoubleClick={false}
           onMoveStart={momentumPan.onMoveStart}
           onMove={momentumPan.onMove}
@@ -955,8 +953,6 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
             showMobileToolbar={touch.showMobileToolbar}
             dragMode={dragMode}
             setDragMode={setDragMode}
-            wheelMode={wheelMode}
-            setWheelMode={setWheelMode}
             onFitView={handleFitViewAnimated}
             onAddTopic={handleAddTopic}
           />
