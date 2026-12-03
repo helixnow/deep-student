@@ -224,6 +224,19 @@
   padding: 9px 18px;
   font-size: 14px;
   font-weight: 600;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border-color: transparent;
+}
+
+.wb-fcx-cta:hover:not(:disabled) {
+  background: hsl(var(--primary) / 0.9);
+  color: hsl(var(--primary-foreground));
+}
+
+.wb-fcx-cta:disabled {
+  background: hsl(var(--muted));
+  color: hsl(var(--muted-foreground));
 }
 
 /* 触屏主 CTA 满足 44px 触控目标；窄屏占满一行不与进度环挤在同一带 */

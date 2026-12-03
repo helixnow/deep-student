@@ -709,7 +709,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     ? <CheckCircle size={28} weight="duotone" />
                     : <Lightning size={28} weight="duotone" />}
                 </div>
-                <div className="space-y-1">
+                <div className="max-w-md space-y-1 md:mx-auto">
                   <p className="font-medium text-foreground">
                     {libraryEmpty
                       ? t('today.libraryEmpty')
@@ -720,7 +720,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                           })
                         : showDoneState ? t('today.allDone') : t('today.empty')}
                   </p>
-                  <p className="mx-auto max-w-md text-xs text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     {libraryEmpty
                       ? t('today.libraryEmptyHint')
                       : unscheduledOnlyCount > 0 && !showDoneState

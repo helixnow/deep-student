@@ -300,6 +300,9 @@
 .wb-fc-card-stage {
   display: flex;
   flex: 1;
+  width: 100%;
+  max-width: 44rem;
+  margin-inline: auto;
   min-height: 0;
   min-width: 0;
 }
@@ -918,7 +921,7 @@
   }
 
   .wb-fc-card-content[data-flipped='true'] {
-    padding-bottom: calc(6.5rem + var(--mobile-safe-area-bottom, 0px));
+    padding-bottom: 3rem;
   }
 
   .wb-fc-card [data-render-mode='plain'] > div > .text-sm {
