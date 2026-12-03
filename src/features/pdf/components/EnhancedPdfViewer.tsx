@@ -5394,6 +5394,44 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
           </>}
         </div>
+        {/* 桌面端（>=640px 容器）将翻页组迁入顶栏正中，释放 34px 底部常驻栏空间 */}
+        <div className="ds-pdf__toolbar-center ds-pdf__toolbar-center--top" role="group" aria-label={t('pdf:toolbar.page_navigation')}>
+          <DsButton variant="ghost" size="icon" iconOnly className="ds-btn" onClick={handlePrevPage} disabled={!canNavigatePrev(currentPage, viewMode, coverOffset)} title={`${t('pdf:actions.previous_page')} (←)`} aria-label={t('pdf:actions.previous_page')}>
+            <CaretLeft size={16} />
+          </DsButton>
+          <div className="ds-page-input font-mono tabular-nums">
+            <Input
+              type="text"
+              inputMode="numeric"
+              className="ds-input font-mono tabular-nums"
+              value={pageInputValue || currentPage}
+              onChange={(e) => {
+                setPageJumpError(null);
+                setPageInputValue(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                e.stopPropagation();
+                handlePageInputSubmit(e.currentTarget.value);
+              }}
+              onBlur={() => {
+                setPageInputValue('');
+                setPageJumpError(null);
+              }}
+              onFocus={(e) => {
+                setPageInputValue(String(currentPage));
+                const input = e.target as HTMLInputElement;
+                requestAnimationFrame(() => input.select());
+              }}
+              aria-label={t('pdf:page_info', { current: currentPage, total: numPages || 0 })}
+            />
+            <span className="ds-page-total font-mono tabular-nums">/ {numPages || 0}</span>
+          </div>
+          <DsButton variant="ghost" size="icon" iconOnly className="ds-btn" onClick={handleNextPage} disabled={!canNavigateNext(currentPage, viewMode, numPages, coverOffset)} title={`${t('pdf:actions.next_page')} (→)`} aria-label={t('pdf:actions.next_page')}>
+            <CaretRight size={16} />
+          </DsButton>
+        </div>
         <div className="ds-pdf__toolbar-right">
           <div className="ds-zoom-menu" ref={zoomMenuRef}>
             <DsButton variant="ghost" size="sm" className="ds-btn" onClick={() => setShowZoomMenu(!showZoomMenu)} title={t('pdf:toolbar.zoom_level')} aria-label={t('pdf:toolbar.zoom_level')} aria-expanded={showZoomMenu}>

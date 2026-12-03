@@ -3450,4 +3450,21 @@
   }
 }
 
+/* 桌面宽容器（>=640px）翻页控件融入顶栏正中，撤除 34px 底部常驻栏还给纸页纵深 */
+.ds-pdf__toolbar-center--top {
+  display: none;
+}
+
+@container (min-width: 640px) {
+  .ds-pdf__toolbar-center--top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ds-pdf__toolbar--bottom {
+    display: none;
+  }
+}
+
 /* stylelint-enable selector-class-pattern */
