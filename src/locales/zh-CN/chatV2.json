@@ -199,7 +199,7 @@
       "suggestion1": "分析这篇关于深度学习的论文，总结其核心创新点和实验结果。",
       "suggestion2": "我正在准备考研数学，请帮我创建一个线性代数的知识体系思维导图。",
       "suggestion3": "请调研2026年大语言模型的最新发展趋势，并撰写调研报告。",
-      "suggestion4": "我正在进行大学物理期末备考，请根据资源库中的相关资料，制作一套题目集。",
+      "suggestion4": "我正在进行大学物理期末备考，请根据资料库中的相关资料，制作一套题目集。",
       "suggestion5": "根据我上传的高中英语资料，生成一套复习用的Anki闪卡。"
     },
     "scrollToBottom": "回到底部",
@@ -250,7 +250,7 @@
       "retryConfirmAction": "继续重试",
       "saveAsNote": "保存为笔记",
       "saveAsNoteSuccessInFolder": "已保存为笔记：{{title}}（已存入所选目录）",
-      "saveAsNoteSuccessAtRoot": "已保存为笔记：{{title}}（位于资源库根目录）",
+      "saveAsNoteSuccessAtRoot": "已保存为笔记：{{title}}（位于资料库根目录）",
       "saveAsNoteFailed": "保存笔记失败",
       "exportMarkdown": "导出为 Markdown",
       "readAloud": "朗读",
@@ -458,7 +458,7 @@
       "failedMessage": "录音未能成功转写。"
     },
     "camera": "拍照",
-    "resourceLibrary": "资源库",
+    "resourceLibrary": "资料库",
     "plusMenu": {
       "trigger": "添加与会话选项",
       "attachmentsCount": "附件（{{count}}）",
@@ -884,6 +884,8 @@
       "export": "导出",
       "sync": "同步",
       "moreActions": "更多卡片操作",
+      "summaryCount": "已生成 {{count}} 张",
+      "reviewNow": "立即复习",
       "reviewBatch": "复习这批",
       "reviewBatchNeedsRealIds": "卡片生成完成并保存、取得真实 ID 后才能复习这批卡片",
       "pause": "暂停",
@@ -2994,7 +2996,7 @@
     "title": "快速开始",
     "askPromptLabel": "填入学习起步提问",
     "askPromptText": "请帮我梳理今天的学习重点，并先出 1 道自测题检验基础。",
-    "openResourcesLabel": "打开学习资源库",
+    "openResourcesLabel": "打开学习资料库",
     "openFlashcardsLabel": "前往闪卡复习",
     "dismiss": "收起引导"
   },
@@ -3165,13 +3167,13 @@
     },
     "doctor": {
       "label": "环境自检",
-      "description": "一键检查模型配置、检索开关、记忆内核与插件健康状态",
+      "description": "一键检查模型配置、检索开关、学习偏好与插件健康状态",
       "cardTitle": "学习工作台环境自检",
       "checkModel": "对话模型服务",
       "modelMissing": "尚未配置可用模型，请前往「设置 → 模型服务」",
       "checkRetrieval": "检索与联网通路",
       "retrievalDetail": "联网搜索：{{web}} · 本地知识库：{{rag}}",
-      "checkMemory": "长期记忆内核",
+      "checkMemory": "学习偏好与规则",
       "memoryDetail": "硬规则 {{rules}} 条 · 活跃薄弱点 {{weaknesses}} 项",
       "available": "已就绪",
       "checkPlugins": "插件与运行模式",
@@ -3206,12 +3208,12 @@
     },
     "learn": {
       "label": "提炼规则",
-      "description": "从刚才的对话纠偏中自动提炼一条互动硬规则，确认后存入记忆内核",
+      "description": "从刚才的对话纠偏中自动提炼一条互动硬规则，确认后存入学习偏好与规则",
       "argHint": "[补充说明]",
       "emptySession": "当前会话暂无对话内容可供提炼，也可直接使用 /remember <规则>",
       "cardTitle": "从最近对话提炼长期互动规则",
       "distilling": "正在提炼规则建议...",
-      "inputPlaceholder": "确认或微调要写入长期记忆内核的一句话规则...",
+      "inputPlaceholder": "确认或微调要写入学习偏好与规则的一句话规则...",
       "saveButton": "保存为必遵硬规则",
       "llmPrompt": "请根据下面最近几轮学习者与助手的对话（以及补充提示：{{hint}}），站在学习者角度提炼出 1 条简短、具体、可复用的「AI 互动硬规则」（不超过 60 字，只输出规则正文一句话，不要任何前缀解释或引号）：\n\n{{context}}"
     },
@@ -3227,7 +3229,7 @@
     },
     "anki": {
       "label": "一键制卡",
-      "description": "提炼本轮重点难点或资料，生成高质量 FSRS-6 复习闪卡入库",
+      "description": "提炼本轮重点难点或资料，生成高质量智能复习闪卡入库",
       "argHint": "[主题或张数要求]"
     },
     "quiz": {
@@ -3257,16 +3259,16 @@
       }
     },
     "memory": {
-      "label": "记忆内核",
+      "label": "学习偏好与规则",
       "description": "查看当前生效硬规则与薄弱点、切换隐私模式或运行梳理建议",
-      "cardTitle": "长期记忆内核速览",
+      "cardTitle": "学习偏好与规则速览",
       "privacyActiveBadge": "隐私模式已开启",
-      "privacyEnabledToast": "已开启隐私模式：暂停读取、注入与提取个人记忆",
-      "privacyDisabledToast": "已关闭隐私模式：恢复长期记忆内核注入",
+      "privacyEnabledToast": "已开启隐私模式：暂停读取、应用与提取个人偏好",
+      "privacyDisabledToast": "已关闭隐私模式：恢复学习偏好应用",
       "rulesCount": "互动硬规则：{{count}} 条（预算 {{used}}/{{max}} 字）",
       "weaknessCount": "活跃薄弱点：{{count}} 项",
       "hygieneSummary": "梳理扫描完成：共发现 {{count}} 条优化/合并建议，可前往「AI 记忆」一键确认。",
-      "unavailable": "记忆内核暂不可用",
+      "unavailable": "学习偏好与规则暂不可用",
       "sub": {
         "inspect": "预览生效记忆",
         "inspectDesc": "查看当前硬规则预算与薄弱点统计",

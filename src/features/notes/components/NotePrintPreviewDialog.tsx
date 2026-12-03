@@ -335,6 +335,7 @@ export const NotePrintPreviewDialog: React.FC<NotePrintPreviewDialogProps> = ({
           <input
             id={hrToggleId}
             type="checkbox"
+            data-testid="note-print-hr-page-break"
             checked={hrAsPageBreak}
             onChange={(event) => setHrAsPageBreak(event.target.checked)}
             className="h-3.5 w-3.5 rounded border-border accent-primary"

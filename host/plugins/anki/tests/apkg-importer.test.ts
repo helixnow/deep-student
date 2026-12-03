@@ -845,6 +845,61 @@ describe('crates/dstu-anki/src/apkg_importer_service.rs::tests', () => {
     }
   });
 
+  it('preserves Excel exam answers in Back and other explicit answer fields', () => {
+    const exam = modelJson(0, [['Front', 0], ['Example', 1], ['Back', 2]]);
+    const quiz = modelJson(0, [['Question', 0], ['Definition', 1], ['Answer', 2]]);
+    const example = '删除 B 列';
+    const questions = [
+      ['删除引用单元格会得到哪个错误值？', '#REF!'],
+      ['公式使用了无法识别的名称会得到哪个错误值？', '#NAME?'],
+      ['参数类型错误会得到哪个错误值？', '#VALUE!'],
+      ['除以零会得到哪个错误值？', '#DIV/0!'],
+      ['查找值不存在会得到哪个错误值？', '#N/A'],
+      ['无效引用的错误值是什么？', '<b>&#35;REF!</b>'],
+      ['空字符串的 MD5 摘要是什么？', 'd41d8cd98f00b204e9800998ecf8427e'],
+    ] as const;
+    const notes = questions.map(([question, answer], i) => [
+      i + 1, i % 2 === 0 ? 100 : 200, '', [question, example, answer].join('\u001f'),
+    ] as const);
+    const apkg = makeApkg([['collection.anki2', makeCollection({ 100: exam, 200: quiz }, notes,
+      notes.map(([id]) => [id, id, 0] as const))]]);
+    const imported = service().importBytes(apkg, 'spreadsheet-exam.apkg', 'owner-session');
+    const cards = cardsOf(imported.documentId);
+    expect(cards).toHaveLength(questions.length);
+    questions.forEach(([question, back], i) => {
+      expect(cards.find(card => card.extra_fields.AnkiNoteId === String(i + 1))).toMatchObject({
+        front: question, back, extra_fields: i % 2 === 0 ? { Example: example } : { Definition: example, Answer: back },
+      });
+    });
+  });
+
+  it('fills placeholder backs only from answer fields and retains the original fields', () => {
+    const fields = modelJson(0, [['Front', 0], ['Back', 1], ['Example', 2], ['Meaning', 3]]);
+    const uuid = '1b4e28ba-2fa1-4c26-bb4f-6e6f6347a08a';
+    const hidden = '<div><STYLE>.answer { color: red }</STYLE><script>answer()</script>&nbsp;</div>';
+    const cases = [
+      [uuid, '<em>lasting for a long time</em>', '<em>lasting for a long time</em>'],
+      ['', '#REF!', '#REF!'],
+      [hidden, 'a gentle breeze', 'a gentle breeze'],
+      [uuid, '', ''],
+      [uuid, hidden, ''],
+    ] as const;
+    const notes = cases.map(([back, meaning], i) => [
+      i + 1, 100, '', ['term', back, 'An example sentence', meaning].join('\u001f'),
+    ] as const);
+    const apkg = makeApkg([['collection.anki2', makeCollection({ 100: fields }, notes,
+      notes.map(([id]) => [id, id, 0] as const))]]);
+    const imported = service().importBytes(apkg, 'dictionary.apkg', 'owner-session');
+    const cards = cardsOf(imported.documentId);
+    expect(cards).toHaveLength(cases.length);
+    cases.forEach(([original, meaning, expectedBack], i) => {
+      expect(cards.find(card => card.extra_fields.AnkiNoteId === String(i + 1))).toMatchObject({
+        back: expectedBack,
+        extra_fields: { Back: original, Example: 'An example sentence', Meaning: meaning },
+      });
+    });
+  });
+
   it('imports_basic_cloze_and_every_card_row_with_session_ownership', () => {
     const apkg = makeApkg([
       ['collection.anki2', makeMixedCollection()],

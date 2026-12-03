@@ -148,6 +148,22 @@ aside[data-notes-backlinks-panel],
   border-top: 1px solid hsl(var(--border) / 60%);
 }
 
+.notes-page-actions {
+  min-width: min(236px, calc(100vw - 32px));
+}
+
+/* 放宽桌面 Popover 与移动端 AppMenu 承载容器宽度，避免中英文较长导出项在右侧被裁切 */
+[role='dialog']:has(> .notes-page-actions) {
+  width: max-content;
+  min-width: min(256px, calc(100vw - 24px));
+  max-width: min(280px, calc(100vw - 24px));
+}
+
+.app-menu-content:has(.notes-page-actions) {
+  min-width: min(248px, calc(100vw - 24px));
+  max-width: min(280px, calc(100vw - 24px));
+}
+
 .notes-page-actions button {
   width: 100%;
   height: auto;

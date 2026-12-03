@@ -8,7 +8,8 @@
  * 本模块仅保留卡片管理与预览组件，不负责向 LLM 注册工具。
  */
 
-import React from 'react';
+import React, { useState } from 'react';
+import { CaretDown, CaretUp } from '@phosphor-icons/react';
 import { ClozeText } from '../plugins/blocks/components/AnkiClozeText';
 import { DsButton } from '@/components/ui/DsButton';
 import { useTranslation } from 'react-i18next';
@@ -562,16 +563,20 @@ interface AnkiCardStackPreviewProps {
     documentId?: string;
   };
   disabled?: boolean;
+  /** 由外层统一承载底部摘要与操作栏时，隐藏预览组件内部的重复总数行 */
+  hideFooterSummary?: boolean;
   onClick?: () => void;
   onCardClick?: (card: AnkiCard, index: number) => void;
   className?: string;
 }
 
+const DEFAULT_PLAIN_PREVIEW_CARDS = 4;
+
 /**
- * Anki 卡片叠放预览组件
+ * Anki 卡片流式预览组件
  *
- * 当 template 可用时，使用 RenderedAnkiCard（ShadowDOM）渲染模板 HTML/CSS；
- * 否则回退到纯文本展示。
+ * 当 template 可用时，使用 ShadowDOM 流式卡单渲染模板 HTML/CSS（原位翻面）；
+ * 否则回退到纯文本紧凑卡单展示。
  */
 export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
   cards,
@@ -584,8 +589,11 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
   errorMessage,
   debugContext,
   disabled,
+  hideFooterSummary = false,
 }) => {
   const { t } = useTranslation('anki');
+  const { t: tCommon } = useTranslation('common');
+  const [showAllPlainCards, setShowAllPlainCards] = useState(false);
   const isError = status === 'error';
   const isCancelled = status === 'cancelled';
   const bannerMessage = isError
@@ -669,7 +677,7 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
           {bannerMessage}
         </div>
       )}
-      {/* 3D 卡片预览器 — 聊天内紧凑适配，精确全宽 */}
+      {/* 流式紧凑卡片预览 — 原位翻面、无 3D 扑克轮播与自动播放 */}
       {useTemplateRender ? (
         <FullWidthCardWrapper className="chat-card3d-compact">
           <Card3DPreview
@@ -681,9 +689,9 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
           />
         </FullWidthCardWrapper>
       ) : (
-        /* 无模板时的纯文本回退 */
+        /* 无模板时的纯文本回退（与模板卡一致默认展示前 4 张，可展开其余） */
         <div className="space-y-2">
-          {cards.slice(0, 5).map((card, index) => (
+          {(showAllPlainCards ? cards : cards.slice(0, DEFAULT_PLAIN_PREVIEW_CARDS)).map((card, index) => (
             <div
               key={card.id || index}
               className={[
@@ -716,22 +724,39 @@ export const AnkiCardStackPreview: React.FC<AnkiCardStackPreviewProps> = ({
               </div>
             </div>
           ))}
-          {cards.length > 5 && (
-            <div className="text-xs text-muted-foreground text-center">
-              {t('chatV2.moreCards', { count: cards.length - 5 })}
+          {cards.length > DEFAULT_PLAIN_PREVIEW_CARDS && (
+            <div className="flex justify-center pt-1">
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAllPlainCards((prev) => !prev);
+                }}
+                className="text-xs text-muted-foreground"
+              >
+                {showAllPlainCards ? <CaretUp size={14} /> : <CaretDown size={14} />}
+                {showAllPlainCards
+                  ? tCommon('card3DPreview.collapseCards', { count: DEFAULT_PLAIN_PREVIEW_CARDS })
+                  : tCommon('card3DPreview.expandRemaining', {
+                      count: cards.length - DEFAULT_PLAIN_PREVIEW_CARDS,
+                    })}
+              </DsButton>
             </div>
           )}
         </div>
       )}
-      {/* 底部：总数（编辑入口统一由卡片底部动作条单一承载，避免同卡出现双「编辑」按钮） */}
-      <div className="flex items-center justify-between mt-2 gap-2 min-w-0">
-        <div className="text-xs text-muted-foreground truncate min-w-0">
-          {cards.length > 0 && t('chatV2.totalCards', { count: cards.length })}
-          {status === 'stored' && (
-            <span className="text-success ml-1 sm:ml-2">{t('chatV2.saved')}</span>
-          )}
+      {!hideFooterSummary && (
+        <div className="flex items-center justify-between mt-2 gap-2 min-w-0">
+          <div className="text-xs text-muted-foreground truncate min-w-0">
+            {cards.length > 0 && t('chatV2.totalCards', { count: cards.length })}
+            {status === 'stored' && (
+              <span className="text-success ml-1 sm:ml-2">{t('chatV2.saved')}</span>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

@@ -122,7 +122,7 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
     expect(isShortcutGuardedEvent(new KeyboardEvent('keydown', { keyCode: 229 }))).toBe(true);
   });
 
-  it('renders [精读导图] [笔记共创] [刷题订正] [自由桌面], updates aria-pressed & 6px dot, and tiles windows', async () => {
+  it('renders [对照阅读] [边看边记] [练习复盘] [自由窗口], updates aria-pressed & 6px dot, and tiles windows', async () => {
     const applySpy = vi.spyOn(stagePresetsModule, 'applyStudyFlowStagePreset');
     render(<StatusBar />);
 
@@ -134,10 +134,10 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
     const btnPractice = screen.getByTestId('wb-stage-preset-practice-correction');
     const btnFreeform = screen.getByTestId('wb-stage-preset-freeform-desktop');
 
-    expect(btnReadMap).toHaveTextContent('精读导图');
-    expect(btnNoteAi).toHaveTextContent('笔记共创');
-    expect(btnPractice).toHaveTextContent('刷题订正');
-    expect(btnFreeform).toHaveTextContent('自由桌面');
+    expect(btnReadMap).toHaveTextContent('对照阅读');
+    expect(btnNoteAi).toHaveTextContent('边看边记');
+    expect(btnPractice).toHaveTextContent('练习复盘');
+    expect(btnFreeform).toHaveTextContent('自由窗口');
 
     // Default active preset is freeform-desktop
     expect(btnFreeform).toHaveAttribute('aria-pressed', 'true');
@@ -183,7 +183,7 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
 
     expect(screen.queryByTestId('wb-stage-switcher')).toBeNull();
     const compactTrigger = screen.getByTestId('wb-stage-compact-trigger');
-    expect(compactTrigger).toHaveTextContent('自由桌面');
+    expect(compactTrigger).toHaveTextContent('自由窗口');
     expect(compactTrigger).toHaveAttribute('aria-expanded', 'false');
 
     fireEvent.click(compactTrigger);
@@ -192,7 +192,7 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
 
     fireEvent.click(screen.getByTestId('wb-stage-compact-item-practice-correction'));
     await waitFor(() => {
-      expect(compactTrigger).toHaveTextContent('刷题订正');
+      expect(compactTrigger).toHaveTextContent('练习复盘');
     });
     expect(screen.queryByTestId('wb-stage-compact-menu')).toBeNull();
   });

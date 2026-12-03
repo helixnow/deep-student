@@ -13,14 +13,14 @@
   "mobile_drawer": {
     "section_app": "应用",
     "section_chat": "会话",
-    "section_learning": "学习资源",
+    "section_learning": "学习资料",
     "section_study": "学习",
     "section_manage": "管理"
   },
   "navigation": {
     "batch": "批量分析",
     "textbook_library": "教材库",
-    "rag_query": "RAG查询",
+    "rag_query": "知识库检索",
     "anki_generation": "Anki制卡",
     "flashcards": "闪卡",
     "sessions": "会话",
@@ -38,7 +38,7 @@
     "translation": "翻译",
     "essay_grading": "作文批改",
     "canvas_board": "白板",
-    "learning_hub": "资源库",
+    "learning_hub": "资料库",
     "media": "音视频",
     "extensions": "扩展功能",
     "chat_v2": "新会话",
@@ -57,7 +57,7 @@
     },
     "launcher": {
       "chat_v2": "会话",
-      "learning_hub": "资源",
+      "learning_hub": "资料库",
       "media": "音视频",
       "todo": "待办",
       "skills_management": "技能",

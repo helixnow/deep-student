@@ -34,7 +34,7 @@ export const learningResourceSkill: SkillDefinition = {
 > 提示：如需创建/编辑思维导图，请加载 **mindmap-tools** 技能；
 > 资源库组织写入（创建文件夹、移动、重命名、删除/恢复、收藏、上传）请加载
 > **dstu-tools**；本技能只负责发现与读取。
-> 当在当前学习空间内未搜到结果且返回了未归属根目录提示（\`unassignedHint\`）时，可传 \`include_unassigned: true\` 检索或读取未归类到具体空间的根目录导入资料（不会越界访问其他学习空间）。
+> 核对新旧版本，或搜索结果带有 \`unassignedHint\` 时，即使当前空间已有命中，也要用相同关键词带 \`include_unassigned: true\` 再搜一次。读取未归属目录中的候选资料时同样带上此参数，根据文内版本、日期或修订内容核对后再作答。
 
 ## 工具参数格式
 
@@ -65,7 +65,7 @@ type 可选：note/textbook/file/image/exam/essay/translation/mindmap/all
   "page_end": 57
 }
 \`\`\`
-首次全量读取会返回 \`totalPages\`，后续可用 page_start/page_end 按需读取特定页，节省 token。
+\`totalPages\` 表示已知的文档物理总页数。若返回 \`pageNotIndexed: true\`，\`missingPageRanges\` 中的页码暂无可定位的文字。仅引用请求页已有的文字或实际收到的对应页图。
 
 **大文本续读**：返回 \`sha256\`（page_start/page_end 后的完整逻辑内容）、\`offset\`/\`returned_bytes\`/\`next_offset\`/\`eof\`。续读传上次 \`next_offset\`；可用 \`expected_hash\` 校验内容未变。offset 须落在 UTF-8 字符边界，超出 EOF 会拒绝，offset=EOF 返回空块。
 
@@ -179,7 +179,7 @@ parent_id 为空或 "root" 时列出根目录下的文件夹
     },
     {
       name: 'builtin-resource_search',
-      description: '在学习资源中全文搜索，返回匹配资源列表与相关片段。',
+      description: '在学习资源中搜索并返回匹配片段。核对新旧版本或遇到 unassignedHint 时，使用相同查询并带 include_unassigned: true 核对未归属目录。',
       inputSchema: {
         type: 'object',
         properties: {

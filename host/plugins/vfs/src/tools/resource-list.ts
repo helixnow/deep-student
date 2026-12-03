@@ -8,6 +8,7 @@ import { searchAll } from '../dstu-search.ts';
 import {
   filterDstuNodesForScope,
   resourceReadScope,
+  scopedKeywordResults,
   unassignedResourceHint,
   type ResolvedResourceTurnScope,
 } from './resource-scope.ts';
@@ -126,13 +127,12 @@ export function executeResourceList(
       .filter(node => (parsed === null || node.type === parsed) && (!favorite || isFavorite(node))), []]
     : listResourcesByToolType(ctx, type, options);
   const [rawResults, errors] = folderAllowed ? fetchResults() : [[], []];
-  const results = filterDstuNodesForScope(
-    toolVfsDatabase(ctx).getConnSafe(),
-    rawResults,
-    effectiveScope,
-  ).slice(0, limit);
-  const unassignedHint = scoped && args.include_unassigned !== true && results.length === 0
-    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawResults : fetchResults()[0]) : undefined;
+  const filter = search?.trim() ? { query: search, types: parsed ? [parsed] : [], favoritesOnly: favorite } : undefined;
+  const conn = toolVfsDatabase(ctx).getConnSafe();
+  const results = filter ? scopedKeywordResults(conn, rawResults, effectiveScope, folder, filter, limit)
+    : filterDstuNodesForScope(conn, rawResults, effectiveScope).slice(0, limit);
+  const unassignedHint = scoped && args.include_unassigned !== true && (results.length === 0 || !!search?.trim())
+    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawResults : fetchResults()[0], filter) : undefined;
   sanitizeEssayNodesForList(results, ctx.logger);
   const durationMs = Math.floor(performance.now() - start);
   const items = results.map(node => ({ id: node.id, name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, size: node.size ?? null,

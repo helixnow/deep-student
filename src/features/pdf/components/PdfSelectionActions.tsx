@@ -214,14 +214,53 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'pdf-selection' });
   const startSaveAsNote = saveAsNoteFlow.start;
 
+  const [hasExternalHighlightMenu, setHasExternalHighlightMenu] = useState(false);
+  const [hasMobileHighlightBar, setHasMobileHighlightBar] = useState(false);
+
+  // 监测宿主容器内是否存在独立高亮浮层（如点击已有高亮弹出 .ds-highlight-menu 或移动端底栏色板），
+  // 避免上下双浮层夹击选区造成视觉干扰
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!enabled || !selection.isVisible || !container) {
+      setHasExternalHighlightMenu(false);
+      setHasMobileHighlightBar(false);
+      return;
+    }
+
+    const inspectOverlays = () => {
+      const externalMenu = container.querySelector<HTMLElement>('.ds-highlight-menu');
+      const menuVisible = Boolean(
+        externalMenu &&
+          externalMenu.style.display !== 'none' &&
+          externalMenu.style.visibility !== 'hidden',
+      );
+      const mobileBar = Boolean(container.querySelector('.ds-pdf__highlight-bar'));
+      setHasExternalHighlightMenu((prev) => (prev === menuVisible ? prev : menuVisible));
+      setHasMobileHighlightBar((prev) => (prev === mobileBar ? prev : mobileBar));
+    };
+
+    inspectOverlays();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(inspectOverlays);
+    observer.observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style'],
+    });
+    return () => observer.disconnect();
+  }, [containerRef, enabled, selection.isVisible]);
+
   const panelOpen = explainState !== null || translateState !== null || quickCardState !== null;
-  // 面板打开后原选区仍在，工具条让位；但读者接着选了另一段时要能直接再解释 / 翻译 / 制卡，
-  // 不必先手动关面板（新动作会替换面板内容）
+  // 面板打开或独立高亮编辑浮层出现时，划词工具条自动让位，杜绝上下双浮层夹击；
+  // 读者接着选了另一段时仍可直接再解释 / 翻译 / 制卡
   const panelSourceText =
     explainState?.text ?? translateState?.text ?? quickCardState?.sourceText ?? null;
   const normalizedSelectedText = selection.selectedText ? normalizeText(selection.selectedText) : '';
   const toolbarVisible =
-    selection.isVisible && (!panelOpen || normalizedSelectedText !== panelSourceText);
+    selection.isVisible &&
+    !hasExternalHighlightMenu &&
+    (!panelOpen || normalizedSelectedText !== panelSourceText);
   const closePanel = useCallback(() => {
     setExplainState(null);
     setTranslateState(null);
@@ -816,8 +855,8 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   const showInlineDragChip = interopEnabled && hasDragSnapshot;
   const unifiedHeaderSlot =
     headerSlot || showInlineDragChip ? (
-      <div className="flex w-full flex-wrap items-center justify-between gap-1.5">
-        <div className="flex flex-wrap items-center gap-1">{headerSlot}</div>
+      <div className="flex w-full flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1">{headerSlot}</div>
         {showInlineDragChip && (
           <DsButton
             variant="ghost"
@@ -829,12 +868,12 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
             title={t('pdf:interop.drag_excerpt')}
             aria-label={t('pdf:interop.drag_excerpt')}
             className={cn(
-              'select-none gap-1 border border-border/40 bg-muted/50 px-2',
-              'text-xs text-muted-foreground',
+              '!h-6 shrink-0 select-none gap-1 border border-border/35 bg-muted/40 !px-1.5',
+              'text-2xs text-muted-foreground',
               'cursor-grab hover:bg-muted hover:text-foreground active:cursor-grabbing',
             )}
           >
-            <DotsSixVertical size={13} aria-hidden="true" />
+            <DotsSixVertical size={12} aria-hidden="true" />
             <span>{t('pdf:interop.drag_excerpt')}</span>
           </DsButton>
         )}
@@ -862,7 +901,13 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         viewportBottomInset={isMobileLike ? MOBILE_BOTTOM_INSET_PX : 0}
         dismissOnLeaveView={null}
         ariaLabel={t('chatV2:selectionToolbar.ariaLabel')}
-        className="z-30"
+        className={cn(
+          'z-30 max-w-[calc(100%-16px)]',
+          unifiedHeaderSlot
+            ? '[&>div]:flex-nowrap [&>div]:overflow-x-auto [&>div]:scrollbar-none'
+            : 'flex-nowrap overflow-x-auto scrollbar-none',
+          hasMobileHighlightBar && 'shadow-sm',
+        )}
       />
 
       {panelOpen && (

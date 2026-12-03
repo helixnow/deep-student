@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, FolderOpen, Plus, ArrowClockwise, WarningCircle, MagnifyingGlass, UploadSimple, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { touchTargetClassName } from '@/components/ui/TouchTarget';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   DndContext,
@@ -272,15 +273,15 @@ function FinderDropChip({
     <div
       ref={setNodeRef}
       className={cn(
-        // 触屏拖放目标放大到标准 44px 高（手指拖拽命中）
-        'px-2 py-0.5 rounded-md text-xs font-medium truncate max-w-[140px]',
-        '[@media(pointer:coarse)]:flex [@media(pointer:coarse)]:items-center [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3',
+        // 触屏拖放目标复用标准 TouchTarget 体系保证 ≥44px 命中区
+        touchTargetClassName,
+        'px-2.5 py-0.5 rounded-md text-xs font-medium max-w-[140px]',
         'border border-transparent transition-colors',
         isOver ? overClass : idleClass
       )}
       title={label}
     >
-      {label}
+      <span className="truncate">{label}</span>
     </div>
   );
 }
@@ -1370,7 +1371,6 @@ export function FinderFileList({
                 variant="default"
                 size="sm"
                 onClick={onRetry}
-                className="[@media(pointer:coarse)]:!min-h-11"
               >
                 <ArrowClockwise size={14} className="mr-1.5" />
                 {t('finder.error.retry')}
@@ -1382,7 +1382,6 @@ export function FinderFileList({
                 size="sm"
                 onClick={onResetToRoot}
                 data-testid="finder-error-reset-root"
-                className="[@media(pointer:coarse)]:!min-h-11"
               >
                 <FolderOpen size={14} className="mr-1.5" />
                 {t('finder.error.backToHome')}
@@ -1416,7 +1415,7 @@ export function FinderFileList({
             <DsButton
               variant="outline"
               size="sm"
-              className="mt-4 [@media(pointer:coarse)]:min-h-11"
+              className="mt-4"
               onClick={onClearSearch}
               data-testid="finder-clear-search"
             >
@@ -1473,7 +1472,6 @@ export function FinderFileList({
             <DsButton
               variant="default"
               size="sm"
-              className="[@media(pointer:coarse)]:!min-h-11"
               data-testid="finder-empty-import"
               onClick={handleEmptyImportClick}
             >
@@ -1484,7 +1482,6 @@ export function FinderFileList({
               <DsButton
                 variant="outline"
                 size="sm"
-                className="[@media(pointer:coarse)]:!min-h-11"
                 onClick={(e) => {
                   e.stopPropagation();
                   (onEmptyCreate ?? onContainerContextMenu)(e);

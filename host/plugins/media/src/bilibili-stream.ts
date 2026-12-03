@@ -16,6 +16,7 @@ export const STREAM_CHUNK_BYTES = 512 * 1024;
 export const PLAY_SOURCE_TTL_SECONDS = 50 * 60;
 export const PLAY_CACHE_MAX_ENTRIES = 32;
 export const PROTOCOL_TIMEOUT_MS = 24_000;
+export const PLAYBACK_PROBE_TIMEOUT_MS = 10_000;
 export const DEFAULT_QN = 80;
 export const MP4_QUALITIES: readonly number[] = [6, 16, 32, 64, 80];
 
@@ -43,6 +44,11 @@ export interface PlayInfo {
   options: QualityOption[];
 }
 
+export interface PlaybackProbe {
+  sessionQn: number;
+  deadlineMs: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -52,7 +58,23 @@ function transportFailure(error: unknown): MediaError {
   if (error instanceof BiliRequestError) {
     return new MediaError('Bilibili', error.message, error.payload.code);
   }
-  return new MediaError('Transport', error instanceof Error ? error.message : String(error));
+  return new MediaError('Bilibili', error instanceof Error ? error.message : String(error),
+    'bilibili-network');
+}
+
+class BiliUpstreamError extends MediaError {
+  constructor(message: string) { super('Bilibili', message, ERR_REQUEST); }
+}
+
+export function playbackQualities(qn: number): number[] {
+  return [...new Set([qn, 64, 32, 16])];
+}
+
+export function canRetryPlayInfo(error: unknown): boolean {
+  if (error instanceof BiliRequestError) return error.payload.retryable;
+  return error instanceof BiliUpstreamError || (error instanceof MediaError && [
+    'bilibili-timeout', 'bilibili-network', 'bilibili-bridge-offline', 'bilibili-login-required',
+  ].includes(error.code));
 }
 
 /** `serde` defaults for the playurl response body (`PlayUrlData`). */
@@ -67,7 +89,7 @@ export function parsePlayUrlData(value: unknown): PlayUrlData {
     throw new MediaError('InvalidInput', 'B 站播放地址响应格式无效');
   }
   const durl: PlayUrlSegment[] = (Array.isArray(durlRaw) ? durlRaw : []).map((raw: unknown) => {
-    if (!isRecord(raw) || typeof raw.url !== 'string') {
+    if (!isRecord(raw) || (raw.url != null && typeof raw.url !== 'string')) {
       throw new MediaError('InvalidInput', 'B 站播放地址响应格式无效');
     }
     const size = raw.size;
@@ -79,7 +101,7 @@ export function parsePlayUrlData(value: unknown): PlayUrlData {
       && (!Array.isArray(backup) || backup.some(item => typeof item !== 'string'))) {
       throw new MediaError('InvalidInput', 'B 站播放地址响应格式无效');
     }
-    return { url: raw.url, size: size as number | null | undefined, backup_url: backup as string[] | null | undefined };
+    return { url: raw.url ?? '', size: size as number | null | undefined, backup_url: backup as string[] | null | undefined };
   });
   const quality = value.quality;
   if (quality !== undefined && quality !== null && typeof quality !== 'number') {
@@ -307,6 +329,7 @@ export function isCdnUrl(raw: string): boolean {
 
 /** 只接受单文件 MP4；主地址不在 CDN 白名单时用备用地址（http 升级为 https） */
 export function pickPlayUrls(data: PlayUrlData): string[] {
+  if (data.durl.length === 0) throw new MediaError('InvalidInput', 'B 站没有返回播放地址');
   if (data.durl.length !== 1) {
     throw new MediaError('InvalidInput',
       `B 站给出的是 ${data.durl.length} 段的旧格式视频，无法在应用内直接播放`);
@@ -314,11 +337,7 @@ export function pickPlayUrls(data: PlayUrlData): string[] {
   const segment = data.durl[0]!;
   const candidates = [segment.url, ...(segment.backup_url ?? [])].map(url =>
     url.startsWith('http://') ? `https://${url.slice('http://'.length)}` : url);
-  const urls: string[] = [];
-  for (const url of candidates.filter(isCdnUrl)) {
-    if (!urls.includes(url)) urls.push(url);
-    if (urls.length === 3) break;
-  }
+  const urls = [...new Set(candidates)].filter(isCdnUrl);
   if (urls.length === 0) throw new MediaError('InvalidInput', 'B 站返回的视频地址不在 B 站 CDN 上');
   return urls;
 }
@@ -451,6 +470,9 @@ export class BiliStreamClient implements BiliAttemptLike {
   }
 
   async execute(request: BiliHttpRequest): Promise<BiliHttpResponse> {
+    if (request.deadlineMs <= Date.now()) {
+      throw new MediaError('Bilibili', '请求 B 站超时', 'bilibili-timeout');
+    }
     if (this.attempt !== null) {
       try {
         const response = await this.attempt.execute({
@@ -493,13 +515,22 @@ export class BiliStreamClient implements BiliAttemptLike {
         header: name => response.headers.get(name),
         body,
       };
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new MediaError('Bilibili', '请求 B 站超时', 'bilibili-timeout');
+      }
+      throw transportFailure(error);
     } finally {
       clearTimeout(timer);
     }
   }
 
   /** `BiliClient::get_api`：B 站信封（`{code,message,data}`）→ data。 */
-  async getApi<T>(path: string, query: ReadonlyArray<readonly [string, string]>): Promise<T | null> {
+  async getApi<T>(
+    path: string,
+    query: ReadonlyArray<readonly [string, string]>,
+    deadlineMs = Number.POSITIVE_INFINITY,
+  ): Promise<T | null> {
     const url = new URL(`${this.apiBase}${path}`);
     for (const [key, value] of query) url.searchParams.append(key, value);
     const headers: Record<string, string> = {};
@@ -507,7 +538,7 @@ export class BiliStreamClient implements BiliAttemptLike {
     const response = await this.execute({
       url: url.toString(),
       headers,
-      deadlineMs: Date.now() + this.timeoutMs,
+      deadlineMs: Math.min(deadlineMs, Date.now() + this.timeoutMs),
       maxBytes: API_LIMIT,
       kind: 'api',
     });
@@ -515,6 +546,7 @@ export class BiliStreamClient implements BiliAttemptLike {
       throw new MediaError('Bilibili', 'B 站暂时拦截了请求（风控），请过几分钟再试',
         ERR_REQUEST);
     }
+    if (response.status >= 500) throw new BiliUpstreamError(`B 站接口返回 HTTP ${response.status}`);
     if (response.status < 200 || response.status >= 300) {
       throw new MediaError('Bilibili', `B 站接口返回 HTTP ${response.status}`, ERR_REQUEST);
     }
@@ -549,14 +581,9 @@ export class BiliStreamClient implements BiliAttemptLike {
       case -101:
         throw new MediaError('Bilibili', '当前出口需要登录 B 站', 'bilibili-login-required');
       default:
-        throw new MediaError('Bilibili',
-          `B 站接口返回错误 ${envelope.code}：${message}`, ERR_REQUEST);
+        throw new BiliUpstreamError(`B 站接口返回错误 ${envelope.code}：${message}`);
     }
   }
-}
-
-function isMediaError(error: unknown, code: string): boolean {
-  return error instanceof MediaError && error.code === code;
 }
 
 /** `parse_content_range`：`bytes 0-3/16` → `[0, 3, 16]`。 */
@@ -606,7 +633,10 @@ export async function fetchRange(
       kind: 'media',
     });
   } catch (error) {
-    return { kind: 'failed', message: (error as Error).message };
+    if (error instanceof BiliRequestError && ['bilibili-identity-changed', 'bilibili-cancelled'].includes(error.payload.code)) {
+      throw error;
+    }
+    return { kind: 'failed', message: error instanceof Error ? error.message : String(error) };
   }
   const status = response.status;
   if (status === 403 || status === 404 || status === 410) return { kind: 'stale', status };
@@ -672,10 +702,13 @@ export async function fetchCandidates(
   let last: Upstream = { kind: 'failed', message: '没有可用的视频节点' };
   let staleStatus: number | null = null;
   for (const url of [info.url, ...info.backup_urls]) {
+    const now = Date.now();
+    if (now >= deadlineMs) break;
     if (representation !== null && representation.etag === null && representation.url !== url) {
       continue;
     }
-    let result = await fetchRange(client, url, start, end, representation?.etag ?? null, deadlineMs);
+    const probeDeadline = Math.min(deadlineMs, now + PLAYBACK_PROBE_TIMEOUT_MS);
+    let result = await fetchRange(client, url, start, end, representation?.etag ?? null, probeDeadline);
     if (result.kind === 'ok') {
       const total = result.contentRange === null
         ? null : parseContentRange(result.contentRange)?.[2] ?? null;
@@ -698,6 +731,7 @@ async function requestPlayInfo(
   descriptor: Pick<BiliLinkDescriptor, 'bvid' | 'cid'>,
   qn: number,
   html5: boolean,
+  deadlineMs: number,
 ): Promise<PlayInfo> {
   const query: Array<[string, string]> = [
     ['bvid', descriptor.bvid],
@@ -709,36 +743,58 @@ async function requestPlayInfo(
     ['high_quality', '1'],
   ];
   if (html5) query.push(['platform', 'html5']);
-  const data = await client.getApi<unknown>('/x/player/playurl', query);
-  if (data === null) throw new MediaError('InvalidInput', 'B 站没有返回播放地址');
-  return parsePlayInfo(parsePlayUrlData(data), qn);
+  const data = await client.getApi<unknown>(
+    '/x/player/playurl', query, Math.min(deadlineMs, Date.now() + PLAYBACK_PROBE_TIMEOUT_MS));
+  if (data === null) throw new BiliUpstreamError('B 站没有返回播放地址');
+  try {
+    return parsePlayInfo(parsePlayUrlData(data), qn);
+  } catch (error) {
+    if (error instanceof MediaError && error.code === 'invalid-input') throw new BiliUpstreamError(error.message);
+    throw error;
+  }
 }
 
 /**
  * `resolve_play_info`：先按 html5 平台取单文件地址；当响应声称支持请求的清晰度、
  * 实际却降档时，再用标准 MP4 请求在同一账号上复核一次。
  */
+export async function resolvePlayInfoAtQuality(
+  client: BiliStreamClient,
+  descriptor: Pick<BiliLinkDescriptor, 'bvid' | 'cid'>,
+  qn: number,
+  deadlineMs: number,
+): Promise<PlayInfo> {
+  let info = await requestPlayInfo(client, descriptor, qn, true, deadlineMs);
+  if (Date.now() < deadlineMs && info.quality < qn && info.options.some(option => option.qn === qn)) {
+    try {
+      const standard = await requestPlayInfo(client, descriptor, qn, false, deadlineMs);
+      if (standard.quality > info.quality && standard.quality <= qn) info = standard;
+    } catch (error) {
+      // A failed quality upgrade must preserve the playable HTML5 URL.
+      if (!canRetryPlayInfo(error)) throw error;
+    }
+  }
+  return info;
+}
+
 export async function resolvePlayInfo(
   client: BiliStreamClient,
   descriptor: Pick<BiliLinkDescriptor, 'bvid' | 'cid'>,
   qn: number,
+  deadlineMs = Date.now() + PROTOCOL_TIMEOUT_MS,
 ): Promise<PlayInfo> {
-  let info = await requestPlayInfo(client, descriptor, qn, true);
-  if (info.quality < qn && info.options.some(option => option.qn === qn)) {
+  let lastError: unknown;
+  for (const quality of playbackQualities(qn)) {
+    if (Date.now() >= deadlineMs) break;
     try {
-      const standard = await requestPlayInfo(client, descriptor, qn, false);
-      if (standard.quality > info.quality && standard.quality <= qn) info = standard;
+      return await resolvePlayInfoAtQuality(client, descriptor, quality, deadlineMs);
     } catch (error) {
-      for (const code of [
-        'bilibili-login-required', 'bilibili-request-failed',
-        'bilibili-video-unavailable', 'bilibili-identity-changed',
-      ]) {
-        if (isMediaError(error, code)) throw error;
-      }
-      // 标准 MP4 复核失败不影响 html5 已拿到的可播地址。
+      if (!canRetryPlayInfo(error)) throw error;
+      lastError = error;
     }
   }
-  return info;
+  if (lastError !== undefined) throw lastError;
+  throw new MediaError('Bilibili', '请求 B 站播放地址超时', 'bilibili-timeout');
 }
 
 /** 签名地址的 deadline 决定缓存时长，最长 50 分钟。 */
@@ -764,8 +820,10 @@ export function staleSource(key: string): PlayInfo | null {
 }
 
 export function rememberSource(key: string, info: PlayInfo, nowMs = Date.now()): void {
+  const current = PLAY_CACHE.get(key);
+  if (current?.info === info && current.expiresAt > nowMs) return;
   for (const [k, source] of PLAY_CACHE) if (nowMs >= source.expiresAt) PLAY_CACHE.delete(k);
-  if (PLAY_CACHE.size >= PLAY_CACHE_MAX_ENTRIES) PLAY_CACHE.clear();
+  if (!PLAY_CACHE.has(key) && PLAY_CACHE.size >= PLAY_CACHE_MAX_ENTRIES) PLAY_CACHE.clear();
   PLAY_CACHE.set(key, { info, expiresAt: nowMs + sourceTtlSeconds(info.url) * 1000 });
 }
 

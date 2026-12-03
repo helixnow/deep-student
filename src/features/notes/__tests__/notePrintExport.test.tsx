@@ -199,6 +199,27 @@ describe('notePrintExport pure helpers', () => {
     expect(prepareNoteMarkdownForPrint('# 不同标题\n\n正文', '高等数学期末急救单')).toBe('# 不同标题\n\n正文');
   });
 
+  it('sanitizes lone trailing backslashes before closing math delimiters without breaking valid LaTeX commands or code', () => {
+    const raw = [
+      '当 $m\\in(1,+\\infty)\\$ 且 $Q_{R}=0.8\\,\\mathrm{J}\\$ 以及 $Q_{R}=0.8\\,\\mathrm{J}\\ $ 时成立。',
+      '合法公式：$a \\\\ b$、$x \\\\$、$\\{a\\}$、$\\|v\\|$ 与价格 \\$5。',
+      '行内代码 `$m\\in(1,+\\infty)\\$` 保持原样。',
+      '```tex',
+      '$Q_{R}=0.8\\,\\mathrm{J}\\$',
+      '```',
+    ].join('\n');
+
+    const prepared = prepareNoteMarkdownForPrint(raw);
+    expect(prepared).toBe([
+      '当 $m\\in(1,+\\infty)$ 且 $Q_{R}=0.8\\,\\mathrm{J}$ 以及 $Q_{R}=0.8\\,\\mathrm{J}$ 时成立。',
+      '合法公式：$a \\\\ b$、$x \\\\$、$\\{a\\}$、$\\|v\\|$ 与价格 \\$5。',
+      '行内代码 `$m\\in(1,+\\infty)\\$` 保持原样。',
+      '```tex',
+      '$Q_{R}=0.8\\,\\mathrm{J}\\$',
+      '```',
+    ].join('\n'));
+  });
+
   it('prints via a hidden same-origin iframe and removes the iframe after afterprint', async () => {
     const originalCreateElement = document.createElement.bind(document);
     const printSpy = vi.fn();

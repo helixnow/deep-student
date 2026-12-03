@@ -180,7 +180,9 @@ it.each([false, true])('WP-192 PDF outer failure preserves ERROR and both events
   try {
     await h.ctx.vfsIndex.pdf.startPipeline(document.id);
     await spawnedTaskTurn();
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 20 && h.ctx.vfsIndex.pdf.runningCount() > 0; i += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
     expect(h.ctx.vfsIndex.pdf.runningCount()).toBe(0);
     expect(errors).toContain(`[MediaProcessingService] Pipeline failed for file ${document.id} (type: Pdf): Database error: pdf completion rejected`);
     if (rejectError) {

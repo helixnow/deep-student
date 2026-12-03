@@ -1,6 +1,8 @@
 /** Rust `dstu-memory/src/memory/compaction_flush.rs` pure extraction layer. */
 import { containsSensitivePattern, enhancedCleanJsonResponse, extractJsonObject, truncateHeadTailFlush } from './json.ts';
 
+import { isTransientPollutedCandidate } from './auto-extractor.ts';
+
 export const FLUSH_SEGMENT_MAX_CHARS = 12_000;
 export const FLUSH_MAX_FACTS = 5;
 export const FLUSH_MAX_ACTIVITIES = 5;
@@ -45,6 +47,7 @@ export function buildFlushPrompt(segmentText: string): string {
 ### 1. facts —— 关于用户本人的持久事实
 - 每条是一个简短陈述句（≤50字），如"配方法中符号处理是薄弱环节"、"偏好先看结论再看推导"、"项目 ~/code/api 用 Go + sqlc"
 - 只提取关于**用户本人**的信息：薄弱点、偏好、目标、时间约束、身份背景、项目/环境事实、工具与工作习惯
+- 跳过未入库或待导入文件清单等临时库存。
 - **禁止**提取：学科知识、题目内容、解题过程、通用常识、与用户无关的通用技术知识
 - 最多 ${FLUSH_MAX_FACTS} 条
 
@@ -110,6 +113,7 @@ export function parseFlushResponse(response: string): FlushExtraction {
       const content = record.content.trim();
       if (title.length === 0 || content.length === 0) continue;
       if (Array.from(content).length > FLUSH_FACT_MAX_CONTENT_CHARS) continue;
+      if (isTransientPollutedCandidate(title, content)) continue;
       if (containsSensitivePattern(content) || containsSensitivePattern(title)) continue;
       const rawFolder = typeof record.folder === 'string' ? record.folder.trim() : '';
       facts.push({ title, content, folder: rawFolder.length === 0 ? null : rawFolder });

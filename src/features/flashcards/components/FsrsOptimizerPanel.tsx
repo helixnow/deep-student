@@ -110,34 +110,6 @@ export const FsrsOptimizerPanel: React.FC<FsrsOptimizerPanelProps> = ({
             : t('settings.optimizer.personalized')
           : t('settings.optimizer.usingDefaults')}
       </p>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <code className="truncate font-mono text-[11px] tabular-nums text-muted-foreground">
-          w = {vectorPreview}
-        </code>
-        <button
-          type="button"
-          aria-expanded={weightsExpanded}
-          onClick={() => setWeightsExpanded((prev) => !prev)}
-          className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
-        >
-          <span>
-            {weightsExpanded
-              ? t('settings.optimizer.collapseWeights', { defaultValue: 'Hide 21-parameter details' })
-              : t('settings.optimizer.expandWeights', { defaultValue: 'Show 21-parameter details' })}
-          </span>
-          {weightsExpanded ? <CaretUp size={12} /> : <CaretDown size={12} />}
-        </button>
-      </div>
-      {weightsExpanded ? (
-        <div className="grid grid-cols-3 gap-x-3 gap-y-1 rounded-lg bg-foreground/[0.025] px-3 py-2 font-mono text-[11px] tabular-nums sm:grid-cols-7">
-          {activeWeights.map((weight, index) => (
-            <div key={index} className="flex items-baseline justify-between gap-1">
-              <span className="text-muted-foreground">w[{index}]</span>
-              <span className="text-foreground/90">{weight.toFixed(4)}</span>
-            </div>
-          ))}
-        </div>
-      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <DsButton
           type="button"
@@ -161,6 +133,21 @@ export const FsrsOptimizerPanel: React.FC<FsrsOptimizerPanelProps> = ({
             {t('settings.optimizer.resetDefaults')}
           </DsButton>
         ) : null}
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-expanded={weightsExpanded}
+          onClick={() => setWeightsExpanded((prev) => !prev)}
+          className="text-xs text-muted-foreground"
+        >
+          <span>
+            {weightsExpanded
+              ? t('settings.optimizer.collapseWeights')
+              : t('settings.optimizer.expandWeights')}
+          </span>
+          {weightsExpanded ? <CaretUp size={12} /> : <CaretDown size={12} />}
+        </DsButton>
       </div>
       {result ? (
         <p role="status" className="text-xs text-muted-foreground" data-status={result.status}>
@@ -180,6 +167,38 @@ export const FsrsOptimizerPanel: React.FC<FsrsOptimizerPanelProps> = ({
       ) : null}
       {error ? (
         <p role="status" className="text-xs text-destructive">{error}</p>
+      ) : null}
+      {weightsExpanded ? (
+        <div className="space-y-2 rounded-lg border border-border/40 bg-foreground/[0.025] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-muted-foreground">
+              {t('settings.optimizer.advancedSummaryLabel')}
+            </span>
+            <code className="truncate font-mono text-2xs tabular-nums text-muted-foreground">
+              w = {vectorPreview}
+            </code>
+          </div>
+          {result && (result.status === 'optimized' || result.status === 'already_optimal') ? (
+            <p className="font-mono text-2xs tabular-nums text-muted-foreground">
+              {result.status === 'optimized'
+                ? t('settings.optimizer.advancedLossDelta', {
+                  before: formatMetric(result.current?.logLoss ?? Number.NaN),
+                  after: formatMetric(result.optimized?.logLoss ?? Number.NaN),
+                })
+                : t('settings.optimizer.advancedLossCurrent', {
+                  logLoss: formatMetric(result.current?.logLoss ?? Number.NaN),
+                })}
+            </p>
+          ) : null}
+          <div className="grid grid-cols-3 gap-x-3 gap-y-1 font-mono text-2xs tabular-nums sm:grid-cols-7">
+            {activeWeights.map((weight, index) => (
+              <div key={index} className="flex items-baseline justify-between gap-1">
+                <span className="text-muted-foreground">w[{index}]</span>
+                <span className="text-foreground/90">{weight.toFixed(4)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
       ) : null}
       <p className="wb-fcx-footnote">{t('settings.optimizer.hint')}</p>
     </div>

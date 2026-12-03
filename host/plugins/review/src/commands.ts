@@ -146,6 +146,21 @@ function confirmMasterySynced(
   }
 }
 
+/** A successful revert also confirms the event was already absent. Only a failed lookup needs retry. */
+export function reconcileMasteryRevert(
+  ctx: Context, svc: FsrsReviewService, logId: string, caller: 'fsrs_undo' | 'fsrs_rate' | 'fsrs_get_due',
+): void {
+  try {
+    ctx.mastery.revertFsrsRatingForLog(logId);
+  } catch (error) {
+    if (caller !== 'fsrs_get_due') {
+      logger(ctx).warn(`[${caller}] durable mastery revert remains pending for %s: %s`, logId, errorText(error));
+    }
+    return;
+  }
+  confirmMasterySynced(ctx, svc, logId, `[${caller}] failed to confirm mastery revert for %s: %s`);
+}
+
 /** Rust `.is_ok()` / `matches!(.., Ok(..))` on a best-effort call: errors become `false`, unlogged. */
 function succeeded(run: () => boolean): boolean {
   try {
@@ -161,29 +176,27 @@ function succeeded(run: () => boolean): boolean {
  */
 function compensateMasteryOutboxOnRead(ctx: Context, svc: FsrsReviewService): void {
   for (const pending of loadPendingMastery(ctx, svc, '[fsrs_get_due] mastery outbox query failed: %s')) {
-    let reconciled = false;
     if (pending.revert) {
-      // Rust `matches!(revert(..), Ok(Some(_)))`: a failed revert stays pending without a log.
-      reconciled = succeeded(() => ctx.mastery.revertFsrsRatingForLog(pending.logId) !== null);
-    } else {
-      let tags: string[];
-      try {
-        tags = svc.getCardConceptTags(pending.ankiCardId);
-      } catch (error) {
-        logger(ctx).warn(
-          '[fsrs_get_due] tag lookup failed for card %s; mastery review %s stays pending: %s',
-          pending.ankiCardId,
-          pending.logId,
-          errorText(error),
-        );
-        continue;
-      }
-      // Rust `tags.is_empty() || record(..).is_ok()`: a failed write stays pending without a log.
-      reconciled = tags.length === 0 || succeeded(() => {
-        ctx.mastery.recordFsrsRatingForLog(pending.logId, pending.ankiCardId, tags, pending.rating);
-        return true;
-      });
+      reconcileMasteryRevert(ctx, svc, pending.logId, 'fsrs_get_due');
+      continue;
     }
+    let tags: string[];
+    try {
+      tags = svc.getCardConceptTags(pending.ankiCardId);
+    } catch (error) {
+      logger(ctx).warn(
+        '[fsrs_get_due] tag lookup failed for card %s; mastery review %s stays pending: %s',
+        pending.ankiCardId,
+        pending.logId,
+        errorText(error),
+      );
+      continue;
+    }
+    // Rust `tags.is_empty() || record(..).is_ok()`: a failed write stays pending without a log.
+    const reconciled = tags.length === 0 || succeeded(() => {
+      ctx.mastery.recordFsrsRatingForLog(pending.logId, pending.ankiCardId, tags, pending.rating);
+      return true;
+    });
     if (reconciled) confirmMasterySynced(ctx, svc, pending.logId, '[fsrs_get_due] failed to confirm mastery row %s: %s');
   }
 }
@@ -204,19 +217,7 @@ async function compensateMasteryOutboxAfterRate(
     ctx, svc, '[fsrs_rate] mastery outbox query failed after commit; rating stays committed: %s',
   )) {
     if (pending.revert) {
-      try {
-        if (ctx.mastery.revertFsrsRatingForLog(pending.logId) !== null) {
-          confirmMasterySynced(ctx, svc, pending.logId, '[fsrs_rate] failed to confirm mastery revert for %s: %s');
-        } else {
-          logger(ctx).debug('[fsrs_rate] mastery revert stays pending; event not present for %s', pending.logId);
-        }
-      } catch (error) {
-        logger(ctx).warn(
-          '[fsrs_rate] mastery revert compensation failed for review log %s: %s',
-          pending.logId,
-          errorText(error),
-        );
-      }
+      reconcileMasteryRevert(ctx, svc, pending.logId, 'fsrs_rate');
       continue;
     }
     if (!svc.isReviewLogActive(pending.logId)) continue;
@@ -361,27 +362,13 @@ export function registerFsrsCommands(ctx: Context, trialV7 = false): void {
     return result;
   });
 
+  ctx.commands.register<{ windowMs?: number | null }>('fsrs_get_last_undoable_review', ({ windowMs }) =>
+    reviewService().getLastUndoableReview(windowMs ?? undefined));
+
   ctx.commands.register<UndoArgs>('fsrs_undo_last_review', ({ expectedLogId, cardStateId }) => {
     const svc = reviewService();
-    const wasMasterySynced = svc.isReviewLogMasterySynced(expectedLogId);
     const result = svc.undoLastReview(expectedLogId, cardStateId);
-    try {
-      if (ctx.mastery.revertFsrsRatingForLog(expectedLogId) !== null) {
-        confirmMasterySynced(ctx, svc, expectedLogId, '[fsrs_undo] failed to confirm mastery revert for %s: %s');
-      } else if (!wasMasterySynced || svc.getCardConceptTags(result.state.ankiCardId).length === 0) {
-        // Mastery event was never written (either card had no concept tags or rate compensation hadn't written it).
-        // Because the review log is now soft-deleted, future compensation will skip it; clear revert-pending directly.
-        confirmMasterySynced(ctx, svc, expectedLogId, '[fsrs_undo] failed to confirm mastery revert for %s: %s');
-      } else {
-        logger(ctx).debug('[fsrs_undo] mastery revert remains pending until event %s is observed', expectedLogId);
-      }
-    } catch (error) {
-      logger(ctx).warn(
-        '[fsrs_undo] durable mastery revert remains pending for %s: %s',
-        expectedLogId,
-        errorText(error),
-      );
-    }
+    reconcileMasteryRevert(ctx, svc, expectedLogId, 'fsrs_undo');
     emitChanged(ctx, buildFsrsChangedPayloadAfterWrite(
       result.changed, 'user', 'undo',
       [[result.state.id, result.state.ankiCardId]], [],

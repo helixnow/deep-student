@@ -443,15 +443,15 @@ describe('NotesCrepeEditor P0/P1/P2 state machine & interaction fixes', () => {
     expect(sourceTextarea).toHaveValue('# Prefix Only\n\n## Full Tail Content');
   });
 
-  it('wires review-due into the banner arbitrator, avoids collapsing a single extra banner, and suppresses non-critical banners in focus mode', async () => {
+  it('wires review-due into the banner arbitrator, collapses queued banners so non-blocking banners never stack, and suppresses non-critical banners in focus mode', async () => {
     mocks.reviewDueDate = '2020-01-01';
     render(<NotesCrepeEditor noteId="note-rev" initialContent="# Review" onSave={async () => undefined} />);
 
     // Due review banner renders when no higher-priority banner exists
     expect(await screen.findByTestId('notes-review-checkin-bar')).toBeInTheDocument();
 
-    // Add 1 higher-priority banner (agent-write): hiddenCount is 0 because agent-write is primary and review-due is queued (hiddenCount=1)
-    // With shouldCollapseQueue = hiddenCount >= 2, both render directly without a "还有 1 条通知" toggle!
+    // Add 1 higher-priority banner (agent-write): only primary (agent-write) renders by default;
+    // review-due is collapsed behind the single queue toggle instead of stacking!
     act(() => {
       window.dispatchEvent(
         new CustomEvent('notes:agent-applied', {
@@ -462,9 +462,15 @@ describe('NotesCrepeEditor P0/P1/P2 state machine & interaction fixes', () => {
 
     await waitFor(() => {
       expect(screen.getByText('AI 刚修改了这篇笔记')).toBeInTheDocument();
-      expect(screen.getByTestId('notes-review-checkin-bar')).toBeInTheDocument();
     });
-    expect(screen.queryByText(/还有 .* 条通知/)).toBeNull();
+    expect(screen.queryByTestId('notes-review-checkin-bar')).toBeNull();
+    const queueToggle = screen.getByRole('button', { name: /还有 1 条通知/ });
+    expect(queueToggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Expanding queue reveals the queued banner on demand
+    fireEvent.click(queueToggle);
+    expect(screen.getByTestId('notes-review-checkin-bar')).toBeInTheDocument();
+    expect(queueToggle).toHaveAttribute('aria-expanded', 'true');
 
     // Enter focus mode: non-critical banners (review-due, agent-write) are suppressed cleanly
     const proseMirror = screen.getByTestId('mock-prosemirror');
@@ -472,6 +478,17 @@ describe('NotesCrepeEditor P0/P1/P2 state machine & interaction fixes', () => {
     fireEvent.keyDown(proseMirror, { key: 'u', ctrlKey: true, shiftKey: true });
     expect(screen.queryByTestId('notes-review-checkin-bar')).toBeNull();
     expect(screen.queryByText('AI 刚修改了这篇笔记')).toBeNull();
+  });
+
+  it('exposes a first-class Printer button in the desktop top bar that opens NotePrintPreviewDialog directly', async () => {
+    render(<NotesCrepeEditor noteId="note-print-topbar" initialContent={'第一页\n---\n第二页'} initialTitle="重做卷" />);
+    await screen.findByTestId('mock-prosemirror');
+
+    const printBtn = screen.getByTestId('notes-topbar-print-button');
+    expect(printBtn).toBeEnabled();
+    fireEvent.click(printBtn);
+
+    expect(await screen.findByTestId('note-print-hr-page-break')).toBeChecked();
   });
 
   it('always registers highlight & cloze selectionActions with active callbacks even in readOnly mode, and exposes Ask AI in read-only SelectionToolbar', async () => {

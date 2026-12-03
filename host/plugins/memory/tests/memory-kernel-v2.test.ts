@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupMemoryHost, type MemoryHost } from './support.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import type { MemoryInspectionView, MemoryProvider } from '../api.ts';
@@ -48,6 +48,24 @@ async function callTool(executor: ToolExecutor, name: string, args: unknown, ses
 }
 
 describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and History Rollback', () => {
+  it('expires a stored rule at the deadline and revokes it in an already frozen session', async () => {
+    const { host } = await setup();
+    const provider = providerOf(host);
+    const deadline = Date.now() + 60_000;
+    provider.mutateFromUser({ kind: 'upsert_rule', input: { id: 'temporary', instruction: 'Use short sentences', expiresAt: deadline } });
+    provider.mutateFromUser({ kind: 'upsert_rule', input: { id: 'lasting', instruction: 'Use metric units' } });
+    expect(serviceOf(host).loadHardRules().rules.find(rule => rule.id === 'temporary')?.expiresAt)
+      .toBe(new Date(deadline).toISOString());
+    const request = { sessionId: 'rule_expiry', memoryEnabled: true };
+    const frozen = provider.buildSessionSnapshot(request);
+    expect(frozen.includedRuleIds).toContain('temporary');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline);
+    try {
+      expect(provider.buildSessionSnapshot(request).includedRuleIds).toEqual(['lasting']);
+      expect(provider.buildSessionDelta(request, frozen)).toContain('[REVOKED');
+      expect(renderHardRules(serviceOf(host).loadHardRules().rules)).not.toContain('Use short sentences');
+    } finally { clock.mockRestore(); }
+  });
   it('upserts, lists, filters by scope, and removes L1 HardRules via tools & IPC', async () => {
     const { host } = await setup();
     const service = serviceOf(host);

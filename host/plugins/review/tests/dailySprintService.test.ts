@@ -656,6 +656,25 @@ describe('DailySprintService & dstu.review remote integration', () => {
     expect(mistakesDb.pluck<number>('SELECT COUNT(*) FROM fsrs_review_logs')).toBe(logCount);
     expect(vfsDb.pluck<number>('SELECT COUNT(*) FROM mastery_events')).toBe(eventCount);
     expect(totalStudyTimeSeconds(vfsDb, todayKey, todayKey)).toBe(420);
+
+    const inlineRequest = settlementArgs[0] as SettleSprintSessionRequest;
+    const inlineSession = 'inline-cards-and-nodes';
+    const inlineItems = inlineRequest.completedItems.filter(item => item.kind !== 'mistake_question')
+      .map(item => ({ ...item, alreadyCommittedInline: true }));
+    const card = inlineItems.find(item => item.kind === 'fsrs_card')!;
+    const node = inlineItems.find(item => item.kind === 'mindmap_cloze')!;
+    fsrsSvc.rateWithMasteryBias(card.cardStateId!, 1, null, null, null, {
+      operationId: `sprint:${inlineSession}:${card.sprintItemId}`,
+      desiredRetention: 0.9, compressInterval: days => days,
+    });
+    host.ctx.mastery.recordEvent('insight', 'calculus', node.sprintItemId, { rating: 4 },
+      `sprint:${inlineSession}:${node.sprintItemId}:concept:calculus`);
+    const inlineSettlement = new DailySprintService(host.ctx).settleSprintSession({
+      ...inlineRequest, planSessionId: inlineSession, totalElapsedSeconds: 0, completedItems: inlineItems,
+    });
+    expect(inlineSettlement).toMatchObject({ totalCompleted: 2, passedCount: 1, unconfirmedCount: 0,
+      masteryEventsWritten: 0, byKind: { fsrsCards: 1, mindmapNodes: 1 } });
+    expect(fsrsSvc.getCardState(cardStateId)!.reps).toBe(4);
   });
 
   it('syncs defaults from vfs_study_space_profiles, handles D-Day / post-exam / unscheduled configs, and skips image questions in generateMistakeVariant', async () => {
@@ -977,6 +996,22 @@ describe('DailySprintService & dstu.review remote integration', () => {
       memoryScope: 'space_isolated',
     });
 
+    vfsDb.exec(`CREATE TRIGGER fail_profile_update BEFORE UPDATE ON vfs_study_space_profiles
+      BEGIN SELECT RAISE(ABORT, 'profile offline'); END`);
+    const warnings: string[] = [];
+    host.ctx.logger.exporter({
+      levels: { review: 3 },
+      export(message) {
+        if (message.type === 'warn') warnings.push(String(message.args[0]));
+      },
+    });
+    expect(host.ctx.review.updateExamHorizonConfig({ spaceId: 'group_conv', examDate: null }).examDate).toBeNull();
+    expect(warnings.some(message => message.includes('sync pending') && message.includes('profile offline'))).toBe(true);
+    expect(studySpacesRepo.getProfile(vfsDb, 'group_conv')?.examDate).toBe('2026-12-24');
+    vfsDb.exec('DROP TRIGGER fail_profile_update');
+    expect(new DailySprintService(host.ctx).getExamHorizonConfig('group_conv').examDate).toBeNull();
+    expect(studySpacesRepo.getProfile(vfsDb, 'group_conv')?.examDate).toBeNull();
+
     // 2. Updating via VFS Study Space profile + reconcileProfileHorizon updates mistakes.db so stale overrides never win!
     const editedProfile = studySpacesRepo.upsertProfile(vfsDb, {
       spaceId: 'group_conv',
@@ -986,6 +1021,7 @@ describe('DailySprintService & dstu.review remote integration', () => {
       targetRetention: 0.90,
       memoryScope: 'space_isolated',
     });
+    expect(host.ctx.review.getExamHorizonConfig('group_conv').examDate).toBe('2027-01-15');
     (host.ctx.review as unknown as { reconcileProfileHorizon(p: unknown): void }).reconcileProfileHorizon(editedProfile);
     expect(host.ctx.review.getExamHorizonConfig('group_conv')).toMatchObject({
       spaceId: 'group_conv',

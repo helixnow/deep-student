@@ -25,7 +25,7 @@ import {
   type FsrsMemoryOverview, type FsrsOptimizeResult, type FsrsPendingMasteryReview,
   type FsrsPreviewResult, type FsrsRateResult, type FsrsResetResult,
   type FsrsReviewStatistics, type FsrsSchedulerConfig, type FsrsSchedulerConfigUpdate,
-  type FsrsStats, type FsrsSuspendResult, type FsrsUndoResult,
+  type FsrsStats, type FsrsSuspendResult, type FsrsUndoableReview, type FsrsUndoResult,
 } from './fsrs-types.ts';
 import { rfcNanosAfter, utcNow } from './clock.ts';
 import {
@@ -418,6 +418,12 @@ export class FsrsReviewService {
 
   // ---------------------------------------------------------------- undo
 
+  getLastUndoableReview(windowMs = 30 * 60 * 1000): FsrsUndoableReview | null {
+    if (!Number.isFinite(windowMs) || windowMs < 0) return null;
+    const nowMs = utcNow().ms;
+    return repo.findLastUndoableReview(this.db, nowMs - windowMs, nowMs, this.trialV7);
+  }
+
   undoLastReview(expectedLogId: string, cardStateId: string): FsrsUndoResult {
     if (rustTrim(expectedLogId).length === 0 || rustTrim(cardStateId).length === 0) {
       throw appError('Validation', 'expectedLogId and cardStateId are required');
@@ -697,14 +703,6 @@ export class FsrsReviewService {
       [logId],
     );
     return row !== undefined && row.deletedAt === null && Number(row.revertPending) === 0;
-  }
-
-  isReviewLogMasterySynced(logId: string): boolean {
-    const row = this.db.get<{ syncedAt: string | null }>(
-      'SELECT mastery_synced_at AS syncedAt FROM fsrs_review_logs WHERE id = ?1',
-      [logId],
-    );
-    return row !== undefined && row.syncedAt !== null;
   }
 
   private captureUndoableLatestLogs(tx: SqlExecutor): Map<string, { logId: string; lastReviewMs: number }> {

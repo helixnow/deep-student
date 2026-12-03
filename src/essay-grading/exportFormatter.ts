@@ -218,21 +218,25 @@ function formatMarkersToMarkdown(markers: StreamingMarker[]): string {
       }
 
       case 'err': {
-        // 错误：text (错误: explanation)
+        // 错误：text (错误类型: explanation)
         const errInfo = [];
         if (marker.errorType) errInfo.push(errorTypeLabel(marker.errorType));
         if (marker.explanation) errInfo.push(marker.explanation);
-        const errDesc = errInfo.length > 0 ? `(❌ ${errInfo.join(': ')})` : '';
+        const errDesc = errInfo.length > 0 ? ` (${errInfo.join(': ')})` : '';
         return `${marker.content}${errDesc}`;
       }
       
-      case 'note':
-        // 批注：text (注: comment)
-        return marker.comment ? `${marker.content} (📝 ${marker.comment})` : marker.content;
+      case 'note': {
+        // 批注：text ([批注] comment)
+        const noteLabel = markerTypeLabel('note') || '批注';
+        return marker.comment ? `${marker.content} ([${noteLabel}] ${marker.comment})` : marker.content;
+      }
       
-      case 'good':
-        // 优秀：**text** (✨)
-        return `**${marker.content}** (✨)`;
+      case 'good': {
+        // 优秀：**text** ([亮点])
+        const goodLabel = markerTypeLabel('good') || '亮点';
+        return `**${marker.content}** ([${goodLabel}])`;
+      }
       
       case 'pending':
         return marker.content;

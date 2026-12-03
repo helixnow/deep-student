@@ -5,8 +5,9 @@ import { sha256HexSync } from '../../../../platform/crypto/sync.ts';
 import { checkExpectedHash, optionalExpectedHash, pageUtf8Text, parseMaxBytes, parseOffset } from './utf8-paging.ts';
 import { getContentByType } from '../dstu-content.ts';
 import { parseOcrPages } from '../ocr.ts';
-import { joinOcrPagesText } from '../../repository/resources.ts';
-import { ocrJsonForResource, sourceIdForResource } from '../../repository/resource-tools.ts';
+import { joinOcrPagesText, resolveFileIdForReadWithConn } from '../../repository/resources.ts';
+import { sourceIdForResource } from '../../repository/resource-tools.ts';
+import type { VfsFile } from '../../../vfs-repos/api.ts';
 import { readTranscriptRange, formatMediaTimestamp, mediaCitation, type TranscriptRead } from '../media-index.ts';
 import { buildDegradationInfo, collectReadAvailability, fitResourceReadResult, inferTypeFromId, pickResourceReadId,
   sanitizeReadResourceId, type ReadResourceType } from './resource-read-helpers.ts';
@@ -54,23 +55,36 @@ function previewImagePath(ctx: Context, blobHash: string): string | null {
   catch { return null; }
 }
 
-function previewImages(ctx: Context, preview: unknown): Record<string, unknown>[] {
+interface PageRange { start: number; end: number }
+function requestedPageRange(args: Record<string, unknown>): PageRange | null {
+  const start = args.page_start ?? args.start_page, end = args.page_end ?? args.end_page;
+  if (start == null && end == null) return null;
+  const positivePage = (value: unknown): number => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('页码必须为正整数。');
+    return value;
+  };
+  const first = positivePage(start ?? 1), last = positivePage(end ?? first);
+  if (first > last) throw new Error('结束页码必须大于或等于起始页码。');
+  return { start: first, end: last };
+}
+
+function previewImages(ctx: Context, preview: unknown, range?: PageRange | null): Record<string, unknown>[] {
   const pages = object(preview).pages;
   if (!Array.isArray(pages)) return [];
   return pages.flatMap((value, index) => {
-    const page = object(value), pageIndex = uint(page.pageIndex) ?? uint(page.page_index) ?? index;
+    const page = object(value), pageIndex = uint(page.pageIndex) ?? uint(page.page_index) ?? (range ? null : index);
+    if (pageIndex === null || (range && (pageIndex + 1 < range.start || pageIndex + 1 > range.end))) return [];
     const blobHash = str(page.compressedBlobHash) ?? str(page.compressed_blob_hash) ?? str(page.blobHash) ?? str(page.blob_hash);
     if (blobHash === null) return [];
     return [{ pageIndex, blobHash, imagePath: previewImagePath(ctx, blobHash) }];
   });
 }
-function previewImagesFromString(ctx: Context, raw: string | undefined): Record<string, unknown>[] {
-  if (raw === undefined || rustTrim(raw) === '') return [];
-  let value: unknown;
-  try { value = JSON.parse(raw); } catch { return []; }
-  return previewImages(ctx, value);
+function filePreview(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try { return object(JSON.parse(raw)); } catch { return {}; }
 }
-export function resourceReadMetadata(ctx: Context, type: string, id: string): Record<string, unknown> | null {
+function resourceReadMetadata(ctx: Context, type: string, id: string, file: VfsFile | null,
+  preview: Record<string, unknown>, range: PageRange | null): Record<string, unknown> | null {
   const lookup = <T>(label: string, read: () => T | null, convert: (value: T) => Record<string, unknown>): Record<string, unknown> | null => {
     try {
       const value = read();
@@ -83,8 +97,6 @@ export function resourceReadMetadata(ctx: Context, type: string, id: string): Re
   };
   const db = () => toolVfsDatabase(ctx).getConnSafe(), repos = toolVfsRepos(ctx);
   if (type === 'notes') return lookup('note', () => toolNotes(ctx).repository.getNote(id, db()), note => ({ title: note.title, tags: note.tags, createdAt: note.createdAt, updatedAt: note.updatedAt ?? null }));
-  if (type === 'textbooks' || type === 'files' && id.startsWith('tb_')) return lookup('textbook', () => repos.textbooks.getTextbook(db(), id), book => ({
-    title: book.fileName, pageCount: book.pageCount ?? null, lastPage: book.lastPage ?? null, createdAt: book.createdAt, updatedAt: book.updatedAt ?? null }));
   if (type === 'exams') return lookup('exam', () => repos.exams.getExamSheet(db(), id), exam => {
     const images = previewImages(ctx, exam.previewJson);
     return { title: exam.examName ?? null, status: exam.status, createdAt: exam.createdAt, updatedAt: exam.updatedAt ?? null, hasPreviewImages: images.length > 0, previewImages: images };
@@ -93,9 +105,9 @@ export function resourceReadMetadata(ctx: Context, type: string, id: string): Re
     title: session.title, essayType: session.essay_type ?? null, totalRounds: session.total_rounds, createdAt: session.created_at, updatedAt: session.updated_at ?? null }));
   if (type === 'translations') return lookup('translation', () => repos.translations.getTranslation(db(), id), translation => ({
     title: translation.title ?? null, srcLang: translation.srcLang, tgtLang: translation.tgtLang, createdAt: translation.createdAt, updatedAt: translation.updatedAt ?? null }));
-  if (type === 'files') return lookup('file', () => repos.files.getFile(db(), id), file => {
-    const images = previewImagesFromString(ctx, file.previewJson);
-    if (images.length === 0 && isImage(file)) {
+  if (type === 'files') return lookup('file', () => file, file => {
+    const images = previewImages(ctx, preview, range);
+    if (images.length === 0 && isImage(file) && (!range || range.start === 1)) {
       for (const blobHash of new Set([file.blobHash, file.compressedBlobHash])) {
         if (!blobHash?.trim()) continue;
         const imagePath = previewImagePath(ctx, blobHash);
@@ -106,7 +118,8 @@ export function resourceReadMetadata(ctx: Context, type: string, id: string): Re
       }
     }
     return { fileName: file.fileName, fileType: file.fileType, mimeType: file.mimeType ?? null, size: file.size,
-      pageCount: file.pageCount ?? null, createdAt: file.createdAt, updatedAt: file.updatedAt ?? null,
+      ...(id.startsWith('tb_') ? { title: file.fileName, lastPage: file.lastPage ?? null } : {}),
+      pageCount: file.pageCount || uint(preview.totalPages) || null, createdAt: file.createdAt, updatedAt: file.updatedAt ?? null,
       hasExtractedText: file.extractedText !== undefined && rustTrim(file.extractedText) !== '',
       hasOcrPages: file.ocrPagesJson !== undefined && rustTrim(file.ocrPagesJson) !== '', hasPreviewImages: images.length > 0, previewImages: images };
   });
@@ -116,31 +129,44 @@ export function resourceReadMetadata(ctx: Context, type: string, id: string): Re
   ctx.logger.warn("[BuiltinResource] get metadata: unsupported resource type '%s' for %s", type, id);
   return null;
 }
-function totalPages(ctx: Context, type: string, id: string): number {
-  if (!['textbooks', 'textbook', 'files', 'file'].includes(type)) return 0;
-  try {
-    const raw = ocrJsonForResource(toolVfsDatabase(ctx).getConnSafe(), id);
-    return raw === null || rustTrim(raw) === '' ? 0 : parseOcrPages(raw, ctx.logger).length;
-  } catch { return 0; }
+function pageLabel(start: number, end: number): string {
+  return start === end ? String(start) : `${start}–${end}`;
 }
-function pagedContent(ctx: Context, type: string, id: string, pageStart: number, pageEnd: number,
-  readContent: () => string): [string, number] {
-  if (['textbooks', 'textbook', 'files', 'file'].includes(type)) {
-    const raw = ocrJsonForResource(toolVfsDatabase(ctx).getConnSafe(), id);
-    if (raw !== null && rustTrim(raw) !== '') {
-      const pages = parseOcrPages(raw, ctx.logger);
-      if (pages.length > 0) {
-        const start = Math.min(Math.max(0, pageStart - 1), pages.length - 1), end = Math.min(pageEnd, pages.length);
-        const content = joinOcrPagesText(pages.slice(start, end), start, '第', '页');
-        if (content !== undefined) {
-          ctx.logger.info('[DSTU::content_helpers] get_content_by_type_paged: SUCCESS - type=%s, id=%s, pages=%d-%d/%d', type, id, pageStart, pageEnd, pages.length);
-          return [content, pages.length];
-        }
-      }
-    }
-    ctx.logger.info('[DSTU::content_helpers] get_content_by_type_paged: no OCR pages, fallback to full content for id=%s', id);
+
+function pagedContent(ctx: Context, file: VfsFile, total: number | null, range: PageRange) {
+  if (total !== null && range.end > total) throw new Error(`请求的第 ${pageLabel(range.start, range.end)} 页超出文档范围（共 ${total} 页）。`);
+  const ocr = file.ocrPagesJson ? parseOcrPages(file.ocrPagesJson, ctx.logger) : [];
+  const extracted = file.extractedText;
+  const parts = extracted && (total === 1 || extracted.includes('\f')) ? extracted.split('\f') : [];
+  const native = total === null || parts.length === total ? parts : [];
+  const pages: (string | null)[] = [];
+  const missingPageRanges: PageRange[] = [];
+  let indexedPageCount = 0, firstIndexed = 0, lastIndexed = 0, next = range.start;
+  const length = Math.min(total ?? Infinity, Math.max(ocr.length, native.length));
+  for (let i = 0; i < length; i++) {
+    const text = rustTrim(native[i] ?? '') || ocr[i] || null;
+    if (text === null) continue;
+    const page = i + 1;
+    indexedPageCount++;
+    if (firstIndexed === 0) firstIndexed = page;
+    lastIndexed = page;
+    if (page < range.start || page > range.end) continue;
+    pages[page - range.start] = text;
+    if (page > next) missingPageRanges.push({ start: next, end: page - 1 });
+    next = page + 1;
   }
-  return [readContent(), 0];
+  if (next <= range.end) missingPageRanges.push({ start: next, end: range.end });
+  const content = joinOcrPagesText(pages, range.start - 1) ?? '';
+  const documentSize = total === null ? '文档总页数未知' : `文档共 ${total} 页`;
+  let hint = `返回第 ${pageLabel(range.start, range.end)} 页的文字，${documentSize}。`;
+  if (missingPageRanges.length > 0) {
+    const coverage = indexedPageCount === 0 ? '暂无可定位到具体页码的文字'
+      : lastIndexed - firstIndexed + 1 === indexedPageCount ? `当前仅有第 ${pageLabel(firstIndexed, lastIndexed)} 页的逐页文字`
+      : `当前有 ${indexedPageCount} 页可按页读取文字`;
+    const missing = missingPageRanges.map(r => pageLabel(r.start, r.end)).join('、');
+    hint = `第 ${missing} 页暂无可定位的文字。${documentSize}，${coverage}。`;
+  }
+  return { content, hint, indexedPageCount, missingPageRanges };
 }
 export function executeResourceRead(
   ctx: Context,
@@ -154,37 +180,41 @@ export function executeResourceRead(
   if (picked === null) throw new Error('Missing resource identifier. 请传入 resource_id/readResourceId/sourceId/resourceId，并可先调用 resource_list 或 unified_search 获取可用 ID。');
   const rawResolved = resolveReadTarget(ctx, picked[0]);
   const resolved = enforceScopedReadTarget(toolVfsDatabase(ctx).getConnSafe(), rawResolved, effectiveScope);
+  const range = resolved.resourceType === 'files' ? requestedPageRange(args) : null;
   const includeMetadata = typeof args.include_metadata === 'boolean' ? args.include_metadata : true;
   ctx.logger.debug('[BuiltinResourceExecutor] resource_read: requested_id=%s, resolved_id=%s, type=%s, include_metadata=%s', resolved.requestedId, resolved.readId, resolved.resourceType, includeMetadata);
   const startTime = performance.now();
   let metadata: Record<string, unknown> | null = null, metadataError: string | null = null;
-  if (includeMetadata) {
-    try { metadata = resourceReadMetadata(ctx, resolved.resourceType, resolved.readId); }
-    catch (error) { metadataError = detail(error); ctx.logger.warn('[BuiltinResourceExecutor] get metadata failed for %s: %s', resolved.readId, metadataError); }
+  let file: VfsFile | null = null;
+  let preview: Record<string, unknown> = {};
+  try {
+    if (resolved.resourceType === 'files') {
+      const conn = toolVfsDatabase(ctx).getConnSafe();
+      const id = resolveFileIdForReadWithConn(conn, resolved.readId);
+      if (id) file = toolVfsRepos(ctx).files.getFile(conn, id);
+      preview = filePreview(file?.previewJson);
+    }
+    if (includeMetadata || range) metadata = resourceReadMetadata(ctx, resolved.resourceType, resolved.readId, file, preview, range);
+  } catch (error) {
+    if (range) throw error;
+    metadataError = detail(error);
+    ctx.logger.warn('[BuiltinResourceExecutor] get metadata failed for %s: %s', resolved.readId, metadataError);
   }
+  if (range && !file) throw new Error(`未找到请求的文件 ${resolved.readId}。`);
   const images = Array.isArray(metadata?.previewImages) ? metadata.previewImages : [];
   const imageWithPreview = resolved.resourceType === 'files' && metadata !== null && isImage(metadata) && images.length > 0;
   const readContent = () => getContentByType({ database: toolVfsDatabase(ctx) }, resolved.resourceType, resolved.readId,
     { imageTextOnly: imageWithPreview });
-  const rawStart = uint(args.page_start), rawEnd = uint(args.page_end);
-  const pageStart = rawStart === null ? null : Math.max(1, rawStart), pageEnd = rawEnd === null ? null : Math.max(1, rawEnd);
   const offset = parseOffset(argumentsValue), maxBytes = parseMaxBytes(argumentsValue), expected = optionalExpectedHash(argumentsValue);
   const timeStart = typeof args.time_start === 'number' ? args.time_start : null, timeEnd = typeof args.time_end === 'number' ? args.time_end : null;
   let media: TranscriptRead | null = null;
-  if (resolved.resourceType === 'files' && pageStart === null) {
+  if (resolved.resourceType === 'files' && range === null) {
     try { media = readTranscriptRange(toolVfsDatabase(ctx).getConnSafe(), resolved.readId, timeStart, timeEnd); }
     catch (error) { ctx.logger.warn('[BuiltinResourceExecutor] transcript read failed for %s: %s', resolved.readId, detail(error)); }
   }
-  let logical: string, pages: number;
-  if (media !== null) { logical = media.content; pages = 0; }
-  else if (pageStart !== null) {
-    const end = Math.max(pageStart, pageEnd ?? pageStart);
-    ctx.logger.debug('[BuiltinResourceExecutor] resource_read paged: pages=%d-%d, type=%s', pageStart, end, resolved.resourceType);
-    [logical, pages] = pagedContent(ctx, resolved.resourceType, resolved.readId, pageStart, end, readContent);
-  } else {
-    logical = readContent();
-    pages = totalPages(ctx, resolved.resourceType, resolved.readId);
-  }
+  const pages = file?.pageCount || uint(preview.totalPages) || null;
+  const selected = range && file ? pagedContent(ctx, file, pages, range) : null;
+  const logical = selected?.content ?? media?.content ?? readContent();
   const hash = sha256HexSync(logical);
   if (expected !== null) checkExpectedHash(expected, hash);
   const page = pageUtf8Text(logical, offset, maxBytes), count = charCount(logical);
@@ -197,13 +227,20 @@ export function executeResourceRead(
     contentLength: utf8ByteLength(page.content), contentTruncated: page.truncated, sha256: hash, offset: page.offset,
     returned_bytes: page.returned_bytes, next_offset: page.next_offset, eof: page.eof, truncated: page.truncated,
     availability, previewImages: images, degradation, durationMs };
-  if (pages > 0) {
-    result.totalPages = pages;
-    if (pageStart !== null) {
-      const end = Math.min(pages, Math.max(pageStart, pageEnd ?? pageStart));
-      result.pageStart = pageStart; result.pageEnd = end;
-      result.hint = `当前返回第 ${pageStart}-${end} 页（共 ${pages} 页）。可通过 page_start/page_end 参数读取其他页。`;
-    } else result.hint = `本文档共 ${pages} 页。可通过 page_start/page_end 参数按页读取，避免一次加载全部内容。`;
+  if (file && !media) result.totalPages = pages;
+  if (range && selected) {
+    result.pageStart = range.start;
+    result.pageEnd = range.end;
+    result.indexedPageCount = selected.indexedPageCount;
+    result.hint = selected.hint;
+    if (selected.missingPageRanges.length) {
+      result.pageNotIndexed = true;
+      result.missingPageRanges = selected.missingPageRanges;
+      result.success = logical !== '';
+      result.degradation = { level: logical ? 'partial' : 'fallback', reasonCodes: ['page_not_indexed'], message: selected.hint };
+    }
+  } else if (pages !== null) {
+    result.hint = `本文档共 ${pages} 页。可通过 page_start/page_end 参数按页读取。`;
   }
   if (media !== null) {
     result.timeRange = media.range; result.mediaDurationMs = media.totalMs; result.mediaCitation = mediaCitation(resolved.readId, media.range.startMs);
@@ -211,17 +248,26 @@ export function executeResourceRead(
     if (media.truncated) hint += '请求超过 10 分钟，已截断。';
     if (media.range.endMs < media.totalMs) hint += `继续读传 time_start=${Math.floor(media.range.endMs / 1000)}。`;
     result.hint = hint;
-  } else if (timeStart !== null || timeEnd !== null) result.hint = '该资源没有已完成的音视频转写，已忽略 time_start/time_end。';
-  if (imageWithPreview && logical.trim() === '') {
-    result.hint = '这张图片暂无 OCR 文本，已附上原图供支持视觉的模型直接查看。';
+  } else if (!range && (timeStart !== null || timeEnd !== null)) result.hint = '该资源没有已完成的音视频转写，已忽略 time_start/time_end。';
+  if (images.length && logical.trim() === '' && (imageWithPreview || selected)) {
+    const reason = selected?.hint ?? '这张图片暂无 OCR 文本。';
+    result.hint = reason + '已提交原图视觉候选，见 previewImages。实际送达取决于模型是否支持看图、图片能否读取及本轮剩余额度（最多 4 张）。超额时可分轮读取。';
   }
-  if (metadata !== null) result.metadata = metadata;
+  if (selected?.missingPageRanges.length && file?.resourceId) {
+    const missingPreview = images.find(image => selected.missingPageRanges.some(
+      ({ start, end }) => image.pageIndex + 1 >= start && image.pageIndex + 1 <= end,
+    ));
+    if (missingPreview) {
+      result.hint = `${result.hint}可用 builtin-pdf_page_image 核对第 ${missingPreview.pageIndex + 1} 页，resource_id=${file.resourceId}，page_index=${missingPreview.pageIndex}。`;
+    }
+  }
+  if (metadata !== null && includeMetadata) result.metadata = metadata;
   if (metadataError !== null) result.metadata_error = `Failed to retrieve metadata for '${resolved.readId}': ${metadataError}. The content is still available.`;
   else if (metadata === null && includeMetadata) result.metadata_error = 'Metadata not found for this resource. The content is still available.';
   fitResourceReadResult(result, page.offset, utf8ByteLength(logical));
   if (result.truncated === true) {
     const next = uint(result.next_offset) ?? page.next_offset, returned = uint(result.returned_bytes) ?? 0;
-    const hint = pages > 0 ? `请缩小 page_start/page_end 范围，或用 offset=${next} 继续读取（共 ${pages} 页）。` : `请用 offset=${next} 继续读取剩余内容。`;
+    const hint = pages !== null ? `请缩小 page_start/page_end 范围，或用 offset=${next} 继续读取（共 ${pages} 页）。` : `请用 offset=${next} 继续读取剩余内容。`;
     result.truncationNotice = `内容过长已分页：逻辑内容 ${count} 字符，本次返回 ${returned} 字节。${hint}`;
   }
   return result;

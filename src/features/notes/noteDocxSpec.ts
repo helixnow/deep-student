@@ -1,11 +1,12 @@
 /**
  * 笔记 Markdown → DOCX spec（后端 `generate_docx_from_spec` 的输入）。纯函数，便于单测。
  *
- * - 标题 / 段落 / 列表 / 表格 / 代码 / 引用（→ note 段）/ 图片（→ image 块，图注取紧随其后的
- *   整段斜体，或图片 alt）；表格前的整段加粗视为表名。
+ * - 标题 / 段落 / 列表 / 表格 / 代码 / 引用（→ note 段）/ 分隔线（→ pagebreak）/ 图片（→ image 块，
+ *   图注取紧随其后的整段斜体，或图片 alt）；表格前的整段加粗视为表名。
  * - 图片 src 原样下发：`notes_assets/…` 由后端在应用数据目录内解析，`data:` 直接内嵌，
  *   远程图片后端不联网，退化为占位文字。
- * - `[媒体@id:mm:ss]` 时间戳锚点在 Word 中渲染为「[mm:ss]」（资源 ID 对读者无意义）。
+ * - 外部链接保留 `[text](https://...)` 格式交由后端渲染原生超链接；
+ *   媒体与本地资源锚点（`[媒体@id:mm:ss]`、`pdfref://`、`media://` 等）转为人类可读出处文字。
  */
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
@@ -23,7 +24,8 @@ export type DocxBlock =
   | { type: 'table'; rows: string[][]; header?: boolean; caption?: string }
   | { type: 'code'; text: string }
   | { type: 'math'; text: string }
-  | { type: 'image'; src?: string; data?: string; caption?: string; alt?: string };
+  | { type: 'image'; src?: string; data?: string; caption?: string; alt?: string }
+  | { type: 'pagebreak' };
 
 export interface DocxSpec {
   title: string;
@@ -33,15 +35,137 @@ export interface DocxSpec {
   blocks: DocxBlock[];
 }
 
-const MEDIA_ANCHOR_RE = /\[媒体@[^\]:\s]+:((?:\d+:)?\d{1,2}:\d{2})\]/g;
+const MEDIA_ANCHOR_RE = /\[媒体@([^\]:\s]+):((?:\d+:)?\d{1,2}:\d{2})\]/g;
+const PDF_ANCHOR_RE = /\[PDF@([^\]:\s]+):(\d+(?:-\d+)?)\]/g;
 const FRONT_MATTER_RE = /^---\r?\n[\s\S]*?\r?\n---\r?\n/;
+const OPAQUE_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})$/i;
 
 export function stripFrontMatter(markdown: string): string {
   return markdown.replace(FRONT_MATTER_RE, '');
 }
 
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function formatReadableSourceId(rawId: string): string | null {
+  const decoded = safeDecode(rawId).replace(/^\/+|\/+$/g, '').trim();
+  if (!decoded || OPAQUE_ID_RE.test(decoded)) return null;
+  return decoded;
+}
+
+function formatSecondsAsTimestamp(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^(?:\d+:)?\d{1,2}:\d{2}$/.test(trimmed)) return trimmed;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function parseQueryAndHashParams(url: string): URLSearchParams {
+  const params = new URLSearchParams();
+  const queryStart = url.indexOf('?');
+  const hashStart = url.indexOf('#');
+  if (queryStart >= 0) {
+    const queryEnd = hashStart > queryStart ? hashStart : url.length;
+    const qp = new URLSearchParams(url.slice(queryStart + 1, queryEnd));
+    qp.forEach((v, k) => params.set(k, v));
+  }
+  if (hashStart >= 0) {
+    const hash = url.slice(hashStart + 1);
+    if (hash.includes('=')) {
+      const hp = new URLSearchParams(hash);
+      hp.forEach((v, k) => { if (!params.has(k)) params.set(k, v); });
+    }
+  }
+  return params;
+}
+
+function extractLocalLinkPath(url: string, protocol: string): string {
+  const withoutProto = url.slice(protocol.length);
+  const cutIdx = withoutProto.search(/[?#]/);
+  return (cutIdx >= 0 ? withoutProto.slice(0, cutIdx) : withoutProto).replace(/^\/+/, '');
+}
+
+function formatLocalResourceLink(label: string, url: string): string {
+  const lower = url.toLowerCase();
+  const params = parseQueryAndHashParams(url);
+
+  let kind: 'pdf' | 'media' | 'note' | null = null;
+  let rawId = '';
+  if (lower.startsWith('pdfref://')) {
+    kind = 'pdf';
+    rawId = extractLocalLinkPath(url, 'pdfref://');
+  } else if (lower.startsWith('media://')) {
+    kind = 'media';
+    rawId = extractLocalLinkPath(url, 'media://');
+  } else if (lower.startsWith('noteref://')) {
+    kind = 'note';
+    rawId = extractLocalLinkPath(url, 'noteref://');
+  } else if (lower.startsWith('ds-anchor://')) {
+    const rest = extractLocalLinkPath(url, 'ds-anchor://');
+    const parts = rest.split('/').filter(Boolean);
+    const kindIdx = parts[0] === 'v1' ? 1 : 0;
+    const anchorKind = parts[kindIdx]?.toLowerCase();
+    rawId = parts.slice(kindIdx + 1).join('/');
+    if (anchorKind === 'pdf') kind = 'pdf';
+    else if (anchorKind === 'media' || anchorKind === 'audio' || anchorKind === 'video') kind = 'media';
+    else if (anchorKind === 'note') kind = 'note';
+  }
+
+  if (!kind) return label || url;
+
+  const sourceId = formatReadableSourceId(rawId);
+  const details: string[] = [];
+
+  if (sourceId && !label.includes(sourceId)) {
+    details.push(`来源：${sourceId}`);
+  }
+
+  if (kind === 'pdf') {
+    const pageRaw = params.get('page') ?? params.get('p');
+    const pageNum = pageRaw ? Number.parseInt(pageRaw, 10) : NaN;
+    if (Number.isFinite(pageNum) && pageNum > 0) {
+      const hasPageInLabel = /第\s*\d+\s*页|\bp\.?\s*\d+\b|\bpage\s*\d+\b/i.test(label);
+      if (!hasPageInLabel) details.push(`第 ${pageNum} 页`);
+    }
+  } else if (kind === 'media') {
+    const timeRaw = params.get('t') ?? params.get('time') ?? params.get('start');
+    const ts = timeRaw ? formatSecondsAsTimestamp(timeRaw) : null;
+    if (ts && !label.includes(ts)) {
+      details.push(ts);
+    }
+  }
+
+  if (!label) {
+    const fallbackKind = kind === 'pdf' ? 'PDF' : kind === 'media' ? '媒体' : '笔记';
+    return details.length > 0 ? `[${fallbackKind} ${details.join(' · ')}]` : `[${fallbackKind}来源]`;
+  }
+  return details.length > 0 ? `${label}（${details.join(' · ')}）` : label;
+}
+
 function cleanText(text: string): string {
-  return text.replace(MEDIA_ANCHOR_RE, '[$1]').replace(/[ \t]+\n/g, '\n').trim();
+  return text
+    .replace(MEDIA_ANCHOR_RE, (_match, rawId: string, timestamp: string) => {
+      const source = formatReadableSourceId(rawId);
+      return source ? `[媒体来源：${source} ${timestamp}]` : `[媒体片段 ${timestamp}]`;
+    })
+    .replace(PDF_ANCHOR_RE, (_match, rawId: string, pageRange: string) => {
+      const source = formatReadableSourceId(rawId);
+      return source ? `[PDF来源：${source} 第 ${pageRange} 页]` : `[PDF 第 ${pageRange} 页]`;
+    })
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
 }
 
 function phrasingText(nodes: PhrasingContent[]): string {
@@ -60,6 +184,16 @@ function phrasingText(nodes: PhrasingContent[]): string {
       case 'html':
         out += n.value.replace(/<[^>]+>/g, '');
         break;
+      case 'link': {
+        const label = phrasingText(n.children).trim();
+        const url = (n.url ?? '').trim();
+        if (/^https?:\/\//i.test(url)) {
+          out += `[${label || url}](${url})`;
+        } else {
+          out += formatLocalResourceLink(label, url);
+        }
+        break;
+      }
       default:
         if ((n as { type?: string }).type === 'inlineMath' && 'value' in n && typeof (n as { value?: unknown }).value === 'string') {
           out += `$${(n as { value: string }).value}$`;
@@ -188,6 +322,9 @@ export function markdownToDocxBlocks(markdown: string): DocxBlock[] {
         break;
       case 'math':
         blocks.push({ type: 'math', text: node.value });
+        break;
+      case 'thematicBreak':
+        blocks.push({ type: 'pagebreak' });
         break;
       case 'html': {
         const text = cleanText(node.value.replace(/<[^>]+>/g, ''));

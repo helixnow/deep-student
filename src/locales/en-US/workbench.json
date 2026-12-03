@@ -173,7 +173,7 @@
         "actions": "Open lists, focus items, switch views, search, and filter"
       },
       "files": {
-        "name": "Files",
+        "name": "Library",
         "actions": "Open folders, reveal or select resources, navigate, search, change view, and sort"
       },
       "exam": {
@@ -324,7 +324,7 @@
     "file": "File",
     "filePreview": "File Preview",
     "mindmap": "Mind Map",
-    "files": "Files",
+    "files": "Library",
     "todo": "Todo",
     "skills": "Skills",
     "templates": "Templates",
@@ -367,7 +367,7 @@
     "noMatches": "No matching content",
     "tryAnotherSearch": "Try another search",
     "empty": "Nothing here yet",
-    "createHint": "Create one and start here without opening Files first.",
+    "createHint": "Create one and start here without opening Library first.",
     "open": "Open",
     "library": "Library",
     "all": "All",
@@ -528,7 +528,7 @@
     "title": "Your Study Desktop",
     "hint": "Open apps from the Dock below to get started — windows can be freely arranged, tiled and compared side by side.",
     "actionsLabel": "Quick start",
-    "actionFiles": "Open Files",
+    "actionFiles": "Open Library",
     "actionRestoreSession": "Restore last desktop",
     "actionRestoreSessionCount_one": "Restore last desktop (1 window)",
     "actionRestoreSessionCount_other": "Restore last desktop ({{count}} windows)",
@@ -592,7 +592,7 @@
   "desktopMenu": {
     "label": "Desktop menu",
     "newChat": "New chat",
-    "openFiles": "Open Files",
+    "openFiles": "Open Library",
     "allApps": "All Apps…",
     "arrange": "Arrange windows",
     "tileAll": "Tile all windows",
@@ -643,7 +643,7 @@
       "title": "Global search & study flow",
       "search": "Search apps, commands, and study materials",
       "settings": "Open system settings",
-      "quickLook": "Quick-preview selected item in Files (press again to close)",
+      "quickLook": "Quick-preview selected item in Library (press again to close)",
       "spaceKey": "Space",
       "escapeExit": "Exit immersive mode, window overview, or current popover"
     }
@@ -685,7 +685,7 @@
   "content": {
     "loading": "Loading content…",
     "missingResource": "Missing resource identifier; this window cannot be opened",
-    "missingResourceHint": "Reopen from Files, or check that the resource still exists.",
+    "missingResourceHint": "Reopen from Library, or check that the item still exists.",
     "confirmCloseUnsaved": "This content has unsaved changes. Close the window anyway?",
     "unsavedTitle": "You have unsaved changes. Leave anyway?",
     "saveAndClose": "Save & Close",
@@ -704,7 +704,7 @@
   },
   "mindmap": {
     "loading": "Loading mind map…",
-    "missingResourceHint": "Reopen the mind map from Files, or check that it still exists."
+    "missingResourceHint": "Reopen the mind map from Library, or check that it still exists."
   },
   "files": {
     "dragOut": {
@@ -1441,17 +1441,17 @@
     "briefingNoDueShort": "0 due"
   },
   "stagePresets": {
-    "groupLabel": "Study stage presets",
-    "deepReadingMap": "Read & Map",
-    "deepReadingMapHint": "Read PDFs or lectures on the left while building a mind map on the right",
-    "noteCocreation": "Note & AI",
-    "noteCocreationHint": "Write notes or mind maps on the left with AI co-creation on the right",
-    "practiceCorrection": "Practice & Fix",
-    "practiceCorrectionHint": "Practice flashcards or exams on the left with mistake review on the right",
+    "groupLabel": "Window layouts",
+    "deepReadingMap": "Split Read",
+    "deepReadingMapHint": "Read materials or lectures on the left while mapping key ideas on the right",
+    "noteCocreation": "Read & Note",
+    "noteCocreationHint": "Take notes on the left with AI help on the right",
+    "practiceCorrection": "Practice",
+    "practiceCorrectionHint": "Review flashcards or quizzes on the left and review mistakes on the right",
     "freeformDesktop": "Freeform",
-    "freeformDesktopHint": "Restore freeform floating window positions",
-    "toggleSidecar": "Toggle AI companion sidecar",
-    "toggleDualReader": "Toggle dual-reader split (2 sources + MindMap hub)",
+    "freeformDesktopHint": "Arrange windows freely",
+    "toggleSidecar": "Toggle AI side panel",
+    "toggleDualReader": "Toggle dual-document split view",
     "spaceRestored": "Restored study space layout"
   },
   "safeModeBanner": {

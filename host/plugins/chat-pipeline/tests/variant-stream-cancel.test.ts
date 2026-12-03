@@ -61,14 +61,13 @@ const closedWithin = (stream: HeldStream, ms: number) => Promise.race([stream.cl
   new Promise<'still open'>(resolve => setTimeout(() => resolve('still open'), ms).unref())]);
 
 describe('multi_variant.rs variant LLM call cancellation (service entry, real HTTP)', () => {
-  it('idle timeout cancels the upstream HTTP stream and fails the variant with the Rust timeout error', async () => {
+  it('idle timeout cancels the upstream HTTP stream and fails the variant with a recoverable timeout', async () => {
     host.ctx.settings.save('chat.stream.timeout_ms', '1');
     const t = variantMessage();
     try {
       await expect(host.ctx.chatPipeline.executeVariantRetry(window, t.sessionId, t.assistantId, t.variantId, 'cfg-held',
         'held question', [], {}, { enableThinking: false, memoryEnabled: false }, new AbortController().signal))
-        // error.rs:105 Display of ChatV2Error::Timeout.
-        .rejects.toThrow(/^Tool execution timeout: LLM stream timed out: no data received for \d+s$/);
+        .rejects.toMatchObject({ kind: 'Timeout', details: { phase: 'mid-stream', retryable: true } });
       const stream = await t.held;
       expect(await closedWithin(stream, 5_000)).toEqual({ socketDestroyed: true, writableEnded: false });
       const streamEvent = t.streamEvent();
@@ -77,7 +76,7 @@ describe('multi_variant.rs variant LLM call cancellation (service entry, real HT
       expect(t.trace().filter(name => name.startsWith(streamEvent!) && name !== `${streamEvent}_start` && name !== `${streamEvent}_id`)).toEqual([]);
       expect(await host.ctx.llm.consumePendingCancel(streamEvent!)).toBe(false);
       const variant = host.ctx.chatSession.getMessage(t.assistantId)!.variants!.find(v => v.id === t.variantId)!;
-      expect(variant).toMatchObject({ status: 'error', error: expect.stringMatching(/^LLM stream timed out: no data received for \d+s$/) });
+      expect(variant).toMatchObject({ status: 'error', error: expect.stringContaining('You can continue from the partial reply.') });
     } finally { host.ctx.settings.save('chat.stream.timeout_ms', ''); }
   }, 40_000);
 

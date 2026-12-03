@@ -88,25 +88,24 @@ export function accumulateGoalUsage(connection: Connection, events: GoalUsageEve
 export interface AgentsInstructionsPorts {
   connection: Connection;
   /** runtime_roots::workspace_root; throws when the owner cannot resolve it. */
-  workspaceRoot(): string;
+  workspaceRoot(sessionId: string): { path: string; configured: boolean };
   loadAgentsInstructions(workspaceRoot: string | null): string | null;
   /** `Path::is_dir`: false on any metadata error. */
   isDirectory(path: string): boolean;
-  cwd(): string | null;
   log: Log;
 }
 
-/** prompt.rs:200 resolve_session_workspace_root: group project root → workspace root → cwd. */
+/** prompt.rs:200 resolve_session_workspace_root: only explicitly bound project or workspace roots may supply instructions. */
 export function resolveSessionWorkspaceRoot(ports: AgentsInstructionsPorts, sessionId: string): string | null {
   const preferred = groupPreferredProjectRoot(ports, sessionId);
   if (preferred !== null && ports.isDirectory(preferred)) return preferred;
   try {
-    const root = ports.workspaceRoot();
-    if (ports.isDirectory(root)) return root;
+    const root = ports.workspaceRoot(sessionId);
+    if (root.configured && ports.isDirectory(root.path)) return root.path;
   } catch (error) {
     ports.log.debug(`[ChatV2::pipeline] workspace runtime root unavailable for AGENTS.md (session=${sessionId}): ${errorMessage(error)}`);
   }
-  return ports.cwd();
+  return null;
 }
 
 /** runtime_roots.rs:1429 resolve_group_preferred_runtime_root → project_root_path only. */
@@ -131,16 +130,17 @@ function groupPreferredProjectRoot(ports: AgentsInstructionsPorts, sessionId: st
 
 /** prompt.rs:194 load_project_agents_instructions. */
 export function loadProjectAgentsInstructions(ports: AgentsInstructionsPorts, sessionId: string): string | null {
-  return ports.loadAgentsInstructions(resolveSessionWorkspaceRoot(ports, sessionId));
+  const root = resolveSessionWorkspaceRoot(ports, sessionId);
+  return root === null ? null : ports.loadAgentsInstructions(root);
 }
 
-/** tool_loop.rs:1618/1680 record_llm_usage_cache_ext(CallerType::ChatV2, …, duration None). */
+/** Record a completed provider round through the usage ledger owner. */
 export function recordRoundUsage(usage: Pick<LlmUsageService, 'recordLlmUsageCacheExt'>, record: RoundUsageRecord): void {
   usage.recordLlmUsageCacheExt({
     callerType: 'chat_v2', model: record.model, promptTokens: record.promptTokens,
     completionTokens: record.completionTokens, reasoningTokens: record.reasoningTokens,
     cachedTokens: record.cachedTokens, cacheWriteTokens: record.cacheWriteTokens, sessionId: record.sessionId,
-    durationMs: null, success: record.success, errorMessage: record.errorMessage,
+    durationMs: record.durationMs, success: record.success, errorMessage: record.errorMessage,
     adapter: record.protocol, tokenSource: record.tokenSource,
   });
 }

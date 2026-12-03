@@ -6,6 +6,7 @@
  */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
+import { escapeLikePattern } from './resources.ts';
 
 export interface ReadEntityInspection {
   readonly exists: boolean;
@@ -119,26 +120,55 @@ export function loadExcludedSystemAndMemoryFolderIdsWithConn(
   return expanded;
 }
 
-export function loadUnassignedRootFolderIdsWithConn(
+export function loadUnassignedFolderRootsWithConn(
   conn: SqlExecutor,
-  excludedFolderIds: ReadonlySet<string>,
-): Set<string> {
-  if (!hasTable(conn, 'folders')) return new Set();
+  blockedFolderIds: ReadonlySet<string>,
+): Map<string, string> {
+  if (!hasTable(conn, 'folders')) return new Map();
   const profileCols = tableColumns(conn, 'vfs_study_space_profiles');
   const assigned = ['root_folder_id', 'memory_folder_id'].filter(column => profileCols.has(column));
-  const rows = conn.all<{ id: string }>(
+  const rows = conn.all<{ id: string; root_title: string }>(
     `WITH RECURSIVE blocked(id) AS (
        SELECT value FROM json_each(?1)
        ${assigned.map(column => `UNION SELECT ${column} FROM vfs_study_space_profiles WHERE ${column} IS NOT NULL`).join('\n')}
-     ), unassigned(id) AS (
-       SELECT id FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL AND id NOT IN (SELECT id FROM blocked)
+     ), unassigned(id, root_title) AS (
+       SELECT id, title FROM folders WHERE parent_id IS NULL AND deleted_at IS NULL AND id NOT IN (SELECT id FROM blocked)
        UNION ALL
-       SELECT f.id FROM folders f JOIN unassigned u ON f.parent_id = u.id
+       SELECT f.id, u.root_title FROM folders f JOIN unassigned u ON f.parent_id = u.id
        WHERE f.deleted_at IS NULL AND f.id NOT IN (SELECT id FROM blocked)
-     ) SELECT id FROM unassigned`,
-    [JSON.stringify([...excludedFolderIds])],
+     ) SELECT id, root_title FROM unassigned`,
+    [JSON.stringify([...blockedFolderIds])],
   );
-  return new Set(rows.map(row => row.id));
+  return new Map(rows.map(row => [row.id, row.root_title]));
+}
+
+export interface FileKeywordFilter {
+  query: string;
+  types: readonly string[];
+  favoritesOnly?: boolean;
+}
+
+/** Scope before ranking so another folder's matches cannot exhaust the search window. */
+export function matchingFolderFilesWithConn(conn: SqlExecutor, folders: readonly string[],
+  excluded: ReadonlySet<string>, filter: FileKeywordFilter, limit = -1): Array<{ id: string; folderId: string }> {
+  if (!folders.length || (filter.types.length && !filter.types.some(t => ['file', 'textbook', 'image'].includes(t)))) return [];
+  return conn.all<{ id: string; folderId: string }>(
+    `SELECT f.id, fi.folder_id AS folderId
+     FROM folder_items fi JOIN files f ON f.id = fi.item_id
+     WHERE fi.folder_id IN (SELECT value FROM json_each(?1)) AND fi.deleted_at IS NULL
+       AND f.status = 'active' AND f.deleted_at IS NULL AND (?2 = 0 OR f.is_favorite = 1)
+       AND NOT (length(trim(f.file_name)) > 4 AND substr(trim(f.file_name), 1, 2) = '__' AND substr(trim(f.file_name), -2) = '__')
+       AND (?3 = '[]' OR CASE WHEN f.mime_type LIKE '%pdf%' OR f.file_name LIKE '%.pdf' THEN 'textbook'
+                              WHEN f."type" = 'image' THEN 'image' ELSE 'file' END IN (SELECT value FROM json_each(?3)))
+       AND NOT EXISTS (SELECT 1 FROM folder_items other WHERE other.item_id = f.id AND other.deleted_at IS NULL
+                       AND other.folder_id IN (SELECT value FROM json_each(?4)))
+       AND (f.file_name LIKE ?5 ESCAPE '\\' OR EXISTS (
+         SELECT 1 FROM vfs_index_units u JOIN vfs_index_segments s ON s.unit_id = u.id
+         WHERE u.resource_id = f.resource_id AND s.content_text LIKE ?5 ESCAPE '\\'))
+     ORDER BY f.updated_at DESC, f.id LIMIT ?6`,
+    [JSON.stringify(folders), filter.favoritesOnly ? 1 : 0, JSON.stringify(filter.types),
+      JSON.stringify([...excluded]), `%${escapeLikePattern(filter.query)}%`, limit],
+  );
 }
 
 export function loadItemFolderIdsMapWithConn(conn: SqlExecutor, itemIds: readonly string[]): Map<string, string[]> {

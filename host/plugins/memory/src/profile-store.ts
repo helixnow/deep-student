@@ -342,6 +342,7 @@ export class MemoryProfileStore {
         () => `rule_${globalThis.crypto.randomUUID().slice(0, 8)}`,
       );
       if (!result.changed) {
+        if (result.rule.expiresAt != null) return result;
         const reconciledProfile = this.reconcileProfileAgainstHardRule(result.rule, options);
         return reconciledProfile.changed ? { ...result, reconciledProfile } : result;
       }
@@ -422,6 +423,8 @@ export class MemoryProfileStore {
         sessionId: options.sessionId ?? null, durationMs: 0,
         extraJson: JSON.stringify({ rule_id: result.rule.id, version: committed.version }),
       });
+      // Temporary rules suppress contradicting preferences only while rendering the active rule.
+      if (result.rule.expiresAt != null) return { doc: committed, rule: result.rule, changed: true };
       const reconciledProfile = this.reconcileProfileAgainstHardRule(result.rule, options);
       return { doc: committed, rule: result.rule, changed: true, reconciledProfile };
     }

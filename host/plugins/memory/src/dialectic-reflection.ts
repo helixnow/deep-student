@@ -13,7 +13,7 @@
  * Pure deterministic analysis (no LLM required; never mutates silently).
  */
 import {
-  isChineseDominantText, normalizeRuleScope, parseScopeBinding,
+  isHardRuleActive, isChineseDominantText, normalizeRuleScope, parseScopeBinding,
   type HardRulesDocument, type MemoryHardRule, type MemoryScopeBinding,
 } from './hard-rules.ts';
 import type { LearnerProfile } from './learner-profile.ts';
@@ -444,7 +444,7 @@ function splitPreferenceClauses(text: string): string[] {
 }
 
 function shouldRuleReconcilePreference(
-  rule: Pick<MemoryHardRule, 'scope' | 'binding'>,
+  rule: Pick<MemoryHardRule, 'scope' | 'binding' | 'expiresAt'>,
   prefText: string,
   targetBinding?: MemoryScopeBinding | null,
 ): boolean {
@@ -475,9 +475,10 @@ function shouldRuleReconcilePreference(
  */
 export function reconcileProfilePreferencesWithRule(
   profile: LearnerProfile,
-  rule: Pick<MemoryHardRule, 'id' | 'instruction' | 'scope' | 'binding'>,
+  rule: Pick<MemoryHardRule, 'id' | 'instruction' | 'scope' | 'binding' | 'expiresAt'>,
   options: { respectRuleScope?: boolean; targetBinding?: MemoryScopeBinding | null } = {},
 ): ProfileReconciliationResult {
+  if (!isHardRuleActive(rule)) return { changed: false, superseded: [] };
   const respectScope = options.respectRuleScope ?? true;
   const superseded: SupersededPreference[] = [];
   let changed = false;
@@ -658,9 +659,10 @@ export function runDialecticReflection(input: DialecticReflectionInput): Dialect
   const profileBudgetRatio = input.profileMaxChars > 0 ? input.profileChars / input.profileMaxChars : 0;
 
   const proposals: DialecticProposal[] = [];
+  const activeRules = input.hardRules.rules.filter(isHardRuleActive);
 
   // 0. Semantic rule contradictions should surface first as high-priority attention items
-  for (const conflict of detectRuleConflicts(input.hardRules.rules)) {
+  for (const conflict of detectRuleConflicts(activeRules)) {
     proposals.push(conflict);
   }
 
@@ -704,13 +706,13 @@ export function runDialecticReflection(input: DialecticReflectionInput): Dialect
   }
 
   // 3. Explicit preferences in profile that aren't yet promoted to L1 HardRules
-  const existingRuleNorms = new Set(input.hardRules.rules.map(r => normalizeForMatch(r.instruction)));
+  const existingRuleNorms = new Set(activeRules.map(r => normalizeForMatch(r.instruction)));
   for (const pref of input.learnerProfile.preferences.others) {
     const trimmed = pref.trim();
     if (!trimmed || trimmed.length < 6) continue;
     const norm = normalizeForMatch(trimmed);
     const alreadyCovered = [...existingRuleNorms].some(rn => rn.includes(norm) || norm.includes(rn));
-    const contradictingRule = input.hardRules.rules.find(
+    const contradictingRule = activeRules.find(
       rule => detectTextContradiction(rule.instruction, trimmed) !== null,
     );
     if (contradictingRule) {

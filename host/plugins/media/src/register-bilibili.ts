@@ -103,11 +103,11 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
         },
       };
     },
-    playInfo: async (fileId, qn, epoch, attempt, fresh) => {
+    playInfo: async (fileId, qn, epoch, attempt, fresh, probe) => {
       const database = vfsDatabase();
       return await playInfoFor(
         await biliDeps(), database, linkItemRepos(vfsRepo()),
-        fileId, qn, epoch, attempt, fresh);
+        fileId, qn, epoch, attempt, fresh, probe);
     },
     remember: (key, info) => { rememberSource(key, info); },
     emitError: payload => {

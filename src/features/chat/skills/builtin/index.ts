@@ -1039,26 +1039,41 @@ export const chatAnkiSkill: SkillDefinition = {
     {
       name: 'builtin-chatanki_set_library_suspended',
       description:
-        '暂停或恢复完整卡片库中的一张已入队卡片。必须使用 list_library_cards 最新 reviewState.reviewVersion，且只能响应用户对明确目标的明确意图。',
+        '暂停或恢复完整卡片库中的单张或批量（最多 100 张）已入队卡片。单卡传 cardId + expectedReviewVersion；批量传 items 数组（每项含 cardId 与 expectedReviewVersion）。必须使用 list_library_cards 最新 reviewState.reviewVersion，且只能响应用户对明确目标的明确意图。',
       inputSchema: {
         type: 'object',
         properties: {
           cardId: {
             type: 'string',
             minLength: 1,
-            description: 'list_library_cards 返回的真实卡片 ID。',
+            description: '单卡模式：list_library_cards 返回的真实卡片 ID（不可与 items 同时传入）。',
           },
           expectedReviewVersion: {
             type: 'integer',
             minimum: 0,
-            description: '同一次 list_library_cards 返回的 reviewState.reviewVersion。',
+            description: '单卡模式：同一次 list_library_cards 返回的 reviewState.reviewVersion。',
+          },
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            description: '批量模式（1-100 张）：需暂停或恢复的卡片列表（不可与 cardId 同时传入）。',
+            items: {
+              type: 'object',
+              properties: {
+                cardId: { type: 'string', minLength: 1 },
+                expectedReviewVersion: { type: 'integer', minimum: 0 },
+              },
+              required: ['cardId', 'expectedReviewVersion'],
+              additionalProperties: false,
+            },
           },
           suspended: {
             type: 'boolean',
             description: 'true=暂停，false=恢复。',
           },
         },
-        required: ['cardId', 'expectedReviewVersion', 'suspended'],
+        required: ['suspended'],
         additionalProperties: false,
       },
     },

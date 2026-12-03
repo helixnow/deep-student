@@ -42,6 +42,7 @@ export interface MemoryHardRule {
   binding?: MemoryScopeBinding;
   origin: HardRuleOrigin;
   pinned: boolean;
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,6 +60,7 @@ export interface HardRuleUpsertInput {
   binding?: MemoryScopeBinding | null;
   origin?: HardRuleOrigin;
   pinned?: boolean;
+  expiresAt?: string | number | null;
 }
 
 export function clampHardRulesMaxChars(raw: number | null | undefined): number {
@@ -239,6 +241,18 @@ function parsePersistedBinding(raw: unknown): MemoryScopeBinding | null {
   });
 }
 
+function expiryMillis(value: string | number): number {
+  if (typeof value === 'number' || /^-?\d+$/.test(value.trim())) {
+    const epoch = Number(value);
+    return Math.abs(epoch) < 1e11 ? epoch * 1000 : epoch;
+  }
+  return Date.parse(value);
+}
+
+export function isHardRuleActive(rule: Pick<MemoryHardRule, 'expiresAt'>): boolean {
+  return rule.expiresAt == null || expiryMillis(rule.expiresAt) > Date.now();
+}
+
 export function hardRulesFromJson(json: string): HardRulesDocument | null {
   let parsed: unknown;
   try { parsed = JSON.parse(json); } catch { return null; }
@@ -256,6 +270,9 @@ export function hardRulesFromJson(json: string): HardRulesDocument | null {
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     const instruction = typeof rec.instruction === 'string' ? normalizeRuleInstruction(rec.instruction) : '';
     if (id === '' || instruction === '' || seenIds.has(id)) continue;
+    const expiry = rec.expiresAt;
+    if (expiry != null && ((typeof expiry !== 'string' && typeof expiry !== 'number')
+      || !Number.isFinite(new Date(expiryMillis(expiry)).getTime()))) continue;
     seenIds.add(id);
     const persistedBinding = parsePersistedBinding(rec.binding);
     const binding = parseScopeBinding(typeof rec.scope === 'string' ? rec.scope : 'global', persistedBinding);
@@ -267,6 +284,7 @@ export function hardRulesFromJson(json: string): HardRulesDocument | null {
       binding,
       origin: isOrigin(rec.origin) ? rec.origin : 'user_explicit',
       pinned: rec.pinned === true,
+      ...(expiry === undefined ? {} : { expiresAt: expiry === null ? null : new Date(expiryMillis(expiry)).toISOString() }),
       createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : updated_at,
       updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : updated_at,
     });
@@ -295,6 +313,14 @@ export function upsertHardRule(
   if (ruleCharLength(instruction) > MAX_SINGLE_RULE_CHARS) {
     throw new Error(`Invalid hard rule: single rule exceeds ${MAX_SINGLE_RULE_CHARS} chars`);
   }
+  let expiresAt: string | null | undefined;
+  if (input.expiresAt != null) {
+    const date = new Date(expiryMillis(input.expiresAt));
+    if (!Number.isFinite(date.getTime())) throw new Error('Invalid hard rule expiry');
+    expiresAt = date.toISOString();
+  } else {
+    expiresAt = input.expiresAt;
+  }
   const binding = parseScopeBinding(input.scope, input.binding);
   const scope = formatScopeBinding(binding);
   const origin: HardRuleOrigin = input.origin ?? 'user_explicit';
@@ -319,7 +345,8 @@ export function upsertHardRule(
       && prev.scope === scope
       && (prev.binding?.label ?? null) === (mergedBinding.label ?? null)
       && prev.pinned === nextPinned
-      && prev.origin === nextOrigin;
+      && prev.origin === nextOrigin
+      && (expiresAt === undefined || (prev.expiresAt ?? null) === expiresAt);
     if (same) {
       return { doc: current, rule: prev, changed: false };
     }
@@ -330,6 +357,7 @@ export function upsertHardRule(
       binding: mergedBinding,
       origin: nextOrigin,
       pinned: nextPinned,
+      ...(expiresAt === undefined ? {} : { expiresAt }),
       updatedAt: nowRfc3339,
     };
     rules[existingIndex] = updated;
@@ -347,6 +375,7 @@ export function upsertHardRule(
     binding,
     origin,
     pinned: input.pinned ?? (origin === 'user_explicit'),
+    ...(expiresAt === undefined ? {} : { expiresAt }),
     createdAt: nowRfc3339,
     updatedAt: nowRfc3339,
   };
@@ -426,6 +455,7 @@ export function filterHardRulesForScope(
   if (filter?.contextLabel?.trim()) topicCandidates.add(filter.contextLabel.trim().toLowerCase());
 
   const matched = rules.filter((r) => {
+    if (!isHardRuleActive(r)) return false;
     const b = r.binding ?? parseScopeBinding(r.scope);
     switch (b.kind) {
       case 'global':
@@ -471,7 +501,8 @@ function displayScopeBadge(rule: MemoryHardRule): string {
   return `[${rule.scope}] `;
 }
 
-export function renderHardRules(rules: readonly MemoryHardRule[]): string {
+export function renderHardRules(storedRules: readonly MemoryHardRule[]): string {
+  const rules = storedRules.filter(isHardRuleActive);
   if (rules.length === 0) return '';
   const chinese = isChineseDominantText(rules.map(r => `${r.instruction} ${r.scope} ${r.binding?.label ?? ''}`).join(' '));
   const lines = rules.map(rule => {
@@ -498,6 +529,7 @@ export function fitHardRulesWithinBudget(
   orderedRules: readonly MemoryHardRule[],
   maxChars: number,
 ): { selected: MemoryHardRule[]; omitted: MemoryHardRule[]; rendered: string } {
+  orderedRules = orderedRules.filter(isHardRuleActive);
   if (orderedRules.length === 0) {
     return { selected: [], omitted: [], rendered: '' };
   }
@@ -576,7 +608,7 @@ export function enforceHardRulesStorageCapacity(
 /** Drops lowest-priority unpinned rules when `limitPolicy === 'enforce'` exceeds budget, never evicting pins silently. */
 export function enforceHardRulesCharLimit(doc: HardRulesDocument, maxChars: number): HardRulesDocument {
   const capped = enforceHardRulesStorageCapacity(doc);
-  let rules = [...capped.rules];
+  const rules = [...capped.rules];
   const dropUnpinned = (): boolean => {
     let victimIdx = -1;
     for (let i = 0; i < rules.length; i += 1) {
@@ -616,6 +648,7 @@ export function buildHardRulesDelta(
   frozenAt: string,
   frozenRules?: readonly FrozenRuleSnapshotRef[],
 ): string | null {
+  currentRules = currentRules.filter(isHardRuleActive);
   const frozenSet = new Set(frozenRuleIds);
   const currentSet = new Set(currentRules.map(r => r.id));
   const frozenById = new Map<string, FrozenRuleSnapshotRef>();
@@ -652,8 +685,8 @@ export function buildHardRulesDelta(
       const scopeTag = prev.scope && prev.scope !== 'global' ? `[${prev.scope}] ` : '';
       const prevChinese = isChineseDominantText(prev.instruction);
       lines.push(prevChinese
-        ? `- 【已作废/撤回，立即停止执行】用户已删除规则「${scopeTag}${prev.instruction}」(id:${id})，从本轮起严禁再套用。`
-        : `- [REVOKED - STOP IMMEDIATELY] User deleted rule "${scopeTag}${prev.instruction}" (id:${id}); stop applying it from this turn onward.`);
+        ? `- 【已作废/撤回，立即停止执行】已失效规则「${scopeTag}${prev.instruction}」(id:${id})，从本轮起严禁再套用。`
+        : `- [REVOKED - STOP IMMEDIATELY] Rule no longer applies: "${scopeTag}${prev.instruction}" (id:${id}); stop applying it from this turn onward.`);
     } else {
       lines.push(chinese
         ? `- 【已作废/撤回，立即停止执行】已移除旧规则 id：${id}`

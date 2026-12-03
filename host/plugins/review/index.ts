@@ -12,7 +12,7 @@ import type {
   GetExamReadinessRequest,
   SettleSprintSessionRequest,
 } from './src/examHorizonScheduler.ts';
-import { registerFsrsCommands } from './src/commands.ts';
+import { reconcileMasteryRevert, registerFsrsCommands } from './src/commands.ts';
 import { registerReviewPlanCommands } from './src/review-plan-commands.ts';
 import { ReviewPlanService, defaultReviewPlanConfig } from './src/review-plan.ts';
 import { registerEssayGradingCommands } from './src/essay-grading-commands.ts';
@@ -106,16 +106,22 @@ class Review extends Service implements ReviewService {
   undoLastReviewForSession(
     cardId: string, sessionId: string, expectedReviewVersion: number | bigint, expectedLogId: string,
   ) {
-    return this.svc().undoLastReviewForSession(
+    const svc = this.svc();
+    const result = svc.undoLastReviewForSession(
       cardId, sessionId, expectedReviewVersion, expectedLogId,
     );
+    if (result.status === 'updated') reconcileMasteryRevert(this.ctx, svc, expectedLogId, 'fsrs_undo');
+    return result;
   }
   undoLastReviewForLibrary(
     scope: string, cardId: string, expectedReviewVersion: number | bigint, expectedLogId: string,
   ) {
-    return this.svc().undoLastReviewForLibrary(
+    const svc = this.svc();
+    const result = svc.undoLastReviewForLibrary(
       scope, cardId, expectedReviewVersion, expectedLogId,
     );
+    if (result.status === 'updated') reconcileMasteryRevert(this.ctx, svc, expectedLogId, 'fsrs_undo');
+    return result;
   }
   cleanupCardDeletionInTx(
     conn: Parameters<FsrsReviewService['cleanupCardDeletionInTx']>[0],
@@ -146,7 +152,16 @@ class Review extends Service implements ReviewService {
   }
   suspendCard(stateId: string) { return this.svc().suspendCard(stateId); }
   unsuspendCard(stateId: string) { return this.svc().unsuspendCard(stateId); }
-  undoLastReview(logId: string, stateId: string) { return this.svc().undoLastReview(logId, stateId); }
+  getLastUndoableReview(windowMsOrCall?: number | RemoteCallMeta) {
+    // With no UI arguments the Host passes call metadata in the first slot.
+    return this.svc().getLastUndoableReview(typeof windowMsOrCall === 'number' ? windowMsOrCall : undefined);
+  }
+  undoLastReview(logId: string, stateId: string) {
+    const svc = this.svc();
+    const result = svc.undoLastReview(logId, stateId);
+    reconcileMasteryRevert(this.ctx, svc, logId, 'fsrs_undo');
+    return result;
+  }
   getExamHorizonConfig(spaceId: string | null = null, call?: RemoteCallMeta) {
     return this.sprintSvc.getExamHorizonConfig(spaceId, call);
   }
@@ -209,7 +224,7 @@ const reviewPlugin = definePlugin({
     commands: [
       'study_time_add', 'study_time_range', 'mastery_get_overview',
       'fsrs_enqueue_cards', 'fsrs_get_due', 'fsrs_preview_intervals', 'fsrs_rate',
-      'fsrs_undo_last_review', 'fsrs_suspend_card', 'fsrs_bury_card', 'fsrs_unbury_card',
+      'fsrs_get_last_undoable_review', 'fsrs_undo_last_review', 'fsrs_suspend_card', 'fsrs_bury_card', 'fsrs_unbury_card',
       'fsrs_unsuspend_card', 'fsrs_get_stats', 'fsrs_get_review_statistics',
       'fsrs_get_memory_overview', 'fsrs_get_card_memory_history',
       'fsrs_get_scheduler_config', 'fsrs_update_scheduler_config', 'fsrs_optimize_parameters',
@@ -236,6 +251,7 @@ const reviewPlugin = definePlugin({
     provides: ['mastery', 'review', 'reviewPlan', 'reviewSchedulers'],
     remote: {
       review: [
+        'getLastUndoableReview',
         'getExamHorizonConfig',
         'updateExamHorizonConfig',
         'getExamReadiness',

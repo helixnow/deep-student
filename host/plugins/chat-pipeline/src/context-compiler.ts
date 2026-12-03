@@ -54,7 +54,7 @@ function buildCurrentUserMessage(ctx: PipelineContext, log: Log): LegacyChatMess
     overrides: null, relations: null, persistent_stable_id: null, metadata: null };
 }
 
-async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessage[], images: RuntimeImage[],
+async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessage[], currentIndex: number, images: RuntimeImage[],
   selected: ReadonlySet<string>, reused: ReusedArtifactCoverage, ports: ContextCompilationPorts,
   log: Log): Promise<GenerationRoute> {
   const snapshot = structuredClone(ctx.executionSnapshot!);
@@ -109,7 +109,7 @@ async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessa
     const [text, reusable] = finalizeVisualObservation(observation);
     if (!reusable) unavailable = true;
     appendObservation(messages[index]!, text);
-    if (reusable && index === messages.length - 1) {
+    if (reusable && index === currentIndex) {
       ctx.canonicalContent.push({ type: 'derived_artifact_ref', artifact_id: `artifact_${globalThis.crypto.randomUUID()}`,
         artifact_type: artifactType, source_image_ids: selectedImages.map(image => image.imageId),
         producer_model_id: producerId, content: text, created_at: Date.now() });
@@ -125,22 +125,47 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
   if (snapshot === null) throw new ChatV2Error('Other', 'model execution snapshot was not frozen');
   await ports.prepareDeepseekDocuments?.(ctx);
   const messages = structuredClone(ctx.chatHistory);
-  const current = buildCurrentUserMessage(ctx, log);
-  if (ctx.canonicalContent.length > 0) current.metadata = { canonicalContent: structuredClone(ctx.canonicalContent) };
-  messages.push(current);
-  const currentIndex = messages.length - 1;
+  const continuing = ctx.options.isContinue === true;
+  const currentIndex = continuing ? ctx.continuedUserIndex : messages.length;
+  if (continuing) {
+    const restored = messages[currentIndex];
+    if (restored?.role !== 'user') throw new ChatV2Error('Other', 'Original user message unavailable for continuation');
+    // Refresh the original turn in place, preserving stored attachments and their ordering.
+    const guidance = [ctx.turnVolatileContext, '若缺少写操作的完成回执，先核对目标状态，再决定是否重试。'].filter(Boolean).join('\n\n');
+    const update = '\n\n<injected_context>\n' + guidance + '\n</injected_context>';
+    restored.content += update;
+    restored.multimodal_content?.push(textPart(update));
+  } else {
+    const current = buildCurrentUserMessage(ctx, log);
+    if (ctx.canonicalContent.length > 0) current.metadata = { canonicalContent: structuredClone(ctx.canonicalContent) };
+    messages.push(current);
+  }
+  const resolvedBlobs = new Map<string, string>();
   for (const [index, message] of messages.entries()) {
-    const canonical = index === currentIndex ? ctx.canonicalContent : canonicalContentFromMessageMetadata(message);
+    const canonical = !continuing && index === currentIndex ? ctx.canonicalContent : canonicalContentFromMessageMetadata(message);
     if (canonical === null) continue;
     const payloads = await ports.resolveCanonicalImages(canonical);
+    const refs = canonical.filter(part => part.type === 'image_ref');
+    payloads.forEach((payload, imageIndex) => {
+      const hash = refs[imageIndex]?.blob_hash;
+      if (hash && payload?.base64) resolvedBlobs.set(payload.base64, hash);
+    });
     overrideMessageImagesWithCanonical(message, payloads);
   }
-  const allImages = collectRuntimeImages(messages, currentIndex, ctx.canonicalContent);
+  const currentCanonical = continuing ? canonicalContentFromMessageMetadata(messages[currentIndex]!) ?? [] : ctx.canonicalContent;
+  const allImages = collectRuntimeImages(messages, currentIndex, currentCanonical);
   const reused = snapshot.resolvedModelIsMultimodal
     ? { coveredImages: new Set<string>(), usedOcr: false, usedVisualObservation: false }
     : applyExistingDerivedArtifacts(messages, allImages);
   const images = allImages.filter(image => !reused.coveredImages.has(imageSlotKey(image.messageIndex, image.imageIndex)));
   const selected = selectImagesWithBudget(images, snapshot.generationPlan.imageBudget, snapshot.generationPlan.historyImageBudget);
+  ctx.attachedCanonicalBlobHashes.clear();
+  if (snapshot.resolvedModelIsMultimodal) {
+    for (const image of images) {
+      const hash = resolvedBlobs.get(image.base64);
+      if (hash && selected.has(imageSlotKey(image.messageIndex, image.imageIndex))) ctx.attachedCanonicalBlobHashes.add(hash);
+    }
+  }
   let route: GenerationRoute;
   switch (contextImageCompileStrategy(snapshot.resolvedModelIsMultimodal, allImages.length > 0)) {
     case 'noImages':
@@ -148,9 +173,9 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
     case 'multimodalDirect':
       retainSelectedImagesForMultimodal(messages, selected); route = 'multimodal_model_direct'; break;
     case 'textModelPreprocess':
-      route = await compileTextImages(ctx, messages, images, selected, reused, ports, log); break;
+      route = await compileTextImages(ctx, messages, currentIndex, images, selected, reused, ports, log); break;
   }
-  ctx.compiledCurrentUserMessage = messages.pop()!;
+  ctx.compiledCurrentUserMessage = continuing ? null : messages.pop()!;
   ctx.chatHistory = messages;
   if (ctx.executionSnapshot !== null) ctx.executionSnapshot.executionRoute = route;
 }

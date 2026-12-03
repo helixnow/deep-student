@@ -61,8 +61,8 @@ function makeAgentReviewSnapshot(
 describe('chatanki_executor.rs (library output and review payloads)', () => {
   it('reads the definition instead of a historical UUID through both card tools', async () => {
     const uuid = 'd24ddc5f-d0e4-4e42-b2e8-70779a9196de';
-    const card = makeCard('imported-card', 'exemplar', uuid);
-    card.extra_fields = { Meaning: 'A model', dEfInItIoN: 'A typical or excellent example.' };
+    const card = makeCard('imported-card', '<em>exemplar</em>', uuid);
+    card.extra_fields = { Meaning: '<span>#NAME?</span>', dEfInItIoN: 'A typical&nbsp;or <b>excellent</b> example.' };
     const cards = new CardStoreDouble();
     const sessionId = 'session-reader';
     const documentId = 'imported-document';
@@ -93,7 +93,30 @@ describe('chatanki_executor.rs (library output and review payloads)', () => {
     expect(cards.getCardsForDocument(documentId)[0]?.back).toBe(uuid);
   });
 
-  it('uses readable unnamed fields for empty backs and preserves existing answers', () => {
+  it('normalizes card formatting and entities while preserving comparisons, math, and cloze markers', () => {
+    const card = makeCard('spark', '<div>spark <em>up</em></div> <p><i>verb</i><br />to <strong>ignite</strong></p>', '<b>#REF!</b>');
+    const math = String.raw`$x<b>y$ $$x &amp; y$$ \(x < 5\)`;
+    card.text = `{{c1::<u>ignite</u>::hint}}. ${math}`;
+    card.extra_fields = {
+      Definition: '&nbsp;#NAME?&nbsp;', Meaning: '<span style="color: black">#VALUE!</span>',
+      Answer: '&#35;DIV/0!', Translation: '#N/A',
+      Example: `A <span title="x > 5">spark</span>&apos;s heat &#x27;can&#39; &quot;ignite&quot; &amp; x &lt; 5 &gt; 1.`,
+      Comparison: 'x < 5 and x > 1',
+    };
+    const example = `A spark's heat 'can' "ignite" & x < 5 > 1.`;
+    expect(convertCardForTool(card, 1)).toMatchObject({
+      front: 'spark up\nverb\nto ignite', back: '#REF!', text: `{{c1::ignite::hint}}. ${math}`,
+      extraFields: { Example: example, Comparison: 'x < 5 and x > 1' },
+    });
+    expect(convertCardForTool(card, 1).extraFields).toEqual({
+      Definition: ' #NAME? ', Meaning: '#VALUE!', Answer: '#DIV/0!', Translation: '#N/A',
+      Example: example, Comparison: 'x < 5 and x > 1',
+    });
+    expect(convertCardForTool({ ...card, back: '<style>.x{}</style><script>hidden()</script>',
+      extra_fields: { Definition: '#N/A', Example: example } }, 1).back).toBe('#N/A');
+  });
+
+  it('uses a Detail field for empty backs and preserves existing answers', () => {
     const card = makeCard('card', 'exemplar', '');
     card.extra_fields = { Term: 'exemplar', Link: 'https://example.com', Rank: '456', Detail: 'A representative example' };
     expect(convertCardForTool(card, 1).back).toBe('A representative example');

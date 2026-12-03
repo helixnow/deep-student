@@ -105,7 +105,7 @@ describe('execution-runtime against the official desktop profile', () => {
   it('round usage lands in llm_usage_logs as a chat_v2 row (tool_loop.rs:1618 record_llm_usage_cache_ext)', async () => {
     deps.recordUsage({ model: 'usage-model', promptTokens: 11, completionTokens: 7, reasoningTokens: 3, cachedTokens: 2,
       cacheWriteTokens: null, sessionId: 'prod-usage', success: true, errorMessage: null,
-      protocol: 'openai_chat_completions', tokenSource: 'api' });
+      protocol: 'openai_chat_completions', tokenSource: 'api', durationMs: 420, firstTokenMs: 85 });
     expect(notedMissing('llmUsage')).toBe(false);
     const usageDb = host!.ctx.storage.database('llm_usage');
     const row = await vi.waitFor(() => {
@@ -118,7 +118,7 @@ describe('execution-runtime against the official desktop profile', () => {
     }, { timeout: 15_000, interval: 250 });
     expect(row).toEqual({ caller_type: 'chat_v2', session_id: 'prod-usage', model: 'usage-model',
       adapter: 'openai_chat_completions', prompt_tokens: 11, completion_tokens: 7, total_tokens: 18, reasoning_tokens: 3,
-      cached_tokens: 2, cache_write_tokens: null, token_source: 'api', duration_ms: null, status: 'success',
+      cached_tokens: 2, cache_write_tokens: null, token_source: 'api', duration_ms: 420, status: 'success',
       error_message: null });
   }, 20_000);
 

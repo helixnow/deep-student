@@ -251,4 +251,86 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     fireEvent.click(screen.getByTestId('fc-summary-ask-ai'));
     expect(onAskAiAgain).toHaveBeenCalledOnce();
   });
+
+  it('hydrates persisted undoable review on cold-start/reload and atomically undoes via fsrs_undo_last_review', async () => {
+    const reviewedAtMs = Date.now() - 2 * 60 * 1000;
+    const expectedTime = `${String(new Date(reviewedAtMs).getHours()).padStart(2, '0')}:${String(new Date(reviewedAtMs).getMinutes()).padStart(2, '0')}`;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'fsrs_get_last_undoable_review') {
+        expect(args).toEqual({ windowMs: 30 * 60 * 1000 });
+        return {
+          reviewLogId: 'log-persisted-1',
+          cardStateId: 'state-prev',
+          ankiCardId: 'anki-prev',
+          rating: 3,
+          reviewedAtMs,
+        };
+      }
+      if (cmd === 'fsrs_undo_last_review') {
+        return {
+          changed: true,
+          undoneLogId: 'log-persisted-1',
+          state: { id: 'state-prev', state: 0, suspended: false, lastReviewMs: null },
+        };
+      }
+      if (cmd === 'fsrs_enqueue_cards') {
+        return {
+          reviewCards: [
+            { id: 'state-prev', ankiCardId: 'anki-prev', front: '误评卡片正面', back: '误评卡片背面' },
+          ],
+        };
+      }
+      return null;
+    });
+
+    seedSession([
+      { id: 'state-next', ankiCardId: 'anki-next', front: '当前卡片', back: '当前背面' },
+    ]);
+
+    render(<ReviewSessionScreen />);
+
+    const banner = await screen.findByTestId('fc-persisted-undo-banner');
+    expect(banner.textContent).toContain('良好');
+    expect(banner.textContent).toContain(expectedTime);
+
+    fireEvent.click(screen.getByTestId('fc-persisted-undo-btn'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('fsrs_undo_last_review', {
+        expectedLogId: 'log-persisted-1',
+        cardStateId: 'state-prev',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('fc-persisted-undo-banner')).not.toBeInTheDocument();
+      const state = useFsrsReviewStore.getState();
+      expect(state.lastReview).toBeNull();
+      expect(state.queue[state.queueIndex]?.id).toBe('state-prev');
+    });
+  });
+
+  it('degrades gracefully without surfacing an error when fsrs_get_last_undoable_review fails', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'fsrs_get_last_undoable_review') {
+        throw new Error('fsrs_get_last_undoable_review not allowed. Command not found');
+      }
+      return null;
+    });
+
+    seedSession([
+      { id: 'state-1', ankiCardId: 'anki-1', front: '正面', back: '背面' },
+    ]);
+
+    render(<ReviewSessionScreen />);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('fsrs_get_last_undoable_review', {
+        windowMs: 30 * 60 * 1000,
+      });
+    });
+    expect(screen.queryByTestId('fc-persisted-undo-banner')).not.toBeInTheDocument();
+    expect(useFsrsReviewStore.getState().error).toBeNull();
+  });
 });

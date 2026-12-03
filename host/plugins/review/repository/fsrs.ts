@@ -13,6 +13,7 @@ import {
 import { checkParametersUsable, sanitizeSteps } from '../src/fsrs-scheduler.ts';
 import { asF64, asI64, asU64, getKey, parseSerdeJson } from '../src/serde-json.ts';
 import { decodeStringArray, decodeStringMap, parseJsonArray, parseJsonObject } from './fsrs-json.ts';
+import { reviewLogRecency } from './fsrs-stats.ts';
 
 export * from './fsrs-stats.ts';
 
@@ -497,8 +498,8 @@ export function loadExistingLog(db: SqlExecutor, logId: string, stateId: string,
 
 export function latestActiveLogId(db: SqlExecutor, stateId: string, trialV7 = false): string | null {
   try {
-    return db.pluck<string>(`SELECT id FROM fsrs_review_logs WHERE card_state_id = ?1 AND deleted_at IS NULL
-      ORDER BY review_ms DESC, created_at DESC, ${trialV7 ? 'rowid' : 'id'} DESC LIMIT 1`, [stateId]) ?? null;
+    return db.pluck<string>(`SELECT id FROM fsrs_review_logs l WHERE card_state_id = ?1 AND deleted_at IS NULL
+      ORDER BY ${reviewLogRecency(trialV7)} LIMIT 1`, [stateId]) ?? null;
   } catch (e) { throw appError('Database', `校验最新复习日志失败: ${errorText(e)}`); }
 }
 
@@ -511,8 +512,8 @@ export function reanchorLatestUndoLog(db: SqlExecutor, stateId: string, nowRfc: 
   try {
     db.run(`UPDATE fsrs_review_logs SET updated_at = ?1,
       local_version = COALESCE(local_version, 0) + 1
-      WHERE id = (SELECT id FROM fsrs_review_logs WHERE card_state_id = ?2 AND deleted_at IS NULL
-        ORDER BY review_ms DESC, created_at DESC, ${trialV7 ? 'rowid' : 'id'} DESC LIMIT 1)`, [nowRfc, stateId]);
+      WHERE id = (SELECT id FROM fsrs_review_logs l WHERE card_state_id = ?2 AND deleted_at IS NULL
+        ORDER BY ${reviewLogRecency(trialV7)} LIMIT 1)`, [nowRfc, stateId]);
   } catch (e) { throw appError('Database', `更新撤销日志基线失败: ${errorText(e)}`); }
 }
 
@@ -814,8 +815,8 @@ export function loadLatestAgentReview(db: SqlExecutor, stateId: string, trialV7 
   try {
     const row = db.get<AgentLogRecord>(`SELECT id AS logId, anki_card_id AS ankiCardId, rating,
       review_ms AS reviewMs, state_before_json AS snapshotJson, created_at AS createdAt, updated_at AS updatedAt
-      FROM fsrs_review_logs WHERE card_state_id = ?1 AND deleted_at IS NULL
-      ORDER BY review_ms DESC, created_at DESC, ${trialV7 ? 'rowid' : 'id'} DESC LIMIT 1`, [stateId]);
+      FROM fsrs_review_logs l WHERE card_state_id = ?1 AND deleted_at IS NULL
+      ORDER BY ${reviewLogRecency(trialV7)} LIMIT 1`, [stateId]);
     return row ? {
       logId: String(row.logId), ankiCardId: String(row.ankiCardId), rating: Number(row.rating),
       reviewMs: Number(row.reviewMs),

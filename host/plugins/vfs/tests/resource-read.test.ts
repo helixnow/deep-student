@@ -125,7 +125,7 @@ it('reads a real note through resource-id resolution, returns UTF8 pages and per
 it('reads the selected OCR page range and hashes that logical range rather than the byte window', async () => {
   const db = host.ctx.vfsDatabase.getConnSafe();
   const file = host.ctx.vfsRepo.files.createFile(db, 'resource-pages', 'pages.pdf', 20, 'document', 'application/pdf', null, null);
-  db.run('UPDATE files SET ocr_pages_json = ?1 WHERE id = ?2', ['["一页","二页","三页"]', file.id]);
+  db.run('UPDATE files SET page_count = 3, ocr_pages_json = ?1 WHERE id = ?2', ['["一页","二页","三页"]', file.id]);
   const result = await read({ resource_id: file.id, page_start: 2, page_end: 3, max_bytes: 5 });
   expect(result.success).toBe(true);
   expect(result.output).toMatchObject({ totalPages: 3, pageStart: 2, pageEnd: 3, content: '--- ',
@@ -138,7 +138,57 @@ it('resolves the legacy textbook source-id hop when reading OCR pages', async ()
   db.run('UPDATE files SET ocr_pages_json = ?1 WHERE id = ?2', ['["legacy page"]', file.id]);
   const result = await read({ resource_id: 'tb_legacy_resource_read', page_start: 1 });
   expect(result.success).toBe(true);
-  expect(result.output).toMatchObject({ resolvedResourceId: 'tb_legacy_resource_read', totalPages: 1, content: '--- 第 1 页 ---\nlegacy page' });
+  expect(result.output).toMatchObject({ resolvedResourceId: 'tb_legacy_resource_read', totalPages: null, indexedPageCount: 1, content: '--- 第 1 页 ---\nlegacy page' });
+});
+it('keeps a 75-page scan separate from its 47 recognized pages and selects only the requested preview', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  const pages = Array.from({ length: 47 }, (_, i) => `OCR text for physical page ${i + 1}`);
+  const preview = { totalPages: 75, pages: [
+    { pageIndex: 46, blobHash: 'preview-47' }, { pageIndex: 69, blobHash: 'preview-70' },
+  ] };
+  const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'partial-scan', 'scan.pdf', 100,
+    'document', 'application/pdf', null, null, null, JSON.stringify(preview), null, 75);
+  db.run('UPDATE files SET ocr_pages_json = ? WHERE id = ?', [JSON.stringify(pages), file.id]);
+  expect((await read({ resource_id: file.id })).output).toMatchObject({ totalPages: 75 });
+  const result = await read({ resource_id: file.id, start_page: 70 });
+  expect(result.success, result.error ?? '').toBe(true);
+  const image = { pageIndex: 69, blobHash: 'preview-70' };
+  expect(result.output).toMatchObject({ success: false, totalPages: 75, indexedPageCount: 47,
+    pageStart: 70, pageEnd: 70, content: '', pageNotIndexed: true, missingPageRanges: [{ start: 70, end: 70 }],
+    hint: expect.stringContaining('第 1–47 页'), previewImages: [image], metadata: { previewImages: [image] } });
+  expect(JSON.stringify(result.output)).not.toContain(pages[46]);
+  expect((result.output as { hint: string }).hint).toContain(`resource_id=${file.resourceId}，page_index=69`);
+  expect((await read({ resource_id: file.id, page_start: 46, page_end: 49, include_metadata: false })).output)
+    .toMatchObject({ totalPages: 75, content: `--- 第 46 页 ---\n${pages[45]}\n\n--- 第 47 页 ---\n${pages[46]}`,
+      pageNotIndexed: true, missingPageRanges: [{ start: 48, end: 49 }] });
+  const outside = await read({ resource_id: file.id, page_start: 76 });
+  expect(outside.success).toBe(false);
+  expect(outside.error).toContain('共 75 页');
+});
+it('keeps unpaged extracted text available only for whole-document reads', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  const text = 'Unmapped whole document\n\nAnother paragraph';
+  const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'unmapped-pdf', 'unmapped.pdf', 100,
+    'document', 'application/pdf', null, null, null, null, text, 2);
+  expect((await read({ resource_id: file.id })).output).toMatchObject({ totalPages: 2, content: text });
+  const result = await read({ resource_id: file.id, end_page: 2, include_metadata: false });
+  expect(result.output).toMatchObject({ content: '', pageNotIndexed: true, totalPages: 2, indexedPageCount: 0,
+    missingPageRanges: [{ start: 1, end: 2 }], previewImages: [] });
+  expect(JSON.stringify(result.output)).not.toContain('Unmapped whole document');
+  db.run('UPDATE files SET extracted_text = ? WHERE id = ?', ['first\fsecond', file.id]);
+  expect((await read({ resource_id: file.id, page_start: 2 })).output).toMatchObject({
+    content: '--- 第 2 页 ---\nsecond', availability: { hasExtractedText: true, hasOcrPages: false },
+  });
+});
+it('preserves blank physical pages and fills only the corresponding gaps from sparse OCR', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'hybrid-pdf', 'hybrid.pdf', 100,
+    'document', 'application/pdf', null, null, null, null, '\fNative second\f\f', 4);
+  const sparse = { pages: [{ pageIndex: 3, text: 'OCR fourth' }] };
+  db.run('UPDATE files SET ocr_pages_json = ? WHERE id = ?', [JSON.stringify(sparse), file.id]);
+  const result = await read({ resource_id: file.id, page_start: 1, page_end: 4 });
+  expect(result.output).toMatchObject({ totalPages: 4, content: '--- 第 2 页 ---\nNative second\n\n--- 第 4 页 ---\nOCR fourth',
+    pageNotIndexed: true, missingPageRanges: [{ start: 1, end: 1 }, { start: 3, end: 3 }] });
 });
 it('maps the real essay-session owner DTO into resource metadata without losing its snake-case fields', async () => {
   const session = await host.invoke('dstu_create', { path: '/', options: { type: 'essay', name: 'Essay read', metadata: { essayType: 'narrative' } } }) as { id: string };

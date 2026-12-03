@@ -991,6 +991,69 @@
   color: hsl(var(--foreground) / 94%);
 }
 
+/* 宽表横向滚动时固定首列行名（指标名），避免窄屏/分屏横滑后找不到行对应关系；
+ * 仅在表格实际出现横向溢出时激活，不干扰普通窄表的外观；背景用不透明 color-mix 防止右侧列文字透出。 */
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true']::before {
+  opacity: 0;
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: hsl(var(--background));
+  box-shadow: inset -1px 0 0 hsl(var(--border) / 55%);
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table thead) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table thead) th:first-child {
+  z-index: 2;
+  background-color: hsl(var(--muted));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 55%, hsl(var(--background)));
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child {
+  background-color: hsl(var(--background));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 28%, hsl(var(--background)));
+}
+
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child {
+  box-shadow:
+    inset -1px 0 0 hsl(var(--border) / 72%),
+    4px 0 8px -4px hsl(var(--shadow-base) / 14%);
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+  box-shadow: inset -1px 0 0 hsl(var(--foreground) / 18%);
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table thead) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table thead) th:first-child {
+  background-color: hsl(var(--muted));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 85%, hsl(var(--background)));
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table tbody tr:nth-child(even)) td:first-child {
+  background-color: hsl(var(--background));
+  background-color: color-mix(in srgb, hsl(var(--muted)) 48%, hsl(var(--background)));
+}
+
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+:where(:root.dark, .dark, [data-theme='dark']) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child {
+  box-shadow:
+    inset -1px 0 0 hsl(var(--foreground) / 24%),
+    4px 0 8px -4px hsl(var(--shadow-base) / 28%);
+}
+
 /* ============================================================================
    流式Markdown样式 - Streaming Markdown Styles
    ============================================================================ */
@@ -1110,6 +1173,13 @@
     font-size: 0.85em;
     min-width: 6rem;
     max-width: 16rem;
+  }
+
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) th:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-left='true'] :where(.markdown-table) td:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) th:first-child,
+  :where(.chat-v2) .table-wrapper[data-scroll-overflow-right='true'] :where(.markdown-table) td:first-child {
+    max-width: min(10.5rem, 42vw);
   }
   
   .chat-v2 .table-wrapper {

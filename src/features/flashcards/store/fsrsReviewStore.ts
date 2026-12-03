@@ -109,9 +109,18 @@ export interface ReviewReceipt {
   /** 本次评分顺带埋藏的同笔记兄弟卡 stateId，undo 时同步解埋 */
   buriedSiblingIds?: string[];
   rating?: FsrsRating;
+  /** 评分时间戳（ms）；持久化恢复的撤销回执用于展示评分时间 */
+  reviewedAtMs?: number;
+  /** 关联内容卡 ID（持久化恢复时由后端返回，用于撤回后把该卡带回队列） */
+  ankiCardId?: string;
+  /** true 表示该回执来自跨刷新/冷启动持久化查询（fsrs_get_last_undoable_review） */
+  persisted?: boolean;
   previousStreak?: number;
   previousBestStreak?: number;
 }
+
+/** 持久化撤销默认窗口：冷启动/刷新/切回后 30 分钟内的最近一次误评仍可撤回 */
+export const PERSISTED_UNDO_WINDOW_MS = 30 * 60 * 1000;
 
 /** 会话内撤销栈深度上限（Anki 为无限撤销；这里按快照内存开销取有界值） */
 export const REVIEW_UNDO_LIMIT = 20;
@@ -282,6 +291,8 @@ interface FsrsReviewState {
   flip: () => void;
   loadRatingPreviews: () => Promise<void>;
   rate: (rating: FsrsRating, answerDurationMs?: number) => Promise<void>;
+  /** 冷启动/刷新/切回后向后端查询窗口内最近一条可撤销评分并填充可撤销态（静默降级） */
+  hydrateLastUndoableReview: (windowMs?: number) => Promise<ReviewReceipt | null>;
   undoLastReview: () => Promise<boolean>;
   updateCurrentCard: (
     front: string,
@@ -1889,6 +1900,71 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     }
   },
 
+  hydrateLastUndoableReview: async (windowMs = PERSISTED_UNDO_WINDOW_MS) => {
+    const initial = get();
+    if (initial.lastReview !== null || initial.ratingBusy) {
+      return initial.lastReview;
+    }
+    const sessionGeneration = initial.sessionGeneration;
+    try {
+      const raw = await invoke<unknown>('fsrs_get_last_undoable_review', { windowMs });
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+      }
+      const row = raw as Record<string, unknown>;
+      const rawLogId = readAliasedValue(row, 'reviewLogId', 'review_log_id');
+      const reviewLogId = typeof rawLogId === 'string' ? rawLogId.trim() : '';
+      const rawCardStateId = readAliasedValue(row, 'cardStateId', 'card_state_id');
+      const cardStateId = typeof rawCardStateId === 'string' ? rawCardStateId.trim() : '';
+      const rawAnkiCardId = readAliasedValue(row, 'ankiCardId', 'anki_card_id');
+      const ankiCardId = typeof rawAnkiCardId === 'string' ? rawAnkiCardId.trim() : '';
+      const ratingNum = readFiniteNumber(row, 'rating', 'rating');
+      const reviewedAtMs = readFiniteNumber(row, 'reviewedAtMs', 'reviewed_at_ms');
+      if (
+        !reviewLogId ||
+        !cardStateId ||
+        (ratingNum !== 1 && ratingNum !== 2 && ratingNum !== 3 && ratingNum !== 4) ||
+        reviewedAtMs == null
+      ) {
+        return null;
+      }
+      if (windowMs > 0 && Date.now() - reviewedAtMs > windowMs) {
+        return null;
+      }
+      const live = get();
+      if (
+        live.sessionGeneration !== sessionGeneration ||
+        live.lastReview !== null ||
+        live.ratingBusy
+      ) {
+        return live.lastReview;
+      }
+      const existingIndex = live.queue.findIndex((card) => card.id === cardStateId);
+      const receipt: ReviewReceipt = {
+        logId: reviewLogId,
+        cardStateId,
+        ...(ankiCardId ? { ankiCardId } : {}),
+        queueIndex: existingIndex >= 0 ? existingIndex : Math.max(0, live.queueIndex),
+        rating: ratingNum,
+        reviewedAtMs,
+        persisted: true,
+      };
+      set((state) => {
+        if (state.sessionGeneration !== sessionGeneration || state.lastReview !== null) {
+          return state;
+        }
+        return {
+          lastReview: receipt,
+          reviewHistory: [receipt],
+        };
+      });
+      return receipt;
+    } catch {
+      // 后端未注册或临时异常时优雅降级，不打断复习流程
+      return null;
+    }
+  },
+
   undoLastReview: async () => {
     const sessionGeneration = get().sessionGeneration;
     const { lastReview, ratingBusy } = get();
@@ -1934,6 +2010,30 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       const restoredSuspended = restoredState && typeof restoredState.suspended === 'boolean'
         ? restoredState.suspended
         : undefined;
+      let recoveredCard: ReviewCard | null = null;
+      const hasCardInMemory =
+        get().queue.some((card) => card.id === lastReview.cardStateId) ||
+        Boolean(lastReview.queueSnapshot?.some((card) => card.id === lastReview.cardStateId));
+      if (lastReview.persisted && !hasCardInMemory) {
+        try {
+          if (lastReview.ankiCardId && isPersistedId(lastReview.ankiCardId)) {
+            const enqueued = await enqueueBatchForReview([lastReview.ankiCardId]);
+            recoveredCard =
+              enqueued.find((card) => card.id === lastReview.cardStateId) ?? enqueued[0] ?? null;
+          }
+          if (!recoveredCard) {
+            const due = await fetchDueFromBackend();
+            recoveredCard = due.find((card) => card.id === lastReview.cardStateId) ?? null;
+          }
+        } catch {
+          // 撤回事务已落库；若卡片正文拉取失败则仍正常完成撤销状态清理
+          recoveredCard = null;
+        }
+        if (get().sessionGeneration !== sessionGeneration) {
+          emitDueRefresh();
+          return false;
+        }
+      }
       const buriedSiblingSet = new Set(lastReview.buriedSiblingIds ?? []);
       set((s) => {
         const liveCards = new Map(s.queue.map((card) => [card.id, card]));
@@ -1961,12 +2061,22 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           }),
           ...s.queue.filter((card) => !savedIds.has(card.id)),
         ];
+        if (recoveredCard && !snapshot.some((card) => card.id === recoveredCard.id)) {
+          const insertAt = Math.min(Math.max(0, s.queueIndex), snapshot.length);
+          snapshot.splice(insertAt, 0, {
+            ...recoveredCard,
+            suspended: restoredSuspended !== undefined ? restoredSuspended : false,
+            buried: false,
+            learningDueMs: null,
+            lastReviewMs: restoredLastReviewMs !== undefined ? restoredLastReviewMs : recoveredCard.lastReviewMs,
+          });
+        }
         const restoredIndex = snapshot.findIndex((card) => card.id === lastReview.cardStateId);
         const queueIndex = restoredIndex >= 0
           ? restoredIndex
           : nextReviewableIndex(snapshot, Math.min(lastReview.queueIndex, snapshot.length));
         const sessionRatingCounts = { ...s.sessionRatingCounts };
-        if (lastReview.rating != null) {
+        if (!lastReview.persisted && lastReview.rating != null) {
           sessionRatingCounts[lastReview.rating] =
             Math.max(0, sessionRatingCounts[lastReview.rating] - 1);
         }
@@ -1978,7 +2088,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const stillRatedAgain = reviewHistory.some(
           (receipt) => receipt.cardStateId === lastReview.cardStateId && receipt.rating === 1,
         );
-        const sessionAgainCardIds = lastReview.rating === 1 && !stillRatedAgain
+        const sessionAgainCardIds = !lastReview.persisted && lastReview.rating === 1 && !stillRatedAgain
           ? s.sessionAgainCardIds.filter((id) => id !== lastReview.cardStateId)
           : s.sessionAgainCardIds;
         return {
@@ -1998,16 +2108,20 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           remainingDueAfterSession: null,
           ratingPreviews: null,
           pendingRateOp: null,
-          sessionRatedCount: Math.max(0, s.sessionRatedCount - 1),
+          sessionRatedCount: lastReview.persisted
+            ? s.sessionRatedCount
+            : Math.max(0, s.sessionRatedCount - 1),
           sessionAgainCount:
-            lastReview.rating === 1
+            !lastReview.persisted && lastReview.rating === 1
               ? Math.max(0, s.sessionAgainCount - 1)
               : s.sessionAgainCount,
           sessionAgainCardIds,
           sessionRatingCounts,
-          // 撤销打断连续性；诚实归零而非猜测之前的连击值
-          sessionStreak: lastReview.previousStreak ?? 0,
-          sessionBestStreak: lastReview.previousBestStreak ?? s.sessionBestStreak,
+          // 撤销打断连续性；持久化撤销不影响本轮尚未产生的连击计数
+          sessionStreak: lastReview.persisted ? s.sessionStreak : (lastReview.previousStreak ?? 0),
+          sessionBestStreak: lastReview.persisted
+            ? s.sessionBestStreak
+            : (lastReview.previousBestStreak ?? s.sessionBestStreak),
           error: null,
           errorKind: null,
         };

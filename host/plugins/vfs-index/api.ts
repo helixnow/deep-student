@@ -1,5 +1,6 @@
 import type { CapabilitySnapshot, CapabilityState, ProcessingProgress as WireProcessingProgress, ProcessingIssue } from '../../../contracts/ipc/generated/_shared.ts';
 export type { CapabilitySnapshot, CapabilityState, ProcessingIssue };
+export { readPdfText } from './src/pdf-text.ts';
 /** Host counters remain exact; the kernel converts bigint only at the IPC boundary.
  *  percent stays the internal f32 number; only the outbound snapshot may be null. */
 export type ProcessingProgress = Omit<WireProcessingProgress, 'currentPage' | 'totalPages' | 'percent'> & {

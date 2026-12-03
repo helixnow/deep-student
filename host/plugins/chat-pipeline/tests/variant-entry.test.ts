@@ -4,6 +4,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type ServerResponse } from 'node:http';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createPipelineHost } from './chat-host.ts';
@@ -13,6 +16,7 @@ import { installVariantOwnerFixture } from './variant-owner-port.ts';
 import { withoutOwnerMethods } from './owner-gate.ts';
 import type { ToolFacePrefixSnapshot } from '../api.ts';
 import { CommandError } from '../../../kernel/api.ts';
+import { createMessageWithConn, getMessageWithConn, updateMessageWithConn } from '../../chat/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 
 let host: Awaited<ReturnType<typeof createPipelineHost>>;
@@ -29,11 +33,14 @@ const server = createServer(async (request, response: ServerResponse) => {
 const window = { window: 'main', webview: 'main' } as const;
 const prefixes = new Map<string, ToolFacePrefixSnapshot>();
 /** F3 llm_usage owner port: L02 requires it for the `chat_v2_variant` task context (not published on main). */
-const usage = { cacheDebugEnabled: () => false, recordLlmUsageCacheExtWithIdentity: vi.fn() };
+let delta: string | null = null;
+const usage = { recordLlmUsageCacheExt: vi.fn(), cacheDebugEnabled: () => false, recordLlmUsageCacheExtWithIdentity: vi.fn() };
 
 beforeAll(async () => {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  host = await createPipelineHost({ llm: true, provide: { llmUsage: usage } });
+  host = await createPipelineHost({ llm: true, provide: { llmUsage: usage,
+    memoryProvider: { isPrivacyMode: () => false, buildSessionPrompt: () => ({ kernel: 'Frozen study rule', delta }) },
+  } });
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
   await host.ctx.llm.saveApiConfigurations(['alpha', 'beta'].map(name => ({ id: `cfg-${name}`, name, apiKey: '', authMode: 'none',
     baseUrl, model: `model-${name}`, apiProtocol: 'openai_chat_completions', modelAdapter: 'general', supportsTools: true,
@@ -46,6 +53,7 @@ afterAll(async () => {
 
 function installOwnerFixture(): void {
   installVariantOwnerFixture(host.ctx.chatSession, prefixes);
+  Object.assign(host.ctx.chatSession, { createMessageWithConn, getMessageWithConn, updateMessageWithConn });
 }
 
 let sequence = 0;
@@ -79,6 +87,62 @@ describe('multi-variant entries require the L04 variant owner before any effect'
 describe('multi_variant.rs execution (service entry)', () => {
   beforeAll(() => installOwnerFixture());
 
+  it('loads project instructions only for explicit roots in single and parallel provider requests', async () => {
+    const original = process.cwd();
+    const workspace = fs.mkdtempSync(path.join(tmpdir(), 'chat-prompt-workspace-'));
+    fs.writeFileSync(path.join(workspace, 'AGENTS.md'), 'project-boundary-marker');
+    try {
+      process.chdir(workspace);
+      for (const explicit of [false, true]) {
+        if (explicit) await host.invoke('chat_v2_set_workspace_root', { path: workspace, access: 'read_only' });
+        for (const parallelModelIds of [null, ['cfg-alpha', 'cfg-beta']]) {
+          const t = session();
+          requests.length = 0;
+          await host.ctx.chatPipeline.execute(window, { sessionId: t.sessionId, content: 'Review my notes',
+            userMessageId: t.userId, assistantMessageId: t.assistantId,
+            options: { modelId: 'cfg-alpha', parallelModelIds, memoryEnabled: false } }, new AbortController().signal, null);
+          expect(requests).toHaveLength(parallelModelIds?.length ?? 1);
+          for (const { messages } of requests) {
+            const system = JSON.stringify(messages.filter(message => message.role === 'system'));
+            expect(system.match(/<project_agents_instructions>/g) ?? []).toHaveLength(Number(explicit));
+            expect(system.match(/project-boundary-marker/g) ?? []).toHaveLength(Number(explicit));
+          }
+        }
+      }
+    } finally {
+      process.chdir(original);
+      await host.invoke('chat_v2_reset_workspace_root', {});
+      fs.renameSync(workspace, path.join(host.ctx.storage.locations.activeDir, 'test-workspace'));
+    }
+  });
+
+  it('continues an existing answer with the current memory delta and measured stream timing', async () => {
+    const t = session();
+    const request = { sessionId: t.sessionId, content: 'Review my notes', userMessageId: t.userId,
+      assistantMessageId: t.assistantId, options: { modelId: 'cfg-alpha', memoryEnabled: true } };
+    delta = 'obsolete temporary preference';
+    await host.ctx.chatPipeline.execute(window, request, new AbortController().signal, null);
+    requests.length = 0;
+    delta = 'REVOKED: previously required format';
+    try {
+      await host.ctx.chatPipeline.execute(window, { ...request, options: { ...request.options, isContinue: true,
+        skipUserMessageSave: true, skipAssistantMessageSave: true } }, new AbortController().signal, null);
+      expect(requests).toHaveLength(1);
+      const users = requests[0]!.messages.filter(message => message.role === 'user');
+      expect(users).toHaveLength(1);
+      expect(users[0]!.content).toContain(delta);
+      expect(users[0]!.content).not.toContain('obsolete temporary preference');
+      expect(String(users[0]!.content).match(/<memory_delta>/g)).toHaveLength(1);
+      const params = host.ctx.chatSession.getMessage(t.assistantId)!._meta?.chatParams as {
+        roundTimings: { durationMs: number; firstTokenMs: number | null }[] };
+      expect(params.roundTimings).toHaveLength(2);
+      for (const timing of params.roundTimings) {
+        expect(timing.firstTokenMs).toBeGreaterThanOrEqual(0);
+        expect(timing.durationMs).toBeGreaterThanOrEqual(timing.firstTokenMs!);
+      }
+    } finally { delta = null; }
+  });
+
   it('execute with two parallel models fans out, persists both variants and activates the first success', async () => {
     const t = session(); requests.length = 0;
     const id = await host.ctx.chatPipeline.execute(window, { sessionId: t.sessionId, content: 'compare please',
@@ -95,6 +159,9 @@ describe('multi_variant.rs execution (service entry)', () => {
     expect(assistant.variants!.map(v => [v.modelId, v.configId, v.status])).toEqual([
       ['model-alpha', 'cfg-alpha', 'success'], ['model-beta', 'cfg-beta', 'success']]);
     expect(assistant.activeVariantId).toBe(assistant.variants![0]!.id);
+    for (const variant of assistant.variants!) expect(variant.meta).toMatchObject({
+      roundTimings: [{ durationMs: expect.any(Number), firstTokenMs: expect.any(Number) }],
+    });
     expect(assistant._meta?.chatParams).toMatchObject({ multiVariantMode: true });
     const contents = host.ctx.chatSession.getMessageBlocks(t.assistantId).map(b => b.content).sort();
     expect(contents).toEqual(['answer from model-alpha', 'answer from model-beta']);

@@ -18,6 +18,8 @@ import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { loadStartupProfile, OFFICIAL_PROFILE_PATH } from '../../../kernel/profile.ts';
 import { PluginAdmin } from '../../../kernel/plugin-admin.ts';
 import { UserProfileStore } from '../../../kernel/profile-store.ts';
+import type { VfsUploadFileResult } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
+import { PDFDocument } from 'pdf-lib';
 
 interface ChangeRow { id: number; table_name: string; record_id: string; operation: string }
 interface Step { cmd: string; args: Record<string, unknown> }
@@ -30,6 +32,7 @@ let base: string | undefined;
 afterEach(async () => {
   await host?.dispose();
   host = undefined;
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   if (base !== undefined) fs.rmSync(base, { recursive: true, force: true });
   base = undefined;
@@ -51,7 +54,7 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<void> {
   }
 }
 
-it('corrupt PDF textbook import follows the Rust pipeline writes and events', async () => {
+async function startHost(): Promise<TestHost> {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'w04-pdf-pipeline-'));
   vi.stubEnv('XDG_DATA_HOME', path.join(base, 'data'));
   vi.stubEnv('XDG_CONFIG_HOME', path.join(base, 'config'));
@@ -62,11 +65,15 @@ it('corrupt PDF textbook import follows the Rust pipeline writes and events', as
     store: new UserProfileStore(path.join(host.app.dataDir, 'plugins/user.profile.json'), OFFICIAL_PROFILE_PATH) }).register();
   const loaded = await loadStartupProfile(host.runtime, { official: OFFICIAL_PROFILE_PATH });
   expect(loaded.degraded).toEqual([]);
-  const h = host;
+  return host;
+}
+
+it('corrupt PDF textbook import follows the Rust pipeline writes and events', async () => {
+  const h = await startHost();
 
   const [, saveStep] = scenarioSteps();
   if (saveStep === undefined) throw new Error('scenario steps missing');
-  const source = path.join(base, 'w0-src', 'corrupt.pdf');
+  const source = path.join(path.dirname(h.app.dataDir), 'w0-src', 'corrupt.pdf');
   await h.invoke('save_text_to_file', { ...saveStep.args, path: source });
   const conn = h.ctx.vfsDatabase.getConnSafe();
   const before = conn.all<ChangeRow>('SELECT id FROM __change_log').length;
@@ -107,3 +114,85 @@ it('corrupt PDF textbook import follows the Rust pipeline writes and events', as
   expect(row?.processing_progress).toBe('{"stage":"completed_with_issues","totalPages":0,"percent":100.0,'
     + `"readyModes":[],"mediaType":"pdf","failedStages":[{"stage":"ocr_processing","message":"${OCR_ISSUE}","retriable":true}]}`);
 }, 180_000);
+
+it('completes a large JPEG after empty OCR without another recognition request', async () => {
+  const h = await startHost();
+  const { llmOcrModels, llmOcrPages, llm, nativeImage, vfsRepo, vfsDatabase, vfsIndex } = h.ctx;
+  vi.spyOn(llmOcrModels, 'inspectFreeTextOcrAvailable').mockResolvedValue(true);
+  vi.spyOn(llm, 'getModel2Config').mockRejectedValue(new Error('No multimodal model configured'));
+  const ocr = vi.spyOn(llmOcrPages, 'callOcrFreeTextWithFallback').mockResolvedValue('');
+  const repeatOcr = vi.spyOn(llmOcrModels, 'getFreeTextOcrCandidatesByPriority').mockResolvedValue([]);
+  const width = 3200;
+  const height = 1800;
+  const rgba = new Uint8Array(width * height * 4);
+  for (let index = 0, seed = 9; index < rgba.length; index += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    rgba[index] = seed >>> 24;
+    rgba[index + 1] = seed >>> 16;
+    rgba[index + 2] = seed >>> 8;
+    rgba[index + 3] = 255;
+  }
+  const bytes = await nativeImage.encode({ width, height, rgba }, { format: 'jpeg', quality: 100 });
+  expect(bytes.byteLength).toBeGreaterThan(3_000_000);
+  const conn = vfsDatabase.getConnSafe();
+  const blob = vfsRepo.blobs.storeBlob(conn, vfsDatabase.blobsDir(), bytes, 'image/jpeg', 'jpg');
+  const file = vfsRepo.files.createFileWithDocDataInFolder(conn, blob.hash, 'worksheet.jpg', bytes.byteLength,
+    'image', 'image/jpeg', blob.hash, null, null, null, null, null);
+
+  await vfsIndex.pdf.startPipeline(file.id);
+  const completion = await waitForCompletion(h, file.id);
+
+  expect(ocr).toHaveBeenCalledTimes(1);
+  expect(repeatOcr).not.toHaveBeenCalled();
+  expect(completion).toMatchObject({ stage: 'completed', readyModes: ['image'], percent: 100 });
+});
+
+it('recovers and persists text and page count when importing an empty-password RC4 PDF', async () => {
+  const h = await startHost();
+  const bytes = fs.readFileSync(new URL('./support/empty-user-password-rc4.pdf', import.meta.url));
+  const file = await uploadPdf(h, 'owner-protected.pdf', bytes);
+
+  const completion = await waitForCompletion(h, file.id);
+
+  expect(completion).toMatchObject({ stage: 'completed', readyModes: ['text'], totalPages: 2, percent: 100 });
+  const conn = h.ctx.vfsDatabase.getConnSafe();
+  expect(h.ctx.vfsRepo.files.getFile(conn, file.id)).toMatchObject({
+    extractedText: expect.stringMatching(/Page one of the encrypted reference\.[^\f]+\fPage two of the encrypted reference\./),
+    pageCount: 2,
+  });
+  h.ctx.vfsIndex.pdf.backfillMissingPreviews();
+  await waitFor(() => h.ctx.vfsRepo.files.getFile(conn, file.id)?.previewJson !== undefined, 15_000);
+  const preview = JSON.parse(h.ctx.vfsRepo.files.getFile(conn, file.id)!.previewJson!);
+  expect(preview.pages).toHaveLength(2);
+});
+
+it('completes a rendered PDF with issues when OCR returns no text', async () => {
+  const h = await startHost();
+  const { llmOcrModels, llmOcrHedge } = h.ctx;
+  vi.spyOn(llmOcrModels, 'inspectFreeTextOcrAvailable').mockResolvedValue(true);
+  const recognize = vi.spyOn(llmOcrHedge, 'runPrepared').mockResolvedValue('');
+  vi.spyOn(llmOcrHedge, 'prepareCandidates').mockResolvedValue([]);
+  vi.spyOn(llmOcrModels, 'getFreeTextOcrCandidatesByPriority').mockResolvedValue([]);
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 200]);
+  const file = await uploadPdf(h, 'blank-page.pdf', await pdf.save());
+
+  const completion = await waitForCompletion(h, file.id);
+
+  expect(recognize).toHaveBeenCalledTimes(1);
+  expect(completion).toMatchObject({ stage: 'completed_with_issues', readyModes: ['image'], totalPages: 1, percent: 100 });
+});
+
+async function uploadPdf(h: TestHost, name: string, bytes: Uint8Array) {
+  const result = await h.invoke('vfs_upload_file', { params: {
+    name, mimeType: 'application/pdf', base64Content: Buffer.from(bytes).toString('base64'),
+  } }) as VfsUploadFileResult;
+  return result.file;
+}
+
+async function waitForCompletion(h: TestHost, fileId: string) {
+  const pdf = h.ctx.vfsIndex.pdf;
+  await waitFor(() => h.events.some(e => e.event === 'media-processing-completed'
+    && (e.payload as { fileId: string }).fileId === fileId), 15_000);
+  return pdf.getStatus(fileId)?.progress;
+}

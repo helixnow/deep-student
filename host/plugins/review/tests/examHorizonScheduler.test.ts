@@ -170,11 +170,10 @@ describe('Exam-Horizon FSRS Scheduler & Smart Triage (Host)', () => {
       newIntroducedToday: 10, deckNewPerDay: 20 }).remainingNewCardQuota).toBe(0);
   });
 
-  it('uses local calendar dates in UTC+8 and UTC-8, including pre-rollover study and invalid dates', () => {
+  it('uses local calendar dates in UTC+8 and UTC-8 and rejects invalid dates', () => {
     const now = Date.UTC(2026, 11, 19, 17, 30);
-    expect(computeDaysUntilExam(now, '2026-12-20', 0, 480)).toBe(0);
-    expect(computeDaysUntilExam(now, '2026-12-20', 4, 480)).toBe(1);
-    expect(computeDaysUntilExam(now, '2026-12-20', 4, -480)).toBe(1);
+    expect(computeDaysUntilExam(now, '2026-12-20', 480)).toBe(0);
+    expect(computeDaysUntilExam(now, '2026-12-20', -480)).toBe(1);
     for (const date of ['2026-02-30', '2026-12-20T00:00:00Z', 'invalid', null]) {
       expect(computeDaysUntilExam(now, date)).toBeNull();
     }
@@ -196,47 +195,45 @@ describe('Exam-Horizon FSRS Scheduler & Smart Triage (Host)', () => {
     expect(result.snapshot.estimatedSprintSeconds).toBeLessThanOrEqual(300);
   });
 
-  it('transitions phases accurately across D=45, D=30, D=8, D=7, D=0, D=-1, unscheduled, and rollover hour 02:30', () => {
+  it('transitions phases by calendar day and keeps the study rollover independent', () => {
     const noonNov11 = new Date(2026, 10, 11, 12, 0, 0).getTime();
 
-    const d45 = computeDaysUntilExam(noonNov11, '2026-12-26', 4);
+    const d45 = computeDaysUntilExam(noonNov11, '2026-12-26');
     expect(d45).toBe(45);
     expect(resolveExamPhase(d45)).toBe('foundation');
 
-    const d30 = computeDaysUntilExam(noonNov11, '2026-12-11', 4);
+    const d30 = computeDaysUntilExam(noonNov11, '2026-12-11');
     expect(d30).toBe(30);
     expect(resolveExamPhase(d30)).toBe('reinforce');
 
-    const d8 = computeDaysUntilExam(noonNov11, '2026-11-19', 4);
+    const d8 = computeDaysUntilExam(noonNov11, '2026-11-19');
     expect(d8).toBe(8);
     expect(resolveExamPhase(d8)).toBe('reinforce');
 
-    const d7 = computeDaysUntilExam(noonNov11, '2026-11-18', 4);
+    const d7 = computeDaysUntilExam(noonNov11, '2026-11-18');
     expect(d7).toBe(7);
     expect(resolveExamPhase(d7)).toBe('sprint');
 
-    const d0 = computeDaysUntilExam(noonNov11, '2026-11-11', 4);
+    const d0 = computeDaysUntilExam(noonNov11, '2026-11-11');
     expect(d0).toBe(0);
     expect(resolveExamPhase(d0)).toBe('sprint');
 
-    const dNeg1 = computeDaysUntilExam(noonNov11, '2026-11-10', 4);
+    const dNeg1 = computeDaysUntilExam(noonNov11, '2026-11-10');
     expect(dNeg1).toBe(-1);
     expect(resolveExamPhase(dNeg1)).toBe('maintenance');
 
-    expect(computeDaysUntilExam(noonNov11, null, 4)).toBeNull();
+    expect(computeDaysUntilExam(noonNov11, null)).toBeNull();
     expect(resolveExamPhase(null)).toBe('unscheduled');
     expect(parseExamDateYmd('2026-02-30')).toBeNull();
-    expect(computeDaysUntilExam(noonNov11, '2026-02-30', 4)).toBeNull();
+    expect(computeDaysUntilExam(noonNov11, '2026-02-30')).toBeNull();
 
-    // At 02:30 local time before dayRolloverHour=4, logical day is still Nov 10!
     const earlyMorningNov11 = new Date(2026, 10, 11, 2, 30, 0).getTime();
     expect(logicalLocalDateKey(earlyMorningNov11, 4)).toBe('2026-11-10');
-    expect(computeDaysUntilExam(earlyMorningNov11, '2026-11-11', 4)).toBe(1);
+    expect(computeDaysUntilExam(earlyMorningNov11, '2026-11-11')).toBe(0);
 
-    // At 04:30 local time after dayRolloverHour=4, logical day advances to Nov 11 (D=0 D-Day).
     const postRolloverNov11 = new Date(2026, 10, 11, 4, 30, 0).getTime();
     expect(logicalLocalDateKey(postRolloverNov11, 4)).toBe('2026-11-11');
-    expect(computeDaysUntilExam(postRolloverNov11, '2026-11-11', 4)).toBe(0);
+    expect(computeDaysUntilExam(postRolloverNov11, '2026-11-11')).toBe(0);
   });
 
   it('maintains monotonic desired retention R_target(D) across foundation -> reinforce -> sprint and resets post-exam', () => {

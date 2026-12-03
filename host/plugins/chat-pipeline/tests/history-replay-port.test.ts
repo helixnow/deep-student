@@ -40,18 +40,25 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     const { session, ctx, loader } = turn();
     ctx.options.isContinue = true;
     const answer = { ...content(ctx.assistantMessageId, '', 0), type: 'ask_user',
-      toolName: 'builtin-ask_user', toolOutput: { selected: ['Evening sessions'] } };
+      toolName: 'builtin-ask_user', toolOutput: { selected: ['Evening sessions'], reviewVersion: 2, subtitleState: null, mutationApplied: false, enqueued: false, sources: [{ title: 'Schedule', url: 'https://example.org/plan' }] } };
     const pending = { ...content(ctx.assistantMessageId, '', 1), type: 'mcp_tool',
       toolName: 'builtin-group_create', status: 'running' };
     put(session, ctx.userMessageId, 'user', [content(ctx.userMessageId, 'Choose a study plan')]);
-    put(session, ctx.assistantMessageId, 'assistant', [answer, pending, content(ctx.assistantMessageId, 'Partial reply', 2)]);
+    put(session, ctx.assistantMessageId, 'assistant', [{ ...content(ctx.assistantMessageId, 'incomplete thought', 3), type: 'thinking', status: 'error' },
+      answer, pending, { ...pending, id: 'lost_receipt', status: 'error', error: 'interrupted during restart' },
+      content(ctx.assistantMessageId, 'Partial reply', 2)], {
+      _meta: { toolResults: [{ toolName: answer.toolName, blockId: answer.id, success: true, input: {}, output: {},
+        reasoningContent: 'incomplete thought' }] },
+    });
     put(session, 'later_user', 'user', [content('later_user', 'Unrelated later turn')]);
 
     await loader.loadChatHistory(ctx);
     expect(ctx.chatHistory.filter(message => message.role === 'user').map(message => message.content))
       .toEqual(['Choose a study plan']);
     expect(ctx.chatHistory.filter(message => message.role === 'tool').map(message => message.tool_result?.data_json))
-      .toEqual([{ selected: ['Evening sessions'] }]);
+      .toEqual([{ selected: ['Evening sessions'], writeOutcome: 'unchanged', queueOutcome: 'not_added',
+        sources: [{ title: 'Schedule', url: 'https://example.org/plan' }] }]);
+    expect(JSON.stringify(ctx.chatHistory)).not.toMatch(/incomplete thought|reviewVersion|subtitleState|mutationApplied|enqueued/);
     expect(ctx.chatHistory.at(-1)?.content).toBe('Partial reply');
   });
 

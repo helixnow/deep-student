@@ -7,29 +7,43 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowClockwise,
+  ArrowCounterClockwise,
   Books,
+  CaretDown,
   ChartBar,
   CheckCircle,
   Fire,
+  GearSix,
   Image as ImageIcon,
   ImageSquare,
   Lightning,
   Play,
   Plus,
+  SlidersHorizontal,
   SpeakerHigh,
+  X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
 import { ExamReadinessHud } from '@/components/exam-sprint';
 import { cn } from '@/utils/cn';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { cardDisplayFront, getVisibleCardTags } from '../cardDisplay';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
 import { toReviewContent } from '../library/libraryView';
 import { setLibraryReturnOrigin } from '../library/libraryViewState';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import type { AnkiLibraryDeckCount, AnkiLibraryListResponse, FsrsStats } from '@/types';
-import { useFsrsReviewStore } from '../store/fsrsReviewStore';
+import { PERSISTED_UNDO_WINDOW_MS, useFsrsReviewStore } from '../store/fsrsReviewStore';
 import { DeckReviewPanel } from '../components/DeckReviewPanel';
-import { subscribeFlashcardsDueRefresh } from '../events';
+import { requestFlashcardsDueRefresh, subscribeFlashcardsDueRefresh } from '../events';
+import { parseSchedulerConfig } from '../schedulerConfig';
 import { useReviewActivity, computeCurrentStreak } from '../hooks/useReviewActivity';
 import { useCountUp } from '../hooks/useCountUp';
 import { ProgressRing } from '../components/ProgressRing';
@@ -87,6 +101,8 @@ function parseFsrsStats(raw: unknown): FsrsStats | null {
 
 /** 「今天多学几张」一次额外引入的新卡数（不改每日上限，只是这一批） */
 const EXTRA_NEW_BATCH = 10;
+/** 今日进度区快捷调整每日新卡上限的常用档位 */
+const DAILY_NEW_LIMIT_PRESETS = [5, 10, 20, 30, 50, 100] as const;
 
 const CountValue: React.FC<{ value: number | null }> = ({ value }) => {
   const display = useCountUp(value ?? 0);
@@ -104,8 +120,9 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   onQuickNewCard,
   onOpenSchedulerSettings,
 }) => {
-  const { t } = useTranslation('flashcards');
-  const { isSmallScreen } = useBreakpoint();
+  const { t } = useTranslation(['flashcards', 'learningHub']);
+  const { isSmallScreen, isCompact } = useBreakpoint();
+  const compactContainer = Boolean(isCompact ?? isSmallScreen);
   const dueCards = useFsrsReviewStore((s) => s.dueCards);
   const dueTotal = useFsrsReviewStore((s) => s.dueTotal);
   const loading = useFsrsReviewStore((s) => s.loading);
@@ -115,10 +132,18 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const startBatchSession = useFsrsReviewStore((s) => s.startBatchSession);
   const setScreen = useFsrsReviewStore((s) => s.setScreen);
   const dayRolloverHour = useFsrsReviewStore((s) => s.dayRolloverHour);
+  const lastReview = useFsrsReviewStore((s) => s.lastReview);
+  const ratingBusy = useFsrsReviewStore((s) => s.ratingBusy);
+  const hydrateLastUndoableReview = useFsrsReviewStore((s) => s.hydrateLastUndoableReview);
+  const undoLastReview = useFsrsReviewStore((s) => s.undoLastReview);
 
   const [stats, setStats] = useState<FsrsStats | null>(null);
   const [extraBusy, setExtraBusy] = useState(false);
+  const [dailyNewLimit, setDailyNewLimit] = useState<number | null>(null);
+  const [limitUpdating, setLimitUpdating] = useState(false);
+  const [dismissedUndoLogId, setDismissedUndoLogId] = useState<string | null>(null);
   const statsRequestRef = useRef(0);
+  const limitRequestRef = useRef(0);
   const activity = useReviewActivity({ dayRolloverHour });
 
   const displayDueCount = stats?.due ?? (dueTotal > 0 ? dueTotal : dueCards.length);
@@ -171,8 +196,65 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     }
   }, []);
 
-  // 新生成的卡默认停在卡片库「待入队」，不进复习统计：单独取卡片库总数，
-  // 否则有卡却显示「卡片库还是空的」，学习者以为卡片丢了。同一请求顺带取牌组计数。
+  const loadDailyNewLimit = useCallback(async () => {
+    const requestId = ++limitRequestRef.current;
+    try {
+      const parsed = parseSchedulerConfig(await invoke<unknown>('fsrs_get_scheduler_config'));
+      if (requestId !== limitRequestRef.current) return;
+      setDailyNewLimit(parsed ? parsed.newPerDay : null);
+    } catch {
+      if (requestId !== limitRequestRef.current) return;
+    }
+  }, []);
+
+  const handleOpenScheduler = useCallback(() => {
+    if (onOpenSchedulerSettings) {
+      onOpenSchedulerSettings('newPerDay');
+    } else {
+      setScreen('scheduler');
+    }
+  }, [onOpenSchedulerSettings, setScreen]);
+
+  const handleQuickDailyNewLimit = useCallback(async (nextLimit: number) => {
+    if (limitUpdating || dailyNewLimit === nextLimit) return;
+    setLimitUpdating(true);
+    const { showGlobalNotification } = await import('@/components/UnifiedNotification');
+    try {
+      const parsed = parseSchedulerConfig(
+        await invoke<unknown>('fsrs_update_scheduler_config', {
+          update: { newPerDay: nextLimit },
+        }),
+      );
+      if (!parsed) {
+        throw new Error(
+          t('learningHub:flashcardsToday.dailyNewLimitFailed', {
+            defaultValue: 'Failed to update daily new-card limit',
+          }),
+        );
+      }
+      setDailyNewLimit(parsed.newPerDay);
+      requestFlashcardsDueRefresh();
+      showGlobalNotification(
+        'success',
+        t('learningHub:flashcardsToday.dailyNewLimitUpdated', {
+          count: parsed.newPerDay,
+          defaultValue: 'Daily new-card limit updated to {{count}}',
+        }),
+      );
+    } catch (err) {
+      showGlobalNotification(
+        'error',
+        getErrorMessage(err) ||
+          t('learningHub:flashcardsToday.dailyNewLimitFailed', {
+            defaultValue: 'Failed to update daily new-card limit',
+          }),
+      );
+    } finally {
+      setLimitUpdating(false);
+    }
+  }, [dailyNewLimit, limitUpdating, t]);
+
+  // 同步卡片库总数与牌组计数，用于准确区分「真的 0 张卡」与「卡库有卡、今日暂无待复习」。
   const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
   const [decks, setDecks] = useState<AnkiLibraryDeckCount[] | null>(null);
   const libraryRequestRef = useRef(0);
@@ -196,11 +278,54 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     void loadDue();
     void loadStats();
     void loadLibrarySnapshot();
+    void loadDailyNewLimit();
+    void hydrateLastUndoableReview(PERSISTED_UNDO_WINDOW_MS);
     return () => {
       statsRequestRef.current += 1;
       libraryRequestRef.current += 1;
+      limitRequestRef.current += 1;
     };
-  }, [loadDue, loadStats, loadLibrarySnapshot]);
+  }, [loadDue, loadStats, loadLibrarySnapshot, loadDailyNewLimit, hydrateLastUndoableReview]);
+
+  const handleTodayUndo = useCallback(async () => {
+    const { showGlobalNotification } = await import('@/components/UnifiedNotification');
+    const undone = await undoLastReview();
+    if (undone !== false) {
+      showGlobalNotification('info', t('session.undone', { defaultValue: 'Undid last rating' }));
+      requestFlashcardsDueRefresh();
+      void loadDue();
+      void loadStats();
+      void loadLibrarySnapshot();
+    } else {
+      const live = useFsrsReviewStore.getState();
+      if (live.errorKind === 'undo' && live.error) {
+        showGlobalNotification('error', live.error);
+      }
+    }
+  }, [undoLastReview, t, loadDue, loadStats, loadLibrarySnapshot]);
+
+  const persistedUndoText = useMemo(() => {
+    if (!lastReview?.persisted || dismissedUndoLogId === lastReview.logId) return null;
+    const ratingKeys = {
+      1: 'review.again',
+      2: 'review.hard',
+      3: 'review.good',
+      4: 'review.easy',
+    } as const;
+    const ratingText = lastReview.rating != null
+      ? t('review.undoNudgeRated', {
+          defaultValue: 'Rated {{rating}}',
+          rating: t(ratingKeys[lastReview.rating]),
+        })
+      : t('review.undoNudgeGeneric', { defaultValue: 'Review recorded' });
+    if (typeof lastReview.reviewedAtMs === 'number' && Number.isFinite(lastReview.reviewedAtMs)) {
+      const dt = new Date(lastReview.reviewedAtMs);
+      const hh = String(dt.getHours()).padStart(2, '0');
+      const mm = String(dt.getMinutes()).padStart(2, '0');
+      return `${ratingText} · ${hh}:${mm}`;
+    }
+    return ratingText;
+  }, [lastReview, dismissedUndoLogId, t]);
 
   // 他窗评分 / 库操作后保持计数新鲜（去抖合并连发事件）
   const reloadActivity = activity.reload;
@@ -213,6 +338,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
         void loadDue();
         void loadStats();
         void loadLibrarySnapshot();
+        void loadDailyNewLimit();
         reloadActivity(true);
       }, 200);
     });
@@ -220,7 +346,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       unsubscribe();
       if (timer != null) window.clearTimeout(timer);
     };
-  }, [loadDue, loadStats, loadLibrarySnapshot, reloadActivity]);
+  }, [loadDue, loadStats, loadLibrarySnapshot, loadDailyNewLimit, reloadActivity]);
 
 
   const activeDays = useMemo(
@@ -258,16 +384,24 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
     [decks],
   );
   const effectiveLibraryTotal = libraryTotal ?? decksTotalCards;
-  const pendingEnqueue = stats != null && effectiveLibraryTotal != null
-    ? Math.max(0, effectiveLibraryTotal - stats.total)
-    : 0;
-  // 卡库为空：必须等卡片库计数真正落定且确认为 0，严禁在 libraryTotal === null 加载竞态期误判为空
+  // 聚合所有数据源中的已知总卡数：只要任一来源大于 0，绝不误报「卡片库还是空的」
+  const knownTotalCards = Math.max(
+    stats?.total ?? 0,
+    effectiveLibraryTotal ?? 0,
+    decksTotalCards ?? 0,
+    activity.totalCards ?? 0,
+    dueTotal,
+    dueCards.length,
+  );
+  // 卡片库已有卡片，但尚未有任何一张加入每日复习计划
+  const unscheduledOnlyCount =
+    stats != null && stats.total === 0 && knownTotalCards > 0 ? knownTotalCards : 0;
+  // 卡库真的为 0 张卡：必须等卡片库计数真正落定且全源均为 0，严禁在加载期误判为空
   const libraryEmpty =
     stats != null &&
-    stats.total === 0 &&
     effectiveLibraryTotal !== null &&
-    effectiveLibraryTotal === 0 &&
-    pendingEnqueue === 0;
+    knownTotalCards === 0 &&
+    doneToday === 0;
   const showDoneState = doneToday > 0 && !libraryEmpty;
 
   const handleMobileNewCard = useCallback(() => {
@@ -337,8 +471,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
         <div className="min-h-0 flex-1 overflow-auto">
           <div className="wb-fcx-scroll">
           <ExamReadinessHud variant="mobile-banner" />
-          <section className="wb-fcx-panel wb-fcx-hero">
-            <div className="wb-fcx-hero-ring">
+          <section
+            className={cn(
+              'wb-fcx-panel wb-fcx-hero',
+              isSmallScreen && '!grid !grid-cols-[68px_minmax(0,1fr)] !items-center !gap-x-3.5 !gap-y-3',
+            )}
+          >
+            <div className={cn('wb-fcx-hero-ring', isSmallScreen && 'col-start-1')}>
               <ProgressRing
                 value={progress}
                 size={isSmallScreen ? 64 : 104}
@@ -348,14 +487,18 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   remaining: displayDueCount,
                 })}
               >
-                <span className="wb-fcx-ring-percent">{progressPercent}%</span>
-                <span className="wb-fcx-ring-caption">{t('today.progressCaption')}</span>
+                <span className={cn('wb-fcx-ring-percent', isSmallScreen && '!text-base')}>
+                  {progressPercent}%
+                </span>
+                {!isSmallScreen && (
+                  <span className="wb-fcx-ring-caption">{t('today.progressCaption')}</span>
+                )}
               </ProgressRing>
             </div>
-            <div className="wb-fcx-hero-main">
-              <div className="wb-fcx-counts">
-                <div className="wb-fcx-count" data-tone="due">
-                  <div className="wb-fcx-count-label">
+            <div className={cn('wb-fcx-hero-main', isSmallScreen && '!contents')}>
+              <div className={cn('wb-fcx-counts', isSmallScreen && 'col-start-2 !gap-0')}>
+                <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="due">
+                  <div className="wb-fcx-count-label truncate">
                     <span>{t('today.statDue')}</span>
                   </div>
                   <div
@@ -367,8 +510,8 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     <CountValue value={dueReviewCount} />
                   </div>
                 </div>
-                <div className="wb-fcx-count" data-tone="new">
-                  <div className="wb-fcx-count-label">
+                <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="new">
+                  <div className="wb-fcx-count-label truncate">
                     <span>{t('today.statNew')}</span>
                   </div>
                   <div
@@ -380,8 +523,8 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     <CountValue value={dueNewCount} />
                   </div>
                 </div>
-                <div className="wb-fcx-count" data-tone="learning">
-                  <div className="wb-fcx-count-label">
+                <div className={cn('wb-fcx-count', isSmallScreen && '!px-2 !py-0.5')} data-tone="learning">
+                  <div className="wb-fcx-count-label truncate">
                     <span>{t('today.statLearning')}</span>
                   </div>
                   <div
@@ -394,14 +537,14 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   </div>
                 </div>
               </div>
-              <div className="wb-fcx-hero-actions">
+              <div className={cn('wb-fcx-hero-actions', isSmallScreen && 'col-span-full')}>
                 <DsButton
                   type="button"
                   variant="primary"
                   disabled={loading || dueCards.length === 0}
                   onClick={() => { setLibraryReturnOrigin('today'); startDueSession(); }}
                   data-testid="fc-today-start-review"
-                  className="wb-fcx-cta"
+                  className={cn('wb-fcx-cta', compactContainer && '!w-full justify-center')}
                 >
                   <Play size={16} weight="fill" />
                   {t('today.startReview')}
@@ -412,20 +555,69 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     {t('today.streak', { count: streak })}
                   </span>
                 ) : null}
-                {activity.status === 'ready' && activity.totalCards != null ? (
+                {knownTotalCards > 0 ? (
                   <span className="wb-fcx-chip" data-tone="muted">
                     <Books size={13} weight="duotone" />
-                    {t('today.libSummary', { count: activity.totalCards })}
+                    {t('today.libSummary', { count: knownTotalCards })}
                   </span>
                 ) : null}
+                <AppMenu>
+                  <AppMenuTrigger asChild>
+                    <DsButton
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={limitUpdating}
+                      data-testid="fc-today-daily-limit-trigger"
+                      aria-label={t('today.adjustDailyLimit')}
+                      title={t('today.adjustDailyLimit')}
+                      className="!h-7 !min-h-0 gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"
+                    >
+                      <SlidersHorizontal size={13} aria-hidden="true" />
+                      <span className="tabular-nums">
+                        {dailyNewLimit !== null
+                          ? t('learningHub:flashcardsToday.dailyNewLimitBadge', {
+                              count: dailyNewLimit,
+                              defaultValue: 'New/day: {{count}}',
+                            })
+                          : t('today.adjustDailyLimit')}
+                      </span>
+                      <CaretDown size={11} className="opacity-60" aria-hidden="true" />
+                    </DsButton>
+                  </AppMenuTrigger>
+                  <AppMenuContent align="start" width={200}>
+                    {DAILY_NEW_LIMIT_PRESETS.map((preset) => (
+                      <AppMenuItem
+                        key={preset}
+                        checked={dailyNewLimit === preset}
+                        disabled={limitUpdating}
+                        onClick={() => void handleQuickDailyNewLimit(preset)}
+                      >
+                        {t('learningHub:flashcardsToday.dailyNewLimitOption', {
+                          count: preset,
+                          defaultValue: '{{count}} new cards / day',
+                        })}
+                      </AppMenuItem>
+                    ))}
+                    <AppMenuSeparator />
+                    <AppMenuItem
+                      icon={<GearSix size={15} aria-hidden="true" />}
+                      onClick={handleOpenScheduler}
+                    >
+                      {t('learningHub:flashcardsToday.dailyNewLimitMore', {
+                        defaultValue: 'More scheduling settings…',
+                      })}
+                    </AppMenuItem>
+                  </AppMenuContent>
+                </AppMenu>
               </div>
               {!loading && batchCapped ? (
-                <p className="wb-fcx-panel-sub">
+                <p className={cn('wb-fcx-panel-sub', isSmallScreen && 'col-span-full')}>
                   {t('today.batchCapHint', { n: dueCards.length })}
                 </p>
               ) : null}
               {!loading && (backlogReview > 0 || backlogNew > 0 || learningWaiting > 0) ? (
-                <p className="wb-fcx-panel-sub">
+                <p className={cn('wb-fcx-panel-sub', isSmallScreen && 'col-span-full')}>
                   {[
                     backlogReview > 0 ? t('today.backlogHint', { count: backlogReview }) : null,
                     backlogNew > 0 ? t('today.newBacklogHint', { count: backlogNew }) : null,
@@ -434,7 +626,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                 </p>
               ) : null}
               {!loading && extraNewCount > 0 ? (
-                <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="fc-today-learn-more">
+                <div
+                  className={cn('mt-2 flex flex-wrap items-center gap-2', isSmallScreen && 'col-span-full')}
+                  data-testid="fc-today-learn-more"
+                >
                   <DsButton
                     type="button"
                     variant="default"
@@ -446,23 +641,46 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     <Play size={13} weight="fill" aria-hidden="true" />
                     {t('today.learnMore', { count: extraNewCount })}
                   </DsButton>
-                  <DsButton
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => (
-                      onOpenSchedulerSettings
-                        ? onOpenSchedulerSettings('newPerDay')
-                        : setScreen('scheduler')
-                    )}
-                    className="rounded-xl border-border/65 bg-background/50 px-3 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-                  >
-                    {t('today.adjustDailyLimit')}
-                  </DsButton>
                 </div>
               ) : null}
             </div>
           </section>
+
+          {persistedUndoText && lastReview ? (
+            <div
+              role="status"
+              data-testid="fc-today-persisted-undo"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-foreground"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <ArrowCounterClockwise size={14} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+                <span className="truncate tabular-nums">{persistedUndoText}</span>
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={ratingBusy}
+                  data-testid="fc-today-persisted-undo-btn"
+                  onClick={() => void handleTodayUndo()}
+                  className="text-xs text-primary"
+                >
+                  {t('session.undo', { defaultValue: 'Undo last review' })}
+                </DsButton>
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  aria-label={t('library.dismiss', { defaultValue: 'Dismiss' })}
+                  onClick={() => setDismissedUndoLogId(lastReview.logId)}
+                >
+                  <X size={13} aria-hidden="true" />
+                </DsButton>
+              </div>
+            </div>
+          ) : null}
 
           {!loading ? <DeckReviewPanel decks={decks} /> : null}
 
@@ -474,7 +692,18 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
             </div>
           ) : dueCards.length === 0 ? (
             <div className="wb-fc-list wb-fcx-empty-section">
-              <div className="wb-fc-empty gap-3" data-state={libraryEmpty ? 'library-empty' : pendingEnqueue > 0 && !showDoneState ? 'pending-enqueue' : showDoneState ? 'done' : 'idle'}>
+              <div
+                className="wb-fc-empty gap-3"
+                data-state={
+                  libraryEmpty
+                    ? 'library-empty'
+                    : unscheduledOnlyCount > 0 && !showDoneState
+                      ? 'cards-ready'
+                      : showDoneState
+                        ? 'done'
+                        : 'idle'
+                }
+              >
                 <div className="wb-fcx-empty-icon" data-tone={showDoneState ? 'done' : 'idle'}>
                   {showDoneState
                     ? <CheckCircle size={28} weight="duotone" />
@@ -484,9 +713,9 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <p className="font-medium text-foreground">
                     {libraryEmpty
                       ? t('today.libraryEmpty')
-                      : pendingEnqueue > 0 && !showDoneState
+                      : unscheduledOnlyCount > 0 && !showDoneState
                         ? t('today.pendingEnqueue', {
-                            count: pendingEnqueue,
+                            count: unscheduledOnlyCount,
                             defaultValue: '{{count}} new cards are not in review yet',
                           })
                         : showDoneState ? t('today.allDone') : t('today.empty')}
@@ -494,27 +723,33 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   <p className="mx-auto max-w-md text-xs text-muted-foreground">
                     {libraryEmpty
                       ? t('today.libraryEmptyHint')
-                      : pendingEnqueue > 0 && !showDoneState
-                        ? t('today.pendingEnqueueHint', {
-                            defaultValue: 'Newly generated cards wait in the library inbox. Add them to review to see them in your daily queue.',
+                      : unscheduledOnlyCount > 0 && !showDoneState
+                        ? t('learningHub:flashcardsToday.unscheduledHint', {
+                            count: unscheduledOnlyCount,
+                            defaultValue: 'You have {{count}} cards ready in your library. Add them to your daily review plan to schedule them automatically.',
                           })
                         : showDoneState
                           ? t('today.allDoneHint', {
                               count: doneToday,
                               defaultValue: t('today.emptyHint'),
                             })
-                          : t('today.emptyHint')}
+                          : knownTotalCards > 0
+                            ? t('learningHub:flashcardsToday.hasCardsNoneDueHint', {
+                                count: knownTotalCards,
+                                defaultValue: 'You have {{count}} cards in your library with nothing due today. Browse your library or adjust your daily new-card limit anytime.',
+                              })
+                            : t('today.emptyHint')}
                   </p>
                 </div>
                 <div className="wb-fcx-empty-actions">
                   <DsButton
                     type="button"
-                    variant={libraryEmpty || pendingEnqueue > 0 ? 'primary' : 'default'}
+                    variant={libraryEmpty || unscheduledOnlyCount > 0 ? 'primary' : 'default'}
                     onClick={() => setScreen('library')}
                     className="wb-fcx-empty-cta text-sm"
                   >
                     <Books size={15} weight="duotone" />
-                    {pendingEnqueue > 0 && !showDoneState
+                    {unscheduledOnlyCount > 0 && !showDoneState
                       ? t('today.goEnqueue', { defaultValue: 'Add to review' })
                       : t('today.goLibrary')}
                   </DsButton>

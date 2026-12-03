@@ -85,32 +85,35 @@ describe('AGENTS.md workspace root (prompt.rs:194/200)', () => {
     const load = vi.fn((rootPath: string | null) => `AGENTS@${rootPath}`);
     return { load, ports: { connection: () => db, log: log(), workspaceRoot: () => { throw new Error('unconfigured'); },
       loadAgentsInstructions: load, isDirectory: (target: string) => fs.existsSync(target) && fs.statSync(target).isDirectory(),
-      cwd: () => '/cwd', ...overrides } satisfies AgentsInstructionsPorts };
+      ...overrides } satisfies AgentsInstructionsPorts };
   }
-  it('prefers the group project root, then the workspace root, then cwd', () => {
+  it('prefers the group project root, then an explicitly configured workspace', () => {
     const project = fs.mkdtempSync(path.join(root, 'project-'));
     const workspace = fs.mkdtempSync(path.join(root, 'workspace-'));
     db.run(`INSERT INTO chat_v2_session_groups (id, name, sort_order, persist_status, created_at, updated_at, preferred_project_root_path)
       VALUES ('g1', 'G', 0, 'active', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?1)`, [`  ${project}  `]);
     insertSession('s_group', { groupId: 'g1' });
     insertSession('s_plain');
-    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => workspace }).ports, 's_group')).toBe(`AGENTS@${project}`);
-    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => workspace }).ports, 's_plain')).toBe(`AGENTS@${workspace}`);
-    expect(loadProjectAgentsInstructions(ports().ports, 's_plain')).toBe('AGENTS@/cwd');
-    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => path.join(root, 'missing') }).ports, 's_plain'))
-      .toBe('AGENTS@/cwd');
+    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => ({ path: workspace, configured: true }) }).ports, 's_group')).toBe(`AGENTS@${project}`);
+    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => ({ path: workspace, configured: true }) }).ports, 's_plain')).toBe(`AGENTS@${workspace}`);
+    const unconfigured = ports({ workspaceRoot: () => ({ path: process.cwd(), configured: false }) });
+    expect(loadProjectAgentsInstructions(unconfigured.ports, 's_plain')).toBeNull();
+    expect(unconfigured.load).not.toHaveBeenCalled();
+    expect(loadProjectAgentsInstructions(ports().ports, 's_plain')).toBeNull();
+    expect(loadProjectAgentsInstructions(ports({ workspaceRoot: () => ({ path: path.join(root, 'missing'), configured: true }) }).ports, 's_plain'))
+      .toBeNull();
   });
 });
 
 describe('round usage ledger (tool_loop.rs:1618/1680)', () => {
-  it('records CallerType::ChatV2 with protocol as adapter and no duration', () => {
+  it('records CallerType::ChatV2 with protocol and measured duration', () => {
     const usage = { recordLlmUsageCacheExt: vi.fn() };
-    recordRoundUsage(usage, { model: 'deepseek-chat', promptTokens: 10, completionTokens: 5, reasoningTokens: null,
+    recordRoundUsage(usage, { durationMs: 37, firstTokenMs: 8, model: 'deepseek-chat', promptTokens: 10, completionTokens: 5, reasoningTokens: null,
       cachedTokens: 2, cacheWriteTokens: null, sessionId: 'sess', success: false, errorMessage: 'boom',
       protocol: 'openai_chat_completions', tokenSource: 'api' });
     expect(usage.recordLlmUsageCacheExt).toHaveBeenCalledWith({ callerType: 'chat_v2', model: 'deepseek-chat',
       promptTokens: 10, completionTokens: 5, reasoningTokens: null, cachedTokens: 2, cacheWriteTokens: null,
-      sessionId: 'sess', durationMs: null, success: false, errorMessage: 'boom',
+      sessionId: 'sess', durationMs: 37, success: false, errorMessage: 'boom',
       adapter: 'openai_chat_completions', tokenSource: 'api' });
   });
 });

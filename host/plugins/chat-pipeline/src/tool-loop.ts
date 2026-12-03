@@ -18,9 +18,9 @@ import { StreamHooksGuard } from './stream-hooks-guard.ts';
 import { buildRunScopedStreamEvent, isRetryableLlmError } from './parallel-exec.ts';
 import { accumulate, fromEstimate } from './token-usage.ts';
 import { estimateTokensWithModel } from './token-budget.ts';
-import { parseU64 } from './budget.ts';
-import { runStreamWithWatchdog, sinkUntilAbandoned } from './stream-watchdog.ts';
-import { effectiveMaxToolRounds, LLM_STREAM_MAX_TOTAL_SECS, LLM_STREAM_TIMEOUT_SECS } from './constants.ts';
+import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog, sinkUntilAbandoned,
+  StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
+import { effectiveMaxToolRounds, LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
 import {
   anchoredSkillIdsInHistory, buildTransientSkillMessagesWithAudit, insertSkillMessagesAfterToolResult,
   insertTransientSkillMessages, skillBodyDigest, type SessionSkillState, type SkillInjectionAudit,
@@ -94,6 +94,7 @@ export interface ToolLoopDependencies {
 }
 
 export interface RoundUsageRecord {
+  durationMs: number; firstTokenMs: number | null;
   model: string; promptTokens: number; completionTokens: number; reasoningTokens: number | null;
   cachedTokens: number | null; cacheWriteTokens: number | null; sessionId: string; success: boolean;
   errorMessage: string | null; protocol: string | null; tokenSource: string | null;
@@ -118,7 +119,7 @@ export interface ToolRoundState {
   browserScreenshotBatches?: [string, LegacyChatMessage][];
   /** Effective hysteresis high-water mark clamped to remaining imageBudget (`0` disables screenshot slots). */
   browserScreenshotMaxBeforeEvict?: number;
-  retrievalPageImageBudget: unknown;
+  retrievalPageImageBudget: import('./retrieval-images.ts').RetrievalPageImageBudget | null;
   cumulativeSkillAudit: SkillInjectionAudit;
   previousEmptyRequiredTools: Set<string>;
 }
@@ -138,18 +139,6 @@ export function loadMcpToolPolicy(read: (key: string) => string | null): [string
   const raw = read('mcp.tools.advertise_all_tools');
   const advertiseAll = raw !== null && ['true', '1'].includes(rustTrim(raw).replace(/[A-Z]/g, c => c.toLowerCase()));
   return [advertiseAll ? [] : list('mcp.tools.whitelist'), list('mcp.tools.blacklist')];
-}
-
-/** helpers.rs:345–385 load_stream_idle_config. Read failures are .ok().flatten() → default. */
-export function loadStreamIdleConfig(read: (key: string) => string | null): { idleMs: number; cancelOnIdle: boolean } {
-  const safe = (key: string) => { try { return read(key); } catch { return null; } };
-  const rawTimeout = safe('chat.stream.timeout_ms');
-  const timeout = rawTimeout === null ? null : parseU64(rawTimeout);
-  const idleMs = timeout === null || timeout === 0n ? LLM_STREAM_TIMEOUT_SECS * 1000
-    : Number(((timeout + 999n) / 1000n) > 7200n ? 7201n : (timeout + 999n) / 1000n) * 1000;
-  const rawCancel = safe('chat.stream.auto_cancel_on_timeout');
-  const cancelOnIdle = rawCancel === null || !['0', 'false'].includes(rustTrim(rawCancel).replace(/[A-Z]/g, c => c.toLowerCase()));
-  return { idleMs, cancelOnIdle };
 }
 
 /** tool_loop.rs:862–911 vision_quality smart default. */
@@ -485,7 +474,8 @@ export class ToolLoop {
 
       const streamEvent = buildRunScopedStreamEvent(ctx.sessionId, ctx.assistantMessageId,
         globalThis.crypto.randomUUID().replaceAll('-', ''), ctx.options.streamGeneration ?? null);
-      const hooks: LlmStreamHooks = {
+      const activity = new StreamActivity();
+      const hooks: LlmStreamHooks = activity.bind({
         onContentChunk: value => adapter.onContentChunk(value),
         onReasoningChunk: value => adapter.onReasoningChunk(value),
         onToolCallStart: (id, name) => adapter.onToolCallStart(id, name),
@@ -494,7 +484,7 @@ export class ToolLoop {
         onUsage: value => adapter.onUsage(value), onResponseReasoningItem: value => adapter.onResponseReasoningItem(value),
         onThoughtSignature: value => adapter.onThoughtSignature(value), onWebSearch: value => adapter.onWebSearch(value),
         onComplete: () => adapter.onComplete(),
-      };
+      });
       const guard = new StreamHooksGuard(this.deps.streamEvents, this.deps.llm, streamEvent, hooks);
       this.deps.streamEvents.registerStreamHooks(streamEvent, hooks);
       const modelOverride = ctx.options.model2OverrideId ?? ctx.options.modelId ?? null;
@@ -506,7 +496,9 @@ export class ToolLoop {
       context.deepseek_web_tools_disabled = ctx.options.disableTools ?? false;
       const foldedMessages = foldHistoricalBrowserSnapshots(messages);
       const history = foldedMessages.map(messageForModel2);
-      const idle = loadStreamIdleConfig(this.deps.readSetting);
+      const idle = loadStreamIdleConfig(this.deps.readSetting, needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
+      const hasPartial = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
+      const hasOutput = () => hasPartial() || adapter.hasPreparingBlocks() || adapter.hasToolCalls();
       const call = async (): Promise<StandardModel2Output> => {
         ensureActive();
         const outcome = await runStreamWithWatchdog({
@@ -526,44 +518,36 @@ export class ToolLoop {
             this.deps.streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
             return this.deps.llm.requestCancelStream(streamEvent);
           },
-          idleLimitMs: idle.idleMs, totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000,
-          cancelOnIdle: idle.cancelOnIdle, idleElapsed: () => adapter.idleElapsedMs(),
+          activity, idleLimitMs: idle.idleMs, firstTokenLimitMs: idle.firstTokenMs,
+          totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idle.cancelOnIdle,
         });
         ensureActive();
         if (outcome.kind === 'cancelled') throw new ChatV2Error('Cancelled');
-        if (outcome.kind === 'idleTimeout') {
-          throw Object.assign(new Error(`LLM stream call timed out: no data received for ${outcome.idleSecs}s`), { idle: outcome.idleSecs });
+        if (outcome.kind !== 'completed') {
+          adapter.flushBuffersSilently();
+          throw new StreamTimeoutError(outcome, hasPartial());
         }
-        if (outcome.kind === 'totalTimeout') {
-          throw Object.assign(new Error(`LLM stream call exceeded absolute time limit (${outcome.totalSecs}s)`), { total: outcome.totalSecs });
+        if (outcome.outcome.ok === false) {
+          adapter.flushBuffersSilently();
+          throw outcome.outcome.error;
         }
-        if (outcome.outcome.ok === false) throw outcome.outcome.error;
         return outcome.outcome.value;
       };
-      const logTimeout = (error: unknown, retry: number) => {
-        const record = error as { idle?: number; total?: number };
-        if (record?.idle !== undefined) log.error(retry === 0
-          ? `[ChatV2::pipeline] LLM stream idle timeout after ${record.idle}s without data, session=${ctx.sessionId}`
-          : `[ChatV2::pipeline] LLM stream retry idle timeout after ${record.idle}s, session=${ctx.sessionId}, retry=${retry}/${LLM_MAX_RETRIES}`);
-        if (record?.total !== undefined) log.error(retry === 0
-          ? `[ChatV2::pipeline] LLM stream exceeded absolute limit ${record.total}s, session=${ctx.sessionId}`
-          : `[ChatV2::pipeline] LLM stream retry exceeded absolute limit ${record.total}s, session=${ctx.sessionId}, retry=${retry}/${LLM_MAX_RETRIES}`);
-      };
+      const roundStarted = performance.now();
       let result: { ok: true; value: StandardModel2Output } | { ok: false; error: unknown };
       try {
         try { result = { ok: true, value: await call() }; }
-        catch (error) { ensureActive(); logTimeout(error, 0); result = { ok: false, error }; }
+        catch (error) { ensureActive(); result = { ok: false, error }; }
         ensureActive();
-        const hasOutput = adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '' || adapter.hasPreparingBlocks();
-        if (result.ok === false && hasOutput) {
+        if (result.ok === false && hasOutput()) {
           log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
         }
         const localCompaction = result.ok === false && codeOf(result.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED;
-        if (result.ok === false && !hasOutput && !localCompaction) {
+        if (result.ok === false && !hasOutput() && !localCompaction) {
           for (let retry = 1; retry <= LLM_MAX_RETRIES; retry++) {
             if (signal?.aborted) break;
             const text = errorMessage(result.error);
-            if (!isRetryableLlmError(text)) break;
+            if (!isRetryableLlmError(result.error)) break;
             const delay = LLM_RETRY_DELAY_MS * (1 << (retry - 1));
             log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry}/${LLM_MAX_RETRIES} after ${delay}ms: ${text}`);
             emitter.emitStreamReconnect(ctx.assistantMessageId, retry, LLM_MAX_RETRIES);
@@ -572,17 +556,21 @@ export class ToolLoop {
             adapter.resetStreamState();
             this.deps.streamEvents.registerStreamHooks(streamEvent, hooks);
             try { result = { ok: true, value: await call() }; }
-            catch (error) { ensureActive(); logTimeout(error, retry); result = { ok: false, error }; }
+            catch (error) { ensureActive(); result = { ok: false, error }; }
             ensureActive();
             if (result.ok === true) { log.info(`[ChatV2::pipeline] LLM retry ${retry} succeeded`); break; }
-            if (adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '' || adapter.hasPreparingBlocks()) {
+            if (hasOutput()) {
               log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
               break;
             }
           }
         }
         await guard.cleanup();
-      } finally { await guard.cleanup(); }
+      } finally {
+        ctx.roundTimings.push(activity.timingSince(roundStarted));
+        await guard.cleanup();
+      }
+      const timing = ctx.roundTimings.at(-1)!;
       ensureActive();
 
       if (result.ok === false && codeOf(result.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED) {
@@ -597,12 +585,11 @@ export class ToolLoop {
         adapter.resetStreamState();
         continue;
       }
-      const hasOutputNow = adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '' || adapter.hasPreparingBlocks();
       const details = result.ok === true ? null : errorDetails(result.error);
       const stage = details !== null && typeof details === 'object'
         ? ((details as { budget?: { stage?: unknown } }).budget?.stage ?? null) : null;
       const inputOverflow = result.ok === false && codeOf(result.error) === LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED && stage === 'input_guard';
-      if (inputOverflow && !hasOutputNow && !adapter.hasToolCalls() && !overflowRecoveryAttempted) {
+      if (inputOverflow && !hasOutput() && !overflowRecoveryAttempted) {
         overflowRecoveryAttempted = true;
         try {
           const outcome = await this.deps.runOverflowCompaction(ctx, modelOverride, emitter);
@@ -636,7 +623,7 @@ export class ToolLoop {
         ensureActive();
         const externallyCancelled = signal?.aborted ?? false;
         const model = ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown';
-        this.deps.recordUsage({ model, promptTokens: failed?.promptTokens ?? 0, completionTokens: failed?.completionTokens ?? 0,
+        this.deps.recordUsage({ ...timing, model, promptTokens: failed?.promptTokens ?? 0, completionTokens: failed?.completionTokens ?? 0,
           reasoningTokens: failed?.reasoningTokens ?? null, cachedTokens: failed?.cachedTokens ?? null,
           cacheWriteTokens: failed?.cacheWriteTokens ?? null, sessionId: ctx.sessionId, success: false,
           errorMessage: externallyCancelled ? `cancelled by user (original error: ${text})` : text,
@@ -661,6 +648,7 @@ export class ToolLoop {
           throw new ChatV2Error('ContextWindowExceeded', { message: text,
             details: { budget, lastRoundInputTokens: ctx.tokenUsage.lastRoundInputTokens ?? null } });
         }
+        if (result.error instanceof StreamTimeoutError) throw result.error;
         if (text.toLowerCase().includes('timed out')) throw new ChatV2Error('Timeout', text);
         throw new ChatV2Error('Llm', text);
       }
@@ -681,7 +669,7 @@ export class ToolLoop {
       if (!ctx.needsCompaction && shouldCompact({ tokenUsage: ctx.tokenUsage, options: ctx.options }, active)) {
         ctx.needsCompaction = true;
       }
-      this.deps.recordUsage({ model: ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown',
+      this.deps.recordUsage({ ...timing, model: ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown',
         promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
         reasoningTokens: usage.reasoningTokens ?? null, cachedTokens: usage.cachedTokens ?? null,
         cacheWriteTokens: usage.cacheWriteTokens ?? null, sessionId: ctx.sessionId, success: true,

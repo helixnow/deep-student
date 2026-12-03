@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { ResolvedResource, VfsContextRefData, VfsResourceRef } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
+import { pdfium } from '../../../platform/native/pdfium/index.ts';
 import * as repo from '../repository/refs.ts';
 import { extractFileText, resolveResourceRefs, type RefDeps } from '../src/refs.ts';
 import { createVfsHost, type VfsHost } from './harness.ts';
@@ -11,7 +12,7 @@ import { createVfsHost, type VfsHost } from './harness.ts';
 let vfs: VfsHost;
 let db: DatabaseHandle;
 beforeEach(async () => {
-  vfs = await createVfsHost();
+  vfs = await createVfsHost({ provide: { nativePdfium: pdfium } });
   db = vfs.storage.openFile(join(vfs.root, 'refs-fixture.db'));
   // Match Rust create_test_db exactly; coalesce fixtures deliberately permit NULL titles.
   db.exec(`CREATE TABLE files (id TEXT PRIMARY KEY, file_name TEXT NOT NULL,
@@ -247,6 +248,51 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     db.run('UPDATE files SET extracted_text=?1 WHERE id=?2', ['中'.repeat(334), 'file_parser']);
     expect(await extractFileText(deps, 'file_parser', 'test.pdf', 'AAAA')).toBe('中'.repeat(334));
     expect(calls).toHaveLength(1);
+  });
+
+  it('resolves stored empty-password RC4 PDFs through the PDF reader when the docs parser rejects encryption', async () => {
+    const { vfsRepo, vfsDatabase, docs } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const bytes = await readFile(new URL('../../vfs-index/tests/support/empty-user-password-rc4.pdf', import.meta.url));
+    const title = 'Owner-protected guideline.pdf';
+    await expect(docs.extractTextFromBase64(title, bytes.toString('base64'))).rejects.toThrow('加密');
+    const blob = vfsRepo.blobs.storeBlob(conn, vfsDatabase.blobsDir(), bytes, 'application/pdf', 'pdf');
+    const file = vfsRepo.files.createFileWithDocDataInFolder(conn, blob.hash, title, bytes.length,
+      'document', 'application/pdf', blob.hash, null, null, null, '', 0);
+    vfsRepo.files.applyProcessingStatus(conn, file.id, 'completed_with_issues', null, Date.now(), Date.now(), 'No text');
+
+    const [resolved] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [repo.getResourceRef(conn, file.id)!],
+    });
+
+    expect(resolved).toMatchObject({ found: true, sourceId: file.id, name: title });
+    expect(resolved?.content).toContain('Page one of the encrypted reference.');
+    expect(resolved?.content).toContain('\fPage two of the encrypted reference.');
+    expect(resolved?.warning).toBeUndefined();
+  });
+
+  it('returns stored PDF page metadata when the text and page images are unavailable', async () => {
+    const { vfsRepo: repos, vfsDatabase, logger: log } = vfs.host.ctx;
+    const conn = vfsDatabase.getConnSafe();
+    const blobsDir = vfsDatabase.blobsDir();
+    const title = 'Unreadable.pdf';
+    const bytes = Buffer.from('%PDF-1.4 incomplete document');
+    const blob = repos.blobs.storeBlob(conn, blobsDir, bytes, 'application/pdf', 'pdf');
+    const file = repos.files.createFileWithDocDataInFolder(conn, blob.hash, title, bytes.length,
+      'document', 'application/pdf', blob.hash, null, null, null, '', 3);
+    repos.files.applyProcessingStatus(conn, file.id, 'completed_with_issues', null, Date.now(), Date.now(), 'No text');
+    const ref = repo.getResourceRef(conn, file.id)!;
+    const deps: RefDeps = { conn: () => conn, repos, blobsDir: () => blobsDir, log, pdfium,
+      readBytes: async () => { throw new Error('PDF file unavailable'); } };
+
+    const resolved = await resolveResourceRefs(deps, [ref, { ...ref, injectModes: { pdf: ['image'] } }]);
+
+    expect(resolved).toHaveLength(2);
+    for (const result of resolved) {
+      expect(result).toMatchObject({ sourceId: file.id, found: true, content: `[文档: ${title}，共 3 页]`,
+        warning: `「${title}」文本提取失败，该文档内容未能送入对话` });
+      expect(result.multimodalBlocks).toBeUndefined();
+    }
   });
 
   it.each(['jpeg', 'png'] as const)('resolves an original library %s as a bounded JPEG in both content and multimodal blocks', async (format) => {

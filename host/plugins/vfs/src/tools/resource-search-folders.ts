@@ -8,7 +8,7 @@ import { inferTypeFromId } from './resource-read-helpers.ts';
 import { resolveReadTarget } from './resource-read.ts';
 import { parseResourceType } from './resource-list.ts';
 import {
-  filterDstuNodesForScope,
+  scopedKeywordResults,
   isHiddenResourceTitle,
   resourceReadScope,
   unassignedResourceHint,
@@ -126,13 +126,10 @@ export function executeResourceSearch(
   const fetchNodes = () => searchAll({ database: toolVfsDatabase(ctx), log: ctx.logger }, query, options)
     .filter(node => parsed.length === 0 || parsed.includes(node.type));
   const rawNodes = folderAllowed ? fetchNodes() : [];
-  const nodes = filterDstuNodesForScope(
-    toolVfsDatabase(ctx).getConnSafe(),
-    rawNodes,
-    effectiveScope,
-  ).slice(0, topK);
-  const unassignedHint = scoped && args.include_unassigned !== true && nodes.length === 0
-    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawNodes : fetchNodes()) : undefined;
+  const filter = { query, types: parsed };
+  const nodes = scopedKeywordResults(toolVfsDatabase(ctx).getConnSafe(), rawNodes, effectiveScope, folder, filter, topK);
+  const unassignedHint = scoped && args.include_unassigned !== true && query.trim() !== ''
+    ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawNodes : fetchNodes(), filter) : undefined;
   const snippetCache = new Map<string, string | null>();
   const items = nodes.map(node => {
     const compatible = ['file', 'image', 'textbook'].includes(node.type);

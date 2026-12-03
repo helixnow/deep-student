@@ -1,13 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadStreamIdleConfig } from '../src/tool-loop.ts';
 import {
-  STREAM_WATCHDOG_STALL_GAP_MS, STREAM_WATCHDOG_TICK_MS, StreamIdleTracker,
-  runStreamWithWatchdog, sinkUntilAbandoned, waitLlmStreamWithIdleTimeout,
+  STREAM_WATCHDOG_STALL_GAP_MS, STREAM_WATCHDOG_TICK_MS, StreamActivity, StreamIdleTracker,
+  loadStreamIdleConfig, runStreamWithWatchdog, sinkUntilAbandoned, waitLlmStreamWithIdleTimeout,
 } from '../src/stream-watchdog.ts';
 
 afterEach(() => vi.useRealTimers());
 
 describe('chat_v2/pipeline/helpers.rs::tests', () => {
+  it('counts the first nonempty model delta once and leaves a silent response unmeasured', () => {
+    const activity = new StreamActivity();
+    let now = 100;
+    activity.reset(() => now, new AbortController().signal);
+    const hooks = activity.bind({});
+    now = 103;
+    hooks.onUsage({});
+    hooks.onContentChunk('');
+    hooks.onToolCallArgsDelta('call', '');
+    expect(activity.timingSince(100)).toEqual({ durationMs: 3, firstTokenMs: null });
+    now = 111;
+    hooks.onReasoningChunk('reason');
+    now = 119;
+    hooks.onContentChunk('answer');
+    expect(activity.timingSince(100)).toEqual({ durationMs: 19, firstTokenMs: 11 });
+  });
   it('stream_idle_tracker_restarts_idle_window_after_stall', () => {
     const tick = STREAM_WATCHDOG_TICK_MS;
     const tracker = new StreamIdleTracker();

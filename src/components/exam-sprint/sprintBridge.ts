@@ -38,36 +38,53 @@ function nonNegativeInt(value: unknown, fallback = 0): number {
   return Math.max(0, Math.trunc(value));
 }
 
-export function computeDaysUntilExamLocal(
-  examDate: string | null | undefined,
-  dayRolloverHour = 4,
-  nowMs: number = Date.now(),
-): number | null {
+export interface ParsedYmd {
+  year: number;
+  month: number;
+  day: number;
+  normalized: string;
+}
+
+export function parseExamDateYmd(examDate: string | null | undefined): ParsedYmd | null {
   if (typeof examDate !== 'string') return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(examDate.trim());
-  if (!match) return null;
+  const trimmed = examDate.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (match === null) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const candidate = new Date(Date.UTC(year, month - 1, day));
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const probe = new Date(0);
+  probe.setUTCHours(0, 0, 0, 0);
+  probe.setUTCFullYear(year, month - 1, day);
   if (
-    candidate.getUTCFullYear() !== year
-    || candidate.getUTCMonth() !== month - 1
-    || candidate.getUTCDate() !== day
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
   ) {
     return null;
   }
+  const normalized = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return { year, month, day, normalized };
+}
 
-  const safeRollover = Number.isFinite(dayRolloverHour)
-    ? Math.max(0, Math.min(23, Math.trunc(dayRolloverHour)))
-    : 4;
-  const logicalNow = new Date(nowMs - safeRollover * 3_600_000);
-  const todayUtc = Date.UTC(
-    logicalNow.getFullYear(),
-    logicalNow.getMonth(),
-    logicalNow.getDate(),
-  );
-  return Math.round((candidate.getTime() - todayUtc) / 86_400_000);
+// The rollover argument remains for existing callers. Exams change date at local midnight.
+export function computeDaysUntilExamLocal(
+  examDate: string | null | undefined,
+  _dayRolloverHour = 4,
+  nowMs: number = Date.now(),
+  offsetMinutes?: number,
+): number | null {
+  const parsedExam = parseExamDateYmd(examDate);
+  if (parsedExam === null) return null;
+  const now = new Date(Number.isFinite(nowMs) ? nowMs : 0);
+  const offset = offsetMinutes !== undefined && Number.isFinite(offsetMinutes)
+    ? offsetMinutes : -now.getTimezoneOffset();
+  // Represent both local calendar dates at UTC midnight, including across DST changes.
+  const today = new Date(now.getTime() + offset * 60_000);
+  const midnight = today.setUTCHours(0, 0, 0, 0);
+  return Number.isFinite(midnight) ? (Date.parse(parsedExam.normalized) - midnight) / 86_400_000 : null;
 }
 
 export function resolvePhaseFromDays(

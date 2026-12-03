@@ -52,7 +52,7 @@
       "assistant": "Floating assistant",
       "assistant_welcome": "How can I help you with your notes?",
       "assistant_placeholder": "Ask a question...",
-      "vector_manager": "Vector manager",
+      "vector_manager": "Search index manager",
       "favorites_filter_on": "Show favorites only",
       "favorites_filter_off": "Show all notes",
       "sort": "Sort",
@@ -80,14 +80,14 @@
       "no_tags": "No tags"
     },
     "vector_status": {
-      "heading": "Vector status",
-      "none": "Not generated",
+      "heading": "Search index status",
+      "none": "Not built",
       "pending": "Needs update",
       "fresh": "Up to date",
       "tooltip": {
-        "none": "Embedding has not been generated",
-        "pending": "Content changed, waiting to regenerate embedding",
-        "fresh": "Embedding is in sync with the note"
+        "none": "Search index has not been built yet",
+        "pending": "Content changed, waiting to rebuild search index",
+        "fresh": "Search index is in sync with the note"
       }
     },
     "favorites": {
@@ -476,7 +476,7 @@
       "view_unavailable": "The full-note editor is not ready yet. Please try again.",
       "materialize_failed": "Could not load the complete note. Please try again.",
       "baseline_changed": "The note changed or you switched notes, so suggestions for the earlier version were not applied. Copy the proposed content, then generate new suggestions.",
-      "content_too_large": "The content exceeds the 1 MiB (UTF-8) limit. It has been kept so you can copy it or shorten it and try again.",
+      "content_too_large": "The content exceeds the 1 MB limit. It has been kept so you can copy it or shorten it and try again.",
       "stale_editor": "You switched notes. Writing to the previous editor was blocked.",
       "read_unavailable": "The complete note cannot be read yet. Load the full note and try again.",
       "read_only": "Notes cannot be modified in reading mode.",
@@ -541,7 +541,7 @@
       "invalid_course": "The default course format is invalid.",
       "required": "Enter a template name and content.",
       "title_too_long": "The template name can contain up to 120 characters.",
-      "body_too_large": "Template content cannot exceed 1 MiB.",
+      "body_too_large": "Template content cannot exceed 1 MB.",
       "note_changed": "The note has changed. Preview it again before replacing the content.",
       "empty_body": "Template content cannot be empty.",
       "not_applied": "The template was not applied. Please try again."
@@ -660,14 +660,14 @@
     "preferenceSaveFailed": "Failed to save preference",
     "noActiveNote": "No note selected",
     "editorUnavailable": "Editor unavailable",
-    "vectorCleared": "Vector index cleared ({{title}} content empty)",
-    "vectorQueued": "Vector rebuild queued",
-    "vectorUpdated": "Vector updated",
-    "vectorUpdateFailed": "Failed to update vector",
-    "vectorRemoved": "Vector index removed",
-    "vectorRemoveFailed": "Failed to remove vector",
+    "vectorCleared": "Search index cleared ({{title}} is empty)",
+    "vectorQueued": "Search index rebuild queued",
+    "vectorUpdated": "Search index updated",
+    "vectorUpdateFailed": "Failed to update search index",
+    "vectorRemoved": "Search index removed",
+    "vectorRemoveFailed": "Failed to remove search index",
     "reindexingProgress": "Rebuilding: {{title}}",
-    "noPendingVectors": "No notes pending vector sync",
+    "noPendingVectors": "No notes pending index update",
     "copySuccess": "Copied to clipboard",
     "importSingle": "Imported file: {{name}}",
     "importMultiple": "{{count}} files imported",
@@ -683,17 +683,17 @@
     "treeStateSaveFailed": "Failed to save tree state",
     "ragConfigSaved": "Configuration saved",
     "ragConfigSaveFailed": "Failed to save configuration",
-    "reembedTriggered": "Re-embedding started",
-    "reembedFailed": "Re-embedding failed",
+    "reembedTriggered": "Search index rebuild started",
+    "reembedFailed": "Search index rebuild failed",
     "fontSaved": "Font preferences saved",
     "fontSaveFailed": "Failed to save font preferences",
     "treeStateReset": {
       "title": "Tree state reset",
       "description": "Detected corrupted tree preferences. Default expansion has been restored."
     },
-    "vectorStatusPersistFailed": "Failed to persist vector status.",
-    "reindexingRunning": "Refreshing vector index…",
-    "reindexingQueued": "Queuing vector rebuild…",
+    "vectorStatusPersistFailed": "Failed to save search index status.",
+    "reindexingRunning": "Refreshing search index…",
+    "reindexingQueued": "Queuing search index rebuild…",
     "unknownFile": "Unnamed file",
     "importFailedWithName": "Failed to import {{name}}",
     "importParseFailed": "Parsing failed: {{error}}",
@@ -703,10 +703,10 @@
     "backupRestored": "Local backup restored",
     "backupSaveFailed": "Failed to save after restoring.",
     "retryOrManualSave": "Try again later or save manually.",
-    "reembedStart": "Re-embedding started",
-    "reindexingCompleted": "Vector refresh completed ({{count}} notes)",
-    "reindexingQueuedDone": "Queued vector rebuild for {{count}} notes",
-    "reindexingFailed": "Vector refresh failed",
+    "reembedStart": "Search index rebuild started",
+    "reindexingCompleted": "Search index refresh completed ({{count}} notes)",
+    "reindexingQueuedDone": "Queued search index rebuild for {{count}} notes",
+    "reindexingFailed": "Search index refresh failed",
     "backfillSuccess": "Backfilled missing indexes ({{count}})",
     "backfillFailed": "Backfill failed",
     "backupRestoredDescription": "{{title}} has been saved successfully.",
@@ -972,7 +972,7 @@
     },
     "rag": {
       "inspectTitle": "Subject index inspection",
-      "inspectSummary": "Notes {{total}}, missing mapping {{missing_mapping}}, wrong library {{wrong_library}}, no vectors {{no_vectors}}",
+      "inspectSummary": "Notes {{total}}, missing links {{missing_mapping}}, sync status issue {{wrong_library}}, not indexed {{no_vectors}}",
       "inspectLoading": "Scanning…",
       "inspectCopy": "Copy JSON",
       "inspectEmpty": "No issues found",
@@ -988,41 +988,41 @@
   "rag": {
     "loading": "Loading configuration…",
     "currentNote": "Current note",
-    "vectorUpdatedAt": "Vector updated at {{time}}",
-    "vectorNotIndexed": "Vector index not created yet.",
+    "vectorUpdatedAt": "Search index updated at {{time}}",
+    "vectorNotIndexed": "Search index not created yet.",
     "vectorLatest": "Latest: {{time}}",
     "vectorLatestEmpty": "Latest: —",
-    "manualRefreshHint": "Content changes do not auto-update vectors; refresh when needed.",
-    "pendingHint": "When a note's content is newer than its vector timestamp it is marked pending. Vectors are refreshed asynchronously.",
+    "manualRefreshHint": "Content changes do not auto-update the search index; refresh when needed.",
+    "pendingHint": "When a note's content is newer than its index timestamp it is marked pending. Search indexes are refreshed in the background.",
     "pendingCount": "{{count}} notes pending update",
     "pendingMore": "… plus {{count}} more pending",
     "statusLabel": "Status:",
     "actions": {
       "backfillMissing": "Backfill missing",
       "backfillSuccess": "Backfill completed",
-      "reembedSubject": "Rebuild subject vectors",
-      "updateCurrent": "Update current vector",
-      "clearCurrent": "Clear current vector"
+      "reembedSubject": "Rebuild subject search index",
+      "updateCurrent": "Update current index",
+      "clearCurrent": "Clear current index"
     },
-    "backfillStart": "Backfilling missing vectors…",
+    "backfillStart": "Building missing search indexes…",
     "backfillSuccess": "Backfill completed",
     "backfillFailed": "Backfill failed: {{error}}",
     "backfillDone": "Backfilled: {{count}}",
     "indexManager": {
-      "title": "Index & vector manager",
-      "description": "Saving only writes note content. Refresh or clear vector indexes when the content is stable."
+      "title": "Search index manager",
+      "description": "Saving only writes note content. Refresh or clear search indexes when the content is stable."
     },
     "statusSummary": "{{documents}} documents / {{chunks}} chunks",
     "noteCount": "Notes: {{count}}",
     "concurrency": "Concurrency",
     "inspectTitle": "Subject index inspection",
-    "inspectSummary": "Notes {{total}}, missing mapping {{missing_mapping}}, wrong library {{wrong_library}}, no vectors {{no_vectors}}",
+    "inspectSummary": "Notes {{total}}, missing links {{missing_mapping}}, sync status issue {{wrong_library}}, not indexed {{no_vectors}}",
     "inspectLoading": "Scanning…",
     "inspectCopy": "Copy JSON",
     "inspectEmpty": "No issues found",
     "problemsOnly": "Problems only",
     "configDialog": {
-      "title": "RAG settings ({{subject}})"
+      "title": "Smart search settings ({{subject}})"
     },
     "config": {
       "chunkSize": "Chunk size",
@@ -1345,9 +1345,9 @@
       "empty": "No nodes match the filter"
     },
     "vectorStatus": {
-      "fresh": "Vector: up to date",
-      "pending": "Vector: pending update",
-      "none": "Vector: not generated"
+      "fresh": "Search index: up to date",
+      "pending": "Search index: pending update",
+      "none": "Search index: not built"
     },
     "empty": "No data"
   },
@@ -2364,7 +2364,7 @@
     "font_sm": "Small (9.5pt)",
     "font_md": "Medium (10.5pt)",
     "font_lg": "Large (11.5pt)",
-    "hr_page_break": "Use horizontal rules (---) as page breaks",
+    "hr_page_break": "Force page break at dividers (hide answers on redo sheets)",
     "estimated_pages": "Est. {{count}} A4 pages",
     "page_break_marker": "Page break",
     "page_end_guide": "End of page {{page}}",

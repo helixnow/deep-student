@@ -42,6 +42,25 @@ export function paperAnswer(question: Question): string {
   return question.answer ?? '';
 }
 
+const STEM_IMAGE_ROLES = new Set(['question', 'option', 'material']);
+
+function normalizedImageRole(image: QuestionImage): string {
+  const raw = image.role as string | null | undefined;
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+/** 题干图片严格白名单：仅允许 question / option / material（或无 role 的历史遗留图），显式排除 answer 与 source。 */
+export function isStemQuestionImage(image: QuestionImage): boolean {
+  const role = normalizedImageRole(image);
+  if (!role) return true;
+  return STEM_IMAGE_ROLES.has(role);
+}
+
+/** 答案附图仅在开启「包含答案」时跟随答案附录渲染。 */
+export function isAnswerQuestionImage(image: QuestionImage): boolean {
+  return normalizedImageRole(image) === 'answer';
+}
+
 export function buildPaperSections(
   paper: GeneratedPaper,
   options: PaperDocumentOptions,
@@ -69,16 +88,18 @@ export function buildPaperSections(
         level: 2,
       });
       sections.push({ kind: 'markdown', text: material.content });
-      (material.images ?? []).forEach((image) =>
-        sections.push({ kind: 'image', image: { ...image, role: 'material' } }),
-      );
+      (material.images ?? [])
+        .filter((image) => isStemQuestionImage(image))
+        .forEach((image) =>
+          sections.push({ kind: 'image', image: { ...image, role: 'material' } }),
+        );
     });
     sections.push(
       { kind: 'heading', text: `${i + 1}.`, level: 1 },
       { kind: 'markdown', text: q.content },
     );
     q.images
-      ?.filter((image) => image.role !== 'source')
+      ?.filter((image) => isStemQuestionImage(image))
       .forEach((image) => sections.push({ kind: 'image', image }));
     q.options?.forEach((option) =>
       sections.push({ kind: 'markdown', text: `${option.key}. ${option.content}` }),
@@ -104,8 +125,12 @@ export function buildPaperSections(
     sections.push({ kind: 'heading', text: labels.appendix, level: 0, pageBreak: true });
     paper.questions.forEach((q, i) => {
       sections.push({ kind: 'heading', text: `${i + 1}.`, level: 1 });
-      if (options.includeAnswers)
+      if (options.includeAnswers) {
         sections.push({ kind: 'markdown', text: `**${labels.answer}**\n\n${paperAnswer(q)}` });
+        q.images
+          ?.filter((image) => isAnswerQuestionImage(image))
+          .forEach((image) => sections.push({ kind: 'image', image }));
+      }
       if (options.includeExplanations && q.explanation)
         sections.push({ kind: 'markdown', text: `**${labels.explanation}**\n\n${q.explanation}` });
     });

@@ -74,12 +74,12 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
     render(<MemoryKernelAttributionPill />);
 
     const pill = await screen.findByTestId('memory-kernel-attribution-pill');
-    expect(pill.getAttribute('title')).toContain('查看本轮已注入');
-    expect(pill.textContent).toContain('1 规则');
-    expect(pill.textContent).toContain('1 薄弱点');
+    expect(pill.getAttribute('title')).toContain('查看本轮沿用的学习偏好');
+    expect(pill.textContent).toContain('已沿用你的 2 条学习偏好');
+    expect(pill.textContent).not.toContain('记忆内核');
 
     fireEvent.click(pill);
-    expect(await screen.findByText('当前轮生效记忆快照')).toBeTruthy();
+    expect(await screen.findByText('当前对话生效的规则（新对话更新）')).toBeTruthy();
     expect(screen.getByTestId('memory-kernel-attribution-subtitle').textContent).toContain('下一轮起生效');
     expect(screen.queryByText(/本会话冻结/)).toBeNull();
     expect(screen.getByText('回答末尾必须留一道思考题')).toBeTruthy();
@@ -145,8 +145,7 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
     );
 
     const pill = await screen.findByTestId('memory-kernel-attribution-pill');
-    expect(pill.textContent).toContain('1 规则');
-    expect(pill.textContent).toContain('1 薄弱点');
+    expect(pill.textContent).toContain('已沿用你的 2 条学习偏好');
 
     fireEvent.click(pill);
     expect(await screen.findByText('先给反例再总结')).toBeTruthy();
@@ -285,8 +284,8 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
     });
 
     const pill = await screen.findByTestId('memory-kernel-attribution-pill');
-    expect(pill.getAttribute('title')).toContain('查看本轮已注入');
-    expect(pill.textContent).toContain('1 规则');
+    expect(pill.getAttribute('title')).toContain('查看本轮沿用的学习偏好');
+    expect(pill.textContent).toContain('已沿用你的 2 条学习偏好');
     expect(inspectSpy).toHaveBeenCalledTimes(2);
   });
 
@@ -367,7 +366,7 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
 
     // Turn 2 settles and captures 1 rule ("每段开头加一个提示符号")
     const turn2Pill = await screen.findByTestId('memory-kernel-attribution-pill');
-    expect(turn2Pill.textContent).toContain('1 规则');
+    expect(turn2Pill.textContent).toContain('已沿用你的 1 条学习偏好');
     fireEvent.click(turn2Pill);
     expect(await screen.findByText('每段开头加一个提示符号')).toBeTruthy();
     fireEvent.click(turn2Pill); // close popover
@@ -401,8 +400,8 @@ describe('MemoryKernelAttributionPill & Turn-1 MessageItem attribution (S4-04)',
     const pills = await screen.findAllByTestId('memory-kernel-attribution-pill');
     expect(pills).toHaveLength(2);
     // Turn 2 MUST remain 1 rule (immutable), while Turn 3 reflects the new 2 rules
-    expect(pills[0].textContent).toContain('1 规则');
-    expect(pills[1].textContent).toContain('2 规则');
+    expect(pills[0].textContent).toContain('已沿用你的 1 条学习偏好');
+    expect(pills[1].textContent).toContain('已沿用你的 2 条学习偏好');
 
     // Open historical Turn 2 popover: MUST still show the original rule text, NOT the edited rule!
     fireEvent.click(pills[0]);

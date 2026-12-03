@@ -1,7 +1,10 @@
 import { setImmediate } from 'node:timers/promises';
-import { afterEach, expect, it } from 'vitest';
-import { CommandError } from '../../../kernel/api.ts';
+import { afterEach, expect, it, vi } from 'vitest';
+import { CommandError, HOST_CALL_COMMAND } from '../../../kernel/api.ts';
+import { createTestHost } from '../../../kernel/testing.ts';
 import type { AppError } from '../../../platform/errors/api.ts';
+import type { ExamReadinessSnapshot, FsrsUndoableReview } from '../api.ts';
+import review from '../index.ts';
 import { applyMasteryDueBias, masteryDueBiasDeltaMs, MAX_ADVANCE_MS } from '../src/bias.ts';
 import { FsrsReviewService, applyMasteryBiasToOutcome, scheduleReviewOutcome } from '../src/review.ts';
 import {
@@ -962,6 +965,116 @@ it('undo_snapshot_migration_is_registered_and_idempotent', () => {
   expect(Number(db.pluck(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_fsrs_logs_state_active'`))).toBe(1);
 });
 
+it('reads a persisted rating through a fresh Host service and returns null after undo', async () => {
+  const { db, service, storage } = setup();
+  insertTaskAndCard(db, 'doc-undo-read', 'task-undo-read', 'card-undo-read');
+  const stateId = service.enqueueCards(['card-undo-read']).states[0]!.id;
+  expect(service.getLastUndoableReview()).toBeNull();
+  const rated = service.rate(stateId, 1, null, null);
+  const reviewedAtMs = rated.cardState.lastReviewMs!;
+  const snapshot = {
+    reviewLogId: rated.logId, cardStateId: stateId, ankiCardId: 'card-undo-read', rating: 1, reviewedAtMs,
+  };
+  const before = undoFingerprint(db, stateId, rated.logId);
+  const windowMs = 30 * 60 * 1000;
+  const host = await createTestHost({ plugins: [review], provide: { storage } });
+  const read = (args: number[] = []) => host.invoke<FsrsUndoableReview | null>(HOST_CALL_COMMAND, {
+    caller: 'dstu.review', service: 'review', method: 'getLastUndoableReview', args,
+  });
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    clock.mockReturnValue(reviewedAtMs - 1);
+    expect(await read()).toBeNull();
+    clock.mockReturnValue(reviewedAtMs + windowMs);
+    expect(await read()).toEqual(snapshot);
+    expect(await host.invoke('fsrs_get_last_undoable_review', {})).toEqual(snapshot);
+    expect(await host.invoke('fsrs_get_last_undoable_review', { windowMs: windowMs - 1 })).toBeNull();
+    expect(await read([windowMs - 1])).toBeNull();
+    clock.mockReturnValue(reviewedAtMs + windowMs + 1);
+    expect(await read()).toBeNull();
+    expect(await read([windowMs + 1])).toEqual(snapshot);
+    expect(undoFingerprint(db, stateId, rated.logId)).toEqual(before);
+
+    expect(service.undoLastReview(snapshot.reviewLogId, snapshot.cardStateId).changed).toBe(true);
+    expect(await read([windowMs + 1])).toBeNull();
+    expect(await host.invoke('fsrs_get_last_undoable_review', { windowMs: windowMs + 1 })).toBeNull();
+  } finally {
+    clock.mockRestore();
+    await host.dispose();
+  }
+});
+
+it('selects the latest eligible card and skips suspended, diagnostic, damaged, and superseded ratings', () => {
+  const { db, service } = setup();
+  insertTaskAndCard(db, 'doc-undo-older', 'task-undo-older', 'card-undo-older');
+  insertTaskAndCard(db, 'doc-undo-newer', 'task-undo-newer', 'card-undo-newer');
+  const states = service.enqueueCards(['card-undo-older', 'card-undo-newer']).states;
+  const olderStateId = stateOf(states, 'card-undo-older');
+  const newerStateId = stateOf(states, 'card-undo-newer');
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    const older = service.rate(olderStateId, 3, null, null);
+    clock.mockReturnValue(now + 1000);
+    const newer = service.rate(newerStateId, 1, null, null);
+    const read = () => service.getLastUndoableReview()?.reviewLogId;
+    expect(read()).toBe(newer.logId);
+
+    // Keep the rating timestamp and version anchor intact to exercise the suspension filter.
+    db.run('UPDATE fsrs_card_states SET suspended = 1 WHERE id = ?1', [newerStateId]);
+    expect(read()).toBe(older.logId);
+    db.run('UPDATE fsrs_card_states SET suspended = 0 WHERE id = ?1', [newerStateId]);
+    db.run('UPDATE anki_cards SET is_error_card = 1 WHERE id = ?1', ['card-undo-newer']);
+    expect(read()).toBe(older.logId);
+    db.run('UPDATE anki_cards SET is_error_card = 0 WHERE id = ?1', ['card-undo-newer']);
+
+    const validSnapshot = db.pluck<string>('SELECT state_before_json FROM fsrs_review_logs WHERE id = ?1', [newer.logId])!;
+    for (const damaged of [null, '{', JSON.stringify(stateBeforeSnapshot(states.find(state => state.id === olderStateId)!))]) {
+      db.run('UPDATE fsrs_review_logs SET state_before_json = ?1 WHERE id = ?2', [damaged, newer.logId]);
+      expect(read()).toBe(older.logId);
+    }
+    db.run('UPDATE fsrs_review_logs SET state_before_json = ?1 WHERE id = ?2', [validSnapshot, newer.logId]);
+    expect(read()).toBe(newer.logId);
+
+    // A later active log without a snapshot still supersedes the anchored rating on its card.
+    clock.mockReturnValue(now + 2000);
+    insertReviewLog(db, newerStateId, 'card-undo-newer', 2, 1, now + 2000);
+    expect(read()).toBe(older.logId);
+    db.run('UPDATE document_tasks SET deleted_at = updated_at WHERE id = ?1', ['task-undo-older']);
+    expect(service.getLastUndoableReview()).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('uses local midnight for exam readiness and the pre-exam buffer with a 4 AM review day', async () => {
+  const { storage, service } = setup();
+  service.updateSchedulerConfig({ dayRolloverHour: 4 });
+  const host = await createTestHost({ plugins: [review], provide: { storage } });
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    for (const hour of [0, 23]) {
+      clock.mockReturnValue(new Date(2026, 11, 3, hour, 30).getTime());
+      for (const [examDate, daysUntilExam, newIntakeFrozen] of [
+        ['2026-12-03', 0, true],
+        ['2026-12-04', 1, true],
+        ['2026-12-05', 2, true],
+        ['2026-12-06', 3, true],
+        ['2026-12-07', 4, false],
+      ] as const) {
+        const readiness = await host.invoke<ExamReadinessSnapshot>(HOST_CALL_COMMAND, {
+          caller: 'dstu.review', service: 'review', method: 'getExamReadiness',
+          args: [{ spaceId: null, examDateOverride: examDate }],
+        });
+        expect(readiness).toMatchObject({ examDate, daysUntilExam, phase: 'sprint', newIntakeFrozen });
+      }
+    }
+  } finally {
+    clock.mockRestore();
+    await host.dispose();
+  }
+});
+
 it('rate_captures_complete_snapshot_and_undo_restores_every_field', () => {
   const { db, service } = setup();
   insertTaskAndCard(db, 'doc-undo', 'task-undo', 'card-undo');
@@ -1007,6 +1120,7 @@ it('consecutive_ratings_only_allow_the_latest_log_to_be_undone', () => {
   expect(undoFingerprint(db, stateId, first.logId)).toEqual(beforeStale);
   const undone = service.undoLastReview(second.logId, stateId);
   assertSameSchedulingState(undone.state, first.cardState);
+  expect(service.getLastUndoableReview()?.reviewLogId).toBe(first.logId);
   expect(Number(db.pluck(
     'SELECT COUNT(*) FROM fsrs_review_logs WHERE card_state_id = ?1 AND deleted_at IS NULL', [stateId],
   ))).toBe(1);
@@ -1032,6 +1146,7 @@ it('undo_rejects_a_post_rating_suspension_without_overwriting_it', () => {
   const stateId = service.enqueueCards(['card-undo-suspended']).states[0]!.id;
   const rated = service.rate(stateId, 3, null, null);
   service.suspendCard(stateId);
+  expect(service.getLastUndoableReview()).toBeNull();
   const before = undoFingerprint(db, stateId, rated.logId);
   const error = appErrorValue(() => service.undoLastReview(rated.logId, stateId));
   expect(error.message.includes('过期') || error.message.includes('stale')).toBe(true);
@@ -1770,20 +1885,27 @@ it('undoLastReview unburies review-buried siblings while preserving manually bur
   const stateB = stateOf(states, 'card-u-b');
   const stateC = stateOf(states, 'card-u-c');
 
-  // Manually bury card-u-c BEFORE rating card-u-a (different updated_at)
-  service.setBuried(stateC, true);
-  const rated = service.rate(stateA, 3, null, null);
-  expect(rated.buriedSiblings).toEqual([stateB]);
-  expect(service.getCardState(stateB)!.buriedUntilMs).not.toBeNull();
-  expect(service.getCardState(stateC)!.buriedUntilMs).not.toBeNull();
+  const nextNoon = new Date();
+  nextNoon.setDate(nextNoon.getDate() + 1);
+  nextNoon.setHours(12, 0, 0, 0);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(nextNoon.getTime());
+  try {
+    service.setBuried(stateC, true);
+    clock.mockReturnValue(nextNoon.getTime() + 1);
+    const rated = service.rate(stateA, 3, null, null);
+    expect(rated.buriedSiblings).toEqual([stateB]);
+    expect(service.getCardState(stateB)!.buriedUntilMs).not.toBeNull();
+    expect(service.getCardState(stateC)!.buriedUntilMs).not.toBeNull();
 
-  // Undo rating -> card-u-b unburied, manually-buried card-u-c remains buried
-  const undone = service.undoLastReview(rated.logId, stateA);
-  expect(undone.changed).toBe(true);
-  expect(service.getCardState(stateB)!.buriedUntilMs).toBeNull();
-  expect(service.getCardState(stateC)!.buriedUntilMs).not.toBeNull();
-  expect(dueStateIds(service)).toContain(stateB);
-  expect(dueStateIds(service)).not.toContain(stateC);
+    const undone = service.undoLastReview(rated.logId, stateA);
+    expect(undone.changed).toBe(true);
+    expect(service.getCardState(stateB)!.buriedUntilMs).toBeNull();
+    expect(service.getCardState(stateC)!.buriedUntilMs).not.toBeNull();
+    expect(dueStateIds(service)).toContain(stateB);
+    expect(dueStateIds(service)).not.toContain(stateC);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it('undoLastReviewForSession unburies review-buried siblings while preserving manually buried ones', () => {

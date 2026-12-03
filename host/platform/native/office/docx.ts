@@ -1,5 +1,5 @@
 import {
-  AlignmentType, Document, ImageRun, LineRuleType, Packer, PageBreak, Paragraph,
+  AlignmentType, Document, ExternalHyperlink, ImageRun, LineRuleType, Math as DocxMath, Packer, PageBreak, Paragraph,
   Table, TableCell, TableRow, TextRun, WidthType, type IParagraphOptions, type IRunOptions,
 } from 'docx';
 import { rustTrim } from '../../util/portable.ts';
@@ -21,7 +21,8 @@ function paragraph(value: string, run: IRunOptions = {}, options: IParagraphOpti
   const children = buildRichParagraphChildren(value, run);
   const spacing = options.spacing;
   // Let tall inline equations expand the fixed-height lines of handouts.
-  const inlineMath = spacing?.lineRule === LineRuleType.EXACT && children.some(child => !(child instanceof TextRun));
+  const inlineMath = spacing?.lineRule === LineRuleType.EXACT && children.some(child =>
+    child instanceof DocxMath || (child instanceof ExternalHyperlink && child.options.children.some(run => run instanceof DocxMath)));
   return new Paragraph({ children, ...options,
     ...(inlineMath ? { spacing: { ...spacing, lineRule: LineRuleType.AT_LEAST } } : {}),
   });
@@ -144,7 +145,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         })] }));
         break;
       }
-      case 'pagebreak': children.push(new Paragraph({ children: [new TextRun({ children: [new PageBreak()] })] })); break;
+      case 'pagebreak': children.push(new Paragraph({ children: [new PageBreak()] })); break;
       default: if (handout ? content !== '' : typeof block.text === 'string') children.push(handout ? body(content) : paragraph(content, { size: 24 }));
     }
   }

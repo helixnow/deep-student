@@ -1,10 +1,10 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   DEFAULT_QN, PLAY_SOURCE_TTL_SECONDS, STREAM_CHUNK_BYTES, attemptCacheKey, cacheKey, cachedSource,
   forgetSource, isCdnUrl, mp4QualityOptions, normalizeQn, parsePlayInfo, parsePlayUrlData,
   parseStreamPath, parseStreamQuery, pickPlayUrl, queryU32, rememberSource, sourceTtlSeconds,
   localRequest, rangeBounds, upstreamRange, biliStreamUrl,
-  BiliStreamClient, PROTOCOL_TIMEOUT_MS, fetchCandidates, fetchRange, parseContentRange,
+  BiliStreamClient, PLAYBACK_PROBE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS, fetchCandidates, fetchRange, parseContentRange,
   resolvePlayInfo,
 } from '../src/bilibili-stream.ts';
 import { startServer } from './helpers/http-fixture.ts';
@@ -61,6 +61,9 @@ it('picks_single_mp4_and_falls_back_to_backup_url', () => {
   const data = parsePlayUrlData(JSON.parse(
     '{"durl":[{"url":"https://evil.example.com/a.mp4","backup_url":["http://cn-x.bilivideo.com/b.mp4"]}]}'));
   expect(pickPlayUrl(data)).toBe('https://cn-x.bilivideo.com/b.mp4');
+  expect(pickPlayUrl(parsePlayUrlData({
+    durl: [{ backup_url: ['https://cn-x.bilivideo.com/b.mp4'] }],
+  }))).toBe('https://cn-x.bilivideo.com/b.mp4');
 
   const multi = parsePlayUrlData(JSON.parse(
     '{"durl":[{"url":"https://a.bilivideo.com/1"},{"url":"https://a.bilivideo.com/2"}]}'));
@@ -244,6 +247,35 @@ it('cdn_timeout_is_bounded_and_eof_is_preserved', async () => {
   } finally { await server.close(); }
 });
 
+it('a stalled primary consumes only one probe budget before the backup is tried', async () => {
+  vi.useFakeTimers();
+  try {
+    const primary = 'https://a.bilivideo.com/video.mp4';
+    const backup = 'https://b.bilivideo.com/video.mp4';
+    const attempted: string[] = [];
+    const client = new BiliStreamClient('https://api.bilibili.com', {
+      fetchImpl: async (url, init) => {
+        attempted.push(String(url));
+        if (url === primary) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          });
+        }
+        return new Response('abcd', { status: 206, headers: { 'content-range': 'bytes 0-3/16' } });
+      },
+    });
+    const operation = fetchCandidates(client, { url: primary, backup_urls: [backup], quality: 80, size: 16, options: [] },
+      0, 3, Date.now() + PROTOCOL_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(PLAYBACK_PROBE_TIMEOUT_MS - 1);
+    expect(attempted).toEqual([primary]);
+    await vi.advanceTimersByTimeAsync(1);
+    const [result, selected] = await operation;
+    expect(result.kind).toBe('ok');
+    expect(selected).toBe(backup);
+    expect(attempted).toEqual([primary, backup]);
+  } finally { vi.useRealTimers(); }
+});
+
 it('resolves_play_url_through_the_api_with_cookie', async () => {
   const server = await startServer((_request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
@@ -268,6 +300,51 @@ it('resolves_play_url_through_the_api_with_cookie', async () => {
     expect(query.get('bvid')).toBe('BV1Ss4y1W7KB');
     expect(query.get('cid')).toBe('995381097');
     expect(query.get('platform')).toBe('html5');
+  } finally { await server.close(); }
+});
+
+it.each([
+  { name: 'HTTP 502', status: 502, payload: {} },
+  { name: 'HTTP 503', status: 503, payload: {} },
+  { name: 'upstream error', status: 200, payload: { code: -500, message: 'upstream unavailable' } },
+  { name: 'empty durl', status: 200, payload: { code: 0, data: { durl: [] } } },
+  { name: 'empty CDN nodes', status: 200, payload: { code: 0, data: { durl: [{ url: '', backup_url: [] }] } } },
+])('falls back to qn=64 after a qn=80 $name response', async ({ status, payload }) => {
+  const server = await startServer((request, response) => {
+    const qn = new URL(request.url, 'http://localhost').searchParams.get('qn');
+    if (qn === '80') {
+      response.writeHead(status).end(JSON.stringify(payload));
+      return;
+    }
+    response.writeHead(200).end(JSON.stringify({
+      code: 0, data: { quality: 64, durl: [{
+        size: 16, backup_url: ['https://a.bilivideo.com/720.mp4'],
+      }] },
+    }));
+  });
+  try {
+    const info = await resolvePlayInfo(new BiliStreamClient(server.url), descriptor(), 80);
+    expect(info).toMatchObject({ url: 'https://a.bilivideo.com/720.mp4', quality: 64, size: 16 });
+    expect(server.requests.map(request => new URL(request.url, server.url).searchParams.get('qn')))
+      .toEqual(['80', '64']);
+  } finally { await server.close(); }
+});
+
+it('reports the upstream failure after all distinct playurl tiers fail', async () => {
+  const server = await startServer((_request, response) => { response.writeHead(503).end(); });
+  try {
+    await expect(resolvePlayInfo(new BiliStreamClient(server.url), descriptor(), 64))
+      .rejects.toThrow('B 站接口返回 HTTP 503');
+    expect(server.requests.map(request => new URL(request.url, server.url).searchParams.get('qn')))
+      .toEqual(['64', '32', '16']);
+  } finally { await server.close(); }
+});
+
+it('stops quality fallback when the playurl endpoint rate-limits the request', async () => {
+  const server = await startServer((_request, response) => { response.writeHead(429).end(); });
+  try {
+    await expect(resolvePlayInfo(new BiliStreamClient(server.url), descriptor(), 80)).rejects.toThrow('风控');
+    expect(server.requests).toHaveLength(1);
   } finally { await server.close(); }
 });
 

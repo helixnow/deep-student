@@ -109,7 +109,10 @@ describe('persistence.rs::incremental_save_tests through production L03 orchestr
     ctx.addInterleavedBlock(block(ctx.assistantMessageId, 'blk_retry_save', 'replacement', 0));
     writes.mockImplementationOnce(() => { throw new Error('first failure'); })
       .mockImplementationOnce(() => { throw new Error('second failure'); });
-    expect(await save.saveIntermediateResultsWithRetry(ctx, 'before-next-llm')).toBe(false);
+    ctx.addToolResults([{ toolName: 'builtin-note_create', toolCallId: 'call_save', blockId: 'blk_retry_save',
+      input: {}, output: { ok: true }, success: true }]);
+    expect(await save.saveIntermediateResultsWithRetry(ctx, 'post-tool-execution')).toBe(false);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('call=call_save recovery=verify_target_before_retry'));
     expect(ctx.dirtyInterleavedBlockIds.has('blk_retry_save')).toBe(true);
     expect(host.ctx.chatSession.getBlock('blk_retry_save')!.content).toBe('generated');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('retrying once'));

@@ -27,9 +27,11 @@ import { VariantStreamingAdapter, type VariantMessageBlock, type VariantStreamHo
 import type { StreamEventMeta, StreamingToolCall } from './llm-adapter.ts';
 import { buildRunScopedStreamEvent } from './parallel-exec.ts';
 import { effectiveMaxToolRounds, LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
-import { errorMessage, loadMcpToolPolicy, loadStreamIdleConfig } from './tool-loop.ts';
+import { errorMessage, loadMcpToolPolicy } from './tool-loop.ts';
+import { modelToolOutput } from './history-replay.ts';
 import { messageForModel2 } from './unified-text-stream.ts';
-import { runStreamWithWatchdog, sinkUntilAbandoned } from './stream-watchdog.ts';
+import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog, sinkUntilAbandoned,
+  StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
 import { isMcpToolAllowedByPolicy, prepareExternalToolSchema, isLoadSkillsToolName } from './canonical-tools.ts';
 import { freezeToolFaceForPromptCache, mergeRoundResultsInCallOrder, type ToolFacePrefixSnapshot } from './tool-face.ts';
 import {
@@ -37,7 +39,7 @@ import {
   insertSkillMessagesAfterToolResult, insertTransientSkillMessages, type SessionSkillState,
 } from './skill-injection.ts';
 import {
-  buildBrowserScreenshotImageInjection, canonicalImageBlobHashes, countRequestImages,
+  buildBrowserScreenshotImageInjection, countRequestImages,
   insertOrReplaceBrowserScreenshotMessage, insertRetrievalPageImageMessage, isBrowserScreenshotImageMessage,
   planBrowserScreenshotBudget, RetrievalPageImageBudget,
 } from './retrieval-images.ts';
@@ -64,7 +66,6 @@ function withAddedBranchLocalSkills(state: SessionSkillState, ids: readonly stri
 class VariantHostBridge implements VariantStreamHost {
   private readonly ctx: VariantExecution;
   private readonly sink: ReturnType<typeof bindStreamingSink>;
-  lastActivity = performance.now();
   constructor(ctx: VariantExecution) { this.ctx = ctx; this.sink = bindStreamingSink(ctx.emitter()); }
   get variantId(): string { return this.ctx.variantId(); }
   get messageId(): string { return this.ctx.messageId(); }
@@ -208,7 +209,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
   ctx.startStreaming();
   const snapshot = compile.executionSnapshot;
   const seed = snapshot !== null && snapshot.resolvedModelIsMultimodal
-    ? [snapshot.generationPlan.imageBudget, canonicalImageBlobHashes(compile.canonicalContent)] as const : null;
+    ? [snapshot.generationPlan.imageBudget, compile.attachedCanonicalBlobHashes] as const : null;
   const systemPrompt = parts.stableSystem;
   const history = compile.chatHistory;
   compile.chatHistory = [];
@@ -227,17 +228,17 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
     roundId: 'variant-tool-round-0', modelConfig: wrapConfig });
   const streamEvent = buildRunScopedStreamEvent(sessionId, ctx.variantId(), globalThis.crypto.randomUUID().replaceAll('-', ''),
     options.streamGeneration ?? null);
-  const touch = <T extends unknown[]>(fn: (...args: T) => void) => (...args: T) => { host.lastActivity = performance.now(); fn(...args); };
-  const hooks: LlmStreamHooks = {
-    onContentChunk: touch((text: string) => adapter.onContentChunk(text)),
-    onReasoningChunk: touch((text: string) => adapter.onReasoningChunk(text)),
-    onToolCallStart: touch((id: string, name: string) => adapter.onToolCallStart(id, name)),
-    onToolCallArgsDelta: touch((id: string, delta: string) => adapter.onToolCallArgsDelta(id, delta)),
-    onToolCall: touch(value => adapter.onToolCall(value as unknown as LegacyChatMessage)),
-    onToolResult: touch(value => adapter.onToolResult(value as unknown as LegacyChatMessage)),
-    onUsage: touch(value => adapter.onUsage(value)),
-    onComplete: touch(() => adapter.onComplete()),
-  };
+  const activity = new StreamActivity();
+  const hooks: LlmStreamHooks = activity.bind({
+    onContentChunk: text => adapter.onContentChunk(text),
+    onReasoningChunk: text => adapter.onReasoningChunk(text),
+    onToolCallStart: (id, name) => adapter.onToolCallStart(id, name),
+    onToolCallArgsDelta: (id, delta) => adapter.onToolCallArgsDelta(id, delta),
+    onToolCall: value => adapter.onToolCall(value as unknown as LegacyChatMessage),
+    onToolResult: value => adapter.onToolResult(value as unknown as LegacyChatMessage),
+    onUsage: value => adapter.onUsage(value),
+    onComplete: () => adapter.onComplete(),
+  });
   const guard = new StreamHooksGuard(deps.streamEvents, deps.llm, streamEvent, hooks);
   deps.streamEvents.registerStreamHooks(streamEvent, hooks);
   try {
@@ -320,7 +321,6 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
     let toolRound = 0;
     let compactionCheckedRound: number | null = null;
     let historyPrefixLen = baseHistoryLen;
-    const idle = () => Math.max(0, performance.now() - host.lastActivity);
     for (;;) {
       if (ctx.isCancelled()) { ctx.cancel(); break; }
       const auditRound = `variant-tool-round-${toolRound}`;
@@ -329,13 +329,15 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         estimatedTokens: audit.estimatedTokens, skillStateVersion: audit.skillStateVersion },
       ctx.variantId(), audit.skillStateVersion, auditRound);
       context.chat_v2_compaction_checked = compactionCheckedRound === toolRound;
-      const idleConfig = loadStreamIdleConfig(deps.readSetting);
       const outlet = deps.streamSinkFor(ctx.emitter());
       const foldedMessages = foldHistoricalBrowserSnapshots(messages);
+      const history = foldedMessages.map(messageForModel2);
+      const idle = loadStreamIdleConfig(deps.readSetting, needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
+      const roundStarted = performance.now();
       const raced = await runStreamWithWatchdog({
         cancellation: ctx.cancelToken(),
         start: abandoned => deps.model2.callUnifiedModel2Stream({ context: { ...context },
-          chatHistory: foldedMessages.map(messageForModel2), subject: '', enableChainOfThought: true, enableThinking,
+          chatHistory: history, subject: '', enableChainOfThought: true, enableThinking,
           taskContext: 'chat_v2_variant', sink: sinkUntilAbandoned(outlet, abandoned), streamEvent,
           messageId: ctx.messageId(), traceId: null, window, disableTools, maxInputTokensOverride: maxInput,
           modelOverrideId: options.modelId ?? null, systemPromptOverride: systemPrompt,
@@ -347,27 +349,25 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
           deps.streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
           return deps.llm.requestCancelStream(streamEvent);
         },
-        idleLimitMs: idleConfig.idleMs, totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000,
-        cancelOnIdle: idleConfig.cancelOnIdle, idleElapsed: idle,
+        activity, idleLimitMs: idle.idleMs, firstTokenLimitMs: idle.firstTokenMs,
+        totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idle.cancelOnIdle,
       });
+      compile.roundTimings.push(activity.timingSince(roundStarted));
+      const timedMeta = { ...ctx.getMeta(), roundTimings: compile.roundTimings };
+      ctx.setMeta(timedMeta);
       let result: { ok: true; value: StandardModel2Output } | { ok: false; error: unknown } | null;
-      if (raced.kind === 'cancelled') {
+      if (ctx.isCancelled() || raced.kind === 'cancelled') {
         log.info(`[ChatV2::VariantPipeline] LLM call cancelled via token, variant=${ctx.variantId()}, round=${toolRound}`);
         result = null;
-      } else if (raced.kind === 'idleTimeout') {
-        log.error(`[ChatV2::VariantPipeline] LLM stream idle timeout after ${raced.idleSecs}s, variant=${ctx.variantId()}, round=${toolRound}`);
+      } else if (raced.kind !== 'completed') {
         await guard.cleanup();
-        const message = `LLM stream timed out: no data received for ${raced.idleSecs}s`;
-        adapter.failPreparingBlocks(message);
-        ctx.fail(message);
-        throw new ChatV2Error('Timeout', message);
-      } else if (raced.kind === 'totalTimeout') {
-        log.error(`[ChatV2::VariantPipeline] LLM stream exceeded absolute limit ${raced.totalSecs}s, variant=${ctx.variantId()}, round=${toolRound}`);
-        await guard.cleanup();
-        const message = `LLM stream exceeded absolute time limit (${raced.totalSecs}s)`;
-        adapter.failPreparingBlocks(message);
-        ctx.fail(message);
-        throw new ChatV2Error('Timeout', message);
+        adapter.finalizeAll();
+        const hasPartial = ctx.getAccumulatedContent() !== '' || (ctx.getAccumulatedReasoning() ?? '') !== '';
+        const error = new StreamTimeoutError(raced, hasPartial);
+        log.error(`[ChatV2::VariantPipeline] ${error.message} variant=${ctx.variantId()}, round=${toolRound}`);
+        adapter.failPreparingBlocks(error.message);
+        ctx.fail(error.message);
+        throw error;
       } else result = raced.outcome.ok ? { ok: true, value: raced.outcome.value } : { ok: false, error: raced.outcome.error };
       if (result === null) { ctx.cancel(); break; }
       if (result.ok) {
@@ -477,20 +477,19 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         messages.push(message);
       });
       for (const result of results) {
-        const content = result.success ? JSON.stringify(result.output) ?? '{}' : `Error: ${result.error ?? 'Unknown error'}`;
+        const projected = modelToolOutput(result.toolName, result.output);
+        const content = result.success ? JSON.stringify(projected) ?? '{}' : `Error: ${result.error ?? 'Unknown error'}`;
         messages.push({ ...messageForTemplate('tool', content), tool_result: { call_id: result.toolCallId ?? '',
-          ok: result.success, error: result.error ?? null, error_details: null, data_json: structuredClone(result.output) as JsonValue,
+          ok: result.success, error: result.error ?? null, error_details: null, data_json: projected,
           usage: null, citations: null } });
         ctx.addToolResult(result);
       }
       for (const [anchor, last, batch] of pendingBatches) insertSkillMessagesAfterToolResult(messages, anchor, last, batch);
-      if (seed !== null) {
-        const last = results.at(-1)?.toolCallId;
-        if (last != null && last !== '') {
-          if (pageBudget !== null) {
-            const page = await deps.buildRetrievalPageImageInjection(results, pageBudget);
-            if (page !== null) insertRetrievalPageImageMessage(messages, last, page);
-          }
+      const last = results.at(-1)?.toolCallId;
+      if (last) {
+        const page = await deps.buildRetrievalPageImageInjection(results, pageBudget);
+        if (page !== null) insertRetrievalPageImageMessage(messages, last, page);
+        if (seed !== null) {
           const nonScreenshotImages = countRequestImages(
             messages.filter(message => !isBrowserScreenshotImageMessage(message)),
           );

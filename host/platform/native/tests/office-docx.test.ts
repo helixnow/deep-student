@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { readZip } from '../../util/node.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import native from '../index.ts';
+
+function equations(bytes: Uint8Array): string[] {
+  const xml = readZip(bytes).read('word/document.xml').toString();
+  return xml.match(/<m:oMath>.*?<\/m:oMath>/gs) ?? [];
+}
+
+function xmlPart(zip: ReturnType<typeof readZip>, part = 'word/document.xml'): Document {
+  return new JSDOM(zip.read(part).toString(), { contentType: 'application/xml' }).window.document;
+}
 
 describe('docx_handout.rs production generator', () => {
   it('writes editable Word equations for display blocks and inline study text', async () => {
@@ -22,6 +32,78 @@ describe('docx_handout.rs production generator', () => {
       expect(xml).toContain('w:jc w:val="center"');
       expect(xml).toMatch(/<w:t[^>]*>A matrix satisfies <\/w:t>.*?<m:oMath>.*?<\/m:oMath>.*?<w:t[^>]*> in this example\.<\/w:t>/);
       expect(xml).toMatch(/<w:tc>.*?<w:t[^>]*>Use <\/w:t>.*?<m:oMath>.*?<\/m:oMath>.*?<w:t[^>]*> here\.<\/w:t>.*?<\/w:tc>/);
+    } finally { await host.dispose(); }
+  });
+
+  it('keeps boxed answers editable in paragraphs and nested display equations', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: [
+        { type: 'paragraph', text: 'Answer: $\\boxed{x=2}$.' },
+        { type: 'math', text: '\\frac{1}{\\boxed{\\sqrt{y}}}' },
+      ] });
+      const xml = xmlPart(readZip(bytes));
+      const [inline, nested] = Array.from(xml.getElementsByTagName('m:borderBox'));
+      expect(inline?.parentElement?.tagName).toBe('m:oMath');
+      expect(inline?.firstElementChild?.tagName).toBe('m:e');
+      expect(inline?.textContent).toBe('x=2');
+      expect(nested?.parentElement?.tagName).toBe('m:den');
+      expect(nested?.getElementsByTagName('m:rad')[0]?.textContent).toBe('y');
+    } finally { await host.dispose(); }
+  });
+
+  it('writes external hyperlink relationships alongside literal text and inline equations', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ template: 'handout', blocks: [
+        { type: 'paragraph', text: 'Read [proof](https://example.org/a_(b)?x=1&y=2), then $x^2$ and [notes](http://example.org/notes).' },
+        { type: 'paragraph', text: 'See [more](https://example.org/more).' },
+        { type: 'paragraph', text: '[answer $x^2$](https://example.org/$key$)' },
+        { type: 'paragraph', text: '[unsafe](javascript:alert(1)) [relative](/page) [invalid](https://bad:port)' },
+        { type: 'code', text: '[sample](https://example.org/code)' },
+      ] });
+      const zip = readZip(bytes);
+      const xml = xmlPart(zip);
+      const paragraphs = xml.getElementsByTagName('w:p');
+      const hyperlinks = Array.from(xml.getElementsByTagName('w:hyperlink'));
+      const rels = xmlPart(zip, 'word/_rels/document.xml.rels');
+      const targets = ['https://example.org/a_(b)?x=1&y=2', 'http://example.org/notes',
+        'https://example.org/more', 'https://example.org/$key$'];
+      expect(hyperlinks).toHaveLength(targets.length);
+      const relationships = Array.from(rels.getElementsByTagName('Relationship'))
+        .filter(rel => rel.getAttribute('Type')?.endsWith('/hyperlink'));
+      expect(relationships).toHaveLength(targets.length);
+      for (const [i, link] of hyperlinks.entries()) {
+        const relationship = relationships.find(rel => rel.getAttribute('Id') === link.getAttribute('r:id'));
+        expect(relationship?.getAttribute('Target')).toBe(targets[i]);
+        expect(relationship?.getAttribute('TargetMode')).toBe('External');
+      }
+      expect(Array.from(paragraphs[0]!.children, node => [node.tagName, node.textContent])).toEqual([
+        ['w:pPr', ''], ['w:r', 'Read '], ['w:hyperlink', 'proof'], ['w:r', ', then '], ['m:oMath', 'x2'],
+        ['w:r', ' and '], ['w:hyperlink', 'notes'], ['w:r', '.'],
+      ]);
+      expect(paragraphs[1]?.getElementsByTagName('w:spacing')[0]?.getAttribute('w:lineRule')).toBe('exact');
+      expect(hyperlinks[3]?.getElementsByTagName('m:sSup')).toHaveLength(1);
+      expect(paragraphs[2]?.getElementsByTagName('w:spacing')[0]?.getAttribute('w:lineRule')).toBe('atLeast');
+      expect(paragraphs[3]?.textContent).toBe('[unsafe](javascript:alert(1)) [relative](/page) [invalid](https://bad:port)');
+      expect(paragraphs[4]?.textContent).toBe('[sample](https://example.org/code)');
+    } finally { await host.dispose(); }
+  });
+
+  it.each(['default', 'handout', 'official'])('writes an explicit page break between %s paragraphs', async template => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ template, blocks: [
+        { type: 'paragraph', text: 'Before' }, { type: 'pagebreak' }, { type: 'paragraph', text: 'After' },
+      ] });
+      const xml = xmlPart(readZip(bytes));
+      const [before, page, after] = Array.from(xml.getElementsByTagName('w:p'));
+      expect(before?.textContent).toBe('Before');
+      const br = page?.getElementsByTagName('w:br')[0];
+      expect(br?.getAttribute('w:type')).toBe('page');
+      expect(br?.parentElement?.tagName).toBe('w:r');
+      expect(br?.parentElement?.parentElement).toBe(page);
+      expect(after?.textContent).toBe('After');
     } finally { await host.dispose(); }
   });
 
@@ -57,6 +139,100 @@ describe('docx_handout.rs production generator', () => {
         expect(xml).toContain(literal);
       }
       expect(xml).not.toContain('\\boxed');
+    } finally { await host.dispose(); }
+  });
+
+  it('writes matrix rows, cells and delimiters in editable Word math', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    const matrices = [
+      ['bmatrix', '[', ']'],
+      ['pmatrix', '(', ')'],
+      ['vmatrix', '|', '|'],
+      ['matrix', null, null],
+      ['cases', '{', ''],
+    ] as const;
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: matrices.map(([name]) => ({
+        type: 'math', text: '\\begin{' + name + '}' + String.raw`1 & 2 \\ 3 & 4` + '\\end{' + name + '}',
+      })) });
+      const math = equations(bytes);
+      expect(math).toHaveLength(matrices.length);
+      for (const [index, [name, open, close]] of matrices.entries()) {
+        const xml = math[index]!;
+        expect(xml).toContain('<m:m>');
+        expect(xml).toContain('<m:count m:val="2"');
+        const rows = xml.match(/<m:mr>.*?<\/m:mr>/g) ?? [];
+        expect(rows).toHaveLength(2);
+        expect(rows.map(row => [...row.matchAll(/<m:e><m:r>.*?<m:t>(\d)<\/m:t>/g)].map(match => match[1])))
+          .toEqual([['1', '2'], ['3', '4']]);
+        if (open === null) expect(xml).not.toContain('<m:d>');
+        else {
+          expect(xml).toContain('<m:d>');
+          expect(xml).toContain('<m:begChr m:val="' + open + '"');
+          expect(xml).toContain('<m:endChr m:val="' + close + '"');
+        }
+        expect(xml).not.toContain('\\begin{' + name + '}');
+      }
+    } finally { await host.dispose(); }
+  });
+
+  it('writes native accents and an overline in inline and display equations', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ template: 'handout', blocks: [
+        { type: 'paragraph', text: 'Accents $\\hat{x}+\\bar{x}+\\vec{v}+\\tilde{x}+\\dot{x}+\\ddot{x}$.' },
+        { type: 'math', text: '\\overline{\\hat{a}+b}' },
+      ] });
+      const [inline, display] = equations(bytes);
+      expect(inline?.match(/<m:acc>/g)).toHaveLength(6);
+      for (const char of ['\u0302', '\u0305', '\u20d7', '\u0303', '\u0307', '\u0308']) {
+        expect(inline).toContain('<m:chr m:val="' + char + '"');
+      }
+      expect(display).toMatch(/<m:bar>.*?<m:pos m:val="top".*?<m:e><m:acc>.*?<\/m:acc>.*?<\/m:bar>/);
+      expect(readZip(bytes).read('word/document.xml').toString()).toContain('w:lineRule="atLeast"');
+    } finally { await host.dispose(); }
+  });
+
+  it('writes no-bar binomials and upper and lower annotations with nested math', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ blocks: [
+        { type: 'math', text: '\\binom{n}{k}' },
+        { type: 'math', text: '\\[n\\choose k\\]' },
+        { type: 'math', text: '\\sqrt{{n+1\\choose\\binom{k}{2}}^2}' },
+        { type: 'math', text: '\\stackrel{!}{=}\\overset{a}{\\underset{b}{x}}' },
+      ] });
+      const [binom, choose, nested, annotated] = equations(bytes);
+      for (const xml of [binom, choose]) {
+        expect(xml).toMatch(/<m:d>.*?<m:f>.*?<m:type m:val="noBar".*?<m:num>.*?<m:t>n<\/m:t>.*?<m:den>.*?<m:t>k<\/m:t>/);
+      }
+      expect(nested?.match(/<m:type m:val="noBar"/g)).toHaveLength(2);
+      expect(nested).toContain('<m:rad>');
+      expect(nested).toContain('<m:sSup>');
+      expect(annotated?.match(/<m:limUpp>/g)).toHaveLength(2);
+      expect(annotated).toMatch(/<m:limUpp><m:e><m:limLow><m:e>.*?<m:t>x<\/m:t>.*?<m:lim>.*?<m:t>b<\/m:t>.*?<\/m:limLow><\/m:e><m:lim>.*?<m:t>a<\/m:t>/);
+    } finally { await host.dispose(); }
+  });
+
+  it('keeps malformed environments and operands readable beside nested matrices', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    const nested = '\\begin{bmatrix}\\begin{matrix}x & \\hat{y}\\end{matrix} & z\\end{bmatrix}';
+    const malformed = [
+      '\\begin{bmatrix}x & <y\\end{pmatrix}',
+      '{n\\choose k\\choose m}',
+      '\\overline{\\hat{x}\u0000',
+    ];
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({
+        blocks: [nested, ...malformed].map(text => ({ type: 'math', text })),
+      });
+      const [matrix, ...literal] = equations(bytes);
+      expect(matrix?.match(/<m:m>/g)).toHaveLength(2);
+      expect(matrix).toContain('<m:acc>');
+      expect(literal).toHaveLength(malformed.length);
+      for (const [index, input] of malformed.entries()) {
+        expect(literal[index]).toContain(input.replace('&', '&amp;').replace('<', '&lt;').replace('\u0000', '\uFFFD'));
+      }
     } finally { await host.dispose(); }
   });
 

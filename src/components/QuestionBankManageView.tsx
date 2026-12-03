@@ -147,8 +147,10 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   pagination,
 }) => {
   const { t } = useTranslation(['exam_sheet', 'common', 'practice', 'learningHub']);
-  // <768：表格换卡片列表（hidden md: 列在窄屏信息残缺），确认改行内条
-  const { isSmallScreen } = useBreakpoint();
+  // 容器实宽 <768：表格自动切紧凑卡片流（兼顾 480px 学习桌面分屏子窗与手机），确认改行内条
+  const { isSmallScreen, isCompact, isLg } = useBreakpoint();
+  const isCompactContainer = isCompact ?? isSmallScreen;
+  const showWideColumns = isLg ?? !isSmallScreen;
   
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [filters, setFilters] = useState<QuestionFilters>(controlledFilters ?? {});
@@ -485,7 +487,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   return (
     <div className="flex h-full w-full min-w-0 max-w-full flex-col">
       {/* 工具栏 - 简洁风格 */}
-      <div className="w-full min-w-0 max-w-full flex-shrink-0 space-y-2 px-3 py-2 sm:px-4">
+      <div className={cn('w-full min-w-0 max-w-full flex-shrink-0 space-y-2 py-2', isSmallScreen ? 'px-3' : 'px-4')}>
         {/* 搜索和筛选 */}
         <div className="flex min-w-0 max-w-full items-center gap-2">
           <div className="relative min-w-0 flex-1">
@@ -518,25 +520,49 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
           
           {/* CSV 导入导出按钮 */}
           {showCsvActions && (
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               {onCsvImport && (
-                <DsButton variant="ghost" size="sm" onClick={onCsvImport} className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]" title={t('exam_sheet:csv.import_title')}>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={onCsvImport}
+                  className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                  aria-label={t('exam_sheet:csv.import_title')}
+                  title={t('exam_sheet:csv.import_title')}
+                >
                   <Upload size={14} />
-                  <span className="hidden sm:inline">{t('exam_sheet:csv.import_title')}</span>
+                  {!isSmallScreen && <span>{t('exam_sheet:csv.import_title')}</span>}
                 </DsButton>
               )}
               {onCsvExport && (
-                <DsButton variant="ghost" size="sm" onClick={onCsvExport} className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]" title={t('exam_sheet:questionBank.export.title')}>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={onCsvExport}
+                  className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                  aria-label={t('exam_sheet:questionBank.export.title')}
+                  title={t('exam_sheet:questionBank.export.title')}
+                >
                   <Download size={14} />
-                  <span className="hidden sm:inline">{t('exam_sheet:questionBank.export.title')}</span>
+                  {!isSmallScreen && <span>{t('exam_sheet:questionBank.export.title')}</span>}
                 </DsButton>
               )}
             </div>
           )}
           
-          <DsButton variant="ghost" size="sm" onClick={() => setShowFilters(!showFilters)} className={cn('!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs', showFilters ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]')}>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowFilters(!showFilters)}
+            aria-label={t('common:actions.filter')}
+            title={t('common:actions.filter')}
+            className={cn(
+              'shrink-0 !h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs',
+              showFilters ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
+            )}
+          >
             <Funnel size={14} />
-            {t('common:actions.filter')}
+            {!isCompactContainer && <span>{t('common:actions.filter')}</span>}
           </DsButton>
         </div>
 
@@ -601,8 +627,8 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 <Skeleton className="h-4 w-4 rounded" />
                 <Skeleton className="h-4 w-10" />
                 <Skeleton className="h-4 flex-1" />
-                <Skeleton className="hidden h-4 w-12 md:block" />
-                <Skeleton className="hidden h-4 w-10 md:block" />
+                {!isSmallScreen && <Skeleton className="h-4 w-12" />}
+                {!isSmallScreen && <Skeleton className="h-4 w-10" />}
               </div>
             ))}
           </div>
@@ -827,10 +853,12 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 <TableHead className="w-16">{t('exam_sheet:questionBank.label')}</TableHead>
                 <TableHead>{t('exam_sheet:questionBank.content')}</TableHead>
                 <TableHead className="w-20">{t('practice:questionBank.statusHeader')}</TableHead>
-                {/* 窄屏隐藏次要列，保证题目内容可读 */}
-                <TableHead className="w-20 hidden md:table-cell">{t('practice:questionBank.difficultyHeader')}</TableHead>
-                <TableHead className="w-20 hidden lg:table-cell">{t('learningHub:exam.library.typeFilterLabel')}</TableHead>
-                <TableHead className="w-20 hidden md:table-cell">{t('exam_sheet:questionBank.attempts')}</TableHead>
+                {/* 按容器实宽控制次要列，保证题目内容可读 */}
+                <TableHead className="w-20">{t('practice:questionBank.difficultyHeader')}</TableHead>
+                {showWideColumns && (
+                  <TableHead className="w-20">{t('learningHub:exam.library.typeFilterLabel')}</TableHead>
+                )}
+                <TableHead className="w-20">{t('exam_sheet:questionBank.attempts')}</TableHead>
                 <TableHead className="w-10"></TableHead>
               </TableRow>
             </TableHeader>
@@ -877,21 +905,23 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                       <span>{t(statusLabelKeys[q.status])}</span>
                     </span>
                   </TableCell>
-                  <TableCell className="hidden md:table-cell">
+                  <TableCell>
                     {q.difficulty && (
                       <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
                         {t(difficultyLabelKeys[q.difficulty])}
                       </span>
                     )}
                   </TableCell>
-                  <TableCell className="hidden lg:table-cell">
-                    {q.questionType && q.questionType !== 'other' && (
-                      <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
-                        {t(getQuestionTypeMeta(q.questionType).labelKey)}
-                      </span>
-                    )}
-                  </TableCell>
-                  <TableCell className="hidden md:table-cell font-mono text-xs tabular-nums text-muted-foreground">
+                  {showWideColumns && (
+                    <TableCell>
+                      {q.questionType && q.questionType !== 'other' && (
+                        <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
+                          {t(getQuestionTypeMeta(q.questionType).labelKey)}
+                        </span>
+                      )}
+                    </TableCell>
+                  )}
+                  <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
                     {q.correctCount}/{q.attemptCount}
                   </TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>
@@ -1118,12 +1148,14 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             <DsButton variant="ghost" size="sm" onClick={handleInvertSelection} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
               {t('learningHub:exam.library.invertSelection')}
             </DsButton>
-            <span className="hidden lg:inline text-[11px] text-muted-foreground/60 whitespace-nowrap">
-              {t('learningHub:exam.library.shiftRangeHint')}
-            </span>
+            {showWideColumns && (
+              <span className="text-[11px] text-muted-foreground/60 whitespace-nowrap">
+                {t('learningHub:exam.library.shiftRangeHint')}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-1 flex-shrink-0">
-            {/* 吸底条图标钮：<sm 时文案 hidden 不进可访问树、title 触屏不可达，须显式 aria-label 命名 */}
+            {/* 吸底条图标钮：窄容器下仅显示图标，须显式 aria-label 命名 */}
             {onBatchUpdateDifficulty && (
               <DsButton
                 variant="ghost"
@@ -1139,7 +1171,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 title={t('learningHub:exam.library.batchSetDifficulty')}
               >
                 <Gauge size={14} />
-                <span className="hidden sm:inline">{t('learningHub:exam.library.batchSetDifficulty')}</span>
+                {!isSmallScreen && <span>{t('learningHub:exam.library.batchSetDifficulty')}</span>}
               </DsButton>
             )}
             {onBatchUpdateTags && (
@@ -1157,17 +1189,17 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 title={t('learningHub:exam.library.batchEditTags')}
               >
                 <Tag size={14} />
-                <span className="hidden sm:inline">{t('learningHub:exam.library.batchEditTags')}</span>
+                {!isSmallScreen && <span>{t('learningHub:exam.library.batchEditTags')}</span>}
               </DsButton>
             )}
             {(onBatchUpdateDifficulty || onBatchUpdateTags) && <div className="w-px h-3 bg-border/60 mx-1" />}
             <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('reset')} disabled={!canReset || actionLoading === 'reset'} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-primary hover:bg-primary/10" aria-label={t('practice:questionBank.reset')} title={t('practice:questionBank.reset')}>
               <ArrowCounterClockwise className={cn('w-3 h-3', actionLoading === 'reset' && 'animate-spin')} />
-              <span className="hidden sm:inline">{t('practice:questionBank.reset')}</span>
+              {!isSmallScreen && <span>{t('practice:questionBank.reset')}</span>}
             </DsButton>
             <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('delete')} disabled={!canDelete || actionLoading === 'delete'} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-destructive hover:bg-destructive/10" aria-label={t('common:delete')} title={t('common:delete')}>
               <Trash size={12} />
-              <span className="hidden sm:inline">{t('common:delete')}</span>
+              {!isSmallScreen && <span>{t('common:delete')}</span>}
             </DsButton>
             <div className="w-px h-3 bg-border/60 mx-1" />
             <DsButton
@@ -1179,7 +1211,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               title={t('common:cancel')}
             >
               <X size={12} />
-              <span className="hidden sm:inline">{t('common:cancel')}</span>
+              {!isSmallScreen && <span>{t('common:cancel')}</span>}
             </DsButton>
           </div>
       </UiPresence>

@@ -1,4 +1,5 @@
 import { forgettingCurveConstants, retrievability } from './fsrs-scheduler.ts';
+import { localDateKey } from './local-date.ts';
 
 export type ExamPhase =
   | 'foundation'
@@ -243,6 +244,8 @@ export interface SprintSessionSettlement {
   readinessAfter: ExamReadinessSnapshot;
   readinessDeltaPctPoints: number | null;
   totalCompleted: number;
+  /** Absent on settlements recorded before item receipts were checked. */
+  unconfirmedCount?: number;
   passedCount: number;
   againCount: number;
   totalElapsedSeconds: number;
@@ -505,16 +508,15 @@ export function logicalLocalDateKey(
 export function computeDaysUntilExam(
   nowMs: number,
   examDate: string | null | undefined,
-  dayRolloverHour = DEFAULT_DAY_ROLLOVER_HOUR,
   offsetMinutes?: number,
 ): number | null {
   const parsedExam = parseExamDateYmd(examDate);
   if (parsedExam === null) return null;
-  const nowParts = logicalLocalDateParts(nowMs, dayRolloverHour, offsetMinutes);
-  const examUtcMs = Date.UTC(parsedExam.year, parsedExam.month - 1, parsedExam.day);
-  const nowUtcMs = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day);
-  const diff = Math.round((examUtcMs - nowUtcMs) / MS_PER_DAY);
-  return Object.is(diff, -0) ? 0 : diff;
+  const now = new Date(Number.isFinite(nowMs) ? nowMs : 0);
+  if (!Number.isFinite(now.getTime())) return null;
+  const today = localDateKey(now, offsetMinutes);
+  // ISO date-only keys map to UTC midnights, so each calendar day has the same width.
+  return (Date.parse(parsedExam.normalized) - Date.parse(today)) / MS_PER_DAY;
 }
 
 export function resolveExamPhase(daysUntilExam: number | null): ExamPhase {
@@ -1001,19 +1003,13 @@ export function interleaveSprintQueue(items: readonly SprintQueueItem[]): Sprint
 
 export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizonTriageResult {
   const safeNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
-  const rolloverHour = sanitizeRolloverHour(input.config.dayRolloverHour);
   const budgetMinutes = sanitizeSprintBudgetMinutes(input.config.sprintBudgetMinutes);
   const budgetSeconds = budgetMinutes * 60;
   const baseRetention = sanitizeBaseTargetRetention(input.config.baseTargetRetention);
   const parsedExam = parseExamDateYmd(input.config.examDate);
   const normalizedExamDate = parsedExam?.normalized ?? null;
 
-  const daysUntilExam = computeDaysUntilExam(
-    safeNowMs,
-    normalizedExamDate,
-    rolloverHour,
-    input.offsetMinutes,
-  );
+  const daysUntilExam = computeDaysUntilExam(safeNowMs, normalizedExamDate, input.offsetMinutes);
   const phase = resolveExamPhase(daysUntilExam);
   const effectiveTargetRetention = computeEffectiveTargetRetention(daysUntilExam, baseRetention);
   const horizonDays = forecastHorizonDays(daysUntilExam);

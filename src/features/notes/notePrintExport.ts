@@ -57,14 +57,198 @@ function normalizeTitleForDedup(value: string): string {
     .replace(/[\s()（）[\]【】《》_—–\-－|｜:：·]+/g, '');
 }
 
+function stripLoneTrailingBackslash(content: string, preserveNewline: boolean): string {
+  let trimmedEnd = content.length;
+  while (trimmedEnd > 0) {
+    const ch = content[trimmedEnd - 1];
+    if (ch === ' ' || ch === '\t' || (preserveNewline && (ch === '\n' || ch === '\r'))) {
+      trimmedEnd -= 1;
+    } else {
+      break;
+    }
+  }
+
+  let slashCount = 0;
+  while (trimmedEnd - slashCount > 0 && content[trimmedEnd - slashCount - 1] === '\\') {
+    slashCount += 1;
+  }
+  if (slashCount % 2 !== 1) return content;
+
+  const head = content.slice(0, trimmedEnd - 1);
+  if (head.trim().length === 0) return content;
+
+  if (preserveNewline) {
+    const tail = content.slice(trimmedEnd);
+    const nlIndex = tail.search(/[\r\n]/);
+    if (nlIndex >= 0) {
+      return head + tail.slice(nlIndex);
+    }
+  }
+  return head;
+}
+
+/**
+ * 温和修整数学公式闭合 `$` / `$$` 前孤立的单个尾部反斜杠（如原文笔误或转义残留
+ * `$m\in(1,+\infty)\$` / `$Q_{R}=0.8\,\mathrm{J}\ $`），同时保留合法 `\\` 换行、
+ * `\{`/`\}`/`\|`、代码块与行内代码，以及公式外的转义货币符号 `\$`。
+ */
+function sanitizeTrailingMathBackslashes(markdown: string): string {
+  if (!markdown.includes('$') || !markdown.includes('\\')) return markdown;
+
+  const len = markdown.length;
+  let out = '';
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    // 1. 跳过围栏代码块（``` 或 ~~~）
+    if (atLineStart) {
+      let lead = i;
+      while (lead < len && lead - i < 3 && markdown[lead] === ' ') {
+        lead += 1;
+      }
+      const fenceChar = markdown[lead];
+      if (fenceChar === '`' || fenceChar === '~') {
+        let fenceEnd = lead;
+        while (fenceEnd < len && markdown[fenceEnd] === fenceChar) {
+          fenceEnd += 1;
+        }
+        const fenceLen = fenceEnd - lead;
+        if (fenceLen >= 3) {
+          let lineEnd = markdown.indexOf('\n', fenceEnd);
+          if (lineEnd === -1) {
+            out += markdown.slice(i);
+            break;
+          }
+          lineEnd += 1;
+          let cursor = lineEnd;
+          while (cursor < len) {
+            const nextNl = markdown.indexOf('\n', cursor);
+            const segEnd = nextNl === -1 ? len : nextNl + 1;
+            const line = markdown.slice(cursor, nextNl === -1 ? len : nextNl).replace(/\r$/, '');
+            const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+            cursor = segEnd;
+            if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+              break;
+            }
+          }
+          out += markdown.slice(i, cursor);
+          i = cursor;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    const ch = markdown[i];
+
+    if (ch === '\n') {
+      out += ch;
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+
+    atLineStart = false;
+
+    // 2. 保留公式外的反斜杠转义（如 `\$5`、`\\`、`` \` ``），避免误把转义美元当作公式开头
+    if (ch === '\\' && i + 1 < len && markdown[i + 1] !== '\n' && markdown[i + 1] !== '\r') {
+      out += ch + markdown[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // 3. 跳过行内代码（匹配等长反引号）
+    if (ch === '`') {
+      let tickEnd = i;
+      while (tickEnd < len && markdown[tickEnd] === '`') {
+        tickEnd += 1;
+      }
+      const tickCount = tickEnd - i;
+      let search = tickEnd;
+      let matchedEnd = -1;
+      while (search < len) {
+        if (markdown[search] === '`') {
+          let closeEnd = search;
+          while (closeEnd < len && markdown[closeEnd] === '`') {
+            closeEnd += 1;
+          }
+          if (closeEnd - search === tickCount) {
+            matchedEnd = closeEnd;
+            break;
+          }
+          search = closeEnd;
+          continue;
+        }
+        search += 1;
+      }
+      if (matchedEnd !== -1) {
+        out += markdown.slice(i, matchedEnd);
+        i = matchedEnd;
+      } else {
+        out += markdown.slice(i, tickEnd);
+        i = tickEnd;
+      }
+      continue;
+    }
+
+    // 4. 块级/双美元公式 $$...$$
+    if (ch === '$' && i + 1 < len && markdown[i + 1] === '$') {
+      const closeIdx = markdown.indexOf('$$', i + 2);
+      if (closeIdx !== -1) {
+        const inner = markdown.slice(i + 2, closeIdx);
+        out += `$$${stripLoneTrailingBackslash(inner, true)}$$`;
+        i = closeIdx + 2;
+      } else {
+        out += '$$';
+        i += 2;
+      }
+      continue;
+    }
+
+    // 5. 行内公式 $...$（限定同行，避免跨行误配孤立货币符号）
+    if (ch === '$') {
+      let j = i + 1;
+      let closeIdx = -1;
+      while (j < len && markdown[j] !== '\n' && markdown[j] !== '\r') {
+        if (markdown[j] === '$') {
+          if (j + 1 < len && markdown[j + 1] === '$') {
+            break;
+          }
+          closeIdx = j;
+          break;
+        }
+        j += 1;
+      }
+      if (closeIdx > i + 1) {
+        const inner = markdown.slice(i + 1, closeIdx);
+        out += `$${stripLoneTrailingBackslash(inner, false)}$`;
+        i = closeIdx + 1;
+      } else {
+        out += ch;
+        i += 1;
+      }
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 /**
  * 清理打印前 Markdown：
  * - 去除 YAML front matter
  * - 将 `[媒体@id:mm:ss]` 锚点转为干净的 `[mm:ss]`
+ * - 修整数学公式闭合 `$` 前孤立的尾部反斜杠 `\`，避免 KaTeX 报错
  * - 若首行一级标题与文档标题等价则去重，避免纸面出现重复主标题
  */
 export function prepareNoteMarkdownForPrint(markdown: string, noteTitle?: string): string {
-  let body = stripFrontMatter(markdown).replace(MEDIA_ANCHOR_RE, '[$1]').trim();
+  let body = sanitizeTrailingMathBackslashes(
+    stripFrontMatter(markdown).replace(MEDIA_ANCHOR_RE, '[$1]').trim(),
+  );
   const trimmedTitle = (noteTitle ?? '').trim();
   if (trimmedTitle) {
     const match = LEADING_H1_RE.exec(body);

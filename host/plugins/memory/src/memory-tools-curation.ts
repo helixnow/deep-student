@@ -14,7 +14,7 @@ import {
   renderedCharCount, type LearnerProfileUpdate, type WeakPoint,
 } from './learner-profile.ts';
 import {
-  isChineseDominantText, renderHardRules, renderedHardRulesCharCount, type HardRuleOrigin,
+  isChineseDominantText, isHardRuleActive, renderHardRules, renderedHardRulesCharCount, type HardRuleOrigin,
 } from './hard-rules.ts';
 import type { HardRuleProfileReconciliation } from './profile-store.ts';
 import { exportPage, exportPagination, parseBatchMoveArgs, parseTags, truncateExportContent } from './memory-executor.ts';
@@ -547,7 +547,7 @@ export async function memoryRuleList(service: MemoryServiceImpl): Promise<unknow
   return {
     version: doc.version,
     updated_at: doc.updated_at,
-    rules: doc.rules,
+    rules: doc.rules.filter(isHardRuleActive),
     rendered_chars: renderedHardRulesCharCount(doc),
     max_chars: maxChars,
     rendered_markdown: renderHardRules(doc.rules),
@@ -587,6 +587,10 @@ export async function memoryRuleUpsert(
   const binding = scope === `space:${activeSpaceId}` && activeSpaceId !== null
     ? { kind: 'space' as const, id: activeSpaceId, label: service.activeScope?.contextLabel ?? null }
     : undefined;
+  const expiry = args.expiresAt;
+  if (expiry != null && typeof expiry !== 'string' && typeof expiry !== 'number') {
+    throw new Error('Invalid hard rule expiry');
+  }
   const pinned = typeof args['pinned'] === 'boolean' ? args['pinned'] : undefined;
   const originRaw = asStr(args['origin']);
   const origin: HardRuleOrigin = originRaw === 'user_explicit' || originRaw === 'chat_correction' || originRaw === 'dialectic_promoted'
@@ -594,7 +598,7 @@ export async function memoryRuleUpsert(
 
   try {
     const outcome = service.upsertHardRule(
-      { id, instruction, scope, binding, origin, pinned },
+      { id, instruction, scope, binding, origin, pinned, ...(expiry === undefined ? {} : { expiresAt: expiry }) },
       {
         source: 'tool_call',
         sessionId: ctx.session_id,

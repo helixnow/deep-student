@@ -448,6 +448,24 @@ describe('src/cmd/enhanced_anki.rs::list_anki_library_cards', () => {
     ]);
   });
 
+  it('searches historical UUID cards by definition in both library queries and returns a readable IPC back', async () => {
+    const uuid = 'd24ddc5f-d0e4-4e42-b2e8-70779a9196de';
+    const search = 'a "perennial" 50%_';
+    const definition = `Such as ${search} discount.`;
+    db.run("UPDATE anki_cards SET back = ?, extra_fields_json = ? WHERE id = 'card-new'",
+      [uuid, JSON.stringify({ Definition: definition })]);
+    db.run("UPDATE anki_cards SET extra_fields_json = ? WHERE id = 'card-due'",
+      [JSON.stringify({ [search]: 'only the key matches', Definition: 'a "perennial" 5000' })]);
+    const response = await env.host.invoke<LibraryListResponse>('list_anki_library_cards', { request: { search } });
+    expect(response).toMatchObject({
+      total: 1, statusCounts: { all: 1 }, items: [{ id: 'card-new', back: definition, extra_fields: { Definition: definition } }],
+    });
+    expect(env.host.ctx.anki.listAnkiAgentLibraryPage({ search })).toMatchObject({
+      total: 1n, items: [{ libraryCard: { id: 'card-new' } }],
+    });
+    expect(db.pluck("SELECT back FROM anki_cards WHERE id = 'card-new'")).toBe(uuid);
+  });
+
   it('filters_by_status_deck_and_escaped_search', async () => {
     const ids = async (request: Record<string, unknown>): Promise<string[]> => {
       const response = await env.host.invoke<LibraryListResponse>('list_anki_library_cards', { request });

@@ -47,8 +47,8 @@ export interface ReadAvailability {
 }
 export function collectReadAvailability(type: string, content: string, metadata: Record<string, unknown> | null): ReadAvailability {
   return {
-    hasExtractedText: metadata?.hasExtractedText === true || type === 'files' && content.includes('--- 第 '),
-    hasOcrPages: metadata?.hasOcrPages === true || type === 'files' && content.includes('--- 第 '),
+    hasExtractedText: typeof metadata?.hasExtractedText === 'boolean' ? metadata.hasExtractedText : type === 'files' && content.includes('--- 第 '),
+    hasOcrPages: typeof metadata?.hasOcrPages === 'boolean' ? metadata.hasOcrPages : type === 'files' && content.includes('--- 第 '),
     hasPreviewImages: metadata?.hasPreviewImages === true || Array.isArray(metadata?.previewImages) && metadata.previewImages.length > 0,
     hasImageOcr: metadata?.hasImageOcr === true || type === 'images' && content.includes('<image_ocr'),
     hasStructuredContent: metadata?.hasStructuredContent === true || type === 'exams' && content.includes('<question') || type === 'mindmaps' && content.includes('"root"'),

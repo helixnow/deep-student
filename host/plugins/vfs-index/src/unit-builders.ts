@@ -6,7 +6,7 @@
  */
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { CreateUnitInput } from '../../vfs-repos/api.ts';
-import { parseOcrPagesJson } from './indexing-content.ts';
+import { nativePdfPages, parseOcrPagesJson } from './indexing-content.ts';
 import type { UnitBuildInput } from '../api.ts';
 
 export type { UnitBuildInput };
@@ -17,7 +17,6 @@ export interface UnitBuilder {
   build(input: UnitBuildInput): UnitBuildOutput;
 }
 
-const PDF_PAGE_SEPARATOR = '\f';
 const MAX_MINDMAP_EXTRACT_DEPTH = 100;
 
 function object(value: unknown): Record<string, unknown> {
@@ -90,15 +89,6 @@ function ocrPages(input: UnitBuildInput): Array<string | null> {
     : parseOcrPagesJson(input.ocrPagesJson);
 }
 
-/** `builders.rs::native_pdf_pages`: None when the separator count cannot be aligned. */
-function nativePdfPages(input: UnitBuildInput, pageCount: number): string[] | undefined {
-  const text = input.extractedText;
-  if (text === null || text === undefined) return undefined;
-  if (pageCount > 1 && !text.includes(PDF_PAGE_SEPARATOR)) return undefined;
-  const parts = text.split(PDF_PAGE_SEPARATOR).map((part) => rustTrim(part));
-  return parts.length === pageCount ? parts : undefined;
-}
-
 /** `builders.rs::build_pdf_page_units`: one unit per page with native text, OCR or page image. */
 function pdfPageUnits(input: UnitBuildInput): CreateUnitInput[] | undefined {
   const pageCount = input.pageCount;
@@ -106,7 +96,7 @@ function pdfPageUnits(input: UnitBuildInput): CreateUnitInput[] | undefined {
   const count = pageCount;
   const preview = parsePreviewPages(input.previewJson, count);
   const hasPreview = preview.some((page) => page !== null);
-  const native = nativePdfPages(input, count);
+  const native = nativePdfPages(input.extractedText, count);
   const ocr = ocrPages(input);
   while (ocr.length < count) ocr.push(null);
   const hasOcr = ocr.some((page) => page !== null);

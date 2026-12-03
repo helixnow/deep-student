@@ -43,6 +43,8 @@ export interface NotesPageActionsMenuProps {
   onSyncHandoutToMindmap: () => void;
   onOpenHistory: () => void;
   onOpenPrintPreview?: () => void;
+  /** 桌面顶栏已暴露一级打印按钮时隐藏菜单内重复入口，坚持单一权威入口 */
+  hidePrintPreviewAction?: boolean;
   isFindReplaceOpen: boolean;
   onToggleFindReplace: () => void;
   readingModeAction?: React.ReactNode;
@@ -83,6 +85,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
   onSyncHandoutToMindmap,
   onOpenHistory,
   onOpenPrintPreview,
+  hidePrintPreviewAction = false,
   isFindReplaceOpen,
   onToggleFindReplace,
   readingModeAction,
@@ -124,7 +127,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
   const showMetaFooter = (typeof charCount === 'number' && charCount > 0) || Boolean(saveSummary);
 
   return (
-    <div className="notes-page-actions">
+    <div className="notes-page-actions w-full min-w-[236px] max-w-[min(280px,calc(100vw-24px))]">
       <NotePageLayoutOptions noteId={noteId ?? undefined} showFullWidth={!isTouchEditingSurface} />
 
       <div className="notes-action-group-label">{t('notes:chrome.note_tools')}</div>
@@ -253,24 +256,26 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
       )}
 
       <div className="notes-action-group-label">{t('notes:chrome.export')}</div>
-      <DsButton
-        variant="ghost"
-        size="sm"
-        role={menuItemRole}
-        disabled={!noteId || hostBusy}
-        data-no-focus-return="true"
-        onClick={() => {
-          if (!noteId || hostBusy) return;
-          if (onOpenPrintPreview) {
-            onOpenPrintPreview();
-          } else {
-            setInternalPrintPreviewOpen(true);
-          }
-        }}
-      >
-        <Printer size={16} aria-hidden="true" />
-        <span>{t('notes:chrome.export_pdf_print', '导出 PDF / 打印预览')}</span>
-      </DsButton>
+      {!hidePrintPreviewAction && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          role={menuItemRole}
+          disabled={!noteId || hostBusy}
+          data-no-focus-return="true"
+          onClick={() => {
+            if (!noteId || hostBusy) return;
+            if (onOpenPrintPreview) {
+              onOpenPrintPreview();
+            } else {
+              setInternalPrintPreviewOpen(true);
+            }
+          }}
+        >
+          <Printer size={16} aria-hidden="true" />
+          <span>{t('notes:chrome.export_pdf_print', '导出 PDF / 打印预览')}</span>
+        </DsButton>
+      )}
       {(['plain', 'layout'] as const).map((layout) => (
         <DsButton
           key={layout}

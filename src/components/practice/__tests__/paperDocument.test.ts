@@ -79,4 +79,70 @@ describe('paper document', () => {
     ).toContain('3.14');
     expect(paperAnswer({ question_type: 'fill_blank', structured_data: { blanks: [{ answers: ['x', 'X'] }, { answers: ['2'] }] } } as never)).toBe('1. x / X\n2. 2');
   });
+
+  it('never leaks answer or source images under question stem when answers are hidden, and moves answer images to appendix when enabled', () => {
+    const paperWithImages = {
+      ...paper,
+      questions: [
+        {
+          id: 'q-img-1',
+          content: 'Compute the integral $\\int_0^1 x^2 dx$.',
+          question_type: 'calculation',
+          answer: '$\\frac{1}{3}$',
+          explanation: 'Apply the power rule.',
+          images: [
+            { id: 'img-question', mime: 'image/png', name: 'stem.png', hash: 'h1', role: 'question' },
+            { id: 'img-option', mime: 'image/png', name: 'opt.png', hash: 'h2', role: 'option' },
+            { id: 'img-answer', mime: 'image/png', name: 'ans.png', hash: 'h3', role: 'answer' },
+            { id: 'img-source', mime: 'image/png', name: 'src.png', hash: 'h4', role: 'source' },
+          ],
+        },
+      ],
+    } as unknown as GeneratedPaper;
+
+    // 1. 关闭答案与解析（重做卷）：题干仅含 question/option 图，严禁出现 answer 或 source 图
+    const redoSections = buildPaperSections(
+      paperWithImages,
+      { includeAnswers: false, includeExplanations: false },
+      labels,
+    );
+    const redoImageIds = redoSections
+      .filter((s): s is Extract<typeof s, { kind: 'image' }> => s.kind === 'image')
+      .map((s) => s.image.id);
+    expect(redoImageIds).toEqual(['img-question', 'img-option']);
+
+    // 2. 仅开启解析、关闭答案：仍绝不出现 answer 图
+    const explanationOnlySections = buildPaperSections(
+      paperWithImages,
+      { includeAnswers: false, includeExplanations: true },
+      labels,
+    );
+    const explanationOnlyImageIds = explanationOnlySections
+      .filter((s): s is Extract<typeof s, { kind: 'image' }> => s.kind === 'image')
+      .map((s) => s.image.id);
+    expect(explanationOnlyImageIds).toEqual(['img-question', 'img-option']);
+
+    // 3. 开启答案：题干仍仅含 question/option 图，answer 图紧跟答案附录渲染
+    const withAnswersSections = buildPaperSections(
+      paperWithImages,
+      { includeAnswers: true, includeExplanations: true },
+      labels,
+    );
+    const appendixIndex = withAnswersSections.findIndex(
+      (s) => s.kind === 'heading' && s.text === labels.appendix,
+    );
+    expect(appendixIndex).toBeGreaterThan(0);
+
+    const stemImageIds = withAnswersSections
+      .slice(0, appendixIndex)
+      .filter((s): s is Extract<typeof s, { kind: 'image' }> => s.kind === 'image')
+      .map((s) => s.image.id);
+    const appendixImageIds = withAnswersSections
+      .slice(appendixIndex)
+      .filter((s): s is Extract<typeof s, { kind: 'image' }> => s.kind === 'image')
+      .map((s) => s.image.id);
+
+    expect(stemImageIds).toEqual(['img-question', 'img-option']);
+    expect(appendixImageIds).toEqual(['img-answer']);
+  });
 });

@@ -15,8 +15,36 @@ import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { CaretUp, Rows, SquaresFour } from '@phosphor-icons/react';
+import {
+  ArrowClockwise,
+  Cards,
+  CaretUp,
+  Check,
+  DotsThree,
+  DownloadSimple,
+  FloppyDisk,
+  PaperPlaneRight,
+  Pause,
+  Pencil,
+  Play,
+  Rows,
+  SquaresFour,
+  Stack,
+  Stop,
+} from '@phosphor-icons/react';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
+import { Input } from '@/components/ui/shad/Input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuGroup,
+  AppMenuItem,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu/AppMenu';
+import { PulseDot } from '@/components/ui/PulseDot';
+import { isMobilePlatform } from '@/utils/platform';
+import { controlDocumentTask } from '@/features/anki/taskControl';
 import { blockRegistry, type BlockComponentProps } from '../../registry';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 
@@ -26,6 +54,7 @@ import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import {
   saveCardsToLibrary,
   exportCardsAsApkg,
+  importCardsViaAnkiConnect,
   logChatAnkiEvent,
   AnkiCardStackPreview,
   FullWidthCardWrapper,
@@ -35,7 +64,6 @@ import type { SaveAnkiCardIdMapping } from '@/services/ankiApiAdapter';
 import { ChatAnkiProgressCompact } from './components/ChatAnkiProgressCompact';
 import {
   AnkiCardSkeleton,
-  AnkiCompletionSummary,
   AnkiInlineUndoBar,
 } from './components/ChatAnkiCardExtras';
 import { summarizeQaFlags } from './components/ankiQaFlags';
@@ -68,7 +96,6 @@ import {
 } from './components/ankiCardsBlockFields';
 import { AnkiOcclusionCardPreview } from './components/AnkiOcclusionCardPreview';
 import { InlineCardItem } from './components/AnkiInlineCardItem';
-import { AnkiCardActionButtons } from './components/AnkiCardActionButtons';
 import { AnkiBatchSelectionBar } from './components/AnkiBatchSelectionBar';
 import {
   UNDO_DELETE_WINDOW_MS,
@@ -662,12 +689,23 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
   }, [block.error, data?.syncError, data?.finalError, deliveryRecovered, resolveChatAnkiError]);
 
   // ==========================================================================
-  // 完成态小结条：N 张卡 · 用时 · 任务中心 / 导出内联入口
+  // 底部单行主操作栏状态与动作（合并旧版完成态小结条 + 多行按钮组）
   // ==========================================================================
-  const showCompletionSummary =
+  const progressStage = data?.progress?.stage?.toLowerCase();
+  const isPaused =
+    progressStage === 'paused' || data?.finalStatus?.toLowerCase() === 'paused';
+  const showTaskControls = Boolean(documentId) && (isBlockBusy || isPaused);
+  const isActionDisabled = cards.length === 0 || Boolean(isStreaming) || (isBlockBusy && !isPaused);
+
+  // 正常完成且无告警/媒体报告/错误时，不重复堆叠已完成进度条
+  const isCompletedCleanly =
     block.status === 'success' &&
-    cards.length > 0 &&
-    (previewStatus === 'ready' || previewStatus === 'stored');
+    !isStreaming &&
+    !isBlockBusy &&
+    !errorMessage &&
+    (!data?.warnings || data.warnings.length === 0) &&
+    mediaReport === null;
+  const shouldShowProgressBanner = shouldShowChatAnkiProgress && !isCompletedCleanly;
 
   const durationText = useMemo(() => {
     if (!block.startedAt || !block.endedAt) return null;
@@ -696,7 +734,279 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
     [data, block.id, deckName]
   );
 
+  const [saveAllPending, setSaveAllPending] = useState(false);
+  const [savedDeckName, setSavedDeckName] = useState<string | null>(null);
   const [summaryExportPending, setSummaryExportPending] = useState(false);
+  const [syncAllPending, setSyncAllPending] = useState(false);
+  const [reviewPending, setReviewPending] = useState(false);
+  const [pendingTaskAction, setPendingTaskAction] = useState<'pause' | 'resume' | 'cancel' | null>(null);
+
+  const reviewableCards = useMemo(
+    () =>
+      cards.filter((card) => {
+        const row = card as { is_error_card?: unknown; isErrorCard?: unknown };
+        return row.is_error_card !== true && row.isErrorCard !== true;
+      }),
+    [cards],
+  );
+  const allReviewableHaveRealIds =
+    reviewableCards.length > 0 && reviewableCards.every((card) => hasRealCardId(card));
+  const persistedDeckName = (data?.options?.deck_name ?? '').trim() || 'Default';
+  const normalizedDeckName = deckName.trim() || 'Default';
+  const deckChangedFromPersisted = normalizedDeckName !== persistedDeckName;
+  const isAutoPersistedInLibrary =
+    !isBlockBusy &&
+    !isStreaming &&
+    allReviewableHaveRealIds &&
+    (Boolean(documentId) || data?.deliveryStatus === 'ready');
+  const isAlreadyInLibrary =
+    (isAutoPersistedInLibrary && !deckChangedFromPersisted) ||
+    (savedDeckName !== null && savedDeckName === normalizedDeckName);
+
+  const buildReviewPayload = useCallback(
+    (sourceCards: AnkiCard[]) => {
+      const validCards = sourceCards.filter((card) => {
+        const row = card as { is_error_card?: unknown; isErrorCard?: unknown };
+        return row.is_error_card !== true && row.isErrorCard !== true;
+      });
+      const reviewCardIds = validCards.map((card) => (typeof card.id === 'string' ? card.id.trim() : ''));
+      const reviewCards = validCards.map((card, index) => {
+        const templateId =
+          typeof card.template_id === 'string'
+            ? card.template_id
+            : typeof Reflect.get(card, 'templateId') === 'string'
+              ? (Reflect.get(card, 'templateId') as string)
+              : undefined;
+        return {
+          id: reviewCardIds[index],
+          ankiCardId: reviewCardIds[index],
+          front: card.front || '',
+          back: card.back || '',
+          ...(typeof card.text === 'string' && card.text.trim() ? { text: card.text } : {}),
+          tags: card.tags,
+          ...(Array.isArray(card.images) ? { images: card.images } : {}),
+          ...(templateId ? { templateId } : {}),
+          ...(card.fields && typeof card.fields === 'object'
+            ? { extraFields: card.fields as Record<string, string> }
+            : {}),
+        };
+      });
+      const ready =
+        reviewCards.length > 0 &&
+        reviewCards.every((card) => {
+          const id = card.ankiCardId;
+          const hasFace =
+            card.front.trim().length > 0 ||
+            card.back.trim().length > 0 ||
+            (typeof card.text === 'string' && card.text.trim().length > 0);
+          return (
+            hasFace &&
+            id.length > 0 &&
+            !id.startsWith('anki_synthetic_') &&
+            !id.startsWith('chat-batch-')
+          );
+        });
+      return { ready, reviewCardIds, reviewCards };
+    },
+    [],
+  );
+
+  const handleTaskControl = useCallback(
+    async (action: 'pause' | 'resume' | 'cancel') => {
+      if (!documentId || pendingTaskAction) return;
+      setPendingTaskAction(action);
+      try {
+        await controlDocumentTask({ documentId, action });
+        const successKey =
+          action === 'pause'
+            ? 'blocks.ankiCards.action.paused'
+            : action === 'resume'
+              ? 'blocks.ankiCards.action.resumed'
+              : 'blocks.ankiCards.action.cancelled';
+        showGlobalNotification('success', t(successKey));
+      } catch (error: unknown) {
+        const msg = getErrorMessage(error);
+        console.error(`[AnkiCardsBlock] Task ${action} failed:`, msg);
+        const failKey =
+          action === 'pause'
+            ? 'blocks.ankiCards.action.pauseFailed'
+            : action === 'resume'
+              ? 'blocks.ankiCards.action.resumeFailed'
+              : 'blocks.ankiCards.action.cancelFailed';
+        showGlobalNotification('error', t(failKey), msg);
+      } finally {
+        setPendingTaskAction(null);
+      }
+    },
+    [documentId, pendingTaskAction, t],
+  );
+
+  const handleSaveAll = useCallback(async (): Promise<AnkiCard[] | null> => {
+    if (cards.length === 0 || saveAllPending) return null;
+    setSaveAllPending(true);
+    try {
+      const result = await saveCardsToLibrary({ cards, context: summaryContext });
+      if (!result.success) {
+        const failDetail =
+          result.error ||
+          result.failed?.map((f) => `${f.id}: ${f.error}`).join('; ') ||
+          t('blocks.ankiCards.action.saveFailed');
+        throw new Error(failDetail);
+      }
+      const mappings = result.cardIdMappings ?? [];
+      await handleCardsPersisted(mappings);
+      logChatAnkiEvent(
+        'chat_anki_action_performed',
+        {
+          action: 'save',
+          cardCount: result.savedCount,
+          skippedErrorCards: result.skippedErrorCards ?? 0,
+        },
+        summaryContext,
+      );
+      if (result.warning?.code !== 'anki_save_partial') {
+        setSavedDeckName(normalizedDeckName);
+      }
+      if (result.warning?.code === 'anki_save_partial') {
+        showGlobalNotification(
+          'warning',
+          t('blocks.ankiCards.action.savePartialTitle'),
+          t('blocks.ankiCards.action.savePartialDetail', {
+            saved: result.warning.details.saved,
+            duplicated: result.warning.details.duplicated,
+            skipped: result.warning.details.skipped,
+            failed: result.warning.details.failed,
+          }),
+        );
+      } else if (result.warning?.code === 'anki_save_all_skipped') {
+        showGlobalNotification(
+          'info',
+          t('blocks.ankiCards.action.saveAllSkippedTitle'),
+          t('blocks.ankiCards.action.saveAllSkippedDetail', {
+            skipped: result.warning.details.skipped,
+            duplicated: result.warning.details.duplicated,
+          }),
+        );
+      } else if ((result.skippedErrorCards ?? 0) > 0) {
+        showGlobalNotification(
+          'warning',
+          t('blocks.ankiCards.action.savedCountWithHint', { count: result.savedCount }),
+          t('blocks.ankiCards.action.skippedDiagnosticDetail', {
+            count: result.skippedErrorCards,
+          }),
+        );
+      } else {
+        showGlobalNotification(
+          'success',
+          t('blocks.ankiCards.action.savedCountWithHint', { count: result.savedCount }),
+        );
+      }
+      const nextCards = [...cards];
+      for (const mapping of mappings) {
+        if (mapping.persistedId && Number.isInteger(mapping.inputIndex) && nextCards[mapping.inputIndex]) {
+          nextCards[mapping.inputIndex] = { ...nextCards[mapping.inputIndex], id: mapping.persistedId };
+        }
+      }
+      return nextCards;
+    } catch (error: unknown) {
+      const msg = getErrorMessage(error);
+      console.error('[AnkiCardsBlock] Save failed:', msg);
+      showGlobalNotification(
+        'error',
+        t('blocks.ankiCards.action.saveFailedWithHint'),
+        t('blocks.ankiCards.action.saveFailedDetail', { detail: msg }),
+      );
+      return null;
+    } finally {
+      setSaveAllPending(false);
+    }
+  }, [cards, saveAllPending, summaryContext, handleCardsPersisted, normalizedDeckName, t]);
+
+  const handleReviewNow = useCallback(async () => {
+    if (isActionDisabled || reviewPending) return;
+    setReviewPending(true);
+    try {
+      let targetCards = cards;
+      let built = buildReviewPayload(targetCards);
+      if (!built.ready) {
+        const persisted = await handleSaveAll();
+        if (!persisted) return;
+        targetCards = persisted;
+        built = buildReviewPayload(targetCards);
+      }
+      if (!built.ready) {
+        showGlobalNotification('warning', t('blocks.ankiCards.reviewBatchNeedsRealIds'));
+        return;
+      }
+      const payload = {
+        screen: 'session' as const,
+        mode: 'batch' as const,
+        cardIds: built.reviewCardIds,
+        cards: built.reviewCards,
+      };
+      void workbenchBus.activate({
+        typeId: 'flashcards',
+        instanceKey: '',
+        action: 'startReview',
+        payload,
+        fallbackLaunch: {
+          typeId: 'flashcards',
+          reason: 'api',
+          payload,
+        },
+      });
+      logChatAnkiEvent('chat_anki_action_performed', { action: 'review_batch', cardCount: cards.length }, summaryContext);
+    } finally {
+      setReviewPending(false);
+    }
+  }, [isActionDisabled, reviewPending, cards, buildReviewPayload, handleSaveAll, summaryContext, t]);
+
+  const handleSyncAll = useCallback(async () => {
+    if (cards.length === 0 || syncAllPending) return;
+    setSyncAllPending(true);
+    handleSyncStatusChange('syncing');
+    try {
+      const result = await importCardsViaAnkiConnect({ cards, context: summaryContext, deckName });
+      if (!result.success) throw new Error(t('blocks.ankiCards.action.syncFailedDetail'));
+      logChatAnkiEvent('chat_anki_action_performed', { action: 'import', cardCount: cards.length }, summaryContext);
+      handleSyncStatusChange('synced');
+      if (result.warning?.code === 'anki_sync_partial') {
+        showGlobalNotification(
+          'warning',
+          t('blocks.ankiCards.action.syncPartialTitle'),
+          t('blocks.ankiCards.action.syncPartialDetail', {
+            added: result.warning.details.added,
+            failed: result.warning.details.failed,
+          }),
+        );
+      } else if (result.warning?.code === 'anki_sync_all_duplicates') {
+        showGlobalNotification(
+          'info',
+          t('blocks.ankiCards.action.syncAllDuplicatesTitle'),
+          t('blocks.ankiCards.action.syncAllDuplicatesDetail', {
+            count: result.warning.details.duplicates,
+          }),
+        );
+      } else {
+        showGlobalNotification('success', t('blocks.ankiCards.action.syncedCountWithHint', { count: result.importedCount }));
+      }
+      if (result.warnings && result.warnings.length > 0) {
+        showGlobalNotification(
+          'warning',
+          t('blocks.ankiCards.action.syncWarningsTitle'),
+          result.warnings.join(' '),
+        );
+      }
+    } catch (error: unknown) {
+      const msg = getErrorMessage(error);
+      console.error('[AnkiCardsBlock] Sync failed:', msg);
+      handleSyncStatusChange('error', msg);
+      showGlobalNotification('error', t('blocks.ankiCards.action.syncFailedWithHint'), msg);
+    } finally {
+      setSyncAllPending(false);
+    }
+  }, [cards, syncAllPending, handleSyncStatusChange, summaryContext, deckName, t]);
+
   const handleSummaryExport = useCallback(async () => {
     if (cards.length === 0 || summaryExportPending) return;
     setSummaryExportPending(true);
@@ -708,7 +1018,7 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
       }
       logChatAnkiEvent(
         'chat_anki_action_performed',
-        { action: 'export', cardCount: cards.length, entry: 'completion_summary' },
+        { action: 'export', cardCount: cards.length, entry: 'footer_menu' },
         summaryContext,
       );
       showGlobalNotification(
@@ -720,7 +1030,7 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
       );
     } catch (error: unknown) {
       const msg = getErrorMessage(error);
-      console.error('[AnkiCardsBlock] Summary export failed:', msg);
+      console.error('[AnkiCardsBlock] Export failed:', msg);
       showGlobalNotification('error', t('blocks.ankiCards.action.exportFailedWithHint'), msg);
     } finally {
       setSummaryExportPending(false);
@@ -810,18 +1120,9 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
     };
   }, [store, block.id, t]);
 
-  const handleOpenTaskCenter = useCallback(() => {
-    workbenchBus.launch({ typeId: 'taskDashboard', reason: 'api' });
-    logChatAnkiEvent(
-      'chat_anki_action_performed',
-      { action: 'open_task_center', cardCount: cards.length },
-      summaryContext,
-    );
-  }, [cards.length, summaryContext]);
-
   return (
     <div className="chat-v2-anki-cards-block">
-      {/* 折叠态：卡片预览 */}
+      {/* 折叠态：流式紧凑卡片预览 */}
       {!isExpanded && (
         <>
           {occlusionPreviewCards.length > 0 && (
@@ -849,9 +1150,10 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
               documentId: data?.documentId,
             }}
             lastUpdatedAt={block.endedAt || block.startedAt}
-            errorMessage={shouldShowChatAnkiProgress ? undefined : errorMessage}
+            errorMessage={shouldShowProgressBanner ? undefined : errorMessage}
             stableId={data?.messageStableId || block.messageId}
             disabled={false}
+            hideFooterSummary
             onClick={cards.length > 0 ? handleToggleExpand : undefined}
           />
         </>
@@ -1025,7 +1327,7 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
           </div>
 
           {/* 错误/状态信息 */}
-          {errorMessage && !shouldShowChatAnkiProgress && (
+          {errorMessage && !shouldShowProgressBanner && (
             <div role="alert" className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 text-sm text-destructive">
               {errorMessage}
             </div>
@@ -1033,30 +1335,14 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
         </div>
       )}
 
-      {/* 底部操作区：移动端全宽，桌面端保持原布局 */}
-      {(shouldShowChatAnkiProgress ||
+      {/* 底部操作区：精简为单行主操作栏（左：数量与牌组归属，右：主动作「立即复习」+ 低频收进「更多」） */}
+      {(shouldShowProgressBanner ||
         cards.length > 0 ||
         retryableTaskIds.length > 0 ||
         Boolean(pendingDelete) ||
-        (Boolean(data?.documentId) &&
-          (isBlockBusy ||
-            data?.progress?.stage?.toLowerCase() === 'paused' ||
-            data?.finalStatus?.toLowerCase() === 'paused'))) && (
+        showTaskControls) && (
         <FullWidthCardWrapper className="chatanki-bottom-actions">
-          {/* 完成态小结：张数 / 用时 / 任务中心 / 导出 */}
-          {showCompletionSummary && (
-            <AnkiCompletionSummary
-              summaryText={tAnki('chatBlock.summaryCompleted', { count: cards.length })}
-              durationText={durationText}
-              taskCenterLabel={tAnki('chatBlock.openTaskCenter')}
-              onOpenTaskCenter={handleOpenTaskCenter}
-              exportLabel={tAnki('chatBlock.exportApkg')}
-              onExport={() => void handleSummaryExport()}
-              exportPending={summaryExportPending}
-            />
-          )}
-
-          {shouldShowChatAnkiProgress && (
+          {shouldShowProgressBanner && (
             <ChatAnkiProgressCompact
               progress={data?.progress}
               warnings={data?.warnings}
@@ -1068,10 +1354,10 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
             />
           )}
 
-          {/* AI 质检终审任务级摘要（字段尚未收进 AnkiCardsBlockData，宽松透传；无数据时组件自行不渲染） */}
+          {/* AI 质检终审任务级摘要（无数据时组件自行不渲染） */}
           <AnkiCriticSummaryBanner criticSummary={(data as { criticSummary?: unknown } | undefined)?.criticSummary} />
 
-          {/* 质检标记块级摘要：折叠/展开态均可见，提示复查后再导出 */}
+          {/* 质检标记块级摘要：仅存在需复查卡片时展示 */}
           {qaFlagsSummary.flaggedCardCount > 0 && (
             <AnkiQaFlagsSummaryChip
               flaggedCardCount={qaFlagsSummary.flaggedCardCount}
@@ -1093,31 +1379,265 @@ const AnkiCardsBlock: React.FC<BlockComponentProps> = React.memo(({
             />
           )}
 
-          {/* 操作按钮组：有卡片，或运行中/暂停且有 documentId（暂停/继续/取消） */}
-          {(cards.length > 0 ||
-            retryableTaskIds.length > 0 ||
-            (Boolean(data?.documentId) &&
-              (isBlockBusy ||
-                data?.progress?.stage?.toLowerCase() === 'paused' ||
-                data?.finalStatus?.toLowerCase() === 'paused'))) && (
-            <AnkiCardActionButtons
-              cards={cards}
-              data={data}
-              blockId={block.id}
-              blockStatus={block.status}
-              isStreaming={isStreaming}
-              isExpanded={isExpanded}
-              onToggleExpand={handleToggleExpand}
-              retryableTaskCount={retryableTaskIds.length}
-              retryStatus={retryStatus}
-              retryError={retryError}
-              onRetryFailedSegments={handleRetryFailedSegments}
-              deckName={deckName}
-              onDeckNameChange={handleDeckNameChange}
-              onSyncStatusChange={handleSyncStatusChange}
-              onCardsPersisted={handleCardsPersisted}
-              hideExportInMenu={showCompletionSummary}
-            />
+          {/* 单行主操作栏 */}
+          {(cards.length > 0 || retryableTaskIds.length > 0 || showTaskControls) && (
+            <div
+              className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5"
+              data-testid="chatanki-single-action-bar"
+            >
+              {/* 左侧：已生成数量 + 牌组归属 */}
+              <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                {cards.length > 0 && (
+                  <span className="shrink-0 font-medium text-foreground tabular-nums">
+                    {t('blocks.ankiCards.summaryCount', { count: cards.length })}
+                  </span>
+                )}
+                {durationText && !isBlockBusy && (
+                  <span className="hidden shrink-0 text-muted-foreground sm:inline">
+                    · {durationText}
+                  </span>
+                )}
+                {cards.length > 0 && (
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <DsButton
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="max-w-[160px] text-xs text-muted-foreground"
+                        title={t('blocks.ankiCards.deckName')}
+                        aria-label={t('blocks.ankiCards.deckName')}
+                      >
+                        <Cards size={14} className="shrink-0" />
+                        <span className="truncate">{deckName}</span>
+                      </DsButton>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-60 rounded-lg border bg-popover p-3 shadow-md">
+                      <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                        {t('blocks.ankiCards.deckName')}
+                      </label>
+                      <Input
+                        type="text"
+                        value={deckName}
+                        onChange={(e) => handleDeckNameChange(e.target.value)}
+                        placeholder={t('blocks.ankiCards.deckNamePlaceholder')}
+                        className="w-full"
+                      />
+                      <p className="mt-1.5 text-xs text-muted-foreground">
+                        {t('blocks.ankiCards.deckNameHint')}
+                      </p>
+                    </PopoverContent>
+                  </Popover>
+                )}
+              </div>
+
+              {/* 右侧：任务控制 / 失败重试 / 主动作「立即复习」+ 低频收进「更多」 */}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {retryableTaskIds.length > 0 && (
+                  <div className="flex flex-col items-end gap-1">
+                    <DsButton
+                      type="button"
+                      size="sm"
+                      variant={retryStatus === 'error' ? 'danger' : 'default'}
+                      disabled={retryStatus === 'loading'}
+                      aria-busy={retryStatus === 'loading'}
+                      onClick={() => void handleRetryFailedSegments()}
+                      className="text-xs"
+                    >
+                      {retryStatus === 'loading' ? (
+                        <PulseDot className="h-1.5 w-1.5 text-current" />
+                      ) : (
+                        <ArrowClockwise size={14} />
+                      )}
+                      {t('blocks.ankiCards.retryFailedSegments')}
+                    </DsButton>
+                    {retryStatus === 'error' && retryError && (
+                      <span
+                        role="alert"
+                        className="text-xs text-destructive"
+                        data-testid="chatanki-retry-failed-segments-error"
+                      >
+                        {retryError}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {showTaskControls && (
+                  <>
+                    {isPaused ? (
+                      <DsButton
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={pendingTaskAction !== null}
+                        aria-busy={pendingTaskAction === 'resume'}
+                        onClick={() => void handleTaskControl('resume')}
+                        className="text-xs"
+                      >
+                        {pendingTaskAction === 'resume' ? (
+                          <PulseDot className="h-1.5 w-1.5 text-current" />
+                        ) : (
+                          <Play size={14} />
+                        )}
+                        {t('blocks.ankiCards.resume')}
+                      </DsButton>
+                    ) : (
+                      <DsButton
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={pendingTaskAction !== null}
+                        aria-busy={pendingTaskAction === 'pause'}
+                        onClick={() => void handleTaskControl('pause')}
+                        className="text-xs"
+                      >
+                        {pendingTaskAction === 'pause' ? (
+                          <PulseDot className="h-1.5 w-1.5 text-current" />
+                        ) : (
+                          <Pause size={14} />
+                        )}
+                        {t('blocks.ankiCards.pause')}
+                      </DsButton>
+                    )}
+                    <DsButton
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      disabled={pendingTaskAction !== null}
+                      aria-busy={pendingTaskAction === 'cancel'}
+                      onClick={() => void handleTaskControl('cancel')}
+                      className="text-xs"
+                    >
+                      {pendingTaskAction === 'cancel' ? (
+                        <PulseDot className="h-1.5 w-1.5 text-current" />
+                      ) : (
+                        <Stop size={14} />
+                      )}
+                      {t('blocks.ankiCards.cancel')}
+                    </DsButton>
+                  </>
+                )}
+
+                {cards.length > 0 && (
+                  <>
+                    {!isMobilePlatform() ? (
+                      <DsButton
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={isActionDisabled || reviewPending || saveAllPending}
+                        aria-busy={reviewPending}
+                        onClick={() => void handleReviewNow()}
+                        className="text-xs"
+                      >
+                        {reviewPending ? (
+                          <PulseDot className="h-1.5 w-1.5 text-current" />
+                        ) : (
+                          <Stack size={14} />
+                        )}
+                        {t('blocks.ankiCards.reviewNow')}
+                      </DsButton>
+                    ) : (
+                      <DsButton
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={isActionDisabled || saveAllPending || isAlreadyInLibrary}
+                        aria-busy={saveAllPending}
+                        onClick={() => void handleSaveAll()}
+                        className="text-xs"
+                      >
+                        {saveAllPending ? (
+                          <PulseDot className="h-1.5 w-1.5 text-current" />
+                        ) : isAlreadyInLibrary ? (
+                          <Check size={14} className="text-success" />
+                        ) : (
+                          <FloppyDisk size={14} />
+                        )}
+                        {t(
+                          isAlreadyInLibrary
+                            ? 'blocks.ankiCards.addedToLibrary'
+                            : 'blocks.ankiCards.addToLibrary',
+                        )}
+                      </DsButton>
+                    )}
+
+                    <AppMenu>
+                      <AppMenuTrigger asChild>
+                        <DsButton
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
+                          aria-label={t('blocks.ankiCards.moreActions')}
+                          title={t('blocks.ankiCards.moreActions')}
+                        >
+                          <DotsThree size={18} />
+                        </DsButton>
+                      </AppMenuTrigger>
+                      <AppMenuContent align="end" width={220}>
+                        <AppMenuGroup>
+                          <AppMenuItem
+                            icon={<Pencil size={15} />}
+                            onClick={handleToggleExpand}
+                          >
+                            {isExpanded ? t('blocks.ankiCards.collapse') : t('blocks.ankiCards.edit')}
+                          </AppMenuItem>
+                          {!isMobilePlatform() && (
+                            <AppMenuItem
+                              icon={
+                                saveAllPending ? (
+                                  <PulseDot className="h-1.5 w-1.5 text-current" />
+                                ) : isAlreadyInLibrary ? (
+                                  <Check size={15} className="text-success" />
+                                ) : (
+                                  <FloppyDisk size={15} />
+                                )
+                              }
+                              onClick={() => void handleSaveAll()}
+                              disabled={isActionDisabled || saveAllPending || isAlreadyInLibrary}
+                            >
+                              {t(
+                                isAlreadyInLibrary
+                                  ? 'blocks.ankiCards.addedToLibrary'
+                                  : 'blocks.ankiCards.addToLibrary',
+                              )}
+                            </AppMenuItem>
+                          )}
+                          <AppMenuItem
+                            icon={
+                              summaryExportPending ? (
+                                <PulseDot className="h-1.5 w-1.5 text-current" />
+                              ) : (
+                                <DownloadSimple size={15} />
+                              )
+                            }
+                            onClick={() => void handleSummaryExport()}
+                            disabled={isActionDisabled || summaryExportPending}
+                          >
+                            {tAnki('chatBlock.exportApkg')}
+                          </AppMenuItem>
+                          <AppMenuItem
+                            icon={
+                              syncAllPending ? (
+                                <PulseDot className="h-1.5 w-1.5 text-current" />
+                              ) : (
+                                <PaperPlaneRight size={15} />
+                              )
+                            }
+                            onClick={() => void handleSyncAll()}
+                            disabled={isActionDisabled || syncAllPending}
+                          >
+                            {t('blocks.ankiCards.syncToAnki')}
+                          </AppMenuItem>
+                        </AppMenuGroup>
+                      </AppMenuContent>
+                    </AppMenu>
+                  </>
+                )}
+              </div>
+            </div>
           )}
         </FullWidthCardWrapper>
       )}

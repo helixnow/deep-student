@@ -11,6 +11,7 @@ export type {
   SaveAnkiCardPayload, SaveAnkiCardsRequest, SaveAnkiCardsResponse,
 } from '../../../contracts/ipc/generated/L16-anki.ts';
 export type { AnkiCard } from '../../../contracts/ipc/generated/_shared.ts';
+export { ankiCardFieldPlainText, readableAnkiBack } from './src/card-field-text.ts';
 export type {
   PreferenceStore, PreferenceEntry, PreferenceTimestamp, SessionObservation, ConsolidateOutcome,
 } from './src/preference-memory.ts';

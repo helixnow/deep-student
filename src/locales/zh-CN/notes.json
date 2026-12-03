@@ -52,7 +52,7 @@
       "assistant": "悬浮助手",
       "assistant_welcome": "有什么可以帮您处理笔记的吗？",
       "assistant_placeholder": "输入问题...",
-      "vector_manager": "向量管理",
+      "vector_manager": "搜索索引管理",
       "favorites_filter_on": "仅看收藏",
       "favorites_filter_off": "显示全部笔记",
       "sort": "排序",
@@ -80,14 +80,14 @@
       "no_tags": "暂无标签"
     },
     "vector_status": {
-      "heading": "向量状态",
-      "none": "未生成",
+      "heading": "搜索索引状态",
+      "none": "未建立",
       "pending": "待更新",
       "fresh": "最新",
       "tooltip": {
-        "none": "尚未生成向量",
-        "pending": "内容已更新，等待重新嵌入向量",
-        "fresh": "向量与内容已同步"
+        "none": "尚未建立搜索索引",
+        "pending": "内容已更新，等待重建搜索索引",
+        "fresh": "搜索索引已与内容同步"
       }
     },
     "favorites": {
@@ -476,7 +476,7 @@
       "view_unavailable": "全文编辑器尚未就绪，请重试。",
       "materialize_failed": "无法加载完整笔记，请重试。",
       "baseline_changed": "笔记已变化或已切换，未应用旧版本建议。请复制候选内容后重新生成建议。",
-      "content_too_large": "正文超过 1 MiB（UTF-8）上限，内容已保留，可复制或缩减后重试。",
+      "content_too_large": "正文超过 1 MB 上限，内容已保留，可复制或缩减后重试。",
       "stale_editor": "笔记已切换，拒绝写入过期编辑器。",
       "read_unavailable": "尚未提供完整笔记读取能力，请加载全文后重试。",
       "read_only": "阅读模式下不能修改笔记。",
@@ -541,7 +541,7 @@
       "invalid_course": "默认课程格式无效。",
       "required": "请填写模板名称和正文。",
       "title_too_long": "模板名称最多 120 个字符。",
-      "body_too_large": "模板正文不能超过 1 MiB。",
+      "body_too_large": "模板正文不能超过 1 MB。",
       "note_changed": "笔记已变化，请重新预览后再替换。",
       "empty_body": "模板正文不能为空。",
       "not_applied": "模板未应用，请重试。"
@@ -636,14 +636,14 @@
     "preferenceSaveFailed": "偏好保存失败",
     "noActiveNote": "未选中笔记",
     "editorUnavailable": "当前编辑器不可用",
-    "vectorCleared": "已清空向量索引（{{title}} 内容为空）",
-    "vectorQueued": "向量重建已加入队列",
-    "vectorUpdated": "向量已更新",
-    "vectorUpdateFailed": "向量更新失败",
-    "vectorRemoved": "已移除向量索引",
-    "vectorRemoveFailed": "移除向量失败",
+    "vectorCleared": "已清空搜索索引（{{title}} 内容为空）",
+    "vectorQueued": "搜索索引重建已加入队列",
+    "vectorUpdated": "搜索索引已更新",
+    "vectorUpdateFailed": "搜索索引更新失败",
+    "vectorRemoved": "已移除搜索索引",
+    "vectorRemoveFailed": "移除搜索索引失败",
     "reindexingProgress": "重建：{{title}}",
-    "noPendingVectors": "没有待更新的笔记",
+    "noPendingVectors": "没有待更新索引的笔记",
     "copySuccess": "已复制到剪贴板",
     "importSingle": "文件已导入：{{name}}",
     "importMultiple": "已导入 {{count}} 个文件",
@@ -659,17 +659,17 @@
     "treeStateSaveFailed": "树视图状态保存失败",
     "ragConfigSaved": "已保存配置",
     "ragConfigSaveFailed": "保存配置失败",
-    "reembedTriggered": "重嵌入已触发",
-    "reembedFailed": "重嵌入失败",
+    "reembedTriggered": "已开始重建搜索索引",
+    "reembedFailed": "重建搜索索引失败",
     "fontSaved": "字体设置已保存",
     "fontSaveFailed": "字体设置保存失败",
     "treeStateReset": {
       "title": "树结构状态已重置",
       "description": "检测到损坏的树结构偏好，已恢复默认展开状态。"
     },
-    "vectorStatusPersistFailed": "向量状态保存失败。",
-    "reindexingRunning": "正在刷新向量索引…",
-    "reindexingQueued": "正在排队重建向量索引…",
+    "vectorStatusPersistFailed": "搜索索引状态保存失败。",
+    "reindexingRunning": "正在刷新搜索索引…",
+    "reindexingQueued": "正在排队重建搜索索引…",
     "unknownFile": "未命名文件",
     "importFailedWithName": "导入 {{name}} 失败",
     "importParseFailed": "解析失败：{{error}}",
@@ -679,7 +679,7 @@
     "backupRestored": "已恢复本地备份",
     "backupSaveFailed": "恢复后保存失败。",
     "retryOrManualSave": "稍后重试或手动保存。",
-    "reembedStart": "已启动重嵌入",
+    "reembedStart": "已开始重建搜索索引",
     "reindexingCompleted": "索引刷新完成（{{count}} 条）",
     "reindexingQueuedDone": "已加入重建队列（{{count}} 条）",
     "reindexingFailed": "索引刷新失败",
@@ -945,7 +945,7 @@
     },
     "rag": {
       "inspectTitle": "学科索引体检",
-      "inspectSummary": "笔记{{total}}，缺映射{{missing_mapping}}，分库错位{{wrong_library}}，无向量{{no_vectors}}",
+      "inspectSummary": "笔记 {{total}} 条，缺少关联 {{missing_mapping}}，同步状态异常 {{wrong_library}}，未建索引 {{no_vectors}}",
       "inspectLoading": "正在扫描…",
       "inspectCopy": "复制JSON",
       "inspectEmpty": "没有发现异常项",
@@ -1274,9 +1274,9 @@
       "empty": "未找到匹配的节点"
     },
     "vectorStatus": {
-      "fresh": "向量：最新",
-      "pending": "向量：待更新",
-      "none": "向量：未生成"
+      "fresh": "搜索索引：最新",
+      "pending": "搜索索引：待更新",
+      "none": "搜索索引：未建立"
     },
     "empty": "暂无数据"
   },
@@ -1595,41 +1595,41 @@
   "rag": {
     "loading": "正在加载配置…",
     "currentNote": "当前笔记",
-    "vectorUpdatedAt": "向量更新时间：{{time}}",
-    "vectorNotIndexed": "尚未建立向量索引。",
+    "vectorUpdatedAt": "搜索索引更新时间：{{time}}",
+    "vectorNotIndexed": "尚未建立搜索索引。",
     "vectorLatest": "最近：{{time}}",
     "vectorLatestEmpty": "最近：—",
-    "manualRefreshHint": "内容变更后不会自动更新向量，请在合适时机手动刷新。",
-    "pendingHint": "当笔记内容更新时间晚于向量更新时间时，会显示为“待更新”。自动保存后系统会在后台刷新向量索引。",
+    "manualRefreshHint": "内容变更后不会自动更新索引，请在合适时机手动刷新。",
+    "pendingHint": "当笔记内容更新时间晚于索引更新时间时，会显示为“待更新”。自动保存后系统会在后台刷新搜索索引。",
     "pendingCount": "待更新 {{count}} 条",
     "pendingMore": "… 还有 {{count}} 条待更新",
     "statusLabel": "状态：",
     "actions": {
       "backfillMissing": "补回缺失索引",
       "backfillSuccess": "补回任务完成",
-      "reembedSubject": "重建当前学科向量",
+      "reembedSubject": "重建当前学科搜索索引",
       "updateCurrent": "更新当前索引",
       "clearCurrent": "清除当前索引"
     },
-    "backfillStart": "正在补回缺失向量…",
+    "backfillStart": "正在补建缺失搜索索引…",
     "backfillSuccess": "补回任务完成",
     "backfillFailed": "补回失败：{{error}}",
     "backfillDone": "已补回：{{count}}",
     "indexManager": {
-      "title": "索引与向量管理",
-      "description": "保存动作仅写入笔记内容，请在内容稳定后手动更新或清理向量索引。"
+      "title": "搜索索引管理",
+      "description": "保存动作仅写入笔记内容，请在内容稳定后手动更新或清理搜索索引。"
     },
     "statusSummary": "{{documents}} 文档 / {{chunks}} 分块",
     "noteCount": "笔记 {{count}}",
     "concurrency": "并发数",
     "inspectTitle": "学科索引体检",
-    "inspectSummary": "笔记 {{total}} 条，缺失映射 {{missing_mapping}}，归属异常 {{wrong_library}}，无向量 {{no_vectors}}",
+    "inspectSummary": "笔记 {{total}} 条，缺少关联 {{missing_mapping}}，同步状态异常 {{wrong_library}}，未建索引 {{no_vectors}}",
     "inspectLoading": "扫描中…",
     "inspectCopy": "复制 JSON",
     "inspectEmpty": "未发现问题",
     "problemsOnly": "仅显示问题项",
     "configDialog": {
-      "title": "RAG 设置（{{subject}}）"
+      "title": "智能检索设置（{{subject}}）"
     },
     "config": {
       "chunkSize": "分块大小",
@@ -2363,7 +2363,7 @@
     "font_sm": "小 (9.5pt)",
     "font_md": "中 (10.5pt)",
     "font_lg": "大 (11.5pt)",
-    "hr_page_break": "将水平分割线（---）作为手动分页符",
+    "hr_page_break": "分割线处强制换页（重做卷防剧透）",
     "estimated_pages": "预计约 {{count}} 页 A4",
     "page_break_marker": "手动分页",
     "page_end_guide": "第 {{page}} 页底线",

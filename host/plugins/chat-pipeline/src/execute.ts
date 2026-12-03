@@ -19,6 +19,7 @@ import { normalizeSendCompanionOptions } from './companion-context.ts';
 import { usableTokens } from './compaction-budget.ts';
 import { isConfigIdFormat } from './constants.ts';
 import { ToolLoop, errorMessage, type ToolLoopDependencies } from './tool-loop.ts';
+import { StreamTimeoutError } from './stream-watchdog.ts';
 import type { CompactionOutcome } from './compaction-outcome.ts';
 import { compactionDidCompact, compactionIsFailed, compactionReasonCode, compactionTokenEstimates } from './compaction-outcome.ts';
 import { hasTokens, toWireTokenUsage } from './token-usage.ts';
@@ -69,7 +70,7 @@ export interface PromptSources {
   userProfile(ctx: PipelineContext): Promise<string | null>;
   learnerProfile(ctx: PipelineContext): string | null;
   /** RFC-001 M1: session-frozen `<memory_kernel>` + optional mid-session `<memory_delta>`. */
-  memoryKernel?(ctx: PipelineContext): Promise<{ kernel: string | null; delta: string | null; handled: boolean }>;
+  memoryKernel?(ctx: PipelineContext): Promise<{ kernel: string | null; delta: string | null; handled: boolean; degraded?: boolean }>;
   /** RFC-002 P2: fault-isolated `chatPipelineHooks.runAugmentSystemPrompt`. */
   pluginExtensions?(ctx: PipelineContext): Promise<string | null>;
   agentsInstructions(ctx: PipelineContext): string | null;
@@ -260,7 +261,9 @@ export class PipelineExecution {
         log.warn(`[ChatV2::pipeline] Failed to save partial results on ${reason}: ${errorMessage(saveError)}`);
       }
       if (cancelled) emitter.emitStreamCancelled(assistantId);
-      else if (error instanceof ChatV2Error && error.kind === 'ContextWindowExceeded') {
+      else if (error instanceof StreamTimeoutError) {
+        emitter.emitStreamErrorWithDetails(assistantId, error.message, error.code(), error.details);
+      } else if (error instanceof ChatV2Error && error.kind === 'ContextWindowExceeded') {
         const data = error.data as { message: string; details: unknown };
         emitter.emitStreamErrorWithDetails(assistantId, error.message, error.code(), data.details);
       } else emitter.emitStreamError(assistantId, errorMessage(error));

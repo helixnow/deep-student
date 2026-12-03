@@ -20,7 +20,7 @@ import { assignToolRoundReasoningItems, requiredFieldsForEmptyToolCall } from '.
 import { buildInLoopSkillMessages, skillBodyDigest } from './skill-injection.ts';
 import { isLoadSkillsToolName } from './canonical-tools.ts';
 import {
-  canonicalImageBlobHashes, countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
+  countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
 } from './retrieval-images.ts';
 import { estimateJsonTokens, shouldCompactAfterTool } from './compaction-budget.ts';
 import { pushToolLimitBlock, type ToolRoundInput, type ToolRoundOutcome, type ToolRoundRunner } from './tool-loop.ts';
@@ -76,7 +76,7 @@ export interface ToolExecutionPorts extends ChatToolRuntime {
   finalizeTaskCompletion(ctx: PipelineContext): void;
   onTaskFinalized(ctx: PipelineContext): void;
   saveIntermediateResultsWithRetry(ctx: PipelineContext, stage: string): Promise<boolean>;
-  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget):
+  buildRetrievalPageImageInjection(results: readonly ToolResultInfo[], budget: RetrievalPageImageBudget | null):
     LegacyChatMessage | null | Promise<LegacyChatMessage | null>;
   buildBrowserScreenshotImageInjection?(results: readonly ToolResultInfo[],
     budget: { imageBudget: number; imagesInRequest: number }): Promise<LegacyChatMessage | null>;
@@ -302,43 +302,38 @@ export class ToolRounds implements ToolRoundRunner {
       adapter.getResponseReasoningItems() as [string | null, JsonValue][], firstId == null || firstId === '' ? null : firstId);
     if (roundContent !== '' && firstId != null && firstId !== '') ctx.roundTextByToolCallId.set(firstId, roundContent);
     const snapshot = ctx.executionSnapshot;
-    if (snapshot !== null && snapshot.resolvedModelIsMultimodal) {
-      const lastId = withReasoning.at(-1)?.toolCallId;
-      if (lastId != null && lastId !== '') {
-        let baseImages = countRequestImages(ctx.chatHistory);
-        if (ctx.options.isContinue !== true && ctx.compiledCurrentUserMessage !== null) {
-          baseImages += countRequestImages([ctx.compiledCurrentUserMessage]);
-        }
-        if (state.retrievalPageImageBudget === null) {
-          state.retrievalPageImageBudget = new RetrievalPageImageBudget(snapshot.generationPlan.imageBudget, baseImages,
-            canonicalImageBlobHashes(ctx.canonicalContent));
-        }
-        const page = await this.ports.buildRetrievalPageImageInjection(withReasoning,
-          state.retrievalPageImageBudget as RetrievalPageImageBudget);
-        if (page !== null) state.retrievalPageImageBatches.push([lastId, page]);
+    const lastId = withReasoning.at(-1)?.toolCallId;
+    if (lastId) {
+      const baseImages = countRequestImages(ctx.chatHistory)
+        + (ctx.compiledCurrentUserMessage ? countRequestImages([ctx.compiledCurrentUserMessage]) : 0);
+      if (snapshot?.resolvedModelIsMultimodal && state.retrievalPageImageBudget === null) {
+        state.retrievalPageImageBudget = new RetrievalPageImageBudget(snapshot.generationPlan.imageBudget, baseImages,
+          ctx.attachedCanonicalBlobHashes);
+      }
+      const page = await this.ports.buildRetrievalPageImageInjection(results, state.retrievalPageImageBudget);
+      if (page !== null) state.retrievalPageImageBatches.push([lastId, page]);
 
-        if (typeof this.ports.buildBrowserScreenshotImageInjection === 'function') {
-          const retrievalImages = state.retrievalPageImageBatches.reduce(
-            (sum, [, message]) => sum + countRequestImages([message]), 0,
-          );
-          const existingBatches = state.browserScreenshotBatches
-            ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
-          const plan = planBrowserScreenshotBudget(
-            snapshot.generationPlan.imageBudget,
-            baseImages + retrievalImages,
-            existingBatches.map(([, message]) => message),
-          );
-          state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
-          const screenshot = plan.maxBeforeEvict <= 0
-            ? null
-            : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
-              imageBudget: snapshot.generationPlan.imageBudget,
-              imagesInRequest: plan.imagesInRequest,
-            });
-          if (screenshot !== null) {
-            state.browserScreenshotBatch = [lastId, screenshot];
-            (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
-          }
+      if (snapshot?.resolvedModelIsMultimodal && typeof this.ports.buildBrowserScreenshotImageInjection === 'function') {
+        const retrievalImages = state.retrievalPageImageBatches.reduce(
+          (sum, [, message]) => sum + countRequestImages([message]), 0,
+        );
+        const existingBatches = state.browserScreenshotBatches
+          ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
+        const plan = planBrowserScreenshotBudget(
+          snapshot.generationPlan.imageBudget,
+          baseImages + retrievalImages,
+          existingBatches.map(([, message]) => message),
+        );
+        state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
+        const screenshot = plan.maxBeforeEvict <= 0
+          ? null
+          : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
+            imageBudget: snapshot.generationPlan.imageBudget,
+            imagesInRequest: plan.imagesInRequest,
+          });
+        if (screenshot !== null) {
+          state.browserScreenshotBatch = [lastId, screenshot];
+          (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
         }
       }
     }

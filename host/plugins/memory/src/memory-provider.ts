@@ -949,7 +949,14 @@ function localizeEssayDimensionName(name: string, useEnglish: boolean): string {
     }
   }
 
-  inspect(scope?: MemoryInspectionScope | null): MemoryInspectionView {
+  private sanitizeInspectionScope(raw?: MemoryInspectionScope | null): MemoryInspectionScope | null {
+    if (!raw || typeof raw !== 'object') return null;
+    if ('signal' in raw) return null;
+    return raw;
+  }
+
+  inspect(rawScope?: MemoryInspectionScope | null): MemoryInspectionView {
+    const scope = this.sanitizeInspectionScope(rawScope);
     const privacyMode = this.isPrivacyMode();
     const spaceId = scope?.spaceId?.trim() || null;
     const effectiveMode: MemoryIsolationMode = spaceId === null
@@ -1070,8 +1077,8 @@ function localizeEssayDimensionName(name: string, useEnglish: boolean): string {
     return this.globalHost();
   }
 
-  mutateFromUser(mutation: UserMemoryMutation, scope?: MemoryInspectionScope | null): MemoryInspectionView {
-    const effectiveScope = mutation.scope ?? scope ?? null;
+  mutateFromUser(mutation: UserMemoryMutation, rawScope?: MemoryInspectionScope | null): MemoryInspectionView {
+    const effectiveScope = mutation.scope ?? this.sanitizeInspectionScope(rawScope);
     switch (mutation.kind) {
       case 'upsert_rule': {
         const targetHost = this.resolveRuleMutationHost(mutation.input, effectiveScope);
@@ -1134,8 +1141,8 @@ function localizeEssayDimensionName(name: string, useEnglish: boolean): string {
     return this.inspect(effectiveScope);
   }
 
-  reflect(scope?: MemoryInspectionScope | null): DialecticReflectionReport {
-    const view = this.inspect(scope);
+  reflect(rawScope?: MemoryInspectionScope | null): DialecticReflectionReport {
+    const view = this.inspect(this.sanitizeInspectionScope(rawScope));
     return runDialecticReflection({
       hardRules: view.hardRules,
       learnerProfile: view.learnerProfile,

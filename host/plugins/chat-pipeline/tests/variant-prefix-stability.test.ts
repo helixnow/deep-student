@@ -88,7 +88,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_1', name: 'Test', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: true, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: true, isEmbedding: false, isReranker: false,
     };
 
     const promptSources = {
@@ -235,7 +235,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
     let completed = false;
     const apiConfig = {
       id: 'cfg_1', name: 'Test', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
     };
     const deps: VariantDependencies = {
       llm: {
@@ -322,7 +322,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_mm', name: 'Vision', model: 'vision-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: true, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: true, isReasoning: false, isEmbedding: false, isReranker: false,
     };
 
     // Seed 5 base images in history so with DEFAULT_IMAGE_BUDGET = 8, available screenshot slots = 3.
@@ -477,7 +477,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
 
     const apiConfig = {
       id: 'cfg_var_cache', name: 'VarCache', model: 'test-model', baseUrl: 'https://example.invalid/v1',
-      apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+      apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
     };
 
     const loadSkillsSchema = {
@@ -630,11 +630,11 @@ describe('variant-run-single KV-cache prefix stability', () => {
     const apiConfigs = [
       {
         id: 'cfg_v1', name: 'Model 1', model: 'model-v1', baseUrl: 'https://example.invalid/v1',
-        apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+        apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
       },
       {
         id: 'cfg_v2', name: 'Model 2', model: 'model-v2', baseUrl: 'https://example.invalid/v1',
-        apiKey: 'k', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
+        apiKey: 'k', modelAdapter: 'general', enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false,
       },
     ];
 

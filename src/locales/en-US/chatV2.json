@@ -458,7 +458,7 @@
       "failedMessage": "The recording could not be transcribed."
     },
     "camera": "Take Photo",
-    "resourceLibrary": "Resources",
+    "resourceLibrary": "Library",
     "plusMenu": {
       "trigger": "Add & session options",
       "attachmentsCount": "Attachments ({{count}})",
@@ -884,6 +884,8 @@
       "export": "Export",
       "sync": "Sync",
       "moreActions": "More card actions",
+      "summaryCount": "{{count}} cards",
+      "reviewNow": "Review now",
       "reviewBatch": "Review batch",
       "reviewBatchNeedsRealIds": "Finish generating and save every card to get real IDs before reviewing this batch",
       "pause": "Pause",
@@ -2891,7 +2893,7 @@
     "inboxHint": "Ungrouped conversations and quick captures",
     "tabs": {
       "general": "General & Prompt",
-      "goals": "Goals & FSRS",
+      "goals": "Goals & Review",
       "workspace": "Mounts & Workbench"
     },
     "fields": {
@@ -2994,7 +2996,7 @@
     "title": "Quick start",
     "askPromptLabel": "Try a starter question",
     "askPromptText": "Help me outline today's key study topics and give me 1 quick self-check question.",
-    "openResourcesLabel": "Open Learning Resources",
+    "openResourcesLabel": "Open Study Library",
     "openFlashcardsLabel": "Go to Flashcards",
     "dismiss": "Dismiss starter cue"
   },
@@ -3165,13 +3167,13 @@
     },
     "doctor": {
       "label": "System Check",
-      "description": "Inspect model configuration, retrieval switches, memory kernel, and plugin health",
+      "description": "Inspect model configuration, retrieval switches, learning preferences, and plugin health",
       "cardTitle": "Workbench Diagnostics",
       "checkModel": "Chat Model Service",
       "modelMissing": "No eligible chat model configured; check Settings → Model Services",
       "checkRetrieval": "Retrieval & Web",
       "retrievalDetail": "Web: {{web}} · Knowledge Base: {{rag}}",
-      "checkMemory": "Memory Kernel",
+      "checkMemory": "Learning Preferences & Rules",
       "memoryDetail": "{{rules}} hard rules · {{weaknesses}} active weak spots",
       "available": "Ready",
       "checkPlugins": "Plugins & Runtime Mode",
@@ -3227,7 +3229,7 @@
     },
     "anki": {
       "label": "Make Flashcards",
-      "description": "Turn key takeaways or attached study materials into FSRS-6 flashcards",
+      "description": "Turn key takeaways or attached study materials into smart review flashcards",
       "argHint": "[topic or card count]"
     },
     "quiz": {
@@ -3257,16 +3259,16 @@
       }
     },
     "memory": {
-      "label": "Memory Kernel",
+      "label": "Learning Preferences",
       "description": "Inspect active hard rules & weak spots, toggle privacy mode, or run hygiene checks",
-      "cardTitle": "Memory Kernel Snapshot",
+      "cardTitle": "Learning Preferences Snapshot",
       "privacyActiveBadge": "Privacy Mode On",
-      "privacyEnabledToast": "Privacy mode enabled: memory injection and extraction paused",
-      "privacyDisabledToast": "Privacy mode disabled: Memory v2 kernel resumed",
+      "privacyEnabledToast": "Privacy mode enabled: learning preferences and extraction paused",
+      "privacyDisabledToast": "Privacy mode disabled: learning preferences resumed",
       "rulesCount": "Hard rules: {{count}} ({{used}}/{{max}} chars)",
       "weaknessCount": "Active weak spots: {{count}}",
       "hygieneSummary": "Hygiene scan finished: {{count}} optimization suggestion(s) ready in AI Memory.",
-      "unavailable": "Memory kernel unavailable",
+      "unavailable": "Learning preferences unavailable",
       "sub": {
         "inspect": "Inspect Active Memory",
         "inspectDesc": "Preview rule character budget and active weak spots",
@@ -3278,7 +3280,7 @@
     },
     "today": {
       "label": "Today Sprint",
-      "description": "Summarize due FSRS cards, pending mistakes, and weak spots into an actionable plan"
+      "description": "Summarize due flashcards, pending mistakes, and weak spots into an actionable plan"
     },
     "read": {
       "label": "Side-by-Side Reader",

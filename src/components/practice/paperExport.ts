@@ -13,7 +13,15 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
-import type { Root, RootContent, PhrasingContent } from 'mdast';
+import type {
+  Root,
+  RootContent,
+  PhrasingContent,
+  Paragraph,
+  List,
+  Table,
+  Image,
+} from 'mdast';
 import type { Content, TDocumentDefinitions } from 'pdfmake/interfaces';
 
 export interface PaperExportOptions extends PaperDocumentOptions {
@@ -191,7 +199,254 @@ async function markdownBlocks(markdown: string): Promise<PaperBlock[]> {
   return output;
 }
 
-export async function preparePaperBlocks(sections: PaperSection[]): Promise<PaperBlock[]> {
+export type PaperDocxBlock =
+  | { type: 'heading'; level: number; text: string }
+  | { type: 'paragraph'; text: string; bold?: boolean; italic?: boolean }
+  | { type: 'list'; ordered: boolean; items: string[] }
+  | { type: 'table'; rows: string[][]; header?: boolean }
+  | { type: 'code'; text: string }
+  | { type: 'math'; text: string }
+  | { type: 'image'; data: string; alt?: string }
+  | { type: 'pagebreak' };
+
+export interface PaperDocxSpec {
+  title: string;
+  blocks: PaperDocxBlock[];
+}
+
+function shouldSkipPaperImage(
+  roleValue: unknown,
+  options?: Pick<PaperDocumentOptions, 'includeAnswers'>,
+): boolean {
+  const role = typeof roleValue === 'string' ? roleValue.trim().toLowerCase() : '';
+  if (role === 'source') return true;
+  if (role === 'answer' && options?.includeAnswers === false) return true;
+  return false;
+}
+
+function isDocxCommandUnavailable(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
+  return (
+    message.includes('command not found') ||
+    message.includes('unknown command') ||
+    message.includes('not allowed') ||
+    message.includes('not registered') ||
+    message.includes('not implemented') ||
+    (message.includes('command') && message.includes('not found'))
+  );
+}
+
+function phrasingToDocxText(nodes: PhrasingContent[]): string {
+  let out = '';
+  for (const node of nodes) {
+    switch (node.type) {
+      case 'text':
+      case 'inlineCode':
+        out += node.value;
+        break;
+      case 'break':
+        out += '\n';
+        break;
+      case 'image':
+        break; // 图片拆分为独立 image 块
+      case 'html':
+        out += node.value.replace(/<[^>]*>/g, '');
+        break;
+      case 'link': {
+        const label = phrasingToDocxText(node.children).trim();
+        const url = (node.url ?? '').trim();
+        if (/^https?:\/\//i.test(url)) {
+          out += `[${label || url}](${url})`;
+        } else {
+          out += label || url;
+        }
+        break;
+      }
+      default:
+        if (
+          (node as { type?: string }).type === 'inlineMath' &&
+          'value' in node &&
+          typeof (node as { value?: unknown }).value === 'string'
+        ) {
+          out += `$${(node as { value: string }).value}$`;
+        } else if ('value' in node && typeof (node as { value?: unknown }).value === 'string') {
+          out += (node as { value: string }).value;
+        } else if ('children' in node) {
+          out += phrasingToDocxText((node as { children: PhrasingContent[] }).children);
+        }
+    }
+  }
+  return out;
+}
+
+function collectMarkdownImages(nodes: PhrasingContent[], out: Image[] = []): Image[] {
+  for (const node of nodes) {
+    if (node.type === 'image') out.push(node);
+    else if ('children' in node) {
+      collectMarkdownImages((node as { children: PhrasingContent[] }).children, out);
+    }
+  }
+  return out;
+}
+
+function soleWrappedParagraph(paragraph: Paragraph, type: 'strong' | 'emphasis'): string | null {
+  const meaningful = paragraph.children.filter((c) => !(c.type === 'text' && !c.value.trim()));
+  if (meaningful.length !== 1 || meaningful[0].type !== type) return null;
+  return phrasingToDocxText(meaningful[0].children).trim();
+}
+
+function listNodeItems(list: List, depth = 0): string[] {
+  const items: string[] = [];
+  for (const item of list.children) {
+    const parts: string[] = [];
+    for (const child of item.children) {
+      if (child.type === 'list') continue;
+      const text = nodeToDocxText(child as RootContent).trim();
+      if (text) parts.push(text);
+    }
+    if (parts.length) {
+      items.push(`${'    '.repeat(depth)}${depth > 0 ? '– ' : ''}${parts.join(' ')}`);
+    }
+    for (const child of item.children) {
+      if (child.type === 'list') items.push(...listNodeItems(child, depth + 1));
+    }
+  }
+  return items;
+}
+
+function nodeToDocxText(node: RootContent): string {
+  if ('children' in node && Array.isArray(node.children)) {
+    if (node.type === 'paragraph' || node.type === 'heading') {
+      return phrasingToDocxText(node.children as PhrasingContent[]);
+    }
+    return (node.children as RootContent[]).map(nodeToDocxText).filter(Boolean).join('\n');
+  }
+  return 'value' in node && typeof node.value === 'string' ? node.value : '';
+}
+
+function tableNodeRows(table: Table): string[][] {
+  return table.children.map((row) =>
+    row.children.map((cell) => phrasingToDocxText(cell.children).trim()),
+  );
+}
+
+async function markdownToPaperDocxBlocks(markdown: string): Promise<PaperDocxBlock[]> {
+  const root = unified().use(remarkParse).use(remarkGfm).use(remarkMath).parse(markdown) as Root;
+  const output: PaperDocxBlock[] = [];
+  const visit = async (node: RootContent): Promise<void> => {
+    switch (node.type) {
+      case 'heading': {
+        const text = phrasingToDocxText(node.children).trim();
+        if (text) output.push({ type: 'heading', level: Math.min(6, Math.max(2, node.depth + 1)), text });
+        break;
+      }
+      case 'paragraph': {
+        const images = collectMarkdownImages(node.children);
+        const strongOnly = images.length === 0 ? soleWrappedParagraph(node, 'strong') : null;
+        const italicOnly = images.length === 0 && !strongOnly ? soleWrappedParagraph(node, 'emphasis') : null;
+        if (strongOnly) {
+          output.push({ type: 'paragraph', text: strongOnly, bold: true });
+        } else if (italicOnly) {
+          output.push({ type: 'paragraph', text: italicOnly, italic: true });
+        } else {
+          const text = phrasingToDocxText(node.children).trim();
+          if (text) output.push({ type: 'paragraph', text });
+        }
+        for (const img of images) {
+          const data = await imageData(img.url);
+          const alt = (img.alt ?? '').trim();
+          output.push({ type: 'image', data, ...(alt ? { alt } : {}) });
+        }
+        break;
+      }
+      case 'math':
+        if (node.value.trim()) output.push({ type: 'math', text: node.value });
+        break;
+      case 'table':
+        output.push({ type: 'table', rows: tableNodeRows(node), header: true });
+        break;
+      case 'list': {
+        const items = listNodeItems(node);
+        if (items.length) output.push({ type: 'list', ordered: node.ordered === true, items });
+        break;
+      }
+      case 'code':
+        output.push({ type: 'code', text: node.value });
+        break;
+      case 'blockquote':
+        for (const child of node.children) await visit(child);
+        break;
+      case 'thematicBreak':
+        output.push({ type: 'pagebreak' });
+        break;
+      case 'html': {
+        const text = node.value.replace(/<[^>]*>/g, '').trim();
+        if (text) output.push({ type: 'paragraph', text });
+        break;
+      }
+      default: {
+        const text = nodeToDocxText(node).trim();
+        if (text) output.push({ type: 'paragraph', text });
+      }
+    }
+  };
+  for (const child of root.children) await visit(child);
+  return output;
+}
+
+/**
+ * 构造后端 `notes_export_docx` 的标准 spec，保留行内/独立 LaTeX 公式（`$...$` / `$$...$$`），
+ * 交由后端直接生成可编辑的 Word 原生 OMML 公式，图片以 base64 传入。
+ */
+export async function buildPaperDocxSpec(
+  title: string,
+  sections: PaperSection[],
+  options?: Pick<PaperDocumentOptions, 'includeAnswers'>,
+): Promise<PaperDocxSpec> {
+  const blocks: PaperDocxBlock[] = [];
+  const trimmedTitle = title.trim();
+  for (let i = 0; i < sections.length; i++) {
+    const section = sections[i];
+    if (
+      i === 0 &&
+      section.kind === 'heading' &&
+      section.level === 0 &&
+      section.text.trim() === trimmedTitle
+    ) {
+      continue;
+    }
+    if (section.kind === 'heading') {
+      if (section.pageBreak) blocks.push({ type: 'pagebreak' });
+      const level =
+        section.level === 0
+          ? 2
+          : section.level === 2
+            ? 3
+            : section.level === 1
+              ? 4
+              : Math.min(6, Math.max(1, section.level + 1));
+      blocks.push({ type: 'heading', level, text: section.text });
+    } else if (section.kind === 'space') {
+      const count = Math.min(Math.max(1, section.lines), 5);
+      for (let line = 0; line < count; line++) {
+        blocks.push({ type: 'paragraph', text: '' });
+      }
+    } else if (section.kind === 'image') {
+      if (shouldSkipPaperImage(section.image.role, options)) continue;
+      const data = await attachment(section.image.id, section.image.mime);
+      const alt = section.image.name?.trim();
+      blocks.push({ type: 'image', data, ...(alt ? { alt } : {}) });
+    } else {
+      blocks.push(...(await markdownToPaperDocxBlocks(section.text)));
+    }
+  }
+  return { title, blocks };
+}
+
+export async function preparePaperBlocks(
+  sections: PaperSection[],
+  options?: Pick<PaperDocumentOptions, 'includeAnswers'>,
+): Promise<PaperBlock[]> {
   const blocks: PaperBlock[] = [];
   for (const section of sections) {
     if (section.kind === 'heading')
@@ -202,13 +457,14 @@ export async function preparePaperBlocks(sections: PaperSection[]): Promise<Pape
         page_break: section.pageBreak,
       });
     else if (section.kind === 'space') blocks.push({ kind: 'space', lines: section.lines });
-    else if (section.kind === 'image')
+    else if (section.kind === 'image') {
+      if (shouldSkipPaperImage(section.image.role, options)) continue;
       blocks.push({
         kind: 'image',
         image: await attachment(section.image.id, section.image.mime),
         width: 450,
       });
-    else blocks.push(...(await markdownBlocks(section.text)));
+    } else blocks.push(...(await markdownBlocks(section.text)));
   }
   for (const block of blocks) {
     if (block.kind === 'paragraph' && block.runs?.some(run => run.image)) {
@@ -391,14 +647,25 @@ export async function buildPaperFile(
     const markdown = await portableMarkdown(sectionsToMarkdown(sections));
     return new TextEncoder().encode(markdown);
   }
-  const blocks = await preparePaperBlocks(sections);
-  let data: Uint8Array;
-  if (options.format === 'pdf') data = await paperPdfBytes(blocks, paper.title);
-  else {
-    const base64 = await invoke<string>('qbank_export_paper_docx', { title: paper.title, blocks });
-    data = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  if (options.format === 'word') {
+    const spec = await buildPaperDocxSpec(paper.title, sections, {
+      includeAnswers: options.includeAnswers,
+    });
+    try {
+      const base64 = await invoke<string>('notes_export_docx', { spec });
+      return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    } catch (error) {
+      if (!isDocxCommandUnavailable(error)) throw error;
+      // 仅在后端原生 OMML 命令不可用时降级原有 PNG 组卷路径
+      const blocks = await preparePaperBlocks(sections, {
+        includeAnswers: options.includeAnswers,
+      });
+      const base64 = await invoke<string>('qbank_export_paper_docx', { title: paper.title, blocks });
+      return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    }
   }
-  return data;
+  const blocks = await preparePaperBlocks(sections, { includeAnswers: options.includeAnswers });
+  return paperPdfBytes(blocks, paper.title);
 }
 
 export async function exportPaperToFile(

@@ -40,6 +40,8 @@ export class PipelineContext {
   canonicalContent: CanonicalContentPart[] = [];
   executionSnapshot: ModelExecutionSnapshot | null = null;
   retrievedSources: MessageSources = {};
+  attachedCanonicalBlobHashes = new Set<string>();
+  continuedUserIndex = -1;
   turnVolatileContext: string | null = null;
   options: BackendSendOptions;
   toolResults: ToolResultInfo[] = [];
@@ -58,6 +60,7 @@ export class PipelineContext {
   /** Epoch counterpart of startTime for owner consumers that need wall-clock start (skill_usage). */
   readonly startedAtEpochMs: number;
   tokenUsage = zero();
+  roundTimings: { durationMs: number; firstTokenMs: number | null }[] = [];
   interleavedBlockIds: string[] = [];
   interleavedBlocks: (MessageBlock & { blockIndex?: number })[] = [];
   dirtyInterleavedBlockIds = new Set<string>();

@@ -970,6 +970,20 @@ describe('Rust vfs/indexing.rs content resolution and search', () => {
     ]);
   });
 
+  it('indexes physical text-layer boundaries and leaves unpaged textbook paragraphs without page citations', () => {
+    const { db } = freshDb();
+    insertResource(db, 'res_tb', null, { type: 'textbook', sourceId: 'tb_1' });
+    const resource = { id: 'res_tb', hash: 'h', resourceType: 'textbook', sourceId: 'tb_1',
+      sourceTable: 'files', storageMode: 'external', data: null, metadataJson: null } as const;
+    db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, extracted_text, page_count, created_at, updated_at)
+      VALUES ('tb_1', 'res_tb', 'sha', 'a.pdf', 1, ?, 3, '0', '0')`, ['one\n\ntwo\n\nthree']);
+    expect(resolveIndexablePages(db, resource)).toBeNull();
+    db.run("UPDATE files SET extracted_text = ? WHERE id = 'tb_1'", ['first\f\fthird']);
+    expect(resolveIndexablePages(db, resource)).toEqual([
+      { page_index: 0, text: 'first', source_id: 'tb_1' }, { page_index: 2, text: 'third', source_id: 'tb_1' },
+    ]);
+  });
+
   it('search_service_reads_committed_segments_and_embedding_stats', () => {
     const { db } = freshDb();
     insertResource(db, 'res_search', 'searchable content');

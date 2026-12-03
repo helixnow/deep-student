@@ -126,6 +126,13 @@ export interface FsrsPreviewInterval { rating: number; scheduledDays: number; du
 export interface FsrsPreviewResult { intervals: FsrsPreviewInterval[] }
 
 export interface FsrsUndoResult { state: FsrsCardState; changed: boolean; undoneLogId: string }
+export interface FsrsUndoableReview {
+  reviewLogId: string;
+  cardStateId: string;
+  ankiCardId: string;
+  rating: number;
+  reviewedAtMs: number;
+}
 export interface FsrsSuspendResult { state: FsrsCardState; changed: boolean }
 export interface FsrsBuryResult { state: FsrsCardState; changed: boolean }
 export interface FsrsResetResult { state: FsrsCardState; clearedLogs: number }
@@ -538,7 +545,9 @@ export function decodeStateBeforeSnapshot(json: string): FsrsStateBeforeSnapshot
   return out as unknown as FsrsStateBeforeSnapshot;
 }
 
-export function validateSnapshotFor(snapshot: FsrsStateBeforeSnapshot, state: FsrsCardState): boolean {
+export function validateSnapshotFor(
+  snapshot: FsrsStateBeforeSnapshot, state: Pick<FsrsCardState, 'id' | 'ankiCardId'>,
+): boolean {
   const finiteOptional = (value: number | null): boolean => value === null || Number.isFinite(value);
   return snapshot.snapshotVersion === 1
     && snapshot.cardStateId === state.id

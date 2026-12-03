@@ -216,6 +216,10 @@ export class PipelineFinalPersistence {
     const previousMeta = options.isContinue === true ? { ...existingMessage?._meta } : {};
     delete previousMeta.stoppedByUser;
     delete previousMeta.terminalError;
+    const previousParams = previousMeta.chatParams as { roundTimings?: unknown } | null | undefined;
+    if (ctx.roundTimings.length) {
+      chatParams.roundTimings = [...(Array.isArray(previousParams?.roundTimings) ? previousParams.roundTimings : []), ...ctx.roundTimings];
+    }
     const meta = {
       ...previousMeta,
       ...(model == null ? {} : { modelId: model }),

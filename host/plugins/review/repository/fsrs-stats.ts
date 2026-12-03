@@ -1,10 +1,49 @@
-/** FSRS 统计与记忆曲线读取（`fsrs_card_states` / `fsrs_review_logs` 只读 SQL）。 */
+/** FSRS 复习记录、统计与记忆曲线读取。 */
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import { appError, errorText } from '../src/errors.ts';
-import type { FsrsDueCard, FsrsMemoryCard } from '../src/fsrs-types.ts';
+import {
+  decodeStateBeforeSnapshot, validateSnapshotFor,
+  type FsrsDueCard, type FsrsMemoryCard, type FsrsUndoableReview,
+} from '../src/fsrs-types.ts';
 import { parseJsonArray, parseJsonObject } from './fsrs-json.ts';
 
 const TRUNCATE_U32 = 4_294_967_295;
+
+export function reviewLogRecency(trialV7: boolean, table: 'l' | 'latest' = 'l'): string {
+  return `${table}.review_ms DESC, ${table}.created_at DESC, ${table}.${trialV7 ? 'rowid' : 'id'} DESC`;
+}
+
+export function findLastUndoableReview(
+  db: SqlExecutor, fromMs: number, throughMs: number, trialV7: boolean,
+): FsrsUndoableReview | null {
+  try {
+    const rows = db.iterate<FsrsUndoableReview & { snapshotJson: string }>(`SELECT
+      l.id AS reviewLogId, s.id AS cardStateId, s.anki_card_id AS ankiCardId,
+      l.rating, l.review_ms AS reviewedAtMs, l.state_before_json AS snapshotJson
+      FROM fsrs_review_logs l
+      INNER JOIN fsrs_card_states s ON s.id = l.card_state_id AND s.anki_card_id = l.anki_card_id
+      INNER JOIN anki_cards a ON a.id = s.anki_card_id
+      INNER JOIN document_tasks dt ON dt.id = a.task_id
+      WHERE l.deleted_at IS NULL AND l.review_ms BETWEEN ?1 AND ?2
+        AND s.deleted_at IS NULL AND a.deleted_at IS NULL AND dt.deleted_at IS NULL
+        AND s.suspended = 0 AND COALESCE(a.is_error_card, 0) = 0
+        AND l.review_ms = s.last_review_ms AND l.updated_at = s.updated_at
+        AND l.state_before_json IS NOT NULL
+        AND l.id = (
+          SELECT latest.id FROM fsrs_review_logs latest
+          WHERE latest.card_state_id = s.id AND latest.deleted_at IS NULL
+          ORDER BY ${reviewLogRecency(trialV7, 'latest')} LIMIT 1
+        )
+      ORDER BY ${reviewLogRecency(trialV7)}`, [fromMs, throughMs]);
+    for (const { snapshotJson, ...review } of rows) {
+      const snapshot = decodeStateBeforeSnapshot(snapshotJson);
+      if (snapshot !== null && validateSnapshotFor(snapshot, { id: review.cardStateId, ankiCardId: review.ankiCardId })) {
+        return review;
+      }
+    }
+    return null;
+  } catch (e) { throw appError('Database', errorText(e)); }
+}
 
 export interface FsrsStatsCounts {
   total: number; newCount: number; learning: number; review: number; relearning: number;

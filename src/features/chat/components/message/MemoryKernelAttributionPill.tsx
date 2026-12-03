@@ -14,7 +14,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Po
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import {
   buildMemorySnapshotKey,
   clearPersistedMessageMemorySnapshots,
@@ -364,25 +364,15 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   );
 
   const hasGlobalDrift = snapshotDriftedFromLive || sessionBaselineDriftedFromLive;
-  const effectiveKernelPreview = effectiveSnapshot.renderedKernel.trim();
 
+  // 仅当真正生效了具体的学习规则、薄弱点或学习目标时才展示，不再渲染冷冰冰的「记忆内核 · 已注入」空标签
   const structuredCount = rules.length + weakPoints.length + snapshotGoals.length;
-  const hasKernelContextOnly = structuredCount === 0 && effectiveKernelPreview.length > 0;
-  if (structuredCount === 0 && !hasKernelContextOnly && !lastRemovedRule) return null;
+  if (structuredCount === 0 && !lastRemovedRule) return null;
 
-  const summaryParts: string[] = [];
-  if (rules.length > 0) {
-    summaryParts.push(t('memoryAttribution.rulesCount', { count: rules.length }));
-  }
-  if (weakPoints.length > 0) {
-    summaryParts.push(t('memoryAttribution.weakPointsCount', { count: weakPoints.length }));
-  }
-  if (summaryParts.length === 0 && snapshotGoals.length > 0) {
-    summaryParts.push(t('memoryAttribution.goalsCount', { count: snapshotGoals.length }));
-  }
-  if (summaryParts.length === 0) {
-    summaryParts.push(t('memoryAttribution.activeSummary'));
-  }
+  const pillSummaryLabel =
+    structuredCount > 0
+      ? t('memoryAttribution.appliedPreferences', { count: structuredCount })
+      : t('memoryAttribution.preferencesUpdated');
 
   const handleRemoveRule = async (id: string) => {
     const targetRule = rules.find((r) => r.id === id);
@@ -469,7 +459,7 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
           >
             <Brain className="h-3 w-3 shrink-0 opacity-75" />
             <span className={compact ? 'sr-only' : 'whitespace-nowrap'}>
-              {t('memoryAttribution.label')} · {summaryParts.join(' / ')}
+              {pillSummaryLabel}
             </span>
           </button>
         </PopoverTrigger>
@@ -622,17 +612,6 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
                   {goalItem.goal}
                 </div>
               ))}
-            </div>
-          )}
-
-          {hasKernelContextOnly && (
-            <div className="mb-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {t('memoryAttribution.kernelContextHeading')}
-              </div>
-              <div className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-md border border-border/40 bg-muted/30 px-2 py-1.5 text-[11px] leading-relaxed text-foreground/85">
-                {effectiveKernelPreview}
-              </div>
             </div>
           )}
 

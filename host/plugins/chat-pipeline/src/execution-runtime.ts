@@ -806,14 +806,13 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
   if (sessionMetadata === null) missing.note('llmRawPrompt.callAgentChatTitleRawPrompt', 'session title/tags are not generated');
   const agentsPorts: AgentsInstructionsPorts = {
     connection: chatDb, log,
-    workspaceRoot: () => {
+    workspaceRoot: sessionId => {
       const roots = ctx.get('runtimeRoots');
       if (!roots) throw new Error('runtimeRoots service is not available');
-      return roots.rootById('workspace', {}).path;
+      return roots.rootById('workspace', { session_id: sessionId });
     },
     loadAgentsInstructions: root => ctx.chatSession.loadAgentsInstructions(root),
     isDirectory: path => ctx.get('runtimeRoots')?.isDirectory?.(path) ?? false,
-    cwd: () => ctx.get('runtimeRoots')?.currentDir?.() ?? null,
   };
   const memoryPrompt = () => {
     const memory = ctx.get('memory');
@@ -895,8 +894,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
           });
           return { ...prompt, handled: true };
         } catch (error) {
-          log.warn(`[ChatV2::pipeline] memoryKernel snapshot failed (session=${execution.sessionId}): ${errorMessage(error)}`);
-          return suppressed;
+          log.warn(`[ChatV2::pipeline] memoryKernel snapshot failed (degraded=true, session=${execution.sessionId}): ${errorMessage(error)}`);
+          return { ...suppressed, degraded: true };
         }
       },
       pluginExtensions: async execution => {

@@ -40,9 +40,11 @@ export function valuesToActivities(items: readonly unknown[]): string[] {
 /** Phrases signaling strictly one-off / transient turn requests that must not pollute long-term profile/facts. */
 const TRANSIENT_ONLY_MARKER_RE = /(?:就这一次|仅此一次|仅这一次|这次例外|只搞笑这一次|这次不算|暂时只这一次|今天临时|今晚临时|仅限今天|临时安排|temporary\s+schedule|just\s+this\s+once|only\s+this\s+once|ignore\s+this\s+(?:part\s+)?for\s+memory|don'?t\s+remember\s+this)/i;
 
-function isTransientPollutedCandidate(title: string, content: string, userContent?: string): boolean {
+const FILE_INVENTORY = /^(?:(?:用户|当前|目前|本次|尚有|还有|的|尚|仍|有|\s)*)(?:(?:未入库|待导入|待入库|未导入)(?:的)?(?:文件|资料)|(?:文件|资料)(?:清单|列表)?(?:仍|尚|还)?(?:未入库|待导入|待入库|未导入))|^(?:(?:current )?(?:list|inventory) of )?(?:pending|unimported) files\b|^files (?:awaiting|pending) import/i;
+
+export function isTransientPollutedCandidate(title: string, content: string, userContent?: string): boolean {
   const combined = `${title}\n${content}`;
-  if (TRANSIENT_ONLY_MARKER_RE.test(combined)) return true;
+  if (FILE_INVENTORY.test(title.trim()) || FILE_INVENTORY.test(content.trim()) || TRANSIENT_ONLY_MARKER_RE.test(combined)) return true;
   if (!userContent || !TRANSIENT_ONLY_MARKER_RE.test(userContent)) return false;
   // Reject extracted facts that mirror transient one-off requests (e.g. "打油诗" / "coffee machine broke")
   // when the user explicitly marked that turn's stylistic twist or throwaway remark as one-time only.
@@ -139,7 +141,8 @@ ${Array.from(existingProfile).slice(0, 800).join('')}
 1. 每条记忆是关于用户的一个简短陈述句（≤50字）
 2. 只提取关于**用户本人**的事实，不提取通用知识
 3. 提取的类型：身份背景、学习状态、个人偏好、时间约束、目标计划、项目/环境事实、工具与工作习惯
-4. **绝对禁止**提取：学科知识、题目内容、解题过程、文档摘要、通用技术知识（如"Python 支持 f-string"这类与用户无关的事实）
+4. 文件当前是否入库、待导入清单属于临时库存，跳过这些事实。独立的长期学习习惯仍可提取。
+   **绝对禁止**提取：学科知识、题目内容、解题过程、文档摘要、通用技术知识（如"Python 支持 f-string"这类与用户无关的事实）
 5. **绝对禁止提取一次性临时要求或牢骚**：凡用户明确标注"就这一次 / 仅这一次 / 这次例外 / just this once / ignore this for memory / today's coffee broke"的当轮风格要求或一次性情绪牢骚，绝不能写成长期事实！
 6. 判断标准：这条信息换一个用户还成立吗？如果是，就不要提取
 7. 最多提取 5 条，宁缺毋滥

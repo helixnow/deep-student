@@ -1,5 +1,5 @@
 /** persistence.rs:552–849 — L03 orchestration, L04 message/block ownership, F3 transactions. */
-import { ChatV2Error } from '../../chat/api.ts';
+import { ChatV2Error, lookupToolDescriptor } from '../../chat/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { AsyncTransaction, DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type { PipelineContext } from './pipeline-context.ts';
@@ -207,6 +207,13 @@ export class PipelinePersistence {
       return true;
     } catch (error) {
       this.logger.error(`[ChatV2::pipeline] Intermediate save failed after retry at ${stage} (session=${execution.sessionId}, message=${execution.assistantMessageId}): ${text(error)}; continuing without persistence — generated blocks may be lost on refresh until the next save point`);
+      if (stage === 'post-tool-execution') {
+        for (const result of execution.toolResults) {
+          if (result.blockId && execution.intermediateSaveCommitted && !execution.dirtyInterleavedBlockIds.has(result.blockId)) continue;
+          if (lookupToolDescriptor(result.toolName.replace(/^builtin-/, ''))?.readOnly) continue;
+          this.logger.error(`[ChatV2::pipeline] write_receipt_unpersisted session=${execution.sessionId} message=${execution.assistantMessageId} tool=${result.toolName} call=${result.toolCallId ?? result.blockId} recovery=verify_target_before_retry; missing receipt does not establish whether the write took effect`);
+        }
+      }
       return false;
     }
   }

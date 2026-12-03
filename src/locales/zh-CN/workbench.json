@@ -80,15 +80,15 @@
         "noSuggestionClaimer": "没有匹配的笔记编辑器认领建议",
         "missingSetContent": "缺少替换正文，原文未改动",
         "invalidReplacement": "查找与替换内容必须是文本",
-        "fullReadUnsupported": "长笔记编辑器未提供安全的全文读取 API",
+        "fullReadUnsupported": "长笔记编辑器暂不支持一次性读取全文",
         "saveConfirmUnsupported": "编辑器未提供持久化确认能力",
-        "contentChanged": "笔记正文已变化，OCC 校验失败",
+        "contentChanged": "内容已在其他窗口更新，请刷新后重试",
         "replaceVerifyFailed": "全文替换后的内容验证失败",
         "replaceRejected": "全文替换被编辑器拒绝",
-        "fullWriteUnsupported": "长笔记编辑器未提供安全的全文写入 API",
-        "setMarkdownRejected": "编辑器拒绝 setMarkdown",
-        "setMarkdownVerifyFailed": "setMarkdown 后正文验证失败",
-        "setMarkdownFailed": "setMarkdown 失败",
+        "fullWriteUnsupported": "长笔记编辑器暂不支持一次性写入全文",
+        "setMarkdownRejected": "编辑器未能应用更新后的笔记内容",
+        "setMarkdownVerifyFailed": "更新笔记内容后的校验未通过",
+        "setMarkdownFailed": "更新笔记内容失败",
         "emptyInsert": "插入内容为空",
         "anchorUnresolved": "无法解析锚点",
         "anchorUnresolvedNamed": "无法解析锚点「{{anchor}}」",
@@ -101,12 +101,12 @@
         "suggestionNotCreatedReason": "编辑建议未建立：{{reason}}",
         "unknownReason": "未知原因",
         "suggestionSubmittedItem": "已提交建议：{{label}}",
-        "suggestionSubmitted": "已提交编辑建议，等待用户在 diff 面板确认（accept/reject）",
+        "suggestionSubmitted": "已提交编辑建议，请在对比面板确认或放弃",
         "readFailed": "无法读取当前笔记正文",
-        "missingResourceId": "缺少 resourceId，无法定位笔记编辑器",
-        "editorNotMounted": "笔记编辑器未挂载（窗口未打开或未就绪），请改走后端数据面或先 open_app note",
+        "missingResourceId": "缺少笔记标识，无法定位笔记窗口",
+        "editorNotMounted": "笔记窗口尚未打开或未就绪，请先打开对应笔记后重试",
         "destructiveWriteFailed": "破坏类写入失败",
-        "unsupportedOp": "不支持的 op：{{kind}}",
+        "unsupportedOp": "不支持的操作类型：{{kind}}",
         "windowedWriteFailed": "长笔记全文写入失败",
         "contentUnchanged": "编辑器未确认正文发生变化",
         "partialItem": "{{label}}（部分）",
@@ -115,11 +115,11 @@
         "abortedPartial": "操作已中断，已返回部分结果",
         "appliedInWindowSaveFailed": "内容已在窗口中应用，但自动保存失败：{{error}}",
         "suggestionStepsPending": "已提交编辑建议；建议后的步骤尚未执行：{{steps}}",
-        "savedSuggestionPending": "前序内容已保存，编辑建议等待用户在 diff 面板确认（accept/reject）",
+        "savedSuggestionPending": "前序内容已保存，编辑建议请在对比面板确认或放弃",
         "appliedAndSaved": "已在前端实时应用并保存",
         "stepsIncomplete": "部分步骤未完成：{{steps}}",
         "remainingAborted": "已中止剩余步骤",
-        "aborted": "noteDriver 已中止"
+        "aborted": "笔记编辑已中止"
       }
     }
   },
@@ -173,8 +173,8 @@
         "actions": "打开清单、定位事项、切换视图、搜索与筛选"
       },
       "files": {
-        "name": "资源库",
-        "actions": "打开目录、揭示或选择资源、导航、搜索、切换视图与排序"
+        "name": "资料库",
+        "actions": "打开目录、定位或选择资料、导航、搜索、切换视图与排序"
       },
       "exam": {
         "name": "题目集",
@@ -324,7 +324,7 @@
     "file": "文件",
     "filePreview": "文件预览",
     "mindmap": "思维导图",
-    "files": "资源库",
+    "files": "资料库",
     "todo": "待办",
     "skills": "技能管理",
     "templates": "模板管理",
@@ -367,7 +367,7 @@
     "noMatches": "没有匹配的内容",
     "tryAnotherSearch": "请尝试其他关键词",
     "empty": "这里还没有内容",
-    "createHint": "新建后即可直接开始使用，无需先打开资源库。",
+    "createHint": "新建后即可直接开始使用，无需先打开资料库。",
     "open": "打开",
     "library": "资料库",
     "all": "全部",
@@ -442,7 +442,7 @@
     "askAi": "前往 AI 对话提问",
     "searchKeywords": {
       "chat": "对话 聊天 问答 ai assistant",
-      "files": "资源库 文件 资料 教材 文档 pdf library",
+      "files": "资料库 资源库 文件 资料 教材 文档 pdf library",
       "note": "笔记 思维导图 脑图 大纲 markdown md note mindmap",
       "notes": "笔记 思维导图 脑图 大纲 markdown md note mindmap",
       "textbook": "教材 课本 书籍 阅读 pdf book",
@@ -528,7 +528,7 @@
     "title": "你的学习桌面",
     "hint": "从下方 Dock 打开应用开始工作——窗口可以自由摆放、平铺与并排对比。",
     "actionsLabel": "快速开始",
-    "actionFiles": "打开资源库",
+    "actionFiles": "打开资料库",
     "actionRestoreSession": "恢复上次桌面",
     "actionRestoreSessionCount_one": "恢复上次桌面（{{count}} 个窗口）",
     "actionRestoreSessionCount_other": "恢复上次桌面（{{count}} 个窗口）",
@@ -592,7 +592,7 @@
   "desktopMenu": {
     "label": "桌面菜单",
     "newChat": "新建对话",
-    "openFiles": "打开资源库",
+    "openFiles": "打开资料库",
     "allApps": "全部应用…",
     "arrange": "整理窗口",
     "tileAll": "平铺全部窗口",
@@ -643,7 +643,7 @@
       "title": "全局搜索与学习效率",
       "search": "搜索应用、命令与学习资料",
       "settings": "打开系统设置",
-      "quickLook": "在资源库中快速预览选中资料（再按关闭）",
+      "quickLook": "在资料库中快速预览选中资料（再按关闭）",
       "spaceKey": "空格",
       "escapeExit": "退出沉浸模式、窗口俯瞰或关闭当前弹层"
     }
@@ -685,7 +685,7 @@
   "content": {
     "loading": "正在加载内容…",
     "missingResource": "缺少资源标识，无法打开该窗口",
-    "missingResourceHint": "请从资源库重新打开，或检查该资源是否仍存在。",
+    "missingResourceHint": "请从资料库重新打开，或检查该资料是否仍存在。",
     "confirmCloseUnsaved": "当前内容有未保存的修改，确定要关闭窗口吗？",
     "unsavedTitle": "有未保存的更改，确定要离开吗？",
     "saveAndClose": "保存并关闭",
@@ -704,7 +704,7 @@
   },
   "mindmap": {
     "loading": "正在加载思维导图…",
-    "missingResourceHint": "请从资源库重新打开思维导图，或检查该导图是否仍存在。"
+    "missingResourceHint": "请从资料库重新打开思维导图，或检查该导图是否仍存在。"
   },
   "files": {
     "dragOut": {
@@ -1441,17 +1441,17 @@
     "briefingNoDueShort": "0 待复习"
   },
   "stagePresets": {
-    "groupLabel": "学习流阶段预设",
-    "deepReadingMap": "精读导图",
-    "deepReadingMapHint": "左栏阅读讲义或音视频，右栏同步构建思维导图",
-    "noteCocreation": "笔记共创",
-    "noteCocreationHint": "左栏沉浸写作笔记与导图，右栏 AI 助教实时共创",
-    "practiceCorrection": "刷题订正",
-    "practiceCorrectionHint": "左栏闪卡复习或试卷作答，右栏错题诊断与费曼笔记",
-    "freeformDesktop": "自由桌面",
-    "freeformDesktopHint": "恢复浮动窗口自由排布",
-    "toggleSidecar": "切换 AI 伴读侧栏",
-    "toggleDualReader": "切换双读对照（双源阅读 + 导图汇聚）",
+    "groupLabel": "窗口布局",
+    "deepReadingMap": "对照阅读",
+    "deepReadingMapHint": "左栏看教材或课程，右栏同步整理导图",
+    "noteCocreation": "边看边记",
+    "noteCocreationHint": "左栏记笔记，右栏随时问 AI",
+    "practiceCorrection": "练习复盘",
+    "practiceCorrectionHint": "左栏刷闪卡或做题，右栏复盘错题",
+    "freeformDesktop": "自由窗口",
+    "freeformDesktopHint": "自由拖拽与排布多个窗口",
+    "toggleSidecar": "显示/隐藏 AI 伴读栏",
+    "toggleDualReader": "双文档对照阅读",
     "spaceRestored": "已恢复空间桌面布局"
   },
   "safeModeBanner": {

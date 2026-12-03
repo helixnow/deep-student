@@ -42,9 +42,24 @@ vi.mock('@/components/ui/shad/Tooltip', () => ({
 }));
 
 describe('TokenUsageDisplay', () => {
+  it('stays hidden by default for regular learners unless forceShow or developer diagnostics is enabled', () => {
+    const { container } = render(
+      <TokenUsageDisplay
+        usage={{
+          promptTokens: 1000,
+          completionTokens: 200,
+          totalTokens: 1200,
+          source: 'api',
+        }}
+      />,
+    );
+    expect(container.firstChild).toBeNull();
+  });
+
   it('displays cacheWriteTokens when positive and hides it when zero or absent', () => {
     const { rerender } = render(
       <TokenUsageDisplay
+        forceShow
         usage={{
           promptTokens: 1000,
           completionTokens: 200,
@@ -65,6 +80,7 @@ describe('TokenUsageDisplay', () => {
 
     rerender(
       <TokenUsageDisplay
+        forceShow
         usage={{
           promptTokens: 1000,
           completionTokens: 200,
@@ -81,6 +97,7 @@ describe('TokenUsageDisplay', () => {
   it('clamps cache hit rate to [0%, 100%] and handles raw Anthropic promptTokens < cachedTokens safely', () => {
     render(
       <TokenUsageDisplay
+        forceShow
         usage={{
           promptTokens: 100,
           completionTokens: 50,
@@ -104,6 +121,7 @@ describe('TokenUsageDisplay', () => {
 
     const { rerender } = render(
       <TokenUsageDisplay
+        forceShow
         compact
         usage={{
           promptTokens: 1_200_000,
@@ -125,6 +143,7 @@ describe('TokenUsageDisplay', () => {
 
     rerender(
       <TokenUsageDisplay
+        forceShow
         usage={{
           promptTokens: 1_200_000,
           completionTokens: 300_000,

@@ -156,6 +156,35 @@ describe('[P1-1] BuiltinResourceExecutor system/memory exclusion and Study Space
     for (const item of blocked) {
       expect((await invoke('resource_read', { resource_id: item.id, include_unassigned: true })).success).toBe(false);
     }
+    const guide = (folder: string, revision: string) => host.ctx.vfsRepo.files.createFileWithDocDataInFolder(
+      db, revision, 'Course Guide.pdf', 32, 'document', 'application/pdf', null, null, folder, null, revision, 1,
+    );
+    const old = guide(spaceB, '2025 edition');
+    const revised = guide(inbox, '2026 edition');
+    const isolated = guide(spaceASub, 'private annotations for Space A');
+    // The global filename search stops after 200 hits. Its window can consist entirely of private copies.
+    db.run("UPDATE files SET updated_at = '2025-01-01T00:00:00Z' WHERE id IN (?, ?)", [old.id, revised.id]);
+    for (let i = 0; i < 200; i++) guide(spaceASub, `Space A revision ${i}`);
+    for (const [tool, args] of [
+      ['resource_search', { query: 'Course Guide' }], ['resource_list', { search: 'Course Guide' }],
+    ] as const) {
+      const initial = await invoke(tool, args);
+      expect(initial.output).toMatchObject({ items: [{ id: old.id }], count: 1,
+        unassignedHint: { count: 1, folders: ['raw-drop'] } });
+      const expanded = await invoke(tool, { ...args, include_unassigned: true });
+      expect(expanded.output).toMatchObject({ items: expect.arrayContaining([
+        expect.objectContaining({ id: old.id }), expect.objectContaining({ id: revised.id }),
+      ]), count: 2 });
+      expect(expanded.output).not.toHaveProperty('unassignedHint');
+      for (const output of [initial.output, expanded.output]) {
+        expect(JSON.stringify(output)).not.toContain(isolated.id);
+        expect(JSON.stringify(output)).not.toContain('Space A');
+      }
+    }
+    expect((await invoke('resource_read', { resource_id: revised.id, include_unassigned: true })).output)
+      .toMatchObject({ content: '2026 edition' });
+    expect((await invoke('resource_search', { query: 'unknown edition' })).output).not.toHaveProperty('unassignedHint');
+    expect((await invoke('resource_read', { resource_id: isolated.id, include_unassigned: true })).success).toBe(false);
     const folderTree = await invoke('folder_list', { include_unassigned: true, recursive: true });
     expect(folderTree.output).toMatchObject({ folders: expect.arrayContaining([
       expect.objectContaining({ id: spaceB }),
@@ -186,6 +215,8 @@ describe('[P1-1] BuiltinResourceExecutor system/memory exclusion and Study Space
       previewImages: [{ pageIndex: 0, blobHash: original.hash, imagePath: expect.any(String) }],
       metadata: { hasPreviewImages: true, fileType: 'image' },
     });
+    expect((result.output as { hint: string }).hint).toMatch(/视觉候选.*最多 4 张/);
+    expect((result.output as { hint: string }).hint).not.toContain('已附上');
   });
 
   it('reads explicitly attached cross-space PDFs without granting search or other sessions access', async () => {

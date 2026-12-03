@@ -6,6 +6,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import review from '../index.ts';
 import type { ReviewPlanPort } from '../api.ts';
+import { computeDaysUntilExam } from '../src/examHorizonScheduler.ts';
 import { ReviewPlanService } from '../src/review-plan.ts';
 import { createReviewPlanStore } from './vfs-repo-double.ts';
 
@@ -54,6 +55,19 @@ function insertQuestion(
   ) VALUES (?1, ?2, '2 + 2 = ?', ?3, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')`,
   [id, examId, tags === null ? null : JSON.stringify(tags)]);
 }
+
+it.each([
+  ['2026-12-03T00:30:00+08:00', 480],
+  ['2026-12-03T23:30:00+08:00', 480],
+  ['2026-12-03T00:30:00-08:00', -480],
+  ['2026-12-03T23:30:00-08:00', -480],
+] as const)('uses the local date at %s (UTC offset %i minutes)', (instant, offsetMinutes) => {
+  const now = Date.parse(instant);
+  expect(computeDaysUntilExam(now, '2026-12-02', offsetMinutes)).toBe(-1);
+  expect(computeDaysUntilExam(now, '2026-12-03', offsetMinutes)).toBe(0);
+  expect(computeDaysUntilExam(now, '2026-12-04', offsetMinutes)).toBe(1);
+  expect(computeDaysUntilExam(now, '2026-12-05', offsetMinutes)).toBe(2);
+});
 
 it('test_create_review_plan_rejects_exam_question_mismatch', async () => {
   const fixture = vfsFixture();

@@ -34,6 +34,11 @@ export interface HistoryDependencies {
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+/** Only remove the generated delta from the stored wrapper; the escaped user query stays verbatim. */
+function withoutReplayedMemoryDelta(text: string): string {
+  return text.replace(/<memory_delta>\n[\s\S]*?\n<\/memory_delta>/g, '');
+}
+
 function reconstructMultimodalParts(
   skeleton: readonly ReplayMultimodalSkeletonPart[] | null,
   images: readonly string[],
@@ -228,7 +233,12 @@ export class PipelineHistoryLoader {
     const historyIds = continuing && targetIndex >= 0
       ? allIds.slice(0, targetIndex + 1)
       : allIds.filter(id => id !== ctx.userMessageId && id !== ctx.assistantMessageId);
-    const [summary, ids, activeCompactionId] = this.compactionView(conn, ctx.sessionId, historyIds);
+    const [summary, tailIds, activeCompactionId] = this.compactionView(conn, ctx.sessionId, historyIds);
+    let ids = tailIds;
+    if (continuing) {
+      const kept = new Set([...tailIds, ctx.userMessageId, ctx.assistantMessageId]);
+      ids = historyIds.filter(id => kept.has(id));
+    }
     if (!ids.length) {
       log.debug(`[ChatV2::pipeline] No chat history after excluding current messages for session=${ctx.sessionId}`);
       ctx.chatHistory = summary === null ? [] : [summary]; return;
@@ -241,6 +251,7 @@ export class PipelineHistoryLoader {
     const skills = skillContents == null ? null : new Map(Object.entries(skillContents));
     log.debug(`[ChatV2::pipeline] Loading all ${messages.length} unsummarized messages`);
     const history: LegacyChatMessage[] = [];
+    let continuedUser: LegacyChatMessage | null = null;
     let lastUser: number | null = null;
     for (const message of messages) {
       const resumingMessage = continuing && message.id === ctx.assistantMessageId;
@@ -278,15 +289,19 @@ export class PipelineHistoryLoader {
       let pendingThinking: string | null = null;
       const tools: [string | null, typeof blocks[number]][] = [];
       for (const block of blocks) {
-        if (block.type === 'thinking') {
+        if (block.type === 'thinking' && !continuing && block.status !== 'error') {
           if (block.content != null && block.content !== '') pendingThinking = pendingThinking === null ? block.content : `${pendingThinking}\n${block.content}`;
-        } else if (isToolCallBlock(block)
-          && (!resumingMessage || block.status === 'success' || block.toolOutput != null)) {
+        } else if (isToolCallBlock(block)) {
+          if (continuing && block.status !== 'success') {
+            const failedReceipt = block.status === 'error' && (block.toolOutput != null
+              || message._meta?.toolResults?.some(result => result.blockId === block.id && !result.success));
+            if (!failedReceipt) continue;
+          }
           tools.push([pendingThinking, block]);
           pendingThinking = null;
         }
       }
-      const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking').map(b => b.content ?? '').join('') || null;
+      const thinking = tools.length ? pendingThinking : blocks.filter(b => b.type === 'thinking' && !continuing && b.status !== 'error').map(b => b.content ?? '').join('') || null;
       let override: string | null = null;
       let replayMultimodalParts: ReplayMultimodalSkeletonPart[] | null = null;
       if (message.role === 'user') {
@@ -295,8 +310,10 @@ export class PipelineHistoryLoader {
           const value = replay.get(block.id)?.llmContent;
           if (value != null) {
             const decoded = decodeUserReplayLlmContent(value);
-            override = decoded.content;
-            replayMultimodalParts = decoded.multimodalParts;
+            const resumeUser = continuing && message.id === ctx.userMessageId;
+            override = resumeUser && decoded.content !== null ? withoutReplayedMemoryDelta(decoded.content) : decoded.content;
+            replayMultimodalParts = resumeUser ? decoded.multimodalParts?.map(part => part.type === 'text'
+              ? { ...part, text: withoutReplayedMemoryDelta(part.text) } : part) ?? null : decoded.multimodalParts;
             break;
           }
         }
@@ -309,7 +326,7 @@ export class PipelineHistoryLoader {
       let pending = anchors?.toolAnchored ?? [];
       if (message.role === 'assistant') {
         for (const [index, [reasoning, tool]] of tools.entries()) {
-          const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, reasoning);
+          const pair = buildToolRoundMessages(message._meta, replay.get(tool.id), tool, reasoning, !continuing);
           history.push(...pair);
           const callId = pair[1].tool_result!.call_id;
           const rest = [];
@@ -357,10 +374,13 @@ export class PipelineHistoryLoader {
       if (message.role === 'assistant') {
         if (message._meta?.openai_responses_web_search_items?.length) metadata.openai_responses_web_search_items = structuredClone(message._meta.openai_responses_web_search_items);
         const item = message._meta?.responseReasoningItems?.__final_assistant__;
-        if (item !== undefined) metadata.openai_responses_reasoning_item = structuredClone(item);
+        if (!continuing && item !== undefined) metadata.openai_responses_reasoning_item = structuredClone(item);
       }
       out.metadata = Object.keys(metadata).length ? metadata : null;
-      if (message.role === 'user') lastUser = history.length;
+      if (message.role === 'user') {
+        lastUser = history.length;
+        if (continuing && message.id === ctx.userMessageId) continuedUser = out;
+      }
       history.push(out);
     }
     log.info(`[ChatV2::pipeline] Loaded ${history.length} messages from history for session=${ctx.sessionId}`);
@@ -376,6 +396,7 @@ export class PipelineHistoryLoader {
     if (summary !== null) history.unshift(summary);
     if (!validateToolChain(history, log)) repairToolChain(history, log);
     await this.applyAnchoredMicrocompact(ctx.sessionId, activeCompactionId, history);
+    ctx.continuedUserIndex = continuedUser === null ? -1 : history.indexOf(continuedUser);
     ctx.chatHistory = history;
   }
 

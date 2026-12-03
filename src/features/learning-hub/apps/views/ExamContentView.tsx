@@ -32,7 +32,7 @@ import {
 } from '@/api/questionBankApi';
 import { invoke } from '@tauri-apps/api/core';
 import { convertToApiQuestion, useQuestionBankSession, type StoreQuestion } from '@/hooks/useQuestionBankSession';
-import { useIsMobile } from '@/hooks/useBreakpoint';
+import { useBreakpoint, useIsMobile } from '@/hooks/useBreakpoint';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useQuestionBankStore } from '@/stores/questionBankStore';
 import {
@@ -109,7 +109,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   );
 
   const sessionId = node.id;
-  const isSmallScreen = useIsMobile();
+  // 视口级移动判断保留给移动壳顶栏 / Android 硬件返回键；面板内部紧凑排版优先按容器实宽判断
+  const isViewportMobile = useIsMobile();
+  const { isSmallScreen: isSmallContainer, isCompact: isCompactContainer } = useBreakpoint();
+  const isSmallScreen = isViewportMobile;
 
   // 渲染日志放入 effect，保持 render 纯函数（避免 StrictMode 双调用产生重复日志）
   useEffect(() => {
@@ -1471,7 +1474,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       <ExamHeaderAndTabs
         sessionId={sessionId}
         readOnly={readOnly}
-        isSmallScreen={isSmallScreen}
+        isSmallScreen={isSmallContainer}
+        isCompactContainer={isCompactContainer}
         useShellMobileHeader={useShellMobileHeader}
         isLoading={isLoading}
         hasQuestions={hasQuestions}

@@ -31,10 +31,9 @@ function isFile(path: string): boolean {
 }
 
 export function resolveAgentsMdPath(workspaceRoot: string | null): string | null {
-  if (workspaceRoot !== null) {
-    const candidate = join(workspaceRoot, 'AGENTS.md');
-    if (isFile(candidate)) return candidate;
-  }
+  if (!workspaceRoot?.trim()) return null;
+  const local = join(workspaceRoot, 'AGENTS.md');
+  if (isFile(local)) return local;
   const global = globalAgentsRoot();
   if (global === null) return null;
   const candidate = join(global, 'AGENTS.md');
@@ -101,10 +100,9 @@ export function loadAgentsInstructions(workspaceRoot: string | null, log: ChatLo
       return null;
     }
   }
-  if (workspaceRoot !== null) {
-    const content = load(workspaceRoot, 'workspace');
-    if (content !== null) return content;
-  }
+  if (!workspaceRoot?.trim()) return null;
+  const content = load(workspaceRoot, 'workspace');
+  if (content !== null) return content;
   const global = globalAgentsRoot();
   return global === null ? null : load(global, 'global');
 }

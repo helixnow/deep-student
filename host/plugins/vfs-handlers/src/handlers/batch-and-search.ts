@@ -90,9 +90,10 @@ export function registerBatchAndSearchHandlers(
         ?? (typeof createImageBitmap === 'function' ? webImage : undefined);
     },
     get docs() {
-      const d = ctx.reflect.get('docs', false) as refs.RefDeps['docs'] | undefined;
-      if (!d) throw new Error('docs service unavailable on this platform');
-      return d;
+      return ctx.reflect.get('docs', false) as refs.RefDeps['docs'];
+    },
+    get pdfium() {
+      return ctx.reflect.get('nativePdfium', false) as refs.RefDeps['pdfium'];
     },
   };
   ctx.inject(['qbank'], scoped => {
