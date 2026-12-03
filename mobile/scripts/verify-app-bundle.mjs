@@ -35,7 +35,32 @@ const findSingle = (pattern, label) => {
 const toBundlesFile = findSingle(/^toBundles-.*\.js$/, 'toBundles');
 const zhBundleFile = findSingle(/^zh-CN-.*\.js$/, 'zh-CN locale bundle');
 const enBundleFile = findSingle(/^en-US-.*\.js$/, 'en-US locale bundle');
-const appEntryFile = findSingle(/^_dstu-app-entry-.*\.js$/, 'app entry chunk');
+
+// Resolve the real shell entry script from built index.html, then follow its dynamic imports.
+// Rollup may emit `virtual:dstu-app-entry` as `_dstu-app-entry-*.js` or merge it into a shared `index-*.js` chunk.
+const indexHtml = readFileSync(join(distDir, 'index.html'), 'utf8');
+const mainScriptMatch = indexHtml.match(/<script[^>]+type="module"[^>]+src="\.\/assets\/([^"]+\.js)"/);
+if (!mainScriptMatch) {
+  fail('Built index.html does not reference a module entry script under ./assets/');
+}
+const mainEntryFile = join(assetsDir, mainScriptMatch[1]);
+if (!existsSync(mainEntryFile)) {
+  fail(`Built index.html references missing entry script ${mainEntryFile}`);
+}
+const mainEntryCode = readFileSync(mainEntryFile, 'utf8');
+
+const dynamicImportCandidates = [...mainEntryCode.matchAll(/import\(["']\.\/([^"']+\.js)["']\)/g)].map((m) => m[1]);
+const candidateAppEntries = [...new Set([
+  ...assetFiles.filter((f) => /^_dstu-app-entry-.*\.js$/.test(f)),
+  ...dynamicImportCandidates,
+])]
+  .map((f) => join(assetsDir, f))
+  .filter((p) => existsSync(p));
+if (candidateAppEntries.length === 0) {
+  fail(`Missing built asset for app entry chunk imported by ${mainEntryFile}`);
+}
+const appEntryFile = candidateAppEntries.find((file) => readFileSync(file, 'utf8').includes('mountIncomingShares'))
+  ?? candidateAppEntries[0];
 
 // 1. Dynamically import built `toBundles` helper and verify it strips the exact glob keys emitted in built locale bundles.
 const toBundlesMod = await import(pathToFileURL(toBundlesFile).href);
@@ -71,9 +96,17 @@ for (const [locale, bundleFile] of [['zh-CN', zhBundleFile], ['en-US', enBundleF
 
 // 2. Verify APP_VERSION in built mobile entry matches root package.json.
 const expectedVersion = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')).version;
+const versionToken = `APP_VERSION:"${expectedVersion}"`;
 const entryCode = readFileSync(appEntryFile, 'utf8');
-if (!entryCode.includes(`APP_VERSION:"${expectedVersion}"`)) {
-  fail(`Built ${appEntryFile} does not contain APP_VERSION:"${expectedVersion}"`);
+if (!entryCode.includes(versionToken) && !mainEntryCode.includes(versionToken)) {
+  fail(`Built ${appEntryFile} and ${mainEntryFile} do not contain ${versionToken}`);
+}
+for (const [label, code] of [[appEntryFile, entryCode], [mainEntryFile, mainEntryCode]]) {
+  for (const match of code.matchAll(/APP_VERSION:"([^"]+)"/g)) {
+    if (match[1] !== expectedVersion) {
+      fail(`Built ${label} contains mismatched APP_VERSION:"${match[1]}", expected "${expectedVersion}"`);
+    }
+  }
 }
 
 console.log(`[verify-app-bundle] OK: zh-CN & en-US mobile bundles normalized cleanly and APP_VERSION=${expectedVersion} verified.`);
