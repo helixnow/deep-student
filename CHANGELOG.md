@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.19](https://github.com/helixnow/deep-student/compare/v0.20.18...v0.20.19) (2026-12-03)
+
+
+### Features
+
+* freeze Turn-1 tool face for prompt caching, study-space context, and workspace UI polish ([#601](https://github.com/helixnow/deep-student/issues/601)) ([c979039](https://github.com/helixnow/deep-student/commit/c979039045c55c25b8cc84984f58f6ca2df2f3ec))
+
 ## [0.20.18](https://github.com/helixnow/deep-student/compare/v0.20.17...v0.20.18) (2026-12-01)
 
 
