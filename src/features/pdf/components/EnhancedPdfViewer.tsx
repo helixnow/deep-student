@@ -4872,7 +4872,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             </button>
           </div>
         )}
-        <div className="ds-pdf__page-number">{pageNum}</div>
       </>
     );
 
