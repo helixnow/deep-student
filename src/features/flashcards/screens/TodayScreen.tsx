@@ -470,7 +470,6 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
       ) : (
         <div className="min-h-0 flex-1 overflow-auto">
           <div className="wb-fcx-scroll">
-          <ExamReadinessHud variant="mobile-banner" />
           <section
             className={cn(
               'wb-fcx-panel wb-fcx-hero',
@@ -645,6 +644,8 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
               ) : null}
             </div>
           </section>
+
+          <ExamReadinessHud variant="mobile-banner" />
 
           {persistedUndoText && lastReview ? (
             <div
