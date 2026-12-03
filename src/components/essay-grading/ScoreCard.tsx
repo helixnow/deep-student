@@ -192,9 +192,6 @@ export function reconcileEssayScore(score: ParsedScore, isIeltsBand: boolean): P
   };
 }
 
-const RING_RADIUS = 28;
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-
 /** 维度雷达图（纯 SVG，无外部依赖，≥3 维时使用） */
 const RadarChart: React.FC<{ dimensions: DimensionScore[]; mounted: boolean }> = ({ dimensions, mounted }) => {
   // 留足上下左右 viewBox 安全边距并开启 overflow-visible，确保顶部顶点与多行中英文维度标签永不裁切
@@ -336,9 +333,8 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
 
   const percentage = safePercentage(normalizedScore.total, normalizedScore.maxTotal);
   const gradeText = isIeltsBand ? 'text-primary' : (GRADE_TEXT_CLASS[normalizedScore.grade] ?? GRADE_TEXT_CLASS.fail);
-  const progressBarClass = isIeltsBand ? 'bg-primary' : (GRADE_BAR_CLASS[normalizedScore.grade] ?? GRADE_BAR_CLASS.fail);
 
-  // 挂载后触发进入动画（圆环、进度条、雷达）
+  // 挂载后触发进入动画（进度条、雷达）
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     const raf = requestAnimationFrame(() => setMounted(true));
@@ -355,10 +351,6 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
   // 默认用紧凑分项横条避免 268px 雷达图占据首屏 70% 高度，仍可一键切回雷达图
   const [chartMode, setChartMode] = useState<'bars' | 'radar'>('bars');
   const showRadar = canShowRadar && chartMode === 'radar';
-
-  const ringOffset = mounted
-    ? RING_CIRCUMFERENCE * (1 - percentage / 100)
-    : RING_CIRCUMFERENCE;
 
   return (
     <div
@@ -380,89 +372,39 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
           </span>
         </div>
       )}
-      {/* 总分区域 */}
-      <div className="essay-score-header flex items-start justify-between gap-3 mb-5">
-        <div className="flex items-center gap-4">
-          {/* 分数圆环 */}
-          <div className="relative w-16 h-16">
-            <svg className="w-16 h-16 -rotate-90" viewBox="0 0 64 64">
-              <circle
-                cx="32"
-                cy="32"
-                r={RING_RADIUS}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="4"
-                className="text-muted/20"
-              />
-              <circle
-                cx="32"
-                cy="32"
-                r={RING_RADIUS}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="4"
-                strokeLinecap="round"
-                strokeDasharray={RING_CIRCUMFERENCE}
-                strokeDashoffset={ringOffset}
-                className={cn(
-                  'transition-[stroke-dashoffset] duration-700 ease-out motion-reduce:transition-none',
-                  gradeText
-                )}
-              />
-            </svg>
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className={cn('text-xl font-mono font-semibold tabular-nums tracking-tight', gradeText)}>
-                {displayTotal}
-              </span>
-            </div>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-1.5 mb-0.5">
-              <span className="text-xs font-medium text-muted-foreground/75">{t('score.total')}</span>
-            </div>
-            <div className="flex items-baseline gap-1">
-              <span className={cn('text-3xl font-mono font-semibold tabular-nums tracking-tight', gradeText)}>
-                {displayTotal}
-              </span>
-              <span className="text-sm font-mono tabular-nums text-muted-foreground/55">
-                /{displayMaxTotal}
-              </span>
-            </div>
+      {/* 总分编辑态横带：去除重复圆环与重复总进度条，单行呈现总分、等级与得分率 */}
+      <div className="essay-score-header flex items-center justify-between gap-3 border-b border-border/35 pb-4 mb-4">
+        <div className="flex items-baseline gap-2.5 min-w-0">
+          <span className="text-xs font-medium text-muted-foreground/75 shrink-0">{t('score.total')}</span>
+          <div className="flex items-baseline gap-1">
+            <span className={cn('text-3xl font-mono font-semibold tabular-nums tracking-tight leading-none', gradeText)}>
+              {displayTotal}
+            </span>
+            <span className="text-sm font-mono tabular-nums text-muted-foreground/55">
+              /{displayMaxTotal}
+            </span>
           </div>
         </div>
 
         {/* 等级徽章 + 得分率胶囊（雅思 9 分制 Band 评分隐藏及格/得分率，避免误导） */}
         {!isIeltsBand && (
-          <div className="flex flex-col items-end gap-1.5">
-            <div className={cn(
-              'px-2.5 py-1 rounded-full text-xs font-medium tracking-wide',
-              GRADE_BADGE_CLASS[normalizedScore.grade] ?? GRADE_BADGE_CLASS.fail
-            )}>
-              {t(`score.grade.${normalizedScore.grade}`)}
-            </div>
+          <div className="flex items-center gap-2 shrink-0">
             {Number.isFinite(normalizedScore.maxTotal) && normalizedScore.maxTotal > 0 && (
               <span
                 data-testid="score-card-rate"
-                className="text-2xs font-mono tabular-nums text-muted-foreground/80"
+                className="text-xs font-mono tabular-nums text-muted-foreground/80"
               >
                 {t('score.rate_label')} {Math.round(percentage)}%
               </span>
             )}
+            <div className={cn(
+              'px-2.5 py-0.5 rounded-full text-xs font-medium tracking-wide',
+              GRADE_BADGE_CLASS[normalizedScore.grade] ?? GRADE_BADGE_CLASS.fail
+            )}>
+              {t(`score.grade.${normalizedScore.grade}`)}
+            </div>
           </div>
         )}
-      </div>
-
-      {/* 总进度条：颜色与等级徽章/圆环同源（score.grade），避免两处口径漂移 */}
-      <div className="h-[3px] bg-foreground/[0.06] rounded-full overflow-hidden mb-5">
-        <div
-          className={cn(
-            'h-full rounded-full transition-[width] duration-700 ease-out motion-reduce:transition-none',
-            progressBarClass
-          )}
-          style={{ width: mounted ? `${percentage}%` : '0%' }}
-        />
       </div>
 
       {/* 分项评分 */}
