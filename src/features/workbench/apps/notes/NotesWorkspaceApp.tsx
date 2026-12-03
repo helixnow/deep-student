@@ -1991,6 +1991,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         ref={hostRef}
         className="notes-workspace"
         data-wb-notes-workspace
+        data-wb-sys-size={sizeClass}
         data-focus-mode={focusMode ? 'true' : 'false'}
         data-compact={sizeClass === 'compact' ? 'true' : 'false'}
         data-explorer-open={explorerOpen ? 'true' : 'false'}

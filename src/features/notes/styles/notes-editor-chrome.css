@@ -195,12 +195,14 @@ aside[data-notes-backlinks-panel],
   }
 }
 
-.notes-editor-header-section[data-mobile-hosted='true'] {
+.notes-editor-header-section[data-mobile-hosted='true'],
+.notes-editor-header-section[data-chrome-portaled='true'] {
   min-height: 0;
   border-bottom: 0;
 }
 
-.notes-editor-header-section[data-mobile-hosted='true']:empty {
+.notes-editor-header-section[data-mobile-hosted='true']:empty,
+.notes-editor-header-section[data-chrome-portaled='true']:empty {
   display: none;
 }
 
@@ -543,6 +545,11 @@ aside[data-notes-backlinks-panel],
   .notes-editor-content,
   .notes-column {
     --notes-gutter: 24px;
+  }
+
+  /* 窄分屏下 gutter 收紧至 24px，隐藏 56px 块拖动手柄避免遮挡正文左缘 */
+  .milkdown-block-handle {
+    display: none;
   }
 
   .notes-editor-chrome-row .notes-save-indicator-meta {
