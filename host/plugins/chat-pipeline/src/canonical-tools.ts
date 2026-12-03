@@ -4,12 +4,14 @@
  * (pipeline/helpers.rs).
  */
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import { decodeUtf8Strict, rustTrim } from '../../../platform/util/index.ts';
+import { decodeUtf8Strict, rustTrim } from '../../../platform/util/portable.ts';
 import { toBase64, fromBase64, utf8Encode } from '../../../platform/crypto/encoding.ts';
 
 export const CANONICAL_TOOL_NAME_PREFIX = 'ds_tool_';
 export const EXTERNAL_MCP_TOOL_PREFIX = 'mcp_';
 export const BUILTIN_NAMESPACE = 'builtin-';
+export const INVOKE_TOOL_NAME = 'invoke_tool';
+export const BUILTIN_INVOKE_TOOL_NAME = 'builtin-invoke_tool';
 
 export type ApiNameSource = 'bridge_name' | 'internal_tool_name';
 
@@ -139,6 +141,9 @@ export interface PreparedExternalToolSchema {
 const TRUSTED_LOAD_SKILLS_NAMES = new Set([
   'load_skills', 'builtin-load_skills', 'builtin:load_skills', 'mcp_load_skills',
 ]);
+const TRUSTED_INVOKE_TOOL_NAMES = new Set([
+  INVOKE_TOOL_NAME, BUILTIN_INVOKE_TOOL_NAME, 'builtin:invoke_tool', 'mcp_invoke_tool',
+]);
 
 /**
  * Chat-pipeline adapter. A server id that is present but blank is rejected; a
@@ -150,12 +155,12 @@ export function prepareExternalToolSchema(tool: McpToolSchema,
   if (tool.serverId !== undefined && tool.serverId !== null && rustTrim(tool.serverId) === '') {
     return null;
   }
-  const trustedLoadSkills = (tool.serverId === undefined || tool.serverId === null)
-    && TRUSTED_LOAD_SKILLS_NAMES.has(tool.name);
-  const bridgeName = trustedLoadSkills ? 'load_skills' : tool.name;
+  const trustedLoadSkills = tool.serverId == null && isLoadSkillsToolName(tool.name);
+  const trustedInvokeTool = tool.serverId == null && isInvokeToolName(tool.name);
+  const bridgeName = trustedInvokeTool ? INVOKE_TOOL_NAME : trustedLoadSkills ? 'load_skills' : tool.name;
   const prepared = prepareExternalTool(bridgeName, tool.serverId, tool.description,
     tool.inputSchema, {
-      internalPrefix: trustedLoadSkills ? BUILTIN_NAMESPACE : EXTERNAL_MCP_TOOL_PREFIX,
+      internalPrefix: trustedLoadSkills || trustedInvokeTool ? BUILTIN_NAMESPACE : EXTERNAL_MCP_TOOL_PREFIX,
       preservePrefix: tool.serverId === undefined || tool.serverId === null
         ? BUILTIN_NAMESPACE
         : null,
@@ -199,12 +204,10 @@ export function isExternalMcpToolName(toolName: string): boolean {
 
 /** SkillsExecutor::is_load_skills_tool — strips builtin-, builtin: and mcp_. */
 export function isLoadSkillsToolName(toolName: string): boolean {
-  const stripped = toolName.startsWith(BUILTIN_NAMESPACE)
-    ? toolName.slice(BUILTIN_NAMESPACE.length)
-    : toolName.startsWith('builtin:')
-      ? toolName.slice('builtin:'.length)
-      : toolName.startsWith(EXTERNAL_MCP_TOOL_PREFIX)
-        ? toolName.slice(EXTERNAL_MCP_TOOL_PREFIX.length)
-        : toolName;
-  return stripped === 'load_skills';
+  return TRUSTED_LOAD_SKILLS_NAMES.has(toolName);
+}
+
+/** Recognizes the spelling only. External routes also carry a server identity. */
+export function isInvokeToolName(toolName: string): boolean {
+  return TRUSTED_INVOKE_TOOL_NAMES.has(toolName);
 }

@@ -29,6 +29,7 @@ import type { PendingPlan } from './approval-gate.ts';
 import { globalPlanGateManager } from './authority-mode.ts';
 import { bindToolExecutorRegistry } from './tool-executor-binding.ts';
 import { ToolPackExecutor, type ToolPackLogger, type ToolPackRegistry } from './tool-pack-executor.ts';
+import { BUILTIN_INVOKE_TOOL_NAME, INVOKE_TOOL_NAME } from './canonical-tools.ts';
 import type { ChatToolRuntime, ToolAdvertisement } from './tool-round.ts';
 import { chatPipelineApprovalRuntime } from './approval-runtime.ts';
 import { immutableCommandGuardForToolCall } from './hooks.ts';
@@ -162,6 +163,7 @@ export function toolAdvertisement(registry: Pick<ToolExecutorRegistry, 'getExecu
   return {
     injectSchemaTools: inject,
     advertises: name => {
+      if (name === BUILTIN_INVOKE_TOOL_NAME || name === INVOKE_TOOL_NAME || name === 'builtin:invoke_tool') return true;
       const executor = registry.getExecutor(name);
       if (executor === null) return false;
       if (executor.name() !== 'GeneralToolExecutor') return true;

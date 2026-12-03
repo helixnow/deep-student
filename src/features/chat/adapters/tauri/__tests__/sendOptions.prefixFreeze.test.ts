@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setGroupsCache } from '@/features/chat/core/store/groupCache';
 import type { SessionGroup } from '@/features/chat/types/group';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
@@ -10,9 +10,20 @@ import {
   type VisibleCompanionEntry,
 } from '@/shared/study-space/companionContext';
 import { PROACTIVE_KB_SYSTEM_PROMPT } from '../../../skills/builtin-tools/knowledge-retrieval';
+import { McpService, type ToolInfo } from '@/mcp/mcpService';
+import { BUILTIN_SERVER_ID, clearSearchEnginesCache, setAvailableSearchEngines } from '@/mcp/searchEngineAvailability';
+import { getBuiltinToolSkills } from '../../../skills/builtin-tools';
+import { skillRegistry } from '../../../skills/registry';
+import { setSkillDisabled } from '../../../skills/skillEnableStorage';
+import {
+  clearSessionSkills, EXTERNAL_MCP_SKILL_ID, HOT_CORE_BUILTIN_TOOL_NAMES,
+  INVOKE_TOOL_SCHEMA, LOAD_SKILLS_TOOL_SCHEMA, loadSkillsToSession,
+} from '../../../skills/progressiveDisclosure';
+import { applyOriginalReplaySkillState } from '../skillRuntime';
 import type { TauriAdapterHost } from '../adapterHost';
 import {
   buildSendOptions,
+  collectMcpToolSchemas,
   getFrozenSessionSystemPrefixCacheSize,
   invalidateFrozenSessionSystemPrefix,
 } from '../sendOptions';
@@ -61,6 +72,7 @@ function makeHost(params: {
   messagesCount?: number;
   modeState?: Record<string, unknown>;
   parallelModelIds?: string[];
+  selectedMcpServers?: string[];
 }): TauriAdapterHost {
   const features = new Map<string, boolean>([
     ['userMemory', params.memoryEnabled ?? true],
@@ -85,6 +97,7 @@ function makeHost(params: {
     pendingParallelModelIds: params.parallelModelIds ?? [],
     chatParams: {
       modelId: 'cfg_test_chat',
+      selectedMcpServers: params.selectedMcpServers,
       model2OverrideId: '',
       temperature: 0.7,
       topP: 1,
@@ -103,7 +116,6 @@ function makeHost(params: {
     getContextTruncateLimit: () => 32000,
     notifyContextTruncated: () => undefined,
     getStructuredSkillStateFromStore: () => null,
-    collectMcpToolSchemas: async () => [],
     buildSystemPromptWithSkills: async (basePrompt?: string) => basePrompt,
   } as unknown as TauriAdapterHost;
 }
@@ -413,5 +425,105 @@ describe('sendOptions per-session system prompt prefix freezing & companion reso
     } finally {
       unregister();
     }
+  });
+});
+
+describe('frozen live and original-replay tool schemas', () => {
+  const sessionId = 'tool-schema-freeze';
+  const builtinSkills = getBuiltinToolSkills();
+
+  afterEach(() => {
+    clearSessionSkills(sessionId);
+    clearSearchEnginesCache();
+    McpService.dispose();
+    vi.restoreAllMocks();
+  });
+
+  it('uses the admitted everyday tools before and after loading a real skill', async () => {
+    const host = makeHost({ sessionId, groupId: null, kbProactive: false });
+    for (const skill of builtinSkills) skillRegistry.register(skill);
+    try {
+      const actualNames = new Set(builtinSkills.flatMap(skill => skill.embeddedTools?.map(tool => tool.name) ?? []));
+      const hotNames = HOT_CORE_BUILTIN_TOOL_NAMES.filter(name => actualNames.has(name)).sort();
+      const first = await collectMcpToolSchemas(host);
+      expect(first.slice(0, 2)).toEqual([LOAD_SKILLS_TOOL_SCHEMA, INVOKE_TOOL_SCHEMA]);
+      expect(first.slice(2).map(tool => tool.name)).toEqual(hotNames);
+      expect(hotNames).toContain('builtin-note_read');
+
+      const ids = ['knowledge-retrieval'];
+      setAvailableSearchEngines(['brave', 'bing_rss']);
+      const beforeLoad = await buildSendOptions(host);
+      expect(loadSkillsToSession(sessionId, ids).loaded.map(skill => skill.id)).toEqual(ids);
+      const live = await buildSendOptions(host);
+      const bytes = JSON.stringify(first);
+      expect(JSON.stringify(await collectMcpToolSchemas(host, [], ids))).toBe(bytes);
+      expect(JSON.stringify(beforeLoad.mcpToolSchemas)).toBe(bytes);
+      expect(JSON.stringify(live.mcpToolSchemas)).toBe(bytes);
+      const webSearch = { name: 'builtin-web_search', inputSchema: {
+        properties: { engine: { enum: ['brave', 'bing_rss'] } },
+      } };
+      expect(beforeLoad.skillEmbeddedTools?.[ids[0]]).toContainEqual(expect.objectContaining({
+        name: 'builtin-web_search',
+      }));
+      expect(live.skillEmbeddedTools?.[ids[0]]?.find(tool => tool.name === webSearch.name)).toMatchObject(webSearch);
+
+      host.resolveReplaySkillSnapshot = () => ({ snapshot: { agenticSessionSkillIds: ids } });
+      const replay = applyOriginalReplaySkillState(host, 'message', { replayMode: 'original' });
+      expect(JSON.stringify(replay.mcpToolSchemas)).toBe(bytes);
+      expect(replay.skillEmbeddedTools?.[ids[0]]).toEqual(live.skillEmbeddedTools?.[ids[0]]);
+
+      setSkillDisabled('canvas-note', true);
+      const search = skillRegistry.get(ids[0])!;
+      skillRegistry.register({ ...search, location: 'global', sourcePath: 'skill://search', trustStatus: 'untrusted',
+        isBuiltin: false, id: 'untrusted-search' });
+      skillRegistry.unregister(search.id);
+      for (const request of [await buildSendOptions(host), applyOriginalReplaySkillState(host, 'message', { replayMode: 'original' })]) {
+        expect(request.mcpToolSchemas?.map(tool => tool.name)).not.toContain('builtin-note_read');
+        expect(request.mcpToolSchemas?.map(tool => tool.name)).not.toContain('builtin-unified_search');
+        expect(request.skillEmbeddedTools?.['untrusted-search']).toBeUndefined();
+      }
+    } finally {
+      setSkillDisabled('canvas-note', false);
+      for (const skill of builtinSkills) skillRegistry.unregister(skill.id);
+      skillRegistry.unregister('untrusted-search');
+    }
+  });
+
+  it.each([15, 16])('routes %i external tools across two selected servers identically on send and replay', async count => {
+    const selectedMcpServers = ['z', BUILTIN_SERVER_ID, 'a', 'z'];
+    const host = makeHost({ sessionId, groupId: null, kbProactive: false, selectedMcpServers });
+    const cached: ToolInfo[] = [
+      { name: 'shared' }, { name: '\u{10000}' }, { name: '\uE000' },
+      ...Array.from({ length: count - 4 }, (_, i) => ({ name: `tool_${i}` })),
+    ];
+    vi.spyOn(McpService, 'getCachedToolsFor').mockImplementation(id => id === 'z' ? cached : []);
+    McpService.init({ servers: [{ id: 'a', type: 'stdio' }] });
+    const discover = vi.spyOn(McpService, 'fetchServerTools').mockResolvedValue([{ name: 'shared' }]);
+
+    const live = await buildSendOptions(host);
+    expect(discover).toHaveBeenCalledExactlyOnceWith('a');
+    const inline = live.mcpToolSchemas!.filter(tool => tool.serverId);
+    const deferred = live.skillEmbeddedTools?.[EXTERNAL_MCP_SKILL_ID];
+    const expected = [
+      ['a', 'shared'], ['z', 'shared'],
+      ...cached.filter(tool => tool.name.startsWith('tool_')).map(tool => tool.name).sort().map(name => ['z', name]),
+      ['z', '\uE000'], ['z', '\u{10000}'],
+    ];
+    expect(inline).toHaveLength(count === 15 ? 15 : 0);
+    expect((deferred ?? inline).map(tool => [tool.serverId, tool.name])).toEqual(expected);
+    if (count === 16) {
+      expect(live.skillContents?.[EXTERNAL_MCP_SKILL_ID]).toContain('["a","shared"]');
+      expect(live.replaySkillContents?.[EXTERNAL_MCP_SKILL_ID]).toEqual(live.skillContents?.[EXTERNAL_MCP_SKILL_ID]);
+    } else {
+      expect(deferred).toBeUndefined();
+    }
+    expect(await collectMcpToolSchemas(host, selectedMcpServers)).toEqual(live.mcpToolSchemas);
+    host.resolveReplaySkillSnapshot = () => ({
+      snapshot: {},
+      runtimeSnapshot: { selectedMcpServers, mcpToolSchemas: live.mcpToolSchemas, skillEmbeddedTools: live.skillEmbeddedTools },
+    });
+    const replay = applyOriginalReplaySkillState(host, 'message', { replayMode: 'original' });
+    expect(JSON.stringify(replay.mcpToolSchemas)).toBe(JSON.stringify(live.mcpToolSchemas));
+    expect(replay.skillEmbeddedTools?.[EXTERNAL_MCP_SKILL_ID]).toEqual(deferred);
   });
 });

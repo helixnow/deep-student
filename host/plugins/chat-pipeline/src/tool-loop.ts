@@ -23,9 +23,10 @@ import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatch
 import { effectiveMaxToolRounds, LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
 import {
   anchoredSkillIdsInHistory, buildTransientSkillMessagesWithAudit, insertSkillMessagesAfterToolResult,
-  insertTransientSkillMessages, skillBodyDigest, type SessionSkillState, type SkillInjectionAudit,
+  insertTransientSkillMessages, effectiveSkillBody, skillBodyDigest, type SessionSkillState, type SkillInjectionAudit,
   type TransientSkillMessages,
 } from './skill-injection.ts';
+import { buildSkillToolContractOptions } from './tool-round.ts';
 import { isMcpToolAllowedByPolicy, prepareExternalToolSchema } from './canonical-tools.ts';
 import {
   assignFinalRoundReasoningItems, freezeToolFaceForPromptCache, retainFailedRoundUsage,
@@ -301,8 +302,9 @@ export class ToolLoop {
         state.injectedSkillIds = anchoredSkillIdsInHistory(ctx.chatHistory);
         const dependencies = ctx.options.skillDependencies == null ? null
           : new Map(Object.entries(ctx.options.skillDependencies));
+        const toolContracts = buildSkillToolContractOptions(ctx.options);
         const built = buildTransientSkillMessagesWithAudit(skillState, contents, dependencies,
-          ctx.options.contextLimit ?? null, state.injectedSkillIds);
+          ctx.options.contextLimit ?? null, state.injectedSkillIds, toolContracts);
         for (const id of built.audit.injectedSkillIds) state.injectedSkillIds.add(id);
         state.cumulativeSkillAudit = structuredClone(built.audit);
         if (built.audit.injectedSkillIds.length > 0) {
@@ -312,7 +314,7 @@ export class ToolLoop {
           anchors.beforeTurnUser = ctx.options.isContinue !== true;
           for (const id of built.audit.injectedSkillIds) {
             const body = contents.get(id);
-            if (body !== undefined) (anchors.skillContentDigests ??= {})[id] = skillBodyDigest(id, body);
+            if (body !== undefined) (anchors.skillContentDigests ??= {})[id] = skillBodyDigest(id, effectiveSkillBody(id, body, toolContracts));
           }
         }
         frozenTurnSkillInjection = built;

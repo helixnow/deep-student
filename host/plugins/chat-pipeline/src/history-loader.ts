@@ -15,6 +15,7 @@ import { activeVariantArtifactsByUser, buildToolRoundMessages, canonicalContentF
   filterBlocksForActiveVariant, historyMessage, isToolCallBlock, partitionWorkspaceInjections,
   repairToolChain, validateToolChain } from './history-replay.ts';
 import { decodeUserReplayLlmContent, type ReplayMultimodalSkeletonPart } from './replay-persistence.ts';
+import { buildSkillToolContractOptions } from './tool-round.ts';
 import { insertTransientSkillMessages, parseSkillInjectionAnchors, rebuildAnchoredSkillMessagesGated } from './skill-injection.ts';
 import { toBase64, fromBase64 } from '../../../platform/crypto/encoding.ts';
 
@@ -246,6 +247,7 @@ export class PipelineHistoryLoader {
     const messages = this.store.getMessagesByIdsWithConn(conn, ctx.sessionId, ids);
     const [byMessage, replay] = this.store.getHistoryBlocksWithReplayWithConn(conn, messages.map(m => m.id));
     const activeArtifacts = activeVariantArtifactsByUser(messages);
+    const toolContracts = buildSkillToolContractOptions(ctx.options);
     const mismatches: string[] = [];
     const skillContents = ctx.options.replaySkillContents ?? ctx.options.skillContents;
     const skills = skillContents == null ? null : new Map(Object.entries(skillContents));
@@ -270,7 +272,7 @@ export class PipelineHistoryLoader {
       const anchorValue = message.role === 'assistant' ? message._meta?.skillInjectionAnchors : null;
       const anchors = anchorValue == null ? null : parseSkillInjectionAnchors(JSON.stringify(anchorValue));
       if (anchors?.turnSkillIds.length) {
-        const restored = rebuildAnchoredSkillMessagesGated(anchors.turnSkillIds, skills, anchors, mismatches, log);
+        const restored = rebuildAnchoredSkillMessagesGated(anchors.turnSkillIds, skills, anchors, mismatches, log, toolContracts);
         if (restored.length) {
           const at = anchors.beforeTurnUser ? Math.min(lastUser ?? history.length, history.length) : history.length;
           const before = history.length;
@@ -332,7 +334,7 @@ export class PipelineHistoryLoader {
           const rest = [];
           for (const anchor of pending) {
             if ((anchor.roundLastToolCallId ?? anchor.toolCallId) !== callId) { rest.push(anchor); continue; }
-            history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
+            history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log, toolContracts));
           }
           pending = rest;
           const anchoredWs = wsInjections?.byToolCallId.get(callId);
@@ -344,7 +346,7 @@ export class PipelineHistoryLoader {
         }
         if (tools.length) for (const anchor of pending) {
           log.warn(`[ChatV2::pipeline] P1-8: tool-anchored skills ${JSON.stringify(anchor.skillIds)} did not match any tool_call_id (anchor=${anchor.toolCallId}); appending after tool messages`);
-          history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log));
+          history.push(...rebuildAnchoredSkillMessagesGated(anchor.skillIds, skills, anchors, mismatches, log, toolContracts));
         }
         if (wsInjections !== null && wsInjections.byToolCallId.size > 0) {
           for (const unmatched of wsInjections.byToolCallId.values()) {

@@ -32,6 +32,7 @@ import { modelToolOutput } from './history-replay.ts';
 import { messageForModel2 } from './unified-text-stream.ts';
 import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog, sinkUntilAbandoned,
   StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
+import { buildSkillToolContractOptions, hasInvokeToolInSchemas } from './tool-round.ts';
 import { isMcpToolAllowedByPolicy, prepareExternalToolSchema, isLoadSkillsToolName } from './canonical-tools.ts';
 import { freezeToolFaceForPromptCache, mergeRoundResultsInCallOrder, type ToolFacePrefixSnapshot } from './tool-face.ts';
 import {
@@ -314,7 +315,9 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
     const injected = anchoredSkillIdsInHistory(messages);
     const contents = () => new Map(Object.entries(options.replaySkillContents ?? options.skillContents ?? {}));
     const dependencies = options.skillDependencies == null ? null : new Map(Object.entries(options.skillDependencies));
-    const turnSkills = buildTransientSkillMessagesWithAudit(skillState, contents(), dependencies, options.contextLimit ?? null, injected);
+    const tailProxy = hasInvokeToolInSchemas(options.mcpToolSchemas);
+    const toolContracts = buildSkillToolContractOptions(options);
+    const turnSkills = buildTransientSkillMessagesWithAudit(skillState, contents(), dependencies, options.contextLimit ?? null, injected, toolContracts);
     for (const id of turnSkills.audit.injectedSkillIds) injected.add(id);
     const audit = structuredClone(turnSkills.audit);
     insertTransientSkillMessages(messages, baseHistoryLen, turnSkills.messages);
@@ -437,7 +440,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         const loaded = ids.filter((id): id is string => typeof id === 'string');
         if (loaded.length === 0) continue;
         const embedded = options.skillEmbeddedTools;
-        if (embedded != null) {
+        if (!tailProxy && embedded != null) {
           const schemas = (options.mcpToolSchemas ??= []) as McpToolSchema[];
           const names = new Set(schemas.map(tool => tool.name));
           let added = 0;
@@ -457,7 +460,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         options.skillStateVersion = skillState.version;
         const anchor = result.toolCallId;
         if (anchor == null || anchor === '') continue;
-        const batch = buildInLoopSkillMessages(loaded, contents(), dependencies, options.contextLimit ?? null, injected, skillState.version);
+        const batch = buildInLoopSkillMessages(loaded, contents(), dependencies, options.contextLimit ?? null, injected, skillState.version, toolContracts);
         audit.missingSkillIds.push(...batch.audit.missingSkillIds);
         audit.droppedSkillIds.push(...batch.audit.droppedSkillIds);
         if (batch.audit.injectedSkillIds.length === 0) continue;

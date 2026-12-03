@@ -12,6 +12,7 @@ import { zero } from './token-usage.ts';
 import { getBlockTypeForToolStatic } from './tool-block-type.ts';
 import type { BackendSendOptions } from './persistence.ts';
 import type { PipelineSendRequest } from '../api.ts';
+import type { WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
 import { allToolResultsToMessages, historyMessage } from './history-replay.ts';
 import type { StreamedTextSegment } from './llm-adapter.ts';
 import { sendContextRefToContextRef } from './context.ts';
@@ -67,6 +68,7 @@ export class PipelineContext {
   intermediateSaveCommitted = false;
   globalBlockIndex = 0;
   pendingReasoningForApi: string | null = null;
+  readonly wireToolReplayByToolCallId = new Map<string, WireToolReplayEnvelope>();
   roundTextByToolCallId = new Map<string, string>();
   responseReasoningByToolCallId = new Map<string, unknown>();
   responseWebSearchItems: unknown[] = [];
@@ -136,7 +138,8 @@ export class PipelineContext {
   }
 
   allToolResultsToMessages(): LegacyChatMessage[] {
-    return allToolResultsToMessages(this.toolResults, this.roundTextByToolCallId, this.responseReasoningByToolCallId);
+    return allToolResultsToMessages(this.toolResults, this.roundTextByToolCallId, this.responseReasoningByToolCallId,
+      this.wireToolReplayByToolCallId);
   }
 
   addToolResults(results: readonly ToolResultInfo[]): void {

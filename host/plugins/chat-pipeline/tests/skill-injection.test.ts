@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   anchoredSkillIdsInHistory, buildInLoopSkillMessages, buildTransientSkillMessagesWithAudit,
-  insertSkillMessagesAfterToolResult, insertTransientSkillMessages,
+  effectiveSkillBody, insertSkillMessagesAfterToolResult, insertTransientSkillMessages,
   rebuildAnchoredSkillMessages, rebuildAnchoredSkillMessagesGated, skillBodyDigest,
   transientSkillMessageSkillId, type SessionSkillState, type SkillInjectionAnchors,
 } from '../src/skill-injection.ts';
@@ -284,5 +284,45 @@ describe('chat_v2/pipeline/history.rs::skill_replay_gate_tests', () => {
       ['skill-drift', 'skill-drift'], contents, anchors, repeated);
     expect(twice).toEqual([]);
     expect(repeated).toEqual(['skill-drift']);
+  });
+});
+
+describe('skill tool contracts in live requests and replay', () => {
+  const ids = ['research'];
+  const body = 'Skill instructions.\n';
+  const contents = new Map([['research', body]]);
+  const state = skillState({ manualPinnedSkillIds: ids });
+  const options = {
+    embeddedToolsBySkill: { research: [{ name: 'builtin-find' }, { name: 'builtin-open' }] },
+    staticToolNames: new Set(['builtin-open']),
+  };
+
+  it('uses identical bytes in both live paths and digest-gated replay', () => {
+    const live = buildTransientSkillMessagesWithAudit(state, contents, null, null, new Set(), options);
+    const batch = buildInLoopSkillMessages(ids, contents, null, null, new Set(), 0, options);
+    const effective = effectiveSkillBody('research', body, options);
+    expect(effective).toContain('\n- builtin-find()\n</skill_tools>');
+    expect(effective).not.toContain('builtin-open');
+    expect(batch.messages).toEqual([makeTransientSkillMessage('research', effective)]);
+    expect(live.messages).toEqual(batch.messages);
+    const anchors = { turnSkillIds: ids, beforeTurnUser: true, toolAnchored: [],
+      skillContentDigests: new Map([['research', skillBodyDigest('research', effective)]]) };
+    const mismatches: string[] = [];
+    expect(rebuildAnchoredSkillMessagesGated(ids, contents, anchors, mismatches, undefined, options)).toEqual(live.messages);
+    expect(mismatches).toEqual([]);
+    expect(rebuildAnchoredSkillMessagesGated(ids, contents, anchors, mismatches, undefined,
+      { ...options, staticToolNames: new Set() })).toEqual([]);
+    expect(mismatches).toEqual(ids);
+  });
+
+  it('counts the contract in the token budget and preserves verbatim legacy bodies', () => {
+    const legacy = buildTransientSkillMessagesWithAudit(state, contents);
+    const budget = legacy.audit.estimatedTokens;
+    expect(buildTransientSkillMessagesWithAudit(state, contents, null, budget, new Set(), options).audit.droppedSkillIds).toEqual(ids);
+    expect(effectiveSkillBody('research', body)).toBe(body);
+    expect(effectiveSkillBody('constructor', body, options)).toBe(body);
+    expect(buildTransientSkillMessagesWithAudit(state, contents, null, budget, new Set(), {
+      ...options, staticToolNames: new Set(['open', 'find']),
+    })).toEqual(legacy);
   });
 });

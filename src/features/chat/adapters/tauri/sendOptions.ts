@@ -14,15 +14,21 @@ import { getTestModeConfig } from '@/utils/testMode';
 import type { SendOptions } from '../types';
 import { getModelInfoByConfigId } from '../../hooks/useAvailableModels';
 import { collectSchemaToolIds } from '../../tools/collector';
-import { McpService } from '@/mcp/mcpService';
+import { McpService, type ToolInfo } from '@/mcp/mcpService';
 import { skillRegistry } from '../../skills/registry';
 import { ensureHostSkillContent, hostSkillSchemaToolIds } from '../../skills/hostResources';
 import { renderSkillContentWithArtifact } from '../../skills/artifactSkeleton';
 import { groupCache } from '../../core/store/groupCache';
-import { BUILTIN_SERVER_ID } from '@/mcp/builtinMcpServer';
-import { getAvailableSearchEngines } from '@/mcp/searchEngineAvailability';
+import { compareCodePoints } from '@/ui-sdk/order';
+import type { SkillDefinition, ToolSchema } from '../../skills/types';
+import { BUILTIN_SERVER_ID, getAvailableSearchEngines } from '@/mcp/searchEngineAvailability';
 import {
+  EXTERNAL_MCP_INLINE_TOOL_THRESHOLD,
+  EXTERNAL_MCP_SKILL_ID,
+  HOT_CORE_BUILTIN_TOOL_NAMES,
+  INVOKE_TOOL_SCHEMA,
   LOAD_SKILLS_TOOL_SCHEMA,
+  getRegisteredSkillRuntimeAdmission,
   getLoadedSkills,
   preloadAutoLoadSkillsForSession,
 } from '../../skills/progressiveDisclosure';
@@ -34,7 +40,6 @@ import { inferInputContextBudget } from '@/utils/modelCapabilities';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { resolveValidatedCompanionState } from './requestHelpers';
 import type { TauriAdapterHost, BuildSendOptionsSnapshot } from './adapterHost';
-import { getRegisteredSkillRuntimeAdmission } from './skillRuntime';
 
 export { buildStudySpaceMemoryPromptBlock };
 
@@ -308,11 +313,7 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
   );
   const testModeConfig = getTestModeConfig();
 
-  // A2 会话首轮定型：本会话还没有任何技能进入工具面时，先把「设为默认」的技能
-  // 加载进来，使工具面从第 1 个请求就完整——任务中途 load_skills 追加工具会让
-  // provider 的前缀缓存整段失效（首次出现新工具面实测 cached=0）。
-  // 已有技能面的会话（新建会话已激活默认技能、或中途加载过技能）跳过，不改动
-  // 既有前缀。
+  // 新会话从首轮开始使用用户设为默认的技能指令。
   if (
     getLoadedSkills(host.sessionId).length === 0 &&
     (!Array.isArray(currentState.activeSkillIds) || currentState.activeSkillIds.length === 0)
@@ -321,7 +322,7 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     if (preloadedDefaultSkills.length > 0) {
       console.log(
         LOG_PREFIX,
-        '[ProgressiveDisclosure] Preloaded default skills for first-turn tool face:',
+        '[ProgressiveDisclosure] Preloaded default skills for first turn:',
         preloadedDefaultSkills
       );
     }
@@ -397,7 +398,13 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     );
   }
 
-  const options = {
+  const externalTools = await collectExternalToolSchemas(chatParams.selectedMcpServers);
+  const allSkills = skillRegistry.getAll();
+  const availableEngines = getAvailableSearchEngines();
+  const { mcpToolSchemas, skillContents, skillEmbeddedTools } =
+    buildToolCatalog(allSkills, availableEngines, externalTools);
+
+  const options: SendOptions = {
     // ChatParams
     modelId: chatParams.modelId || undefined,
     temperature: chatParams.temperature,
@@ -474,10 +481,7 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
     // ========== MCP 工具 Schema 注入 ==========
     // 从 mcpService 获取选中服务器的工具 Schema，传递给后端
     // 后端直接使用这些 Schema 注入到 LLM，而不需要自己连接 MCP 服务器
-    mcpToolSchemas: await host.collectMcpToolSchemas(
-      chatParams.selectedMcpServers,
-      authoritativeToolSkillIds,
-    ),
+    mcpToolSchemas,
 
     // 搜索引擎（从 chatParams 获取选中的引擎）
     searchEngines: chatParams.selectedSearchEngines,
@@ -520,12 +524,8 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
   // backend can service load_skills. Rejected skills are represented only by
   // a non-sensitive admission error; their content, metadata, and schemas
   // never cross the frontend/backend boundary.
-  const allSkills = skillRegistry.getAll();
-  if (allSkills.length > 0) {
-    const skillContents: Record<string, string> = {};
-    const replaySkillContents: Record<string, string> = {};
+  if (allSkills.length > 0 || Object.keys(skillContents).length > 0) {
     const skillDependencies: Record<string, string[]> = {};
-    const skillEmbeddedTools: Record<string, Array<{ name: string; description?: string; inputSchema?: unknown }>> = {};
     const skillPackageRoots: Record<string, string> = {};
     const skillAdmissionErrors: Record<string, string> = {};
     for (const skill of allSkills) {
@@ -536,16 +536,11 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
         continue;
       }
       skillContents[skill.id] = renderSkillContentWithArtifact(skill);
-      replaySkillContents[skill.id] = renderSkillContentWithArtifact(skill);
       if (Array.isArray(skill.dependencies) && skill.dependencies.length > 0) {
         skillDependencies[skill.id] = skill.dependencies.filter(Boolean);
       }
       if (skill.embeddedTools && skill.embeddedTools.length > 0) {
-        skillEmbeddedTools[skill.id] = skill.embeddedTools.map(tool => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-        }));
+        skillEmbeddedTools[skill.id] = skill.embeddedTools.map(tool => skillToolSchema(tool, availableEngines));
       }
       if (
         authoritativeToolSkillIds.includes(skill.id) &&
@@ -556,22 +551,22 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
       }
     }
     if (Object.keys(skillContents).length > 0) {
-      (options as Record<string, unknown>).skillContents = skillContents;
-      (options as Record<string, unknown>).replaySkillContents = replaySkillContents;
+      options.skillContents = skillContents;
+      options.replaySkillContents = { ...skillContents };
       console.log(LOG_PREFIX, '[TransientSkills] Injected skill contents:', Object.keys(skillContents).length);
     }
     if (Object.keys(skillDependencies).length > 0) {
-      (options as Record<string, unknown>).skillDependencies = skillDependencies;
+      options.skillDependencies = skillDependencies;
     }
     if (Object.keys(skillEmbeddedTools).length > 0) {
-      (options as Record<string, unknown>).skillEmbeddedTools = skillEmbeddedTools;
+      options.skillEmbeddedTools = skillEmbeddedTools;
       console.log(LOG_PREFIX, '[TransientSkills] Injected skill embeddedTools:', Object.keys(skillEmbeddedTools).length);
     }
     if (Object.keys(skillPackageRoots).length > 0) {
-      (options as Record<string, unknown>).skillPackageRoots = skillPackageRoots;
+      options.skillPackageRoots = skillPackageRoots;
       console.log(LOG_PREFIX, '[TransientSkills] Injected skill package roots:', Object.keys(skillPackageRoots).length);
     }
-    (options as Record<string, unknown>).skillAdmissionErrors = skillAdmissionErrors;
+    options.skillAdmissionErrors = skillAdmissionErrors;
   }
 
   // 🔧 调试日志：记录发送选项（包含 modelId）
@@ -601,121 +596,88 @@ export async function buildSendOptions(host: TauriAdapterHost, snapshot?: BuildS
   return options;
 }
 
-/**
- * 从 mcpService 收集选中 MCP 服务器的工具 Schema
- *
- * 🔧 2026-01-11 重构：总是注入内置工具，确保工具化检索模式可用
- * 🔧 2026-01-20 重构：支持渐进披露模式，按需加载工具
- *
- * 返回工具 Schema 数组，格式与 OpenAI function calling 兼容：
- * - name: 工具名称（可能带命名空间前缀）
- * - description: 工具描述
- * - inputSchema: JSON Schema 定义参数
- */
-export async function collectMcpToolSchemas(
-  host: TauriAdapterHost,
-  selectedServerIds?: string[],
-  loadedSkillIds?: string[],
-): Promise<Array<{ name: string; serverId?: string; description?: string; inputSchema?: unknown }>> {
-  const schemas: Array<{ name: string; serverId?: string; description?: string; inputSchema?: unknown }> = [];
+type McpToolSchema = NonNullable<SendOptions['mcpToolSchemas']>[number];
 
-  // 渐进披露模式：只注入 load_skills 元工具 + 已加载的 Skills 工具
-  // 完全替代 builtinMcpServer.ts，不再支持旧的全量注入模式
-  schemas.push(LOAD_SKILLS_TOOL_SCHEMA);
-  console.log(LOG_PREFIX, '[ProgressiveDisclosure] Injected load_skills meta-tool');
-
-  // 注入已加载的 Skills 工具（动态过滤 web_search 引擎）
-  // 关键：已加载技能的真实工具定义应来自会话 loadedSkills 缓存；
-  // 当只有结构化 loadedSkillIds 可用时，需回退读取 skill.embeddedTools。
-  const loadedToolsByKey = new Map<string, { name: string; description?: string; inputSchema?: unknown }>();
-  const appendLoadedTool = (tool: { name: string; description?: string; inputSchema?: unknown }) => {
-    if (!tool?.name) return;
-    const key = tool.name;
-    if (!loadedToolsByKey.has(key)) {
-      loadedToolsByKey.set(key, tool);
-    }
-  };
-
-  // Re-check current admission so stale session caches cannot retain schemas
-  // after a skill is disabled, becomes untrusted, or loses a requirement.
-  for (const loadedSkill of getLoadedSkills(host.sessionId)) {
-    const skill = skillRegistry.get(loadedSkill.id);
-    if (!skill || !getRegisteredSkillRuntimeAdmission(skill).allowed) continue;
-    for (const tool of loadedSkill.tools) {
-      appendLoadedTool(tool);
-    }
+export function skillToolSchema(tool: ToolSchema, availableEngines: readonly string[]): ToolSchema {
+  const { name, description, inputSchema } = tool;
+  if (name !== 'builtin-web_search' || availableEngines.length === 0) {
+    return { name, description, inputSchema };
   }
-
-  const effectiveLoadedSkillIds = Array.isArray(loadedSkillIds)
-    ? loadedSkillIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
-    : [];
-  for (const skillId of effectiveLoadedSkillIds) {
-    const skill = skillRegistry.get(skillId);
-    if (!skill || !getRegisteredSkillRuntimeAdmission(skill).allowed) continue;
-    const embeddedTools = skill?.embeddedTools ?? [];
-    for (const tool of embeddedTools) {
-      appendLoadedTool(tool);
-    }
-  }
-
-  const loadedTools = Array.from(loadedToolsByKey.values());
-  const availableEngines = getAvailableSearchEngines();
-  for (const tool of loadedTools) {
-    let inputSchema = tool.inputSchema;
-    // 🔧 动态注入可用搜索引擎到 web_search 工具，避免 LLM 尝试未配置的引擎
-    if (tool.name === 'builtin-web_search' && availableEngines.length > 0) {
-      const schemaObj = inputSchema as unknown as Record<string, unknown>;
-      const existingProps = (schemaObj?.properties as Record<string, unknown>) ?? {};
-      const newProps = {
-        ...existingProps,
+  return {
+    name, description,
+    inputSchema: {
+      ...inputSchema,
+      properties: {
+        ...inputSchema.properties,
         engine: {
+          ...inputSchema.properties.engine,
           type: 'string',
-          enum: availableEngines,
+          enum: [...availableEngines],
           description: `可用的搜索引擎：${availableEngines.join(', ')}。如果不指定，使用默认配置的引擎。`,
         },
-      };
-      inputSchema = { ...schemaObj, properties: newProps } as unknown as typeof inputSchema;
-    }
-    schemas.push({
-      name: tool.name,
-      description: tool.description,
-      inputSchema,
-    });
-  }
-  console.log(LOG_PREFIX, '[ProgressiveDisclosure] Injected loaded skill tools:', loadedTools.length);
+      },
+    },
+  };
+}
 
-  // 收集用户选择的其他 MCP 服务器工具（两种模式都支持）
-  if (selectedServerIds && selectedServerIds.length > 0) {
-    for (const serverId of selectedServerIds) {
-      // 跳过内置服务器（已经注入）
-      if (serverId === BUILTIN_SERVER_ID) {
-        continue;
-      }
-
-      // 从 McpService 缓存获取该服务器的工具列表
-      let tools = McpService.getCachedToolsFor(serverId);
-      if (tools.length === 0) {
-        // 页面重载/首启后缓存为空（WebView 重载清空内存态且尚未重连）：
-        // 发送路径兜底，连接并完成工具发现后再注入，避免模型只看到 load_skills。
-        tools = await McpService.ensureServerTools(serverId);
-      }
-      for (const tool of tools) {
-        schemas.push({
-          name: tool.name,
-          serverId,
-          description: tool.description,
-          inputSchema: tool.input_schema,
-        });
+export function collectHotCoreToolSchemas(allSkills: readonly SkillDefinition[], availableEngines: readonly string[]) {
+  const tools = new Map<string, ToolSchema>();
+  for (const skill of allSkills) {
+    if (!getRegisteredSkillRuntimeAdmission(skill).allowed) continue;
+    for (const tool of skill.embeddedTools ?? []) {
+      if (HOT_CORE_BUILTIN_TOOL_NAMES.includes(tool.name) && !tools.has(tool.name)) {
+        tools.set(tool.name, skillToolSchema(tool, availableEngines));
       }
     }
   }
+  return [...tools.values()].sort((a, b) => compareCodePoints(a.name, b.name));
+}
 
-  console.log(LOG_PREFIX, 'Total MCP tool schemas:', {
-    progressiveDisclosure: true, // 始终启用渐进披露
-    totalCount: schemas.length,
-  });
+export function externalToolSchema(serverId: string, tool: ToolInfo): McpToolSchema {
+  return { name: tool.name, serverId, description: tool.description, inputSchema: tool.input_schema };
+}
 
-  return schemas;
+async function collectExternalToolSchemas(selectedServerIds?: string[]): Promise<McpToolSchema[]> {
+  const external: McpToolSchema[] = [];
+  for (const serverId of new Set(selectedServerIds)) {
+    if (serverId === BUILTIN_SERVER_ID) continue;
+    const tools = await McpService.ensureServerTools(serverId);
+    external.push(...tools.map(tool => externalToolSchema(serverId, tool)));
+  }
+  return external;
+}
+
+export function buildToolCatalog(
+  allSkills: readonly SkillDefinition[],
+  availableEngines: readonly string[],
+  externalTools: McpToolSchema[],
+) {
+  const mcpToolSchemas: McpToolSchema[] = [
+    LOAD_SKILLS_TOOL_SCHEMA, INVOKE_TOOL_SCHEMA, ...collectHotCoreToolSchemas(allSkills, availableEngines),
+  ];
+  const skillContents: Record<string, string> = {};
+  const skillEmbeddedTools: Record<string, McpToolSchema[]> = {};
+  const sorted = [...externalTools].sort((a, b) =>
+    compareCodePoints(a.serverId ?? '', b.serverId ?? '') || compareCodePoints(a.name, b.name));
+  if (sorted.length <= EXTERNAL_MCP_INLINE_TOOL_THRESHOLD) {
+    mcpToolSchemas.push(...sorted);
+  } else {
+    skillEmbeddedTools[EXTERNAL_MCP_SKILL_ID] = sorted;
+    skillContents[EXTERNAL_MCP_SKILL_ID] = [
+      '外部 MCP 工具清单（server_id、tool）。按 <skill_tools> 参数契约调用 builtin-invoke_tool。',
+      ...sorted.map(tool => JSON.stringify([tool.serverId, tool.name])),
+    ].join('\n');
+  }
+  return { mcpToolSchemas, skillContents, skillEmbeddedTools };
+}
+
+export async function collectMcpToolSchemas(
+  _host: TauriAdapterHost,
+  selectedServerIds?: string[],
+  _loadedSkillIds?: string[],
+): Promise<McpToolSchema[]> {
+  const externalTools = await collectExternalToolSchemas(selectedServerIds);
+  return buildToolCatalog(skillRegistry.getAll(), getAvailableSearchEngines(), externalTools).mcpToolSchemas;
 }
 
 /**
