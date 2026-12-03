@@ -19,6 +19,16 @@ import { SettingsMcpPolicyDialog } from './SettingsMcpPolicyDialog';
 import type { McpPolicyModalState, McpPreviewState } from './mcp-editor/types';
 import type { SystemConfig } from './types';
 
+const WIDE_SETTINGS_TABS = new Set([
+  'apis',
+  'models',
+  'plugins',
+  'skills',
+  'data-governance',
+  'mcp',
+  'statistics',
+]);
+
 const SettingsTabFallback = () => {
   const { t } = useTranslation(['settings']);
   return (
@@ -179,6 +189,8 @@ export function SettingsMainContent({
     return <SectionContent entry={activeSectionEntry} getProps={sectionProps} isMobile={isMobile} t={t} />;
   };
 
+  const contentWidthClass = WIDE_SETTINGS_TABS.has(activeTab) ? 'max-w-[64rem]' : 'max-w-[44rem]';
+
   return (
     <div
       id="settings-main-content"
@@ -190,7 +202,7 @@ export function SettingsMainContent({
     >
         {activeCategory && !(mobilePageMode && mobileVendorDetailOpen) && (
           <div className="shrink-0 min-w-0 max-w-full px-4 pt-2 sm:px-5 sm:pt-3 lg:px-8">
-            <div className="mx-auto w-full min-w-0 max-w-[54rem]">
+            <div className={cn('mx-auto w-full min-w-0', contentWidthClass)}>
               <SettingsCategoryHeader
                 category={activeCategory}
                 activeTab={activeTab}
@@ -226,7 +238,7 @@ export function SettingsMainContent({
             )}
           >
           {/* 分区切换：左右对称进出，替代原先只有入场的整树重挂载 */}
-          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className="mx-auto w-full min-w-0 max-w-[54rem]">
+          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className={cn('mx-auto w-full min-w-0', contentWidthClass)}>
             <React.Suspense fallback={<SettingsTabFallback />}>
             <div
               className="min-w-0 max-w-full space-y-6"
