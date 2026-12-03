@@ -1234,7 +1234,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
   return (
     // h-full：MobileSlidingLayout 的内容窗格是普通块级容器（非 flex），flex-1 在其中不生效，
     // 高度会塌缩成内容高度，导致移动端详情覆盖层（absolute inset-0）跟着变矮
-    <div ref={panelRootRef} className="flex h-full min-w-0 flex-1 flex-row overflow-hidden">
+    <div ref={panelRootRef} className="@container/todo-main relative flex h-full min-w-0 flex-1 flex-row overflow-hidden">
       {/* 主列 */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* 顶部工具栏：经典壳桌面端走 useDesktopHeader；Workbench 窗口 portal 进窗口标题栏；移动端由 UnifiedMobileHeader 承载 */}
@@ -1646,14 +1646,14 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         )}
       </div>
 
-      {/* 桌面端详情：右侧抽屉 */}
+      {/* 桌面端详情：宽容器并排，窄分屏 (<680px) 自动转为右侧覆盖抽屉不挤压列表 */}
       {!isSmallScreen && selectedItem && (
         <TodoItemDetail
           key={selectedItem.id}
           item={selectedItem}
           onClose={() => selectItem(null)}
           requestCloseRef={detailCloseGuardRef}
-          className="w-[min(360px,46%)] min-w-[260px] flex-shrink-0 border-l border-[color:var(--shell-seam)] ui-slide-fade-in [--ui-enter-x:32px]"
+          className="absolute inset-y-0 right-0 z-20 w-[min(360px,84%)] min-w-[260px] flex-shrink-0 border-l border-[color:var(--shell-seam)] bg-[color:var(--shell-workspace-panel)] shadow-floating ui-slide-fade-in [--ui-enter-x:32px] @[680px]/todo-main:static @[680px]/todo-main:w-[min(360px,46%)] @[680px]/todo-main:shadow-none"
         />
       )}
     </div>

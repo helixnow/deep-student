@@ -136,8 +136,8 @@ import {
 } from './mediaInteropBridge';
 import { resolveCueBranchTintMap, useMediaTintDarkTheme } from './mediaKeyframeExcerpt';
 
-/** 字幕面板放到右侧所需的最小容器宽度 */
-export const SIDE_LAYOUT_MIN_WIDTH = 720;
+/** 字幕面板放到右侧所需的最小容器宽度（>=900px 确保左侧 16:9 视频不被压出 70% 黑边） */
+export const SIDE_LAYOUT_MIN_WIDTH = 900;
 
 /** 「到点暂停作答」偏好（默认只标记不打断） */
 const PAUSE_AT_CHECKPOINTS_KEY = 'media-study.pauseAtCheckpoints';
