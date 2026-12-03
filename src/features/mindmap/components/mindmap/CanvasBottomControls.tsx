@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Controls,
+  useReactFlow,
   ViewportPortal,
   type Node,
   type OnSelectionChangeParams,
@@ -11,6 +12,7 @@ import {
   CornersOut,
   Hand,
   House,
+  Minus,
   MouseScroll,
   Pencil,
   Plus,
@@ -929,16 +931,20 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
   onAddTopic,
 }) => {
   const { t } = useTranslation('mindmap');
+  const { zoomIn, zoomOut } = useReactFlow();
   const fitShortcut = isMacOS() ? '⌘0' : 'Ctrl+0';
+  const zoomDuration = prefersReducedMotion() ? 0 : 180;
 
   return (
     <>
-      <Controls
-        showInteractive={false}
-        showFitView={false}
-        aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
-        className="mm-canvas-controls"
-      />
+      {isCoarsePointer && (
+        <Controls
+          showInteractive={false}
+          showFitView={false}
+          aria-label={t('canvas.controlsAriaLabel', { defaultValue: '画布控制' })}
+          className="mm-canvas-controls"
+        />
+      )}
       {!presentationMode && isCoarsePointer && !reciteMode && !showMobileToolbar && (
         <div
           className="mm-canvas-touch-actions"
@@ -1043,7 +1049,39 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
             </TooltipContent>
           </Tooltip>
           <span className="mm-canvas-mode-divider" aria-hidden="true" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="mm-canvas-mode-button !min-w-0 !px-1.5"
+                onClick={() => void zoomOut({ duration: zoomDuration })}
+                aria-label={t('embed.zoomOut', { defaultValue: '缩小' })}
+              >
+                <Minus size={13} />
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              {t('embed.zoomOut', { defaultValue: '缩小' })}
+            </TooltipContent>
+          </Tooltip>
           <CanvasZoomIndicator />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="mm-canvas-mode-button !min-w-0 !px-1.5"
+                onClick={() => void zoomIn({ duration: zoomDuration })}
+                aria-label={t('embed.zoomIn', { defaultValue: '放大' })}
+              >
+                <Plus size={13} />
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              {t('embed.zoomIn', { defaultValue: '放大' })}
+            </TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
               <DsButton
