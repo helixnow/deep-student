@@ -1312,7 +1312,7 @@ export default function BatchPracticeWorkspace({
             </DsButton>
           </div>
         )}
-      <div className="flex min-h-0 flex-1">
+      <div className="@container/batch-stage flex min-h-0 flex-1">
         <CustomScrollArea className="min-w-0 flex-1" viewportClassName="px-4 py-6 sm:px-8 sm:py-8">
           {attempt && !hasFilteredMatch ? (
             <div
@@ -1924,7 +1924,7 @@ export default function BatchPracticeWorkspace({
           )}
         </CustomScrollArea>
         {sheetOpen && (
-          <aside className="hidden w-64 shrink-0 overflow-y-auto border-l border-border/35 bg-background/60 p-3.5 md:block">
+          <aside className="hidden w-56 shrink-0 overflow-y-auto border-l border-border/35 bg-background/60 p-3.5 @[900px]/batch-stage:block">
             {sheet}
           </aside>
         )}

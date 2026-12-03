@@ -352,7 +352,8 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
     Number.isFinite(normalizedScore.maxTotal) && normalizedScore.maxTotal > 0 ? formatEssayScore(normalizedScore.maxTotal) : '—';
 
   const canShowRadar = normalizedScore.dimensions.length >= 3;
-  const [chartMode, setChartMode] = useState<'bars' | 'radar'>('radar');
+  // 默认用紧凑分项横条避免 268px 雷达图占据首屏 70% 高度，仍可一键切回雷达图
+  const [chartMode, setChartMode] = useState<'bars' | 'radar'>('bars');
   const showRadar = canShowRadar && chartMode === 'radar';
 
   const ringOffset = mounted

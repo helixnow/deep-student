@@ -1821,7 +1821,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
           questions={questions}
           examName={sessionDetail?.summary?.exam_name || node.name}
           examId={sessionId}
-          inline
+          inline={isSmallContainer}
           isActive={isActive}
         />
         <QuestionHistoryView
