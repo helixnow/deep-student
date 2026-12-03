@@ -490,8 +490,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
                         <span className={cn('font-medium', isIeltsBand ? 'text-primary' : GRADE_TEXT_CLASS[dimGrade])}>
                           {formatEssayScore(dim.score)}
                         </span>
-                        <span className="text-muted-foreground/50 mx-0.5">/</span>
-                        <span className="text-muted-foreground/50">{formatEssayScore(dim.maxScore)}</span>
+                        <span className="text-muted-foreground/50">/{formatEssayScore(dim.maxScore)}</span>
                       </span>
                     </div>
                     <div className="h-[3px] bg-foreground/[0.06] rounded-full overflow-hidden">

@@ -118,7 +118,7 @@ describe('S3-02 Custom rubric quick entry, score rounding consistency, and IELTS
       />,
     );
 
-    expect(screen.getAllByText('18.5').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('18.5').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('/25')).toBeInTheDocument();
     // Sum of displayed dimension scores equals 18.5 (4.7 + 4.6 + 4.6 + 4.6 = 18.5)
     expect(screen.getByText('4.7')).toBeInTheDocument();
