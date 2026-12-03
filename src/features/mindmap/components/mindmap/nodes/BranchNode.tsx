@@ -476,7 +476,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     border: 'none',
     boxShadow: 'none',
     borderRadius: hasCustomBg ? '6px' : '0px',
-    padding: hasCustomBg ? '3px 8px 4px 8px' : '2px 4px',
+    padding: hasCustomBg ? '4px 8px 5px 8px' : (nodeTheme?.padding || '4px 6px 5px'),
     borderBottom: '1.5px solid var(--mm-underline-color, var(--mm-border))',
   } : {
     background: hasCustomBg ? data.style!.bgColor : themeBg,
