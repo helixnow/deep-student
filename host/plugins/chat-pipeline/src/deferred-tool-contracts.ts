@@ -10,14 +10,17 @@ import {
 export const DEFERRED_TOOLS_TAG = '<skill_tools>';
 export const DEFERRED_TOOLS_END_TAG = '</skill_tools>';
 export const WIRE_TOOL_REPLAY_PREFIX = '__ds_wire_tool_v1__:';
+export const TOOL_ROUND_REPLAY_PREFIX = '__ds_tool_round_v1__:';
 
 export interface WireToolReplayEnvelope {
   wireToolName: string;
   wireToolInput: unknown;
+  toolRoundId?: string | null;
 }
 
 export function encodeWireToolReplay(envelope: WireToolReplayEnvelope): string {
-  return WIRE_TOOL_REPLAY_PREFIX + JSON.stringify(envelope);
+  const { toolRoundId, ...wire } = envelope;
+  return WIRE_TOOL_REPLAY_PREFIX + JSON.stringify(toolRoundId?.trim() ? envelope : wire);
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -42,10 +45,34 @@ export function decodeWireToolReplay(raw: string | null | undefined): WireToolRe
     if (typeof obj?.wireToolName !== 'string' || !obj.wireToolName.trim() || !Object.hasOwn(obj, 'wireToolInput')) {
       return null;
     }
-    return { wireToolName: obj.wireToolName, wireToolInput: obj.wireToolInput };
+    const wire: WireToolReplayEnvelope = { wireToolName: obj.wireToolName, wireToolInput: obj.wireToolInput };
+    if (typeof obj.toolRoundId === 'string' && obj.toolRoundId.trim() !== '') wire.toolRoundId = obj.toolRoundId;
+    return wire;
   } catch {
     return null;
   }
+}
+
+export interface DecodedToolBlockReplay {
+  wire: WireToolReplayEnvelope | null;
+  toolRoundId: string | null;
+}
+
+export function encodeToolBlockReplay(
+  wire: WireToolReplayEnvelope | null | undefined,
+  toolRoundId?: string | null,
+): string | null {
+  const roundId = typeof toolRoundId === 'string' && toolRoundId.trim() !== '' ? toolRoundId.trim() : null;
+  if (wire != null) return encodeWireToolReplay(roundId ? { ...wire, toolRoundId: roundId } : wire);
+  return roundId === null ? null : TOOL_ROUND_REPLAY_PREFIX + roundId;
+}
+
+export function decodeToolBlockReplay(raw: string | null | undefined): DecodedToolBlockReplay {
+  if (raw?.startsWith(TOOL_ROUND_REPLAY_PREFIX)) {
+    return { wire: null, toolRoundId: raw.slice(TOOL_ROUND_REPLAY_PREFIX.length).trim() || null };
+  }
+  const wire = decodeWireToolReplay(raw);
+  return { wire, toolRoundId: wire?.toolRoundId ?? null };
 }
 
 // Schema objects can arrive with a different property insertion order on replay.

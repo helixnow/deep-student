@@ -119,6 +119,35 @@ describe('deferred tools through the provider and SQLite', () => {
     expect(warnings.filter(w => /digest mismatch|skill_digest_generation_signal/.test(w))).toEqual([]);
   });
 
+  it('preserves every request prefix through sequential invocations without thinking and SQLite replay', async () => {
+    const id = 'tail-sequential', send = session(id);
+    const getSession = call('get', invoke, { tool: read, args: { session_id: id } });
+    const listSessions = call('list', invoke, { tool: list, args: {} });
+    rounds.push(loadSkill(), calls(getSession), calls(listSessions), answer('First answer.'), answer('Second answer.'));
+
+    const blocks = await send(1);
+    expect(blocks.filter(b => b.toolName === read || b.toolName === list)).toMatchObject([
+      { toolName: read, status: 'success' }, { toolName: list, status: 'success' },
+    ]);
+    expect(requests).toHaveLength(4);
+    const live = requests[3]!.messages;
+    expect(live.slice(-4)).toMatchObject([
+      { role: 'assistant', tool_calls: [getSession] }, { role: 'tool', tool_call_id: 'get' },
+      { role: 'assistant', tool_calls: [listSessions] }, { role: 'tool', tool_call_id: 'list' },
+    ]);
+
+    await send(2);
+    expect(requests).toHaveLength(5);
+    for (let k = 1; k < requests.length; k++) {
+      const previous = requests[k - 1]!.messages;
+      const prefix = requests[k]!.messages.slice(0, previous.length);
+      expect(JSON.stringify(prefix), `request ${k + 1} prefix`).toBe(JSON.stringify(previous));
+    }
+    const replay = requests[4]!.messages;
+    expect(JSON.stringify(replay.slice(0, -1))).toBe(JSON.stringify([...live, { role: 'assistant', content: 'First answer.' }]));
+    expect(replay.at(-1)?.content).toContain('Read session, turn 2.');
+  });
+
   it('reports the required signature then executes corrected JSON-string args and replays both envelopes', async () => {
     const id = 'tail-correct', send = session(id);
     const execute = vi.spyOn(sessionExecutor(), 'execute');

@@ -315,6 +315,9 @@ export class ToolRounds implements ToolRoundRunner {
     const pending = ctx.pendingReasoningForApi;
     const withReasoning = results.map((result, index) => index === 0
       ? { ...result, reasoningContent: pending, thoughtSignature: signature } : result);
+    for (const result of withReasoning) {
+      if (result.toolCallId != null && result.toolCallId !== '') ctx.toolRoundIdByToolCallId.set(result.toolCallId, roundId);
+    }
     const firstId = withReasoning[0]?.toolCallId;
     assignToolRoundReasoningItems(ctx.responseReasoningByToolCallId as Map<string, JsonValue>,
       adapter.getResponseReasoningItems() as [string | null, JsonValue][], firstId == null || firstId === '' ? null : firstId);

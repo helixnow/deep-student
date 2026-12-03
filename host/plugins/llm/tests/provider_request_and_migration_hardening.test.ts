@@ -224,15 +224,15 @@ describe('Built-in API key preservation & 3-way migration edge cases', () => {
 });
 
 describe('prepared_request hardening (DashScope tool-loop, prompt_cache_key, affinity, Moonshot)', () => {
-  it('never rewrites role:tool string content into array and walks backward to last cacheable user/assistant message', () => {
-    const qwenConfig = makeConfig({
-      providerType: 'qwen',
-      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      model: 'qwen3.7-plus',
-      apiProtocol: 'openai_chat_completions',
-    });
+  it.each([
+    ['qwen', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen3.7-plus'],
+    ['openrouter', 'https://openrouter.ai/api/v1', 'qwen/qwen3.7-plus'],
+    ['openrouter', 'https://openrouter.ai/api/v1', 'anthropic/claude-sonnet-4-5'],
+  ])('preserves tool strings and marks the preceding conversation for %s %s %s', (providerType, baseUrl, model) => {
+    const config = makeConfig({ providerType, baseUrl, model, apiProtocol: 'openai_chat_completions' });
     const body: JsonValue = {
-      model: 'qwen3.7-plus',
+      model,
+      tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
       messages: [
         { role: 'system', content: 'sys prompt' },
         { role: 'user', content: 'search 42' },
@@ -245,13 +245,49 @@ describe('prepared_request hardening (DashScope tool-loop, prompt_cache_key, aff
       ],
       stream: true,
     };
-    const req = preparePlainProviderRequest(providerAdapterForConfig(qwenConfig), qwenConfig, body, 'k', 's1', 'test');
+    const req = preparePlainProviderRequest(providerAdapterForConfig(config), config, body, 'k', 's1', 'test');
+    if (model.startsWith('anthropic/')) {
+      expect(req.body).toHaveProperty('cache_control', { type: 'ephemeral' });
+      expect(req.body).toHaveProperty('tools.0.cache_control', { type: 'ephemeral' });
+    } else {
+      expect(req.body).not.toHaveProperty('cache_control');
+      expect(req.body).not.toHaveProperty('tools.0.cache_control');
+    }
     const msgs = (req.body as { messages: Array<{ role: string; content: unknown }> }).messages;
     expect(msgs[0]!.content).toEqual([{ type: 'text', text: 'sys prompt', cache_control: { type: 'ephemeral' } }]);
     expect(msgs[1]!.content).toEqual([{ type: 'text', text: 'search 42', cache_control: { type: 'ephemeral' } }]);
     expect(msgs[2]!.content).toBe('');
     // Critical: role: 'tool' MUST stay a plain string!
     expect(msgs[3]!.content).toBe('{"result":42}');
+  });
+
+  it.each([
+    ['https://api.mistral.ai/v1', 'mistral-large-latest', 'short'],
+    ['https://api.deepseek.com/v1', 'deepseek-chat', 'short'],
+    ['https://api.openai.com/v1', 'gpt-5.2', 'short'],
+    ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen3.7-plus', 'short'],
+    ['https://qianfan.baidubce.com/v2', 'ernie-5.5', 'short'],
+    ['https://openrouter.ai/api/v1', 'qwen/qwen3.7-plus', 'short'],
+    ['https://openrouter.ai/api/v1', 'anthropic/claude-sonnet-4-5', 'none'],
+    ['https://relay.example.com/v1', 'anthropic/claude-sonnet-4-5', 'short'],
+  ])('strips leaked top-level cache_control at %s for %s with %s retention', (baseUrl, model, retention) => {
+    const result = { role: 'tool', tool_call_id: 'c1', content: '42' };
+    const { body } = new OpenAIAdapter().buildRequest(baseUrl, 'k', model, {
+      messages: [result], cache_retention: retention, cache_control: { type: 'ephemeral' },
+    });
+    expect(body).not.toHaveProperty('cache_control');
+    expect(body).toHaveProperty('messages', [result]);
+  });
+
+  it('keeps Mistral tool results as strings through final request normalization', () => {
+    const cfg = makeConfig({ providerType: 'mistral', baseUrl: 'https://api.mistral.ai/v1',
+      model: 'mistral-large-latest', apiProtocol: 'openai_chat_completions' });
+    const result = { role: 'tool', tool_call_id: 'a12345678', content: '42' };
+    const { body } = preparePlainProviderRequest(providerAdapterForConfig(cfg), cfg, {
+      model: cfg.model, messages: [result], cache_control: { type: 'ephemeral' },
+    }, 'k', 'sess', 'test');
+    expect(body).not.toHaveProperty('cache_control');
+    expect(body).toHaveProperty('messages.0.content', '42');
   });
 
   it('strips prompt_cache_key on disallowed providers and enablePromptCacheKey:false, skips affinity on none, and supports kimi host', () => {

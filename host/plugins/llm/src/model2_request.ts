@@ -15,7 +15,9 @@ import { isTransientSkillMessage } from './injection.ts';
 import { logDebug, logInfo, logWarn } from './logging.ts';
 import { sanitizeRequestBodyForAudit } from './audit.ts';
 import { isOfficialDeepseekFlashResponses } from './deepseek_files.ts';
+import { isGpt56OrNewerModel } from '../../llm-providers/api.ts';
 import { providerSupportsLongCacheRetention, resolveToolChoicePreservingCache } from './prompt_cache.ts';
+import { resolvesToOfficialOpenai } from './protocol.ts';
 
 export interface WebSearchFallback {
   call(input: { window: UnifiedModel2StreamInput['window']; streamEvent: string; memoryEnabled: boolean | null;
@@ -170,14 +172,15 @@ export async function buildModel2Request(config: ApiConfig, input: UnifiedModel2
   if (!isMainChat) {
     body.cache_retention = 'none';
     delete body.cacheRetention;
-  } else if (explicitExtraRetention === 'none') {
-    body.cache_retention = 'none';
+  } else if (explicitExtraRetention !== undefined) {
+    body.cache_retention = explicitExtraRetention === 'long' && !providerSupportsLongCacheRetention(config.providerType)
+      && !resolvesToOfficialOpenai(config.providerType, config.baseUrl) ? 'short' : explicitExtraRetention;
     delete body.cacheRetention;
-  } else if (explicitExtraRetention === 'long') {
-    body.cache_retention = providerSupportsLongCacheRetention(config.providerType) ? 'long' : 'short';
-    delete body.cacheRetention;
-  } else if (explicitExtraRetention === 'short' || !hasExplicitOpenAiCacheParam) {
-    body.cache_retention = 'short';
+  } else if (!hasExplicitOpenAiCacheParam) {
+    // Official OpenAI <= gpt-5.5 offers free 24h extended cache retention; >= gpt-5.6 defaults to 30m ('short') to avoid 12h write surcharge.
+    const freeLongDefault = resolvesToOfficialOpenai(config.providerType, config.baseUrl)
+      && !isGpt56OrNewerModel(config.model);
+    body.cache_retention = freeLongDefault ? 'long' : 'short';
     delete body.cacheRetention;
   }
   const error = checkRequestInputBudget(body, effectiveRequestInputLimit(config, input.maxInputTokensOverride), config,

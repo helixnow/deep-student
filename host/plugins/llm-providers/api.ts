@@ -41,7 +41,7 @@ export interface ProviderAdapter {
 
 export type ProviderKind = 'openai' | 'openai_responses' | 'anthropic' | 'gemini';
 export type { CacheRetention } from './src/providers/provider-utils.ts';
-export { clampPromptCacheKey, isQwenCacheWhitelistedModel, safeParseUrl } from './src/providers/provider-utils.ts';
+export { clampPromptCacheKey, isGpt56OrNewerModel, isQwenCacheWhitelistedModel, safeParseUrl } from './src/providers/provider-utils.ts';
 export {
   OpenAIAdapter, endpointSupportsStreamIncludeUsage, openaiEndpointUrl,
   normalizeOllamaRootBaseUrl, normalizeOpenaiNonstreamResponse, sanitizeOpenaiRequestBody,

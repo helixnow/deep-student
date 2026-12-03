@@ -1,7 +1,7 @@
 /** history.rs:828–1119 and context.rs:638–752 — shared live/replay data shaping. */
 import type { CanonicalContentPart, ChatMessage, MessageBlock, MessageMeta, ToolResultInfo } from '../../chat/api.ts';
 import type { BlockReplayData, JsonValue } from '../api.ts';
-import { decodeWireToolReplay, type WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
+import { decodeToolBlockReplay, type WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
 import { sanitizeRetrievalOutputForLlm } from './citations.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
 import { nowEpochNanos, toRfc3339Opts } from '../../../platform/time/index.ts';
@@ -97,12 +97,16 @@ export function modelToolOutput(name: string, output: unknown): unknown {
 
 function toolPair(id: string, name: string, input: unknown, output: unknown, success: boolean,
   error: string | null, roundText: string, reasoning: string | null, signature: string | null,
-  reasoningItem: unknown, sourceBlockId?: string | null, wire?: WireToolReplayEnvelope | null): [LegacyChatMessage, LegacyChatMessage] {
+  reasoningItem: unknown, sourceBlockId?: string | null, wire?: WireToolReplayEnvelope | null,
+  toolRoundId?: string | null): [LegacyChatMessage, LegacyChatMessage] {
   const assistant = historyMessage('assistant', roundText);
   assistant.thinking_content = reasoning;
   assistant.thought_signature = signature;
   assistant.tool_call = { id, tool_name: wire?.wireToolName ?? name, args_json: cloneAgentJson(wire ? wire.wireToolInput : input) };
-  assistant.metadata = reasoningItem === undefined ? null : { openai_responses_reasoning_item: structuredClone(reasoningItem) };
+  const assistantMeta: Record<string, unknown> = {};
+  if (reasoningItem !== undefined) assistantMeta.openai_responses_reasoning_item = structuredClone(reasoningItem);
+  if (toolRoundId != null && toolRoundId !== '') assistantMeta.tool_round_id = toolRoundId;
+  assistant.metadata = Object.keys(assistantMeta).length > 0 ? assistantMeta : null;
   const projected = modelToolOutput(name, output);
   const content = !success && error != null && error !== '' ? `Error: ${error}` : JSON.stringify(projected) ?? '';
   const tool = historyMessage('tool', content);
@@ -118,7 +122,7 @@ export function buildToolRoundMessages(meta: MessageMeta | null | undefined, rep
   block: MessageBlock, entryThinking: string | null, replayReasoning = true): [LegacyChatMessage, LegacyChatMessage] {
   const id = replay?.toolCallId == null || replay.toolCallId === '' ? `tc_${block.id.replaceAll('blk_', '')}` : replay.toolCallId;
   const result = meta?.toolResults?.find(value => value.blockId === block.id || value.toolCallId === id);
-  const wire = decodeWireToolReplay(replay?.llmContent);
+  const { wire, toolRoundId } = decodeToolBlockReplay(replay?.llmContent);
   // The load_skills executor uses the default budget, while its UI block retains the full catalog.
   const output = block.toolName === 'builtin-load_skills'
     ? applyToolResultBudget((block.toolOutput ?? null) as AgentJson, DEFAULT_TOOL_RESULT_CHAR_BUDGET)
@@ -126,16 +130,18 @@ export function buildToolRoundMessages(meta: MessageMeta | null | undefined, rep
   return toolPair(id, block.toolName ?? '', block.toolInput ?? null, output,
     block.status === 'success', block.error ?? null, replay?.roundText ?? '',
     replayReasoning ? result?.reasoningContent ?? entryThinking : null, replayReasoning ? result?.thoughtSignature ?? null : null,
-    replayReasoning ? meta?.responseReasoningItems?.[id] : undefined, block.id, wire);
+    replayReasoning ? meta?.responseReasoningItems?.[id] : undefined, block.id, wire, toolRoundId);
 }
 
 export function allToolResultsToMessages(results: readonly ToolResultInfo[], roundTexts: ReadonlyMap<string, string>,
-  reasoningItems: ReadonlyMap<string, unknown>, wireReplays?: ReadonlyMap<string, WireToolReplayEnvelope>): LegacyChatMessage[] {
+  reasoningItems: ReadonlyMap<string, unknown>, wireReplays?: ReadonlyMap<string, WireToolReplayEnvelope>,
+  toolRoundIds?: ReadonlyMap<string, string>): LegacyChatMessage[] {
   return results.flatMap(result => toolPair(result.toolCallId ?? '', result.toolName, result.input, result.output,
     result.success, result.error ?? null, result.toolCallId == null ? '' : roundTexts.get(result.toolCallId) ?? '',
     result.reasoningContent ?? null, result.thoughtSignature ?? null,
     result.toolCallId == null ? undefined : reasoningItems.get(result.toolCallId), result.blockId ?? null,
-    result.toolCallId == null ? null : wireReplays?.get(result.toolCallId) ?? null));
+    result.toolCallId == null ? null : wireReplays?.get(result.toolCallId) ?? null,
+    result.toolCallId == null ? null : toolRoundIds?.get(result.toolCallId) ?? null));
 }
 
 export function activeVariantArtifactsByUser(messages: readonly ChatMessage[]): Map<string, CanonicalContentPart[]> {

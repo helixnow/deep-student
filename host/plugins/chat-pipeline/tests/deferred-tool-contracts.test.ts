@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { BUILTIN_INVOKE_TOOL_NAME, isInvokeToolName, prepareExternalToolSchema } from '../src/canonical-tools.ts';
 import {
-  composeSkillBodyWithDeferredTools, decodeWireToolReplay, encodeWireToolReplay,
-  formatDeferredToolContracts, formatSingleToolSignature, unwrapInvokeToolCall, WIRE_TOOL_REPLAY_PREFIX,
+  composeSkillBodyWithDeferredTools, decodeToolBlockReplay, decodeWireToolReplay, encodeToolBlockReplay, encodeWireToolReplay,
+  formatDeferredToolContracts, formatSingleToolSignature, TOOL_ROUND_REPLAY_PREFIX, unwrapInvokeToolCall, WIRE_TOOL_REPLAY_PREFIX,
 } from '../src/deferred-tool-contracts.ts';
 
 const list: McpToolSchema = {
@@ -53,6 +53,32 @@ describe('deferred tool contracts', () => {
     expect(composeSkillBodyWithDeferredTools('raw\n', [list], staticNames)).toBe('raw\n');
     expect(composeSkillBodyWithDeferredTools('', null)).toBe('');
     expect(formatDeferredToolContracts([list])).not.toContain('server_id');
+  });
+
+  it('persists a trimmed round ID for both invoked and direct tools', () => {
+    const wire = { wireToolName: 'invoke_tool', wireToolInput: { tool: list.name } };
+    const toolRoundId = 'tool-round-1';
+    expect(decodeToolBlockReplay(encodeToolBlockReplay(wire, ' tool-round-1 ')))
+      .toEqual({ wire: { ...wire, toolRoundId }, toolRoundId });
+    const direct = encodeToolBlockReplay(null, ' tool-round-1 ');
+    expect(direct).toBe(TOOL_ROUND_REPLAY_PREFIX + toolRoundId);
+    expect(decodeToolBlockReplay(direct)).toEqual({ wire: null, toolRoundId });
+  });
+
+  it('preserves the original wire bytes when the round ID is missing or blank', () => {
+    const wire = { wireToolName: 'invoke_tool', wireToolInput: null };
+    const raw = WIRE_TOOL_REPLAY_PREFIX + JSON.stringify(wire);
+    for (const toolRoundId of [undefined, null, '', '  ']) {
+      expect(encodeToolBlockReplay({ ...wire, toolRoundId })).toBe(raw);
+      expect(encodeToolBlockReplay(undefined, toolRoundId)).toBeNull();
+    }
+    expect(decodeToolBlockReplay(raw)).toEqual({ wire, toolRoundId: null });
+  });
+
+  it('ignores absent or malformed tool block replay data', () => {
+    for (const raw of [undefined, null, 'legacy text', TOOL_ROUND_REPLAY_PREFIX + ' ', WIRE_TOOL_REPLAY_PREFIX + '{']) {
+      expect(decodeToolBlockReplay(raw)).toEqual({ wire: null, toolRoundId: null });
+    }
   });
 
   it('round-trips wire numerals byte for byte and rejects malformed envelopes', () => {

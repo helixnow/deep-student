@@ -69,6 +69,7 @@ export class PipelineContext {
   globalBlockIndex = 0;
   pendingReasoningForApi: string | null = null;
   readonly wireToolReplayByToolCallId = new Map<string, WireToolReplayEnvelope>();
+  readonly toolRoundIdByToolCallId = new Map<string, string>();
   roundTextByToolCallId = new Map<string, string>();
   responseReasoningByToolCallId = new Map<string, unknown>();
   responseWebSearchItems: unknown[] = [];
@@ -139,7 +140,7 @@ export class PipelineContext {
 
   allToolResultsToMessages(): LegacyChatMessage[] {
     return allToolResultsToMessages(this.toolResults, this.roundTextByToolCallId, this.responseReasoningByToolCallId,
-      this.wireToolReplayByToolCallId);
+      this.wireToolReplayByToolCallId, this.toolRoundIdByToolCallId);
   }
 
   addToolResults(results: readonly ToolResultInfo[]): void {

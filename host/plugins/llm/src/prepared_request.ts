@@ -168,6 +168,9 @@ function applyChatCacheControlPolicy(
     }
     if (lastSystem !== null) markMessageCacheControl(lastSystem, marker);
     if (lastConversationMsg !== null) markMessageCacheControl(lastConversationMsg, marker);
+    if (mode === 'anthropic_3' && asObject(body.messages.at(-1))?.role === 'tool') {
+      body.cache_control = structuredClone(marker);
+    }
   }
   return true;
 }

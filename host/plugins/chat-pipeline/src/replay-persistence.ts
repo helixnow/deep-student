@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { MessageBlock } from '../../chat/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { ReplaySidecarWriter } from '../api.ts';
-import { encodeWireToolReplay } from './deferred-tool-contracts.ts';
+import { encodeToolBlockReplay } from './deferred-tool-contracts.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 
 export type ReadMessageBlocks = (conn: SqlExecutor, messageId: string) => readonly Pick<MessageBlock, 'id' | 'type'>[];
@@ -132,8 +132,9 @@ export function persistReplaySidecar(conn: SqlExecutor, execution: PipelineConte
     if (blockId == null || (dirtyBlocks !== null && !dirtyBlocks.has(blockId))) continue;
     const toolCallId = result.toolCallId;
     if (toolCallId == null || toolCallId === '') continue;
-    const wire = execution.wireToolReplayByToolCallId.get(toolCallId);
-    writer.updateBlockReplayWithConn(conn, blockId, { llmContent: wire ? encodeWireToolReplay(wire) : null, toolCallId,
+    const wire = execution.wireToolReplayByToolCallId.get(toolCallId) ?? null;
+    const toolRoundId = execution.toolRoundIdByToolCallId.get(toolCallId) ?? null;
+    writer.updateBlockReplayWithConn(conn, blockId, { llmContent: encodeToolBlockReplay(wire, toolRoundId), toolCallId,
       roundText: execution.roundTextByToolCallId.get(toolCallId) ?? null });
   }
 }

@@ -110,6 +110,31 @@ describe('anthropic adapter', () => {
     expect(request.messages[0].content[0].cache_control).toEqual(ephemeral());
   });
 
+  it('keeps the previous tool-result breakpoint across a long parallel tool round', () => {
+    const call = (id: string) => ({ id, type: 'function', function: { name: 'lookup', arguments: '{}' } });
+    const result = (id: string) => ({ role: 'tool', tool_call_id: id, content: 'found' });
+    const calls = Array.from({ length: 21 }, (_, i) => call(`next_${i}`));
+    const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
+      tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+      messages: [
+        { role: 'system', content: 'instructions' },
+        { role: 'user', content: 'search' },
+        { role: 'assistant', content: '', tool_calls: [call('first')] },
+        result('first'),
+        { role: 'assistant', content: '', tool_calls: calls },
+        ...calls.map(({ id }) => result(id)),
+      ],
+    });
+    expect(request.tools[0].cache_control).toEqual(ephemeral());
+    expect(request.system[0].cache_control).toEqual(ephemeral());
+    const marked = request.messages.flatMap((message: Wire) =>
+      message.content.filter((block: Wire) => block.cache_control));
+    expect(marked).toEqual(['first', 'next_20'].map(tool_use_id => ({
+      type: 'tool_result', tool_use_id, content: [{ type: 'text', text: 'found' }], cache_control: ephemeral(),
+    })));
+    expect(JSON.stringify(request).match(/"cache_control":/g)).toHaveLength(4);
+  });
+
   it('anthropic_preserves_caller_block_level_system_cache_control', () => {
     const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
       messages: [
@@ -1164,7 +1189,10 @@ describe('anthropic caching modes, host gating, thinking hygiene, and granular u
     const request = convert(new AnthropicAdapter(), 'claude-sonnet-5', {
       messages: [
         { role: 'system', content: 'sys', cache_control: null },
-        { role: 'user', content: [{ type: 'text', text: 'hi', cache_control: null }], cache_control: 'invalid' },
+        { role: 'user', content: [
+          { type: 'text', text: 'hi', cache_control: null },
+          { type: 'text', text: 'please look this up' },
+        ], cache_control: 'invalid' },
         { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
         { role: 'tool', tool_call_id: 'call_1', content: 'res', cache_control: null },
       ],
@@ -1174,6 +1202,7 @@ describe('anthropic caching modes, host gating, thinking hygiene, and granular u
     expect(request.system[0].cache_control).toEqual(ephemeral());
     expect(request.tools[0].cache_control).toEqual(ephemeral());
     expect(request.messages[0].content[0].cache_control).toBeUndefined();
+    expect(request.messages[0].content[1].cache_control).toEqual(ephemeral());
     expect(request.messages[2].content[0].cache_control).toEqual(ephemeral());
     expect(JSON.stringify(request)).not.toContain('"cache_control":null');
   });

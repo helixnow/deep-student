@@ -9,8 +9,8 @@
  * `INCOMPLETE_TOOL_ARGUMENTS`。
  *
  * `mergeConsecutiveToolCalls` 对应 `LLMManager::merge_consecutive_tool_calls`：
- * 把连续的单工具调用 assistant 消息合并为一个 `tool_calls` 数组，并在新一轮
- * reasoning 出现时切分轮次，保留 thinking/签名/Responses reasoning item。
+ * 把同轮的单工具调用 assistant 消息合并为一个 `tool_calls` 数组，
+ * 保留 thinking/签名/Responses reasoning item。
  */
 import type { JsonValue } from '../../../platform/errors/api.ts';
 import { rustTrim, rustTrimEnd, utf8ByteLength } from '../../../platform/util/portable.ts';
@@ -276,6 +276,11 @@ function jsonEqual(left: JsonValue | null, right: JsonValue | null): boolean {
   return false;
 }
 
+function toolRoundIdOf(message: ToolCallMessage): string | null {
+  const raw = message.metadata?.tool_round_id;
+  return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : null;
+}
+
 function responseReasoningItemOf(message: ToolCallMessage): JsonValue | null {
   const metadata = message.metadata;
   if (metadata === null || metadata === undefined) return null;
@@ -286,13 +291,14 @@ function responseReasoningItemOf(message: ToolCallMessage): JsonValue | null {
 
 /**
  * `LLMManager::merge_consecutive_tool_calls`：连续的工具调用消息合并为
- * `tool_calls` 数组；遇到新一轮 reasoning（含空字符串）或不同的 Responses
+ * `tool_calls` 数组；遇到新的轮次 ID、新一轮 reasoning（含空字符串）或不同的 Responses
  * reasoning item 时先刷新上一组，工具结果消息紧跟在该组之后。
  */
 export function mergeConsecutiveToolCalls(history: readonly ToolCallMessage[]): MergedChatMessage[] {
   const result: MergedChatMessage[] = [];
   let pendingToolCalls: ToolCall[] = [];
   let pendingToolResults: ToolCallMessage[] = [];
+  let currentRoundId: string | null = null;
   let currentContent = '';
   let currentThinkingContent: string | null = null;
   let currentThoughtSignature: string | null = null;
@@ -309,6 +315,7 @@ export function mergeConsecutiveToolCalls(history: readonly ToolCallMessage[]): 
       responseReasoningItem: currentResponseReasoningItem,
     });
     pendingToolCalls = [];
+    currentRoundId = null;
     currentContent = '';
     currentThinkingContent = null;
     currentThoughtSignature = null;
@@ -323,9 +330,9 @@ export function mergeConsecutiveToolCalls(history: readonly ToolCallMessage[]): 
     if (message.role === 'assistant' && message.toolCall !== null && message.toolCall !== undefined) {
       const toolCall = message.toolCall;
 
-      // 多轮边界：新的 reasoning 文本（包括空字符串）或不同的 Responses
-      // reasoning item 都表示新的一轮；同一轮的并行调用可能把两半拆在不同
-      // 消息里，因此只有「同种字段再次出现」才算新轮。
+      const roundId = toolRoundIdOf(message);
+      const hasNewToolRound = roundId !== null && currentRoundId !== null && roundId !== currentRoundId;
+      // 同轮并行调用的 reasoning 文本与 Responses item 可能分布在两条消息里。
       const hasNewReasoning = message.thinkingContent !== null && message.thinkingContent !== undefined;
       const responseReasoningItem = responseReasoningItemOf(message);
       const hasNewReasoningRound = hasNewReasoning && currentThinkingContent !== null;
@@ -333,9 +340,10 @@ export function mergeConsecutiveToolCalls(history: readonly ToolCallMessage[]): 
         && currentResponseReasoningItem !== null
         && !jsonEqual(currentResponseReasoningItem, responseReasoningItem);
 
-      if (hasNewReasoningRound || hasNewResponseReasoning) flush();
+      if (hasNewToolRound || hasNewReasoningRound || hasNewResponseReasoning) flush();
 
       pendingToolCalls.push(toolCall);
+      if (currentRoundId === null && roundId !== null) currentRoundId = roundId;
 
       if (currentContent === '' && message.content !== '') currentContent = message.content;
 
