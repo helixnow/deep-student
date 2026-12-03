@@ -286,12 +286,12 @@ export const FinderToolbar = React.memo(function FinderToolbar({
   // 触屏图标钮：视觉保持 40px（44px 会溢出 38px 窗口标题栏 chrome），
   // 伪元素 after:-inset-1 外扩 4px 使触控命中区达 48px，明确 ≥44px（对齐 FinderQuickAccess 范式）
   const navButtons = (
-    <div className="finder-toolbar-control-group flex shrink-0 items-center gap-0.5 rounded-xl bg-[color:var(--interactive-hover)]/70 p-0.5">
+    <div className="finder-toolbar-control-group flex shrink-0 items-center gap-0.5">
       <DsButton
         variant="ghost"
         size="icon"
         iconOnly
-        className="pointer-events-auto relative !h-7 !w-7 !p-1 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-background/70"
+        className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
         onClick={onBack}
         disabled={!canGoBack}
         title={t('finder.toolbar.back')}
@@ -303,7 +303,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
         variant="ghost"
         size="icon"
         iconOnly
-        className="pointer-events-auto relative !h-7 !w-7 !p-1 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-background/70"
+        className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
         onClick={onForward}
         disabled={!canGoForward}
         title={t('finder.toolbar.forward')}
@@ -343,7 +343,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
   ) : null;
 
   const viewModeToggle = onViewModeChange ? (
-    <div className="finder-toolbar-control-group pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-xl bg-[color:var(--interactive-hover)]/70 p-0.5">
+    <div className="finder-toolbar-control-group pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg bg-[color:var(--interactive-hover)]/55 p-0.5">
       {(['grid', 'list'] as ViewMode[]).map((mode) => (
         <DsButton
           key={mode}
@@ -351,8 +351,8 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           size="icon"
           iconOnly
           className={cn(
-            "pointer-events-auto relative !h-7 !w-7 !p-1 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-['']",
-            viewMode === mode ? 'bg-background text-foreground shadow-sm' : 'text-foreground/65 hover:bg-background/70'
+            "pointer-events-auto relative !h-7 !w-7 !p-1 rounded-md [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-['']",
+            viewMode === mode ? 'bg-background text-foreground shadow-sm' : 'text-foreground/60 hover:bg-background/60'
           )}
           onClick={() => onViewModeChange(mode)}
           title={mode === 'grid' ? t('finder.viewMode.grid') : t('finder.viewMode.list')}
@@ -374,7 +374,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           variant="ghost"
           size="icon"
           iconOnly
-          className="pointer-events-auto relative !h-8 !w-8 !p-1.5 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] rounded-xl bg-[color:var(--interactive-hover)]/70 text-foreground/70 hover:bg-background"
+          className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
           title={t('finder.toolbar.more')}
           aria-label={t('finder.toolbar.more')}
           data-finder-toolbar-overflow
@@ -401,7 +401,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           variant="ghost"
           size="icon"
           iconOnly
-          className="pointer-events-auto relative !h-8 !w-8 !p-1.5 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] rounded-xl bg-[color:var(--interactive-hover)]/70 text-foreground/70 hover:bg-background"
+          className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
           title={t('finder.toolbar.new')}
           aria-label={t('finder.toolbar.new')}
         >
@@ -432,7 +432,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
               variant="ghost"
               size="icon"
               iconOnly
-              className="pointer-events-auto relative !h-8 !w-8 !p-1.5 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] rounded-xl bg-[color:var(--interactive-hover)]/70 text-foreground/70 hover:bg-background"
+              className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
               title={t('finder.sort.title')}
               aria-label={t('finder.sort.title')}
             >
@@ -450,7 +450,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           variant="ghost"
           size="icon"
           iconOnly
-          className="pointer-events-auto relative !h-8 !w-8 !p-1.5 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] rounded-xl bg-[color:var(--interactive-hover)]/70 text-foreground/70 hover:bg-background"
+          className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
           onClick={onNewFolder}
           title={t('finder.toolbar.newFolder')}
           aria-label={t('finder.toolbar.newFolder')}
@@ -500,7 +500,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
             }
           }}
           className={cn(
-            'h-8 w-full appearance-none rounded-xl border border-transparent bg-[color:var(--interactive-hover)]/70 pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:!text-[16px] text-foreground outline-none placeholder:text-foreground/45 focus:border-[color:var(--border)] focus:bg-background [&::-webkit-search-cancel-button]:hidden',
+            'h-7 w-full appearance-none rounded-lg border border-border/45 bg-background/60 pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:!text-[16px] text-foreground outline-none placeholder:text-foreground/45 focus:border-[color:var(--border)] focus:bg-background [&::-webkit-search-cancel-button]:hidden',
             // 标题栏模式受 38px 窗口 chrome 约束，触屏保持 40px；内嵌顶栏无高度约束，触屏升至 44px 命中区
             titlebarMode ? '[@media(pointer:coarse)]:!h-10' : '[@media(pointer:coarse)]:!min-h-11'
           )}
@@ -512,7 +512,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
         size="icon"
         iconOnly
         disabled={searchDisabled}
-        className="pointer-events-auto relative !h-8 !w-8 !p-1.5 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] rounded-xl bg-[color:var(--interactive-hover)]/70 text-foreground/70 hover:bg-background"
+        className="pointer-events-auto relative !h-7 !w-7 !p-1 rounded-lg [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-1 [@media(pointer:coarse)]:after:content-[''] text-foreground/70 hover:bg-[color:var(--interactive-hover)] hover:text-foreground"
         title={resolvedSearchPlaceholder}
         aria-label={resolvedSearchPlaceholder}
         aria-expanded={false}
