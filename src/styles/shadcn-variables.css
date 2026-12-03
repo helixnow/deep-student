@@ -28,7 +28,7 @@
    * 得出；设置-外观的滑块通过 config/threadWidthConfig.ts 内联覆写该变量。
    * ────────────────────────────────────────────────────────────────────── */
   --chat-thread-ratio: 80;
-  --chat-thread-max-w: clamp(42rem, calc(1% * var(--chat-thread-ratio)), 50rem);
+  --chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 46rem);
 
   /* Chat content surface tokens */
   --chat-block-radius: 12px;
