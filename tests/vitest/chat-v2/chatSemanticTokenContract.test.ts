@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { render } from '@testing-library/react';
+import { CodeBlockShell } from '@/features/chat/components/ui/CodeBlockShell';
+import { TableBlockShell } from '@/features/chat/components/ui/TableBlockShell';
 import { describe, expect, it } from 'vitest';
 
 describe('chat v2 semantic token contract', () => {
@@ -9,14 +13,6 @@ describe('chat v2 semantic token contract', () => {
   );
   const markdownCssSource = readFileSync(
     resolve(process.cwd(), 'src/features/chat/styles/markdown.css'),
-    'utf-8'
-  );
-  const codeBlockShellSource = readFileSync(
-    resolve(process.cwd(), 'src/features/chat/components/ui/CodeBlockShell.tsx'),
-    'utf-8'
-  );
-  const tableBlockShellSource = readFileSync(
-    resolve(process.cwd(), 'src/features/chat/components/ui/TableBlockShell.tsx'),
     'utf-8'
   );
   const threadEmptyStateShellSource = readFileSync(
@@ -45,9 +41,11 @@ describe('chat v2 semantic token contract', () => {
   });
 
   it('promotes block shells to dedicated UI components while preserving style hooks', () => {
-    expect(codeBlockShellSource).toContain("'code-block-wrapper'");
-    expect(tableBlockShellSource).toContain("'table-wrapper'");
-    expect(tableBlockShellSource).toContain("'markdown-table'");
+    const code = render(createElement(CodeBlockShell));
+    expect(code.container.firstElementChild).toHaveClass('code-block-wrapper');
+    const table = render(createElement(TableBlockShell));
+    expect(table.container.firstElementChild).toHaveClass('table-wrapper');
+    expect(table.getByRole('table')).toHaveClass('markdown-table');
     expect(threadEmptyStateShellSource).toContain('data-slot="thread-empty-state"');
     expect(threadEmptyStateShellSource).toContain('ThreadContentShell');
   });

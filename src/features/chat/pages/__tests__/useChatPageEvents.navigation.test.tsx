@@ -170,7 +170,12 @@ describe('useChatPageEvents navigation handshake', () => {
     const focus = vi.fn((event: Event) => {
       (event as CustomEvent).detail.acknowledge(true);
     });
-    document.addEventListener('pdf-ref:focus', focus);
+    const offFocus = addTypedEventListener<{ sourceId: string; pageNumber: number; acknowledge: (ok: boolean) => void }>(
+      'pdf-ref:focus',
+      (_detail, event) => { focus(event); },
+      undefined,
+      'document',
+    );
     try {
       render(<Harness deps={makeDeps({ isInitialLoading: false })} />);
       await act(async () => {
@@ -186,7 +191,7 @@ describe('useChatPageEvents navigation handshake', () => {
       });
       expect(previewDetails[0]).toMatchObject({ id: 'file_pdf1', type: 'file' });
     } finally {
-      document.removeEventListener('pdf-ref:focus', focus);
+      offFocus();
       offPreview();
       isEnabledSpy.mockRestore();
     }

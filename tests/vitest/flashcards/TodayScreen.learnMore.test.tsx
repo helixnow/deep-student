@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   startBatchSession: vi.fn(async () => true),
   startDueSession: vi.fn(),
   loadDue: vi.fn(async () => undefined),
+  hydrateLastUndoableReview: vi.fn(),
   reloadActivity: vi.fn(),
   notify: vi.fn(),
 }));
@@ -40,13 +41,15 @@ vi.mock('@/features/flashcards/hooks/useReviewActivity', () => ({
   }),
 }));
 vi.mock('@/features/flashcards/events', () => ({ subscribeFlashcardsDueRefresh: () => () => undefined }));
-vi.mock('@/features/flashcards/store/fsrsReviewStore', () => ({
+vi.mock('@/features/flashcards/store/fsrsReviewStore', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/flashcards/store/fsrsReviewStore')>()),
   useFsrsReviewStore: (selector: (state: Record<string, unknown>) => unknown) => selector({
     dueCards: [],
     dueTotal: 0,
     loading: false,
     error: null,
     loadDue: mocks.loadDue,
+    hydrateLastUndoableReview: mocks.hydrateLastUndoableReview,
     startDueSession: mocks.startDueSession,
     startBatchSession: mocks.startBatchSession,
     setScreen: mocks.setScreen,
@@ -97,6 +100,7 @@ describe('TodayScreen — learn more new cards today', () => {
     const onOpenSchedulerSettings = vi.fn();
     const view = render(<TodayScreen onOpenSchedulerSettings={onOpenSchedulerSettings} />);
     fireEvent.click(await screen.findByRole('button', { name: '调整每日新卡上限' }));
+    fireEvent.click(await screen.findByText('learningHub:flashcardsToday.dailyNewLimitMore'));
     expect(onOpenSchedulerSettings).toHaveBeenCalledWith('newPerDay');
     expect(mocks.setScreen).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /今天多学 3 张/ })).toBeInTheDocument();

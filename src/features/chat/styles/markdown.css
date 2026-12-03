@@ -814,12 +814,6 @@
   background: transparent;
 }
 
-.table-wrapper[data-scroll-overflow-right='true'] .table-scroll-area::-webkit-scrollbar-track,
-.table-wrapper[data-scroll-overflow-left='true'] .table-scroll-area::-webkit-scrollbar-track {
-  background: hsl(var(--muted) / 45%);
-  border-radius: 999px;
-}
-
 .markdown-content .table-scroll-area.scroll-area--native::-webkit-scrollbar-thumb,
 .markdown-content .math-scroll-area.scroll-area--native::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);

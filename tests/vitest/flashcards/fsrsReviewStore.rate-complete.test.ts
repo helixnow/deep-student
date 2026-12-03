@@ -512,7 +512,7 @@ describe('fsrsReviewStore rate completion', () => {
     expect(state.queueIndex).toBe(0);
     expect(state.lastReview).toBeNull();
     expect(state.errorKind).toBe('rate');
-    expect(state.error).toContain('logId');
+    expect(state.error).toBe('Review service returned a rating result without a valid log ID');
   });
 
   it('does not advance on rate failure; sets error and clears busy', async () => {
@@ -581,7 +581,7 @@ describe('fsrsReviewStore rate completion', () => {
     const state = useFsrsReviewStore.getState();
     expect(loaded).toBe(false);
     expect(state.dueCards).toEqual([]);
-    expect(state.error).toBe('fsrs_get_due returned an invalid response');
+    expect(state.error).toBe('Review service returned invalid due card data');
   });
 
   it('localizes protocol errors in both languages without masking backend details', async () => {
@@ -615,7 +615,7 @@ describe('fsrsReviewStore rate completion', () => {
     });
     await expect(useFsrsReviewStore.getState().loadDue()).resolves.toBe(false);
     expect(useFsrsReviewStore.getState().error).toBe(
-      'fsrs_get_due returned an invalid response',
+      'Review service returned invalid due card data',
     );
 
     mockInvokeByCommand({
@@ -673,7 +673,7 @@ describe('fsrsReviewStore rate completion', () => {
 
     const state = useFsrsReviewStore.getState();
     expect(state.queue).toEqual([]);
-    expect(state.error).toBe('fsrs_enqueue_cards returned an invalid response');
+    expect(state.error).toBe('Review service returned invalid enqueue data');
     expect(state.retryBatchRequest?.cardIds).toEqual(['anki-1']);
   });
 
@@ -814,7 +814,7 @@ describe('fsrsReviewStore rate completion', () => {
 
     const state = useFsrsReviewStore.getState();
     expect(state.queue).toEqual([]);
-    expect(state.error).toBe('fsrs_enqueue_cards returned an invalid review state');
+    expect(state.error).toBe('Review service returned an invalid card state');
   });
 
   it('rejects enqueue responses that omit a requested card state', async () => {
@@ -826,7 +826,7 @@ describe('fsrsReviewStore rate completion', () => {
 
     const state = useFsrsReviewStore.getState();
     expect(state.queue).toEqual([]);
-    expect(state.error).toBe('fsrs_enqueue_cards did not return every requested review state');
+    expect(state.error).toBe('Review service did not return every requested review state');
   });
 
   it('applyLaunchPayload due session loads then starts', async () => {

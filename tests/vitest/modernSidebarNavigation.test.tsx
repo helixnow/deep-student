@@ -66,6 +66,10 @@ vi.mock('@/components/ui/app-menu/AppMenu', () => {
       const ctx = React.useContext(AppMenuContext);
       if (!React.isValidElement(children) || !ctx) return <>{children}</>;
       return React.cloneElement(children, {
+        onClick: (event) => {
+          children.props.onClick?.(event);
+          ctx.setOpen(!ctx.open);
+        },
         onContextMenu: (event) => {
           children.props.onContextMenu?.(event);
           ctx.setOpen(true);
@@ -892,8 +896,10 @@ describe('ModernSidebar shell navigation', () => {
 
     const groupButton = await screen.findByRole('button', { name: /^数学$/ });
 
-    expect(within(groupButton).getByRole('button', { name: 'Group Actions' })).toBeInTheDocument();
-    expect(within(groupButton).getByRole('button', { name: '在 数学 中新建会话' })).toBeInTheDocument();
+    const groupSection = within(groupButton.closest('section')!);
+    expect(groupSection.getByRole('button', { name: 'Group Actions' })).toBeInTheDocument();
+    expect(groupButton.querySelector('button')).toBeNull();
+    expect(groupSection.getByRole('button', { name: '在 数学 中新建会话' })).toBeInTheDocument();
     expect(groupButton.querySelector('.lucide-chevron-right')).toBeNull();
   });
 
@@ -1465,7 +1471,7 @@ describe('ModernSidebar shell navigation', () => {
     const recentNav = await screen.findByRole('navigation', { name: '课题' });
     const mathGroup = within(recentNav).getByRole('button', { name: '数学' });
 
-    fireEvent.contextMenu(within(mathGroup).getByRole('button', { name: 'Group Actions' }));
+    fireEvent.click(within(mathGroup.closest('section')!).getByRole('button', { name: 'Group Actions' }));
     fireEvent.click(await screen.findByText('置顶分组'));
 
     const updateCall = invokeMock.mock.calls.find(([command]) => command === 'chat_v2_update_group');
@@ -1487,7 +1493,7 @@ describe('ModernSidebar shell navigation', () => {
     expect(within(screen.getByRole('navigation', { name: '课题' })).getByRole('button', { name: '物理' })).toBeInTheDocument();
 
     invokeMock.mockClear();
-    fireEvent.contextMenu(within(pinnedMathGroup).getByRole('button', { name: 'Group Actions' }));
+    fireEvent.click(within(pinnedMathGroup.closest('section')!).getByRole('button', { name: 'Group Actions' }));
     fireEvent.click(await screen.findByText('取消置顶分组'));
 
     const unpinCall = invokeMock.mock.calls.find(([command]) => command === 'chat_v2_update_group');

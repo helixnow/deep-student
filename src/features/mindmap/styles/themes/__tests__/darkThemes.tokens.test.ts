@@ -342,7 +342,7 @@ describe('getThemeFontMetrics', () => {
       paddingY: 20,
     });
     expect(getThemeFontMetrics(defaultTheme, false)).toMatchObject({
-      fontSize: 15,
+      fontSize: 14.5,
       paddingX: 28, // '7px 14px' → 左右 14+14
       paddingY: 14,
     });
@@ -350,7 +350,7 @@ describe('getThemeFontMetrics', () => {
 
   it('falls back to defaultTheme metrics when theme is missing', () => {
     expect(getThemeFontMetrics(undefined, true).fontSize).toBe(18);
-    expect(getThemeFontMetrics(null, false).fontSize).toBe(15);
+    expect(getThemeFontMetrics(null, false).fontSize).toBe(14.5);
   });
 
   it('parses single-value and four-value padding shorthands', () => {

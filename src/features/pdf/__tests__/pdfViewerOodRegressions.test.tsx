@@ -547,7 +547,8 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
 
       await waitFor(() => {
         expect(registeredCommands).not.toBeNull();
-        expect(screen.getByText('/ 139')).toBeInTheDocument();
+        const navigation = document.querySelector<HTMLElement>('.ds-pdf__toolbar-center--top')!;
+        expect(within(navigation).getByText('/ 139')).toBeInTheDocument();
       });
 
       // Jump to page 65 (0-based index 64)

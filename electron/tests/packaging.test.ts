@@ -110,20 +110,20 @@ it('electron_builder_config_ships_host_electron_contracts_and_migrations', () =>
   expect(config.extraResources.filter((entry) => entry.to.startsWith('app/'))).toEqual([]);
   const shipped = (sets: FileSet[]) => new Map(sets.map((set) => [set.to, set]));
   const mac = shipped(config.mac.files);
-  for (const name of ['undici', 'tar', '@isaacs/fs-minipass', 'chownr', 'minipass', 'minizlib', 'tough-cookie', '@deepseek-ai/cosmokit']) {
+  for (const name of ['undici', 'tar', 'tough-cookie', '@deepseek-ai/cosmokit']) {
     expect(mac.get(`node_modules/${name}`)?.filter).toEqual(packageFilter(name, { platform: 'darwin', arch: process.arch }));
   }
-  // 嵌套版本（tar@7 的 yallist@5、mdast-util-find-and-replace 的 ESM escape-string-regexp@5 …）不会随父目录进包：
+  // mdast-util-find-and-replace 的嵌套 escape-string-regexp 不会随父目录进包：
   // electron-builder 丢弃相对 from 恰为 node_modules 的目录。每个嵌套版本必须有自己的 FileSet，位置不变。
-  expect(builderFilter(packageFilter('tar', { platform: 'darwin', arch: process.arch }))('node_modules/yallist/package.json')).toBe(false);
+  expect(builderFilter(packageFilter('mdast-util-find-and-replace', { platform: 'darwin', arch: process.arch }))('node_modules/escape-string-regexp/package.json')).toBe(false);
   const closure = collectProductionClosure(root, { platform: 'darwin', arch: process.arch });
   const nested = [...closure.keys()].filter((key) => key.includes('/node_modules/'));
-  expect(nested).toEqual(expect.arrayContaining(['tar/node_modules/yallist', 'mdast-util-find-and-replace/node_modules/escape-string-regexp']));
+  expect(nested).toContain('mdast-util-find-and-replace/node_modules/escape-string-regexp');
   for (const key of nested) {
     expect(mac.get(`node_modules/${key}`)?.from, key).toBe(closure.get(key));
     expect(existsSync(join(closure.get(key)!, 'package.json')), key).toBe(true);
   }
-  expect(mac.get('node_modules/tar/node_modules/yallist')?.filter).toEqual(packageFilter('yallist', { platform: 'darwin', arch: process.arch }));
+  expect(mac.get('node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp')?.filter).toEqual(packageFilter('escape-string-regexp', { platform: 'darwin', arch: process.arch }));
   expect(mac.has('node_modules/vite')).toBe(false);
   if (process.platform === 'darwin') {
     expect(mac.has(`node_modules/@koromix/koffi-darwin-${process.arch}`)).toBe(true);

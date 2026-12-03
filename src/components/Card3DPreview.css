@@ -47,8 +47,6 @@
   background: hsl(var(--card));
   overflow: hidden auto;
   overscroll-behavior-y: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
   cursor: pointer;
   box-sizing: border-box;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;

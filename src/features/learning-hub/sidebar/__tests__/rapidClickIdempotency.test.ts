@@ -63,9 +63,6 @@ vi.mock('@/utils/stagedUpload', () => ({
   abortStagedUpload: vi.fn(async () => {}),
   createByteBudgetLimiter: () => <T,>(_size: number, task: () => Promise<T>) => task(),
 }));
-vi.mock('@/hooks/useTauriDragAndDrop', () => ({
-  mimeTypeFromFileName: () => 'text/plain',
-}));
 vi.mock('@/features/learning-hub/textbookFileImport', () => ({
   canParseAsMobileTextbook: () => true,
   withStagedTextbookFile: async (file: File, run: (source: string) => Promise<unknown>) =>

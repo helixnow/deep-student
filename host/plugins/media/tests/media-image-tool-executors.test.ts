@@ -165,7 +165,7 @@ describe('MediaToolExecutor', () => {
     const executor = new MediaToolExecutor(deps());
     expect(executor.name()).toBe('MediaToolExecutor');
     expect(APP_EXECUTOR_ROSTER as readonly string[]).toContain('MediaToolExecutor');
-    expect(schemaToolNames('media-tools.ts').sort()).toEqual(['media_capabilities', 'media_transcribe']);
+    expect(schemaToolNames('media-tools.ts').filter(name => executor.canHandle(name)).sort()).toEqual(['media_capabilities', 'media_transcribe']);
     expect(executor.canHandle('builtin-media_capabilities')).toBe(true);
     expect(executor.canHandle('builtin-media_transcribe')).toBe(true);
     expect(executor.canHandle('builtin-image_generate')).toBe(false);

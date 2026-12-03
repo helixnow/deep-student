@@ -123,9 +123,11 @@ describe('MessageList empty state source guards', () => {
     expect(containerSource).toContain('emptyStateGroupName={resolvedEmptyStateGroupName}');
 
     expect(pageSource).not.toContain('const ungroupedGroupName = t(');
-    expect(pageSource).toContain('const currentSessionGroupName = currentSession?.groupId');
-    expect(pageSource).toContain('groupNameMap.get(currentSession.groupId) ?? null');
-    expect(pageSource).not.toContain("groupNameMap.get(currentSession.groupId) ?? t('page.studySessions', '课题')");
+    expect(pageSource).toContain('const effectiveSpaceGroupId = currentSession?.groupId');
+    expect(pageSource).toContain('(!currentSession || !currentSessionHasMessages) && activeSpaceId && activeSpaceId !== INBOX_SPACE_ID');
+    expect(pageSource).toContain('const currentSessionGroupName = effectiveSpaceGroupId');
+    expect(pageSource).toContain('groupNameMap.get(effectiveSpaceGroupId) ?? null');
+    expect(pageSource).not.toContain("groupNameMap.get(effectiveSpaceGroupId) ?? t('page.studySessions', '课题')");
     expect(pageSource).toContain('emptyStateGroupName={currentSessionGroupName}');
   });
 });

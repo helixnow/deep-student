@@ -251,7 +251,7 @@ describe('MediaStudyPage 360px mobile play fallback & Ask tab visible input (S3-
     );
 
     const mountedVideo = (await screen.findByTestId('mobile-study-video')) as HTMLVideoElement;
-    expect(mountedVideo.getAttribute('src')).toContain('/api/protocol/filestream/');
+    await waitFor(() => expect(mountedVideo.getAttribute('src')).toContain('/api/protocol/filestream/'));
     expect(mountedVideo.getAttribute('src')).toContain('mime=video%2Fmp4');
   });
 
@@ -510,7 +510,7 @@ describe('MediaStudyPage 360px mobile play fallback & Ask tab visible input (S3-
     expect(css).toContain('z-index: 30;');
     expect(css).toContain('pointer-events: none;');
     expect(css).toContain('[data-media-study] [data-media-study-tab="ask"] [data-testid="contextual-mini-chat"]');
-    expect(css).toContain('max-height: 7.5rem;');
+    expect(css).toContain('max-height: min(44dvh, 20rem);');
     expect(css).toContain('@container media-study (width <= 540px)');
   });
 });

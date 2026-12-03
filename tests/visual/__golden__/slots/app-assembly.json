@@ -180,6 +180,17 @@
           }
         },
         {
+          "id": "dstu.ui.chat/tool-result/daily-sprint/daily_sprint_build",
+          "key": "daily_sprint_build",
+          "order": 0,
+          "owner": "dstu.ui.chat",
+          "origin": "builtin",
+          "value": {
+            "component": "<DailySprintBuildActions>",
+            "placement": "actions"
+          }
+        },
+        {
           "id": "dstu.ui.chat/tool-result/doc-read/docx_extract_tables",
           "key": "docx_extract_tables",
           "order": 0,

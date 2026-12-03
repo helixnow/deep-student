@@ -34,18 +34,25 @@ it('registers the L18 executors with execute() in roster order and disposes them
     },
   });
   try {
-    expect(registered).toHaveLength(1);
-    const names = registered[0]!.map(executor => executor.name());
-    expect(names).toEqual(MEDIA_EXECUTORS);
+    const executors = registered.flat();
+    const names = executors.map(executor => executor.name());
+    expect(names).toEqual(['TextbooksAddToolExecutor', 'BilibiliToolExecutor', ...MEDIA_EXECUTORS]);
+    for (const [name, owner] of [
+      ['textbooks_add', 'TextbooksAddToolExecutor'],
+      ['media_bilibili_probe', 'BilibiliToolExecutor'],
+      ['media_bilibili_add', 'BilibiliToolExecutor'],
+    ] as const) {
+      expect(executors.filter(executor => executor.canHandle(`builtin-${name}`)).map(executor => executor.name())).toEqual([owner]);
+    }
     const rosterOrder = (APP_EXECUTOR_ROSTER as readonly string[]).filter(name => MEDIA_EXECUTORS.includes(name));
-    expect(names).toEqual(rosterOrder);
-    for (const executor of registered[0]!) expect(typeof executor.execute).toBe('function');
+    expect(names.filter(name => MEDIA_EXECUTORS.includes(name))).toEqual(rosterOrder);
+    for (const executor of executors) expect(typeof executor.execute).toBe('function');
 
-    const xlsx = registered[0]!.find(executor => executor.name() === 'XlsxToolExecutor')!;
+    const xlsx = executors.find(executor => executor.name() === 'XlsxToolExecutor')!;
     expect(xlsx.canHandle('builtin-xlsx_edit_cells')).toBe(true);
     expect(xlsx.sensitivityLevel?.('builtin-xlsx_edit_cells')).toBe('medium');
 
-    const textbook = registered[0]!.find(executor => executor.name() === 'TextbookPdfToolExecutor') as AgentToolExecutor & {
+    const textbook = executors.find(executor => executor.name() === 'TextbookPdfToolExecutor') as AgentToolExecutor & {
       hasDynamicSensitivity?(toolName: string): boolean;
       sensitivityLevelForCall?(toolName: string, args: unknown): string;
     };
@@ -56,5 +63,6 @@ it('registers the L18 executors with execute() in roster order and disposes them
   } finally {
     await host.dispose();
   }
-  expect(disposed).toEqual(registered);
+  expect(disposed).toHaveLength(registered.length);
+  for (const batch of registered) expect(disposed).toContain(batch);
 });

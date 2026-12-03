@@ -619,7 +619,6 @@ export function useComposerSlashAndSend({
     sessionId,
     setComposerCaretPos,
     setMissingApiKeyAttention,
-    t,
     textareaRef,
     uiKernel,
   ]);

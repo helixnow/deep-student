@@ -86,7 +86,7 @@ describe('official chat UI plugin', () => {
     expect(moduleBlocks.length).toBe(27);
     expect(blockRegistry.getAll()).toEqual(before);
     expect(kernel.registries.chatBlocks.list()).toHaveLength(blockRegistry.keys().length);
-    expect(kernel.slots.list('chat.toolResults').length).toBe(33);
+    expect(kernel.slots.list('chat.toolResults')).toHaveLength(34);
     expect(kernel.slots.list('chat.toolResults').every((e) => e.owner === OFFICIAL_CHAT_UI_PLUGIN_ID && e.origin === 'builtin')).toBe(true);
 
     // A community plugin cannot take over a built-in block type through the kernel.

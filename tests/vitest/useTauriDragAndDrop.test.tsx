@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, renderHook } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTauriDragAndDrop } from '@/hooks/useTauriDragAndDrop';
 import {
   ATTACHMENT_ALLOWED_EXTENSIONS,
@@ -67,7 +67,13 @@ function createVisibleDropZoneRef(): React.RefObject<HTMLElement> {
 }
 
 describe('useTauriDragAndDrop', () => {
+  // Each case represents a separate gesture outside the web/native duplicate-event window.
+  let gestureTime = Date.now();
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(() => {
+    gestureTime += 1000;
+    vi.spyOn(Date, 'now').mockReturnValue(gestureTime);
     vi.clearAllMocks();
     invokeMock.mockResolvedValue(null);
     nativeDragDropHandler = null;

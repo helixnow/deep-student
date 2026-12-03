@@ -793,7 +793,7 @@ describe('ChatV2TauriAdapter', () => {
       expect(options.skillStateVersion).toBe(5);
     });
 
-    it('should inject embeddedTools for structured loaded skills', async () => {
+    it('should defer embedded tools for structured loaded skills', async () => {
       await adapter.setup();
 
       const skillId = 'test-loaded-skill';
@@ -830,12 +830,11 @@ describe('ChatV2TauriAdapter', () => {
 
         const options = await (adapter as any).buildSendOptions();
 
-        expect(options.mcpToolSchemas).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({ name: 'load_skills' }),
-            expect.objectContaining({ name: 'builtin-test_loaded_tool' }),
-          ]),
-        );
+        expect(options.mcpToolSchemas).toEqual([
+          expect.objectContaining({ name: 'load_skills' }),
+          expect.objectContaining({ name: 'invoke_tool' }),
+        ]);
+        expect(options.skillEmbeddedTools[skillId]).toEqual(skill.embeddedTools);
         // ★ allowedTools 执行策略已收归后端（tool_policy / send_message），
         // 前端不再发送 skillAllowedTools（types.rs 有 boundary 断言）
         expect(options.skillAllowedTools).toBeUndefined();
@@ -844,7 +843,7 @@ describe('ChatV2TauriAdapter', () => {
       }
     });
 
-    it('should inject embedded tool schemas for embedded-only skills without a frontend policy', async () => {
+    it('should defer embedded-only skills without adding a frontend policy', async () => {
       await adapter.setup();
 
       const skillId = 'embedded-only-skill';
@@ -880,11 +879,11 @@ describe('ChatV2TauriAdapter', () => {
         const options = await (adapter as any).buildSendOptions();
 
         // 嵌入式工具 schema 仍由前端注入；执行白名单由后端从技能状态推导
-        expect(options.mcpToolSchemas).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({ name: 'builtin-embedded_only_tool' }),
-          ]),
-        );
+        expect(options.mcpToolSchemas).toEqual([
+          expect.objectContaining({ name: 'load_skills' }),
+          expect.objectContaining({ name: 'invoke_tool' }),
+        ]);
+        expect(options.skillEmbeddedTools[skillId]).toEqual(skill.embeddedTools);
         expect(options.skillAllowedTools).toBeUndefined();
       } finally {
         skillRegistry.unregister(skillId);
@@ -933,11 +932,11 @@ describe('ChatV2TauriAdapter', () => {
         expect(options.skillContents).toMatchObject({
           [skillId]: 'runtime loaded instructions',
         });
-        expect(options.mcpToolSchemas).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({ name: 'builtin-runtime_loaded_tool' }),
-          ]),
-        );
+        expect(options.mcpToolSchemas).toEqual([
+          expect.objectContaining({ name: 'load_skills' }),
+          expect.objectContaining({ name: 'invoke_tool' }),
+        ]);
+        expect(options.skillEmbeddedTools[skillId]).toEqual(skill.embeddedTools);
         expect(options.skillAllowedTools).toBeUndefined();
       } finally {
         skillRegistry.unregister(skillId);

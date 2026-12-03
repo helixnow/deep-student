@@ -219,8 +219,8 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
 
       // Table horizontal scroll container prevents bubble blowout
       const tableScrollRule = markdownCss.slice(
-        markdownCss.indexOf('.chat-v2 .markdown-content .table-scroll-area.scroll-area--native {'),
-        markdownCss.indexOf('}', markdownCss.indexOf('.chat-v2 .markdown-content .table-scroll-area.scroll-area--native {')) + 1,
+        markdownCss.indexOf('.markdown-content .table-scroll-area.scroll-area--native {'),
+        markdownCss.indexOf('}', markdownCss.indexOf('.markdown-content .table-scroll-area.scroll-area--native {')) + 1,
       );
       expect(tableScrollRule).toContain('max-width: 100%;');
       expect(tableScrollRule).toContain('min-width: 0;');
@@ -242,7 +242,7 @@ describe('U04 Heavy Mixed Rich Content — Containment, Dark-Mode Readability & 
         markdownCss.indexOf('}', markdownCss.indexOf('.chat-v2 .markdown-content .katex-display {')) + 1,
       );
       expect(katexDisplayRule).toContain('max-width: 100%;');
-      expect(katexDisplayRule).toContain('overflow-x: auto;');
+      expect(katexDisplayRule).toContain('overflow: auto hidden;');
       expect(katexDisplayRule).toContain('padding-top:');
       expect(katexDisplayRule).toContain('padding-bottom:');
 

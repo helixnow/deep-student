@@ -1441,6 +1441,8 @@
   },
   "contextRef": {
     "type": {
+      "image": "Image",
+      "file": "File",
       "note": "Note",
       "textbook": "Textbook",
       "exam": "Question Set",

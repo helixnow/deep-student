@@ -323,12 +323,12 @@ describe('MindMapFormatBar upgrades', () => {
 });
 
 describe('StyleSettings upgrades', () => {
-  it('shows level-accurate default fontSize (Root 18 / L1 15 / L2+ 14) and batch-updates selection', () => {
+  it('shows level-accurate default fontSize (Root 18 / L1 14.5 / L2+ 13) and batch-updates selection', () => {
     const { rerender } = render(<StyleSettings placement="inline" />);
 
-    // L2 node default = 14
+    // L2 node default = 13
     const input = screen.getByLabelText('字号') as HTMLInputElement;
-    expect(input.value).toBe('14');
+    expect(input.value).toBe('13');
 
     // Switch focus to Root -> 18
     act(() => {
@@ -337,12 +337,12 @@ describe('StyleSettings upgrades', () => {
     rerender(<StyleSettings placement="inline" />);
     expect((screen.getByLabelText('字号') as HTMLInputElement).value).toBe('18');
 
-    // Switch focus to L1 -> 15
+    // Switch focus to L1 -> 14.5
     act(() => {
       useMindMapStore.setState({ focusedNodeId: 'l1_a', selection: [] });
     });
     rerender(<StyleSettings placement="inline" />);
-    expect((screen.getByLabelText('字号') as HTMLInputElement).value).toBe('15');
+    expect((screen.getByLabelText('字号') as HTMLInputElement).value).toBe('14.5');
 
     // Multi-select batch style update in 1 undo step
     act(() => {

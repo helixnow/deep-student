@@ -646,9 +646,14 @@ describe('Rust vfs/unified_retriever.rs SQLite route tests', () => {
       expect(hits.every((hit) => hit.title?.startsWith('inside_') ?? false)).toBe(true);
     }
 
-    const staleScope = textRequest('needle', 3);
-    staleScope.folderIds = ['scope_old'];
-    expect(await executeFtsRoute(db, 'needle', staleScope, 3, blobsDir)).toEqual([]);
+    const olderMembership = textRequest('needle', 3);
+    olderMembership.folderIds = ['scope_old'];
+    const olderHits = await executeFtsRoute(db, 'needle', olderMembership, 3, blobsDir);
+    expect(olderHits.map(hit => hit.identity.resourceId).sort()).toEqual([...targets].sort());
+    expect(olderHits.every(hit => hit.folderId === 'scope_old')).toBe(true);
+
+    db.run("UPDATE folder_items SET deleted_at = 3 WHERE folder_id = 'scope_old'");
+    expect(await executeFtsRoute(db, 'needle', olderMembership, 3, blobsDir)).toEqual([]);
 
     const emptyScope = textRequest('needle', 3);
     emptyScope.resourceIds = [];

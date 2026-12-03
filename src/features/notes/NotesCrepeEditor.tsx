@@ -1825,7 +1825,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     ? rawActiveBannerIds.filter((id) => FOCUS_MODE_CRITICAL_BANNERS.has(id))
     : rawActiveBannerIds;
   const bannerSlots = resolveBannerSlots(activeBannerIds, {
-    coVisibleBanners: ['ai-diff'],
+    coVisibleBanners: ['ai-diff', 'agent-write'],
   });
   const shouldCollapseQueue = bannerSlots.hiddenCount >= 1;
   useEffect(() => {

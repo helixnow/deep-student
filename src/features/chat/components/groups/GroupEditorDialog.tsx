@@ -1369,12 +1369,13 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                 </PropertyRow>
 
                 <div className="py-3">
-                  <button
+                  <DsButton
+                    variant="ghost"
                     type="button"
                     data-testid="group-editor-advanced-skills-toggle"
                     onClick={() => setAdvancedSkillsExpanded((prev) => !prev)}
                     aria-expanded={advancedSkillsExpanded}
-                    className="flex w-full items-center justify-between gap-2 rounded-md py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-0 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-transparent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span className="inline-flex items-center gap-2">
                       {advancedSkillsExpanded ? (
@@ -1385,10 +1386,10 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       <Lightning size={14} className="shrink-0" aria-hidden="true" />
                       <span>{t('page.groupAdvancedSkills', { defaultValue: '高级能力配置' })}</span>
                     </span>
-                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted-foreground/75">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums text-muted-foreground/75">
                       {defaultSkillIds.length > 0 ? `${defaultSkillIds.length} / ${skillList.length}` : skillList.length}
                     </span>
-                  </button>
+                  </DsButton>
                   {advancedSkillsExpanded ? (
                     <div className="mt-2.5 space-y-2 pl-5" data-testid="group-editor-advanced-skills-panel">
                       <p className="text-xs leading-relaxed text-muted-foreground/70">

@@ -148,7 +148,7 @@ function isModuleLoader(node: ts.Expression): boolean {
 }
 
 /**
- * 一个源文件在运行时加载的模块说明符：静态 import / export … from（含 type-only）、副作用 import、`import()`、
+ * 一个源文件在运行时加载的模块说明符：静态 import / export … from（跳过整条被擦除的类型声明）、副作用 import、`import()`、
  * `import x = require()`、模块加载器调用与其 `.resolve()`（见 {@link isModuleLoader}）。只认字符串字面量。
  */
 function moduleSpecifiers(fileName: string, source: string): string[] {
@@ -157,8 +157,9 @@ function moduleSpecifiers(fileName: string, source: string): string[] {
   const specs: string[] = [];
   const add = (node: ts.Node | undefined) => { if (node !== undefined && ts.isStringLiteralLike(node)) specs.push(node.text); };
   const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) add(node.moduleSpecifier);
-    else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression);
+    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) add(node.moduleSpecifier);
+    else if (ts.isExportDeclaration(node) && !node.isTypeOnly) add(node.moduleSpecifier);
+    else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression);
     else if (ts.isCallExpression(node)) {
       const callee = node.expression;
       if (callee.kind === ts.SyntaxKind.ImportKeyword || isModuleLoader(callee)
@@ -214,6 +215,9 @@ describe('module specifier scan', () => {
     expect(moduleSpecifiers('a.ts', [
       "import a from 'pkg-a';",
       "import type { B } from 'pkg-b/types';",
+      "export type { C } from 'pkg-c/types';",
+      "import type T = require('pkg-t/types');",
+      "import { type D } from 'pkg-inline';",
       "import 'pkg-side-effect';",
       "export { c } from '@scope/pkg-c/sub';",
       "const d = await import('pkg-d');",
@@ -224,7 +228,7 @@ describe('module specifier scan', () => {
       "createRequire(import.meta.url)('pkg-h');",
       "module.createRequire(import.meta.url).resolve('pkg-i/x.wasm');",
       "require(dynamicName);",
-    ].join('\n'))).toEqual(['pkg-a', 'pkg-b/types', 'pkg-side-effect', '@scope/pkg-c/sub', 'pkg-d', 'pkg-e', 'pkg-f', 'pkg-g/file.wasm', 'pkg-h', 'pkg-i/x.wasm']);
+    ].join('\n'))).toEqual(['pkg-a', 'pkg-inline', 'pkg-side-effect', '@scope/pkg-c/sub', 'pkg-d', 'pkg-e', 'pkg-f', 'pkg-g/file.wasm', 'pkg-h', 'pkg-i/x.wasm']);
     expect(moduleSpecifiers('b.cjs', "const x = require('pkg-cjs');\nmodule.exports = require.resolve('pkg-cjs-resolve');")).toEqual(['pkg-cjs', 'pkg-cjs-resolve']);
   });
 

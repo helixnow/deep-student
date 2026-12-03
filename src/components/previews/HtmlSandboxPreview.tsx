@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 import {
   buildHtmlSandboxDocument,
@@ -107,13 +108,12 @@ export const HtmlSandboxPreview: React.FC<HtmlSandboxPreviewProps> = ({
   }, []);
 
   // 使用 useLayoutEffect 在 commit 阶段即同步挂好监听，避免新建 srcdoc iframe 的首帧 sdp-resize 抢在 useEffect 前丢失
-  useLayoutEffect(() => {
-    if (!shouldListenResize || typeof window === 'undefined') return undefined;
-    window.addEventListener('message', handleResizeMessage);
-    return () => {
-      window.removeEventListener('message', handleResizeMessage);
-    };
-  }, [shouldListenResize, handleResizeMessage]);
+  useLayoutEffect(
+    () => (shouldListenResize
+      ? registerEventEntries([{ target: 'window', type: 'message', listener: handleResizeMessage }])
+      : undefined),
+    [shouldListenResize, handleResizeMessage],
+  );
 
   const shouldListenInteraction =
     Boolean(onFrameClick || onFrameWheel || onFrameImageClick || onFrameSoundClick)
@@ -144,13 +144,12 @@ export const HtmlSandboxPreview: React.FC<HtmlSandboxPreviewProps> = ({
     }
   }, [onFrameClick, onFrameImageClick, onFrameSoundClick, onFrameWheel]);
 
-  useLayoutEffect(() => {
-    if (!shouldListenInteraction || typeof window === 'undefined') return undefined;
-    window.addEventListener('message', handleInteractionMessage);
-    return () => {
-      window.removeEventListener('message', handleInteractionMessage);
-    };
-  }, [shouldListenInteraction, handleInteractionMessage]);
+  useLayoutEffect(
+    () => (shouldListenInteraction
+      ? registerEventEntries([{ target: 'window', type: 'message', listener: handleInteractionMessage }])
+      : undefined),
+    [shouldListenInteraction, handleInteractionMessage],
+  );
 
   return (
     <iframe

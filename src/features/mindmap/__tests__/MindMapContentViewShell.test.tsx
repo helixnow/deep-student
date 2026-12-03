@@ -1189,7 +1189,7 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mock-style-settings')).toHaveAttribute('data-open', 'false');
     });
 
-    it('shows compact floating format dock by default on mobile screen and toggles it via toolbar button or blank canvas tap', async () => {
+    it('starts with the mobile format dock collapsed and closes it by toolbar or blank canvas tap', async () => {
       useMobileScreenMock.mockReturnValue(true);
       const onReady = vi.fn();
       render(<MindMapContentView resourceId="mm-mobile-fmt-1" isActive onReady={onReady} />);
@@ -1199,10 +1199,11 @@ describe('MindMapContentView shell modules', () => {
         expect(screen.getByTestId('mock-mindmap-view')).toBeInTheDocument();
       });
 
-      // 默认以单行紧凑格式条展示，保持节点格式触手可及
-      expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
-
       const formatToggle = screen.getByTestId('mm-mobile-format-toggle');
+      expect(screen.queryByTestId('mock-format-bar')).toBeNull();
+      expect(formatToggle).toHaveAttribute('aria-pressed', 'false');
+      fireEvent.click(formatToggle);
+      expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
       expect(formatToggle).toHaveAttribute('aria-pressed', 'true');
 
       // 点击画布空白处收起格式浮层

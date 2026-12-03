@@ -126,11 +126,21 @@ describe('ChatAnki agent acceptance loop', () => {
     expect(enqueueSchema.properties.cards.items.additionalProperties).toBe(false);
     expect(enqueueSchema.additionalProperties).toBe(false);
 
-    expect(suspendSchema.required).toEqual([
-      'cardId',
-      'expectedReviewVersion',
-      'suspended',
-    ]);
+    expect(suspendSchema.required).toEqual(['suspended']);
+    expect(suspendSchema.properties.cardId).toMatchObject({ type: 'string', minLength: 1 });
+    expect(suspendSchema.properties.items).toMatchObject({
+      type: 'array',
+      minItems: 1,
+      maxItems: 100,
+      items: {
+        required: ['cardId', 'expectedReviewVersion'],
+        properties: {
+          cardId: { type: 'string', minLength: 1 },
+          expectedReviewVersion: { type: 'integer', minimum: 0 },
+        },
+        additionalProperties: false,
+      },
+    });
     expect(suspendSchema.properties.expectedReviewVersion).toMatchObject({
       type: 'integer',
       minimum: 0,

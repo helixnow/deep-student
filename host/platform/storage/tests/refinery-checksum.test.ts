@@ -84,13 +84,13 @@ describe('refinery migration names (util.rs parse_migration_name)', () => {
     expect(() => parseMigrationName('V2147483648__x')).toThrowError('migration version must be a valid integer');
   });
   it('loads all repository migration files sorted by version', () => {
-    let total = 0;
-    for (const db of ['vfs', 'chat_v2', 'mistakes', 'llm_usage', 'browser']) {
+    const lock = JSON.parse(fs.readFileSync(path.join(MIGRATIONS, 'migration-lock.json'), 'utf8')) as {
+      entries: Array<{ database: string; version: number; name: string }>;
+    };
+    for (const db of new Set(lock.entries.map(entry => entry.database))) {
       const list = loadSqlMigrations(path.join(MIGRATIONS, db));
-      const versions = list.map((m) => m.version);
-      expect([...versions].sort((a, b) => a - b)).toEqual(versions);
-      total += list.length;
+      const expected = lock.entries.filter(entry => entry.database === db).sort((a, b) => a.version - b.version);
+      expect(list.map(m => [m.version, m.name])).toEqual(expected.map(m => [m.version, m.name]));
     }
-    expect(total).toBe(142);
   });
 });

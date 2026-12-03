@@ -75,6 +75,18 @@ async function create(title = '测试笔记', content_md = '正文', tags: strin
 }
 
 describe('cmd/notes.rs command layer', () => {
+  it('checks the source revision before saving a review copy through IPC', async () => {
+    const source = await create('Review source');
+    const request = { operationId: 'review-source-revision', sourceNoteId: source.id, markdown: 'Reviewed' };
+    await expect(host.invoke('notes_review_save_as', { ...request, expectedSourceUpdatedAt: 'stale' }))
+      .rejects.toMatchObject({ error_type: 'Conflict', message: expect.stringContaining('notes.review_source_conflict') });
+    expect(host.eventsNamed('notes:review-saved')).toHaveLength(0);
+
+    await expect(host.invoke('notes_review_save_as', { ...request, expectedSourceUpdatedAt: source.updated_at }))
+      .resolves.toMatchObject({ revision: 1, markdown: request.markdown });
+    expect(host.eventsNamed('notes:review-saved')).toHaveLength(1);
+  });
+
   it('notes_create/get/update/set_favorite/delete/restore round-trip', async () => {
     const created = await create('原始标题', '# 一级标题\n\n正文内容', ['数学', '复习']);
     expect(created.id).toMatch(/^note_/);

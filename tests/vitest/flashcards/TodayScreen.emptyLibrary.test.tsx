@@ -5,6 +5,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   loadDue: vi.fn(async () => undefined),
+  hydrateLastUndoableReview: vi.fn(),
   reloadActivity: vi.fn(),
   setScreen: vi.fn(),
   startDueSession: vi.fn(),
@@ -67,13 +68,15 @@ vi.mock('@/features/flashcards/events', () => ({
   subscribeFlashcardsDueRefresh: () => () => undefined,
 }));
 
-vi.mock('@/features/flashcards/store/fsrsReviewStore', () => ({
+vi.mock('@/features/flashcards/store/fsrsReviewStore', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/flashcards/store/fsrsReviewStore')>()),
   useFsrsReviewStore: (selector: (state: Record<string, unknown>) => unknown) => selector({
     dueCards: [],
     dueTotal: 0,
     loading: false,
     error: null,
     loadDue: mocks.loadDue,
+    hydrateLastUndoableReview: mocks.hydrateLastUndoableReview,
     startDueSession: mocks.startDueSession,
     setScreen: mocks.setScreen,
   }),

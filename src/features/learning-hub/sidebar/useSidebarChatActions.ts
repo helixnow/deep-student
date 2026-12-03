@@ -1,7 +1,6 @@
 import type React from 'react';
 import { useCallback } from 'react';
 import { folderApi, pathApi, type DstuNode } from '@/dstu';
-import { ensureActiveChatSession, requestChatPrefill, requestChatSessionNavigation } from '@/features/chat';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -90,6 +89,7 @@ export function useSidebarReferenceToChat({
       showGlobalNotification('error', t('notes:reference.to_chat_failed'));
       return false;
     }
+    const { ensureActiveChatSession, requestChatSessionNavigation } = await import('@/features/chat');
     const sessionId = await ensureActiveChatSession({ groupId });
     if (!sessionId) {
       showGlobalNotification('warning', t('finder.multiSelect.noChatSession'));
@@ -132,6 +132,7 @@ export function useMakeCardsAction({
     const name = target.type === 'resource'
       ? target.resource.title
       : target.type === 'folderItem' ? (target.item.itemId || target.item.id) : '';
+    const { requestChatPrefill } = await import('@/features/chat');
     requestChatPrefill(t('contextMenu.makeCardsPrompt', { name }));
   }, [handleReferenceToChat, t]);
 

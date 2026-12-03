@@ -1441,6 +1441,8 @@
   },
   "contextRef": {
     "type": {
+      "image": "图片",
+      "file": "文件",
       "note": "笔记",
       "textbook": "教材",
       "exam": "题目集",

@@ -108,7 +108,7 @@ describe('O13 桌面右键菜单 / 手势', () => {
     // 基础项齐全（scope 到菜单内：空桌面引导卡等外部元素可能含同名文案）
     const m = within(menu);
     expect(m.getByText('新建对话')).toBeTruthy();
-    expect(m.getByText('打开资源库')).toBeTruthy();
+    expect(m.getByText('打开资料库')).toBeTruthy();
     expect(m.getByText('全部应用…')).toBeTruthy();
     expect(m.getByText('整理窗口')).toBeTruthy();
     expect(m.getByText('平铺全部窗口')).toBeTruthy();

@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import native from '../../../platform/native/index.ts';
 import { createSettingsStore } from '../../../platform/settings/index.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import agentSkills from '../../agent-skills/index.ts';
 import { installWorkspaceCardReadScope, type WorkspaceCardReadScopeGuard } from '../../agent-workspace/api.ts';
@@ -29,7 +29,7 @@ let dir = '';
 let storage: ReturnType<typeof createStorageService>;
 let host: TestHost;
 let db: DatabaseHandle;
-let originalOne: DatabaseHandle['one'];
+let stopObserving: (() => void) | undefined;
 let disposeExporter: (() => void) | undefined;
 const guards: WorkspaceCardReadScopeGuard[] = [];
 const trace: unknown[][] = [];
@@ -47,6 +47,22 @@ function restoreColumn(): void {
 function breakColumn(): void {
   db.exec('ALTER TABLE document_tasks RENAME COLUMN source_session_id TO scope_broken_source_session_id');
   brokenColumn = true;
+}
+
+// Observe both preflight and transaction-scoped ownership SQL on the real database.
+function observeOwnershipQueries(handle: SqlExecutor): () => void {
+  const originalOne = handle.one;
+  handle.one = ((...args: unknown[]) => {
+    const query = args[0];
+    const sql = typeof query === 'string' ? query
+      : query !== null && typeof query === 'object' && 'sql' in query ? String(query.sql) : '';
+    if (sql.includes('AS owned_task_count')) {
+      const params = args[1];
+      trace.push(['query', ...(Array.isArray(params) ? params : [params])]);
+    }
+    return Reflect.apply(originalOne, handle, args);
+  }) as SqlExecutor['one'];
+  return () => { handle.one = originalOne; };
 }
 
 beforeAll(async () => {
@@ -76,19 +92,17 @@ beforeAll(async () => {
     created_at: timestamp, updated_at: timestamp, extra_fields: {}, template_id: null,
   })).toBe(true);
   db = storage.database('mistakes');
-  originalOne = db.one;
-  // Call-through observation only: record actual ownership SQL parameters, then
-  // execute the original method unchanged. No fake rows/errors or repo methods.
-  db.one = ((...args: unknown[]) => {
-    const query = args[0];
-    const sql = typeof query === 'string' ? query
-      : query !== null && typeof query === 'object' && 'sql' in query ? String(query.sql) : '';
-    if (sql.includes('AS owned_task_count')) {
-      const params = args[1];
-      trace.push(['query', ...(Array.isArray(params) ? params : [params])]);
-    }
-    return Reflect.apply(originalOne, db, args);
-  }) as DatabaseHandle['one'];
+  const restoreOne = observeOwnershipQueries(db);
+  const originalTransaction = db.transaction;
+  const transaction = db.transaction.bind(db);
+  db.transaction = (fn, options) => transaction(tx => {
+    const restoreTx = observeOwnershipQueries(tx);
+    try { return fn(tx); } finally { restoreTx(); }
+  }, options);
+  stopObserving = () => {
+    db.transaction = originalTransaction;
+    restoreOne();
+  };
   disposeExporter = host.ctx.logger.exporter({ levels: { default: 4 }, export(message) {
     const text = String(message.args[0]);
     if (text.startsWith('[ChatAnkiToolExecutor] verify_document_ownership failed')
@@ -118,14 +132,14 @@ afterEach(() => {
 
 afterAll(async () => {
   disposeExporter?.();
-  if (db !== undefined && originalOne !== undefined) db.one = originalOne;
+  stopObserving?.();
   if (host !== undefined) await host.dispose();
   storage?.dispose();
   if (dir !== '') fs.rmSync(dir, { recursive: true, force: true });
 });
 
 const query = (session: string) => ['query', DOC, session];
-// L16 rechecks ownership while loading the get_cards snapshot after preflight;
+// L16 rechecks ownership inside the get_cards page transaction after preflight;
 // status reads all rows only after its preflight. Keep that existing difference.
 const snapshotQueries = (tool: Tool) => tool === 'chatanki_get_cards' ? [query(COORDINATOR)] : [];
 

@@ -32,10 +32,10 @@ describe('chat thread width ratio preference contract', () => {
     'utf8',
   );
 
-  it('keeps the ratio on the single --chat-thread-max-w token with 44rem floor', () => {
+  it('keeps the ratio on the single --chat-thread-max-w token with 40rem floor and 46rem cap', () => {
     expect(shadcnVarsSource).toContain('--chat-thread-ratio: 80;');
     expect(shadcnVarsSource).toContain(
-      '--chat-thread-max-w: max(44rem, calc(1% * var(--chat-thread-ratio)));',
+      '--chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 46rem);',
     );
     expect(configSource).toContain("CHAT_THREAD_WIDTH_RATIO_STORAGE_KEY = 'chat.threadWidthRatio'");
     expect(configSource).toContain("'--chat-thread-ratio'");

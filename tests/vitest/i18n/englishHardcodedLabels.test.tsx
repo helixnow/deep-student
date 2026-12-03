@@ -5,7 +5,7 @@
  */
 import path from 'node:path';
 import React from 'react';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { I18nextProvider } from 'react-i18next';
 import zhCommon from '@/locales/zh-CN/common.json';
@@ -30,11 +30,11 @@ const { Card3DPreview } = await import('@/components/Card3DPreview');
 const { ImagePreview } = await import('@/features/chat/plugins/blocks/components/ImagePreview');
 
 const COPY = {
-  'zh-CN': { pause: '暂停', play: '播放', goToCard2: '跳转到第 2 张卡片', generatedImage: '生成图片', pageAlt: '第 3 页', tokens: 'Token 数', unknownError: '未知错误' },
-  'en-US': { pause: 'Pause', play: 'Play', goToCard2: 'Go to card 2', generatedImage: 'Generated image', pageAlt: 'Page 3', tokens: 'Tokens', unknownError: 'Unknown error' },
+  'zh-CN': { flipTitle: '点击翻面', flipCard2: '翻转第 2 张卡片', flipCard5: '翻转第 5 张卡片', expand: '展开其余 1 张', collapse: '收起至前 4 张', generatedImage: '生成图片', pageAlt: '第 3 页', tokens: 'Token 数', unknownError: '未知错误' },
+  'en-US': { flipTitle: 'Click to flip', flipCard2: 'Flip card 2', flipCard5: 'Flip card 5', expand: 'Show 1 more', collapse: 'Show first 4', generatedImage: 'Generated image', pageAlt: 'Page 3', tokens: 'Tokens', unknownError: 'Unknown error' },
 } as const;
 
-const cards = Array.from({ length: 4 }, (_, i) => ({ id: `c${i}`, front: `front ${i}`, back: `back ${i}`, tags: [], images: [] }) as unknown as AnkiCard);
+const cards = Array.from({ length: 5 }, (_, i) => ({ id: `c${i}`, front: `front ${i}`, back: `back ${i}`, tags: [], images: [] }) as unknown as AnkiCard);
 
 const ID = 'RF-W09-english-hardcoded-labels-localized';
 
@@ -64,12 +64,14 @@ describe('labels hard-coded in English', () => {
       </I18nextProvider>,
     );
 
-    expect(document.querySelector('.card-3d-controls .control-btn')?.getAttribute('title')).toBe(copy.play);
-    expect(document.querySelectorAll('.nav-dot')[1]?.getAttribute('aria-label')).toBe(copy.goToCard2);
+    expect(screen.getByRole('button', { name: copy.flipCard2 })).toHaveAttribute('title', copy.flipTitle);
+    fireEvent.click(screen.getByRole('button', { name: copy.expand }));
+    expect(screen.getByRole('button', { name: copy.flipCard5 })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: copy.collapse }));
+    expect(screen.queryByRole('button', { name: copy.flipCard5 })).not.toBeInTheDocument();
     expect(screen.getByRole('img').getAttribute('alt')).toBe(copy.generatedImage);
 
     const t = language.getFixedT(lng);
-    expect(t('common:card3DPreview.pause')).toBe(copy.pause);
     expect(t('common:question_bank.source_image_page_alt', { page: 3 })).toBe(copy.pageAlt);
     expect(t('llm_usage:tokens')).toBe(copy.tokens);
     expect(t('common:error.unknown_error')).toBe(copy.unknownError);
