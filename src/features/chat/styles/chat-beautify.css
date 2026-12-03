@@ -355,6 +355,12 @@
   margin: var(--chat-md-paragraph-gap) 0;
 }
 
+.chat-v2 .message.assistant .message-content .markdown-content h1 {
+  font-size: calc(var(--chat-heading-font-size) * 1.55);
+  font-weight: var(--chat-heading-font-weight);
+  margin: calc(var(--chat-md-heading-top-gap) * 1.2) 0 var(--chat-md-heading-bottom-gap);
+}
+
 .chat-v2 .message.assistant .message-content .markdown-content h2 {
   font-size: var(--chat-heading-h2-font-size);
   font-weight: var(--chat-heading-font-weight);
@@ -364,7 +370,7 @@
 .chat-v2 .message.assistant .message-content .markdown-content h3 {
   font-size: var(--chat-heading-h3-font-size);
   font-weight: var(--chat-heading-font-weight);
-  margin: var(--chat-md-heading-top-gap) 0 var(--chat-md-heading-bottom-gap);
+  margin: calc(var(--chat-md-heading-top-gap) * 0.8) 0 var(--chat-md-heading-bottom-gap);
 }
 
 /* Blockquote 在 assistant 消息中保持 markdown.css 的中性边框 + 圆角设计，
@@ -397,7 +403,7 @@
   border: none;
   border-radius: var(--chat-radius-md);
   padding: 0.75rem 1rem;
-  max-width: 85%;
+  max-width: min(85%, 36rem);
   min-width: 0;
   word-break: break-word;
 }

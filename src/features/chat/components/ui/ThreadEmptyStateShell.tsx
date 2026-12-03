@@ -58,7 +58,7 @@ export const ThreadEmptyStateShell: React.FC<ThreadEmptyStateShellProps> = ({
             aria-hidden="true"
             data-slot="thread-empty-brand"
             className={cn(
-              'flex h-14 w-14 items-center justify-center rounded-[var(--radius-shell-panel)] border border-border/60 bg-card text-primary shadow-[var(--shadow-shell-soft)]',
+              'flex h-10 w-10 items-center justify-center text-muted-foreground',
               brandIconClassName
             )}
           >
