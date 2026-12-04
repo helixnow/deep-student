@@ -17,8 +17,13 @@ import {
   selectOfficialPlugins,
 } from '../src/platform/official-plugins.ts';
 
+const repoRoot = process.cwd();
+const webDir = path.join(repoRoot, 'web');
+const webPublicDir = path.join(webDir, 'public');
+const webViteCacheDir = process.env.DS_WEB_VITE_CACHE_DIR || path.join(repoRoot, 'node_modules', '.vite-web');
+
 function resolveWebFsAllow(cwd: string): string[] {
-  const roots = [searchForWorkspaceRoot(cwd)];
+  const roots = [searchForWorkspaceRoot(cwd), webViteCacheDir];
   try {
     roots.push(fs.realpathSync(path.join(cwd, 'node_modules')));
   } catch (error) {
@@ -26,10 +31,6 @@ function resolveWebFsAllow(cwd: string): string[] {
   }
   return roots;
 }
-
-const repoRoot = process.cwd();
-const webDir = path.join(repoRoot, 'web');
-const webPublicDir = path.join(webDir, 'public');
 
 /**
  * 构建先落到 `dist-web.next`，成功后再整目录切换成 `dist-web`。
@@ -218,6 +219,7 @@ function webHtmlAndPwaAssets(): Plugin {
 
 export default defineConfig({
   root: repoRoot,
+  cacheDir: webViteCacheDir,
   publicDir: path.join(repoRoot, 'public'),
   plugins: [
     excludeMcpDebugProd(),
