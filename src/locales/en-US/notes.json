@@ -172,7 +172,11 @@
     "finding_node_locator": "Map node {{nodeId}}",
     "finding_section_locator": "Section: {{section}}",
     "finding_original_quote": "Original:",
-    "finding_suggested_replacement": "Suggested wording:"
+    "finding_suggested_replacement": "Suggested wording:",
+    "mode_hunks": "Section review",
+    "mode_rich": "Rich blocks",
+    "line_number": "Line {{line}}",
+    "more_actions": "More review options"
   },
   "appearance": {
     "layout": "Layout",
@@ -412,6 +416,7 @@
     "tag_separator": ", ",
     "property_label": "{{key}}:",
     "preview_label": "Historical content (read-only Markdown)",
+    "preview_tab": "Document preview",
     "empty_content": "(Empty content)",
     "references": "Attachments and external references ({{count}})",
     "references_hint": "Local note images are protected from deletion. External resources and URLs are recorded as references only.",

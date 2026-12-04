@@ -4,7 +4,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import type { PolishItem } from '@/essay-grading/streamingMarkerParser';
 import { ArrowRight, PencilSimple, Copy, Check, Eye, EyeSlash } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -184,53 +184,56 @@ export const PolishSectionView: React.FC<PolishSectionViewProps> = ({ items, cla
           <span>{showDiff ? t('essay_grading:result_ui.polish_hide_diff') : t('essay_grading:result_ui.polish_show_diff')}</span>
         </DsButton>
       </div>
-      {items.map((item, index) => {
-        const diff = diffs[index];
-        const copied = copiedIndex === index;
-        return (
-          <div
-            key={index}
-            className="rounded-xl border border-border/35 bg-foreground/[0.015] overflow-hidden"
-          >
-            {/* 原句（删除部分柔和删除线） */}
-            <div className="px-4 py-3 border-b border-border/25">
-              <div className="text-xs text-muted-foreground/50 mb-1">{t('essay_grading:sections.original')}</div>
-              <div className="text-sm text-foreground/70 leading-relaxed whitespace-pre-wrap">
-                {showDiff ? diff.original : item.original}
-              </div>
-            </div>
-            {/* 润色句（新增部分微底色下划线） */}
-            <div className="px-4 py-3 bg-foreground/[0.01]">
-              <div className="flex items-center justify-between mb-1">
-                <div className="flex items-center gap-1.5 text-xs text-success">
-                  <ArrowRight size={12} />
-                  <span>{t('essay_grading:sections.polished')}</span>
+      <div className="divide-y divide-border/30 overflow-hidden rounded-xl border border-border/35 bg-card/30">
+        {items.map((item, index) => {
+          const diff = diffs[index];
+          const copied = copiedIndex === index;
+          return (
+            <div key={index} className="px-4 py-3.5 space-y-2.5">
+              {/* 原句（删除部分柔和删除线） */}
+              <div>
+                <div className="flex items-center gap-1.5 text-2xs text-muted-foreground/55 mb-1">
+                  <span className="font-mono tabular-nums select-none">#{index + 1}</span>
+                  <span>·</span>
+                  <span>{t('essay_grading:sections.original')}</span>
                 </div>
-                {/* 常显复制按钮 + 就地反馈 */}
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  aria-label={copied ? t('essay_grading:sections.copied') : t('common:copy')}
-                  onClick={() => { void handleCopy(item.polished, index); }}
-                  className={cn(
-                    coarseHitClassFor24,
-                    'h-6 px-1.5 gap-1 text-xs transition-colors duration-200 motion-reduce:transition-none',
-                    copied
-                      ? 'text-success hover:text-success'
-                      : 'text-muted-foreground/50 hover:text-foreground'
-                  )}
-                >
-                  {copied ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copied ? t('essay_grading:sections.copied') : t('common:copy')}</span>
-                </DsButton>
+                <div className="text-sm text-foreground/70 leading-relaxed whitespace-pre-wrap">
+                  {showDiff ? diff.original : item.original}
+                </div>
               </div>
-              <div className="text-sm text-foreground/85 leading-relaxed font-medium whitespace-pre-wrap">
-                {showDiff ? diff.polished : item.polished}
+              {/* 润色句（新增部分微底色下划线） */}
+              <div className="border-l-2 border-success/40 pl-3">
+                <div className="flex items-center justify-between mb-1">
+                  <div className="flex items-center gap-1.5 text-xs text-success">
+                    <ArrowRight size={12} />
+                    <span>{t('essay_grading:sections.polished')}</span>
+                  </div>
+                  {/* 常显复制按钮 + 就地反馈 */}
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    aria-label={copied ? t('essay_grading:sections.copied') : t('common:copy')}
+                    onClick={() => { void handleCopy(item.polished, index); }}
+                    className={cn(
+                      coarseHitClassFor24,
+                      'h-6 px-1.5 gap-1 text-xs transition-colors duration-200 motion-reduce:transition-none',
+                      copied
+                        ? 'text-success hover:text-success'
+                        : 'text-muted-foreground/50 hover:text-foreground'
+                    )}
+                  >
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copied ? t('essay_grading:sections.copied') : t('common:copy')}</span>
+                  </DsButton>
+                </div>
+                <div className="text-sm text-foreground/85 leading-relaxed font-medium whitespace-pre-wrap">
+                  {showDiff ? diff.polished : item.polished}
+                </div>
               </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </div>
   );
 };

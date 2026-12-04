@@ -113,7 +113,8 @@
 /* ===== Inline Code & Plain <pre> ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror pre {
   background: var(--notes-surface-subtle, hsl(var(--foreground) / 3.5%));
-  border-radius: 10px;
+  border: 1px solid var(--notes-hairline, hsl(var(--border) / 60%));
+  border-radius: 8px;
   padding: 1rem;
   overflow-x: auto;
 }
@@ -137,13 +138,13 @@
   color: var(--crepe-color-inline-code, var(--notes-inline-code-color, hsl(var(--foreground) / 86%)));
 }
 
-/* ===== Blockquote (3px bar, non-italic, removes Crepe ::before duplicate bar) ===== */
+/* ===== Blockquote (2.5px subtle bar, non-italic, removes Crepe ::before duplicate bar) ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror blockquote {
-  border-left: var(--notes-blockquote-border-w, 3px) solid hsl(var(--foreground) / 85%);
-  padding-left: 14px;
+  border-left: var(--notes-blockquote-border-w, 2.5px) solid hsl(var(--foreground) / 28%);
+  padding-left: 16px;
   margin-left: 0;
   font-style: normal;
-  color: var(--notes-ink, hsl(var(--foreground)));
+  color: hsl(var(--foreground) / 82%);
 }
 
 .crepe-editor-wrapper .milkdown .ProseMirror blockquote::before {
@@ -216,7 +217,7 @@
   justify-content: center;
   min-width: 1.5rem;
   width: auto;
-  height: 1.75em;
+  height: calc(var(--notes-body-lh, 1.68) * 1em);
   margin-top: 0;
   padding: 0;
 }
@@ -229,7 +230,7 @@
   min-width: 1.25rem;
   height: auto;
   padding: 0;
-  line-height: 1.75;
+  line-height: var(--notes-body-lh, 1.68);
 }
 
 .milkdown .milkdown-list-item-block > .list-item > .children {
@@ -302,7 +303,7 @@
 /* ===== Horizontal Rule (1px fine hairline) ===== */
 .crepe-editor-wrapper .milkdown .ProseMirror hr {
   border: none;
-  border-top: 1px solid hsl(var(--border));
+  border-top: 1px solid var(--notes-hairline, hsl(var(--border)));
   margin: var(--notes-hr-margin-block, 0.75em) 0;
   padding: 0;
   height: 1px;
@@ -310,18 +311,46 @@
 }
 
 /* ===== Tables (.tableWrapper overflow rule lives in CrepeEditor.css contract) ===== */
+.crepe-editor-wrapper .tableWrapper {
+  margin: 1rem 0;
+  border: 1px solid var(--notes-hairline, hsl(var(--border)));
+  border-radius: 8px;
+}
+
 .crepe-editor-wrapper table {
   border-collapse: collapse;
   width: 100%;
   min-width: 100%;
+  margin: 0;
+  border-radius: 8px;
+}
+
+.crepe-editor-wrapper .ProseMirror > table {
   margin: 1rem 0;
 }
 
 .crepe-editor-wrapper th,
 .crepe-editor-wrapper td {
-  border: 1px solid hsl(var(--border));
+  border: 1px solid var(--notes-hairline, hsl(var(--border)));
   padding: 0.5rem 0.75rem;
   text-align: left;
+}
+
+.crepe-editor-wrapper tr > :first-child {
+  border-left: 0;
+}
+
+.crepe-editor-wrapper tr > :last-child {
+  border-right: 0;
+}
+
+.crepe-editor-wrapper thead tr:first-child > *,
+.crepe-editor-wrapper tbody:first-child tr:first-child > * {
+  border-top: 0;
+}
+
+.crepe-editor-wrapper tbody tr:last-child > * {
+  border-bottom: 0;
 }
 
 .crepe-editor-wrapper th {
@@ -333,7 +362,7 @@
 .crepe-editor-wrapper .milkdown .milkdown-table-block th,
 .crepe-editor-wrapper .milkdown .milkdown-table-block td {
   padding: 7px 9px;
-  border-color: hsl(var(--border));
+  border-color: var(--notes-hairline, hsl(var(--border)));
   font-size: 14px;
   line-height: 1.5;
   vertical-align: top;
@@ -349,14 +378,14 @@
 .crepe-editor-wrapper img {
   max-width: 100%;
   height: auto;
-  border-radius: var(--radius, 0.5rem);
+  border-radius: 8px;
 }
 
 .crepe-editor-wrapper .image-block,
 .crepe-editor-wrapper milkdown-image-block,
 .crepe-editor-wrapper [data-type='image'] {
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--radius, 0.5rem);
+  border: 1px solid var(--notes-hairline, hsl(var(--border)));
+  border-radius: 8px;
   overflow: hidden;
 }
 
@@ -374,8 +403,7 @@
   max-width: 100%;
   min-width: 0;
   margin: 1rem 0;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: auto hidden;
   overscroll-behavior-x: contain;
 }
 

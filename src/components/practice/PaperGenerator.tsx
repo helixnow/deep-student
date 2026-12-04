@@ -8,7 +8,7 @@
  */
 
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { usePracticeRequestScope } from './usePracticeRequestScope';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { LatexText } from '@/components/LatexText';
@@ -19,8 +19,7 @@ import { Badge } from '@/components/ui/shad/Badge';
 import { Input } from '@/components/ui/shad/Input';
 import { Label } from '@/components/ui/shad/Label';
 import { Switch } from '@/components/ui/shad/Switch';
-import { Checkbox } from '@/components/ui/shad/Checkbox';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import {
   FileText,
   Download,
@@ -121,10 +120,22 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [showPreview, isActive]);
   const [generationError, setGenerationError] = useState<string | null>(null);
+  const [availableCounts, setAvailableCounts] = useState<Record<string, number> | null>(null);
   useEffect(() => {
     setShowPreview(false);
     setExpandedQuestions(new Set());
     setGenerationError(null);
+    let cancelled = false;
+    void Promise.resolve(invoke<Record<string, number> | undefined>('qbank_count_by_type', { examId }))
+      .then((counts) => {
+        if (!cancelled) setAvailableCounts(counts ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setAvailableCounts(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [examId]);
   
   // 计算总题数
@@ -252,7 +263,7 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
   if (showPreview && generatedPaper) {
     return (
       <div className={cn('ui-rise-in space-y-4', className)}>
-        <div className="flex flex-col items-stretch gap-3 px-0 pb-2 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+        <div className="mx-auto flex w-full max-w-[52rem] flex-col items-stretch gap-3 pb-2 sm:flex-row sm:items-center sm:justify-between">
           <div
             className="flex min-w-0 items-center gap-2 text-base font-semibold text-foreground"
             title={generatedPaper.title}
@@ -261,14 +272,13 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
             <span className="truncate">{generatedPaper.title}</span>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Badge variant="secondary">
+            <Badge variant="secondary" className="font-mono tabular-nums">
               {generatedPaper.questions.length} {t('paper.questions')}
             </Badge>
             {!embedded && (
               <DsButton
                 variant="outline"
                 size="sm"
-                className="[@media(pointer:coarse)]:!min-h-11"
                 onClick={() => setShowPreview(false)}
               >
                 {t('paper.back')}
@@ -278,7 +288,6 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
               <DsButton
                 size="sm"
                 disabled={exporting}
-                className="[@media(pointer:coarse)]:!min-h-11"
                 onClick={() => { void handleExport(); }}
               >
                 {exporting
@@ -290,18 +299,22 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
           </div>
         </div>
         
-        {/* 试卷内容：上限随视口走，大窗口不再浪费一半空间（原 min(60vh,520px)） */}
-        <CustomScrollArea className="max-h-[min(74vh,960px)]" fullHeight={false}>
-          <div className="space-y-3 pr-0 sm:pr-4">
+        {/* 统一纸面预览阴影与单层细分割线 */}
+        <ScrollArea
+          className="max-h-[min(74vh,960px)]"
+          viewportClassName="max-h-[min(74vh,960px)] pr-0 sm:pr-2"
+          applyDefaultViewportClassName={false}
+        >
+          <div className="mx-auto max-w-[52rem] overflow-hidden rounded-xl border border-border/45 bg-card/50 shadow-sm divide-y divide-border/35">
             {generatedPaper.questions.map((question, idx) => (
-              <div key={question.id} className="overflow-hidden rounded-xl border border-border/40 bg-card/30 [content-visibility:auto] [contain-intrinsic-size:auto_72px]">
+              <div key={question.id} className="[content-visibility:auto] [contain-intrinsic-size:auto_72px]">
                 <DsButton variant="ghost" size="sm" className="!w-full !text-left !p-4 !h-auto !rounded-none hover:bg-foreground/[0.03]" onClick={() => toggleQuestion(question.id)}>
-                  <div className="flex items-start gap-3">
+                  <div className="flex w-full items-start gap-3">
                     <span className="flex-shrink-0 font-mono text-xs font-medium tabular-nums text-muted-foreground pt-0.5">
                       {idx + 1}.
                     </span>
                     <div className="flex-1 min-w-0">
-                      <div className="text-sm text-foreground/85 line-clamp-2">
+                      <div className="text-sm text-foreground/90 leading-relaxed line-clamp-2">
                         <LatexText content={formatAnswerMathMarkdown(question.content)} />
                       </div>
                     </div>
@@ -314,7 +327,7 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                 </DsButton>
                 
                 {expandedQuestions.has(question.id) && (
-                  <div className="ui-rise-in space-y-3 border-t border-border/35 px-4 pb-4 pt-3">
+                  <div className="ui-rise-in space-y-3 border-t border-border/30 bg-background/40 px-4 pb-4 pt-3">
                     {!!question.materials?.length && <QuestionMaterialView materials={question.materials} />}
                     {/* 选项 */}
                     {question.options && question.options.length > 0 && (
@@ -355,14 +368,14 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
               </div>
             ))}
           </div>
-        </CustomScrollArea>
+        </ScrollArea>
       </div>
     );
   }
   
-  // 配置界面（与其余练习模式配置面板统一：透明背景、无边框）
+  // 配置界面（与其余练习模式配置面板统一：透明背景、无边框、限宽收敛）
   return (
-    <Card className={cn('bg-transparent border-transparent shadow-none', className)}>
+    <Card className={cn('mx-auto max-w-[52rem] bg-transparent border-transparent shadow-none', className)}>
       {!embedded && (
         <CardHeader className="px-0 pb-4 sm:px-6">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -371,67 +384,86 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
           </CardTitle>
         </CardHeader>
       )}
-      <CardContent className={cn('space-y-6 px-0 sm:px-6', embedded && 'pt-1')}>
+      <CardContent className={cn('space-y-5 px-0 sm:px-6', embedded && 'pt-1')}>
         {/* 试卷标题 */}
-        <div className="space-y-2">
+        <div className="space-y-1.5">
           <Label>{t('paper.paperTitle')}</Label>
           <Input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder={t('paper.titlePlaceholder')}
-/>
+            className="text-base sm:text-sm"
+          />
         </div>
         
-        {/* 题型选择 */}
-        <div className="space-y-3">
-          <Label className="flex items-center gap-1">
-            <GearSix size={16} />
-            {t('paper.typeSelection')}
-          </Label>
-          <div className="space-y-1.5">
-            {QUESTION_TYPE_KEYS.map((key) => (
-              <div key={key} className="flex items-center gap-2 sm:gap-3">
-                <span
-                  className="w-16 shrink-0 truncate text-sm sm:w-20"
-                  title={t(`questionType.${key}`)}
-                >
-                  {t(`questionType.${key}`)}
-                </span>
-                <Input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  step={1}
-                  value={typeSelection[key] ?? 0}
-                  onChange={(e) =>
-                    handleTypeChange(key, Math.max(0, Math.floor(Number(e.target.value) || 0)))
-                  }
-                  aria-label={t(`questionType.${key}`)}
-                  className="w-20"
-                />
-              </div>
-            ))}
+        {/* 题型选择：双列紧凑栅格 + 题库余量提示 */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <Label className="flex items-center gap-1.5">
+              <GearSix size={16} />
+              {t('paper.typeSelection')}
+            </Label>
+            <div className="text-xs text-muted-foreground">
+              {t('paper.totalSelected')}{' '}
+              <span className="font-mono font-semibold text-foreground tabular-nums">{totalQuestions}</span>{' '}
+              {t('paper.questions')}
+            </div>
           </div>
-          <div className="text-sm text-muted-foreground">
-            {t('paper.totalSelected')} <span className="font-medium text-foreground tabular-nums">{totalQuestions}</span> {t('paper.questions')}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {QUESTION_TYPE_KEYS.map((key) => {
+              const available = availableCounts?.[key];
+              return (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-border/40 bg-foreground/[0.02] px-3 py-1.5"
+                >
+                  <div className="flex min-w-0 items-baseline gap-1.5">
+                    <span
+                      className="truncate text-sm text-foreground"
+                      title={t(`questionType.${key}`)}
+                    >
+                      {t(`questionType.${key}`)}
+                    </span>
+                    {available !== undefined && (
+                      <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
+                        /{available}
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={available !== undefined ? available : undefined}
+                    step={1}
+                    value={typeSelection[key] ?? 0}
+                    onChange={(e) =>
+                      handleTypeChange(key, Math.max(0, Math.floor(Number(e.target.value) || 0)))
+                    }
+                    aria-label={t(`questionType.${key}`)}
+                    className="h-8 w-20 text-right font-mono text-base sm:text-sm tabular-nums"
+                  />
+                </div>
+              );
+            })}
           </div>
         </div>
         
         {/* 难度筛选 */}
-        <div className="space-y-3">
-          <Label className="flex items-center gap-1">
+        <div className="space-y-2">
+          <Label className="flex items-center gap-1.5">
             <Target size={16} />
             {t('paper.difficultyFilter')}
             <span className="text-muted-foreground text-xs">{t('paper.noRestriction')}</span>
           </Label>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-1.5">
             {DIFFICULTY_KEYS.map((key) => (
               <DsButton
                 key={key}
                 variant="ghost" size="sm"
                 onClick={() => toggleDifficulty(key)}
                 className={cn(
-                  '!h-auto !rounded-lg !px-3 !py-1.5 [@media(pointer:coarse)]:!min-h-11 text-xs font-medium border',
+                  '!h-auto !rounded-lg !px-3 !py-1.5 text-xs font-medium border',
                   selectedDifficulties.includes(key)
                     ? 'border-primary/45 bg-primary/[0.06] text-foreground'
                     : 'border-border/40 bg-foreground/[0.03] text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
@@ -445,23 +477,23 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
         
         {/* 标签筛选 */}
         {availableTags.length > 0 && (
-          <div className="space-y-3">
-            <Label className="flex items-center gap-1">
+          <div className="space-y-2">
+            <Label className="flex items-center gap-1.5">
               <Tag size={16} />
               {t('paper.tagsFilter')}
               <span className="text-muted-foreground text-xs">{t('paper.noRestriction')}</span>
             </Label>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5">
               {availableTags.map((tag) => (
                 <DsButton
                   key={tag}
                   variant="ghost" size="sm"
                   onClick={() => toggleTag(tag)}
                   className={cn(
-                    '!h-auto !rounded-md !px-3 !py-1.5 [@media(pointer:coarse)]:!min-h-11 text-sm',
+                    '!h-auto !rounded-md !px-2.5 !py-1 text-xs border',
                     selectedTags.includes(tag)
-                      ? 'bg-primary/10 text-primary'
-                      : 'bg-muted text-muted-foreground hover:bg-[var(--interactive-hover)]'
+                      ? 'border-primary/45 bg-primary/10 text-primary'
+                      : 'border-border/35 bg-muted/60 text-muted-foreground hover:bg-[var(--interactive-hover)]'
                   )}
                 >
                   {tag}
@@ -472,17 +504,17 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
         )}
         
         {/* 其他选项 */}
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <Label>{t('paper.shuffle')}</Label>
+        <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-border/35 bg-foreground/[0.015] p-3 sm:grid-cols-3">
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs sm:text-sm">{t('paper.shuffle')}</Label>
             <Switch checked={shuffle} onCheckedChange={setShuffle} />
           </div>
-          <div className="flex items-center justify-between">
-            <Label>{t('paper.includeAnswers')}</Label>
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs sm:text-sm">{t('paper.includeAnswers')}</Label>
             <Switch checked={includeAnswers} onCheckedChange={setIncludeAnswers} />
           </div>
-          <div className="flex items-center justify-between">
-            <Label>{t('paper.includeExplanations')}</Label>
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs sm:text-sm">{t('paper.includeExplanations')}</Label>
             <Switch checked={includeExplanations} onCheckedChange={setIncludeExplanations} />
           </div>
         </div>
@@ -499,10 +531,10 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
                 title={available ? undefined : t('paper.exportComingSoon')}
                 onClick={() => setExportFormat(key)}
                 className={cn(
-                  '!flex !flex-col !items-center !gap-1 !p-3 !h-auto !rounded-lg [@media(pointer:coarse)]:!min-h-11 border',
+                  '!flex !flex-col !items-center !gap-1 !p-2.5 !h-auto !rounded-lg border',
                   exportFormat === key
                     ? 'border-primary bg-primary/10 text-primary'
-                    : 'border-border hover:bg-[var(--interactive-hover)]',
+                    : 'border-border/50 hover:bg-[var(--interactive-hover)]',
                   !available && 'opacity-55',
                 )}
               >
@@ -530,16 +562,16 @@ export const PaperGenerator: React.FC<PaperGeneratorProps> = ({
         <DsButton
           onClick={handleGenerate}
           disabled={isLoadingPractice || totalQuestions === 0}
-          className="h-9 w-full text-sm [@media(pointer:coarse)]:!min-h-11"
+          className="h-9 w-full text-sm"
         >
           {isLoadingPractice ? (
             <>
-              <CircleNotch size={20} className="mr-2 animate-spin" />
+              <CircleNotch size={18} className="mr-2 animate-spin motion-reduce:animate-none" />
               {t('paper.generating')}
             </>
           ) : (
             <>
-              <FileText size={20} className="mr-2" />
+              <FileText size={18} className="mr-2" />
               {t('paper.generate')}
             </>
           )}

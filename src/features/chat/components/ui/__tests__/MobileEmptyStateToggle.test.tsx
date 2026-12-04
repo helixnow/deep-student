@@ -25,7 +25,7 @@ describe('MobileEmptyStateToggle', () => {
     vi.useRealTimers();
   });
 
-  it('shows only the centered greeting and logo badge by default, then toggles cleanly to the card and back', () => {
+  it('shows the centered greeting and lightweight subtitle action link by default, then toggles cleanly to the card and back', () => {
     render(
       <MobileEmptyStateToggle
         title="哪个知识盲点想被照亮？"
@@ -37,23 +37,25 @@ describe('MobileEmptyStateToggle', () => {
     );
 
     const toggle = screen.getByTestId('mobile-empty-logo-toggle');
+    const subtitleAction = screen.getByTestId('mobile-empty-subtitle-action');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getByTestId('mobile-empty-logo-badge')).toBeInTheDocument();
+    expect(subtitleAction).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2, name: '哪个知识盲点想被照亮？' })).toBeInTheDocument();
     expect(screen.queryByTestId('today-card')).toBeNull();
 
-    // 点击 Logo → 展开卡片
-    fireEvent.click(toggle);
+    // 点击副标题轻量动作链接 → 展开卡片
+    fireEvent.click(subtitleAction);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTestId('today-card')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-empty-snooze-today')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-empty-snooze-week')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '哪个知识盲点想被照亮？' })).toBeInTheDocument();
 
-    // 再次点击 Logo → 收起卡片，回到欢迎语
+    // 再次点击 Logo → 收起卡片，回到欢迎语与副标题链接
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByRole('heading', { level: 2, name: '哪个知识盲点想被照亮？' })).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-empty-subtitle-action')).toBeInTheDocument();
   });
 
   it('resets back to the quiet greeting when resetKey changes', () => {
@@ -82,7 +84,7 @@ describe('MobileEmptyStateToggle', () => {
     expect(screen.getByTestId('mobile-empty-logo-toggle')).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('hides the collapsed badge after snoozing for today or week, keeps logo clickable, and allows restoring', () => {
+  it('hides the collapsed subtitle action link after snoozing for today or week, keeps logo clickable, and allows restoring', () => {
     const { unmount } = render(
       <MobileEmptyStateToggle
         title="哪个知识盲点想被照亮？"
@@ -92,14 +94,14 @@ describe('MobileEmptyStateToggle', () => {
       />,
     );
 
-    // 展开后选择「当天不显示」→ 自动收起并隐藏收起态气泡
+    // 展开后选择「当天不显示」→ 自动收起并隐藏收起态副标题链接
     fireEvent.click(screen.getByTestId('mobile-empty-logo-toggle'));
     fireEvent.click(screen.getByTestId('mobile-empty-snooze-today'));
 
     expect(screen.getByTestId('mobile-empty-logo-toggle')).toHaveAttribute('aria-expanded', 'false');
     expect(localStorage.getItem(MOBILE_EMPTY_BADGE_SNOOZE_KEY)).toContain('"scope":"today"');
 
-    // 重新挂载仍保持静默，收起态不渲染气泡
+    // 重新挂载仍保持静默，收起态不渲染副标题链接
     unmount();
     render(
       <MobileEmptyStateToggle
@@ -109,7 +111,7 @@ describe('MobileEmptyStateToggle', () => {
         resetKey="session-2"
       />,
     );
-    expect(screen.queryByTestId('mobile-empty-logo-badge')).toBeNull();
+    expect(screen.queryByTestId('mobile-empty-subtitle-action')).toBeNull();
 
     // 静默期间主动点击 Logo 仍能打开卡片，并可点击「恢复显示」
     fireEvent.click(screen.getByTestId('mobile-empty-logo-toggle'));
@@ -126,7 +128,6 @@ describe('MobileEmptyStateToggle', () => {
   });
 
   it('computes exact local midnight boundaries for today and Monday-based week snooze', () => {
-    // Saturday 2026-11-21 15:30 -> tomorrow is Sunday 2026-11-22 00:00, next Monday is 2026-11-23 00:00
     const saturday = new Date(2026, 10, 21, 15, 30, 0, 0);
     expect(computeMobileEmptyBadgeSnoozeUntil('today', saturday)).toBe(
       new Date(2026, 10, 22, 0, 0, 0, 0).getTime()
@@ -135,13 +136,11 @@ describe('MobileEmptyStateToggle', () => {
       new Date(2026, 10, 23, 0, 0, 0, 0).getTime()
     );
 
-    // Sunday 2026-11-22 10:00 -> next Monday is 2026-11-23 00:00 (1 day later)
     const sunday = new Date(2026, 10, 22, 10, 0, 0, 0);
     expect(computeMobileEmptyBadgeSnoozeUntil('week', sunday)).toBe(
       new Date(2026, 10, 23, 0, 0, 0, 0).getTime()
     );
 
-    // Monday 2026-11-23 09:00 -> next Monday is 2026-11-30 00:00 (7 days later)
     const monday = new Date(2026, 10, 23, 9, 0, 0, 0);
     expect(computeMobileEmptyBadgeSnoozeUntil('week', monday)).toBe(
       new Date(2026, 10, 30, 0, 0, 0, 0).getTime()

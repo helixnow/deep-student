@@ -86,6 +86,10 @@ export interface NotesContextPanelProps {
      */
     sections?: 'all' | 'outline' | 'properties';
     /**
+     * 隐藏内嵌的大纲标题行（当外层已有「大纲」页签头时避免双标题重叠）。
+     */
+    hideHeader?: boolean;
+    /**
      * C8：大纲章节被选中后的宿主回调（窄屏时宿主据此关闭属性子页并回到正文）。
      * 定位动作仍由编辑器消费 notes:scroll-to-heading 事件完成。
      */
@@ -744,46 +748,56 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
         );
     }
 
-    const outlineHeader = showOutline ? (
-        <div className="px-3 pt-2.5 pb-1 flex items-center gap-1.5">
-            <h3 className="text-sm font-medium text-muted-foreground flex flex-1 items-center gap-1.5 min-w-0">
-                <TextAlignLeft className="w-4 h-4 shrink-0" />
-                <span className="truncate">{t('notes:context.outline')}</span>
-                {headings.length > 0 && (
-                    <span className="ml-auto text-xs font-mono tabular-nums font-normal text-muted-foreground/70">
-                        {headings.length}
-                    </span>
-                )}
-            </h3>
-            {collapsibleKeys.length > 0 && (
-                <DsButton
-                    variant="ghost"
-                    size="sm"
-                    iconOnly
-                    className={cn(
-                        "notes-outline-collapse-all shrink-0 text-muted-foreground/70 hover:text-foreground transition-colors duration-150 motion-reduce:transition-none",
-                        coarseHitClassFor24,
-                    )}
-                    onClick={toggleCollapseAll}
-                    aria-label={allOutlineCollapsed
-                        ? t('notes:editorV2.outline_expand_all')
-                        : t('notes:editorV2.outline_collapse_all')}
-                    title={allOutlineCollapsed
-                        ? t('notes:editorV2.outline_expand_all')
-                        : t('notes:editorV2.outline_collapse_all')}
-                >
-                    {allOutlineCollapsed ? (
-                        <ArrowsOutLineVertical className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                        <ArrowsInLineVertical className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                </DsButton>
+    const outlineCollapseToggle = collapsibleKeys.length > 0 ? (
+        <DsButton
+            variant="ghost"
+            size="sm"
+            iconOnly
+            className={cn(
+                "notes-outline-collapse-all shrink-0 text-muted-foreground/70 hover:text-foreground transition-colors duration-150 motion-reduce:transition-none",
+                coarseHitClassFor24,
             )}
-        </div>
+            onClick={toggleCollapseAll}
+            aria-label={allOutlineCollapsed
+                ? t('notes:editorV2.outline_expand_all')
+                : t('notes:editorV2.outline_collapse_all')}
+            title={allOutlineCollapsed
+                ? t('notes:editorV2.outline_expand_all')
+                : t('notes:editorV2.outline_collapse_all')}
+        >
+            {allOutlineCollapsed ? (
+                <ArrowsOutLineVertical className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+                <ArrowsInLineVertical className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+        </DsButton>
+    ) : null;
+
+    const outlineHeader = showOutline ? (
+        props.hideHeader ? (
+            outlineCollapseToggle ? (
+                <div className="flex items-center justify-end px-2.5 pt-1.5 pb-0.5">
+                    {outlineCollapseToggle}
+                </div>
+            ) : null
+        ) : (
+            <div className="px-3 pt-2.5 pb-1 flex items-center gap-1.5">
+                <h3 className="text-sm font-medium text-muted-foreground flex flex-1 items-center gap-1.5 min-w-0">
+                    <TextAlignLeft className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{t('notes:context.outline')}</span>
+                    {headings.length > 0 && (
+                        <span className="ml-auto text-xs font-mono tabular-nums font-normal text-muted-foreground/70">
+                            {headings.length}
+                        </span>
+                    )}
+                </h3>
+                {outlineCollapseToggle}
+            </div>
+        )
     ) : null;
 
     const outlineBody = showOutline ? (
-        <div className="px-3 pb-2.5 pt-0 space-y-0.5">
+        <div className={cn("px-2.5 pb-2.5 space-y-0.5", props.hideHeader && !outlineCollapseToggle ? "pt-2" : "pt-0")}>
             {headings.length > 0 ? (
                 visibleHeadings.map((heading, index) => {
                     const isActive = activeHeadingId === heading.id;
@@ -848,7 +862,7 @@ export const NotesContextPanel: React.FC<NotesContextPanelProps> = (props) => {
                                 }}
                                 variant="ghost" size="sm"
                                 className={cn(
-                                    "notes-outline-item min-w-0 flex-1 text-left text-sm leading-snug",
+                                    "notes-outline-item min-w-0 flex-1 text-left leading-snug",
                                     heading.level === minHeadingLevel && "font-medium",
                                     isActive
                                         ? "text-foreground font-medium"

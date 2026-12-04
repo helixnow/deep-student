@@ -195,19 +195,15 @@
   }
 
   .essay-result-tabs {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: minmax(0, 1fr);
+    display: flex;
+    overflow-x: auto;
     gap: 2px;
-    overflow-x: visible;
   }
 
   .essay-result-tab-btn {
-    width: 100%;
-    min-width: 0;
-    justify-content: center;
-    padding-inline: 4px;
-    gap: 2px;
+    flex-shrink: 0;
+    padding-inline: 8px;
+    gap: 4px;
     font-size: 0.7813rem;
   }
 

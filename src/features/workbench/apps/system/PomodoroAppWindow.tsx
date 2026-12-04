@@ -28,6 +28,7 @@ import {
   ArrowsOut,
   Brain,
   Cards,
+  CaretDown,
   CaretLeft,
   ChartLineUp,
   CheckCircle,
@@ -45,7 +46,7 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import { getPomodoroTodayStats, type PomodoroTodayStats } from '@/features/pomodoro/api';
@@ -117,17 +118,25 @@ const PomoSubView: React.FC<{
   }, [active]);
 
   // Esc 退回主视图（capture：先于 workbench 全局快捷键消费）
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [active, onClose]);
+  useEventRegistry(
+    active
+      ? [
+          {
+            target: 'document',
+            type: 'keydown',
+            options: { capture: true },
+            listener: (event: Event) => {
+              const e = event as KeyboardEvent;
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                onClose();
+              }
+            },
+          },
+        ]
+      : [],
+    [active, onClose],
+  );
 
   return (
     <div
@@ -140,26 +149,23 @@ const PomoSubView: React.FC<{
       data-active={active ? 'true' : 'false'}
     >
       <div className="wb-sys-pomo-view-head">
-        <button
+        <DsButton
           type="button"
-          className="wb-sys-pomo-view-back"
+          variant="ghost"
+          size="icon"
+          iconOnly
+          className="wb-sys-pomo-view-back lg:h-6 lg:w-6"
           onClick={onClose}
           aria-label={t('back')}
           title={t('back')}
         >
           <CaretLeft size={14} weight="bold" aria-hidden />
-        </button>
+        </DsButton>
         <span className="wb-sys-pomo-view-title">{title}</span>
       </div>
-      <CustomScrollArea
-        className="wb-sys-pomo-view-body"
-        viewportClassName="wb-sys-pomo-view-body-viewport"
-        trackOffsetTop={2}
-        trackOffsetBottom={12}
-        trackOffsetRight={4}
-      >
+      <div className="wb-sys-pomo-view-body overflow-y-auto overscroll-contain">
         <div className="wb-sys-pomo-view-body-content">{children}</div>
-      </CustomScrollArea>
+      </div>
     </div>
   );
 };
@@ -434,13 +440,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
       {/* ==== 主视图（Hero + 控制坞）==== */}
       <div className="wb-sys-pomo-view-main" aria-hidden={view !== 'main' ? true : undefined}>
         {/* ==== Hero 计时盘（data-agent-entity：agent 控制成功后的实体级 flash 锚点） ==== */}
-        <CustomScrollArea
-          className="wb-sys-pomo-hero-scroll"
-          viewportClassName="wb-sys-pomo-hero-viewport"
-          trackOffsetTop={8}
-          trackOffsetBottom={8}
-          trackOffsetRight={4}
-        >
+        <div className="wb-sys-pomo-hero-scroll">
           <div
             className="wb-sys-pomo-hero"
             role="timer"
@@ -520,50 +520,60 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
           )}
 
           {(pendingTodos.length > 0 || Boolean(currentTaskId)) && (
-            <div className="mt-1 flex w-full min-w-0 max-w-full items-center justify-center px-2">
-              <select
-                aria-label={t('pomodoro.controls.bindTodo', {
-                  ns: 'todo',
-                  defaultValue: '绑定待办任务',
-                })}
-                value={currentTaskId ?? ''}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  if (!id) {
-                    bindTask(null, null);
-                    return;
-                  }
-                  const picked = pendingTodos.find((item) => item.id === id);
-                  if (picked) {
-                    bindTask(picked.id, picked.title);
-                  } else if (id === currentTaskId) {
-                    bindTask(id, currentTaskTitle ?? id);
-                  }
-                }}
-                className="h-7 min-w-0 max-w-full truncate sm:max-w-[240px] rounded-md border border-border/55 bg-background/70 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              >
-                <option value="">
-                  {t('pomodoro.controls.bindTodoNone', {
+            <div className="wb-sys-pomo-task-picker flex w-full min-w-0 max-w-full items-center justify-center px-2">
+              <div className="relative inline-flex min-w-0 max-w-full items-center sm:max-w-[240px]">
+                <select
+                  aria-label={t('pomodoro.controls.bindTodo', {
                     ns: 'todo',
-                    defaultValue: '不绑定任务（自由专注）',
+                    defaultValue: '绑定待办任务',
                   })}
-                </option>
-                {currentTaskId && !pendingTodos.some((todo) => todo.id === currentTaskId) && (
-                  <option value={currentTaskId}>{currentTaskTitle || currentTaskId}</option>
-                )}
-                {pendingTodos.map((todo) => (
-                  <option key={todo.id} value={todo.id}>
-                    {todo.title}
+                  value={currentTaskId ?? ''}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (!id) {
+                      bindTask(null, null);
+                      return;
+                    }
+                    const picked = pendingTodos.find((item) => item.id === id);
+                    if (picked) {
+                      bindTask(picked.id, picked.title);
+                    } else if (id === currentTaskId) {
+                      bindTask(id, currentTaskTitle ?? id);
+                    }
+                  }}
+                  className="h-7 min-w-0 max-w-full cursor-pointer appearance-none truncate rounded-full border-0 bg-foreground/[0.04] pl-3 pr-6 text-center text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
+                >
+                  <option value="">
+                    {t('pomodoro.controls.bindTodoNone', {
+                      ns: 'todo',
+                      defaultValue: '不绑定任务（自由专注）',
+                    })}
                   </option>
-                ))}
-              </select>
+                  {currentTaskId && !pendingTodos.some((todo) => todo.id === currentTaskId) && (
+                    <option value={currentTaskId}>{currentTaskTitle || currentTaskId}</option>
+                  )}
+                  {pendingTodos.map((todo) => (
+                    <option key={todo.id} value={todo.id}>
+                      {todo.title}
+                    </option>
+                  ))}
+                </select>
+                <CaretDown
+                  size={11}
+                  weight="bold"
+                  aria-hidden
+                  className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60"
+                />
+              </div>
             </div>
           )}
 
             {/* 休息期联动：有到期闪卡时提供「去复习 N 张」（利用休息碎片完成到期复习） */}
             {(mode === 'short_break' || mode === 'long_break') && dueCount > 0 && (
-              <button
+              <DsButton
                 type="button"
+                variant="ghost"
+                size="sm"
                 className="wb-sys-pomo-break-review"
                 data-testid="wb-sys-pomo-break-review"
                 onClick={launchFlashcardsDueReview}
@@ -572,7 +582,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               >
                 <Cards size={13} weight="duotone" aria-hidden />
                 <span>{t('pomodoro.breakReview', { count: dueCount })}</span>
-              </button>
+              </DsButton>
             )}
 
             {/* 长休息周期圆点（间隔 >1 才有周期可言） */}
@@ -594,15 +604,15 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               </div>
             )}
           </div>
-        </CustomScrollArea>
+        </div>
 
         {/* ==== 控制坞 ==== */}
         <div className="wb-sys-pomo-dock">
-          {/* 今日条：数字展示区（不可点）+ 独立统计按钮 */}
+          {/* 今日微摘要：剥离碎片统计盒与进度条竞争，迷你小窗下自动退让 */}
           <div className="wb-sys-pomo-today">
             <span className="wb-sys-pomo-today-info">
               <Flame
-                size={13}
+                size={12}
                 weight={goalReached ? 'fill' : 'regular'}
                 className={cn(
                   'wb-sys-pomo-today-flame',
@@ -618,27 +628,9 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                 </strong>{' '}
                 {t('pomodoro.today.unit')}
               </span>
-              {settings.dailyGoal > 0 && (
-                <span
-                  className="wb-sys-pomo-today-goalbar"
-                  aria-hidden
-                >
-                  <span
-                    className={cn('wb-sys-pomo-today-goalbar-fill', goalReached && 'is-goal')}
-                    style={{
-                      width: `${Math.min(100, (todayCount / settings.dailyGoal) * 100)}%`,
-                    }}
-                  />
-                </span>
-              )}
-              {goalReached && (
-                <span className="wb-sys-pomo-today-goal-done">
-                  {t('pomodoro.today.goalReached')}
-                </span>
-              )}
               {streakDays >= 2 && (
                 <span className="wb-sys-pomo-today-streak">
-                  {t('pomodoro.today.streak', { count: streakDays })}
+                  · {t('pomodoro.today.streak', { count: streakDays })}
                 </span>
               )}
               {focusSeconds > 0 && (
@@ -647,26 +639,28 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   title={focusTooltip}
                   data-focus-seconds={focusSeconds}
                 >
-                  {t('pomodoro.today.focus')} {focusLabel}
+                  · {t('pomodoro.today.focus')} {focusLabel}
                 </span>
               )}
-              {interruptedCount > 0 && (
+              {interruptedCount > 0 && focusSeconds === 0 && (
                 <span className="wb-sys-pomo-today-meta is-dim">
-                  {t('pomodoro.today.interrupted', { value: interruptedCount })}
+                  · {t('pomodoro.today.interrupted', { value: interruptedCount })}
                 </span>
               )}
             </span>
-            <button
+            <DsButton
               ref={statsBtnRef}
               type="button"
-              className="wb-sys-pomo-today-stats"
+              variant="ghost"
+              size="sm"
+              className="wb-sys-pomo-today-stats h-6 gap-1 !px-2 text-2xs text-muted-foreground hover:text-foreground"
               onClick={() => openSubView('stats')}
               aria-label={t('pomodoro.statsTitle')}
               title={t('pomodoro.statsTitle')}
             >
               <ChartLineUp size={13} aria-hidden />
               <span>{t('pomodoro.today.statsButton')}</span>
-            </button>
+            </DsButton>
           </div>
 
           {/* 传输控制行 */}
@@ -680,7 +674,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                 onClick={() => openSubView('settings')}
                 title={t('pomodoro.settingsTitle')}
                 aria-label={t('pomodoro.settingsTitle')}
-                className="!h-7 !w-7 transition-colors duration-150 ease-standard"
+                className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
               >
                 <GearSix size={15} />
               </DsButton>
@@ -705,7 +699,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                       onClick={() => handleStop()}
                       title={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
                       aria-label={t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
-                      className="h-7 !px-2.5 text-xs font-medium transition-colors duration-150 ease-standard"
+                      className="lg:h-7 px-2.5 text-xs font-medium transition-colors duration-150 ease-standard"
                     >
                       {t('pomodoro.controls.abandon', { ns: 'todo', defaultValue: '放弃' })}
                     </DsButton>
@@ -716,7 +710,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                       onClick={() => cancelStopConfirm()}
                       title={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
                       aria-label={t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
-                      className="h-7 !px-2 text-xs transition-colors duration-150 ease-standard"
+                      className="lg:h-7 px-2 text-xs transition-colors duration-150 ease-standard"
                     >
                       {t('pomodoro.controls.keepGoing', { ns: 'todo', defaultValue: '继续专注' })}
                     </DsButton>
@@ -731,7 +725,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                     onClick={() => handleStop()}
                     title={t('pomodoro.controls.stop')}
                     aria-label={t('pomodoro.controls.stop')}
-                    className="!h-7 !w-7 transition-colors duration-150 ease-standard"
+                    className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
                   >
                     <Square size={14} />
                   </DsButton>
@@ -766,7 +760,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                           ? t('pomodoro.controls.startFocus')
                           : t('pomodoro.controls.resume')
                     }
-                    className="wb-sys-pomo-play h-8 gap-1.5 !px-4 text-xs transition-colors duration-150 ease-standard"
+                    className="wb-sys-pomo-play lg:h-8 gap-1.5 px-4 text-xs transition-colors duration-150 ease-standard"
                   >
                     {isRunning ? <Pause size={14} /> : <Play size={14} weight="fill" />}
                     <span>
@@ -817,10 +811,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                             defaultValue: '提前完成并记录',
                           })
                     }
-                    className="h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !px-2.5 text-xs transition-colors duration-150 ease-standard"
+                    className="wb-sys-pomo-secondary-btn lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 px-2.5 text-xs transition-colors duration-150 ease-standard"
                   >
                     <CheckCircle size={14} className="shrink-0" />
-                    <span className="min-w-0 truncate">
+                    <span className="wb-sys-pomo-btn-label min-w-0 truncate">
                       {isShortFocusPreview
                         ? t('pomodoro.controls.finishEarlyShort', {
                             ns: 'todo',
@@ -844,10 +838,10 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                       ns: 'todo',
                       defaultValue: '跳过到休息',
                     })}
-                    className="h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
+                    className="wb-sys-pomo-secondary-btn lg:h-8 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
                     <SkipForward size={14} className="shrink-0" />
-                    <span className="min-w-0 truncate">
+                    <span className="wb-sys-pomo-btn-label min-w-0 truncate">
                       {t('pomodoro.controls.skipPhase', {
                         ns: 'todo',
                         defaultValue: '跳过到休息',
@@ -865,7 +859,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   onClick={() => skipBreak()}
                   title={t('pomodoro.controls.skipBreak')}
                   aria-label={t('pomodoro.controls.skipBreak')}
-                  className="!h-7 !w-7 transition-colors duration-150 ease-standard"
+                  className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
                 >
                   <SkipForward size={14} />
                 </DsButton>
@@ -883,7 +877,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                     onClick={() => extendPhase(minutes * 60)}
                     title={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
                     aria-label={t('pomodoro.controls.extendTitle', { ns: 'todo', count: minutes })}
-                    className="h-7 gap-0 !px-2 text-xs font-medium tabular-nums transition-colors duration-150 ease-standard"
+                    className="lg:h-7 gap-0 px-2 text-xs font-medium tabular-nums transition-colors duration-150 ease-standard"
                   >
                     {t('pomodoro.controls.extendMinutes', { ns: 'todo', count: minutes })}
                   </DsButton>
@@ -899,7 +893,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                   onClick={() => setImmersive(true)}
                   title={t('pomodoro.controls.enterImmersive')}
                   aria-label={t('pomodoro.controls.enterImmersive')}
-                  className="!h-7 !w-7 transition-colors duration-150 ease-standard"
+                  className="lg:h-7 lg:w-7 transition-colors duration-150 ease-standard"
                 >
                   <ArrowsOut size={14} />
                 </DsButton>
@@ -913,7 +907,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                 aria-label={noiseEnabled ? t('pomodoro.controls.noiseOff') : t('pomodoro.controls.noiseOn')}
                 aria-pressed={noiseEnabled}
                 className={cn(
-                  '!h-7 !w-7 transition-colors duration-150 ease-standard',
+                  'lg:h-7 lg:w-7 transition-colors duration-150 ease-standard',
                   noiseEnabled && 'text-[color:hsl(var(--primary))]',
                 )}
               >

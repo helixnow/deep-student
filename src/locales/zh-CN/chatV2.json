@@ -1611,7 +1611,8 @@
     "stepDetailCollapse": "收起步骤详情",
     "dagTopologyView": "DAG 拓扑视图",
     "dagTaskDispatched": "已将就绪任务填入输入框",
-    "currentSessionPlan": "当前会话执行计划"
+    "currentSessionPlan": "当前会话执行计划",
+    "turnDiffReview": "差异审阅"
   },
   "turnDiff": {
     "title": "本轮修改审阅",
@@ -1632,6 +1633,8 @@
   "shellOutput": {
     "title": "本地命令",
     "showFull": "显示全部（{{kb}} KB）",
+    "expandLines": "展开剩余 {{count}} 行",
+    "collapseLines": "收起输出",
     "copyCommand": "复制命令",
     "copyStdout": "复制 stdout",
     "copyStderr": "复制 stderr",
@@ -1761,7 +1764,9 @@
     },
     "blockLine": {
       "collapse": "收起块内容"
-    }
+    },
+    "collapsedSteps": "已收起 {{count}} 项活动步骤 · 点击展开",
+    "windowHiddenSteps": "已折叠 {{count}} 项早期步骤 · 点击展开全部"
   },
   "contextRefs": {
     "title": "引用内容",

@@ -2,6 +2,8 @@ import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowSquareOut, ArrowUUpLeft, CaretRight } from '@phosphor-icons/react';
 import { renderCardFaceLatexHtml } from '@/components/anki/utils/cardFaceLatex';
+import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { cn } from '@/utils/cn';
 import type { NormalizedCompoundExcerpt } from '../compoundCardModel';
 import { formatProvenancePillLabel } from '../sourceAnchorBridge';
@@ -152,18 +154,16 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                     key={excerpt.id}
                     data-testid="sprint-excerpt-block"
                     data-excerpt-kind="image"
-                    className="space-y-2 rounded-lg bg-muted/25 p-2.5"
+                    className="space-y-2 border-l-2 border-border/60 pl-3 py-1"
                   >
-                    <div className="overflow-hidden rounded-md bg-background/60">
-                      <img
-                        src={excerpt.imageSrc}
-                        alt={excerpt.text ?? excerpt.sourceLabel ?? excerpt.id}
-                        data-testid="sprint-excerpt-image"
-                        className="block max-h-56 w-full object-contain"
-                      />
-                    </div>
+                    <img
+                      src={excerpt.imageSrc}
+                      alt={excerpt.text ?? excerpt.sourceLabel ?? excerpt.id}
+                      data-testid="sprint-excerpt-image"
+                      className="block max-h-56 w-full rounded-md object-contain"
+                    />
                     {excerpt.text || excerpt.latex || pillLabel ? (
-                      <div className="flex items-start justify-between gap-2 px-0.5 text-xs">
+                      <div className="flex items-start justify-between gap-2 text-xs">
                         <div className="min-w-0 flex-1 space-y-1">
                           {excerpt.text ? (
                             <SprintMathOrPlainText
@@ -179,16 +179,21 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                           ) : null}
                         </div>
                         {excerpt.anchor && pillLabel && onRevealAnchor ? (
-                          <button
+                          <DsButton
                             type="button"
+                            variant="ghost"
+                            size="sm"
                             onClick={(event) => {
                               event.stopPropagation();
                               onRevealAnchor(excerpt.anchor!);
                             }}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-border/35 bg-card px-2 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                            className={cn(
+                              coarseHitClassFor28,
+                              '!h-6 !min-h-0 shrink-0 rounded border border-border/45 bg-card/60 px-2 font-mono text-2xs font-normal tabular-nums text-muted-foreground hover:border-primary/40 hover:text-primary',
+                            )}
                           >
                             <span>{pillLabel}</span>
-                          </button>
+                          </DsButton>
                         ) : null}
                       </div>
                     ) : null}
@@ -201,7 +206,7 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                   key={excerpt.id}
                   data-testid="sprint-excerpt-block"
                   data-excerpt-kind={excerpt.kind}
-                  className="flex items-start justify-between gap-2.5 rounded-lg bg-muted/25 px-3.5 py-2.5"
+                  className="flex items-start justify-between gap-2.5 border-l-2 border-border/60 pl-3 py-1"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     {excerpt.text ? (
@@ -216,16 +221,21 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                   </div>
 
                   {excerpt.anchor && pillLabel && onRevealAnchor ? (
-                    <button
+                    <DsButton
                       type="button"
+                      variant="ghost"
+                      size="sm"
                       onClick={(event) => {
                         event.stopPropagation();
                         onRevealAnchor(excerpt.anchor!);
                       }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-border/35 bg-card px-2 py-0.5 font-mono text-2xs tabular-nums text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                      className={cn(
+                        coarseHitClassFor28,
+                        '!h-6 !min-h-0 shrink-0 rounded border border-border/45 bg-card/60 px-2 font-mono text-2xs font-normal tabular-nums text-muted-foreground hover:border-primary/40 hover:text-primary',
+                      )}
                     >
                       <span>{pillLabel}</span>
-                    </button>
+                    </DsButton>
                   ) : null}
                 </div>
               );
@@ -281,7 +291,7 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
     return (
       <div
         data-testid="sprint-provenance-bar"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/35 bg-card/70 px-3.5 py-2"
+        className="flex flex-wrap items-center justify-between gap-2 px-0.5 py-1"
       >
         <span className="text-xs font-medium text-muted-foreground">
           {t('examSprint.player.provenance.label')}
@@ -298,8 +308,10 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
                     ·
                   </span>
                 ) : null}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   data-testid={isPrimary ? primaryButtonTestId : `sprint-provenance-pill-${index}`}
                   data-provenance-index={index}
                   data-anchor-uri={anchor.canonicalUri}
@@ -308,7 +320,7 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
                     onRevealAnchor(anchor);
                   }}
                   className={cn(
-                    'inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs tabular-nums transition-colors active:scale-95 active:opacity-80',
+                    '!h-auto min-h-[44px] sm:min-h-[38px] gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs tabular-nums transition-colors active:scale-95 active:opacity-80',
                     isPrimary
                       ? 'border-primary/35 bg-primary/[0.08] font-medium text-primary hover:bg-primary/[0.14]'
                       : 'border-border/35 bg-card text-foreground hover:border-border/60 hover:bg-muted/60',
@@ -320,7 +332,7 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
                       O
                     </kbd>
                   ) : null}
-                </button>
+                </DsButton>
               </React.Fragment>
             );
           })}
@@ -351,8 +363,10 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
         <span className="truncate text-xs text-muted-foreground">{leadingLabel}</span>
       ) : null}
 
-      <button
+      <DsButton
         type="button"
+        variant="ghost"
+        size="sm"
         data-testid={primaryButtonTestId}
         data-provenance-index={0}
         data-anchor-uri={singleAnchor.canonicalUri}
@@ -361,7 +375,7 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
           onRevealAnchor(singleAnchor);
         }}
         className={cn(
-          'inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors active:scale-95 active:opacity-80',
+          '!h-auto min-h-[44px] sm:min-h-[38px] shrink-0 gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors active:scale-95 active:opacity-80',
           accentPrimary
             ? 'border-primary/30 bg-primary/[0.08] text-primary hover:bg-primary/[0.14]'
             : 'border-border/35 bg-card/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground',
@@ -389,7 +403,7 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
         >
           O
         </kbd>
-      </button>
+      </DsButton>
     </div>
   );
 };

@@ -2,10 +2,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { motion, useReducedMotion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { Archive, ArrowSquareOut, Check, PencilSimple, PushPin, Trash } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import {
   AppMenu, AppMenuContent, AppMenuGroup, AppMenuItem, AppMenuSeparator, AppMenuTrigger,
 } from '@/components/ui/app-menu/AppMenu';
@@ -32,8 +32,7 @@ export interface SessionRowActions {
 
 /**
  * Event-only facade: row props keep one identity while handlers read the latest
- * committed sidebar state. Unlike a memo comparator that ignores callbacks,
- * this also keeps archive/delete selection and rename drafts current.
+ * committed sidebar state.
  */
 export function useStableSessionRowActions(actions: SessionRowActions): SessionRowActions {
   const actionsRef = useRef(actions);
@@ -81,11 +80,6 @@ export interface SessionRowProps {
   canOpenInNewWindow: boolean;
   nowMinute: number;
   actions: SessionRowActions;
-  /**
-   * 'super'：Super-agent 会话行（固定在置顶区最上面，由侧栏单独渲染）。
-   * 与普通行同一外观与状态点；隐藏置顶/归档（不可取消置顶、后端拒绝归档）与拖拽，
-   * 保留重命名、新窗口、删除；删除确认文案说明会新建空 Super-agent 会话。
-   */
   variant?: 'super';
 }
 
@@ -203,7 +197,7 @@ function SidebarBlockingContinueBadge({ label }: { label: string }) {
   return (
     <span
       data-testid="sidebar-blocking-indicator"
-      className="inline-flex min-h-5 items-center rounded-full border border-[color:color-mix(in_oklab,var(--shell-navigation-foreground)_16%,transparent)] bg-[color:color-mix(in_oklab,var(--shell-navigation-foreground)_8%,transparent)] px-1.5 text-[10px] font-medium leading-none text-[color:var(--shell-navigation-foreground)]"
+      className="inline-flex min-h-5 items-center rounded-full border border-[color:color-mix(in_oklab,var(--shell-navigation-foreground)_16%,transparent)] bg-[color:color-mix(in_oklab,var(--shell-navigation-foreground)_8%,transparent)] px-1.5 text-2xs font-medium leading-none text-[color:var(--shell-navigation-foreground)]"
       aria-hidden="true"
     >
       {label}
@@ -211,7 +205,6 @@ function SidebarBlockingContinueBadge({ label }: { label: string }) {
   );
 }
 
-/** Super-agent 会话行的小徽标：与「等待继续」徽标同一视觉语言 */
 function SidebarSuperSessionBadge({ label, ariaLabel }: { label: string; ariaLabel: string }) {
   return (
     <span
@@ -228,7 +221,7 @@ function SidebarUnreadReplyDot() {
   return (
     <span
       data-testid="sidebar-unread-indicator"
-      className="w-4 h-4 inline-flex items-center justify-center"
+      className="inline-flex h-4 w-4 items-center justify-center"
       aria-hidden="true"
     >
       <span className="h-2 w-2 rounded-full bg-[hsl(var(--ring))]" />
@@ -244,7 +237,6 @@ export const SessionRow = React.memo(function SessionRow({
   isEditing, isRenaming, editingTitle, renameError, canOpenInNewWindow,
   nowMinute, actions, variant,
 }: SessionRowProps) {
-  // Language changes should update every row; parent t/callback identity changes should not.
   const { t } = useTranslation(['sidebar', 'common', 'chatV2', 'superAgent']);
   const isSuper = variant === 'super';
   const prefersReducedMotion = useReducedMotion();
@@ -265,7 +257,6 @@ export const SessionRow = React.memo(function SessionRow({
     return new Date(ts).toLocaleDateString();
   })();
 
-  // 行内重命名（替代原 DsDialog 模态）：Enter 保存 / Esc 取消 / 失焦保存
   if (!collapsed && isEditing) {
     return (
       <motion.div
@@ -286,7 +277,6 @@ export const SessionRow = React.memo(function SessionRow({
             actions.changeRenameTitle(event.target.value);
           }}
           onKeyDown={(event) => {
-            // IME 安全：中文输入法组合期间的 Enter/Escape 只作用于候选词
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Enter') {
               event.preventDefault();
@@ -299,10 +289,10 @@ export const SessionRow = React.memo(function SessionRow({
           onBlur={() => {
             if (!isRenaming) void actions.saveRename(sessionId);
           }}
-          className="h-7 w-full rounded-[10px] border-[color:var(--ring)]/45 bg-[color:var(--surface-elevated)] px-2 text-[13px] leading-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+          className="h-8 w-full rounded-[10px] border-[color:var(--ring)]/45 bg-[color:var(--surface-elevated)] px-2.5 text-sm leading-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base"
         />
         {renameError ? (
-          <p className="mt-1 px-1 text-[11px] leading-tight text-destructive" role="alert">
+          <p className="mt-1 px-1 text-2xs leading-tight text-destructive" role="alert">
             {renameError}
           </p>
         ) : null}
@@ -311,8 +301,6 @@ export const SessionRow = React.memo(function SessionRow({
   }
 
   return (
-    // 进出场（transitions-dev 观感）：新建 fade+4px 上升，归档/删除 fade+轻缩放；
-    // 不使用行级 layout 测量；hover 后 20ms 触发会话预取（见 sessionPrefetch.ts）
     <motion.div
       key={sessionId}
       initial={prefersReducedMotion ? false : { opacity: 0, y: 4 }}
@@ -355,16 +343,12 @@ export const SessionRow = React.memo(function SessionRow({
             aria-current={isActive ? 'page' : undefined}
             tabIndex={collapsed ? -1 : undefined}
             isActive={isActive}
-            hideLeadingSlot={pinned}
+            hideLeadingSlot
             className={cn(
-              // coarse 下行高容纳 44px 操作钮；右侧为 44+4+44px 操作簇留位，
-              // 避免常显按钮跨行命中或盖住会话标题。
-              '[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!pr-[4.25rem]',
-              pinned && '!pl-3',
+              '!pl-3 !pr-2.5 [@media(pointer:fine)]:min-h-[2.125rem] [@media(pointer:fine)]:h-[2.125rem]',
+              '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:!pr-[4.25rem]',
             )}
             rightSlot={isSessionStreaming || hasBlockingInteraction || hasUnreadAssistantReply ? (
-              // 与时间戳同一让位模式：hover/focus 操作簇淡入时指示器淡出，
-              // 避免置顶按钮压住圆圈指示器；opacity-0 保留占位，无布局位移。
               <span className="inline-flex items-center transition-opacity group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0">
                 {isSessionStreaming ? (
                   <SidebarStreamingIndicator />
@@ -375,9 +359,8 @@ export const SessionRow = React.memo(function SessionRow({
                 )}
               </span>
             ) : (
-              <span className="ml-1 shrink-0 text-[11px] font-normal tabular-nums text-[color:var(--shell-navigation-muted)] group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0">
-                {/* 触屏（coarse pointer）没有 hover：操作簇在所有行常显，时间戳同步让位 */}
-                <span className={cn(pinned && 'mr-12 inline-block', '[@media(pointer:coarse)]:opacity-0')}>{relativeTime}</span>
+              <span className="ml-1 shrink-0 text-2xs font-normal tabular-nums text-[color:var(--shell-navigation-muted)] transition-opacity group-hover/thread-row:opacity-0 group-focus-within/thread-row:opacity-0">
+                <span className="[@media(pointer:coarse)]:opacity-0">{relativeTime}</span>
               </span>
             )}
           >
@@ -393,13 +376,11 @@ export const SessionRow = React.memo(function SessionRow({
         </AppMenuTrigger>
         <AppMenuContent align="end" width={180}>
           <AppMenuGroup>
-            {/* 在新窗口打开：chat-session multi 实例（仅 workbench 模式；legacy 隐藏） */}
             {canOpenInNewWindow && (
               <AppMenuItem
                 icon={<ArrowSquareOut size={16} />}
                 onClick={() => {
                   actions.setMenuOpen(sessionId, false);
-                  // 动态引入，避免把 workbench chat 注册链拽进 legacy 首包
                   void import('@/features/workbench/apps/chat/newSession')
                     .then(({ openChatSessionInNewWindow }) => {
                       openChatSessionInNewWindow(sessionId);
@@ -420,7 +401,6 @@ export const SessionRow = React.memo(function SessionRow({
             >
               {t('sidebar:actions.rename_session')}
             </AppMenuItem>
-            {/* Super-agent 会话不可取消置顶、不可归档 */}
             {!isSuper && (
               <AppMenuItem
                 icon={<PushPin size={16} />}
@@ -455,7 +435,6 @@ export const SessionRow = React.memo(function SessionRow({
         </AppMenuContent>
       </AppMenu>
 
-      {/* 永久删除的行内二次确认（无模态；需显式取消、按 Esc、点击空白处或切换条目） */}
       {!collapsed && isConfirmingDelete && (
         <div
           data-session-delete-confirm=""
@@ -471,8 +450,7 @@ export const SessionRow = React.memo(function SessionRow({
           }}
           className="mt-0.5 flex items-center justify-between gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 py-1.5 pl-2 pr-1"
         >
-          <span className="min-w-0 truncate text-[11px] leading-none text-destructive">
-            {/* Super-agent 文案较长：允许换行，说明会新建空会话、后台任务会停止 */}
+          <span className="min-w-0 truncate text-2xs leading-none text-destructive">
             {isSuper
               ? <span className="block whitespace-normal leading-snug">{t('superAgent:sidebar.deleteConfirm')}</span>
               : t('sidebar:delete.confirm_hint')}
@@ -481,7 +459,7 @@ export const SessionRow = React.memo(function SessionRow({
             <DsButton
               variant="ghost"
               size="sm"
-              className="!h-6 !px-2 text-[11px] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="h-6 px-2 text-2xs"
               onClick={actions.resetDeleteConfirmation}
             >
               {t('common:cancel')}
@@ -489,7 +467,7 @@ export const SessionRow = React.memo(function SessionRow({
             <DsButton
               variant="ghost"
               size="sm"
-              className="!h-6 !px-2 text-[11px] text-destructive hover:bg-destructive/15 hover:text-destructive [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="h-6 px-2 text-2xs text-destructive hover:bg-destructive/15 hover:text-destructive"
               onClick={() => void actions.delete(sessionId)}
             >
               {t('common:delete')}
@@ -498,22 +476,27 @@ export const SessionRow = React.memo(function SessionRow({
         </div>
       )}
 
-      {/* 行内快捷操作：置顶与归档组成右侧操作簇，细指针 hover 或 focus 时渐显；
-          触屏（coarse pointer）没有 hover，所有行常显保证可达——
-          仅活动行常显会让非活动会话在 iPad 上无法置顶/归档。
-          Super-agent 会话不可取消置顶、不可归档：不渲染操作簇。 */}
+      {/* 右侧渐变遮罩悬浮操作簇：细指针 hover/focus 时平滑浮现，常态不挤压标题可用宽度 */}
       {!collapsed && !isSuper && (
         <div
-          className="pointer-events-none absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1 opacity-0 transition-opacity group-hover/thread-row:pointer-events-auto group-hover/thread-row:opacity-100 group-focus-within/thread-row:pointer-events-auto group-focus-within/thread-row:opacity-100 [@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:opacity-100"
+          className={cn(
+            'pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[var(--shell-nav-row-radius)] pl-5 pr-1.5 opacity-0 transition-opacity',
+            'bg-gradient-to-l from-[var(--shell-navigation-surface)] via-[var(--shell-navigation-surface)]/92 to-transparent',
+            'group-hover/thread-row:pointer-events-auto group-hover/thread-row:opacity-100',
+            'group-focus-within/thread-row:pointer-events-auto group-focus-within/thread-row:opacity-100',
+            '[@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:bg-none [@media(pointer:coarse)]:pl-0 [@media(pointer:coarse)]:opacity-100',
+          )}
         >
-          {/* eslint-disable-next-line ds-components/no-native-button */}
-          <button
+          <DsButton
+            variant="ghost"
+            size="icon"
+            iconOnly
             type="button"
             data-testid="recent-session-pin-icon"
             aria-label={pinned ? t('sidebar:aria.unpin_session') : t('sidebar:aria.pin_session')}
             className={cn(
-              'flex size-5 shrink-0 appearance-none items-center justify-center rounded-md border-0 !p-0 text-[color:var(--shell-navigation-muted)] transition-colors hover:text-[color:var(--shell-navigation-foreground)] outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
-              pinned && 'text-[color:var(--shell-navigation-foreground)]'
+              'h-6 w-6 shrink-0 rounded-md p-0 text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)]',
+              pinned && 'text-[color:var(--shell-navigation-foreground)]',
             )}
             onClick={(event) => {
               event.preventDefault();
@@ -523,44 +506,51 @@ export const SessionRow = React.memo(function SessionRow({
             }}
           >
             <PushPin size={14} weight={pinned ? 'fill' : 'regular'} />
-          </button>
+          </DsButton>
           {!collapsed && !isSessionStreaming && !hasBlockingInteraction && !hasUnreadAssistantReply && (
-            <CommonTooltip content={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')} position="right">
-              {/* eslint-disable-next-line ds-components/no-native-button */}
-              <button
-                type="button"
-                aria-label={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}
-                className={cn(
-                  'flex size-5 shrink-0 appearance-none items-center justify-center rounded-md border-0 !p-0 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
-                  isConfirmingArchive
-                    ? 'bg-destructive/15 text-destructive hover:bg-destructive/20'
-                    : 'bg-transparent text-[color:var(--shell-navigation-muted)] hover:text-destructive'
-                )}
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  actions.setMenuOpen(sessionId, false);
-                  if (isConfirmingArchive) {
-                    void actions.archive(sessionId);
-                    return;
-                  }
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  type="button"
+                  aria-label={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}
+                  className={cn(
+                    'h-6 w-6 shrink-0 rounded-md p-0',
+                    isConfirmingArchive
+                      ? 'bg-destructive/15 text-destructive hover:bg-destructive/20 hover:text-destructive'
+                      : 'bg-transparent text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-destructive',
+                  )}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    actions.setMenuOpen(sessionId, false);
+                    if (isConfirmingArchive) {
+                      void actions.archive(sessionId);
+                      return;
+                    }
 
-                  actions.setArchiveConfirmation(sessionId);
-                }}
-                onBlur={() => {
-                  actions.clearArchiveConfirmation(sessionId);
-                }}
-              >
-                <span className="w-3.5 h-3.5 t-icon-swap" data-state={isConfirmingArchive ? 'b' : 'a'}>
-                  <span className="w-3.5 h-3.5 t-icon flex items-center justify-center" data-icon="a">
-                    <Archive size={14} />
+                    actions.setArchiveConfirmation(sessionId);
+                  }}
+                  onBlur={() => {
+                    actions.clearArchiveConfirmation(sessionId);
+                  }}
+                >
+                  <span className="h-3.5 w-3.5 t-icon-swap" data-state={isConfirmingArchive ? 'b' : 'a'}>
+                    <span className="flex h-3.5 w-3.5 items-center justify-center t-icon" data-icon="a">
+                      <Archive size={14} />
+                    </span>
+                    <span className="flex h-3.5 w-3.5 items-center justify-center t-icon" data-icon="b">
+                      <Check size={14} />
+                    </span>
                   </span>
-                  <span className="w-3.5 h-3.5 t-icon flex items-center justify-center" data-icon="b">
-                    <Check size={14} />
-                  </span>
-                </span>
-              </button>
-            </CommonTooltip>
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="right">
+                {isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}
+              </TooltipContent>
+            </Tooltip>
           )}
         </div>
       )}

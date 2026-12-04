@@ -808,6 +808,8 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   }, [slashAndSend.syncGhostStyles]);
 
   const keyboardInsetPx = isMobile && composerEditableFocused ? globalKeyboardInset : 0;
+  const isMobileKeyboardActive = isMobile && keyboardInsetPx > 0;
+  const effectiveBottomGapPx = isMobileKeyboardActive ? 4 : bottomGapPx;
   const safeAreaExpr = 'var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))';
   const effectiveMobileDockClearancePx =
     isMobile && keyboardInsetPx === 0 ? mobileDockClearance.clearancePx : 0;
@@ -816,14 +818,14 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
       ? `max(${MOBILE_DOCK_CLEARANCE_CSS_EXPR}, ${effectiveMobileDockClearancePx}px)`
       : MOBILE_DOCK_CLEARANCE_CSS_EXPR;
   const bottomGapValue = keyboardInsetPx > 0
-    ? `calc(max(${safeAreaExpr}, ${keyboardInsetPx}px) + ${bottomGapPx}px)`
+    ? `calc(max(${safeAreaExpr}, ${keyboardInsetPx}px) + ${effectiveBottomGapPx}px)`
     : isMobile
-      ? `calc(max(${safeAreaExpr}, 8px) + ${bottomGapPx}px + ${mobileDockClearanceExpr})`
-      : `calc(${safeAreaExpr} + ${bottomGapPx}px)`;
+      ? `calc(max(${safeAreaExpr}, 8px) + ${effectiveBottomGapPx}px + ${mobileDockClearanceExpr})`
+      : `calc(${safeAreaExpr} + ${effectiveBottomGapPx}px)`;
   const measuredInputHeight = inputContainerHeight || 96;
   const dockedHeightWithGap = Math.max(
     0,
-    Math.round(measuredInputHeight + bottomGapPx + keyboardInsetPx + effectiveMobileDockClearancePx),
+    Math.round(measuredInputHeight + effectiveBottomGapPx + keyboardInsetPx + effectiveMobileDockClearancePx),
   );
   const dockedHeightVarValue = `${dockedHeightWithGap}px`;
 
@@ -931,17 +933,22 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     <div
       ref={dropZoneRef}
       data-testid="input-bar-v2-root"
+      data-keyboard-active={isMobileKeyboardActive ? 'true' : undefined}
       data-mobile-dock-clearance={isMobile ? `${effectiveMobileDockClearancePx}px` : undefined}
       data-mobile-dock-cleared={isMobile && effectiveMobileDockClearancePx > 0 ? 'true' : undefined}
       className={cn(
-        'relative isolate z-[100] w-full flex-shrink-0 px-4 transition-[padding,background-color] duration-500 ease-out unified-input-docked md:px-8 md:pb-4',
-        isMobile && 'pt-2.5',
+        'relative isolate z-[100] w-full flex-shrink-0 transition-[padding,background-color] duration-300 ease-out unified-input-docked',
+        isMobileKeyboardActive ? 'px-2.5 pt-1' : cn('px-4 md:px-8 md:pb-4', isMobile && 'pt-2.5'),
         className
       )}
       style={{
         paddingBottom: isMobile ? bottomGapValue : '8px',
-        paddingLeft: isMobile ? 'calc(1rem + var(--mobile-safe-area-left, 0px))' : undefined,
-        paddingRight: isMobile ? 'calc(1rem + var(--mobile-safe-area-right, 0px))' : undefined,
+        paddingLeft: isMobile
+          ? `calc(${isMobileKeyboardActive ? '0.625rem' : '1rem'} + var(--mobile-safe-area-left, 0px))`
+          : undefined,
+        paddingRight: isMobile
+          ? `calc(${isMobileKeyboardActive ? '0.625rem' : '1rem'} + var(--mobile-safe-area-right, 0px))`
+          : undefined,
         ['--unified-input-docked-height' as any]: dockedHeightVarValue,
         ['--unified-input-bottom-gap' as any]: bottomGapValue,
         ['--unified-input-keyboard-inset' as any]: `${keyboardInsetPx}px`,
@@ -956,10 +963,13 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           onPointerDownCapture={handleActivatePdfPageRefSession}
           onFocusCapture={handleActivatePdfPageRefSession}
           className={cn(
-            'relative z-[200] border transition-[background-color,border-color,box-shadow] duration-150 ease-out',
+            'relative z-[200] border transition-[background-color,border-color,box-shadow,padding] duration-150 ease-out',
             isMobile
-              ? 'rounded-[22px] border-[color:var(--composer-panel-border)] bg-[color:var(--surface-root)] px-3 py-2.5 shadow-[0_10px_24px_hsl(var(--shadow-base)/0.05)] focus-within:shadow-[0_14px_28px_hsl(var(--shadow-base)/0.07)]'
-              : 'rounded-[var(--radius-shell-toolbar)] border-[color:var(--input-shell-border)] bg-[color:var(--unified-input-shell-surface,var(--shell-inspector-panel))] p-3 pl-4 shadow-[var(--shadow-shell-soft)] focus-within:shadow-[var(--shadow-shell-panel)]'
+              ? cn(
+                  'border-[color:var(--composer-panel-border)] bg-[color:var(--surface-root)] shadow-[0_10px_24px_hsl(var(--shadow-base)/0.05)] focus-within:shadow-[0_14px_28px_hsl(var(--shadow-base)/0.07)]',
+                  isMobileKeyboardActive ? 'rounded-[18px] px-2.5 py-1.5' : 'rounded-[22px] px-3 py-2.5'
+                )
+              : 'rounded-[var(--radius-shell-toolbar)] border-[color:var(--input-shell-border)] bg-[color:var(--unified-input-shell-surface,var(--shell-inspector-panel))] px-3.5 py-3 shadow-[var(--shadow-shell-soft)] focus-within:shadow-[var(--shadow-shell-panel)]'
           )}
         >
         {isReady && attPipeline.isDragging && (
@@ -1158,53 +1168,6 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
             </div>
           ) : null}
 
-          {modelMentionState && modelMentionActions && (
-            <ModelMentionChips
-              models={modelMentionState.selectedModels}
-              onRemove={modelMentionActions.removeSelectedModel}
-              disabled={isStreaming}
-            />
-          )}
-
-          {activeSkillIds && activeSkillIds.length > 0 && (onDeactivateSkill || onToggleSkill) && (
-            <BoundSkillChipsBar
-              skillIds={activeSkillIds}
-              onUnbindSkill={onDeactivateSkill ?? onToggleSkill!}
-              onClearAll={onClearAllSkills}
-              onOpenSelector={renderSkillPanel ? handleOpenSkillPanelAction : undefined}
-              disabled={isStreaming}
-              className="px-2 pt-1.5 pb-0.5"
-            />
-          )}
-
-          {pendingContextRefs && onRemoveContextRef && onClearContextRefs && (
-            <ContextRefChips
-              refs={pendingContextRefs}
-              onRemove={onRemoveContextRef}
-              onClearAll={onClearContextRefs}
-              disabled={isStreaming}
-            />
-          )}
-
-          {pdfPageRefs && onRemovePdfPageRef && onClearPdfPageRefs && (
-            <PageRefChips
-              pageRefs={pdfPageRefs}
-              onRemove={onRemovePdfPageRef}
-              onClearAll={onClearPdfPageRefs}
-              disabled={isStreaming}
-            />
-          )}
-
-          <AttachmentPreviewChips
-            attachments={attachments}
-            onRemove={onRemoveAttachment}
-            onRetry={attPipeline.handleRetryAttachmentChip}
-            onInjectModesChange={attPipeline.handleInjectModesChange}
-            isMobile={isMobile}
-            onToggleDetails={toggleAttachmentPanel}
-            disabled={isStreaming}
-          />
-
           {showFloatingPreemptBar && (
             <div
               data-testid="floating-preempt-bar"
@@ -1241,56 +1204,109 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
             </div>
           )}
 
-          {pastedPills.length > 0 && (
-            <div
-              data-testid="large-paste-pills-bar"
-              className="mb-1.5 flex flex-wrap items-center gap-1.5"
-            >
-              {pastedPills.map((pill) => {
-                const pillSummary = t('chatV2:inputBar.pastedSnippetSummary', {
-                  charCount: pill.charCount,
-                  lineCount: pill.lineCount,
-                  defaultValue: pill.summaryLabel,
-                });
-                return (
-                <div
-                  key={pill.id}
-                  data-testid={`large-paste-pill-${pill.id}`}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/35 bg-muted/60 px-2 py-1 text-xs text-foreground"
-                >
-                  <span className="truncate font-mono tabular-nums">
-                    {pillSummary}
-                  </span>
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    data-testid={`large-paste-pill-expand-${pill.id}`}
-                    onClick={() => attPipeline.handleExpandPastedPill(pill.id)}
-                    className={cn(
-                      '!h-5 shrink-0 !px-1.5 !text-xs font-medium text-primary',
-                      coarseHitClassFor24,
-                    )}
+          {/* 单槽位上下文芯片栏（统一 h-7 rounded-lg text-xs） */}
+          <div
+            data-testid="composer-context-chips-slot"
+            className="mb-2 flex flex-wrap items-center gap-1.5 empty:mb-0 empty:hidden"
+          >
+            {modelMentionState && modelMentionActions && (
+              <ModelMentionChips
+                models={modelMentionState.selectedModels}
+                onRemove={modelMentionActions.removeSelectedModel}
+                disabled={isStreaming}
+              />
+            )}
+
+            {activeSkillIds && activeSkillIds.length > 0 && (onDeactivateSkill || onToggleSkill) && (
+              <BoundSkillChipsBar
+                skillIds={activeSkillIds}
+                onUnbindSkill={onDeactivateSkill ?? onToggleSkill!}
+                onClearAll={onClearAllSkills}
+                onOpenSelector={renderSkillPanel ? handleOpenSkillPanelAction : undefined}
+                disabled={isStreaming}
+                className="contents"
+              />
+            )}
+
+            {pendingContextRefs && onRemoveContextRef && onClearContextRefs && (
+              <ContextRefChips
+                refs={pendingContextRefs}
+                onRemove={onRemoveContextRef}
+                onClearAll={onClearContextRefs}
+                disabled={isStreaming}
+              />
+            )}
+
+            {pdfPageRefs && onRemovePdfPageRef && onClearPdfPageRefs && (
+              <PageRefChips
+                pageRefs={pdfPageRefs}
+                onRemove={onRemovePdfPageRef}
+                onClearAll={onClearPdfPageRefs}
+                disabled={isStreaming}
+              />
+            )}
+
+            <AttachmentPreviewChips
+              attachments={attachments}
+              onRemove={onRemoveAttachment}
+              onRetry={attPipeline.handleRetryAttachmentChip}
+              onInjectModesChange={attPipeline.handleInjectModesChange}
+              isMobile={isMobile}
+              onToggleDetails={toggleAttachmentPanel}
+              disabled={isStreaming}
+            />
+
+            {pastedPills.length > 0 && (
+              <div
+                data-testid="large-paste-pills-bar"
+                className="contents"
+              >
+                {pastedPills.map((pill) => {
+                  const pillSummary = t('chatV2:inputBar.pastedSnippetSummary', {
+                    charCount: pill.charCount,
+                    lineCount: pill.lineCount,
+                    defaultValue: pill.summaryLabel,
+                  });
+                  return (
+                  <div
+                    key={pill.id}
+                    data-testid={`large-paste-pill-${pill.id}`}
+                    className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-border/40 bg-muted/70 px-2.5 text-xs text-foreground"
                   >
-                    {t('chatV2:inputBar.pastedSnippetExpand')}
-                  </DsButton>
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    data-testid={`large-paste-pill-remove-${pill.id}`}
-                    aria-label={t('chatV2:inputBar.pastedSnippetRemove', { summary: pillSummary })}
-                    onClick={() => attPipeline.handleRemovePastedPill(pill.id)}
-                    className={cn(
-                      '!h-5 !w-5 shrink-0 !px-0 !text-xs text-muted-foreground hover:text-foreground',
-                      coarseHitClassFor24,
-                    )}
-                  >
-                    ×
-                  </DsButton>
-                </div>
-                );
-              })}
-            </div>
-          )}
+                    <span className="truncate font-mono tabular-nums">
+                      {pillSummary}
+                    </span>
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      data-testid={`large-paste-pill-expand-${pill.id}`}
+                      onClick={() => attPipeline.handleExpandPastedPill(pill.id)}
+                      className={cn(
+                        '!h-5 shrink-0 !px-1.5 !text-xs font-medium text-primary',
+                        coarseHitClassFor24,
+                      )}
+                    >
+                      {t('chatV2:inputBar.pastedSnippetExpand')}
+                    </DsButton>
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      data-testid={`large-paste-pill-remove-${pill.id}`}
+                      aria-label={t('chatV2:inputBar.pastedSnippetRemove', { summary: pillSummary })}
+                      onClick={() => attPipeline.handleRemovePastedPill(pill.id)}
+                      className={cn(
+                        '!h-5 !w-5 shrink-0 !px-0 !text-xs text-muted-foreground hover:text-foreground',
+                        coarseHitClassFor24,
+                      )}
+                    >
+                      ×
+                    </DsButton>
+                  </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           <ComposerTextarea
             textareaRef={textareaRef}

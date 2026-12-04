@@ -1,3 +1,5 @@
+/* stylelint-disable selector-class-pattern */
+
 /**
  * Flashcards（wb-fc-*）— 对齐 SystemWindowShared 表面，保持学习工具密度。
  * 引用 workbench token；不引入大面积渐变 / 卡片墙。
@@ -14,6 +16,36 @@
   background: var(--fc-surface);
 }
 
+.wb-fc-root {
+  container: fc-app / inline-size;
+}
+
+/* 闪卡局部实心高对比主 CTA（不改动全局按钮契约） */
+.wb-fcx-cta-primary {
+  min-height: 38px;
+  padding-inline: 16px;
+  border-color: transparent;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  font-weight: 600;
+}
+
+.wb-fcx-cta-primary:hover:not(:disabled) {
+  background: hsl(var(--primary) / 90%);
+  color: hsl(var(--primary-foreground));
+}
+
+.wb-fcx-cta-primary:disabled {
+  background: hsl(var(--muted));
+  color: hsl(var(--muted-foreground));
+}
+
+@media (pointer: coarse) {
+  .wb-fcx-cta-primary {
+    min-height: 44px;
+  }
+}
+
 .wb-fc-host,
 [data-wb-window-body] .wb-fc-root {
   --fc-surface: var(--wb-window-bg, hsl(var(--card)));
@@ -24,7 +56,7 @@
   flex-shrink: 0;
   gap: 2px;
   padding: 6px 10px 0;
-  border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 0.5));
+  border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
   background: transparent;
 }
 
@@ -60,7 +92,7 @@
 }
 
 .wb-fc-tab:focus-visible {
-  outline: 2px solid hsl(var(--ring) / 0.55);
+  outline: 2px solid hsl(var(--ring) / 55%);
   outline-offset: -2px;
 }
 
@@ -108,7 +140,7 @@
 
 .wb-fc-banner {
   padding: 8px 10px;
-  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 0.5));
+  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
   border-radius: 6px;
   background: color-mix(in hsl, hsl(var(--muted)) 28%, transparent 72%);
   font-size: 12px;
@@ -118,6 +150,8 @@
 
 .wb-fc-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 
@@ -212,7 +246,7 @@
   color: hsl(var(--muted-foreground));
 }
 
-@media (min-width: 640px) {
+@media (width >= 640px) {
   .wb-fc-screen {
     padding: 16px 18px;
   }
@@ -237,7 +271,10 @@
 /* --- 顶部极细进度条（hairline） --- */
 .wb-fc-session-progress {
   flex-shrink: 0;
+  width: 100%;
+  max-width: 44rem;
   height: 2px;
+  margin-inline: auto;
   overflow: hidden;
   border-radius: 999px;
   background: color-mix(in hsl, hsl(var(--border)) 55%, transparent 45%);
@@ -246,7 +283,7 @@
 .wb-fc-session-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: hsl(var(--primary) / 0.85);
+  background: hsl(var(--primary) / 85%);
   transition: width 320ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
@@ -255,6 +292,9 @@
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  max-width: 44rem;
+  margin-inline: auto;
 }
 
 /* 顶栏合为一行：退出 + 计数（左/中）· 卡片操作（右） */
@@ -280,20 +320,20 @@
 }
 
 .wb-fc-chip--new {
-  color: hsl(var(--foreground) / 0.82);
+  color: hsl(var(--foreground) / 82%);
 }
 
 .wb-fc-chip--learn {
-  color: hsl(var(--foreground) / 0.82);
+  color: hsl(var(--foreground) / 82%);
 }
 
 .wb-fc-chip--streak {
-  color: hsl(41 85% 36%);
+  color: hsl(41deg 85% 36%);
   animation: wb-fc-pop 260ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
 .dark .wb-fc-chip--streak {
-  color: hsl(45 90% 62%);
+  color: hsl(45deg 90% 62%);
 }
 
 /* --- 卡面舞台：透视 + 阴影层次 --- */
@@ -313,6 +353,7 @@
   border-radius: 20px;
   overflow: hidden;
   background: hsl(var(--card));
+
   /* 滚动 viewport 会拍扁 preserve-3d，透视直接放在卡面父级 */
   perspective: 1200px;
   transition:
@@ -328,7 +369,13 @@
   margin-bottom: 12px;
   font-size: 12px;
   font-weight: 500;
-  color: hsl(var(--muted-foreground) / 0.7);
+  color: hsl(var(--muted-foreground) / 70%);
+}
+
+.wb-fc-card [data-fc-face-prose] {
+  max-width: 38rem;
+  font-size: clamp(1rem, 0.94rem + 0.35vw, 1.25rem);
+  line-height: 1.72;
 }
 
 .wb-fc-card-flip-hint {
@@ -339,8 +386,8 @@
   align-items: center;
   gap: 4px;
   pointer-events: none;
-  font-size: 10px;
-  color: hsl(var(--muted-foreground) / 0.55);
+  font-size: 11px;
+  color: hsl(var(--muted-foreground) / 55%);
   opacity: 0;
   transition: opacity 160ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
@@ -364,14 +411,14 @@
 
 .wb-fc-card-audio-accessory .wb-fc-audio-pill {
   color: hsl(var(--foreground));
-  background: hsl(var(--popover) / 0.92);
-  border: 1px solid hsl(var(--border) / 0.6);
-  box-shadow: 0 1px 2px hsl(var(--foreground) / 0.06), 0 4px 12px hsl(var(--foreground) / 0.08);
+  background: hsl(var(--popover) / 92%);
+  border: 1px solid hsl(var(--border) / 60%);
+  box-shadow: 0 1px 2px hsl(var(--foreground) / 6%), 0 4px 12px hsl(var(--foreground) / 8%);
   backdrop-filter: blur(8px);
 }
 
 .wb-fc-card-audio-accessory .wb-fc-audio-pill:hover {
-  background: hsl(var(--primary) / 0.1);
+  background: hsl(var(--primary) / 10%);
   color: hsl(var(--primary));
 }
 
@@ -388,8 +435,8 @@
 .wb-fc-card-accessory .wb-fc-media-chip {
   font-variant-numeric: tabular-nums;
   color: hsl(var(--primary));
-  background: hsl(var(--popover) / 0.92);
-  box-shadow: 0 1px 2px hsl(var(--foreground) / 0.06), 0 4px 12px hsl(var(--foreground) / 0.08);
+  background: hsl(var(--popover) / 92%);
+  box-shadow: 0 1px 2px hsl(var(--foreground) / 6%), 0 4px 12px hsl(var(--foreground) / 8%);
   backdrop-filter: blur(8px);
 }
 
@@ -401,7 +448,7 @@
 
 .wb-fc-card-accessory .wb-fc-media-chip:hover,
 .wb-fc-undo-nudge .wb-fc-media-chip:hover {
-  background: hsl(var(--primary) / 0.1);
+  background: hsl(var(--primary) / 10%);
 }
 
 /* 翻面动画：内容已同步切换，动画呈现后半程翻转（-90° → 0°）。
@@ -420,27 +467,31 @@
 }
 
 @keyframes wb-fc-flip-a {
-  from {
+  0% {
     transform: rotateY(-88deg);
     opacity: 0.2;
   }
+
   60% {
     opacity: 1;
   }
-  to {
+
+  100% {
     transform: rotateY(0deg);
   }
 }
 
 @keyframes wb-fc-flip-b {
-  from {
+  0% {
     transform: rotateY(-88deg);
     opacity: 0.2;
   }
+
   60% {
     opacity: 1;
   }
-  to {
+
+  100% {
     transform: rotateY(0deg);
   }
 }
@@ -459,6 +510,7 @@
     opacity: 0;
     transform: translateY(10px) scale(0.985);
   }
+
   to {
     opacity: 1;
     transform: none;
@@ -470,6 +522,7 @@
     opacity: 0;
     transform: translateY(10px) scale(0.985);
   }
+
   to {
     opacity: 1;
     transform: none;
@@ -480,6 +533,9 @@
   display: flex;
   flex-shrink: 0;
   justify-content: center;
+  width: 100%;
+  max-width: 44rem;
+  margin-inline: auto;
   min-width: 0;
 }
 
@@ -489,18 +545,18 @@
   margin-block-start: 0.25rem;
 }
 
-/* --- 悬浮胶囊评分坞 --- */
+/* --- 底部评分栏（与卡片舞台同宽，剥离多余外框套娃） --- */
 .wb-fc-ratebar {
   display: grid;
   flex-shrink: 0;
-  gap: 4px;
+  gap: 8px;
 }
 
-@media (max-width: 767px) {
+@media (width <= 767px) {
   .wb-fc-ratebar {
-    margin-bottom: calc(var(--wb-dock-clearance, 72px) + env(safe-area-inset-bottom, 0px));
     position: relative;
     z-index: 20;
+    margin-bottom: 0;
   }
 }
 
@@ -533,16 +589,18 @@
   0% {
     transform: scale(1);
   }
+
   35% {
     transform: scale(0.94);
   }
+
   100% {
     transform: scale(1);
   }
 }
 
 .wb-fc-rate-label {
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .wb-fc-rate-interval {
@@ -561,21 +619,21 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 15px;
+  min-width: 16px;
   padding: 0 4px;
-  border: 1px solid color-mix(in hsl, currentColor 22%, transparent 78%);
+  border: 1px solid color-mix(in hsl, currentcolor 22%, transparent 78%);
   border-radius: 4px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.35;
   opacity: 0.65;
 }
 
 .wb-fc-keycap--corner {
   position: absolute;
-  top: 4px;
-  right: 5px;
+  top: 5px;
+  right: 6px;
   opacity: 0.45;
 }
 
@@ -585,8 +643,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 10px;
-  color: hsl(var(--muted-foreground) / 0.75);
+  width: 100%;
+  max-width: 44rem;
+  margin-inline: auto;
+  font-size: 11px;
+  color: hsl(var(--muted-foreground) / 75%);
 }
 
 .wb-fc-shortcut-hint > span {
@@ -601,10 +662,10 @@
 
 /* --- 内联编辑面板 --- */
 .wb-fc-edit-panel {
-  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 0.5));
+  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
   border-radius: 12px;
   background: var(--fc-surface, hsl(var(--card)));
-  box-shadow: var(--wb-shadow-idle, 0 1px 2px hsl(var(--foreground) / 0.05));
+  box-shadow: var(--wb-shadow-idle, 0 1px 2px hsl(var(--foreground) / 5%));
   animation: wb-fc-fade-up 180ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
@@ -614,20 +675,20 @@
   gap: 4px;
   margin: -4px 0 0;
   font-size: 11px;
-  color: hsl(41 85% 36%);
+  color: hsl(41deg 85% 36%);
 }
 
 .dark .wb-fc-edit-hint {
-  color: hsl(45 90% 62%);
+  color: hsl(45deg 90% 62%);
 }
 
 /* --- 错误条 --- */
 .wb-fc-session-error {
   flex-shrink: 0;
   padding: 8px 10px;
-  border: 1px solid hsl(var(--destructive) / 0.3);
+  border: 1px solid hsl(var(--destructive) / 30%);
   border-radius: 8px;
-  background: hsl(var(--destructive) / 0.08);
+  background: hsl(var(--destructive) / 8%);
   animation: wb-fc-fade-up 160ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
@@ -667,7 +728,7 @@
 
 .wb-fc-summary-icon--error {
   color: hsl(var(--destructive));
-  background: hsl(var(--destructive) / 0.1);
+  background: hsl(var(--destructive) / 10%);
 }
 
 .wb-fc-summary-panel {
@@ -676,10 +737,10 @@
   gap: 12px;
   width: min(22rem, 100%);
   padding: 14px 16px;
-  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 0.5));
+  border: 1px solid var(--wb-glass-border, hsl(var(--border) / 50%));
   border-radius: 12px;
   background: color-mix(in hsl, hsl(var(--card)) 90%, transparent 10%);
-  box-shadow: var(--wb-shadow-idle, 0 1px 2px hsl(var(--foreground) / 0.05));
+  box-shadow: var(--wb-shadow-idle, 0 1px 2px hsl(var(--foreground) / 5%));
   animation: wb-fc-fade-up 240ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
@@ -712,7 +773,7 @@
 }
 
 .wb-fc-summary-stat-label {
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: 0.02em;
   color: hsl(var(--muted-foreground));
 }
@@ -758,19 +819,19 @@
 }
 
 .wb-fc-dist-fill--again {
-  background: hsl(var(--destructive) / 0.8);
+  background: hsl(var(--destructive) / 80%);
 }
 
 .wb-fc-dist-fill--hard {
-  background: hsl(38 92% 50% / 0.85);
+  background: hsl(38deg 92% 50% / 85%);
 }
 
 .wb-fc-dist-fill--good {
-  background: hsl(152 60% 42% / 0.85);
+  background: hsl(152deg 60% 42% / 85%);
 }
 
 .wb-fc-dist-fill--easy {
-  background: hsl(201 90% 50% / 0.85);
+  background: hsl(201deg 90% 50% / 85%);
 }
 
 .wb-fc-summary-remaining {
@@ -785,6 +846,7 @@
     opacity: 0;
     transform: translateY(6px);
   }
+
   to {
     opacity: 1;
     transform: none;
@@ -796,9 +858,11 @@
     opacity: 0;
     transform: scale(0.7);
   }
+
   60% {
     transform: scale(1.06);
   }
+
   100% {
     opacity: 1;
     transform: scale(1);
@@ -861,7 +925,7 @@
 
 /* ===== 移动端页面布局（与 mobile shell 的 768px 断点对齐） =====
  * 页面标题与主要动作由统一顶栏承载，同级页面从共享抽屉切换。 */
-@media (max-width: 767.98px) {
+@media (width <= 767.98px) {
   .wb-fc-nav {
     width: 100%;
     padding: 4px 6px 0;
@@ -912,7 +976,7 @@
 
   .wb-fc-edit-panel {
     box-shadow: none;
-    border-color: hsl(var(--border) / 0.6);
+    border-color: hsl(var(--border) / 60%);
   }
 
   /* 模板模式下模板背景铺满舞台，不加内边距（否则又多出一圈「框」） */
@@ -924,10 +988,9 @@
     padding-bottom: 3rem;
   }
 
-  .wb-fc-card [data-render-mode='plain'] > div > .text-sm {
-    font-size: var(--font-size-lg, 1.125rem);
-    font-weight: 400;
-    line-height: 1.65;
+  .wb-fc-card [data-fc-face-prose] {
+    font-size: clamp(1rem, 0.96rem + 0.5vw, 1.1875rem);
+    line-height: 1.68;
   }
 
   .wb-fc-session {

@@ -537,8 +537,8 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
       onFocus={onFocus}
       onBlur={onBlur}
       className={cn(
-        '!inline-flex !h-5 !min-h-0 !min-w-5 !px-1.5 mx-0.5 align-baseline',
-        '!rounded-full !text-xs font-medium leading-none tabular-nums',
+        '!inline-flex !h-[17px] !min-h-0 !min-w-[17px] !px-1 mx-0.5 align-[0.12em]',
+        '!rounded-full !text-2xs font-medium leading-none tabular-nums',
         'bg-primary/10 text-primary',
         'hover:bg-primary/20',
         coarseHitClassFor24,
@@ -677,9 +677,9 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
         title={orphanTooltip}
         aria-label={orphanTooltip}
         className={cn(
-          'inline-flex items-center justify-center align-baseline min-w-5 h-5 px-1.5 mx-0.5',
-          'rounded-full text-xs font-medium leading-none tabular-nums select-none',
-          'bg-muted/80 text-muted-foreground border border-border/60',
+          'inline-flex h-[17px] min-w-[17px] items-center justify-center px-1 mx-0.5 align-[0.12em]',
+          'rounded-full text-2xs font-medium leading-none tabular-nums select-none',
+          'border border-border/60 bg-muted/80 text-muted-foreground',
           className,
         )}
       >

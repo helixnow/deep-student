@@ -1,6 +1,76 @@
 /* A4 白底纸张实时打印预览（无论应用处于亮色或暗色主题，纸张区始终保持黑白印刷可读性） */
+.note-print-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 224px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .note-print-stage {
   background: hsl(var(--muted) / 45%);
+}
+
+.note-print-inspector {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  padding: 14px 16px;
+  border-left: 1px solid hsl(var(--border) / 60%);
+  background: hsl(var(--background));
+  overflow-y: auto;
+}
+
+.note-print-inspector-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.note-print-inspector-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid hsl(var(--border) / 50%);
+}
+
+@media (width <= 820px) {
+  .note-print-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .note-print-inspector {
+    order: -1;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 8px 14px;
+    border-left: 0;
+    border-bottom: 1px solid hsl(var(--border) / 60%);
+  }
+
+  .note-print-inspector-fields {
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 8px 12px;
+    flex: 1 1 auto;
+  }
+
+  .note-print-inspector-actions {
+    flex-direction: row-reverse;
+    align-items: center;
+    padding-top: 0;
+    border-top: 0;
+    margin-left: auto;
+  }
+
+  .note-print-inspector-actions > * {
+    width: auto;
+  }
 }
 
 .note-print-paper {
@@ -12,7 +82,7 @@
   color: #111;
   color-scheme: light;
   border: 1px solid hsl(var(--border) / 70%);
-  border-radius: 4px;
+  border-radius: 6px;
   box-shadow: 0 2px 12px hsl(var(--shadow-base) / 10%);
   box-sizing: border-box;
   overflow-wrap: break-word;
@@ -22,7 +92,7 @@
   position: relative;
   z-index: 1;
   color: #111;
-  font-family: "Noto Serif SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-family), 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
 .note-print-doc-title {
@@ -202,7 +272,7 @@
   border-radius: 3px;
   background-color: #f4f4f5;
   color: #52525b;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
 }

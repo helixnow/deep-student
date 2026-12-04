@@ -9,15 +9,15 @@ export const LIST_ITEM_HEIGHT = 40;
 export const LIST_ITEM_HEIGHT_TOUCH = 64;
 export const LIST_PADDING_TOP = 4; // py-1
 
-export const GRID_ITEM_WIDTH = 88;
+export const GRID_ITEM_WIDTH = 132;
 /** 网格虚拟行槽高（行步距 = GRID_ROW_HEIGHT + GRID_GAP，与 FinderFileList 虚拟滚动同源） */
 export const GRID_ROW_HEIGHT = 120;
 /**
- * 网格卡片内容实高（FinderFileItem 网格卡片 h-[100px]）。
- * 行槽（120px）底部约 20px 是留白：框选只应命中卡片本体，不含行槽尾部空隙。
+ * 网格卡片内容实高（FinderFileItem 网格卡片 h-[108px]）。
+ * 行槽（120px）底部约 12px 是留白：框选只应命中卡片本体，不含行槽尾部空隙。
  */
-export const GRID_ITEM_HEIGHT = 100;
-export const GRID_GAP = 8;
+export const GRID_ITEM_HEIGHT = 108;
+export const GRID_GAP = 10;
 
 export type ClientRect = {
   left: number;

@@ -497,12 +497,12 @@ const TimelineNode: React.FC<TimelineNodeProps> = ({
 }) => {
   return (
     <div className="activity-timeline__node flex gap-1.5">
-      {/* Fixed icon column keeps every tool label on one visual axis. */}
+      {/* Fixed icon column keeps every tool label on one visual axis (center at x=10px). */}
       <div className="activity-timeline-icon-column flex shrink-0 items-center justify-center">
         {icon && (
           <div
             aria-hidden="true"
-            className="inline-flex h-5 w-5 items-center justify-center leading-none"
+            className="relative z-10 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--shell-workspace-panel,var(--surface-root))] leading-none"
           >
             {icon}
           </div>
@@ -1489,6 +1489,7 @@ const ToolGroupNodeContent: React.FC<ToolGroupNodeContentProps> = ({ node, isFir
                   isManuallyControlled.current = true;
                   setIsExpanded(false);
                 }}
+                className="-ms-[26px] ps-[26px]"
               >
                 <div className="space-y-2">
               {toolNodes.map((toolNode) => {
@@ -1706,7 +1707,7 @@ const ToolLimitNodeContentInner: React.FC<ToolLimitNodeContentProps> = ({ isFirs
             size="sm"
             onClick={handleContinue}
             disabled={isContinuing}
-            className="bg-primary/10 hover:bg-primary/20 text-primary border-primary/20 hover:border-primary/30 [@media(pointer:coarse)]:!min-h-11"
+            className="border-primary/20 bg-primary/10 text-primary hover:border-primary/30 hover:bg-primary/20 lg:h-7"
           >
             {isContinuing ? (
               <CircleNotch size={14} className="flex-shrink-0 animate-spin" />
@@ -1814,14 +1815,15 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
       style={shouldApplyWindowFloor ? { minHeight: `${windowSlice.minFloorPx}px` } : undefined}
     >
       {isTimelineCollapsed ? (
-        <button
-          type="button"
+        <DsButton
+          variant="ghost"
+          size="sm"
           data-testid="activity-timeline-expand"
           onClick={() => setIsTimelineCollapsed(false)}
-          className="inline-flex items-center gap-1.5 rounded border border-border/35 bg-muted/20 px-2 py-0.5 font-mono tabular-nums text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+          className="!h-6 !gap-1.5 rounded-md border border-border/35 bg-muted/20 !px-2 !py-0.5 font-mono text-xs tabular-nums text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
         >
-          <span>已收起 {nodes.length} 项活动步骤 · 点击展开</span>
-        </button>
+          <span>{t('timeline.collapsedSteps', { count: nodes.length })}</span>
+        </DsButton>
       ) : (
         <>
           <span
@@ -1840,7 +1842,7 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
                 setIsTimelineCollapsed(true);
               }
             }}
-            className="group/blockline absolute -left-1.5 top-0 bottom-0 flex w-3 cursor-pointer items-stretch justify-center bg-transparent outline-none"
+            className="group/blockline absolute left-1 top-0 bottom-0 z-0 flex w-3 cursor-pointer items-stretch justify-center bg-transparent outline-none"
           >
             <span
               aria-hidden="true"
@@ -1849,14 +1851,15 @@ export const ActivityTimeline: React.FC<ActivityTimelineProps> = ({
           </span>
 
           {windowSlice.hiddenCount > 0 && (
-            <button
-              type="button"
+            <DsButton
+              variant="ghost"
+              size="sm"
               data-testid="activity-window-expand-all"
               onClick={() => setIsWindowExpandedAll(true)}
-              className="mb-1.5 inline-flex items-center gap-1.5 rounded border border-border/35 bg-muted/30 px-2 py-0.5 font-mono tabular-nums text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              className="mb-1.5 !h-6 !gap-1.5 rounded-md border border-border/35 bg-muted/30 !px-2 !py-0.5 font-mono text-xs tabular-nums text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
             >
-              <span>已折叠 {windowSlice.hiddenCount} 项早期步骤 · 点击展开全部</span>
-            </button>
+              <span>{t('timeline.windowHiddenSteps', { count: windowSlice.hiddenCount })}</span>
+            </DsButton>
           )}
 
           {displayedNodes.map((node, idx) => {

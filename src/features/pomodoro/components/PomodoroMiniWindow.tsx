@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next';
 import { Pause, Play, Square, Coffee, Brain, X, CheckCircle, PushPin, PushPinSlash } from '@phosphor-icons/react';
 import { listen, emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
 import useTheme from '@/hooks/useTheme';
 import {
@@ -165,39 +166,55 @@ export const PomodoroMiniWindow: React.FC = () => {
               'motion-reduce:transition-none',
             )}
           >
-            <div className="flex min-w-0 items-center overflow-hidden">
+            <div className="flex min-w-0 items-center gap-0.5 overflow-hidden">
               {showFinish && (
-                <button
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
                   onClick={() => sendCommand('finish')}
-                  className="rounded-full p-1.5 text-success transition-colors hover:bg-success/10 motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                  className="lg:h-6 lg:w-6 rounded-full text-success hover:bg-success/10 motion-reduce:transition-none"
                   title={t('pomodoro.controls.finish')}
                   aria-label={t('pomodoro.controls.finish')}
                 >
                   <CheckCircle size={13} weight="fill" />
-                </button>
+                </DsButton>
               )}
               {!hidePause && (
-                <button
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
                   onClick={() => sendCommand(state.status === 'running' ? 'pause' : 'resume')}
-                  className="rounded-full p-1.5 text-foreground/80 transition-colors hover:bg-muted motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                  className="lg:h-6 lg:w-6 rounded-full text-foreground/80 hover:bg-muted motion-reduce:transition-none"
                   title={state.status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
                   aria-label={state.status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
                 >
                   {state.status === 'running' ? <Pause size={13} weight="fill" /> : <Play size={13} weight="fill" />}
-                </button>
+                </DsButton>
               )}
-              <button
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="icon"
+                iconOnly
                 onClick={() => sendCommand('stop')}
-                className="rounded-full p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="lg:h-6 lg:w-6 rounded-full text-muted-foreground hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none"
                 title={t('pomodoro.controls.stop')}
                 aria-label={t('pomodoro.controls.stop')}
               >
                 <Square size={13} weight="fill" />
-              </button>
-              <button
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="icon"
+                iconOnly
                 onClick={handleTogglePin}
                 className={cn(
-                  'rounded-full p-1.5 transition-colors motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11',
+                  'lg:h-6 lg:w-6 rounded-full motion-reduce:transition-none',
                   pinned
                     ? 'text-foreground/80 hover:bg-muted'
                     : 'text-muted-foreground hover:bg-muted hover:text-foreground',
@@ -211,15 +228,19 @@ export const PomodoroMiniWindow: React.FC = () => {
                 aria-pressed={pinned}
               >
                 {pinned ? <PushPin size={13} weight="fill" /> : <PushPinSlash size={13} />}
-              </button>
-              <button
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="icon"
+                iconOnly
                 onClick={handleClose}
-                className="rounded-full p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="lg:h-6 lg:w-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground motion-reduce:transition-none"
                 title={t('pomodoro.miniWindow.close')}
                 aria-label={t('pomodoro.miniWindow.close')}
               >
                 <X size={13} weight="bold" />
-              </button>
+              </DsButton>
             </div>
           </div>
 

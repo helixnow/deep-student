@@ -231,13 +231,15 @@ const InlineRescheduleBar: React.FC<{
       onClick={(e) => e.stopPropagation()}
     >
       {options.map((opt) => (
-        <button
+        <DsButton
           key={opt.key}
           type="button"
+          variant="ghost"
+          size="sm"
           onClick={() => handlePick(opt.date)}
           className={cn(
-            'inline-flex items-center gap-1 rounded-[var(--radius-shell-control)] border px-2.5 py-1 text-xs transition-colors duration-150',
-            '[@media(pointer:coarse)]:min-h-[2.75rem] [@media(pointer:coarse)]:px-3',
+            '!h-auto inline-flex items-center gap-1 rounded-[var(--radius-shell-control)] border !px-2.5 !py-1 text-xs font-normal transition-colors duration-150',
+            '[@media(pointer:coarse)]:!min-h-[2.75rem] [@media(pointer:coarse)]:!px-3',
             'border-[color:var(--border-default)]/60 hover:bg-[color:var(--interactive-hover)]',
             opt.key === 'clear' ? 'text-muted-foreground' : 'text-foreground',
           )}
@@ -246,7 +248,7 @@ const InlineRescheduleBar: React.FC<{
           {opt.hint && (
             <span className="text-2xs tabular-nums text-muted-foreground">{opt.hint}</span>
           )}
-        </button>
+        </DsButton>
       ))}
       <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-shell-control)] border border-[color:var(--border-default)]/60 px-2 py-1 [@media(pointer:coarse)]:min-h-[2.75rem]">
         <Calendar size={13} className="text-muted-foreground" />
@@ -329,7 +331,7 @@ const RowTitleEditor: React.FC<{
       }}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
-      className="h-6 min-h-0 w-full rounded border border-[color:hsl(var(--primary))]/50 bg-background px-1 py-0 text-sm font-medium focus-visible:ring-1 focus-visible:ring-[color:hsl(var(--primary))]/50 selection:bg-[color:hsl(var(--primary))]/30 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-[16px]"
+      className="h-6 min-h-0 w-full rounded border border-[color:hsl(var(--primary))]/50 bg-background px-1 py-0 text-sm font-medium focus-visible:ring-1 focus-visible:ring-[color:hsl(var(--primary))]/50 selection:bg-[color:hsl(var(--primary))]/30 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
     />
   );
 };
@@ -984,7 +986,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
           // 平移期间行内容需要不透明底色，遮住下层动作块
           (dragX !== 0 || swipeHintPlaying) &&
             'bg-[color:var(--surface-root,hsl(var(--background)))]',
-          isCompleted && 'opacity-60',
+          isCompleted && 'opacity-55 hover:opacity-80',
           // 完成提交动画：轻微右移淡出（reduced-motion 下 completing 恒为 false）
           completing && 'todo-row-completing',
           // 首次使用滑动提示：左移露出完成色块再回弹（一次性）
@@ -1075,39 +1077,57 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
             onCancel={() => setIsEditing(false)}
           />
         ) : (
-          <button
-            type="button"
-            data-testid={`todo-row-title-${item.id}`}
-            className="min-w-0 max-w-full cursor-pointer truncate bg-transparent p-0 text-left text-sm focus:outline-none focus-visible:underline"
-            title={onRename && !isCompleted ? t('todo:actions.editTitleHint') : item.title}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail >= 2) return;
-              handleRowClick(e);
-            }}
-            onDoubleClick={(e) => {
-              if (!onRename || isCompleted) return;
-              e.stopPropagation();
-              setIsEditing(true);
-            }}
-          >
-            <span
-              className={cn(
-                'relative inline-block max-w-full truncate align-bottom transition-[color,opacity] duration-200 ease-out motion-reduce:transition-none',
-                "after:pointer-events-none after:absolute after:left-0 after:right-0 after:top-1/2 after:h-[1.5px] after:-translate-y-1/2 after:origin-left after:rounded-full after:bg-muted-foreground/55 after:transition-transform after:duration-200 after:ease-out motion-reduce:after:transition-none",
-                isCompleted || completing
-                  ? 'text-muted-foreground/75 line-through decoration-transparent after:scale-x-100'
-                  : 'font-medium text-foreground after:scale-x-0',
-              )}
+          <div className="flex min-w-0 items-baseline justify-between gap-2">
+            <button
+              type="button"
+              data-testid={`todo-row-title-${item.id}`}
+              className="min-w-0 max-w-full cursor-pointer truncate bg-transparent p-0 text-left text-sm focus:outline-none focus-visible:underline"
+              title={onRename && !isCompleted ? t('todo:actions.editTitleHint') : item.title}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (e.detail >= 2) return;
+                handleRowClick(e);
+              }}
+              onDoubleClick={(e) => {
+                if (!onRename || isCompleted) return;
+                e.stopPropagation();
+                setIsEditing(true);
+              }}
             >
-              {item.title}
-            </span>
-          </button>
+              <span
+                className={cn(
+                  'relative inline-block max-w-full truncate align-bottom transition-[color,opacity] duration-200 ease-out motion-reduce:transition-none',
+                  "after:pointer-events-none after:absolute after:left-0 after:right-0 after:top-1/2 after:h-[1.5px] after:-translate-y-1/2 after:origin-left after:rounded-full after:bg-muted-foreground/55 after:transition-transform after:duration-200 after:ease-out motion-reduce:after:transition-none",
+                  isCompleted || completing
+                    ? 'text-muted-foreground/70 line-through decoration-transparent after:scale-x-100'
+                    : 'font-medium text-foreground after:scale-x-0',
+                )}
+              >
+                {item.title}
+              </span>
+            </button>
+            {item.dueDate && (
+              <span
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums',
+                  isCompleted
+                    ? 'text-muted-foreground/60'
+                    : overdue
+                    ? 'font-medium text-[color:hsl(var(--destructive))]'
+                    : dueToday
+                    ? 'font-medium text-[color:hsl(var(--primary))]'
+                    : 'text-muted-foreground',
+                )}
+                title={`${item.dueDate}${item.dueTime ? ` ${item.dueTime}` : ''}`}
+              >
+                {formatDueDateLabel(item.dueDate, t, i18n.language)}
+                {item.dueTime && ` ${item.dueTime}`}
+              </span>
+            )}
+          </div>
         )}
 
-        {(item.dueDate ||
-          tags.length > 0 ||
-          item.priority !== 'none' ||
+        {(tags.length > 0 ||
           item.estimatedPomodoros ||
           item.completedPomodoros ||
           repeatRule ||
@@ -1184,32 +1204,7 @@ const TodoItemRowInner: React.FC<TodoItemRowProps> = ({
               </span>
             ) : null}
 
-            {item.priority !== 'none' && (
-              <span className="inline-flex items-center gap-1 text-xs">
-                <PriorityIcon priority={item.priority as TodoPriority} className="h-3 w-3" />
-                <span className="text-muted-foreground">
-                  {t(PRIORITY_CONFIG[item.priority as TodoPriority].labelKey)}
-                </span>
-              </span>
-            )}
 
-            {item.dueDate && (
-              <span
-                className={cn(
-                  'inline-flex items-center gap-1 font-mono text-xs tabular-nums',
-                  overdue
-                    ? 'font-medium text-[color:hsl(var(--destructive))]'
-                    : dueToday
-                    ? 'font-medium text-[color:hsl(var(--primary))]'
-                    : 'text-muted-foreground',
-                )}
-                title={`${item.dueDate}${item.dueTime ? ` ${item.dueTime}` : ''}`}
-              >
-                <Calendar size={12} weight={overdue || dueToday ? 'fill' : 'regular'} />
-                {formatDueDateLabel(item.dueDate, t, i18n.language)}
-                {item.dueTime && ` ${item.dueTime}`}
-              </span>
-            )}
 
             {repeatRule && (
               <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">

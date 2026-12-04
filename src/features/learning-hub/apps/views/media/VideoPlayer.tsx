@@ -52,8 +52,8 @@ const SEEK_FLASH_MS = 650;
 const HIDE_CONTROLS_DELAY_MS = 2500;
 /** 低于该宽度（px）采用紧凑间距并隐藏低频循环按钮 */
 const COMPACT_PLAYER_WIDTH = 520;
-/** 仅低于该极窄宽度（px）才收起 ±10s 与静音/音量，确保 440–520px 默认分屏下仍可直接操作 */
-const ULTRA_NARROW_PLAYER_WIDTH = 380;
+/** 仅低于该极窄宽度（px）才收起 ±10s 与静音/音量，兼顾 390px 触屏零溢出与 440–520px 默认分屏直接操作 */
+const ULTRA_NARROW_PLAYER_WIDTH = 420;
 
 export interface VideoPlayerProps {
   src: string;
@@ -730,19 +730,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* 顶部信息条：文件名 +（可选）兼容性提示 */}
-      <div
-        className={cn(
-          'pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/60 to-transparent px-4 pb-8 pt-3',
-          'transition-opacity duration-150 motion-reduce:transition-none',
-          controlsVisible ? 'opacity-100' : 'opacity-0',
-        )}
-      >
-        <p className="truncate text-sm font-medium text-white/90">{fileName}</p>
-        {compatibilityHint && (
-          <p className="mt-0.5 text-xs text-warning">{compatibilityHint}</p>
-        )}
-      </div>
+      {/* 顶部信息条：仅全屏或有兼容性告警时展示，避免内嵌播放时顶部黑渐变遮挡课件标题 */}
+      {(isFullscreen || Boolean(compatibilityHint)) && (
+        <div
+          className={cn(
+            'pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/60 to-transparent px-4 pb-8 pt-3',
+            'transition-opacity duration-150 motion-reduce:transition-none',
+            controlsVisible ? 'opacity-100' : 'opacity-0',
+          )}
+        >
+          {isFullscreen && (
+            <p className="truncate text-sm font-medium text-white/90">{fileName}</p>
+          )}
+          {compatibilityHint && (
+            <p className="mt-0.5 text-xs text-warning">{compatibilityHint}</p>
+          )}
+        </div>
+      )}
 
       {/* 缓冲指示 */}
       {(isBuffering || !isReady) && (

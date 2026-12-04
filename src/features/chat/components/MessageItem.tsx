@@ -24,7 +24,6 @@ import { useImagePreviewsFromRefs } from '../hooks/useImagePreviewsFromRefs';
 import { useFilePreviewsFromRefs } from '../hooks/useFilePreviewsFromRefs';
 import { ParallelVariantView } from './Variant';
 import { MemoryKernelAttributionPill, MessageActions, MessageInlineEdit, MessageTouchActionBar, UserMessageBubble } from './message';
-import { SkillAttributionPill } from './message/SkillAttributionPill';
 import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
@@ -1792,126 +1791,37 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                   <div className="flex flex-wrap items-center gap-1 min-w-0">
                     {message.timestamp && (
                       <span
-                        className="text-caption leading-none text-muted-foreground/45 flex items-center whitespace-nowrap"
+                        className="flex h-7 items-center whitespace-nowrap text-xs leading-none text-muted-foreground/50"
                         title={new Date(message.timestamp).toLocaleString(locale)}
                       >
                         {formatMessageTime(message.timestamp)}
                       </span>
                     )}
                     {!isReadOnlySession && !isLocked && (
-                      <>
-                        <MemoryKernelAttributionPill
-                          compact
-                          messageId={messageId}
-                          sessionId={storeSessionId}
-                          variantId={activeVariant?.id}
-                          messageMeta={message?._meta as Record<string, unknown> | undefined}
-                          sessionMetadata={storeSessionMetadata}
-                          isFirstAssistantTurn={isFirstAssistantTurn}
-                        />
-                        <SkillAttributionPill
-                          compact
-                          messageId={messageId}
-                          sessionId={storeSessionId}
-                          variantId={activeVariant?.id}
-                          messageMeta={message?._meta as Record<string, unknown> | undefined}
-                          variantMeta={activeVariant?.meta as Record<string, unknown> | undefined}
-                          sessionActiveSkillIds={storeActiveSkillIds}
-                          sessionSkillStateJson={storeSkillStateJson}
-                        />
-                      </>
+                      <MemoryKernelAttributionPill
+                        compact
+                        messageId={messageId}
+                        sessionId={storeSessionId}
+                        variantId={activeVariant?.id}
+                        messageMeta={message?._meta as Record<string, unknown> | undefined}
+                        sessionMetadata={storeSessionMetadata}
+                        isFirstAssistantTurn={isFirstAssistantTurn}
+                        skillAttribution={{
+                          variantMeta: activeVariant?.meta as Record<string, unknown> | undefined,
+                          sessionActiveSkillIds: storeActiveSkillIds,
+                          sessionSkillStateJson: storeSkillStateJson,
+                        }}
+                      />
                     )}
                   </div>
                 )}
 
-                {/* 💻 桌面端左侧：模型名称 + 操作按钮 + 时间 */}
+                {/* 💻 桌面端左侧：首操作按钮 -ml-1.5 对齐正文左轴 + 模型名 + 合并归因胶囊 + 版本切换 + 时间（统一 28px 高与 >=12px 字号） */}
                 {!isSmallScreen && (
-                  <div className="flex flex-wrap items-center gap-x-1 gap-y-1 min-w-0">
-                    {!isUser && !isMultiVariant && singleVariantModelId && (
-                      isFailedOrEmptyAssistantTurn ? (
-                        <DsButton
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            store.getState().setModelRetryTarget(messageId);
-                            store.getState().setPanelState('model', true);
-                          }}
-                          disabled={isReadOnlySession || isLocked}
-                          className={cn(
-                            '!h-auto !min-h-0 !px-1.5 !py-0.5 mr-1',
-                            coarseHitClassFor24,
-                            'text-2xs text-muted-foreground/70',
-                            'hover:text-foreground'
-                          )}
-                          title={t('messageItem.modelRetry.clickToRetry')}
-                        >
-                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
-                        </DsButton>
-                      ) : (
-                        <span
-                          data-testid="chat-message-model-label"
-                          className="mr-1 px-1.5 py-0.5 text-2xs text-muted-foreground/70 select-none"
-                        >
-                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
-                        </span>
-                      )
-                    )}
-                    {!isUser && !isReadOnlySession && !isLocked && (
-                      <>
-                        <MemoryKernelAttributionPill
-                          className="mr-0.5"
-                          messageId={messageId}
-                          sessionId={storeSessionId}
-                          variantId={activeVariant?.id}
-                          messageMeta={message?._meta as Record<string, unknown> | undefined}
-                          sessionMetadata={storeSessionMetadata}
-                          isFirstAssistantTurn={isFirstAssistantTurn}
-                        />
-                        <SkillAttributionPill
-                          className="mr-0.5"
-                          messageId={messageId}
-                          sessionId={storeSessionId}
-                          variantId={activeVariant?.id}
-                          messageMeta={message?._meta as Record<string, unknown> | undefined}
-                          variantMeta={activeVariant?.meta as Record<string, unknown> | undefined}
-                          sessionActiveSkillIds={storeActiveSkillIds}
-                          sessionSkillStateJson={storeSkillStateJson}
-                        />
-                      </>
-                    )}
-                    {!isUser && !isMultiVariant && isVersioned && (
-                      <div
-                        className="inline-flex items-center gap-0.5 mr-1 text-caption text-muted-foreground/70 select-none"
-                        data-testid="message-version-switcher"
-                        aria-label={t('variant.versionSwitcher', { defaultValue: 'Response version switcher' })}
-                      >
-                        <button
-                          type="button"
-                          data-testid="message-version-prev"
-                          onClick={switchToPrevVersion}
-                          disabled={!canPrevVersion || shouldHideLatestAssistantFooter}
-                          aria-label={t('variant.prevVersion', { defaultValue: 'Previous version' })}
-                          className="inline-flex items-center justify-center w-5 h-5 rounded hover:bg-muted/60 hover:text-foreground transition-colors disabled:opacity-35 disabled:pointer-events-none"
-                        >
-                          <CaretLeft size={12} />
-                        </button>
-                        <span data-testid="message-version-indicator" className="px-0.5 tabular-nums">
-                          {activeVersionIndex + 1} / {versionCount}
-                        </span>
-                        <button
-                          type="button"
-                          data-testid="message-version-next"
-                          onClick={switchToNextVersion}
-                          disabled={!canNextVersion || shouldHideLatestAssistantFooter}
-                          aria-label={t('variant.nextVersion', { defaultValue: 'Next version' })}
-                          className="inline-flex items-center justify-center w-5 h-5 rounded hover:bg-muted/60 hover:text-foreground transition-colors disabled:opacity-35 disabled:pointer-events-none"
-                        >
-                          <CaretRight size={12} />
-                        </button>
-                      </div>
-                    )}
+                  <div className="flex min-h-7 flex-wrap items-center gap-x-1 gap-y-1 min-w-0">
                     {!isMultiVariant && (
                       <MessageActions
+                        className={!isUser ? '-ml-1.5' : undefined}
                         messageId={messageId}
                         sessionId={storeSessionId}
                         getMessageContent={extractMessageContent}
@@ -1936,11 +1846,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                       />
                     )}
                     {!isUser && isMultiVariant && (
-                      <div className="flex items-center gap-1">
+                      <div className="-ml-1.5 flex h-7 items-center gap-0.5">
                         <DsButton
                           variant="ghost"
                           size="icon"
                           iconOnly
+                          className="h-7 w-7"
                           onClick={handleMultiVariantCopy}
                           aria-label={t('messageItem.actions.copy')}
                           title={t('messageItem.actions.copy')}
@@ -1951,6 +1862,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                           variant="ghost"
                           size="icon"
                           iconOnly
+                          className="h-7 w-7"
                           onClick={handleBranch}
                           disabled={isReadOnlySession || isLocked}
                           aria-label={t('messageItem.actions.branch')}
@@ -1962,6 +1874,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                           variant="ghost"
                           size="icon"
                           iconOnly
+                          className="h-7 w-7"
                           onClick={handleRetryAllVariantsInline}
                           disabled={isReadOnlySession || isLocked || isRetryingAllVariants}
                           aria-label={t('variant.retryAll')}
@@ -1975,7 +1888,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                           iconOnly
                           onClick={handleDeleteMultiMessageInline}
                           disabled={!canDelete || isDeletingMultiMessage}
-                          className={!canDelete || isDeletingMultiMessage ? undefined : 'hover:text-destructive'}
+                          className={cn('h-7 w-7', !canDelete || isDeletingMultiMessage ? undefined : 'hover:text-destructive')}
                           aria-label={t('messageItem.actions.delete')}
                           title={t('messageItem.actions.delete')}
                         >
@@ -1985,9 +1898,88 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         </DsButton>
                       </div>
                     )}
+                    {!isUser && !isMultiVariant && singleVariantModelId && (
+                      isFailedOrEmptyAssistantTurn ? (
+                        <DsButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            store.getState().setModelRetryTarget(messageId);
+                            store.getState().setPanelState('model', true);
+                          }}
+                          disabled={isReadOnlySession || isLocked}
+                          className={cn(
+                            'h-7 px-2 font-normal text-xs text-muted-foreground/70 hover:text-foreground',
+                            coarseHitClassFor24,
+                          )}
+                          title={t('messageItem.modelRetry.clickToRetry')}
+                        >
+                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
+                        </DsButton>
+                      ) : (
+                        <span
+                          data-testid="chat-message-model-label"
+                          className="inline-flex h-7 items-center px-1.5 text-xs text-muted-foreground/70 select-none"
+                        >
+                          {getModelDisplayName(message._meta?.modelDisplayName || singleVariantModelId)}
+                        </span>
+                      )
+                    )}
+                    {!isUser && !isReadOnlySession && !isLocked && (
+                      <MemoryKernelAttributionPill
+                        messageId={messageId}
+                        sessionId={storeSessionId}
+                        variantId={activeVariant?.id}
+                        messageMeta={message?._meta as Record<string, unknown> | undefined}
+                        sessionMetadata={storeSessionMetadata}
+                        isFirstAssistantTurn={isFirstAssistantTurn}
+                        skillAttribution={{
+                          variantMeta: activeVariant?.meta as Record<string, unknown> | undefined,
+                          sessionActiveSkillIds: storeActiveSkillIds,
+                          sessionSkillStateJson: storeSkillStateJson,
+                        }}
+                      />
+                    )}
+                    {!isUser && !isMultiVariant && isVersioned && (
+                      <div
+                        className="inline-flex h-7 items-center gap-0.5 text-xs text-muted-foreground/70 select-none"
+                        data-testid="message-version-switcher"
+                        aria-label={t('variant.versionSwitcher', { defaultValue: 'Response version switcher' })}
+                      >
+                        <DsButton
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
+                          type="button"
+                          data-testid="message-version-prev"
+                          onClick={switchToPrevVersion}
+                          disabled={!canPrevVersion || shouldHideLatestAssistantFooter}
+                          aria-label={t('variant.prevVersion', { defaultValue: 'Previous version' })}
+                          className="h-7 w-7 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                        >
+                          <CaretLeft size={12} />
+                        </DsButton>
+                        <span data-testid="message-version-indicator" className="px-0.5 tabular-nums">
+                          {activeVersionIndex + 1} / {versionCount}
+                        </span>
+                        <DsButton
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
+                          type="button"
+                          data-testid="message-version-next"
+                          onClick={switchToNextVersion}
+                          disabled={!canNextVersion || shouldHideLatestAssistantFooter}
+                          aria-label={t('variant.nextVersion', { defaultValue: 'Next version' })}
+                          className="h-7 w-7 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                        >
+                          <CaretRight size={12} />
+                        </DsButton>
+                      </div>
+                    )}
                     {message.timestamp && (
                       <span
-                        className="text-2xs text-muted-foreground/50 flex items-center ml-1 whitespace-nowrap shrink-0"
+                        className="flex h-7 items-center whitespace-nowrap px-1 text-xs text-muted-foreground/50 shrink-0"
                         title={new Date(message.timestamp).toLocaleString(locale)}
                       >
                         {formatMessageTime(message.timestamp)}
@@ -2001,33 +1993,39 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                   <div className="flex items-center gap-0.5">
                     {!isUser && !isMultiVariant && isVersioned && (
                       <div
-                        className="inline-flex items-center gap-0.5 mr-1 text-caption text-muted-foreground/70 select-none"
+                        className="mr-1 inline-flex h-7 items-center gap-0.5 text-xs text-muted-foreground/70 select-none"
                         data-testid="message-version-switcher"
                         aria-label={t('variant.versionSwitcher', { defaultValue: 'Response version switcher' })}
                       >
-                        <button
+                        <DsButton
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
                           type="button"
                           data-testid="message-version-prev"
                           onClick={switchToPrevVersion}
                           disabled={!canPrevVersion || shouldHideLatestAssistantFooter}
                           aria-label={t('variant.prevVersion', { defaultValue: 'Previous version' })}
-                          className="inline-flex items-center justify-center w-7 h-7 rounded hover:bg-muted/60 hover:text-foreground transition-colors disabled:opacity-35 disabled:pointer-events-none"
+                          className="h-7 w-7 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                         >
                           <CaretLeft size={13} />
-                        </button>
+                        </DsButton>
                         <span data-testid="message-version-indicator" className="px-0.5 tabular-nums">
                           {activeVersionIndex + 1} / {versionCount}
                         </span>
-                        <button
+                        <DsButton
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
                           type="button"
                           data-testid="message-version-next"
                           onClick={switchToNextVersion}
                           disabled={!canNextVersion || shouldHideLatestAssistantFooter}
                           aria-label={t('variant.nextVersion', { defaultValue: 'Next version' })}
-                          className="inline-flex items-center justify-center w-7 h-7 rounded hover:bg-muted/60 hover:text-foreground transition-colors disabled:opacity-35 disabled:pointer-events-none"
+                          className="h-7 w-7 rounded text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                         >
                           <CaretRight size={13} />
-                        </button>
+                        </DsButton>
                       </div>
                     )}
                     {!isMultiVariant && (
@@ -2059,7 +2057,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     {/* 移动端用户消息的时间显示 */}
                     {isUser && message.timestamp && (
                       <span
-                        className="text-caption leading-none text-muted-foreground/45 flex items-center"
+                        className="flex h-7 items-center text-xs leading-none text-muted-foreground/50"
                         title={new Date(message.timestamp).toLocaleString(locale)}
                       >
                         {formatMessageTime(message.timestamp)}
@@ -2070,7 +2068,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
                 {/* 💻 桌面端右侧：Token 统计 */}
                 {!isSmallScreen && (
-                  <div className="flex items-center gap-2 flex-shrink-0">
+                  <div className="flex h-7 items-center gap-2 flex-shrink-0">
                     {!isUser && !hasMultipleVariants && singleVariantUsage && (
                       <TokenUsageDisplay usage={singleVariantUsage} compact />
                     )}
@@ -2091,16 +2089,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               data-slot="message-branch-badges"
             >
               {branchTargets.map((target) => (
-                <button
+                <DsButton
                   key={target.sessionId}
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   onClick={() => requestChatSessionNavigation(target.sessionId)}
                   className={cn(
-                    'inline-flex items-center gap-1 rounded-full border border-border/60 bg-muted/40',
-                    'px-2 py-1 text-xs leading-none text-muted-foreground transition-colors',
+                    'h-7 gap-1 rounded-full border border-border/60 bg-muted/40 px-2.5 text-xs font-normal leading-none text-muted-foreground',
                     '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:px-3',
-                    'hover:border-border hover:bg-muted/70 hover:text-foreground',
-                    'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+                    'hover:border-border hover:bg-muted/70 hover:text-foreground'
                   )}
                   title={target.title || t('messageItem.branchedFromHere')}
                   aria-label={
@@ -2114,7 +2112,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     {t('messageItem.branchedFromHere')}
                     {target.title ? ` · ${target.title}` : ''}
                   </span>
-                </button>
+                </DsButton>
               ))}
             </div>
           )}

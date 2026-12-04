@@ -762,16 +762,18 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
             )}
           </div>
 
-          {/* 右侧：统计摘要 + 导出 + 添加题目菜单（整卷练习激活时隐藏右侧二级操作噪点；窄容器收起统计与导出） */}
-          {!(viewMode === 'practice' && gradingMode === 'on_submit') && (
+          {/* 右侧：统计摘要 + 导出 + 添加题目菜单（整卷练习或试卷预览激活时隐藏右侧二级操作噪点；窄容器收起统计与导出） */}
+          {!(viewMode === 'practice' && gradingMode === 'on_submit') && viewMode !== 'papers' && (
             <div className="ml-auto flex flex-nowrap items-center justify-end gap-1.5 flex-shrink-0">
               {!isSmallScreen && hasQuestions && stats && <StatsSummary stats={stats} />}
               {!isSmallScreen &&
                 (viewMode === 'practice' || viewMode === 'browse') &&
                 activeDragQuestion &&
                 activeDragQuestionMeta && (
-                  <button
+                  <DsButton
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     draggable
                     data-testid="exam-active-question-drag-pill"
                     onDragStart={(e) =>
@@ -783,7 +785,10 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     aria-label={t('exam_sheet:interop.dragQuestionHint', {
                       defaultValue: '将当前题目或错题拖入思维导图知识卡片',
                     })}
-                    className="inline-flex h-7 cursor-grab items-center gap-1 rounded-md border border-border/35 bg-card/60 px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing"
+                    className={cn(
+                      '!h-7 !min-h-0 cursor-grab gap-1 rounded-md border border-border/35 bg-card/60 !px-2 text-xs font-normal text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground active:cursor-grabbing',
+                      coarseHitClassFor28,
+                    )}
                   >
                     <DotsSixVertical size={13} aria-hidden="true" />
                     <span>
@@ -792,7 +797,7 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
                     <span className="font-mono text-xs tabular-nums text-foreground/85">
                       {activeDragQuestionMeta.questionLabel}
                     </span>
-                  </button>
+                  </DsButton>
                 )}
               {hasQuestions && !useShellMobileHeader && !collapseSecondaryIntoMore && (
                 <DsButton

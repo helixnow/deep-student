@@ -1,10 +1,5 @@
 /**
- * Chat V2 - ModelMentionChip 统一 `@agent` / `@model` 提及胶囊组件
- *
- * 渲染为不可编辑的气泡/chip，支持：
- * 1. 智能体胶囊（精细极简中性描边 + 专属终端/智能体微图标 + `@claude` / `@codex`）
- * 2. 当存在已选外部编程 CLI 胶囊时，在胶囊行并排呈现轻巧 `WorkspaceFolderPill`（`📁 folderName ▾`）
- * 3. 模型胶囊（保持原有样式、点击 × 与 Backspace 删除）
+ * ModelMentionChip - 统一 `@agent` / `@model` 提及芯片组件（h-7 rounded-lg text-xs）
  */
 
 import React, { useCallback } from 'react';
@@ -24,18 +19,10 @@ import {
   isExternalCliMentionItem,
 } from './useModelMentionAutocomplete';
 
-// ============================================================================
-// 类型定义
-// ============================================================================
-
 export interface ModelMentionChipProps {
-  /** 模型或智能体候选信息 */
   model: ModelInfo;
-  /** 删除回调 */
   onRemove: (modelId: string) => void;
-  /** 是否禁用（流式生成中） */
   disabled?: boolean;
-  /** 自定义类名 */
   className?: string;
 }
 
@@ -67,10 +54,6 @@ function simplifyModelName(name: string, modelId?: string): string {
   return simplified;
 }
 
-// ============================================================================
-// 组件实现
-// ============================================================================
-
 export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
   model,
   onRemove,
@@ -100,8 +83,8 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
     return (
       <span
         className={cn(
-          'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full',
-          'text-xs font-medium border border-border/45 bg-foreground/[0.035] text-foreground',
+          'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5',
+          'border border-border/45 bg-foreground/[0.035] text-xs font-medium text-foreground',
           'select-none cursor-default transition-colors duration-150',
           disabled && 'opacity-60',
           !disabled && 'hover:bg-foreground/[0.06]',
@@ -114,7 +97,7 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
         data-agent-handle={model.agentHandle}
       >
         <AgentIcon size={12} weight="duotone" className="shrink-0 text-primary/85" />
-        <span className="truncate max-w-[110px]">@{model.agentHandle}</span>
+        <span className="max-w-[110px] truncate">@{model.agentHandle}</span>
         {!disabled && (
           <DsButton
             variant="ghost"
@@ -122,7 +105,7 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
             iconOnly
             onClick={handleRemove}
             className={cn(
-              'ml-0.5 -mr-1 !h-4 !w-4 !p-0 !rounded-full opacity-60 hover:opacity-100 hover:bg-[var(--interactive-hover)] relative',
+              'ml-0.5 -mr-1 h-4 w-4 rounded p-0 opacity-60 hover:bg-[var(--interactive-hover)] hover:opacity-100 relative',
               coarseHitClassForBadge16,
             )}
             aria-label={t('chatV2:common.removeNamed', { name: model.name })}
@@ -141,11 +124,9 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1.5 px-3 py-1 rounded-full',
-        'text-xs font-medium border border-border/40',
-        'bg-muted/70 text-foreground',
-        'select-none cursor-default',
-        'transition-colors duration-150',
+        'inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5',
+        'border border-border/40 bg-muted/70 text-xs font-medium text-foreground',
+        'select-none cursor-default transition-colors duration-150',
         disabled && 'opacity-60',
         !disabled && 'hover:bg-muted',
         className,
@@ -154,8 +135,8 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
       title={model.name}
       data-model-id={model.id}
     >
-      <span className="text-primary/70 text-2xs leading-none">@</span>
-      <span className="truncate max-w-[80px]">{displayName}</span>
+      <span className="text-xs leading-none text-primary/70">@</span>
+      <span className="max-w-[96px] truncate">{displayName}</span>
       {!disabled && (
         <DsButton
           variant="ghost"
@@ -163,7 +144,7 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
           iconOnly
           onClick={handleRemove}
           className={cn(
-            'ml-1 -mr-1 !h-4 !w-4 !p-0 !rounded-full opacity-60 hover:opacity-100 hover:bg-[var(--interactive-hover)] relative',
+            'ml-0.5 -mr-1 h-4 w-4 rounded p-0 opacity-60 hover:bg-[var(--interactive-hover)] hover:opacity-100 relative',
             coarseHitClassForBadge16,
           )}
           aria-label={t('chatV2:common.removeNamed', { name: model.name })}
@@ -175,24 +156,13 @@ export const ModelMentionChip: React.FC<ModelMentionChipProps> = ({
   );
 };
 
-// ============================================================================
-// 多个 Chips 容器组件
-// ============================================================================
-
 export interface ModelMentionChipsProps {
-  /** 已选中的智能体与模型列表 */
   models: ModelInfo[];
-  /** 删除单个胶囊 */
   onRemove: (modelId: string) => void;
-  /** 是否禁用 */
   disabled?: boolean;
-  /** 会话 ID（供会话级 CLI 引擎模式绑定工作目录） */
   sessionId?: string | null;
-  /** 当前会话绑定的本地编程 CLI 引擎（T3-Code 引擎切换） */
   sessionCliAgent?: { id: string; name: string; selectedModel?: string | null } | null;
-  /** 清除当前会话绑定的 CLI 引擎（回到常规 LLM） */
   onClearSessionCli?: () => void;
-  /** 自定义类名 */
   className?: string;
 }
 
@@ -225,7 +195,7 @@ export const ModelMentionChips: React.FC<ModelMentionChipsProps> = ({
   return (
     <div
       data-testid={models.length === 0 && sessionCliAgent ? 'session-cli-workspace-bar' : undefined}
-      className={cn('flex flex-wrap items-center gap-1.5 mb-1', className)}
+      className={cn('contents', className)}
     >
       {models.length === 0 && sessionCliAgent && (
         <span
@@ -236,7 +206,7 @@ export const ModelMentionChips: React.FC<ModelMentionChipsProps> = ({
               : sessionCliDisplayName
           }
           className={cn(
-            'inline-flex items-center gap-1.5 rounded-full border border-border/45 bg-muted/40 px-2.5 py-0.5 text-xs font-medium text-foreground select-none',
+            'inline-flex h-7 items-center gap-1.5 rounded-lg border border-border/45 bg-muted/40 px-2.5 text-xs font-medium text-foreground select-none',
             disabled && 'opacity-60',
           )}
         >
@@ -253,7 +223,7 @@ export const ModelMentionChips: React.FC<ModelMentionChipsProps> = ({
                 onClearSessionCli();
               }}
               className={cn(
-                'ml-0.5 -mr-1 !h-4 !w-4 !p-0 !rounded-full opacity-60 hover:opacity-100 hover:bg-[var(--interactive-hover)] relative',
+                'ml-0.5 -mr-1 h-4 w-4 rounded p-0 opacity-60 hover:bg-[var(--interactive-hover)] hover:opacity-100 relative',
                 coarseHitClassForBadge16,
               )}
               aria-label={t('chatV2:common.removeNamed', {

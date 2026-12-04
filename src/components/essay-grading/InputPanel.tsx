@@ -9,7 +9,6 @@ import {
 } from '@/components/ui/coarseHit';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { AppSelect } from '../ui/app-menu';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import {
   Trash,
   Robot,
@@ -34,7 +33,7 @@ import type { GradingPhase } from '@/essay-grading/gradingPhase';
 import { getModeDisplayName } from '@/essay-grading/modeI18n';
 import type { EssayTextStats } from '@/essay-grading/textStats';
 import type { UploadedImage } from '../EssayGradingWorkbench';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { showGlobalNotification } from '../UnifiedNotification';
 import { useInlineConfirm } from './useInlineConfirm';
 
@@ -391,29 +390,32 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
               />
             </div>
             {onOpenCustomRubric && (
-              <CommonTooltip content={t('essay_grading:mode.manage_custom_rubric')}>
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="essay-manage-custom-rubric-button"
-                  onClick={onOpenCustomRubric}
-                  disabled={isGrading}
-                  aria-label={t('essay_grading:mode.manage_custom_rubric')}
-                  className={cn(
-                    COARSE_HIT,
-                    'shrink-0 h-7 rounded-full border border-border/50 bg-foreground/[0.02] px-2 text-xs text-foreground/80 hover:border-primary/40 hover:bg-primary/10 hover:text-primary transition-colors duration-150',
-                  )}
-                >
-                  <Plus size={12} className="shrink-0" />
-                  <span className="essay-rubric-short-label sm:hidden whitespace-nowrap">
-                    {t('essay_grading:mode.manage_custom_rubric_short')}
-                  </span>
-                  <span className="essay-rubric-full-label hidden sm:inline whitespace-nowrap">
-                    {t('essay_grading:mode.manage_custom_rubric')}
-                  </span>
-                </DsButton>
-              </CommonTooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="essay-manage-custom-rubric-button"
+                    onClick={onOpenCustomRubric}
+                    disabled={isGrading}
+                    aria-label={t('essay_grading:mode.manage_custom_rubric')}
+                    className={cn(
+                      COARSE_HIT,
+                      'shrink-0 h-7 rounded-full border border-border/50 bg-foreground/[0.02] px-2 text-xs text-foreground/80 hover:border-primary/40 hover:bg-primary/10 hover:text-primary transition-colors duration-150',
+                    )}
+                  >
+                    <Plus size={12} className="shrink-0" />
+                    <span className="essay-rubric-short-label sm:hidden whitespace-nowrap">
+                      {t('essay_grading:mode.manage_custom_rubric_short')}
+                    </span>
+                    <span className="essay-rubric-full-label hidden sm:inline whitespace-nowrap">
+                      {t('essay_grading:mode.manage_custom_rubric')}
+                    </span>
+                  </DsButton>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{t('essay_grading:mode.manage_custom_rubric')}</TooltipContent>
+              </Tooltip>
             )}
           </div>
         )}
@@ -425,35 +427,44 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
         <div className="flex min-w-0 items-center gap-1 sm:shrink-0">
           {/* 折叠态题目入口收入主工具栏，避免默认多叠一条次级栏 */}
           {setTopicText && !showTopicSection && !hasTopicContent && (
-            <CommonTooltip content={t('essay_grading:topic.toggle_label')}>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                onClick={() => setShowTopicSection(true)}
-                disabled={isGrading}
-                aria-label={t('essay_grading:topic.toggle_label')}
-                className={cn(COARSE_HIT, 'flex shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-40 transition-colors duration-150')}
-              >
-                <FileText size={14} />
-                <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:topic.toggle_label')}</span>
-              </DsButton>
-            </CommonTooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowTopicSection(true)}
+                  disabled={isGrading}
+                  aria-label={t('essay_grading:topic.toggle_label')}
+                  className={cn(COARSE_HIT, 'flex shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-40 transition-colors duration-150')}
+                >
+                  <FileText size={14} />
+                  <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:topic.toggle_label')}</span>
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t('essay_grading:topic.toggle_label')}</TooltipContent>
+            </Tooltip>
           )}
-          <CommonTooltip content={t('essay_grading:import_images.hint', { max: ocrMaxFiles })}>
-            <DsButton variant="ghost" size="sm" onClick={() => fileInputRef.current?.click()} disabled={isGrading} aria-label={t('common:aria.upload_image')} className={cn(COARSE_HIT, "flex shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-40 transition-colors duration-150")}>
-              <Image size={14} />
-              <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:import_images.button')}</span>
-            </DsButton>
-          </CommonTooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton variant="ghost" size="sm" onClick={() => fileInputRef.current?.click()} disabled={isGrading} aria-label={t('common:aria.upload_image')} className={cn(COARSE_HIT, "flex shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-40 transition-colors duration-150")}>
+                <Image size={14} />
+                <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:import_images.button')}</span>
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{t('essay_grading:import_images.hint', { max: ocrMaxFiles })}</TooltipContent>
+          </Tooltip>
 
           {/* 设置按钮（始终显示图标，大屏显示文字） */}
           {onOpenSettings && (
-            <CommonTooltip content={t('essay_grading:settings.title')}>
-              <DsButton variant="ghost" size="sm" onClick={onOpenSettings} aria-label={t('essay_grading:settings.title')} className={cn(COARSE_HIT, "shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] transition-colors duration-150")}>
-                <PenNib size={14} />
-                <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:settings.title')}</span>
-              </DsButton>
-            </CommonTooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton variant="ghost" size="sm" onClick={onOpenSettings} aria-label={t('essay_grading:settings.title')} className={cn(COARSE_HIT, "shrink-0 h-7 px-2 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] transition-colors duration-150")}>
+                  <PenNib size={14} />
+                  <span className="essay-secondary-label text-xs hidden xl:inline">{t('essay_grading:settings.title')}</span>
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t('essay_grading:settings.title')}</TooltipContent>
+            </Tooltip>
           )}
 
           {/* 非移动端：轮次显示 */}
@@ -470,9 +481,12 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
               </DsButton>
               <div className="flex items-center">
                 {Array.from({ length: roundNavigation.total }, (_, i) => (
-                  <button
+                  <DsButton
                     key={i}
                     type="button"
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
                     onClick={() => {
                       if (roundNavigation.onSelect) {
                         roundNavigation.onSelect(i);
@@ -483,8 +497,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                     disabled={isGrading}
                     aria-label={t('essay_grading:round_navigation.go_to_round', { number: i + 1 })}
                     aria-current={i === roundNavigation.currentIndex ? 'true' : undefined}
-                    /* coarse：相邻圆点的伪元素横向扩展会被后一个兄弟盖住，改为实际尺寸放大到 44×44（视觉圆点不变） */
-                    className="group/dot flex items-center justify-center w-3.5 h-6 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 disabled:cursor-not-allowed"
+                    className="group/dot !w-4 !h-6 !min-w-0 !min-h-0 !p-0 hover:bg-transparent disabled:cursor-not-allowed"
                   >
                     <span
                       className={cn(
@@ -494,7 +507,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                           : 'bg-muted-foreground/20 group-hover/dot:bg-muted-foreground/50 group-hover/dot:scale-125'
                       )}
                     />
-                  </button>
+                  </DsButton>
                 ))}
               </div>
               <DsButton variant="ghost" size="icon" iconOnly onClick={roundNavigation.onNext} disabled={roundNavigation.currentIndex >= roundNavigation.total - 1} aria-label={t('common:aria.next_round')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 transition-colors duration-150")}>
@@ -589,28 +602,32 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                 <div key={img.id} className="relative group/thumb shrink-0">
                   {/* 失败图可点按：toast 展示错误详情 + 单图重试（title 悬浮触屏不可用） */}
                   {isFailed && !isGrading ? (
-                    <button
+                    <DsButton
                       type="button"
+                      variant="ghost"
                       onClick={() => handleFailedThumbClick(img)}
-                      className="block rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-destructive/60"
+                      className="!block !h-auto !w-auto !p-0 rounded-md hover:bg-transparent focus-visible:outline focus-visible:outline-2 focus-visible:outline-destructive/60"
                       aria-label={t('essay_grading:images.tap_to_retry')}
                       title={t('essay_grading:images.tap_to_retry')}
                     >
                       {thumbnail}
-                    </button>
+                    </DsButton>
                   ) : (
                     thumbnail
                   )}
                   <OcrStatusBadge img={img} />
                   {!isGrading && onRemoveImage && (
-                    <button
+                    <DsButton
                       type="button"
+                      variant="destructive"
+                      size="icon"
+                      iconOnly
                       onClick={() => onRemoveImage(img.id)}
-                      className={cn(COARSE_HIT_BADGE, "w-4 h-4 absolute -top-1 -right-1 bg-destructive text-destructive-foreground rounded-full flex items-center justify-center opacity-100 [@media(pointer:fine)]:opacity-0 [@media(pointer:fine)]:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
+                      className={cn(COARSE_HIT_BADGE, "!w-4 !h-4 !min-w-0 !min-h-0 !p-0 absolute -top-1 -right-1 rounded-full opacity-100 sm:opacity-0 sm:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
                       aria-label={t('common:delete')}
                     >
                       <X size={10} />
-                    </button>
+                    </DsButton>
                   )}
                 </div>
               );
@@ -623,12 +640,14 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
       {setTopicText && (showTopicSection || hasTopicContent) && (
         <div className="border-b border-border/30">
           <div className="flex items-center w-full">
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
               onClick={() => setShowTopicSection(!showTopicSection)}
               aria-expanded={showTopicSection}
               className={cn(
-                'flex items-center gap-2 flex-1 min-w-0 px-4 py-2 text-xs [@media(pointer:coarse)]:min-h-11 transition-colors duration-150',
+                '!h-auto !justify-start !rounded-none flex items-center gap-2 flex-1 min-w-0 !px-4 !py-2 text-xs transition-colors duration-150',
                 showTopicSection
                   ? 'text-foreground bg-muted/25'
                   : 'text-muted-foreground/70 hover:text-foreground hover:bg-[var(--interactive-hover)]'
@@ -655,10 +674,13 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                 </span>
               )}
               <CaretDown className={cn('w-3.5 h-3.5 shrink-0 ml-auto transition-transform duration-200 motion-reduce:transition-none', showTopicSection && 'rotate-180')} />
-            </button>
+            </DsButton>
             {Boolean(topicText?.trim()) && !isGrading && (
-              <button
+              <DsButton
                 type="button"
+                variant="ghost"
+                size="icon"
+                iconOnly
                 data-testid="essay-topic-clear-btn"
                 onClick={() => {
                   sampleTopicAppliedRef.current = false;
@@ -666,10 +688,10 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                 }}
                 aria-label={t('essay_grading:topic.clear')}
                 title={t('essay_grading:topic.clear')}
-                className="shrink-0 mr-2 inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground/60 hover:bg-destructive/10 hover:text-destructive transition-colors"
+                className={cn(COARSE_HIT_SM, 'shrink-0 mr-2 !h-6 !w-6 text-muted-foreground/60 hover:bg-destructive/10 hover:text-destructive transition-colors')}
               >
                 <X size={12} />
-              </button>
+              </DsButton>
             )}
           </div>
           {/* grid-template-rows 展开动画（motion-reduce 降级为直接切换） */}
@@ -694,7 +716,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                       setTopicText(e.target.value);
                     }}
                     placeholder={t('essay_grading:topic.placeholder')}
-                    className="w-full min-h-[72px] max-h-[144px] resize-y text-sm leading-relaxed !border-border/35 !bg-background/80 focus:!ring-1 focus:!ring-primary/20 [@media(pointer:coarse)]:text-base"
+                    className="w-full min-h-[72px] max-h-[144px] resize-y text-base sm:text-sm leading-relaxed !border-border/35 !bg-background/80 focus:!ring-1 focus:!ring-primary/20"
                     disabled={isGrading}
                   />
                   {/* 题目参考图片 */}
@@ -708,26 +730,32 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                           title={img.fileName}
                         />
                         {!isGrading && onRemoveTopicImage && (
-                          <button
+                          <DsButton
                             type="button"
+                            variant="destructive"
+                            size="icon"
+                            iconOnly
                             onClick={() => onRemoveTopicImage(img.id)}
-                            className={cn(COARSE_HIT_BADGE, "w-4 h-4 absolute -top-1 -right-1 bg-destructive text-destructive-foreground rounded-full flex items-center justify-center opacity-100 [@media(pointer:fine)]:opacity-0 [@media(pointer:fine)]:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
+                            className={cn(COARSE_HIT_BADGE, "!w-4 !h-4 !min-w-0 !min-h-0 !p-0 absolute -top-1 -right-1 rounded-full opacity-100 sm:opacity-0 sm:group-hover/thumb:opacity-100 focus-visible:!opacity-100 transition-opacity duration-150 motion-reduce:transition-none")}
                             aria-label={t('common:delete')}
                           >
                             <X size={10} />
-                          </button>
+                          </DsButton>
                         )}
                       </div>
                     ))}
                     {onTopicFilesDropped && !isGrading && (
-                      <button
+                      <DsButton
                         type="button"
+                        variant="ghost"
+                        size="icon"
+                        iconOnly
                         onClick={() => topicFileInputRef.current?.click()}
-                        className="w-11 h-11 rounded-md border border-dashed border-border/60 bg-background/60 flex items-center justify-center text-muted-foreground/55 hover:text-foreground hover:border-foreground/35 hover:bg-[var(--interactive-hover)] transition-colors duration-150"
+                        className="!w-11 !h-11 rounded-md border border-dashed border-border/60 bg-background/60 text-muted-foreground/55 hover:text-foreground hover:border-foreground/35 hover:bg-[var(--interactive-hover)] transition-colors duration-150"
                         aria-label={t('essay_grading:topic.add_image')}
                       >
                         <Image size={16} />
-                      </button>
+                      </DsButton>
                     )}
                   </div>
                 </div>
@@ -810,7 +838,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             onPaste={handlePaste}
             placeholder={showEmptyState ? '' : t('essay_grading:input_section.placeholder')}
             className={cn(
-              "flex-1 !min-h-0 w-full resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-[15px] [@media(pointer:coarse)]:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
+              "flex-1 !min-h-0 w-full resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
               isGrading && "opacity-80 cursor-default"
             )}
           />
@@ -875,11 +903,14 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                       {t('essay_grading:confirm.clear')}
                     </DsButton>
                   ) : (
-                    <CommonTooltip content={t('essay_grading:actions.clear')}>
-                      <DsButton variant="ghost" size="icon" iconOnly onClick={desktopClearConfirm.handleClick} aria-label={t('common:aria.clear_content')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-destructive hover:bg-destructive/10 transition-colors duration-150 motion-reduce:transition-none")}>
-                        <Trash size={14} />
-                      </DsButton>
-                    </CommonTooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <DsButton variant="ghost" size="icon" iconOnly onClick={desktopClearConfirm.handleClick} aria-label={t('common:aria.clear_content')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-destructive hover:bg-destructive/10 transition-colors duration-150 motion-reduce:transition-none")}>
+                          <Trash size={14} />
+                        </DsButton>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">{t('essay_grading:actions.clear')}</TooltipContent>
+                    </Tooltip>
                   )}
                 </div>
               )}
@@ -900,17 +931,20 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                 </DsButton>
               )
             ) : (
-              <CommonTooltip content={t('essay_grading:actions.grade_shortcut_hint')}>
-                <DsButton
-                  variant="primary"
-                  size="sm"
-                  data-testid="essay-grade-submit-desktop"
-                  onClick={onGrade}
-                  disabled={!canGrade}
-                >
-                  {t('essay_grading:actions.grade')}
-                </DsButton>
-              </CommonTooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DsButton
+                    variant="primary"
+                    size="sm"
+                    data-testid="essay-grade-submit-desktop"
+                    onClick={onGrade}
+                    disabled={!canGrade}
+                  >
+                    {t('essay_grading:actions.grade')}
+                  </DsButton>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t('essay_grading:actions.grade_shortcut_hint')}</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>

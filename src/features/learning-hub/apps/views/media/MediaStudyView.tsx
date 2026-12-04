@@ -1528,7 +1528,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       <div
         role="toolbar"
         aria-label={t('learningHub:mediaTranscript.toolbarLabel')}
-        className="flex h-11 shrink-0 items-center gap-1 border-b border-border/35 bg-background px-2.5 [@media(pointer:coarse)]:h-14"
+        className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto scrollbar-none border-b border-border/35 bg-background px-2.5 [@media(pointer:coarse)]:h-14"
       >
         {companion ? (
           <div
@@ -1805,7 +1805,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
       )}
 
       {/* 播放器 + 字幕面板 */}
-      <div className={cn('flex min-h-0 flex-1', sideLayout ? 'flex-row' : 'flex-col')}>
+      <div className={cn('flex min-h-0 min-w-0 flex-1 overflow-x-hidden', sideLayout ? 'flex-row' : 'flex-col')}>
         <div
           className={cn(
             'relative min-h-0 min-w-0',
@@ -1832,10 +1832,10 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             aria-label={companion.ariaLabel}
             data-media-study-companion={sideLayout ? 'side' : 'bottom'}
             className={cn(
-              'flex min-h-0 flex-col bg-background',
+              'flex min-h-0 min-w-0 flex-col bg-background',
               sideLayout
-                ? 'w-[340px] shrink-0 border-l border-border/35 xl:w-[380px]'
-                : 'min-h-0 flex-1 border-t border-border/35',
+                ? 'w-[clamp(300px,33%,400px)] shrink-0 border-l border-border/35'
+                : 'min-h-0 flex-1 overflow-x-hidden border-t border-border/35',
             )}
           >
             {activeCheckpoint && (
@@ -1913,7 +1913,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     {isLink ? (
                       <DsButton
-                        variant="ghost"
+                        variant="primary"
                         size="sm"
                         onClick={() => setBilibiliDialogOpen(true)}
                         className="gap-1.5"
@@ -1923,7 +1923,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
                       </DsButton>
                     ) : (
                       <DsButton
-                        variant="ghost"
+                        variant="primary"
                         size="sm"
                         onClick={() => void handleTranscribeClick()}
                         disabled={estimating || starting || transcriptState.loading}
@@ -1996,7 +1996,7 @@ export const MediaStudyView: React.FC<MediaStudyViewProps> = ({
             onRetry={() => void handleRetry()}
             retrying={starting}
             layout={sideLayout ? 'side' : 'bottom'}
-            className={sideLayout ? 'w-[340px] shrink-0 xl:w-[380px]' : 'min-h-0 flex-1'}
+            className={sideLayout ? 'w-[clamp(300px,33%,400px)] shrink-0' : 'min-h-0 min-w-0 flex-1 overflow-x-hidden'}
             onQuoteSelection={handleQuoteSelection}
             onMakeCardsFromSelection={handleCardsFromSelection}
             onTranslateSelection={handleTranslateSelection}

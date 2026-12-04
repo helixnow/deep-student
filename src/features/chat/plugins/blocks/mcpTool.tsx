@@ -18,7 +18,6 @@ import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import {
   WarningCircle,
   ArrowCounterClockwise,
@@ -212,18 +211,16 @@ const ToolProgress: React.FC<ToolProgressProps> = ({ content }) => {
             size="sm"
             onClick={() => setIsExpanded(!isExpanded)}
             aria-expanded={isExpanded}
-            className="[@media(pointer:coarse)]:!min-h-11"
+            className="lg:h-7"
           >
             {isExpanded ? <CaretDown size={12} /> : <CaretRight size={12} />}
             <span>{t('blocks.mcpTool.streamingOutput')}</span>
           </DsButton>
 
           {isExpanded && (
-            <CustomScrollArea fullHeight={false} className="mt-1 max-h-40 rounded" viewportClassName="max-h-40">
-              <pre className="p-2 text-xs font-mono bg-muted/30 dark:bg-muted/20 whitespace-pre-wrap break-words">
-                {displayContent}
-              </pre>
-            </CustomScrollArea>
+            <pre className="mt-1.5 max-h-44 overflow-y-auto rounded-lg bg-muted/25 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-words">
+              {displayContent}
+            </pre>
           )}
         </div>
       )}
@@ -271,7 +268,7 @@ const ToolArgsPreview: React.FC<ToolArgsPreviewProps> = ({ content }) => {
             onClick={() => setIsExpanded(!isExpanded)}
             aria-expanded={isExpanded}
             aria-label={t('blocks.mcpTool.streamingOutput')}
-            className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="lg:h-7 lg:w-7"
           >
             {isExpanded ? <CaretDown size={12} /> : <CaretRight size={12} />}
           </DsButton>
@@ -279,11 +276,9 @@ const ToolArgsPreview: React.FC<ToolArgsPreviewProps> = ({ content }) => {
       </div>
 
       {isExpanded && displayContent && (
-        <CustomScrollArea fullHeight={false} className="mt-1.5 max-h-48 rounded" viewportClassName="max-h-48">
-          <pre className="p-2 text-xs font-mono bg-muted/30 dark:bg-muted/20 whitespace-pre-wrap break-words text-muted-foreground">
-            {displayContent}
-          </pre>
-        </CustomScrollArea>
+        <pre className="mt-1.5 max-h-48 overflow-y-auto rounded-lg bg-muted/25 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-words text-muted-foreground">
+          {displayContent}
+        </pre>
       )}
     </div>
   );
@@ -325,45 +320,36 @@ const ToolError: React.FC<ToolErrorProps> = ({ error, onRetry, retryDisabledReas
     : '';
 
   return (
-    <div className="p-3">
-      {/* 错误信息 */}
-      <div
-        className={cn(
-          'p-3 rounded-md',
-          'bg-destructive/10 border border-destructive/30'
-        )}
-      >
-        <div className="flex items-start gap-2">
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-1.5 text-sm font-medium text-destructive">
-              <WarningCircle size={14} className="shrink-0" />
-              <span>{t('blocks.mcpTool.executionFailed')}</span>
-            </div>
-            {shellEnvironmentHint && (
-              <div className="mt-1 text-xs text-destructive">{shellEnvironmentHint}</div>
-            )}
-            <div className="mt-1 text-xs text-destructive/80 break-words">
-              {localizedError}
-            </div>
-            {isRuntimeBlocked && (
-              <DsButton
-                variant="ghost"
-                size="sm"
-                onClick={openToolPermissionSettings}
-                className={cn(
-                  'mt-1.5 !h-auto !px-1.5 !py-0.5 text-xs text-primary hover:underline',
-                  coarseHitClassFor24,
-                )}
-              >
-                <ArrowSquareOut size={11} />
-                {t('blocks.mcpTool.openRuntimeSettings')}
-              </DsButton>
-            )}
+    <div className="bg-destructive/[0.06] px-3 py-2.5">
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-sm font-medium text-destructive">
+            <WarningCircle size={14} className="shrink-0" />
+            <span>{t('blocks.mcpTool.executionFailed')}</span>
           </div>
+          {shellEnvironmentHint && (
+            <div className="mt-1 text-xs text-destructive">{shellEnvironmentHint}</div>
+          )}
+          <div className="mt-1 break-words text-xs text-destructive/80">
+            {localizedError}
+          </div>
+          {isRuntimeBlocked && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={openToolPermissionSettings}
+              className={cn(
+                'mt-1.5 !h-auto !px-1.5 !py-0.5 text-xs text-primary hover:underline',
+                coarseHitClassFor24,
+              )}
+            >
+              <ArrowSquareOut size={11} />
+              {t('blocks.mcpTool.openRuntimeSettings')}
+            </DsButton>
+          )}
         </div>
       </div>
 
-      {/* 重试按钮 */}
       {showRetry && (
         <div className="mt-2">
           <DsButton
@@ -372,7 +358,7 @@ const ToolError: React.FC<ToolErrorProps> = ({ error, onRetry, retryDisabledReas
             onClick={onRetry}
             disabled={isRetryDisabled}
             className={cn(
-              '[@media(pointer:coarse)]:!min-h-11',
+              'lg:h-7',
               isRetryDisabled ? 'bg-muted/40' : 'text-primary hover:bg-primary/10'
             )}
           >
@@ -520,11 +506,11 @@ const McpToolBlockComponent: React.FC<BlockComponentProps> = React.memo(({
     <div
       className={cn(
         'mcp-tool-block',
-        'rounded-lg border overflow-hidden',
-        'bg-card dark:bg-card/80',
+        'overflow-hidden rounded-xl border',
+        'bg-[var(--chat-block-surface,hsl(var(--card)))]',
         block.status === 'error'
-          ? 'border-destructive/30'
-          : 'border-border/50'
+          ? 'border-destructive/35'
+          : 'border-border/45'
       )}
     >
       {/* 头部 */}

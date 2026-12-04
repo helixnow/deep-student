@@ -182,135 +182,137 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
         ) : null}
       </div>
 
-      <section className="rounded-xl border border-border/35 bg-card p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            {isScheduled
-              ? t('examSprint.settlement.readinessExamLabel')
-              : t('examSprint.settlement.readinessRollingLabel')}
-          </span>
-          {targetPctLabel ? (
-            <span className="font-mono text-xs tabular-nums text-muted-foreground">
-              {t('examSprint.settlement.targetMarker', { value: targetPctLabel })}
+      <section className="overflow-hidden rounded-xl border border-border/35 bg-card">
+        <div className="p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-muted-foreground">
+              {isScheduled
+                ? t('examSprint.settlement.readinessExamLabel')
+                : t('examSprint.settlement.readinessRollingLabel')}
             </span>
-          ) : null}
-        </div>
-
-        {beforePct !== null && afterPct !== null ? (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
-            <span
-              data-testid="settlement-readiness-before"
-              className="font-mono text-2xl font-semibold tabular-nums text-muted-foreground"
-            >
-              {beforePct}
-            </span>
-            <ArrowRight size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span
-              data-testid="settlement-readiness-after"
-              className="font-mono text-2xl font-semibold tabular-nums text-foreground"
-            >
-              {afterPct}
-            </span>
-            {deltaBadge !== null ? (
-              <span
-                data-testid="settlement-readiness-delta"
-                className={cn(
-                  'rounded-md border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums',
-                  deltaNonNegative
-                    ? 'border-success/25 bg-success/10 text-success'
-                    : 'border-warning/25 bg-warning/10 text-warning',
-                )}
-              >
-                {deltaBadge}
+            {targetPctLabel ? (
+              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                {t('examSprint.settlement.targetMarker', { value: targetPctLabel })}
               </span>
             ) : null}
           </div>
-        ) : (
-          <div className="mt-2.5 font-mono text-lg font-medium tabular-nums text-muted-foreground">
-            {afterPct ?? beforePct ?? t('examSprint.hud.readinessPending')}
-          </div>
-        )}
 
-        <div className="relative mt-4 h-2 w-full overflow-hidden rounded-full bg-muted">
-          <div
-            className="absolute inset-y-0 left-0 bg-primary/45 transition-[width] duration-500 ease-standard motion-reduce:transition-none"
-            style={{ width: `${baseWidthPct}%` }}
-          />
-          {gainWidthPct > 0 ? (
+          {beforePct !== null && afterPct !== null ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+              <span
+                data-testid="settlement-readiness-before"
+                className="font-mono text-2xl font-semibold tabular-nums text-muted-foreground"
+              >
+                {beforePct}
+              </span>
+              <ArrowRight size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span
+                data-testid="settlement-readiness-after"
+                className="font-mono text-2xl font-semibold tabular-nums text-foreground"
+              >
+                {afterPct}
+              </span>
+              {deltaBadge !== null ? (
+                <span
+                  data-testid="settlement-readiness-delta"
+                  className={cn(
+                    'rounded-md border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums',
+                    deltaNonNegative
+                      ? 'border-success/25 bg-success/10 text-success'
+                      : 'border-warning/25 bg-warning/10 text-warning',
+                  )}
+                >
+                  {deltaBadge}
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="mt-2.5 font-mono text-lg font-medium tabular-nums text-muted-foreground">
+              {afterPct ?? beforePct ?? t('examSprint.hud.readinessPending')}
+            </div>
+          )}
+
+          <div className="relative mt-4 h-2 w-full overflow-hidden rounded-full bg-muted">
             <div
-              className="absolute inset-y-0 bg-success transition-[left,width] duration-500 ease-standard motion-reduce:transition-none"
-              style={{ left: `${baseWidthPct}%`, width: `${gainWidthPct}%` }}
+              className="absolute inset-y-0 left-0 bg-primary/45 transition-[width] duration-500 ease-standard motion-reduce:transition-none"
+              style={{ width: `${baseWidthPct}%` }}
             />
-          ) : null}
-          <div
-            className="absolute inset-y-0 w-px border-l border-dashed border-foreground/60"
-            style={{ left: `${targetRatio * 100}%` }}
-            aria-hidden="true"
-          />
-        </div>
-      </section>
-
-      <section
-        className="grid grid-cols-1 divide-y divide-border/35 rounded-xl border border-border/35 bg-card/60 sm:grid-cols-3 sm:divide-x sm:divide-y-0"
-        data-testid="settlement-metrics-grid"
-      >
-        <div className="flex flex-col gap-1 p-4">
-          <span className="text-xs text-muted-foreground">
-            {t('examSprint.settlement.metricDuration')}
-          </span>
-          <span
-            data-testid="settlement-duration-value"
-            data-elapsed-minutes={elapsedMinutes}
-            className="font-mono text-lg font-semibold tabular-nums text-foreground"
-          >
-            {durationDisplay}
-          </span>
+            {gainWidthPct > 0 ? (
+              <div
+                className="absolute inset-y-0 bg-success transition-[left,width] duration-500 ease-standard motion-reduce:transition-none"
+                style={{ left: `${baseWidthPct}%`, width: `${gainWidthPct}%` }}
+              />
+            ) : null}
+            <div
+              className="absolute inset-y-0 w-px border-l border-dashed border-foreground/60"
+              style={{ left: `${targetRatio * 100}%` }}
+              aria-hidden="true"
+            />
+          </div>
         </div>
 
-        <div className="flex flex-col gap-1 p-4">
-          <span className="text-xs text-muted-foreground">
-            {t('examSprint.settlement.metricCompleted')}
-          </span>
-          <span
-            data-testid="settlement-completed-total"
-            className="font-mono text-lg font-semibold tabular-nums text-foreground"
-          >
-            {settlement.totalCompleted}
-          </span>
-          <span className="font-mono text-2xs tabular-nums text-muted-foreground">
-            {t('examSprint.settlement.completedBreakdown', {
-              cards: settlement.byKind.fsrsCards,
-              mistakes: settlement.byKind.mistakes,
-              mindmaps: settlement.byKind.mindmapNodes,
-            })}
-          </span>
-          {settlement.byKind.variantsSolved > 0 ? (
-            <span className="font-mono text-2xs tabular-nums text-primary">
-              {t('examSprint.settlement.variantsSolvedNote', {
-                count: settlement.byKind.variantsSolved,
-              })}
+        <div
+          className="grid grid-cols-1 divide-y divide-border/35 border-t border-border/35 bg-muted/15 sm:grid-cols-3 sm:divide-x sm:divide-y-0"
+          data-testid="settlement-metrics-grid"
+        >
+          <div className="flex flex-col gap-1 p-4">
+            <span className="text-xs text-muted-foreground">
+              {t('examSprint.settlement.metricDuration')}
             </span>
-          ) : null}
-        </div>
+            <span
+              data-testid="settlement-duration-value"
+              data-elapsed-minutes={elapsedMinutes}
+              className="font-mono text-lg font-semibold tabular-nums text-foreground"
+            >
+              {durationDisplay}
+            </span>
+          </div>
 
-        <div className="flex flex-col gap-1 p-4">
-          <span className="text-xs text-muted-foreground">
-            {t('examSprint.settlement.metricFirstPass')}
-          </span>
-          <span
-            data-testid="settlement-first-pass-rate"
-            className="font-mono text-lg font-semibold tabular-nums text-foreground"
-          >
-            {firstPassDisplay}
-          </span>
-          {settlement.totalCompleted > 0 ? (
+          <div className="flex flex-col gap-1 p-4">
+            <span className="text-xs text-muted-foreground">
+              {t('examSprint.settlement.metricCompleted')}
+            </span>
+            <span
+              data-testid="settlement-completed-total"
+              className="font-mono text-lg font-semibold tabular-nums text-foreground"
+            >
+              {settlement.totalCompleted}
+            </span>
             <span className="font-mono text-2xs tabular-nums text-muted-foreground">
-              {t('examSprint.settlement.firstPassDetail', {
-                passed: settlement.passedCount,
-                total: settlement.totalCompleted,
+              {t('examSprint.settlement.completedBreakdown', {
+                cards: settlement.byKind.fsrsCards,
+                mistakes: settlement.byKind.mistakes,
+                mindmaps: settlement.byKind.mindmapNodes,
               })}
             </span>
-          ) : null}
+            {settlement.byKind.variantsSolved > 0 ? (
+              <span className="font-mono text-2xs tabular-nums text-primary">
+                {t('examSprint.settlement.variantsSolvedNote', {
+                  count: settlement.byKind.variantsSolved,
+                })}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-col gap-1 p-4">
+            <span className="text-xs text-muted-foreground">
+              {t('examSprint.settlement.metricFirstPass')}
+            </span>
+            <span
+              data-testid="settlement-first-pass-rate"
+              className="font-mono text-lg font-semibold tabular-nums text-foreground"
+            >
+              {firstPassDisplay}
+            </span>
+            {settlement.totalCompleted > 0 ? (
+              <span className="font-mono text-2xs tabular-nums text-muted-foreground">
+                {t('examSprint.settlement.firstPassDetail', {
+                  passed: settlement.passedCount,
+                  total: settlement.totalCompleted,
+                })}
+              </span>
+            ) : null}
+          </div>
         </div>
       </section>
 
@@ -334,8 +336,10 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
                   key={concept.concept}
                   className="py-1 first:pt-0 last:pb-0"
                 >
-                  <button
+                  <DsButton
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     data-testid="settlement-concept-button"
                     data-concept={concept.concept}
                     data-outcome={concept.outcome}
@@ -345,7 +349,7 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
                       defaultValue: '针对「{{concept}}」开启 AI 讲练巩固',
                     })}
                     className={cn(
-                      'group flex min-h-[44px] w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-muted/50 active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100',
+                      'group !h-auto min-h-[44px] w-full justify-between gap-3 rounded-lg border-0 px-2 py-1.5 text-left font-normal hover:bg-muted/50 active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100',
                       needsReinforce && 'bg-warning/[0.04] hover:bg-warning/[0.1]',
                     )}
                   >
@@ -386,7 +390,7 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
                         className="shrink-0 text-muted-foreground/60 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground motion-reduce:transition-none"
                       />
                     </div>
-                  </button>
+                  </DsButton>
                 </li>
               );
             })}

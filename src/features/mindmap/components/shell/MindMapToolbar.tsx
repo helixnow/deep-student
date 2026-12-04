@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   FileText,
@@ -290,7 +290,7 @@ const ToolbarLearningGroup: React.FC = React.memo(() => {
 
   return (
     <div
-      className="mm-learning-group hidden md:flex shrink-0"
+      className="mm-learning-group mm-toolbar-secondary-inline hidden md:flex shrink-0"
       role="group"
       aria-label={t('mindmap:toolbar.learning')}
     >
@@ -537,9 +537,31 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     const collapseAll = useMindMapStore((state) => state.collapseAll);
     const expandAll = useMindMapStore((state) => state.expandAll);
     const collapseToDepth = useMindMapStore((state) => state.collapseToDepth);
+    const stagingTrayOpen = useMindMapStore((state) => state.stagingTrayOpen);
+    const setStagingTrayOpen = useMindMapStore((state) => state.setStagingTrayOpen);
+    const reciteMode = useMindMapStore((state) => state.reciteMode);
+    const setReciteMode = useMindMapStore((state) => state.setReciteMode);
+
+    const toolbarRef = useRef<HTMLDivElement>(null);
+    const [isCompactToolbar, setIsCompactToolbar] = useState(false);
+    useEffect(() => {
+      const el = toolbarRef.current;
+      if (!el || typeof ResizeObserver === 'undefined') return;
+      const update = (width: number) => {
+        setIsCompactToolbar(width > 0 && width <= 560);
+      };
+      update(el.getBoundingClientRect().width);
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        const w = entry?.borderBoxSize?.[0]?.inlineSize ?? entry?.contentRect.width ?? 0;
+        update(w);
+      });
+      observer.observe(el);
+      return () => observer.disconnect();
+    }, []);
 
     return (
-      <div className="mm-toolbar">
+      <div ref={toolbarRef} className="mm-toolbar">
         {/* Left: View Switcher, Sheet Switcher, Undo/Redo & Save Status */}
         <div className="mm-toolbar-history flex items-center gap-3">
           <SegmentedControl<'outline' | 'mindmap'>
@@ -643,7 +665,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
               <DsButton
                 variant="ghost"
                 className={cn(
-                  'mm-toolbar-button shrink-0 hidden md:flex motion-reduce:transition-none',
+                  'mm-toolbar-button mm-toolbar-secondary-inline shrink-0 hidden md:flex motion-reduce:transition-none',
                   showSearch && 'is-active',
                 )}
                 onClick={onToggleSearch}
@@ -660,7 +682,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
 
           <div className="w-px h-4 bg-[var(--mm-border)] mx-1 hidden md:block shrink-0" />
 
-          {/* Desktop: More Menu（一级精简 + 二级子菜单分层收纳） */}
+          {/* Desktop: More Menu（一级精简 + 二级子菜单分层收纳；<=560px 自动承接次级动作溢出） */}
           <AppMenu
             open={activePanel === 'more'}
             onOpenChange={(open) => onActivePanelChange(open ? 'more' : null)}
@@ -684,6 +706,31 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
               <TooltipContent side="bottom">{t('mindmap:toolbar.moreActions')}</TooltipContent>
             </Tooltip>
             <AppMenuContent align="end" width={208}>
+              {isCompactToolbar && (
+                <>
+                  <AppMenuItem
+                    icon={<MagnifyingGlass size={16} />}
+                    shortcut="⌘F"
+                    onClick={onToggleSearch}
+                  >
+                    {t('mindmap:toolbar.search')}
+                  </AppMenuItem>
+                  <AppMenuCheckboxItem
+                    checked={stagingTrayOpen}
+                    disabled={reciteMode}
+                    onCheckedChange={(checked) => setStagingTrayOpen(checked)}
+                  >
+                    {t('mindmap:mn5.stagingTrayTitle')}
+                  </AppMenuCheckboxItem>
+                  <AppMenuCheckboxItem
+                    checked={reciteMode}
+                    onCheckedChange={(checked) => setReciteMode(checked)}
+                  >
+                    {reciteMode ? t('mindmap:recite.exit') : t('mindmap:recite.title')}
+                  </AppMenuCheckboxItem>
+                  <AppMenuSeparator />
+                </>
+              )}
               <AppMenuSub>
                 <AppMenuSubTrigger
                   icon={<ArrowsOutLineVertical size={16} />}

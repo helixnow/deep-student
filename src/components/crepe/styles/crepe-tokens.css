@@ -107,7 +107,7 @@
 }
 
 .crepe-editor-wrapper .editor {
-  padding: 1rem 0;
+  padding: 6px 0 16px;
   min-height: inherit;
   background: transparent;
 }

@@ -7,13 +7,16 @@
  */
 
 import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor24, coarseHitClassFor28 } from '@/components/ui/coarseHit';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { UiPresence } from '@/components/ui/UiPresence';
 import { Input } from '@/components/ui/shad/Input';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
-import { CustomScrollArea } from './custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
+import { QuestionPreviewSnippet } from './question-bank/QuestionPreviewSnippet';
 import {
   Table,
   TableBody,
@@ -483,33 +486,36 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
   }, [singleResetId, selectedIds, onResetProgress, onSelect, t]);
 
   const totalPages = pagination ? Math.ceil(pagination.total / pagination.pageSize) : 1;
+  const activeFilterCount =
+    (filters.status?.length ? 1 : 0) +
+    (filters.difficulty?.length ? 1 : 0) +
+    (filters.questionType?.length ? 1 : 0);
 
   return (
     <div className="flex h-full w-full min-w-0 max-w-full flex-col">
-      {/* 工具栏 - 简洁风格 */}
-      <div className={cn('w-full min-w-0 max-w-full flex-shrink-0 space-y-2 py-2', isSmallScreen ? 'px-3' : 'px-4')}>
-        {/* 搜索和筛选 */}
-        <div className="flex min-w-0 max-w-full items-center gap-2">
-          <div className="relative min-w-0 flex-1">
-            <MagnifyingGlass size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
+      {/* 紧凑单行工具栏：宽容器内联状态/难度胶囊，筛选按钮打开全量筛选 Popover */}
+      <div className={cn('@container/qbank-manage w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 py-1.5', isSmallScreen ? 'px-3' : 'px-4')}>
+        <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-1.5">
+          <div className="relative min-w-0 flex-1 @[820px]/qbank-manage:w-60 @[820px]/qbank-manage:flex-initial">
+            <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
             <Input
               type="search"
               placeholder={t('exam_sheet:questionBank.search')}
               value={filters.search || ''}
               onChange={(e) => handleFilterChange('search', e.target.value)}
               className={cn(
-                'pl-9 h-8 [@media(pointer:coarse)]:!h-11 text-sm [@media(pointer:coarse)]:text-base bg-muted/30 border-transparent focus:border-border focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors',
+                'pl-8 h-8 text-base sm:text-xs bg-muted/30 border-transparent focus:border-border focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors',
                 '[&::-webkit-search-cancel-button]:hidden',
-                filters.search && 'pr-8'
+                filters.search && 'pr-7'
               )}
-/>
+            />
             {filters.search ? (
               <DsButton
                 variant="ghost"
                 size="icon"
                 iconOnly
                 onClick={handleSearchClear}
-                className="!absolute !right-1.5 !top-1/2 !-translate-y-1/2 !h-5 !w-5 !p-0 text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:-inset-3"
+                className={cn('!absolute !right-1 !top-1/2 !-translate-y-1/2 !h-5 !w-5 !min-h-0 !min-w-0 !p-0 text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]', coarseHitClassFor24)}
                 aria-label={t('learningHub:exam.library.clearSearch')}
                 title={t('learningHub:exam.library.clearSearch')}
               >
@@ -517,108 +523,200 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               </DsButton>
             ) : null}
           </div>
-          
-          {/* CSV 导入导出按钮 */}
-          {showCsvActions && (
-            <div className="flex shrink-0 items-center gap-1">
-              {onCsvImport && (
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={onCsvImport}
-                  className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
-                  aria-label={t('exam_sheet:csv.import_title')}
-                  title={t('exam_sheet:csv.import_title')}
-                >
-                  <Upload size={14} />
-                  {!isSmallScreen && <span>{t('exam_sheet:csv.import_title')}</span>}
-                </DsButton>
-              )}
-              {onCsvExport && (
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={onCsvExport}
-                  className="!h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
-                  aria-label={t('exam_sheet:questionBank.export.title')}
-                  title={t('exam_sheet:questionBank.export.title')}
-                >
-                  <Download size={14} />
-                  {!isSmallScreen && <span>{t('exam_sheet:questionBank.export.title')}</span>}
-                </DsButton>
-              )}
-            </div>
-          )}
-          
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={() => setShowFilters(!showFilters)}
-            aria-label={t('common:actions.filter')}
-            title={t('common:actions.filter')}
-            className={cn(
-              'shrink-0 !h-auto !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs',
-              showFilters ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
-            )}
-          >
-            <Funnel size={14} />
-            {!isCompactContainer && <span>{t('common:actions.filter')}</span>}
-          </DsButton>
-        </div>
 
-        {/* 筛选器 - 简洁风格按钮组（展开入场 + 选中态平滑过渡） */}
-        {showFilters && (
-          <div className="ui-drop-in flex w-full min-w-0 max-w-full flex-wrap gap-1.5" data-testid="qbank-manage-filters">
-            {/* 状态筛选 */}
-            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
-              {(['all', 'new', 'in_progress', 'mastered', 'review'] as const).map((status) => (
-                <DsButton key={status} variant="ghost" size="sm" onClick={() => handleFilterChange('status', status === 'all' ? undefined : [status as QuestionStatus])} className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', (status === 'all' && !filters.status) || filters.status?.[0] === status ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}>
-                  {status === 'all' ? t('practice:questionBank.all') : t(statusLabelKeys[status])}
-                </DsButton>
-              ))}
-            </div>
-            
-            {/* 难度筛选 */}
-            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
-              {(['all', 'easy', 'medium', 'hard', 'very_hard'] as const).map((diff) => (
-                <DsButton key={diff} variant="ghost" size="sm" onClick={() => handleFilterChange('difficulty', diff === 'all' ? undefined : [diff as Difficulty])} className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', (diff === 'all' && !filters.difficulty) || filters.difficulty?.[0] === diff ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}>
-                  {diff === 'all' ? t('practice:questionBank.all') : t(difficultyLabelKeys[diff])}
-                </DsButton>
-              ))}
-            </div>
-
-            {/* 题型筛选（覆盖全部题型，含判断/匹配/排序/数值） */}
-            <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain rounded-md bg-muted/30 p-0.5 scrollbar-none">
+          {/* 宽容器单行快捷状态与难度胶囊 */}
+          <div className="hidden @[820px]/qbank-manage:flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-none">
+            {(['all', 'new', 'in_progress', 'mastered', 'review'] as const).map((status) => (
               <DsButton
+                key={status}
                 variant="ghost"
                 size="sm"
-                onClick={() => handleFilterChange('questionType', undefined)}
-                className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', !filters.questionType ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}
+                onClick={() => handleFilterChange('status', status === 'all' ? undefined : [status as QuestionStatus])}
+                className={cn(
+                  'ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                  coarseHitClassFor28,
+                  (status === 'all' && !filters.status) || filters.status?.[0] === status
+                    ? 'bg-foreground/[0.07] font-medium text-foreground'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]',
+                )}
               >
-                {t('learningHub:exam.library.typeFilterLabel')}
+                {status === 'all' ? t('practice:questionBank.all') : t(statusLabelKeys[status])}
               </DsButton>
-              {QUESTION_TYPE_ORDER.map((type) => (
+            ))}
+            <div className="mx-0.5 h-3 w-px flex-shrink-0 bg-border/45" aria-hidden="true" />
+            {(['easy', 'medium', 'hard', 'very_hard'] as const).map((diff) => (
+              <DsButton
+                key={diff}
+                variant="ghost"
+                size="sm"
+                onClick={() => handleFilterChange('difficulty', filters.difficulty?.[0] === diff ? undefined : [diff as Difficulty])}
+                className={cn(
+                  'ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                  coarseHitClassFor28,
+                  filters.difficulty?.[0] === diff
+                    ? 'bg-foreground/[0.07] font-medium text-foreground'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]',
+                )}
+              >
+                {t(difficultyLabelKeys[diff])}
+              </DsButton>
+            ))}
+          </div>
+
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {showCsvActions && (
+              <>
+                {onCsvImport && (
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    onClick={onCsvImport}
+                    className={cn('!h-7 !min-h-0 !px-2 !py-0 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]', coarseHitClassFor28)}
+                    aria-label={t('exam_sheet:csv.import_title')}
+                    title={t('exam_sheet:csv.import_title')}
+                  >
+                    <Upload size={14} />
+                    {!isSmallScreen && <span>{t('exam_sheet:csv.import_title')}</span>}
+                  </DsButton>
+                )}
+                {onCsvExport && (
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    onClick={onCsvExport}
+                    className={cn('!h-7 !min-h-0 !px-2 !py-0 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]', coarseHitClassFor28)}
+                    aria-label={t('exam_sheet:questionBank.export.title')}
+                    title={t('exam_sheet:questionBank.export.title')}
+                  >
+                    <Download size={14} />
+                    {!isSmallScreen && <span>{t('exam_sheet:questionBank.export.title')}</span>}
+                  </DsButton>
+                )}
+              </>
+            )}
+
+            <Popover open={showFilters} onOpenChange={setShowFilters}>
+              <PopoverTrigger asChild>
                 <DsButton
-                  key={type}
                   variant="ghost"
                   size="sm"
-                  onClick={() => handleFilterChange(
-                    'questionType',
-                    filters.questionType?.[0] === type ? undefined : [type as QuestionType]
+                  aria-label={t('common:actions.filter')}
+                  title={t('common:actions.filter')}
+                  className={cn(
+                    'shrink-0 !h-7 !min-h-0 !px-2 !py-0 gap-1 text-xs',
+                    coarseHitClassFor28,
+                    showFilters || activeFilterCount > 0
+                      ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
                   )}
-                  className={cn('ui-state-colors !h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs', filters.questionType?.[0] === type ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}
-                  aria-pressed={filters.questionType?.[0] === type}
                 >
-                  {t(getQuestionTypeMeta(type).labelKey)}
+                  <Funnel size={14} />
+                  {!isCompactContainer && <span>{t('common:actions.filter')}</span>}
+                  {activeFilterCount > 0 && (
+                    <span className="font-mono text-2xs tabular-nums">{activeFilterCount}</span>
+                  )}
                 </DsButton>
-              ))}
-            </div>
+              </PopoverTrigger>
+              <PopoverContent
+                align="end"
+                className="w-80 max-w-[calc(100vw-1.5rem)] space-y-2.5 p-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">{t('common:actions.filter')}</span>
+                  {activeFilterCount > 0 && (
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        const cleared: QuestionFilters = filters.search ? { search: filters.search } : {};
+                        setFilters(cleared);
+                        emitFilterChange(cleared);
+                      }}
+                      className="!h-6 !min-h-0 !px-1.5 text-xs text-primary hover:bg-primary/10"
+                    >
+                      {t('common:clear')}
+                    </DsButton>
+                  )}
+                </div>
+                <div data-testid="qbank-manage-filters" className="max-w-full space-y-2">
+                  <div className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none">
+                    {(['all', 'new', 'in_progress', 'mastered', 'review'] as const).map((status) => (
+                      <DsButton
+                        key={status}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleFilterChange('status', status === 'all' ? undefined : [status as QuestionStatus])}
+                        className={cn(
+                          'shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                          (status === 'all' && !filters.status) || filters.status?.[0] === status
+                            ? 'bg-foreground/[0.08] font-medium text-foreground'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {status === 'all' ? t('practice:questionBank.all') : t(statusLabelKeys[status])}
+                      </DsButton>
+                    ))}
+                  </div>
+                  <div className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto border-t border-border/35 pt-2 scrollbar-none">
+                    {(['all', 'easy', 'medium', 'hard', 'very_hard'] as const).map((diff) => (
+                      <DsButton
+                        key={diff}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleFilterChange('difficulty', diff === 'all' ? undefined : [diff as Difficulty])}
+                        className={cn(
+                          'shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                          (diff === 'all' && !filters.difficulty) || filters.difficulty?.[0] === diff
+                            ? 'bg-foreground/[0.08] font-medium text-foreground'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {diff === 'all' ? t('practice:questionBank.all') : t(difficultyLabelKeys[diff])}
+                      </DsButton>
+                    ))}
+                  </div>
+                  <div className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto border-t border-border/35 pt-2 scrollbar-none">
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => handleFilterChange('questionType', undefined)}
+                      className={cn(
+                        'shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                        !filters.questionType ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {t('learningHub:exam.library.typeFilterLabel')}
+                    </DsButton>
+                    {QUESTION_TYPE_ORDER.map((type) => (
+                      <DsButton
+                        key={type}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleFilterChange(
+                          'questionType',
+                          filters.questionType?.[0] === type ? undefined : [type as QuestionType],
+                        )}
+                        aria-pressed={filters.questionType?.[0] === type}
+                        className={cn(
+                          'shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                          filters.questionType?.[0] === type
+                            ? 'bg-foreground/[0.08] font-medium text-foreground'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {t(getQuestionTypeMeta(type).labelKey)}
+                      </DsButton>
+                    ))}
+                  </div>
+                </div>
+              </PopoverContent>
+            </Popover>
           </div>
-        )}
+        </div>
       </div>
 
       {/* 表格 */}
-      <CustomScrollArea className="min-h-0 flex-1" orientation="both">
+      <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1" orientation="both">
         {isLoading ? (
           // 加载骨架：模拟行结构，避免整屏转圈闪切
           <div className="space-y-2 px-4 py-3" role="status" aria-busy>
@@ -646,7 +744,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 <DsButton
                   variant="ghost"
                   size="sm"
-                  className="mt-3 [@media(pointer:coarse)]:!min-h-11"
+                  className="mt-3"
                   onClick={() => {
                     if (searchTimerRef.current != null) {
                       window.clearTimeout(searchTimerRef.current);
@@ -665,7 +763,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               <>
                 <p>{t('exam_sheet:questionBank.empty')}</p>
                 {showCsvActions && onCsvImport && (
-                  <DsButton variant="ghost" size="sm" className="mt-3 [@media(pointer:coarse)]:!min-h-11" onClick={onCsvImport}>
+                  <DsButton variant="ghost" size="sm" className="mt-3" onClick={onCsvImport}>
                     <Upload size={14} />
                     {t('exam_sheet:questionBank.import')}
                   </DsButton>
@@ -684,7 +782,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             }}
           >
             {/* 全选行 */}
-            <label className="flex min-h-[40px] [@media(pointer:coarse)]:min-h-[44px] items-center gap-2.5 px-1">
+            <label className="flex min-h-11 items-center gap-2.5 px-1">
               <Checkbox
                 checked={allSelected || (someSelected ? 'indeterminate' : false)}
                 onCheckedChange={handleSelectAll}
@@ -737,8 +835,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                         )}
                       </div>
                       <p className="mt-1 text-sm leading-snug line-clamp-2">
-                        {q.content.slice(0, 100)}
-                        {q.content.length > 100 && '...'}
+                        <QuestionPreviewSnippet text={q.content} query={filters.search} />
                       </p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                         <span className="inline-flex items-center gap-1.5">
@@ -746,12 +843,12 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                           <span>{t(statusLabelKeys[q.status])}</span>
                         </span>
                         {q.difficulty && (
-                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
                             {t(difficultyLabelKeys[q.difficulty])}
                           </span>
                         )}
                         {q.questionType && q.questionType !== 'other' && (
-                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground">
                             {t(getQuestionTypeMeta(q.questionType).labelKey)}
                           </span>
                         )}
@@ -761,7 +858,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                         {q.tags?.slice(0, 3).map((tag) => (
                           <span
                             key={tag}
-                            className="max-w-[8rem] truncate rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                            className="max-w-[8rem] truncate rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground"
                           >
                             {tag}
                           </span>
@@ -793,7 +890,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-[10px] text-muted-foreground"
+                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-muted-foreground"
                         onClick={() => { setExpandedActionId(null); onViewHistory?.(q.id); }}
                       >
                         <ClockCounterClockwise size={16} />
@@ -803,7 +900,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                         variant="ghost"
                         size="sm"
                         className={cn(
-                          '!h-11 flex-col gap-0.5 px-1 text-[10px]',
+                          '!h-11 flex-col gap-0.5 px-1 text-2xs',
                           q.isFavorite ? 'text-warning' : 'text-muted-foreground',
                         )}
                         disabled={!canToggleFavorite || actionLoading === `favorite:${q.id}` || isLoading}
@@ -817,7 +914,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-[10px] text-muted-foreground"
+                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-muted-foreground"
                         disabled={!canReset}
                         onClick={() => { setExpandedActionId(null); handleSingleResetClick(q.id); }}
                       >
@@ -827,7 +924,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                       <DsButton
                         variant="ghost"
                         size="sm"
-                        className="!h-11 flex-col gap-0.5 px-1 text-[10px] text-destructive hover:bg-destructive/10"
+                        className="!h-11 flex-col gap-0.5 px-1 text-2xs text-destructive hover:bg-destructive/10"
                         disabled={!canDelete}
                         onClick={() => { setExpandedActionId(null); handleSingleDeleteClick(q.id); }}
                       >
@@ -888,8 +985,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   <TableCell>
                     <div className="flex items-center gap-2">
                       <span className="line-clamp-2 text-sm text-foreground/85">
-                        {q.content.slice(0, 100)}
-                        {q.content.length > 100 && '...'}
+                        <QuestionPreviewSnippet text={q.content} query={filters.search} />
                       </span>
                       {q.isCorrect === true && (
                         <CheckCircle size={15} className="text-success flex-shrink-0" />
@@ -907,7 +1003,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   </TableCell>
                   <TableCell>
                     {q.difficulty && (
-                      <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
+                      <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground whitespace-nowrap">
                         {t(difficultyLabelKeys[q.difficulty])}
                       </span>
                     )}
@@ -915,7 +1011,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   {showWideColumns && (
                     <TableCell>
                       {q.questionType && q.questionType !== 'other' && (
-                        <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-[11px] text-muted-foreground whitespace-nowrap">
+                        <span className="rounded-md bg-foreground/[0.04] px-1.5 py-0.5 text-2xs text-muted-foreground whitespace-nowrap">
                           {t(getQuestionTypeMeta(q.questionType).labelKey)}
                         </span>
                       )}
@@ -927,7 +1023,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <AppMenu>
                       <AppMenuTrigger asChild>
-                        <DsButton variant="ghost" iconOnly size="sm" className="w-8 h-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:-m-1.5" aria-label={t('common:more')}>
+                        <DsButton variant="ghost" iconOnly size="sm" className={cn('!w-8 !h-8 !min-h-0 !min-w-0', coarseHitClassFor28)} aria-label={t('common:more')}>
                           <DotsThree size={16} />
                         </DsButton>
                       </AppMenuTrigger>
@@ -972,7 +1068,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             </TableBody>
           </Table>
         )}
-      </CustomScrollArea>
+      </ScrollArea>
 
       {/* 内联二次确认条（吸底，桌面/移动端统一，替代原模态 AlertDialog） */}
       <UiPresence
@@ -1007,7 +1103,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className="!h-8 px-3 [@media(pointer:coarse)]:!min-h-[44px] text-xs"
+                className="h-8 px-3 text-xs"
                 onClick={() => {
                   if (deleteConfirmOpen) {
                     setDeleteConfirmOpen(false);
@@ -1023,7 +1119,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               <DsButton
                 variant={deleteConfirmOpen ? 'danger' : 'warning'}
                 size="sm"
-                className="!h-8 px-3 [@media(pointer:coarse)]:!min-h-[44px] text-xs"
+                className="h-8 px-3 text-xs"
                 disabled={
                   actionLoading === 'delete'
                   || actionLoading === 'reset'
@@ -1065,7 +1161,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   disabled={actionLoading === 'difficulty'}
                   onClick={() => void handleBatchDifficulty(diff)}
                   className={cn(
-                    '!h-auto !px-2.5 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs border border-border/60',
+                    '!h-auto !px-2.5 !py-1 text-xs border border-border/60',
                     difficultyColors[diff],
                     'hover:bg-[var(--interactive-hover)]'
                   )}
@@ -1078,7 +1174,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => setBatchPanel(null)}
-                className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground ml-auto"
+                className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground ml-auto"
               >
                 {t('common:cancel')}
               </DsButton>
@@ -1099,14 +1195,14 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                   }
                 }}
                 placeholder={t('learningHub:exam.library.batchAddTagPlaceholder')}
-                className="h-8 [@media(pointer:coarse)]:!h-11 w-40 flex-1 min-w-[8rem] bg-background text-sm [@media(pointer:coarse)]:text-base"
+                className="h-8 w-40 flex-1 min-w-[8rem] bg-background text-base sm:text-sm"
               />
               <DsButton
                 variant="ghost"
                 size="sm"
                 disabled={!batchTagInput.trim() || actionLoading === 'tags'}
                 onClick={() => void handleBatchTags('add')}
-                className="!h-8 !px-2.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-primary hover:bg-primary/10"
+                className="h-8 px-2.5 text-xs text-primary hover:bg-primary/10"
               >
                 {actionLoading === 'tags' ? <CircleNotch size={12} className="animate-spin" /> : null}
                 {t('learningHub:exam.library.batchTagAdd')}
@@ -1116,7 +1212,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 size="sm"
                 disabled={!batchTagInput.trim() || actionLoading === 'tags'}
                 onClick={() => void handleBatchTags('remove')}
-                className="!h-8 !px-2.5 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-warning hover:bg-warning/10"
+                className="h-8 px-2.5 text-xs text-warning hover:bg-warning/10"
               >
                 {t('learningHub:exam.library.batchTagRemove')}
               </DsButton>
@@ -1124,7 +1220,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => { setBatchPanel(null); setBatchTagInput(''); }}
-                className="!h-8 !px-2 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground"
+                className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
               >
                 {t('common:cancel')}
               </DsButton>
@@ -1145,11 +1241,11 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             <span className="text-xs text-muted-foreground whitespace-nowrap px-1">
               {t('practice:questionBank.selectedCount', { count: selectedIds.size })}
             </span>
-            <DsButton variant="ghost" size="sm" onClick={handleInvertSelection} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
+            <DsButton variant="ghost" size="sm" onClick={handleInvertSelection} className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
               {t('learningHub:exam.library.invertSelection')}
             </DsButton>
             {showWideColumns && (
-              <span className="text-[11px] text-muted-foreground/60 whitespace-nowrap">
+              <span className="text-2xs text-muted-foreground/60 whitespace-nowrap">
                 {t('learningHub:exam.library.shiftRangeHint')}
               </span>
             )}
@@ -1163,7 +1259,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 onClick={() => setBatchPanel(batchPanel === 'difficulty' ? null : 'difficulty')}
                 disabled={actionLoading === 'difficulty'}
                 className={cn(
-                  '!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs hover:bg-[var(--interactive-hover)]',
+                  '!h-auto !px-2 !py-1 text-xs hover:bg-[var(--interactive-hover)]',
                   batchPanel === 'difficulty' ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground'
                 )}
                 aria-expanded={batchPanel === 'difficulty'}
@@ -1181,7 +1277,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
                 onClick={() => setBatchPanel(batchPanel === 'tags' ? null : 'tags')}
                 disabled={actionLoading === 'tags'}
                 className={cn(
-                  '!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs hover:bg-[var(--interactive-hover)]',
+                  '!h-auto !px-2 !py-1 text-xs hover:bg-[var(--interactive-hover)]',
                   batchPanel === 'tags' ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:text-foreground'
                 )}
                 aria-expanded={batchPanel === 'tags'}
@@ -1193,11 +1289,11 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               </DsButton>
             )}
             {(onBatchUpdateDifficulty || onBatchUpdateTags) && <div className="w-px h-3 bg-border/60 mx-1" />}
-            <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('reset')} disabled={!canReset || actionLoading === 'reset'} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-primary hover:bg-primary/10" aria-label={t('practice:questionBank.reset')} title={t('practice:questionBank.reset')}>
+            <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('reset')} disabled={!canReset || actionLoading === 'reset'} className="!h-auto !px-2 !py-1 text-xs text-primary hover:bg-primary/10" aria-label={t('practice:questionBank.reset')} title={t('practice:questionBank.reset')}>
               <ArrowCounterClockwise className={cn('w-3 h-3', actionLoading === 'reset' && 'animate-spin')} />
               {!isSmallScreen && <span>{t('practice:questionBank.reset')}</span>}
             </DsButton>
-            <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('delete')} disabled={!canDelete || actionLoading === 'delete'} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-destructive hover:bg-destructive/10" aria-label={t('common:delete')} title={t('common:delete')}>
+            <DsButton variant="ghost" size="sm" onClick={() => handleBatchActionClick('delete')} disabled={!canDelete || actionLoading === 'delete'} className="!h-auto !px-2 !py-1 text-xs text-destructive hover:bg-destructive/10" aria-label={t('common:delete')} title={t('common:delete')}>
               <Trash size={12} />
               {!isSmallScreen && <span>{t('common:delete')}</span>}
             </DsButton>
@@ -1206,7 +1302,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
               variant="ghost"
               size="sm"
               onClick={() => { setSelectedIds(new Set()); onSelect?.([]); lastSelectedIndexRef.current = null; setBatchPanel(null); }}
-              className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+              className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
               aria-label={t('common:cancel')}
               title={t('common:cancel')}
             >
@@ -1226,7 +1322,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             <DsButton
               variant="outline"
               iconOnly size="sm"
-              className="w-8 h-8 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!min-w-[44px]"
+              className="w-8 h-8"
               disabled={pagination.page <= 1}
               onClick={() => pagination.onPageChange(pagination.page - 1)}
               aria-label={t('common:prev')}
@@ -1239,7 +1335,7 @@ export const QuestionBankManageView: React.FC<QuestionBankManageViewProps> = ({
             <DsButton
               variant="outline"
               iconOnly size="sm"
-              className="w-8 h-8 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!min-w-[44px]"
+              className="w-8 h-8"
               disabled={pagination.page >= totalPages}
               onClick={() => pagination.onPageChange(pagination.page + 1)}
               aria-label={t('common:next')}

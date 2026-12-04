@@ -602,21 +602,24 @@ export function FinderFileList({
   const gridDomReady =
     viewMode === 'grid' && !isLoading && !error && items.length > 0;
 
-  // 按容器实宽自适应列数：<540px 保持 2–3 列，避免窄分屏/手机挤成 5–7 列无法辨识文件名
+  // 按容器实宽自适应列数：<540px 保持 2–3 列，宽屏按 132px 卡片步距自然铺排
   const gridColumns = useMemo(() => {
     const availableWidth = gridContainerWidth;
     if (availableWidth <= 0) return 1;
     if (availableWidth < 360) return 2;
     if (availableWidth < 540) return 3;
     if (availableWidth < 720) return 4;
-    return Math.max(4, Math.min(6, Math.floor((availableWidth + GRID_GAP) / (132 + GRID_GAP))));
+    return Math.max(4, Math.floor((availableWidth + GRID_GAP) / (GRID_ITEM_WIDTH + GRID_GAP)));
   }, [gridContainerWidth]);
 
   const effectiveGridItemWidth = useMemo(() => {
     if (gridContainerWidth <= 0 || gridColumns <= 0) return GRID_ITEM_WIDTH;
     return Math.max(
-      GRID_ITEM_WIDTH,
-      Math.floor((gridContainerWidth - (gridColumns - 1) * GRID_GAP) / gridColumns),
+      1,
+      Math.min(
+        GRID_ITEM_WIDTH,
+        Math.floor((gridContainerWidth - (gridColumns - 1) * GRID_GAP) / gridColumns),
+      ),
     );
   }, [gridContainerWidth, gridColumns]);
   
@@ -1699,12 +1702,13 @@ export function FinderFileList({
                 return (
                   <div
                     key={virtualRow.key}
-                    className="absolute top-0 left-0 right-0 grid justify-items-center gap-2"
+                    className="absolute top-0 left-0 right-0 grid justify-start justify-items-center"
                     style={{
                       // 与列表模式一致：用 transform 定位虚拟行，避免 top 变化触发布局
                       transform: `translateY(${virtualRow.start}px)`,
                       height: `${GRID_ROW_HEIGHT}px`,
-                      gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                      gap: `${GRID_GAP}px`,
+                      gridTemplateColumns: `repeat(${gridColumns}, minmax(0, ${GRID_ITEM_WIDTH}px))`,
                     }}
                   >
                     {rowItems.map(item => (

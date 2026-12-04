@@ -979,13 +979,12 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className={cn('mm-canvas-mode-button', dragMode === 'select' && 'is-active')}
+                className={cn('mm-canvas-mode-button !min-w-0 !px-1.5', dragMode === 'select' && 'is-active')}
                 onClick={() => setDragMode('select')}
                 aria-label={t('canvas.selectMode', { defaultValue: '框选' })}
                 aria-pressed={dragMode === 'select'}
               >
-                <Selection size={15} weight={dragMode === 'select' ? 'bold' : 'regular'} />
-                <span>{t('canvas.selectMode', { defaultValue: '框选' })}</span>
+                <Selection size={14} weight={dragMode === 'select' ? 'bold' : 'regular'} />
               </DsButton>
             </TooltipTrigger>
             <TooltipContent side="top">
@@ -999,13 +998,12 @@ export const CanvasBottomControls: React.FC<CanvasBottomControlsProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className={cn('mm-canvas-mode-button', dragMode === 'pan' && 'is-active')}
+                className={cn('mm-canvas-mode-button !min-w-0 !px-1.5', dragMode === 'pan' && 'is-active')}
                 onClick={() => setDragMode('pan')}
                 aria-label={t('canvas.panMode', { defaultValue: '拖动画布' })}
                 aria-pressed={dragMode === 'pan'}
               >
-                <Hand size={15} weight={dragMode === 'pan' ? 'fill' : 'regular'} />
-                <span>{t('canvas.panMode', { defaultValue: '拖动画布' })}</span>
+                <Hand size={14} weight={dragMode === 'pan' ? 'fill' : 'regular'} />
               </DsButton>
             </TooltipTrigger>
             <TooltipContent side="top">

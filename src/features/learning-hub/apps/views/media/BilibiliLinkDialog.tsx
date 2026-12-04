@@ -359,7 +359,6 @@ export const BilibiliLinkDialog: React.FC<BilibiliLinkDialogProps> = ({
         <DsDialogDescription>{description}</DsDialogDescription>
       </DsDialogHeader>
       <DsDialogBody className="space-y-4 py-4" data-bilibili-dialog={mode.kind}>
-        <BilibiliAccountPanel />
         <form
           className="flex items-center gap-2"
           onSubmit={(event) => {
@@ -375,7 +374,7 @@ export const BilibiliLinkDialog: React.FC<BilibiliLinkDialogProps> = ({
             onChange={(event) => setInput(event.target.value)}
             placeholder={t('learningHub:mediaBilibili.linkPlaceholder')}
             aria-label={t('learningHub:mediaBilibili.linkLabel')}
-            className="h-9 flex-1 text-sm"
+            className="h-9 flex-1 text-sm [@media(pointer:coarse)]:text-base"
             data-bilibili-link-input=""
           />
           {!fixedLink && (
@@ -580,6 +579,7 @@ export const BilibiliLinkDialog: React.FC<BilibiliLinkDialogProps> = ({
             {error}
           </p>
         ) : null}
+        <BilibiliAccountPanel className="border-border/25 bg-transparent px-2.5 py-1.5" />
       </DsDialogBody>
       <DsDialogFooter>
         {batch ? (

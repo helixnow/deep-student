@@ -178,7 +178,7 @@ const coarseSolidTouchTargetClass =
 // 宽度由内容决定的触发器（带文字标签）只抬高度，避免 min-w 干扰 truncate
 const coarseSolidTouchHeightClass = 'native-touch-target [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]';
 const iconButtonClass = cn(
-  'inline-flex items-center justify-center h-9 w-9 rounded-[var(--radius-shell-control)] text-[color:var(--button-utility-foreground)] transition-colors hover:bg-[color:var(--button-utility-hover)] hover:text-[color:var(--text-primary)] active:bg-[color:var(--button-utility-active)]',
+  'inline-flex items-center justify-center h-9 w-9 lg:h-8 lg:w-8 rounded-[var(--radius-shell-control)] text-[color:var(--button-utility-foreground)] transition-colors hover:bg-[color:var(--button-utility-hover)] hover:text-[color:var(--text-primary)] active:bg-[color:var(--button-utility-active)]',
   coarseSolidTouchTargetClass
 );
 const studyUiButtonBaseClassName =
@@ -186,7 +186,7 @@ const studyUiButtonBaseClassName =
 const studyUiButtonSizeIconClassName =
   'h-[var(--button-icon-size)] w-[var(--button-icon-size)] rounded-[var(--button-radius)]';
 const studyUiSendButtonSizeClass =
-  'native-touch-target h-11 w-11 !rounded-full md:h-[var(--button-icon-size)] md:w-[var(--button-icon-size)] [@media(pointer:coarse)]:!h-[var(--touch-target-size)] [@media(pointer:coarse)]:!w-[var(--touch-target-size)]';
+  'native-touch-target h-11 w-11 !rounded-full md:h-[var(--button-icon-size)] md:w-[var(--button-icon-size)] lg:h-8 lg:w-8 [@media(pointer:coarse)]:!h-[var(--touch-target-size)] [@media(pointer:coarse)]:!w-[var(--touch-target-size)]';
 const studyUiBlackActionButtonClass =
   '!border-foreground !bg-foreground hover:!bg-foreground/90 active:!bg-foreground/85 !text-background';
 const studyUiSendButtonEmptyStateClass =
@@ -682,7 +682,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   }, [isModelMenuOpen, runtimeModelTriggerRef, syncPopoverLayout]);
 
   return (
-    <div className="flex min-w-0 items-center justify-between gap-1 sm:gap-2">
+    <div className="flex min-w-0 items-center justify-between gap-1 sm:gap-2 lg:min-h-8">
       {/* 左侧按钮 - 窄屏保留 Add 完整热区不被右侧挤扁 */}
       <div className="flex min-w-0 shrink-0 sm:flex-1 items-center gap-1 sm:gap-1.5 overflow-x-auto pr-0.5 sm:pr-2 scrollbar-none">
         {/* 加号菜单：附件 / 模式 / 技能 / 连接器（AppMenu 次级飞出） */}
@@ -788,7 +788,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                     type="button"
                     data-testid="thinking-runtime-menu-trigger"
                     className={cn(
-                      'inline-flex h-7 max-w-full min-w-0 items-center gap-1 sm:gap-1.5 overflow-hidden rounded-[var(--radius-shell-control)] bg-muted/65 px-2 sm:px-2.5 text-xs font-medium text-[color:var(--text-primary)] transition-colors hover:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
+                      'inline-flex h-7 lg:h-8 max-w-full min-w-0 items-center gap-1 sm:gap-1.5 overflow-hidden rounded-[var(--radius-shell-control)] bg-muted/65 px-2 sm:px-2.5 text-xs font-medium text-[color:var(--text-primary)] transition-colors hover:bg-muted outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
                       coarseSolidTouchHeightClass
                     )}
                     title={thinkingRuntimeTitle}
@@ -889,7 +889,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                   onClick={thinkingUnsupported ? undefined : onToggleThinking}
                   disabled={thinkingUnsupported}
                   className={cn(
-                    'inline-flex h-7 w-6 shrink-0 items-center justify-center rounded-md text-inherit transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
+                    'inline-flex h-7 lg:h-8 w-6 shrink-0 items-center justify-center rounded-md text-inherit transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
                     coarseSolidTouchTargetClass,
                     thinkingUnsupported ? 'opacity-55' : enableThinking ? 'opacity-90' : 'opacity-65 hover:opacity-90'
                   )}
@@ -902,7 +902,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
                 {compactThinkingStateLabel ? (
                   <span
                     data-testid="thinking-runtime-state-label"
-                    className="inline-flex h-7 min-w-0 max-w-[5.75rem] select-none items-center rounded-md px-1 text-inherit"
+                    className="inline-flex h-7 lg:h-8 min-w-0 max-w-[5.75rem] select-none items-center rounded-md px-1 text-inherit"
                     title={thinkingStateLabel}
                   >
                     <span className="truncate">{compactThinkingStateLabel}</span>

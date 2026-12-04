@@ -83,7 +83,6 @@ function readPersistedExpandedFolders(): Set<string> {
   return new Set();
 }
 
-/** 「最近」扁平列表条数（跨分组、排除置顶，对齐 ChatGPT/Cursor 的最近会话语义） */
 const RECENT_FLAT_SESSION_LIMIT = 5;
 
 export interface UseSessionSidebarContentDeps {
@@ -92,19 +91,15 @@ export interface UseSessionSidebarContentDeps {
   viewMode: 'sidebar' | 'browser';
   setViewMode: React.Dispatch<React.SetStateAction<'sidebar' | 'browser'>>;
   setSessionSheetOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  /** 可编辑（active）分组 ID 集合：仅这些分组显示重命名/编辑/归档菜单 */
   editableGroupIds: Set<string>;
   onCreateGroup: () => void;
   onRenameGroup: (group: SessionGroup) => void;
   onEditGroup: (group: SessionGroup) => void;
-  /** 归档分组（本组件先做行内二次确认，确认后才调用） */
   onArchiveGroup: (group: SessionGroup) => void;
   isInitialLoading: boolean;
   sessions: ChatSession[];
   visibleGroups: SessionGroup[];
-  /** Unfiltered active groups for Study Space state hydration and space sync */
   allGroups?: SessionGroup[];
-  /** Whether `allGroups` has finished loading from storage */
   groupsLoaded?: boolean;
   sessionsByGroup: Map<string, ChatSession[]>;
   ungroupedSessions: ChatSession[];
@@ -116,14 +111,11 @@ export interface UseSessionSidebarContentDeps {
   createSession: (groupId?: string) => Promise<void>;
   loadMoreSessions: () => Promise<void>;
   renderSessionItem: (session: ChatSession, drag?: SessionDragState, options?: SessionItemRenderOptions) => React.ReactNode;
-  /** 会话拖入分组：提供后启用 dnd-kit DnD（droppable id: session-group:<id> / session-ungrouped） */
   onSessionDragEnd?: (event: DragEndEvent) => void;
 }
 
-/** 会话行拖拽包装（dnd-kit useDraggable）：仅跨容器移动会话到分组，不做组内排序 */
 const DraggableSessionRow: React.FC<{
   session: ChatSession;
-  /** 所在容器的 droppable id：拖回原容器时 handleDragEnd 据此忽略 */
   sourceDroppableId: string;
   renderSessionItem: (session: ChatSession, drag?: SessionDragState) => React.ReactNode;
 }> = ({ session, sourceDroppableId, renderSessionItem }) => {
@@ -139,15 +131,12 @@ const DraggableSessionRow: React.FC<{
         attributes,
         listeners,
         isDragging,
-        // 源行降透明度作占位；拖拽预览由 DragOverlay 渲染
-        // （折叠容器 overflow-hidden 会裁剪 transform 位移的源行，故不在源行上做位移）
         style: isDragging ? { opacity: 0.4 } : undefined,
       })}
     </>
   );
 };
 
-/** 分组/收件箱放置区（dnd-kit useDroppable）：仅在启用拖拽时挂载到分组 section */
 const DroppableFolderSectionActive: React.FC<{
   droppableId: string;
   className?: string;
@@ -204,7 +193,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const isSearching = normalizedSearchQuery.length > 0;
 
-  // 分组归档行内确认（替代 DsAlertDialog），6s 无操作自动复位
   const [pendingArchiveGroupId, setPendingArchiveGroupId] = React.useState<string | null>(null);
   const archiveConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearArchiveConfirm = React.useCallback(() => {
@@ -230,8 +218,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     }
   }, []);
 
-  // ===== 会话拖入分组（dnd-kit）=====
-  // DND-1 统一传感器：鼠标 8px 起拖（保留行点击）、触屏长按 250ms、键盘可访问拖放
   const sessionDndSensors = useTouchFriendlyDndSensors();
   const [activeDragSessionId, setActiveDragSessionId] = React.useState<string | null>(null);
   const activeDragSession = React.useMemo(
@@ -256,15 +242,11 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   }, [clearArchiveConfirm, onSessionDragEnd]);
 
   const handleSearchChange = React.useCallback((value: string) => {
-    // 开始输入时复位待确认的删除/归档，避免过滤后确认条挂在错误的行上
     resetDeleteConfirmation();
     clearArchiveConfirm();
     setSearchQuery(value);
   }, [clearArchiveConfirm, resetDeleteConfirmation, setSearchQuery]);
 
-  // 会话行进出场（transitions-dev 观感）：新建 fade+4px 上升，删除/归档 fade+轻缩，
-  // 兄弟行经 layout 平滑补位；列表首挂载不动画（AnimatePresence initial={false}）
-  // 流式/未读/阻塞指示由 SessionItemRenderer 行尾槽渲染（与桌面 ModernSidebar 同一数据源），此处不再叠加
   const renderAnimatedSessionRow = React.useCallback(
     (session: ChatSession) => (
       <motion.div
@@ -281,17 +263,14 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     [prefersReducedMotion, renderSessionItem]
   );
 
-  // Super-agent 会话：在置顶区最上面单独渲染（按 id 拉取，分页后也不会丢），并从普通列表按 id 去重
   const superSessionEntry = useSuperSessionEntry();
   const superSessionId = superSessionEntry.enabled ? superSessionEntry.sessionId : null;
-  // 普通列表里若带回了该会话（本地重命名等会先更新列表），优先用它；否则用按 id 拉取的摘要
   const superSession: ChatSession | null = React.useMemo(
     () => (superSessionId
       ? (sessions.find((session) => session.id === superSessionId) ?? superSessionEntry.session ?? null)
       : null),
     [sessions, superSessionEntry.session, superSessionId]
   );
-  // 会话列表变化（重命名、删除重建、开关）时同步刷新按 id 拉取的 Super-agent 会话摘要
   const refreshSuperSessionEntry = superSessionEntry.refresh;
   const handleSessionsUpdatedForSuper = React.useCallback(() => {
     refreshSuperSessionEntry?.();
@@ -329,7 +308,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     [isListedAsRegularSession, sessions]
   );
 
-  // 标题匹配（与 ChatV2Page 的 filteredSessions 同一规则；deps.sessions 是未过滤全量列表）
   const matchesSearchQuery = React.useCallback(
     (session: ChatSession) =>
       !normalizedSearchQuery
@@ -342,7 +320,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     [matchesSearchQuery, sortedSessions]
   );
 
-  // 「最近」= 桌面侧栏跨分组扁平最近会话（排除置顶）。移动端不再按日历桶重复列出。
   const recentFlatSessions = React.useMemo(
     () => sessions
       .filter((session) => !isSessionPinned(session) && isListedAsRegularSession(session))
@@ -395,7 +372,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     const selection = `${currentSessionId}:${currentSession.groupId ?? ''}`;
     if (prevSessionSelectionRef.current === selection) return;
     if (prevSessionSelectionRef.current === null) {
-      // Initial mount hydration: record baseline selection without firing setActiveSpace.
       prevSessionSelectionRef.current = selection;
       return;
     }
@@ -413,7 +389,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     [isListedAsRegularSession, sessions]
   );
 
-  // 展开状态持久化：避免每次进入页面都回到"全部折叠"
   const [expandedGroupIds, setExpandedGroupIds] = React.useState<Set<string>>(readPersistedExpandedFolders);
 
   React.useEffect(() => {
@@ -453,7 +428,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     void createScopedSession();
   }, [createScopedSession, setSessionSheetOpen, setViewMode]);
 
-  // 移动端进入会话浏览视图（中屏整屏切换，顶栏切为返回箭头）
   const handleOpenBrowser = React.useCallback(() => {
     setViewMode('browser');
     setSessionSheetOpen(false);
@@ -506,8 +480,9 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     onClick: () => void,
     unified = false,
   ) => (
-    <button
+    <DsButton
       key={id}
+      variant="ghost"
       type="button"
       aria-current={active ? 'page' : undefined}
       onClick={onClick}
@@ -515,7 +490,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         unified
           ? mobileDrawerNavRowClassName(active, 'group gap-2.5')
           : cn(
-              'group inline-flex min-h-[2.75rem] w-full min-w-0 shrink-0 appearance-none items-center gap-2.5 overflow-hidden whitespace-nowrap rounded-2xl border border-transparent bg-transparent px-2.5 py-1.5 text-left text-[16px] font-normal leading-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 select-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg]:text-inherit',
+              'group inline-flex min-h-[2.125rem] [@media(pointer:coarse)]:min-h-[2.75rem] w-full min-w-0 shrink-0 appearance-none items-center justify-start gap-2.5 overflow-hidden whitespace-nowrap rounded-[10px] [@media(pointer:coarse)]:rounded-2xl border border-transparent bg-transparent px-2.5 py-1 text-left text-sm [@media(pointer:coarse)]:text-base font-normal leading-none shadow-none',
               active
                 ? 'bg-[color:var(--interactive-selected)] text-[color:var(--sidebar-foreground)]'
                 : 'text-[color:var(--sidebar-foreground)] hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--sidebar-foreground)]',
@@ -524,20 +499,20 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     >
       <span className={unified ? mobileDrawerRowIconWrapClassName : undefined}>
         <Icon
-          size={18}
+          size={17}
           weight="regular"
-          className={unified ? undefined : 'h-[18px] w-[18px] shrink-0 text-[color:var(--sidebar-foreground)]'}
+          className={unified ? undefined : 'h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]'}
         />
       </span>
       <span className={unified ? mobileDrawerRowTitleClassName : 'min-w-0 flex-1 truncate'}>{label}</span>
-    </button>
+    </DsButton>
   );
 
   const renderSectionLabel = (label: string, unified: boolean) =>
     unified ? (
       <span className={mobileDrawerSectionLabelClassName}>{label}</span>
     ) : (
-      <div className="px-3">
+      <div className="px-2.5">
         <p className="text-2xs font-normal text-[color:var(--sidebar-muted)]">{label}</p>
       </div>
     );
@@ -552,7 +527,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     group?: SessionGroup,
   ) => {
     const isInboxRow = id === 'ungrouped';
-    // 搜索时强制展开，保证命中结果可见（不污染持久化的展开状态）
     const isExpanded = isSearching || expandedGroupIds.has(id);
     const nonPinnedSessions = sessionsForFolder.filter((session) => !isSessionPinned(session) && isListedAsRegularSession(session));
     const folderSessionCount = isInboxRow
@@ -565,10 +539,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
       : activeSpaceId === INBOX_SPACE_ID && active;
     const createSessionLabel = isInboxRow
       ? t('page.newSession')
-      : t('page.newSessionInGroup', {groupName: label});
-    // 触屏无 hover：常显「…」菜单承载分组的新建会话/重命名/编辑/归档（与桌面 ModernSidebar 分组操作对齐）
+      : t('page.newSessionInGroup', { groupName: label });
     const hasGroupMenu = !!group && editableGroupIds.has(group.id);
-    // droppable id 契约与迁移前一致：useSessionEdit.handleDragEnd 据此识别目标分组
     const droppableId = isInboxRow ? 'session-ungrouped' : `session-group:${id}`;
     const cleanArchiveName = group
       ? stripEmojiText(displayQuickLearningLabel(group.name)) || displayQuickLearningLabel(group.name)
@@ -580,7 +552,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         droppableId={droppableId}
         enabled={Boolean(onSessionDragEnd)}
       >
-        <div className="relative">
+        <div className="group/folder-row relative">
           <DsButton
             variant="ghost"
             size="sm"
@@ -594,7 +566,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                     active || isActiveSpaceHighlight,
                     cn(
                       'group gap-2.5',
-                      hasGroupMenu ? '!pr-[76px]' : '!pr-11',
+                      hasGroupMenu ? '[@media(pointer:coarse)]:pr-[4.5rem]' : '[@media(pointer:coarse)]:pr-11',
                       isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
                     ),
                   )
@@ -602,8 +574,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                     variant: 'section',
                     selected: active || isActiveSpaceHighlight,
                     className: cn(
-                      'appearance-none overflow-hidden whitespace-nowrap text-left text-[16px] font-normal leading-none outline-none focus-visible:ring-2 focus-visible:ring-ring select-none [&_svg]:shrink-0 [&_svg]:text-inherit',
-                      hasGroupMenu ? '!pr-20' : '!pr-12',
+                      'appearance-none overflow-hidden whitespace-nowrap text-left text-sm [@media(pointer:coarse)]:text-base font-normal leading-none outline-none select-none [&_svg]:shrink-0 [&_svg]:text-inherit',
+                      hasGroupMenu ? '[@media(pointer:coarse)]:pr-[4.5rem]' : '[@media(pointer:coarse)]:pr-11',
                       isActiveSpaceHighlight && 'border border-border/35 bg-[var(--surface-elevated)]',
                     ),
                   })
@@ -613,7 +585,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               <span className={unified ? 'flex w-[var(--md-row-icon,22px)] shrink-0 items-center justify-center text-[color:var(--shell-navigation-foreground)]' : 'inline-flex items-center'}>
                 <Tray
                   size={15}
-                  className={unified ? undefined : 'h-[15px] w-[15px] shrink-0 text-[color:var(--sidebar-foreground)]'}
+                  className={unified ? undefined : 'h-4 w-4 shrink-0 text-[color:var(--sidebar-foreground)]'}
                 />
               </span>
             ) : unified ? (
@@ -632,8 +604,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                 />
               </span>
             )}
-            <span className={unified ? mobileDrawerRowTitleClassName : 'min-w-0 truncate'}>{label}</span>
-            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+            <span className={unified ? mobileDrawerRowTitleClassName : 'min-w-0 flex-1 truncate'}>{label}</span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-[var(--text-secondary)] transition-opacity [@media(pointer:fine)]:group-hover/folder-row:opacity-0 [@media(pointer:fine)]:group-focus-within/folder-row:opacity-0">
               {countdown ? (
                 <span
                   data-testid={group ? `space-countdown-${group.id}` : undefined}
@@ -662,12 +634,21 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               />
             </span>
           </DsButton>
-          <div className={cn('absolute top-1/2 flex -translate-y-1/2 items-center', unified ? 'right-0 -space-x-1.5' : 'right-0.5 gap-0.5')}>
+          {/* 细指针下渐变悬浮动作簇，不永久预留 pr-20 截断标题 */}
+          <div
+            className={cn(
+              'absolute inset-y-0 right-0 flex items-center rounded-r-[10px] transition-opacity',
+              unified ? 'pr-0 -space-x-1.5' : 'gap-0.5 pr-1',
+              '[@media(pointer:fine)]:pointer-events-none [@media(pointer:fine)]:bg-gradient-to-l [@media(pointer:fine)]:from-[var(--shell-navigation-surface)] [@media(pointer:fine)]:via-[var(--shell-navigation-surface)]/92 [@media(pointer:fine)]:to-transparent [@media(pointer:fine)]:pl-5 [@media(pointer:fine)]:opacity-0',
+              '[@media(pointer:fine)]:group-hover/folder-row:pointer-events-auto [@media(pointer:fine)]:group-hover/folder-row:opacity-100',
+              '[@media(pointer:fine)]:group-focus-within/folder-row:pointer-events-auto [@media(pointer:fine)]:group-focus-within/folder-row:opacity-100',
+            )}
+          >
             <DsButton
               variant="ghost"
               size="icon"
               iconOnly
-              className="lg:!h-10 lg:!w-10 !p-0 text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]"
+              className="lg:h-7 lg:w-7 p-0 text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]"
               aria-label={createSessionLabel}
               title={createSessionLabel}
               onClick={() => handleCreateSessionInFolder(id)}
@@ -681,7 +662,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                     variant="ghost"
                     size="icon"
                     iconOnly
-                    className="lg:!h-10 lg:!w-10 !p-0 text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]"
+                    className="lg:h-7 lg:w-7 p-0 text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]"
                     aria-label={t('page.groupActions')}
                     title={t('page.groupActions')}
                   >
@@ -716,7 +697,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           </div>
         </div>
 
-        {/* 分组归档行内确认条（替代模态确认框） */}
         {group && pendingArchiveGroupId === group.id && (
           <div
             role="alertdialog"
@@ -727,11 +707,10 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               {t('page.archiveGroupConfirmInline', { name: cleanArchiveName })}
             </span>
             <div className="flex shrink-0 items-center gap-1">
-              {/* 破坏性操作确认按钮：移动/平板保持较大触控目标，桌面 lg 起紧凑 */}
               <DsButton
                 variant="warning"
                 size="sm"
-                className="lg:!h-7 !px-2 text-[12px]"
+                className="lg:h-7 px-2 text-xs"
                 onClick={() => {
                   clearArchiveConfirm();
                   onArchiveGroup(group);
@@ -743,7 +722,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
                 variant="ghost"
                 size="icon"
                 iconOnly
-                className="lg:!h-7 lg:!w-7"
+                className="lg:h-7 lg:w-7"
                 aria-label={t('common:cancel')}
                 onClick={clearArchiveConfirm}
               >
@@ -764,7 +743,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               'space-y-0.5 overflow-hidden',
               unified
                 ? 'ml-4 border-l border-[color:var(--shell-navigation-border)] pl-2'
-                : 'pl-4',
+                : 'pl-3',
               !isExpanded && 'pointer-events-none',
             )}
           >
@@ -869,7 +848,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           <section className="space-y-0.5">
             <div className="space-y-0.5" role="list" aria-label={t('page.pinnedSessions')}>
               <AnimatePresence initial={false} mode="popLayout">
-                {/* Super-agent 会话固定在置顶区最上面（与普通会话行同一外观与状态点） */}
                 {visibleSuperSession ? renderSuperSessionRow(visibleSuperSession) : null}
                 {pinnedSessions.map(renderAnimatedSessionRow)}
               </AnimatePresence>
@@ -889,12 +867,12 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               onClick={onCreateGroup}
               aria-label={t('page.createGroup')}
               title={t('page.createGroup')}
-              className="lg:!h-10 lg:!w-10 -my-2 shrink-0 text-muted-foreground/80"
+              className="lg:h-7 lg:w-7 -my-1 shrink-0 text-muted-foreground/80"
             >
               <Plus size={unified ? 18 : 15} />
             </DsButton>
           </div>
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             {ungroupedFolder}
             {filteredVisibleGroups.map((group) => {
               const rawName = displayQuickLearningLabel(group.name);
@@ -917,7 +895,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           </div>
         </section>
 
-        {/* 桌面：「最近」跨分组扁平列表。移动端会话只走课题夹（含未分组）。 */}
         {!unified && recentFlatSessions.length > 0 && (
           <section className="space-y-0.5" aria-label={t('page.recentSessions')}>
             {renderSectionLabel(t('page.recentSessions'), unified)}
@@ -929,10 +906,9 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           </section>
         )}
 
-
-        {/* 归档会话入口：低调常驻（替代仅靠归档 toast 才能发现的隐藏路径） */}
         <section className="space-y-0.5">
-          <button
+          <DsButton
+            variant="ghost"
             type="button"
             onClick={() => {
               setSessionSheetOpen(false);
@@ -941,32 +917,30 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             className={
               unified
                 ? mobileDrawerThreadRowClassName(false, 'group gap-2.5 text-muted-foreground')
-                : 'group inline-flex min-h-[2.75rem] w-full min-w-0 shrink-0 appearance-none items-center gap-2.5 overflow-hidden whitespace-nowrap rounded-xl border border-transparent bg-transparent px-2.5 py-1.5 text-ui font-normal leading-none text-[color:var(--sidebar-muted)] outline-none transition-colors hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--sidebar-foreground)] focus-visible:ring-2 focus-visible:ring-ring select-none'
+                : 'group inline-flex min-h-[2.125rem] [@media(pointer:coarse)]:min-h-[2.75rem] w-full min-w-0 shrink-0 appearance-none items-center justify-start gap-2.5 overflow-hidden whitespace-nowrap rounded-[10px] border border-transparent bg-transparent px-2.5 py-1 text-ui font-normal leading-none text-[color:var(--sidebar-muted)] shadow-none hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--sidebar-foreground)] select-none'
             }
           >
             <span className={unified ? mobileDrawerRowIconWrapClassName : undefined}>
-              <Archive size={unified ? 18 : 15} className={unified ? undefined : 'h-[15px] w-[15px] shrink-0'} />
+              <Archive size={unified ? 18 : 15} className={unified ? undefined : 'h-4 w-4 shrink-0'} />
             </span>
             <span className={unified ? mobileDrawerRowTitleClassName : 'min-w-0 flex-1 truncate'}>{t('page.archivedSessionsEntry')}</span>
-          </button>
+          </DsButton>
         </section>
       </div>
     );
   };
 
-  // 侧栏内联搜索框（接通 ChatV2Page 的 searchQuery 过滤链路，替代原先被 void 的死状态）
-  // 右侧过滤菜单：子代理会话显隐等过滤选项（后续可扩展排序策略）
   const renderSearchInput = (unified = false) => (
     <div
       data-mobile-drawer-search={unified ? '' : undefined}
-      className={cn('flex items-center', unified ? 'gap-2 px-0.5' : 'gap-1 px-3')}
+      className={cn('flex items-center', unified ? 'gap-2 px-0.5' : 'gap-1 px-2.5')}
     >
       <div className="relative min-w-0 flex-1">
         <MagnifyingGlass
-          size={18}
+          size={16}
           className={cn(
             'pointer-events-none absolute top-1/2 -translate-y-1/2 text-[color:var(--sidebar-muted)]',
-            unified ? 'left-3.5' : 'left-4',
+            unified ? 'left-3.5' : 'left-3',
           )}
           aria-hidden="true"
         />
@@ -984,10 +958,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           aria-label={t('page.searchPlaceholder')}
           className={cn(
             unified
-              ? 'h-11 min-h-0 w-full rounded-xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--interactive-hover)] pl-10 pr-9 text-[16px] shadow-none'
-              : 'h-11 min-h-0 w-full rounded-xl border border-border/80 bg-muted/50 pl-11 pr-10 text-[16px] shadow-none',
-            // coarse 指针下 16px 防 iOS 聚焦自动放大
-            '[@media(pointer:coarse)]:text-[16px]',
+              ? 'h-11 min-h-0 w-full rounded-xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--interactive-hover)] pl-10 pr-9 text-base shadow-none'
+              : 'h-9 [@media(pointer:coarse)]:h-11 min-h-0 w-full rounded-xl border border-border/80 bg-muted/50 pl-9 pr-9 text-sm [@media(pointer:coarse)]:text-base shadow-none',
             'text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted)]',
             'transition-colors duration-150 focus:border-primary/40 focus:bg-background'
           )}
@@ -997,7 +969,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             variant="ghost"
             size="icon"
             iconOnly
-            className="absolute right-2 top-1/2 !h-8 !w-8 -translate-y-1/2 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2 [@media(pointer:coarse)]:after:content-['']"
+            className="absolute right-1.5 top-1/2 h-7 w-7 -translate-y-1/2"
             aria-label={t('page.clearSearch')}
             onClick={() => handleSearchChange('')}
           >
@@ -1010,8 +982,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         triggerClassName={cn(
           'shrink-0 text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]',
           unified
-            ? '!h-11 !w-11 !rounded-xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--interactive-hover)] [&_svg]:size-5'
-            : '!h-9 !w-9',
+            ? 'h-11 w-11 rounded-xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--interactive-hover)] [&_svg]:size-5'
+            : 'h-9 w-9',
         )}
       />
     </div>
@@ -1023,7 +995,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
       className="flex min-w-0 items-center gap-2.5"
     >
       <DeepStudentMark className="size-[26px] shrink-0" />
-      <p className="min-w-0 truncate text-[20px] font-semibold leading-none tracking-[-0.02em] text-foreground">
+      <p className="min-w-0 truncate text-xl font-semibold leading-none tracking-[-0.02em] text-foreground">
         DeepStudent
       </p>
     </div>
@@ -1056,8 +1028,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         onDragCancel={handleSessionDragCancel}
       >
         {body}
-        {/* 拖拽预览渲染到 body：避免移动抽屉 transform 祖先使 fixed 定位错位，
-            也不受折叠容器 overflow-hidden / 滚动区裁剪 */}
         {createPortal(
           <DragOverlay
             dropAnimation={{ duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
@@ -1074,7 +1044,6 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     ) : body;
   };
 
-  // 渲染会话侧边栏内容（复用于移动端推拉布局和桌面端面板）
   const renderSessionSidebarContent = (options?: {
     unifiedMobileDrawer?: boolean;
     mobileDrawerHeader?: 'inline' | 'fixed';
@@ -1082,27 +1051,26 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     const unified = options?.unifiedMobileDrawer ?? false;
     const includeUnifiedHeader = options?.mobileDrawerHeader !== 'fixed';
     return (
-    <ChatErrorBoundary>
-    <div className={cn(
-      'font-sidebar-study-ui flex min-h-0 flex-col',
-      unified
-        ? 'text-foreground'
-        : 'text-[color:var(--sidebar-foreground)]',
-    )}>
-      {unified ? (
-        buildSessionSidebarBody(true, includeUnifiedHeader)
-      ) : (
-        <div className="flex h-full min-h-0 flex-col bg-[color:var(--shell-navigation-surface)]">
-          <CustomScrollArea className="min-h-0 flex-1" viewportClassName="h-full w-full min-h-0">
-            {/* OverlayScrollbars 会清零 viewport padding，边距放在内层 */}
-            <div className="px-2 py-1">
-              {buildSessionSidebarBody(false)}
+      <ChatErrorBoundary>
+        <div className={cn(
+          'font-sidebar-study-ui flex min-h-0 flex-col',
+          unified
+            ? 'text-foreground'
+            : 'text-[color:var(--sidebar-foreground)]',
+        )}>
+          {unified ? (
+            buildSessionSidebarBody(true, includeUnifiedHeader)
+          ) : (
+            <div className="flex h-full min-h-0 flex-col bg-[color:var(--shell-navigation-surface)]">
+              <CustomScrollArea className="min-h-0 flex-1" viewportClassName="h-full w-full min-h-0">
+                <div className="px-2 py-1">
+                  {buildSessionSidebarBody(false)}
+                </div>
+              </CustomScrollArea>
             </div>
-          </CustomScrollArea>
+          )}
         </div>
-      )}
-    </div>
-    </ChatErrorBoundary>
+      </ChatErrorBoundary>
     );
   };
 

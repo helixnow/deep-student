@@ -41,7 +41,7 @@ import {
   DsDialogBody,
   DsDialogFooter,
 } from '@/components/ui/DsDialog';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
@@ -996,7 +996,7 @@ export default function BatchPracticeWorkspace({
       }}
       className={cn(
         coarseHitClassFor28,
-        '!h-7 !min-h-0 [@media(pointer:coarse)]:!h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 rounded-md border-border/50 bg-background text-xs font-medium text-foreground',
+        '!h-7 !min-h-0 shrink-0 rounded-md border-border/50 bg-background text-xs font-medium text-foreground',
         compactWidth ? '!w-auto !max-w-[5.75rem] !gap-1 !px-2' : '!w-auto !gap-1.5 !px-2.5',
       )}
       options={resultFilterOptions.map((f) => ({
@@ -1312,8 +1312,12 @@ export default function BatchPracticeWorkspace({
             </DsButton>
           </div>
         )}
-      <div className="@container/batch-stage flex min-h-0 flex-1">
-        <CustomScrollArea className="min-w-0 flex-1" viewportClassName="px-4 py-6 sm:px-8 sm:py-8">
+      <div className="@container/batch-stage relative flex min-h-0 flex-1 overflow-hidden">
+        <ScrollArea
+          className="min-w-0 flex-1"
+          viewportClassName="h-full px-4 py-6 sm:px-8 sm:py-8"
+          applyDefaultViewportClassName={false}
+        >
           {attempt && !hasFilteredMatch ? (
             <div
               data-testid="batch-filter-empty-state"
@@ -1335,7 +1339,7 @@ export default function BatchPracticeWorkspace({
               </DsButton>
             </div>
           ) : (
-          <div className="mx-auto max-w-3xl space-y-6">
+          <div className="mx-auto w-full max-w-[50rem] space-y-6">
             <div className="flex items-center gap-2">
               <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground">
                 {index + 1} / {questions.length}
@@ -1349,7 +1353,7 @@ export default function BatchPracticeWorkspace({
                   aria-pressed={favorites[question.id] ?? current.is_favorite}
                   disabled={busy}
                   onClick={() => void toggleFavorite()}
-                  className="!h-9 !w-9 sm:!h-7 sm:!w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 text-muted-foreground hover:text-foreground">
+                  className="!h-9 !w-9 sm:!h-7 sm:!w-7 text-muted-foreground hover:text-foreground">
                   <Star size={15} weight={(favorites[question.id] ?? current.is_favorite) ? 'fill' : 'regular'} className={(favorites[question.id] ?? current.is_favorite) ? 'text-warning' : undefined} />
                 </DsButton>
               )}
@@ -1366,7 +1370,7 @@ export default function BatchPracticeWorkspace({
                     })
                   }
                   className={cn(
-                    '!h-9 sm:!h-7 [@media(pointer:coarse)]:!h-11 !px-2 text-xs',
+                    '!h-9 sm:!h-7 !px-2 text-xs',
                     marked.includes(question.id) ? 'text-warning' : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
@@ -1381,7 +1385,7 @@ export default function BatchPracticeWorkspace({
             {!!question.materials?.length && (
               <QuestionMaterialView materials={question.materials} />
             )}
-            <div className="w-full min-w-0 max-w-[74ch] text-[16px] sm:text-[17px] leading-[1.72] text-foreground">
+            <div className="w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
             </div>
             {(current.images ?? [])
@@ -1656,7 +1660,7 @@ export default function BatchPracticeWorkspace({
                                 })}
                           </div>
                           {cleanedFeedback && (
-                            <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            <p className="mt-0.5 text-2xs text-muted-foreground">
                               {t('batch.manualOverrideSupersededHint')}
                             </p>
                           )}
@@ -1810,7 +1814,7 @@ export default function BatchPracticeWorkspace({
                               )?.click();
                             }
                           }}
-                          className="h-8 w-20 rounded-md border border-border bg-background px-2 font-mono tabular-nums text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+                          className="h-8 w-20 rounded-md border border-border bg-background px-2 font-mono text-base sm:text-xs tabular-nums text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
                         />
                         {(
                           [
@@ -1922,15 +1926,49 @@ export default function BatchPracticeWorkspace({
             )}
           </div>
           )}
-        </CustomScrollArea>
+        </ScrollArea>
         {sheetOpen && (
-          <aside className="hidden w-56 shrink-0 overflow-y-auto border-l border-border/35 bg-background/60 p-3.5 @[900px]/batch-stage:block">
-            {sheet}
-          </aside>
+          <>
+            <aside className="hidden w-60 shrink-0 overflow-y-auto border-l border-border/35 bg-background/60 p-3.5 @[900px]/batch-stage:block">
+              {sheet}
+            </aside>
+            <div
+              data-testid="batch-answer-sheet-drawer"
+              className="absolute inset-0 z-20 flex justify-end @[900px]/batch-stage:hidden"
+            >
+              <div
+                aria-hidden="true"
+                className="flex-1 bg-background/55 backdrop-blur-[1px]"
+                onClick={() => setSheetOpen(false)}
+              />
+              <aside
+                aria-label={t('batch.answerSheet')}
+                className="flex h-full w-72 max-w-[84%] flex-col border-l border-border/50 bg-background shadow-xl"
+              >
+                <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/35 px-3.5">
+                  <span className="text-xs font-semibold text-foreground">{t('batch.answerSheet')}</span>
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    aria-label={t('common:close')}
+                    onClick={() => setSheetOpen(false)}
+                    className="!h-7 !w-7 text-muted-foreground hover:text-foreground"
+                  >
+                    <X size={15} />
+                  </DsButton>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+                  {sheet}
+                </div>
+              </aside>
+            </div>
+          </>
         )}
       </div>
       <div className="flex items-center justify-between gap-2 border-t border-border/35 bg-background/95 px-4 py-2.5 pb-[max(0.625rem,var(--mobile-safe-area-bottom,0px))]">
-        <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3">
+        <div className="mx-auto flex w-full max-w-[50rem] items-center justify-between gap-3">
           <DsButton
             variant="ghost"
             size="sm"
@@ -1963,15 +2001,6 @@ export default function BatchPracticeWorkspace({
           </DsButton>
         </div>
       </div>
-      <DsDialog
-        open={sheetOpen && isSmallScreen}
-        onOpenChange={setSheetOpen}
-      >
-        <DsDialogHeader>
-          <DsDialogTitle>{t('batch.answerSheet')}</DsDialogTitle>
-        </DsDialogHeader>
-        <DsDialogBody>{sheet}</DsDialogBody>
-      </DsDialog>
       <DsDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DsDialogHeader>
           <DsDialogTitle>{t('batch.confirmSubmit')}</DsDialogTitle>

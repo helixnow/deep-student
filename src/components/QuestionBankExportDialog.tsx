@@ -37,7 +37,7 @@ import { canOpenFilesExternally, canRevealInFolder, revealFileOrOpen } from '@/u
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useMobileSubviewChrome } from '@/components/layout';
 import { showGlobalNotification } from './UnifiedNotification';
-import { CustomScrollArea } from './custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import {
   exportQuestionDocument,
   exportPortableQuestionBank,
@@ -181,22 +181,24 @@ const FieldChip: React.FC<{
   onClick: () => void;
   children: React.ReactNode;
 }> = ({ selected, disabled, onClick, children }) => (
-  <button
+  <DsButton
     type="button"
+    variant="ghost"
+    size="sm"
     disabled={disabled}
     onClick={onClick}
     aria-pressed={selected}
     className={cn(
-      'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs ui-state-colors [@media(pointer:coarse)]:min-h-11',
+      '!h-auto inline-flex min-h-7 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-normal ui-state-colors',
       selected
-        ? 'border-primary/50 bg-primary/10 font-medium text-primary'
+        ? 'border-primary/50 bg-primary/10 font-medium text-primary hover:bg-primary/15 hover:text-primary'
         : 'border-border/60 bg-transparent text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
       disabled && 'cursor-not-allowed opacity-60'
     )}
   >
     {selected && <Check size={11} weight="bold" />}
     {children}
-  </button>
+  </DsButton>
 );
 
 /** 分段控件（格式 / 编码共用） */
@@ -212,25 +214,27 @@ const SegmentedControl = <T extends string>({
   ariaLabel: string;
 }) => (
   <div
-    className="inline-flex w-full rounded-md border border-border/60 bg-muted/30 p-0.5"
+    className="inline-flex w-full rounded-lg border border-border/60 bg-muted/30 p-0.5"
     role="group"
     aria-label={ariaLabel}
   >
     {options.map((opt) => (
-      <button
+      <DsButton
         key={opt.value}
         type="button"
+        variant="ghost"
+        size="sm"
         onClick={() => onChange(opt.value)}
         aria-pressed={value === opt.value}
         className={cn(
-          'flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[5px] px-2 py-1.5 text-xs ui-state-colors [@media(pointer:coarse)]:!min-h-11',
+          '!h-8 flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-normal ui-state-colors',
           value === opt.value
-            ? 'bg-background font-medium text-foreground shadow-sm'
+            ? 'bg-background font-medium text-foreground shadow-sm hover:bg-background'
             : 'text-muted-foreground hover:text-foreground'
         )}
       >
         {opt.label}
-      </button>
+      </DsButton>
     ))}
   </div>
 );
@@ -978,16 +982,19 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
             {stepLabels.map((label, index) => (
               <React.Fragment key={label}>
                 {index > 0 && <div className="h-px w-4 flex-shrink-0 bg-border" aria-hidden />}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={index > inlineStep}
                   onClick={() => {
                     // 只允许回到已完成的步骤，不允许跳步前进
                     if (index < inlineStep) setInlineStep(index);
                   }}
                   className={cn(
-                    'flex min-h-[32px] items-center gap-1.5 rounded-full px-2.5 py-1 text-xs transition-colors motion-reduce:transition-none [@media(pointer:coarse)]:!min-h-11',
+                    '!h-8 flex items-center gap-1.5 rounded-full px-2.5 text-xs font-normal transition-colors motion-reduce:transition-none disabled:opacity-60',
                     index === inlineStep
-                      ? 'bg-primary/10 font-medium text-primary'
+                      ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15'
                       : index < inlineStep
                         ? 'text-foreground'
                         : 'text-muted-foreground/60',
@@ -1007,15 +1014,16 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
                     {index < inlineStep ? <CheckCircle size={10} weight="bold" /> : index + 1}
                   </span>
                   {label}
-                </button>
+                </DsButton>
               </React.Fragment>
             ))}
           </div>
         )}
 
         {/* 内容区：全高滚动（key 触发步骤切换滑动过渡） */}
-        <CustomScrollArea
+        <ScrollArea
           key={exportOutcome ? 'success' : inlineStep}
+          applyDefaultViewportClassName={false}
           className="min-h-0 flex-1 ui-slide-fade-in [--ui-enter-x:24px]"
           viewportClassName="px-4 py-4"
         >
@@ -1042,7 +1050,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
               )}
             </>
           )}
-        </CustomScrollArea>
+        </ScrollArea>
 
         {/* 底部操作栏（safe-area 兼容） */}
         <div
@@ -1087,7 +1095,7 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
       aria-label={t('exam_sheet:questionBank.export.title')}
     >
       {/* 顶栏：标题 + 关闭 */}
-      <div className="flex h-12 flex-shrink-0 items-center gap-2 border-b border-border/60 px-4">
+      <div className="flex h-12 flex-shrink-0 items-center gap-2 border-b border-border/50 px-5">
         <Download size={16} className="flex-shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
           {t('exam_sheet:questionBank.export.title')}
@@ -1106,8 +1114,8 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
       </div>
 
       {/* 内容区 */}
-      <CustomScrollArea className="min-h-0 flex-1" viewportClassName="p-4">
-        <div className="mx-auto w-full max-w-md space-y-6 py-2">
+      <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1" viewportClassName="px-5 py-5">
+        <div className="mx-auto w-full max-w-lg space-y-5">
           {exportOutcome ? (
             successSection
           ) : (
@@ -1121,10 +1129,10 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
             </>
           )}
         </div>
-      </CustomScrollArea>
+      </ScrollArea>
 
       {/* 底部操作栏 */}
-      <div className="flex flex-shrink-0 items-center justify-end gap-2 border-t border-border/60 px-4 py-3">
+      <div className="flex flex-shrink-0 items-center justify-end gap-2 border-t border-border/50 px-5 py-3">
         {exportOutcome ? (
           <DsButton onClick={() => onOpenChange(false)}>
             {t('exam_sheet:questionBank.export.done')}

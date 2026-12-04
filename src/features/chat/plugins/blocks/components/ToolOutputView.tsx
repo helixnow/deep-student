@@ -2,15 +2,15 @@
  * Chat V2 - 工具输出展示组件
  *
  * 用于展示 MCP 工具调用的输出结果
- * 支持多种输出格式（JSON、文本、图片、表格等）
+ * 支持多种输出格式（JSON、文本、图片、表格等），遵循单外框原则（去内层套娃框与 CustomScrollArea）
  */
 
 import React, { useMemo, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { CheckCircle, FileJs, FileText, Globe, Table, Image as ImageIcon, Copy, Check } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -67,16 +67,12 @@ function resolveTranslationLabel(translated: string, fallbackKey: string, fallba
 // 输出类型检测
 // ============================================================================
 
-/**
- * 检测输出的类型
- */
 function detectOutputType(output: unknown): OutputType {
   if (output === null || output === undefined) {
     return 'unknown';
   }
 
   if (typeof output === 'string') {
-    // 检查是否是图片 URL 或 base64
     if (
       output.startsWith('data:image/') ||
       /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(output)
@@ -87,7 +83,6 @@ function detectOutputType(output: unknown): OutputType {
   }
 
   if (Array.isArray(output)) {
-    // 检查是否是表格数据（对象数组）
     if (output.length > 0 && typeof output[0] === 'object' && output[0] !== null) {
       return 'table';
     }
@@ -95,7 +90,6 @@ function detectOutputType(output: unknown): OutputType {
   }
 
   if (typeof output === 'object') {
-    // 检查是否包含图片字段
     const obj = output as Record<string, unknown>;
     if (obj.image || obj.imageUrl || obj.url) {
       const imageValue = obj.image || obj.imageUrl || obj.url;
@@ -156,13 +150,13 @@ function extractLoadSkillsSummary(output: unknown): LoadSkillsSummaryData | null
 // 子组件
 // ============================================================================
 
-/** JSON 展示上限：超大 payload 截断渲染（滚动容器内塞几 MB 文本会拖垮布局） */
 const JSON_OUTPUT_MAX_CHARS = 50_000;
+const JSON_COLLAPSE_LINES = 10;
 
-/**
- * JSON 输出渲染
- */
 const JsonOutput: React.FC<{ data: unknown }> = ({ data }) => {
+  const { t } = useTranslation('chatV2');
+  const [expanded, setExpanded] = useState(false);
+
   const formattedJson = useMemo(() => {
     try {
       const text = JSON.stringify(data, null, 2) ?? String(data);
@@ -174,50 +168,60 @@ const JsonOutput: React.FC<{ data: unknown }> = ({ data }) => {
     }
   }, [data]);
 
+  const lines = useMemo(() => formattedJson.split('\n'), [formattedJson]);
+  const hiddenLineCount = Math.max(0, lines.length - JSON_COLLAPSE_LINES);
+  const visibleJson = !expanded && hiddenLineCount > 0
+    ? lines.slice(0, JSON_COLLAPSE_LINES).join('\n')
+    : formattedJson;
+
   return (
-    <CustomScrollArea
-      fullHeight={false}
-      className="max-h-60"
-      viewportClassName="max-h-60"
-    >
-      <pre className="text-xs whitespace-pre-wrap break-words font-mono text-muted-foreground">
-        {formattedJson}
+    <div>
+      <pre className="m-0 overflow-x-auto rounded-lg bg-muted/25 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-muted-foreground">
+        {visibleJson}
       </pre>
-    </CustomScrollArea>
+      {hiddenLineCount > 0 && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          className={cn(
+            'mt-1 !h-6 !min-h-0 !px-1.5 !py-0.5 text-xs text-muted-foreground hover:text-foreground',
+            coarseHitClassFor24,
+          )}
+        >
+          {expanded
+            ? t('blocks.mcpTool.collapseLongOutput')
+            : t('shellOutput.expandLines', { count: hiddenLineCount })}
+        </DsButton>
+      )}
+    </div>
   );
 };
 
-/** 文本输出折叠阈值：超过后默认只显示头部，可一键展开/收起 */
 const TEXT_OUTPUT_COLLAPSE_CHARS = 1500;
 
-/**
- * 文本输出渲染（长文本默认折叠，块内展开，不弹层）
- */
 const TextOutput: React.FC<{ text: string }> = ({ text }) => {
   const { t } = useTranslation('chatV2');
   const [expanded, setExpanded] = useState(false);
   const isLong = text.length > TEXT_OUTPUT_COLLAPSE_CHARS;
   const displayText = !isLong || expanded ? text : text.slice(0, TEXT_OUTPUT_COLLAPSE_CHARS) + '…';
-  const content = (
-    <div className="text-sm text-foreground whitespace-pre-wrap break-words">
-      {displayText}
-    </div>
-  );
 
   return (
     <div>
-      {isLong && expanded ? (
-        <CustomScrollArea fullHeight={false} className="max-h-96" viewportClassName="max-h-96">
-          {content}
-        </CustomScrollArea>
-      ) : content}
+      <div className="text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
+        {displayText}
+      </div>
       {isLong && (
         <DsButton
           variant="ghost"
           size="sm"
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
-          className="mt-1 !h-auto !px-1.5 !py-0.5 text-[11px] text-muted-foreground hover:text-foreground relative after:absolute after:-inset-y-2.5 after:inset-x-0 after:content-[''] [@media(pointer:coarse)]:!min-h-11"
+          className={cn(
+            'mt-1 !h-6 !min-h-0 !px-1.5 !py-0.5 text-xs text-muted-foreground hover:text-foreground',
+            coarseHitClassFor24,
+          )}
         >
           {expanded
             ? t('blocks.mcpTool.collapseLongOutput')
@@ -228,9 +232,6 @@ const TextOutput: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
-/**
- * 表格输出渲染
- */
 const TableOutput: React.FC<{ data: Record<string, unknown>[] }> = ({ data }) => {
   const { t } = useTranslation('chatV2');
   if (data.length === 0) return null;
@@ -241,19 +242,14 @@ const TableOutput: React.FC<{ data: Record<string, unknown>[] }> = ({ data }) =>
   const hasMore = data.length > maxRows;
 
   return (
-    <CustomScrollArea
-      orientation="both"
-      fullHeight={false}
-      className="max-h-60"
-      viewportClassName="max-h-60"
-    >
-      <table className="w-full text-xs border-collapse">
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-xs">
         <thead>
-          <tr className="bg-muted/50">
+          <tr className="bg-muted/40">
             {columns.map((col) => (
               <th
                 key={col}
-                className="text-left p-1.5 border-b border-border/30 font-medium text-muted-foreground"
+                className="border-b border-border/30 p-1.5 text-left font-medium text-muted-foreground"
               >
                 {col}
               </th>
@@ -265,12 +261,12 @@ const TableOutput: React.FC<{ data: Record<string, unknown>[] }> = ({ data }) =>
             <tr
               key={idx}
               className={cn(
-                'hover:bg-[var(--interactive-hover)] transition-colors',
+                'transition-colors hover:bg-[var(--interactive-hover)]',
                 idx % 2 === 0 ? 'bg-transparent' : 'bg-muted/10'
               )}
             >
               {columns.map((col) => (
-                <td key={col} className="p-1.5 border-b border-border/20 text-foreground">
+                <td key={col} className="border-b border-border/20 p-1.5 text-foreground">
                   {String(row[col] ?? '')}
                 </td>
               ))}
@@ -279,17 +275,14 @@ const TableOutput: React.FC<{ data: Record<string, unknown>[] }> = ({ data }) =>
         </tbody>
       </table>
       {hasMore && (
-        <div className="text-xs text-muted-foreground text-center py-2">
+        <div className="py-2 text-center text-xs text-muted-foreground">
           {t('blocks.mcpTool.moreRows', { count: data.length - maxRows })}
         </div>
       )}
-    </CustomScrollArea>
+    </div>
   );
 };
 
-/**
- * 图片输出渲染
- */
 const ImageOutput: React.FC<{ output: unknown }> = ({ output }) => {
   const { t } = useTranslation('chatV2');
   const imageUrl = useMemo(() => {
@@ -310,7 +303,7 @@ const ImageOutput: React.FC<{ output: unknown }> = ({ output }) => {
       <img
         src={imageUrl}
         alt={t('blocks.mcpTool.toolOutputImage')}
-        className="max-w-full max-h-60 rounded object-contain"
+        className="max-h-60 max-w-full rounded-lg object-contain"
         loading="lazy"
       />
     </div>
@@ -328,10 +321,10 @@ const LoadSkillsSummary: React.FC<{ data: LoadSkillsSummaryData }> = ({ data }) 
   }
 
   return (
-    <div className="space-y-2 mb-2">
+    <div className="mb-2 space-y-2">
       {data.loadedSkillIds.length > 0 && (
         <div>
-          <div className="text-xs font-medium text-foreground/80 mb-1.5">
+          <div className="mb-1.5 text-xs font-medium text-foreground/80">
             {t('blocks.mcpTool.loadedSkills', { ns: 'chatV2' })}
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -355,7 +348,7 @@ const LoadSkillsSummary: React.FC<{ data: LoadSkillsSummaryData }> = ({ data }) 
 
       {hasLoadedTools && (
         <div>
-          <div className="text-xs font-medium text-foreground/80 mb-1.5">
+          <div className="mb-1.5 text-xs font-medium text-foreground/80">
             {t('blocks.mcpTool.loadedTools', { ns: 'chatV2' })}
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -465,17 +458,17 @@ const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }>
   return (
     <div
       data-testid="browser-screenshot-summary"
-      className="mb-2 rounded border border-border/40 bg-background/60 px-2.5 py-2 text-xs space-y-1.5"
+      className="mb-2 space-y-1.5 border-l-2 border-border/50 pl-2.5 py-0.5 text-xs"
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {hasResolution && (
-          <span className="inline-flex items-center gap-1 font-medium text-foreground tabular-nums">
+          <span className="inline-flex items-center gap-1 font-medium tabular-nums text-foreground">
             <ImageIcon size={12} className="shrink-0 text-muted-foreground" />
             <span>{`${data.width} × ${data.height}`}</span>
           </span>
         )}
         {data.annotated && (
-          <span className="inline-flex items-center rounded border border-border/50 bg-muted/60 px-1.5 py-0.5 text-2xs leading-none text-foreground/80">
+          <span className="inline-flex items-center rounded bg-muted/60 px-1.5 py-0.5 text-2xs leading-none text-foreground/80">
             {t('blocks.mcpTool.browserScreenshot.annotated')}
           </span>
         )}
@@ -516,9 +509,6 @@ const BrowserScreenshotSummary: React.FC<{ data: BrowserScreenshotSummaryData }>
 // 主组件
 // ============================================================================
 
-/**
- * ToolOutputView - 工具输出展示组件
- */
 export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
   output,
   className,
@@ -529,7 +519,6 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
   const browserScreenshotSummary = useMemo(() => extractBrowserScreenshotSummary(output), [output]);
   const [copied, setCopied] = useState(false);
 
-  // 内联复制输出（文本原样，其余序列化为 JSON）
   const copyableText = useMemo(() => {
     if (output === null || output === undefined) return null;
     if (typeof output === 'string') return output;
@@ -553,7 +542,6 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
     }
   }, [copyableText]);
 
-  // 获取类型图标
   const TypeIcon = useMemo(() => {
     switch (outputType) {
       case 'json':
@@ -571,7 +559,7 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
 
   if (output === null || output === undefined) {
     return (
-      <div className={cn('text-xs text-muted-foreground italic', className)}>
+      <div className={cn('text-xs italic text-muted-foreground', className)}>
         {t('blocks.mcpTool.noOutput')}
       </div>
     );
@@ -579,8 +567,7 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
 
   return (
     <div className={cn('tool-output-view', className)}>
-      {/* 头部 */}
-      <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+      <div className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground">
         <TypeIcon size={12} />
         <span>{t('blocks.mcpTool.output')}</span>
         {copyableText && (
@@ -589,7 +576,10 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
             size="icon"
             iconOnly
             onClick={handleCopy}
-            className="!h-5 !w-5 ml-auto text-muted-foreground hover:text-foreground relative after:absolute after:-inset-3 after:content-['']"
+            className={cn(
+              '!h-5 !w-5 ml-auto text-muted-foreground hover:text-foreground',
+              coarseHitClassFor24,
+            )}
             aria-label={t('blocks.mcpTool.copyOutput')}
             title={t('blocks.mcpTool.copyOutput')}
           >
@@ -598,14 +588,7 @@ export const ToolOutputView: React.FC<ToolOutputViewProps> = ({
         )}
       </div>
 
-      {/* 内容 */}
-      <div
-        className={cn(
-          'p-2 rounded',
-          'bg-muted/30 dark:bg-muted/20',
-          'border border-border/30'
-        )}
-      >
+      <div>
         {loadSkillsSummary && <LoadSkillsSummary data={loadSkillsSummary} />}
         {browserScreenshotSummary && <BrowserScreenshotSummary data={browserScreenshotSummary} />}
         {outputType === 'json' && <JsonOutput data={output} />}

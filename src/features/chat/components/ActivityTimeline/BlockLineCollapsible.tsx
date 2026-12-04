@@ -109,7 +109,7 @@ export const BlockLineCollapsible: React.FC<BlockLineCollapsibleProps> = ({
   return (
     <div
       data-testid="block-line-collapsible"
-      className={cn('relative ms-2 ps-3 pt-1 pb-2', className)}
+      className={cn('relative ps-5 pt-1 pb-2', className)}
     >
       <span
         role="button"
@@ -120,7 +120,7 @@ export const BlockLineCollapsible: React.FC<BlockLineCollapsibleProps> = ({
         onKeyDown={handleKeyDown}
         style={{ top: topOffset, bottom: bottomOffset }}
         className={cn(
-          'group/blockline absolute -left-1.5 flex w-3 cursor-pointer items-stretch justify-center bg-transparent outline-none',
+          'group/blockline absolute left-1 z-0 flex w-3 cursor-pointer items-stretch justify-center bg-transparent outline-none',
         )}
       >
         <span

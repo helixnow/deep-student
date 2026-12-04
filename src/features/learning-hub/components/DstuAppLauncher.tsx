@@ -139,7 +139,7 @@ export const DstuAppLauncher: React.FC<DstuAppLauncherProps> = React.memo(({
         size="sm"
         onClick={() => handleNavigate(item.type as QuickAccessType)}
         className={cn(
-          'w-full !justify-start gap-3 !px-3 !py-[9px] group',
+          'w-full !justify-start gap-2.5 !px-3 !py-2 group',
           isActive
             ? 'bg-accent/80 text-foreground font-medium'
             : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
@@ -147,14 +147,14 @@ export const DstuAppLauncher: React.FC<DstuAppLauncherProps> = React.memo(({
       >
         {Icon && (
           <Icon
-            size={21}
+            size={18}
             className={cn(
               'shrink-0 transition-opacity duration-150',
               isActive ? 'opacity-100' : 'opacity-80 group-hover:opacity-100',
             )}
           />
         )}
-        <span className="text-[16px] truncate flex-1 text-left">
+        <span className="text-ui truncate flex-1 text-left">
           {item.label}
         </span>
       </DsButton>

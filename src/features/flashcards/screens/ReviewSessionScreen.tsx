@@ -34,7 +34,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import { replayCardAudio } from '@/components/anki/utils/cardMedia';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -333,7 +333,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     <div
       role="status"
       data-testid="fc-persisted-undo-banner"
-      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-1.5 text-xs text-foreground"
+      className="mx-auto flex w-full max-w-[44rem] flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-1.5 text-xs text-foreground"
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <ArrowCounterClockwise size={14} aria-hidden="true" className="shrink-0 text-muted-foreground" />
@@ -891,7 +891,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   }, [t, editing, current, sessionDone, sessionRatedCount, remainingCount, handleMobileBack, ratingBusy, draftIsValid, saveEdit, ttsLabel, speaking, speechText, handleToggleSpeak, hasCardAudio, handleReplayAudio, replayAudioLabel, canUndoInSession, handleUndoWithFeedback, lastSuspended, resumeLabel, templateLoading, beginEdit, skipCurrent, suspendCurrent, buryCurrent, resumeLastSuspended, openSource, askAi, cardActionEntries, runContributedCardAction]);
 
   const errorBanner = error ? (
-    <div role="alert" className="wb-fc-session-error flex items-start justify-between gap-3">
+    <div role="alert" className="wb-fc-session-error mx-auto flex w-full max-w-[44rem] items-start justify-between gap-3">
       <div className="min-w-0 flex items-start gap-2">
         <Warning size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-destructive" />
         <div className="min-w-0 space-y-0.5 text-left">
@@ -906,7 +906,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           variant="default"
           disabled={ratingBusy}
           onClick={() => void rate(lastRated)}
-          className="shrink-0 text-xs [@media(pointer:coarse)]:!min-h-11"
+          className="shrink-0 text-xs"
         >
           <ArrowClockwise size={14} />
           {t('session.retry')}
@@ -942,7 +942,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               type="button"
               variant="primary"
               onClick={() => void retryBatchSession()}
-              className="[@media(pointer:coarse)]:!min-h-11"
+              className="wb-fcx-cta-primary"
             >
               <ArrowClockwise size={16} />
               {t('session.retry')}
@@ -952,7 +952,6 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             type="button"
             variant="default"
             onClick={exitSession}
-            className="[@media(pointer:coarse)]:!min-h-11"
           >
             {t('session.backToday')}
           </DsButton>}
@@ -1035,7 +1034,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       {sessionMode === 'batch' && !batchNoticeDismissed ? (
         <div
           role="status"
-          className="wb-fc-session-notice flex items-start justify-between gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-xs text-foreground"
+          className="wb-fc-session-notice mx-auto flex w-full max-w-[44rem] items-start justify-between gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-xs text-foreground"
         >
           <span className="flex min-w-0 items-start gap-1.5">
             <Info size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-info" />
@@ -1049,7 +1048,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             onClick={() => setBatchNoticeDismissed(true)}
             aria-label={t('library.dismiss')}
             title={t('library.dismiss')}
-            className="shrink-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+            className="shrink-0"
           >
             <X size={13} />
           </DsButton>
@@ -1060,7 +1059,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         <div
           role="status"
           data-testid="fc-leech-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+          className="mx-auto flex w-full max-w-[44rem] flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
         >
           <span className="flex min-w-0 items-start gap-1.5">
             <Warning size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-warning" />
@@ -1109,7 +1108,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       ) : null}
 
       {mobileChrome && learningWaitMs != null && !editing && (
-        <p className="text-xs text-muted-foreground">{t('review.learningStepHint', { time: formatDuration(learningWaitMs) })}</p>
+        <p className="mx-auto w-full max-w-[44rem] text-xs text-muted-foreground">{t('review.learningStepHint', { time: formatDuration(learningWaitMs) })}</p>
       )}
       {!mobileChrome && <div className="wb-fc-session-toolbar text-muted-foreground/75">
       <div className="wb-fc-session-overview flex items-center justify-between gap-2">
@@ -1119,7 +1118,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           size="sm"
           onClick={exitSession}
           aria-label={t('session.exit')}
-          className="wb-fc-session-exit gap-1 border-transparent text-muted-foreground/75 hover:bg-foreground/[0.04] hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
+          className="wb-fc-session-exit gap-1 border-transparent text-muted-foreground/75 hover:bg-foreground/[0.04] hover:text-foreground"
         >
           <ArrowLeft size={14} />
           <span>{t('session.exit')}</span>
@@ -1314,8 +1313,9 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       </div>}
 
       {editing ? (
-        <CustomScrollArea
-          className="wb-fc-edit-panel min-h-0 flex-1"
+        <ScrollArea
+          applyDefaultViewportClassName={false}
+          className="wb-fc-edit-panel mx-auto min-h-0 w-full max-w-[44rem] flex-1"
           onKeyDown={onEditKeyDown}
         >
           <div className="flex min-h-full flex-col gap-3 p-4">
@@ -1407,7 +1407,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               onChange={(event) => setDraftTags(event.target.value)}
               placeholder={t('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
               data-testid="fc-edit-tags"
-              className="h-9 text-base font-normal sm:text-sm [@media(pointer:coarse)]:!h-11"
+              className="h-9 text-base font-normal sm:text-sm"
             />
           </label>
           {!mobileChrome && <div className="flex items-center justify-between gap-2">
@@ -1422,7 +1422,6 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 variant="ghost"
                 disabled={ratingBusy}
                 onClick={cancelEdit}
-                className="[@media(pointer:coarse)]:!min-h-11"
               >
                 <X size={16} />
                 {t('session.cancelEdit')}
@@ -1432,7 +1431,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 variant="primary"
                 disabled={ratingBusy || !draftIsValid}
                 onClick={() => void saveEdit()}
-                className="[@media(pointer:coarse)]:!min-h-11"
+                className="wb-fcx-cta-primary"
               >
                 <FloppyDisk size={16} />
                 {t('session.saveEdit')}
@@ -1440,7 +1439,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             </div>
           </div>}
           </div>
-        </CustomScrollArea>
+        </ScrollArea>
       ) : (
         <ReviewCardSurface
           card={current}
@@ -1487,7 +1486,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           {persistedUndoBanner}
           <div className="wb-fc-undo-anchor">
             <UndoNudge
-              receiptId={lastReview?.logId ?? null}
+              receiptId={showPersistedUndoBanner ? null : (lastReview?.logId ?? null)}
               rating={lastReview?.rating ?? null}
               currentCardId={current?.id ?? null}
               ratedCardId={lastReview?.cardStateId ?? null}

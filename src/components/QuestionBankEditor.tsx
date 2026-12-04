@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '../lib/utils';
-import { CustomScrollArea } from './custom-scroll-area';
+import { cn } from '@/utils/cn';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
@@ -1098,7 +1098,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       variant="primary"
       size="sm"
       onClick={() => onPracticeQuestion(currentQuestion.id)}
-      className="ml-auto min-h-9 sm:min-h-0 !h-auto rounded-lg border-primary/40 bg-primary/15 !px-3 !py-1.5 sm:!px-2.5 sm:!py-1 text-xs font-medium text-primary hover:bg-primary/25 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]"
+      className="ml-auto min-h-9 sm:min-h-0 !h-auto rounded-lg border-primary/40 bg-primary/15 !px-3 !py-1.5 sm:!px-2.5 sm:!py-1 text-xs font-medium text-primary hover:bg-primary/25"
     >
       <PaperPlaneRight size={14} />
       {t('editor.practiceThisQuestion')}
@@ -1148,7 +1148,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
 
   /** 内联未保存草稿提示条：替代模态确认框，锚定在底部导航上方 */
   const draftNavigationBanner = pendingNavigationIndex !== null ? (
-    <div className="ui-rise-in mx-auto max-w-3xl px-1 pb-2">
+    <div className="ui-rise-in mx-auto max-w-[50rem] px-1 pb-2">
       <div className="flex items-center gap-2 rounded-md border border-warning/30 bg-warning/[0.08] px-3 py-2">
         <WarningCircle size={16} className="flex-shrink-0 text-warning" />
         <span className="flex-1 min-w-0 truncate text-xs text-warning">
@@ -1157,7 +1157,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
         <DsButton
           variant="ghost"
           size="sm"
-          className="!h-7 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] !px-2 text-xs"
+          className="!h-7 !px-2 text-xs"
           onClick={() => setPendingNavigationIndex(null)}
         >
           {t('common:cancel')}
@@ -1165,7 +1165,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
         <DsButton
           variant="ghost"
           size="sm"
-          className="!h-7 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] !px-2 text-xs bg-warning/10 text-warning hover:bg-warning/20"
+          className="!h-7 !px-2 text-xs bg-warning/10 text-warning hover:bg-warning/20"
           onClick={() => {
             const targetIndex = pendingNavigationIndex;
             setPendingNavigationIndex(null);
@@ -1336,7 +1336,11 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
             </div>
 
             {/* 题目内容区（无框纸感舞台） */}
-            <CustomScrollArea className="flex-1" viewportClassName="px-4 py-4 space-y-4">
+            <ScrollArea
+              className="flex-1"
+              viewportClassName="h-full px-4 py-4 space-y-4"
+              applyDefaultViewportClassName={false}
+            >
               {/* 完成庆祝（内联） */}
               {completionCelebrationNode}
               <QuestionEditorStage
@@ -1373,7 +1377,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
                 onRevealAnswer={() => setAnswerRevealed(true)}
                 onSubmit={() => { void handleSubmit(); }}
               />
-            </CustomScrollArea>
+            </ScrollArea>
 
             {/* 底部导航 - 仅保留安全区域间距（历史 tab 栏已移除） */}
             <div
@@ -1454,9 +1458,13 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
         />
       </div>
 
-      {/* 居中栏放在视口内层：视口的 margin / padding 由 OverlayScrollbars 接管，写在 viewportClassName 上的 mx-auto 不生效 */}
-      <CustomScrollArea className="flex-1">
-        <div className="max-w-3xl mx-auto px-3 py-4 sm:px-6 sm:py-6 space-y-4">
+      {/* 居中栏放在视口内层：限宽 50rem 舒适阅读行宽 */}
+      <ScrollArea
+        className="flex-1"
+        viewportClassName="h-full"
+        applyDefaultViewportClassName={false}
+      >
+        <div className="max-w-[50rem] mx-auto px-3 py-4 sm:px-6 sm:py-6 space-y-4">
           {/* 完成庆祝（内联） */}
           {completionCelebrationNode}
 
@@ -1495,13 +1503,13 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
             onSubmit={() => { void handleSubmit(); }}
           />
         </div>
-      </CustomScrollArea>
+      </ScrollArea>
 
       <div className="flex-shrink-0 border-t border-border/35 bg-background/95 backdrop-blur-sm safe-area-bottom">
         <div className="px-4 py-2.5">
           {/* 未保存草稿的内联确认条 */}
           {draftNavigationBanner}
-          <div className="max-w-3xl mx-auto flex items-center justify-between gap-4">
+          <div className="max-w-[50rem] mx-auto flex items-center justify-between gap-4">
             <DsButton
               variant="ghost"
               size="sm"

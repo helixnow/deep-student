@@ -7,7 +7,6 @@ import {
   FileText,
   FolderPlus,
   Lightbulb,
-  LinkSimple,
   MagnifyingGlass,
   Notebook,
   Tag,
@@ -126,7 +125,6 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   selectedTreeId,
   selectedFolderId,
   activeTabId,
-  backlinksOpen,
   favorites,
   resourceDialog,
   dialogError,
@@ -139,7 +137,6 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
   onDeleteManyConfirm,
   onOpenLearningCreate,
   onOpenFullTextSearch,
-  onToggleBacklinks,
   onOpenTrash,
   onOpenLibrary,
   onRetryLoad,
@@ -294,11 +291,10 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
     { key: 'new-mindmap', label: t('notesWorkspace.explorer.newMindmap', 'New mind map'), icon: <TreeStructure size={15} />, onSelect: () => onCreateResource('mindmap') },
   ];
   const explorerTailActions: ExplorerOverflowAction[] = [
-    { key: 'search', label: t('notesWorkspace.ribbon.search', 'Search notes'), icon: <MagnifyingGlass size={15} />, onSelect: onOpenFullTextSearch },
-    { key: 'new-insight', label: t('notes:insights.add_placeholder', '记录一条灵感…'), icon: <Lightbulb size={15} />, onSelect: () => setInsightCreateNonce((n) => n + 1) },
-    { key: 'backlinks', label: t('notesWorkspace.ribbon.backlinks', 'Linked notes'), icon: <LinkSimple size={15} />, active: backlinksOpen, onSelect: onToggleBacklinks },
-    { key: 'trash', label: t('notesWorkspace.ribbon.trash', 'Trash'), icon: <Trash size={15} />, onSelect: onOpenTrash },
-    { key: 'library', label: t('notesWorkspace.library.manage', 'Import or export library'), icon: <FileArchive size={15} />, onSelect: onOpenLibrary },
+    { key: 'search', label: t('notesWorkspace.ribbon.search', 'Search notes'), icon: <MagnifyingGlass size={14} />, onSelect: onOpenFullTextSearch },
+    { key: 'new-insight', label: t('notes:insights.add_placeholder', '记录一条灵感…'), icon: <Lightbulb size={14} />, onSelect: () => setInsightCreateNonce((n) => n + 1) },
+    { key: 'trash', label: t('notesWorkspace.ribbon.trash', 'Trash'), icon: <Trash size={14} />, onSelect: onOpenTrash },
+    { key: 'library', label: t('notesWorkspace.library.manage', 'Import or export library'), icon: <FileArchive size={14} />, onSelect: onOpenLibrary },
   ];
 
   return (
@@ -315,12 +311,12 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({
             label={t('notesWorkspace.navigation.back', 'Back')}
             disabled={!canNavBack}
             onClick={onNavBack}
-          ><ArrowLeft size={15} /></IconButton>
+          ><ArrowLeft size={14} /></IconButton>
           <IconButton
             label={t('notesWorkspace.navigation.forward', 'Forward')}
             disabled={!canNavForward}
             onClick={onNavForward}
-          ><ArrowRight size={15} /></IconButton>
+          ><ArrowRight size={14} /></IconButton>
           <ExplorerOverflowMenu
             label={t('notes:chrome.create')}
             triggerText={t('notes:chrome.create')}

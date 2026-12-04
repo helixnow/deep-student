@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Brain, SlidersHorizontal, Trash, X } from '@phosphor-icons/react';
+import { Brain, Lightning, SlidersHorizontal, Trash, X } from '@phosphor-icons/react';
 import {
   getMemoryKernelSummarySnapshot,
   inspectMemoryKernel,
@@ -10,6 +10,7 @@ import {
   subscribeMemoryKernelSummary,
   type MemoryInspectionView,
 } from '@/api/memoryApi';
+import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
@@ -27,6 +28,11 @@ import {
   snapshotFromSessionFrozen,
   type MessageMemoryAttributionSnapshot,
 } from './memoryAttributionSnapshot';
+import {
+  SkillAttributionItemsList,
+  useResolvedSkillAttribution,
+  type MessageSkillAttributionSnapshot,
+} from './SkillAttributionPill';
 
 export { invalidateMemoryKernelAttributionCache, clearPersistedMessageMemorySnapshots };
 export type { MessageMemoryAttributionSnapshot };
@@ -63,9 +69,15 @@ function ensureMemoryChangedListener(): void {
       }),
     )
     .catch(() => {
-      // Non-Tauri test environments may not provide the event bridge.
       memoryChangedSubscribed = false;
     });
+}
+
+export interface MergedSkillAttributionConfig {
+  variantMeta?: Record<string, unknown> | null;
+  sessionActiveSkillIds?: string[];
+  sessionSkillStateJson?: string | null;
+  messageSnapshot?: MessageSkillAttributionSnapshot | null;
 }
 
 export interface MemoryKernelAttributionPillProps {
@@ -87,6 +99,8 @@ export interface MemoryKernelAttributionPillProps {
   isFirstAssistantTurn?: boolean;
   /** Mounts invisibly while Turn 1 is streaming so kernel summary is prefetched before settle. */
   prefetchOnly?: boolean;
+  /** Optional skill attribution merged into a single unified attribution pill & popover. */
+  skillAttribution?: MergedSkillAttributionConfig;
 }
 
 interface AttributionRuleEntry {
@@ -198,6 +212,7 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   sessionMetadata,
   isFirstAssistantTurn,
   prefetchOnly = false,
+  skillAttribution,
 }) => {
   const { t, i18n } = useTranslation('common');
   const view = useSyncExternalStore(
@@ -209,6 +224,19 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [lastRemovedRule, setLastRemovedRule] = useState<{ instruction: string; scope: string; pinned: boolean } | null>(null);
   const prevPrefetchOnlyRef = useRef(prefetchOnly);
+
+  const { skills, pillSummary: skillSummary, formatSourceLabel, tSkills } =
+    useResolvedSkillAttribution({
+      disabled: prefetchOnly || !skillAttribution,
+      messageId,
+      sessionId,
+      variantId,
+      messageMeta,
+      variantMeta: skillAttribution?.variantMeta,
+      sessionActiveSkillIds: skillAttribution?.sessionActiveSkillIds,
+      sessionSkillStateJson: skillAttribution?.sessionSkillStateJson,
+      messageSnapshot: skillAttribution?.messageSnapshot,
+    });
 
   const snapshotKey = useMemo(
     () => buildMemorySnapshotKey({ sessionId, messageId, variantId }),
@@ -286,40 +314,35 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
     }
     return () => {
       cancelled = true;
-      // Mark TTL stale when streaming prefetcher unmounts (keeps cached snapshot for frame-0 paint, forces post-turn refresh).
       invalidateMemoryKernelAttributionCache();
     };
   }, [prefetchOnly, explicitSnapshot, snapshotKey, useTurnOneSessionBaseline, frozenSessionSnapshot]);
 
   if (prefetchOnly) return null;
-  if (view?.privacyMode) return null;
 
   const effectiveSnapshot: MessageMemoryAttributionSnapshot | null = (() => {
+    if (view?.privacyMode) return null;
     if (explicitSnapshot) return explicitSnapshot;
     if (persistedSnapshot) return persistedSnapshot;
     if (useTurnOneSessionBaseline && frozenSessionSnapshot) {
       return snapshotFromSessionFrozen(frozenSessionSnapshot);
     }
-    // Wait for post-stream refresh before painting/capturing when a keyed message has a stale cache.
     if (snapshotKey && !isMemoryKernelSummaryFresh()) return null;
     if (!view) return null;
     return snapshotFromInspectionView(view);
   })();
 
-  if (!effectiveSnapshot) return null;
-
   const liveRules = view?.hardRules?.rules ?? [];
   const liveWeakPoints = view?.learnerProfile?.weak_points ?? [];
 
   const liveRulesById = new Map(liveRules.map((rule) => [rule.id, rule]));
-  const rules: AttributionRuleEntry[] = effectiveSnapshot.rules.map((rule) => {
+  const rules: AttributionRuleEntry[] = (effectiveSnapshot?.rules ?? []).map((rule) => {
     const liveRule = liveRulesById.get(rule.id);
     const exactMatch = Boolean(
       liveRule && liveRule.instruction.trim() === rule.instruction.trim(),
     );
     return {
       id: rule.id,
-      // Always preserve the historical snapshot instruction; never mutate with live edits.
       instruction: rule.instruction,
       scope: rule.scope,
       pinned: exactMatch && liveRule ? liveRule.pinned : rule.pinned,
@@ -331,31 +354,33 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
   const liveWeakPointKeys = new Set(
     liveWeakPoints.map((wp) => `${wp.subject}:${wp.knowledge_point}`),
   );
-  const weakPoints: AttributionWeakPointEntry[] = effectiveSnapshot.weakPoints.map((wp) => ({
+  const weakPoints: AttributionWeakPointEntry[] = (effectiveSnapshot?.weakPoints ?? []).map((wp) => ({
     subject: wp.subject,
     knowledge_point: wp.knowledge_point,
     inLive: liveWeakPointKeys.has(`${wp.subject}:${wp.knowledge_point}`),
   }));
 
-  const snapshotGoals = effectiveSnapshot.goals;
+  const snapshotGoals = effectiveSnapshot?.goals ?? [];
 
   const snapshotDriftedFromLive = Boolean(
-    view && (
-      (effectiveSnapshot.rulesVersion > 0 && effectiveSnapshot.rulesVersion !== view.hardRules.version) ||
-      liveRules.length !== effectiveSnapshot.rules.length ||
-      liveRules.some((liveRule, idx) => {
-        const snapRule = effectiveSnapshot.rules[idx];
-        return (
-          !snapRule ||
-          snapRule.id !== liveRule.id ||
-          snapRule.instruction.trim() !== liveRule.instruction.trim()
-        );
-      })
-    ),
+    effectiveSnapshot &&
+      view && (
+        (effectiveSnapshot.rulesVersion > 0 && effectiveSnapshot.rulesVersion !== view.hardRules.version) ||
+        liveRules.length !== effectiveSnapshot.rules.length ||
+        liveRules.some((liveRule, idx) => {
+          const snapRule = effectiveSnapshot.rules[idx];
+          return (
+            !snapRule ||
+            snapRule.id !== liveRule.id ||
+            snapRule.instruction.trim() !== liveRule.instruction.trim()
+          );
+        })
+      ),
   );
 
   const sessionBaselineDriftedFromLive = Boolean(
-    view &&
+    effectiveSnapshot &&
+      view &&
       frozenSessionSnapshot && (
         frozenSessionSnapshot.rulesVersion !== view.hardRules.version ||
         liveRules.length !== frozenSessionSnapshot.includedRuleIds.length ||
@@ -365,14 +390,22 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
 
   const hasGlobalDrift = snapshotDriftedFromLive || sessionBaselineDriftedFromLive;
 
-  // 仅当真正生效了具体的学习规则、薄弱点或学习目标时才展示，不再渲染冷冰冰的「记忆内核 · 已注入」空标签
   const structuredCount = rules.length + weakPoints.length + snapshotGoals.length;
-  if (structuredCount === 0 && !lastRemovedRule) return null;
+  const hasMemorySection = structuredCount > 0 || Boolean(lastRemovedRule);
+  const hasSkillSection = skills.length > 0;
 
-  const pillSummaryLabel =
+  if (!hasMemorySection && !hasSkillSection) return null;
+
+  const memorySummaryLabel =
     structuredCount > 0
       ? t('memoryAttribution.appliedPreferences', { count: structuredCount })
       : t('memoryAttribution.preferencesUpdated');
+  const skillPillLabel = `${tSkills('skills:title', { defaultValue: '技能' })} · ${skillSummary}`;
+  const combinedLabel = hasMemorySection
+    ? hasSkillSection
+      ? `${memorySummaryLabel} · ${skillSummary}`
+      : memorySummaryLabel
+    : skillPillLabel;
 
   const handleRemoveRule = async (id: string) => {
     const targetRule = rules.find((r) => r.id === id);
@@ -446,186 +479,259 @@ export const MemoryKernelAttributionPill: React.FC<MemoryKernelAttributionPillPr
     <div className={cn('relative inline-flex shrink-0 items-center', className)}>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <button
+          <DsButton
+            variant="ghost"
+            size="sm"
             type="button"
-            data-testid="memory-kernel-attribution-pill"
+            data-testid={hasMemorySection ? 'memory-kernel-attribution-pill' : 'skill-attribution-pill'}
             aria-haspopup="dialog"
             className={cn(
-              'pointer-events-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md py-0.5 text-[11px] text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground',
-              compact ? 'px-1' : 'px-1.5',
+              'pointer-events-auto h-7 shrink-0 gap-1 whitespace-nowrap rounded-md text-xs font-normal text-muted-foreground/75 hover:bg-muted/50 hover:text-foreground',
+              compact ? 'px-1.5' : 'px-2',
               open && 'bg-muted/70 text-foreground',
             )}
-            title={t('memoryAttribution.pillTitle')}
+            title={
+              hasMemorySection
+                ? t('memoryAttribution.pillTitle')
+                : tSkills('skills:attribution.pillTitle', {
+                    defaultValue: '查看生成本条回复时使用的技能快照',
+                  })
+            }
           >
-            <Brain className="h-3 w-3 shrink-0 opacity-75" />
-            <span className={compact ? 'sr-only' : 'whitespace-nowrap'}>
-              {pillSummaryLabel}
+            {hasMemorySection ? <Brain className="h-3.5 w-3.5 shrink-0 opacity-75" /> : null}
+            {hasSkillSection ? <Lightning className="h-3.5 w-3.5 shrink-0 opacity-75" /> : null}
+            <span className={compact ? 'sr-only' : 'max-w-[220px] truncate whitespace-nowrap'}>
+              {combinedLabel}
             </span>
-          </button>
+          </DsButton>
         </PopoverTrigger>
 
         <PopoverContent
-          data-testid="memory-kernel-attribution-popover"
+          data-testid={hasMemorySection ? 'memory-kernel-attribution-popover' : 'skill-attribution-popover'}
           side="top"
           align="start"
           sideOffset={6}
           className="w-80 max-w-[90vw] p-3 text-xs text-popover-foreground"
         >
-          <div className="mb-2 flex items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 font-medium">
-                <Brain className="h-3.5 w-3.5 shrink-0 text-primary" />
-                <span>{t('memoryAttribution.panelTitle')}</span>
-              </div>
-              <p
-                data-testid="memory-kernel-attribution-subtitle"
-                className="text-[11px] leading-snug text-muted-foreground"
-              >
-                {t('memoryAttribution.panelSubtitle')}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-              aria-label={t('actions.close')}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {hasGlobalDrift && (
-            <div
-              data-testid="memory-kernel-frozen-drift-hint"
-              className="mb-2 rounded-md border border-border/50 bg-muted/40 px-2 py-1.5 text-[11px] leading-snug text-muted-foreground"
-            >
-              {t('memoryAttribution.deltaDriftHint', { liveCount: liveRules.length })}
-            </div>
-          )}
-
-          {rules.length > 0 && (
-            <div className="mb-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {t('memoryAttribution.hardRulesHeading')}
-              </div>
-              {rules.map((rule) => (
-                <div
-                  key={rule.id}
-                  className="flex items-start justify-between gap-2 rounded-md border border-border/40 bg-muted/30 px-2 py-1.5"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <span className="leading-snug text-foreground/90">{rule.instruction}</span>
-                    {!rule.inLive && (
-                      <div className="text-[10px] text-muted-foreground">
-                        {rule.replacedInLive
-                          ? t('memoryAttribution.updatedInGlobal', {
-                              defaultValue: '已更新（新规则自后续轮次生效）',
-                            })
-                          : t('memoryAttribution.removedFromGlobal')}
-                      </div>
-                    )}
+          {hasMemorySection ? (
+            <>
+              <div className="mb-2 flex items-start justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <Brain className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    <span>{t('memoryAttribution.panelTitle')}</span>
                   </div>
-                  {rule.inLive ? (
-                    <button
-                      type="button"
-                      disabled={busyKey === `rule:${rule.id}`}
-                      onClick={() => void handleRemoveRule(rule.id)}
-                      className="shrink-0 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                      aria-label={t('memoryAttribution.forgetRuleAria', {
-                        preview: rule.instruction.slice(0, 24),
-                      })}
-                      title={t('memoryAttribution.forgetRule')}
-                    >
-                      <Trash className="h-3 w-3" />
-                    </button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {lastRemovedRule && (
-            <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/10 px-2 py-1.5 text-xs">
-              <span className="truncate">
-                {t('memoryAttribution.removedRuleBanner', {
-                  instruction: lastRemovedRule.instruction,
-                })}
-              </span>
-              <button
-                type="button"
-                disabled={busyKey === 'rule:undo'}
-                onClick={() => void handleUndoRemovedRule()}
-                className="shrink-0 font-medium text-primary hover:underline"
-              >
-                {t('memoryAttribution.undo')}
-              </button>
-            </div>
-          )}
-
-          {weakPoints.length > 0 && (
-            <div className="mb-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {t('memoryAttribution.weakPointsHeading')}
-              </div>
-              {weakPoints.slice(0, 5).map((wp) => {
-                const key = `${wp.subject}:${wp.knowledge_point}`;
-                return (
-                  <div
-                    key={key}
-                    className="flex items-center justify-between gap-2 rounded-md border border-border/40 bg-muted/30 px-2 py-1"
+                  <p
+                    data-testid="memory-kernel-attribution-subtitle"
+                    className="text-xs leading-snug text-muted-foreground"
                   >
-                    <span className="truncate">
-                      {wp.subject ? (
-                        <span className="text-muted-foreground">
-                          [{formatAttributionSubject(wp.subject, i18n.language)}]{' '}
-                        </span>
-                      ) : null}
-                      {wp.knowledge_point}
-                    </span>
-                    {wp.inLive ? (
-                      <button
-                        type="button"
-                        disabled={busyKey === `wp:${key}`}
-                        onClick={() => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point)}
-                        className="shrink-0 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                        title={t('memoryAttribution.markMasteredTitle')}
-                      >
-                        <Trash className="h-3 w-3" />
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {rules.length === 0 && weakPoints.length === 0 && snapshotGoals.length > 0 && (
-            <div className="mb-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">
-                {t('memoryAttribution.goalsHeading')}
-              </div>
-              {snapshotGoals.slice(0, 3).map((goalItem) => (
-                <div
-                  key={goalItem.goal}
-                  className="rounded-md border border-border/40 bg-muted/30 px-2 py-1 text-foreground/90"
-                >
-                  {goalItem.goal}
+                    {t('memoryAttribution.panelSubtitle')}
+                  </p>
                 </div>
-              ))}
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  className="h-6 w-6 rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                  aria-label={t('actions.close')}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </DsButton>
+              </div>
+
+              {hasGlobalDrift && (
+                <div
+                  data-testid="memory-kernel-frozen-drift-hint"
+                  className="mb-2 rounded-md border border-border/50 bg-muted/40 px-2 py-1.5 text-xs leading-snug text-muted-foreground"
+                >
+                  {t('memoryAttribution.deltaDriftHint', { liveCount: liveRules.length })}
+                </div>
+              )}
+
+              {rules.length > 0 && (
+                <div className="mb-2 space-y-1">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {t('memoryAttribution.hardRulesHeading')}
+                  </div>
+                  {rules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="flex items-start justify-between gap-2 rounded-md border border-border/40 bg-muted/30 px-2 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <span className="leading-snug text-foreground/90">{rule.instruction}</span>
+                        {!rule.inLive && (
+                          <div className="text-xs text-muted-foreground">
+                            {rule.replacedInLive
+                              ? t('memoryAttribution.updatedInGlobal', {
+                                  defaultValue: '已更新（新规则自后续轮次生效）',
+                                })
+                              : t('memoryAttribution.removedFromGlobal')}
+                          </div>
+                        )}
+                      </div>
+                      {rule.inLive ? (
+                        <DsButton
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
+                          type="button"
+                          disabled={busyKey === `rule:${rule.id}`}
+                          onClick={() => void handleRemoveRule(rule.id)}
+                          className="h-6 w-6 shrink-0 rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          aria-label={t('memoryAttribution.forgetRuleAria', {
+                            preview: rule.instruction.slice(0, 24),
+                          })}
+                          title={t('memoryAttribution.forgetRule')}
+                        >
+                          <Trash className="h-3 w-3" />
+                        </DsButton>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {lastRemovedRule && (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/10 px-2 py-1.5 text-xs">
+                  <span className="truncate">
+                    {t('memoryAttribution.removedRuleBanner', {
+                      instruction: lastRemovedRule.instruction,
+                    })}
+                  </span>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    disabled={busyKey === 'rule:undo'}
+                    onClick={() => void handleUndoRemovedRule()}
+                    className="h-6 shrink-0 px-1.5 text-xs font-medium text-primary hover:underline"
+                  >
+                    {t('memoryAttribution.undo')}
+                  </DsButton>
+                </div>
+              )}
+
+              {weakPoints.length > 0 && (
+                <div className="mb-2 space-y-1">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {t('memoryAttribution.weakPointsHeading')}
+                  </div>
+                  {weakPoints.slice(0, 5).map((wp) => {
+                    const key = `${wp.subject}:${wp.knowledge_point}`;
+                    return (
+                      <div
+                        key={key}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border/40 bg-muted/30 px-2 py-1"
+                      >
+                        <span className="truncate">
+                          {wp.subject ? (
+                            <span className="text-muted-foreground">
+                              [{formatAttributionSubject(wp.subject, i18n.language)}]{' '}
+                            </span>
+                          ) : null}
+                          {wp.knowledge_point}
+                        </span>
+                        {wp.inLive ? (
+                          <DsButton
+                            variant="ghost"
+                            size="icon"
+                            iconOnly
+                            type="button"
+                            disabled={busyKey === `wp:${key}`}
+                            onClick={() => void handleRemoveWeakPoint(wp.subject, wp.knowledge_point)}
+                            className="h-6 w-6 shrink-0 rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            aria-label={t('memoryAttribution.markMasteredTitle')}
+                            title={t('memoryAttribution.markMasteredTitle')}
+                          >
+                            <Trash className="h-3 w-3" />
+                          </DsButton>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {rules.length === 0 && weakPoints.length === 0 && snapshotGoals.length > 0 && (
+                <div className="mb-2 space-y-1">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {t('memoryAttribution.goalsHeading')}
+                  </div>
+                  {snapshotGoals.slice(0, 3).map((goalItem) => (
+                    <div
+                      key={goalItem.goal}
+                      className="rounded-md border border-border/40 bg-muted/30 px-2 py-1 text-foreground/90"
+                    >
+                      {goalItem.goal}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="mb-2 flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <Lightning className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span>
+                    {tSkills('skills:attribution.panelTitle', { defaultValue: '本轮已使用技能' })}
+                  </span>
+                </div>
+                <p className="text-xs leading-snug text-muted-foreground">
+                  {tSkills('skills:attribution.panelSubtitle', {
+                    defaultValue: '此快照固定记录本条回复生效的技能，后续解绑或切换不会改变历史记录。',
+                  })}
+                </p>
+              </div>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                type="button"
+                onClick={() => setOpen(false)}
+                className="h-6 w-6 rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                aria-label={t('actions.close')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </DsButton>
             </div>
           )}
 
-          <div className="mt-2 border-t border-border/40 pt-2">
-            <button
-              type="button"
-              data-testid="memory-kernel-open-settings"
-              onClick={handleOpenMemorySettings}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary/10"
+          {hasSkillSection && (
+            <div
+              data-testid="skill-attribution-section"
+              className={cn(hasMemorySection && 'mt-2 border-t border-border/40 pt-2')}
             >
-              <SlidersHorizontal className="h-3 w-3 shrink-0" />
-              <span>{t('memoryAttribution.openSettings')}</span>
-            </button>
-          </div>
+              {hasMemorySection && (
+                <div className="mb-1.5 flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                  <Lightning className="h-3 w-3 shrink-0 text-primary" />
+                  <span>
+                    {tSkills('skills:attribution.panelTitle', { defaultValue: '本轮已使用技能' })}
+                  </span>
+                </div>
+              )}
+              <SkillAttributionItemsList skills={skills} formatSourceLabel={formatSourceLabel} />
+            </div>
+          )}
+
+          {hasMemorySection && (
+            <div className="mt-2 border-t border-border/40 pt-2">
+              <DsButton
+                variant="ghost"
+                size="sm"
+                type="button"
+                data-testid="memory-kernel-open-settings"
+                onClick={handleOpenMemorySettings}
+                className="h-7 w-full justify-center gap-1.5 rounded-md px-2 text-xs font-medium text-primary hover:bg-primary/10"
+              >
+                <SlidersHorizontal className="h-3 w-3 shrink-0" />
+                <span>{t('memoryAttribution.openSettings')}</span>
+              </DsButton>
+            </div>
+          )}
         </PopoverContent>
       </Popover>
     </div>

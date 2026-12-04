@@ -978,7 +978,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                     }
                   }}
                 >
-                  <div className="flex items-center justify-between gap-2 border-b border-border/40 pb-2">
+                  <div className="flex min-h-9 items-center justify-between gap-2 border-b border-border/40 pb-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Lightning size={14} className="shrink-0 text-primary" aria-hidden="true" />
                       <span className="font-semibold text-sm truncate">
@@ -1061,7 +1061,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                           placeholder={t('pdf:selection.quick_card_front_placeholder', {
                             defaultValue: '输入提问或关键词…',
                           })}
-                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary"
+                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                           autoFocus
                         />
                       </label>
@@ -1081,7 +1081,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                           placeholder={t('pdf:selection.quick_card_back_placeholder', {
                             defaultValue: '输入答案或原文摘录…',
                           })}
-                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary"
+                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                         />
                       </label>
                     </>
@@ -1099,7 +1099,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                             size="sm"
                             data-testid="pdf-quick-card-wrap-cloze"
                             onClick={handleWrapCloze}
-                            className="!h-6 !px-2 text-2xs text-primary"
+                            className="lg:h-6 px-2 text-2xs text-primary"
                           >
                             {t('pdf:selection.quick_card_wrap_cloze', { defaultValue: '设为填空' })}
                           </DsButton>
@@ -1117,7 +1117,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                           placeholder={t('pdf:selection.quick_card_cloze_placeholder', {
                             defaultValue: '选中文字后点击「设为填空」…',
                           })}
-                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary"
+                          className="w-full resize-none rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                           autoFocus
                         />
                       </div>
@@ -1137,7 +1137,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                           placeholder={t('pdf:selection.quick_card_extra_placeholder', {
                             defaultValue: '补充理解或例子（来源回链会自动附带）…',
                           })}
-                          className="w-full rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary"
+                          className="w-full rounded-md border border-border/50 bg-background/80 px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-primary [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                         />
                       </label>
                     </>
@@ -1165,7 +1165,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-end gap-1.5 border-t border-border/40 pt-2">
+                  <div className="flex min-h-9 items-center justify-end gap-1.5 border-t border-border/40 pt-1.5">
                     <DsButton
                       variant="ghost"
                       size="sm"

@@ -10,14 +10,17 @@
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { cn } from '@/utils/cn';
-import { CustomScrollArea } from './custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor24, coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { UiPresence } from '@/components/ui/UiPresence';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
   MagnifyingGlass,
+  Funnel,
   Check,
   CheckCircle,
   X,
@@ -56,14 +59,12 @@ import {
 import { QuestionInlineEditor } from './QuestionInlineEditor';
 import { QuestionMaterialView, buildDisplayGroups, type QuestionDisplayGroup } from './QuestionMaterialView';
 import { QuestionStructureManager } from './QuestionStructureManager';
+import { QuestionPreviewSnippet } from './question-bank/QuestionPreviewSnippet';
 import { UnifiedDragDropZone } from '@/components/shared/UnifiedDragDropZone';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { EXAM_DOCUMENT_TYPE, EXAM_IMAGE_TYPE } from './ExamSheetUploader';
 import { getQuestionTypeMeta, QUESTION_TYPE_ORDER, type ExtendedQuestionType } from './questionTypeMeta';
-import katex from 'katex';
-import { ensureKatexStyles } from '@/utils/lazyStyles';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { getErrorMessage } from '@/utils/errorUtils';
 
 export const QBANK_LIST_DEFAULT_PAGE_SIZE = 50;
 export const QBANK_LIST_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
@@ -324,79 +325,9 @@ const readStoredViewType = (): 'grid' | 'list' => {
   }
 };
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/** 搜索命中高亮：按 query 切分并用 <mark> 包裹命中片段 */
-/** 题干公式：$$…$$ 或 $…$（题干里货币写法罕见，按宽松规则匹配，`$A$` 也要渲染） */
-const QUESTION_MATH_RE = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
-
-const escapePreviewHtml = (str: string) =>
-  str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
-/** 转义普通文本片段并渲染常见行内加粗（**text**），避免题库列表裸露原始星号 */
-const formatPreviewSegmentHtml = (segment: string): string => {
-  const escaped = escapePreviewHtml(segment);
-  if (!escaped.includes('**')) return escaped;
-  return escaped.replace(/\*\*([^*\n]+?)\*\*/g, '<strong class="font-semibold text-foreground">$1</strong>');
-};
-
-/** 清理题干预览中的 Markdown 加粗标记（用于搜索高亮纯文本路径） */
-const stripPreviewMarkdownBold = (text: string): string =>
-  text.includes('**') ? text.replace(/\*\*([^*\n]+?)\*\*/g, '$1') : text;
-
-/** 题干文本 → HTML（公式经 KaTeX、**加粗** 转 <strong>，其余转义）；无公式且无加粗返回 null */
-function renderQuestionPreviewHtml(text: string): string | null {
-  if (!text || (!text.includes('$') && !text.includes('**'))) return null;
-  let html = '';
-  let last = 0;
-  let hasMath = false;
-  if (text.includes('$')) {
-    for (const match of text.matchAll(QUESTION_MATH_RE)) {
-      const latex = (match[1] ?? match[2] ?? '').trim();
-      if (!latex) continue;
-      hasMath = true;
-      html += formatPreviewSegmentHtml(text.slice(last, match.index));
-      // 预览是两行截断的卡片摘要：块公式一律按行内渲染，避免撑高卡片
-      html += katex.renderToString(latex, { throwOnError: false, strict: false, trust: false, displayMode: false });
-      last = match.index! + match[0].length;
-    }
-  }
-  const tail = formatPreviewSegmentHtml(text.slice(last));
-  if (!hasMath && !tail.includes('<strong')) return null;
-  return html + tail;
-}
-
-/** 题干预览：渲染公式与加粗（避免显示原始 LaTeX 与 ** 源码） */
-const MathPreviewText: React.FC<{ text: string }> = ({ text }) => {
-  const html = useMemo(() => renderQuestionPreviewHtml(text), [text]);
-  const hasMath = Boolean(html && text.includes('$'));
-  useEffect(() => {
-    if (hasMath) ensureKatexStyles();
-  }, [hasMath]);
-  if (!html) return <>{text}</>;
-  return <span dangerouslySetInnerHTML={{ __html: html }} />;
-};
-
-const HighlightText: React.FC<{ text: string; query?: string }> = ({ text, query }) => {
-  const trimmed = query?.trim();
-  if (!trimmed) return <MathPreviewText text={text} />;
-  const cleanText = stripPreviewMarkdownBold(text);
-  const parts = cleanText.split(new RegExp(`(${escapeRegExp(trimmed)})`, 'ig'));
-  if (parts.length === 1) return <MathPreviewText text={text} />;
-  return (
-    <>
-      {parts.map((part, i) =>
-        part.toLowerCase() === trimmed.toLowerCase() ? (
-          <mark key={i} className="rounded-[2px] bg-warning/30 px-0 text-inherit">
-            {part}
-          </mark>
-        ) : (
-          <React.Fragment key={i}>{part}</React.Fragment>
-        )
-      )}
-    </>
-  );
-};
+const HighlightText: React.FC<{ text: string; query?: string }> = ({ text, query }) => (
+  <QuestionPreviewSnippet text={text} query={query} />
+);
 
 /** 列表进入 stagger：延迟随索引递增，封顶避免长列表尾部等待过久 */
 const staggerStyle = (index: number): React.CSSProperties => ({
@@ -418,11 +349,10 @@ const RowHoverActions: React.FC<{
 }> = ({ question, dense, onViewAnswer, onEdit, onToggleFavorite, favoriteLoading, onDeleteAction, deleteArmed, deleteLoading }) => {
   const { t } = useTranslation(['practice', 'exam_sheet', 'learningHub', 'common']);
   const iconSize = dense ? 12 : 14;
-  // 触屏命中区放大到 40px，负 margin 抵消占位保持布局紧凑
   const buttonClass = cn(
     dense ? '!w-5 !h-5' : '!w-6 !h-6',
-    '!p-0 opacity-70 group-hover:opacity-100 focus-visible:opacity-100',
-    '[@media(pointer:coarse)]:opacity-85 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:-m-2',
+    '!min-h-0 !min-w-0 !p-0 opacity-70 group-hover:opacity-100 focus-visible:opacity-100',
+    coarseHitClassFor24,
     'hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground'
   );
   return (
@@ -470,7 +400,7 @@ const RowHoverActions: React.FC<{
             variant="danger" size="sm"
             disabled={deleteLoading}
             onClick={(e) => { e.stopPropagation(); onDeleteAction(); }}
-            className="!h-5 !px-1.5 !py-0 text-2xs opacity-100 [@media(pointer:coarse)]:!h-11"
+            className={cn('!h-5 !min-h-0 !px-1.5 !py-0 text-2xs opacity-100', coarseHitClassFor24)}
             aria-label={t('learningHub:exam.library.confirmDeleteShort')}
           >
             {deleteLoading ? <CircleNotch size={10} className="animate-spin" /> : <Trash size={10} />}
@@ -596,7 +526,7 @@ const QuestionGridCard: React.FC<{
         )}
       </div>
       
-      <CaretRight size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground/0 group-hover:text-muted-foreground/50 [@media(pointer:coarse)]:text-muted-foreground/40 transition-colors" />
+      <CaretRight size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground/0 group-hover:text-muted-foreground/50 transition-colors" />
     </div>
   );
 };
@@ -697,7 +627,7 @@ const QuestionListRow: React.FC<{
         )}
       </div>
       
-      <CaretRight size={14} className="text-muted-foreground/0 group-hover:text-muted-foreground/50 [@media(pointer:coarse)]:text-muted-foreground/40 transition-colors flex-shrink-0" />
+      <CaretRight size={14} className="text-muted-foreground/0 group-hover:text-muted-foreground/50 transition-colors flex-shrink-0" />
     </div>
   );
 };
@@ -1611,7 +1541,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   if (onStartGroupPractice) onStartGroupPractice(memberIds);
                   else handleQuestionClick(listIndex);
                 }}
-                className="!h-auto !px-1.5 !py-0.5 [@media(pointer:coarse)]:!min-h-11 text-xs text-primary hover:bg-primary/10"
+                className={cn('!h-auto !min-h-0 !px-1.5 !py-0.5 text-xs text-primary hover:bg-primary/10', coarseHitClassFor24)}
               >
                 <Play size={11} weight="fill" className="mr-1" />
                 {t('practice:questionBank.practiceGroup', { defaultValue: '练习本组' })}
@@ -1734,7 +1664,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
         </div>
       </div>
     ) : (
-      <CustomScrollArea
+      <ScrollArea
+        applyDefaultViewportClassName={false}
         className={cn('h-full', className)}
         viewportClassName="flex min-h-full flex-col px-4 py-10"
       >
@@ -1828,7 +1759,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                       data-testid="qbank-confirm-pending-draft"
                       disabled={confirmingDraftJobId !== null}
                       onClick={() => void onConfirmPendingDraft(primaryDraft)}
-                      className="gap-1.5 text-xs [@media(pointer:coarse)]:!min-h-11"
+                      className="gap-1.5 text-xs"
                     >
                       {confirmingDraftJobId === primaryDraft.job_id ? (
                         <CircleNotch size={14} className="animate-spin" />
@@ -1851,7 +1782,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                       data-testid="qbank-review-pending-draft"
                       disabled={confirmingDraftJobId === primaryDraft.job_id}
                       onClick={() => onReviewPendingDraft(primaryDraft)}
-                      className="gap-1.5 text-xs [@media(pointer:coarse)]:!min-h-11"
+                      className="gap-1.5 text-xs"
                     >
                       <span>{t('exam_sheet:uploader.review_pending_draft', { defaultValue: '逐题审阅' })}</span>
                     </DsButton>
@@ -1965,7 +1896,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           </div>
         )}
         </div>
-      </CustomScrollArea>
+      </ScrollArea>
     );
 
     // 整个启动台都是拖放目标：拖入文件直接进入识别导入流程
@@ -1987,13 +1918,19 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     return launcher;
   }
   
+  const activeDimensionFilterCount =
+    (statusFilter !== 'all' ? 1 : 0) +
+    (difficultyFilter !== 'all' ? 1 : 0) +
+    (typeFilter !== 'all' ? 1 : 0) +
+    (tagFilter !== 'all' ? 1 : 0);
+
   return (
     <div className={cn('flex h-full w-full min-w-0 max-w-full flex-col', className)} aria-busy={isLoading}>
-      {/* 单行/双行自适应轻顶栏（容器查询驱动，避免 628px 桌面分屏压扁筛选胶囊） */}
-      <div className="@container/qbank-toolbar w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background/95 px-3 @[560px]/qbank-toolbar:px-4 py-2 backdrop-blur-sm">
-        <div className="flex w-full min-w-0 max-w-full flex-wrap @[960px]/qbank-toolbar:flex-nowrap items-center gap-x-2 gap-y-1.5">
-          {/* 左侧：紧凑搜索框（窄容器独占首行全宽，避免被工具按钮挤成 ~100px） */}
-          <div className="order-1 relative basis-full @[560px]/qbank-toolbar:basis-auto @[560px]/qbank-toolbar:flex-initial @[560px]/qbank-toolbar:w-52 @[960px]/qbank-toolbar:w-56 min-w-0 @[560px]/qbank-toolbar:max-w-xs">
+      {/* 紧凑单行顶栏：宽容器内联展示筛选轨，窄容器自动收纳进筛选 Popover */}
+      <div className="@container/qbank-toolbar w-full min-w-0 max-w-full flex-shrink-0 border-b border-border/35 bg-background px-3 @[560px]/qbank-toolbar:px-4 py-1.5">
+        <div className="flex w-full min-w-0 max-w-full flex-nowrap items-center gap-1.5">
+          {/* 左侧：紧凑单行搜索框 */}
+          <div className="relative min-w-0 flex-1 @[780px]/qbank-toolbar:flex-initial @[780px]/qbank-toolbar:w-52 @[960px]/qbank-toolbar:w-60">
             <MagnifyingGlass size={15} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" />
             <Input
               type="search"
@@ -2008,7 +1945,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               }}
               placeholder={t('practice:questionBank.searchPlaceholder')}
               className={cn(
-                'pl-8 h-8 [@media(pointer:coarse)]:!h-11 bg-muted/30 border-transparent focus:border-border focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors text-xs sm:text-sm [@media(pointer:coarse)]:text-base',
+                'pl-8 h-8 bg-muted/30 border-transparent focus:border-border focus:bg-muted/20 focus-visible:ring-0 focus-visible:ring-offset-0 transition-colors text-base sm:text-xs',
                 '[&::-webkit-search-cancel-button]:hidden',
                 (searchQuery || isLoading) && 'pr-7'
               )}
@@ -2025,7 +1962,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="icon"
                 iconOnly
                 onClick={handleSearchClear}
-                className="!absolute !right-1 !top-1/2 !-translate-y-1/2 !h-5 !w-5 !p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                className={cn('!absolute !right-1 !top-1/2 !-translate-y-1/2 !h-5 !w-5 !min-h-0 !min-w-0 !p-0 text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]', coarseHitClassFor24)}
                 aria-label={t('learningHub:exam.library.clearSearch')}
                 title={t('learningHub:exam.library.clearSearch')}
               >
@@ -2034,8 +1971,121 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             ) : null}
           </div>
 
-          {/* 中间：单行横向不折行滚动的状态/难度/题型微胶囊 + 右侧渐隐滑动提示 + 常驻筛选计数与清空 */}
-          <div className="order-3 @[960px]/qbank-toolbar:order-2 w-full @[960px]/qbank-toolbar:w-auto @[960px]/qbank-toolbar:flex-1 min-w-0 max-w-full flex items-center gap-1.5">
+          {/* 窄屏/窄分栏：筛选自动收纳进 Popover */}
+          <div className="flex @[780px]/qbank-toolbar:hidden flex-shrink-0 items-center">
+            <Popover>
+              <PopoverTrigger asChild>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  data-testid="qbank-filter-popover-trigger"
+                  aria-label={t('common:actions.filter', { defaultValue: '筛选' })}
+                  title={t('common:actions.filter', { defaultValue: '筛选' })}
+                  className={cn(
+                    '!h-7 !min-h-0 !px-2 !py-0 gap-1 rounded-md text-xs flex-shrink-0',
+                    coarseHitClassFor28,
+                    activeDimensionFilterCount > 0
+                      ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]',
+                  )}
+                >
+                  <Funnel size={14} />
+                  {activeDimensionFilterCount > 0 && (
+                    <span className="font-mono text-2xs tabular-nums">{activeDimensionFilterCount}</span>
+                  )}
+                </DsButton>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 max-w-[calc(100vw-1.5rem)] space-y-3 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    {t('common:actions.filter', { defaultValue: '筛选' })}
+                  </span>
+                  {hasActiveFilters && (
+                    <DsButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={clearFilters}
+                      className="!h-6 !min-h-0 !px-1.5 text-xs text-primary hover:bg-primary/10"
+                    >
+                      {t('learningHub:exam.library.clearAllFilters')}
+                    </DsButton>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('all')} className={cn('!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'all' ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                    {t('practice:questionBank.all')} <span className="font-mono ml-0.5">{questions.length}</span>
+                  </DsButton>
+                  {stats && (stats.newCount > 0 || statusFilter === 'new') && (
+                    <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('new')} className={cn('!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'new' ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                      {t('practice:questionBank.newQuestions')} <span className="font-mono ml-0.5">{stats.newCount}</span>
+                    </DsButton>
+                  )}
+                  {stats && (stats.review > 0 || statusFilter === 'review') && (
+                    <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('review')} className={cn('!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'review' ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                      {t('practice:questionBank.needsReview')} <span className="font-mono ml-0.5">{stats.review}</span>
+                    </DsButton>
+                  )}
+                  {stats && (stats.mastered > 0 || statusFilter === 'mastered') && (
+                    <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('mastered')} className={cn('!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'mastered' ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                      {t('practice:questionBank.masteredFilter')} <span className="font-mono ml-0.5">{stats.mastered}</span>
+                    </DsButton>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1 border-t border-border/35 pt-2">
+                  {(['easy', 'medium', 'hard', 'very_hard'] as const).map((diff) => {
+                    const keyMap = { easy: 'easy', medium: 'medium', hard: 'hard', very_hard: 'veryHard' } as const;
+                    return (
+                      <DsButton key={diff} variant="ghost" size="sm" onClick={() => handleDifficultyToggle(diff)} className={cn('!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs', difficultyFilter === diff ? 'bg-foreground/[0.08] font-medium text-foreground' : 'text-muted-foreground hover:text-foreground')}>
+                        {t(`practice:questionBank.difficultyShort.${keyMap[diff]}`)}
+                      </DsButton>
+                    );
+                  })}
+                </div>
+                {presentTypes.length >= 2 && (
+                  <div className="flex flex-wrap gap-1 border-t border-border/35 pt-2">
+                    {presentTypes.map((type) => {
+                      const meta = getQuestionTypeMeta(type);
+                      return (
+                        <DsButton
+                          key={type}
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleTypeToggle(type as QuestionType)}
+                          aria-pressed={typeFilter === type}
+                          className={cn(
+                            '!h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                            typeFilter === type
+                              ? 'bg-foreground/[0.08] font-medium text-foreground'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {t(meta.labelKey)}
+                        </DsButton>
+                      );
+                    })}
+                  </div>
+                )}
+                {!useBackendFilter && presentTags.length > 0 && (
+                  <div className="border-t border-border/35 pt-2">
+                    <AppSelect
+                      ariaLabel={t('practice:questionBank.tagFilter', { defaultValue: '按标签筛选' })}
+                      value={tagFilter}
+                      onValueChange={(nextValue) => handleTagChange(nextValue || 'all')}
+                      options={tagFilterOptions}
+                      size="sm"
+                      variant="outline"
+                      width={240}
+                      align="start"
+                      className="w-full text-xs"
+                    />
+                  </div>
+                )}
+              </PopoverContent>
+            </Popover>
+          </div>
+
+          {/* 宽容器中间：单行横向不折行滚动的状态/难度/题型/标签微胶囊 */}
+          <div className="hidden @[780px]/qbank-toolbar:flex flex-1 min-w-0 max-w-full items-center gap-1.5">
             <div className="relative flex min-w-0 max-w-full flex-1 items-center">
               <div
                 ref={filterStripRef}
@@ -2044,37 +2094,37 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 style={filterMaskImage ? { maskImage: filterMaskImage, WebkitMaskImage: filterMaskImage } : undefined}
                 className="flex min-w-0 max-w-full flex-1 flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain pr-5 scrollbar-none"
               >
-              <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('all')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'all' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+              <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('all')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', coarseHitClassFor28, statusFilter === 'all' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.all')} <span className="font-mono ml-0.5">{questions.length}</span>
               </DsButton>
               {stats && (stats.newCount > 0 || statusFilter === 'new') && (
-                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('new')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'new' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('new')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', coarseHitClassFor28, statusFilter === 'new' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                   {t('practice:questionBank.newQuestions')} <span className="font-mono ml-0.5">{stats.newCount}</span>
                 </DsButton>
               )}
               {stats && (stats.review > 0 || statusFilter === 'review') && (
-                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('review')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'review' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('review')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', coarseHitClassFor28, statusFilter === 'review' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                   {t('practice:questionBank.needsReview')} <span className="font-mono ml-0.5">{stats.review}</span>
                 </DsButton>
               )}
               {stats && (stats.mastered > 0 || statusFilter === 'mastered') && (
-                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('mastered')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs tabular-nums', statusFilter === 'mastered' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+                <DsButton variant="ghost" size="sm" onClick={() => handleStatusToggle('mastered')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs tabular-nums', coarseHitClassFor28, statusFilter === 'mastered' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                   {t('practice:questionBank.masteredFilter')} <span className="font-mono ml-0.5">{stats.mastered}</span>
                 </DsButton>
               )}
 
               <div className="w-px h-3 bg-border/45 mx-0.5 flex-shrink-0" aria-hidden="true" />
 
-              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('easy')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs', difficultyFilter === 'easy' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('easy')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs', coarseHitClassFor28, difficultyFilter === 'easy' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.difficultyShort.easy')}
               </DsButton>
-              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('medium')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs', difficultyFilter === 'medium' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('medium')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs', coarseHitClassFor28, difficultyFilter === 'medium' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.difficultyShort.medium')}
               </DsButton>
-              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('hard')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs', difficultyFilter === 'hard' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('hard')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs', coarseHitClassFor28, difficultyFilter === 'hard' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.difficultyShort.hard')}
               </DsButton>
-              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('very_hard')} className={cn('ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs', difficultyFilter === 'very_hard' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
+              <DsButton variant="ghost" size="sm" onClick={() => handleDifficultyToggle('very_hard')} className={cn('ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs', coarseHitClassFor28, difficultyFilter === 'very_hard' ? 'bg-foreground/[0.07] text-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]')}>
                 {t('practice:questionBank.difficultyShort.veryHard')}
               </DsButton>
 
@@ -2091,7 +2141,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                         size="sm"
                         onClick={() => handleTypeToggle(type as QuestionType)}
                         className={cn(
-                          'ui-state-colors flex-shrink-0 !h-7 !px-2 !py-0 !rounded-md text-xs',
+                          'ui-state-colors flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 !rounded-md text-xs',
+                          coarseHitClassFor28,
                           typeFilter === type
                             ? 'bg-foreground/[0.07] text-foreground font-medium'
                             : 'text-muted-foreground hover:text-foreground hover:bg-foreground/[0.035]'
@@ -2142,7 +2193,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               )}
             </div>
 
-            {/* 常驻右侧的匹配计数 + 一键清除筛选（列表为空时由空态单一入口承载，不重复按钮） */}
+            {/* 常驻右侧的匹配计数 + 一键清除筛选 */}
             {hasActiveFilters && filteredQuestions.length > 0 && (
               <div className="flex flex-shrink-0 items-center gap-1.5 border-l border-border/35 pl-1.5">
                 {!useBackendFilter && (
@@ -2154,7 +2205,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={clearFilters}
-                  className="flex-shrink-0 !h-7 !px-2 !py-0 text-xs text-primary hover:bg-primary/10 gap-1"
+                  className={cn('flex-shrink-0 !h-7 !min-h-0 !px-2 !py-0 text-xs text-primary hover:bg-primary/10 gap-1', coarseHitClassFor28)}
                 >
                   <X size={12} />
                   {t('learningHub:exam.library.clearAllFilters')}
@@ -2164,8 +2215,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
           </div>
 
           {/* 右侧：收藏、结构管理、批量管理、列表/网格切换、开始练习 */}
-          <div className="order-2 lg:order-3 w-full sm:w-auto sm:ml-auto lg:ml-0 min-w-0 max-w-full flex flex-wrap lg:flex-nowrap items-center justify-end gap-1 lg:flex-shrink-0">
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleFavoriteToggle} className={cn('!h-7 !w-7 !p-1.5 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 flex-shrink-0', showFavoriteOnly ? 'bg-warning/20 text-warning' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]')} aria-label={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })} title={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })}>
+          <div className="ml-auto flex flex-nowrap items-center justify-end gap-1 flex-shrink-0">
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleFavoriteToggle} className={cn('!h-7 !w-7 !min-h-0 !min-w-0 !p-1.5 flex-shrink-0', coarseHitClassFor28, showFavoriteOnly ? 'bg-warning/20 text-warning' : 'text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]')} aria-label={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })} title={t('learningHub:exam.tab.favorites', { defaultValue: '收藏' })}>
               <Star className={cn('w-4 h-4', showFavoriteOnly && 'fill-current')} />
             </DsButton>
 
@@ -2179,14 +2230,14 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   if (!requestInlineEditorDiscard({ kind: 'callback', run: openManager })) return;
                   openManager();
                 }}
-                className="!h-7 !px-2 !py-0 [@media(pointer:coarse)]:!h-11 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] flex-shrink-0"
+                className={cn('!h-7 !min-h-0 !px-2 !py-0 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] flex-shrink-0', coarseHitClassFor28)}
                 aria-label={t('practice:questionBank.structure.trigger', { defaultValue: '题组与材料' })}
                 aria-haspopup="dialog"
                 aria-expanded={structureManagerOpen}
                 title={t('practice:questionBank.structure.trigger', { defaultValue: '题组与材料' })}
               >
-                <TreeStructure size={14} className="sm:mr-1" />
-                <span className="hidden sm:inline">
+                <TreeStructure size={14} className="@[620px]/qbank-toolbar:mr-1" />
+                <span className="hidden @[620px]/qbank-toolbar:inline">
                   {t('practice:questionBank.structure.trigger', { defaultValue: '题组与材料' })}
                 </span>
               </DsButton>
@@ -2202,11 +2253,11 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   if (!requestInlineEditorDiscard({ kind: 'callback', run: openBatchMode })) return;
                   openBatchMode();
                 }}
-                className="!h-7 !px-2 !py-0 [@media(pointer:coarse)]:!h-11 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] flex-shrink-0"
+                className={cn('!h-7 !min-h-0 !px-2 !py-0 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] flex-shrink-0', coarseHitClassFor28)}
                 aria-label={t('exam_sheet:questionBank.manage', { defaultValue: '管理' })}
               >
-                <ListChecks size={14} className="sm:mr-1" />
-                <span className="hidden sm:inline">{t('exam_sheet:questionBank.manage')}</span>
+                <ListChecks size={14} className="@[620px]/qbank-toolbar:mr-1" />
+                <span className="hidden @[620px]/qbank-toolbar:inline">{t('exam_sheet:questionBank.manage')}</span>
               </DsButton>
             )}
 
@@ -2215,7 +2266,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => handleViewTypeChange('list')}
-                className={cn('ui-state-colors h-6 w-6 p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11', viewType === 'list' && 'bg-background shadow-sm')}
+                className={cn('ui-state-colors !h-6 !w-6 !min-h-0 !min-w-0 !p-0', coarseHitClassFor24, viewType === 'list' && 'bg-background shadow-sm')}
                 aria-label={t('learningHub:exam.library.listView')}
                 title={t('learningHub:exam.library.listView')}
               >
@@ -2225,7 +2276,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => handleViewTypeChange('grid')}
-                className={cn('ui-state-colors h-6 w-6 p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11', viewType === 'grid' && 'bg-background shadow-sm')}
+                className={cn('ui-state-colors !h-6 !w-6 !min-h-0 !min-w-0 !p-0', coarseHitClassFor24, viewType === 'grid' && 'bg-background shadow-sm')}
                 aria-label={t('learningHub:exam.library.gridView')}
                 title={t('learningHub:exam.library.gridView')}
               >
@@ -2239,10 +2290,10 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="sm"
                 disabled={paginatedQuestions.length === 0}
                 onClick={() => handleQuestionClick(0)}
-                className="!h-7 !px-2.5 !py-0 [@media(pointer:coarse)]:!h-11 max-w-full rounded-lg border-primary/40 bg-primary/15 text-xs font-medium text-primary hover:bg-primary/25 gap-1 flex-shrink-0"
+                className={cn('!h-7 !min-h-0 !px-2.5 !py-0 max-w-full rounded-lg text-xs font-medium gap-1 flex-shrink-0', coarseHitClassFor28)}
               >
                 <Play size={12} weight="fill" />
-                <span>{t('practice:questionBank.startPractice')}</span>
+                <span className="hidden @[480px]/qbank-toolbar:inline">{t('practice:questionBank.startPractice')}</span>
               </DsButton>
             )}
           </div>
@@ -2263,7 +2314,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 variant="ghost"
                 size="sm"
                 onClick={() => setPendingEditorAction(null)}
-                className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-11 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
               >
                 {t('learningHub:exam.library.keepEditing')}
               </DsButton>
@@ -2271,7 +2322,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 variant="danger"
                 size="sm"
                 onClick={confirmPendingEditorAction}
-                className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-11 text-xs"
+                className="!h-auto !px-2 !py-1 text-xs"
               >
                 {t('learningHub:exam.library.discardAndContinue')}
               </DsButton>
@@ -2280,7 +2331,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
         )}
       </div>
       
-      <CustomScrollArea
+      <ScrollArea
+        applyDefaultViewportClassName={false}
         viewportRef={scrollViewportRef}
         className="flex-1"
         viewportClassName="px-3 sm:px-4 pt-1 pb-4"
@@ -2395,7 +2447,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             ))}
           </div>
         )}
-      </CustomScrollArea>
+      </ScrollArea>
 
       {/* 大题库分页栏（>20 题或已翻页/改页容时呈现，保持小题目集清爽） */}
       {!useBackendFilter && filteredQuestions.length > 0 && (
@@ -2452,7 +2504,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 onClick={() => handlePageChange(1)}
                 aria-label={t('practice:questionBank.pagination.firstPage', { defaultValue: '首页' })}
                 title={t('practice:questionBank.pagination.firstPage', { defaultValue: '首页' })}
-                className="min-h-7 min-w-7 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="min-h-7 min-w-7"
               >
                 <CaretDoubleLeft size={13} aria-hidden="true" />
               </DsButton>
@@ -2464,7 +2516,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 disabled={safePage <= 1}
                 onClick={() => handlePageChange(safePage - 1)}
                 aria-label={t('common:pagination.previous', { defaultValue: '上一页' })}
-                className="min-h-7 [@media(pointer:coarse)]:!min-h-11"
+                className="min-h-7"
               >
                 <CaretLeft size={13} aria-hidden="true" />
                 {t('common:pagination.previous', { defaultValue: '上一页' })}
@@ -2477,7 +2529,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 disabled={safePage >= pageCount}
                 onClick={() => handlePageChange(safePage + 1)}
                 aria-label={t('common:pagination.next', { defaultValue: '下一页' })}
-                className="min-h-7 [@media(pointer:coarse)]:!min-h-11"
+                className="min-h-7"
               >
                 {t('common:pagination.next', { defaultValue: '下一页' })}
                 <CaretRight size={13} aria-hidden="true" />
@@ -2492,7 +2544,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 onClick={() => handlePageChange(pageCount)}
                 aria-label={t('practice:questionBank.pagination.lastPage', { defaultValue: '末页' })}
                 title={t('practice:questionBank.pagination.lastPage', { defaultValue: '末页' })}
-                className="min-h-7 min-w-7 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="min-h-7 min-w-7"
               >
                 <CaretDoubleRight size={13} aria-hidden="true" />
               </DsButton>
@@ -2525,7 +2577,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                     }
                   }
                 }}
-                className="min-h-7 w-14 rounded-md border border-border/60 bg-background px-2 text-center font-mono text-xs tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [@media(pointer:coarse)]:min-h-11"
+                className="min-h-7 w-14 rounded-md border border-border/60 bg-background px-2 text-center font-mono text-base tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 sm:text-xs"
               />
               <DsButton
                 type="submit"
@@ -2533,7 +2585,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="sm"
                 data-testid="qbank-page-jump-btn"
                 disabled={pageCount <= 1}
-                className="min-h-7 px-2 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="min-h-7 px-2 text-xs"
               >
                 {t('practice:questionBank.pagination.jumpGo', { defaultValue: '跳转' })}
               </DsButton>
@@ -2569,7 +2621,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => setConfirmingBatch(null)}
-                  className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                  className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
                 >
                   {t('common:cancel')}
                 </DsButton>
@@ -2584,7 +2636,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                       void handleBatchResetConfirm();
                     }
                   }}
-                  className="!h-auto !px-2.5 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs"
+                  className="!h-auto !px-2.5 !py-1 text-xs"
                 >
                   {isOperating && <CircleNotch size={12} className="animate-spin" />}
                   {t('learningHub:exam.library.confirm')}
@@ -2593,13 +2645,12 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
             </div>
           ) : (
             <div className="flex items-center justify-between gap-2">
-              {/* 触屏（pointer:coarse）批量操作按钮放大到 44px 触控目标 */}
               <div className="flex items-center gap-1 min-w-0">
-                <DsButton variant="ghost" size="sm" onClick={toggleSelectAll} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
+                <DsButton variant="ghost" size="sm" onClick={toggleSelectAll} className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
                   <CheckSquare size={14} />
                   <span className="hidden sm:inline">{allFilteredSelected ? t('practice:questionBank.deselectAll') : t('practice:questionBank.selectAll')}</span>
                 </DsButton>
-                <DsButton variant="ghost" size="sm" onClick={invertSelection} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
+                <DsButton variant="ghost" size="sm" onClick={invertSelection} className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]">
                   <SelectionInverse size={14} />
                   <span className="hidden sm:inline">{t('learningHub:exam.library.invertSelection')}</span>
                 </DsButton>
@@ -2612,19 +2663,19 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               </div>
               <div className="flex items-center gap-1 flex-shrink-0">
                 {onResetProgress && (
-                  <DsButton variant="ghost" size="sm" onClick={handleBatchResetClick} disabled={isOperating || selectedIds.size === 0} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-primary hover:bg-primary/10">
+                  <DsButton variant="ghost" size="sm" onClick={handleBatchResetClick} disabled={isOperating || selectedIds.size === 0} className="!h-auto !px-2 !py-1 text-xs text-primary hover:bg-primary/10">
                     <ArrowClockwise className={cn('w-3 h-3', isOperating && 'animate-spin')} />
                     <span className="hidden sm:inline">{t('practice:questionBank.reset')}</span>
                   </DsButton>
                 )}
                 {onDelete && (
-                  <DsButton variant="ghost" size="sm" onClick={handleBatchDeleteClick} disabled={isOperating || selectedIds.size === 0} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-destructive hover:bg-destructive/10">
+                  <DsButton variant="ghost" size="sm" onClick={handleBatchDeleteClick} disabled={isOperating || selectedIds.size === 0} className="!h-auto !px-2 !py-1 text-xs text-destructive hover:bg-destructive/10">
                     <Trash size={12} />
                     <span className="hidden sm:inline">{t('common:delete')}</span>
                   </DsButton>
                 )}
                 <div className="w-px h-3 bg-border/60 mx-1" />
-                <DsButton variant="ghost" size="sm" onClick={exitEditMode} className="!h-auto !px-2 !py-1 [@media(pointer:coarse)]:!min-h-[44px] [@media(pointer:coarse)]:!px-3 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] gap-1">
+                <DsButton variant="ghost" size="sm" onClick={exitEditMode} className="!h-auto !px-2 !py-1 text-xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)] gap-1">
                   <X size={12} />
                   <span className="hidden sm:inline">{t('common:cancel')}</span>
                 </DsButton>

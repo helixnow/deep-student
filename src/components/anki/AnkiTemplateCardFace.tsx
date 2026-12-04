@@ -230,7 +230,7 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
       {title ? (
         <div className="flex w-full items-center justify-between gap-2 text-xs text-muted-foreground">
           <span className="truncate font-medium text-foreground/90">{title}</span>
-          <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+          <span className="font-mono tabular-nums text-2xs text-muted-foreground">
             #{activeTarget}
           </span>
         </div>
@@ -337,9 +337,10 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
             if (mode === 'hide-all') {
               const isPeeked = peekedSiblings.has(box.clozeIndex);
               return (
-                <button
+                <DsButton
                   key={`${box.clozeIndex}-${index}`}
                   type="button"
+                  variant="ghost"
                   data-testid="occlusion-back-sibling"
                   data-mask-role="sibling"
                   data-masked={isPeeked ? 'false' : 'true'}
@@ -351,9 +352,9 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                     toggleSiblingPeek(box.clozeIndex);
                   }}
                   className={cn(
-                    'absolute flex items-center justify-center rounded-[4px] transition-colors',
+                    '!absolute !h-auto !w-auto !min-h-0 !min-w-0 !p-0 flex items-center justify-center !rounded-[4px] transition-colors',
                     isPeeked
-                      ? 'border border-dashed border-border/55 bg-transparent'
+                      ? 'border border-dashed border-border/55 bg-transparent hover:bg-transparent'
                       : 'border border-border/50 bg-muted/75 text-muted-foreground hover:bg-muted/60',
                   )}
                 >
@@ -363,7 +364,7 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                       aria-hidden="true"
                     />
                   ) : null}
-                </button>
+                </DsButton>
               );
             }
 
@@ -408,13 +409,15 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
 
       {parsedAnchor && sourceAnchorUri ? (
         <div className="flex w-full items-center justify-end">
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             data-testid="occlusion-reveal-source"
             onPointerDown={(event) => event.stopPropagation()}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={handleRevealSource}
-            className="inline-flex items-center gap-1.5 rounded-full border border-border/35 bg-card/90 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+            className="lg:!h-7 gap-1.5 rounded-full border border-border/35 bg-card/90 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
           >
             <span>{t('occlusion.revealSource', { defaultValue: '回到原处' })}</span>
             {shortLocator ? (
@@ -422,7 +425,7 @@ export const OcclusionCardStage: React.FC<OcclusionCardStageProps> = ({
                 · {shortLocator}
               </span>
             ) : null}
-          </button>
+          </DsButton>
         </div>
       ) : null}
     </div>
@@ -1093,18 +1096,20 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
         <div className="flex min-w-0 flex-col items-center gap-3">
           {latexHtml ? (
             <div
+              data-fc-face-prose={!compact ? 'true' : undefined}
               className={cn(
                 'whitespace-pre-wrap break-words leading-[1.7] tracking-[-0.01em] text-foreground',
-                compact ? 'text-sm font-normal' : 'max-w-[60ch] text-[18px] font-normal sm:text-[20px]',
+                compact ? 'text-sm font-normal' : 'max-w-[38rem] text-lg font-normal sm:text-xl',
               )}
               // 安全：非公式文本已 HTML 转义，公式为 KaTeX（trust:false）输出
               dangerouslySetInnerHTML={{ __html: latexHtml }}
             />
           ) : (
             <div
+              data-fc-face-prose={!compact ? 'true' : undefined}
               className={cn(
                 'whitespace-pre-wrap break-words leading-[1.7] tracking-[-0.01em] text-foreground',
-                compact ? 'text-sm font-normal' : 'max-w-[60ch] text-[18px] font-normal sm:text-[20px]',
+                compact ? 'text-sm font-normal' : 'max-w-[38rem] text-lg font-normal sm:text-xl',
               )}
             >
               {plainText || emptyText}

@@ -76,7 +76,7 @@
 }
 
 .mb-select:focus-visible {
-  outline: 2px solid hsl(var(--ring) / 0.55);
+  outline: 2px solid hsl(var(--ring) / 55%);
   outline-offset: 1px;
 }
 
@@ -154,7 +154,7 @@
   -webkit-line-clamp: 2;
   font-size: 13px;
   line-height: 1.4;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /* KaTeX 默认 1.21em 会把行撑高，压回接近正文字号（同闪卡列表） */
@@ -174,25 +174,27 @@
 .mb-chip {
   flex-shrink: 0;
   padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
+  border-radius: 6px;
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
 }
 
-/* 左侧与行文字对齐：勾选框列 8 + 16 + 2，再加行内边距 8 */
+/* 左侧单层细竖线引导，避免内层详情卡片框套娃 */
 .mb-detail {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 6px 8px 12px 34px;
+  margin: 2px 8px 10px 20px;
+  padding: 4px 8px 6px 14px;
+  border-left: 2px solid color-mix(in hsl, hsl(var(--border)) 65%, transparent 35%);
 }
 
 .mb-detail-stem {
   margin: 0;
   line-height: 1.55;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .mb-detail-options {
@@ -202,7 +204,7 @@
   margin: 0;
   padding: 0;
   list-style: none;
-  color: hsl(var(--foreground) / 0.85);
+  color: hsl(var(--foreground) / 85%);
 }
 
 .mb-option-key {
@@ -231,7 +233,7 @@
 .mb-answers dd {
   margin: 0;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .mb-answers [data-tone='mine'] dd {
@@ -248,10 +250,10 @@
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 8;
-  color: hsl(var(--foreground) / 0.8);
+  color: hsl(var(--foreground) / 80%);
   line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .mb-explanation-label {

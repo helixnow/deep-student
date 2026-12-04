@@ -29,7 +29,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { isImeComposing } from '@/utils/keyboard';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
@@ -578,7 +578,7 @@ export function QuestionStructureManager({
                           placeholder={t('questionBank.structure.labelPlaceholder', {
                             defaultValue: '题组名称',
                           })}
-                          className="h-8 min-w-[8rem] flex-1 text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                          className="h-8 min-w-[8rem] flex-1 text-base sm:text-sm"
                           maxLength={120}
                           autoFocus
                         />
@@ -644,8 +644,8 @@ export function QuestionStructureManager({
                     )}
                   </div>
 
-                  <div className="space-y-2 px-3 py-2.5">
-                    <ul className="space-y-1">
+                  <div className="space-y-2 px-3.5 py-2.5">
+                    <ul className="ml-1.5 divide-y divide-border/25 border-l border-border/50 pl-2.5">
                       {group.question_ids.map((questionId, index) => {
                         const isFirst = index === 0;
                         const isLast = index === group.question_ids.length - 1;
@@ -653,10 +653,10 @@ export function QuestionStructureManager({
                         return (
                           <li
                             key={questionId}
-                            className="flex items-center gap-1.5 rounded-md bg-muted/20 px-2 py-1.5"
+                            className="flex min-h-9 items-center gap-2 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/25"
                           >
-                            <span className="w-4 flex-shrink-0 text-right text-2xs tabular-nums text-muted-foreground">
-                              {index + 1}
+                            <span className="w-5 flex-shrink-0 font-mono text-right text-2xs tabular-nums text-muted-foreground">
+                              {index + 1}.
                             </span>
                             <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={questionPreview(questionId)}>
                               {questionPreview(questionId)}
@@ -743,13 +743,19 @@ export function QuestionStructureManager({
                               type="search"
                               value={candidateQuery}
                               onChange={(event) => setCandidateQuery(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  if (isImeComposing(event)) return;
+                                  event.preventDefault();
+                                }
+                              }}
                               aria-label={t('questionBank.structure.addMemberPlaceholder', {
                                 defaultValue: '搜索可添加的题目…',
                               })}
                               placeholder={t('questionBank.structure.addMemberPlaceholder', {
                                 defaultValue: '搜索可添加的题目…',
                               })}
-                              className="h-8 text-xs [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                              className="h-8 text-base sm:text-xs"
                             />
                             <p className="mt-1 text-2xs text-muted-foreground">
                               {t('questionBank.structure.addMemberHint', {

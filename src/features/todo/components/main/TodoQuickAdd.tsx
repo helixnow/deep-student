@@ -15,6 +15,7 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Input } from '@/components/ui/shad/Input';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useTodoStore } from '../../stores/useTodoStore';
 import type { TodoPriority } from '../../types';
 import { PRIORITY_CONFIG, repeatRuleLabel, serializeRepeatRule } from '../../types';
@@ -47,17 +48,19 @@ const ParsedChip: React.FC<{
     {icon}
     {label}
     {onRemove && (
-      <button
+      <DsButton
         type="button"
+        variant="ghost"
+        size="sm"
+        iconOnly
         tabIndex={-1}
         aria-label={removeLabel}
         title={removeLabel}
         onClick={onRemove}
-        // 触屏：16px 命中区太小，透明 padding 扩到 44px（16 + 14×2，负 margin 保持 chip 布局不变）
-        className="flex h-4 w-4 items-center justify-center rounded-full opacity-60 transition-opacity hover:bg-foreground/10 hover:opacity-100 [@media(pointer:coarse)]:p-3.5 [@media(pointer:coarse)]:-m-3.5 [@media(pointer:coarse)]:box-content"
+        className="!h-4 !w-4 !min-h-0 !min-w-0 rounded-full !p-0 opacity-60 transition-opacity hover:bg-foreground/10 hover:opacity-100 [@media(pointer:coarse)]:!p-3.5 [@media(pointer:coarse)]:-m-3.5 [@media(pointer:coarse)]:box-content"
       >
         <X size={9} weight="bold" />
-      </button>
+      </DsButton>
     )}
   </span>
 );
@@ -206,8 +209,8 @@ export const TodoQuickAdd: React.FC<{
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
-      // IME 组词中的 Enter/Esc 属于输入法交互（如拼音上屏），不触发提交/收起
-      if (e.nativeEvent.isComposing) return;
+      // IME 组词中的 Enter/Esc 属于输入法交互（兼容 Safari/WebKit keyCode 229），不触发提交/收起
+      if (isComposingKeyEvent(e)) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         void handleSubmit();
@@ -275,7 +278,7 @@ export const TodoQuickAdd: React.FC<{
           onFocus={() => setIsExpanded(true)}
           placeholder={t('todo:actions.quickAddPlaceholder')}
           data-todo-quick-add
-          className="order-2 min-w-0 flex-1 border-0 bg-transparent placeholder:text-muted-foreground/50 focus-visible:ring-0 sm:order-none"
+          className="order-2 min-w-0 flex-1 border-0 bg-transparent text-base shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0 sm:order-none sm:text-sm [@media(pointer:coarse)]:text-base"
         />
         {!isExpanded && !title.trim() && (
           <kbd
@@ -422,13 +425,13 @@ export const TodoQuickAdd: React.FC<{
             })}
           />
 
-          <div className="flex items-center gap-1.5 rounded-[var(--radius-shell-control)] border border-border/50 bg-transparent px-2 py-0.5 transition-colors hover:bg-muted/40">
+          <div className="flex items-center gap-1.5 rounded-md bg-foreground/[0.035] px-2 py-1 transition-colors hover:bg-foreground/[0.06]">
             <Calendar size={13} className="text-muted-foreground" />
             <Input
               type="date"
               value={dueDate}
               onChange={(e) => setDueDate(e.target.value)}
-              className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-xs focus-visible:ring-0"
+              className="h-auto min-h-0 w-auto cursor-pointer border-0 bg-transparent p-0 text-xs shadow-none focus-visible:ring-0 [@media(pointer:coarse)]:text-base"
             />
           </div>
 

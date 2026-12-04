@@ -95,6 +95,10 @@ interface IndexedMarker {
   marker: StreamingMarker;
   /** markers 数组的原始下标（跨代理身份契约） */
   originalIndex: number;
+  /** 原文阅读顺序全局序号（#1, #2...） */
+  globalNumber: number;
+  /** 所属原文段落号（1-based，¶1, ¶2...） */
+  paragraphNumber: number;
 }
 
 /** 常显复制按钮 + 就地"已复制"反馈 */
@@ -228,17 +232,41 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   const cardRefs = useRef(new Map<number, HTMLDivElement>());
   const groupRefs = useRef(new Map<GroupId, HTMLDivElement>());
 
-  // 保留原始下标作为身份（跨代理契约），过滤空标记（避免空亮点/空批注卡片）
+  // 保留原始下标作为身份（跨代理契约），同时计算全篇段落号与阅读顺序号，过滤空标记
   const grouped = useMemo(() => {
-    const indexed: IndexedMarker[] = markers
-      .map((marker, originalIndex) => ({ marker, originalIndex }))
-      .filter(({ marker }) => {
-        if (marker.type === 'text' || marker.type === 'pending') return false;
-        if (marker.type === 'replace') {
-          return Boolean(marker.oldText?.trim() || marker.newText?.trim());
-        }
-        return Boolean(marker.content?.trim());
+    let currentParagraph = 1;
+    let hasPrecedingContentInParagraph = false;
+    let seq = 0;
+    const indexed: IndexedMarker[] = [];
+
+    markers.forEach((marker, originalIndex) => {
+      if (marker.type === 'text' || marker.type === 'pending') {
+        const parts = marker.content.split(/\n+/);
+        parts.forEach((part, segIdx) => {
+          if (segIdx > 0 && hasPrecedingContentInParagraph) {
+            currentParagraph += 1;
+            hasPrecedingContentInParagraph = false;
+          }
+          if (part.length > 0) {
+            hasPrecedingContentInParagraph = true;
+          }
+        });
+        return;
+      }
+      hasPrecedingContentInParagraph = true;
+      const hasBody =
+        marker.type === 'replace'
+          ? Boolean(marker.oldText?.trim() || marker.newText?.trim())
+          : Boolean(marker.content?.trim());
+      if (!hasBody) return;
+      seq += 1;
+      indexed.push({
+        marker,
+        originalIndex,
+        globalNumber: seq,
+        paragraphNumber: currentParagraph,
       });
+    });
 
     const byGroup = new Map<GroupId, IndexedMarker[]>();
     for (const item of indexed) {
@@ -248,7 +276,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
       list.push(item);
       byGroup.set(group, list);
     }
-    return { indexed, byGroup };
+    return { indexed, byGroup, totalParagraphs: currentParagraph };
   }, [markers]);
 
   // 选中项变化时滚动到可见区域
@@ -287,11 +315,8 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
     onMarkerSelect(activeMarkerIndex === originalIndex ? null : originalIndex);
   };
 
-  // 全局序号（跨分组连续）
-  let displayNumber = 0;
-
   return (
-    <div className={cn('space-y-4', className)}>
+    <div className={cn('space-y-5', className)}>
       {/* 分组摘要头：仅在外层未提供单行筛选条时展示，避免双层筛选重叠 */}
       {!hideGroupJumpBar && (
         <div data-wb-blur-surface className="flex items-center gap-1.5 flex-wrap sticky top-0 z-10 -mx-1 px-1 py-1.5 bg-background/95 backdrop-blur-sm">
@@ -328,173 +353,176 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
             className="space-y-2 scroll-mt-10"
           >
             {/* 分组标题 */}
-            <div className="flex items-center gap-2 px-1 pt-1">
-              <span className="text-xs font-medium text-muted-foreground/70 uppercase tracking-wide">
+            <div className="flex items-center gap-2 px-1 pt-0.5">
+              <span className="text-xs font-medium text-muted-foreground/75 uppercase tracking-wide">
                 {t(`essay_grading:legend.filter_${group}`)}
               </span>
-              <span className="text-xs text-muted-foreground/40 tabular-nums">{items.length}</span>
+              <span className="text-xs font-mono text-muted-foreground/45 tabular-nums">{items.length}</span>
             </div>
 
-            {items.map(({ marker, originalIndex }) => {
-              displayNumber += 1;
-              const isActive = activeMarkerIndex === originalIndex;
-              const number = displayNumber;
-              const applyChange = buildSuggestionChange(markers, originalIndex);
-              const isApplied = Boolean(applyChange?.key && appliedSuggestionKeys?.has(applyChange.key));
-              const originalText = marker.type === 'replace' ? marker.oldText : marker.content;
-              const suggestionText =
-                marker.type === 'replace'
-                  ? marker.newText
-                  : marker.type === 'err'
-                    ? (marker.newText ?? applyChange?.replacement)
-                    : undefined;
-              const explanation = marker.explanation || marker.reason || marker.comment;
-              const badgeLabel = marker.type === 'err'
-                ? t(`essay_grading:markers.error.${marker.errorType ?? 'grammar'}`, {
-                    defaultValue: marker.errorType ?? 'grammar',
-                  })
-                : MARKER_BADGE_CONFIG[marker.type]
-                  ? t(MARKER_BADGE_CONFIG[marker.type]!.i18nKey)
-                  : '';
-              const handleAskAi = (e: React.MouseEvent) => {
-                e.stopPropagation();
-                const parts: string[] = [];
-                if (badgeLabel) parts.push(`【${badgeLabel}】`);
-                if (originalText) parts.push(`原文：「${originalText}」`);
-                if (suggestionText) parts.push(`建议：「${suggestionText}」`);
-                if (explanation) parts.push(`批注说明：${explanation}`);
-                const prompt = t('essay_grading:annotation_card.ask_ai_prompt', {
-                  context: parts.join('\n'),
-                  defaultValue: `请帮我深入讲解这处作文批注，并给出 2 个地道替换例句：\n${parts.join('\n')}`,
-                });
-                dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
-                  content: prompt,
-                  autoSend: false,
-                });
-                dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
-              };
-              return (
-                <div
-                  key={originalIndex}
-                  ref={(el) => {
-                    if (el) cardRefs.current.set(originalIndex, el);
-                    else cardRefs.current.delete(originalIndex);
-                  }}
-                  role={onMarkerSelect ? 'button' : undefined}
-                  tabIndex={onMarkerSelect ? 0 : undefined}
-                  aria-pressed={onMarkerSelect ? isActive : undefined}
-                  onClick={() => handleCardClick(originalIndex)}
-                  onKeyDown={(e) => {
-                    if (onMarkerSelect && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault();
-                      handleCardClick(originalIndex);
-                    }
-                  }}
-                  className={cn(
-                    'rounded-xl border bg-foreground/[0.015] overflow-hidden scroll-mt-12',
-                    'transition-[box-shadow,border-color,background-color] duration-150 motion-reduce:transition-none',
-                    isActive
-                      ? 'ring-1 ring-primary/40 bg-primary/[0.05] border-primary/30'
-                      : 'border-border/35',
-                    onMarkerSelect && !isActive && 'cursor-pointer hover:bg-foreground/[0.03] hover:border-border/60',
-                    onMarkerSelect && isActive && 'cursor-pointer'
-                  )}
-                >
-                  {/* 卡片头部：序号 + 分类标签 */}
-                  <div className="flex items-center gap-2 px-4 pt-2.5 pb-1.5">
-                    <span className="text-xs text-muted-foreground/50 font-mono tabular-nums w-5">
-                      {number}
-                    </span>
-                    {marker.type === 'err' ? (
-                      <span className={cn(
-                        'px-2 py-0.5 text-xs font-medium rounded border',
-                        getErrBadgeStyle(marker)
-                      )}>
-                        {badgeLabel}
+            {/* 拍平三层评语套娃框：同一分组共用单层细线分割表面，条目为扁平行 */}
+            <div className="divide-y divide-border/30 overflow-hidden rounded-xl border border-border/35 bg-card/30">
+              {items.map(({ marker, originalIndex, globalNumber, paragraphNumber }) => {
+                const isActive = activeMarkerIndex === originalIndex;
+                const applyChange = buildSuggestionChange(markers, originalIndex);
+                const isApplied = Boolean(applyChange?.key && appliedSuggestionKeys?.has(applyChange.key));
+                const originalText = marker.type === 'replace' ? marker.oldText : marker.content;
+                const suggestionText =
+                  marker.type === 'replace'
+                    ? marker.newText
+                    : marker.type === 'err'
+                      ? (marker.newText ?? applyChange?.replacement)
+                      : undefined;
+                const explanation = marker.explanation || marker.reason || marker.comment;
+                const badgeLabel = marker.type === 'err'
+                  ? t(`essay_grading:markers.error.${marker.errorType ?? 'grammar'}`, {
+                      defaultValue: marker.errorType ?? 'grammar',
+                    })
+                  : MARKER_BADGE_CONFIG[marker.type]
+                    ? t(MARKER_BADGE_CONFIG[marker.type]!.i18nKey)
+                    : '';
+                const anchorText = grouped.totalParagraphs > 1
+                  ? `#${globalNumber} · ¶${paragraphNumber}`
+                  : `#${globalNumber}`;
+                const handleAskAi = (e: React.MouseEvent) => {
+                  e.stopPropagation();
+                  const parts: string[] = [];
+                  if (badgeLabel) parts.push(`【${badgeLabel}】`);
+                  if (originalText) parts.push(`原文：「${originalText}」`);
+                  if (suggestionText) parts.push(`建议：「${suggestionText}」`);
+                  if (explanation) parts.push(`批注说明：${explanation}`);
+                  const prompt = t('essay_grading:annotation_card.ask_ai_prompt', {
+                    context: parts.join('\n'),
+                    defaultValue: `请帮我深入讲解这处作文批注，并给出 2 个地道替换例句：\n${parts.join('\n')}`,
+                  });
+                  dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
+                    content: prompt,
+                    autoSend: false,
+                  });
+                  dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, { view: 'chat-v2' });
+                };
+                return (
+                  <div
+                    key={originalIndex}
+                    ref={(el) => {
+                      if (el) cardRefs.current.set(originalIndex, el);
+                      else cardRefs.current.delete(originalIndex);
+                    }}
+                    role={onMarkerSelect ? 'button' : undefined}
+                    tabIndex={onMarkerSelect ? 0 : undefined}
+                    aria-pressed={onMarkerSelect ? isActive : undefined}
+                    onClick={() => handleCardClick(originalIndex)}
+                    onKeyDown={(e) => {
+                      if (onMarkerSelect && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        handleCardClick(originalIndex);
+                      }
+                    }}
+                    className={cn(
+                      'px-4 py-3 scroll-mt-12 transition-colors duration-150 motion-reduce:transition-none',
+                      isActive
+                        ? 'bg-primary/[0.06] shadow-[inset_2px_0_0_hsl(var(--primary))]'
+                        : 'bg-transparent',
+                      onMarkerSelect && !isActive && 'cursor-pointer hover:bg-foreground/[0.025]',
+                      onMarkerSelect && isActive && 'cursor-pointer'
+                    )}
+                  >
+                    {/* 条目头部：原文段落锚点 (#M · ¶P) + 轻量语义标签 */}
+                    <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                      <span className="font-mono text-2xs tabular-nums text-muted-foreground/65 select-none">
+                        {anchorText}
                       </span>
-                    ) : MARKER_BADGE_CONFIG[marker.type] ? (() => {
-                      const cfg = MARKER_BADGE_CONFIG[marker.type]!;
-                      const BadgeIcon = cfg.icon;
-                      return (
-                        <span className={cn('flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded border', cfg.style)}>
-                          <BadgeIcon size={12} />
+                      {marker.type === 'err' ? (
+                        <span className={cn(
+                          'px-1.5 py-0.5 text-2xs font-medium rounded',
+                          getErrBadgeStyle(marker)
+                        )}>
                           {badgeLabel}
                         </span>
-                      );
-                    })() : null}
-                  </div>
+                      ) : MARKER_BADGE_CONFIG[marker.type] ? (() => {
+                        const cfg = MARKER_BADGE_CONFIG[marker.type]!;
+                        const BadgeIcon = cfg.icon;
+                        return (
+                          <span className={cn('inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded', cfg.style)}>
+                            <BadgeIcon size={11} />
+                            {badgeLabel}
+                          </span>
+                        );
+                      })() : null}
+                    </div>
 
-                  {/* 卡片内容 */}
-                  <div className="px-4 pb-3 pt-1 space-y-2">
-                    <MarkerContent marker={marker} />
-                    {marker.type === 'err' && suggestionText && (
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="text-muted-foreground/60">{t('essay_grading:annotation_card.suggestion')}</span>
-                        <ArrowRight size={12} className="text-muted-foreground/40 shrink-0" />
-                        <span className="font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
-                          {suggestionText}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* 详细解释 */}
-                    {explanation && (
-                      <div className="text-xs text-muted-foreground/75 leading-relaxed pt-1.5 border-t border-border/25">
-                        {explanation}
-                      </div>
-                    )}
-
-                    {/* 操作栏：与批注总览卡片保持一致（应用修改 / 已采纳 / 撤销 / 追问 AI） */}
-                    <div
-                      className="flex flex-wrap items-center justify-end gap-1 pt-1"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {applyChange && onApplySuggestion && (
-                        isApplied ? (
-                          <>
-                            <span className="inline-flex items-center gap-1 px-2 text-xs text-success select-none">
-                              <Check size={12} weight="bold" />
-                              {t('essay_grading:markers.applied')}
-                            </span>
-                            {onUndoSuggestion && (
-                              <DsButton
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => onUndoSuggestion(applyChange)}
-                                className="!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]"
-                              >
-                                <ArrowCounterClockwise size={12} />
-                                {t('essay_grading:markers.undo')}
-                              </DsButton>
-                            )}
-                          </>
-                        ) : (
-                          <DsButton
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => onApplySuggestion(applyChange)}
-                            className="!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10"
-                          >
-                            <Check size={12} />
-                            {t('essay_grading:markers.apply')}
-                          </DsButton>
-                        )
+                    {/* 条目内容 */}
+                    <div className="space-y-1.5">
+                      <MarkerContent marker={marker} />
+                      {marker.type === 'err' && suggestionText && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span className="text-muted-foreground/60">{t('essay_grading:annotation_card.suggestion')}</span>
+                          <ArrowRight size={12} className="text-muted-foreground/40 shrink-0" />
+                          <span className="font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
+                            {suggestionText}
+                          </span>
+                        </div>
                       )}
-                      <DsButton
-                        variant="ghost"
-                        size="sm"
-                        data-testid="annotation-ask-ai"
-                        onClick={handleAskAi}
-                        className="!h-6 gap-1 px-2 text-xs text-muted-foreground/70 hover:text-primary hover:bg-primary/10"
+
+                      {/* 详细解释：无重复内嵌边框，依靠排版层级呼吸 */}
+                      {explanation && (
+                        <div className="text-xs text-muted-foreground/80 leading-relaxed pt-0.5">
+                          {explanation}
+                        </div>
+                      )}
+
+                      {/* 操作栏：应用修改 / 已采纳 / 撤销 / 追问 AI */}
+                      <div
+                        className="flex flex-wrap items-center justify-end gap-1 pt-0.5"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <ChatCircleText size={12} />
-                        {t('essay_grading:annotation_card.ask_ai', { defaultValue: '追问 AI' })}
-                      </DsButton>
+                        {applyChange && onApplySuggestion && (
+                          isApplied ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 px-2 text-xs text-success select-none">
+                                <Check size={12} weight="bold" />
+                                {t('essay_grading:markers.applied')}
+                              </span>
+                              {onUndoSuggestion && (
+                                <DsButton
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => onUndoSuggestion(applyChange)}
+                                  className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
+                                >
+                                  <ArrowCounterClockwise size={12} />
+                                  {t('essay_grading:markers.undo')}
+                                </DsButton>
+                              )}
+                            </>
+                          ) : (
+                            <DsButton
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => onApplySuggestion(applyChange)}
+                              className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10')}
+                            >
+                              <Check size={12} />
+                              {t('essay_grading:markers.apply')}
+                            </DsButton>
+                          )
+                        )}
+                        <DsButton
+                          variant="ghost"
+                          size="sm"
+                          data-testid="annotation-ask-ai"
+                          onClick={handleAskAi}
+                          className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/70 hover:text-primary hover:bg-primary/10')}
+                        >
+                          <ChatCircleText size={12} />
+                          {t('essay_grading:annotation_card.ask_ai', { defaultValue: '追问 AI' })}
+                        </DsButton>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         );
       })}

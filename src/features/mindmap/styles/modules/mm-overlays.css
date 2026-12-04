@@ -9,6 +9,27 @@
    - SearchPopover：内容区右上 top: 12px; right: 12px (z-index: 46)
    - SettingsPopover：Portal fixed 锚定在工具栏按钮下方 (z-index: 1000) */
 
+.mindmap-container {
+  container-type: inline-size;
+  container-name: mm-shell;
+}
+
+/* 容器宽度 <= 760px 时，将 MindMapStagingTray 收拢为右侧按需呼出覆盖抽屉，不挤占画布 */
+@container mm-shell (max-width: 760px) {
+  [data-testid='mm-staging-tray'] {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 48;
+    box-shadow: var(--mm-popover-shadow);
+  }
+
+  [data-testid='mm-staging-close-btn'] {
+    display: inline-flex;
+  }
+}
+
 .mm-format-dock {
   position: absolute;
   top: 10px;

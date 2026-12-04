@@ -283,8 +283,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
         : layoutEngine.defaultDirection;
     }, [layoutEngine, layoutDirection]);
 
-    const branchBaseHeight = calculateBaseNodeHeight(activeTheme?.node?.branch, 15, '6px 12px');
-    const leafBaseHeight = calculateBaseNodeHeight(activeTheme?.node?.leaf, 14, '4px 8px');
+    const branchBaseHeight = calculateBaseNodeHeight(activeTheme?.node?.branch, 14.5, '7px 14px');
+    const leafBaseHeight = calculateBaseNodeHeight(activeTheme?.node?.leaf, 13, '4px 6px 5px');
     const unnamedNodeLabel = t('node.unnamed');
 
     // 大图渐进挂载期间暂冻结实测高度输入，避免每批 35 节点触发 10+ 轮全图重排风暴；挂载完成后统一 flush 一次

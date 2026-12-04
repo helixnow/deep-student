@@ -1,7 +1,7 @@
 /* Notes Workspace Tree — visual tokens aligned with NotesWorkspaceApp.css (.notes-tree-*) */
 
 /* OverlayScrollbars 会清零 viewport 上自定义类的 padding，仅搬运宿主（.nwt-scroll）的 padding；
-   右侧留 12px 避让滚动条车道，确保滚动时条体也不遮挡行末「更多」/拖拽按钮。 */
+   右侧留 12px 避让滚动条车道，确保滚动时条体也不遮挡行末「更多」按钮。 */
 .nwt-scroll {
   flex: 1;
   min-height: 0;
@@ -39,14 +39,14 @@
 
 .nwt-root {
   width: calc(100% - 12px);
-  height: 26px;
-  margin: 5px 6px 2px;
+  height: 28px;
+  margin: 4px 6px 2px;
   padding: 0 7px;
   display: flex;
   align-items: center;
   gap: 6px;
   border: 0;
-  border-radius: var(--notes-radius-control);
+  border-radius: var(--notes-radius-row, 6px);
   color: hsl(var(--muted-foreground));
   background: transparent;
   font: inherit;
@@ -71,7 +71,7 @@
   outline-offset: -2px;
 }
 
-/* 树行收紧圆角至 8px（Bear 2 / Craft 笔记树标准）；树形内容保留 13px/30px 密度档 */
+/* 统一目录树与收藏区 30px 行高与 6px 圆角（--notes-radius-row） */
 .nwt-row {
   width: 100%;
   height: 30px;
@@ -81,7 +81,7 @@
   align-items: center;
   gap: 5px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--notes-radius-row, 6px);
   color: hsl(var(--foreground));
   background: transparent;
   font: inherit;
@@ -100,7 +100,7 @@
   width: 100%;
 }
 
-/* 缩进引导线：按层级对齐每个祖先文件夹箭头中心，位于行背景之下不穿透，平时静默，悬停或聚焦树时平滑浮现 */
+/* 缩进引导线：按层级对齐每个祖先文件夹箭头中心，位于行背景之下不穿透 */
 .nwt-indent-guide {
   position: absolute;
   top: 0;
@@ -118,30 +118,6 @@
   opacity: 1;
 }
 
-.nwt-link-drag {
-  display: inline-flex;
-  width: 22px;
-  height: 22px;
-  flex: 0 0 22px;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--notes-radius-row, 6px);
-  color: hsl(var(--muted-foreground));
-  cursor: grab;
-  opacity: 0;
-  transition: opacity var(--notes-hover-transition), background-color var(--notes-hover-transition);
-}
-
-.nwt-row:hover .nwt-link-drag,
-.nwt-row:focus-within .nwt-link-drag {
-  opacity: 1;
-}
-
-.nwt-link-drag:hover {
-  background: var(--interactive-hover, hsl(var(--accent)));
-  color: hsl(var(--accent-foreground));
-}
-
 .nwt-row:hover {
   background: var(--notes-surface-hover, var(--interactive-hover, hsl(var(--accent))));
 }
@@ -152,7 +128,6 @@
   font-weight: 500;
 }
 
-/* 拖放目标保留主色调提示（与选中态区分）；inside 用主色内描边框出整行 */
 .nwt-row[data-drop-inside='true'] {
   background: hsl(var(--primary) / 14%);
   box-shadow: inset 0 0 0 1.5px hsl(var(--primary) / 55%);
@@ -161,18 +136,16 @@
     box-shadow var(--notes-hover-transition);
 }
 
-/* 无效落点（拖到自身/自身后代）：灰化提示，不给主色反馈 */
 .nwt-row[data-drop-invalid='true'] {
   background: hsl(var(--muted-foreground) / 8%);
   box-shadow: none;
 }
 
-/* 选中态再 hover 时略加深，避免与普通 hover 无法区分 */
 .nwt-row[data-selected='true']:hover {
   background: color-mix(in hsl, var(--interactive-selected, hsl(var(--accent))) 80%, hsl(var(--foreground)) 8%);
 }
 
-/* 选中的文件夹行提亮为前景色，保证选中态可读性 */
+/* stylelint-disable-next-line selector-class-pattern */
 .nwt-row--folder[data-selected='true'] {
   color: hsl(var(--foreground));
 }
@@ -186,6 +159,7 @@
   opacity: 0.45;
 }
 
+/* stylelint-disable-next-line selector-class-pattern */
 .nwt-row--folder {
   color: hsl(var(--muted-foreground));
   font-weight: 500;
@@ -260,7 +234,6 @@
   font: inherit;
   font-size: 13px;
   outline: none;
-  /* 与 .notes-search 聚焦态一致的 1px ring 光晕 */
   box-shadow: 0 0 0 1px hsl(var(--ring));
 }
 
@@ -269,8 +242,6 @@
   box-shadow: 0 0 0 1px hsl(var(--destructive) / 55%);
 }
 
-/* 重命名输入下方的内联提示（超限红字 / 接近上限字符计数）。
-   行高固定 30px，提示以行内浮出呈现，不挤压树布局 */
 .nwt-rename-hint {
   position: absolute;
   top: calc(100% + 4px);
@@ -285,7 +256,7 @@
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
   white-space: nowrap;
-  box-shadow: var(--notes-popover-shadow, 0 4px 12px hsl(var(--shadow-base, 0 0% 0%) / 0.12));
+  box-shadow: var(--notes-popover-shadow, 0 4px 12px hsl(var(--shadow-base, 0 0% 0%) / 12%));
   pointer-events: none;
 }
 
@@ -321,7 +292,6 @@
   box-shadow: 0 0 2px hsl(var(--primary) / 50%);
 }
 
-/* 无效落点：指示线灰化并去掉主色发光 */
 .nwt-drop-indicator[data-invalid='true'] {
   background: hsl(var(--muted-foreground) / 45%);
   box-shadow: none;
@@ -335,12 +305,12 @@
 
 .nwt-drag-overlay {
   padding: 0 10px;
-  height: 28px;
+  height: 30px;
   max-width: 240px;
   display: flex;
   align-items: center;
   gap: 6px;
-  border-radius: var(--notes-radius-row);
+  border-radius: var(--notes-radius-row, 6px);
   border: 1px solid hsl(var(--border));
   background: hsl(var(--background));
   box-shadow: var(--notes-popover-shadow);
@@ -359,7 +329,6 @@
   white-space: nowrap;
 }
 
-/* 多选拖拽数量徽标 */
 .nwt-drag-overlay-badge {
   display: inline-flex;
   align-items: center;
@@ -396,6 +365,7 @@
     opacity: 0;
     transform: scale(0.97);
   }
+
   to {
     opacity: 1;
     transform: scale(1);
@@ -440,7 +410,6 @@
   background: hsl(var(--border));
 }
 
-/* 展开/新载入的行做一次性淡入下滑（140ms，一次性、非循环动画） */
 @media (prefers-reduced-motion: no-preference) {
   .nwt-row {
     animation: nwt-row-reveal 140ms ease-out;
@@ -459,6 +428,39 @@
   }
 }
 
+.nwt-link-drag {
+  display: none;
+}
+
+.nwt-row-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--notes-radius-row, 6px);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  opacity: 0;
+  transition:
+    opacity var(--notes-hover-transition),
+    background-color var(--notes-hover-transition),
+    color var(--notes-hover-transition);
+}
+
+.nwt-row:hover .nwt-row-more,
+.nwt-row:focus-within .nwt-row-more {
+  opacity: 1;
+}
+
+.nwt-row-more:hover {
+  background: var(--interactive-hover, hsl(var(--accent)));
+  color: hsl(var(--foreground));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .nwt-caret {
     transition: none;
@@ -473,7 +475,6 @@
   .nwt-row,
   .nwt-row[data-drop-inside='true'],
   .nwt-indent-guide,
-  .nwt-link-drag,
   .nwt-row-more,
   .nwt-context-menu-item {
     transition: none;
@@ -483,40 +484,7 @@
     animation: none;
   }
 }
-.nwt-row-more,
-.nwt-link-drag {
-  opacity: 0;
-  flex: 0 0 auto;
-}
 
-.nwt-row:hover .nwt-row-more,
-.nwt-row:hover .nwt-link-drag,
-.nwt-row:focus-within .nwt-row-more,
-.nwt-row:focus-within .nwt-link-drag {
-  opacity: 1;
-}
-
-.nwt-row-more {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--notes-radius-row, 6px);
-  background: transparent;
-  color: hsl(var(--muted-foreground));
-  transition: background-color var(--notes-hover-transition), color var(--notes-hover-transition);
-}
-
-.nwt-row-more:hover {
-  background: var(--interactive-hover, hsl(var(--accent)));
-  color: hsl(var(--foreground));
-}
-
-/* 触屏：hover 不可达，低透明常显层级引导线；隐藏无效的 HTML5 拖拽双链手柄，
-   保留「更多」按钮并分配真实 44px 命中区（无负 margin 重叠）。 */
 @media (pointer: coarse) {
   .nwt-indent-guide {
     opacity: 0.42;
@@ -533,21 +501,17 @@
     margin: 0;
   }
 
-  /* 整行可选/打开：触屏放大到 44px 触控目标（桌面保持 30/26 密度档） */
   .nwt-row,
   .nwt-root {
     height: 44px;
     min-height: 44px;
   }
 
-  /* 右键菜单项：触屏放大到 44px 触控目标（桌面保持 28px 密度档） */
   .nwt-context-menu-item {
     min-height: 44px;
     height: auto;
   }
 
-  /* 展开/折叠箭头单独可点（stopPropagation）：用伪元素扩大命中区到 44px，
-     视觉仍 14px，不撑大行布局 */
   .nwt-caret {
     position: relative;
   }
@@ -558,8 +522,6 @@
     inset: -15px;
   }
 
-  /* 重命名输入：行已 44px，输入随行撑满；16px 防 iOS 聚焦自动放大
-     （对齐 DesktopShortcuts / notes-inline-create 同款处理） */
   .nwt-rename-input {
     height: auto;
     min-height: 44px;

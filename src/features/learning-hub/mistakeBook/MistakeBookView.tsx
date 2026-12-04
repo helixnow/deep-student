@@ -17,9 +17,10 @@ import { getReviewQuestionTypeMeta } from '@/components/review/reviewQuestionTyp
 import { ERROR_CAUSE_STYLE, getErrorCauses } from '@/components/review/errorCauses';
 import { openDueMistakesReview } from '@/features/learning-today/dueMistakesReview';
 import { CardMathText } from '@/features/flashcards/cardMathPreview';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import {
   MISTAKE_REDO_LIMIT,
   listMistakes,
@@ -350,7 +351,11 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
         </div>
       </div>
 
-      <div className="mb-body">
+      <ScrollArea
+        className="mb-body"
+        viewportClassName="h-full"
+        applyDefaultViewportClassName={false}
+      >
         {loading && items.length === 0 ? null : error ? (
           <div role="alert" className="mb-note">
             <p>{t('learningHub:mistakeBook.loadFailed')}</p>
@@ -387,7 +392,7 @@ export const MistakeBookView: React.FC<{ search: string }> = ({ search }) => {
             </DsButton>
           </div>
         ) : null}
-      </div>
+      </ScrollArea>
 
       <Suspense fallback={null}><PracticeRecords scopeId="__mistake_redo__" onOpen={(id, submitted) => setRedoRecord({ id, submitted })} /></Suspense>
       {redoIds || redoRecord ? (

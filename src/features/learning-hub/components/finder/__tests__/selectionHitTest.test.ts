@@ -146,13 +146,14 @@ describe('hitTestGridSelection', () => {
   });
 });
 
-describe('hitTestGridSelection with itemHeight (卡片实高 100 < 行槽 120)', () => {
+describe('hitTestGridSelection with itemHeight (卡片实高 108 < 行槽 120)', () => {
   const layout = () => gridLayout({ itemHeight: GRID_ITEM_HEIGHT });
   const cellH = GRID_ROW_HEIGHT + GRID_GAP;
 
-  it('constants agree with the real card geometry (88×100, slot 120)', () => {
+  it('constants agree with the real card geometry (132×108, slot 120)', () => {
+    expect(GRID_ITEM_WIDTH).toBe(132);
     expect(GRID_ITEM_HEIGHT).toBeLessThan(GRID_ROW_HEIGHT);
-    expect(GRID_ITEM_HEIGHT).toBe(100);
+    expect(GRID_ITEM_HEIGHT).toBe(108);
   });
 
   it('box entirely in the dead zone below a card does NOT hit it', () => {

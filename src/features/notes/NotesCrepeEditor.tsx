@@ -1843,6 +1843,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       <div
         ref={notesShellRef}
         className={cn('notes-crepe-shell flex-1 min-h-0 flex flex-col bg-background relative', className)}
+        data-note-id={noteId}
         data-focus-mode={focus.isChromeHidden ? 'true' : 'false'}
         data-focus-chrome={focus.focusChromePhase}
       >
@@ -1886,21 +1887,45 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
           />
         )}
 
-        <div className="notes-editor-header-section sticky top-0 z-10 w-full flex-shrink-0 bg-background"
+        {portalChrome && notesChromeSlot && createPortal(chromeActions, notesChromeSlot)}
+
+        {!readOnly && (
+          <NotesTemplatePanel
+            key={noteId} open={templateMenuOpen} onRequestClose={() => setTemplateMenuOpen(false)}
+            onApplyTemplate={applyTemplate} disabled={effectiveReadOnly || !editorApi}
+            panelId={templatePanelId} triggerRef={templateTriggerRef}
+            documentHost={editorApi && !effectiveReadOnly ? templateDocumentHost(
+              editorApi as FullDocumentSearchApi, () => templateInsertionRef.current,
+              { title: initialTitle ?? '', locale: i18n?.resolvedLanguage ?? i18n?.language },
+            ) : undefined}
+            learningPropsHost={!effectiveReadOnly ? learningPropsHost : undefined}
+          />
+        )}
+
+        <div
+          className={cn(
+            'notes-editor-header-section sticky top-0 z-10 w-full flex-shrink-0 bg-background',
+            (!(!hasMobileResourceMenu && !hasPortalChromeHost)
+              && !(hasMobileResourceMenu && !focus.focusMode && save.saveStatus !== 'saved')
+              && !showBanner('review-due')
+              && !(agentWrite && !aiEditState.isActive && showBanner('agent-write'))
+              && !(aiCheckpoint && !aiEditState.isActive && showBanner('ai-checkpoint')))
+              && 'hidden',
+          )}
           data-mobile-hosted={hasMobileResourceMenu || undefined}
-          data-chrome-portaled={hasPortalChromeHost || undefined}>
+          data-chrome-portaled={hasPortalChromeHost || undefined}
+        >
           {!hasMobileResourceMenu && !hasPortalChromeHost && (
             <div className="notes-editor-chrome-row notes-column flex items-center gap-1">
               <div className="ml-auto flex shrink-0 items-center gap-1">{chromeActions}</div>
             </div>
           )}
-          {hasMobileResourceMenu && !focus.focusMode && (
+          {hasMobileResourceMenu && !focus.focusMode && save.saveStatus !== 'saved' && (
             <div className="notes-mobile-save-bar notes-column flex items-center justify-end gap-1 py-1" data-testid="notes-mobile-save-bar">
               <NotesSaveIndicator saveStatus={save.saveStatus} lastSaved={save.lastSaved} charCount={charCount}
                 readOnly={effectiveReadOnly} onRetrySave={effectiveReadOnly ? undefined : save.handleManualSave} />
             </div>
           )}
-          {portalChrome && notesChromeSlot && createPortal(chromeActions, notesChromeSlot)}
 
           <NotesReviewCheckinBanner
             noteId={noteId}
@@ -1909,19 +1934,6 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
             hidden={!showBanner('review-due')}
             onDueChange={setIsReviewDue}
           />
-
-          {!readOnly && (
-            <NotesTemplatePanel
-              key={noteId} open={templateMenuOpen} onRequestClose={() => setTemplateMenuOpen(false)}
-              onApplyTemplate={applyTemplate} disabled={effectiveReadOnly || !editorApi}
-              panelId={templatePanelId} triggerRef={templateTriggerRef}
-              documentHost={editorApi && !effectiveReadOnly ? templateDocumentHost(
-                editorApi as FullDocumentSearchApi, () => templateInsertionRef.current,
-                { title: initialTitle ?? '', locale: i18n?.resolvedLanguage ?? i18n?.language },
-              ) : undefined}
-              learningPropsHost={!effectiveReadOnly ? learningPropsHost : undefined}
-            />
-          )}
 
           {agentWrite && !aiEditState.isActive && showBanner('agent-write') && (
             <div className="notes-ai-checkpoint-bar w-full border-t border-border/50 bg-[hsl(var(--primary)/0.05)] ui-rise-in" role="status">

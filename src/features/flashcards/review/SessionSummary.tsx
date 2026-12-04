@@ -13,7 +13,7 @@ import {
   Play,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import type { FsrsRating, SessionRatingCounts } from '../store/fsrsReviewStore';
 import { formatDuration } from './useSessionClock';
 
@@ -90,8 +90,10 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
   const recallPct = ratedCount > 0 ? Math.round((passedCount / ratedCount) * 100) : 0;
 
   return (
-    <CustomScrollArea
+    <ScrollArea
       className="wb-fc-summary h-full min-h-0"
+      viewportClassName="h-full"
+      applyDefaultViewportClassName={false}
     >
       <div className="flex min-h-full flex-col items-center justify-center gap-4 p-6 text-center animate-chat-rise-in motion-reduce:animate-none">
       <div className={empty ? 'wb-fc-summary-icon wb-fc-summary-icon--empty' : 'wb-fc-summary-icon'}>
@@ -101,14 +103,14 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
           <CheckCircle size={34} weight="duotone" aria-hidden="true" />
         )}
       </div>
-      <div className="space-y-1">
+      <div className="mx-auto w-full max-w-sm space-y-1">
         <p className="text-sm font-medium text-foreground">{headline}</p>
         {empty ? (
           <p className="text-xs text-muted-foreground">{t('review.emptyHint')}</p>
         ) : showSummary ? (
           <p
             data-testid="fc-session-encourage"
-            className="max-w-sm text-xs text-muted-foreground"
+            className="mx-auto max-w-sm text-xs text-muted-foreground"
           >
             {recallPct >= 80
               ? t('review.summaryEncourageHigh')
@@ -193,7 +195,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
                 disabled={busy}
                 onClick={onRetryAgain}
                 data-testid="fc-summary-retry-again"
-                className="flex-1 justify-center min-h-[36px] active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+                className="wb-fcx-cta-primary flex-1 justify-center min-h-[36px] active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
                 <ArrowClockwise size={15} />
                 {t('review.retryAgainCards', {
@@ -256,7 +258,7 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
             variant="primary"
             disabled={busy}
             onClick={onContinue}
-            className="min-h-[36px] flex-1 justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+            className="wb-fcx-cta-primary min-h-[36px] flex-1 justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
           >
             <Play size={16} />
             {t('session.continueReview', { count: remainingDue })}
@@ -280,13 +282,13 @@ export const SessionSummary: React.FC<SessionSummaryProps> = ({
           variant={showContinue || showAgainRescue ? 'default' : 'primary'}
           onClick={onBack}
           data-testid="fc-summary-back-today"
-          className="min-h-[36px] flex-1 justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+          className={`min-h-[36px] flex-1 justify-center sm:flex-initial active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 ${showContinue || showAgainRescue ? '' : 'wb-fcx-cta-primary'}`}
         >
           {t('session.backToday')}
         </DsButton>
       </div>
       {errorBanner}
       </div>
-    </CustomScrollArea>
+    </ScrollArea>
   );
 };

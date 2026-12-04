@@ -23,13 +23,12 @@
   letter-spacing: -0.01em;
 }
 
-@container (max-width: 560px) {
+@container (width <= 560px) {
   .notes-document-title {
-    font-size: 28px;
+    font-size: calc(28px * var(--font-size-scale, 1));
   }
 
   .notes-document-breadcrumbs {
-    margin-inline-start: 0;
     gap: 1px;
   }
 
@@ -38,19 +37,23 @@
   }
 }
 
-@container (max-width: 480px) {
+@container (width <= 480px) {
   .notes-document-title {
-    font-size: 26px;
+    font-size: calc(26px * var(--font-size-scale, 1));
   }
 }
 
-@container (max-width: 460px) {
+@container (width <= 460px) {
   .notes-document-title {
-    font-size: 24px;
+    font-size: calc(24px * var(--font-size-scale, 1));
   }
 
   .notes-document-breadcrumbs .notes-breadcrumb-label {
     max-width: 96px;
+  }
+
+  .notes-document-affordances {
+    margin-inline-start: -6px;
   }
 
   .notes-document-affordance {
@@ -175,7 +178,7 @@
   }
 }
 
-/* ── Notion / Obsidian 式路径面包屑 ─────────────────────────────── */
+/* ── Notion / Obsidian 式路径面包屑（与标题及正文严格共享 0px 左基线） ── */
 .notes-document-breadcrumbs {
   display: flex;
   flex-wrap: wrap;
@@ -183,7 +186,7 @@
   gap: 2px;
   min-width: 0;
   max-width: 100%;
-  margin-inline-start: -5px;
+  margin-inline-start: -6px;
   font-size: 12px;
   line-height: 1.35;
   color: hsl(var(--muted-foreground));
@@ -282,6 +285,7 @@
   min-width: 0;
   max-width: 100%;
   padding: 2px 5px;
+  border: 1px solid transparent;
   border-radius: var(--notes-radius-control, 5px);
   color: hsl(var(--foreground));
   font-weight: 500;
@@ -338,8 +342,8 @@
 }
 
 /* ── Notion 式页面操作行（添加图标 / 添加标签）──────────────────────
- * 不占视觉：平时透明，悬停标题区或键盘聚焦其中按钮时淡入；
- * 触屏/窄屏常显且按真实命中区高度参与文档流，确保与下方标题零重叠。 */
+ * 桌面空闲态完全隐形（opacity: 0），悬停标题区或键盘聚焦时淡入；
+ * 移动端已有标题且未聚焦头部时折叠 50px 空动作行，避免挤占首屏正文。 */
 .notes-document-affordances {
   display: flex;
   flex-wrap: wrap;
@@ -347,8 +351,8 @@
   gap: 2px;
   min-height: 22px;
   height: auto;
-  margin: 0 0 4px -6px;
-  opacity: 0.72;
+  margin: 0 0 4px -7px;
+  opacity: 0;
   transition: opacity 150ms ease;
 }
 
@@ -359,22 +363,25 @@
   opacity: 1;
 }
 
-@container (max-width: 560px) {
+@container (width <= 560px) {
   .notes-document-affordances {
-    min-height: 28px;
-    margin-inline-start: 0;
+    min-height: 24px;
   }
 }
 
-/* 触屏或移动窄视口：按钮最小高度 44px，容器同步使用正常流高度并留出底间距 */
+/* 触屏或移动窄视口：仅在空白标题或聚焦头部/展开弹窗时显示 44px 操作行，折叠常驻空行 */
 @media (width <= 767.98px), (hover: none), (pointer: coarse) {
   .notes-document-affordances {
     min-height: 44px;
     height: auto;
-    margin: 0 0 6px;
-    opacity: 0.85;
+    margin: 0 0 4px -7px;
+    opacity: 0.9;
     overflow: visible;
     transition: none;
+  }
+
+  .notes-document-header:not(:focus-within, [data-empty-title='true']) .notes-document-affordances:not(:has([aria-expanded='true'])) {
+    display: none;
   }
 
   .notes-document-header:focus-within .notes-document-affordances,
@@ -426,7 +433,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  font-size: 72px;
+  font-size: 44px;
   line-height: 1.1;
   cursor: pointer;
   transition: background-color 120ms ease;
@@ -441,16 +448,15 @@
   outline-offset: 2px;
 }
 
-@container (max-width: 480px) {
+@container (width <= 480px) {
   .notes-document-icon {
-    font-size: 56px;
+    font-size: 38px;
   }
 }
 
-@container (max-width: 460px) {
+@container (width <= 460px) {
   .notes-document-icon {
-    font-size: 48px;
-    margin-inline-start: 0;
+    font-size: 36px;
   }
 }
 
@@ -462,7 +468,7 @@
   background: hsl(var(--warning));
 }
 
-/* 页面图标网格：Notion 式 emoji 面板 */
+/* 页面图标网格 */
 .notes-icon-option {
   display: inline-flex;
   align-items: center;

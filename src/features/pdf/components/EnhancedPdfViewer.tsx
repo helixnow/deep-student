@@ -274,7 +274,7 @@ const MIN_SCALE = 0.25;
 const MAX_SCALE = 3.0;
 
 /** 双页模式两页之间的水平间距（与 CSS .ds-pdf__page-row gap 对应） */
-const DUAL_PAGE_GAP = 8;
+const DUAL_PAGE_GAP = 16;
 
 /** 无页面尺寸信息时的兜底宽高比（A4 纵向） */
 const FALLBACK_PAGE_RATIO = 1.414;
@@ -4798,8 +4798,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         <DsButton
           variant="ghost"
           size="sm"
+          data-depth={depth}
           className={`ds-outline-item ${isActive ? 'active' : ''}`}
-          style={{ paddingLeft: `${12 + depth * 16}px` }}
+          style={{ paddingLeft: `${12 + depth * 12}px` }}
           aria-current={isActive ? 'true' : undefined}
           onClick={() => {
             void handleOutlineClick(item, path);
@@ -5675,7 +5676,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       {/* 扫描件 / 无原生文字层持久状态条 + 一键 OCR 入口与实时进度反馈 */}
       {showScannedBanner && (
         <div className="ds-pdf__scanned-banner" role="status" data-testid="pdf-scanned-banner">
-          <span>
+          <span className="ds-pdf__scanned-banner-text">
             {ocrInlineState === 'running' || ocrStage === 'ocr_processing'
               ? t('pdf:toolbar.ocr_processing_banner')
               : ocrInlineState === 'error'
@@ -5686,11 +5687,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             <DsButton
               variant="primary"
               size="sm"
-              className="!h-7 px-2.5 text-xs"
+              className="!h-6 px-2.5 text-xs"
               disabled={startingOcr || ocrStage === 'ocr_processing'}
               onClick={() => void runDocumentOcr()}
             >
-              <MagnifyingGlass size={14} />
+              <MagnifyingGlass size={13} />
               <span>
                 {startingOcr || ocrStage === 'ocr_processing'
                   ? t('pdf:toolbar.ocr_started')
@@ -5721,8 +5722,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           data-testid="pdf-highlight-mode-bar"
         >
           <span className="ds-pdf__highlight-mode-status">
-            <Highlighter size={14} />
-            <span>
+            <Highlighter size={14} className="shrink-0" />
+            <span className="ds-pdf__highlight-mode-text">
               {rotation !== 0
                 ? t('pdf:toolbar.highlight_rotation_disabled')
                 : t('pdf:toolbar.highlight_mode_active')}
@@ -5758,66 +5759,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
               <span>{t('pdf:toolbar.highlight_mode_exit')}</span>
             </DsButton>
           </div>
-        </div>
-      )}
-
-      {/* 搜索栏 */}
-      {showSearch && (
-        <div className="ds-pdf__search-bar">
-          <MagnifyingGlass size={16} className="ds-search-icon" />
-          <Input
-            ref={searchInputRef}
-            type="search"
-            className="ds-search-input"
-            placeholder={t('pdf:toolbar.search_placeholder')}
-            aria-label={t('pdf:toolbar.search_placeholder')}
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={handleSearchInputKeyDown}
-          />
-          {searchResults.length > 0 ? (
-            <span className="ds-search-info" role="status">
-              {isSmallViewport
-                ? `${currentSearchIndex + 1}/${searchResults.length}`
-                : t('pdf:toolbar.result_count', {
-                    current: currentSearchIndex + 1,
-                    total: searchResults.length
-                  })}
-            </span>
-          ) : !searchQuery ? (
-            <span className="ds-search-info" aria-live="polite">0/0</span>
-          ) : null}
-          {/* 增量扫描进度：命中已实时展示，此处标注还在扫（大文档不再只有转圈） */}
-          {isSearching && searchProgress && searchProgress.total > 0 && (
-            <span className="ds-search-info ds-search-progress" role="status">
-              {isSmallViewport
-                ? `${searchProgress.scanned}/${searchProgress.total}…`
-                : t('pdf:toolbar.search_progress', {
-                    scanned: searchProgress.scanned,
-                    total: searchProgress.total,
-                  })}
-            </span>
-          )}
-          {searchQuery && searchResults.length === 0 && !isSearching && (
-            isScannedNoTextPdf && (!ocrPages || ocrPages.size === 0) && !showScannedBanner ? (
-              <span className="ds-search-info ds-search-no-results" role="status">
-                {t('pdf:toolbar.scanned_search_hint')}
-              </span>
-            ) : (
-              <span className="ds-search-info ds-search-no-results" role="status">
-                {t('pdf:toolbar.no_results')}
-              </span>
-            )
-          )}
-          <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handlePrevSearchResult} disabled={searchResults.length === 0} title={t('pdf:toolbar.prev_match')} aria-label={t('pdf:toolbar.prev_match')}>
-            <CaretUp size={16} />
-          </DsButton>
-          <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handleNextSearchResult} disabled={searchResults.length === 0} title={t('pdf:toolbar.next_match')} aria-label={t('pdf:toolbar.next_match')}>
-            <CaretDown size={16} />
-          </DsButton>
-          <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handleCloseSearch} title={t('pdf:toolbar.close_search')} aria-label={t('pdf:toolbar.close_search')}>
-            <X size={16} />
-          </DsButton>
         </div>
       )}
 
@@ -6419,6 +6360,64 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       {/* 主体区域（侧边栏 + 内容） */}
       <div className="ds-pdf__main">
+        {/* 右上角紧凑悬浮胶囊搜索栏（脱离文档流，开合不顶动 PDF 画布） */}
+        {showSearch && (
+          <div className="ds-pdf__search-bar ui-rise-in">
+            <MagnifyingGlass size={15} className="ds-search-icon" />
+            <Input
+              ref={searchInputRef}
+              type="search"
+              className="ds-search-input"
+              placeholder={t('pdf:toolbar.search_placeholder')}
+              aria-label={t('pdf:toolbar.search_placeholder')}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={handleSearchInputKeyDown}
+            />
+            {searchResults.length > 0 ? (
+              <span className="ds-search-info" role="status">
+                {isSmallViewport
+                  ? `${currentSearchIndex + 1}/${searchResults.length}`
+                  : t('pdf:toolbar.result_count', {
+                      current: currentSearchIndex + 1,
+                      total: searchResults.length
+                    })}
+              </span>
+            ) : !searchQuery ? (
+              <span className="ds-search-info" aria-live="polite">0/0</span>
+            ) : null}
+            {isSearching && searchProgress && searchProgress.total > 0 && (
+              <span className="ds-search-info ds-search-progress" role="status">
+                {isSmallViewport
+                  ? `${searchProgress.scanned}/${searchProgress.total}…`
+                  : t('pdf:toolbar.search_progress', {
+                      scanned: searchProgress.scanned,
+                      total: searchProgress.total,
+                    })}
+              </span>
+            )}
+            {searchQuery && searchResults.length === 0 && !isSearching && (
+              isScannedNoTextPdf && (!ocrPages || ocrPages.size === 0) && !showScannedBanner ? (
+                <span className="ds-search-info ds-search-no-results" role="status">
+                  {t('pdf:toolbar.scanned_search_hint')}
+                </span>
+              ) : (
+                <span className="ds-search-info ds-search-no-results" role="status">
+                  {t('pdf:toolbar.no_results')}
+                </span>
+              )
+            )}
+            <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handlePrevSearchResult} disabled={searchResults.length === 0} title={t('pdf:toolbar.prev_match')} aria-label={t('pdf:toolbar.prev_match')}>
+              <CaretUp size={15} />
+            </DsButton>
+            <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handleNextSearchResult} disabled={searchResults.length === 0} title={t('pdf:toolbar.next_match')} aria-label={t('pdf:toolbar.next_match')}>
+              <CaretDown size={15} />
+            </DsButton>
+            <DsButton variant="ghost" size="icon" iconOnly className="ds-btn ds-btn-sm" onClick={handleCloseSearch} title={t('pdf:toolbar.close_search')} aria-label={t('pdf:toolbar.close_search')}>
+              <X size={15} />
+            </DsButton>
+          </div>
+        )}
         {/* 侧边栏（>640 并排面板；≤640 改为下方的全屏内联子屏，不再侧滑 overlay）
             ★ 桌面端常挂容器：开合走 width 过渡（--open 修饰类），内容按需挂载。
             ★ 目录/缩略图/书签/批注合并为同一侧栏的 tab（原书签/批注为独立浮动

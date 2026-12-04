@@ -1,7 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, CircleNotch, Camera } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
@@ -252,7 +252,7 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
           onKeyDown={onAnswerPrimaryAction}
           placeholder={t('editor.answerPlaceholder')}
           disabled={!!submitResult}
-          className="h-11 rounded-xl border border-border/50 bg-foreground/[0.02] px-3.5 transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
+          className="h-11 rounded-xl border border-border/50 bg-foreground/[0.02] px-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
         />
         {renderImageAnswerControls()}
       </div>
@@ -267,7 +267,7 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
         placeholder={t('editor.answerPlaceholder')}
         disabled={!!submitResult}
         rows={4}
-        className="resize-none rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
+        className="resize-none rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 text-base sm:text-sm transition-colors focus-visible:border-primary/45 focus-visible:bg-background focus-visible:ring-0"
       />
       {imageAnswerEnabled && renderImageAnswerControls()}
     </div>
@@ -316,7 +316,7 @@ export const QuestionBrowseAnswerView: React.FC<QuestionBrowseAnswerViewProps> =
               )}>
                 {opt.key}
               </span>
-              <LatexText content={opt.content} className="text-sm flex-1 pt-0.5 leading-relaxed" />
+              <LatexText content={opt.content} className="text-sm flex-1 pt-0.5 leading-relaxed [&_.katex]:leading-normal" />
               {isDesktop && currentQuestion.answer?.includes(opt.key) && (
                 <Check size={16} className="text-success flex-shrink-0" />
               )}

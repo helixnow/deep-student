@@ -340,7 +340,7 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
   return (
     <>
       {coverageIssues.length > 0 && (
-        <div className="mx-4 mb-2 rounded-[6px] border border-[color:hsl(var(--destructive)/0.28)] bg-[color:hsl(var(--destructive)/0.06)] px-2.5 py-2 text-[11px] text-[color:hsl(var(--destructive))]">
+        <div className="mx-4 mb-2 border-l-2 border-[color:hsl(var(--destructive)/0.45)] bg-[color:hsl(var(--destructive)/0.06)] px-2.5 py-1.5 text-xs text-[color:hsl(var(--destructive))]">
           <div className="font-medium">{t('agentPanel.changeCoverageIncomplete')}</div>
           <div className="mt-0.5 break-words text-2xs opacity-80">
             {coverageIssues.map((issue) => issue.detail).filter(Boolean).join(' · ')}
@@ -349,15 +349,16 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
       )}
       {changes.length > 0 && (
         <div className="flex items-center justify-end px-4 pb-1.5">
-          <button
-            type="button"
+          <DsButton
+            variant="outline"
+            size="sm"
             data-testid="toggle-turn-diff-review-card"
             aria-expanded={diffReviewOpen}
             onClick={() => setDiffReviewOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded border border-border/35 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+            className="!h-6 !gap-1 rounded border-border/35 bg-background/60 !px-2 !py-0.5 text-xs font-normal text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
           >
-            <span>Diff 审阅面板</span>
-          </button>
+            <span>{t('agentPanel.turnDiffReview')}</span>
+          </DsButton>
         </div>
       )}
       <div className="flex flex-wrap gap-1.5 px-4 pb-2">
@@ -418,7 +419,7 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
                   isDestructive
                     ? 'border-[color:hsl(var(--destructive)/0.35)]'
                     : 'border-[color:var(--border-soft)]',
-                  'bg-transparent text-[11px] text-[color:var(--text-secondary)]',
+                  'bg-transparent text-xs text-[color:var(--text-secondary)]',
                   'cursor-default',
                   isReverted && 'opacity-60',
                 )}
@@ -438,7 +439,7 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
                 isDestructive
                   ? 'border-[color:hsl(var(--destructive)/0.35)]'
                   : 'border-[color:var(--border-soft)]',
-                'bg-transparent text-[11px] text-[color:var(--text-secondary)]',
+                'bg-transparent text-xs text-[color:var(--text-secondary)]',
               )}
             >
               <button
@@ -554,10 +555,10 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
 
       {/* 内联预览区：当前内容预览；覆盖写时与备份旧内容做行级 diff */}
       {previewChange && (
-        <div className="mx-4 mb-2 rounded-[10px] border border-[color:var(--border-soft)] overflow-hidden">
-          <div className="flex items-center gap-1.5 px-2.5 py-1 border-b border-[color:var(--border-soft)]">
+        <div className="mx-4 mb-2 border-l-2 border-[color:var(--border-soft)] pl-2.5">
+          <div className="flex items-center gap-1.5 py-1">
             <FileIcon size={10} className="flex-shrink-0 text-[color:var(--text-muted)]" />
-            <span className="flex-1 min-w-0 truncate font-mono text-2xs text-[color:var(--text-muted)]">
+            <span className="min-w-0 flex-1 truncate font-mono text-2xs text-[color:var(--text-muted)]">
               {previewChange.relativePath || previewChange.label}
             </span>
             {preview?.truncated && (
@@ -568,7 +569,6 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
             <DsButton
               variant="ghost"
               onClick={closePreview}
-              // ★ 触控目标：视觉不变，触屏伪元素扩命中区到 ≥44px
               className="!h-auto !min-w-0 !p-0.5 !gap-0 !border-none !bg-transparent !shadow-none text-[color:var(--text-muted)] hover:text-[color:var(--text-primary)] relative [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-3.5 [@media(pointer:coarse)]:after:content-['']"
               aria-label={t('agentPanel.previewClose')}
             >
@@ -576,15 +576,15 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
             </DsButton>
           </div>
           {preview?.loading ? (
-            <div className="flex items-center gap-1.5 px-2.5 py-2">
+            <div className="flex items-center gap-1.5 py-2">
               <CircleNotch size={11} className="animate-spin text-[color:hsl(var(--primary))]" />
             </div>
           ) : preview?.error ? (
-            <div className="px-2.5 py-2 text-[11px] text-[color:hsl(var(--destructive))]">
+            <div className="py-1.5 text-xs text-[color:hsl(var(--destructive))]">
               {t('agentPanel.previewFailed')}: {preview.error}
             </div>
           ) : previewDiffLines ? (
-            <pre className="m-0 px-2.5 py-1.5 text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-all">
+            <pre className="m-0 py-1 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
               {previewDiffLines.map((line, idx) => (
                 <div
                   key={idx}
@@ -601,7 +601,7 @@ export const ChangesSection: React.FC<ChangesSectionProps> = ({
               ))}
             </pre>
           ) : (
-            <pre className="m-0 px-2.5 py-1.5 text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-all text-[color:var(--text-secondary)]">
+            <pre className="m-0 py-1 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-[color:var(--text-secondary)]">
               {preview?.content ?? ''}
             </pre>
           )}

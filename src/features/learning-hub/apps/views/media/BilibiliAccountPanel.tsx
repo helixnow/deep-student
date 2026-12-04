@@ -151,14 +151,16 @@ const NativeBilibiliAccountPanel: React.FC<BilibiliAccountPanelProps> = ({ class
           <div className="relative shrink-0 overflow-hidden rounded-md bg-white p-1.5">
             <img src={phase.qr.qrPng} alt={t('learningHub:mediaBilibili.account.qrAlt')} className={cn('h-28 w-28', phase.state === 'expired' && 'opacity-20')} />
             {phase.state === 'expired' && (
-              <button
+              <DsButton
                 type="button"
+                variant="ghost"
+                size="sm"
                 onClick={() => void startLogin()}
-                className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-xs font-medium text-neutral-800"
+                className="absolute inset-0 !h-auto !w-auto flex-col items-center justify-center gap-1 rounded-none text-xs font-medium text-neutral-800 hover:bg-black/5"
               >
                 <ArrowClockwise size={18} aria-hidden="true" />
                 {t('learningHub:mediaBilibili.account.refresh')}
-              </button>
+              </DsButton>
             )}
           </div>
           <div className="min-w-0 flex-1 space-y-1.5" aria-live="polite">

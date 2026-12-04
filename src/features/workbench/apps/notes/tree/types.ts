@@ -66,7 +66,7 @@ export const LEVEL_INDENT_PX = 14;
 export const BASE_INDENT_PX = 8;
 export const RESOURCE_EXTRA_INDENT_PX = 17;
 export const DROP_INDICATOR_SIDE_GAP_PX = 6;
-export const ROW_HEIGHT_PX = 28;
+export const ROW_HEIGHT_PX = 30;
 
 export interface NotesWorkspaceTreeProps {
   items: NotesWorkspaceTreeItem[];

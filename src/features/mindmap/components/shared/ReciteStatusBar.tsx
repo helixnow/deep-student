@@ -110,9 +110,9 @@ export const ReciteStatusBar: React.FC = () => {
 
   const inReview = !!reviewQueue && reviewQueue.length > 0;
 
-  // 顶部内联占位条：占用文档流（父容器 flex-col），不再作为悬浮层遮挡画布顶部节点
+  // 顶部内联占位条：锁定单行 38px 紧凑高度，不再折行或作为悬浮层遮挡画布顶部节点
   return (
-    <div ref={barRef} className="mm-recite-status-bar shrink-0 z-30 flex flex-nowrap items-center gap-x-2 overflow-x-auto scrollbar-none px-3 py-1.5 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] ui-drop-in">
+    <div ref={barRef} className="mm-recite-status-bar shrink-0 z-30 flex h-[38px] flex-nowrap items-center gap-x-2 overflow-x-auto scrollbar-none px-3 py-0 border-b border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] ui-drop-in">
       <BookOpen className="w-3.5 h-3.5 text-[var(--mm-warning)] shrink-0" />
       <span className="text-xs font-medium whitespace-nowrap">{t('recite.title')}</span>
 

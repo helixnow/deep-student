@@ -776,7 +776,10 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
           <div
             role="group"
             aria-label={t('occlusion.modeLabel')}
-            className="inline-flex h-9 items-center rounded-lg bg-muted/60 p-0.5"
+            className={cn(
+              'inline-flex items-center gap-0.5 rounded-lg p-0.5',
+              hideHeader ? 'h-8 border border-border/50 bg-transparent' : 'h-9 bg-muted/60',
+            )}
           >
             {(['hide-one', 'hide-all'] as const).map((candidate) => {
               const active = mode === candidate;
@@ -790,10 +793,12 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
                   data-testid={`occlusion-mode-${candidate}`}
                   onClick={() => setMode(candidate)}
                   className={cn(
-                    '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium',
+                    hideHeader ? '!h-7 !min-h-0 rounded px-2.5 text-xs font-medium' : '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium',
                     coarseHitClassFor32,
                     active
-                      ? 'bg-card text-foreground shadow-sm hover:bg-card'
+                      ? hideHeader
+                        ? 'bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.10]'
+                        : 'bg-card text-foreground shadow-sm hover:bg-card'
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
@@ -909,7 +914,12 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
             </DsButton>
           </div>
         ) : (
-          <div className="flex flex-col items-center justify-center rounded-lg border border-border/50 bg-muted/20 p-2">
+          <div
+            className={cn(
+              'flex flex-col items-center justify-center rounded-lg',
+              hideHeader ? 'bg-muted/15 p-1.5' : 'border border-border/50 bg-muted/20 p-2',
+            )}
+          >
             <div className="relative inline-block max-w-full select-none overflow-hidden rounded-md">
               <img
                 src={imageDataUrl ?? imageRef ?? ''}
@@ -1113,7 +1123,7 @@ export const ImageOcclusionBuilderPanel: React.FC<ImageOcclusionBuilderPanelProp
               size="sm"
               disabled={!canSave}
               onClick={() => void handleSave()}
-              className="text-xs"
+              className="wb-fcx-cta-primary text-xs"
               data-testid="occlusion-save-btn"
             >
               {saving ? t('occlusion.saving') : t('occlusion.saveAndEnqueue')}

@@ -60,6 +60,7 @@ import { DsDialog } from '@/components/ui/DsDialog';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Input } from '@/components/ui/shad/Input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { dstu } from '@/dstu';
 import { LearningHubSidebar } from '@/features/learning-hub';
@@ -215,32 +216,18 @@ export interface GroupEditorPanelProps {
   embeddedInDialog?: boolean;
 }
 
-const PropertyRow: React.FC<{
+const FormFieldSection: React.FC<{
   icon: React.ElementType;
   label: string;
   children: React.ReactNode;
   className?: string;
-  mobileStacked?: boolean;
-}> = ({ icon: Icon, label, children, className, mobileStacked }) => (
-  <div
-    className={cn(
-      'group grid items-start py-2',
-      mobileStacked
-        ? 'grid-cols-1 md:grid-cols-[150px_1fr]'
-        : 'grid-cols-[110px_1fr] md:grid-cols-[150px_1fr]',
-      className,
-    )}
-  >
-    <div
-      className={cn(
-        'flex items-center gap-2 text-sm text-muted-foreground/85',
-        mobileStacked ? 'mb-2 md:mb-0 min-h-[auto] md:min-h-[36px]' : 'min-h-[36px]',
-      )}
-    >
-      <Icon size={16} className="shrink-0" />
+}> = ({ icon: Icon, label, children, className }) => (
+  <div className={cn('space-y-1.5 py-2.5', className)}>
+    <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+      <Icon size={15} className="shrink-0" />
       <span>{label}</span>
     </div>
-    <div className="min-w-0 flex-1">{children}</div>
+    <div className="min-w-0">{children}</div>
   </div>
 );
 
@@ -279,11 +266,10 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   tRef.current = t;
   const [activeTab, setActiveTab] = useState<EditorTabId>('general');
 
-  // General & Prompt state
   const [name, setName] = useState('');
-  // 只在用户实际交互过名称输入框或尝试提交之后才提示必填，避免弹窗挂载时焦点切换误触报错
   const [nameTouched, setNameTouched] = useState(false);
   const nameInteractedRef = useRef(false);
+  const [appearancePopoverOpen, setAppearancePopoverOpen] = useState(false);
   const [advancedSkillsExpanded, setAdvancedSkillsExpanded] = useState(false);
   const [description, setDescription] = useState('');
   const [icon, setIcon] = useState('');
@@ -304,7 +290,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   const [rootFolderItemCount, setRootFolderItemCount] = useState<number | null>(null);
   const [rootFolderName, setRootFolderName] = useState<string | null>(null);
 
-  // Study Space Goals & Workspace state
   const [examDate, setExamDate] = useState<string | null>(null);
   const [dailyBudgetMinutes, setDailyBudgetMinutes] = useState<number>(
     STUDY_SPACE_DEFAULTS.dailyBudgetMinutes,
@@ -326,7 +311,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   const [mountPickerOpen, setMountPickerOpen] = useState(false);
   const [mountTitlesById, setMountTitlesById] = useState<Record<string, string>>({});
 
-  // Baseline snapshot for accurate dirty tracking across all 3 tabs
   const [loadedProfileBaseline, setLoadedProfileBaseline] = useState<{
     examDate: string | null;
     dailyBudgetMinutes: number;
@@ -427,6 +411,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     setActiveTab('general');
     setNameTouched(false);
     nameInteractedRef.current = false;
+    setAppearancePopoverOpen(false);
     setAdvancedSkillsExpanded(false);
     if (mode === 'edit' && initial) {
       setName(stripEmojiText(initial.name) || initial.name);
@@ -501,6 +486,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     setName('');
     setNameTouched(false);
     nameInteractedRef.current = false;
+    setAppearancePopoverOpen(false);
     setAdvancedSkillsExpanded(false);
     setDescription('');
     setIcon('');
@@ -530,7 +516,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     return undefined;
   }, [initial, mode]);
 
-  // Load root folder metadata (display name + item count) in edit mode
   useEffect(() => {
     if (!resolvedRootFolderId) {
       setRootFolderItemCount(null);
@@ -561,7 +546,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     };
   }, [resolvedRootFolderId, storeMounts.length]);
 
-  // Load Anki/FSRS decks when goals tab is opened (or eagerly in background)
   useEffect(() => {
     let cancelled = false;
     listAnkiLibraryCards({ page: 1, page_size: 1, include_decks: true })
@@ -578,7 +562,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     };
   }, []);
 
-  // Resolve titles for mounted resources
   useEffect(() => {
     if (storeMounts.length === 0) {
       setMountTitlesById({});
@@ -1063,10 +1046,10 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
         embeddedInDialog ? 'max-h-[82vh]' : 'h-full',
       )}
     >
-      {/* Unified Header with 1px border-border/35 divider & Segmented Navigation */}
+      {/* Unified Header with Segmented Navigation */}
       <div className="shrink-0 border-b border-border/35 px-5 py-3.5 md:px-6">
         <div className={cn('flex items-center justify-between gap-3', !embeddedInDialog && 'max-md:hidden')}>
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2 pr-8">
             <HeaderIconComp
               size={16}
               className="shrink-0 text-muted-foreground"
@@ -1077,33 +1060,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                 ? t('studySpace.createSpace')
                 : t('studySpace.editSpace')}
             </h2>
-          </div>
-
-          <div
-            className={cn(
-              'flex shrink-0 items-center gap-2',
-              embeddedInDialog && 'pr-8',
-              !embeddedInDialog && 'max-md:hidden',
-            )}
-          >
-            <DsButton
-              variant="ghost"
-              type="button"
-              onClick={() => onClose()}
-              disabled={isSaving}
-              className="h-8 [@media(pointer:coarse)]:!h-11 px-3"
-            >
-              {t('common:cancel')}
-            </DsButton>
-            <button
-              type="button"
-              onClick={() => void handleSubmit()}
-              disabled={isSaving || !name.trim()}
-              className="inline-flex h-8 [@media(pointer:coarse)]:min-h-11 items-center justify-center gap-1.5 rounded-[var(--radius-shell-control)] bg-foreground px-3.5 text-xs font-medium text-background transition-colors hover:bg-foreground/90 disabled:pointer-events-none disabled:opacity-50"
-            >
-              {isSaving ? <CircleNotch size={13} className="animate-spin" /> : null}
-              <span>{mode === 'create' ? t('common:create') : t('common:save')}</span>
-            </button>
           </div>
         </div>
 
@@ -1122,41 +1078,150 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
       <CustomScrollArea className="min-h-0 flex-1">
         <div
           className={cn(
-            'mx-auto w-full space-y-6 px-5 py-6 md:px-6',
-            embeddedInDialog ? 'max-w-[560px]' : 'max-w-3xl',
+            'mx-auto w-full space-y-5 px-5 py-5 md:px-6',
+            embeddedInDialog ? 'max-w-[560px]' : 'max-w-2xl',
           )}
         >
           {/* ================= TAB 1: GENERAL & PROMPT ================= */}
           {activeTab === 'general' ? (
-            <div className="space-y-5">
+            <div className="space-y-4">
+              {/* Compact 40x40 Icon/Color Popover Trigger + Name Input Row */}
               <div className="space-y-1">
-                <Input
-                  ref={nameInputRef}
-                  type="text"
-                  value={name}
-                  onPointerDown={() => {
-                    nameInteractedRef.current = true;
-                  }}
-                  onKeyDown={() => {
-                    nameInteractedRef.current = true;
-                  }}
-                  onChange={(e) => {
-                    nameInteractedRef.current = true;
-                    setName(e.target.value);
-                  }}
-                  onBlur={() => {
-                    if (nameInteractedRef.current) {
-                      setNameTouched(true);
-                    }
-                  }}
-                  placeholder={t('page.groupNamePlaceholder')}
-                  aria-invalid={nameTouched && name.trim() === ''}
-                  aria-required
-                  autoFocus={autoFocusField === 'name'}
-                  className="w-full rounded-none border-0 border-b border-border/35 bg-transparent py-2.5 text-xl font-semibold placeholder:text-muted-foreground/40 focus-visible:border-foreground focus-visible:ring-0 md:text-2xl"
-                />
+                <div className="flex items-center gap-3">
+                  <Popover open={appearancePopoverOpen} onOpenChange={setAppearancePopoverOpen}>
+                    <PopoverTrigger asChild>
+                      <DsButton
+                        variant="outline"
+                        size="icon"
+                        iconOnly
+                        type="button"
+                        data-testid="group-appearance-trigger"
+                        aria-label={`${t('page.groupIcon')} · ${t('page.groupColor')}`}
+                        title={`${t('page.groupIcon')} · ${t('page.groupColor')}`}
+                        className="h-10 w-10 shrink-0 rounded-xl border-border/50 bg-[var(--surface-elevated)] hover:border-border"
+                      >
+                        <HeaderIconComp
+                          size={20}
+                          className="shrink-0 text-foreground/85"
+                          style={color ? { color } : undefined}
+                        />
+                      </DsButton>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      align="start"
+                      sideOffset={6}
+                      className="w-80 max-w-[92vw] space-y-3.5 p-3.5"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Palette size={13} />
+                            <span>{t('page.groupColor')}</span>
+                          </span>
+                          {color ? (
+                            <DsButton
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              onClick={() => setColor('')}
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-destructive"
+                            >
+                              {t('common:clear')}
+                            </DsButton>
+                          ) : null}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {PRESET_COLORS.map(({ name: colorName, value }) => {
+                            const selected = color === value;
+                            return (
+                              <DsButton
+                                key={colorName}
+                                variant="ghost"
+                                size="icon"
+                                iconOnly
+                                type="button"
+                                onClick={() => setColor(selected ? '' : value)}
+                                title={colorName}
+                                aria-label={colorName}
+                                aria-pressed={selected}
+                                className="h-6 w-6 rounded-full p-0 transition-shadow"
+                                style={{
+                                  backgroundColor: value,
+                                  boxShadow: selected
+                                    ? `0 0 0 2px var(--background), 0 0 0 4px ${value}`
+                                    : undefined,
+                                }}
+                              >
+                                <span className="sr-only">{colorName}</span>
+                              </DsButton>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 border-t border-border/35 pt-3">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                          <FolderSimple size={13} />
+                          <span>{t('page.groupIcon')}</span>
+                        </div>
+                        <div className="grid grid-cols-6 gap-1.5">
+                          {PRESET_ICONS.map(({ name: iconName, Icon: IconComponent }) => {
+                            const selected = icon === iconName;
+                            return (
+                              <DsButton
+                                key={iconName}
+                                variant="ghost"
+                                size="icon"
+                                iconOnly
+                                type="button"
+                                onClick={() => setIcon(selected ? '' : iconName)}
+                                aria-label={iconName}
+                                aria-pressed={selected}
+                                title={iconName}
+                                className={cn(
+                                  'h-8 w-8 rounded-md',
+                                  selected
+                                    ? 'bg-primary/15 text-primary ring-1 ring-primary/30'
+                                    : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
+                                )}
+                              >
+                                <IconComponent size={16} />
+                              </DsButton>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+
+                  <Input
+                    ref={nameInputRef}
+                    type="text"
+                    value={name}
+                    onPointerDown={() => {
+                      nameInteractedRef.current = true;
+                    }}
+                    onKeyDown={() => {
+                      nameInteractedRef.current = true;
+                    }}
+                    onChange={(e) => {
+                      nameInteractedRef.current = true;
+                      setName(e.target.value);
+                    }}
+                    onBlur={() => {
+                      if (nameInteractedRef.current) {
+                        setNameTouched(true);
+                      }
+                    }}
+                    placeholder={t('page.groupNamePlaceholder')}
+                    aria-invalid={nameTouched && name.trim() === ''}
+                    aria-required
+                    autoFocus={autoFocusField === 'name'}
+                    className="h-10 flex-1 rounded-lg border-border/50 bg-background px-3 text-base font-medium placeholder:text-muted-foreground/45"
+                  />
+                </div>
                 {nameTouched && name.trim() === '' ? (
-                  <p role="alert" className="text-[11px] text-warning">
+                  <p role="alert" className="pl-[52px] text-xs text-warning">
                     {t('studySpace.fields.nameRequired')}
                   </p>
                 ) : null}
@@ -1179,7 +1244,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     {rootFolderItemCount !== null ? (
                       <Badge
                         variant="secondary"
-                        className="font-mono text-[11px] tabular-nums"
+                        className="font-mono text-xs tabular-nums"
                       >
                         {rootFolderItemCount}
                       </Badge>
@@ -1195,7 +1260,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         stripEmojiText(name) || initial?.name,
                       )
                     }
-                    className="!h-7 gap-1 px-2 text-xs"
+                    className="h-7 gap-1 px-2 text-xs"
                   >
                     <ArrowSquareOut size={13} />
                     <span>{t('studySpace.fields.openInHub')}</span>
@@ -1203,103 +1268,37 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                 </div>
               ) : null}
 
+              {/* Single-column Stacked Form Fields */}
               <div className="divide-y divide-border/35">
-                <PropertyRow icon={Palette} label={t('page.groupColor')} mobileStacked>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {PRESET_COLORS.map(({ name: colorName, value }) => {
-                      const selected = color === value;
-                      return (
-                        <button
-                          key={colorName}
-                          type="button"
-                          onClick={() => setColor(selected ? '' : value)}
-                          title={colorName}
-                          aria-label={colorName}
-                          aria-pressed={selected}
-                          className="h-6 w-6 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9 rounded-full transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                          style={{
-                            backgroundColor: value,
-                            boxShadow: selected
-                              ? `0 0 0 2px var(--background), 0 0 0 4px ${value}`
-                              : undefined,
-                          }}
-                        />
-                      );
-                    })}
-                    {color ? (
-                      <button
-                        type="button"
-                        onClick={() => setColor('')}
-                        title={t('common:clear')}
-                        aria-label={t('common:clear')}
-                        className="flex h-6 w-6 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                      >
-                        <X size={14} />
-                      </button>
-                    ) : null}
-                  </div>
-                </PropertyRow>
-
-                <PropertyRow icon={FolderSimple} label={t('page.groupIcon')} mobileStacked>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {PRESET_ICONS.map(({ name: iconName, Icon: IconComponent }) => (
-                      <button
-                        key={iconName}
-                        type="button"
-                        onClick={() => setIcon(icon === iconName ? '' : iconName)}
-                        aria-label={iconName}
-                        aria-pressed={icon === iconName}
-                        title={iconName}
-                        className={cn(
-                          'flex h-8 w-8 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11 items-center justify-center rounded-md transition-colors',
-                          icon === iconName
-                            ? 'bg-primary/15 text-primary ring-1 ring-primary/30'
-                            : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
-                        )}
-                      >
-                        <IconComponent size={17} />
-                      </button>
-                    ))}
-                  </div>
-                </PropertyRow>
-
-                <PropertyRow icon={TextAlignLeft} label={t('page.groupDescription')}>
+                <FormFieldSection icon={TextAlignLeft} label={t('page.groupDescription')}>
                   <Input
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder={t('page.groupDescriptionPlaceholder')}
-                    className="h-9 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-[16px]"
+                    className="h-9"
                   />
-                </PropertyRow>
+                </FormFieldSection>
 
-                <PropertyRow
-                  icon={Terminal}
-                  label={t('page.groupSystemPrompt')}
-                  mobileStacked
-                >
+                <FormFieldSection icon={Terminal} label={t('page.groupSystemPrompt')}>
                   <Textarea
                     ref={textareaRef}
                     value={systemPrompt}
                     onChange={(e) => setSystemPrompt(e.target.value)}
                     rows={4}
-                    className="min-h-[108px] resize-none overflow-hidden"
+                    className="min-h-[96px] resize-none overflow-hidden"
                     placeholder={t('page.groupSystemPromptPlaceholder')}
                   />
-                </PropertyRow>
+                </FormFieldSection>
 
-                <PropertyRow
-                  icon={FolderOpen}
-                  label={t('page.groupDefaultRuntimeRoot')}
-                  mobileStacked
-                >
-                  <div className="space-y-2 pt-1">
+                <FormFieldSection icon={FolderOpen} label={t('page.groupDefaultRuntimeRoot')}>
+                  <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
                         aria-label={t('page.groupDefaultRuntimeRoot')}
                         value={defaultRuntimeRootId}
                         onChange={(e) => handleSelectRuntimeRoot(e.target.value)}
                         disabled={rootsLoading || isAuthorizingRoot}
-                        className="h-9 [@media(pointer:coarse)]:h-11 min-w-[12rem] max-w-full flex-1 rounded-md border border-border/60 bg-background px-2 text-sm [@media(pointer:coarse)]:text-[16px] text-foreground outline-none focus:border-primary/50 disabled:opacity-50"
+                        className="h-9 min-w-[12rem] max-w-full flex-1 rounded-md border border-border/60 bg-background px-2.5 text-sm text-foreground outline-none focus:border-primary/50 disabled:opacity-50"
                       >
                         <option value="">{t('page.groupDefaultRuntimeRootNone')}</option>
                         {defaultRuntimeRootId &&
@@ -1330,10 +1329,11 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       {!isMobilePlatform() ? (
                         <DsButton
                           variant="ghost"
+                          size="sm"
                           type="button"
                           onClick={() => void handleBrowseAndAuthorizeRoot()}
                           disabled={isAuthorizingRoot}
-                          className="h-8 [@media(pointer:coarse)]:!h-11 shrink-0 px-3"
+                          className="h-9 shrink-0 px-3"
                         >
                           {isAuthorizingRoot ? (
                             <CircleNotch size={14} className="mr-1.5 animate-spin" />
@@ -1346,10 +1346,11 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       {defaultRuntimeRootId ? (
                         <DsButton
                           variant="ghost"
+                          size="sm"
                           type="button"
                           onClick={clearRuntimeRoot}
                           disabled={isAuthorizingRoot}
-                          className="h-8 [@media(pointer:coarse)]:!h-11 shrink-0 px-3 text-muted-foreground hover:text-destructive"
+                          className="h-9 shrink-0 px-3 text-muted-foreground hover:text-destructive"
                           title={t('common:clear')}
                         >
                           <X size={14} className="mr-1.5" />
@@ -1362,20 +1363,20 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         {formatCompactFolderName(selectedRuntimeRootPath)}
                       </div>
                     ) : null}
-                    <p className="text-xs leading-relaxed text-muted-foreground/60">
+                    <p className="text-xs leading-relaxed text-muted-foreground/65">
                       {t('page.groupDefaultRuntimeRootHint')}
                     </p>
                   </div>
-                </PropertyRow>
+                </FormFieldSection>
 
-                <div className="py-3">
+                <div className="py-2.5">
                   <DsButton
                     variant="ghost"
                     type="button"
                     data-testid="group-editor-advanced-skills-toggle"
                     onClick={() => setAdvancedSkillsExpanded((prev) => !prev)}
                     aria-expanded={advancedSkillsExpanded}
-                    className="flex w-full items-center justify-between gap-2 rounded-md px-0 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-transparent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex w-full items-center justify-between gap-2 rounded-md px-0 py-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-transparent hover:text-foreground"
                   >
                     <span className="inline-flex items-center gap-2">
                       {advancedSkillsExpanded ? (
@@ -1386,7 +1387,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       <Lightning size={14} className="shrink-0" aria-hidden="true" />
                       <span>{t('page.groupAdvancedSkills', { defaultValue: '高级能力配置' })}</span>
                     </span>
-                    <span className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums text-muted-foreground/75">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums text-muted-foreground/75">
                       {defaultSkillIds.length > 0 ? `${defaultSkillIds.length} / ${skillList.length}` : skillList.length}
                     </span>
                   </DsButton>
@@ -1407,13 +1408,15 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               t(`skills:builtinNames.${skill.id}`, { defaultValue: '' }) ||
                               skill.name;
                             return (
-                              <button
+                              <DsButton
                                 key={skill.id}
+                                variant="ghost"
+                                size="sm"
                                 type="button"
                                 onClick={() => toggleSkill(skill.id)}
                                 aria-pressed={checked}
                                 className={cn(
-                                  'inline-flex [@media(pointer:coarse)]:min-h-11 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors select-none',
+                                  'h-7 gap-1.5 rounded-md border px-2.5 text-xs font-normal select-none',
                                   checked
                                     ? 'border-primary/30 bg-primary/10 text-primary'
                                     : 'border-border/35 bg-background text-muted-foreground hover:bg-[var(--interactive-hover)]',
@@ -1421,7 +1424,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               >
                                 {checked ? <Check size={12} /> : null}
                                 <span>{stripEmojiText(displayName) || displayName}</span>
-                              </button>
+                              </DsButton>
                             );
                           })
                         )}
@@ -1433,7 +1436,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
 
               {/* Pinned Resources Section */}
               <div className="space-y-3 border-t border-border/35 pt-4">
-                <div className="flex items-center gap-2 text-sm font-medium text-foreground/85">
+                <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
                   <Paperclip size={15} />
                   <span>{t('page.groupPinnedResources')}</span>
                   <span className="font-mono text-xs tabular-nums text-muted-foreground">
@@ -1467,24 +1470,28 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                               {getLocalizedResourceTypeLabel(ref.type, t)}
                             </span>
                           </div>
-                          <button
+                          <DsButton
+                            variant="ghost"
+                            size="icon"
+                            iconOnly
                             type="button"
                             onClick={() => removePinnedResource(ref.sourceId)}
                             className={cn(
-                              "relative rounded p-0.5 transition-colors hover:bg-destructive/10 hover:text-destructive after:absolute after:-inset-3.5 after:content-['']",
+                              'h-6 w-6 rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive',
                               'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100',
                             )}
                             aria-label={t('common:remove')}
                           >
                             <X size={14} />
-                          </button>
+                          </DsButton>
                         </div>
                       );
                     })}
                   </div>
                 ) : null}
 
-                <button
+                <DsButton
+                  variant="ghost"
                   type="button"
                   aria-expanded={!onMobileBrowse ? pickerOpen : undefined}
                   onClick={() => {
@@ -1495,7 +1502,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     }
                   }}
                   className={cn(
-                    'flex w-full [@media(pointer:coarse)]:min-h-11 items-center gap-2 rounded-md border border-dashed px-3 py-2 text-sm transition-colors',
+                    'flex h-9 w-full items-center justify-start gap-2 rounded-md border border-dashed px-3 text-sm font-normal',
                     !onMobileBrowse && pickerOpen
                       ? 'border-primary/40 bg-primary/5 text-foreground'
                       : 'border-border/35 text-muted-foreground hover:border-border hover:bg-[var(--interactive-hover)] hover:text-foreground',
@@ -1514,7 +1521,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       })}
                     </span>
                   ) : null}
-                </button>
+                </DsButton>
 
                 {!onMobileBrowse ? (
                   <div
@@ -1549,13 +1556,15 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                 ) : null}
               </div>
 
-              {mode === 'edit' && onArchive ? (
-                <div className="border-t border-border/35 pt-4">
+              {/* Mobile-only inline archive fallback when bottom footer is hidden */}
+              {mode === 'edit' && onArchive && !embeddedInDialog ? (
+                <div className="border-t border-border/35 pt-4 md:hidden">
                   <DsButton
                     variant="warning"
+                    size="sm"
                     type="button"
                     onClick={onArchive}
-                    className="h-8 [@media(pointer:coarse)]:!h-11 px-3"
+                    className="h-8 px-3"
                   >
                     <Archive size={14} className="mr-1.5" />
                     {t('page.archiveGroup')}
@@ -1600,7 +1609,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       size="sm"
                       type="button"
                       onClick={() => updateExamDate(null)}
-                      className="!h-8 px-2.5 text-xs text-muted-foreground"
+                      className="h-8 px-2.5 text-xs text-muted-foreground"
                     >
                       {t('studySpace.fields.examDateClear')}
                     </DsButton>
@@ -1621,20 +1630,22 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   {DAILY_BUDGET_PRESETS.map((minutes) => {
                     const selected = dailyBudgetMinutes === minutes;
                     return (
-                      <button
+                      <DsButton
                         key={minutes}
+                        variant="ghost"
+                        size="sm"
                         type="button"
                         onClick={() => updateDailyBudgetMinutes(minutes)}
                         aria-pressed={selected}
                         className={cn(
-                          'inline-flex h-8 [@media(pointer:coarse)]:min-h-11 items-center rounded-[var(--radius-shell-control)] border px-2.5 font-mono text-xs tabular-nums transition-colors',
+                          'h-8 rounded-[var(--radius-shell-control)] border px-2.5 font-mono text-xs tabular-nums',
                           selected
-                            ? 'border-foreground bg-foreground text-background'
+                            ? 'border-foreground bg-foreground text-background hover:bg-foreground/90 hover:text-background'
                             : 'border-border/35 bg-background text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
                         )}
                       >
                         {minutes}m
-                      </button>
+                      </DsButton>
                     );
                   })}
                   <Input
@@ -1665,7 +1676,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium text-foreground">
                     <Gauge size={16} className="text-muted-foreground" />
-                    <span>{t('studySpace.fields.targetRetention')}</span>
+                  <span>{t('studySpace.fields.targetRetention')}</span>
                   </span>
                   <span className="font-mono text-xs tabular-nums text-muted-foreground">
                     {targetRetention.toFixed(2)}
@@ -1694,7 +1705,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   aria-label={t('studySpace.fields.defaultDeck')}
                   value={defaultDeckId ?? ''}
                   onChange={(e) => updateDefaultDeckId(e.target.value || null)}
-                  className="h-9 [@media(pointer:coarse)]:h-11 w-full rounded-md border border-border/35 bg-background px-3 text-sm text-foreground outline-none focus:border-primary/50"
+                  className="h-9 w-full rounded-md border border-border/35 bg-background px-3 text-sm text-foreground outline-none focus:border-primary/50"
                 >
                   <option value="">{t('studySpace.fields.defaultDeckGlobal')}</option>
                   {defaultDeckId &&
@@ -1744,26 +1755,25 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   {WORKBENCH_LAYOUT_PRESET_IDS.map((presetId) => {
                     const selected = workbenchLayoutPreset === presetId;
                     return (
-                      <button
+                      <DsButton
                         key={presetId}
+                        variant="ghost"
                         type="button"
                         role="radio"
                         aria-checked={selected}
                         onClick={() => updateWorkbenchLayoutPreset(presetId)}
                         className={cn(
-                          'flex [@media(pointer:coarse)]:min-h-11 items-center justify-between gap-2 rounded-[var(--radius-shell-control)] border px-3 py-2 text-left text-xs transition-colors',
+                          'flex h-9 items-center justify-between gap-2 rounded-[var(--radius-shell-control)] border px-3 text-left text-xs font-normal',
                           selected
                             ? 'border-foreground bg-[var(--surface-elevated)] font-medium text-foreground'
                             : 'border-border/35 bg-background text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
                         )}
                       >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="truncate">
-                            {t(`studySpace.presets.${presetId}`)}
-                          </span>
-                        </div>
+                        <span className="min-w-0 truncate">
+                          {t(`studySpace.presets.${presetId}`)}
+                        </span>
                         {selected ? <Check size={13} className="shrink-0" /> : null}
-                      </button>
+                      </DsButton>
                     );
                   })}
                 </div>
@@ -1777,7 +1787,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     <span className="text-sm font-medium text-foreground">
                       {t('studySpace.mounts.title')}
                     </span>
-                    <Badge variant="secondary" className="text-[11px]">
+                    <Badge variant="secondary" className="text-xs">
                       {t('studySpace.mounts.zeroCopyBadge')}
                     </Badge>
                     <span className="font-mono text-xs tabular-nums text-muted-foreground">
@@ -1791,7 +1801,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                       size="sm"
                       type="button"
                       onClick={() => setMountPickerOpen(true)}
-                      className="!h-7 gap-1 px-2.5 text-xs"
+                      className="h-7 gap-1 px-2.5 text-xs"
                     >
                       <Plus size={13} />
                       <span>{t('studySpace.mounts.add')}</span>
@@ -1808,8 +1818,6 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     {storeMounts.map((mount) => {
                       const MountIcon = getResourceTypeIcon(mount.itemType);
                       const resolvedTitle = mountTitlesById[mount.itemId];
-                      // 解析不到标题说明源资源已删除或当前不可访问：显示可读文案，
-                      // 绝不把 file_xxx 这种内部 ID 直接摆到界面上。
                       const isMissingSource = !resolvedTitle;
                       const displayTitle =
                         resolvedTitle ?? t('studySpace.mounts.missingSource');
@@ -1850,7 +1858,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                             onClick={() => void handleUnmountResource(mount.id)}
                             aria-label={t('studySpace.mounts.remove')}
                             title={t('studySpace.mounts.remove')}
-                            className="!h-7 !w-7 [@media(pointer:coarse)]:!min-h-9 [@media(pointer:coarse)]:!min-w-9 text-muted-foreground hover:text-destructive"
+                            className="h-7 w-7 text-muted-foreground hover:text-destructive"
                           >
                             <LinkBreak size={14} />
                           </DsButton>
@@ -1864,6 +1872,52 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
           ) : null}
         </div>
       </CustomScrollArea>
+
+      {/* Unified Footer Primary / Secondary CTAs */}
+      <div
+        className={cn(
+          'flex shrink-0 items-center justify-between gap-3 border-t border-border/35 bg-background px-5 py-3 md:px-6',
+          !embeddedInDialog && 'max-md:hidden',
+        )}
+      >
+        <div>
+          {mode === 'edit' && onArchive ? (
+            <DsButton
+              variant="warning"
+              size="sm"
+              type="button"
+              onClick={onArchive}
+              className="h-8 px-3"
+            >
+              <Archive size={14} className="mr-1.5" />
+              {t('page.archiveGroup')}
+            </DsButton>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-2">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            type="button"
+            onClick={() => onClose()}
+            disabled={isSaving}
+            className="h-8 px-3"
+          >
+            {t('common:cancel')}
+          </DsButton>
+          <DsButton
+            variant="primary"
+            size="sm"
+            type="button"
+            onClick={() => void handleSubmit()}
+            disabled={isSaving || !name.trim()}
+            className="h-8 gap-1.5 px-3.5"
+          >
+            {isSaving ? <CircleNotch size={13} className="animate-spin" /> : null}
+            <span>{mode === 'create' ? t('common:create') : t('common:save')}</span>
+          </DsButton>
+        </div>
+      </div>
 
       {mountPickerOpen && targetSpaceSummary ? (
         <SpaceMountPickerDialog
@@ -1910,7 +1964,7 @@ export const GroupEditorDialog: React.FC<GroupEditorDialogProps> = ({
           ? t('studySpace.createSpace')
           : t('studySpace.editSpace')
       }
-      className="rounded-[var(--radius-card)] p-0 overflow-hidden"
+      className="overflow-hidden rounded-[var(--radius-card)] p-0"
     >
       <GroupEditorPanel
         {...panelProps}

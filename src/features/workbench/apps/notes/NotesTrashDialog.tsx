@@ -10,7 +10,7 @@ import {
 } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { trashApi, type DstuNode } from '@/dstu';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import {
   BACK_PRIORITY,
@@ -142,7 +142,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
 
   useRefreshOnReturn(loadTrash, open && !busy);
 
-  // Drop selections that no longer point at a listed item (restore / purge / reload).
   useEffect(() => {
     setSelectedIds((current) => {
       if (current.size === 0) return current;
@@ -159,7 +158,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     await onChanged?.();
   }, [onChanged]);
 
-  /** Optimistic restore: drop the row immediately, roll back with a toast on failure. */
   const restoreItem = useCallback(async (node: DstuNode) => {
     const type = trashItemType(node.type);
     if (!type) return;
@@ -175,7 +173,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     await notifyChanged();
   }, [notifyChanged, t]);
 
-  /** Batch restore for the current selection; failed rows come back into the list. */
   const restoreSelected = useCallback(async () => {
     if (busy || selectedIds.size === 0) return;
     const targets = items.filter((item) => selectedIds.has(item.id) && trashItemType(item.type));
@@ -227,7 +224,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     ));
   }, [items]);
 
-  /** Optimistic permanent delete (after inline confirm). */
   const purgeItem = useCallback(async (node: DstuNode, type: NotesTrashItemType) => {
     if (busy) return;
     setBusy(true);
@@ -245,7 +241,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     await notifyChanged();
   }, [busy, notifyChanged, t]);
 
-  /** Optimistic empty: clear the list, restore the snapshot on failure. */
   const emptyAll = useCallback(async () => {
     if (busy) return;
     setBusy(true);
@@ -263,7 +258,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     await notifyChanged();
   }, [busy, items, notifyChanged]);
 
-  // Move focus into the panel on open, hand it back on close.
   useEffect(() => {
     if (!open) return;
     const previouslyFocused = document.activeElement instanceof HTMLElement
@@ -276,8 +270,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     };
   }, [open]);
 
-  // Escape: collapse the inline confirm first, then dismiss the panel.
-  // Intentionally no Tab focus trap — this is a non-modal inline panel.
   const onEscapeKeyDown = useCallback((event: Event) => {
     if (!(event instanceof KeyboardEvent) || event.key !== 'Escape') return;
     event.preventDefault();
@@ -325,8 +317,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
     return result;
   }, [items, locale]);
 
-  // Roving keyboard navigation over rows: ↑/↓ move, Enter toggles selection,
-  // Delete / Backspace opens the inline purge confirm.
   const focusRow = useCallback((index: number) => {
     const clamped = Math.max(0, Math.min(index, items.length - 1));
     setFocusIndex(clamped);
@@ -365,7 +355,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
 
   if (!presence.mounted) return null;
 
-  // Keep the roving tabindex in range after optimistic removals.
   const rovingIndex = Math.min(focusIndex, Math.max(items.length - 1, 0));
 
   return (
@@ -556,8 +545,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                               void restoreItem(node);
                             }}
                           >
-                            <ArrowsClockwise size={13} aria-hidden="true" />
-                            <span>{t('workbench:notesWorkspace.trash.restoreAction')}</span>
+                            <ArrowsClockwise size={14} aria-hidden="true" />
                           </button>
                           <button
                             type="button"
@@ -570,8 +558,7 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                               setConfirm({ kind: 'purge', node, type });
                             }}
                           >
-                            <Trash size={13} aria-hidden="true" />
-                            <span>{t('workbench:notesWorkspace.trash.confirmPurgeAction')}</span>
+                            <Trash size={14} aria-hidden="true" />
                           </button>
                         </div>
                       </div>
@@ -611,9 +598,6 @@ export const NotesTrashDialog: React.FC<NotesTrashDialogProps> = ({
                 <div className="ntd-preview" data-testid="ntd-selected-preview">
                   <div className="ntd-preview-title">{selectedNode.name}</div>
                   {previewText && <div className="ntd-preview-body">{previewText}</div>}
-                  <div className="ntd-preview-hint">
-                    {t('notes:trash.selectHint', { defaultValue: '已选中，请点击「恢复」以还原此项目' })}
-                  </div>
                 </div>
               );
             })()}

@@ -9,7 +9,7 @@ import {
   Eye,
   Crop,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import type { Question, SubmitResult } from '@/api/questionBankApi';
@@ -193,7 +193,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
             if (onRefreshQuestion) await onRefreshQuestion(currentQuestion.id);
           }}
         />
-        <div className="prose prose-sm dark:prose-invert max-w-[74ch] text-lg leading-[1.72] text-foreground">
+        <div className="prose prose-sm dark:prose-invert max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
           <QuestionContentBlock
             content={currentQuestion.content || currentQuestion.ocrText || t('editor.noContent')}
           />

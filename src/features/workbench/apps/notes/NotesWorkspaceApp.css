@@ -142,8 +142,8 @@
 }
 
 .notes-explorer header .notes-icon-button {
-  width: 25px;
-  height: 25px;
+  width: 26px;
+  height: 26px;
 }
 
 .notes-explorer header .notes-explorer-create-trigger {
@@ -574,6 +574,12 @@
   min-width: 0;
   min-height: 0;
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.notes-workspace-main:has(> .notes-statusbar) {
+  --notes-statusbar-height: 24px;
+
   grid-template-rows: minmax(0, 1fr) var(--notes-statusbar-height);
 }
 
@@ -685,7 +691,7 @@
   background: var(--notes-surface-subtle, color-mix(in hsl, hsl(var(--background)) 96%, hsl(var(--muted)) 4%));
 }
 
-.notes-workspace-main[data-notes-split='true'] .notes-workspace-pane[data-focused='false'] .notes-pane-content {
+.notes-workspace-main[data-notes-split='true'] .notes-workspace-pane[data-focused='false'] > .notes-document-host {
   opacity: 0.92;
   transition: opacity var(--notes-hover-transition);
 }
@@ -1030,7 +1036,7 @@
   }
 }
 
-.notes-pane-content, .notes-document-host {
+.notes-document-host {
   position: relative;
   min-width: 0;
   min-height: 0;
@@ -1057,22 +1063,18 @@
 
 .notes-statusbar {
   min-width: 0;
-  height: var(--notes-statusbar-height);
+  height: var(--notes-statusbar-height, 24px);
   min-height: 0;
   padding: 0 9px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   overflow: hidden;
-  border-top: 0;
+  border-top: 1px solid var(--notes-hairline, hsl(var(--border) / 60%));
   color: hsl(var(--muted-foreground));
-  background: transparent;
+  background: hsl(var(--background));
   font-size: 11px;
-  opacity: 0;
-  visibility: hidden;
   user-select: none;
-  pointer-events: none;
-  contain: strict;
 }
 
 .notes-statusbar button,
@@ -1453,7 +1455,7 @@
   .notes-tree-message button,
   .notes-pane-resize,
   .notes-workspace-main[data-notes-split='true'] .notes-workspace-pane::before,
-  .notes-workspace-main[data-notes-split='true'] .notes-workspace-pane[data-focused='false'] .notes-pane-content,
+  .notes-workspace-main[data-notes-split='true'] .notes-workspace-pane[data-focused='false'] > .notes-document-host,
   .notes-tab,
   .notes-tab .notes-icon-button,
   .notes-statusbar button,

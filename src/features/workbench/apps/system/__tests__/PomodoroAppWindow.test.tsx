@@ -236,4 +236,31 @@ describe('PomodoroAppWindow todo binding & <60s preview guard (S4-10)', () => {
     fireEvent.click(stopBtn);
     expect(usePomodoroStore.getState().mode).toBe('idle');
   });
+
+  it('guards PomodoroWindowSettings number input against single-key Enter IME composition (keyCode 229)', async () => {
+    const { PomodoroWindowSettings } = await vi.importActual<typeof import('../PomodoroWindowSettings')>(
+      '../PomodoroWindowSettings',
+    );
+    usePomodoroStore.setState({
+      mode: 'idle',
+      settings: { ...DEFAULT_POMODORO_SETTINGS, workDuration: 1500 },
+    });
+
+    const settingsView = render(<PomodoroWindowSettings />);
+    const inputs = settingsView.getAllByRole('spinbutton') as HTMLInputElement[];
+    const workInput = inputs[0];
+
+    fireEvent.focus(workInput);
+    fireEvent.change(workInput, { target: { value: '35.4' } });
+    expect(usePomodoroStore.getState().settings.workDuration).toBe(1500);
+
+    // IME composing Enter (keyCode 229) must NOT commit rounded draft
+    fireEvent.keyDown(workInput, { key: 'Enter', isComposing: true, keyCode: 229 });
+    expect(usePomodoroStore.getState().settings.workDuration).toBe(1500);
+
+    // Non-composing Enter commits rounded draft (35 min = 2100s)
+    fireEvent.keyDown(workInput, { key: 'Enter', isComposing: false, keyCode: 13 });
+    expect(usePomodoroStore.getState().settings.workDuration).toBe(2100);
+    settingsView.unmount();
+  });
 });

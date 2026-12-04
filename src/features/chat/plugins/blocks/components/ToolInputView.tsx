@@ -2,14 +2,13 @@
  * Chat V2 - 工具输入展示组件
  *
  * 用于展示 MCP 工具调用的输入参数
- * 支持可折叠、JSON 格式化显示
+ * 支持可折叠、JSON 格式化显示，遵循单外框原则（无嵌套描边卡片或内部滚动容器）
  */
 
 import React, { useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { CaretDown, CaretRight, CodeBlock } from '@phosphor-icons/react';
 
 // ============================================================================
@@ -34,44 +33,30 @@ interface ValueRendererProps {
   depth?: number;
 }
 
-/**
- * 递归渲染 JSON 值
- */
 const ValueRenderer: React.FC<ValueRendererProps> = ({ value, depth = 0 }) => {
   const maxDepth = 3;
 
   if (value === null) {
-    return <span className="text-muted-foreground italic">null</span>;
+    return <span className="italic text-muted-foreground">null</span>;
   }
 
   if (value === undefined) {
-    return <span className="text-muted-foreground italic">undefined</span>;
+    return <span className="italic text-muted-foreground">undefined</span>;
   }
 
   if (typeof value === 'boolean') {
-    return (
-      <span className="text-info">
-        {value.toString()}
-      </span>
-    );
+    return <span className="text-info">{value.toString()}</span>;
   }
 
   if (typeof value === 'number') {
-    return (
-      <span className="text-primary">{value}</span>
-    );
+    return <span className="text-primary">{value}</span>;
   }
 
   if (typeof value === 'string') {
-    // 对于长字符串截断显示
     const maxLength = 200;
     const displayValue =
       value.length > maxLength ? value.slice(0, maxLength) + '...' : value;
-    return (
-      <span className="text-success">
-        "{displayValue}"
-      </span>
-    );
+    return <span className="text-success">"{displayValue}"</span>;
   }
 
   if (Array.isArray(value)) {
@@ -108,9 +93,6 @@ const ValueRenderer: React.FC<ValueRendererProps> = ({ value, depth = 0 }) => {
 // 主组件
 // ============================================================================
 
-/**
- * ToolInputView - 工具输入展示组件
- */
 export const ToolInputView: React.FC<ToolInputViewProps> = ({
   input,
   collapsed = true,
@@ -123,7 +105,6 @@ export const ToolInputView: React.FC<ToolInputViewProps> = ({
     setIsExpanded((prev) => !prev);
   }, []);
 
-  // 格式化的 JSON 字符串（仅在展开时才序列化，流式期间折叠态不付出 stringify 成本）
   const formattedJson = useMemo(() => {
     if (!isExpanded) return '';
     try {
@@ -133,7 +114,6 @@ export const ToolInputView: React.FC<ToolInputViewProps> = ({
     }
   }, [input, isExpanded]);
 
-  // 获取参数键列表
   const paramKeys = useMemo(() => Object.keys(input), [input]);
 
   if (paramKeys.length === 0) {
@@ -142,50 +122,43 @@ export const ToolInputView: React.FC<ToolInputViewProps> = ({
 
   return (
     <div className={cn('tool-input-view', className)}>
-      {/* 折叠头部 */}
-      <DsButton variant="ghost" size="sm" onClick={toggleExpanded} className="w-full !justify-start gap-1.5 !py-1 [@media(pointer:coarse)]:!min-h-11 text-muted-foreground hover:text-foreground">
+      <DsButton
+        variant="ghost"
+        size="sm"
+        onClick={toggleExpanded}
+        aria-expanded={isExpanded}
+        className="w-full !justify-start gap-1.5 !px-1 !py-1 text-muted-foreground hover:text-foreground lg:h-7"
+      >
         {isExpanded ? <CaretDown size={12} /> : <CaretRight size={12} />}
         <CodeBlock size={12} />
         <span>{t('blocks.mcpTool.input')}</span>
         <span className="text-muted-foreground/60">({paramKeys.length})</span>
       </DsButton>
 
-      {/* 内容区域 */}
       {isExpanded && (
-        <CustomScrollArea
-          orientation="both"
-          fullHeight={false}
-          className={cn(
-            'mt-1 max-h-48 rounded',
-            'bg-muted/30 dark:bg-muted/20',
-            'border border-border/30',
-          )}
-          viewportClassName="max-h-48 p-2"
-        >
-          {/* 简洁模式：键值对列表 */}
-          <div className="space-y-1">
-            {paramKeys.map((key) => (
-              <div key={key} className="flex gap-2 text-xs">
-                <span className="text-warning font-medium shrink-0">
-                  {key}:
-                </span>
+        <div className="mt-1.5 space-y-1 border-l border-border/35 pl-3">
+          {paramKeys.map((key) => (
+            <div key={key} className="flex min-w-0 gap-2 text-xs">
+              <span className="shrink-0 font-medium text-warning">
+                {key}:
+              </span>
+              <span className="min-w-0 break-words">
                 <ValueRenderer value={input[key]} />
-              </div>
-            ))}
-          </div>
+              </span>
+            </div>
+          ))}
 
-          {/* 完整 JSON（可选） */}
           {paramKeys.length > 3 && (
             <details className="mt-2">
-              <summary className="text-xs text-muted-foreground cursor-pointer hover:text-foreground [@media(pointer:coarse)]:min-h-11">
+              <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]">
                 {t('blocks.mcpTool.showFullJson')}
               </summary>
-              <pre className="mt-1 text-xs whitespace-pre-wrap break-words text-muted-foreground font-mono">
+              <pre className="mt-1.5 overflow-x-auto rounded-lg bg-muted/25 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-words text-muted-foreground">
                 {formattedJson}
               </pre>
             </details>
           )}
-        </CustomScrollArea>
+        </div>
       )}
     </div>
   );

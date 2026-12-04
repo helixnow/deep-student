@@ -51,7 +51,6 @@ import {
   AppMenuSeparator,
   AppMenuTrigger,
 } from '@/components/ui/app-menu/AppMenu';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useDesktopHeader, useHasDesktopHeaderHost } from '@/components/layout/DesktopHeaderContext';
 import { DesktopHeaderSearch } from '@/components/layout/DesktopHeaderSearch';
@@ -431,6 +430,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
 
   // 分组折叠（upcoming/today 视图的时间段分组）
   const [collapsedBuckets, setCollapsedBuckets] = useState<ReadonlySet<TodoDueBucket>>(new Set());
+  const [completedCollapsed, setCompletedCollapsed] = useState(false);
   const toggleBucketCollapsed = useCallback((bucket: TodoDueBucket) => {
     setCollapsedBuckets((prev) => {
       const next = new Set(prev);
@@ -469,16 +469,26 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
     [filteredItems],
   );
 
-  // ===== 'upcoming'/'today' 视图：按时间段分组（仅顶层任务参与分桶） =====
+  const splitCompletedSection = filter.view !== 'completed' && filter.showCompleted && filter.view !== 'matrix';
+  const activeTopLevelItems = useMemo(
+    () => (splitCompletedSection ? topLevelItems.filter((item) => item.status !== 'completed') : topLevelItems),
+    [splitCompletedSection, topLevelItems],
+  );
+  const completedSectionItems = useMemo(
+    () => (splitCompletedSection ? topLevelItems.filter((item) => item.status === 'completed') : []),
+    [splitCompletedSection, topLevelItems],
+  );
+
+  // ===== 'upcoming'/'today' 视图：按时间段分组（仅活跃顶层任务参与分桶） =====
   const upcomingGroups = useMemo(() => {
     if (filter.view !== 'upcoming' && filter.view !== 'today') return null;
-    const groups = groupItemsByDueBucket(topLevelItems);
+    const groups = groupItemsByDueBucket(activeTopLevelItems);
     // today 视图只有逾期/今天两组；只有「今天」一组时无需组头，退回普通列表
     if (filter.view === 'today' && groups.length === 1 && groups[0].bucket === 'today') {
       return null;
     }
     return groups;
-  }, [filter.view, topLevelItems]);
+  }, [filter.view, activeTopLevelItems]);
 
   // ===== 'matrix' 视图：四象限归类 =====
   const matrixQuadrants = useMemo(() => {
@@ -533,8 +543,12 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
 
   // 顶层行规格交给 TodoRowsList（>100 行自动虚拟化）
   const listRows = useMemo<TodoRowSpec[]>(
-    () => topLevelItems.map((item) => ({ item, subtaskProgress: subtaskProgressOf(item.id) })),
-    [topLevelItems, subtaskProgressOf],
+    () => activeTopLevelItems.map((item) => ({ item, subtaskProgress: subtaskProgressOf(item.id) })),
+    [activeTopLevelItems, subtaskProgressOf],
+  );
+  const completedSectionRows = useMemo<TodoRowSpec[]>(
+    () => completedSectionItems.map((item) => ({ item, subtaskProgress: subtaskProgressOf(item.id) })),
+    [completedSectionItems, subtaskProgressOf],
   );
 
   // 键盘导航的可见行顺序（跨所有视图分支统一口径；折叠分组内的行不参与 j/k）
@@ -544,13 +558,14 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
         matrixQuadrants[q].map((i) => i.id),
       );
     }
-    if (upcomingGroupRows) {
-      return upcomingGroupRows
-        .filter((g) => !collapsedBuckets.has(g.bucket))
-        .flatMap((g) => g.rows.map((r) => r.item.id));
-    }
-    return listRows.map((r) => r.item.id);
-  }, [matrixQuadrants, upcomingGroupRows, listRows, collapsedBuckets]);
+    const activeIds = upcomingGroupRows
+      ? upcomingGroupRows
+          .filter((g) => !collapsedBuckets.has(g.bucket))
+          .flatMap((g) => g.rows.map((r) => r.item.id))
+      : listRows.map((r) => r.item.id);
+    const completedIds = !completedCollapsed ? completedSectionRows.map((r) => r.item.id) : [];
+    return [...activeIds, ...completedIds];
+  }, [matrixQuadrants, upcomingGroupRows, listRows, collapsedBuckets, completedCollapsed, completedSectionRows]);
 
   const visibleRowIdsRef = useRef<string[]>(visibleRowIds);
   visibleRowIdsRef.current = visibleRowIds;
@@ -1350,13 +1365,11 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               />
             </>
           ) : (
-          <CustomScrollArea
-            className="flex-1 min-h-0"
-            // 垫高列表底部，键盘弹出时低位输入框仍可滚到可见区域。
-            viewportClassName="pb-[calc(1.5rem+var(--keyboard-inset,0px))]"
-            viewportRef={setScrollViewport}
+          <div
+            ref={setScrollViewport}
+            className="flex-1 min-h-0 overflow-y-auto pb-[calc(1.5rem+var(--keyboard-inset,0px))]"
           >
-            <div className="mx-auto w-full max-w-[780px]">
+            <div className="mx-auto w-full max-w-[820px]">
             {showQuickAdd && (
               <>
                 <TodoQuickAdd defaultDueDate={quickAddDefaultDueDate} />
@@ -1383,7 +1396,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
             ) : topLevelItems.length === 0 ? (
               <div
                 data-testid="todo-empty-state"
-                className="study-shell-empty-state m-4 sm:m-6 ui-rise-in motion-reduce:animate-none"
+                className="study-shell-empty-state !border-0 !bg-transparent m-4 sm:m-6 ui-rise-in motion-reduce:animate-none"
               >
                 <div
                   className={cn(
@@ -1490,11 +1503,11 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                 onDragEnd={handleDragEnd}
               >
                 <SortableContext
-                  items={topLevelItems.map((i) => i.id)}
+                  items={activeTopLevelItems.map((i) => i.id)}
                   strategy={verticalListSortingStrategy}
                 >
                   <div className="flex flex-col divide-y divide-border/[0.08]">
-                    {topLevelItems.map((item) => (
+                    {activeTopLevelItems.map((item) => (
                       <SortableTodoItemRow
                         key={item.id}
                         item={item}
@@ -1519,7 +1532,10 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                   const collapsed = collapsedBuckets.has(group.bucket);
                   return (
                     <div key={group.bucket}>
-                      <div data-wb-blur-surface className="sticky top-0 z-10 flex items-center gap-2 bg-[color:var(--surface-root)]/95 px-4 pb-1 pt-3 backdrop-blur-sm sm:px-6">
+                      <div
+                        data-wb-blur-surface
+                        className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/15 bg-[color:var(--surface-root)]/95 px-4 py-2 backdrop-blur-sm sm:px-6"
+                      >
                         {/* 组头可点击折叠/展开（caret 旋转 + InlineReveal 收合动画） */}
                         <DsButton
                           type="button"
@@ -1603,8 +1619,60 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
                 onRename={handleRename}
               />
             )}
+
+            {completedSectionRows.length > 0 && (
+              <div
+                data-testid="todo-completed-section"
+                className="mt-3 border-t border-border/20 opacity-65 transition-opacity hover:opacity-90"
+              >
+                <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/10 bg-[color:var(--surface-root)]/95 px-4 py-2 backdrop-blur-sm sm:px-6">
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setCompletedCollapsed((prev) => !prev)}
+                    aria-expanded={!completedCollapsed}
+                    className="group/header !h-auto -mx-1 min-w-0 gap-1.5 rounded !border-0 !bg-transparent !px-1 !py-0.5 hover:!bg-transparent"
+                  >
+                    <CaretDown
+                      size={11}
+                      weight="bold"
+                      data-collapsed={completedCollapsed}
+                      className="todo-group-caret flex-shrink-0 text-muted-foreground/40 group-hover/header:text-muted-foreground"
+                    />
+                    <span className="text-xs font-medium text-muted-foreground/80">
+                      {t('todo:views.completed')}
+                    </span>
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground/50">
+                      {completedSectionRows.length}
+                    </span>
+                  </DsButton>
+                </div>
+                <InlineReveal open={!completedCollapsed}>
+                  <div className="flex flex-col divide-y divide-border/[0.06]">
+                    {completedSectionRows.map((row) => (
+                      <TodoItemRow
+                        key={row.item.id}
+                        item={row.item}
+                        depth={row.depth}
+                        subtaskProgress={row.subtaskProgress}
+                        onToggle={toggleItem}
+                        onSelect={handleSelect}
+                        onDelete={deleteItem}
+                        onRename={handleRename}
+                        isSelected={selectedItemId === row.item.id}
+                        isFocused={focusedItemId === row.item.id}
+                        isChecked={checkedIds.has(row.item.id)}
+                        onCheckToggle={handleCheckToggle}
+                        checkMode={checkMode}
+                      />
+                    ))}
+                  </div>
+                </InlineReveal>
+              </div>
+            )}
             </div>
-          </CustomScrollArea>
+          </div>
           )}
         </div>
 

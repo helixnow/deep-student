@@ -1,5 +1,6 @@
 /* 内联流式闪卡预览容器（无 3D 旋转/自动轮播，清晰平铺、原位翻面） */
 .card-3d-preview-container {
+  container: card3d / inline-size;
   width: 100%;
   margin-left: 0;
   min-height: 0;
@@ -131,7 +132,30 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* 移动端与窄屏视口：适度收紧单卡最大高度，避免长卡霸屏并强化底部滚动渐隐线索 */
+/* 窄分栏容器与移动端视口：自动回退紧凑平面卡片层级，避免长卡霸屏并强化底部滚动渐隐线索 */
+@container card3d (max-width: 460px) {
+  .card-3d-flat-list {
+    gap: 8px;
+  }
+
+  .card-3d-flat-shell,
+  .card-3d-flat-item {
+    border-radius: 10px;
+  }
+
+  .card-3d-flat-item {
+    max-height: min(56vh, 380px);
+    border-color: hsl(var(--border) / 75%);
+    box-shadow: none;
+  }
+
+  .card-3d-flat-fade {
+    height: 36px;
+    border-bottom-left-radius: 9px;
+    border-bottom-right-radius: 9px;
+  }
+}
+
 @media (width <= 767.98px) {
   .chatanki-bottom-actions {
     padding-left: 16px;

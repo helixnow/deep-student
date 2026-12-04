@@ -262,6 +262,7 @@ aside[data-notes-backlinks-panel],
 }
 
 .notes-tab-actions-slot {
+  min-width: 0;
   margin-left: auto;
   height: 100%;
   font-size: 12px;
@@ -406,8 +407,8 @@ aside[data-notes-backlinks-panel],
 .notes-crepe-shell {
   container: notes-shell / inline-size;
 
-  /* 随编辑器容器宽度自适应块手柄留白：中窄窗收紧释放正文宽，宽窗保持充足拖块空间 */
-  --notes-gutter: clamp(24px, 6cqi, 56px);
+  /* 宽于 680px 时留白 >= 60px，完整容纳 56px 块拖动手柄且保留呼吸间隙；窄于 680px 由下方容器查询隐藏手柄并收紧留白 */
+  --notes-gutter: clamp(60px, 7cqi, 72px);
 }
 
 .notes-tabbar-host,
@@ -415,9 +416,6 @@ aside[data-notes-backlinks-panel],
   container: notes-tabbar / inline-size;
 }
 
-.notes-tab-actions-slot {
-  min-width: 0;
-}
 
 .notes-tab-actions-slot > * {
   flex-shrink: 0;
@@ -540,6 +538,19 @@ aside[data-notes-backlinks-panel],
 /* ── 编辑器壳层窄容器（440–560px 桌面分屏窗口，sizeClass=compact 时顶栏操作不传送到标题栏） ──
    桌面视口 1440px 下 @media (max-width: 640px) 与 Tailwind md: 均不生效，
    必须按 notes-shell 容器内联宽度收紧 gutter 并折叠次要 chrome，防止工具栏溢出或裁剪主操作。 */
+@container notes-shell (max-width: 680px) {
+  .notes-editor-header-section,
+  .notes-editor-content,
+  .notes-column {
+    --notes-gutter: 32px;
+  }
+
+  /* 容器 <= 680px 时收起 56px 块拖动手柄，彻底消除 561–680px 区间手柄左溢与压字 */
+  .milkdown-block-handle {
+    display: none;
+  }
+}
+
 @container notes-shell (max-width: 560px) {
   .notes-editor-header-section,
   .notes-editor-content,
@@ -547,7 +558,6 @@ aside[data-notes-backlinks-panel],
     --notes-gutter: 24px;
   }
 
-  /* 窄分屏下 gutter 收紧至 24px，隐藏 56px 块拖动手柄避免遮挡正文左缘 */
   .milkdown-block-handle {
     display: none;
   }

@@ -13,7 +13,7 @@
   z-index: 60;
   top: 12px;
   right: 12px;
-  max-height: calc(100% - var(--notes-statusbar-height, 22px) - 24px);
+  max-height: calc(100% - var(--notes-statusbar-height, 0px) - 24px);
   width: min(380px, calc(100% - 24px));
   padding: 14px 14px 10px;
   display: flex;
@@ -130,9 +130,6 @@
   cursor: not-allowed;
 }
 
-/* ===== Inline confirm surfaces (replace the old nested overlay) ===== */
-
-/* Header-level danger strip for "empty trash". */
 .ntd-confirm-bar {
   margin: 0 0 10px;
   padding: 10px 12px;
@@ -163,7 +160,6 @@
   color: hsl(var(--muted-foreground));
 }
 
-/* Row-level confirm strip for permanent delete. */
 .ntd-row-confirm {
   margin: 2px 0 6px;
   padding: 8px 10px;
@@ -215,7 +211,6 @@
   background: hsl(var(--destructive));
 }
 
-/* 危险主按钮 hover：整体加深而非退回 accent */
 .ntd-confirm-actions button.is-danger:hover:not(:disabled) {
   border-color: color-mix(in hsl, hsl(var(--destructive)) 86%, hsl(var(--shadow-base, 0 0% 0%)) 14%);
   background: color-mix(in hsl, hsl(var(--destructive)) 86%, hsl(var(--shadow-base, 0 0% 0%)) 14%);
@@ -231,13 +226,12 @@
     opacity: 0;
     transform: translateY(-3px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);
   }
 }
-
-/* ===== Body / list ===== */
 
 .ntd-body {
   min-height: 0;
@@ -271,8 +265,13 @@
 }
 
 @keyframes ntd-loading-pulse {
-  from { opacity: 0.45; }
-  to { opacity: 0.9; }
+  from {
+    opacity: 0.45;
+  }
+
+  to {
+    opacity: 0.9;
+  }
 }
 
 .ntd-message {
@@ -328,7 +327,6 @@
   outline-offset: 1px;
 }
 
-/* Selection toolbar: select-all + batch restore. */
 .ntd-select-bar {
   min-height: 32px;
   padding: 2px 4px 6px;
@@ -364,8 +362,6 @@
   opacity: 0.45;
 }
 
-/* Hit-target wrapper around each row checkbox: hugs the 14px box under fine
-   pointers (no visual change) and grows to >=44px under coarse pointers. */
 .ntd-item-check-hit {
   display: inline-flex;
   align-items: center;
@@ -417,7 +413,6 @@
   border-top: 1px solid hsl(var(--border));
 }
 
-/* Month heading grouping deleted entries by time. */
 .ntd-group-label {
   padding: 10px 4px 4px;
   font-size: 11px;
@@ -440,7 +435,6 @@
   transition: background-color var(--notes-hover-transition);
 }
 
-/* 行 hover / 键盘定位 / 选中时轻着色 */
 .ntd-item:hover,
 .ntd-item:focus-within {
   background: hsl(var(--muted) / 35%);
@@ -502,43 +496,43 @@
 .ntd-item-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex: 0 0 auto;
 }
 
 .ntd-row-action-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 8px;
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--notes-radius-control);
-  background: hsl(var(--background));
-  color: hsl(var(--foreground));
-  font: inherit;
-  font-size: 11.5px;
-  white-space: nowrap;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--notes-radius-control, 5px);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
   cursor: pointer;
   transition:
     background-color var(--notes-hover-transition),
-    color var(--notes-hover-transition),
-    border-color var(--notes-hover-transition);
+    color var(--notes-hover-transition);
 }
 
 .ntd-row-action-btn:hover:not(:disabled) {
-  border-color: hsl(var(--ring));
-  background: hsl(var(--accent));
+  background: hsl(var(--muted) / 60%);
+  color: hsl(var(--foreground));
+}
+
+.ntd-row-action-btn:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 1px;
 }
 
 .ntd-row-action-btn.is-danger {
-  color: hsl(var(--destructive));
-  border-color: hsl(var(--destructive) / 35%);
+  color: hsl(var(--muted-foreground));
 }
 
 .ntd-row-action-btn.is-danger:hover:not(:disabled) {
-  background: hsl(var(--destructive) / 10%);
-  border-color: hsl(var(--destructive) / 60%);
+  background: hsl(var(--destructive) / 12%);
+  color: hsl(var(--destructive));
 }
 
 .ntd-row-action-btn:disabled {
@@ -574,20 +568,13 @@
   overflow: hidden;
 }
 
-.ntd-preview-hint {
-  font-size: 11px;
-  color: hsl(var(--muted-foreground) / 85%);
-}
-
-/* ===== Touch (coarse pointer) hit targets =====
-   Grow interactive boxes to >=44px on touch without touching the compact
-   fine-pointer visuals. Checkbox glyphs stay 14px — only the tappable area
-   (label / wrapper) expands. */
 @media (pointer: coarse) {
-  /* Header refresh/close + per-row restore/purge share this class. */
-  .ntd-icon-button {
+  .ntd-icon-button,
+  .ntd-row-action-btn {
     width: 44px;
     height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
   .ntd-empty-btn,
@@ -601,7 +588,6 @@
     min-height: 44px;
   }
 
-  /* The whole label (checkbox + text) is the tap target for select-all. */
   .ntd-select-all {
     min-height: 44px;
   }
@@ -619,6 +605,7 @@
   }
 
   .ntd-icon-button,
+  .ntd-row-action-btn,
   .ntd-empty-btn,
   .ntd-restore-selected,
   .ntd-message button,

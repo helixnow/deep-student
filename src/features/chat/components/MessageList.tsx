@@ -40,6 +40,7 @@ import { useDesktopHeader } from '@/components/layout/DesktopHeaderContext';
 import { TITLEBAR_ICON_CONTROL_CLASS } from '@/components/layout/desktopTitlebarTokens';
 import { ThreadEmptyStateShell } from './ui/ThreadEmptyStateShell';
 import { MobileEmptyStateToggle } from './ui/MobileEmptyStateToggle';
+import { DeepStudentMark } from './ui/DeepStudentMark';
 import { ThreadContentShell } from './ui/ThreadContentShell';
 import { MessageSearchBar, CHAT_OPEN_MESSAGE_SEARCH_EVENT } from './MessageSearchBar';
 import { useMessageSearch } from '../hooks/useMessageSearch';
@@ -1254,13 +1255,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
       : fallback;
 
     const emptyStateBrandIcon = (
-      <img
-        src="/logo-black.svg"
-        alt=""
-        aria-hidden="true"
-        draggable={false}
-        className="h-9 w-9 select-none brightness-0 invert-[0.55] transition-[filter] duration-200 hover:invert-[0.4]"
-      />
+      <DeepStudentMark className="h-9 w-9 text-muted-foreground/80 transition-colors duration-200 hover:text-foreground/80" />
     );
 
     return (
@@ -1549,7 +1544,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
         )}
       </div>
       {/* 底部安全留白：确保消息流末行（如工具完成徽章）滚动到底后不被悬浮「回到底部」圆钮压住 */}
-      <div aria-hidden="true" data-testid="message-list-bottom-clearance" className="pointer-events-none h-14 shrink-0" />
+      <div aria-hidden="true" data-testid="message-list-bottom-clearance" className="chat-message-list-bottom-clearance pointer-events-none h-14 shrink-0" />
     </CustomScrollArea>
     {/* 回到底部浮动按钮（P0-4: 键盘/输入栏遮挡时整体上抬，始终锚定在输入栏上沿） */}
     <div

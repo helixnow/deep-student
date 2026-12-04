@@ -152,10 +152,10 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
   const { isSmallScreen } = useBreakpoint();
   const isTouchOrSmall = isTouchPrimary || isSmallScreen;
   const smallIconBtnClass = isTouchOrSmall
-    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !p-0'
+    ? 'relative !h-9 !w-9 !p-0 after:absolute after:-inset-1 after:content-[""]'
     : '!h-6 !w-6 !p-1';
   const actionIconBtnClass = isTouchOrSmall
-    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !p-0 shrink-0'
+    ? 'relative !h-9 !w-9 !p-0 shrink-0 after:absolute after:-inset-1 after:content-[""]'
     : '!h-7 !w-7 !p-0 shrink-0';
 
   // Android 返回键：排序菜单（AppMenu 自绘浮层）打开时先关闭菜单（契约第 4 条）
@@ -172,11 +172,10 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
     <div 
       data-testid="finder-batch-toolbar"
       className={cn(
-        "@container/batch-toolbar relative -mr-px flex items-center gap-1.5 px-3 border-t text-sm shrink-0 overflow-hidden",
-        hasSelection ? "h-auto min-h-10 flex-wrap py-1" : "h-10",
-        "max-md:h-auto max-md:min-h-[var(--touch-target-size)] max-md:flex-wrap max-md:px-2 max-md:py-1",
-        // 触屏：底部工具栏贴屏幕底，留出手势导航安全区；多选态在窄栏下允许换行并收紧左右内边距，避免按钮溢出到右侧内容面板
-        "[@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:flex-wrap [@media(pointer:coarse)]:px-2 [@media(pointer:coarse)]:py-1 [@media(pointer:coarse)]:pb-[var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))]",
+        "@container/batch-toolbar relative -mr-px flex h-10 flex-nowrap items-center gap-1 px-2.5 border-t text-sm shrink-0 overflow-hidden",
+        "max-md:min-h-[var(--touch-target-size)] max-md:h-auto max-md:px-2 max-md:py-0.5",
+        // 触屏：保持单行零高度跳变，底部留出手势导航安全区
+        "[@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:px-2 [@media(pointer:coarse)]:py-0.5 [@media(pointer:coarse)]:pb-[var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px))]",
         "bg-[color:var(--shell-toolbar-surface,var(--background))]",
         className
       )}
@@ -284,14 +283,10 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
         </div>
       )}
 
-      {/* 右侧操作区域：多选态在窄容器/窄屏/触屏独占第二行铺开，避免按钮水平裁切或折成参差多行 */}
+      {/* 右侧操作区域：保持单行 40px 零跳动，窄容器下仅展示精简图标动作 */}
       <div
         data-testid="finder-batch-actions"
-        className={cn(
-          'flex flex-wrap items-center justify-end gap-0.5 ml-auto min-w-0 max-w-full',
-          hasSelection &&
-            'basis-full ml-0 justify-between border-t border-border/40 pt-1 @[480px]/batch-toolbar:basis-auto @[480px]/batch-toolbar:ml-auto @[480px]/batch-toolbar:justify-end @[480px]/batch-toolbar:border-t-0 @[480px]/batch-toolbar:pt-0 max-md:basis-full max-md:ml-0 max-md:justify-between max-md:border-t max-md:border-border/40 max-md:pt-1 [@media(pointer:coarse)]:basis-full [@media(pointer:coarse)]:ml-0 [@media(pointer:coarse)]:justify-between [@media(pointer:coarse)]:border-t [@media(pointer:coarse)]:border-border/40 [@media(pointer:coarse)]:pt-1',
-        )}
+        className="flex flex-nowrap items-center justify-end gap-0.5 ml-auto shrink-0"
       >
         {/* 批量操作按钮 - 仅在有选中项时显示 */}
         {hasSelection && (
@@ -305,14 +300,14 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 className={cn(
                   'shrink-0 text-xs text-primary hover:bg-primary/10',
                   isTouchOrSmall
-                    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !px-0 !gap-0 @[480px]/batch-toolbar:!w-auto @[480px]/batch-toolbar:!px-2.5 @[480px]/batch-toolbar:!gap-1 max-md:!w-[var(--touch-target-size)] max-md:!px-0 max-md:!gap-0'
-                    : '!h-7 !w-7 !px-0 !gap-0 @[480px]/batch-toolbar:!w-auto @[480px]/batch-toolbar:!px-2 @[480px]/batch-toolbar:!gap-1',
+                    ? 'relative !h-9 !w-9 !px-0 !gap-0 after:absolute after:-inset-1 after:content-[""] @[520px]/batch-toolbar:!w-auto @[520px]/batch-toolbar:!px-2.5 @[520px]/batch-toolbar:!gap-1 max-md:!w-9 max-md:!px-0 max-md:!gap-0'
+                    : '!h-7 !w-7 !px-0 !gap-0 @[520px]/batch-toolbar:!w-auto @[520px]/batch-toolbar:!px-2 @[520px]/batch-toolbar:!gap-1',
                 )}
                 title={t('contextMenu.open')}
                 aria-label={t('contextMenu.open')}
               >
                 <ArrowSquareOut size={isTouchOrSmall ? 16 : 14} aria-hidden="true" />
-                <span className="hidden @[480px]/batch-toolbar:inline max-md:!hidden">{t('contextMenu.open')}</span>
+                <span className="hidden @[520px]/batch-toolbar:inline max-md:!hidden">{t('contextMenu.open')}</span>
               </DsButton>
             )}
             {!isTrashView && selectedCount === 1 && onQuickLookSelected && (
@@ -340,14 +335,14 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 className={cn(
                   'shrink-0 text-xs text-accent-foreground hover:bg-[var(--interactive-hover)]',
                   isTouchOrSmall
-                    ? '!h-[var(--touch-target-size)] !w-[var(--touch-target-size)] !px-0 !gap-0 @[480px]/batch-toolbar:!w-auto @[480px]/batch-toolbar:!px-2.5 @[480px]/batch-toolbar:!gap-1 max-md:!w-[var(--touch-target-size)] max-md:!px-0 max-md:!gap-0'
-                    : '!h-7 !w-7 !px-0 !gap-0 @[480px]/batch-toolbar:!w-auto @[480px]/batch-toolbar:!px-2 @[480px]/batch-toolbar:!gap-1',
+                    ? 'relative !h-9 !w-9 !px-0 !gap-0 after:absolute after:-inset-1 after:content-[""] @[520px]/batch-toolbar:!w-auto @[520px]/batch-toolbar:!px-2.5 @[520px]/batch-toolbar:!gap-1 max-md:!w-9 max-md:!px-0 max-md:!gap-0'
+                    : '!h-7 !w-7 !px-0 !gap-0 @[520px]/batch-toolbar:!w-auto @[520px]/batch-toolbar:!px-2 @[520px]/batch-toolbar:!gap-1',
                 )}
                 title={t('contextMenu.rename')}
                 aria-label={t('contextMenu.rename')}
               >
                 <PencilSimple size={isTouchOrSmall ? 16 : 14} aria-hidden="true" />
-                <span className="hidden @[480px]/batch-toolbar:inline max-md:!hidden">{t('contextMenu.rename')}</span>
+                <span className="hidden @[520px]/batch-toolbar:inline max-md:!hidden">{t('contextMenu.rename')}</span>
               </DsButton>
             )}
             {onBatchAddToChat && (

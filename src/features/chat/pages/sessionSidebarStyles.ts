@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 
 type SidebarStudyRowVariant = 'session' | 'section';
 
@@ -35,7 +35,7 @@ export function getSidebarStudyRowClassName({
 
   return cn(
     sharedRowClasses,
-    'gap-2.5 cursor-pointer',
+    'gap-2 cursor-pointer',
     draggable && 'cursor-grab active:cursor-grabbing',
     selected
       ? 'bg-[var(--sidebar-study-selected)] text-foreground hover:bg-[var(--sidebar-study-selected)]'
