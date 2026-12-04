@@ -42,6 +42,7 @@ import { restrictToVerticalAxis } from '@dnd-kit/modifiers';
 import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useTouchFriendlyDndSensors';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/shad/Input';
 import {
   AppMenu,
@@ -1365,9 +1366,10 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               />
             </>
           ) : (
-          <div
-            ref={setScrollViewport}
-            className="flex-1 min-h-0 overflow-y-auto pb-[calc(1.5rem+var(--keyboard-inset,0px))]"
+          <ScrollArea
+            className="flex-1 min-h-0"
+            viewportClassName="pb-[calc(1.5rem+var(--keyboard-inset,0px))]"
+            viewportRef={setScrollViewport}
           >
             <div className="mx-auto w-full max-w-[820px]">
             {showQuickAdd && (
@@ -1672,7 +1674,7 @@ export const TodoMainPanel: React.FC<TodoMainPanelProps> = ({
               </div>
             )}
             </div>
-          </div>
+          </ScrollArea>
           )}
         </div>
 

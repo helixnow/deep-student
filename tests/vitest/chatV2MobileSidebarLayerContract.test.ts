@@ -33,8 +33,8 @@ describe('chat v2 mobile sidebar layer contract', () => {
     expect(mobileHeaderSource).not.toContain('ctx?.drawerOpen');
     expect(mobileHeaderSource).toContain('mobile-shell-header');
     expect(mobileHeaderSource).toContain('data-mobile-shell="header"');
-    expect(responsiveUtilitiesSource).toContain('var(--shell-titlebar-surface) 0%');
-    expect(responsiveUtilitiesSource).toContain('transparent 100%');
+    expect(responsiveUtilitiesSource).toMatch(/\[data-mobile-shell='header'\]\s*\{[^}]*background:\s*transparent !important;/);
+    expect(mobileHeaderSource).toContain('<MobileProgressiveBlurBar position="top" />');
     expect(responsiveUtilitiesSource).not.toContain('[data-mobile-sliding-main]');
   });
 
@@ -76,7 +76,7 @@ describe('chat v2 mobile sidebar layer contract', () => {
     expect(mobileLayoutSource).toContain('DEFAULT_DRAWER_BRAND');
     expect(mobileDrawerStyleBlock).toContain('background: var(--shell-navigation-surface) !important;');
     expect(mobileDrawerStyleBlock).toContain('border-right: 1px solid var(--shell-navigation-border) !important;');
-    expect(mobileDrawerStyleBlock).toContain('box-shadow: 8px 0 24px -18px hsl(var(--shadow-base) / 0.48) !important;');
+    expect(mobileDrawerStyleBlock).toContain('box-shadow: 8px 0 24px -18px hsl(var(--shadow-base) / 48%) !important;');
     expect(mobileDrawerStyleBlock).not.toContain('background: hsl(var(--background)) !important;');
     expect(mobileDrawerStyleBlock).not.toContain('box-shadow: none !important;');
   });

@@ -20,10 +20,13 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: vi.fn(),
 }));
 
-vi.mock('../MemoryKernelAttributionPill', () => ({
-  MemoryKernelAttributionPill: () => null,
+vi.mock('@/api/memoryApi', () => ({
+  getMemoryKernelSummarySnapshot: () => null,
+  inspectMemoryKernel: vi.fn().mockResolvedValue(null),
   invalidateMemoryKernelAttributionCache: vi.fn(),
-  clearPersistedMessageMemorySnapshots: vi.fn(),
+  isMemoryKernelSummaryFresh: () => true,
+  mutateMemoryKernel: vi.fn(),
+  subscribeMemoryKernelSummary: () => () => {},
 }));
 
 function registerDemoSkill(id: string, name: string): SkillDefinition {

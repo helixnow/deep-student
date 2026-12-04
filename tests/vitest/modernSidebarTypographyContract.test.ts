@@ -21,7 +21,7 @@ describe('modern sidebar typography contract', () => {
     expect(sidebarSource).toContain('className="desktop-shell-sidebar-row-title block min-w-0 flex-1 truncate leading-4"');
     expect(sidebarSource).toContain("aria-label={t('sidebar:aria.topic_sessions')}");
     expect(sidebarSource).toContain("aria-label={t('sidebar:aria.conversation_sessions')}");
-    expect(sidebarSource).toContain('className="group/sidebar-top-section flex items-center justify-between gap-2 px-2"');
+    expect(sidebarSource).toContain('className="group/sidebar-top-section flex items-center justify-between gap-2 px-0"');
     expect(shadcnVariablesSource).toContain('--app-font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Microsoft YaHei", var(--font-math-fallback), sans-serif;');
     expect(typographyCssSource).toMatch(/\.font-sidebar-study-ui\s*\{[\s\S]*font-family:\s*ui-sans-serif,\s*system-ui,\s*var\(--font-math-fallback\),\s*sans-serif,\s*"Apple Color Emoji",\s*"Segoe UI Emoji",\s*"Segoe UI Symbol",\s*"Noto Color Emoji";/);
     expect(typographyCssSource).toMatch(/\.font-sidebar-study-ui\s*\{[\s\S]*font-weight:\s*var\(--font-weight-normal\);/);

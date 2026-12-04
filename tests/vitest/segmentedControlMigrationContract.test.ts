@@ -17,10 +17,9 @@ const read = (relativePath: string) =>
 
 // `minUsages` reflects how many <SegmentedControl ...> blocks must appear
 // in the file. TodoMainPanel 已在 todo 重构中移除分段控件（0 usages），
-// 不再属于本契约的覆盖范围。
+// SkillsManagementPage 已将来源筛选升级为紧凑 <Select> 下拉，均不再属于本契约的覆盖范围。
 const migrated: Array<{ path: string; minUsages: number }> = [
   { path: 'src/features/anki-tasks/AnkiTasksApp.tsx', minUsages: 1 },
-  { path: 'src/components/skills-management/SkillsManagementPage.tsx', minUsages: 1 },
 ];
 
 describe('segmented-control migration contract', () => {

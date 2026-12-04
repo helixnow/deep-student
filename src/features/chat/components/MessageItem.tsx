@@ -1791,7 +1791,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                   <div className="flex flex-wrap items-center gap-1 min-w-0">
                     {message.timestamp && (
                       <span
-                        className="flex h-7 items-center whitespace-nowrap text-xs leading-none text-muted-foreground/50"
+                        className="flex h-7 items-center whitespace-nowrap text-caption leading-none text-muted-foreground/45"
                         title={new Date(message.timestamp).toLocaleString(locale)}
                       >
                         {formatMessageTime(message.timestamp)}
@@ -2057,7 +2057,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     {/* 移动端用户消息的时间显示 */}
                     {isUser && message.timestamp && (
                       <span
-                        className="flex h-7 items-center text-xs leading-none text-muted-foreground/50"
+                        className="flex h-7 items-center text-caption leading-none text-muted-foreground/45"
                         title={new Date(message.timestamp).toLocaleString(locale)}
                       >
                         {formatMessageTime(message.timestamp)}

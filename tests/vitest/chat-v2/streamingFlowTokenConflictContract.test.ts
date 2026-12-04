@@ -9,7 +9,7 @@ describe('chat v2 flowtoken streaming conflict contract', () => {
   );
 
   it('flowtoken blocks have no outer animation that would conflict with token-level animation', () => {
-    expect(streamingBlocksCssSource).toContain('.stream-block[data-flowtoken="true"] {');
+    expect(streamingBlocksCssSource).toContain(".stream-block[data-flowtoken='true'] {");
     expect(streamingBlocksCssSource).toContain('animation: none;');
     expect(streamingBlocksCssSource).toContain('opacity: 1;');
   });

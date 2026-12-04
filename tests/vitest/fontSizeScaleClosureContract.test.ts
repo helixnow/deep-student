@@ -74,11 +74,14 @@ describe('font size scale closure contract', () => {
 
   it('keeps the mobile drawer readability floors while following the scale', () => {
     const responsive = readSource('src/styles/responsive-utilities.css');
-    // 移动统一抽屉启用 inline-size 容器查询并保持可读下限（meta/dock ≥14px，行字号 ≥17.5px）
+    // 移动统一抽屉锁定语义字阶（18/15/12px）并通过 calc(... * var(--font-size-scale, 1)) 跟随系统缩放
     expect(responsive).toContain('container-type: inline-size;');
-    expect(responsive).toContain('--md-meta-size: clamp(14px, 4.3cqi, 16px);');
-    expect(responsive).toContain('--md-row-size: clamp(17.5px, 5.4cqi, 20px);');
-    expect(responsive).toContain('--md-dock-label: clamp(14px, 4.3cqi, 16px);');
+    expect(responsive).toContain('--md-meta-size: 12px;');
+    expect(responsive).toContain('--md-row-size: 15px;');
+    expect(responsive).toContain('--md-dock-label: 12px;');
+    expect(responsive).toContain('calc(var(--md-row-size) * var(--font-size-scale, 1))');
+    expect(responsive).toContain('calc(var(--md-meta-size) * var(--font-size-scale, 1))');
+    expect(responsive).toContain('calc(var(--md-dock-label) * var(--font-size-scale, 1))');
   });
 
   it('keeps the hand-written .text-ui rule from shadowing the Tailwind utility', () => {

@@ -225,7 +225,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   }, [deleteArmed, disarmDelete, handleDelete]);
 
   const compactButtonClassName = compactMobile
-    ? 'h-9 w-9 rounded-full [&_svg]:h-3.5 [&_svg]:w-3.5 relative after:absolute after:-inset-1 after:rounded-full after:content-[\'\']'
+    ? '!h-9 !w-9 rounded-full [&_svg]:h-3.5 [&_svg]:w-3.5 relative after:absolute after:-inset-1 after:rounded-full after:content-[\'\']'
     : undefined;
 
   const kernel = useOptionalUiKernel();

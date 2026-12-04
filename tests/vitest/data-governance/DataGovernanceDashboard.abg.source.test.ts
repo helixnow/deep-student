@@ -47,8 +47,8 @@ describe('DataGovernanceDashboard A+B+G coexistence contract', () => {
       const effective = trigger.includes('className={tabTriggerClassName}')
         ? `${trigger} ${sharedTriggerClass}`
         : trigger;
-      expect(effective).toContain('min-h-9');
-      expect(effective).toContain('[@media(pointer:coarse)]:!min-h-11');
+      expect(effective).toContain('min-h-[var(--touch-target-size)]');
+      expect(effective).toContain('lg:min-h-8');
     }
     expect(dashboardSource).toContain("aria-label={t('data:governance.tabs_nav_label')}");
     expect(dashboardSource).toContain('options.encryptionPassword,');

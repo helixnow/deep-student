@@ -11,15 +11,20 @@ const contextMenuSource = fs.readFileSync(
   'utf8',
 );
 
+const pointerHandlersSource = fs.readFileSync(
+  path.resolve(process.cwd(), 'src/features/mindmap/components/mindmap/hooks/useCanvasPointerHandlers.ts'),
+  'utf8',
+);
+
 describe('mind map node actions interaction contract', () => {
   it('keeps action buttons outside React Flow drag and pan gestures', () => {
     expect(branchNodeSource).toContain('"mm-node-actions nodrag nopan"');
     expect(branchNodeSource).toContain('onPointerDown={(e) => e.stopPropagation()}');
   });
 
-  it('still wires the more button to the node context menu', () => {
-    expect(branchNodeSource).toContain('onClick={handleOpenMenu}');
-    expect(branchNodeSource).toContain('data.onOpenMenu(data.nodeId');
+  it('wires outer-edge add-child button and desktop right-click node context menu', () => {
+    expect(branchNodeSource).toContain('onClick={handleAddChild}');
+    expect(pointerHandlersSource).toContain('openNodeContextMenu(node.id');
   });
 
   it('keeps portal menus fixed even though mindmap-container is position-relative', () => {

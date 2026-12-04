@@ -37,7 +37,8 @@ describe('chat v2 input bar radius contract', () => {
       "'rounded-[var(--radius-shell-toolbar)] border-[color:var(--input-shell-border)]"
     );
     // 移动端悬浮卡同样四角全圆
-    expect(inputBarSource).toContain("'rounded-[22px] border-[color:var(--composer-panel-border)]");
+    expect(inputBarSource).toContain("'border-[color:var(--composer-panel-border)]");
+    expect(inputBarSource).toContain("isMobileKeyboardActive ? 'rounded-[18px] px-2.5 py-1.5' : 'rounded-[22px] px-3 py-2.5'");
     for (const halfRounded of [
       'rounded-b-[var(--radius-shell-toolbar)]',
       'rounded-t-[var(--radius-shell-toolbar)]',

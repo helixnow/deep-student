@@ -764,7 +764,7 @@ describe('ModernSidebar shell navigation', () => {
     expect(expandButton.querySelector('svg')).toBeNull();
     expect(expandButton.className).not.toContain('hover:');
     expect(expandButton).toHaveClass('text-left');
-    expect(expandButton).toHaveClass('pl-9');
+    expect(expandButton).toHaveClass('pl-7');
     expect(expandButton).toHaveClass('cursor-default');
     expect(expandButton).not.toHaveClass('px-2.5');
     expect(expandButton).not.toHaveClass('text-center');
@@ -779,7 +779,7 @@ describe('ModernSidebar shell navigation', () => {
     expect(collapseButton.querySelector('svg')).toBeNull();
     expect(collapseButton.className).not.toContain('hover:');
     expect(collapseButton).toHaveClass('text-left');
-    expect(collapseButton).toHaveClass('pl-9');
+    expect(collapseButton).toHaveClass('pl-7');
     expect(collapseButton).toHaveClass('cursor-default');
     expect(collapseButton).not.toHaveClass('px-2.5');
     expect(collapseButton).not.toHaveClass('text-center');
@@ -839,7 +839,7 @@ describe('ModernSidebar shell navigation', () => {
     expect(expandButton.querySelector('svg')).toBeNull();
     expect(expandButton.className).not.toContain('hover:');
     expect(expandButton).toHaveClass('text-left');
-    expect(expandButton).toHaveClass('pl-9');
+    expect(expandButton).toHaveClass('pl-7');
     expect(expandButton).toHaveClass('cursor-default');
     expect(expandButton).not.toHaveClass('px-2.5');
     expect(expandButton).not.toHaveClass('text-center');
@@ -857,7 +857,7 @@ describe('ModernSidebar shell navigation', () => {
     expect(collapseButton.querySelector('svg')).toBeNull();
     expect(collapseButton.className).not.toContain('hover:');
     expect(collapseButton).toHaveClass('text-left');
-    expect(collapseButton).toHaveClass('pl-9');
+    expect(collapseButton).toHaveClass('pl-7');
     expect(collapseButton).toHaveClass('cursor-default');
     expect(collapseButton).not.toHaveClass('px-2.5');
     expect(collapseButton).not.toHaveClass('text-center');
@@ -1071,10 +1071,10 @@ describe('ModernSidebar shell navigation', () => {
     const titledSessionButton = screen.getByRole('button', { name: '114514' });
     const untitledSessionButton = within(conversationsNav).getByRole('button', { name: '未命名会话' });
 
-    const groupRow = groupButton.querySelector('span.flex.min-w-0.flex-1.items-center.gap-2\\.5');
+    const groupRow = groupButton.querySelector('span.flex.min-w-0.flex-1.items-center.gap-2');
     const titledSessionLabel = titledSessionButton.querySelector('span.block.min-w-0.flex-1.overflow-hidden.whitespace-nowrap');
     const untitledSessionLabel = untitledSessionButton.querySelector('span.block.min-w-0.flex-1.overflow-hidden.whitespace-nowrap');
-    const titledSessionOffsetRow = titledSessionButton.querySelector('span.flex.min-w-0.flex-1.items-center.gap-2\\.5');
+    const titledSessionOffsetRow = titledSessionButton.querySelector('span.flex.min-w-0.flex-1.items-center.gap-2');
 
     expect(groupRow).not.toBeNull();
     expect(titledSessionLabel).not.toBeNull();
@@ -1351,11 +1351,11 @@ describe('ModernSidebar shell navigation', () => {
     expect(primitiveSource).toContain('function WorkbenchSidebarRow(');
     expect(primitiveSource).toContain("rowType === 'thread' ? 'desktop-shell-thread-row' : 'desktop-shell-nav-row'");
     expect(primitiveSource).toContain("rowType === 'thread' ? 'desktop-shell-thread-row--active' : 'desktop-shell-nav-row--active'");
-    expect(primitiveSource).toContain("'!w-full !justify-start !px-2.5 !py-1.5 text-left'");
+    expect(primitiveSource).toContain("'!w-full !justify-start !px-1 !py-1.5 text-left'");
     expect(sidebarSource).toContain('<SidebarRow');
     expect(sidebarSource).toContain('rowType="thread"');
     expect(sidebarSource).toContain('rowType="nav"');
-    expect(primitiveSource).toContain('flex min-w-0 flex-1 items-center gap-2.5');
+    expect(primitiveSource).toContain('flex min-w-0 flex-1 items-center gap-2');
     expect(primitiveSource).toContain('w-4 shrink-0');
     expect(primitiveSource).toContain('min-w-0 flex-1');
     expect(primitiveSource).toContain('min-w-[24px] shrink-0');

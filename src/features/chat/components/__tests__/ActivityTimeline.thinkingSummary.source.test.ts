@@ -117,7 +117,7 @@ describe('activity timeline thinking summary source', () => {
     );
     expect(activityTimelineCssSource).toContain('padding-bottom: 0;');
     expect(activityTimelineCssSource).toContain(
-      '.activity-timeline-thinking-peek .thinking-chain-content:last-child .markdown-content > *:last-child'
+      ':where(.activity-timeline-thinking-peek) .thinking-chain-content:last-child .markdown-content > *:last-child'
     );
   });
 

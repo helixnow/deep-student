@@ -11,6 +11,7 @@ import {
   setPendingRestoreDesktopSize,
   useWindowStore,
 } from '../windowStore';
+import { FLOATING_DOCK_CLEARANCE } from '../metrics';
 import { makeWin, registerTestApp } from './testUtils';
 import type { WorkbenchWindow } from '../types';
 
@@ -570,8 +571,8 @@ describe('windowStore — 新窗默认尺寸避开 Dock', () => {
     const id = store().openWindow({ typeId: 'test-big' });
     const { frame } = store().windows[id];
     expect(frame.w).toBe(1080);
-    expect(frame.h).toBe(760 - 48 - 80);
-    expect(frame.y + frame.h).toBeLessThanOrEqual(760 - 80);
+    expect(frame.h).toBe(760 - 48 - FLOATING_DOCK_CLEARANCE);
+    expect(frame.y + frame.h).toBeLessThanOrEqual(760 - FLOATING_DOCK_CLEARANCE);
   });
 
   it('不小于应用 minSize；调用方显式给的尺寸不动', () => {
