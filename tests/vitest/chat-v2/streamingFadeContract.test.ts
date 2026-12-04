@@ -11,7 +11,7 @@ describe('chat v2 streaming fade contract', () => {
   it('keeps only non-active new block fades and leaves the active flowtoken block untouched', () => {
     expect(streamingBlocksCssSource).not.toContain('data-updating');
     expect(streamingBlocksCssSource).not.toContain('stream-block-soft-reveal');
-    expect(streamingBlocksCssSource).toContain('.stream-block[data-new="true"]:not([data-active="true"])');
+    expect(streamingBlocksCssSource).toContain(".stream-block[data-new='true']:not([data-active='true'])");
     expect(streamingBlocksCssSource).toContain('animation: stream-block-fade-in 160ms');
   });
 });

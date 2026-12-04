@@ -117,7 +117,7 @@ describe('activity timeline thinking summary source', () => {
     );
     expect(activityTimelineCssSource).toContain('padding-bottom: 0;');
     expect(activityTimelineCssSource).toContain(
-      '.activity-timeline-thinking-peek .thinking-chain-content:last-child .markdown-content > *:last-child'
+      ':where(.activity-timeline-thinking-peek) .thinking-chain-content:last-child .markdown-content > *:last-child'
     );
   });
 
@@ -125,7 +125,7 @@ describe('activity timeline thinking summary source', () => {
     expect(activityTimelineCssSource).toContain('.thinking-summary-row--pinned {');
     expect(activityTimelineCssSource).toContain('position: sticky;');
     // 展开态内容会从摘要行下方穿过，背景必须不透明，但不要分割线
-    expect(activityTimelineCssSource).toContain('background: var(--surface-root);');
+    expect(activityTimelineCssSource).toContain('background: var(--shell-workspace-panel, var(--surface-root));');
     expect(activityTimelineCssSource).not.toContain('box-shadow: 0 1px 0 0 var(--chat-thinking-border);');
   });
 

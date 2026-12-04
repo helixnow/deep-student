@@ -15,10 +15,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Warning } from '@phosphor-icons/react';
-import { Switch } from '@/components/ui/shad/Switch';
+import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
-import { GroupTitle } from './settingsTabPrimitives';
+import { GroupTitle, SwitchRow } from './settingsTabPrimitives';
 
 export function McpDangerZoneSection() {
   const { t } = useTranslation(['settings', 'common']);
@@ -69,7 +69,6 @@ export function McpDangerZoneSection() {
 
   const handleToggle = useCallback(
     (checked: boolean) => {
-      // 任何切换都弹确认对话框，避免误触
       setPendingValue(checked);
       setConfirmOpen(true);
     },
@@ -90,26 +89,32 @@ export function McpDangerZoneSection() {
           '默认情况下，MCP stdio 启动必须经过批准配置门（command / args / env / cwd / framing 必须与已保存的服务器条目完全一致）。开启"危险模式"后，任何网页或插件里的 JavaScript 都能调用 mcp_stdio_start 在你电脑上启动任意进程，等价于 PowerShell 的 Bypass 策略。仅在排障时短期开启，用毕请立即关闭。',
         )}
       />
-      <div className="rounded-2xl border border-destructive/30 bg-destructive/5 p-4">
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Switch
-              checked={enabled}
-              onCheckedChange={handleToggle}
-              disabled={loading}
-              aria-label={t('settings:mcp_danger.unapproved_toggle', '允许未批准的 MCP stdio 启动')}
-            />
-            <span className="text-sm text-foreground font-medium">
-              {t('settings:mcp_danger.unapproved_toggle', '允许未批准的 MCP stdio 启动')}
-            </span>
-          </div>
-          {enabled && (
-            <div className="flex items-center gap-1.5 text-xs text-destructive font-medium">
-              <Warning className="w-3.5 h-3.5" weight="fill" />
-              {t('settings:mcp_danger.unapproved_active_warning', '当前已开启：任何 JS 都能启动任意进程')}
+      <div className="divide-y divide-destructive/20 rounded-2xl border border-destructive/30 bg-destructive/5 px-4 py-1 [container-type:inline-size]">
+        <SwitchRow
+          title={t('settings:mcp_danger.unapproved_toggle', '允许未批准的 MCP stdio 启动')}
+          checked={enabled}
+          onCheckedChange={handleToggle}
+          disabled={loading}
+          loading={loading}
+        />
+        {enabled && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 py-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-destructive">
+              <Warning className="h-3.5 w-3.5 shrink-0" weight="fill" />
+              <span>
+                {t('settings:mcp_danger.unapproved_active_warning', '当前已开启：任何 JS 都能启动任意进程')}
+              </span>
             </div>
-          )}
-        </div>
+            <DsButton
+              type="button"
+              variant="danger"
+              size="sm"
+              onClick={() => handleToggle(false)}
+            >
+              {t('settings:mcp_danger.disable_now', '立即关闭')}
+            </DsButton>
+          </div>
+        )}
       </div>
 
       <DsAlertDialog

@@ -23,10 +23,10 @@ div.wb-dock {
   overflow: visible;
   gap: calc(4px * var(--wb-dock-scale));
   padding:
-    calc(5px * var(--wb-dock-scale))
-    calc(7px * var(--wb-dock-scale))
+    calc(6px * var(--wb-dock-scale))
+    calc(8px * var(--wb-dock-scale))
     calc(8px * var(--wb-dock-scale));
-  border-radius: calc(17px * var(--wb-dock-scale));
+  border-radius: calc(18px * var(--wb-dock-scale));
   border-color: transparent;
   background-color: var(--wb-dock-liquid-bg, var(--wb-dock-bg));
   background-image: var(--wb-dock-liquid-sheen, var(--wb-glass-sheen));
@@ -156,9 +156,16 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
 }
 
 .wb-dock .wb-dock-item-icon {
-  /* 32px 图标在 44px 槽位中约占 95%，辅以轻柔接触立体阴影 */
-  transform: scale(var(--wb-dock-scale)) scale(1.3);
-  filter: drop-shadow(0 2px 3.5px hsl(var(--shadow-base, 0 0% 0%) / 16%));
+  width: calc(38px * var(--wb-dock-scale));
+  height: calc(38px * var(--wb-dock-scale));
+  transform: none;
+  filter: saturate(0.94) drop-shadow(0 2px 3.5px hsl(var(--shadow-base, 0 0% 0%) / 16%));
+}
+
+.wb-dock .wb-dock-item-icon > svg,
+.wb-dock .wb-dock-item-icon > img {
+  width: 100%;
+  height: 100%;
 }
 
 /* ==========================================================================
@@ -194,12 +201,12 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
 }
 
 .wb-dock .wb-dock-item:active .wb-dock-item-icon {
-  filter: brightness(0.82) drop-shadow(0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 18%));
+  filter: saturate(0.94) brightness(0.82) drop-shadow(0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 18%));
 }
 
 /* 键盘用户（不触发指针放大）：focus-visible 时图标内层轻抬，与 hover 手感对齐 */
 .wb-dock-item:focus-visible .wb-dock-item-icon {
-  transform: scale(var(--wb-dock-scale)) scale(1.36);
+  transform: scale(1.06);
 }
 
 /* 焦点环统一走焦点 token（与全局 a11y 一致） */
@@ -207,36 +214,36 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
   box-shadow: var(--wb-focus-ring);
 }
 
-/* 统一右侧系统工具入口底座：尺寸严格与 AppIconImage（2rem = h-8 w-8）齐平，视觉重量与主应用图标一致 */
+/* 统一右侧系统工具入口底座：像素级锁定 calc(38px * var(--wb-dock-scale))，矿物中性灰阶避免眩光 */
 .wb-dock-utility-tile {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2rem;
-  height: 2rem;
+  width: calc(38px * var(--wb-dock-scale));
+  height: calc(38px * var(--wb-dock-scale));
   border-radius: 22.5%;
-  color: hsl(var(--foreground) / 84%);
+  color: hsl(var(--foreground) / 80%);
   background: linear-gradient(
     180deg,
-    rgb(255 255 255 / 96%) 0%,
-    rgb(238 241 245 / 94%) 100%
+    hsl(var(--muted) / 88%) 0%,
+    hsl(var(--muted) / 72%) 100%
   );
   box-shadow:
-    inset 0 0 0 0.5px hsl(var(--shadow-base, 0 0% 0%) / 14%),
-    0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 22%);
+    inset 0 0 0 0.5px hsl(var(--border) / 65%),
+    0 1px 2px hsl(var(--shadow-base, 0 0% 0%) / 16%);
 }
 
 :root.dark .wb-dock-utility-tile {
-  color: hsl(var(--foreground) / 92%);
+  color: hsl(var(--foreground) / 88%);
   background: linear-gradient(
     180deg,
-    rgb(255 255 255 / 18%) 0%,
-    rgb(255 255 255 / 9%) 100%
+    rgb(255 255 255 / 14%) 0%,
+    rgb(255 255 255 / 8%) 100%
   );
   box-shadow:
-    inset 0 0.5px 0 rgb(255 255 255 / 28%),
-    inset 0 0 0 0.5px rgb(255 255 255 / 14%),
-    0 1px 3px hsl(var(--shadow-base, 0 0% 0%) / 36%);
+    inset 0 0.5px 0 rgb(255 255 255 / 18%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 12%),
+    0 1px 3px hsl(var(--shadow-base, 0 0% 0%) / 32%);
 }
 
 .wb-dock-utility-tile-agent .wb-agent-control-app-icon {
@@ -295,8 +302,8 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
 :root.dark .wb-dock-min-card-surface {
   background: linear-gradient(
     180deg,
-    color-mix(in hsl, hsl(var(--card)) 78%, white 8%) 0%,
-    color-mix(in hsl, hsl(var(--card)) 52%, black 24%) 100%
+    hsl(var(--card) / 45%) 0%,
+    hsl(var(--card) / 38%) 100%
   );
 }
 
@@ -909,43 +916,6 @@ div.wb-dock[data-wb-dock-shimmer='true']::after {
   [data-wb-desktop][data-wb-dock-revealed='true'] > [data-wb-window-layer] > .wb-window,
   :root[data-wb-dock-revealed='true'] [data-wb-desktop] > [data-wb-window-layer] > .wb-window {
     max-height: 100%;
-  }
-}
-
-@media (max-width: 640px) {
-  div.wb-dock {
-    bottom: 4px;
-    padding:
-      calc(4px * var(--wb-dock-scale))
-      calc(8px * var(--wb-dock-scale))
-      calc(8px * var(--wb-dock-scale));
-    box-sizing: border-box;
-    max-width: calc(100vw - 16px);
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    justify-content: flex-start;
-  }
-
-  div.wb-dock::-webkit-scrollbar {
-    display: none;
-  }
-
-  .wb-dock .wb-dock-item-wrap,
-  .wb-dock .wb-dock-separator {
-    flex-shrink: 0;
-  }
-
-  .wb-dock-zone div.wb-dock[data-hidden],
-  .wb-dock-zone[data-immersive='true'] div.wb-dock[data-hidden],
-  .wb-dock-zone[data-compact-typing='true'] div.wb-dock[data-hidden],
-  .wb-dock-zone[data-compact-window='true'] div.wb-dock[data-hidden],
-  .wb-dock-zone[data-compact-collapsed='true'] div.wb-dock[data-hidden] {
-    opacity: 0;
-    pointer-events: none;
-    visibility: hidden;
-    transform: translate(-50%, calc(100% + 18px));
   }
 }
 

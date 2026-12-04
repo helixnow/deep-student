@@ -1042,12 +1042,12 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           <OpenAICodexAccountSection />
         ) : isEditingVendor ? (
           /* 编辑模式：始终展开完整表单 */
-          <div className="[container-type:inline-size] flex flex-col gap-6 text-sm md:grid md:grid-cols-2 rounded-2xl bg-muted p-4">
-            <div className="md:col-span-2 space-y-2">
+          <div className="[container-type:inline-size] flex flex-col gap-5 text-sm [@container_(min-width:520px)]:grid [@container_(min-width:520px)]:grid-cols-2 rounded-2xl bg-muted p-4">
+            <div className="[@container_(min-width:520px)]:col-span-2 space-y-2">
               <Label className="text-xs font-medium text-muted-foreground">{t('settings:vendor_modal.name_label')}</Label>
               <Input value={vendorFormData.name || ''} onChange={e => setVendorFormData(prev => ({ ...prev, name: e.target.value }))} placeholder={t('settings:vendor_modal.name_placeholder')} />
             </div>
-            <div className="md:col-span-2 space-y-2">
+            <div className="[@container_(min-width:520px)]:col-span-2 space-y-2">
               <Label className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <LinkSimple className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('settings:vendor_modal.base_url_label')}</span>
@@ -1391,8 +1391,8 @@ export const VendorDetailPanel: React.FC<VendorDetailPanelProps> = ({ scrollElem
           {!selectedVendorIsSiliconflow && (
             <div
               className={cn(
-                // 小屏（移动 Sheet）不粘性，避免滑入 Sheet header；md+ 保持 sticky
-                'static md:sticky md:top-4 z-10 -mx-1 px-1 py-3',
+                // 小屏（移动 Sheet）不粘性，避免滑入 Sheet header；容器 >=520px 时贴顶吸顶防 16px 透底缝隙
+                'static @[520px]/apis:sticky @[520px]/apis:top-0 z-10 -mx-1 px-1 py-3',
                 'bg-[color:var(--shell-workspace-panel)]',
                 'border-b border-border/40',
                 'flex flex-wrap items-center justify-between gap-2'

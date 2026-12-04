@@ -12,8 +12,15 @@ describe('settings data-governance mobile lists', () => {
     expect(source).toContain('[@container_(min-width:700px)]:hidden');
   });
 
+  it('uses container-query responsive table/cards in SyncTab.tsx', () => {
+    const source = readSource('src/features/settings/components/data-governance/SyncTab.tsx');
+
+    expect(source).toContain('@container/sync');
+    expect(source).toContain('className="hidden @[560px]/sync:block"');
+    expect(source).toContain('@[560px]/sync:hidden');
+  });
+
   it.each([
-    'SyncTab.tsx',
     'AuditTab.tsx',
   ])('keeps the wide table on desktop and renders cards below md in %s', (file) => {
     const source = readSource(`src/features/settings/components/data-governance/${file}`);

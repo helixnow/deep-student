@@ -10,7 +10,6 @@ import { DsButton } from '@/components/ui/DsButton';
 import { addTypedEventListener } from '@/events';
 import { AppSelect } from '@/components/ui/app-menu';
 import { Input } from '@/components/ui/shad/Input';
-import { Switch } from '@/components/ui/shad/Switch';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/lib/utils';
@@ -219,7 +218,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
           <div className="flex flex-col items-start justify-center py-6 gap-2">
             <WarningCircle size={24} className="text-destructive/60" />
             <span className="text-xs text-muted-foreground">{t('settings:memory.loadError')}</span>
-            <DsButton variant="outline" size="sm" onClick={loadData} className="[@media(pointer:coarse)]:!min-h-11">
+            <DsButton variant="outline" size="sm" onClick={loadData}>
               <ArrowClockwise size={14} />
               {t('common:retry')}
             </DsButton>
@@ -235,10 +234,10 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
   return (
     <div>
       {!embedded && <GroupTitle title={t('settings:memory.title')} />}
-      <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]">
-      <div className="space-y-px">
+      <div className="rounded-2xl bg-muted px-3 py-1.5 sm:px-4 [container-type:inline-size]">
+      <div className="divide-y divide-border/45">
         {/* 配置状态 */}
-        <div className="group py-2.5 px-1 rounded">
+        <div className="group py-2.5 px-1">
           <div className="flex items-center gap-2">
             <span className={cn(
               "text-sm font-medium",
@@ -253,17 +252,13 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
         </div>
 
         {/* 记忆功能开关 */}
-        <SRow
+        <SwitchRow
           title={t('settings:memory.memoryEnabled')}
           description={t('settings:memory.memoryEnabledDesc')}
-        >
-          <Switch
-            checked={!config?.privacyMode}
-            onCheckedChange={(enabled) => handleToggleMemory(enabled)}
-            disabled={saving}
-            aria-label={t('settings:memory.memoryEnabledAriaLabel')}
-          />
-        </SRow>
+          checked={!config?.privacyMode}
+          onCheckedChange={handleToggleMemory}
+          disabled={saving}
+        />
 
         {/* 根文件夹选择 */}
         <SettingRow
@@ -281,7 +276,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
                 : folders.map((folder) => ({ value: folder.id, label: folder.path }))
               }
               variant="outline"
-              className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors [@media(pointer:coarse)]:!h-11"
+              className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors"
               width={160}
             />
 
@@ -290,7 +285,6 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
               size="sm"
               onClick={() => setShowCreateInput(!showCreateInput)}
               disabled={saving}
-              className="[@media(pointer:coarse)]:!min-h-11"
             >
               <Plus size={14} className="mr-1" />
               {t('settings:memory.createFolder')}
@@ -300,13 +294,13 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
 
         {/* 创建新文件夹输入 */}
         {showCreateInput && (
-          <div className="group py-2.5 px-1 rounded">
+          <div className="group py-2.5 px-1">
             <div className="flex items-center gap-2 ml-0 [@container_(min-width:600px)]:ml-auto [@container_(min-width:600px)]:max-w-[280px]">
               <Input
                 value={newFolderName}
                 onChange={(e) => setNewFolderName(e.target.value)}
                 placeholder={t('settings:memory.defaultFolderName')}
-                className="h-8 flex-1 [@media(pointer:coarse)]:h-11"
+                className="h-8 flex-1 text-base lg:text-sm"
                 onKeyDown={(e) => {
                   if (isComposingKeyEvent(e)) return;
                   if (e.key === 'Enter') {
@@ -319,7 +313,6 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
                 variant="primary"
                 onClick={handleCreateFolder}
                 disabled={saving || !newFolderName.trim()}
-                className="[@media(pointer:coarse)]:!min-h-11"
               >
                 {saving ? (
                   <CircleNotch size={14} className="animate-spin" />
@@ -354,13 +347,11 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
               { value: '经历', label: t('settings:memory.categoryExperience') },
             ]}
             variant="outline"
-            className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors [@media(pointer:coarse)]:!h-11"
+            className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors"
             width={120}
           />
         </SettingRow>
 
-        {/* ★ 自动提取频率（此前仅在记忆文件夹横幅中可配置）
-            描述随当前档位变化：off 档如实说明只关自动提取、生命周期管理照常运行 */}
         <SettingRow
           title={t('settings:memory.autoExtractFrequency')}
           description={t(
@@ -381,7 +372,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
               { value: 'aggressive', label: t('settings:memory.freqAggressive') },
             ]}
             variant="outline"
-            className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors [@media(pointer:coarse)]:!h-11"
+            className="bg-transparent hover:bg-[var(--interactive-hover)] transition-colors"
             width={120}
           />
         </SettingRow>

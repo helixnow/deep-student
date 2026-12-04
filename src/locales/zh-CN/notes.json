@@ -172,7 +172,11 @@
     "finding_node_locator": "导图节点 {{nodeId}}",
     "finding_section_locator": "章节：{{section}}",
     "finding_original_quote": "原文：",
-    "finding_suggested_replacement": "参考修改："
+    "finding_suggested_replacement": "参考修改：",
+    "mode_hunks": "逐段审阅",
+    "mode_rich": "富文本逐组",
+    "line_number": "第 {{line}} 行",
+    "more_actions": "更多审阅选项"
   },
   "appearance": {
     "layout": "排版",
@@ -412,6 +416,7 @@
     "tag_separator": "、",
     "property_label": "{{key}}：",
     "preview_label": "历史版本正文（只读 Markdown）",
+    "preview_tab": "正文预览",
     "empty_content": "（空正文）",
     "references": "附件与外部引用（{{count}}）",
     "references_hint": "本地笔记图片受保留保护；外部资源及网址仅记录引用。",

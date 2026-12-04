@@ -22,13 +22,13 @@
    * 所有消费方应使用 Tailwind utility `max-w-thread` 或直接读取
    * `var(--chat-thread-max-w)`，不要硬编码具体值。
    *
-   * 取值 = max(44rem, 占比)：先锁 44rem 阅读宽，父级可用宽超过
-   * 44rem÷占比 后按占比继续延展（切换点连续无跳变）。
+   * 取值 = clamp(40rem, 占比, 48rem)：窄屏保底 40rem（受 width:100% 钳制不溢出），
+   * 中宽屏按 --chat-thread-ratio 连续过渡，宽屏封顶 48rem（768px 黄金阅读行宽）。
    * 占比由数字变量 --chat-thread-ratio（默认 80，即 80%）经 calc 乘法
    * 得出；设置-外观的滑块通过 config/threadWidthConfig.ts 内联覆写该变量。
    * ────────────────────────────────────────────────────────────────────── */
   --chat-thread-ratio: 80;
-  --chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 46rem);
+  --chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 48rem);
 
   /* Chat content surface tokens */
   --chat-block-radius: 12px;
@@ -246,6 +246,8 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 215 72% 32%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
+  --slider-thumb-ring: hsl(var(--foreground) / 0.22);
 }
 :root.dark,
 :root.dark[data-theme-palette='default'] {
@@ -255,6 +257,8 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 214 64% 82%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
+  --slider-thumb-ring: rgb(255 255 255 / 0.72);
 }
 
 /* 2. 墨藤紫 (purple) */
@@ -265,6 +269,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 262 54% 30%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 :root.dark[data-theme-palette='purple'] {
   --primary: 262 52% 74%;
@@ -273,6 +278,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 262 52% 84%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 
 /* 3. 林影绿 (green) */
@@ -283,6 +289,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 154 48% 23%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 :root.dark[data-theme-palette='green'] {
   --primary: 154 42% 68%;
@@ -291,6 +298,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 154 42% 78%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 
 /* 4. 琥珀橙 (orange) */
@@ -301,6 +309,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 24 76% 25%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 :root.dark[data-theme-palette='orange'] {
   --primary: 32 72% 70%;
@@ -309,6 +318,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 32 72% 80%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 
 /* 5. 胭脂红 (pink) */
@@ -319,6 +329,7 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 342 58% 28%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 :root.dark[data-theme-palette='pink'] {
   --primary: 340 58% 72%;
@@ -327,9 +338,10 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 340 58% 82%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(var(--primary));
 }
 
-/* 6. 明亮粉 (bright-pink) —— 亮色模式收紧明度保障浅底文字 >=4.5:1 对比度 */
+/* 6. 明亮粉 (bright-pink) —— 补齐 --accent-foreground-text 与滑块描边保障浅底 >=4.5:1 对比度 */
 :root[data-theme-palette='bright-pink'] {
   --primary: 346 82% 50%;
   --primary-foreground: 0 0% 100%;
@@ -337,6 +349,8 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 346 82% 44%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(346 82% 38%);
+  --slider-thumb-ring: hsl(346 82% 38% / 0.52);
 }
 :root.dark[data-theme-palette='bright-pink'] {
   --primary: 346 94% 72%;
@@ -345,6 +359,8 @@
   --brand-primary: var(--primary);
   --brand-primary-dark: 346 94% 82%;
   --primary-color: hsl(var(--primary));
+  --accent-foreground-text: hsl(346 94% 76%);
+  --slider-thumb-ring: hsl(346 94% 76% / 0.65);
 }
 
 /* 7. 青岩蓝 (teal) */

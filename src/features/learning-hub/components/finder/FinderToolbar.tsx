@@ -162,9 +162,9 @@ function CompressedBreadcrumbs({
 
   if (breadcrumbs.length === 0) {
     return (
-      <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full flex-1 items-center justify-center gap-0.5 rounded-md" aria-label={rootLabel}>
+      <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full flex-1 items-center justify-start gap-0.5 rounded-md" aria-label={rootLabel}>
         <span
-          className="block min-w-0 flex-1 truncate text-center text-ui font-medium tracking-tight text-foreground/85"
+          className="block min-w-0 flex-1 truncate text-left text-ui font-medium tracking-tight text-foreground/85"
           title={title}
         >
           {title}
@@ -179,7 +179,7 @@ function CompressedBreadcrumbs({
     const parentCrumb = breadcrumbs[parentIndex];
     const currentLabel = lastCrumb?.name || title;
     return (
-      <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full items-center justify-center gap-0.5 rounded-md" aria-label={title}>
+      <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full items-center justify-start gap-0.5 rounded-md" aria-label={title}>
         {homeButton}
         {sep}
         <DsButton
@@ -216,7 +216,7 @@ function CompressedBreadcrumbs({
   }
 
   return (
-    <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full items-center justify-center gap-0.5 rounded-md" aria-label={title}>
+    <nav data-agent-entity="files:path" className="pointer-events-auto flex min-w-0 max-w-full items-center justify-start gap-0.5 rounded-md" aria-label={title}>
       {homeButton}
       {breadcrumbs.map((crumb, index) => {
         const isLast = index === breadcrumbs.length - 1;
@@ -238,7 +238,7 @@ function CompressedBreadcrumbs({
                 className={cn('shrink-0 !h-auto !min-w-0 !px-1 !py-0 text-ui font-medium tracking-tight text-foreground/55 hover:text-foreground', CRUMB_TOUCH_HIT_CLASS)}
                 title={crumb.name}
               >
-                <span className="block truncate max-w-[88px]">{crumb.name}</span>
+                <span className="block truncate max-w-[120px]">{crumb.name}</span>
               </DsButton>
             )}
           </React.Fragment>
@@ -343,7 +343,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
   ) : null;
 
   const viewModeToggle = onViewModeChange ? (
-    <div className="finder-toolbar-control-group pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg bg-[color:var(--interactive-hover)]/55 p-0.5">
+    <div className="finder-toolbar-control-group pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
       {(['grid', 'list'] as ViewMode[]).map((mode) => (
         <DsButton
           key={mode}
@@ -500,9 +500,9 @@ export const FinderToolbar = React.memo(function FinderToolbar({
             }
           }}
           className={cn(
-            'h-7 w-full appearance-none rounded-lg border border-border/45 bg-background/60 pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:!text-[16px] text-foreground outline-none placeholder:text-foreground/45 focus:border-[color:var(--border)] focus:bg-background [&::-webkit-search-cancel-button]:hidden',
+            'h-7 w-full appearance-none rounded-lg border border-border/45 bg-background/60 pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:!text-base text-foreground outline-none placeholder:text-foreground/45 focus:border-[color:var(--border)] focus:bg-background [&::-webkit-search-cancel-button]:hidden',
             // 标题栏模式受 38px 窗口 chrome 约束，触屏保持 40px；内嵌顶栏无高度约束，触屏升至 44px 命中区
-            titlebarMode ? '[@media(pointer:coarse)]:!h-10' : '[@media(pointer:coarse)]:!min-h-11'
+            titlebarMode ? '[@media(pointer:coarse)]:!h-10' : '[@media(pointer:coarse)]:!h-11'
           )}
         />
       </div>
@@ -521,7 +521,7 @@ export const FinderToolbar = React.memo(function FinderToolbar({
           requestAnimationFrame(() => searchInputRef.current?.focus());
         }}
       >
-        <MagnifyingGlass size={15} />
+        <MagnifyingGlass size={16} />
       </DsButton>
     )
   ) : null;
@@ -546,14 +546,14 @@ export const FinderToolbar = React.memo(function FinderToolbar({
       >
         <div className="relative z-10 flex h-full min-w-0 items-center gap-1.5">
           {/* 左侧：导航 + 左对齐面包屑（标准 macOS Finder 重心分布） */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             {navButtons}
           </div>
-          <div className="flex min-w-0 flex-1 items-center justify-start overflow-hidden px-1">
+          <div className="flex min-w-0 flex-1 items-center justify-start overflow-hidden pl-2 pr-1">
             {breadcrumbCenter}
           </div>
           {/* 右侧：功能操作 + 搜索 */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             {utilityButtons}
             {searchField}
           </div>
@@ -562,19 +562,19 @@ export const FinderToolbar = React.memo(function FinderToolbar({
     );
   }
 
-  // 非标题栏（内嵌顶栏）：导航 + 面包屑居中 + 右侧工具
+  // 非标题栏（内嵌顶栏）：左轴与下方列表 px-3 对齐，右侧仅保留单一分段控件与轻量图标
   return (
     <div
       ref={sizeRef}
       data-wb-size={sizeClass}
-      className="finder-toolbar shrink-0 border-b border-[color:var(--shell-chrome-border)] bg-[color:var(--shell-titlebar-surface)] px-2 py-1.5"
+      className="finder-toolbar shrink-0 border-b border-[color:var(--shell-chrome-border)] bg-[color:var(--shell-titlebar-surface)] px-3 py-1.5"
     >
       <div className="flex h-full min-w-0 items-center gap-1.5">
         {navButtons}
-        <div className="flex min-w-0 flex-1 justify-center overflow-hidden px-2 text-center">
+        <div className="flex min-w-0 flex-1 items-center justify-start overflow-hidden px-1 text-left">
           {breadcrumbCenter}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {utilityButtons}
         </div>
         {searchField}

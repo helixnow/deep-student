@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDown, CaretUp, Check, Sparkle, X } from '@phosphor-icons/react';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
+import { DsButton } from '@/components/ui/DsButton';
 import {
   loadQuestionImageUrls,
   QUESTION_IMAGE_LOAD_ERROR,
@@ -261,15 +262,16 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
               const isWrongSelection = revealed && isSelected && !isCorrectOption;
 
               return (
-                <button
+                <DsButton
                   key={`${option.key}-${index}`}
                   type="button"
+                  variant="ghost"
                   disabled={revealed}
                   data-testid={`sprint-option-${option.key}`}
                   aria-pressed={isSelected}
                   onClick={() => onSelectOptionKey(option.key)}
                   className={cn(
-                    'flex min-h-[44px] w-full items-start gap-3 rounded-lg border px-3.5 py-2.5 text-left text-sm transition-all duration-150 ease-standard active:scale-[0.985] active:opacity-90 disabled:cursor-default disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100',
+                    '!h-auto flex min-h-[44px] w-full items-start justify-start gap-3 whitespace-normal rounded-lg border px-3.5 py-2.5 text-left text-sm font-normal transition-all duration-150 ease-standard active:scale-[0.985] active:opacity-90 disabled:cursor-default disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100',
                     !revealed && !isSelected && 'border-border/35 bg-background/50 hover:bg-muted/50',
                     !revealed && isSelected && 'border-primary/50 bg-primary/[0.08] text-foreground',
                     isCorrectOption && 'border-success/40 bg-success/10 text-foreground',
@@ -309,7 +311,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                       aria-hidden="true"
                     />
                   ) : null}
-                </button>
+                </DsButton>
               );
             })}
           </div>
@@ -340,7 +342,7 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                 }
               }}
               placeholder={t('examSprint.player.scratchpadPlaceholder')}
-              className="w-full resize-y rounded-lg border border-border/35 bg-background/70 px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-primary/50 focus:outline-none"
+              className="w-full resize-y rounded-lg border border-border/35 bg-background/70 px-3 py-2 text-base text-foreground placeholder:text-muted-foreground/70 focus:border-primary/50 focus:outline-none sm:text-sm"
             />
           </div>
         ) : null}
@@ -401,13 +403,14 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
             />
 
             {item.isVariant && item.originalPromptPreview ? (
-              <div className="rounded-lg border border-border/35 bg-muted/25">
-                <button
+              <div className="border-t border-border/35 pt-2">
+                <DsButton
                   type="button"
+                  variant="ghost"
                   data-testid="sprint-compare-original"
                   aria-expanded={originalExpanded}
                   onClick={() => setOriginalExpanded((prev) => !prev)}
-                  className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground active:scale-[0.99] active:opacity-90 motion-reduce:transition-none motion-reduce:active:scale-100"
+                  className="!h-auto flex min-h-[40px] w-full items-center justify-between gap-2 px-1 py-1.5 text-left text-xs font-medium text-muted-foreground hover:bg-transparent hover:text-foreground"
                 >
                   <span>{t('examSprint.player.compareOriginal')}</span>
                   {originalExpanded ? (
@@ -415,9 +418,9 @@ export const SprintMistakeCardStage: React.FC<SprintMistakeCardStageProps> = ({
                   ) : (
                     <CaretDown size={14} aria-hidden="true" />
                   )}
-                </button>
+                </DsButton>
                 {originalExpanded ? (
-                  <div className="space-y-2 border-t border-border/35 px-3 py-2.5 text-xs text-muted-foreground animate-chat-fade-in motion-reduce:animate-none">
+                  <div className="mt-1.5 space-y-2 border-l-2 border-border/60 pl-3 text-xs text-muted-foreground animate-chat-fade-in motion-reduce:animate-none">
                     <SprintMathOrPlainText text={item.originalPromptPreview} className="text-xs" />
                     {item.originalAnswerPreview ? (
                       <div className="pt-1 font-mono tabular-nums text-foreground">

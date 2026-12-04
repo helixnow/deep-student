@@ -43,8 +43,7 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { Switch } from '@/components/ui/shad/Switch';
 import { Slider } from '@/components/ui/shad/Slider';
 import { SnappySlider } from '@/components/ui/SnappySlider';
@@ -913,24 +912,17 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                 </DsButton>
               )}
             </div>
-            <CustomScrollArea
-              className="-mr-1 max-h-[min(48vh,420px)] min-h-0"
-              viewportClassName="overscroll-contain"
-              fullHeight={false}
-              trackOffsetRight={1}
-            >
-              <div className="pr-1">
-                {renderedPanel === 'settings' ? (
-                  <div className="mx-auto max-w-xl">
-                    <PomodoroSettingsContent />
-                  </div>
-                ) : (
-                  <div className="mx-auto max-w-xl">
-                    <PomodoroStatsContent showTitle={false} />
-                  </div>
-                )}
-              </div>
-            </CustomScrollArea>
+            <div className="-mr-1 max-h-[min(48vh,420px)] min-h-0 overflow-y-auto overscroll-contain pr-1">
+              {renderedPanel === 'settings' ? (
+                <div className="mx-auto max-w-xl">
+                  <PomodoroSettingsContent />
+                </div>
+              ) : (
+                <div className="mx-auto max-w-xl">
+                  <PomodoroStatsContent showTitle={false} />
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -1176,9 +1168,9 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
       {/* 内联展开区（设置/统计）：面板向上「长出」，不走浮层（宿主提供子屏时按钮直开子屏，此区不会被触发） */}
       {inlineExpandArea}
       {isMobile ? (
-        // ===== 移动端布局：空闲 = 单行迷你条；运行中 = 大号等宽时间 + 进度 + 横滑区 =====
-        <div className="pomodoro-panel-inner flex min-w-0 flex-col gap-1.5 px-3 py-2 sm:px-6">
-          {/* 行 1：模式 + 任务 +（空闲态小号时间）+ 主 CTA + ⋯ */}
+        // ===== 移动端紧凑布局：计时数字并入顶行，避免三层堆叠抢占待办可视高度 =====
+        <div className="pomodoro-panel-inner flex min-w-0 flex-col gap-1 px-3 py-1.5 sm:px-6">
+          {/* 行 1：模式 + 等宽时间 + 任务胶囊 + 主 CTA + ⋯ */}
           <div className="flex flex-wrap min-w-0 items-center gap-1.5">
             <span
               className={cn(
@@ -1189,6 +1181,27 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               {modeInfo.icon}
               {modeInfo.label}
             </span>
+            {mode === 'idle' ? (
+              <span className="font-mono text-sm font-medium tabular-nums text-muted-foreground">
+                {formatTime(timeLeft)}
+              </span>
+            ) : (
+              <span className="inline-flex items-baseline gap-1">
+                <RollingTime
+                  text={formatTime(timeLeft)}
+                  className="font-mono text-xl font-semibold leading-none tabular-nums text-foreground"
+                />
+                {!isCountUpWork ? (
+                  <span className="font-mono text-2xs tabular-nums text-muted-foreground">
+                    / {formatTime(totalDuration)}
+                  </span>
+                ) : (
+                  <span className="text-2xs text-muted-foreground">
+                    {t('pomodoro.countUpLabel')}
+                  </span>
+                )}
+              </span>
+            )}
             {currentTaskTitle && mode !== 'idle' && (
               <span
                 data-testid="pomodoro-active-task-badge"
@@ -1198,24 +1211,23 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                 <span className="min-w-0 truncate">{currentTaskTitle}</span>
               </span>
             )}
-            {mode === 'idle' && (
-              <span className="font-mono text-sm font-medium tabular-nums text-muted-foreground">
-                {formatTime(timeLeft)}
-              </span>
-            )}
             <div className="ml-auto flex flex-shrink-0 items-center gap-1.5">
               {pauseLocked && isRunning && !isCountUpWork && (
-                <CommonTooltip content={t('pomodoro.strictHint')} position="top">
-                    {/* tap 切换内联说明行（触屏无 hover）；桌面 hover Tooltip 照常 */}
-                    <button
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DsButton
                       type="button"
+                      variant="ghost"
+                      size="sm"
                       onClick={() => setShowStrictHint((v) => !v)}
                       aria-expanded={showStrictHint}
-                      className="min-h-11 rounded-md px-2 text-xs text-muted-foreground/60"
+                      className="h-11 rounded-md !px-2 text-xs text-muted-foreground/60"
                     >
                       {t('pomodoro.strictBadge')}
-                    </button>
-                </CommonTooltip>
+                    </DsButton>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{t('pomodoro.strictHint')}</TooltipContent>
+                </Tooltip>
               )}
               {/* 单一主 CTA：开始/暂停/继续（44px 触控） */}
               {!(pauseLocked && isRunning) && (
@@ -1226,7 +1238,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                   title={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
                   aria-label={isRunning ? t('pomodoro.controls.pause') : mode === 'idle' ? t('pomodoro.controls.startFocus') : t('pomodoro.controls.resume')}
                   className={cn(
-                    'h-11 min-w-[2.75rem] gap-1.5 !px-4 text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100',
+                    'h-11 min-w-[2.75rem] gap-1.5 !px-3.5 text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100',
                     ctaAccentClass,
                   )}
                 >
@@ -1259,37 +1271,17 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </div>
           </div>
 
-          {/* 行 2：运行中展开——大号等宽时间 + 进度条（挂载入场走 ui-rise-in，
-              与行 3 横滑区同节奏，避免空闲态→运行中的生硬跳变） */}
+          {/* 细线进度条 */}
           {mode !== 'idle' && (
-            <>
-              <div className="ui-rise-in flex items-baseline gap-2">
-                {/* 逐位滚动：每秒仅变化的数字位做 transform 过渡 */}
-                <RollingTime
-                  text={formatTime(timeLeft)}
-                  className="font-mono text-3xl font-semibold leading-none tabular-nums text-foreground"
-                />
-                {!isCountUpWork && (
-                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    / {formatTime(totalDuration)}
-                  </span>
+            <div className="ui-rise-in motion-reduce:animate-none h-1 overflow-hidden rounded-full bg-[color:var(--shell-workspace-border)]">
+              <div
+                className={cn(
+                  'h-full rounded-full transition-[width,background-color] duration-1000 ease-linear motion-reduce:transition-none',
+                  modeInfo.progressClass,
                 )}
-                {isCountUpWork && (
-                  <span className="text-xs text-muted-foreground">
-                    {t('pomodoro.countUpLabel')}
-                  </span>
-                )}
-              </div>
-              <div className="ui-rise-in motion-reduce:animate-none h-1 overflow-hidden rounded-full bg-[color:var(--shell-workspace-border)]">
-                <div
-                  className={cn(
-                    'h-full rounded-full transition-[width,background-color] duration-1000 ease-linear motion-reduce:transition-none',
-                    modeInfo.progressClass,
-                  )}
-                  style={{ width: `${progress * 100}%` }}
-                />
-              </div>
-            </>
+                style={{ width: `${progress * 100}%` }}
+              />
+            </div>
           )}
 
           {/* 行 3：次要操作区（运行中常显；空闲态由 ⋯ 展开）——自动换行绝不在 390px+125% 下横向溢出裁切 */}
@@ -1576,17 +1568,21 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </DsButton>
           )}
           {pauseLocked && isRunning && !isCountUpWork && (
-            <CommonTooltip content={t('pomodoro.strictHint')} position="top">
-                {/* tap 切换内联说明行（触屏无 hover）；桌面 hover Tooltip 照常 */}
-                <button
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   onClick={() => setShowStrictHint((v) => !v)}
                   aria-expanded={showStrictHint}
-                  className="px-1.5 text-xs text-muted-foreground/60 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+                  className="h-7 !px-1.5 text-xs text-muted-foreground/60"
                 >
                   {t('pomodoro.strictBadge')}
-                </button>
-            </CommonTooltip>
+                </DsButton>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t('pomodoro.strictHint')}</TooltipContent>
+            </Tooltip>
           )}
 
           {(mode === 'short_break' || mode === 'long_break') && (

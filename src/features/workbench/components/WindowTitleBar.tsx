@@ -14,6 +14,15 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { DotsThree } from '@phosphor-icons/react';
+import {
+  AppMenu,
+  AppMenuContent,
+  AppMenuItem,
+  AppMenuSeparator,
+  AppMenuTrigger,
+} from '@/components/ui/app-menu';
+import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import type { DisplayMode } from '../core/types';
 import { MOVE_ARM_THRESHOLD_PX } from '../core/pointerEngine';
@@ -163,6 +172,27 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAutoFocus, setMenuAutoFocus] = useState(false);
   const [titleOverflow, setTitleOverflow] = useState(false);
+  const readNarrowViewport = useCallback(() => {
+    if (typeof window === 'undefined') return false;
+    if (typeof window.matchMedia === 'function') {
+      return Boolean(window.matchMedia('(max-width: 640px)')?.matches);
+    }
+    return window.innerWidth > 0 && window.innerWidth <= 640;
+  }, []);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(readNarrowViewport);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const sync = () => setIsNarrowViewport(readNarrowViewport());
+    sync();
+    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 640px)') : null;
+    mql?.addEventListener?.('change', sync);
+    window.addEventListener('resize', sync);
+    return () => {
+      mql?.removeEventListener?.('change', sync);
+      window.removeEventListener('resize', sync);
+    };
+  }, [readNarrowViewport]);
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const zoomButtonRef = useRef<HTMLButtonElement>(null);
@@ -497,6 +527,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     || appTypeId === 'browser'
     || appTypeId === 'todo'
     || appTypeId === 'skills'
+    || appTypeId === 'settings'
     || appTypeId === 'exam'
     || appTypeId === 'translation'
     || appTypeId === 'essay';
@@ -519,7 +550,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   return (
     <div
       ref={barRef}
-      className={`wb-titlebar wb-title-bar relative flex shrink-0 select-none items-center px-2${
+      className={`wb-titlebar wb-title-bar relative flex shrink-0 select-none items-center${
         focused ? '' : ' wb-title-bar-idle'
       }`}
       style={{ height: TITLEBAR_HEIGHT, touchAction: 'none' }}
@@ -653,20 +684,63 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           data-window-id={windowId}
         />
       ) : null}
-      {/* 标题绝对居中（不受左侧三键宽度影响）；溢出时 mask 渐隐 */}
+      {/* 标题绝对居中（不受左侧三键宽度影响）；安全内距 80px/112px，溢出时 mask 渐隐 */}
       {!suppressCenteredTitle ? (
         <div
-          className="wb-title-center pointer-events-none absolute inset-x-16 top-0 flex h-full items-center justify-center"
+          className="wb-title-center pointer-events-none absolute top-0 flex h-full items-center justify-center"
           aria-hidden={title === ''}
         >
           <span
             ref={titleRef}
-            className="wb-title-text text-[13px] leading-none"
+            className="wb-title-text text-ui leading-none"
             data-wb-window-title
             data-wb-title-overflow={titleOverflow ? '' : undefined}
           >
             {title}
           </span>
+        </div>
+      ) : null}
+      {isNarrowViewport ? (
+        <div
+          className="wb-title-accessory wb-title-narrow-menu"
+          data-wb-no-drag
+          onPointerDown={stop}
+          onDoubleClick={stop}
+        >
+          <AppMenu>
+            <AppMenuTrigger asChild>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="icon"
+                iconOnly
+                data-testid="wb-titlebar-window-menu"
+                aria-label={t('menubar.windowMenu')}
+                title={t('menubar.windowMenu')}
+                className="wb-title-window-menu-btn"
+              >
+                <DotsThree size={18} weight="bold" aria-hidden />
+              </DsButton>
+            </AppMenuTrigger>
+            <AppMenuContent align="end">
+              <AppMenuItem onClick={onMinimize}>
+                {t('a11y.minimize')}
+              </AppMenuItem>
+              <AppMenuItem onClick={() => onZoom({ alt: true })}>
+                {zoomRestore ? t('window.restore') : t('window.maximize')}
+              </AppMenuItem>
+              <AppMenuSeparator />
+              <AppMenuItem onClick={() => onTileAction('tiled-left')}>
+                {t('tile.left')}
+              </AppMenuItem>
+              <AppMenuItem onClick={() => onTileAction('tiled-right')}>
+                {t('tile.right')}
+              </AppMenuItem>
+              <AppMenuItem onClick={() => toggleImmersive(windowId)}>
+                {immersive ? t('a11y.immersiveExit') : t('a11y.immersiveEnter')}
+              </AppMenuItem>
+            </AppMenuContent>
+          </AppMenu>
         </div>
       ) : null}
     </div>

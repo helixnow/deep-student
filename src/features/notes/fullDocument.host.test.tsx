@@ -153,7 +153,7 @@ describe('notes host reliability wiring', () => {
     act(() => window.dispatchEvent(new CustomEvent('canvas:ai-edit-request', { detail: {
       requestId: 'host-request', noteId: 'host-note', operation: 'set', content: 'candidate',
     } })));
-    await screen.findByRole('button', { name: '丢弃建议' });
+    await screen.findByRole('button', { name: '全部撤回' });
     fireEvent.compositionStart(editor);
     // Some WebViews omit isComposing on Escape: the host composition ref must also block it.
     fireEvent.keyDown(editor, { key: 'Escape' });
@@ -166,7 +166,7 @@ describe('notes host reliability wiring', () => {
     fireEvent.keyDown(editor, { key: 'Escape' });
     expect(shell.getAttribute('data-focus-mode')).toBe('false');
     fireEvent.click(screen.getByRole('button', { name: '继续审阅' }));
-    expect(screen.getByRole('button', { name: '丢弃建议' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全部撤回' })).toBeTruthy();
   });
 
   it('opens the real history panel from the page menu and consumes Escape before focus mode', async () => {

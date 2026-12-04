@@ -33,7 +33,6 @@ import { showGlobalNotification } from "@/components/UnifiedNotification";
 import { DsButton } from "@/components/ui/DsButton";
 import { CustomScrollArea } from "@/components/custom-scroll-area";
 import { Badge } from "@/components/ui/shad/Badge";
-import { Switch } from "@/components/ui/shad/Switch";
 import * as syncStatusStore from "@/stores/syncStatusStore";
 import {
   useAutoSyncStore,
@@ -66,7 +65,7 @@ import { UnsyncedItemsPanel } from "./UnsyncedItemsPanel";
 import { UnsyncedPendingUploadsProvider } from "./unsyncedPendingUploadsContext";
 import { SyncIndicator } from "./SyncIndicator";
 import { settingsQuietTableRowClassName } from "../SettingsCommon";
-import { GroupTitle } from "../settingsTabPrimitives";
+import { GroupTitle, SwitchRow } from "../settingsTabPrimitives";
 import { DataGovernanceApi } from "@/api/dataGovernance";
 import type {
   SyncStatusResponse,
@@ -515,7 +514,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   };
 
   return (
-    <div className="min-w-0 space-y-8 pb-6" data-testid="sync-tab-content">
+    <div className="@container/sync min-w-0 space-y-6 pb-6" data-testid="sync-tab-content">
       {/* 持久化未解决冲突提醒条 */}
       {!hideConflictBanner && effectiveUnresolvedConflictCount > 0 && (
         <div
@@ -554,7 +553,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         data-testid="sync-status-overview-card"
         className="space-y-3 rounded-2xl bg-muted px-4 py-4"
       >
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 @[480px]/sync:grid-cols-2 @[720px]/sync:grid-cols-4 gap-6">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
             <Cloud size={16} />
@@ -564,17 +563,19 @@ export const SyncTab: React.FC<SyncTabProps> = ({
             <div className="text-2xl font-semibold tabular-nums text-foreground">
               {syncStatus?.total_pending_changes ?? 0}
             </div>
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
               data-testid="sync-pending-breakdown-toggle"
               aria-expanded={showPendingBreakdown}
               onClick={() => setShowPendingBreakdown((prev) => !prev)}
-              className="text-xs font-medium text-primary hover:underline"
+              className="lg:h-6 px-1.5 text-xs font-medium text-primary hover:underline"
             >
               {showPendingBreakdown
                 ? t("sync:pendingBreakdown.toggleHide")
                 : t("sync:pendingBreakdown.toggleShow")}
-            </button>
+            </DsButton>
           </div>
         </div>
 
@@ -646,19 +647,21 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       {showPendingBreakdown && (
         <div
           data-testid="sync-pending-breakdown-panel"
-          className="rounded-xl border border-border/50 bg-background/70 p-3 text-xs space-y-2"
+          className="border-t border-border/45 pt-3 text-xs space-y-2"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium text-foreground">
               {t("data:governance.pending_changes")}
             </span>
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
               onClick={onRefresh}
-              className="text-primary hover:underline"
+              className="lg:h-6 px-1.5 text-xs text-primary hover:underline"
             >
               {t("sync:pendingBreakdown.refreshNow")}
-            </button>
+            </DsButton>
           </div>
           {(() => {
             const pendingDbs = syncDatabases.filter((d) => d.pending_changes > 0);
@@ -666,17 +669,19 @@ export const SyncTab: React.FC<SyncTabProps> = ({
               return <div className="text-muted-foreground">{t("sync:pendingBreakdown.empty")}</div>;
             }
             return (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 @[560px]/sync:grid-cols-2">
                 {pendingDbs.map((db) => {
                   const isDbExpanded = Boolean(expandedBreakdownDbs[db.id]);
                   const dbTables = detailedPendingTables[db.id] ?? [];
                   return (
                     <div
                       key={db.id}
-                      className="rounded-lg border border-border/40 bg-muted/40 p-2 space-y-1"
+                      className="rounded-lg bg-background/60 p-2 space-y-1"
                     >
-                      <button
+                      <DsButton
                         type="button"
+                        variant="ghost"
+                        size="sm"
                         data-testid={`sync-db-breakdown-toggle-${db.id}`}
                         aria-expanded={isDbExpanded}
                         onClick={() =>
@@ -685,7 +690,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                             [db.id]: !prev[db.id],
                           }))
                         }
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left font-medium text-foreground hover:text-primary"
+                        className="lg:h-7 w-full !justify-between gap-2 px-1 text-left text-xs font-medium text-foreground hover:text-primary"
                       >
                         <span>{getDatabaseDisplayName(db.id, t)}</span>
                         <span className="inline-flex items-center gap-1 tabular-nums">
@@ -698,20 +703,20 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                             <CaretRight size={12} aria-hidden="true" />
                           )}
                         </span>
-                      </button>
-                      <div className="text-2xs text-muted-foreground">
+                      </DsButton>
+                      <div className="px-1 text-2xs text-muted-foreground">
                         {t("data:governance.synced_changes")}: {db.synced_changes}
                       </div>
                       {isDbExpanded && (
                         <div
                           data-testid={`sync-db-breakdown-detail-${db.id}`}
-                          className="mt-1.5 space-y-1 border-t border-border/40 pt-1.5"
+                          className="mt-1.5 space-y-1 border-t border-border/40 px-1 pt-1.5"
                         >
                           {dbTables.length > 0 ? (
                             dbTables.map((tbl) => (
                               <div
                                 key={tbl.table_name}
-                                className="flex items-center justify-between font-mono text-[11px] text-muted-foreground"
+                                className="flex items-center justify-between font-mono text-2xs text-muted-foreground"
                               >
                                 <span>{tbl.table_name}</span>
                                 <span className="tabular-nums">
@@ -722,7 +727,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                               </div>
                             ))
                           ) : (
-                            <div className="text-[11px] text-muted-foreground">
+                            <div className="text-2xs text-muted-foreground">
                               {t("sync:unsynced.tableOperationHint")}
                             </div>
                           )}
@@ -738,21 +743,8 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       )}
       </div>
 
-      {/* 同步 vs 云端整包备份心智区分提示 + 多数据集同步前摘要 */}
-      <div className="space-y-3">
-        <div className="rounded-xl border border-border/50 bg-muted/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-          <div className="font-medium text-foreground mb-1">
-            {t("sync:syncVsBackupTitle", { defaultValue: "多端同步 vs 云端整包备份" })}
-          </div>
-          <p>
-            {t("sync:syncVsBackupDesc", {
-              defaultValue:
-                "日常跨设备学习请使用下方「同步」（双向合并笔记、闪卡与复习记录）；换新设备或留存完整历史快照时，再使用「云存储设置」里的整包备份与恢复。",
-            })}
-          </p>
-        </div>
-
-        {/* BUG-7: 多数据集同步前摘要与首次多端合并说明 */}
+      {/* 多数据集同步前摘要与首次多端合并说明 */}
+      <div>
         <div
           data-testid="sync-presync-summary"
           className="rounded-xl border border-border/50 bg-muted/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground space-y-2"
@@ -836,7 +828,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           }
         />
 
-        <div className="hidden md:block">
+        <div className="hidden @[560px]/sync:block">
           <CustomScrollArea
             orientation="horizontal"
             fullHeight={false}
@@ -916,7 +908,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           </CustomScrollArea>
         </div>
 
-        <div className="space-y-2 rounded-2xl bg-muted p-4 md:hidden">
+        <div className="divide-y divide-border/45 rounded-2xl bg-muted px-4 py-2 @[560px]/sync:hidden">
           {syncDatabases.map((db) => (
             <div key={db.id} className="space-y-3 rounded-md border border-border/40 bg-background/50 p-3">
               <div className="flex min-w-0 items-center justify-between gap-3">
@@ -1070,20 +1062,12 @@ export const SyncTab: React.FC<SyncTabProps> = ({
             </div>
 
             {/* 自动同步（默认关闭；未配置/缺凭据时调度器会跳过，不会自动运行） */}
-            <div className="flex items-center justify-between gap-4 rounded-lg border border-border/40 bg-muted/20 p-3">
-              <div className="space-y-0.5">
-                <div className="text-sm font-medium text-foreground">
-                  {t("sync:autoSync.label")}
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  {t("sync:autoSync.description")}
-                </p>
-              </div>
-              <Switch
-                size="sm"
+            <div className="border-y border-border/45 py-1 [container-type:inline-size]">
+              <SwitchRow
+                title={t("sync:autoSync.label")}
+                description={t("sync:autoSync.description")}
                 checked={autoSyncEnabled}
                 onCheckedChange={setAutoSyncEnabled}
-                aria-label={t("sync:autoSync.label")}
               />
             </div>
 
@@ -1125,48 +1109,48 @@ export const SyncTab: React.FC<SyncTabProps> = ({
               </div>
             )}
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <DsButton
                 variant="primary"
                 size="sm"
                 onClick={() => handleRunSyncGuarded("bidirectional")}
                 disabled={loading || syncRunning}
-                title={t("data:governance.sync_bidirectional")}
                 className="rounded-xl border-primary/40 bg-primary/15 px-3.5 font-medium text-primary hover:bg-primary/25"
               >
                 <ArrowsLeftRight size={14} className="mr-1.5" />
                 <span>{t("sync:syncNow", { defaultValue: "立即同步" })}</span>
               </DsButton>
-              <DsButton
-                variant="outline"
-                size="sm"
-                onClick={() => handleRunSyncGuarded("bidirectional")}
-                disabled={loading || syncRunning}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-background/90"
-              >
-                <ArrowsLeftRight size={14} className="mr-1.5" />
-                {t("data:governance.sync_bidirectional")}
-              </DsButton>
-              <DsButton
-                variant="outline"
-                size="sm"
-                onClick={() => handleRunSyncGuarded("upload")}
-                disabled={loading || syncRunning}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-background/90"
-              >
-                <Upload size={14} className="mr-1.5" />
-                {t("data:governance.sync_upload")}
-              </DsButton>
-              <DsButton
-                variant="outline"
-                size="sm"
-                onClick={() => handleRunSyncGuarded("download")}
-                disabled={loading || syncRunning}
-                className="rounded-xl border-border/70 bg-background/60 px-3.5 text-foreground hover:bg-background/90"
-              >
-                <Download size={14} className="mr-1.5" />
-                {t("data:governance.sync_download")}
-              </DsButton>
+              <div className="flex flex-wrap items-center gap-1">
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleRunSyncGuarded("bidirectional")}
+                  disabled={loading || syncRunning}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  {t("data:governance.sync_bidirectional")}
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleRunSyncGuarded("upload")}
+                  disabled={loading || syncRunning}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <Upload size={13} className="mr-1" />
+                  {t("data:governance.sync_upload")}
+                </DsButton>
+                <DsButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleRunSyncGuarded("download")}
+                  disabled={loading || syncRunning}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <Download size={13} className="mr-1" />
+                  {t("data:governance.sync_download")}
+                </DsButton>
+              </div>
             </div>
 
             {/* 同步进度与失败提示（紧贴操作栏，确保首屏可见不落到视口外） */}
@@ -1203,7 +1187,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                     <DsButton
                       variant="ghost"
                       size="sm"
-                      className="h-6 px-2 text-xs [@media(pointer:coarse)]:!min-h-8"
+                      className="lg:h-6 px-2 text-xs"
                       disabled={syncCancelRequested}
                       onClick={onCancelSync}
                     >

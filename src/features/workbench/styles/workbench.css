@@ -29,7 +29,7 @@
  * 因而不需要在各个 frame 计算中重复扣除标题栏高度。
  */
 [data-wb-workbench-root] {
-  --wb-workarea-top: var(--wb-menubar-height, 40px);
+  --wb-workarea-top: var(--wb-menubar-height, 32px);
 }
 
 /* ==========================================================================
@@ -277,13 +277,12 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   align-items: center;
   height: var(--wb-titlebar-height);
   flex: 0 0 var(--wb-titlebar-height);
-  padding: 0 12px;
+  padding: 0 14px;
   gap: 8px;
   box-sizing: border-box;
   border-top-left-radius: calc(var(--wb-window-radius) - 1px);
   border-top-right-radius: calc(var(--wb-window-radius) - 1px);
   background-color: var(--wb-titlebar-bg);
-  background-image: var(--wb-glass-sheen);
   border-bottom: 1px solid var(--wb-titlebar-border);
   color: var(--wb-titlebar-fg);
   font-size: 13px;
@@ -292,24 +291,6 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   user-select: none;
   -webkit-user-select: none;
   cursor: default;
-}
-
-/* 标题栏自带顶缘高光（窗口圆角内侧） */
-.wb-titlebar::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1px;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--wb-glass-highlight) 16%,
-    var(--wb-glass-highlight) 84%,
-    transparent 100%
-  );
 }
 
 .wb-window-idle .wb-titlebar {
@@ -665,7 +646,7 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   right: 24px;
   display: flex;
   width: min(340px, calc(100% - 48px));
-  max-height: calc(100% - 36px);
+  max-height: calc(100% - var(--wb-desktop-dock-clearance, 0px) - 28px);
   flex-direction: column;
   gap: 12px;
   pointer-events: none;
@@ -765,7 +746,7 @@ html[data-wb-material='minimal'] .wb-desk-menu.wb-glass-lens {
   gap: 6px;
   max-width: 340px;
   padding: 32px 40px 28px;
-  border-radius: 20px;
+  border-radius: var(--wb-radius-2xl, 22px);
   text-align: center;
   box-shadow: var(--wb-shadow-idle);
 }

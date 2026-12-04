@@ -150,12 +150,12 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
   }
 
   const dockTileClassName = (isActive: boolean) => cn(
-    // 统一 4×2 等宽等高移动端 Dock 磁贴：56px 高度配 22px 图标 + text-xs 标签，兼顾中文与英文（避免 Flashcards 截断为 Flashc...）
-    'group/dock-tile flex min-h-[56px] min-w-0 flex-col items-center justify-center gap-1.5 rounded-xl px-0.5 py-2',
+    // 统一 4×2 等宽等高移动端导航磁贴：52px 触控格 + 20px 图标 + 12px 语义字阶
+    'group/dock-tile flex min-h-[52px] min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-1.5',
     'text-xs font-medium leading-none',
     'outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring select-none',
     isActive
-      ? 'bg-[color:hsl(var(--primary)/0.14)] text-[color:var(--shell-navigation-foreground)] ring-1 ring-inset ring-[color:hsl(var(--primary)/0.28)]'
+      ? 'bg-[color:hsl(var(--primary)/0.12)] text-[color:var(--accent-foreground-text,hsl(var(--primary)))]'
       : 'text-[color:var(--shell-navigation-muted)] hover:bg-[color:var(--interactive-hover)] hover:text-[color:var(--shell-navigation-foreground)]',
   );
 
@@ -186,8 +186,8 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
           >
             {renderNavigationIcon(origin, owner, id, Icon, {
               className: cn(
-                'size-[22px] shrink-0 transition-colors duration-150',
-                isActive ? 'text-primary' : 'text-[color:var(--shell-navigation-muted)] group-hover/dock-tile:text-[color:var(--shell-navigation-foreground)]',
+                'size-5 shrink-0 transition-colors duration-150',
+                isActive ? 'text-[color:var(--accent-foreground-text,hsl(var(--primary)))]' : 'text-[color:var(--shell-navigation-muted)] group-hover/dock-tile:text-[color:var(--shell-navigation-foreground)]',
               ),
             })}
             <span className="max-w-full truncate">{name}</span>
@@ -206,8 +206,8 @@ export const MobileSidebarNavigation: React.FC<MobileSidebarNavigationProps> = (
         >
           {renderNavigationIcon(settingsItem.origin, settingsItem.owner, settingsItem.id, settingsItem.icon, {
             className: cn(
-              'size-[22px] shrink-0 transition-colors duration-150',
-              isSettingsActive ? 'text-primary' : 'text-[color:var(--shell-navigation-muted)] group-hover/dock-tile:text-[color:var(--shell-navigation-foreground)]',
+              'size-5 shrink-0 transition-colors duration-150',
+              isSettingsActive ? 'text-[color:var(--accent-foreground-text,hsl(var(--primary)))]' : 'text-[color:var(--shell-navigation-muted)] group-hover/dock-tile:text-[color:var(--shell-navigation-foreground)]',
             ),
           })}
           <span className="max-w-full truncate">{settingsLabel}</span>

@@ -51,7 +51,7 @@ export const EncryptionAndPhaseSection: React.FC<EncryptionAndPhaseSectionProps>
 
   return (
     <>
-      <div className="space-y-2 rounded-lg border border-warning/30 bg-warning/5 p-3">
+      <div className="space-y-2 border-t border-border/40 pt-4">
         <div className="flex flex-wrap items-center gap-2">
           <WarningCircle size={16} className="text-warning shrink-0" />
           <Label htmlFor="cloud-encryption-password" className="font-medium">

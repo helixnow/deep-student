@@ -234,7 +234,6 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
         <SettingsGroup
           title={t('settings:quick_assistant.title', '快速学习')}
           description={t('settings:quick_assistant.description', '在其他应用中捕获内容、快速处理并沉淀到学习系统。')}
-          className="mb-3"
         >
           <SwitchRow
             title={t('settings:quick_assistant.enabled', '启用系统快捷小窗')}
@@ -277,10 +276,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
 
         {quickAssistantSupported && <SystemPermissionsSection />}
 
-        <SettingsGroup
-          title={t('settings:tabs.general')}
-          description={t('settings:study_ui_descriptions.general')}
-        >
+        <SettingsGroup title="">
             <SettingRow
               title={t('settings:language.title')}
               className="items-center"
@@ -296,7 +292,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                   });
                 }}
                 size="compact"
-                itemClassName="[@media(pointer:coarse)]:!min-h-11"
+                itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
                 stretch
                 options={languageOptions.map((option) => ({
                   value: option.value,
@@ -329,7 +325,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                 value={mode}
                 onValueChange={(nextMode) => { void setMode(nextMode); }}
                 size="compact"
-                itemClassName="[@media(pointer:coarse)]:!min-h-11"
+                itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
                 className={queueModeLoading ? 'invisible' : undefined}
                 options={[
                   { value: 'queue', label: t('chatV2:queue.settings.modeQueue') },
@@ -367,7 +363,7 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                   }
                 }}
                 size="compact"
-                itemClassName="[@media(pointer:coarse)]:!min-h-11"
+                itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
                 options={[
                   { value: 'background', label: t('settings:system_notification.background') },
                   { value: 'always', label: t('settings:system_notification.always') },
@@ -394,16 +390,13 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
         {isAndroidMobileShell() && invoke && <AndroidFeatureFlagsSection invoke={invoke} />}
 
         {!isMobilePlatform() && !isWebUiShell() && (
-          <div className="mt-8">
-            <AnkiConnectSettingsSection />
-          </div>
+          <AnkiConnectSettingsSection />
         )}
 
         <RendererCapabilitiesSection />
 
         <SettingsGroup
           title={t('settings:diagnostics.title', 'Diagnostics and feedback')}
-          className="mt-8"
         >
           <SettingRow
             title={t('settings:diagnostics.export.title', 'Export diagnostic bundle')}
@@ -477,14 +470,11 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           )}
         </SettingsGroup>
 
-        <details className="mt-8 rounded-2xl border border-border/40 bg-muted/20 px-4 py-3" open={debugLogEnabled}>
-          <summary className="cursor-pointer select-none text-sm font-medium text-muted-foreground hover:text-foreground">
+        <details className="rounded-2xl bg-muted px-3 py-3 sm:px-4" open={debugLogEnabled}>
+          <summary className="cursor-pointer select-none px-1 text-sm font-medium text-muted-foreground hover:text-foreground">
             {t('settings:cards.developer_options_title')}
           </summary>
-          <SettingsGroup
-            title=""
-            className="mt-4"
-          >
+          <div className="mt-2 divide-y divide-border/45 border-t border-border/40 pt-1 [container-type:inline-size]">
           <SettingRow
             title={t('settings:developer.topbar_top_margin.title')}
             description={t('settings:developer.topbar_top_margin.desc')}
@@ -808,12 +798,11 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
               </div>
             </SettingRow>
           )}
-          </SettingsGroup>
+          </div>
         </details>
 
         <SettingsGroup
           title={t('common:legal.settingsSection.title')}
-          className="mt-8"
         >
             <SwitchRow
               title={t('common:legal.settingsSection.sentryToggle.title')}

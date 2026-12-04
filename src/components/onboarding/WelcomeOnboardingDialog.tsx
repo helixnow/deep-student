@@ -498,10 +498,10 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         className={cn(
           'outline-none',
           'relative flex flex-col overflow-hidden',
-          'w-full max-w-[480px]',
+          'w-full max-w-[520px]',
           'max-h-[calc(100dvh_-_1rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px)))]',
           'sm:max-h-[min(85dvh,calc(100dvh_-_1.5rem_-_var(--android-safe-area-top,env(safe-area-inset-top,0px))_-_var(--android-safe-area-bottom,env(safe-area-inset-bottom,0px))))]',
-          'bg-background rounded-lg',
+          'bg-background rounded-xl',
           'shadow-[0_0_0_1px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.12),0_2px_8px_rgba(0,0,0,0.08)]',
           'dark:shadow-[0_0_0_1px_rgba(255,255,255,0.06),0_8px_24px_rgba(0,0,0,0.4),0_2px_8px_rgba(0,0,0,0.3)]',
           'transition-all duration-200 ease-out',
@@ -510,42 +510,38 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             : 'opacity-0 scale-[0.97] translate-y-2',
         )}
       >
-        {/* 标题区 */}
-        <div className="flex-shrink-0 border-b border-border/35 px-4 pt-3.5 pb-2.5 sm:px-6 sm:pt-6 sm:pb-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h1 id="welcome-onboarding-title" className="text-[20px] font-semibold text-foreground leading-tight tracking-[-0.01em]">
+        {/* 标题区（语言切换上移至右上角，释放 44px 纵向空间） */}
+        <div className="flex-shrink-0 border-b border-border/35 px-4 pt-3.5 pb-2.5 sm:px-5 sm:pt-4 sm:pb-3">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+            <div className="min-w-0 flex-1">
+              <h1 id="welcome-onboarding-title" className="text-lg font-semibold text-foreground leading-tight tracking-[-0.01em]">
                 {t('welcome_onboarding.title')}
               </h1>
               <p
                 id="welcome-onboarding-subtitle"
-                className="mt-1.5 text-[13px] text-foreground/50 leading-relaxed"
+                className="mt-1 text-ui text-foreground/55 leading-relaxed"
               >
                 {t('welcome_onboarding.subtitle')}
               </p>
             </div>
-          </div>
 
-          {/* 语言切换（即时生效，i18next 自动持久化） */}
-          <div className="mt-2.5 sm:mt-4">
-            <SegmentedControl
-              ariaLabel={t('welcome_onboarding.language_label')}
-              value={currentLanguage}
-              onValueChange={(next) => {
-                void i18n.changeLanguage(next);
-                void invoke('save_setting', { key: 'language', value: next }).catch(() => {});
-              }}
-              size="compact"
-              stretch
-              // 触屏：compact 档 28px 行高不满足 ≥44px 触控基线，仅 coarse 放大
-              // ！必须带 important：app.css .study-shell-segmented-button { min-height: 0 }
-              // 会压掉基元里非 important 的同名工具类
-              itemClassName="[@media(pointer:coarse)]:!min-h-11"
-              options={[
-                { value: 'zh-CN', label: t('welcome_onboarding.lang_zh') },
-                { value: 'en-US', label: t('welcome_onboarding.lang_en') },
-              ]}
-            />
+            {/* 语言切换（即时生效，i18next 自动持久化） */}
+            <div className="shrink-0">
+              <SegmentedControl
+                ariaLabel={t('welcome_onboarding.language_label')}
+                value={currentLanguage}
+                onValueChange={(next) => {
+                  void i18n.changeLanguage(next);
+                  void invoke('save_setting', { key: 'language', value: next }).catch(() => {});
+                }}
+                size="compact"
+                itemClassName="min-h-[var(--touch-target-size)] lg:min-h-7"
+                options={[
+                  { value: 'zh-CN', label: t('welcome_onboarding.lang_zh') },
+                  { value: 'en-US', label: t('welcome_onboarding.lang_en') },
+                ]}
+              />
+            </div>
           </div>
         </div>
 
@@ -555,22 +551,22 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           ref={bodyScrollRef}
           onScroll={updateScrollCue}
           data-testid="welcome-onboarding-scroll-body"
-          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-5 scroll-pb-5 scroll-area--native sm:px-6 sm:py-4 space-y-3 sm:space-y-4"
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-3 pb-4 scroll-pb-4 scroll-area--native sm:px-5 sm:py-3.5 space-y-3"
         >
           {/* 已预配置模型时展示简洁的「AI 服务已就绪」卡片；否则展示 10 秒单 Key 自动配置面板 */}
           {isAiReady ? (
             <div
               data-testid="welcome-ai-ready-card"
-              className="flex items-start gap-3 rounded-lg border border-success/25 bg-success/[0.06] px-3.5 py-3"
+              className="flex items-start gap-3 rounded-lg border border-success/25 bg-success/[0.06] px-3.5 py-2.5"
             >
               <CheckCircle size={18} weight="duotone" className="mt-0.5 flex-shrink-0 text-success" />
               <div className="min-w-0">
-                <p className="text-[13px] font-medium text-foreground/90 leading-snug">
+                <p className="text-ui font-medium text-foreground/90 leading-snug">
                   {t('settings:vendor_panel.welcome_ai_ready_title', {
                     defaultValue: 'AI service is ready',
                   })}
                 </p>
-                <p className="mt-0.5 text-[12px] text-foreground/60 leading-[1.55]">
+                <p className="mt-0.5 text-xs text-foreground/60 leading-relaxed">
                   {readyModelLabel
                     ? t('settings:vendor_panel.welcome_ai_ready_desc', {
                         model: readyModelLabel,
@@ -592,52 +588,58 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             />
           )}
 
-          {/* 三步学习指引（点击选择优先体验方向） */}
-          <div className="space-y-2 border-t border-border/35 pt-3.5 sm:space-y-2.5 sm:pt-4">
+          {/* 三步学习指引（桌面端紧凑 3 列选择条，实现首屏零滚动） */}
+          <div className="space-y-2 border-t border-border/35 pt-3">
             <p
               data-testid="welcome-steps-heading"
-              className="px-1 text-[12px] font-medium text-foreground/65"
+              className="px-0.5 text-xs font-medium text-foreground/65"
             >
               {isZh ? '三步开始高效学习（点击选择起点）' : 'Get started in 3 simple steps (pick where to begin)'}
             </p>
-            {features.map((f) => {
-              const isSelected = selectedFeature === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  data-testid={`welcome-feature-card-${f.id}`}
-                  aria-pressed={isSelected}
-                  onClick={() => handleSelectFeature(f.id)}
-                  className={cn(
-                    'flex w-full items-start gap-3 rounded-lg border px-2.5 py-2 text-left transition-colors [@media(pointer:coarse)]:min-h-11',
-                    isSelected
-                      ? 'border-primary/40 bg-primary/[0.06] ring-1 ring-primary/20'
-                      : 'border-transparent hover:border-border/60 hover:bg-foreground/[0.03]',
-                  )}
-                >
-                  <span className="mt-0.5 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md bg-foreground/[0.04]">
-                    {f.icon}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[13px] font-medium leading-snug text-foreground/90">
-                      {isZh ? f.titleZh : f.titleEn}
-                    </p>
-                    <p className="mt-0.5 text-[12px] leading-[1.55] text-foreground/55">
-                      {isZh ? f.descZh : f.descEn}
-                    </p>
-                  </div>
-                  {isSelected && (
-                    <span
-                      aria-hidden="true"
-                      className="mt-1 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary"
-                    >
-                      <Check size={11} weight="bold" />
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3 sm:gap-2">
+              {features.map((f) => {
+                const isSelected = selectedFeature === f.id;
+                return (
+                  <DsButton
+                    key={f.id}
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid={`welcome-feature-card-${f.id}`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectFeature(f.id)}
+                    className={cn(
+                      'h-auto w-full items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left whitespace-normal transition-colors sm:flex-col sm:gap-1.5 sm:p-2.5',
+                      isSelected
+                        ? 'border-primary/40 bg-primary/[0.06] ring-1 ring-primary/20 hover:bg-primary/[0.08]'
+                        : 'border-border/35 bg-transparent hover:border-border/65 hover:bg-foreground/[0.03]',
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md bg-foreground/[0.05]">
+                        {f.icon}
+                      </span>
+                      {isSelected && (
+                        <span
+                          aria-hidden="true"
+                          className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary"
+                        >
+                          <Check size={11} weight="bold" />
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium leading-snug text-foreground/90">
+                        {isZh ? f.titleZh : f.titleEn}
+                      </p>
+                      <p className="mt-0.5 text-2xs leading-snug text-foreground/55">
+                        {isZh ? f.descZh : f.descEn}
+                      </p>
+                    </div>
+                  </DsButton>
+                );
+              })}
+            </div>
           </div>
         </div>
         {hasMoreBelow && (
@@ -652,12 +654,12 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
         </div>
 
         {/* 底部操作栏 + 非阻塞条款声明 */}
-        <div className="flex-shrink-0 border-t border-border/35 px-4 py-2.5 sm:px-6 sm:py-3.5">
+        <div className="flex-shrink-0 border-t border-border/35 px-4 py-2.5 sm:px-5 sm:py-3">
           <div className="flex items-center justify-between gap-2">
             <DsButton
               variant="ghost"
               size="md"
-              className="text-[13px] [@media(pointer:coarse)]:!min-h-11"
+              className="lg:h-9 text-ui"
               onClick={onConfigure}
             >
               {effectiveAiReady
@@ -665,12 +667,9 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                 : (isZh ? '前往完整模型设置' : 'Open AI Settings')}
             </DsButton>
             <DsButton
-              variant={effectiveAiReady || userPickedStarter ? 'primary' : 'ghost'}
+              variant={effectiveAiReady || userPickedStarter ? 'primary' : 'secondary'}
               size="md"
-              className={cn(
-                'text-[13px] [@media(pointer:coarse)]:!min-h-11',
-                !effectiveAiReady && !userPickedStarter && 'text-foreground/55',
-              )}
+              className="lg:h-9 text-ui"
               onClick={handleCompleteOnboarding}
             >
               {effectiveAiReady || userPickedStarter
@@ -683,7 +682,7 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
           <p
             data-testid="onboarding-legal-notice"
             data-agreed={legalConsent ? 'true' : 'false'}
-            className="mt-1.5 sm:mt-2.5 text-center text-[11px] leading-relaxed text-foreground/50"
+            className="mt-1.5 sm:mt-2 text-center text-2xs leading-relaxed text-foreground/50"
           >
             {legalConsent ? (
               <span
@@ -697,70 +696,82 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
             {isZh ? (
               <>
                 {legalConsent ? null : '继续使用即表示同意'}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   data-testid="onboarding-terms-link"
                   onClick={() => setActiveLegalDoc('terms')}
-                  className="mx-0.5 cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                 >
                   {`《${t('legal.userAgreement.agreementTitle', { defaultValue: '用户协议' })}》`}
-                </button>
+                </DsButton>
                 {legalConsent ? '' : '与'}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   data-testid="onboarding-privacy-link"
                   onClick={() => setActiveLegalDoc('privacy')}
-                  className="mx-0.5 cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                 >
                   {`《${t('legal.privacyPolicy.title', { defaultValue: '隐私政策' })}》`}
-                </button>
+                </DsButton>
                 {legalConsent ? (
                   <>
                     {'与'}
-                    <button
+                    <DsButton
                       type="button"
+                      variant="ghost"
+                      size="sm"
                       data-testid="onboarding-safety-link"
                       onClick={() => setActiveLegalDoc('safety')}
-                      className="mx-0.5 cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="mx-0.5 inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                     >
                       {`《${t('legal.userAgreement.contentSafetyTitle', { defaultValue: '内容使用规范' })}》`}
-                    </button>
+                    </DsButton>
                   </>
                 ) : null}
               </>
             ) : (
               <>
                 {legalConsent ? ' ' : 'By continuing, you agree to the '}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   data-testid="onboarding-terms-link"
                   onClick={() => setActiveLegalDoc('terms')}
-                  className="cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                 >
                   {t('legal.userAgreement.agreementTitle', { defaultValue: 'User Agreement' })}
-                </button>
+                </DsButton>
                 {legalConsent ? ', ' : ' and '}
-                <button
+                <DsButton
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   data-testid="onboarding-privacy-link"
                   onClick={() => setActiveLegalDoc('privacy')}
-                  className="cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                 >
                   {t('legal.privacyPolicy.title', { defaultValue: 'Privacy Policy' })}
-                </button>
+                </DsButton>
                 {legalConsent ? (
                   <>
                     {', and '}
-                    <button
+                    <DsButton
                       type="button"
+                      variant="ghost"
+                      size="sm"
                       data-testid="onboarding-safety-link"
                       onClick={() => setActiveLegalDoc('safety')}
-                      className="cursor-pointer rounded-sm text-foreground/75 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="inline h-auto min-h-0 min-w-0 border-0 bg-transparent p-0 text-2xs font-normal text-foreground/75 underline underline-offset-2 hover:bg-transparent hover:text-foreground"
                     >
                       {t('legal.userAgreement.contentSafetyTitle', {
                         defaultValue: 'Content Usage Guidelines',
                       })}
-                    </button>
+                    </DsButton>
                   </>
                 ) : null}
                 {'.'}

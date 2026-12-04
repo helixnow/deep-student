@@ -309,6 +309,20 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
  * 标题：焦点/非焦点 色与权重过渡 + 长标题渐隐省略
  * ========================================================================== */
 
+.wb-titlebar.wb-title-bar .wb-title-center {
+  left: 80px;
+  right: 80px;
+}
+
+.wb-titlebar.wb-title-bar:has(
+  [data-wb-resource-sidebar-toggle],
+  [data-wb-chat-sidebar-toggle],
+  [data-wb-sys-drawer-handle]
+) .wb-title-center {
+  left: 112px;
+  right: 80px;
+}
+
 /* font-weight 不做 transition：插值差且触发文本重排；焦点切换只动 color/opacity */
 .wb-title-text {
   display: block;
@@ -362,7 +376,9 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
   top: 0;
   right: 0;
   bottom: 0;
-  left: var(--wb-macos-traffic-lights-inset, 72px);
+  left: var(--wb-macos-traffic-lights-inset, 76px);
+  display: flex;
+  align-items: center;
   overflow: hidden;
   pointer-events: none;
 }
@@ -522,6 +538,7 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
   /* 窄屏 / 触屏标题栏已增至 44px：槽内「切换边栏」按钮与右侧操作按钮给足 44×44 真实命中区 */
   .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-resource-sidebar-toggle],
   .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-chat-sidebar-toggle],
+  .wb-titlebar.wb-title-bar .wb-title-app-slot [data-wb-sys-drawer-handle],
   .wb-titlebar.wb-title-bar .wb-title-accessory button {
     width: 44px;
     height: 44px;
@@ -539,15 +556,47 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
     right: 16px;
   }
 
-  /* 槽内存在「切换边栏」开关（作文 / 翻译 / 题库 / 对话）时，标题区再让出 44px 按钮 + 4px 间距，
-     避免 360px 窄屏下「切换边栏」覆盖窗口标题 */
+  /* 槽内存在「切换边栏」开关（作文 / 翻译 / 题库 / 对话 / 设置）时，标题区再让出 44px 按钮 + 4px 间距 */
   .wb-titlebar.wb-title-bar:has(
     [data-wb-resource-sidebar-toggle],
-    [data-wb-chat-sidebar-toggle]
+    [data-wb-chat-sidebar-toggle],
+    [data-wb-sys-drawer-handle]
   ) .wb-title-center {
     left: 188px;
     right: 12px;
     justify-content: flex-start;
+  }
+}
+
+/* <= 640px 窄屏：左留单枚 44px 关闭键，右收拢为窗口操作菜单，释放 96px 标题空间 */
+@media (max-width: 640px) {
+  .wb-titlebar.wb-title-bar {
+    padding: 0 6px;
+  }
+
+  .wb-titlebar.wb-title-bar .wb-traffic-min,
+  .wb-titlebar.wb-title-bar .wb-traffic-zoom-wrap {
+    display: none;
+  }
+
+  .wb-titlebar.wb-title-bar .wb-title-app-slot {
+    left: 50px;
+    right: 50px;
+  }
+
+  .wb-titlebar.wb-title-bar .wb-title-center {
+    left: 52px;
+    right: 52px;
+  }
+
+  .wb-titlebar.wb-title-bar:has(
+    [data-wb-resource-sidebar-toggle],
+    [data-wb-chat-sidebar-toggle],
+    [data-wb-sys-drawer-handle]
+  ) .wb-title-center {
+    left: 96px;
+    right: 52px;
+    justify-content: center;
   }
 }
 

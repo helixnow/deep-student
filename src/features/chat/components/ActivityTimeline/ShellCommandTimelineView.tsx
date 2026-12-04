@@ -174,8 +174,8 @@ export const ShellCommandTimelineView: React.FC<ShellCommandTimelineViewProps> =
       : Clock;
 
   return (
-    <div className={cn('overflow-hidden rounded-md border border-border/60 bg-muted/20', className)}>
-      <div className="flex items-center gap-1.5 border-b border-border/40 px-3 py-2 text-xs text-muted-foreground">
+    <div className={cn('overflow-hidden rounded-xl border border-border/45 bg-[var(--chat-block-surface,hsl(var(--muted)/0.22))]', className)}>
+      <div className="flex items-center gap-1.5 border-b border-border/25 px-3 py-2 text-xs text-muted-foreground">
         {descriptor.kind === 'preflight' ? <ShieldWarning size={13} /> : <Terminal size={13} />}
         <span>{descriptor.kind === 'preflight'
           ? t('timeline.shell.preflight')
@@ -189,7 +189,7 @@ export const ShellCommandTimelineView: React.FC<ShellCommandTimelineViewProps> =
         </code>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/40 px-3 py-2 text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/25 px-3 py-2 text-2xs">
         <span className={cn(
           'inline-flex items-center gap-1.5 font-medium',
           isRunning && 'text-primary',
@@ -227,7 +227,7 @@ export const ShellCommandTimelineView: React.FC<ShellCommandTimelineViewProps> =
       </div>
 
       {(descriptor.error || descriptor.reasons.length > 0) && (
-        <div className="border-t border-border/40 px-3 py-2 text-[11px] leading-relaxed text-destructive/90">
+        <div className="border-t border-border/25 px-3 py-2 text-2xs leading-relaxed text-destructive/90">
           {descriptor.error && <div>{descriptor.error}</div>}
           {descriptor.reasons.map((reason) => <div key={reason}>{reason}</div>)}
         </div>

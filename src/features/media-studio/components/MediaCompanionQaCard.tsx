@@ -435,7 +435,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       data-testid="contextual-mini-chat"
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'w-full max-w-none min-h-0 flex-1 rounded-xl border border-border/35 bg-card text-card-foreground shadow-sm flex flex-col overflow-hidden motion-safe:animate-chat-rise-in motion-reduce:animate-none transition-shadow duration-200 ease-standard motion-reduce:transition-none',
+        'w-full max-w-none min-h-0 flex-1 rounded-xl border border-border/30 bg-background/60 text-card-foreground shadow-none flex flex-col overflow-hidden motion-safe:animate-chat-rise-in motion-reduce:animate-none',
         className,
       )}
     >

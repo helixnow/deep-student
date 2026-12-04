@@ -478,7 +478,7 @@ const MermaidErrorFallbackUI: React.FC<MermaidErrorFallbackUIProps> = ({
         <span className="mermaid-error-title">
           {t('codeBlock.renderFailed')}
         </span>
-        <DsButton variant="ghost" size="sm" className="mermaid-error-reset [@media(pointer:coarse)]:!min-h-11" onClick={onReset}>
+        <DsButton variant="ghost" size="sm" className="mermaid-error-reset lg:h-7" onClick={onReset}>
           {t('codeBlock.retry')}
         </DsButton>
       </div>
@@ -1536,7 +1536,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
     <div className="code-block-header">
       <span className="code-block-lang">{language}</span>
       <div className="code-block-actions">
-        <DsButton variant="ghost" size="sm" className="code-block-copy [@media(pointer:coarse)]:!min-h-11" onClick={handleCopy}>
+        <DsButton variant="ghost" size="sm" className="code-block-copy" onClick={handleCopy}>
           <IconSwap
             active={copied}
             a={<Copy size={14} />}
@@ -1550,7 +1550,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              className="code-block-copy [@media(pointer:coarse)]:!min-h-11"
+              className="code-block-copy"
               onClick={() => canRenderRich ? setShowRichRenderer(v => !v) : setShowRendered(v => !v)}
               title={(canRenderRich ? showRichRenderer : showRendered) ? t('codeBlock.viewSource') : t('codeBlock.viewRender')}
             >
@@ -1561,7 +1561,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              className="code-block-copy [@media(pointer:coarse)]:!min-h-11"
+              className="code-block-copy"
               onClick={
                 canRunMermaid ? () => { void handleRunMermaid('manual'); } :
                 canRenderXml ? handleRunXml :

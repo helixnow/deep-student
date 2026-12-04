@@ -313,13 +313,19 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
       {!reciteMode && !isEmbed && (() => {
         const rootSourcePos = data.sourcePosition || 'right';
         const rootActionsStyle: React.CSSProperties =
-          rootSourcePos === 'top'
-            ? { top: '100%', bottom: 'auto', right: 0, marginTop: '6px', zIndex: 20 }
-            : { bottom: '100%', top: 'auto', right: 0, marginBottom: '6px', zIndex: 20 };
+          rootSourcePos === 'both'
+            ? { bottom: '100%', top: 'auto', right: 0, marginBottom: '6px', zIndex: 20 }
+            : rootSourcePos === 'left'
+              ? { right: '100%', marginRight: '6px', top: '50%', transform: 'translateY(-50%)', zIndex: 20 }
+              : rootSourcePos === 'top'
+                ? { bottom: '100%', marginBottom: '6px', left: '50%', transform: 'translateX(-50%)', zIndex: 20 }
+                : rootSourcePos === 'bottom'
+                  ? { top: '100%', marginTop: '6px', left: '50%', transform: 'translateX(-50%)', zIndex: 20 }
+                  : { left: '100%', marginLeft: '6px', top: '50%', transform: 'translateY(-50%)', zIndex: 20 };
         return (
           <div
             className={cn(
-              "nodrag nopan absolute flex items-center justify-end",
+              "mm-node-actions nodrag nopan",
               isEditing
                 ? "invisible pointer-events-none"
                 : selected
@@ -330,12 +336,15 @@ const RootNodeComponent: React.FC<NodeProps<Node<RootNodeData>>> = ({
             onPointerDown={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <DsButton variant="ghost"
+            <DsButton
+              variant="ghost"
+              size="icon"
+              iconOnly
               onClick={handleAddChild}
-              className="mm-collapse-btn bg-[var(--mm-bg-elevated)] border border-[var(--mm-border)] w-6 h-6 hover:bg-[var(--mm-bg-hover)]"
+              className="mm-action-btn mm-action-btn--add !w-[22px] !h-[22px] !min-w-0 !min-h-0 !p-0"
               aria-label={t('actions.addChild')}
             >
-              <Plus className="w-3.5 h-3.5 text-[var(--mm-text-secondary)]" />
+              <Plus className="w-3.5 h-3.5" />
             </DsButton>
           </div>
         );

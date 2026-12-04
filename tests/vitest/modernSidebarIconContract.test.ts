@@ -33,7 +33,7 @@ describe('modern sidebar icon contract', () => {
     expect(conversationSectionAction).toContain('hover:bg-transparent');
     expect(conversationSectionAction).toContain('hover:text-[color:var(--shell-navigation-foreground)]');
     expect(conversationSectionAction).toContain('active:bg-transparent');
-    expect(conversationSectionAction).toContain('!rounded-none');
+    expect(conversationSectionAction).toContain('rounded-md');
     expect(conversationSectionAction).not.toContain('title={newConversationLabel}');
     expect(conversationSectionAction).toContain('opacity-0');
     expect(conversationSectionAction).toContain('group-hover/sidebar-top-section:opacity-100');
@@ -74,9 +74,10 @@ describe('modern sidebar icon contract', () => {
 
   it('uses CommonTooltip and icon swap for recent-session archive quick actions', () => {
     const recentSessionRow = readFileSync(resolve(process.cwd(), 'src/components/sidebar/SessionRow.tsx'), 'utf-8');
-    expect(recentSessionRow).toContain("content={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}");
+    expect(recentSessionRow).toContain('<TooltipContent side="right">');
+    expect(recentSessionRow).toContain("{isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}");
     expect(recentSessionRow).toContain("aria-label={isConfirmingArchive ? t('sidebar:aria.confirm_archive_session') : t('sidebar:aria.archive_session')}");
-    expect(recentSessionRow).toContain('className="w-3.5 h-3.5 t-icon-swap"');
+    expect(recentSessionRow).toContain('className="h-3.5 w-3.5 t-icon-swap"');
     expect(recentSessionRow).toContain("data-state={isConfirmingArchive ? 'b' : 'a'}");
     expect(recentSessionRow).toContain('<Archive size={14} />');
     expect(recentSessionRow).toContain('<Check size={14} />');

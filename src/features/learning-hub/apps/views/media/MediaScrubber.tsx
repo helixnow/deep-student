@@ -337,7 +337,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
               />
               <span
                 data-testid="scrubber-preview-time"
-                className=" absolute bottom-1 left-1/2 -translate-x-1/2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums text-white"
+                className="absolute bottom-1 left-1/2 -translate-x-1/2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-2xs leading-4 tabular-nums text-white"
               >
                 {formatMediaTime(hoverSnapshot.targetTime)}
               </span>
@@ -345,7 +345,7 @@ export const MediaScrubber: React.FC<MediaScrubberProps> = ({
           ) : (
             <span
               data-testid="scrubber-preview-time"
-              className="rounded bg-black/80 px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums text-white shadow-sm"
+              className="rounded bg-black/80 px-1.5 py-0.5 font-mono text-2xs leading-4 tabular-nums text-white shadow-sm"
             >
               {formatMediaTime(hoverSnapshot.targetTime)}
             </span>

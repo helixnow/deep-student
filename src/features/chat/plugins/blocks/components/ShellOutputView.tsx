@@ -4,13 +4,14 @@
  * 用于渲染 local_shell_execute 工具的结构化输出：命令、runtime root、cwd、
  * exit code、耗时、stdout/stderr 分栏、截断提示、env/network 策略摘要，以及失败解释。
  *
- * 设计约束：复用现有 mcp_tool 块的视觉语言（bg-muted、border-border、font-mono、
- * phosphor 图标、紧凑字号），不新增终端窗口、模态框或侧栏。
+ * 设计约束：遵循单外框原则（Single Surface Rule），仅保留单一代码块外表面，
+ * 内部用轻量分割线与前 10 行默认折叠替代多层嵌套滚动容器。
  */
 
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import {
   Terminal,
   CheckCircle,
@@ -22,7 +23,6 @@ import {
   CaretRight,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 
@@ -89,7 +89,6 @@ export function extractShellExecuteOutput(output: unknown): ShellExecuteOutput |
     data.result && typeof data.result === 'object' && !Array.isArray(data.result)
       ? (data.result as Record<string, unknown>)
       : data;
-  // 只要带有 shell 执行的判别字段之一即视为 shell 输出
   if (
     'stdout' in inner ||
     'stderr' in inner ||
@@ -105,7 +104,9 @@ export function extractShellExecuteOutput(output: unknown): ShellExecuteOutput |
 // 子组件
 // ============================================================================
 
-/** 单栏默认最多渲染的字符数；超出部分折叠为「显示全部」按钮，避免超大输出拖垮渲染 */
+/** 单栏默认折叠可见行数；超出部分折叠并提供展开按钮 */
+const STREAM_PANE_COLLAPSE_LINES = 10;
+/** 单栏默认最多渲染的字符数；避免超大输出阻塞布局 */
 const STREAM_PANE_CLAMP_CHARS = 20_000;
 
 /** 去除 ANSI 转义序列（颜色/光标控制码），终端着色输出在 UI 中显示为纯文本 */
@@ -145,7 +146,10 @@ const CopyButton: React.FC<{ text: string; label: string }> = ({ text, label }) 
           showGlobalNotification('error', message);
         }
       }}
-      className="!h-auto min-h-8 lg:min-h-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 !p-1 text-2xs text-muted-foreground hover:text-foreground"
+      className={cn(
+        '!h-6 !w-6 !min-h-0 !min-w-0 shrink-0 !p-1 text-2xs text-muted-foreground hover:text-foreground',
+        coarseHitClassFor24,
+      )}
       aria-label={label}
       title={label}
     >
@@ -163,17 +167,34 @@ const StreamPane: React.FC<{
   tone: 'stdout' | 'stderr';
 }> = ({ title, text, truncated, copyLabel, truncatedLabel, tone }) => {
   const { t } = useTranslation('chatV2');
-  const [showAll, setShowAll] = useState(false);
-  // 显示用文本：去 ANSI 控制码；复制仍用原始文本
+  const [expanded, setExpanded] = useState(false);
+  const [showAllChars, setShowAllChars] = useState(false);
+
   const displayText = useMemo(() => stripAnsi(text), [text]);
-  const isClamped = !showAll && displayText.length > STREAM_PANE_CLAMP_CHARS;
-  // 保留尾部内容（结论/错误通常在最后）
-  const visibleText = isClamped
+  const isCharClamped = !showAllChars && displayText.length > STREAM_PANE_CLAMP_CHARS;
+  const charBoundedText = isCharClamped
     ? '…' + displayText.slice(-STREAM_PANE_CLAMP_CHARS)
     : displayText;
+
+  const { lines, hasTrailingNewline } = useMemo(() => {
+    const normalized = charBoundedText.replace(/\r\n/g, '\n');
+    const trailing = normalized.endsWith('\n');
+    const rawLines = trailing ? normalized.slice(0, -1).split('\n') : normalized.split('\n');
+    return { lines: rawLines, hasTrailingNewline: trailing };
+  }, [charBoundedText]);
+
+  const hiddenLineCount = Math.max(0, lines.length - STREAM_PANE_COLLAPSE_LINES);
+  const isLineCollapsed = !expanded && hiddenLineCount > 0;
+  const renderedText = useMemo(() => {
+    if (!isLineCollapsed) return charBoundedText;
+    const head = lines.slice(0, STREAM_PANE_COLLAPSE_LINES).join('\n');
+    return hasTrailingNewline ? `${head}\n` : head;
+  }, [charBoundedText, hasTrailingNewline, isLineCollapsed, lines]);
+
   if (!text) return null;
+
   return (
-    <div className="mt-2">
+    <div className="border-t border-border/20 px-3 py-2">
       <div className="mb-1 flex items-center justify-between">
         <span
           className={cn(
@@ -185,33 +206,53 @@ const StreamPane: React.FC<{
         </span>
         <CopyButton text={text} label={copyLabel} />
       </div>
-      <CustomScrollArea fullHeight={false} className="max-h-60 rounded" viewportClassName="max-h-60">
-        <pre
-          className={cn(
-            'p-2 text-xs font-mono whitespace-pre-wrap break-words',
-            tone === 'stderr'
-              ? 'bg-destructive/5 dark:bg-destructive/10 text-destructive/90'
-              : 'bg-muted/40 dark:bg-muted/20 text-foreground/90',
-          )}
-        >
-          {visibleText}
-        </pre>
-      </CustomScrollArea>
-      {isClamped && (
+      <pre
+        className={cn(
+          'm-0 overflow-x-auto font-mono text-xs leading-relaxed whitespace-pre-wrap break-words',
+          tone === 'stderr' ? 'text-destructive/90' : 'text-foreground/90',
+        )}
+      >
+        {renderedText}
+      </pre>
+      {hiddenLineCount > 0 && (
         <DsButton
           variant="ghost"
           size="sm"
-          onClick={() => setShowAll(true)}
-          className="mt-0.5 !h-auto min-h-8 lg:min-h-0 [@media(pointer:coarse)]:!min-h-11 !p-1 [@media(pointer:coarse)]:!px-3 text-2xs text-muted-foreground hover:text-foreground"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          className={cn(
+            'mt-1 !h-6 !min-h-0 !px-1.5 !py-0.5 text-2xs text-muted-foreground hover:text-foreground',
+            coarseHitClassFor24,
+          )}
+        >
+          {expanded ? <CaretDown size={10} /> : <CaretRight size={10} />}
+          <span>
+            {expanded
+              ? t('shellOutput.collapseLines')
+              : t('shellOutput.expandLines', { count: hiddenLineCount })}
+          </span>
+        </DsButton>
+      )}
+      {isCharClamped && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setShowAllChars(true);
+            setExpanded(true);
+          }}
+          className={cn(
+            'mt-0.5 !h-6 !min-h-0 !px-1.5 !py-0.5 text-2xs text-muted-foreground hover:text-foreground',
+            coarseHitClassFor24,
+          )}
         >
           {t('shellOutput.showFull', {
-            
             kb: (displayText.length / 1024).toFixed(0),
           })}
         </DsButton>
       )}
       {truncated && (
-        <div className="mt-0.5 text-2xs text-muted-foreground">{truncatedLabel}</div>
+        <div className="mt-1 text-2xs text-muted-foreground">{truncatedLabel}</div>
       )}
     </div>
   );
@@ -226,8 +267,6 @@ export const ShellOutputView: React.FC<ShellOutputViewProps> = ({ output, classN
   const data = useMemo(() => extractShellExecuteOutput(output), [output]);
   const [showMeta, setShowMeta] = useState(false);
 
-  // 注意：early return 必须放在所有 hooks 之后（rules-of-hooks），
-  // 否则 data 在 null / 非 null 间切换时 hooks 数量不一致会导致 React 抛错
   const timedOut = data?.timed_out === true;
   const exitCode = typeof data?.exit_code === 'number' ? data.exit_code : null;
   const success = data?.success === true;
@@ -243,7 +282,6 @@ export const ShellOutputView: React.FC<ShellOutputViewProps> = ({ output, classN
 
   const StatusIcon = statusTone === 'success' ? CheckCircle : WarningCircle;
 
-  // 失败解释：把 exit code / 超时翻译成可操作提示
   const failureHint = useMemo(() => {
     if (timedOut) {
       return t('shellOutput.hint.timeout');
@@ -266,189 +304,192 @@ export const ShellOutputView: React.FC<ShellOutputViewProps> = ({ output, classN
   const inheritedEnvKeys = Array.isArray(envPolicy?.inherited_keys) ? envPolicy.inherited_keys : null;
 
   return (
-    <div className={cn('shell-output-view', className)}>
-      {/* 头部：图标 + 命令 + 状态徽章 */}
-      <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
-        <Terminal size={12} />
-        <span>{t('shellOutput.title')}</span>
-      </div>
+    <div
+      className={cn(
+        'shell-output-view overflow-hidden rounded-xl border border-border/45 bg-[var(--chat-block-surface,hsl(var(--muted)/0.22))]',
+        className,
+      )}
+    >
+      {/* 顶栏：命令行（或标题） */}
+      {data.command ? (
+        <div className="flex items-start gap-2 border-b border-border/25 px-3 py-2">
+          <span className="shrink-0 select-none font-mono text-xs text-[color:hsl(var(--primary))]">$</span>
+          <code className="min-w-0 flex-1 break-words font-mono text-xs text-foreground">
+            {data.command}
+          </code>
+          <CopyButton text={data.command} label={t('shellOutput.copyCommand')} />
+        </div>
+      ) : (
+        <div className="flex items-center gap-1.5 border-b border-border/25 px-3 py-2 text-xs text-muted-foreground">
+          <Terminal size={12} />
+          <span>{t('shellOutput.title')}</span>
+        </div>
+      )}
 
-      <div className="rounded border border-border/30 bg-muted/30 dark:bg-muted/20 overflow-hidden">
-        {/* 命令行 */}
-        {data.command && (
-          <div className="flex items-start gap-2 px-2 py-1.5 border-b border-border/20">
-            <span className="text-[color:hsl(var(--primary))] font-mono text-xs shrink-0 select-none">$</span>
-            <code className="flex-1 min-w-0 font-mono text-xs text-foreground break-all">
-              {data.command}
-            </code>
-            <CopyButton text={data.command} label={t('shellOutput.copyCommand')} />
-          </div>
-        )}
-
-        {data.command_redacted && (
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-border/20 px-2 py-1 text-2xs text-muted-foreground">
-            <span className="rounded bg-warning/10 px-1.5 py-0.5 font-mono text-warning">
-              command:redacted
-            </span>
-            {data.command_hash && (
-              <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={data.command_hash}>
-                hash:{data.command_hash.slice(0, 8)}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* 状态条：exit code / 耗时 / root / cwd */}
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1.5 text-[11px]">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 font-medium',
-              statusTone === 'success' && 'text-success',
-              statusTone === 'error' && 'text-destructive',
-              statusTone === 'warn' && 'text-warning',
-            )}
-          >
-            <StatusIcon size={13} weight="fill" />
-            {timedOut
-              ? t('shellOutput.timedOut')
-              : t('shellOutput.exitCode', { code: exitCode ?? '—' })}
+      {data.command_redacted && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-border/20 px-3 py-1.5 text-2xs text-muted-foreground">
+          <span className="rounded bg-warning/10 px-1.5 py-0.5 font-mono text-warning">
+            command:redacted
           </span>
-          {durationMs !== undefined && (
-            <span className="inline-flex items-center gap-1 text-muted-foreground">
-              <Clock size={11} />
-              {durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`}
-            </span>
-          )}
-          {data.root_id && (
-            <span className="inline-flex items-center gap-1 text-muted-foreground">
-              <span className="opacity-60">root</span>
-              <code className="font-mono">{data.root_id}</code>
-            </span>
-          )}
-          {data.root?.path && (
-            <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
-              <span className="opacity-60">path</span>
-              <code className="max-w-[18rem] truncate font-mono" title={data.root.path}>{data.root.path}</code>
-            </span>
-          )}
-          {data.root?.access && (
-            <code className="font-mono text-muted-foreground">{data.root.access}</code>
-          )}
-          {data.cwd && (
-            <span className="inline-flex items-center gap-1 text-muted-foreground">
-              <span className="opacity-60">cwd</span>
-              <code className="font-mono truncate max-w-[12rem]" title={data.cwd}>{data.cwd}</code>
+          {data.command_hash && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={data.command_hash}>
+              hash:{data.command_hash.slice(0, 8)}
             </span>
           )}
         </div>
+      )}
 
-        {/* 输出分栏 */}
-        <div className="px-2 pb-2">
-          <StreamPane
-            title="stdout"
-            tone="stdout"
-            text={data.stdout ?? ''}
-            truncated={data.stdout_truncated}
-            copyLabel={t('shellOutput.copyStdout')}
-            truncatedLabel={t('shellOutput.truncated')}
-          />
-          <StreamPane
-            title="stderr"
-            tone="stderr"
-            text={data.stderr ?? ''}
-            truncated={data.stderr_truncated}
-            copyLabel={t('shellOutput.copyStderr')}
-            truncatedLabel={t('shellOutput.truncated')}
-          />
-          {!hasStdout && !hasStderr && (
-            <div className="mt-2 text-xs text-muted-foreground italic">
-              {t('shellOutput.noOutput')}
+      {/* 状态条：exit code / 耗时 / root / cwd */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-2xs">
+        <span
+          className={cn(
+            'inline-flex items-center gap-1 font-medium',
+            statusTone === 'success' && 'text-success',
+            statusTone === 'error' && 'text-destructive',
+            statusTone === 'warn' && 'text-warning',
+          )}
+        >
+          <StatusIcon size={13} weight="fill" />
+          {timedOut
+            ? t('shellOutput.timedOut')
+            : t('shellOutput.exitCode', { code: exitCode ?? '—' })}
+        </span>
+        {durationMs !== undefined && (
+          <span className="inline-flex items-center gap-1 tabular-nums text-muted-foreground">
+            <Clock size={11} />
+            {durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`}
+          </span>
+        )}
+        {data.root_id && (
+          <span className="inline-flex items-center gap-1 text-muted-foreground">
+            <span className="opacity-60">root</span>
+            <code className="font-mono">{data.root_id}</code>
+          </span>
+        )}
+        {data.root?.path && (
+          <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+            <span className="opacity-60">path</span>
+            <code className="max-w-[18rem] truncate font-mono" title={data.root.path}>{data.root.path}</code>
+          </span>
+        )}
+        {data.root?.access && (
+          <code className="font-mono text-muted-foreground">{data.root.access}</code>
+        )}
+        {data.cwd && (
+          <span className="inline-flex items-center gap-1 text-muted-foreground">
+            <span className="opacity-60">cwd</span>
+            <code className="max-w-[12rem] truncate font-mono" title={data.cwd}>{data.cwd}</code>
+          </span>
+        )}
+      </div>
+
+      {/* 输出分栏（单层表面，超 10 行默认折叠） */}
+      <StreamPane
+        title="stdout"
+        tone="stdout"
+        text={data.stdout ?? ''}
+        truncated={data.stdout_truncated}
+        copyLabel={t('shellOutput.copyStdout')}
+        truncatedLabel={t('shellOutput.truncated')}
+      />
+      <StreamPane
+        title="stderr"
+        tone="stderr"
+        text={data.stderr ?? ''}
+        truncated={data.stderr_truncated}
+        copyLabel={t('shellOutput.copyStderr')}
+        truncatedLabel={t('shellOutput.truncated')}
+      />
+      {!hasStdout && !hasStderr && (
+        <div className="border-t border-border/20 px-3 py-2 text-xs italic text-muted-foreground">
+          {t('shellOutput.noOutput')}
+        </div>
+      )}
+
+      {/* 失败解释 */}
+      {failureHint && (
+        <div className="border-t border-warning/30 bg-warning/10 px-3 py-2 text-2xs text-warning">
+          {failureHint}
+        </div>
+      )}
+
+      {/* 策略摘要（折叠） */}
+      {(envPolicy || netPolicy || sandbox) && (
+        <div className="border-t border-border/20 px-3 py-1.5">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowMeta((v) => !v)}
+            className={cn(
+              '!h-6 !min-h-0 !gap-1 !p-0.5 text-2xs text-muted-foreground hover:text-foreground',
+              coarseHitClassFor24,
+            )}
+          >
+            {showMeta ? <CaretDown size={10} /> : <CaretRight size={10} />}
+            {t('shellOutput.policy')}
+          </DsButton>
+          {showMeta && (
+            <div className="mt-1 flex flex-wrap gap-1.5 pb-1">
+              {netPolicy && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  {netPolicy.allow_network
+                    ? t('shellOutput.netOn')
+                    : t('shellOutput.netOff')}
+                </span>
+              )}
+              {envPolicy?.allowlist_mode && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  {t('shellOutput.envAllowlist')}
+                </span>
+              )}
+              {envPolicy?.inherit_parent_env === true && (
+                <span className="rounded bg-warning/10 px-1.5 py-0.5 text-2xs text-warning">
+                  parent-env
+                </span>
+              )}
+              {inheritedEnvKeys && (
+                <span
+                  className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
+                  title={inheritedEnvKeys.join(', ') || 'none'}
+                >
+                  inherited:{inheritedEnvKeys.length}
+                  {inheritedEnvKeys.length > 0 ? ` [${inheritedEnvKeys.join(', ')}]` : ''}
+                </span>
+              )}
+              {envExplicit > 0 && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  {t('shellOutput.envExplicit', { count: envExplicit })}
+                </span>
+              )}
+              {sandbox?.backend && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  sandbox:{sandbox.backend}
+                </span>
+              )}
+              {sandbox?.shell_kind && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  shell:{sandbox.shell_kind}
+                </span>
+              )}
+              {sandbox?.output_encoding && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  encoding:{sandbox.output_encoding}
+                </span>
+              )}
+              {typeof sandbox?.readable_roots === 'number' && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+                  readable-roots:{sandbox.readable_roots}
+                </span>
+              )}
+              {sandbox?.enforced === false && (
+                <span className="rounded bg-danger/10 px-1.5 py-0.5 text-2xs text-danger">
+                  sandbox:unenforced
+                </span>
+              )}
             </div>
           )}
         </div>
-
-        {/* 失败解释 */}
-        {failureHint && (
-          <div className="mx-2 mb-2 rounded bg-warning/10 border border-warning/60 px-2 py-1.5 text-[11px] text-warning">
-            {failureHint}
-          </div>
-        )}
-
-        {/* 策略摘要（折叠） */}
-        {(envPolicy || netPolicy || sandbox) && (
-          <div className="border-t border-border/20 px-2 py-1">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setShowMeta((v) => !v)}
-              className="!h-auto min-h-8 lg:min-h-0 !p-0.5 !gap-1 text-2xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:!min-h-11"
-            >
-              {showMeta ? <CaretDown size={10} /> : <CaretRight size={10} />}
-              {t('shellOutput.policy')}
-            </DsButton>
-            {showMeta && (
-              <div className="mt-1 flex flex-wrap gap-1.5 pb-1">
-                {netPolicy && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    {netPolicy.allow_network
-                      ? t('shellOutput.netOn')
-                      : t('shellOutput.netOff')}
-                  </span>
-                )}
-                {envPolicy?.allowlist_mode && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    {t('shellOutput.envAllowlist')}
-                  </span>
-                )}
-                {envPolicy?.inherit_parent_env === true && (
-                  <span className="rounded bg-warning/10 px-1.5 py-0.5 text-2xs text-warning">
-                    parent-env
-                  </span>
-                )}
-                {inheritedEnvKeys && (
-                  <span
-                    className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
-                    title={inheritedEnvKeys.join(', ') || 'none'}
-                  >
-                    inherited:{inheritedEnvKeys.length}
-                    {inheritedEnvKeys.length > 0 ? ` [${inheritedEnvKeys.join(', ')}]` : ''}
-                  </span>
-                )}
-                {envExplicit > 0 && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    {t('shellOutput.envExplicit', { count: envExplicit })}
-                  </span>
-                )}
-                {sandbox?.backend && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    sandbox:{sandbox.backend}
-                  </span>
-                )}
-                {sandbox?.shell_kind && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    shell:{sandbox.shell_kind}
-                  </span>
-                )}
-                {sandbox?.output_encoding && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    encoding:{sandbox.output_encoding}
-                  </span>
-                )}
-                {typeof sandbox?.readable_roots === 'number' && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                    readable-roots:{sandbox.readable_roots}
-                  </span>
-                )}
-                {sandbox?.enforced === false && (
-                  <span className="rounded bg-danger/10 px-1.5 py-0.5 text-2xs text-danger">
-                    sandbox:unenforced
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 };

@@ -83,8 +83,8 @@ describe('Notes narrow container CSS contracts (440–560px split window)', () =
     expect(chromeCss).toMatch(/@container\s+notes-shell\s*\(max-width:\s*460px\)[\s\S]*--notes-gutter:\s*16px/);
 
     expect(headerCss).toContain('container-type: inline-size;');
-    expect(headerCss).toMatch(/@container\s*\(max-width:\s*560px\)[\s\S]*\.notes-document-breadcrumbs\s+\.notes-breadcrumb-label[\s\S]*max-width:\s*120px/);
-    expect(headerCss).toMatch(/@container\s*\(max-width:\s*460px\)[\s\S]*\.notes-document-breadcrumbs\s+\.notes-breadcrumb-label[\s\S]*max-width:\s*96px/);
+    expect(headerCss).toMatch(/@container\s*\((?:max-width:\s*560px|width\s*<=\s*560px)\)[\s\S]*\.notes-document-breadcrumbs\s+\.notes-breadcrumb-label[\s\S]*max-width:\s*120px/);
+    expect(headerCss).toMatch(/@container\s*\((?:max-width:\s*460px|width\s*<=\s*460px)\)[\s\S]*\.notes-document-breadcrumbs\s+\.notes-breadcrumb-label[\s\S]*max-width:\s*96px/);
 
     expect(backlinksExtrasCss).toMatch(/\.notes-backlinks-panel-link-row\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
     expect(searchCss).toMatch(/@container\s+notes-search\s*\(max-width:\s*560px\)/);

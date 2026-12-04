@@ -669,11 +669,11 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const kindIcon = (kind: GlobalSearchKind) => {
     switch (kind) {
       case 'command':
-        return <Lightning size={22} weight="duotone" />;
+        return <Lightning size={18} weight="regular" />;
       case 'dstu':
-        return <FileIcon size={22} weight="duotone" />;
+        return <FileIcon size={18} weight="regular" />;
       case 'chat':
-        return <ChatCenteredText size={22} weight="duotone" />;
+        return <ChatCenteredText size={18} weight="regular" />;
       default:
         return null;
     }
@@ -759,53 +759,8 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
         tabIndex={-1}
       >
         <WallpaperReplica hostRef={dialogRef} enabled={visibleOrExiting} />
-        <div className="wb-apps-header">
-          <h2 className="wb-apps-title">{t('workbench:appsPanel.title')}</h2>
-          {/* 搜索态结果固定为分区列表，网格/列表切换不适用 → 隐藏死控件 */}
-          {!searching && (
-            <div className="wb-apps-view-toggle" role="group" aria-label={t('workbench:appsPanel.view')}>
-              <button
-                type="button"
-                className="wb-apps-view-btn"
-                aria-pressed={viewMode === 'grid'}
-                aria-label={t('workbench:appsPanel.gridView')}
-                data-testid="wb-apps-view-grid"
-                onClick={() => setViewMode('grid')}
-              >
-                <GridFour size={16} weight="bold" />
-              </button>
-              <button
-                type="button"
-                className="wb-apps-view-btn"
-                aria-pressed={viewMode === 'list'}
-                aria-label={t('workbench:appsPanel.listView')}
-                data-testid="wb-apps-view-list"
-                onClick={() => setViewMode('list')}
-              >
-                <List size={16} weight="bold" />
-              </button>
-            </div>
-          )}
-          <button
-            type="button"
-            className="wb-apps-close"
-            onClick={closeAppsPanel}
-            aria-label={t('workbench:appsPanel.close')}
-            data-testid="wb-apps-close"
-          >
-            <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
-              <path
-                d="M2 2 L10 10 M10 2 L2 10"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-        </div>
-
         <div className="wb-apps-search-wrap">
-          <MagnifyingGlass size={16} className="wb-apps-search-icon" aria-hidden />
+          <MagnifyingGlass size={18} className="wb-apps-search-icon" aria-hidden />
           <input
             ref={searchRef}
             type="search"
@@ -819,7 +774,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
             autoComplete="off"
             spellCheck={false}
           />
-          {query.length > 0 && (
+          {query.length > 0 ? (
             <DsButton
               type="button"
               variant="ghost"
@@ -828,10 +783,33 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
               aria-label={t('workbench:appsPanel.clearSearch')}
               title={t('workbench:appsPanel.clearSearch')}
               onClick={handleClearSearch}
-              className="lg:h-5 lg:w-5 rounded-full border-transparent bg-transparent text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors motion-reduce:transition-none"
+              className="lg:h-6 lg:w-6 rounded-full border-transparent bg-transparent text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors motion-reduce:transition-none"
             >
               <X size={13} />
             </DsButton>
+          ) : (
+            <div className="wb-apps-view-toggle" role="group" aria-label={t('workbench:appsPanel.view')}>
+              <button
+                type="button"
+                className="wb-apps-view-btn"
+                aria-pressed={viewMode === 'grid'}
+                aria-label={t('workbench:appsPanel.gridView')}
+                data-testid="wb-apps-view-grid"
+                onClick={() => setViewMode('grid')}
+              >
+                <GridFour size={15} weight="bold" />
+              </button>
+              <button
+                type="button"
+                className="wb-apps-view-btn"
+                aria-pressed={viewMode === 'list'}
+                aria-label={t('workbench:appsPanel.listView')}
+                data-testid="wb-apps-view-list"
+                onClick={() => setViewMode('list')}
+              >
+                <List size={15} weight="bold" />
+              </button>
+            </div>
           )}
         </div>
 

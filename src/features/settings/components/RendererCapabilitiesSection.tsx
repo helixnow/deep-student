@@ -15,9 +15,9 @@ const CAPABILITY_ROWS: Array<{
   titleKey: string;
   descriptionKey: string;
 }> = [
-  { key: 'chemicalStructures', titleKey: 'chemicalStructures', descriptionKey: 'chemicalStructures_description' },
   { key: 'charts', titleKey: 'charts', descriptionKey: 'charts_description' },
   { key: 'graphviz', titleKey: 'graphviz', descriptionKey: 'graphviz_description' },
+  { key: 'chemicalStructures', titleKey: 'chemicalStructures', descriptionKey: 'chemicalStructures_description' },
   { key: 'music', titleKey: 'music', descriptionKey: 'music_description' },
   { key: 'timing', titleKey: 'timing', descriptionKey: 'timing_description' },
   { key: 'chemicalFiles', titleKey: 'chemicalFiles', descriptionKey: 'chemicalFiles_description' },

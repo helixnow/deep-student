@@ -1611,7 +1611,8 @@
     "stepDetailCollapse": "Hide step details",
     "dagTopologyView": "DAG Topology",
     "dagTaskDispatched": "Ready task inserted into input",
-    "currentSessionPlan": "Current session execution plan"
+    "currentSessionPlan": "Current session execution plan",
+    "turnDiffReview": "Diff Review"
   },
   "turnDiff": {
     "title": "Turn Changes Review",
@@ -1632,6 +1633,8 @@
   "shellOutput": {
     "title": "Local command",
     "showFull": "Show all ({{kb}} KB)",
+    "expandLines": "Show {{count}} more lines",
+    "collapseLines": "Collapse output",
     "copyCommand": "Copy command",
     "copyStdout": "Copy stdout",
     "copyStderr": "Copy stderr",
@@ -1761,7 +1764,9 @@
     },
     "blockLine": {
       "collapse": "Collapse block"
-    }
+    },
+    "collapsedSteps": "Collapsed {{count}} activity steps · Click to expand",
+    "windowHiddenSteps": "Collapsed {{count}} earlier steps · Click to show all"
   },
   "contextRefs": {
     "title": "References",

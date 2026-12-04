@@ -365,8 +365,8 @@ function ShortcutCard({
       tabIndex={isEditing ? -1 : 0}
       aria-label={displayName}
       className={cn(
-        'group relative flex flex-col items-center justify-center gap-2 p-4 rounded-xl cursor-pointer select-none',
-        'w-[88px] shrink-0',
+        'group relative flex flex-col items-center justify-start gap-1.5 p-2 rounded-xl cursor-pointer select-none',
+        'w-[116px] h-[108px] shrink-0',
         'transition-all duration-200 ease-out',
         'hover:bg-[var(--interactive-hover)] dark:hover:bg-[var(--interactive-hover)]',
         'active:scale-95',
@@ -388,7 +388,7 @@ function ShortcutCard({
           variant="ghost"
           size="icon"
           iconOnly
-          className="absolute right-0 top-0 z-10 !h-11 !w-11 !p-2.5 hover:bg-[var(--interactive-hover)]"
+          className="absolute right-0 top-0 z-10 !h-9 !w-9 !p-2 hover:bg-[var(--interactive-hover)] before:absolute before:-inset-2 before:content-['']"
           onClick={(e) => { e.stopPropagation(); onContextMenu(e); }}
           aria-label={t('more')}
         >
@@ -396,18 +396,18 @@ function ShortcutCard({
         </DsButton>
       )}
 
-      {/* 图标 */}
-      <div className="relative">
-        <Icon size={56} />
+      {/* 图标：统一 52px 网格规格 */}
+      <div className="relative flex h-[52px] w-[52px] shrink-0 items-center justify-center">
+        <Icon size={52} />
         {/* 应用类型标记（仅 app 类型显示） */}
         {shortcut.type === 'app' && shortcut.target.action === 'create' && (
-          <div className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-primary flex items-center justify-center">
-            <Plus size={12} className="text-primary-foreground" />
+          <div className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-primary ring-1 ring-background flex items-center justify-center">
+            <Plus size={10} className="text-primary-foreground" />
           </div>
         )}
       </div>
 
-      {/* 名称 */}
+      {/* 名称：统一 2 行 12px 标题预算 */}
       {isEditing ? (
         <div
           className="flex items-center gap-1"
@@ -425,7 +425,7 @@ function ShortcutCard({
             onChange={e => setEditName(e.target.value)}
             onKeyDown={handleKeyDown}
             onFocus={e => e.target.select()}
-            className="h-6 w-24 text-xs text-center px-1 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!text-[16px]"
+            className="h-6 w-24 text-xs text-center px-1 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!text-base"
             autoFocus
           />
           <DsButton variant="ghost" size="icon" iconOnly className="!h-5 !w-5 !p-0.5 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11" onClick={commitOrCancel} aria-label={t('confirm')}>
@@ -437,7 +437,7 @@ function ShortcutCard({
         </div>
       ) : (
         <span
-          className="text-xs text-center font-medium text-foreground/80 group-hover:text-foreground line-clamp-2 max-w-[80px] break-words [overflow-wrap:anywhere]"
+          className="h-[33px] text-xs leading-[1.35] text-center font-normal text-foreground/85 group-hover:text-foreground line-clamp-2 max-w-[100px] break-words [overflow-wrap:anywhere]"
           title={displayName}
         >
           {displayName}
@@ -529,7 +529,7 @@ function AddShortcutDialog({
 
         </DsDialogBody>
         <DsDialogFooter>
-          <DsButton variant="default" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => onOpenChange(false)}>
+          <DsButton variant="default" size="sm" onClick={() => onOpenChange(false)}>
             {t('common:close')}
           </DsButton>
         </DsDialogFooter>
@@ -719,7 +719,7 @@ export function DesktopView({
               </div>
             </div>
           ) : (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2.5">
               {shortcuts.map(shortcut => (
                 <ShortcutCard
                   key={shortcut.id}
@@ -734,14 +734,15 @@ export function DesktopView({
                   onEditCancel={() => setEditingId(null)}
                 />
               ))}
-              {/* 触屏常显「添加」入口：空白区菜单（添加快捷方式/设置根目录）原本仅右键可达 */}
+              {/* 触屏常显「添加」入口：与快捷卡共享 116x108px 网格规格 */}
               {isTouchPrimary && (
-                <button
-                  type="button"
+                <DsButton
+                  variant="ghost"
+                  size="sm"
                   aria-label={t('desktop.addShortcut')}
                   aria-haspopup="menu"
                   className={cn(
-                    'flex w-[88px] shrink-0 select-none flex-col items-center justify-center gap-2 rounded-xl p-4',
+                    '!h-[108px] !w-[116px] shrink-0 select-none flex-col items-center justify-center gap-1.5 !rounded-xl !p-2',
                     'border border-dashed border-border/60 text-muted-foreground',
                     'transition-colors duration-200 hover:bg-[var(--interactive-hover)] active:scale-95',
                     'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40'
@@ -755,9 +756,9 @@ export function DesktopView({
                     });
                   }}
                 >
-                  <Plus size={32} />
+                  <Plus size={28} />
                   <span className="text-xs text-center">{t('desktop.add')}</span>
-                </button>
+                </DsButton>
               )}
             </div>
           )}

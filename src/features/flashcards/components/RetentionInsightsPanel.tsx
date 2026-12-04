@@ -125,12 +125,17 @@ function localDateKey(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
-const MiniBars: React.FC<{ values: number[]; labels: string[]; title: string }> = ({ values, labels, title }) => {
+const MiniBars: React.FC<{ values: number[]; labels: string[]; title: string; className?: string }> = ({
+  values,
+  labels,
+  title,
+  className,
+}) => {
   const max = Math.max(1, ...values);
   return (
-    <div className="flex min-w-0 flex-1 flex-col gap-1">
+    <div className={className ? `flex min-w-0 flex-1 flex-col gap-1 ${className}` : 'flex min-w-0 flex-1 flex-col gap-1'}>
       <span className="text-xs font-medium text-muted-foreground">{title}</span>
-      <div className="wb-fcx-bars" style={{ height: 72 }}>
+      <div className="wb-fcx-bars" style={{ height: 96 }}>
         {values.map((value, index) => (
           <div key={labels[index] ?? index} className="wb-fcx-bar" title={`${labels[index]} · ${value}`}>
             <span className="wb-fcx-bar-count">{value > 0 ? value : ''}</span>
@@ -270,21 +275,22 @@ export const RetentionInsightsPanel: React.FC<RetentionInsightsPanelProps> = ({
           </tbody>
         </table>
         {insights.distributions.cards > 0 ? (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <MiniBars
               title={t('stats.insights.retrievability')}
               values={insights.distributions.retrievability}
               labels={tenths}
             />
             <MiniBars
-              title={t(v7 ? 'stats.insights.stabilitySlow' : 'stats.insights.stability')}
-              values={insights.distributions.stability}
-              labels={STABILITY_LABELS}
-            />
-            <MiniBars
               title={t('stats.insights.difficulty')}
               values={insights.distributions.difficulty}
               labels={difficultyLabels}
+            />
+            <MiniBars
+              title={t(v7 ? 'stats.insights.stabilitySlow' : 'stats.insights.stability')}
+              values={insights.distributions.stability}
+              labels={STABILITY_LABELS}
+              className="sm:col-span-2"
             />
           </div>
         ) : null}

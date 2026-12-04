@@ -89,10 +89,11 @@ interface MediaThumbProps {
   icon: React.ReactNode;
   /** 观看进度 0..1；null 不画（未开始 / 看完 / 时长未知） */
   ratio: number | null;
+  duration?: string | null;
 }
 
-/** 16:9 缩略图：B 站条目显示封面（加载失败退回图标），左上角「B 站」角标；底边观看进度 */
-const MediaThumb: React.FC<MediaThumbProps> = ({ item, icon, ratio }) => {
+/** 16:9 缩略图：B 站条目显示封面（加载失败退回图标），左上角「B 站」角标，右下角时长胶囊；底边观看进度 */
+const MediaThumb: React.FC<MediaThumbProps> = ({ item, icon, ratio, duration }) => {
   const { t } = useTranslation(['mediaStudio']);
   const [coverFailed, setCoverFailed] = useState(false);
   const cover = item.coverUrl && !coverFailed ? item.coverUrl : null;
@@ -116,11 +117,19 @@ const MediaThumb: React.FC<MediaThumbProps> = ({ item, icon, ratio }) => {
       )}
       {item.isLink ? (
         <span
-          className="absolute left-1 top-1 rounded px-1 text-[10px] font-medium leading-4 text-white"
-          style={{ background: 'rgb(0 0 0 / 0.55)' }}
+          className="absolute left-1 top-1 rounded px-1 text-2xs font-medium leading-4 text-white"
+          style={{ background: 'rgb(0 0 0 / 55%)' }}
           data-media-link-badge=""
         >
           {t('mediaStudio:row.bilibiliBadge')}
+        </span>
+      ) : null}
+      {duration ? (
+        <span
+          className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/65 px-1 font-mono text-2xs leading-3.5 tabular-nums text-white"
+          aria-hidden="true"
+        >
+          {duration}
         </span>
       ) : null}
       {ratio !== null ? (
@@ -212,9 +221,8 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
     <li data-media-row={item.id}>
       <div
         className={cn(
-          'study-shell-secondary-card flex items-center gap-3 px-3 py-2.5',
-          'min-h-16',
-          selectMode && selected && 'ring-1 ring-inset ring-primary/45 bg-primary/[0.06]',
+          'flex min-h-16 items-center gap-3 border-b border-border/30 px-3 py-2.5 transition-colors hover:bg-foreground/[0.03]',
+          selectMode && selected && 'rounded-lg border-transparent bg-primary/[0.06] ring-1 ring-inset ring-primary/45',
         )}
       >
         {/* 主体：整块可点进入学习页；多选模式下切换勾选 */}
@@ -228,7 +236,7 @@ export const MediaLibraryRow = memo(function MediaLibraryRow({
           className="!h-auto min-w-0 flex-1 !justify-start gap-3 !p-0 text-left hover:!bg-transparent"
         >
           {selectMode ? <SelectMark checked={selected} /> : null}
-          <MediaThumb item={item} icon={<Icon size={20} weight="duotone" />} ratio={finished ? null : ratio} />
+          <MediaThumb item={item} icon={<Icon size={20} weight="duotone" />} ratio={finished ? null : ratio} duration={duration} />
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="flex min-w-0 items-center gap-2">
               <span className="min-w-0 truncate text-sm font-medium text-foreground">{displayName}</span>

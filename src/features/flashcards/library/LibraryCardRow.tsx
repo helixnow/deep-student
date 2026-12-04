@@ -599,7 +599,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     value={draftTags}
                     disabled={saving}
                     onChange={(event) => setDraftTags(event.target.value)}
-                    className="h-9 text-base sm:h-8 sm:text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                    className="h-9 text-base sm:h-8 sm:text-sm"
                   />
                 </div>
                 {editError ? (
@@ -612,7 +612,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     size="sm"
                     disabled={saving || busy}
                     onClick={() => void handleSave()}
-                    className="text-xs"
+                    className="wb-fcx-cta-primary text-xs"
                   >
                     {translate('library.save')}
                   </DsButton>
@@ -707,7 +707,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            className="!h-auto !min-w-0 !border-0 !bg-transparent !px-0 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline [@media(pointer:coarse)]:!px-3 [@media(pointer:coarse)]:-mx-3"
+                            className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline"
                             onClick={() => void openCardSourceTarget(sourceTarget, 'flashcards-library')}
                           >
                             <ArrowSquareOut size={11} aria-hidden="true" />
@@ -719,7 +719,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            className="!h-auto !min-w-0 !border-0 !bg-transparent !px-0 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline tabular-nums [@media(pointer:coarse)]:!px-3 [@media(pointer:coarse)]:-mx-3"
+                            className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline tabular-nums"
                             aria-label={translate('library.playMediaSource', { time: mediaSource.label })}
                             title={translate('library.playMediaSource', { time: mediaSource.label })}
                             onClick={() => dispatchOpenMediaRef(mediaSource.resourceId, mediaSource.seconds)}

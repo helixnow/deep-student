@@ -158,20 +158,20 @@ describe('chat v2 markdown typography contract', () => {
 
   it('restores native markdown rhythm at the streamed block boundary', () => {
     expect(streamingBlocksCssSource).toContain('display: flow-root;');
-    expect(streamingBlocksCssSource).toContain(
-      '.chat-v2 .streaming-blocks > .stream-block[data-block-type="paragraph"],',
+    expect(streamingBlocksCssSource).toMatch(
+      /\.chat-v2 \.streaming-blocks > \.stream-block\[data-block-type=["']paragraph["']\],/,
     );
     expect(streamingBlocksCssSource).toContain(
       'margin: calc(var(--chat-md-paragraph-gap) * 0.5) 0;',
     );
-    expect(streamingBlocksCssSource).toContain(
-      '.chat-v2 .streaming-blocks > .stream-block[data-block-type="heading"] {',
+    expect(streamingBlocksCssSource).toMatch(
+      /\.chat-v2 \.streaming-blocks > \.stream-block\[data-block-type=["']heading["']\] \{/,
     );
     expect(streamingBlocksCssSource).toContain(
       'margin: calc(var(--chat-md-heading-top-gap) * 0.5) 0 calc(var(--chat-md-heading-bottom-gap) * 0.5);',
     );
-    expect(streamingBlocksCssSource).toContain(
-      '.chat-v2 .streaming-blocks > .stream-block[data-block-type="hr"] {',
+    expect(streamingBlocksCssSource).toMatch(
+      /\.chat-v2 \.streaming-blocks > \.stream-block\[data-block-type=["']hr["']\] \{/,
     );
     expect(streamingBlocksCssSource).toContain(
       'margin: calc(var(--chat-md-block-gap) * 0.675) 0;',

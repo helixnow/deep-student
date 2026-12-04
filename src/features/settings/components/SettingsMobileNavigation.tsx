@@ -83,7 +83,7 @@ export function SettingsMobileNavigation({ categories, items, searchIndex, query
             })}
           </div>
         ) : (
-          <nav aria-label={t('settings:title')} data-settings-category-list className="overflow-hidden rounded-[22px] border border-border/30 bg-[color:var(--surface-elevated)] shadow-[var(--shadow-shell-soft)]">
+          <nav aria-label={t('settings:title')} data-settings-category-list className="overflow-hidden rounded-2xl border border-border/30 bg-[color:var(--surface-elevated)] shadow-[var(--shadow-shell-soft)]">
             {categories.map((category) => {
               const Icon = category.icon;
               return (
@@ -93,12 +93,12 @@ export function SettingsMobileNavigation({ categories, items, searchIndex, query
                   size="md"
                   onClick={() => onOpenTab(category.items[0].value)}
                   aria-label={category.label}
-                  className="!flex !h-auto !min-h-[72px] !w-full !items-center !justify-start !gap-3 !rounded-none !border-0 !border-b !border-border/35 !px-4 !py-3 text-left last:!border-b-0"
+                  className="!flex !h-auto !min-h-[60px] !w-full !items-center !justify-start !gap-3 !rounded-none !border-0 !border-b !border-border/35 !px-4 !py-2.5 text-left last:!border-b-0"
                 >
-                  <Icon className="h-6 w-6 shrink-0 text-muted-foreground" aria-hidden />
+                  <Icon className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="min-w-0 flex-1">
-                    <span className="block text-base font-medium leading-6 text-foreground">{category.label}</span>
-                    <span className="mt-0.5 block whitespace-normal text-sm leading-5 text-muted-foreground">
+                    <span className="block text-base font-medium leading-5 text-foreground">{category.label}</span>
+                    <span className="mt-0.5 block line-clamp-1 whitespace-normal text-xs leading-4 text-muted-foreground">
                       {category.items.map((item) => item.label).join(' · ')}
                     </span>
                   </span>

@@ -9,7 +9,7 @@ import {
   WarningCircle,
   ImageIcon,
 } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { LatexText } from '@/components/LatexText';
@@ -25,11 +25,12 @@ export const InlineZoomImage: React.FC<{
   const [expanded, setExpanded] = React.useState(false);
   const { t } = useTranslation('practice');
   return (
-    <button
+    <DsButton
       type="button"
+      variant="ghost"
       onClick={() => setExpanded(v => !v)}
       className={cn(
-        'block w-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40',
+        '!block !h-auto w-full !p-0 !rounded-none hover:bg-transparent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40',
         expanded ? 'cursor-zoom-out' : 'cursor-zoom-in'
       )}
       aria-expanded={expanded}
@@ -45,7 +46,7 @@ export const InlineZoomImage: React.FC<{
           expanded ? 'max-h-[70vh]' : collapsedClassName
         )}
       />
-    </button>
+    </DsButton>
   );
 });
 InlineZoomImage.displayName = 'InlineZoomImage';
@@ -97,9 +98,11 @@ export const SourceImagesBubble: React.FC<{
 
   return (
     <div className="rounded-lg border border-border/40 bg-muted/10 overflow-hidden">
-      <button
+      <DsButton
         type="button"
-        className="w-full flex items-center gap-2 px-3 py-2 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] text-xs text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors"
+        variant="ghost"
+        size="sm"
+        className="w-full !h-auto !justify-start !rounded-none flex items-center gap-2 !px-3 !py-2 min-h-[var(--touch-target-size)] sm:min-h-8 text-xs text-muted-foreground hover:bg-[var(--interactive-hover)] transition-colors"
         onClick={() => setExpanded(v => !v)}
       >
         <ImageIcon size={14} className="flex-shrink-0" />
@@ -109,7 +112,7 @@ export const SourceImagesBubble: React.FC<{
           })}
         </span>
         {expanded ? <CaretUp size={14} /> : <CaretDown size={14} />}
-      </button>
+      </DsButton>
       {expanded && (
         <div className={cn(
           'grid gap-2 p-2 pt-0',
@@ -225,7 +228,7 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
       onClick={handleClick}
       disabled={isSubmitted}
       className={cn(
-        'group w-full !justify-start !h-auto !p-0 !rounded-xl border transition-all',
+        'group w-full min-h-[var(--touch-target-size)] !justify-start !h-auto !p-0 !rounded-xl border transition-all',
         // 未提交：按压缩放反馈（ui-press 使用独立 scale 属性）
         !isSubmitted && 'ui-press',
         !isSubmitted && !isSelected && 'border-border/45 bg-card/60 hover:bg-foreground/[0.03] hover:border-border/80',
@@ -269,7 +272,7 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
           <LatexText
             content={content}
             className={cn(
-              'text-sm leading-relaxed',
+              'text-sm leading-relaxed [&_.katex]:leading-normal',
               !isSubmitted && 'text-foreground',
               showCorrect && 'text-success',
               isWrong && 'text-destructive',

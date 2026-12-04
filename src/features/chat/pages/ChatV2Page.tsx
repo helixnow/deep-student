@@ -11,15 +11,16 @@ import { CHAT_PANEL_PDF_FOCUS_SCOPE } from './chatPdfFocus';
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { Plus, Chat, X, FileText, BookOpen, ClipboardText, Image, File, CircleNotch, DotsSixVertical, Warning, ArrowSquareOut, SquaresFour, Columns } from '@phosphor-icons/react';
+import { Plus, X, FileText, BookOpen, ClipboardText, Image, File, CircleNotch, DotsSixVertical, Warning, ArrowSquareOut, SquaresFour, Columns } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
-import { cn } from '@/lib/utils';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { cn } from '@/utils/cn';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { ChatContainer } from '../components/ChatContainer';
 import { ChatErrorBoundary } from '../components/ChatErrorBoundary';
 import { ThreadEmptyStateShell } from '../components/ui/ThreadEmptyStateShell';
+import { DeepStudentMark } from '../components/ui/DeepStudentMark';
 import { SessionBrowser } from '../components/session-browser';
 import {
   filterSidebarSessions,
@@ -1286,7 +1287,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                 onClick={toggleReadingLayout}
                 data-testid="chat-reading-layout-toggle"
                 className={cn(
-                  '!h-7 !gap-1.5 whitespace-nowrap !px-2 [@media(pointer:coarse)]:!min-h-11',
+                  'h-7 gap-1.5 whitespace-nowrap px-2',
                   readingLayoutActive && 'bg-primary/10 text-primary hover:bg-primary/15',
                 )}
               >
@@ -1294,10 +1295,10 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                 {t(readingLayoutActive ? 'page.backToChatLayout' : 'page.readAlong')}
               </DsButton>
             )}
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleOpenInLearningHub} aria-label={t('page.openInLearningHub')} title={t('page.openInLearningHub')} className="!h-7 !w-7 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11">
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleOpenInLearningHub} aria-label={t('page.openInLearningHub')} title={t('page.openInLearningHub')} className="h-7 w-7">
               <ArrowSquareOut size={14} className="text-muted-foreground" />
             </DsButton>
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleClose} aria-label={t('common:close')} title={t('common:close')} className="!h-7 !w-7 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11">
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleClose} aria-label={t('common:close')} title={t('common:close')} className="h-7 w-7">
               <X size={16} className="text-muted-foreground" />
             </DsButton>
           </div>
@@ -1368,17 +1369,18 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
         <div className="flex min-h-full items-center justify-center">
           <ThreadEmptyStateShell
             title={t('page.welcome')}
-            brandIcon={<Chat size={26} weight="duotone" />}
+            brandIcon={<DeepStudentMark className="h-9 w-9 text-muted-foreground/80" />}
+            brandIconClassName="border-0 bg-transparent shadow-none"
             description={t('page.emptyPage.subtitle')}
             hint={isSmallScreen ? undefined : t('page.emptyPage.hint')}
             actions={
               <>
-                <DsButton variant="primary" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => void createSession()}>
+                <DsButton variant="primary" size="sm" onClick={() => void createSession()}>
                   <Plus size={14} />
                   {t('page.newChat')}
                 </DsButton>
                 {!isSmallScreen && sessions.length > 0 && (
-                  <DsButton variant="outline" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => setViewMode('browser')}>
+                  <DsButton variant="outline" size="sm" onClick={() => setViewMode('browser')}>
                     <SquaresFour size={14} />
                     {t('browser.title')}
                   </DsButton>
@@ -1413,12 +1415,11 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
           variant="ghost"
           size="sm"
           autoFocus
-          className="[@media(pointer:coarse)]:!min-h-11"
           onClick={() => setPendingArchiveGroup(null)}
         >
           {t('common:cancel')}
         </DsButton>
-        <DsButton variant="warning" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={() => void confirmArchiveGroup()}>
+        <DsButton variant="warning" size="sm" onClick={() => void confirmArchiveGroup()}>
           {t('page.archiveGroupConfirm')}
         </DsButton>
       </div>
@@ -1715,24 +1716,24 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
             right: '52px',
           }}
         >
-          <CommonTooltip
-            content={t('page.expandSandboxWorkbench')}
-            position="bottom"
-          >
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              onClick={toggleSandboxWorkbench}
-              className="relative !h-8 !w-8 overflow-hidden rounded-[var(--shell-nav-row-radius)] border border-border/80 bg-background/95 text-muted-foreground shadow-[var(--shadow-shell-soft)] backdrop-blur-md transition-[transform,opacity,background-color,color,border-color,box-shadow] duration-200 ease-[var(--dropdown-ease)] hover:bg-background hover:shadow-lg [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
-              aria-label={t('page.expandSandboxWorkbench')}
-              title={t('page.expandSandboxWorkbench')}
-            >
-              <span className="relative block h-[18px] w-[18px]" aria-hidden="true">
-                <SidebarFrameIcon />
-              </span>
-            </DsButton>
-          </CommonTooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                onClick={toggleSandboxWorkbench}
+                className="relative h-8 w-8 overflow-hidden rounded-[var(--shell-nav-row-radius)] border border-border/80 bg-background/95 text-muted-foreground shadow-[var(--shadow-shell-soft)] backdrop-blur-md transition-[transform,opacity,background-color,color,border-color,box-shadow] duration-200 ease-[var(--dropdown-ease)] hover:bg-background hover:shadow-lg"
+                aria-label={t('page.expandSandboxWorkbench')}
+                title={t('page.expandSandboxWorkbench')}
+              >
+                <span className="relative block h-[18px] w-[18px]" aria-hidden="true">
+                  <SidebarFrameIcon />
+                </span>
+              </DsButton>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{t('page.expandSandboxWorkbench')}</TooltipContent>
+          </Tooltip>
         </div>
       )}
 

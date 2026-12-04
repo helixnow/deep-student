@@ -248,7 +248,7 @@ describe('NotesWorkspaceApp', () => {
     expect(document.querySelector('[data-notes-ribbon]')).toBeNull();
     expect(document.querySelector('[data-workbench-sidebar]')).not.toBeNull();
     expect(document.querySelector('[data-notes-explorer]')).not.toBeNull();
-    expect(document.querySelector('[data-notes-statusbar]')).not.toBeNull();
+    expect(document.querySelector('[data-notes-statusbar]')).toBeNull();
     expect(document.querySelector('[data-wb-notes-workspace] [data-notes-tabstrip]')).toBeNull();
     expect(document.querySelector('[data-wb-titlebar-slot] [data-notes-tabstrip]')).not.toBeNull();
     expect(document.querySelectorAll('[data-notes-pane]')).toHaveLength(1);
@@ -327,7 +327,7 @@ describe('NotesWorkspaceApp', () => {
     const titlebarTabs = document.querySelector<HTMLElement>('.notes-titlebar-tabs')!;
     expect(workspace).toHaveAttribute('data-explorer-open', 'true');
     expect(split).toHaveAttribute('data-wb-sys-sidebar-collapsed', 'false');
-    expect(titlebarTabs.style.getPropertyValue('--notes-titlebar-sidebar-width')).toBe('var(--wb-sidebar-width, 272px)');
+    expect(titlebarTabs.style.getPropertyValue('--notes-titlebar-sidebar-width')).toBe('var(--wb-sidebar-width, 244px)');
 
     dispatchWorkspaceCommand('toggle-sidebar');
 
@@ -341,7 +341,7 @@ describe('NotesWorkspaceApp', () => {
 
     expect(workspace).toHaveAttribute('data-explorer-open', 'true');
     expect(split).toHaveAttribute('data-wb-sys-sidebar-collapsed', 'false');
-    expect(titlebarTabs.style.getPropertyValue('--notes-titlebar-sidebar-width')).toBe('var(--wb-sidebar-width, 272px)');
+    expect(titlebarTabs.style.getPropertyValue('--notes-titlebar-sidebar-width')).toBe('var(--wb-sidebar-width, 244px)');
   });
 
   it('opens a mindmap for cold-launch instance keys with the real mm_ prefix', async () => {
@@ -1169,13 +1169,14 @@ describe('NotesWorkspaceApp', () => {
     expect(within(dialog).getByRole('button', { name: /Search content|搜索内容/ })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('opens the backlinks panel through the explorer menu', async () => {
+  it('deduplicates backlinks from the explorer menu and toggles the panel via the titlebar action', async () => {
     render(<NotesWorkspaceApp {...props({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })} />);
     await screen.findByTestId('note-editor-note_1');
 
     openExplorerMenu();
-    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /属性与链接|Linked notes|关联笔记/ }));
+    expect(screen.queryByRole('menuitemcheckbox', { name: /属性与链接|Linked notes|关联笔记/ })).toBeNull();
 
+    fireEvent.click(screen.getByRole('button', { name: /反向链接 \/ 图谱|Backlinks \/ Graph/i }));
     expect(await screen.findByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeInTheDocument();
     await waitFor(() => expect(getContent).toHaveBeenCalledWith('/course/note_1'));
   });
@@ -1428,6 +1429,8 @@ describe('NotesWorkspaceApp', () => {
         error: { toUserMessage: () => '后续分页失败' },
       }) as never;
     });
+    // 移除外部标题栏槽位以触发独立状态栏挂载，验证截断后仍完整保留首批 1001 个文件
+    document.querySelectorAll('[data-wb-titlebar-slot]').forEach((element) => element.remove());
     render(<NotesWorkspaceApp {...props()} />);
     await waitFor(() => {
       expect(showGlobalNotification).toHaveBeenCalledWith('warning', expect.stringContaining('仅显示部分内容'));

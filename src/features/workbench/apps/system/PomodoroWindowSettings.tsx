@@ -9,13 +9,14 @@
  */
 import React from 'react';
 import { useTranslation } from 'react-i18next';
+import { DsButton } from '@/components/ui/DsButton';
 import { Slider } from '@/components/ui/shad/Slider';
 import { Switch } from '@/components/ui/shad/Switch';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { usePomodoroStore } from '@/features/pomodoro/stores/usePomodoroStore';
 import { NOISE_TYPES, type NoiseType } from '@/features/pomodoro/noiseEngine';
 import { setAndroidBackgroundCompletion } from '@/features/pomodoro';
-import { isImeComposing } from '@/utils/keyboard';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { isAndroidMobileShell } from '@/utils/platform';
 
 // ============================================================================
@@ -66,15 +67,18 @@ const SliderRow: React.FC<{
       <div className="wb-sys-pomo-set-rowhead">
         <span className="wb-sys-pomo-set-label">{label}</span>
         <div className="wb-sys-pomo-set-value inline-flex items-center gap-1.5">
-          <button
+          <DsButton
             type="button"
+            variant="utility"
+            size="icon"
+            iconOnly
             aria-label={`${label} -1`}
             onClick={() => onChange(clampVal(value - 1))}
             disabled={value <= min}
-            className="inline-flex h-6 w-6 items-center justify-center rounded border border-border/60 bg-background/60 text-xs text-foreground hover:bg-muted disabled:opacity-40"
+            className="lg:h-6 lg:w-6 font-mono text-xs"
           >
             -
-          </button>
+          </DsButton>
           <input
             type="number"
             min={min}
@@ -90,8 +94,8 @@ const SliderRow: React.FC<{
               commitDraft(draft);
             }}
             onKeyDown={(e) => {
+              if (isComposingKeyEvent(e)) return;
               if (e.key === 'Enter') {
-                if (isImeComposing(e)) return;
                 e.preventDefault();
                 commitDraft(draft);
               } else if (e.key === 'Escape') {
@@ -109,18 +113,21 @@ const SliderRow: React.FC<{
                 onChange(parsed);
               }
             }}
-            className="h-6 w-14 rounded border border-border/60 bg-background/70 px-1.5 text-right font-mono text-xs tabular-nums text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+            className="h-7 w-14 rounded border border-border/60 bg-background/70 px-1.5 text-right font-mono text-base sm:text-xs [@media(pointer:coarse)]:text-base tabular-nums text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
           />
           {unit ? <span>{unit}</span> : null}
-          <button
+          <DsButton
             type="button"
+            variant="utility"
+            size="icon"
+            iconOnly
             aria-label={`${label} +1`}
             onClick={() => onChange(clampVal(value + 1))}
             disabled={value >= max}
-            className="inline-flex h-6 w-6 items-center justify-center rounded border border-border/60 bg-background/60 text-xs text-foreground hover:bg-muted disabled:opacity-40"
+            className="lg:h-6 lg:w-6 font-mono text-xs"
           >
             +
-          </button>
+          </DsButton>
         </div>
       </div>
       <Slider

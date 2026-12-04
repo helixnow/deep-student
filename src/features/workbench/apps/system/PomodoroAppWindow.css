@@ -11,11 +11,13 @@
  */
 
 .wb-sys-pomo {
-  position: relative;
-  --wb-sys-pomo-accent: hsl(var(--muted-foreground) / 0.5);
-  /* 视图切换出口曲线（overshoot-免疫的 easeOutQuint 近似） */
+  --wb-sys-pomo-accent: hsl(var(--muted-foreground) / 50%);
   --wb-sys-pomo-view-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --wb-sys-pomo-view-ms: 320ms;
+
+  position: relative;
+  container-type: size;
+  container-name: wb-pomo;
   background: var(--wb-window-bg, hsl(var(--background)));
 }
 
@@ -63,6 +65,7 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
+
   /* 回主视图：visibility 立即可见，transform/opacity 走过渡 */
   transition:
     transform var(--wb-sys-pomo-view-ms) var(--wb-sys-pomo-view-ease),
@@ -75,6 +78,7 @@
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+
   /* 离场：visibility 延迟到过渡末端再隐藏（焦点/辅助树同步摘除） */
   transition:
     transform var(--wb-sys-pomo-view-ms) var(--wb-sys-pomo-view-ease),
@@ -88,9 +92,7 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
-}
-
-.wb-sys-pomo-hero-viewport {
+  overflow: hidden auto;
   overscroll-behavior: contain;
 }
 
@@ -101,14 +103,14 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 16px;
-  padding: 22px 20px;
+  gap: 18px;
+  padding: 24px 20px;
 }
 
 /* 短窗：纵向节奏收紧，把空间还给控制坞 */
 .wb-sys-pomo[data-wb-sys-h='short'] .wb-sys-pomo-hero {
   gap: 10px;
-  padding: 14px 20px;
+  padding: 12px 16px;
 }
 
 /* ==== 徽章行 ========================================================== */
@@ -189,18 +191,20 @@
 
 .wb-sys-pomo-track {
   fill: none;
-  stroke: color-mix(in hsl, hsl(var(--border)) 66%, transparent 34%);
-  stroke-width: 9;
+  stroke: color-mix(in hsl, hsl(var(--border)) 48%, transparent 52%);
+  stroke-width: 6.5;
 }
 
 .wb-sys-pomo-progress {
   fill: none;
   stroke: var(--wb-sys-pomo-accent);
-  stroke-width: 9;
+  stroke-width: 6.5;
   stroke-linecap: round;
+
   /* 12 点方向起针 */
   transform: rotate(-90deg);
   transform-origin: 50% 50%;
+
   /* 秒级更新间的平滑衔接（状态过渡，非装饰动画） */
   transition: stroke-dashoffset 1s linear;
 }
@@ -237,6 +241,7 @@
     opacity: 0.75;
     transform: scale(0.96);
   }
+
   100% {
     opacity: 0;
     transform: scale(1.14);
@@ -258,7 +263,7 @@
 }
 
 .wb-sys-pomo-time {
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
   font-size: 44px;
   font-weight: 600;
@@ -308,9 +313,9 @@
   padding: 4px 12px;
   border-radius: 999px;
   font-size: 12px;
-  color: hsl(var(--foreground) / 0.85);
+  color: hsl(var(--foreground) / 85%);
   background: color-mix(in hsl, hsl(var(--muted-foreground)) 8%, transparent 92%);
-  border: 1px solid color-mix(in hsl, hsl(var(--border)) 80%, transparent 20%);
+  border: 1px solid color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
 }
 
 /* ==== 休息期闪卡复习入口 ================================================ */
@@ -380,20 +385,20 @@
 .wb-sys-pomo-dock {
   position: relative;
   flex-shrink: 0;
-  border-top: 1px solid color-mix(in hsl, hsl(var(--border)) 62%, transparent 38%);
-  background: color-mix(in hsl, hsl(var(--card)) 50%, transparent 50%);
+  border-top: 1px solid color-mix(in hsl, hsl(var(--border)) 48%, transparent 52%);
+  background: color-mix(in hsl, hsl(var(--card)) 42%, transparent 58%);
 }
 
 /* ---- 今日条（数字展示区不可点 + 独立统计按钮） ---- */
 
 .wb-sys-pomo-today {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px 8px;
+  gap: 6px;
   width: 100%;
   min-width: 0;
-  padding: 7px 10px 7px 12px;
+  padding: 5px 10px 4px 12px;
 }
 
 .wb-sys-pomo-today-info {
@@ -401,8 +406,11 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 8px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  gap: 4px;
   font-size: 11px;
   line-height: 16px;
   color: hsl(var(--muted-foreground));
@@ -428,31 +436,6 @@
   color: hsl(var(--muted-foreground));
 }
 
-.wb-sys-pomo-today-goalbar {
-  display: inline-flex;
-  width: 48px;
-  height: 3px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in hsl, hsl(var(--border)) 80%, transparent 20%);
-}
-
-.wb-sys-pomo-today-goalbar-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: hsl(var(--primary));
-  transition: width 400ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1));
-}
-
-.wb-sys-pomo-today-goalbar-fill.is-goal {
-  background: hsl(var(--success));
-}
-
-.wb-sys-pomo-today-goal-done {
-  font-weight: 500;
-  color: hsl(var(--success));
-}
-
 /* 连续达标 streak（暖色轻强调，与 Todo 面板 streak 同语义色） */
 .wb-sys-pomo-today-streak {
   font-weight: 500;
@@ -465,36 +448,12 @@
 }
 
 .wb-sys-pomo-today-meta.is-dim {
-  color: hsl(var(--muted-foreground) / 0.6);
+  color: hsl(var(--muted-foreground) / 60%);
 }
 
 /* 明确的「统计」入口按钮（替代原整行可点，降低误触） */
 .wb-sys-pomo-today-stats {
   flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 11px;
-  line-height: 16px;
-  color: hsl(var(--muted-foreground));
-  cursor: pointer;
-  transition:
-    color 150ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1)),
-    background-color 150ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1));
-}
-
-.wb-sys-pomo-today-stats:hover {
-  color: hsl(var(--foreground));
-  background: var(--interactive-hover, rgba(0, 0, 0, 0.06));
-}
-
-.wb-sys-pomo-today-stats:focus-visible {
-  outline: 2px solid var(--wb-focus-ring-color, hsl(var(--primary) / 0.65));
-  outline-offset: 1px;
 }
 
 /* ---- 传输控制行 ---- */
@@ -577,6 +536,7 @@
 .wb-sys-pomo-view-sub {
   position: absolute;
   inset: 0;
+
   /* 窗内局部层级锚定 --wb-z-window-content（恒低于标题栏 10） */
   z-index: calc(var(--wb-z-window-content, 0) + 8);
   display: flex;
@@ -608,6 +568,7 @@
     opacity: 0;
     transform: translateX(22px);
   }
+
   to {
     opacity: 1;
     transform: none;
@@ -628,52 +589,66 @@
   border-bottom: 1px solid color-mix(in hsl, hsl(var(--border)) 55%, transparent 45%);
 }
 
-.wb-sys-pomo-view-back {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: hsl(var(--muted-foreground));
-  cursor: pointer;
-  transition:
-    color 150ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1)),
-    background-color 150ms var(--wb-ease, cubic-bezier(0.32, 0.72, 0.28, 1));
-}
+/* ==== 迷你悬浮窗（如 260×300px）零滚动条自适应 ============================ */
 
-.wb-sys-pomo-view-back:hover {
-  color: hsl(var(--foreground));
-  background: var(--interactive-hover, rgba(0, 0, 0, 0.08));
-}
-
-.wb-sys-pomo-view-back:focus-visible {
-  outline: 2px solid var(--wb-focus-ring-color, hsl(var(--primary) / 0.65));
-  outline-offset: 1px;
-}
-
-/* 触屏：返回按钮（24px）与「统计」入口（11px + 3px padding）放大触控目标 */
-@media (pointer: coarse) {
-  .wb-sys-pomo-view-back {
-    min-width: 44px !important;
-    min-height: 44px !important;
+@container wb-pomo (max-height: 340px) {
+  .wb-sys-pomo-hero-scroll {
+    overflow: hidden;
   }
 
-  .wb-sys-pomo-today-stats {
-    min-height: 44px;
-    padding: 8px 12px;
-    font-size: 12px;
+  .wb-sys-pomo[data-wb-sys-app] .wb-sys-pomo-hero {
+    gap: 6px;
+    padding: 8px 10px;
   }
 
-  /* 传输控制行：28px（!h-7）图标钮 / 32px 主钮统一放大到 ≥44px 命中区。
-     !important 对冲 Tailwind !h-7/!w-7；特异性 (0,1,1) 高于工具类 */
-  .wb-sys-pomo-controls button {
-    height: auto !important;
-    min-height: 44px !important;
-    min-width: 44px !important;
+  .wb-sys-pomo-badges {
+    min-height: 20px;
+    gap: 4px;
+  }
+
+  .wb-sys-pomo-chip {
+    padding: 1px 8px;
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  .wb-sys-pomo[data-wb-sys-app] .wb-sys-pomo-dial-wrap {
+    width: min(124px, calc(100% - 24px));
+    height: auto;
+    aspect-ratio: 1 / 1;
+  }
+
+  .wb-sys-pomo[data-wb-sys-app] .wb-sys-pomo-time {
+    font-size: 24px;
+  }
+
+  .wb-sys-pomo-sub {
+    font-size: 10px;
+  }
+
+  .wb-sys-pomo-cycles,
+  .wb-sys-pomo-today {
+    display: none;
+  }
+
+  .wb-sys-pomo-controls {
+    padding: 6px 8px 8px;
+    gap: 4px;
+  }
+}
+
+@container wb-pomo (max-width: 310px) {
+  .wb-sys-pomo .wb-sys-pomo-play {
+    min-width: 78px;
+    padding-inline: 10px;
+  }
+
+  .wb-sys-pomo .wb-sys-pomo-secondary-btn {
+    padding-inline: 7px;
+  }
+
+  .wb-sys-pomo-btn-label {
+    display: none;
   }
 }
 
@@ -726,7 +701,7 @@
 
 .wb-sys-pomo-set-label {
   font-size: 12px;
-  color: hsl(var(--foreground) / 0.9);
+  color: hsl(var(--foreground) / 90%);
 }
 
 .wb-sys-pomo-set-value {
@@ -753,10 +728,7 @@
   }
 
   .wb-sys-pomo::before,
-  .wb-sys-pomo-cycle,
-  .wb-sys-pomo-today-stats,
-  .wb-sys-pomo-today-goalbar-fill,
-  .wb-sys-pomo-view-back {
+  .wb-sys-pomo-cycle {
     transition-duration: 0ms;
   }
 
@@ -774,26 +746,23 @@
   }
 }
 
-:root[data-wb-material='minimal'] .wb-sys-pomo-progress {
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo-progress {
   transition: none;
 }
 
-:root[data-wb-material='minimal'] .wb-sys-pomo::before,
-:root[data-wb-material='minimal'] .wb-sys-pomo-cycle,
-:root[data-wb-material='minimal'] .wb-sys-pomo-today-stats,
-:root[data-wb-material='minimal'] .wb-sys-pomo-today-goalbar-fill,
-:root[data-wb-material='minimal'] .wb-sys-pomo-view-back {
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo::before,
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo-cycle {
   transition-duration: 0ms;
 }
 
-:root[data-wb-material='minimal'] .wb-sys-pomo[data-anim='on'] .wb-sys-pomo-cycle[data-current='true'] {
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo[data-anim='on'] .wb-sys-pomo-cycle[data-current='true'] {
   animation: none;
 }
 
-:root[data-wb-material='minimal'] .wb-sys-pomo[data-flash='true'] .wb-sys-pomo-flash {
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo[data-flash='true'] .wb-sys-pomo-flash {
   animation: none;
 }
 
-:root[data-wb-material='minimal'] .wb-sys-pomo {
+:where(:root[data-wb-material='minimal']) .wb-sys-pomo {
   --wb-sys-pomo-view-ms: 0ms;
 }

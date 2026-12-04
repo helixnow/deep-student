@@ -6,7 +6,7 @@
  */
 import React, { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import {
   SchedulerSettingsSection,
   type SchedulerSettingsSectionProps,
@@ -42,11 +42,13 @@ export const SchedulerSettingsScreen: React.FC<SchedulerSettingsScreenProps> = (
 
   return (
     <div className="wb-fc-screen" data-testid="fc-scheduler-screen">
-      <CustomScrollArea className="min-h-0 flex-1">
+      <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
         <div className="wb-fcx-scroll">
-          <SchedulerSettingsSection flushTop initialFocusField={initialFocusField} />
+          <div className="w-full max-w-2xl">
+            <SchedulerSettingsSection flushTop initialFocusField={initialFocusField} />
+          </div>
         </div>
-      </CustomScrollArea>
+      </ScrollArea>
     </div>
   );
 };

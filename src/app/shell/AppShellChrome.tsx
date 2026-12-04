@@ -205,7 +205,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
 
   const desktopFloatingAccessoryOffset = isMacOS() ? DESKTOP_SHELL.macTrafficLightsSpacer + 16 : 16;
   const desktopHeaderNavHotzoneLabel = t('chatV2:page.newSession');
-  const desktopHeaderIconButtonSize = 32;
+  const desktopHeaderIconButtonSize = 28;
   const desktopHeaderControlGap = 4;
   // 收起态标题栏前导控件 = 侧栏开关 + DesktopHeaderNavControls 的三个按钮
   const desktopCollapsedControlCount = 4;
@@ -754,7 +754,7 @@ function CommandPaletteButton({
           data-no-drag
           onClick={open}
           aria-label={t('common:command_palette_label')}
-          className={cn('desktop-shell-toolbar-button shrink-0', className)}
+          className={cn('desktop-shell-toolbar-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg shrink-0', className)}
         >
           <Terminal size={16} />
         </DsButton>
@@ -783,7 +783,7 @@ function DesktopSidebarAccessory({
             variant="ghost"
             size="icon"
             onClick={onToggle}
-            className="desktop-shell-toolbar-button desktop-shell-accessory-button"
+            className="desktop-shell-toolbar-button desktop-shell-accessory-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg"
             aria-label={label}
           >
             {collapsed ? <SidebarFrameIcon /> : <SidebarFrameWithLeftRailIcon />}
@@ -834,7 +834,7 @@ function DesktopHeaderNavControls({
               size="icon"
               onClick={onGoBack}
               disabled={!canGoBack}
-              className="desktop-shell-toolbar-button"
+              className="desktop-shell-toolbar-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg"
               aria-label={backLabel}
             >
               <CaretLeft size={16} />
@@ -851,7 +851,7 @@ function DesktopHeaderNavControls({
               size="icon"
               onClick={onGoForward}
               disabled={!canGoForward}
-              className="desktop-shell-toolbar-button"
+              className="desktop-shell-toolbar-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg"
               aria-label={forwardLabel}
             >
               <CaretRight size={16} />
@@ -868,7 +868,7 @@ function DesktopHeaderNavControls({
               size="icon"
               onMouseDown={(event) => handleDesktopToolbarButtonMouseDown(event, onTitlebarDoubleClick)}
               onClick={(event) => handleDesktopToolbarButtonClick(event, onNewSession)}
-              className="desktop-shell-toolbar-button"
+              className="desktop-shell-toolbar-button lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg"
               aria-label={newSessionLabel}
             >
               <StudyComposeIcon className="h-4 w-4" />

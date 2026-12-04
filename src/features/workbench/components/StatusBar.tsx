@@ -28,7 +28,6 @@ import {
   Cards,
   Drop,
   DropHalf,
-  GearSix,
   Image,
   Lightning,
   MagnifyingGlass,
@@ -950,20 +949,6 @@ const StatusBarComponent: React.FC = () => {
             onBeforeNavigate={closeActiveMenu}
           />
         </div>
-
-        <button
-          type="button"
-          className="wb-menubar-item wb-menubar-item-icon-only wb-menubar-settings"
-          data-testid="wb-menubar-settings"
-          aria-label={t('menubar.openSettings')}
-          title={t('menubar.openSettings')}
-          onClick={() => {
-            closeActiveMenu();
-            launchApp('settings');
-          }}
-        >
-          <GearSix size={15} weight="bold" className="wb-menubar-item-icon" aria-hidden />
-        </button>
 
         <button
           type="button"

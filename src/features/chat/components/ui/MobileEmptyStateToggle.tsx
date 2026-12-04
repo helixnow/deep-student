@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
-import { BellSlash, Question, XCircle } from '@phosphor-icons/react';
+import { BellSlash, CaretRight, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -27,7 +27,7 @@ function notifySnoozeListeners(): void {
 }
 
 /**
- * 计算气泡静默截止时间戳（本地时区）：
+ * 计算提示入口静默截止时间戳（本地时区）：
  * - `today`：次日 00:00:00（当天不再显示）
  * - `week`：下周一 00:00:00（本周不再显示，按周一至周日自然周计算）
  */
@@ -52,7 +52,7 @@ export function computeMobileEmptyBadgeSnoozeUntil(
 }
 
 function readBadgeSnoozeSnapshot(): MobileEmptyBadgeSnoozeRecord | null {
-  let raw: string | null = null;
+  let raw: string | null;
   try {
     raw = localStorage.getItem(MOBILE_EMPTY_BADGE_SNOOZE_KEY);
   } catch {
@@ -136,7 +136,7 @@ export interface MobileEmptyStateToggleProps {
   title: React.ReactNode;
   brandIcon: React.ReactNode;
   renderCard: () => React.ReactNode;
-  /** 当存在今日到期任务时，角标采用轻主色强调提示 */
+  /** 当存在今日到期任务时，副标题动作链接采用轻主色强调提示 */
   hasAccent?: boolean;
   /** 会话切换时自动收起，恢复默认安静的空态欢迎语 */
   resetKey?: string | null;
@@ -149,11 +149,10 @@ const EASE_OUT_QUART = [0.22, 1, 0.36, 1] as const;
 
 /**
  * 移动端空会话交互式欢迎舞台：
- * - 默认仅居中展示品牌 Logo（右上角带 `?` 提示气泡）与欢迎语，保持首屏安静居中；
- * - 点击 Logo 后，欢迎语丝滑切换为今日冲刺 / 复习卡片，Logo 随整体高度平滑上移居中，
- *   角标旋转为 `×`；再次点击 Logo 平滑切回欢迎语；
- * - 展开卡片后可选择「当天不显示」或「本周不显示」气泡：选择后自动收起并隐藏收起态 `?` 气泡，
- *   静默期间主动点击 Logo 仍可打开卡片并随时恢复气泡。
+ * - 默认居中展示干净的品牌标志、欢迎语与轻量副标题动作链接（无悬浮问号角标）；
+ * - 点击副标题动作链接或品牌标志后，欢迎语平滑切换为今日冲刺 / 复习卡片；
+ * - 展开卡片后可选择「当天不显示」或「本周不显示」提示链接：选择后自动收起并隐藏收起态入口链接，
+ *   静默期间主动点击品牌标志仍可打开卡片并随时恢复入口。
  */
 export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
   title,
@@ -180,7 +179,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
     setShowCard(false);
   }, [resetKey]);
 
-  // 跨天或跨周回到页面时刷新一次过期检查，让气泡自动恢复
+  // 跨天或跨周回到页面时刷新一次过期检查，让入口链接自动恢复
   useEventRegistry(
     activeSnooze
       ? [
@@ -207,7 +206,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
     clearMobileEmptyBadgeSnooze();
   };
 
-  const isBadgeVisible = showCard || activeSnooze === null;
+  const showSubtitleLink = !showCard && activeSnooze === null;
 
   const layoutTransition = prefersReducedMotion
     ? { duration: 0.01 }
@@ -223,7 +222,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
         data-slot="thread-empty-state"
         aria-labelledby={headingId}
         className={cn(
-          'flex w-full flex-col items-center justify-center gap-4 text-center',
+          'flex w-full flex-col items-center justify-center gap-3.5 text-center',
           contentClassName
         )}
       >
@@ -237,7 +236,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
         <motion.div
           layout="position"
           transition={layoutTransition}
-          whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
+          whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
         >
           <DsButton
             variant="ghost"
@@ -253,10 +252,10 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
             }
             onClick={() => setShowCard((prev) => !prev)}
             className={cn(
-              'relative !h-14 !w-14 overflow-visible rounded-2xl border transition-[background-color,border-color,box-shadow] duration-200',
+              'relative !h-12 !w-12 rounded-2xl border transition-[background-color,border-color,box-shadow] duration-200',
               showCard
-                ? 'border-primary/30 bg-primary/[0.08] shadow-[var(--shadow-shell-soft)]'
-                : 'border-transparent bg-transparent hover:bg-[var(--interactive-hover)]'
+                ? 'border-primary/25 bg-primary/[0.07] text-foreground shadow-[var(--shadow-shell-soft)]'
+                : 'border-transparent bg-transparent text-muted-foreground/80 hover:bg-[var(--interactive-hover)] hover:text-foreground'
             )}
           >
             <span
@@ -268,51 +267,18 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
               {brandIcon}
             </span>
 
-            {/* 右上角提示角标：Icon 本身自带单层圆环，未静默收起态为 `?`，展开态平滑切换为 `×`，静默收起态隐藏 */}
             <AnimatePresence initial={false}>
-              {isBadgeVisible ? (
+              {showCard ? (
                 <motion.span
-                  key="badge-shell"
+                  key="close-indicator"
                   aria-hidden="true"
-                  data-testid="mobile-empty-logo-badge"
-                  initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.5 }}
+                  initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.6 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.5 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.6 }}
                   transition={badgeTransition}
-                  className={cn(
-                    'pointer-events-none absolute right-0 top-0 flex h-4 w-4 items-center justify-center transition-colors duration-200',
-                    showCard
-                      ? 'text-muted-foreground'
-                      : hasAccent
-                        ? 'text-primary'
-                        : 'text-muted-foreground'
-                  )}
+                  className="pointer-events-none absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-border/60 bg-background text-muted-foreground"
                 >
-                  <AnimatePresence mode="wait" initial={false}>
-                    {showCard ? (
-                      <motion.span
-                        key="close"
-                        initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.5, rotate: -45 }}
-                        animate={{ opacity: 1, scale: 1, rotate: 0 }}
-                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.5, rotate: 45 }}
-                        transition={badgeTransition}
-                        className="flex items-center justify-center"
-                      >
-                        <XCircle size={16} weight="bold" />
-                      </motion.span>
-                    ) : (
-                      <motion.span
-                        key="question"
-                        initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.5, rotate: 45 }}
-                        animate={{ opacity: 1, scale: 1, rotate: 0 }}
-                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.5, rotate: -45 }}
-                        transition={badgeTransition}
-                        className="flex items-center justify-center"
-                      >
-                        <Question size={16} weight="bold" />
-                      </motion.span>
-                    )}
-                  </AnimatePresence>
+                  <X size={10} weight="bold" />
                 </motion.span>
               ) : null}
             </AnimatePresence>
@@ -404,7 +370,7 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
                     ? { duration: 0.01 }
                     : { duration: 0.22, ease: EASE_OUT_QUART }
                 }
-                className="w-full"
+                className="flex w-full flex-col items-center gap-2"
               >
                 <h2
                   id={headingId}
@@ -413,6 +379,23 @@ export const MobileEmptyStateToggle: React.FC<MobileEmptyStateToggleProps> = ({
                 >
                   {title}
                 </h2>
+                {showSubtitleLink ? (
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    data-testid="mobile-empty-subtitle-action"
+                    onClick={() => setShowCard(true)}
+                    className={cn(
+                      'h-7 gap-1 rounded-full px-2.5 text-xs font-normal transition-colors',
+                      hasAccent
+                        ? 'text-primary/85 hover:bg-primary/[0.08] hover:text-primary'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <span>{t('messageList.empty.showTodayCard')}</span>
+                    <CaretRight size={12} weight="bold" aria-hidden="true" />
+                  </DsButton>
+                ) : null}
               </motion.div>
             )}
           </AnimatePresence>

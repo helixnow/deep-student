@@ -2,7 +2,8 @@ import React, { useCallback, useContext, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
 import { cn } from '@/lib/utils';
-import { Plus, Trash, DotsThree } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
+import { Plus } from '@phosphor-icons/react';
 import { NodeContent } from './NodeContent';
 import { useNodeHeightObserver } from './useNodeHeightObserver';
 import { pickDefined } from './styleUtils';
@@ -269,33 +270,51 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     }
   };
 
-  // 操作按钮组位置：
-  // 居中锚定在节点正上方，彻底避开左右子节点与折叠按钮；
-  // 仅当子节点向上生长（sourcePos === 'top'）时翻到节点下方，避免遮挡上方分支。
-  const actionsBelow = sourcePos === 'top';
-  const actionsStyle: React.CSSProperties = actionsBelow
-    ? {
-        top: '100%',
-        bottom: 'auto',
-        left: '50%',
-        right: 'auto',
-        marginLeft: 0,
-        marginRight: 0,
-        marginTop: '6px',
-        transform: 'translateX(-50%)',
-        zIndex: 20,
-      }
-    : {
-        bottom: '100%',
-        top: 'auto',
-        left: '50%',
-        right: 'auto',
-        marginLeft: 0,
-        marginRight: 0,
-        marginBottom: '6px',
-        transform: 'translateX(-50%)',
-        zIndex: 20,
-      };
+  // 新建子节点「+」按钮锚定在子节点生长外侧偏移处（若有折叠胶囊则按位数顺延至其外侧），
+  // 彻底避开上下相邻兄弟节点文字，杜绝垂直遮挡。
+  const outerActionOffset = !showCollapseButton
+    ? '6px'
+    : isCollapsed && data.childCount >= 100
+      ? '36px'
+      : isCollapsed && data.childCount >= 10
+        ? '30px'
+        : '26px';
+  const actionsStyle: React.CSSProperties = (() => {
+    switch (sourcePos) {
+      case 'left':
+        return {
+          right: '100%',
+          marginRight: outerActionOffset,
+          top: '50%',
+          transform: 'translateY(-50%)',
+          zIndex: 20,
+        };
+      case 'top':
+        return {
+          bottom: '100%',
+          marginBottom: outerActionOffset,
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 20,
+        };
+      case 'bottom':
+        return {
+          top: '100%',
+          marginTop: outerActionOffset,
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 20,
+        };
+      default:
+        return {
+          left: '100%',
+          marginLeft: outerActionOffset,
+          top: '50%',
+          transform: 'translateY(-50%)',
+          zIndex: 20,
+        };
+    }
+  })();
 
   const setMeasuredNodeHeight = useCallback(
     (id: string, height: number) => {
@@ -377,20 +396,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
     handleCommitAndCreateChild();
   }, [handleCommitAndCreateChild]);
 
-  const handleDelete = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-    storeApi.getState().deleteNode(nodeId);
-  }, [nodeId, storeApi]);
 
-  const handleOpenMenu = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    if (!data.onOpenMenu) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    data.onOpenMenu(data.nodeId, {
-      x: rect.left + rect.width / 2,
-      y: rect.bottom + 6,
-    });
-  }, [data]);
 
   const handleToggleCollapse = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -465,10 +471,12 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   // 合并主题样式和自定义样式
   // ★ 修复「框内黄补丁 Bug」：当用户设置 data.style?.bgColor 时，直接微染整个节点卡片外壳；
   //   Level 2+ 枝叶节点仅在显式设置 bgColor 时呈现 6px 圆角轻量微染胶囊，未设置时保持纯净透明排版流
+  const resolvedLeafFontSize =
+    data.level >= 3 ? 12.5 : (nodeTheme?.fontSize ?? branchMetrics.fontSize);
   const themeStyle: React.CSSProperties = isUnderlineNode ? {
     background: hasCustomBg ? data.style!.bgColor : 'transparent',
     color: themeFg,
-    fontSize: nodeTheme?.fontSize ? `${nodeTheme.fontSize}px` : `${branchMetrics.fontSize}px`,
+    fontSize: `${resolvedLeafFontSize}px`,
     // 行高与布局估算（getThemeFontMetrics）保持同一系数，编辑态 textarea 继承后不跳动
     lineHeight: MM_NODE_LINE_HEIGHT_RATIO,
     // 自定义样式优先级更高
@@ -703,9 +711,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         />
       </div>
 
-      {/* Action Buttons - hidden in recite mode & embed.
-          ★ 克制化收敛：非选中悬停仅轻显单个「+」按钮，避免掠过画布时到处闪烁三个方块与刺眼红垃圾桶；
-            仅当节点被选中（selected）时才展开更多菜单与删除入口 */}
+      {/* 新建子节点按钮：锚定在外侧偏移处，避免遮挡上下相邻兄弟节点文字 */}
       {!reciteMode && !isEmbed && (!isLargeGraph || selected || hoveredForActions) && (
       <div
         className={cn(
@@ -719,37 +725,17 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         style={actionsStyle}
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <button
-          type="button"
+        <DsButton
+          variant="ghost"
+          size="icon"
+          iconOnly
           onClick={handleAddChild}
-          className="mm-action-btn mm-action-btn--add"
+          className="mm-action-btn mm-action-btn--add !w-[22px] !h-[22px] !min-w-0 !min-h-0 !p-0"
           aria-label={staticLabels.addChild}
           title={staticLabels.addChildShortcut}
         >
           <Plus className="w-3.5 h-3.5" />
-        </button>
-        {selected && (
-          <>
-            <button
-              type="button"
-              onClick={handleOpenMenu}
-              className="mm-action-btn mm-action-btn--menu"
-              aria-label={t('node.openMenu')}
-              title={t('node.moreActions')}
-            >
-              <DotsThree className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleDelete}
-              className="mm-action-btn mm-action-btn--delete hover:text-[hsl(var(--destructive))]"
-              aria-label={t('actions.delete')}
-              title={t('node.deleteShortcut')}
-            >
-              <Trash className="w-3.5 h-3.5" />
-            </button>
-          </>
-        )}
+        </DsButton>
       </div>
       )}
 

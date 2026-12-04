@@ -18,12 +18,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next';
 import {
   ArrowRight,
+  ArrowsClockwise,
   Bell,
   Brain,
   Calendar,
   CaretDown,
   Check,
   CheckCircle,
+  Clock,
+  Flag,
   Play,
   Repeat,
   Tag,
@@ -34,7 +37,6 @@ import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Input } from '@/components/ui/shad/Input';
 import { Textarea } from '@/components/ui/shad/Textarea';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { usePomodoroStore } from '@/features/pomodoro';
 import { listPomodorosByTodo, type PomodoroRecord } from '@/features/pomodoro/api';
 import { listAllTags } from '../../api';
@@ -899,15 +901,19 @@ export const TodoItemDetail: React.FC<{
       data-todo-detail-panel
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'flex h-full flex-col bg-[color:var(--shell-inspector-panel)] outline-none',
+        '@container/todo-detail flex h-full flex-col bg-[color:var(--shell-inspector-panel)] outline-none',
         className,
       )}
     >
-      <div className="flex items-center justify-between px-4 py-3">
+      <div className="flex items-center justify-between border-b border-border/25 px-5 py-3">
         <div className="flex items-center gap-2.5">
-          <button
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            iconOnly
             onClick={handleToggleSelf}
-            className="rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))] focus-visible:ring-offset-1 [@media(pointer:coarse)]:p-3 [@media(pointer:coarse)]:-m-3"
+            className="!h-6 !w-6 !min-h-0 !min-w-0 rounded-full !p-0 hover:!bg-transparent [@media(pointer:coarse)]:!p-3 [@media(pointer:coarse)]:-m-3 [@media(pointer:coarse)]:box-content"
             aria-label={isCompleted ? t('todo:actions.markPending') : t('todo:actions.markCompleted')}
           >
             {isCompleted ? (
@@ -916,7 +922,6 @@ export const TodoItemDetail: React.FC<{
                 weight="fill"
                 className={cn(
                   'text-[color:hsl(var(--success))]',
-                  // 弹性放大回落（260ms 弹性曲线；reduced-motion 下由 CSS 侧禁用）
                   checkPop && 'todo-check-pop',
                 )}
               />
@@ -928,7 +933,7 @@ export const TodoItemDetail: React.FC<{
                 />
               </div>
             )}
-          </button>
+          </DsButton>
           <span className="text-sm font-medium text-muted-foreground">
             {t('todo:detail.title')}
           </span>
@@ -944,8 +949,7 @@ export const TodoItemDetail: React.FC<{
               onClick={handleStartFocus}
               title={t('todo:actions.startFocusSession')}
               aria-label={t('todo:actions.startFocusSession')}
-              // 触屏：min-h/min-w 压过 lg: 档的固定尺寸，保住 44px 命中区
-              className="!p-1.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="lg:h-7 lg:w-7"
             >
               <Play size={16} />
             </DsButton>
@@ -963,8 +967,7 @@ export const TodoItemDetail: React.FC<{
               }}
               onClick={handleRequestClose}
               aria-label={t('common:actions.close')}
-              // 触屏：min-h/min-w 压过 lg: 档的固定尺寸，保住 44px 命中区
-              className="!p-1.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="lg:h-7 lg:w-7"
             >
               <X size={16} />
             </DsButton>
@@ -1015,7 +1018,7 @@ export const TodoItemDetail: React.FC<{
         </div>
       )}
 
-      <CustomScrollArea className="flex-1 min-h-0" viewportClassName="px-5 py-5 space-y-5">
+      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
         <Textarea
           ref={titleRef}
           value={title}
@@ -1106,7 +1109,8 @@ export const TodoItemDetail: React.FC<{
         {/* 属性面板 — 扁平属性行，统一圆角/悬停语言 */}
         <div className="space-y-0.5">
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="w-[4.75rem] flex-shrink-0 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <Flag size={14} />
               {t('todo:fields.priority')}
             </span>
             <SegmentedControl<TodoPriority>
@@ -1120,7 +1124,7 @@ export const TodoItemDetail: React.FC<{
               }}
               size="compact"
               className="flex-wrap"
-              itemClassName="!h-auto !px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
+              itemClassName="!h-auto !px-1.5 @[320px]/todo-detail:!px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
               options={(['none', 'low', 'medium', 'high', 'urgent'] as TodoPriority[]).map((p) => {
                 const isActive = priority === p;
                 return {
@@ -1137,21 +1141,21 @@ export const TodoItemDetail: React.FC<{
           </div>
 
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="flex w-[4.75rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Calendar size={14} />
               {t('todo:fields.dueDate')}
             </span>
             <div className="flex flex-1 items-center gap-1.5">
-              <button
+              <DsButton
                 type="button"
+                variant="ghost"
+                size="sm"
                 data-testid="todo-detail-due-date"
                 onClick={() => setCalendarOpen((v) => !v)}
                 aria-expanded={calendarOpen}
                 title={dueDate || undefined}
                 className={cn(
-                  'flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[var(--radius-shell-control)] px-2 py-1 text-left text-sm [@media(pointer:coarse)]:min-h-11',
-                  'transition-colors duration-150 hover:bg-[color:var(--interactive-hover)]',
-                  'focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:hsl(var(--primary))]',
+                  '!h-auto min-w-0 flex-1 !justify-between gap-1.5 rounded-[var(--radius-shell-control)] !px-2 !py-1 text-left text-sm font-normal [@media(pointer:coarse)]:!min-h-11',
                   dueDate ? 'text-foreground' : 'text-muted-foreground/70',
                 )}
               >
@@ -1167,7 +1171,7 @@ export const TodoItemDetail: React.FC<{
                     calendarOpen && 'rotate-180',
                   )}
                 />
-              </button>
+              </DsButton>
               {/* 重复任务需要锚定日期：开启重复时不提供一键清空 */}
               {dueDate && !repeatRule && (
                 <DsButton
@@ -1177,7 +1181,7 @@ export const TodoItemDetail: React.FC<{
                   onClick={clearDueDate}
                   aria-label={t('todo:reschedule.clear')}
                   title={t('todo:reschedule.clear')}
-                  className="!p-1 [@media(pointer:coarse)]:!p-3 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                  className="lg:h-6 lg:w-6"
                 >
                   <X size={13} />
                 </DsButton>
@@ -1202,24 +1206,22 @@ export const TodoItemDetail: React.FC<{
             </div>
           </div>
 
-          {/* 内联月历（选中即收起；Esc 也可收起） */}
+          {/* 内联月历（单列无外层套盒边框，选中即收起；Esc 也可收起） */}
           <InlineReveal open={calendarOpen}>
-            <div className={cn(CHIP_INDENT_CLASS, 'pb-1.5')}>
-              <span className="hidden w-[4.75rem] flex-shrink-0 sm:block" />
-              <div className="min-w-0 flex-1 rounded-[var(--radius-shell-control)] border border-[color:var(--border-default)] bg-[color:var(--surface-muted)]/40 p-2">
-                <MiniCalendar
-                  value={dueDate}
-                  onSelect={(date) => {
-                    applyDueDate(date);
-                    setCalendarOpen(false);
-                  }}
-                />
-              </div>
+            <div className="border-y border-border/25 py-2">
+              <MiniCalendar
+                value={dueDate}
+                onSelect={(date) => {
+                  applyDueDate(date);
+                  setCalendarOpen(false);
+                }}
+              />
             </div>
           </InlineReveal>
 
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="w-[4.75rem] flex-shrink-0 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <Clock size={14} />
               {t('todo:fields.dueTime')}
             </span>
             <Input
@@ -1237,7 +1239,7 @@ export const TodoItemDetail: React.FC<{
           </div>
 
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="flex w-[4.75rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Bell size={14} />
               {t('todo:fields.reminder')}
             </span>
@@ -1266,7 +1268,7 @@ export const TodoItemDetail: React.FC<{
                   iconOnly
                   onClick={() => applyReminder('')}
                   aria-label={t('todo:reminder.clear')}
-                  className="!p-1 [@media(pointer:coarse)]:!p-3 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                  className="lg:h-6 lg:w-6"
                 >
                   <X size={13} />
                 </DsButton>
@@ -1297,7 +1299,7 @@ export const TodoItemDetail: React.FC<{
           </InlineReveal>
 
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="flex w-[4.75rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Repeat size={14} />
               {t('todo:fields.repeat')}
             </span>
@@ -1307,7 +1309,7 @@ export const TodoItemDetail: React.FC<{
               onValueChange={handleRepeatChange}
               size="compact"
               className="flex-wrap"
-              itemClassName="!h-auto !px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
+              itemClassName="!h-auto !px-1.5 @[320px]/todo-detail:!px-2 !py-0.5 text-xs font-medium [@media(pointer:coarse)]:!min-h-11"
               options={REPEAT_OPTIONS.map((opt) => ({
                 value: opt.value,
                 title: t(opt.labelKey),
@@ -1319,7 +1321,7 @@ export const TodoItemDetail: React.FC<{
           {/* 重复任务清空到期日 → 已自动回填今天的内联提示 */}
           <InlineReveal open={repeatAnchorHint}>
             <div className="flex items-center gap-3 px-2 -mx-2 py-1">
-              <span className="w-[4.75rem] flex-shrink-0" />
+              <span className="w-[5.25rem] flex-shrink-0" />
               <span className="text-xs text-[color:hsl(var(--warning))]" role="status">
                 {t('todo:detail.repeatNeedsDueDate')}
               </span>
@@ -1329,7 +1331,8 @@ export const TodoItemDetail: React.FC<{
           {/* 自定义间隔：如「每 2 周」（weekdays 语义固定，不提供间隔） */}
           {repeatRule && repeatRule.freq !== 'weekdays' && (
             <div className={PROPERTY_ROW_CLASS}>
-              <span className="w-[4.75rem] flex-shrink-0 text-xs text-muted-foreground">
+              <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <ArrowsClockwise size={14} />
                 {t('todo:fields.repeatInterval')}
               </span>
               <div className="flex flex-1 items-center gap-2">
@@ -1356,7 +1359,7 @@ export const TodoItemDetail: React.FC<{
           {/* weekly：多选星期（如「每周一、三、五」） */}
           {repeatRule?.freq === 'weekly' && (
             <div className={PROPERTY_ROW_CLASS}>
-              <span className="hidden w-[4.75rem] flex-shrink-0 sm:block" />
+              <span className="hidden w-[5.25rem] flex-shrink-0 sm:block" />
               <div
                 className="flex flex-wrap items-center gap-1"
                 role="group"
@@ -1365,20 +1368,23 @@ export const TodoItemDetail: React.FC<{
                 {[1, 2, 3, 4, 5, 6, 0].map((day) => {
                   const active = repeatRule.byWeekday?.includes(day) ?? false;
                   return (
-                    <button
+                    <DsButton
                       key={day}
                       type="button"
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
                       aria-pressed={active}
                       onClick={() => handleToggleWeekday(day)}
                       className={cn(
-                        'h-11 w-11 rounded-full text-xs font-medium transition-colors duration-150 sm:h-6 sm:w-6 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11',
+                        'lg:h-6 lg:w-6 rounded-full !p-0 text-xs font-medium',
                         active
-                          ? 'bg-primary text-primary-foreground'
+                          ? '!bg-primary !text-primary-foreground hover:!bg-primary/90'
                           : 'bg-muted text-muted-foreground hover:bg-[color:var(--interactive-hover)]',
                       )}
                     >
                       {t(`todo:repeat.weekdayShort.${day}`)}
-                    </button>
+                    </DsButton>
                   );
                 })}
               </div>
@@ -1388,7 +1394,7 @@ export const TodoItemDetail: React.FC<{
           {/* 重复规则的人类可读摘要 + 下次出现预览（完成当前后将滚动到该日期） */}
           {repeatRule && (
             <div className="flex items-center gap-3 px-2 -mx-2 py-1">
-              <span className="w-[4.75rem] flex-shrink-0" />
+              <span className="w-[5.25rem] flex-shrink-0" />
               <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground/80">
                 <span className="font-medium text-muted-foreground">
                   {repeatRuleLabel(repeatRule, t)}
@@ -1404,7 +1410,7 @@ export const TodoItemDetail: React.FC<{
           )}
 
           <div className={cn(PROPERTY_ROW_CLASS, 'items-start')}>
-            <span className="flex w-[4.75rem] flex-shrink-0 items-center gap-1.5 pt-1.5 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 pt-1.5 text-xs text-muted-foreground">
               <Tag size={14} />
               {t('todo:fields.tags')}
             </span>
@@ -1412,7 +1418,7 @@ export const TodoItemDetail: React.FC<{
           </div>
 
           <div className={PROPERTY_ROW_CLASS}>
-            <span className="flex w-[4.75rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="flex w-[5.25rem] flex-shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Brain size={14} />
               {t('todo:fields.pomodoros')}
             </span>
@@ -1472,10 +1478,10 @@ export const TodoItemDetail: React.FC<{
             />
           </div>
         )}
-      </CustomScrollArea>
+      </div>
 
       {/* 底部安全区由 MobileDetailOverlay 容器统一兜底，此处不再重复叠加 */}
-      <div className="flex items-center justify-between gap-3 border-t border-border/35 px-4 py-3">
+      <div className="flex items-center justify-between gap-3 border-t border-border/35 px-5 py-3">
         {!confirmingDelete && (
           <span
             data-testid="todo-detail-updated-at"

@@ -50,7 +50,12 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
           {currentLabel}
         </DsButton>
       </PopoverTrigger>
-      <PopoverContent side="top" align="center" portal={false} className="bottom-full mb-2 min-w-[104px] p-1">
+      <PopoverContent
+        side="top"
+        align="center"
+        portal={false}
+        className="bottom-full mb-2 min-w-[108px] rounded-xl border border-border/45 bg-popover/95 p-1 shadow-md backdrop-blur-md"
+      >
         <div role="menu" aria-label={label}>
           {options.map((option) => (
             <DsButton
@@ -64,9 +69,10 @@ export const QualityMenu: React.FC<QualityMenuProps> = ({ options, value, onChan
                 if (option.value !== value) onChange(option.value);
               }}
               className={cn(
-                'flex h-auto w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-xs tabular-nums',
+                'flex h-auto w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-xs tabular-nums',
+                '[@media(pointer:coarse)]:min-h-11',
                 'hover:bg-[var(--interactive-hover)]',
-                option.value === value ? 'font-medium text-primary' : 'text-foreground',
+                option.value === value ? 'bg-primary/10 font-medium text-primary' : 'text-foreground',
               )}
             >
               <span>{option.label}</span>

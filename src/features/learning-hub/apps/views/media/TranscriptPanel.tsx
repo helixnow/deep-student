@@ -127,19 +127,21 @@ const CueBacklinkPill = memo(function CueBacklinkPill({ summary }: { summary: An
 
   return (
     <div ref={rootRef} className="relative" onPointerDown={stopPropagation} onMouseDown={stopPropagation} onMouseUp={stopPropagation} onDoubleClick={stopPropagation} onClick={stopPropagation}>
-      <button
+      <DsButton
         type="button"
+        variant="ghost"
+        size="sm"
         data-testid="cue-backlink-pill"
         aria-expanded={summary.edges.length > 1 ? open : undefined}
         onClick={() => {
           if (summary.edges.length === 1) reveal(summary.edges[0]);
           else setOpen((prev) => !prev);
         }}
-        className="inline-flex items-center gap-1.5 rounded-full border border-border/35 bg-card/90 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+        className="!h-auto !min-h-0 inline-flex items-center gap-1.5 rounded-full border border-border/35 bg-card/90 !px-2 !py-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground"
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
         <span className="font-mono tabular-nums">{countLabel}</span>
-      </button>
+      </DsButton>
       {open && (
         <div className="absolute right-0 top-full z-20 mt-1 min-w-[180px] max-w-[260px] rounded-lg border border-border/35 bg-card p-1.5 text-xs shadow-sm">
           <ul>
@@ -148,14 +150,16 @@ const CueBacklinkPill = memo(function CueBacklinkPill({ summary }: { summary: An
               return (
                 <li key={edge.edgeId}>
                   {index > 0 && <div className="mx-1.5 h-px bg-border/35" aria-hidden="true" />}
-                  <button
+                  <DsButton
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     onClick={() => reveal(edge)}
-                    className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-foreground/[0.04]"
+                    className="!h-auto w-full !justify-start gap-2 rounded-md !px-1.5 !py-1 text-left font-normal transition-colors hover:bg-foreground/[0.04]"
                   >
                     <Icon size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
                     <span className="min-w-0 flex-1 truncate">{edge.sourceLabel || countLabel}</span>
-                  </button>
+                  </DsButton>
                 </li>
               );
             })}
@@ -345,8 +349,8 @@ const TranscriptRow = memo(function TranscriptRow({
         ) : null}
         <span
           className={cn(
-            'mt-px shrink-0 select-none font-mono tabular-nums text-xs text-muted-foreground leading-5',
-            active && 'text-primary font-medium',
+            'mt-0.5 inline-flex min-w-[3.4rem] shrink-0 select-none items-center justify-end rounded bg-foreground/[0.035] px-1.5 py-0.5 font-mono text-2xs tabular-nums leading-4 text-muted-foreground',
+            active && 'bg-primary/12 text-primary font-medium',
           )}
         >
           {time}
@@ -354,7 +358,7 @@ const TranscriptRow = memo(function TranscriptRow({
         <span
           data-cue-text=""
           className={cn(
-            'min-w-0 flex-1 select-text break-words pr-6',
+            'min-w-0 flex-1 select-text break-words pr-6 sm:pr-12',
             TEXT_SIZE_CLASS[textSize],
             failed ? 'italic text-muted-foreground' : active ? 'text-foreground font-medium' : 'text-foreground/85',
           )}
@@ -363,25 +367,30 @@ const TranscriptRow = memo(function TranscriptRow({
         </span>
       </div>
       {!failed && !selecting && (
-        <button
+        <DsButton
           type="button"
+          variant="ghost"
+          size="sm"
+          iconOnly
           onClick={() => onCopy(seg)}
           aria-label={t('learningHub:mediaTranscript.copySegment')}
           title={t('learningHub:mediaTranscript.copySegment')}
           className={cn(
-            'absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground',
+            'absolute right-1 top-1 h-6 w-6 lg:h-6 lg:w-6 rounded-md text-muted-foreground',
             'opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 focus-visible:opacity-100',
             'hover:bg-[var(--interactive-hover)] hover:text-foreground',
-            'outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
             '[@media(pointer:coarse)]:hidden',
           )}
         >
           <Copy size={13} aria-hidden="true" />
-        </button>
+        </DsButton>
       )}
       {!failed && !selecting && onExcerptDragStart && (
-        <button
+        <DsButton
           type="button"
+          variant="ghost"
+          size="sm"
+          iconOnly
           draggable
           onDragStart={(event) => onExcerptDragStart(seg, event)}
           onDragEnd={onExcerptDragEnd}
@@ -389,15 +398,14 @@ const TranscriptRow = memo(function TranscriptRow({
           title={t('mediaStudio:interop.drag_cue')}
           data-testid="cue-drag-handle"
           className={cn(
-            'absolute right-8 top-1 flex h-6 w-6 cursor-grab items-center justify-center rounded-md text-muted-foreground',
+            'absolute right-8 top-1 h-6 w-6 lg:h-6 lg:w-6 cursor-grab rounded-md text-muted-foreground',
             'opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 focus-visible:opacity-100',
             'hover:bg-[var(--interactive-hover)] hover:text-foreground active:cursor-grabbing',
-            'outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
             '[@media(pointer:coarse)]:hidden',
           )}
         >
           <DotsSixVertical size={13} aria-hidden="true" />
-        </button>
+        </DsButton>
       )}
       {backlinks && backlinks.total > 0 && (
         <div className="flex justify-end px-2.5 pb-1">
@@ -522,9 +530,18 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
     const rowBottom = rowTop + row.offsetHeight;
     const viewTop = list.scrollTop;
     const viewBottom = viewTop + list.clientHeight;
-    if (!force && rowTop >= viewTop && rowBottom <= viewBottom) return;
-    // 当前段放在视口上 1/3，保留下文可读
-    list.scrollTop = Math.max(0, rowTop - list.clientHeight / 3);
+    const bandPadding = list.clientHeight * 0.18;
+    if (!force && rowTop >= viewTop + bandPadding && rowBottom <= viewBottom - bandPadding) return;
+    const targetTop = Math.max(0, rowTop - (list.clientHeight - row.offsetHeight) / 2);
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof list.scrollTo === 'function') {
+      list.scrollTo({ top: targetTop, behavior: prefersReduced ? 'auto' : 'smooth' });
+    } else {
+      list.scrollTop = targetTop;
+    }
   }, []);
 
   useEffect(() => {
@@ -874,19 +891,22 @@ export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
             )}
           />
           {query && (
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
+              iconOnly
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setQuery('')}
               aria-label={t('learningHub:mediaTranscript.clearSearch')}
-              className="absolute right-1.5 z-10 flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+              className="absolute right-1 z-10 h-5 w-5 lg:h-5 lg:w-5 rounded text-muted-foreground hover:text-foreground"
             >
               <X size={11} aria-hidden="true" />
-            </button>
+            </DsButton>
           )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          <span className="shrink-0 text-[11px] font-mono tabular-nums text-muted-foreground">
+          <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
             {searching
               ? t('learningHub:mediaTranscript.searchResults', { count: visibleSegments.length })
               : t('learningHub:mediaTranscript.segmentCount', { count: displaySegments.length })}

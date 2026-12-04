@@ -1,6 +1,6 @@
 import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { percentOf, ratioToPercent } from '@/components/stats';
 import { useReviewPlanStore } from '@/stores/reviewPlanStore';
 import type {
@@ -152,7 +152,11 @@ export const Sm2ReviewPanel: React.FC<Sm2ReviewPanelProps> = ({
   const isSessionActive = session.isActive && session.examId === examId;
 
   return (
-    <CustomScrollArea className="min-h-0 flex-1">
+    <ScrollArea
+      className="min-h-0 flex-1"
+      viewportClassName="h-full"
+      applyDefaultViewportClassName={false}
+    >
       <Suspense fallback={null}>
         {showCalendar ? (
           <ReviewCalendarView
@@ -172,7 +176,7 @@ export const Sm2ReviewPanel: React.FC<Sm2ReviewPanelProps> = ({
           />
         )}
       </Suspense>
-    </CustomScrollArea>
+    </ScrollArea>
   );
 };
 
@@ -215,7 +219,7 @@ export const StatsSummary: React.FC<{ stats: QuestionBankStats }> = ({ stats }) 
 
   return (
     <div
-      className="hidden md:flex items-center gap-2.5 pr-1 text-xs text-muted-foreground select-none"
+      className="hidden @[720px]/exam-content:flex items-center gap-2.5 pr-1 text-xs text-muted-foreground select-none"
       role="group"
       aria-label={t('exam.shell.statsSummary')}
     >

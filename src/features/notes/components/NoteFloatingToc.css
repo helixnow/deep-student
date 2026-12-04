@@ -175,7 +175,11 @@
   white-space: nowrap;
 }
 
-/* 窄容器 / 窄视口 / 触屏自动隐藏，确保绝不覆盖 708px 正文列 */
+/* 全宽模式 / 窄容器 / 窄视口 / 触屏自动隐藏，避免右侧悬浮目录遮挡正文 */
+.notes-crepe-shell:has(.notes-document-header[data-notes-full-width='true']) .notes-floating-toc {
+  display: none;
+}
+
 @container notes-shell (max-width: 860px) {
   .notes-floating-toc {
     display: none;

@@ -189,7 +189,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   const categoryToolbarContent = (
     <div
-      className="flex flex-wrap items-center justify-between gap-2 sm:border-t sm:border-border/30 sm:pt-2.5"
+      className="flex flex-wrap items-center justify-between gap-2 sm:border-t sm:border-border/30 sm:pt-2"
       data-testid="skills-audience-filter-bar"
     >
       <SegmentedControl<SkillAudienceCategory>
@@ -198,7 +198,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
         onValueChange={setActiveCategory}
         size="compact"
         className="flex w-full items-center gap-1 overflow-x-auto scrollbar-none sm:w-auto [&_.study-shell-segmented-thumb]:border-transparent"
-        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-2.5 !py-1.5 text-xs font-medium whitespace-nowrap sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:!px-2.5"
+        itemClassName="!h-auto !min-h-9 flex-1 justify-center !px-2.5 !py-1.5 text-xs font-medium whitespace-nowrap sm:!min-h-0 sm:flex-initial sm:!px-2.5 sm:!py-1"
         options={[
           {
             value: 'learning',

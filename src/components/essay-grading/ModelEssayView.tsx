@@ -4,9 +4,10 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { BookOpen, Copy, Check, TextT } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
@@ -88,7 +89,8 @@ export const ModelEssayView: React.FC<ModelEssayViewProps> = ({ essay, className
           aria-pressed={serif}
           onClick={() => setSerif((v) => !v)}
           className={cn(
-            'w-6 h-6 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11 transition-colors duration-150 motion-reduce:transition-none',
+            coarseHitClassFor24,
+            'w-6 h-6 transition-colors duration-150 motion-reduce:transition-none',
             serif ? 'bg-primary/10 text-primary' : 'text-muted-foreground/50 hover:text-foreground'
           )}
         >
@@ -100,7 +102,8 @@ export const ModelEssayView: React.FC<ModelEssayViewProps> = ({ essay, className
           aria-label={copied ? t('essay_grading:sections.copied') : t('common:copy')}
           onClick={() => { void handleCopy(); }}
           className={cn(
-            'h-6 px-1.5 gap-1 text-xs [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:px-2.5 transition-colors duration-200 motion-reduce:transition-none',
+            coarseHitClassFor24,
+            'h-6 px-1.5 gap-1 text-xs transition-colors duration-200 motion-reduce:transition-none',
             copied
               ? 'text-success hover:text-success'
               : 'text-muted-foreground/50 hover:text-foreground'
@@ -112,10 +115,10 @@ export const ModelEssayView: React.FC<ModelEssayViewProps> = ({ essay, className
       </div>
 
       {/* 正文：纸感阅读表面 + 首行缩进 + 段间距，可选 serif */}
-      <div className="rounded-xl border border-border/35 bg-foreground/[0.015] px-6 py-5">
+      <div className="rounded-xl border border-border/35 bg-card/30 px-6 py-5">
         <div
           className={cn(
-            'text-[15px] leading-[1.9] text-foreground/85 space-y-3',
+            'text-sm sm:text-base leading-[1.9] text-foreground/85 space-y-3',
             serif && 'font-serif'
           )}
         >

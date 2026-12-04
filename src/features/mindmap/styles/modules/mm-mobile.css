@@ -345,9 +345,8 @@
   }
 
   .mm-recite-status-bar {
-    max-height: min(34dvh, 180px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    height: 44px;
+    overflow-y: hidden;
     padding-right: 8px;
     padding-left: 8px;
   }

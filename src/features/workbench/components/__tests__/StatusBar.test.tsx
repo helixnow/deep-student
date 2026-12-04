@@ -168,7 +168,7 @@ describe('StatusBar 信号项可见性', () => {
     // 无焦点窗口 → 聚焦应用菜单显示默认名（品牌钮只留 logo）
     expect(screen.getByText('学习桌面')).toBeTruthy();
     expect(screen.getByTestId('wb-menubar-command')).toBeTruthy();
-    expect(screen.getByTestId('wb-menubar-settings')).toBeTruthy();
+    expect(screen.queryByTestId('wb-menubar-settings')).toBeNull();
     expect(screen.queryByTestId('wb-menubar-pomodoro')).toBeNull();
     expect(screen.queryByTestId('wb-menubar-flashcards')).toBeNull();
     expect(screen.queryByTestId('wb-menubar-anki-tasks')).toBeNull();
@@ -177,12 +177,6 @@ describe('StatusBar 信号项可见性', () => {
     expect(screen.getByTestId('wb-menubar-appmenu')).toBeTruthy();
     expect(screen.getByTestId('wb-menubar-windowmenu')).toBeTruthy();
     expect(screen.getByTestId('wb-menubar-clock')).toBeTruthy();
-  });
-
-  it('设置入口打开 settings 应用', () => {
-    render(<StatusBar />);
-    fireEvent.click(screen.getByTestId('wb-menubar-settings'));
-    expect(launchSpy).toHaveBeenCalledWith({ typeId: 'settings', reason: 'api' });
   });
 
   it('定时任务入口常驻并打开待办自动化视图', () => {

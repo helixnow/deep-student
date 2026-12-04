@@ -14,10 +14,10 @@ describe('ModernSidebar session indicators', () => {
     // 57bf33a41 重构：三态指示器收敛进单个 hover 让位包装 span，
     // 外层守卫为 || 三选一，内层按 streaming > blocking > unread 链式分派。
     const rightSlotBranch = modernSidebarSource.match(
-      /rightSlot=\{isSessionStreaming \|\| hasBlockingInteraction \|\| hasUnreadAssistantReply \? \([\s\S]*?\) : \(\s*<span className="ml-1 shrink-0 text-\[11px\]/
+      /rightSlot=\{isSessionStreaming \|\| hasBlockingInteraction \|\| hasUnreadAssistantReply \? \([\s\S]*?\) : \(\s*<span className="ml-1 shrink-0 text-2xs/
     )?.[0] ?? '';
     const archiveActionBranch = modernSidebarSource.match(
-      /\{!collapsed && !isSessionStreaming && !hasBlockingInteraction && !hasUnreadAssistantReply && \([\s\S]*?<CommonTooltip content=\{isConfirmingArchive/
+      /\{!collapsed && !isSessionStreaming && !hasBlockingInteraction && !hasUnreadAssistantReply && \([\s\S]*?<TooltipContent side="right">\s*\{isConfirmingArchive/
     )?.[0] ?? '';
 
     expect(modernSidebarSource).toContain('useSessionSidebarIndicators');

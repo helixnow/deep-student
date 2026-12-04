@@ -1,14 +1,23 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { render, waitFor } from '@testing-library/react';
+import { DEFAULT_RENDERER_CAPABILITIES } from '../rendererCapabilities';
 import { MarkdownRenderer } from '../MarkdownRenderer';
 
 vi.mock('@tauri-apps/api/core', () => ({
   convertFileSrc: (path: string) => `asset://mock${path}`,
 }));
+vi.mock('../rendererCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../rendererCapabilities')>();
+  return {
+    ...actual,
+    useRendererCapabilities: () => ({ ...actual.DEFAULT_RENDERER_CAPABILITIES, chemicalStructures: true }),
+  };
+});
 
 describe('MarkdownRenderer code block fidelity', () => {
-  it('turns inline SMILES into a controlled molecule placeholder', async () => {
+  it('turns inline SMILES into a controlled molecule placeholder when enabled', async () => {
+    expect(DEFAULT_RENDERER_CAPABILITIES.chemicalStructures).toBe(false);
     const { container } = render(
       <MarkdownRenderer content={'苯的结构为 \\smiles{c1ccccc1}。'} />
     );

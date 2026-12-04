@@ -51,8 +51,8 @@ describe('workbench Windows chrome layout contract', () => {
     expect(macRuleEnd).toBeGreaterThan(macRuleStart);
     const macRule = statusBarCssSource.slice(macRuleStart, macRuleEnd);
 
-    // fallback 与 workbench.tokens.css 的 --wb-macos-traffic-lights-inset: 72px 同值
-    expect(macRule).toContain('padding-left: var(--wb-macos-traffic-lights-inset, 72px);');
+    // fallback 与 workbench.tokens.css 的 --wb-macos-traffic-lights-inset: 76px 同值
+    expect(macRule).toContain('padding-left: var(--wb-macos-traffic-lights-inset, 76px);');
     expect(macRule).not.toContain('--wb-menubar-chrome-inset');
   });
 });

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { SourceInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import {
-  buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHEMISTRY_RENDERING_RULES,
-  CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, LATEX_RULES, LEARNER_COMMUNICATION_RULES,
+  buildSystemPromptWithProfileAndAgents, CanvasNoteInfo, CHART_RENDERING_RULES, CHEMISTRY_RENDERING_RULES,
+  CITATION_GUIDE, DEFAULT_RENDERER_CAPABILITIES, DEFAULT_SYSTEM_PROMPT, GRAPHVIZ_RENDERING_RULES, LATEX_RULES, LEARNER_COMMUNICATION_RULES,
   MAX_NOTE_HEADING_CHARS, MAX_NOTE_HEADING_COUNT,
   MEMORY_KERNEL_PACING_RULE, MEMORY_KERNEL_PACING_RULE_EN,
   parseRendererCapabilities, PromptBuilder, RESPONSE_LANGUAGE_RULE, sourceTypeLabel,
@@ -54,13 +54,14 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
 
   it('test_renderer_rules_follow_enabled_capabilities', () => {
     const disabled = new PromptBuilder(null)
-      .withRendererCapabilities({ ...DEFAULT_RENDERER_CAPABILITIES, chemicalStructures: false })
+      .withRendererCapabilities({ ...DEFAULT_RENDERER_CAPABILITIES, charts: false, graphviz: false })
       .build();
     expect(disabled).not.toContain('<chemistry_rendering_rules');
     expect(disabled).not.toContain('<chart_rendering_rules');
+    expect(disabled).not.toContain('<graphviz_rendering_rules');
 
     const enabled = new PromptBuilder(null)
-      .withRendererCapabilities({ ...DEFAULT_RENDERER_CAPABILITIES, charts: true, graphviz: true })
+      .withRendererCapabilities({ ...DEFAULT_RENDERER_CAPABILITIES, chemicalStructures: true })
       .build();
     expect(enabled).toContain('<chemistry_rendering_rules');
     expect(enabled).toContain('<chart_rendering_rules');
@@ -166,7 +167,7 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       .withContextTypeHints(['- <hint>'])
       .build();
 
-    const expected = `${LATEX_RULES}\n\n${CHEMISTRY_RENDERING_RULES}\n\n`
+    const expected = `${LATEX_RULES}\n\n${CHART_RENDERING_RULES}\n\n${GRAPHVIZ_RENDERING_RULES}\n\n`
       + `<system_instructions>\nBASE-SYS\n</system_instructions>\n\n${RESPONSE_LANGUAGE_RULE}\n\n`
       + `${LEARNER_COMMUNICATION_RULES}\n\n`
       + '<project_agents_instructions>\nAGENTS 常驻指令\n</project_agents_instructions>\n\n'
@@ -309,8 +310,11 @@ describe('chat_v2/prompt_builder.rs::tests', () => {
       expect(parseRendererCapabilities(JSON.stringify({ [capabilityKey]: 'yes' })))
         .toEqual(DEFAULT_RENDERER_CAPABILITIES);
     }
-    expect(parseRendererCapabilities('{"charts":true}')).toEqual({
-      ...DEFAULT_RENDERER_CAPABILITIES, charts: true,
+    expect(parseRendererCapabilities('{"charts":false}')).toEqual({
+      ...DEFAULT_RENDERER_CAPABILITIES, charts: false,
+    });
+    expect(parseRendererCapabilities('{"chemicalStructures":true}')).toEqual({
+      ...DEFAULT_RENDERER_CAPABILITIES, chemicalStructures: true,
     });
     expect(parseRendererCapabilities('{"molecular3d":true}')).toEqual({
       ...DEFAULT_RENDERER_CAPABILITIES, molecular3d: true,

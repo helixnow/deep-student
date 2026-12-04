@@ -450,7 +450,7 @@
 
 /* ===== Notes Top Chrome & Header Toolbar ===== */
 .notes-editor-header-section {
-  min-height: 36px;
+  min-height: 0;
   border-bottom: 1px solid transparent;
   background: hsl(var(--background) / 96%);
   transition: border-color 150ms ease;

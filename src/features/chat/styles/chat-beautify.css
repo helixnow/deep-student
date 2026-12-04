@@ -239,14 +239,13 @@
   display: none !important;
 }
 
-/* --chat-thread-max-w 含占比分支（max(44rem, ratio%)，见 shadcn-variables.css）：
+/* 与 --chat-thread-max-w（clamp(40rem, ratio%, 48rem)）严格同源：
    空态 stack 与加载骨架的 padding 挂在 thread shell 自身（px-4 md:px-8），其
-   max-width 百分比基数是未减 padding 的父宽，需按 (父宽−4rem)×占比 计算才能与
-   消息列/输入栏（padding 在父级）对齐；44rem 兜底保证窄屏行为一致（占比分支
-   算出的更小值被 max 丢弃）。 */
+   max-width 百分比基数是未减 padding 的父宽，按 (父宽−4rem)×占比 并在 48rem 封顶，
+   彻底消除大屏下空态输入框向首条消息切换时的宽度暴缩跳变。 */
 .chat-v2 .chat-empty-composer-layout__stack,
 .chat-v2 [data-slot='chat-loading-shell'] {
-  max-width: max(44rem, calc((100% - 4rem) * var(--chat-thread-ratio, 80) / 100));
+  max-width: clamp(40rem, calc((100% - 4rem) * var(--chat-thread-ratio, 80) / 100), 48rem);
 }
 
 .chat-v2 [data-slot="chat-loading-shell"] {
@@ -355,22 +354,32 @@
   margin: var(--chat-md-paragraph-gap) 0;
 }
 
-.chat-v2 .message.assistant .message-content .markdown-content h1 {
+:where(.chat-v2) .message.assistant .message-content .markdown-content h1 {
   font-size: calc(var(--chat-heading-font-size) * 1.55);
   font-weight: var(--chat-heading-font-weight);
   margin: calc(var(--chat-md-heading-top-gap) * 1.2) 0 var(--chat-md-heading-bottom-gap);
 }
 
-.chat-v2 .message.assistant .message-content .markdown-content h2 {
+:where(.chat-v2) .message.assistant .message-content .markdown-content h2 {
   font-size: var(--chat-heading-h2-font-size);
   font-weight: var(--chat-heading-font-weight);
   margin: var(--chat-md-heading-top-gap) 0 var(--chat-md-heading-bottom-gap);
 }
 
-.chat-v2 .message.assistant .message-content .markdown-content h3 {
+:where(.chat-v2) .message.assistant .message-content .markdown-content h3 {
   font-size: var(--chat-heading-h3-font-size);
   font-weight: var(--chat-heading-font-weight);
-  margin: calc(var(--chat-md-heading-top-gap) * 0.8) 0 var(--chat-md-heading-bottom-gap);
+  margin: calc(var(--chat-md-heading-top-gap) * 0.8) 0 calc(var(--chat-md-heading-bottom-gap) * 0.9);
+}
+
+:where(.chat-v2) .message.assistant .message-content .markdown-content h4 {
+  font-size: var(--chat-heading-h4-font-size);
+  font-weight: var(--chat-heading-font-weight);
+  margin: calc(var(--chat-md-heading-top-gap) * 0.65) 0 calc(var(--chat-md-heading-bottom-gap) * 0.8);
+}
+
+:where(.chat-v2) .message.assistant .message-content .markdown-content > :is(h1, h2, h3, h4):first-child {
+  margin-top: 0;
 }
 
 /* Blockquote 在 assistant 消息中保持 markdown.css 的中性边框 + 圆角设计，

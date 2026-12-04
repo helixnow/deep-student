@@ -218,7 +218,7 @@ const SettingsAppWindow: React.FC<AppWindowProps> = ({
   return (
     <div
       ref={ref}
-      className="h-full min-h-0 w-full min-w-0 overflow-hidden bg-background"
+      className="h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--wb-window-bg)]"
       style={SHELL_VAR_RESET}
       data-wb-sys-app="settings"
       data-wb-settings-host

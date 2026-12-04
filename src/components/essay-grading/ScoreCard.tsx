@@ -3,9 +3,9 @@
  * 简洁、留白、细线边框、语义色 token
  * 支持：圆环动画、分数滚动、维度条加载动画、维度雷达图（≥3 维）
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import type { ParsedScore, DimensionScore } from '../../essay-grading/streamingMarkerParser';
 import type { GradeCode } from '../../essay-grading/types';
 import { wrapRadarLabel } from './radarLabel';
@@ -352,10 +352,15 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
   const [chartMode, setChartMode] = useState<'bars' | 'radar'>('bars');
   const showRadar = canShowRadar && chartMode === 'radar';
 
+  const hasDimensionComments = useMemo(
+    () => dimensions.some((dim) => Boolean(dim.comment?.trim())),
+    [dimensions],
+  );
+
   return (
     <div
       className={cn(
-        'mb-6',
+        '@container/score-card mb-6',
         resolvedStaleRubric && 'rounded-xl border border-warning/45 bg-warning/[0.05] p-4',
         className,
       )}
@@ -376,11 +381,11 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
       <div className="essay-score-header flex items-center justify-between gap-3 border-b border-border/35 pb-4 mb-4">
         <div className="flex items-baseline gap-2.5 min-w-0">
           <span className="text-xs font-medium text-muted-foreground/75 shrink-0">{t('score.total')}</span>
-          <div className="flex items-baseline gap-1">
-            <span className={cn('text-3xl font-mono font-semibold tabular-nums tracking-tight leading-none', gradeText)}>
+          <div className="flex items-baseline gap-1 font-mono tabular-nums">
+            <span className={cn('text-3xl sm:text-4xl font-semibold tabular-nums tracking-tight leading-none', gradeText)}>
               {displayTotal}
             </span>
-            <span className="text-sm font-mono tabular-nums text-muted-foreground/55">
+            <span className="text-sm tabular-nums text-muted-foreground/60">
               /{displayMaxTotal}
             </span>
           </div>
@@ -409,7 +414,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
 
       {/* 分项评分 */}
       {score.dimensions.length > 0 && (
-        <div className="space-y-4">
+        <div className="space-y-3.5">
           <div className="flex items-center justify-between">
             <div className="text-xs font-medium text-muted-foreground/70 uppercase tracking-wide">
               {t('score.dimensions')}
@@ -424,7 +429,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
                   aria-pressed={chartMode === 'bars'}
                   onClick={() => setChartMode('bars')}
                   className={cn(
-                    'w-6 h-6 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11',
+                    'w-6 h-6',
                     chartMode === 'bars'
                       ? 'bg-primary/10 text-primary'
                       : 'text-muted-foreground/50 hover:text-foreground'
@@ -440,7 +445,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
                   aria-pressed={chartMode === 'radar'}
                   onClick={() => setChartMode('radar')}
                   className={cn(
-                    'w-6 h-6 [@media(pointer:coarse)]:!w-11 [@media(pointer:coarse)]:!h-11',
+                    'w-6 h-6',
                     chartMode === 'radar'
                       ? 'bg-primary/10 text-primary'
                       : 'text-muted-foreground/50 hover:text-foreground'
@@ -478,19 +483,23 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
               </div>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className={cn(
+              hasDimensionComments
+                ? 'space-y-3'
+                : 'grid grid-cols-1 gap-x-5 gap-y-2.5 @[480px]/score-card:grid-cols-2',
+            )}>
               {dimensions.map((dim, index) => {
                 const dimPct = safePercentage(dim.score, dim.maxScore);
                 const dimGrade = getGradeCodeFromPercentage(dimPct);
                 return (
-                  <div key={index} className="group">
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span className="text-sm text-foreground/80">{dim.name}</span>{' '}
-                      <span className="text-sm font-mono tabular-nums">
+                  <div key={index} className="group min-w-0">
+                    <div className="flex items-baseline justify-between gap-2 mb-1.5">
+                      <span className="min-w-0 truncate text-sm text-foreground/85" title={dim.name}>{dim.name}</span>
+                      <span className="shrink-0 text-sm font-mono tabular-nums">
                         <span className={cn('font-medium', isIeltsBand ? 'text-primary' : GRADE_TEXT_CLASS[dimGrade])}>
                           {formatEssayScore(dim.score)}
                         </span>
-                        <span className="text-muted-foreground/50">/{formatEssayScore(dim.maxScore)}</span>
+                        <span className="text-muted-foreground/55">/{formatEssayScore(dim.maxScore)}</span>
                       </span>
                     </div>
                     <div className="h-[3px] bg-foreground/[0.06] rounded-full overflow-hidden">
@@ -503,7 +512,7 @@ export const ScoreCard: React.FC<ScoreCardProps> = ({ score, className, gradingM
                       />
                     </div>
                     {dim.comment && (
-                      <div className="mt-1.5 text-xs text-muted-foreground/60 leading-relaxed">
+                      <div className="mt-1.5 text-xs text-muted-foreground/65 leading-relaxed">
                         {dim.comment}
                       </div>
                     )}

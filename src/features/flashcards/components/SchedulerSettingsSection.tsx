@@ -32,7 +32,7 @@ const LIMIT_MAX = 9999;
 const RETENTION_MIN = 0.5;
 const RETENTION_MAX = 0.99;
 
-const INPUT_CLASS = 'h-8 w-full text-sm';
+const INPUT_CLASS = 'h-9 w-full text-base sm:text-sm';
 const LABEL_CLASS = 'flex min-w-0 flex-col gap-1 text-xs font-medium text-muted-foreground';
 
 export interface SchedulerSettingsSectionProps {
@@ -248,7 +248,7 @@ export const SchedulerSettingsSection: React.FC<SchedulerSettingsSectionProps> =
         disabled={saving}
         onValueChange={(value) => setDraft(key, value as Drafts[K])}
       >
-        <SelectTrigger className="h-8 w-full text-sm" aria-label={label}>
+        <SelectTrigger className="h-9 w-full text-base sm:text-sm" aria-label={label}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -403,12 +403,12 @@ export const SchedulerSettingsSection: React.FC<SchedulerSettingsSectionProps> =
       <div className="flex flex-wrap items-center gap-3 border-t border-border/60 pt-3">
         <DsButton
           type="button"
-          variant="ghost"
+          variant="primary"
           size="sm"
           disabled={saving || !dirty}
           onClick={() => void handleSave()}
           className={cn(
-            'rounded-xl border border-primary/40 bg-primary/15 px-4 text-xs font-medium text-primary hover:bg-primary/25',
+            'wb-fcx-cta-primary rounded-lg px-4 text-xs font-medium',
             'disabled:border-border/50 disabled:bg-muted/40 disabled:text-muted-foreground',
           )}
         >

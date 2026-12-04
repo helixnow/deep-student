@@ -56,26 +56,23 @@
   /* 玻璃外轮廓发丝线（不再画双层白内边，由 .wb-glass-rim::before 独占 0.5px 菲涅尔细边） */
   --wb-glass-edge: 0 0 0 0.5px hsl(var(--shadow-base, 0 0% 0%) / 5%);
 
-  /* ==== 圆角阶梯（统一档位；组件禁止再写字面量圆角） ================== */
+  /* ==== 圆角三阶统一规范（12px 小控件菜单 / 18px 桌面小组件与 Dock / 22px 窗口与浮层） ==== */
   --wb-radius-xs: 6px;   /* menubar item / kbd 键帽 */
   --wb-radius-sm: 8px;   /* 小控件 / chip / 菜单行 */
-  --wb-radius-md: 12px;  /* dock item / compact 窗 / 小面板 */
-  --wb-radius-lg: 14px;  /* 菜单 / dock 弹层 / switcher cell */
-  --wb-radius-xl: 18px;  /* 窗 / overlay / Spotlight 面板 */
-  --wb-radius-2xl: 22px; /* dock 药丸 / switcher bar */
+  --wb-radius-md: 12px;  /* 一阶：dock item / 菜单弹层 / compact 窗 */
+  --wb-radius-lg: 12px;  /* 对齐一阶 12px */
+  --wb-radius-xl: 18px;  /* 二阶：桌面小组件 / Dock 托盘 */
+  --wb-radius-2xl: 22px; /* 三阶：窗口本体 / Spotlight / 控制中心大浮层 */
 
-  /* ==== 窗口 chrome（圆角分档，别名指向阶梯） ======================== */
-  /* compact/min：无 toolbar 或紧凑面；默认窗走 toolbar 档（多数有标题栏）。
-   * 窗本体 20px：对标 Tahoe 更软的窗角（介于 xl/2xl 之间；maximized 时
-   * 由 WindowShell.css 收束为 0） */
+  /* ==== 窗口 chrome（圆角分档，别名指向三阶） ======================== */
   --wb-window-radius-compact: var(--wb-radius-md);
-  --wb-window-radius: 20px;
-  --wb-window-radius-toolbar: 20px;
-  /* 菜单 / HUD 浮层；cheat/sheet 与窗 toolbar 档对齐 */
-  --wb-menu-radius: var(--wb-radius-lg);
-  --wb-overlay-radius: var(--wb-radius-xl);
-  /* 内容区一律不透明（设计文档 §6.5） */
-  --wb-window-bg: var(--surface-elevated, hsl(var(--card)));
+  --wb-window-radius: var(--wb-radius-2xl);
+  --wb-window-radius-toolbar: var(--wb-radius-2xl);
+  /* 菜单 / HUD 浮层 */
+  --wb-menu-radius: var(--wb-radius-md);
+  --wb-overlay-radius: var(--wb-radius-2xl);
+  /* 窗口底色统一对齐应用正文 --background，彻底消除标题栏/侧栏/正文色差接缝 */
+  --wb-window-bg: hsl(var(--background));
   --wb-window-border: color-mix(in hsl, hsl(var(--border)) 72%, transparent 28%);
   /* 外圈 1px 亮描边模拟玻璃壳厚度，暗色下换白色微光 */
   --wb-window-rim: rgba(255, 255, 255, 0.55);
@@ -126,17 +123,17 @@
   /* 与 core/metrics.ts TITLEBAR_HEIGHT 同源（单一真相对，改动必须两处同步）。
    * 子应用安全区（顶部 padding / sticky 偏移）一律引用本 token，禁止散写 38px。 */
   --wb-titlebar-height: 38px;
-  /* 标题栏 = 窗口顶部的一层薄玻璃 tint（叠在不透明内容之上） */
-  --wb-titlebar-bg: color-mix(in hsl, hsl(var(--card)) 55%, transparent 45%);
-  --wb-titlebar-border: color-mix(in hsl, hsl(var(--border)) 45%, transparent 55%);
+  /* 标题栏与窗口内容底色合一，消除深浅色接缝 */
+  --wb-titlebar-bg: var(--wb-window-bg);
+  --wb-titlebar-border: color-mix(in hsl, hsl(var(--border)) 38%, transparent 62%);
   --wb-titlebar-fg: var(--text-primary, hsl(var(--foreground)));
   --wb-titlebar-fg-idle: var(--text-muted, hsl(var(--muted-foreground)));
 
-  /* ==== 三键（macOS 红黄绿） ======================================== */
+  /* ==== 三键（macOS 红黄绿：14px 同心内边距） ======================== */
   --wb-traffic-size: 12px;
   --wb-traffic-gap: 8px;
-  /* 红绿灯区宽度：三键 + gap + titlebar 左右 padding，供内嵌工具栏避让 */
-  --wb-macos-traffic-lights-inset: 72px;
+  /* 红绿灯区宽度：14px 左内距 + 三键(36px) + 间距(16px) + 10px 留白 = 76px */
+  --wb-macos-traffic-lights-inset: 76px;
   --wb-traffic-close: #ff5f57;
   --wb-traffic-close-border: #e0443e;
   --wb-traffic-min: #febc2e;
@@ -235,7 +232,7 @@
   /* The outer app shell deliberately collapses its legacy titlebar to 0 in
    * Workbench mode. Keep this independent so the Workbench menu bar remains
    * the single 40px layout boundary for every window arrangement. */
-  --wb-menubar-height: 34px;
+  --wb-menubar-height: 32px;
 
   /* 对标 Tahoe / macOS 27 透明菜单栏：fill 随 clarity 动态调节，底缘边界极致柔化使壁纸自然延展至顶部；
    * reduced/minimal 档在下方降级块单独回填实底 */
@@ -340,8 +337,8 @@
     0 12px 32px rgba(0, 0, 0, 0.38);
   --wb-focus-ring-color: hsl(var(--primary) / 0.75);
 
-  --wb-titlebar-bg: color-mix(in hsl, hsl(var(--card)) 45%, transparent 55%);
-  --wb-titlebar-border: color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
+  --wb-titlebar-bg: var(--wb-window-bg);
+  --wb-titlebar-border: color-mix(in hsl, hsl(var(--border)) 48%, transparent 52%);
 
   --wb-traffic-glyph: rgba(0, 0, 0, 0.62);
 
@@ -446,7 +443,7 @@
   --wb-dock-bg: var(--wb-glass-bg-strong);
   --wb-dock-liquid-bg: var(--wb-dock-bg);
   --wb-dock-liquid-shadow: var(--wb-dock-shadow);
-  --wb-titlebar-bg: color-mix(in hsl, hsl(var(--card)) 92%, transparent 8%);
+  --wb-titlebar-bg: var(--wb-window-bg);
   --wb-expose-backdrop-bg: hsl(var(--background) / 0.82);
   /* 透明菜单栏在无 blur 档不可读：回填实底 */
   --wb-menubar-bg: var(--wb-glass-bg);
@@ -468,7 +465,7 @@
   --wb-glass-sheen: none;
   --wb-glass-grain: none;
   --wb-glass-edge: none;
-  --wb-titlebar-bg: hsl(var(--card));
+  --wb-titlebar-bg: var(--wb-window-bg);
   --wb-expose-backdrop-bg: hsl(var(--background) / 0.92);
   --wb-wallpaper-scrim: none;
   --wb-menubar-bg: hsl(var(--card));

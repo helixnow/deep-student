@@ -32,19 +32,19 @@ describe('chat thread width ratio preference contract', () => {
     'utf8',
   );
 
-  it('keeps the ratio on the single --chat-thread-max-w token with 40rem floor and 46rem cap', () => {
+  it('keeps the ratio on the single --chat-thread-max-w token with 40rem floor and 48rem cap', () => {
     expect(shadcnVarsSource).toContain('--chat-thread-ratio: 80;');
     expect(shadcnVarsSource).toContain(
-      '--chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 46rem);',
+      '--chat-thread-max-w: clamp(40rem, calc(1% * var(--chat-thread-ratio)), 48rem);',
     );
     expect(configSource).toContain("CHAT_THREAD_WIDTH_RATIO_STORAGE_KEY = 'chat.threadWidthRatio'");
     expect(configSource).toContain("'--chat-thread-ratio'");
     expect(configSource).toContain('DEFAULT_CHAT_THREAD_WIDTH_RATIO = 80');
   });
 
-  it('aligns padding-on-shell surfaces (empty stack / loading skeleton) with the ratio', () => {
+  it('aligns padding-on-shell surfaces (empty stack / loading skeleton) with the ratio and 48rem cap', () => {
     expect(beautifySource).toContain(
-      'max-width: max(44rem, calc((100% - 4rem) * var(--chat-thread-ratio, 80) / 100));',
+      'max-width: clamp(40rem, calc((100% - 4rem) * var(--chat-thread-ratio, 80) / 100), 48rem);',
     );
     // 空态布局内层 thread 表面解禁，避免占比逐层收窄
     expect(beautifySource).toContain(

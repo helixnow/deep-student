@@ -13,7 +13,7 @@ import {
 import { onPracticeSubmitted, practiceApi, type PracticeSummary } from '@/api/practiceApi';
 import type { GeneratedPaper } from '@/stores/questionBankStore';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { MarkdownRenderer } from '@/features/chat/components/renderers';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -92,8 +92,12 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
     }
   };
   return (
-    <CustomScrollArea className="h-full" viewportClassName="space-y-4 p-4">
-      <div className="flex flex-wrap items-center gap-2">
+    <ScrollArea
+      className="h-full"
+      viewportClassName="h-full space-y-4 p-4"
+      applyDefaultViewportClassName={false}
+    >
+      <div className="mx-auto flex w-full max-w-[52rem] flex-wrap items-center gap-2">
         {(creating || selected) && (
           <DsButton
             variant="ghost"
@@ -119,7 +123,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
         )}
       </div>
       {error && (
-        <p role="alert" className="break-words text-sm text-destructive">
+        <p role="alert" className="mx-auto max-w-[52rem] break-words text-sm text-destructive">
           {error}
         </p>
       )}
@@ -137,7 +141,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
         </Suspense>
       ) : selected ? (
         <>
-          <div className="flex flex-wrap items-center gap-3 border-b border-border/35 pb-3">
+          <div className="mx-auto flex w-full max-w-[52rem] flex-wrap items-center gap-3 border-b border-border/35 pb-3">
             {!readOnly && (
               <DsButton size="sm" onClick={() => onStartPaper(selected)}>
                 <Play size={16} />
@@ -148,7 +152,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
               aria-label={t('paper.exportFormat')}
               value={format}
               onChange={(e) => setFormat(e.target.value as typeof format)}
-              className="min-h-8 rounded-lg border border-border/50 bg-background px-2.5 text-xs"
+              className="min-h-[var(--touch-target-size)] sm:min-h-8 rounded-lg border border-border/50 bg-background px-2.5 text-base sm:text-xs"
             >
               {['pdf', 'word', 'markdown'].map((f) => (
                 <option key={f} value={f}>
@@ -178,12 +182,14 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
               disabled={busy}
               onClick={() => void exportPaper(selected)}
             >
-              {busy ? <CircleNotch size={16} className="animate-spin" /> : <Download size={16} />}
+              {busy ? <CircleNotch size={16} className="animate-spin motion-reduce:animate-none" /> : <Download size={16} />}
               {t('paper.export')}
             </DsButton>
           </div>
-          <PracticeRecords scopeId={examId} paperId={selected.id} onOpen={onOpenPractice} readOnly={readOnly} />
-          <div className="mx-auto max-w-3xl divide-y divide-border/35">
+          <div className="mx-auto w-full max-w-[52rem]">
+            <PracticeRecords scopeId={examId} paperId={selected.id} onOpen={onOpenPractice} readOnly={readOnly} />
+          </div>
+          <div className="mx-auto w-full max-w-[52rem] rounded-xl border border-border/45 bg-card/50 px-5 shadow-sm divide-y divide-border/35">
             {selected.questions.map((q, index) => (
               <section key={q.id} className="space-y-3 py-5">
                 <div className="flex items-center gap-2">
@@ -195,7 +201,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                   </span>
                 </div>
                 {!!q.materials?.length && <QuestionMaterialView materials={q.materials} />}
-                <div className="max-w-[74ch] text-[16px] leading-[1.72] text-foreground">
+                <div className="max-w-[50rem] text-base leading-[1.72] text-foreground [&_.katex]:leading-normal">
                   <MarkdownRenderer content={q.content} />
                 </div>
                 {q.options?.map((o) => (
@@ -209,7 +215,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
           </div>
         </>
       ) : (
-        <>
+        <div className="mx-auto w-full max-w-[52rem] space-y-2">
           {!papers.length && (
             <div className="py-12 text-center text-sm text-muted-foreground">
               <FileText size={28} className="mx-auto mb-3 opacity-40" />
@@ -244,7 +250,7 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
                     >
                       <input
                         aria-label={t('paper.paperTitle')}
-                        className="min-w-0 flex-1 rounded-lg border border-border/50 bg-background px-2.5 py-1 text-sm"
+                        className="min-w-0 flex-1 rounded-lg border border-border/50 bg-background px-2.5 py-1 text-base sm:text-sm"
                         value={title}
                         maxLength={200}
                         disabled={renamingBusy}
@@ -346,8 +352,8 @@ export default function PaperLibrary({ examId, readOnly, onStartPaper, onOpenPra
               </div>
             ))}
           </div>
-        </>
+        </div>
       )}
-    </CustomScrollArea>
+    </ScrollArea>
   );
 }

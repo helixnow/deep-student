@@ -22,7 +22,6 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Slider } from '@/components/ui/shad/Slider';
 import { formatMediaTime } from '../previewUtils';
 import { useMediaPlayback } from './useMediaPlayback';
@@ -159,27 +158,27 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const showSpinner = !isReady || isBuffering;
 
   return (
-    <CustomScrollArea className="h-full min-h-0 bg-background" orientation="both">
-      <div className={cn('flex min-h-full min-w-full items-center justify-center', compact ? 'p-2.5 sm:p-3' : 'p-3 sm:p-6')}>
+    <div className="h-full min-h-0 overflow-auto bg-background">
+      <div className={cn('flex min-h-full min-w-full items-center justify-center', compact ? 'p-2 sm:p-3' : 'p-3 sm:p-6')}>
         <div
           role="group"
           aria-label={fileName}
           tabIndex={0}
           onKeyDown={handleKeyDown}
           className={cn(
-            '@container/audio-player ui-rise-in w-full max-w-md rounded-2xl border border-border/35 bg-foreground/[0.015]',
-            compact ? 'p-3 sm:p-4' : 'p-3.5 sm:p-6',
+            '@container/audio-player ui-rise-in w-full max-w-md rounded-2xl border border-border/30 bg-foreground/[0.015]',
+            compact ? 'p-2.5 sm:p-3.5' : 'p-3.5 sm:p-6',
             'outline-none focus-visible:ring-2 focus-visible:ring-ring/30',
           )}
         >
           <audio ref={mediaRef} src={src} data-ds-managed-media="true" preload="metadata" />
 
-          <div className={cn('flex flex-col items-center', compact ? 'gap-2.5' : 'gap-4 sm:gap-5')}>
-          {/* 克制单色音频图标（不套圆角方块底座） */}
+          <div className={cn('flex flex-col items-center', compact ? 'gap-2' : 'gap-4 sm:gap-5')}>
+          {/* 克制单色音频图标（紧凑模式下小屏收起装饰图标释放纵向留白） */}
           <MusicNotes
-            size={compact ? 24 : 36}
+            size={compact ? 22 : 36}
             weight="regular"
-            className="text-muted-foreground/65"
+            className={cn('text-muted-foreground/65', compact && 'max-sm:hidden')}
             aria-hidden="true"
           />
 
@@ -322,7 +321,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           </div>
         </div>
       </div>
-    </CustomScrollArea>
+    </div>
   );
 };
 

@@ -5,15 +5,16 @@ import {
 } from '../rendererCapabilities';
 
 describe('renderer capabilities settings', () => {
-  it('keeps a minimal default and accepts only boolean overrides', () => {
+  it('keeps general chart/graph defaults and accepts only boolean overrides', () => {
     expect(DEFAULT_RENDERER_CAPABILITIES).toMatchObject({
+      chemicalStructures: false,
+      charts: true,
+      graphviz: true,
+    });
+    expect(parseRendererCapabilities('{"charts":false,"chemicalStructures":true,"music":"yes"}')).toMatchObject({
       chemicalStructures: true,
       charts: false,
-      graphviz: false,
-    });
-    expect(parseRendererCapabilities('{"charts":true,"music":"yes"}')).toMatchObject({
-      chemicalStructures: true,
-      charts: true,
+      graphviz: true,
       music: false,
     });
   });

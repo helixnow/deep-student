@@ -63,6 +63,8 @@
    CSS变量定义 - Design Tokens (作用域限定在 .chat-v2)
    ============================================================================ */
 .chat-v2 {
+  container: chat-pane / inline-size;
+
   /* 颜色系统 - 使用shadcn变量 */
   --chat-primary-color: hsl(var(--primary));
   --chat-primary-hover: hsl(var(--primary) / 90%);
@@ -407,6 +409,21 @@
 @keyframes pulse {
   0%, 100% { opacity: 0.7; }
   50% { opacity: 1; }
+}
+
+/* 桌面伴读窄分屏（<=560px）：覆盖视口级 md:px-8 (32px)，释放左右留白给正文 */
+@container chat-pane (max-width: 560px) {
+  .chat-v2 .message,
+  .chat-v2 .unified-input-docked:not(.chat-empty-composer-layout__input),
+  .chat-v2 .chat-empty-composer-layout__stack,
+  .chat-v2 [data-overlayscrollbars-viewport] {
+    padding-inline: 1rem;
+  }
+}
+
+/* 移动端软键盘激活态：将消息流底部安全留白由 56px 收敛至 24px，释放正文阅读高度 */
+.chat-v2:has(.unified-input-docked[data-keyboard-active="true"]) .chat-message-list-bottom-clearance {
+  height: 1.5rem;
 }
 
 /* ============================================================================

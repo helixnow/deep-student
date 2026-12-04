@@ -13,7 +13,7 @@
      浮层避让统一从这里推导，不再散落魔数（64/112px）。 */
   --ds-pdf-toolbar-h: 40px;
   --ds-pdf-progress-h: 3px;
-  --ds-pdf-search-h: 40px;
+  --ds-pdf-search-h: 34px;
   --ds-pdf-safe-bottom: max(var(--mobile-safe-area-bottom, 0px), env(safe-area-inset-bottom, 0px));
 }
 
@@ -432,37 +432,49 @@
    搜索栏
    ============================================================================ */
 
+/* stylelint-disable selector-class-pattern */
+
+/* 右上角紧凑悬浮胶囊搜索栏（挂在 .ds-pdf__main 内，脱离文档流零位移） */
 .ds-pdf__search-bar {
-  position: relative;
-  z-index: 28;
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 130;
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: var(--ds-pdf-search-h);
-  padding: 0 12px;
-  background: hsl(var(--background) / 0.95);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border-bottom: 1px solid hsl(var(--border) / 0.35);
+  gap: 6px;
+  width: min(312px, calc(100% - 24px));
+  min-height: var(--ds-pdf-search-h);
+  padding: 2px 6px 2px 10px;
+  border-radius: 9999px;
+  background: hsl(var(--popover) / 95%);
+  backdrop-filter: blur(12px);
+  border: 1px solid hsl(var(--border) / 45%);
+  box-shadow: var(--shadow-shell-floating, 0 6px 20px rgb(0 0 0 / 12%));
 }
 
 /* 限定在 PDF 搜索栏内：ds-search-input 也是共用 Input（type=search）的标记类，
    全局规则会在本样式表加载后覆盖全应用搜索框的左内边距，把放大镜图标压到文字上 */
 .ds-pdf__search-bar .ds-search-input {
   flex: 1;
-  /* 允许在窄屏被压缩，避免命中计数/按钮把搜索栏挤出横向溢出 */
   min-width: 0;
-  height: 28px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 6px;
   border-radius: 6px;
-  border: 1px solid hsl(var(--border) / 0.35);
-  background: hsl(var(--background));
+  border: 1px solid transparent;
+  background: transparent;
   color: hsl(var(--foreground));
+  box-shadow: none;
+}
+
+.ds-pdf__search-bar .ds-search-input:focus {
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .ds-search-info {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
-  font-size: 12px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: hsl(var(--muted-foreground));
   white-space: nowrap;
@@ -495,15 +507,25 @@
   position: relative;
   z-index: 27;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 12px;
+  height: 34px;
+  min-height: 32px;
+  padding: 0 12px;
   font-size: 12px;
   background: color-mix(in srgb, hsl(var(--warning)) 10%, hsl(var(--card)) 90%);
-  border-bottom: 1px solid hsl(var(--warning) / 0.35);
+  border-bottom: 1px solid hsl(var(--warning) / 35%);
   color: hsl(var(--foreground));
+}
+
+.ds-pdf__scanned-banner-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ds-pdf__scanned-banner-actions {
@@ -517,14 +539,16 @@
   position: relative;
   z-index: 27;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 12px;
+  height: 34px;
+  min-height: 32px;
+  padding: 0 12px;
   font-size: 12px;
   background: color-mix(in srgb, hsl(var(--primary)) 8%, hsl(var(--background)) 92%);
-  border-bottom: 1px solid hsl(var(--primary) / 0.28);
+  border-bottom: 1px solid hsl(var(--primary) / 28%);
   color: hsl(var(--foreground));
 }
 
@@ -533,9 +557,18 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1;
   color: hsl(var(--primary));
   font-weight: 500;
 }
+
+.ds-pdf__highlight-mode-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* stylelint-enable selector-class-pattern */
 
 .ds-pdf__highlight-mode-controls {
   display: inline-flex;
@@ -574,10 +607,10 @@
     left: 0;
     bottom: 0;
     z-index: 35;
-    width: 236px;
+    width: 256px;
     background: hsl(var(--background));
-    border-right: 1px solid hsl(var(--border) / 0.45);
-    box-shadow: 6px 0 20px hsl(var(--foreground) / 0.08);
+    border-right: 1px solid hsl(var(--border) / 45%);
+    box-shadow: 6px 0 20px hsl(var(--foreground) / 8%);
     overflow: hidden;
     contain: layout style paint;
     transform: translate3d(-100%, 0, 0);
@@ -603,9 +636,18 @@
   }
 
   .ds-pdf__sidebar-inner {
-    width: 236px;
+    width: 256px;
   }
 }
+
+/* stylelint-disable selector-class-pattern */
+@container (max-width: 899.98px) {
+  .ds-pdf__sidebar,
+  .ds-pdf__sidebar-inner {
+    width: 232px;
+  }
+}
+/* stylelint-enable selector-class-pattern */
 
 /* 侧栏内层：tab 头 + 当前面板（固定宽度，开合过渡中内容不挤压重排） */
 .ds-pdf__sidebar-inner {
@@ -703,11 +745,12 @@
 .ds-outline-item {
   display: block;
   width: calc(100% - 8px);
-  min-height: 32px;
+  min-height: 30px;
   margin: 0 4px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   text-align: left;
-  font-size: 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
   border: none;
   border-radius: var(--shell-nav-row-radius, 14px);
   background: transparent;
@@ -717,6 +760,10 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ds-outline-item[data-depth='0'] {
+  font-weight: 500;
 }
 
 .ds-outline-item:hover {
@@ -1246,14 +1293,14 @@
   gap: 6px;
 }
 
-/* 颜色 chip：未选中半透明，选中描主题色环（颜色本身即语义，不加文字） */
+/* 颜色 chip：16px 正圆色点，未选中半透明，选中描主题色环（颜色本身即语义，不加文字） */
 .ds-annotations-color-chip {
-  width: 18px;
-  height: 18px;
-  border-radius: 6px;
-  border: 1px solid hsl(var(--border));
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  border: 1px solid hsl(var(--border) / 60%);
   cursor: pointer;
-  opacity: .45;
+  opacity: .48;
   transition: opacity .15s ease, box-shadow .15s ease;
 }
 
@@ -1451,16 +1498,22 @@
   bottom: 0;
 }
 
-/* 页面页码标签 */
+/* 页面页码标签：置于页内右下角，避免被父级 .ds-pdf__page-wrapper (overflow: hidden) 裁切 */
 .ds-pdf__page-number {
   position: absolute;
-  bottom: -24px;
-  left: 50%;
-  transform: translateX(-50%);
+  right: 10px;
+  bottom: 8px;
+  z-index: 4;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  border: 1px solid hsl(var(--border) / 45%);
+  background: hsl(var(--card) / 82%);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
   font-size: 11px;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
   color: hsl(var(--muted-foreground));
+  pointer-events: none;
 }
 
 /* 懒加载占位符 */
@@ -1990,18 +2043,15 @@
    ★ 2026-07-08 移动端审计：固定浮层避让底部工具栏与手势安全区
    ============================================================================ */
 
+/* stylelint-disable selector-class-pattern */
 @media (max-width: 767.98px) {
-  /* 侧栏（含目录/缩略图/书签/批注 tab）：640–767.98 区间加宽
-     （≤640 已改为全屏内联子屏）。宽度规则只作用于打开态，
-     避免覆盖收起态的 width: 0。 */
-  .ds-pdf__sidebar--open {
-    width: min(280px, 82vw);
-  }
-
+  /* 侧栏保持单调递减宽度曲线（≤640 已改为全屏内联子屏），不回跳 280px */
+  .ds-pdf__sidebar--open,
   .ds-pdf__sidebar--open .ds-pdf__sidebar-inner {
-    width: min(280px, 82vw);
+    width: min(232px, 82vw);
   }
 }
+/* stylelint-enable selector-class-pattern */
 
 /* ============================================================================
    触屏适配（pointer: coarse）
@@ -3179,12 +3229,15 @@
   }
 
   .ds-pdf__search-bar {
+    top: 8px;
+    right: 8px;
+    width: min(280px, calc(100% - 16px));
     gap: 4px;
-    padding: 0 8px;
+    padding: 2px 6px 2px 8px;
   }
 
   .ds-pdf__search-bar .ds-search-input {
-    padding: 0 8px;
+    padding: 0 6px;
   }
 
   .ds-search-info {
@@ -3195,9 +3248,11 @@
     font-size: 11.5px;
   }
 
+  .ds-pdf__sidebar,
+  .ds-pdf__sidebar-inner,
   .ds-pdf__sidebar--open,
   .ds-pdf__sidebar--open .ds-pdf__sidebar-inner {
-    width: 204px;
+    width: 208px;
   }
 
   .ds-pdf__sidebar-tabs {
@@ -3222,7 +3277,7 @@
 
   .ds-pdf__scanned-banner,
   .ds-pdf__highlight-mode-bar {
-    padding: 5px 8px;
+    padding: 0 8px;
     gap: 6px;
     font-size: 11.5px;
   }
@@ -3230,6 +3285,10 @@
   .ds-pdf__jump-pill {
     left: 8px;
     max-width: calc(100% - 16px);
+  }
+
+  .ds-pdf-viewer:has(.ds-pdf__search-bar) .ds-pdf__jump-pill {
+    top: calc(var(--ds-pdf-toolbar-h) + var(--ds-pdf-search-h) + 12px);
   }
 
   .ds-pdf__ref-preview-card {
@@ -3245,8 +3304,8 @@
     left: 0;
     bottom: 0;
     z-index: 45;
-    width: min(224px, calc(100cqi - 32px));
-    max-width: min(240px, calc(100cqi - 32px));
+    width: min(200px, calc(100cqi - 32px));
+    max-width: min(200px, calc(100cqi - 32px));
     border-right: 1px solid hsl(var(--border) / 0.55);
     background: hsl(var(--popover));
     box-shadow: 8px 0 24px hsl(var(--ring) / 0.16);
@@ -3346,13 +3405,15 @@
     gap: 3px;
   }
 
-  .ds-input {
-    width: 38px;
-    font-size: 11.5px;
-  }
+  @media (pointer: fine) {
+    .ds-input {
+      width: 38px;
+      font-size: 11.5px;
+    }
 
-  .ds-page-total {
-    font-size: 11.5px;
+    .ds-page-total {
+      font-size: 11.5px;
+    }
   }
 
   .ds-pdf__toolbar--bottom [role='alert'] {
@@ -3371,7 +3432,12 @@
 
   .ds-pdf__search-bar .ds-search-input {
     padding: 0 7px;
-    font-size: 12px;
+  }
+
+  @media (pointer: fine) {
+    .ds-pdf__search-bar .ds-search-input {
+      font-size: 12px;
+    }
   }
 
   .ds-search-info {
@@ -3398,9 +3464,11 @@
     max-width: none;
   }
 
-  .ds-pdf__mobile-panel-tabs .ds-pdf__mobile-panel-tab {
-    padding: 4px 6px;
-    font-size: 12px;
+  @media (pointer: fine) {
+    .ds-pdf__mobile-panel-tabs .ds-pdf__mobile-panel-tab {
+      padding: 4px 6px;
+      font-size: 12px;
+    }
   }
 
   .ds-pdf__highlight-bar {
@@ -3413,7 +3481,7 @@
 
   .ds-pdf__jump-pill-btn {
     padding: 0 6px;
-    font-size: 11.5px;
+    font-size: var(--m-text-caption, 12px);
   }
 }
 
@@ -3427,15 +3495,23 @@
   }
 
   .ds-pdf__toolbar .ds-btn {
+    position: relative;
     min-width: 40px;
     height: 40px;
     padding: 6px;
   }
 
+  .ds-pdf__toolbar .ds-btn::after {
+    content: '';
+    position: absolute;
+    inset: -2px;
+  }
+
   .ds-input,
   .ds-pdf__toolbar .ds-input {
     width: 52px;
-    height: 36px;
+    min-height: 44px;
+    height: 44px;
     font-size: 16px;
     line-height: 1;
   }
@@ -3444,9 +3520,27 @@
     font-size: 13px;
   }
 
-  .ds-pdf__search-bar .ds-search-input {
+  .ds-pdf__search-bar .ds-search-input,
+  .ds-pdf__password-input,
+  .ds-annotations-filter-input {
+    min-height: 44px;
     height: 44px;
     font-size: 16px;
+  }
+
+  .ds-highlight-note-textarea,
+  .ds-bookmark-title-input,
+  .ds-pdf__capture-result-textarea {
+    font-size: 16px;
+  }
+
+  .ds-pdf__mobile-panel-tabs .ds-pdf__mobile-panel-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 6px 8px;
+    font-size: var(--m-text-caption, 12px);
   }
 }
 

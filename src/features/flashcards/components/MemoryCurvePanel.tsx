@@ -10,6 +10,7 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef,
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { CaretLeft, CaretRight, ChartLineDown } from '@phosphor-icons/react';
+import { DsButton } from '@/components/ui/DsButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cardDisplayFront } from '../cardDisplay';
 import { CardMathText } from '../cardMathPreview';
@@ -213,11 +214,11 @@ const YGrid: React.FC<{ floor: number; y: (r: number) => number; x0: number; x1:
   );
 };
 
-/** 标签放在左端线下：曲线在左侧都还贴着 100%，到期点却都落在这条线的右半段 */
+/** 标签放在右端线上方，避免与左半段密集曲线相交 */
 const TargetLine: React.FC<{ y: number; x0: number; x1: number; label: string }> = ({ y, x0, x1, label }) => (
   <g>
     <line className="wb-fcx-memory-target" x1={x0} x2={x1} y1={y} y2={y} />
-    <text className="wb-fcx-memory-target-label" x={x0 + 8} y={y + 15} textAnchor="start">{label}</text>
+    <text className="wb-fcx-memory-target-label" x={x1 - 6} y={Math.max(12, y - 5)} textAnchor="end">{label}</text>
   </g>
 );
 
@@ -416,17 +417,28 @@ const RecentView: React.FC<{
           </label>
         )}
         {cards.length > 1 && (
-          <button type="button" className="wb-fcx-memory-back" aria-pressed={comparing}
-            onClick={() => { setActive(null); setComparing(!comparing); }}>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="wb-fcx-memory-back !h-auto !min-h-0"
+            aria-pressed={comparing}
+            onClick={() => { setActive(null); setComparing(!comparing); }}
+          >
             {comparing ? t('stats.memory.singleView') : t('stats.memory.compare')}
-          </button>
+          </DsButton>
         )}
         {!comparing && (
-          <button type="button" className="wb-fcx-memory-back"
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="wb-fcx-memory-back !h-auto !min-h-0"
             aria-label={t('stats.memory.openHistory', { title: formatPlainMathLabel(cardTitle(selected, t)) })}
-            onClick={() => onOpen(selected.cardStateId)}>
+            onClick={() => onOpen(selected.cardStateId)}
+          >
             {t('stats.memory.historyAction')} <CaretRight size={12} aria-hidden="true" />
-          </button>
+          </DsButton>
         )}
       </div>
       <div ref={measureRef} className="wb-fcx-memory-chart">
@@ -474,9 +486,10 @@ const RecentView: React.FC<{
             : fmt.fromNow(item.card.dueMs, nowMs);
           return (
             <li key={item.card.cardStateId}>
-              <button
+              <DsButton
                 type="button"
-                className="wb-fcx-memory-row"
+                variant="ghost"
+                className="wb-fcx-memory-row !h-auto !w-full !justify-start font-normal"
                 data-series={item.series}
                 data-active={active === item.card.cardStateId ? 'true' : undefined}
                 aria-label={t('stats.memory.openHistory', { title: formatPlainMathLabel(item.title) })}
@@ -505,7 +518,7 @@ const RecentView: React.FC<{
                     : t('stats.memory.nextReview', { value: due })}
                 </span>
                 <CaretRight size={12} aria-hidden="true" />
-              </button>
+              </DsButton>
             </li>
           );
         })}
@@ -628,10 +641,10 @@ const HistoryView: React.FC<{
   return (
     <div className="wb-fcx-memory-view" data-testid="fsrs-memory-history">
       <div className="wb-fcx-memory-history-head">
-        <button type="button" className="wb-fcx-memory-back" onClick={onBack}>
+        <DsButton type="button" variant="ghost" size="sm" className="wb-fcx-memory-back !h-auto !min-h-0" onClick={onBack}>
           <CaretLeft size={12} aria-hidden="true" />
           {t('stats.memory.back')}
-        </button>
+        </DsButton>
         <span className="wb-fcx-memory-history-title" title={formatPlainMathLabel(title)}>
           <CardMathText text={title} inline />
         </span>

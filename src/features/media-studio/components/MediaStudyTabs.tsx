@@ -1053,54 +1053,56 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
     <TabScroll>
       <div className={sectionClass}>
         <p className="text-xs leading-relaxed text-muted-foreground">{t('mediaStudio:practice.intro')}</p>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          onClick={() => void makeCards()}
-          disabled={busy || !ctx.hasTranscript}
-          data-media-practice="cards"
-          className={cn(actionButtonClass, 'study-shell-secondary-card !h-auto !py-2.5 text-left')}
-        >
-          {makingCards
-            ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            : <CardsThree size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="text-sm text-foreground">{t('mediaStudio:practice.cards')}</span>
-            <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.cardsHint')}</span>
-          </span>
-        </DsButton>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          onClick={() => void startPracticeChat('questions', t('mediaStudio:practice.prompt.questions', { name }))}
-          disabled={busy || !ctx.hasTranscript}
-          data-media-practice="questions"
-          className={cn(actionButtonClass, 'study-shell-secondary-card !h-auto !py-2.5 text-left')}
-        >
-          {starting === 'questions'
-            ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            : <ListChecks size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="text-sm text-foreground">{t('mediaStudio:practice.questions')}</span>
-            <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.questionsHint')}</span>
-          </span>
-        </DsButton>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          onClick={() => void startPracticeChat('checkpoints', t('mediaStudio:practice.prompt.checkpoints', { name, id: ctx.resourceId }))}
-          disabled={busy || !ctx.hasTranscript}
-          data-media-practice="checkpoints"
-          className={cn(actionButtonClass, 'study-shell-secondary-card !h-auto !py-2.5 text-left')}
-        >
-          {starting === 'checkpoints'
-            ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            : <Target size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="text-sm text-foreground">{t('mediaStudio:practice.checkpoints')}</span>
-            <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.checkpointsHint')}</span>
-          </span>
-        </DsButton>
+        <div className="divide-y divide-border/30 overflow-hidden rounded-xl border border-border/30 bg-foreground/[0.015]">
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => void makeCards()}
+            disabled={busy || !ctx.hasTranscript}
+            data-media-practice="cards"
+            className={cn(actionButtonClass, '!h-auto !rounded-none !border-0 !px-3 !py-2.5 text-left hover:bg-foreground/[0.04]')}
+          >
+            {makingCards
+              ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              : <CardsThree size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="text-sm text-foreground">{t('mediaStudio:practice.cards')}</span>
+              <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.cardsHint')}</span>
+            </span>
+          </DsButton>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => void startPracticeChat('questions', t('mediaStudio:practice.prompt.questions', { name }))}
+            disabled={busy || !ctx.hasTranscript}
+            data-media-practice="questions"
+            className={cn(actionButtonClass, '!h-auto !rounded-none !border-0 !px-3 !py-2.5 text-left hover:bg-foreground/[0.04]')}
+          >
+            {starting === 'questions'
+              ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              : <ListChecks size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="text-sm text-foreground">{t('mediaStudio:practice.questions')}</span>
+              <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.questionsHint')}</span>
+            </span>
+          </DsButton>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            onClick={() => void startPracticeChat('checkpoints', t('mediaStudio:practice.prompt.checkpoints', { name, id: ctx.resourceId }))}
+            disabled={busy || !ctx.hasTranscript}
+            data-media-practice="checkpoints"
+            className={cn(actionButtonClass, '!h-auto !rounded-none !border-0 !px-3 !py-2.5 text-left hover:bg-foreground/[0.04]')}
+          >
+            {starting === 'checkpoints'
+              ? <CircleNotch size={16} className="shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              : <Target size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />}
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="text-sm text-foreground">{t('mediaStudio:practice.checkpoints')}</span>
+              <span className="whitespace-normal text-xs text-muted-foreground">{t('mediaStudio:practice.checkpointsHint')}</span>
+            </span>
+          </DsButton>
+        </div>
         <DsButton
           variant="ghost"
           size="sm"
@@ -1122,8 +1124,8 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
       <div className={sectionClass} data-media-ledger="">
         <h4 className={sectionTitleClass}>{t('mediaStudio:ledger.title')}</h4>
         {ledger && (ledger.cardCount > 0 || ledger.questionCount > 0) ? (
-          <div className="flex flex-col gap-1.5">
-            <div className="study-shell-secondary-card flex items-center gap-2.5 px-3 py-2">
+          <div className="divide-y divide-border/30 overflow-hidden rounded-xl border border-border/30 bg-foreground/[0.015]">
+            <div className="flex items-center gap-2.5 px-3 py-2">
               <CardsThree size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="text-sm text-foreground">{t('mediaStudio:ledger.cards', { count: ledger.cardCount })}</span>
@@ -1142,7 +1144,7 @@ export const MediaPracticeTab: React.FC<{ ctx: MediaStudyCompanionRenderContext;
                 {t('mediaStudio:ledger.reviewCards')}
               </DsButton>
             </div>
-            <div className="study-shell-secondary-card flex items-center gap-2.5 px-3 py-2">
+            <div className="flex items-center gap-2.5 px-3 py-2">
               <ListChecks size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="text-sm text-foreground">{t('mediaStudio:ledger.questions', { count: ledger.questionCount })}</span>

@@ -13,6 +13,13 @@ vi.mock('@/features/chat/components/renderers/CodeBlock', () => ({ CodeBlock: ({
 vi.mock('@/features/chat/components/renderers/lazyKatex', () => ({ getLoadedKatex: () => ({ renderToString: (latex: string, options: any) => `<b data-display="${options.displayMode}">${latex}</b>` }), ensureKatexLoaded: vi.fn(), scheduleKatexIdlePrefetch: vi.fn() }));
 vi.mock('@/utils/lazyStyles', () => ({ ensureKatexStyles: vi.fn() }));
 vi.mock('@/features/chat/components/renderers/InlineSmiles', () => ({ InlineSmiles: ({ smiles }: any) => <i data-inline-smiles={smiles} /> }));
+vi.mock('@/features/chat/components/renderers/rendererCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/chat/components/renderers/rendererCapabilities')>();
+  return {
+    ...actual,
+    useRendererCapabilities: () => ({ ...actual.DEFAULT_RENDERER_CAPABILITIES, chemicalStructures: true }),
+  };
+});
 vi.mock('@/features/chat/components/MindmapCitationCard', () => ({ MindmapCitationCard: () => <i data-mindmap-card /> }));
 vi.mock('@/features/chat/components/QbankCitationBadge', () => ({ QbankCitationBadge: () => <i data-qbank-badge /> }));
 vi.mock('@/features/chat/components/MediaCitationBadge', () => ({ MediaCitationBadge: () => <i data-media-badge /> }));

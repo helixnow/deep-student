@@ -2365,7 +2365,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   );
 
   const tabTriggerClassName =
-    'inline-flex shrink-0 max-w-full cursor-pointer min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-border/45 bg-muted/40 !px-2.5 sm:!px-3 !py-1.5 !text-xs text-muted-foreground data-[state=active]:border-primary/40 data-[state=active]:bg-primary/12 data-[state=active]:text-primary data-[state=active]:shadow-none sm:justify-start [@media(pointer:coarse)]:!min-h-11';
+    'inline-flex shrink-0 max-w-full cursor-pointer min-h-[var(--touch-target-size)] lg:min-h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border-0 bg-transparent !px-2.5 sm:!px-3 !py-1 !text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground data-[state=active]:bg-muted data-[state=active]:font-medium data-[state=active]:text-foreground data-[state=active]:shadow-none sm:justify-start';
   const isNativeMobile = !isWebUiShell() && readShellPlatform()?.kind === 'mobile';
   const governanceTabsListRef = useRef<HTMLDivElement>(null);
   const [tabsScrollHints, setTabsScrollHints] = useState({ left: false, right: false });
@@ -2583,7 +2583,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                   size="sm"
                   onClick={() => setShowRecoveryImportDialog(true)}
                   disabled={backupLoading || isBackupRunning}
-                  className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25 [@media(pointer:coarse)]:!h-11"
+                  className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25"
                 >
                   <Upload className="h-4 w-4 mr-1.5" />
                   {t('data:governance.recovery_import_encrypted_zip', {
@@ -2594,7 +2594,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                   variant="outline"
                   size="sm"
                   onClick={() => setActiveTab('backup')}
-                  className="rounded-xl border-border/70 bg-background/60 px-4 text-foreground hover:bg-background/90 [@media(pointer:coarse)]:!h-11"
+                  className="rounded-xl border-border/70 bg-background/60 px-4 text-foreground hover:bg-background/90"
                 >
                   <HardDrive className="h-4 w-4 mr-1.5" />
                   {t('data:governance.recovery_manage_backups', {
@@ -2670,7 +2670,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                               time: ariaTime,
                               defaultValue: '恢复 {{time}} 快照',
                             })}
-                            className="gap-1.5 [@media(pointer:coarse)]:!min-h-11"
+                            className="gap-1.5"
                           >
                             <ArrowCounterClockwise size={14} className="shrink-0" />
                             <span>{t('data:governance.restore')}</span>
@@ -2899,7 +2899,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             variant="primary"
             size="sm"
             disabled={isRestarting}
-            className="[@media(pointer:coarse)]:!min-h-11"
             onClick={async () => {
               if (restartingRef.current) return;
               restartingRef.current = true;

@@ -2,9 +2,9 @@
  * 会话内容列宽度比例配置
  *
  * 宽度契约单一来源：src/styles/shadcn-variables.css `--chat-thread-max-w`，
- * 取值为 `max(44rem, calc(1% * var(--chat-thread-ratio)))`——
- * 内容列先锁 44rem 阅读宽，父级可用宽超过 44rem÷比例 后按占比继续延展，
- * 切换点处两值相等，过渡连续无跳变；窄屏 44rem 上限 + width:100% 兜底，不溢出。
+ * 取值为 `clamp(40rem, calc(1% * var(--chat-thread-ratio)), 48rem)`——
+ * 内容列在 40rem 至 48rem（768px）黄金阅读带宽内按占比平滑伸缩，
+ * 窄屏配合 width:100% 兜底不溢出，超宽屏封顶 48rem 防止扫视断行。
  *
  * 所有消费方（ThreadContentShell / max-w-thread / --chat-content-max-width /
  * workbench 骨架）均读 --chat-thread-max-w，因此调节只需在 <html> 上内联覆写

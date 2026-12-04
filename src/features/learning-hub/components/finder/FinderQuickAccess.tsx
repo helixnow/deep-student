@@ -25,7 +25,7 @@ import {
   FolderIcon,
   type ResourceIconProps,
 } from '../../icons';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { Input } from '@/components/ui/shad/Input';
 import { DsButton } from '@/components/ui/DsButton';
 import {
@@ -236,19 +236,9 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
       )} />
     ) : null;
 
-    // 展开态统一走对话标准的 desktop-shell-nav-row 行配方
-    // （fillContainer 壳位与窗口内自持宽度两种模式共用同一行样式）
-    const renderedLabel = description ? (
-      <span className="min-w-0 flex-1">
-        <span className="desktop-shell-sidebar-row-title block min-w-0 truncate leading-4">{label}</span>
-        <span className="desktop-shell-sidebar-row-description block min-w-0 truncate text-2xs leading-4 text-[color:var(--shell-navigation-muted)]">{description}</span>
-      </span>
-    ) : (
-      <WorkbenchSidebarRowLabel>{label}</WorkbenchSidebarRowLabel>
-    );
-
+    // 展开态统一走 32px 等高单行节奏，副说明移至 Tooltip 按需呈现
     if (!collapsed) {
-      return (
+      const row = (
         <WorkbenchSidebarRow
           isActive={isActive}
           aria-current={isActive ? 'page' : undefined}
@@ -260,60 +250,44 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
             </span>
           ) : null}
         >
-          {renderedLabel}
+          <WorkbenchSidebarRowLabel>{label}</WorkbenchSidebarRowLabel>
         </WorkbenchSidebarRow>
+      );
+      if (!description) return row;
+      return (
+        <Tooltip>
+          <TooltipTrigger asChild>{row}</TooltipTrigger>
+          <TooltipContent side="right" sideOffset={8} className="max-w-[220px] text-xs">
+            {description}
+          </TooltipContent>
+        </Tooltip>
       );
     }
 
     const button = (
       <DsButton variant="ghost" size="sm"
         className={cn(
-          'group relative w-full !rounded-md',
-          collapsed ? 'justify-center !px-2 !py-2.5' : '!justify-start gap-2.5 !px-2.5 !py-2',
-          isActive 
-            ? 'bg-accent dark:bg-accent/70 text-foreground' 
+          'group relative w-full justify-center !rounded-md !px-2 !py-2.5',
+          isActive
+            ? 'bg-accent dark:bg-accent/70 text-foreground'
             : 'text-muted-foreground hover:bg-[var(--interactive-hover)] dark:hover:bg-[var(--interactive-hover)] hover:text-foreground'
         )}
         onClick={() => onNavigate(type)}
+        aria-label={label}
       >
         {renderedIcon}
-        {!collapsed && (
-          <>
-            <span className={cn(
-              "flex-1 text-left truncate text-ui",
-              isActive ? "font-medium" : "font-normal"
-            )}>
-              {label}
-            </span>
-            {count !== undefined && count > 0 && (
-              <span className={cn(
-                "text-xs tabular-nums px-1.5 py-0.5 rounded-full",
-                isActive 
-                  ? "bg-primary/15 text-primary" 
-                  : "text-muted-foreground/60"
-              )}>
-                {count}
-              </span>
-            )}
-          </>
-        )}
       </DsButton>
     );
 
-    if (collapsed) {
-      return (
-        <CommonTooltip 
-          key={type} 
-          content={<div><p>{label}{count !== undefined && count > 0 ? ` (${count})` : ''}</p>{description && <p className="mt-1 text-xs opacity-80">{description}</p>}</div>} 
-          position="right" 
-          offset={8}
-        >
-          {button}
-        </CommonTooltip>
-      );
-    }
-
-    return button;
+    return (
+      <Tooltip key={type}>
+        <TooltipTrigger asChild>{button}</TooltipTrigger>
+        <TooltipContent side="right" sideOffset={8} className="max-w-[220px]">
+          <p>{label}{count !== undefined && count > 0 ? ` (${count})` : ''}</p>
+          {description && <p className="mt-1 text-xs opacity-80">{description}</p>}
+        </TooltipContent>
+      </Tooltip>
+    );
   };
 
   // 新建菜单项（展开/收起两种布局共用）
@@ -361,7 +335,7 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
         fillContainer
           ? 'bg-transparent text-[color:var(--shell-navigation-foreground)]'
           : 'bg-transparent border-r border-[color:var(--wb-sidebar-seam,hsl(var(--border)/0.55))]',
-        fillContainer ? 'w-full' : collapsed ? 'w-14' : 'w-[var(--wb-sidebar-width,272px)]'
+        fillContainer ? 'w-full' : collapsed ? 'w-14 shrink-0' : 'w-[204px] max-w-[30%] shrink-0'
       )}
     >
         {!hideSearch && <div className={cn(
@@ -394,9 +368,9 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
                     disabled={searchDisabled}
                     className={cn(
                       'h-8 w-full appearance-none rounded-lg border border-transparent bg-[color:var(--interactive-hover)]/60',
-                      // 📱 16px 输入契约：.text-ui（typography.css 在 Tailwind 后加载）12px 会压过
+                      // 16px 输入契约：.text-ui（typography.css 在 Tailwind 后加载）12px 会压过
                       // 非 important 的 coarse text-base，须带 ! 防 iOS 聚焦缩放（同 FinderToolbar）
-                      '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:!text-[16px]',
+                      '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:!text-base',
                       'pl-8 pr-8 text-ui text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted,var(--muted-foreground))] placeholder:opacity-70',
                       'outline-none transition-colors focus:border-[color:var(--border)] focus:bg-background',
                       '[&::-webkit-search-cancel-button]:hidden'
@@ -418,9 +392,9 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
                     onFocus={() => setIsSearchFocused(true)}
                     onBlur={() => setIsSearchFocused(false)}
                     disabled={searchDisabled}
-                    // 📱 16px 输入契约：.text-ui 12px 会压过 Input 外壳的非 important coarse
+                    // 16px 输入契约：.text-ui 12px 会压过 Input 外壳的非 important coarse
                     // text-base（typography.css 在 Tailwind 后加载），须带 ! 防 iOS 聚焦缩放
-                    className="h-8 rounded-lg border-transparent bg-muted/40 pl-8 pr-8 text-ui [@media(pointer:coarse)]:!text-[16px] placeholder:text-muted-foreground/40 focus:border-border/60 focus:bg-background focus:ring-1 focus:ring-primary/20 [@media(pointer:coarse)]:!h-11"
+                    className="h-8 rounded-lg border-transparent bg-muted/40 pl-8 pr-8 text-ui [@media(pointer:coarse)]:!text-base placeholder:text-muted-foreground/40 focus:border-border/60 focus:bg-background focus:ring-1 focus:ring-primary/20 [@media(pointer:coarse)]:!h-11"
                   />
                 )}
                 {searchQuery && (
@@ -489,7 +463,7 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
               size="sm"
               onClick={onNewTextbook}
               data-testid="finder-quickaccess-import"
-              className="w-full justify-center gap-1.5 rounded-lg bg-primary/10 text-xs font-medium text-primary hover:bg-primary/15 [@media(pointer:coarse)]:!min-h-11"
+              className="w-full justify-center gap-1.5 rounded-lg bg-primary/10 text-xs font-medium text-primary hover:bg-primary/15"
               title={t('finder.toolbar.newTextbook')}
               aria-label={t('finder.toolbar.newTextbook')}
             >
@@ -536,7 +510,7 @@ export const FinderQuickAccess = React.memo(function FinderQuickAccess({
 
         {onToggleCollapse && (
           <div className="shrink-0 h-11 flex items-center px-2 border-t border-border/40">
-            <DsButton variant="ghost" size="sm" onClick={onToggleCollapse} className="w-full justify-center !py-1.5 [@media(pointer:coarse)]:!min-h-11 text-muted-foreground/50 hover:text-muted-foreground hover:bg-[var(--interactive-hover)]" title={collapsed ? t('finder.quickAccess.expand') : t('finder.quickAccess.collapse')}>
+            <DsButton variant="ghost" size="sm" onClick={onToggleCollapse} className="w-full justify-center !py-1.5 text-muted-foreground/50 hover:text-muted-foreground hover:bg-[var(--interactive-hover)]" title={collapsed ? t('finder.quickAccess.expand') : t('finder.quickAccess.collapse')} aria-label={collapsed ? t('finder.quickAccess.expand') : t('finder.quickAccess.collapse')}>
               {collapsed ? (
                 <CaretRight size={16} />
               ) : (

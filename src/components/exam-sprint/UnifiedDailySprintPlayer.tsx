@@ -1229,11 +1229,12 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       }}
       className="fixed inset-x-3 flex items-center justify-between gap-2 rounded-2xl border border-primary/35 bg-background/95 px-3 py-2 shadow-2xl backdrop-blur-md"
     >
-      <button
+      <DsButton
         type="button"
+        variant="ghost"
         data-testid="sprint-return-from-source"
         onClick={() => setSplitDocked(false)}
-        className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 text-left text-xs font-medium text-foreground transition-colors active:opacity-80"
+        className="!h-auto flex min-h-[44px] min-w-0 flex-1 items-center justify-start gap-2 rounded-xl px-1.5 text-left text-xs font-medium text-foreground transition-colors active:opacity-80"
       >
         <ArrowUUpLeft size={15} weight="bold" className="shrink-0 text-primary" aria-hidden="true" />
         <span className="truncate">
@@ -1244,7 +1245,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         <span className="ml-auto shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
           {cursor + 1} / {queue.length}
         </span>
-      </button>
+      </DsButton>
       <DsButton
         type="button"
         variant="ghost"
@@ -1363,19 +1364,19 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
             {phase.kind === 'active' && currentItem && activePlan ? (
               <div className="flex min-w-0 flex-1 flex-col items-center gap-1.5">
-                <div className="flex max-w-full flex-wrap items-center justify-center gap-1.5 text-xs">
+                <div className="flex max-w-full flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   <span
                     key={`${currentItem.kind}:${currentItem.kind === 'mistake_question' && currentItem.isVariant ? 'variant' : 'base'}`}
                     data-testid="sprint-modality-badge"
-                    className="inline-flex items-center rounded-md border border-border/35 bg-card px-2 py-0.5 font-medium text-foreground animate-chat-fade-in motion-reduce:animate-none"
+                    className="font-medium text-foreground animate-chat-fade-in motion-reduce:animate-none"
                   >
-                    <span>{modalityBadgeLabel}</span>
+                    {modalityBadgeLabel}
                   </span>
 
                   {currentEntry?.requeuedOnce ? (
                     <span
                       data-testid="sprint-requeued-badge"
-                      className="rounded-md border border-warning/30 bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning"
+                      className="rounded bg-warning/10 px-1.5 py-0.5 text-2xs font-medium text-warning"
                     >
                       {t('examSprint.player.requeuedBadge')}
                     </span>
@@ -1384,23 +1385,24 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                   {resumedFromCheckpoint ? (
                     <span
                       data-testid="sprint-resumed-badge"
-                      className="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary"
+                      className="rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary"
                     >
                       {t('examSprint.player.resumedBadge', { defaultValue: '已续接进度' })}
                     </span>
                   ) : null}
 
                   {countdownBadge ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-border/35 bg-card/70 px-2 py-0.5 text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                      <span aria-hidden="true">·</span>
                       <span>{t(`examSprint.hud.phase.${activePlan.readinessBefore.phase}`)}</span>
-                      <span>·</span>
                       <span className="font-mono tabular-nums text-foreground">{countdownBadge}</span>
                     </span>
                   ) : null}
 
+                  <span aria-hidden="true">·</span>
                   <span
                     data-testid="sprint-progress-ordinal"
-                    className="font-mono tabular-nums text-muted-foreground"
+                    className="font-mono tabular-nums text-foreground"
                   >
                     {cursor + 1} / {queue.length}
                   </span>
@@ -1419,7 +1421,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                   aria-valuemax={queue.length}
                   aria-valuenow={cursor}
                   data-testid="sprint-progress-bar"
-                  className="h-1 w-full max-w-xs overflow-hidden rounded-full bg-muted"
+                  className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-muted"
                 >
                   <div
                     className="h-full rounded-full bg-primary transition-[width] duration-300 ease-standard motion-reduce:transition-none"
@@ -1716,22 +1718,20 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                       aria-keyshortcuts={isSuggested ? `${rating} Space` : String(rating)}
                       onClick={(event) => handleRateClick(rating, event)}
                       className={cn(
-                        'flex !h-auto min-h-[44px] max-sm:min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg border px-2 py-1.5 text-xs transition-all active:scale-[0.98] disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100',
+                        'relative flex !h-auto min-h-[44px] sm:min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-lg border px-2 py-1.5 text-xs transition-all active:scale-[0.98] disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100',
                         isSuggested && tone === 'success'
-                          && '!border-success/40 !bg-success/[0.10] !text-success',
+                          && '!border-success/40 !bg-success/[0.08] !text-foreground',
                         isSuggested && tone === 'destructive'
-                          && '!border-destructive/40 !bg-destructive/[0.10] !text-destructive',
-                        !isSuggested && '!border-border/35 !bg-card !text-foreground',
+                          && '!border-destructive/40 !bg-destructive/[0.08] !text-foreground',
+                        !isSuggested && '!border-border/45 !bg-card !text-foreground',
                         interactiveTone,
                       )}
                     >
-                      <span className="flex items-center gap-1.5 font-medium">
-                        <kbd className="hidden font-mono text-2xs tabular-nums text-muted-foreground sm:inline">
-                          {rating}
-                        </kbd>
-                        <span>{t(labelKey)}</span>
-                      </span>
-                      <span className="font-mono text-2xs tabular-nums text-muted-foreground">
+                      <kbd className="pointer-events-none absolute top-1.5 right-2 hidden font-mono text-2xs tabular-nums text-muted-foreground/60 sm:inline">
+                        {rating}
+                      </kbd>
+                      <span className="font-medium leading-tight">{t(labelKey)}</span>
+                      <span className="font-mono text-2xs tabular-nums leading-tight text-muted-foreground">
                         {previewIntervals?.[rating] ?? ''}
                       </span>
                     </DsButton>

@@ -184,12 +184,12 @@ const QuadrantCell: React.FC<{
       ref={setNodeRef}
       data-todo-quadrant={quadrant}
       className={cn(
-        'flex min-h-[150px] min-w-0 flex-col overflow-hidden bg-transparent md:min-h-0',
+        'flex min-h-[150px] min-w-0 flex-col overflow-hidden bg-transparent @[640px]/todo-matrix:min-h-0',
         'transition-[background-color,box-shadow] duration-150',
-        // 1px 十字分割线：小屏纵向逐块底线，宽屏 2x2 十字线
+        // 1px 十字分割线：窄容器纵向逐块底线，>=640px 容器查询切换 2x2 十字线（零双层套盒边框）
         index < 3 && 'border-b border-[color:var(--border-default)]/35',
-        index >= 2 && 'md:border-b-0',
-        index % 2 === 0 && 'md:border-r md:border-[color:var(--border-default)]/35',
+        index >= 2 && '@[640px]/todo-matrix:border-b-0',
+        index % 2 === 0 && '@[640px]/todo-matrix:border-r @[640px]/todo-matrix:border-[color:var(--border-default)]/35',
         isOver
           ? 'bg-[color:var(--interactive-hover)] shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.35)]'
           : dragActive && 'bg-foreground/[0.015]',
@@ -298,7 +298,7 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
               count={quadItems.length}
               dragActive={activeItem !== null}
             >
-              <div className="flex min-h-0 flex-1 flex-col divide-y divide-border/[0.08] md:overflow-y-auto">
+              <div className="flex min-h-0 flex-1 flex-col divide-y divide-border/[0.08] @[640px]/todo-matrix:overflow-y-auto">
                 {quadItems.length === 0 ? (
                   <div className="flex flex-1 items-center justify-center py-6 text-xs text-muted-foreground/40">
                     {t('todo:matrix.empty')}

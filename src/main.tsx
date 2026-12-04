@@ -455,6 +455,11 @@ const getStartupRecoveryStatusWithTimeout = async () => {
         `Startup recovery preflight attempt ${attempt}`,
       );
     } catch (error) {
+      // 纯浏览器直连 Vite（无 Electron/Tauri/WebUI 宿主桥）时直接退出重试，
+      // 避免在 <BootShell /> 死循环等待 125s 才进入 Web 预览降级分支。
+      if (!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+        throw error;
+      }
       console.warn(`[main] Startup preflight attempt ${attempt} failed, retrying`, error);
     }
   }

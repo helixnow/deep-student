@@ -38,7 +38,7 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
 import { UiPresence } from '@/components/ui/UiPresence';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -193,11 +193,11 @@ const LibrarySearchBar: React.FC<LibrarySearchBarProps> = React.memo(({
             if (event.key === 'Enter' && !isComposingKeyEvent(event)) handleSubmitNow();
           }}
           placeholder={placeholder}
-          className="h-9 pl-8 text-sm [@media(pointer:coarse)]:!h-11"
+          className="h-9 pl-8 text-base sm:text-sm"
         />
       </div>
       {showSearchButton && (
-        <DsButton type="button" variant="default" aria-label={searchButtonText} onClick={handleSubmitNow} className="text-sm">
+        <DsButton type="button" variant="default" aria-label={searchButtonText} onClick={handleSubmitNow} className="fc-lib-search-submit text-sm">
           {searchButtonText}
         </DsButton>
       )}
@@ -1398,7 +1398,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   // A phone composer is a subpage of the library: keep its draft/list state here,
   // while the host owns the title, back and save action.
   if (mobileChrome && composerOpen) {
-    return <CustomScrollArea className="min-h-0 flex-1">
+    return <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
       <div key={composerSessionKey} className="wb-fc-screen fc-lib-mobile-composer">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div
@@ -1557,7 +1557,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </>
         )}
       </div>
-    </CustomScrollArea>;
+    </ScrollArea>;
   }
 
   const initialLoading = loading && !loaded;
@@ -1598,7 +1598,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           aria-label={translate('library.create.new')}
           onClick={openComposerWithDefaultDeck}
           aria-expanded={false}
-          className="fc-lib-create-cta text-sm"
+          className="wb-fcx-cta-primary fc-lib-create-cta text-sm"
         >
           <Plus size={18} />
           {!isSmallScreen && translate('library.create.new')}
@@ -1682,7 +1682,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         variant="ghost"
         size="sm"
         onClick={() => void refresh()}
-        className="[@media(pointer:coarse)]:!min-h-11"
       >
         {t('library.retry')}
       </DsButton>
@@ -1706,7 +1705,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           variant="ghost"
           size="sm"
           onClick={handleClearFilters}
-          className="[@media(pointer:coarse)]:!min-h-11"
         >
           {translate('library.clearFilters')}
         </DsButton>
@@ -1725,7 +1723,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         variant="ghost"
         size="sm"
         onClick={handleClearFilters}
-        className="[@media(pointer:coarse)]:!min-h-11"
       >
         {translate('library.clearFilters')}
       </DsButton>
@@ -1767,7 +1764,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               disabled={rowBusy}
               onClick={handleEnqueueInbox}
-              className="fc-lib-queue-cta text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="fc-lib-queue-cta text-xs"
             >
               <PlusCircle size={13} />
               {translate('library.queue.enqueueAll', {
@@ -2302,7 +2299,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 placeholder={draftMode === 'cloze'
                   ? translate('library.create.clozeFrontPlaceholder', { defaultValue: 'Enter text, highlight a key term, and click Insert cloze for {{c1::...}}' })
                   : translate('library.create.frontPlaceholder')}
-                className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                className="h-10 text-base sm:text-sm"
               />
               {draftClozeInvalid ? (
                 <p role="status" className="flex items-center gap-1.5 text-xs text-warning">
@@ -2318,7 +2315,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 placeholder={draftMode === 'cloze'
                   ? translate('library.create.clozeBackPlaceholder', { defaultValue: 'Explanation or source shown on back (optional)' })
                   : translate('library.create.backPlaceholder')}
-                className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                className="h-10 text-base sm:text-sm"
               />
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <Input
@@ -2326,7 +2323,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   value={draftTags}
                   onChange={(event) => setDraftTags(event.target.value)}
                   placeholder={translate('library.create.tagsPlaceholder', { defaultValue: 'e.g. Calculus, Key concept' })}
-                  className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                  className="h-10 text-base sm:text-sm"
                   data-testid="fc-lib-create-tags"
                 />
                 <Input
@@ -2335,7 +2332,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   onChange={(event) => setDraftDeck(event.target.value)}
                   list={`${filtersId}-deck-suggestions`}
                   placeholder={translate('library.create.deckPlaceholder')}
-                  className="h-10 text-base sm:text-sm [@media(pointer:coarse)]:!h-11"
+                  className="h-10 text-base sm:text-sm"
                   data-testid="fc-lib-create-deck"
                 />
                 <AppSelect
@@ -2363,7 +2360,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   disabled={!draftValid || creating}
                   onClick={handleSubmitDraft}
                   title={draftValid ? undefined : translate('library.create.incomplete')}
-                  className="fc-lib-create-cta text-sm"
+                  className="wb-fcx-cta-primary fc-lib-create-cta text-sm"
                 >
                   {creating ? translate('library.create.saving') : translate('library.create.save')}
                 </DsButton>
@@ -2392,10 +2389,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {FILTER_OPTIONS.map((option) => {
             const count = filterCounts.get(option) ?? 0;
             return (
-              <button
+              <DsButton
                 key={option}
                 type="button"
-                className="fc-lib-chip active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+                variant="ghost"
+                size="sm"
+                className="fc-lib-chip !h-auto !min-h-0 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
                 data-active={statusFilter === option ? 'true' : undefined}
                 aria-pressed={statusFilter === option}
                 onClick={() => handleSetStatusFilter(option)}
@@ -2404,7 +2403,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 {option !== 'all' && count > 0 ? (
                   <span className="fc-lib-chip-count font-mono tabular-nums">{count}</span>
                 ) : null}
-              </button>
+              </DsButton>
             );
           })}
         </div>
@@ -2429,7 +2428,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               align="start"
               rootClassName="fc-lib-deck-select-wrap"
               className={cn(
-                'fc-lib-deck-select w-auto max-w-[240px] !gap-1.5 !rounded-full max-md:!rounded-md',
+                'fc-lib-deck-select w-auto max-w-[240px] !gap-1.5 !rounded-md',
                 deckFilter !== null
                   ? 'border-foreground/45 bg-foreground/[0.09] font-medium text-foreground'
                   : 'border-border/60 bg-transparent font-normal text-muted-foreground hover:text-foreground',
@@ -2446,10 +2445,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {SORT_OPTIONS.map((option) => {
             const active = sortKey === option;
             return (
-              <button
+              <DsButton
                 key={option}
                 type="button"
-                className="fc-lib-chip"
+                variant="ghost"
+                size="sm"
+                className="fc-lib-chip !h-auto !min-h-0"
                 data-active={active ? 'true' : undefined}
                 aria-pressed={active}
                 title={active
@@ -2459,19 +2460,21 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               >
                 {translate(`library.sort.${option}`)}
                 {active ? (sortDir === 'asc' ? ' ↑' : ' ↓') : null}
-              </button>
+              </DsButton>
             );
           })}
           {sortKey !== 'default' ? (
-            <button
+            <DsButton
               type="button"
-              className="fc-lib-chip"
+              variant="ghost"
+              size="sm"
+              className="fc-lib-chip !h-auto !min-h-0"
               onClick={handleClearSort}
               aria-label={translate('library.sort.reset')}
               title={translate('library.sort.reset')}
             >
               <X size={11} />
-            </button>
+            </DsButton>
           ) : null}
         </div>
         {isFiltered && scheduledItems.some((c) => !c.suspended && c.stateId) ? (
@@ -2494,7 +2497,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               }
             }}
             data-testid="fc-lib-review-filtered"
-            className="text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="text-xs"
           >
             <Play size={13} weight="fill" />
             {translate('library.reviewFiltered', {
@@ -2532,7 +2535,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               disabled={rowBusy}
               onClick={handleBulkReview}
-              className="text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="text-xs"
             >
               <Play size={13} weight="fill" />
               {translate('library.bulkReview', { count: reviewTargets.length })}
@@ -2545,7 +2548,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               disabled={rowBusy}
               onClick={handleBulkEnqueue}
-              className="text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="text-xs"
             >
               <PlusCircle size={13} />
               {translate('library.bulkEnqueue', { count: enqueueTargets.length })}
@@ -2558,7 +2561,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               disabled={rowBusy}
               onClick={handleBulkSuspend}
-              className="text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="text-xs"
             >
               <Pause size={13} />
               {translate('library.bulkSuspend', { count: suspendTargets.length })}
@@ -2571,7 +2574,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               disabled={rowBusy}
               onClick={handleBulkResume}
-              className="text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="text-xs"
             >
               <Play size={13} />
               {translate('library.bulkResume', { count: resumeTargets.length })}
@@ -2583,11 +2586,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             size="sm"
             disabled={rowBusy}
             onClick={handleBulkDelete}
-            className={
-              bulkDeleteArmed
-                ? 'fc-lib-armed text-xs [@media(pointer:coarse)]:!min-h-11'
-                : 'text-xs [@media(pointer:coarse)]:!min-h-11'
-            }
+            className={bulkDeleteArmed ? 'fc-lib-armed text-xs' : 'text-xs'}
           >
             <Trash size={13} />
             {bulkDeleteArmed
@@ -2600,7 +2599,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             variant="ghost"
             size="sm"
             onClick={clearSelection}
-            className="text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="text-xs"
           >
             <X size={13} />
             {translate('library.clearSelection')}
@@ -2615,7 +2614,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             variant="ghost"
             size="sm"
             onClick={clearActionError}
-            className="[@media(pointer:coarse)]:!min-h-11"
           >
             {t('library.dismiss')}
           </DsButton>
@@ -2625,9 +2623,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       {isSmallScreen ? (
         <div className="wb-fc-list min-h-0 flex-1">{listBody}</div>
       ) : (
-        <CustomScrollArea viewportRef={scrollViewportRef} className="wb-fc-list min-h-0 flex-1">
+        <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef} className="wb-fc-list min-h-0 flex-1">
           {listBody}
-        </CustomScrollArea>
+        </ScrollArea>
       )}
 
       <footer
@@ -2677,7 +2675,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               onClick={() => void handleGoToPage(1)}
               aria-label={translate('library.firstPage', { defaultValue: 'First page' })}
               title={translate('library.firstPage', { defaultValue: 'First page' })}
-              className="min-h-8 min-w-8 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="min-h-8 min-w-8"
             >
               <CaretDoubleLeft size={14} aria-hidden="true" />
             </DsButton>
@@ -2688,7 +2686,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               disabled={loading || page <= 1}
               onClick={() => void handleGoToPage(page - 1)}
               aria-label={t('library.previous')}
-              className="min-h-8 [@media(pointer:coarse)]:!min-h-11"
+              className="min-h-8"
             >
               <CaretLeft size={14} aria-hidden="true" />
               {t('library.previous')}
@@ -2700,7 +2698,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               disabled={loading || page >= pageCount}
               onClick={() => void handleGoToPage(page + 1)}
               aria-label={t('library.next')}
-              className="min-h-8 [@media(pointer:coarse)]:!min-h-11"
+              className="min-h-8"
             >
               {t('library.next')}
               <CaretRight size={14} aria-hidden="true" />
@@ -2715,7 +2713,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               onClick={() => void handleGoToPage(pageCount)}
               aria-label={translate('library.lastPage', { defaultValue: 'Last page' })}
               title={translate('library.lastPage', { defaultValue: 'Last page' })}
-              className="min-h-8 min-w-8 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              className="min-h-8 min-w-8"
             >
               <CaretDoubleRight size={14} aria-hidden="true" />
             </DsButton>
@@ -2748,7 +2746,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   }
                 }
               }}
-              className="fc-lib-page-jump-input min-h-8 w-14 rounded-md border border-border/60 bg-background px-2 text-center font-mono text-xs tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:w-16"
+              className="fc-lib-page-jump-input min-h-8 w-14 rounded-md border border-border/60 bg-background px-2 text-center font-mono text-base tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 sm:text-xs"
             />
             <DsButton
               type="submit"
@@ -2756,7 +2754,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               size="sm"
               data-testid="library-page-jump-btn"
               disabled={loading || pageCount <= 1}
-              className="min-h-8 px-2.5 text-xs [@media(pointer:coarse)]:!min-h-11"
+              className="min-h-8 px-2.5 text-xs"
             >
               {translate('library.jumpPage.go', { defaultValue: 'Go' })}
             </DsButton>
@@ -2765,5 +2763,5 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       </footer>
     </div>
   );
-  return isSmallScreen ? <CustomScrollArea viewportRef={scrollViewportRef}>{content}</CustomScrollArea> : content;
+  return isSmallScreen ? <ScrollArea applyDefaultViewportClassName={false} viewportRef={scrollViewportRef}>{content}</ScrollArea> : content;
 };

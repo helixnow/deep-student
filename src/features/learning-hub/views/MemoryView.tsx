@@ -28,7 +28,7 @@ import { useTranslation } from 'react-i18next';
 import { fileManager } from '@/utils/fileManager';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/utils/cn';
-import { coarseHitClassFor24, coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
+import { coarseHitClassFor24, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import {
   AppMenu,
   AppMenuContent,
@@ -1385,7 +1385,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           variant="primary"
           size="md"
           onClick={loadConfig}
-          className="[@media(pointer:coarse)]:!min-h-11"
         >
           <ArrowClockwise className="w-4 h-4" />
           {t('common:retry')}
@@ -1398,7 +1397,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   if (!config?.memoryRootFolderId) {
     return (
       <div className={cn('flex h-full flex-col overflow-y-auto', className)}>
-        <div className="px-3 pt-2">
+        <div className="mx-auto w-full max-w-[54rem] px-3 pt-2">
           <MemoryKernelPanel refreshSignal={0} />
         </div>
         <div className="flex flex-1 flex-col items-center justify-center p-6">
@@ -1506,9 +1505,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   return (
     <div className={cn('flex h-full min-h-0 flex-col overflow-hidden bg-background', className)}>
       {/* 单行不折行顶部控制栏：搜索自适应 + 主操作「新建」 + 紧凑「更多」菜单，杜绝 768px / 360px 折行截断 */}
+      <div className="border-b border-border/50 bg-background">
       <div
         data-testid="memory-toolbar"
-        className="flex min-h-[42px] flex-nowrap items-center gap-1.5 border-b border-border/50 bg-background px-3 py-1.5"
+        className="mx-auto flex min-h-[42px] w-full max-w-[54rem] flex-nowrap items-center gap-1.5 px-3 py-1.5"
       >
         <div className="relative min-w-0 flex-1">
           <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/60" size={14} />
@@ -1779,10 +1779,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           </div>
         )}
       </div>
+      </div>
 
       {/* 按需展开的新建分组与根目录选择器 */}
       {(showCreateSubfolderForm || isPickerOpen) && (
-        <div className="px-3 py-1.5 border-b border-border/35 bg-background">
+        <div className="border-b border-border/35 bg-background">
+        <div className="mx-auto w-full max-w-[54rem] px-3 py-1.5">
         {/* ★ 页内新建分组 / 子目录表单 (Memory v2 M3-tail) */}
         <AnimatePresence initial={false}>
           {showCreateSubfolderForm && (
@@ -1885,11 +1887,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           )}
         </AnimatePresence>
         </div>
+        </div>
       )}
 
       {/* 记忆列表 */}
       <CustomScrollArea className="min-h-0 flex-1">
-        <div className="p-3 space-y-3" ref={scrollHostRef}>
+        <div className="mx-auto w-full max-w-[54rem] p-3 space-y-3" ref={scrollHostRef}>
           {/* 批量导入表单（置顶：点顶栏「批量导入」立刻在视野顶部展开） */}
           <AnimatePresence initial={false}>
             {isBatchImporting && (
@@ -1934,7 +1937,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           size="sm"
                           onClick={() => setBatchImportType(type)}
                           className={cn(
-                            '!h-auto !min-h-0 !px-2 !py-0.5 rounded text-xs transition-colors [@media(pointer:coarse)]:!min-h-11',
+                            'lg:h-6 lg:min-h-0 px-2 py-0.5 rounded text-xs transition-colors',
                             batchImportType === type
                               ? 'bg-primary/15 text-primary font-medium'
                               : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground'
@@ -1956,7 +1959,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           size="sm"
                           onClick={() => setBatchImportPurpose(p)}
                           className={cn(
-                            '!h-auto !min-h-0 !px-2 !py-0.5 rounded text-xs transition-colors [@media(pointer:coarse)]:!min-h-11',
+                            'lg:h-6 lg:min-h-0 px-2 py-0.5 rounded text-xs transition-colors',
                             batchImportPurpose === p
                               ? 'bg-primary/15 text-primary font-medium'
                               : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground'
@@ -1990,10 +1993,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     </div>
 
                     <div className="flex gap-2 pt-1">
-                      <DsButton variant="ghost" size="sm" onClick={handleCancelBatchImport} disabled={isMutating} className="flex-1 !h-9 [@media(pointer:coarse)]:!h-11">
+                      <DsButton variant="ghost" size="sm" onClick={handleCancelBatchImport} disabled={isMutating} className="flex-1 lg:h-9">
                         {t('common:cancel')}
                       </DsButton>
-                      <DsButton variant="primary" size="sm" onClick={handleBatchImport} disabled={isMutating || parseBatchImportItems(batchImportText).length === 0} className="flex-1 !h-9 [@media(pointer:coarse)]:!h-11">
+                      <DsButton variant="primary" size="sm" onClick={handleBatchImport} disabled={isMutating || parseBatchImportItems(batchImportText).length === 0} className="flex-1 lg:h-9">
                         {isMutating && <CircleNotch size={16} className="animate-spin" />}
                         {t('memory.batch_import_confirm')}
                       </DsButton>
@@ -2057,7 +2060,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           size="sm"
                           onClick={() => setNewMemoryType(type)}
                           className={cn(
-                            '!h-auto !min-h-0 !px-2 !py-0.5 rounded text-xs transition-colors [@media(pointer:coarse)]:!min-h-11',
+                            'lg:h-6 lg:min-h-0 px-2 py-0.5 rounded text-xs transition-colors',
                             newMemoryType === type
                               ? 'bg-primary/15 text-primary font-medium'
                               : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground'
@@ -2069,7 +2072,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     </div>
 
                     {/* 目的分类选择 */}
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 flex-wrap">
                       <span className="text-xs text-muted-foreground mr-1.5">{t('memory.purpose')}:</span>
                       {(newMemoryType === 'fact'
                         ? (['memorized', 'internalized', 'supplementary', 'systemic'] as const)
@@ -2080,7 +2083,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                           size="sm"
                           onClick={() => setNewMemoryPurpose(p)}
                           className={cn(
-                            '!h-auto !min-h-0 !px-2 !py-0.5 rounded text-xs transition-colors [@media(pointer:coarse)]:!min-h-11',
+                            'lg:h-6 lg:min-h-0 px-2 py-0.5 rounded text-xs transition-colors',
                             newMemoryPurpose === p
                               ? 'bg-primary/15 text-primary font-medium'
                               : 'text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground'
@@ -2110,10 +2113,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     </div>
 
                     <div className="flex gap-2 pt-1">
-                      <DsButton variant="ghost" size="sm" onClick={handleCancelCreate} disabled={isMutating} className="flex-1 !h-9 [@media(pointer:coarse)]:!h-11">
+                      <DsButton variant="ghost" size="sm" onClick={handleCancelCreate} disabled={isMutating} className="flex-1 lg:h-9">
                         {t('common:cancel')}
                       </DsButton>
-                      <DsButton variant="primary" size="sm" onClick={handleCreateMemory} disabled={isMutating || !newMemoryTitle.trim() || !newMemoryContent.trim()} className="flex-1 !h-9 [@media(pointer:coarse)]:!h-11">
+                      <DsButton variant="primary" size="sm" onClick={handleCreateMemory} disabled={isMutating || !newMemoryTitle.trim() || !newMemoryContent.trim()} className="flex-1 lg:h-9">
                         {isMutating && <CircleNotch size={16} className="animate-spin" />}
                         {t('common:save')}
                       </DsButton>
@@ -2143,7 +2146,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                   ) : profileError ? (
                     <div className="px-4 py-4 text-xs text-destructive/80 text-center space-y-2">
                       <div>{profileError}</div>
-                      <DsButton variant="ghost" size="sm" onClick={() => void loadProfile()} className="text-xs [@media(pointer:coarse)]:!min-h-11">
+                      <DsButton variant="ghost" size="sm" onClick={() => void loadProfile()} className="text-xs">
                         {t('common:retry')}
                       </DsButton>
                     </div>
@@ -2179,7 +2182,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     <div className="ml-auto flex items-center gap-1.5">
                       {/* 来源筛选 */}
                       <Select value={auditSourceFilter} onValueChange={setAuditSourceFilter}>
-                        <SelectTrigger className="h-6 px-1.5 text-2xs bg-muted/40 border-none rounded w-auto min-h-0 [@media(pointer:coarse)]:!min-h-11">
+                        <SelectTrigger className="lg:h-6 lg:min-h-0 px-1.5 text-2xs bg-muted/40 border-none rounded w-auto">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -2193,7 +2196,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                       </Select>
                       {/* 成功/失败筛选 */}
                       <Select value={auditSuccessFilter} onValueChange={setAuditSuccessFilter}>
-                        <SelectTrigger className="h-6 px-1.5 text-2xs bg-muted/40 border-none rounded w-auto min-h-0 [@media(pointer:coarse)]:!min-h-11">
+                        <SelectTrigger className="lg:h-6 lg:min-h-0 px-1.5 text-2xs bg-muted/40 border-none rounded w-auto">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -2212,7 +2215,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     <div className="px-4 py-4 text-xs text-danger text-center space-y-2">
                       <div>{auditLoadError}</div>
                       <div>
-                        <DsButton variant="ghost" size="sm" onClick={() => loadAuditLogs(0)} className="text-xs [@media(pointer:coarse)]:!min-h-11">
+                        <DsButton variant="ghost" size="sm" onClick={() => loadAuditLogs(0)} className="text-xs">
                           {t('common:retry')}
                         </DsButton>
                       </div>
@@ -2230,7 +2233,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                       </div>
                       {hasMoreAuditLogs && (
                         <div className="flex justify-center py-2 border-t border-border/35">
-                          <DsButton variant="ghost" size="sm" onClick={handleLoadMoreLogs} disabled={isLoadingAuditLog} className="text-xs text-muted-foreground [@media(pointer:coarse)]:!min-h-11">
+                          <DsButton variant="ghost" size="sm" onClick={handleLoadMoreLogs} disabled={isLoadingAuditLog} className="text-xs text-muted-foreground">
                             {isLoadingAuditLog ? <CircleNotch size={12} className="animate-spin" /> : null}
                             {t('memory.audit_load_more')}
                           </DsButton>
@@ -2253,7 +2256,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                 <WarningCircle size={32} className="mb-2 text-destructive/60" />
                 <span className="text-sm mb-3">{treeError}</span>
-                <DsButton variant="primary" size="sm" onClick={loadTree} className="[@media(pointer:coarse)]:!min-h-11">
+                <DsButton variant="primary" size="sm" onClick={loadTree}>
                   <ArrowClockwise className="w-3.5 h-3.5" />
                   {t('common:retry')}
                 </DsButton>
@@ -2308,7 +2311,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                 size="sm"
                 onClick={loadMemories}
                 disabled={isListLoading}
-                className="[@media(pointer:coarse)]:!min-h-11"
               >
                 <ArrowClockwise className={cn('w-3.5 h-3.5', isListLoading && 'animate-spin')} />
                 {t('common:retry')}
@@ -2432,18 +2434,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
             </div>
           ) : viewMode === 'list' ? (
             // 记忆列表 - 内联展开布局 + 批量选择 + 内联编辑
-            <div className="space-y-0.5">
+            <div className="divide-y divide-border/35">
               {displayMemories.map((memory) => {
                 const isExpanded = expandedMemoryId === memory.id;
                 const isSelected = selectedIds.has(memory.id);
                 const isConfirmingDelete = confirmingDeleteId === memory.id;
                 return (
-                  <div key={memory.id} className="rounded-lg" data-memory-row={memory.id}>
+                  <div key={memory.id} data-memory-row={memory.id}>
                     <div
                       role="button"
                       tabIndex={0}
                       className={cn(
-                        'group flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer transition-colors [@media(pointer:coarse)]:min-h-11',
+                        'group flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors [@media(pointer:coarse)]:min-h-11',
                         'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50',
                         isExpanded ? 'bg-muted/50' : !isSelected && 'hover:bg-[var(--interactive-hover)]',
                         isSelected && 'bg-primary/5'
@@ -2467,49 +2469,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                         )} />
                       )}
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
                           <span className="text-sm font-medium truncate">
                             {formatMemoryDisplayTitle(memory.title, i18n.language)}
                           </span>
-                          {memory.memoryType === 'fact' && (
-                            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground flex-shrink-0">
-                              {t('memory.type_fact')}
-                            </span>
-                          )}
-                          {memory.memoryType === 'note' && (
-                            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground flex-shrink-0">
-                              {t('memory.type_note')}
-                            </span>
-                          )}
-                          {memory.memoryType === 'study' && (
-                            <span className="rounded bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground flex-shrink-0">
-                              {t('memory.type_study')}
-                            </span>
-                          )}
-                          {memory.memoryPurpose && memory.memoryPurpose !== 'memorized' && (
-                            <span className="text-2xs text-muted-foreground flex-shrink-0">
-                              {purposeLabel(t, memory.memoryPurpose)}
-                            </span>
-                          )}
-                          {memory.isImportant && (
-                            <Star size={12} className="text-warning flex-shrink-0" weight="fill" />
-                          )}
-                          {memory.isStale && !memory.isArchived && (
+                          {memory.isArchived ? (
                             <DsButton
                               variant="ghost" size="sm"
-                              className={cn('!h-auto !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
-                              title={t('memory.stale_tooltip')}
-                              onClick={(event) => { event.stopPropagation(); handleRestoreStale(memory.id); }}
-                              aria-label={t('memory.restore_stale')}
-                            >
-                              <Clock size={10} />
-                              {t('memory.restore_stale')}
-                            </DsButton>
-                          )}
-                          {memory.isArchived && (
-                            <DsButton
-                              variant="ghost" size="sm"
-                              className={cn('!h-auto !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
+                              className={cn('!h-auto !min-h-0 !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
                               title={t('memory.archived_tooltip')}
                               onClick={(event) => { event.stopPropagation(); handleRestoreArchived(memory.id); }}
                               aria-label={t('memory.restore_archived')}
@@ -2517,25 +2484,58 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                               <Archive size={10} />
                               {t('memory.archived_badge')}
                             </DsButton>
-                          )}
-                          {memory.needsDedupReview && (
+                          ) : memory.isStale ? (
+                            <DsButton
+                              variant="ghost" size="sm"
+                              className={cn('!h-auto !min-h-0 !px-1.5 !py-0 text-2xs text-muted-foreground hover:text-primary hover:bg-primary/10 flex-shrink-0', coarseHitClassFor24)}
+                              title={t('memory.stale_tooltip')}
+                              onClick={(event) => { event.stopPropagation(); handleRestoreStale(memory.id); }}
+                              aria-label={t('memory.restore_stale')}
+                            >
+                              <Clock size={10} />
+                              {t('memory.restore_stale')}
+                            </DsButton>
+                          ) : memory.needsDedupReview ? (
                             <span
                               className="inline-flex items-center gap-1 text-warning text-2xs font-medium flex-shrink-0"
                               title={t('memory.needs_dedup_review_tooltip')}
                             >
                               {t('memory.needs_dedup_review')}
                             </span>
-                          )}
+                          ) : null}
                         </div>
-                        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
+                          {memory.isImportant && (
+                            <Star size={11} className="text-warning flex-shrink-0" weight="fill" />
+                          )}
+                          {memory.memoryType === 'fact' && (
+                            <span className="text-muted-foreground/85 flex-shrink-0">
+                              {t('memory.type_fact')}
+                            </span>
+                          )}
+                          {memory.memoryType === 'note' && (
+                            <span className="text-muted-foreground/85 flex-shrink-0">
+                              {t('memory.type_note')}
+                            </span>
+                          )}
+                          {memory.memoryType === 'study' && (
+                            <span className="text-muted-foreground/85 flex-shrink-0">
+                              {t('memory.type_study')}
+                            </span>
+                          )}
+                          {memory.memoryPurpose && memory.memoryPurpose !== 'memorized' && (
+                            <span className="text-muted-foreground/75 flex-shrink-0">
+                              {purposeLabel(t, memory.memoryPurpose)}
+                            </span>
+                          )}
                           <span className="font-mono tabular-nums">{new Date(memory.updatedAt).toLocaleDateString()}</span>
                           {memory.folderPath && (
-                            <span className="text-2xs text-muted-foreground/75">
+                            <span className="text-muted-foreground/75">
                               {localizeMemoryFolderPath(memory.folderPath, t, i18n.language)}
                             </span>
                           )}
                           {memory.hits > 0 && (
-                            <span className="text-2xs font-mono tabular-nums text-muted-foreground/50">{memory.hits} {t('memory.hits')}</span>
+                            <span className="font-mono tabular-nums text-muted-foreground/55">{memory.hits} {t('memory.hits')}</span>
                           )}
                         </div>
                       </div>
@@ -2543,7 +2543,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                         isConfirmingDelete ? (
                           <DsButton
                             variant="ghost" size="sm"
-                            className="!h-auto !px-2 !py-1 text-xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0 [@media(pointer:coarse)]:!min-h-11"
+                            className="lg:h-7 px-2 text-xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0"
                             onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }}
                             aria-label={t('memory.aria.delete')}
                           >
@@ -2551,8 +2551,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                             {t('memory.confirm_delete')}
                           </DsButton>
                         ) : (
-                          // 触屏无 hover：删除钮常显弱化态（[@media(pointer:coarse)]），避免隐形可点
-                          <DsButton variant="ghost" size="icon" iconOnly className="!p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
+                          <DsButton variant="ghost" size="icon" iconOnly className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground hover:text-danger hover:bg-danger/10" onClick={(event) => { event.stopPropagation(); handleDeleteMemory(memory.id); }} aria-label={t('memory.aria.delete')}>
                             <Trash size={14} />
                           </DsButton>
                         )
@@ -2589,7 +2588,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
               })}
               {hasMoreMemories && (
                 <div className="flex justify-center py-2">
-                  <DsButton variant="ghost" size="sm" onClick={handleLoadMoreMemories} disabled={isLoadingMore} className="text-xs text-muted-foreground [@media(pointer:coarse)]:!min-h-11">
+                  <DsButton variant="ghost" size="sm" onClick={handleLoadMoreMemories} disabled={isLoadingMore} className="text-xs text-muted-foreground">
                     {isLoadingMore ? <CircleNotch size={12} className="animate-spin" /> : null}
                     {t('memory.load_more')}
                   </DsButton>
@@ -2766,7 +2765,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
                     {!isNoteExpanded && (isConfirmingDelete ? (
                       <DsButton
                         variant="ghost" size="sm"
-                        className="!h-auto !px-1.5 !py-0.5 text-2xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!px-2"
+                        className="lg:h-6 px-2 text-2xs text-danger bg-danger/10 hover:bg-danger/20 font-medium flex-shrink-0"
                         onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                         aria-label={t('memory.aria.delete')}
                       >
@@ -2776,8 +2775,7 @@ const MemoryTreeNode: React.FC<MemoryTreeNodeProps> = React.memo(({
                     ) : (
                       <DsButton
                         variant="ghost" size="icon" iconOnly
-                        // 触屏无 hover：删除钮常显弱化态，避免隐形可点
-                        className="!p-1 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 hover:text-danger hover:bg-danger/10"
+                        className="lg:h-7 lg:w-7 p-1 text-muted-foreground/0 group-hover:text-muted-foreground group-focus-within:text-muted-foreground [@media(pointer:coarse)]:text-muted-foreground hover:text-danger hover:bg-danger/10"
                         onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                         aria-label={t('memory.aria.delete')}
                       >
@@ -2897,13 +2895,13 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                   }
                 }}
                 autoFocus
-                className="w-full px-3 py-2 text-xs bg-muted/30 border-transparent rounded-md resize-none overflow-hidden focus:border-border focus:bg-background focus:outline-none transition-colors [@media(pointer:coarse)]:text-[16px] [@media(pointer:coarse)]:min-h-11"
+                className="w-full px-3 py-2 text-xs bg-muted/30 border-transparent rounded-md resize-none overflow-hidden focus:border-border focus:bg-background focus:outline-none transition-colors [@media(pointer:coarse)]:text-base [@media(pointer:coarse)]:min-h-11"
               />
               <div className="flex gap-2">
-                <DsButton variant="ghost" size="sm" onClick={onCancelEdit} className="!h-auto !px-2 !py-1 text-xs [@media(pointer:coarse)]:!min-h-11">
+                <DsButton variant="ghost" size="sm" onClick={onCancelEdit} className="lg:h-7 px-2 text-xs">
                   <X size={12} />{t('common:cancel')}
                 </DsButton>
-                <DsButton variant="primary" size="sm" onClick={onSaveEdit} disabled={isLoading} className="!h-auto !px-2 !py-1 text-xs [@media(pointer:coarse)]:!min-h-11">
+                <DsButton variant="primary" size="sm" onClick={onSaveEdit} disabled={isLoading} className="lg:h-7 px-2 text-xs">
                   {isLoading ? <CircleNotch size={12} className="animate-spin" /> : <FloppyDisk size={12} />}
                   {t('common:save')}
                 </DsButton>
@@ -2918,7 +2916,6 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                 {content || t('memory.no_content')}
               </div>
               {isLongContent && (
-                /* 触屏：裸文字链接命中区太小，coarse 下撑到 ≥44px（-mx 抵消横向扩展，视觉不动） */
                 <button
                   className="mt-1 text-xs text-primary hover:underline [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:items-center [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:-mx-3"
                   onClick={(e) => { e.stopPropagation(); setShowFullContent(v => !v); }}
@@ -2934,7 +2931,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                 variant="ghost" size="sm"
                 onClick={(e) => { e.stopPropagation(); onDeleteNote(noteId); }}
                 className={cn(
-                  'text-danger hover:bg-danger/10 !h-auto !px-2 !py-1 text-xs [@media(pointer:coarse)]:!min-h-11 transition-colors',
+                  'text-danger hover:bg-danger/10 lg:h-7 px-2 text-xs transition-colors',
                   confirmingDelete && 'bg-danger/15 font-medium'
                 )}
               >
@@ -2942,7 +2939,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                 {confirmingDelete ? t('memory.confirm_delete') : t('common:delete')}
               </DsButton>
               {!isEditing && (
-                <DsButton variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onStartEdit(noteId, content); }} className="text-muted-foreground hover:bg-[var(--interactive-hover)] !h-auto !px-2 !py-1 text-xs [@media(pointer:coarse)]:!min-h-11">
+                <DsButton variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onStartEdit(noteId, content); }} className="text-muted-foreground hover:bg-[var(--interactive-hover)] lg:h-7 px-2 text-xs">
                   <PencilSimple size={12} />{t('memory.edit')}
                 </DsButton>
               )}
@@ -2970,7 +2967,7 @@ const MemoryExpandPanel: React.FC<MemoryExpandPanelProps> = React.memo(({
                 </select>
               )}
             </div>
-            <DsButton variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onOpenInEditor(noteId, noteTitle); }} className="text-primary bg-primary/10 hover:bg-primary/15 !h-auto !px-2 !py-1 text-xs font-medium [@media(pointer:coarse)]:!min-h-11">
+            <DsButton variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); onOpenInEditor(noteId, noteTitle); }} className="text-primary bg-primary/10 hover:bg-primary/15 lg:h-7 px-2 text-xs font-medium">
               <ArrowSquareOut size={12} />{t('memory.open_editor')}
             </DsButton>
           </div>

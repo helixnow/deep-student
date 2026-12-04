@@ -1,6 +1,6 @@
 export const DESKTOP_SHELL = {
-  navigationWidth: 320,
-  navigationMinWidth: 260,
+  navigationWidth: 256,
+  navigationMinWidth: 240,
   navigationMaxWidth: 480,
   minMainWorkspaceWidth: 480,
   maxSidebarViewportRatio: 0.34,

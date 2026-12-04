@@ -5,7 +5,6 @@ import {
   CaretDown,
   FileText,
   FolderSimple,
-  LinkSimple,
   DotsThree,
   Star,
   TreeStructure,
@@ -22,8 +21,6 @@ import {
   type NotesWorkspaceTreeItem,
 } from './types';
 import { isFolderItem } from './flatten';
-import { setWorkbenchDragData } from '@/features/workbench/hooks/useDesktopDrop';
-import { formatWikiLink } from '@/components/crepe/plugins/wikilink';
 import { displayQuickLearningLabel } from '@/quick-assistant/displayName';
 import {
   NOTE_TITLE_MAX_CHARS,
@@ -110,8 +107,6 @@ export function TreeRow({
     disabled: !canMove || renaming,
     data: { item },
   });
-  // useSortable({ disabled: true }) 会写入 aria-disabled="true"，
-  // 但禁用拖拽排序不等于目录行（及其内部重命名输入框）被禁用，必须剥离以免误导屏幕阅读器与 ARIA 工具。
   const { 'aria-disabled': _sortableAriaDisabled, ...sortableAttributes } = attributes;
   void _sortableAriaDisabled;
 
@@ -130,14 +125,10 @@ export function TreeRow({
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
   }, []);
 
-  // 笔记/导图行已通过 .nwt-caret-spacer（14px + gap）占位对齐文件夹箭头，
-  // 统一按 depth 计算基础缩进，避免同级笔记二次叠加缩进。
   const paddingLeft = BASE_INDENT_PX + depth * LEVEL_INDENT_PX;
 
   const renameHintId = useId();
   const trimmedEditValue = editValue.trim();
-  // 防御性校验：onChange 已 sanitize（截断/去控制字符），常规路径不可达；
-  // 仅作为提交前最终防线与提示依据（后端 InvalidArgument 仍兜底）。
   const renameViolation = renaming && trimmedEditValue
     ? validateNoteTitle(trimmedEditValue)
     : null;
@@ -152,7 +143,6 @@ export function TreeRow({
       return;
     }
     if (validateNoteTitle(next)) {
-      // 无效名称不提交：Enter 保持编辑态让用户修正；blur 放弃改名保持原名
       if (options?.cancelOnInvalid) onRenameCancel();
       return;
     }
@@ -250,7 +240,6 @@ export function TreeRow({
       onTouchMove={onTouchMove}
       {...sortableAttributes}
       {...(renaming ? {} : listeners)}
-      // Keep tree semantics; sortable attributes default role="button".
       role="treeitem"
       tabIndex={(focusable ?? selected) ? 0 : -1}
       aria-level={depth + 1}
@@ -362,29 +351,6 @@ export function TreeRow({
         >
           <DotsThree size={15} weight="bold" aria-hidden />
         </button>
-      ) : null}
-      {!folder && item.kind === 'note' && !renaming ? (
-        <span
-          className="nwt-link-drag"
-          draggable
-          role="button"
-          tabIndex={-1}
-          title={t('workbench:notesWorkspace.tree.dragLink', 'Drag link into note')}
-          aria-label={t('workbench:notesWorkspace.tree.dragLink', 'Drag link into note')}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
-          onDragStart={(event) => {
-            event.stopPropagation();
-            setWorkbenchDragData(event.dataTransfer, {
-              resourceId: item.id,
-              resourceType: item.kind,
-              title: item.name,
-            });
-            event.dataTransfer.setData('text/plain', formatWikiLink(item.name));
-          }}
-        >
-          <LinkSimple size={12} aria-hidden />
-        </span>
       ) : null}
     </div>
   );

@@ -20,10 +20,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Flame, TrendDown, TrendUp } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { formatFocusDisplay, formatFocusTooltip } from '../utils/focusDuration';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { usePomodoroStore } from '../stores/usePomodoroStore';
 import { getPomodoroDailyStats, listPomodorosInRange, type PomodoroDailyStat } from '../api';
 import {
@@ -271,60 +272,63 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
         />
       </div>
 
-      {/* 顶栏减层：今日快照（时长/连击）与范围汇总（番茄数/总时长/日均）合并为单行等宽微指标条 */}
+      {/* 主视觉数字锚点 + 单行轻量副指标 */}
       {stats === null ? (
-        <div className="mb-2 flex items-center gap-3" role="status" aria-label={t('pomodoro.statsPopover.loading')}>
-          <Skeleton className="h-3.5 w-16" />
+        <div className="mb-2.5 flex items-baseline gap-3" role="status" aria-label={t('pomodoro.statsPopover.loading')}>
+          <Skeleton className="h-7 w-24" />
           <Skeleton className="h-3.5 w-20" />
           <Skeleton className="h-3.5 w-16" />
         </div>
       ) : (
-        <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          {todayStat && todayStat.focusSeconds > 0 && (
-            <span
-              className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-primary"
-              title={formatFocusTooltip(todayStat.focusSeconds, t, 'pomodoro.stats')}
-              data-focus-seconds={todayStat.focusSeconds}
-            >
-              {t('pomodoro.statsPopover.today', { defaultValue: '今日' })}{' '}
-              {formatFocus(todayStat.focusSeconds)}
-              {todayStat.completedCount > 0 && (
-                <span className="text-primary/70">
-                  · {t('pomodoro.statsPopover.pomodoroCount', { count: todayStat.completedCount })}
-                </span>
-              )}
-            </span>
-          )}
-          {streakDays > 0 && (
-            <span className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-[color:hsl(var(--warning))]">
-              <Flame size={12} weight="fill" aria-hidden="true" />
-              {t('pomodoro.stats.streak', { count: streakDays })}
-            </span>
-          )}
-          <span>
-            {t('pomodoro.statsPopover.totalPomodoros')}{' '}
-            <strong className="font-mono font-semibold tabular-nums text-foreground">{summary.pomodoros}</strong>
-          </span>
-          <span>
-            {t('pomodoro.stats.focusLabel')}{' '}
+        <div className="mb-2.5 flex flex-col gap-1">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
             <strong
-              className="font-mono font-semibold tabular-nums text-foreground"
+              className="font-mono text-2xl font-semibold leading-none tabular-nums text-foreground"
               title={formatFocusTooltip(summary.focusSeconds, t, 'pomodoro.stats')}
               data-focus-seconds={summary.focusSeconds}
             >
               {formatFocus(summary.focusSeconds)}
             </strong>
-          </span>
-          {summary.activeDays > 0 && (
-            <span>
-              {t('pomodoro.statsPopover.dailyAvg')}{' '}
-              <strong
-                className="font-mono font-semibold tabular-nums text-foreground"
-                title={formatFocusTooltip(summary.avgSeconds, t, 'pomodoro.stats')}
-              >
-                {formatFocus(summary.avgSeconds)}
-              </strong>
+            <span className="text-xs text-muted-foreground">
+              {t('pomodoro.stats.focusLabel')} · {t('pomodoro.statsPopover.totalPomodoros')}{' '}
+              <strong className="font-mono font-semibold tabular-nums text-foreground">{summary.pomodoros}</strong>
             </span>
+            {streakDays > 0 && (
+              <span className="ml-auto inline-flex items-center gap-1 font-mono text-xs font-medium tabular-nums text-[color:hsl(var(--warning))]">
+                <Flame size={12} weight="fill" aria-hidden="true" />
+                {t('pomodoro.stats.streak', { count: streakDays })}
+              </span>
+            )}
+          </div>
+          {(Boolean(todayStat && todayStat.focusSeconds > 0) || summary.activeDays > 0) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              {todayStat && todayStat.focusSeconds > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-primary"
+                  title={formatFocusTooltip(todayStat.focusSeconds, t, 'pomodoro.stats')}
+                  data-focus-seconds={todayStat.focusSeconds}
+                >
+                  {t('pomodoro.statsPopover.today', { defaultValue: '今日' })}{' '}
+                  {formatFocus(todayStat.focusSeconds)}
+                  {todayStat.completedCount > 0 && (
+                    <span className="text-primary/70">
+                      · {t('pomodoro.statsPopover.pomodoroCount', { count: todayStat.completedCount })}
+                    </span>
+                  )}
+                </span>
+              )}
+              {summary.activeDays > 0 && (
+                <span>
+                  {t('pomodoro.statsPopover.dailyAvg')}{' '}
+                  <strong
+                    className="font-mono font-semibold tabular-nums text-foreground"
+                    title={formatFocusTooltip(summary.avgSeconds, t, 'pomodoro.stats')}
+                  >
+                    {formatFocus(summary.avgSeconds)}
+                  </strong>
+                </span>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -383,24 +387,31 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
               <div key={wi} className="flex flex-col gap-[3px]">
                 {week.map((d, di) =>
                   d ? (
-                    <CommonTooltip key={d.date} content={<span className="tabular-nums">{dayDetail(d)}</span>} position="top">
-                        {/* tap 选中：触屏无 hover，选中后数值显示在图表下方明细行 */}
-                        <button
+                    <Tooltip key={d.date}>
+                      <TooltipTrigger asChild>
+                        <DsButton
                           type="button"
+                          variant="ghost"
+                          size="icon"
+                          iconOnly
                           aria-label={dayDetail(d)}
                           aria-pressed={selectedDate === d.date}
                           onClick={() =>
                             setSelectedDate((prev) => (prev === d.date ? null : d.date))
                           }
                           className={cn(
-                            'h-2.5 w-2.5 [@media(pointer:coarse)]:h-3.5 [@media(pointer:coarse)]:w-3.5 rounded-[2px] border-0 p-0 transition-colors duration-150 ease-standard motion-reduce:transition-none',
+                            '!h-2.5 !min-h-0 !w-2.5 !min-w-0 [@media(pointer:coarse)]:!h-5 [@media(pointer:coarse)]:!w-5 rounded-[2px] !border-0 !p-0 transition-colors duration-150 ease-standard motion-reduce:transition-none',
                             HEAT_CLASSES[heatLevel(d.focusSeconds)],
                             selectedDate === d.date && 'ring-1 ring-primary ring-offset-1',
                           )}
                         />
-                    </CommonTooltip>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">
+                        <span className="tabular-nums">{dayDetail(d)}</span>
+                      </TooltipContent>
+                    </Tooltip>
                   ) : (
-                    <div key={`pad-${wi}-${di}`} className="h-2.5 w-2.5 [@media(pointer:coarse)]:h-3.5 [@media(pointer:coarse)]:w-3.5" />
+                    <div key={`pad-${wi}-${di}`} className="h-2.5 w-2.5 [@media(pointer:coarse)]:h-5 [@media(pointer:coarse)]:w-5" />
                   ),
                 )}
               </div>
@@ -431,11 +442,10 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
             return (
               <div
                 key={d.date}
-                className="h-full min-w-0 flex-1 [&>span]:h-full [&>span]:w-full"
+                className="h-full min-w-0 flex-1"
               >
-                <CommonTooltip content={<span className="tabular-nums">{dayDetail(d)}</span>} position="top">
-                    {/* 可聚焦柱：Tab 走查每日数值，focus 与 hover 同样弹 Tooltip；
-                        触屏 tap 选中后数值固定显示在图表下方明细行 */}
+                <Tooltip>
+                  <TooltipTrigger asChild>
                     <div
                       tabIndex={0}
                       role="button"
@@ -465,7 +475,11 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
                         <div className="h-[3px] w-full rounded-sm bg-[color:var(--shell-workspace-border)]" />
                       )}
                     </div>
-                </CommonTooltip>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">
+                    <span className="tabular-nums">{dayDetail(d)}</span>
+                  </TooltipContent>
+                </Tooltip>
               </div>
             );
           })}
@@ -504,7 +518,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
           </div>
           <svg
             viewBox="0 0 240 36"
-            className="h-9 w-full"
+            className="h-14 w-full"
             role="img"
             aria-label={t('pomodoro.statsPopover.hourDist', { defaultValue: '时段分布' })}
           >

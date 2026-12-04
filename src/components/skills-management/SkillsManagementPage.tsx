@@ -38,7 +38,7 @@ import {
   TITLEBAR_TITLE_CLASS,
 } from '@/components/layout/desktopTitlebarTokens';
 import { DsButton } from '@/components/ui/DsButton';
-import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/shad/Select';
 import { Input } from '@/components/ui/shad/Input';
 import {
   AppMenu,
@@ -1390,7 +1390,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
         }
       : () => setScreenPosition('left'),
     rightActions: !isEditorView ? (
-      <DsButton variant="ghost" size="icon" iconOnly onClick={handleCreate} className="!p-1.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground" title={t('skills:management.create')} aria-label={t('skills:management.create')}>
+      <DsButton variant="ghost" size="icon" iconOnly onClick={handleCreate} className="hover:bg-[var(--interactive-hover)] text-muted-foreground hover:text-foreground" title={t('skills:management.create')} aria-label={t('skills:management.create')}>
         <Plus size={20} />
       </DsButton>
     ) : undefined,
@@ -1621,48 +1621,32 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       const visibleLocationTabs = locationTabs.filter(
         (tab) => tab.id === 'all' || locationCounts[tab.id] > 0,
       );
-      // 仅存在单一来源（例如只有内置技能）时隐藏来源切换条，避免移动端与下方主分类栏重复出现「全部 N」
+      // 仅存在单一来源（例如只有内置技能）时隐藏来源下拉，避免重复出现「全部 N」
       if (visibleLocationTabs.length <= 2 && locationFilter === 'all') {
         return null;
       }
       return (
-        <SegmentedControl<typeof locationFilter>
-          ariaLabel={t('skills:location.all')}
+        <Select
           value={locationFilter}
-          onValueChange={setLocationFilter}
-          size="compact"
-          className={cn(
-            'flex items-center gap-1 overflow-x-auto scrollbar-none [&_.study-shell-segmented-thumb]:border-transparent',
-            isSmallScreen && '!border-0 !bg-transparent !p-0 gap-1.5',
-          )}
-          itemClassName={isSmallScreen
-            // 移动端降为轻盈次级芯片条，与下方「学习精选 / 全部 / 系统」主分页拉开主次层级，同时保证 ≥36px 舒适点击高度
-            ? '!h-auto !min-h-9 !rounded-full !px-3 !py-1.5 text-xs font-medium whitespace-nowrap'
-            : '!h-auto !px-2.5 !py-1 text-xs font-medium whitespace-nowrap [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!px-3'}
-          options={visibleLocationTabs.map((tab) => {
-            const count = locationCounts[tab.id];
-            const isActiveTab = locationFilter === tab.id;
-            return {
-              value: tab.id,
-              label: (
-                <>
-                  <span className={cn('opacity-70', isActiveTab && 'opacity-100')}>
-                    {tab.icon}
-                  </span>
-                  <span>{tab.label}</span>
-                  <span
-                    className={cn(
-                      'ml-0.5 text-2xs tabular-nums opacity-60',
-                      isActiveTab && 'opacity-100 font-bold',
-                    )}
-                  >
-                    {count}
-                  </span>
-                </>
-              ),
-            };
-          })}
-        />
+          onValueChange={(value) => setLocationFilter(value as typeof locationFilter)}
+        >
+          <SelectTrigger
+            aria-label={t('skills:location.all')}
+            className={cn(
+              'w-auto min-w-[7.5rem] shrink-0 gap-1.5 border-border/50 bg-[color:var(--surface-muted)] px-2.5 text-xs shadow-none',
+              isSmallScreen ? 'h-11 rounded-xl' : 'lg:h-8 lg:min-h-0 rounded-lg',
+            )}
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="end">
+            {visibleLocationTabs.map((tab) => (
+              <SelectItem key={tab.id} value={tab.id} className="text-xs">
+                {tab.label} ({locationCounts[tab.id]})
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       );
     })();
 
@@ -1689,7 +1673,6 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
     const toolbarPrimaryRow = (
       <div className={cn("flex items-center gap-3 justify-between", toolbarPortalTarget && 'min-w-0 flex-1')}>
         <div className={cn('flex min-w-0 items-center gap-2 text-muted-foreground', inTitlebar ? 'text-xs' : 'text-sm')}>
-          {/* 标题不收缩：右侧动作条占满时 truncate 会把标题压成 0 宽，只剩「/ 62 个」 */}
           <span className={cn(inTitlebar ? TITLEBAR_TITLE_CLASS : 'font-medium text-foreground truncate', 'shrink-0')}>{t('skills:management.all_skills')}</span>
           <span className="text-muted-foreground/40">/</span>
           <span className="min-w-0 truncate">
@@ -1707,7 +1690,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
               onClick={handleCreate}
               className={inTitlebar
                 ? cn(TITLEBAR_CONTROL_CLASS, 'border-transparent bg-[color:var(--button-tonal-bg)]')
-                : 'h-7 [@media(pointer:coarse)]:!h-11 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs'}
+                : 'lg:h-7 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs'}
             >
               <Plus size={14} className="mr-1.5" />
               {t('skills:management.create')}
@@ -1728,29 +1711,27 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           )
         : null}
       {useClassicDesktopHeader ? (
-        locationFilterControl ? (
-          <div className="study-shell-toolbar study-shell-toolbar--seamless flex-shrink-0 px-5 pt-2.5 sm:px-8 lg:px-10">
-            <div className="flex items-center gap-3">
+        <div className="study-shell-toolbar study-shell-toolbar--seamless flex-shrink-0 px-5 pt-2 sm:px-8 lg:px-10">
+          {locationFilterControl ? (
+            <div className="flex items-center justify-end">
               {locationFilterControl}
             </div>
-          </div>
-        ) : null
+          ) : null}
+        </div>
       ) : (
       <div className={cn(
         'study-shell-toolbar flex-shrink-0',
         isSmallScreen
-          ? 'px-4 py-2.5 space-y-2'
-          : 'px-5 sm:px-8 lg:px-10 py-2.5',
+          ? 'px-4 py-2 space-y-2'
+          : 'px-5 sm:px-8 lg:px-10 py-2',
       )}>
         {isSmallScreen ? (
           <>
             {hiddenFileInput}
-            <div className="flex flex-col items-stretch gap-2">
-              <div className="flex items-center gap-2">
-                {searchInputControl}
-                {mobileOverflowMenu}
-              </div>
+            <div className="flex items-center gap-2">
+              {searchInputControl}
               {locationFilterControl}
+              {mobileOverflowMenu}
             </div>
           </>
         ) : toolbarPortalTarget ? (
@@ -1781,7 +1762,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 variant="shell"
                 size="sm"
                 onClick={handleCreate}
-                className="h-7 [@media(pointer:coarse)]:!h-11 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs"
+                className="lg:h-7 border-transparent bg-[color:var(--button-tonal-bg)] px-2.5 text-xs"
               >
                 <Plus size={14} className="mr-1.5" />
                 {t('skills:management.create')}
@@ -1910,7 +1891,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             size="sm"
             onClick={handleCancelUpdates}
             disabled={updating}
-            className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="lg:h-8 px-3 text-xs"
           >
             {t('common:actions.cancel')}
           </DsButton>
@@ -1919,7 +1900,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             size="sm"
             onClick={() => void handleConfirmUpdates()}
             disabled={updating}
-            className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="lg:h-8 px-3 text-xs"
           >
             {updating ? t('skills:management.update_applying') : t('skills:management.update_apply')}
           </DsButton>
@@ -2079,7 +2060,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             size="sm"
             onClick={handleCancelZipInstall}
             disabled={zipInstalling}
-            className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="lg:h-8 px-3 text-xs"
           >
             {t('common:actions.cancel')}
           </DsButton>
@@ -2088,7 +2069,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
             size="sm"
             onClick={() => void handleConfirmZipInstall()}
             disabled={zipInstalling}
-            className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+            className="lg:h-8 px-3 text-xs"
           >
             {zipInstalling
               ? t('skills:tap.installing')
@@ -2142,7 +2123,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={handleCancelInlineDelete}
                 disabled={inlineDeleting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('common:actions.cancel')}
               </DsButton>
@@ -2151,7 +2132,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={() => void handleInlineConfirmDelete()}
                 disabled={inlineDeleting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {inlineDeleting ? t('common:actions.deleting') : t('common:actions.delete')}
               </DsButton>
@@ -2182,7 +2163,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={handleCancelResetToDefault}
                 disabled={resetting}
-                className="!h-9 px-3 text-xs"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('common:actions.cancel')}
               </DsButton>
@@ -2191,7 +2172,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={() => void handleConfirmResetToDefault()}
                 disabled={resetting}
-                className="!h-9 px-3 text-xs"
+                className="lg:h-8 px-3 text-xs"
               >
                 {resetting
                   ? t('skills:management.resetting')
@@ -2221,7 +2202,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={handleCancelOverwrite}
                 disabled={overwriting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('common:actions.cancel')}
               </DsButton>
@@ -2230,7 +2211,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={() => void handleConfirmOverwrite()}
                 disabled={overwriting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('skills:management.import_overwrite')}
               </DsButton>
@@ -2258,7 +2239,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={handleCancelZipOverwrite}
                 disabled={overwriting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('common:actions.cancel')}
               </DsButton>
@@ -2267,7 +2248,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
                 size="sm"
                 onClick={() => void handleConfirmZipOverwrite()}
                 disabled={overwriting}
-                className="!h-9 px-3 text-xs [@media(pointer:coarse)]:!min-h-11"
+                className="lg:h-8 px-3 text-xs"
               >
                 {t('skills:management.import_overwrite')}
               </DsButton>

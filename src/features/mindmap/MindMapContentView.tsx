@@ -1245,7 +1245,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
         data-mobile-shell-header={useShellMobileHeader ? 'true' : undefined}
         style={mindmapThemeVars}
         className={cn(
-          'flex h-full w-full mindmap-container',
+          'relative flex h-full w-full mindmap-container',
           presentationMode && 'is-presentation',
           hasMobileSubview && 'has-mobile-subview',
           className,

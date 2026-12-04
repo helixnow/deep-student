@@ -32,7 +32,7 @@ import {
 } from '@/components/question-types/structured';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 
 interface Props {
   question: Question;
@@ -150,7 +150,7 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
                 >
                   {option.key}
                 </span>
-                <div className="min-w-0 flex-1 pt-0.5 text-sm leading-relaxed text-foreground">
+                <div className="min-w-0 flex-1 pt-0.5 text-sm leading-relaxed text-foreground [&_.katex]:[font-size:1em] [&_.katex]:leading-normal [&_.katex-html]:align-baseline">
                   <MarkdownRenderer content={option.content} />
                 </div>
                 <Check
@@ -260,8 +260,11 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
           placeholder={t('editor.answerPlaceholder')}
           value={text}
           onChange={(event) => updateText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          }}
           rows={question.questionType === 'numeric' ? 2 : 7}
-          className="w-full resize-y rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 text-sm leading-relaxed outline-none transition-colors motion-reduce:transition-none placeholder:text-muted-foreground/50 focus:border-primary/45 focus:bg-background"
+          className="w-full resize-y rounded-xl border border-border/50 bg-foreground/[0.02] p-3.5 text-base leading-relaxed outline-none transition-colors motion-reduce:transition-none placeholder:text-muted-foreground/50 focus:border-primary/45 focus:bg-background sm:text-sm"
         />
       )}
       {!!images.length && <AnswerImageStrip images={images} readOnly />}

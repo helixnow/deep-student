@@ -263,14 +263,63 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         dataTourId="model-assignment" 
         hideHeader
       >
+        {/* 顶部单行就绪度摘要（替代底部 9 格状态大清单，减少重复视觉块） */}
+        {(() => {
+          const coreChecklist = [
+            { id: config.model2ConfigId, label: t('settings:config_status.model2') },
+            { id: config.chat_title_model_config_id, label: t('settings:status_labels.chat_title_model') },
+            { id: config.ankiCardModelConfigId, label: t('settings:config_status.anki_card') },
+            { id: config.qbank_ai_grading_model_config_id, label: t('settings:status_labels.qbank_ai_grading_model') },
+            { id: ocrEngineConfigured ? 'configured' : '', label: t('settings:status_labels.exam_sheet_ocr'), optional: true },
+          ];
+          const readyCount = coreChecklist.filter((item) => Boolean(item.id)).length;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/40 bg-muted/45 px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2 font-medium text-foreground/85">
+                {config.model2ConfigId ? (
+                  <Check size={13} weight="bold" className="shrink-0 text-success" aria-hidden="true" />
+                ) : (
+                  <Minus size={13} className="shrink-0 text-muted-foreground/60" aria-hidden="true" />
+                )}
+                <span>
+                  {config.model2ConfigId
+                    ? t('settings:status_labels.basic_config_complete')
+                    : t('settings:cards.config_check_title')}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                <span className="font-mono tabular-nums text-foreground/75">
+                  {readyCount}/{coreChecklist.length}
+                </span>
+                {coreChecklist.map((item, idx) => (
+                  <span
+                    key={idx}
+                    className={cn(
+                      'inline-flex items-center gap-1',
+                      item.id ? 'text-foreground/80' : 'text-muted-foreground/55',
+                    )}
+                  >
+                    {item.id ? (
+                      <Check size={11} weight="bold" className="shrink-0 text-success" aria-hidden="true" />
+                    ) : (
+                      <Minus size={11} className="shrink-0 text-muted-foreground/45" aria-hidden="true" />
+                    )}
+                    <span>{item.label}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* 1. 常显：核心学习模型（主力对话、快速辅助、闪卡制卡、错题批改） */}
         <div data-testid="core-study-models-section">
           <GroupTitle
             title={t('settings:models_tab.core_learning_title')}
             description={t('settings:models_tab.core_learning_desc')}
           />
-          <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
-            <div className="space-y-px">
+          <div className="rounded-2xl bg-muted px-3 py-1.5 sm:px-4">
+            <div className="divide-y divide-border/45">
               <ModelAssignmentRow
                 title={t('settings:cards.model2_title')}
                 description={t('settings:descriptions.model2_desc')}
@@ -332,12 +381,8 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
           </div>
         </div>
 
-        {/* 2. 常显：拍题识别（多模态/OCR）与知识库检索向量 */}
-        <div className="mt-8 space-y-6" data-testid="core-ocr-rag-section">
-          <GroupTitle
-            title={t('settings:models_tab.ocr_and_rag_title')}
-            description={t('settings:models_tab.ocr_and_rag_desc')}
-          />
+        {/* 2. 常显：拍题识别（多模态/OCR）与知识库检索向量（去外层重复 GroupTitle，由子卡直接承载） */}
+        <div className="space-y-6" data-testid="core-ocr-rag-section">
           <OcrEngineCard
             apiConfigs={apiConfigs}
             toUnifiedModelInfo={toUnifiedModelInfo}
@@ -353,7 +398,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
         </div>
 
         {/* 3. 渐进折叠：更多专项模型设置（含「已配置 X/Y」数量徽标） */}
-        <div className="mt-8" data-testid="specialized-models-section">
+        <div data-testid="specialized-models-section">
           <div className="rounded-2xl bg-muted">
             <DsButton
               type="button"
@@ -413,7 +458,7 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
               <div
                 id="specialized-models-panel"
                 data-testid="specialized-models-panel"
-                className="border-t border-border/30 px-3 py-3 sm:px-4 space-y-px"
+                className="border-t border-border/30 px-3 py-1.5 sm:px-4 divide-y divide-border/45"
               >
                 <ModelAssignmentRow
                   title={t('settings:cards.qbank_ai_generation_model_title')}
@@ -531,43 +576,6 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({
                   onSave={handleSave}
                   setConfig={setConfig}
                 />
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* 配置状态概览 */}
-        <div className="mt-8">
-          <GroupTitle title={t('settings:cards.config_check_title')} />
-          <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
-            <div className="grid gap-1.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 text-sm">
-              {[
-                { id: config.model2ConfigId, label: t('settings:config_status.model2') },
-                { id: config.ankiCardModelConfigId, label: t('settings:config_status.anki_card') },
-                { id: config.qbank_ai_grading_model_config_id, label: t('settings:status_labels.qbank_ai_grading_model') },
-                { id: config.qbank_ai_generation_model_config_id, label: t('settings:status_labels.qbank_ai_generation_model'), optional: true },
-                { id: config.rerankerModelConfigId, label: t('settings:config_status.reranker'), optional: true },
-                { id: config.chat_title_model_config_id, label: t('settings:status_labels.chat_title_model') },
-                { id: config.voice_input_asr_model_config_id, label: t('settings:status_labels.voice_input_asr_model'), optional: true },
-                { id: config.image_generation_model_config_id, label: t('settings:status_labels.image_generation_model', 'Image generation'), optional: true },
-                { id: ocrEngineConfigured ? 'configured' : '', label: t('settings:status_labels.exam_sheet_ocr'), optional: true },
-              ].map((item, idx) => (
-                <div key={idx} className="flex items-center gap-1.5 py-0.5">
-                  {item.id ? (
-                    <Check size={12} weight="bold" className="flex-shrink-0 text-success" aria-hidden="true" />
-                  ) : (
-                    <Minus size={12} className={cn("flex-shrink-0", item.optional ? "text-warning/70" : "text-muted-foreground/40")} aria-hidden="true" />
-                  )}
-                  <span className={cn("truncate text-xs", item.id ? "text-foreground/80" : "text-muted-foreground/60")}>
-                    {item.label}
-                  </span>
-                </div>
-              ))}
-            </div>
-            
-            {config.model2ConfigId && (
-              <div className="mt-3 text-xs text-success py-1">
-                {t('settings:status_labels.basic_config_complete')}
               </div>
             )}
           </div>

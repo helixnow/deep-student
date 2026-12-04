@@ -14,7 +14,7 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { deleteSetting, getSetting, saveSetting } from '@/utils/settingsApi';
 import { CircleNotch, Image as ImageIcon } from '@phosphor-icons/react';
 
-import { SettingRow, SettingsGroup, SwitchRow } from './settingsTabPrimitives';
+import { SettingRow, SettingsGroup, SettingsSlider, SwitchRow } from './settingsTabPrimitives';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { AppSelect } from '@/components/ui/app-menu';
 import { Input } from '@/components/ui/shad/Input';
@@ -927,28 +927,21 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         description={t('workbench:settings.dockSize.desc')}
         className="items-center"
       >
-        <div className="flex w-52 items-center gap-3">
-          <input
-            type="range"
-            aria-label={t('workbench:settings.dockSize.title')}
+        <div className="w-52 max-w-full">
+          <SettingsSlider
+            ariaLabel={t('workbench:settings.dockSize.title')}
             value={dockSize}
             min={DOCK_SIZE_MIN}
             max={DOCK_SIZE_MAX}
             step={5}
+            suffix="%"
             disabled={!loaded}
-            onChange={(event) => {
-              const next = parseDockSize(event.target.value);
+            onChange={(raw) => {
+              const next = parseDockSize(raw);
               setDockSize(next);
               void persist(WORKBENCH_SETTING_KEYS.dockSize, String(next), next);
             }}
-            className="h-5 [@media(pointer:coarse)]:h-11 min-w-0 flex-1 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
           />
-          <output
-            aria-live="polite"
-            className="w-10 text-right text-xs tabular-nums text-muted-foreground"
-          >
-            {dockSize}%
-          </output>
         </div>
       </SettingRow>
 
@@ -1053,6 +1046,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
       <SettingRow
         title={t('workbench:settings.shortcuts.title')}
         description={t('workbench:settings.shortcuts.desc')}
+        className="[@container_(min-width:600px)]:items-start"
       >
         <div className="w-full min-w-0 lg:max-w-[560px]">
           <DsButton
@@ -1175,7 +1169,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
             ? t('workbench:settings.browserEnabled.needWorkbench')
             : t('workbench:settings.agentControl.desc')
         }
-        className="items-center"
+        className="items-stretch [@container_(min-width:600px)]:!items-center"
       >
         <div className="flex flex-col items-end gap-1.5">
           <SegmentedControl
@@ -1218,13 +1212,17 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
         </div>
       </SettingRow>
 
-      <SettingRow
-        title={t('workbench:agentControlCenter.settingsTitle')}
-        description={t('workbench:agentControlCenter.settingsDescription')}
-        className="sm:flex-col lg:flex-row"
-      >
-        <AgentCapabilitySummary variant="settings" className="max-w-full lg:max-w-[560px]" />
-      </SettingRow>
+      <div className="min-w-0 px-1 py-2.5">
+        <div className="mb-3">
+          <h3 className="text-sm leading-tight text-foreground/90">
+            {t('workbench:agentControlCenter.settingsTitle')}
+          </h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground/70">
+            {t('workbench:agentControlCenter.settingsDescription')}
+          </p>
+        </div>
+        <AgentCapabilitySummary variant="settings" className="w-full max-w-full" />
+      </div>
 
       <SettingRow
         title={t('workbench:settings.agentPacing.title')}
@@ -1233,7 +1231,7 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
             ? t('workbench:settings.browserEnabled.needWorkbench')
             : t('workbench:settings.agentPacing.desc')
         }
-        className="items-center"
+        className="items-stretch [@container_(min-width:600px)]:!items-center"
       >
         <SegmentedControl
           ariaLabel={t('workbench:settings.agentPacing.title')}
@@ -1302,9 +1300,9 @@ export const WorkbenchSettingsSection: React.FC<WorkbenchSettingsSectionProps> =
             <SettingRow
               title={t('settings:workbenchBrowserCdpUrl.title')}
               description={t('settings:workbenchBrowserCdpUrl.desc')}
-              className="sm:flex-col lg:flex-row"
+              controlClassName="min-w-0 [@container_(min-width:600px)]:w-[380px] [@container_(min-width:600px)]:shrink"
             >
-              <div className="w-full min-w-0 space-y-1.5 lg:max-w-[440px]">
+              <div className="w-full min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                   <input
                     type="url"

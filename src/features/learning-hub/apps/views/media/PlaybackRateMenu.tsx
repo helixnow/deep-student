@@ -59,28 +59,36 @@ export const PlaybackRateMenu: React.FC<PlaybackRateMenuProps> = ({
         side="top"
         align="center"
         portal={!overlay}
-        className={cn('min-w-[104px] p-1', overlay && 'bottom-full mb-2')}
+        className={cn(
+          'min-w-[108px] rounded-xl border border-border/45 bg-popover/95 p-1 shadow-md backdrop-blur-md',
+          overlay && 'bottom-full mb-2',
+        )}
       >
-        {PLAYBACK_RATES.map((option) => (
-          <button
-            key={option}
-            type="button"
-            onClick={() => {
-              onRateChange(option);
-              handleOpenChange(false);
-            }}
-            className={cn(
-              'flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs tabular-nums',
-              '[@media(pointer:coarse)]:min-h-11',
-              'transition-colors duration-150 motion-reduce:transition-none',
-              'hover:bg-[var(--interactive-hover)]',
-              option === rate ? 'font-medium text-primary' : 'text-foreground',
-            )}
-          >
-            <span>{formatRate(option)}</span>
-            {option === rate && <Check size={14} aria-hidden="true" />}
-          </button>
-        ))}
+        <div role="menu" aria-label={label}>
+          {PLAYBACK_RATES.map((option) => (
+            <DsButton
+              key={option}
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitemradio"
+              aria-checked={option === rate}
+              onClick={() => {
+                onRateChange(option);
+                handleOpenChange(false);
+              }}
+              className={cn(
+                'flex h-auto w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-xs tabular-nums',
+                '[@media(pointer:coarse)]:min-h-11',
+                'hover:bg-[var(--interactive-hover)]',
+                option === rate ? 'bg-primary/10 font-medium text-primary' : 'text-foreground',
+              )}
+            >
+              <span>{formatRate(option)}</span>
+              {option === rate && <Check size={14} aria-hidden="true" />}
+            </DsButton>
+          ))}
+        </div>
       </PopoverContent>
     </Popover>
   );

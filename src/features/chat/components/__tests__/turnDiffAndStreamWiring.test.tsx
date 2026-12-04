@@ -5,10 +5,24 @@ import type { Block } from '@/features/chat/core/types/block';
 
 vi.mock('react-i18next', async () => {
   const actual = await vi.importActual<typeof import('react-i18next')>('react-i18next');
+  const zhChatV2 = (await import('@/locales/zh-CN/chatV2.json')).default as Record<string, unknown>;
+  const lookup = (obj: Record<string, unknown>, key: string): string | undefined => {
+    const clean = key.includes(':') ? key.slice(key.indexOf(':') + 1) : key;
+    let cur: unknown = obj;
+    for (const part of clean.split('.')) {
+      if (!cur || typeof cur !== 'object') return undefined;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return typeof cur === 'string' ? cur : undefined;
+  };
   return {
     ...actual,
     useTranslation: () => ({
-      t: (key: string) => key,
+      t: (key: string, opts?: Record<string, unknown>) => {
+        const template = lookup(zhChatV2, key) ?? key;
+        if (!opts) return template;
+        return template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts[k] ?? ''));
+      },
     }),
   };
 });

@@ -3,8 +3,11 @@
  * 使用 !important 确保 Android WebView 正确渲染
  */
 
+/* stylelint-disable selector-class-pattern */
+
 /* 时间线节点圆点 - 固定 8px 尺寸 */
 .timeline-node-dot {
+  /* stylelint-disable declaration-no-important */
   width: 8px !important;
   min-width: 8px !important;
   max-width: 8px !important;
@@ -14,10 +17,12 @@
   flex-shrink: 0 !important;
   flex-grow: 0 !important;
   box-sizing: border-box !important;
+  /* stylelint-enable declaration-no-important */
 }
 
 /* 可点击的时间线节点圆点按钮 */
 button.timeline-node-dot {
+  /* stylelint-disable-next-line declaration-no-important */
   padding: 0 !important;
   border: none;
 }
@@ -39,7 +44,7 @@ button.timeline-node-dot {
 
 .activity-timeline-icon-column {
   height: var(--chat-activity-summary-row-height, 1.75rem);
-  width: var(--chat-activity-summary-row-height, 1.75rem);
+  width: 1.25rem;
 }
 
 .activity-timeline-summary,
@@ -81,15 +86,15 @@ button.timeline-node-dot {
 
 /* When tool activity hands off to the answer body, avoid stacking the
    timeline's paragraph gap with the markdown first-block margin. */
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer,
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer .prose,
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer .streaming-block-renderer {
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer,
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer .prose,
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer .streaming-block-renderer {
   margin-top: 0;
 }
 
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer .streaming-blocks > .stream-block:first-child,
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer .markdown-content > :first-child,
-.chat-v2 .message.assistant .message-content .activity-timeline + .block-renderer .markdown-content > p:first-child {
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer .streaming-blocks > .stream-block:first-child,
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer .markdown-content > :first-child,
+:where(.chat-v2 .message.assistant .message-content) .activity-timeline + .block-renderer .markdown-content > p:first-child {
   margin-top: 0;
 }
 
@@ -100,24 +105,14 @@ button.timeline-node-dot {
 
 /* ============================================================================
    思考链三态 — thinking / expanded / collapsed
-   ----------------------------------------------------------------------------
-   thinking（中间态）：固定高度预览窗 + 上下渐隐，流式推理不再无限撑高消息；
-                      用户一旦手动点过触发器就升级为 expanded（全部展开）。
-   expanded：撤掉高度限制与渐隐，摘要行 sticky 挂顶，长链滚动时始终可见。
-   collapsed：无内容，只留单行摘要（此时不挂顶，避免单行吸顶的视觉噪声）。
    ============================================================================ */
 
 .activity-timeline-thinking-peek {
   max-height: var(--chat-thinking-peek-height, 8.5rem);
-
-  /* 中间态要能自动跟随最新推理 → 必须是可滚动容器，滚动条藏起来只留渐隐 */
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
-
-  /* 两端恒定渐隐：固定窗口的语义就是"内容从这里进出"，少了任何一头都会读成
-     内容被硬切。渐隐用 mask 而非叠加色块——思考链背景透明，叠色在深色模式下
-     会留色带。-webkit- 前缀保留给 Android WebView，与本文件既有前缀写法一致。 */
+  /* stylelint-disable-next-line property-no-vendor-prefix */
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0,
@@ -138,13 +133,11 @@ button.timeline-node-dot {
   display: none;
 }
 
-/* 贴底时底部渐隐要真的盖住字，就得让末段沉进渐隐带：
-   尾部 padding + 末段 margin 加起来原本正好填满 18px，渐隐全打在空白上。 */
 .activity-timeline-thinking-peek > .activity-timeline-thinking-content {
   padding-bottom: 0;
 }
 
-.activity-timeline-thinking-peek .thinking-chain-content:last-child .markdown-content > *:last-child,
+:where(.activity-timeline-thinking-peek) .thinking-chain-content:last-child .markdown-content > *:last-child,
 .activity-timeline-thinking-peek .thinking-chain-content:last-child > *:last-child {
   margin-bottom: 0;
 }
@@ -152,6 +145,7 @@ button.timeline-node-dot {
 .activity-timeline-thinking-peek--expanded {
   max-height: none;
   overflow: visible;
+  /* stylelint-disable-next-line property-no-vendor-prefix */
   -webkit-mask-image: none;
   mask-image: none;
 }
@@ -160,7 +154,6 @@ button.timeline-node-dot {
   position: sticky;
   top: 0;
   z-index: 1;
-
-  /* 必须不透明：思维链内容从摘要行下方滚过 */
-  background: var(--surface-root);
+  background: var(--shell-workspace-panel, var(--surface-root));
 }
+/* stylelint-enable selector-class-pattern */

@@ -405,7 +405,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
   // 标签 portal 的原点已在红绿灯右侧；这里只传侧栏宽度，CSS 扣除 slot 的预留。
   // 与实际侧栏消费相同 token，收起 / 窄窗 / 专注模式均不再额外留白。
   const titlebarSidebarWidth = explorerVisible && !focusMode
-    ? sizeClass === 'wide' ? 'var(--wb-sidebar-width, 272px)' : 'var(--wb-sidebar-width-medium, 240px)'
+    ? sizeClass === 'wide' ? 'var(--wb-sidebar-width, 244px)' : 'var(--wb-sidebar-width-medium, 216px)'
     : '0px';
   const saveStates = useMemo(
     () => new Map(tabs.map((tab) => [tab.key, tabSaveStates[tab.key] ?? getTabSaveState(tab, windowId)])),
@@ -2016,7 +2016,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           sidebarCollapsed={!explorerVisible}
           sidebar={sizeClass === 'compact' ? null : explorerSurface}
         >
-          <NotesChromeSlotContext.Provider value={splitTab || sizeClass === 'compact' ? null : notesChromeSlot}>
+          <NotesChromeSlotContext.Provider value={splitTab ? null : notesChromeSlot}>
             <main className="notes-workspace-main" data-notes-split={splitTab ? 'true' : 'false'}>
               <div className="notes-main-content" data-backlinks-open={backlinksOpen ? 'true' : 'false'} data-backlinks-overlay={backlinksOverlay ? 'true' : 'false'}>
                 <PanelGroup
@@ -2113,10 +2113,10 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                   )}
                 />
               </div>
-              <footer className="notes-statusbar" data-notes-statusbar>
-                <span>{status}</span>
-                <div className="notes-statusbar-right">
-                  {!titlebarTarget && (
+              {!titlebarTarget && (
+                <footer className="notes-statusbar" data-notes-statusbar>
+                  <span>{status}</span>
+                  <div className="notes-statusbar-right">
                     <button
                       type="button"
                       className="notes-chrome-backlinks-btn is-statusbar"
@@ -2128,13 +2128,12 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                     >
                       <span>{t('notesWorkspace.backlinks.title', 'Links')}</span>
                     </button>
-                  )}
-                  {/* 保存状态已在编辑器顶栏常驻：这里只在未保存 / 失败时提示，不重复「已保存」 */}
-                  <span>{activeTab && (saveStates.get(activeTab.key) ?? 'saved') !== 'saved'
-                    ? t(`notesWorkspace.saveState.${saveStates.get(activeTab.key)}`)
-                    : ''}</span>
-                </div>
-              </footer>
+                    <span>{activeTab && (saveStates.get(activeTab.key) ?? 'saved') !== 'saved'
+                      ? t(`notesWorkspace.saveState.${saveStates.get(activeTab.key)}`)
+                      : ''}</span>
+                  </div>
+                </footer>
+              )}
             </main>
           </NotesChromeSlotContext.Provider>
         </WorkbenchSidebarLayout>

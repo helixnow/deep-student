@@ -9,7 +9,7 @@
 
 import React, { lazy, Suspense, useState, useCallback, useMemo, useEffect } from 'react';
 import { cn } from '@/utils/cn';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { DsButton } from '@/components/ui/DsButton';
 import {
   ListNumbers,
@@ -370,9 +370,10 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
   }
 
   return (
-    <CustomScrollArea
+    <ScrollArea
       className={cn('h-full', className)}
-      viewportClassName="space-y-4 p-3 sm:p-4 pb-[calc(0.75rem+var(--mobile-safe-area-bottom,0px))]"
+      viewportClassName="h-full space-y-4 p-3 sm:p-4 pb-[calc(0.75rem+var(--mobile-safe-area-bottom,0px))]"
+      applyDefaultViewportClassName={false}
     >
       {/* 按标签练习：原位切换为主面板（不再叠在 9 个模式卡片下方） */}
       {isTagPickerOpen ? (
@@ -385,7 +386,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
               aria-label={t('common:back')}
               title={t('common:back')}
               onClick={() => setIsTagPickerOpen(false)}
-              className="!h-8 !w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+              className="!h-8 !w-8"
             >
               <CaretLeft size={16} />
             </DsButton>
@@ -407,7 +408,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => handleStartPracticeByTag(tag)}
-                  className="ui-press !h-auto !justify-start !rounded-lg !border !border-border/45 !px-3 !py-2.5 !text-left hover:border-primary/40 hover:bg-primary/[0.06] [@media(pointer:coarse)]:!min-h-11"
+                  className="ui-press !h-auto !justify-start !rounded-lg !border !border-border/45 !px-3 !py-2.5 !text-left hover:border-primary/40 hover:bg-primary/[0.06]"
                 >
                   <Tag size={14} className="shrink-0 text-primary" />
                   <span className="min-w-0 flex-1 truncate text-sm text-foreground">{label}</span>
@@ -430,7 +431,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
               aria-label={t('common:back')}
               title={t('common:back')}
               onClick={() => setActiveAdvanced(null)}
-              className="!h-8 !w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+              className="!h-8 !w-8"
             >
               <CaretLeft size={16} />
             </DsButton>
@@ -521,7 +522,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
                     size="sm"
                     aria-expanded={drillOpen}
                     onClick={() => setDrillOpen(v => !v)}
-                    className="!h-9 sm:!h-7 [@media(pointer:coarse)]:!min-h-11 !px-2.5 text-xs text-primary hover:bg-primary/10"
+                    className="!h-9 sm:!h-7 !px-2.5 text-xs text-primary hover:bg-primary/10"
                   >
                     <Play size={13} weight="fill" />
                     {t('batch.drill')}
@@ -531,13 +532,13 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
               {onStartDrill && drillOpen && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   {(['sequential', 'random', 'review_first', 'review_only'] as PracticeMode[]).map(mode => (
-                    <DsButton key={mode} variant="outline" size="sm" className="!h-9 sm:!h-7 [@media(pointer:coarse)]:!min-h-11 !px-2.5 text-xs" onClick={() => onStartDrill(mode)}>
+                    <DsButton key={mode} variant="outline" size="sm" className="!h-9 sm:!h-7 !px-2.5 text-xs" onClick={() => onStartDrill(mode)}>
                       {modes.find(m => m.key === mode)?.label}
                     </DsButton>
                   ))}
                   {!!tagOptions.length && (
                     <select
-                      className="h-9 sm:h-7 [@media(pointer:coarse)]:h-11 max-w-full rounded-md border border-border/50 bg-background px-2 text-xs"
+                      className="min-h-[var(--touch-target-size)] sm:min-h-7 max-w-full rounded-md border border-border/50 bg-background px-2 text-base sm:text-xs"
                       aria-label={t('practice:tagPicker.title')}
                       defaultValue=""
                       onChange={e => { if (e.target.value) onStartDrill('by_tag', e.target.value); }}
@@ -629,7 +630,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
           </div>
         </>
       )}
-    </CustomScrollArea>
+    </ScrollArea>
   );
 };
 

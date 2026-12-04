@@ -1,5 +1,6 @@
 /* 设置页面整体样式 */
 .settings {
+  container-type: inline-size;
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -260,7 +261,15 @@ body .settings-mobile-sheet-scroll-viewport {
   box-sizing: border-box;
 }
 
-/* 移动端设置内容区域 */
+/* 窄容器与移动端设置内容区域 */
+@container (max-width: 719.98px) {
+  .settings-content {
+    padding: 1rem;
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
 @media (max-width: 767.98px) {
   .settings-content {
     padding: 1rem;
@@ -404,11 +413,17 @@ body .settings-mobile-sheet-scroll-viewport {
   left: 100%;
 }
 
-/* 通用两列自适应网格（小屏自动单列） */
+/* 通用两列自适应网格（窄容器/小屏自动单列） */
 .two-col-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+@container (max-width: 619.98px) {
+  .two-col-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 767.98px) {
@@ -418,12 +433,23 @@ body .settings-mobile-sheet-scroll-viewport {
 }
 
 /* 响应式调整 */
+@container (max-width: 719.98px) {
+  .settings-tabs {
+    overflow-x: auto;
+    padding: 0;
+  }
+
+  .tab-button {
+    padding: 0.75rem 1rem;
+  }
+}
+
 @media (max-width: 767.98px) {
   .settings-tabs {
     overflow-x: auto;
     padding: 0;
   }
-  
+
   .tab-button {
     padding: 1rem 1rem;
   }
@@ -460,7 +486,14 @@ body .settings-mobile-sheet-scroll-viewport {
   gap: 1.5rem;
 }
 
-/* 移动端 assignment-grid 单列显示 */
+/* 窄容器与移动端 assignment-grid 单列显示 */
+@container (max-width: 619.98px) {
+  .assignment-grid {
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+}
+
 @media (max-width: 767.98px) {
   .assignment-grid {
     grid-template-columns: 1fr;
@@ -825,22 +858,52 @@ body .settings-mobile-sheet-scroll-viewport {
   opacity: 0.6;
 }
 
-/* ============ 设置页 range 滑块（PDF / OCR 参数） ============ */
+/* ============ 设置页 range 滑块（外观 / 工作台 / PDF / OCR 参数） ============ */
 
 /*
- * 滑块 input 使用了 appearance-none：WebKit 下若不自定义 ::-webkit-slider-thumb，
- * 滑块柄会直接不渲染（accent-color 在 appearance:none 下也不生效）。
- * 这里统一补 thumb 样式，并在触屏（pointer:coarse）下放大便于拖动。
+ * 滑块 input 使用了 appearance-none：显式定义 runnable-track / moz-range-track，
+ * 通过 --slider-progress 绘制「已滑过强调色 + 未滑过轨道底色 + 1px 内描边」，
+ * 保证亮色、暗色与明亮粉等高饱和主题下轨道清晰可见，且粗指针 44px 热区不裁切轨道圆角。
  */
+.settings-range-slider {
+  background: transparent;
+}
+
+.settings-range-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    hsl(var(--primary)) 0%,
+    hsl(var(--primary)) var(--slider-progress, 0%),
+    hsl(var(--foreground) / 16%) var(--slider-progress, 0%),
+    hsl(var(--foreground) / 16%) 100%
+  );
+  box-shadow: inset 0 0 0 1px hsl(var(--border) / 65%);
+}
+
+.settings-range-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: hsl(var(--foreground) / 16%);
+  box-shadow: inset 0 0 0 1px hsl(var(--border) / 65%);
+}
+
+.settings-range-slider::-moz-range-progress {
+  height: 6px;
+  border-radius: 9999px;
+  background: hsl(var(--primary));
+}
+
 .settings-range-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
   appearance: none;
   width: 16px;
   height: 16px;
+  margin-top: -5px;
   border-radius: 9999px;
   background: hsl(var(--primary));
   border: 2px solid hsl(var(--background));
-  box-shadow: 0 1px 3px hsl(var(--shadow-base) / 0.25);
+  box-shadow: 0 1px 3px hsl(var(--shadow-base) / 25%);
   cursor: pointer;
 }
 
@@ -850,7 +913,7 @@ body .settings-mobile-sheet-scroll-viewport {
   border-radius: 9999px;
   background: hsl(var(--primary));
   border: 2px solid hsl(var(--background));
-  box-shadow: 0 1px 3px hsl(var(--shadow-base) / 0.25);
+  box-shadow: 0 1px 3px hsl(var(--shadow-base) / 25%);
   cursor: pointer;
 }
 
@@ -860,20 +923,21 @@ body .settings-mobile-sheet-scroll-viewport {
 
 @media (pointer: coarse) {
   /*
-   * 触屏命中区扩大到 ≥44px：视觉轨道由 input 自身背景绘制（h-1.5 = 6px），
-   * 用垂直 padding 撑开命中区、background-clip 把背景钳在内容盒，
-   * 轨道视觉高度保持 6px 不变（不改 token 文件，仅本 feature CSS）。
+   * 触屏命中区扩大到 ≥44px：input 本体透明承载 44px 触控热区，
+   * 6px 圆角轨道完全由 runnable-track / moz-range-track 绘制，零圆角裁切。
    */
   .settings-range-slider {
     box-sizing: border-box;
     min-height: var(--touch-target-size, 44px);
-    padding-block: calc((var(--touch-target-size, 44px) - 0.375rem) / 2);
-    background-clip: content-box;
+    height: var(--touch-target-size, 44px);
+    padding-block: 0;
+    background: transparent;
   }
 
   .settings-range-slider::-webkit-slider-thumb {
     width: 22px;
     height: 22px;
+    margin-top: -8px;
   }
 
   .settings-range-slider::-moz-range-thumb {

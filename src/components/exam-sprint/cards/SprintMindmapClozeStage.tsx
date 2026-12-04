@@ -162,7 +162,7 @@ export const SprintMindmapClozeStage: React.FC<SprintMindmapClozeStageProps> = (
           </div>
         ) : null}
 
-        <div className="rounded-lg bg-muted/35 px-4 py-3.5">
+        <div className="py-1">
           <p className="whitespace-pre-wrap break-words text-base leading-relaxed text-foreground">
             {!revealed
               ? maskedSegments.map((seg, idx) =>

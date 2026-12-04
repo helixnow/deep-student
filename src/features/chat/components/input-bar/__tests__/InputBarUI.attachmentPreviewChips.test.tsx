@@ -207,12 +207,12 @@ describe('InputBarUI attachment preview chips', () => {
 
     renderInputBar({ attachments });
 
-    expect(screen.getByTestId('attachment-chip-icon-att_psd')).toHaveClass('h-5', 'w-5');
+    expect(screen.getByTestId('attachment-chip-icon-att_psd')).toHaveClass('h-4', 'w-4');
     // chip title 现为「文件名 · 状态」，改用 listitem 定位 chip 按钮
     const chipItem = screen.getByRole('listitem', { name: '1AI_图像 (1).psd' });
     const chipButton = chipItem.querySelector('.attachment-preview-chip');
     expect(chipButton).not.toHaveClass('pr-8');
-    expect(chipButton).toHaveClass('pr-3');
+    expect(chipButton).toHaveClass('pr-2.5');
     expect(screen.getByRole('button', { name: /(?:移除|remove).*1AI_图像 \(1\)\.psd/i })).toHaveClass(
       'absolute',
       'inset-0',

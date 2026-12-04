@@ -201,10 +201,10 @@ describe('Nodes & Edges P0 fixes', () => {
     expect(sourceHandle.style.transform).toBe('translateX(-50%)');
   });
 
-  it('anchors BranchNode action buttons above node (flipping below for upward growth), keeps RootNode add button clear of children, and renders >=100 capsule pill', () => {
+  it('anchors BranchNode + button on outer growth offset (never occluding vertical siblings), keeps RootNode both-mode add button clear of children, and renders >=100 capsule pill', () => {
     const store = createMindMapStore();
 
-    // Case 1: right-side node with >=100 collapsed children -> actions centered above node
+    // Case 1: right-side node with >=100 collapsed children -> + anchored on outer right past 3-digit pill
     const { container, rerender } = render(
       <MindMapStoreContext.Provider value={store}>
         <BranchNode
@@ -227,14 +227,13 @@ describe('Nodes & Edges P0 fixes', () => {
     expect(collapseBtn.textContent).toBe('128');
 
     const actionsRight = container.querySelector('.mm-node-actions') as HTMLElement;
-    expect(actionsRight.style.bottom).toBe('100%');
-    expect(actionsRight.style.top).toBe('auto');
-    expect(actionsRight.style.left).toBe('50%');
-    expect(actionsRight.style.marginBottom).toBe('6px');
-    expect(actionsRight.style.transform).toBe('translateX(-50%)');
+    expect(actionsRight.style.left).toBe('100%');
+    expect(actionsRight.style.marginLeft).toBe('36px');
+    expect(actionsRight.style.top).toBe('50%');
+    expect(actionsRight.style.transform).toBe('translateY(-50%)');
     expect(actionsRight.style.zIndex).toBe('20');
 
-    // Case 2: left-growing node -> still anchored cleanly above node (clear of left children & collapse dot)
+    // Case 2: left-growing node -> anchored on outer left past collapse dot, zero vertical sibling overlap
     rerender(
       <MindMapStoreContext.Provider value={store}>
         <BranchNode
@@ -250,12 +249,12 @@ describe('Nodes & Edges P0 fixes', () => {
       </MindMapStoreContext.Provider>,
     );
     const actionsLeft = container.querySelector('.mm-node-actions') as HTMLElement;
-    expect(actionsLeft.style.bottom).toBe('100%');
-    expect(actionsLeft.style.top).toBe('auto');
-    expect(actionsLeft.style.left).toBe('50%');
-    expect(actionsLeft.style.marginBottom).toBe('6px');
+    expect(actionsLeft.style.right).toBe('100%');
+    expect(actionsLeft.style.marginRight).toBe('26px');
+    expect(actionsLeft.style.top).toBe('50%');
+    expect(actionsLeft.style.transform).toBe('translateY(-50%)');
 
-    // Case 3: upward-growing node (sourcePosition === 'top') -> flips below node
+    // Case 3: upward-growing node (sourcePosition === 'top') -> anchored on outer top past collapse dot
     rerender(
       <MindMapStoreContext.Provider value={store}>
         <BranchNode
@@ -270,14 +269,13 @@ describe('Nodes & Edges P0 fixes', () => {
         />
       </MindMapStoreContext.Provider>,
     );
-    const actionsBelow = container.querySelector('.mm-node-actions') as HTMLElement;
-    expect(actionsBelow.style.top).toBe('100%');
-    expect(actionsBelow.style.bottom).toBe('auto');
-    expect(actionsBelow.style.left).toBe('50%');
-    expect(actionsBelow.style.marginTop).toBe('6px');
-    expect(actionsBelow.style.transform).toBe('translateX(-50%)');
+    const actionsTop = container.querySelector('.mm-node-actions') as HTMLElement;
+    expect(actionsTop.style.bottom).toBe('100%');
+    expect(actionsTop.style.left).toBe('50%');
+    expect(actionsTop.style.marginBottom).toBe('26px');
+    expect(actionsTop.style.transform).toBe('translateX(-50%)');
 
-    // Case 4: RootNode '+' button stays above-right clear of right-side children
+    // Case 4: RootNode '+' button in both-mode stays above-right clear of left & right children
     rerender(
       <MindMapStoreContext.Provider value={store}>
         <RootNode

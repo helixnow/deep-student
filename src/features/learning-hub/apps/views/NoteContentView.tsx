@@ -41,10 +41,10 @@ import { requestLearningHubIntent } from '../../navigation/pendingLearningHubInt
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type { ContentViewProps } from '../UnifiedAppPanel';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useMobileSubviewChrome } from '@/components/layout';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
@@ -1069,9 +1069,12 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const isFocusAlreadyInsideHost = useCallback(() => {
     if (typeof document === 'undefined') return false;
     const active = document.activeElement;
+    if (!active || active === document.body) return false;
     const host = contentHostRef.current;
-    return Boolean(active && active !== document.body && active !== host && host?.contains(active));
-  }, []);
+    if (host) return active !== host && host.contains(active);
+    const shell = active.closest?.('.notes-crepe-shell') as HTMLElement | null;
+    return Boolean(shell && (!noteId || !shell.dataset.noteId || shell.dataset.noteId === noteId));
+  }, [noteId]);
 
   // ★ 关键修复：onEditorReady 必须是稳定引用。
   // NotesCrepeEditor 在该 prop 变化时会先执行 cleanup 调用 onEditorReady(null)，
@@ -1356,75 +1359,85 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     );
   }
   
+  const swrLoadingBar = isLoading && content !== null ? (
+    <div
+      className="absolute top-0 left-0 right-0 h-1 bg-primary/20 z-50 overflow-hidden"
+      role="status"
+      aria-label={t('notes:editor.windowing.loading_note')}
+    >
+      <div className="h-full w-2/5 bg-primary animate-[progress-indeterminate_1.5s_ease-in-out_infinite]" />
+    </div>
+  ) : null;
+
+  const editorOrSkeleton = isContentReady ? (
+    <NotesCrepeEditor
+      initialContent={visibleContent}
+      initialTitle={title}
+      onSave={readOnly ? undefined : handleSave}
+      onTitleChange={readOnly ? undefined : handleTitleChange}
+      noteId={noteId}
+      className={propertiesPanelDisabled ? 'h-full min-h-0' : 'flex-1 min-h-0'}
+      readOnly={readOnly}
+      onEditorReady={handleEditorReady}
+      extendEditorApi={extendEditorApi}
+      onEditorApiReady={handleEditorApiReady}
+      onSaveStateChange={(state) => onSaveStateChangeRef.current?.(state)}
+      tags={tags}
+      onTagsChange={readOnly ? undefined : handleTagsChange}
+      breadcrumbs={resolvedBreadcrumbs}
+      onBreadcrumbClick={onNoteBreadcrumbClick}
+      suppressFloatingToc={suppressFloatingToc || (rightPanelVisible && !focusModeActive)}
+      dirtyRegistryKey={{ typeId: 'note', instanceKey: node.id }}
+      acrWindowId={hostWindowId}
+      focusModeScopeId={effectiveFocusScopeId}
+      windowingState={editorWindowingState}
+      onRequestLoadMore={handleRequestLoadMore}
+      onRetryLoadMore={handleRetryLoadMore}
+      suppressMobileToolbar={propertiesReplaceEditor || !isActive}
+      isActive={isActive}
+      headerActions={propertiesPanelDisabled ? undefined : (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DsButton
+              variant="ghost"
+              iconOnly
+              size="sm"
+              className={cn(
+                'h-7 w-7 text-muted-foreground hover:text-foreground',
+                coarseHitClassFor28,
+                (rightPanelVisible || mobilePanelOpen) && 'bg-[var(--interactive-hover)] text-foreground',
+              )}
+              onClick={() => isSmallScreen ? setMobilePanelOpen(true) : toggleRightPanel()}
+              aria-label={t('notes:contextPanel.title')}
+              role={isSmallScreen ? 'menuitem' : undefined}
+              aria-expanded={isSmallScreen ? mobilePanelOpen : rightPanelVisible}
+            >
+              <SidebarSimple size={15} aria-hidden="true" />
+              {isSmallScreen && <span>{t('notes:contextPanel.title')}</span>}
+            </DsButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{t('notes:contextPanel.title')}</TooltipContent>
+        </Tooltip>
+      )}
+    />
+  ) : (
+    <NoteEditorSkeleton label={t('notes:editor.windowing.loading_note')} />
+  );
+
+  if (propertiesPanelDisabled) {
+    return (
+      <>
+        {swrLoadingBar}
+        {editorOrSkeleton}
+      </>
+    );
+  }
+
   return (
     <div ref={contentHostRef} className="flex h-full min-w-0 bg-background relative overflow-hidden">
-      {/* 注意：不能用 role="progressbar"，全局样式会对其强制 min-height:8px，改变此 4px 细条的视觉 */}
-      {isLoading && content !== null && (
-        <div
-          className="absolute top-0 left-0 right-0 h-1 bg-primary/20 z-50 overflow-hidden"
-          role="status"
-          aria-label={t('notes:editor.windowing.loading_note')}
-        >
-          {/* 🔧 修复：原引用的 indeterminate 关键帧不存在，进度条从未动画过；
-              改用设计系统既有的 progress-indeterminate 关键帧 */}
-          <div className="h-full w-2/5 bg-primary animate-[progress-indeterminate_1.5s_ease-in-out_infinite]" />
-        </div>
-      )}
+      {swrLoadingBar}
       <div className={cn("flex-1 min-w-0 min-h-0 flex-col", propertiesReplaceEditor ? "hidden" : "flex")} data-note-content-area>
-        {isContentReady ? (
-          <NotesCrepeEditor
-            initialContent={visibleContent}
-            initialTitle={title}
-            onSave={readOnly ? undefined : handleSave}
-            onTitleChange={readOnly ? undefined : handleTitleChange}
-            noteId={noteId}
-            className="flex-1 min-h-0"
-            readOnly={readOnly}
-            onEditorReady={handleEditorReady}
-            extendEditorApi={extendEditorApi}
-            onEditorApiReady={handleEditorApiReady}
-            onSaveStateChange={(state) => onSaveStateChangeRef.current?.(state)}
-            tags={tags}
-            onTagsChange={readOnly ? undefined : handleTagsChange}
-            breadcrumbs={resolvedBreadcrumbs}
-            onBreadcrumbClick={onNoteBreadcrumbClick}
-            suppressFloatingToc={suppressFloatingToc || (rightPanelVisible && !focusModeActive)}
-            dirtyRegistryKey={{ typeId: 'note', instanceKey: node.id }}
-            acrWindowId={hostWindowId}
-            focusModeScopeId={effectiveFocusScopeId}
-            windowingState={editorWindowingState}
-            onRequestLoadMore={handleRequestLoadMore}
-            onRetryLoadMore={handleRetryLoadMore}
-            // 📱 移动子屏打开时隐藏 body 级底部编辑工具条，避免遮挡子屏且误改正文（沿用历史 NotesHome——已下线——的用法）；
-            // tab 不活跃时同样抑制（P0 泄漏修复的同步兜底，编辑器内部另有壳层可见性观察器异步兜底）
-            suppressMobileToolbar={propertiesReplaceEditor || !isActive}
-            isActive={isActive}
-            headerActions={propertiesPanelDisabled ? undefined : (
-              <CommonTooltip content={t('notes:contextPanel.title')} position="bottom">
-                <DsButton
-                  variant="ghost"
-                  iconOnly
-                  size="sm"
-                  className={cn(
-                    'h-7 w-7 text-muted-foreground hover:text-foreground',
-                    // 📱 编辑器工具栏高度固定，28px 视觉按钮走共享 coarseHit 逃生舱。
-                    coarseHitClassFor28,
-                    (rightPanelVisible || mobilePanelOpen) && 'bg-[var(--interactive-hover)] text-foreground',
-                  )}
-                  onClick={() => isSmallScreen ? setMobilePanelOpen(true) : toggleRightPanel()}
-                  aria-label={t('notes:contextPanel.title')}
-                  role={isSmallScreen ? 'menuitem' : undefined}
-                  aria-expanded={isSmallScreen ? mobilePanelOpen : rightPanelVisible}
-                >
-                  <SidebarSimple size={15} aria-hidden="true" />
-                  {isSmallScreen && <span>{t('notes:contextPanel.title')}</span>}
-                </DsButton>
-              </CommonTooltip>
-            )}
-          />
-        ) : (
-          <NoteEditorSkeleton label={t('notes:editor.windowing.loading_note')} />
-        )}
+        {editorOrSkeleton}
       </div>
 
       {!propertiesPanelDisabled && !isSmallScreen && rightPanelVisible && !focusModeActive && (

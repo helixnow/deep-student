@@ -4,7 +4,7 @@
  */
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { addDays, localDayKey } from '../hooks/useReviewActivity';
 
 const WEEKS = 53;
@@ -65,6 +65,13 @@ export const ReviewHeatmap: React.FC<ReviewHeatmapProps> = ({ dayCounts }) => {
     () => new Intl.DateTimeFormat(i18n.language, { month: 'short' }),
     [i18n.language],
   );
+  const weekdayLabels = useMemo(() => {
+    const fmt = new Intl.DateTimeFormat(i18n.language, { weekday: 'short' });
+    const baseMonday = weeks[0]?.[0]?.date ?? new Date(2024, 0, 1);
+    return Array.from({ length: 7 }, (_, idx) =>
+      idx === 0 || idx === 2 || idx === 4 ? fmt.format(addDays(baseMonday, idx)) : '',
+    );
+  }, [i18n.language, weeks]);
   const dateFormat = useMemo(
     () => new Intl.DateTimeFormat(i18n.language, { year: 'numeric', month: 'long', day: 'numeric' }),
     [i18n.language],
@@ -92,54 +99,65 @@ export const ReviewHeatmap: React.FC<ReviewHeatmapProps> = ({ dayCounts }) => {
   }, [weeks, monthFormat]);
 
   return (
-    <CustomScrollArea
-      className="wb-fcx-heatmap"
-      viewportRef={setScrollViewport}
-      orientation="horizontal"
-      fullHeight={false}
-    >
-      <div className="wb-fcx-heatmap-inner">
-        <div className="wb-fcx-heat-months" aria-hidden="true">
-          {monthLabels.map((item) => (
-            <span
-              key={`${item.week}-${item.label}`}
-              className="wb-fcx-heat-month"
-              style={{ gridColumnStart: item.week + 1 }}
-            >
-              {item.label}
-            </span>
-          ))}
-        </div>
-        <div className="wb-fcx-heat-grid">
-          {weeks.map((week) => (
-            <div key={week[0].key} className="wb-fcx-heat-week">
-              {week.map((day) => (
-                <div
-                  key={day.key}
-                  className="wb-fcx-heat-cell"
-                  data-level={day.level}
-                  data-future={day.inRange ? undefined : 'true'}
-                  title={
-                    day.inRange
-                      ? t('stats.heatmap.cell', {
-                          date: dateFormat.format(day.date),
-                          count: day.count,
-                        })
-                      : undefined
-                  }
-                />
+    <div className="wb-fcx-heatmap-shell">
+      <ScrollArea
+        applyDefaultViewportClassName={false}
+        className="wb-fcx-heatmap"
+        viewportRef={setScrollViewport}
+        orientation="horizontal"
+      >
+        <div className="wb-fcx-heat-body">
+          <div className="wb-fcx-heat-weekdays" aria-hidden="true">
+            {weekdayLabels.map((label, idx) => (
+              <span key={idx} className="wb-fcx-heat-weekday">
+                {label}
+              </span>
+            ))}
+          </div>
+          <div className="wb-fcx-heatmap-inner">
+            <div className="wb-fcx-heat-months" aria-hidden="true">
+              {monthLabels.map((item) => (
+                <span
+                  key={`${item.week}-${item.label}`}
+                  className="wb-fcx-heat-month"
+                  style={{ gridColumnStart: item.week + 1 }}
+                >
+                  {item.label}
+                </span>
               ))}
             </div>
-          ))}
+            <div className="wb-fcx-heat-grid">
+              {weeks.map((week) => (
+                <div key={week[0].key} className="wb-fcx-heat-week">
+                  {week.map((day) => (
+                    <div
+                      key={day.key}
+                      className="wb-fcx-heat-cell"
+                      data-level={day.level}
+                      data-future={day.inRange ? undefined : 'true'}
+                      title={
+                        day.inRange
+                          ? t('stats.heatmap.cell', {
+                              date: dateFormat.format(day.date),
+                              count: day.count,
+                            })
+                          : undefined
+                      }
+                    />
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
-        <div className="wb-fcx-heat-legend" aria-hidden="true">
-          <span>{t('stats.heatmap.legendLess')}</span>
-          {[0, 1, 2, 3, 4].map((level) => (
-            <span key={level} className="wb-fcx-heat-cell" data-level={level} />
-          ))}
-          <span>{t('stats.heatmap.legendMore')}</span>
-        </div>
+      </ScrollArea>
+      <div className="wb-fcx-heat-legend" aria-hidden="true">
+        <span>{t('stats.heatmap.legendLess')}</span>
+        {[0, 1, 2, 3, 4].map((level) => (
+          <span key={level} className="wb-fcx-heat-cell" data-level={level} />
+        ))}
+        <span>{t('stats.heatmap.legendMore')}</span>
       </div>
-    </CustomScrollArea>
+    </div>
   );
 };

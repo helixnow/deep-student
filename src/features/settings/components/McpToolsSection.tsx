@@ -27,7 +27,6 @@ import { SettingsVirtualList, type SettingsVirtualItem } from './SettingsVirtual
 import { McpDangerZoneSection } from './McpDangerZoneSection';
 import type { ExpandedPanelType, McpCachedTool, McpServer, McpServerStatus } from './mcp-tools/types';
 import { formatDateTime, stripMcpPrefix } from './mcp-tools/utils';
-import { StatItem } from './mcp-tools/StatItem';
 import { ServerListItem } from './mcp-tools/ServerListItem';
 import { NewServerEditItem } from './mcp-tools/NewServerEditItem';
 import { EmptyServerList } from './mcp-tools/EmptyServerList';
@@ -173,8 +172,6 @@ export function McpToolsSection({
     return Object.values(toolsByServer).reduce((sum, entry) => sum + (entry.items?.length || 0), 0);
   }, [toolsByServer]);
 
-  const cacheUsagePercent =
-    cacheCapacity > 0 ? Math.min(100, Math.round((totalCachedTools / cacheCapacity) * 100)) : 0;
   const promptsCount = prompts.items?.length || 0;
   const resourcesCount = resources.items?.length || 0;
 
@@ -183,12 +180,8 @@ export function McpToolsSection({
     return (
       <SettingSection title={t('settings:tabs.mcp_tools')} hideHeader className="min-w-0 max-w-full" contentClassName="min-w-0 max-w-full">
         <div className="space-y-4">
-          <div className="grid min-w-0 gap-3 grid-cols-2 lg:grid-cols-4 [&>*]:min-w-0">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-20 bg-muted/30 rounded-lg animate-pulse" />
-            ))}
-          </div>
-          <div className="h-64 bg-muted/30 rounded-lg animate-pulse" />
+          <div className="h-10 w-64 bg-muted/30 rounded-lg animate-pulse" />
+          <div className="h-64 bg-muted/30 rounded-2xl animate-pulse" />
         </div>
       </SettingSection>
     );
@@ -196,45 +189,10 @@ export function McpToolsSection({
 
   return (
     <SettingSection title={t('settings:tabs.mcp_tools')} description={t('settings:mcp_descriptions.section_description')} hideHeader className="min-w-0 max-w-full" contentClassName="min-w-0 max-w-full">
-      <div className="min-w-0 max-w-full space-y-6">
-        {/* 概览统计 - 紧凑的网格布局 */}
-        <div className="grid min-w-0 gap-3 grid-cols-2 lg:grid-cols-4 [&>*]:min-w-0 rounded-2xl bg-muted p-3">
-          <StatItem
-            label={t('settings:mcp_server_list.connection_status')}
-            value={`${connectedServers} / ${totalServers}`}
-            status={connectedServers > 0 ? 'success' : totalServers > 0 ? 'error' : 'neutral'}
-          />
-          <StatItem
-            label={t('settings:mcp_server_list.tools_cache')}
-            value={totalCachedTools}
-            suffix={`/ ${cacheCapacity}`}
-            status={totalCachedTools > 0 ? 'success' : 'neutral'}
-          />
-                      <div className="p-2 transition-colors">
-            <div className="text-xs text-muted-foreground mb-1">{t('settings:mcp_server_list.prompts_resources')}</div>
-            <div className="flex items-center gap-3">
-              <div>
-                <span className="text-lg font-semibold tabular-nums text-foreground">{promptsCount}</span>
-                <span className="text-2xs text-muted-foreground ml-1">P</span>
-              </div>
-              <div className="w-px h-6 bg-border/60" />
-              <div>
-                <span className="text-lg font-semibold tabular-nums text-foreground">{resourcesCount}</span>
-                <span className="text-2xs text-muted-foreground ml-1">R</span>
-              </div>
-            </div>
-          </div>
-          <div className="p-2 transition-colors">
-            <div className="text-xs text-muted-foreground mb-1">{t('settings:mcp_server_list.cache_update_time')}</div>
-            <div className="text-sm font-medium text-foreground truncate mt-1">
-              {formatDateTime(lastCacheUpdatedAt)}
-            </div>
-          </div>
-        </div>
-
+      <div className="[container-type:inline-size] min-w-0 max-w-full space-y-6">
         {/* 错误提示 */}
         {lastError && (
-          <div className="p-3 bg-destructive/10 border border-destructive/20 rounded-lg">
+          <div className="p-3 bg-destructive/10 border border-destructive/20 rounded-xl">
             <div className="flex items-center gap-2 text-sm text-destructive">
               <WifiSlash className="w-4 h-4 flex-shrink-0" />
               <span className="truncate">{lastError}</span>
@@ -246,6 +204,45 @@ export function McpToolsSection({
         <section className="min-w-0">
           <GroupTitle
             title={t('settings:mcp_server_list.server_list')}
+            description={
+              <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full',
+                      connectedServers > 0
+                        ? 'bg-success'
+                        : totalServers > 0
+                          ? 'bg-destructive'
+                          : 'bg-muted-foreground/45',
+                    )}
+                    aria-hidden
+                  />
+                  <span className="tabular-nums font-medium text-foreground/85">
+                    {connectedServers} / {totalServers}
+                  </span>
+                  <span>{t('settings:mcp_server_list.connection_status')}</span>
+                </span>
+                <span aria-hidden>·</span>
+                <span className="tabular-nums">
+                  {t('settings:mcp_server_list.tools_cache')} {totalCachedTools} / {cacheCapacity}
+                </span>
+                {(promptsCount > 0 || resourcesCount > 0) && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span className="tabular-nums">
+                      {promptsCount}P / {resourcesCount}R
+                    </span>
+                  </>
+                )}
+                {lastCacheUpdatedAt != null && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span>{formatDateTime(lastCacheUpdatedAt)}</span>
+                  </>
+                )}
+              </span>
+            }
             actions={
               <>
                 <ActionMenu
@@ -261,18 +258,15 @@ export function McpToolsSection({
                     void onAddServer(config);
                   }}
                 />
-                {/* 移动端：新增入口收进统一顶栏（Settings.tsx rightActions），
-                    卡片头部只留次级操作，避免三按钮换行拥挤；桌面端保持行内新建表单 */}
                 {!isSmallScreen && (
                   <DsButton
                     onClick={() => {
                       setIsAddingNew(true);
-                      setExpandedPanels(new Map()); // 关闭其他展开的面板
+                      setExpandedPanels(new Map());
                     }}
                     disabled={isAddingNew}
                     variant="primary"
                     size="sm"
-                    className="[@media(pointer:coarse)]:!min-h-11"
                   >
                     <Plus className="w-4 h-4 mr-1" />
                     {t('settings:mcp.add_server')}
@@ -286,16 +280,12 @@ export function McpToolsSection({
           {totalServers === 0 && !isAddingNew ? (
             <div className="rounded-2xl bg-muted">
               <EmptyServerList onAdd={() => {
-                // 移动端空态 CTA 同样走右滑面板（与顶栏 + 同一入口）
                 if (isSmallScreen && onCreateServer) { onCreateServer(); return; }
                 setIsAddingNew(true);
               }} />
             </div>
           ) : (
-            // 区域卡片化：小标题「服务器列表」对应一张无描边灰卡（设置子页面统一语言），
-            // 行 hover/展开态对比在灰底上依然成立
-            <div className="grid gap-1.5 rounded-2xl bg-muted p-2">
-              {/* 新增服务器编辑项 */}
+            <div className="rounded-2xl bg-muted px-2 py-1">
               {isAddingNew && (
                 <NewServerEditItem
                   onSave={async (newServer) => {
@@ -306,10 +296,8 @@ export function McpToolsSection({
                   onCancel={() => setIsAddingNew(false)}
                 />
               )}
-              
-              {/* 现有服务器列表：超阈值虚拟化，展开态由 measureElement 动态量高 */}
               <SettingsVirtualList
-                className="grid gap-3"
+                className="divide-y divide-border/45"
                 items={servers.map((server, idx): SettingsVirtualItem => {
                   const serverId = server.id || `server_${idx}`;
                   const status = serverStatusMap.get(serverId) || serverStatusMap.get(server.id);
@@ -321,7 +309,7 @@ export function McpToolsSection({
                   const expanded = expandedPanels.get(idx) || null;
                   return {
                     key: serverId,
-                    estimateSize: expanded ? 360 : 96,
+                    estimateSize: expanded ? 340 : 68,
                     render: () => (
                       <ServerListItem
                         server={server}
@@ -361,16 +349,16 @@ export function McpToolsSection({
         {(promptsCount > 0 || resourcesCount > 0) && (
           <section className="min-w-0">
             <GroupTitle title={t('settings:mcp_server_list.prompts_resources_section')} />
-            <div className="rounded-2xl bg-muted p-4 grid gap-6 lg:grid-cols-2">
+            <div className="rounded-2xl bg-muted p-4 grid gap-6 [@container_(min-width:620px)]:grid-cols-2">
               {/* Prompts */}
               <div className="space-y-3">
                 <div className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{t('settings:mcp_server_list.latest_prompts')}</div>
-                <div className="space-y-2">
+                <div className="divide-y divide-border/40">
                   {prompts.items.length === 0 ? (
                     <span className="text-xs text-muted-foreground/70 italic">{t('settings:mcp_server_list.none')}</span>
                   ) : (
                     prompts.items.slice(0, 5).map((item, i) => (
-                      <div key={i} className="flex items-center gap-2 text-sm p-2 rounded-md">
+                      <div key={i} className="flex items-center gap-2 text-sm py-2 px-1">
                         <span className="text-foreground truncate">{item.name}</span>
                       </div>
                     ))
@@ -380,12 +368,12 @@ export function McpToolsSection({
               {/* Resources */}
               <div className="space-y-3">
                 <div className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{t('settings:mcp_server_list.latest_resources')}</div>
-                <div className="space-y-2">
+                <div className="divide-y divide-border/40">
                   {resources.items.length === 0 ? (
                     <span className="text-xs text-muted-foreground/70 italic">{t('settings:mcp_server_list.none')}</span>
                   ) : (
                     resources.items.slice(0, 5).map((item, i) => (
-                      <div key={i} className="flex items-center gap-2 text-sm p-2 rounded-md">
+                      <div key={i} className="flex items-center gap-2 text-sm py-2 px-1">
                         <span className="text-foreground truncate">{item.name || item.uri}</span>
                       </div>
                     ))
@@ -406,7 +394,7 @@ export function McpToolsSection({
                 variant="outline"
                 size="sm"
                 onClick={() => setPermissionsExpanded((open) => !open)}
-                className="[@media(pointer:coarse)]:!min-h-11 gap-1.5"
+                className="gap-1.5"
                 aria-expanded={permissionsExpanded}
                 aria-controls="settings-tool-permissions"
               >

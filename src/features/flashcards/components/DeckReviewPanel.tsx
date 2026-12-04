@@ -91,6 +91,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
 
   // 只有一个牌组时与「开始复习」等价；没有任何可做的也不占今日屏
   const actionable = tree.some((node) => node.due > 0 || node.new > 0);
+  const isFlat = useMemo(() => tree.every((node) => node.children.length === 0), [tree]);
   if ((decks?.length ?? 0) < 2 || !actionable) return null;
 
   return (
@@ -102,9 +103,13 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
         </h3>
         <p className="wb-fcx-panel-sub">{t('today.decks.hint')}</p>
       </div>
-      <ul className="wb-fc-list-ul wb-fcx-decks">
+      <ul className="wb-fc-list-ul wb-fcx-decks" data-flat={isFlat ? 'true' : undefined}>
         {rows.map((node) => {
           const name = deckLabel(node);
+          const pathParts = node.path ? node.path.split('::').filter(Boolean) : [];
+          const parentCrumb = node.depth === 0 && pathParts.length > 1
+            ? `${pathParts.slice(0, -1).join(' › ')} › `
+            : '';
           const isOpen = expanded.has(node.path);
           const dueCount = Math.min(node.due, DECK_DUE_LIMIT);
           const newCount = Math.min(node.new, DECK_NEW_BATCH);
@@ -137,10 +142,13 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
                   size="sm"
                   disabled={busyPath !== null}
                   onClick={() => void startDeck(node, node.due > 0 ? 'due' : 'new')}
-                  className="wb-fcx-deck-main !h-auto min-h-[36px] min-w-0 max-w-full overflow-hidden flex-col !items-start !justify-center rounded-md border-0 !px-1 !py-1 text-left font-normal"
+                  className="wb-fcx-deck-main !h-auto min-h-[38px] min-w-0 max-w-full overflow-hidden flex-col !items-start !justify-center rounded-md border-0 !px-1 !py-1 text-left font-normal"
                 >
-                  <span className="wb-fcx-deck-name" title={node.path || name}>{name}</span>
-                  <span className="wb-fcx-deck-counts font-mono tabular-nums">
+                  <span className="wb-fcx-deck-name" title={node.path || name}>
+                    {parentCrumb ? <span className="text-muted-foreground/75 font-normal">{parentCrumb}</span> : null}
+                    {name}
+                  </span>
+                  <span className="wb-fcx-deck-counts tabular-nums">
                     {[
                       node.due > 0 ? t('today.decks.due', { count: node.due }) : null,
                       node.new > 0 ? t('today.decks.new', { count: node.new }) : null,
@@ -149,8 +157,11 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
                 </DsButton>
               ) : (
                 <div className="wb-fcx-deck-main">
-                  <span className="wb-fcx-deck-name" title={node.path || name}>{name}</span>
-                  <span className="wb-fcx-deck-counts font-mono tabular-nums">
+                  <span className="wb-fcx-deck-name" title={node.path || name}>
+                    {parentCrumb ? <span className="text-muted-foreground/75 font-normal">{parentCrumb}</span> : null}
+                    {name}
+                  </span>
+                  <span className="wb-fcx-deck-counts tabular-nums">
                     {t('today.decks.nothingDue')}
                   </span>
                 </div>
@@ -163,9 +174,9 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
                   disabled={busyPath !== null}
                   aria-label={t('today.decks.reviewAria', { name, count: dueCount })}
                   onClick={() => void startDeck(node, 'due')}
-                  className="wb-fcx-deck-action rounded-lg border-primary/35 bg-primary/12 px-2.5 font-mono font-medium text-primary tabular-nums hover:bg-primary/20 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+                  className="wb-fcx-deck-action rounded-lg border-border/65 bg-card/70 px-2.5 font-medium text-foreground tabular-nums hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
                 >
-                  <Play size={12} weight="fill" aria-hidden="true" />
+                  <Play size={12} weight="fill" aria-hidden="true" className="text-primary" />
                   {t('today.decks.review', { count: dueCount })}
                 </DsButton>
               ) : node.new > 0 ? (
@@ -176,7 +187,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
                   disabled={busyPath !== null}
                   aria-label={t('today.decks.learnNewAria', { name, count: newCount })}
                   onClick={() => void startDeck(node, 'new')}
-                  className="wb-fcx-deck-action rounded-lg border-border/65 bg-background/50 px-2.5 font-mono text-foreground tabular-nums hover:bg-muted/40 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
+                  className="wb-fcx-deck-action rounded-lg border-border/60 bg-background/50 px-2.5 text-foreground tabular-nums hover:bg-muted/40 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
                 >
                   {t('today.decks.learnNew', { count: newCount })}
                 </DsButton>
@@ -189,7 +200,7 @@ export const DeckReviewPanel: React.FC<{ decks: readonly AnkiLibraryDeckCount[] 
                 aria-label={t('today.decks.openLibrary', { name })}
                 title={t('today.decks.openLibrary', { name })}
                 onClick={() => void openInLibrary(node)}
-                className="wb-fcx-deck-library"
+                className="wb-fcx-deck-library text-muted-foreground hover:text-foreground"
               >
                 <Books size={14} />
               </DsButton>

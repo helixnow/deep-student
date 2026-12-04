@@ -28,7 +28,6 @@ vi.mock('@/features/chat/core/session/sessionManager', () => ({
     subscribe: () => () => undefined,
   },
 }));
-// Super-agent 会话入口：本测试不涉及，固定为未启用（避免额外 IPC 干扰 invoke 断言）
 vi.mock('@/features/chat/superSession/useSuperSessionEntry', () => ({
   useSuperSessionEntry: () => ({ enabled: false, sessionId: null, session: null, loading: false, refresh: () => undefined }),
 }));
@@ -49,7 +48,6 @@ vi.mock('@/features/workbench/core/workbenchBus', () => ({
   workbenchBus: { isEnabled: () => false },
 }));
 
-// Keep real sidebar state transitions while eliminating IPC refresh timing from render counts.
 vi.mock('@/features/chat/hooks/useSessionManagement', () => {
   const React = require('react');
   const groups: never[] = [];
@@ -67,7 +65,6 @@ vi.mock('@/features/chat/hooks/useSessionManagement', () => {
   };
 });
 
-// Count rendered thread primitives inside the actual memoized SessionRow, not parent JSX creation.
 vi.mock('@/features/workbench/components/sidebar', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/workbench/components/sidebar')>();
   const React = require('react');
@@ -128,7 +125,6 @@ const renderedTitles = () => [...rowRenderCounts.keys()].sort();
 async function mountSidebar() {
   const result = render(<ModernSidebar currentView="chat-v2" onViewChange={() => undefined} />);
   await screen.findByRole('button', { name: 'Alpha' });
-  // Flush the asynchronous workbench preference before counting interaction work.
   await act(async () => {});
   rowRenderCounts.clear();
   return result;
@@ -215,6 +211,13 @@ describe('memoized sidebar session rows', () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('chat_v2_archive_session', { sessionId: 'beta' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Beta' })).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: 'Alpha' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('aligns unpinned session rows on the shared left axis without an empty leading icon slot', async () => {
+    await mountSidebar();
+    const alphaButton = screen.getByRole('button', { name: 'Alpha' });
+    expect(alphaButton.className).toContain('!pl-3');
+    expect(alphaButton.querySelector('span.w-4')).toBeNull();
   });
 
   it('retains inline delete confirmation and pin persistence', async () => {

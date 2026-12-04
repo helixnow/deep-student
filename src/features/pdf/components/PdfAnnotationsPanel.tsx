@@ -176,7 +176,7 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                       size="icon"
                       iconOnly
                       className={cn(
-                        'ds-annotations-color-chip !h-[18px] !w-[18px] !min-h-0 !min-w-0 !p-0',
+                        'ds-annotations-color-chip !h-4 !w-4 !rounded-full !min-h-0 !min-w-0 !p-0',
                         coarseHitClassFor24,
                         active && 'active',
                       )}
@@ -233,7 +233,7 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
             return (
               <div
                 key={hl.id}
-                className="ds-highlight-item border-l-2 hover:bg-foreground/[0.035] transition-colors"
+                className="ds-highlight-item transition-colors"
                 style={{ borderLeftColor: hl.color }}
                 onClick={() => {
                   if (!isEditing) onSelectHighlight(hl);

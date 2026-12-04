@@ -8,8 +8,9 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
-import { CommonTooltip } from '@/components/shared/CommonTooltip';
+import { cn } from '@/utils/cn';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
+import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import {
   parseStreamingContent,
   hasScoreMarker,
@@ -165,6 +166,18 @@ const TooltipBody: React.FC<{ title: React.ReactNode; description?: string; hint
   </div>
 );
 
+const MarkerTooltip: React.FC<{
+  content: React.ReactNode;
+  children: React.ReactElement;
+}> = ({ content, children }) => (
+  <Tooltip>
+    <TooltipTrigger asChild>{children}</TooltipTrigger>
+    <TooltipContent side="top" className="max-w-[320px]">
+      {content}
+    </TooltipContent>
+  </Tooltip>
+);
+
 const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, appliedReplacement, animateIn, onSelect, t }) => {
   if (marker.type === 'text') {
     return <span>{marker.content}</span>;
@@ -206,7 +219,7 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
       ? (originalForTip ? `${originalForTip} → ${appliedReplacement}` : appliedReplacement)
       : originalForTip;
     return (
-      <CommonTooltip
+      <MarkerTooltip
         content={
           <TooltipBody
             title={
@@ -219,8 +232,6 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
             hint={clickHint}
           />
         }
-        position="top"
-        maxWidth={320}
       >
         <span
           {...interactiveProps}
@@ -238,17 +249,15 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
         >
           {appliedReplacement ? appliedReplacement : <Check size={11} weight="bold" aria-hidden="true" />}
         </span>
-      </CommonTooltip>
+      </MarkerTooltip>
     );
   }
 
   switch (marker.type) {
     case 'del':
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={<TooltipBody title={<span className="text-destructive">{t('essay_grading:markers.delete')}</span>} description={marker.reason} hint={clickHint} />}
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
@@ -263,12 +272,12 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
           >
             {marker.content}
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
 
     case 'ins':
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={
             <TooltipBody
               title={<span className="text-warning">{t('essay_grading:markers.insert')}</span>}
@@ -276,8 +285,6 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
               hint={clickHint}
             />
           }
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
@@ -296,44 +303,39 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
               className="mr-1 inline-flex items-center rounded bg-warning/20 px-1 py-0 text-2xs font-medium leading-4 text-warning align-baseline select-none"
               aria-hidden="true"
             >
-              [+{t('essay_grading:markers.insert_badge')}:
-            </span>{' '}
+              +{t('essay_grading:markers.insert_badge')}
+            </span>
             {marker.content}
-            <span className="ml-0.5 text-2xs text-warning/75 select-none" aria-hidden="true">]</span>
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
 
     case 'replace':
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={<TooltipBody title={<span className="text-warning">{t('essay_grading:markers.replace')}</span>} description={marker.reason} hint={clickHint} />}
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
             className={cn(
-              'inline-flex max-w-full flex-wrap items-baseline gap-1 px-0.5 break-words',
+              'inline rounded px-0.5 break-words',
               baseInteractive,
               isActive
                 ? 'bg-warning/15 ring-1 ring-warning/50'
                 : 'hover:bg-warning/10'
             )}
           >
-            <span className="max-w-full break-words text-muted-foreground/70 line-through decoration-1">{marker.oldText}</span>
-            <span className="shrink-0 text-muted-foreground/50 text-xs">→</span>
-            <span className="max-w-full break-words text-warning font-medium">{marker.newText}</span>
+            <span className="break-words text-muted-foreground/70 line-through decoration-1">{marker.oldText}</span>
+            <span className="mx-1 text-muted-foreground/50 text-xs" aria-hidden="true">→</span>
+            <span className="break-words text-warning font-medium">{marker.newText}</span>
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
 
     case 'note':
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={<TooltipBody title={<span className="text-warning">{t('essay_grading:markers.note')}</span>} description={marker.comment} hint={clickHint} />}
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
@@ -348,12 +350,12 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
           >
             {marker.content}
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
 
     case 'good':
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={
             <TooltipBody
               title={
@@ -366,8 +368,6 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
               hint={clickHint}
             />
           }
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
@@ -381,13 +381,13 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
           >
             {marker.content}
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
 
     case 'err': {
       const asSuggestion = isSuggestionErr(marker);
       return (
-        <CommonTooltip
+        <MarkerTooltip
           content={
             <TooltipBody
               title={
@@ -399,8 +399,6 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
               hint={clickHint}
             />
           }
-          position="top"
-          maxWidth={320}
         >
           <span
             {...interactiveProps}
@@ -424,7 +422,7 @@ const MarkerSpanImpl: React.FC<MarkerSpanProps> = ({ marker, index, isActive, ap
           >
             {marker.content}
           </span>
-        </CommonTooltip>
+        </MarkerTooltip>
       );
     }
 
@@ -463,6 +461,7 @@ interface MarkerCardNav {
 const MarkerDetailCard: React.FC<{
   marker: StreamingMarker;
   t: TFn;
+  anchorLabel?: string;
   nav?: MarkerCardNav;
   /** 可直接落回原文的修改（含前后文锚点与稳定 key），由父组件从未过滤 markers 构造 */
   applyChange?: SuggestionChange | null;
@@ -470,7 +469,7 @@ const MarkerDetailCard: React.FC<{
   isApplied?: boolean;
   onApplySuggestion?: (change: SuggestionChange) => void;
   onUndoSuggestion?: (change: SuggestionChange) => void;
-}> = ({ marker, t, nav, applyChange, isApplied = false, onApplySuggestion, onUndoSuggestion }) => {
+}> = ({ marker, t, anchorLabel, nav, applyChange, isApplied = false, onApplySuggestion, onUndoSuggestion }) => {
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -542,19 +541,24 @@ const MarkerDetailCard: React.FC<{
   };
 
   return (
-    <div className="mt-2 rounded-lg border border-border/35 bg-foreground/[0.02] px-3.5 py-3 text-sm">
-      {/* 类型徽章 + 批注导航 */}
-      {(badge && BadgeIcon) || nav ? (
-        <div className="flex items-center gap-2 mb-2">
+    <div className="mt-2.5 rounded-r-lg border-l-2 border-primary/45 bg-muted/25 pl-3.5 pr-3 py-2.5 text-sm">
+      {/* 锚点编号 + 类型徽章 + 批注导航 */}
+      {(badge && BadgeIcon) || nav || anchorLabel ? (
+        <div className="flex items-center gap-2 mb-1.5">
+          {anchorLabel && (
+            <span className="font-mono text-2xs tabular-nums text-muted-foreground/65 select-none">
+              {anchorLabel}
+            </span>
+          )}
           {badge && BadgeIcon && (
-            <span className={cn('inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded border', badgeClassName)}>
-              <BadgeIcon size={12} weight={marker.type === 'good' ? 'bold' : 'regular'} />
+            <span className={cn('inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded', badgeClassName)}>
+              <BadgeIcon size={11} weight={marker.type === 'good' ? 'bold' : 'regular'} />
               {badgeLabel}
             </span>
           )}
           {nav && (
             <div className="ml-auto flex items-center gap-0.5">
-              <span className="text-xs text-muted-foreground/50 tabular-nums mr-1">
+              <span className="text-xs font-mono text-muted-foreground/55 tabular-nums mr-1">
                 {nav.position}/{nav.total}
               </span>
               <DsButton
@@ -564,7 +568,7 @@ const MarkerDetailCard: React.FC<{
                 aria-label={t('essay_grading:result_ui.annotation_prev')}
                 onClick={nav.onPrev}
                 disabled={nav.total <= 1}
-                className="!h-5 !w-5 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className={cn(coarseHitClassFor24, '!h-5 !w-5 text-muted-foreground/55 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
               >
                 <CaretLeft size={11} />
               </DsButton>
@@ -575,7 +579,7 @@ const MarkerDetailCard: React.FC<{
                 aria-label={t('essay_grading:result_ui.annotation_next')}
                 onClick={nav.onNext}
                 disabled={nav.total <= 1}
-                className="!h-5 !w-5 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className={cn(coarseHitClassFor24, '!h-5 !w-5 text-muted-foreground/55 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
               >
                 <CaretRight size={11} />
               </DsButton>
@@ -585,7 +589,7 @@ const MarkerDetailCard: React.FC<{
                 iconOnly
                 aria-label={t('essay_grading:result_ui.annotation_close')}
                 onClick={nav.onClose}
-                className="!h-5 !w-5 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                className={cn(coarseHitClassFor24, '!h-5 !w-5 text-muted-foreground/55 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
               >
                 <X size={11} />
               </DsButton>
@@ -653,7 +657,7 @@ const MarkerDetailCard: React.FC<{
                   variant="ghost"
                   size="sm"
                   onClick={() => onUndoSuggestion(applyChange)}
-                  className="!h-6 gap-1 px-2 text-xs [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:px-3 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)]"
+                  className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
                 >
                   <ArrowCounterClockwise size={12} />
                   {t('essay_grading:markers.undo')}
@@ -665,7 +669,7 @@ const MarkerDetailCard: React.FC<{
               variant="ghost"
               size="sm"
               onClick={() => onApplySuggestion(applyChange)}
-              className="!h-6 gap-1 px-2 text-xs [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:px-3 text-primary/80 hover:text-primary hover:bg-primary/10"
+              className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10')}
             >
               <Check size={12} />
               {t('essay_grading:markers.apply')}
@@ -677,7 +681,7 @@ const MarkerDetailCard: React.FC<{
             variant="ghost"
             size="sm"
             onClick={() => { void handleCopy(); }}
-            className="!h-6 gap-1 px-2 text-xs [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:px-3 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)]"
+            className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
           >
             {copied ? <Check size={12} className="text-success" /> : <Copy size={12} />}
             {copied ? t('essay_grading:annotation_card.copied') : t('essay_grading:annotation_card.copy_suggestion')}
@@ -831,6 +835,22 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
 
   const paragraphs = useMemo(() => buildParagraphs(filteredMarkers), [filteredMarkers]);
 
+  // 原文全篇连续批注序号（#1, #2...），与逐句详解卡片的阅读顺序锚点 1-to-1 对齐
+  const globalOrderByIndex = useMemo(() => {
+    const map = new Map<number, number>();
+    let seq = 0;
+    markers.forEach((m, idx) => {
+      if (!isAnnotated(m.type)) return;
+      const hasBody = m.type === 'replace'
+        ? Boolean(m.oldText?.trim() || m.newText?.trim())
+        : Boolean(m.content?.trim());
+      if (!hasBody) return;
+      seq += 1;
+      map.set(idx, seq);
+    });
+    return map;
+  }, [markers]);
+
   // 当前筛选视图下可见批注的原始下标序列（详情卡上一条/下一条导航用）
   const annotatedIndices = useMemo(() => {
     const list: number[] = [];
@@ -914,31 +934,51 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
         </div>
       )}
 
-      {/* 批注文本 - 段落化排版，详情卡内联锚定在所属段落下方 */}
-      <div className="text-[15px] leading-[1.8] text-foreground/85 max-w-none space-y-3">
+      {/* 批注文本 - 段落化排版，多段文章左侧展示 ¶N 段落锚点，详情卡内联锚定在所属段落下方 */}
+      <div className="text-sm sm:text-base leading-[1.8] text-foreground/85 max-w-none space-y-3.5">
         {paragraphs.map((para, pi) => {
           const hasCard = cardMarker != null && para.items.some(item => item.index === cardIndex);
+          const cardSeq = cardIndex != null ? globalOrderByIndex.get(cardIndex) : undefined;
+          const cardAnchorLabel =
+            cardSeq != null
+              ? paragraphs.length > 1
+                ? `#${cardSeq} · ¶${pi + 1}`
+                : `#${cardSeq}`
+              : paragraphs.length > 1
+                ? `¶${pi + 1}`
+                : undefined;
           return (
-            <div key={para.key}>
-              <div className="whitespace-pre-wrap">
-                {para.items.map(item => (
-                  <MarkerSpan
-                    key={item.key}
-                    marker={item.marker}
-                    index={item.index}
-                    isActive={activeIndex === item.index}
-                    appliedReplacement={appliedReplacementByIndex.get(item.index)}
-                    animateIn={isStreaming}
-                    onSelect={handleSelect}
-                    t={t}
-                  />
-                ))}
-                {isStreaming && !scorePending && pi === paragraphs.length - 1 && streamingCursor}
+            <div key={para.key} data-essay-paragraph={pi + 1}>
+              <div className={cn(paragraphs.length > 1 && 'flex items-baseline gap-2.5')}>
+                {paragraphs.length > 1 && (
+                  <span
+                    aria-hidden="true"
+                    className="w-6 shrink-0 select-none text-right font-mono text-2xs tabular-nums text-muted-foreground/45"
+                  >
+                    ¶{pi + 1}
+                  </span>
+                )}
+                <div className="min-w-0 flex-1 whitespace-pre-wrap">
+                  {para.items.map(item => (
+                    <MarkerSpan
+                      key={item.key}
+                      marker={item.marker}
+                      index={item.index}
+                      isActive={activeIndex === item.index}
+                      appliedReplacement={appliedReplacementByIndex.get(item.index)}
+                      animateIn={isStreaming}
+                      onSelect={handleSelect}
+                      t={t}
+                    />
+                  ))}
+                  {isStreaming && !scorePending && pi === paragraphs.length - 1 && streamingCursor}
+                </div>
               </div>
               {hasCard && (
                 <div
                   className={cn(
                     'grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none',
+                    paragraphs.length > 1 && 'pl-8',
                     isCardOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
                   )}
                 >
@@ -946,6 +986,7 @@ export const StreamingAnnotatedText: React.FC<StreamingAnnotatedTextProps> = ({
                     <MarkerDetailCard
                       marker={cardMarker!}
                       t={t}
+                      anchorLabel={cardAnchorLabel}
                       nav={cardNav}
                       applyChange={cardApplyChange}
                       isApplied={cardIsApplied}

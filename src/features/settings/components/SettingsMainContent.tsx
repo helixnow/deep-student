@@ -19,14 +19,15 @@ import { SettingsMcpPolicyDialog } from './SettingsMcpPolicyDialog';
 import type { McpPolicyModalState, McpPreviewState } from './mcp-editor/types';
 import type { SystemConfig } from './types';
 
+/** 多列/双栏重型设置分区保留宽画布；其余线性表单分区统一收口至 52rem 防止左右扫视断裂 */
 const WIDE_SETTINGS_TABS = new Set([
-  'apis',
   'models',
-  'plugins',
-  'skills',
-  'data-governance',
+  'apis',
   'mcp',
-  'statistics',
+  'skills',
+  'plugins',
+  'memory',
+  'usage',
 ]);
 
 const SettingsTabFallback = () => {
@@ -188,8 +189,7 @@ export function SettingsMainContent({
     if (!activeSectionEntry || (activeSectionEntry.value.placement ?? 'main') !== placement) return null;
     return <SectionContent entry={activeSectionEntry} getProps={sectionProps} isMobile={isMobile} t={t} />;
   };
-
-  const contentWidthClass = WIDE_SETTINGS_TABS.has(activeTab) ? 'max-w-[64rem]' : 'max-w-[44rem]';
+  const contentMaxWidthClass = WIDE_SETTINGS_TABS.has(activeTab) ? 'max-w-[68rem]' : 'max-w-[52rem]';
 
   return (
     <div
@@ -201,8 +201,8 @@ export function SettingsMainContent({
       data-slot={mobilePageMode ? 'mobile-settings-page-content' : undefined}
     >
         {activeCategory && !(mobilePageMode && mobileVendorDetailOpen) && (
-          <div className="shrink-0 min-w-0 max-w-full px-4 pt-2 sm:px-5 sm:pt-3 lg:px-8">
-            <div className={cn('mx-auto w-full min-w-0', contentWidthClass)}>
+          <div className="shrink-0 min-w-0 max-w-full px-4 pt-2 [@container_(min-width:520px)]:px-5 [@container_(min-width:520px)]:pt-3 [@container_(min-width:720px)]:px-8">
+            <div className={cn('mx-auto w-full min-w-0', contentMaxWidthClass)}>
               <SettingsCategoryHeader
                 category={activeCategory}
                 activeTab={activeTab}
@@ -233,12 +233,12 @@ export function SettingsMainContent({
               'w-full min-w-0 max-w-full',
               mobilePageMode
                 ? 'px-5 pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))] pt-4'
-                : 'px-4 pb-6 pt-3 sm:px-5 sm:pt-4 md:px-5 md:pb-7 md:pt-5 lg:px-8',
+                : 'px-4 pb-6 pt-3 [@container_(min-width:520px)]:px-5 [@container_(min-width:520px)]:pb-7 [@container_(min-width:520px)]:pt-5 [@container_(min-width:720px)]:px-8',
               effectiveMobilePanelMode && !mobilePageMode && 'px-4 py-3 pb-[calc(1rem+var(--mobile-safe-area-bottom,env(safe-area-inset-bottom,0px)))]',
             )}
           >
           {/* 分区切换：左右对称进出，替代原先只有入场的整树重挂载 */}
-          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className={cn('mx-auto w-full min-w-0', contentWidthClass)}>
+          <ShellViewSwitch viewKey={activeTab} fullHeight={false} className={cn('mx-auto w-full min-w-0', contentMaxWidthClass)}>
             <React.Suspense fallback={<SettingsTabFallback />}>
             <div
               className="min-w-0 max-w-full space-y-6"
@@ -264,7 +264,7 @@ export function SettingsMainContent({
               <SettingsMcpPreviewBody preview={mcpPreview} stripMcpPrefix={stripMcpPrefix} t={t} />
             </DsDialogBody>
             <DsDialogFooter>
-              <DsButton variant="outline" size="sm" onClick={handleClosePreview} className="[@media(pointer:coarse)]:!min-h-11">{t('common:close')}</DsButton>
+              <DsButton variant="outline" size="sm" onClick={handleClosePreview}>{t('common:close')}</DsButton>
             </DsDialogFooter>
           </DsDialog>
         )}

@@ -170,6 +170,7 @@ export const NotesOutlineTab: React.FC<NotesOutlineTabProps> = ({
       onRetryContent={reloadContent}
       onHeadingNavigate={onHeadingNavigate}
       sections="outline"
+      hideHeader
     />
   );
 };

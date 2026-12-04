@@ -92,8 +92,8 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
     setViewportWidth(width);
     render(<StatusBar />);
     const toggle = () => {
-      if (width < 960) fireEvent.click(screen.getByTestId('wb-stage-compact-trigger'));
-      fireEvent.click(screen.getByTestId(width < 960 ? 'wb-stage-compact-dual-reader' : 'wb-stage-dual-reader-toggle'));
+      if (width < 1120) fireEvent.click(screen.getByTestId('wb-stage-compact-trigger'));
+      fireEvent.click(screen.getByTestId(width < 1120 ? 'wb-stage-compact-dual-reader' : 'wb-stage-dual-reader-toggle'));
     };
     toggle();
     await waitFor(() => expect(stagePresetsModule.getStagePresetState().sidecarMode).toBe('dual_reader'));
@@ -139,10 +139,10 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
     expect(btnPractice).toHaveTextContent('练习复盘');
     expect(btnFreeform).toHaveTextContent('自由窗口');
 
-    // Default active preset is freeform-desktop
+    // Default active preset is freeform-desktop (persistent stage icons, no dot replacement)
     expect(btnFreeform).toHaveAttribute('aria-pressed', 'true');
     expect(btnReadMap).toHaveAttribute('aria-pressed', 'false');
-    expect(screen.getByTestId('wb-stage-dot-freeform-desktop')).toHaveClass('h-1.5', 'w-1.5');
+    expect(btnFreeform.querySelector('svg')).not.toBeNull();
     expect(screen.queryByTestId('wb-stage-sidecar-toggle')).toBeNull();
 
     // Switch to 精读导图
@@ -151,7 +151,7 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
       expect(btnReadMap).toHaveAttribute('aria-pressed', 'true');
     });
     expect(btnFreeform).toHaveAttribute('aria-pressed', 'false');
-    expect(screen.getByTestId('wb-stage-dot-deep-reading-map')).toHaveClass('h-1.5', 'w-1.5');
+    expect(btnReadMap.querySelector('svg')).not.toBeNull();
     expect(applySpy).toHaveBeenCalledWith(
       'deep-reading-map',
       expect.objectContaining({ spaceId: null }),
@@ -175,10 +175,10 @@ describe('StudyFlowStageSwitcher inside StatusBar', () => {
     expect(btnReadMap).toHaveAttribute('aria-pressed', 'false');
   });
 
-  it('collapses into compact dropdown pill below 960px and switches stages cleanly', async () => {
+  it('collapses into compact dropdown pill below 1120px and switches stages cleanly', async () => {
     render(<StatusBar />);
     act(() => {
-      setViewportWidth(780);
+      setViewportWidth(1040);
     });
 
     expect(screen.queryByTestId('wb-stage-switcher')).toBeNull();

@@ -1,9 +1,8 @@
 /**
  * StatusBar / StatusBarItems（SB1 壳 + SB2 信号项 + SB3 今日节律）
  * ---------------------------------------------------------------------------
- * 紧凑玻璃顶条：左侧品牌，右侧状态与工具。根 pointer-events:none，子项 auto。
- * Windows：三键融入顶栏最右端，整条空白区可拖拽（data-chrome-inset=windows）。
- * 今日节律：纵向节律行（闪卡 / 番茄 / 自动化 / 任务）。
+ * 32px 三栏对称玻璃顶条：左栏菜单、居中阶段切换器、右栏单色状态与时钟。
+ * 粗指针下通过 ::after 扩展 44×44px 热区，不撑破 32px 物理栏高。
  */
 
 .wb-menubar {
@@ -11,7 +10,7 @@
   top: 0;
   left: 0;
   right: 0;
-  height: var(--wb-menubar-height, 34px);
+  height: var(--wb-menubar-height, 32px);
   z-index: var(--wb-z-menubar, 9050);
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
@@ -25,12 +24,6 @@
   user-select: none;
 }
 
-/*
- * 液态玻璃顶条：与桌面日历小组件（wb-glass + wb-glass-highlight）同材质。
- * 玻璃放在 ::before 而非本体——本体一旦挂 backdrop-filter 会成为后代的
- * backdrop root，学习中心弹层的毛玻璃将采样不到顶栏后面的内容（变纯透明）。
- * Tahoe / macOS 27 通透顶栏：柔化底缘边界，使壁纸自然延展至顶部。
- */
 .wb-menubar::before {
   content: '';
   position: absolute;
@@ -42,7 +35,6 @@
   backdrop-filter: var(--wb-menubar-liquid-blur, var(--wb-menubar-blur, none));
 }
 
-/* 底缘极细 specular 折射微光：弱化分界线感，壁纸在顶栏背后自然延展 */
 .wb-menubar::after {
   content: '';
   position: absolute;
@@ -61,7 +53,6 @@
   );
 }
 
-/* Windows：三键融入顶栏最右端（无独立胶囊/logo），整条空白区可拖拽。 */
 .wb-menubar[data-chrome-inset='windows'] {
   padding-right: 6px;
 }
@@ -70,24 +61,21 @@
   flex-shrink: 0;
 }
 
-/* Windows 无系统交通灯：drag-region 全幅铺满顶栏（空白区拖拽 + 双击缩放） */
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-drag-region {
   inset: 0;
 }
 
-/* macOS：状态栏与系统标题栏共面，左侧只给原生红黄绿按钮留位。 */
 .wb-menubar[data-macos-chrome='integrated'] {
-  min-height: 34px;
-  height: var(--wb-menubar-height, 34px);
-  /* fallback 与 token（workbench.tokens.css 72px）保持同值，避免双源漂移 */
-  padding-left: var(--wb-macos-traffic-lights-inset, 72px);
+  min-height: 32px;
+  height: var(--wb-menubar-height, 32px);
+  padding-left: var(--wb-macos-traffic-lights-inset, 76px);
   cursor: default;
   pointer-events: none;
 }
 
 .wb-menubar-drag-region {
   position: absolute;
-  inset: 0 0 0 var(--wb-macos-traffic-lights-inset, 72px);
+  inset: 0 0 0 var(--wb-macos-traffic-lights-inset, 76px);
   z-index: 0;
   pointer-events: auto;
   user-select: none;
@@ -100,15 +88,17 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  /* 空隙穿透，避免吃掉最大化窗口顶栏右侧拖拽；仅子按钮/弹层 auto */
   pointer-events: none;
 }
 
 .wb-menubar-leading {
   min-width: 0;
+  justify-self: start;
 }
 
 .wb-menubar-trailing {
+  min-width: 0;
+  justify-self: end;
   margin-left: auto;
 }
 
@@ -120,6 +110,7 @@
 }
 
 .wb-menubar-item {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -138,33 +129,44 @@
   font-variant-numeric: tabular-nums;
   line-height: 1;
   pointer-events: auto;
-  /* 悬停走 hover 三态 token，按压回弹走 press token（仅 transform/opacity 类动效） */
   transition:
     background-color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-out),
     transform var(--wb-press-duration, 90ms) var(--wb-press-ease, ease-in);
 }
 
 .wb-menubar-item:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
 }
 
 .wb-menubar-item:active {
   transform: scale(0.95);
 }
 
-/* 学习中心弹层打开期间，入口保持高亮锚定视觉焦点（对齐 macOS 菜单栏） */
 .wb-menubar-item[aria-expanded='true'] {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
 }
 
 .wb-menubar-item:focus-visible {
   outline: var(--wb-focus-ring-width, 2px) solid
-    var(--wb-focus-ring-color, hsl(var(--primary) / 0.85));
+    var(--wb-focus-ring-color, hsl(var(--primary) / 85%));
   outline-offset: 1px;
 }
 
+/* 单色微标点：取代过去五颜六色的胶囊底色 */
+.wb-menubar-status-dot {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: hsl(var(--foreground) / 56%);
+}
+
+.wb-menubar-status-dot[data-tone='warning'] {
+  background: hsl(var(--warning));
+}
+
 .wb-menubar-item[data-wb-status-item='automations'][data-status='running'] {
-  color: hsl(var(--primary));
+  color: var(--accent-foreground-text, hsl(var(--primary)));
 }
 
 .wb-menubar-item[data-wb-status-item='automations'][data-status='error'] {
@@ -174,9 +176,6 @@
 .wb-menubar-item[data-wb-status-item='automations'] .wb-menubar-item-icon {
   color: currentColor;
 }
-
-/* ==== automation 状态项（2026-08：自 StatusBarItems 内联 <style> 迁入） ====
-   running 呼吸脉冲 + failed 红点角标；prefers-reduced-motion 下取消动画。 */
 
 @keyframes wb-menubar-automation-pulse {
   0%,
@@ -202,8 +201,8 @@
   position: absolute;
   top: -2px;
   right: -3px;
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 9999px;
   background: hsl(var(--destructive));
   pointer-events: none;
@@ -215,7 +214,6 @@
   }
 }
 
-/* 番茄状态项：暂停态数字压暗，与「已暂停」文案呼应（data-status 由 TSX 提供） */
 .wb-menubar-item[data-wb-status-item='pomodoro'][data-status='paused'] .wb-menubar-item-value {
   opacity: 0.55;
 }
@@ -226,7 +224,6 @@
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
 }
 
-/* svg 基线对齐：消除 inline 基线带来的 1px 垂直偏移 */
 .wb-menubar-item-icon svg,
 .wb-menubar-rhythm-icon svg {
   display: block;
@@ -242,7 +239,6 @@
   padding: 0;
 }
 
-/* 品牌钮 = 纯 logo（macOS 苹果菜单语义）；应用名由聚焦应用菜单显示 */
 .wb-menubar-brand {
   flex-shrink: 0;
 }
@@ -261,7 +257,6 @@
   pointer-events: none;
 }
 
-/* 压掉 WindowControls 自带的胶囊外壳（deep-student.css 全局样式） */
 .wb-menubar-window-controls [data-shell-window-controls] {
   display: inline-flex;
   align-items: center;
@@ -274,7 +269,6 @@
   pointer-events: auto;
 }
 
-/* 三键按菜单栏项造型融入顶栏（尺寸/圆角/前景对齐 wb-menubar-item） */
 .wb-menubar-window-controls [data-shell-window-button] {
   height: 26px !important;
   width: 32px !important;
@@ -287,11 +281,10 @@
 
 .wb-menubar-window-controls [data-shell-window-button]:hover,
 .wb-menubar-window-controls [data-shell-window-button]:focus-visible {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08))) !important;
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%))) !important;
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground))) !important;
 }
 
-/* 关闭键保留 Windows 惯例的红色悬停（token 与非工作台顶栏同源） */
 .wb-menubar-window-controls [data-shell-window-button='close']:hover,
 .wb-menubar-window-controls [data-shell-window-button='close']:focus-visible {
   background: var(--shell-window-close-hover, hsl(0 72% 51%)) !important;
@@ -303,7 +296,7 @@
 .wb-menubar-appmenu {
   min-width: 0;
   max-width: 196px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .wb-menubar-appmenu-label {
@@ -317,7 +310,7 @@
   font-weight: 500;
 }
 
-/* ==== 时钟与今日日程 flyout ======================================== */
+/* ==== 时钟与今日日程 flyout（无框细分割线列表） ==================== */
 
 .wb-menubar-clock {
   flex-shrink: 0;
@@ -331,7 +324,7 @@
 .wb-menubar-agenda {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 0;
 }
 
 .wb-menubar-agenda-item {
@@ -341,11 +334,10 @@
   gap: 10px;
   width: 100%;
   margin: 0;
-  padding: 7px 9px;
-  border: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 55%, transparent 45%);
-  border-radius: 10px;
-  background: color-mix(in hsl, hsl(var(--card)) 42%, transparent 58%);
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   color: inherit;
   cursor: pointer;
   font: inherit;
@@ -356,8 +348,15 @@
     transform var(--wb-press-duration, 90ms) var(--wb-press-ease, ease-in);
 }
 
+.wb-menubar-agenda-item + .wb-menubar-agenda-item {
+  border-top: 1px solid
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 38%, transparent 62%);
+  border-radius: 0;
+}
+
 .wb-menubar-agenda-item:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
+  border-radius: 8px;
 }
 
 .wb-menubar-agenda-item:active {
@@ -368,7 +367,7 @@
 .wb-menubar-agenda-open:focus-visible,
 .wb-menubar-agenda-empty-action:focus-visible {
   outline: var(--wb-focus-ring-width, 2px) solid
-    var(--wb-focus-ring-color, hsl(var(--primary) / 0.85));
+    var(--wb-focus-ring-color, hsl(var(--primary) / 85%));
   outline-offset: 1px;
 }
 
@@ -413,7 +412,7 @@
 }
 
 .wb-menubar-agenda-empty-action:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
 }
 
 .wb-menubar-agenda-more {
@@ -427,7 +426,7 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  margin-top: 2px;
+  margin-top: 4px;
   padding: 6px 8px;
   border: none;
   border-radius: 8px;
@@ -441,12 +440,11 @@
 }
 
 .wb-menubar-agenda-open:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgba(0, 0, 0, 0.08)));
+  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
 }
 
 /* ==== 菜单栏 autohide（对齐 Dock：顶缘热区滑出） ==================== */
 
-/* autohide 期间工作区顶到屏幕顶缘，菜单栏变 overlay（滑出时压在窗口之上） */
 [data-wb-workbench-root][data-wb-menubar-autohide='true'] {
   --wb-workarea-top: 0px;
 }
@@ -456,12 +454,10 @@
     var(--wb-ease-window-open, cubic-bezier(0.32, 0.72, 0, 1));
 }
 
-/* 滑出后整条接管指针（窗口内容可延伸到菜单栏背后，空隙不再穿透） */
 .wb-menubar[data-autohide='true']:not([data-hidden='true']) {
   pointer-events: auto;
 }
 
-/* -2px 余量盖住 ::after 底缘高光 */
 .wb-menubar[data-hidden='true'] {
   transform: translateY(calc(-100% - 2px));
   pointer-events: none;
@@ -478,10 +474,8 @@
   background: transparent;
 }
 
-/* ==== 控制中心 + 今日节律弹层 ======================================== */
+/* ==== 控制中心 + 今日节律弹层（去套娃卡片，细分割线列表） ============ */
 
-/* 单一共享外部点击关闭层：位于 .wb-dock（9000）与 .wb-menubar（9050）之下，
-   既不阻挡菜单触发器横滑 pointerenter，也不拦截 Dock 按钮点击（由全局 pointerdown 同步关闭） */
 .wb-menubar-dismiss-backdrop {
   position: fixed;
   inset: 0;
@@ -506,27 +500,25 @@
   z-index: calc(var(--wb-z-menubar-flyout, 9150) + 1);
   width: min(300px, calc(100vw - 24px));
   padding: 12px;
-  border-radius: var(--wb-overlay-radius, 18px);
+  border-radius: var(--wb-overlay-radius, 22px);
   color: var(--wb-titlebar-fg, hsl(var(--foreground)));
-  /* 玻璃弹层统一投影档：edge 内缘高光 + popover 阴影（与 Dock 弹层一致） */
   box-shadow: var(--wb-glass-edge), var(--wb-shadow-popover);
   outline: none;
   pointer-events: auto;
-  /* 入场：轻量 scale（0.92→1），避免 wb-kf-window-open 的 0.34 大缩放打断 backdrop-filter 采样 */
   transform-origin: calc(100% - 20px) top;
   animation: wb-kf-overshoot-in var(--wb-motion-quick, 150ms)
     var(--wb-ease-overshoot, cubic-bezier(0.34, 1.28, 0.64, 1)) both;
 }
 
 .wb-menubar-cc-flyout {
-  width: min(324px, calc(100vw - 24px));
+  width: min(316px, calc(100vw - 24px));
 }
 
-/* macOS 27 控制中心顶部 2×2 快捷玻璃磁贴 */
+/* 顶部 2×2 快捷磁贴：轻透单层表面，撤除多层描边与内高光 */
 .wb-cc-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 10px;
 }
 
@@ -534,42 +526,38 @@
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
-  min-height: 52px;
+  min-height: 48px;
   height: auto;
-  padding: 9px 10px;
+  padding: 8px 10px;
   margin: 0;
-  border: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 55%, transparent 45%);
+  border: 0;
   border-radius: var(--wb-radius-md, 12px);
-  background: color-mix(in hsl, hsl(var(--card)) 42%, transparent 58%);
-  box-shadow: inset 0 1px 0
-    color-mix(in srgb, var(--wb-glass-rim, rgb(255 255 255 / 50%)) 55%, transparent 45%);
+  background: color-mix(in hsl, hsl(var(--foreground)) 6%, transparent 94%);
+  box-shadow: none;
   color: inherit;
   text-align: left;
   white-space: normal;
   transition:
     background-color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-out),
-    border-color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-out),
     transform var(--wb-press-duration, 90ms) var(--wb-press-ease, ease-in);
 }
 
 .wb-menubar-cc-flyout .wb-cc-tile:hover {
-  background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
+  background: color-mix(in hsl, hsl(var(--foreground)) 10%, transparent 90%);
 }
 
 .wb-menubar-cc-flyout .wb-cc-tile:active {
-  transform: scale(0.97);
+  transform: scale(0.98);
 }
 
 .wb-menubar-cc-flyout .wb-cc-tile[data-active='true'] {
-  border-color: color-mix(in hsl, hsl(var(--primary)) 40%, hsl(var(--border)) 60%);
-  background: color-mix(in hsl, hsl(var(--primary)) 13%, hsl(var(--card)) 46%);
+  background: color-mix(in hsl, hsl(var(--primary)) 12%, transparent 88%);
 }
 
 .wb-menubar-cc-flyout .wb-cc-tile[data-active='true']:hover {
-  background: color-mix(in hsl, hsl(var(--primary)) 19%, hsl(var(--card)) 48%);
+  background: color-mix(in hsl, hsl(var(--primary)) 17%, transparent 83%);
 }
 
 .wb-cc-tile-badge {
@@ -580,11 +568,11 @@
   width: 28px;
   height: 28px;
   border-radius: 9999px;
-  background: color-mix(in hsl, hsl(var(--foreground)) 9%, transparent 91%);
+  background: color-mix(in hsl, hsl(var(--foreground)) 8%, transparent 92%);
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
   transition:
     background-color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-out),
-    color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-out);
+    color var(--wb-hover-duration, 150ms) var(--wb-hover-ease, ease-in);
 }
 
 .wb-cc-tile[data-active='true'] .wb-cc-tile-badge {
@@ -598,14 +586,14 @@
   flex: 1;
   flex-direction: column;
   gap: 2px;
-  line-height: 1.2;
+  line-height: 1.25;
 }
 
 .wb-cc-tile-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
 }
@@ -614,24 +602,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: var(--wb-menubar-fg, hsl(var(--muted-foreground)));
 }
 
-/* macOS 27 Liquid Glass 连续通透度滑块卡片 */
+/* 通透度滑块分节：去套框改 1px 细分割线 */
 .wb-cc-clarity {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 12px;
-  padding: 10px 11px;
-  border: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 55%, transparent 45%);
-  border-radius: var(--wb-radius-md, 12px);
-  background: color-mix(in hsl, hsl(var(--card)) 42%, transparent 58%);
-  box-shadow: inset 0 1px 0
-    color-mix(in srgb, var(--wb-glass-rim, rgb(255 255 255 / 50%)) 55%, transparent 45%);
+  margin-bottom: 10px;
+  padding: 10px 2px 2px;
+  border-top: 1px solid
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 42%, transparent 58%);
+  background: transparent;
+  box-shadow: none;
 }
 
 .wb-cc-clarity-header {
@@ -642,7 +628,7 @@
 }
 
 .wb-cc-clarity-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1.2;
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
@@ -673,7 +659,7 @@
   appearance: none;
   flex: 1;
   min-width: 0;
-  height: 22px;
+  height: 20px;
   margin: 0;
   padding: 0;
   border: none;
@@ -683,8 +669,8 @@
     90deg,
     hsl(var(--primary) / 86%) 0%,
     hsl(var(--primary) / 86%) var(--wb-slider-pct, 55%),
-    color-mix(in hsl, hsl(var(--foreground)) 12%, transparent 88%) var(--wb-slider-pct, 55%),
-    color-mix(in hsl, hsl(var(--foreground)) 12%, transparent 88%) 100%
+    color-mix(in hsl, hsl(var(--foreground)) 14%, transparent 86%) var(--wb-slider-pct, 55%),
+    color-mix(in hsl, hsl(var(--foreground)) 14%, transparent 86%) 100%
   );
   box-shadow: inset 0 0 0 1px
     color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 55%, transparent 45%);
@@ -699,14 +685,12 @@
 .wb-cc-clarity-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 9999px;
-  border: 1px solid rgb(255 255 255 / 78%);
-  background: rgb(255 255 255 / 96%);
-  box-shadow:
-    0 2px 6px rgb(0 0 0 / 22%),
-    inset 0 1px 0 rgb(255 255 255 / 95%);
+  border: 1px solid var(--slider-thumb-ring, rgb(0 0 0 / 22%));
+  background: rgb(255 255 255 / 98%);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 20%);
   transition: transform var(--wb-press-duration, 90ms) var(--wb-press-ease, ease-in);
 }
 
@@ -715,17 +699,14 @@
 }
 
 .wb-cc-clarity-slider::-moz-range-thumb {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 9999px;
-  border: 1px solid rgb(255 255 255 / 78%);
-  background: rgb(255 255 255 / 96%);
-  box-shadow:
-    0 2px 6px rgb(0 0 0 / 22%),
-    inset 0 1px 0 rgb(255 255 255 / 95%);
+  border: 1px solid var(--slider-thumb-ring, rgb(0 0 0 / 22%));
+  background: rgb(255 255 255 / 98%);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 20%);
 }
 
-/* 离场：~90ms 加速淡出（macOS 菜单消失近乎瞬时；data-phase 由 StatusBar 相位机挂） */
 .wb-menubar-flyout[data-phase='closing'] {
   pointer-events: none;
   animation: wb-kf-window-close var(--wb-motion-instant, 90ms)
@@ -733,34 +714,35 @@
 }
 
 .wb-menubar-flyout-title {
-  margin: 0 0 8px;
-  color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
-  font-size: 12px;
+  margin: 0;
+  padding: 10px 2px 6px;
+  border-top: 1px solid
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 42%, transparent 58%);
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.01em;
-  opacity: 0.88;
+  letter-spacing: 0.02em;
 }
 
+/* 今日节律：撤除整组外框与底卡，改为无框行 + 细分割线 */
 .wb-menubar-rhythm {
   display: flex;
   flex-direction: column;
   gap: 0;
-  overflow: hidden;
-  border: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 48%, transparent 52%);
-  border-radius: 12px;
-  background: color-mix(in hsl, hsl(var(--card)) 36%, transparent 64%);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .wb-menubar-rhythm-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
   width: 100%;
   margin: 0;
-  padding: 9px 11px;
+  padding: 8px 6px;
   border: 0;
-  border-radius: 0;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -773,11 +755,13 @@
 
 .wb-menubar-rhythm-row + .wb-menubar-rhythm-row {
   border-top: 1px solid
-    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 40%, transparent 60%);
+    color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 34%, transparent 66%);
+  border-radius: 0;
 }
 
 .wb-menubar-rhythm-row:hover {
   background: var(--wb-menubar-item-hover-bg, var(--interactive-hover, rgb(0 0 0 / 8%)));
+  border-radius: 8px;
 }
 
 .wb-menubar-rhythm-row:active {
@@ -790,28 +774,23 @@
   outline-offset: -2px;
 }
 
-.wb-menubar-rhythm-row[data-primary='true'] {
-  background: color-mix(in hsl, hsl(var(--primary)) 11%, transparent 89%);
+.wb-menubar-rhythm-row[data-primary='true'] .wb-menubar-rhythm-icon {
+  color: var(--accent-foreground-text, hsl(var(--primary)));
 }
 
-.wb-menubar-rhythm-row[data-primary='true']:hover {
-  background: color-mix(in hsl, hsl(var(--primary)) 17%, transparent 83%);
+.wb-menubar-rhythm-row[data-status='running'] .wb-menubar-rhythm-icon {
+  color: var(--accent-foreground-text, hsl(var(--primary)));
 }
 
-.wb-menubar-rhythm-row[data-status='running'] {
-  background: color-mix(in hsl, hsl(var(--primary)) 7%, transparent 93%);
-}
-
-.wb-menubar-rhythm-row[data-status='error'] {
-  background: color-mix(in hsl, hsl(var(--destructive)) 8%, transparent 92%);
+.wb-menubar-rhythm-row[data-status='error'] .wb-menubar-rhythm-icon {
+  color: hsl(var(--destructive));
 }
 
 .wb-menubar-rhythm-icon {
   display: inline-flex;
   flex-shrink: 0;
-  margin-top: 1px;
   color: var(--wb-menubar-fg-strong, hsl(var(--foreground)));
-  opacity: 0.92;
+  opacity: 0.9;
 }
 
 .wb-menubar-rhythm-text {
@@ -824,7 +803,7 @@
 
 .wb-menubar-rhythm-label {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.25;
 }
 
@@ -850,7 +829,6 @@
   transition: none;
 }
 
-/* minimal 档 --wb-motion-standard 已归零；这里显式关停避免 0ms 空转 */
 :root[data-wb-material='minimal'] .wb-menubar-flyout {
   animation: none;
 }
@@ -864,11 +842,8 @@
   .wb-menubar[data-autohide='true'] {
     transition: none;
   }
-  /* RM 下 wb-kf-overshoot-in 已被 motion.css 重定义为纯淡入，无需额外处理 */
 }
 
-/* 断点对齐全局 md=768 / sm=640（src/config/breakpoints.ts），
-   避免 760-768px 区间菜单栏已降级而壳层其余部分仍按桌面的跳变 */
 @media (max-width: 767.98px) {
   .wb-menubar {
     gap: 6px;
@@ -884,33 +859,28 @@
 
 @media (max-width: 639.98px) {
   .wb-menubar-command,
-  .wb-menubar-settings,
   .wb-menubar-clock {
     display: none;
   }
 }
 
-/* ==== 触屏命中区（pointer: coarse） ====================================== */
+/* ==== 触屏命中区（pointer: coarse）：保持 32px 栏高，伪元素扩 44×44px ==== */
 
 @media (pointer: coarse) {
-  :root,
-  [data-wb-workbench-root] {
-    --wb-menubar-height: 48px;
-  }
-
   .wb-menubar-item {
     position: relative;
-    min-width: 44px;
-    min-height: 44px;
   }
 
   .wb-menubar-item::after {
     content: '';
     position: absolute;
-    inset: -2px 0;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 44px);
+    height: 44px;
+    transform: translate(-50%, -50%);
   }
 
-  /* Windows 窗控三键同款伪元素外扩至 ≥44×44px（26×32px 视觉不变） */
   .wb-menubar-window-controls [data-shell-window-button] {
     position: relative;
   }
@@ -921,21 +891,10 @@
     inset: -9px -6px;
   }
 
-  /* 时钟 flyout：议程行（~31px）与「打开待办」（~29px）升到 44px 命中高度
-     （弹层无高度约束，桌面细指针密度不变） */
-  .wb-menubar-agenda-item {
-    min-height: 44px;
-  }
-
-  .wb-menubar-agenda-open {
-    min-height: 44px;
-  }
-
-  /* 空态「创建待办」钮 14px padding + 单行文字约 43px 边缘值，补稳到 44px */
-  .wb-menubar-agenda-empty-action {
-    min-height: 44px;
-  }
-
+  .wb-menubar-agenda-item,
+  .wb-menubar-agenda-open,
+  .wb-menubar-agenda-empty-action,
+  .wb-menubar-rhythm-row,
   .wb-cc-clarity-track {
     min-height: 44px;
   }

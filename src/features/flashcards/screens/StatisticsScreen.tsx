@@ -20,7 +20,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { getFsrsStats } from '@/utils/chatApi';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -309,7 +309,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
   return (
     <div className="wb-fc-screen">
       {error ? (
-        <CustomScrollArea className="min-h-0 flex-1">
+        <ScrollArea applyDefaultViewportClassName={false} className="min-h-0 flex-1">
           <div className="wb-fcx-scroll">
             <div role="alert" className="wb-fc-empty gap-3 rounded-md border border-border/60 px-5 text-center">
               <WarningCircle size={28} className="text-destructive/70" weight="duotone" />
@@ -345,11 +345,12 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
               </div>
             </div>
           </div>
-        </CustomScrollArea>
+        </ScrollArea>
       ) : loading && !stats ? (
         <div className="wb-fc-loading">{t('statistics.loading')}</div>
       ) : stats ? (
-        <CustomScrollArea
+        <ScrollArea
+          applyDefaultViewportClassName={false}
           className="min-h-0 flex-1"
         >
           <div className="wb-fcx-scroll">
@@ -581,7 +582,7 @@ export const StatisticsScreen: React.FC<StatisticsScreenProps> = ({
             ) : null}
           </section>
           </div>
-        </CustomScrollArea>
+        </ScrollArea>
       ) : null}
     </div>
   );

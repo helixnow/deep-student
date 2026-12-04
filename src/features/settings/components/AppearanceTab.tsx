@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Monitor, Moon, Sun, CircleNotch } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, Monitor, Moon, Sun, CircleNotch } from '@phosphor-icons/react';
+import { cn } from '@/utils/cn';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 
 import { DsButton } from '@/components/ui/DsButton';
@@ -442,9 +443,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         dataTourId="theme-section"
         hideHeader
       >
-        <SettingsGroup
-          title={t('settings:groups.appearance')}
-        >
+        {/* 1. 主题与色彩 */}
+        <SettingsGroup title={t('settings:groups.appearance')}>
             <SettingRow
               title={t('settings:theme.row_title')}
               className="items-stretch [@container_(min-width:600px)]:!items-center"
@@ -469,6 +469,143 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               />
             </SettingRow>
 
+            <div className="group rounded-[var(--button-radius)] px-1 py-2.5">
+              <div className="mb-3">
+                <h3 className="text-sm text-foreground/90 leading-tight">
+                  {t('settings:theme.accent_label')}
+                </h3>
+                <p className="text-xs text-muted-foreground/70 leading-relaxed mt-0.5">
+                  {t('settings:theme.accent_hint')}
+                </p>
+              </div>
+              <AccentPicker
+                palette={themePalette}
+                customColor={customColor}
+                onSelectPreset={handleThemePaletteChange}
+                onSelectCustomColor={handleCustomColorChange}
+              />
+            </div>
+            <ThemeVariantPicker />
+        </SettingsGroup>
+
+        {/* 2. 字体与界面缩放 */}
+        <SettingsGroup title={t('settings:font.title')}>
+            {!isWebUi && (
+            <SettingRow
+              title={t('settings:zoom.title')}
+              description={zoomLoading ? t('settings:zoom.loading') : t('settings:zoom.status_current', { value: formatZoomLabel(uiZoom) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
+            >
+              {isTauriEnvironment ? (
+                <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
+                  <AppSelect
+                    value={uiZoom.toString()}
+                    onValueChange={val => { void handleZoomChange(parseFloat(val)); }}
+                    disabled={zoomSaving || zoomLoading}
+                    placeholder={t('settings:zoom.select_placeholder')}
+                    options={UI_ZOOM_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
+                    variant="outline"
+                    rootClassName="min-w-0 max-w-full"
+                    className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
+                    width={90}
+                  />
+                  <DsButton
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    disabled={zoomSaving || Math.abs(uiZoom - DEFAULT_UI_ZOOM) < 0.0001}
+                    onClick={handleZoomReset}
+                    title={t('settings:zoom.reset')}
+                    aria-label={t('settings:zoom.reset')}
+                    className={cn(
+                      'lg:h-8 lg:w-8 lg:min-h-8 lg:min-w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground transition-opacity',
+                      Math.abs(uiZoom - DEFAULT_UI_ZOOM) < 0.0001 && !zoomSaving && 'opacity-0 pointer-events-none',
+                    )}
+                  >
+                    {zoomSaving ? <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" /> : <ArrowCounterClockwise size={14} />}
+                  </DsButton>
+                </div>
+              ) : (
+                <div className="text-xs text-muted-foreground/70">
+                  {t('settings:zoom.not_supported')}
+                </div>
+              )}
+            </SettingRow>
+            )}
+
+            <SettingRow
+              title={t('settings:font.title')}
+              description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
+            >
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
+                <AppSelect
+                  value={uiFont}
+                  onValueChange={val => { void handleFontChange(val); }}
+                  groups={fontSelectGroups}
+                  placeholder={t('settings:font.select_placeholder')}
+                  disabled={fontSaving || fontLoading}
+                  width={180}
+                  variant="outline"
+                  rootClassName="min-w-0 max-w-full"
+                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
+                />
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  disabled={fontSaving || uiFont === DEFAULT_UI_FONT}
+                  onClick={handleFontReset}
+                  title={t('settings:font.reset')}
+                  aria-label={t('settings:font.reset')}
+                  className={cn(
+                    'lg:h-8 lg:w-8 lg:min-h-8 lg:min-w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground transition-opacity',
+                    uiFont === DEFAULT_UI_FONT && !fontSaving && 'opacity-0 pointer-events-none',
+                  )}
+                >
+                  {fontSaving ? <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" /> : <ArrowCounterClockwise size={14} />}
+                </DsButton>
+              </div>
+            </SettingRow>
+
+            <SettingRow
+              title={t('settings:font.size_title')}
+              description={fontSizeLoading ? t('settings:font.size_loading') : t('settings:font.size_status_current', { value: formatFontSizeLabel(uiFontSize) })}
+              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
+            >
+              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
+                <AppSelect
+                  value={uiFontSize.toString()}
+                  onValueChange={val => { void handleFontSizeChange(parseFloat(val)); }}
+                  disabled={fontSizeSaving || fontSizeLoading}
+                  placeholder={t('settings:font.size_select_placeholder')}
+                  options={UI_FONT_SIZE_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
+                  variant="outline"
+                  rootClassName="min-w-0 max-w-full"
+                  className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
+                  width={90}
+                />
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  disabled={fontSizeSaving || Math.abs(uiFontSize - DEFAULT_UI_FONT_SIZE) < 0.0001}
+                  onClick={handleFontSizeReset}
+                  title={t('settings:font.size_reset')}
+                  aria-label={t('settings:font.size_reset')}
+                  className={cn(
+                    'lg:h-8 lg:w-8 lg:min-h-8 lg:min-w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground transition-opacity',
+                    Math.abs(uiFontSize - DEFAULT_UI_FONT_SIZE) < 0.0001 && !fontSizeSaving && 'opacity-0 pointer-events-none',
+                  )}
+                >
+                  {fontSizeSaving ? <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" /> : <ArrowCounterClockwise size={14} />}
+                </DsButton>
+              </div>
+            </SettingRow>
+
             {isMacOS() && !isWebUi && (
               <SwitchRow
                 title={t('settings:theme.font_smoothing_title')}
@@ -479,6 +616,27 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                   void handleMacosNativeFontSmoothingChange(checked);
                 }}
               />
+            )}
+        </SettingsGroup>
+
+        {/* 3. 阅读宽度与交互细节 */}
+        <SettingsGroup title={t('settings:theme.thread_width_ratio_title')}>
+            {!isMobilePlatform() && !(isWebUi && isSmallScreen) && (
+              <SettingRow
+                title={t('settings:theme.thread_width_ratio_title')}
+                description={t('settings:theme.thread_width_ratio_description')}
+                controlClassName="[@container_(min-width:600px)]:w-[200px]"
+              >
+                <SettingsSlider
+                  value={threadWidthRatio ?? DEFAULT_CHAT_THREAD_WIDTH_RATIO}
+                  min={MIN_CHAT_THREAD_WIDTH_RATIO}
+                  max={MAX_CHAT_THREAD_WIDTH_RATIO}
+                  step={5}
+                  onChange={(v) => { void handleThreadWidthRatioChange(v); }}
+                  disabled={threadWidthRatio === null}
+                  suffix="%"
+                />
+              </SettingRow>
             )}
 
             {!isMobilePlatform() && !isWebUi && (
@@ -514,143 +672,6 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                 void handleThinkingAutoCollapseChange(checked);
               }}
             />
-
-            {!isWebUi && (
-            <SettingRow
-              title={t('settings:zoom.title')}
-              description={zoomLoading ? t('settings:zoom.loading') : t('settings:zoom.status_current', { value: formatZoomLabel(uiZoom) })}
-              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
-            >
-              {isTauriEnvironment ? (
-                <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
-                  <AppSelect
-                    value={uiZoom.toString()}
-                    onValueChange={val => { void handleZoomChange(parseFloat(val)); }}
-                    disabled={zoomSaving || zoomLoading}
-                    placeholder={t('settings:zoom.select_placeholder')}
-                    options={UI_ZOOM_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
-                    variant="outline"
-                    rootClassName="min-w-0 max-w-full"
-                    className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
-                    width={90}
-                  />
-                  <DsButton
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={zoomSaving || Math.abs(uiZoom - DEFAULT_UI_ZOOM) < 0.0001}
-                    onClick={handleZoomReset}
-                    className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
-                  >
-                    {zoomSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
-                    {t('settings:zoom.reset')}
-                  </DsButton>
-                </div>
-              ) : (
-                <div className="text-xs text-muted-foreground/70">
-                  {t('settings:zoom.not_supported')}
-                </div>
-              )}
-            </SettingRow>
-            )}
-
-            <SettingRow
-              title={t('settings:font.title')}
-              description={fontLoading ? t('settings:font.loading') : t('settings:font.status_current', { font: t(`settings:font.presets.${uiFont.replace(/-/g, '_')}`) })}
-              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
-            >
-              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
-                <AppSelect
-                  value={uiFont}
-                  onValueChange={val => { void handleFontChange(val); }}
-                  groups={fontSelectGroups}
-                  placeholder={t('settings:font.select_placeholder')}
-                  disabled={fontSaving || fontLoading}
-                  width={180}
-                  variant="outline"
-                  rootClassName="min-w-0 max-w-full"
-                  className="max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
-                />
-                <DsButton
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={fontSaving || uiFont === DEFAULT_UI_FONT}
-                  onClick={handleFontReset}
-                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
-                >
-                  {fontSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
-                  {t('settings:font.reset')}
-                </DsButton>
-              </div>
-            </SettingRow>
-
-            <SettingRow
-              title={t('settings:font.size_title')}
-              description={fontSizeLoading ? t('settings:font.size_loading') : t('settings:font.size_status_current', { value: formatFontSizeLabel(uiFontSize) })}
-              controlClassName="min-w-0 [@container_(min-width:600px)]:shrink"
-            >
-              <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [@container_(min-width:600px)]:w-auto">
-                <AppSelect
-                  value={uiFontSize.toString()}
-                  onValueChange={val => { void handleFontSizeChange(parseFloat(val)); }}
-                  disabled={fontSizeSaving || fontSizeLoading}
-                  placeholder={t('settings:font.size_select_placeholder')}
-                  options={UI_FONT_SIZE_PRESETS.map(option => ({ value: option.value.toString(), label: option.label }))}
-                  variant="outline"
-                  rootClassName="min-w-0 max-w-full"
-                  className="min-w-[5.5rem] max-w-full bg-transparent transition-colors hover:bg-[var(--interactive-hover)]"
-                  width={90}
-                />
-                <DsButton
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={fontSizeSaving || Math.abs(uiFontSize - DEFAULT_UI_FONT_SIZE) < 0.0001}
-                  onClick={handleFontSizeReset}
-                  className="max-w-full shrink-0 rounded-xl border-border/70 bg-background/60 px-3"
-                >
-                  {fontSizeSaving && <CircleNotch size={12} className="animate-spin motion-reduce:animate-none mr-1" />}
-                  {t('settings:font.size_reset')}
-                </DsButton>
-              </div>
-            </SettingRow>
-
-            {!isMobilePlatform() && !(isWebUi && isSmallScreen) && (
-              <SettingRow
-                title={t('settings:theme.thread_width_ratio_title')}
-                description={t('settings:theme.thread_width_ratio_description')}
-                controlClassName="[@container_(min-width:600px)]:w-[200px]"
-              >
-                <SettingsSlider
-                  value={threadWidthRatio ?? DEFAULT_CHAT_THREAD_WIDTH_RATIO}
-                  min={MIN_CHAT_THREAD_WIDTH_RATIO}
-                  max={MAX_CHAT_THREAD_WIDTH_RATIO}
-                  step={5}
-                  onChange={(v) => { void handleThreadWidthRatioChange(v); }}
-                  disabled={threadWidthRatio === null}
-                  suffix="%"
-                />
-              </SettingRow>
-            )}
-
-            <div className="group rounded-[var(--button-radius)] px-1 py-2.5">
-              <div className="mb-3">
-                <h3 className="text-sm text-foreground/90 leading-tight">
-                  {t('settings:theme.accent_label')}
-                </h3>
-                <p className="text-xs text-muted-foreground/70 leading-relaxed mt-0.5">
-                  {t('settings:theme.accent_hint')}
-                </p>
-              </div>
-              <AccentPicker
-                palette={themePalette}
-                customColor={customColor}
-                onSelectPreset={handleThemePaletteChange}
-                onSelectCustomColor={handleCustomColorChange}
-              />
-            </div>
-            <ThemeVariantPicker />
         </SettingsGroup>
       </SettingSection>
     </div>

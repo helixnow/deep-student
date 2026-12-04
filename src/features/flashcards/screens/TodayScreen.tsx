@@ -543,11 +543,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   disabled={loading || dueCards.length === 0}
                   onClick={() => { setLibraryReturnOrigin('today'); startDueSession(); }}
                   data-testid="fc-today-start-review"
-                  className={cn('wb-fcx-cta', compactContainer && '!w-full justify-center')}
+                  className={cn('wb-fcx-cta wb-fcx-cta-primary', compactContainer && '!w-full justify-center')}
                 >
                   <Play size={16} weight="fill" />
                   {t('today.startReview')}
                 </DsButton>
+              </div>
+              <div className={cn('wb-fcx-hero-meta', isSmallScreen && 'col-span-full')}>
                 {streak > 0 ? (
                   <span className="wb-fcx-chip" title={t('today.streakHint')}>
                     <Fire size={13} weight="fill" />
@@ -570,7 +572,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                       data-testid="fc-today-daily-limit-trigger"
                       aria-label={t('today.adjustDailyLimit')}
                       title={t('today.adjustDailyLimit')}
-                      className="!h-7 !min-h-0 gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"
+                      className="lg:!h-7 gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground"
                     >
                       <SlidersHorizontal size={13} aria-hidden="true" />
                       <span className="tabular-nums">
@@ -635,7 +637,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     size="sm"
                     disabled={extraBusy}
                     onClick={() => void learnExtraNew()}
-                    className="rounded-xl border-primary/35 bg-primary/12 px-3 font-medium text-primary hover:bg-primary/20"
+                    className="rounded-lg border-border/65 bg-card/70 px-3 font-medium text-foreground hover:bg-muted/50"
                   >
                     <Play size={13} weight="fill" aria-hidden="true" />
                     {t('today.learnMore', { count: extraNewCount })}
@@ -747,7 +749,10 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     type="button"
                     variant={libraryEmpty || unscheduledOnlyCount > 0 ? 'primary' : 'default'}
                     onClick={() => setScreen('library')}
-                    className="wb-fcx-empty-cta text-sm"
+                    className={cn(
+                      'wb-fcx-empty-cta text-sm',
+                      (libraryEmpty || unscheduledOnlyCount > 0) && 'wb-fcx-cta-primary',
+                    )}
                   >
                     <Books size={15} weight="duotone" />
                     {unscheduledOnlyCount > 0 && !showDoneState

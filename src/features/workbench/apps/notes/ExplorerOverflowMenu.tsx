@@ -4,7 +4,7 @@
 
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { DotsThree, Plus, CaretDown } from '@phosphor-icons/react';
-import { cn } from '@/lib/utils';
+import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 export interface ExplorerOverflowAction {

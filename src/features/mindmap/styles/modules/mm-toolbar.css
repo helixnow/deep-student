@@ -197,7 +197,6 @@
   }
 }
 
-/* 窄分屏下隐藏右下 MiniMap，收紧历史/学习区间距并隐藏保存文字与次要分隔线 */
 /* stylelint-disable selector-class-pattern */
 @container mm-root (max-width: 760px) {
   .react-flow__minimap {
@@ -233,15 +232,15 @@
 }
 /* stylelint-enable selector-class-pattern */
 
-@container mm-root (max-width: 520px) {
+/* <= 560px 时将结构/样式/学习/搜索等次级动作收进 AppMenu 溢出菜单，取消顶栏静默横向滚动 */
+@container mm-root (max-width: 560px) {
   .mm-toolbar {
     gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    overflow: visible;
   }
 
-  .mm-toolbar > * {
-    flex-shrink: 0;
+  .mm-toolbar-secondary-inline {
+    display: none;
   }
 
   .mm-toolbar-history,
@@ -260,7 +259,7 @@
   }
 
   .mm-toolbar-button {
-    width: 24px;
+    width: 26px;
   }
 
   .mm-view-switcher-icon {

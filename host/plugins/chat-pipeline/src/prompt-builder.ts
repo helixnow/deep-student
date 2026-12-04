@@ -137,9 +137,9 @@ export interface RendererCapabilities {
 }
 
 export const DEFAULT_RENDERER_CAPABILITIES: RendererCapabilities = Object.freeze({
-  chemicalStructures: true,
-  charts: false,
-  graphviz: false,
+  chemicalStructures: false,
+  charts: true,
+  graphviz: true,
   music: false,
   timing: false,
   chemicalFiles: false,
@@ -178,11 +178,11 @@ export function parseRendererCapabilities(raw?: string | null): RendererCapabili
   return parsed;
 }
 
-const CHART_RENDERING_RULES = String.raw`<chart_rendering_rules priority="high">
+export const CHART_RENDERING_RULES = String.raw`<chart_rendering_rules priority="high">
 <rules>需要数据图表时，使用 ${TICK3}vega-lite 代码块输出自包含 Vega-Lite JSON。数据直接写在 data.values；不要使用 data.url、远程图片或外部脚本。只在图表能更清楚表达比较、趋势或分布时使用。</rules>
 </chart_rendering_rules>`;
 
-const GRAPHVIZ_RENDERING_RULES = String.raw`<graphviz_rendering_rules priority="high">
+export const GRAPHVIZ_RENDERING_RULES = String.raw`<graphviz_rendering_rules priority="high">
 <rules>需要流程图、关系图或有向图时，使用 ${TICK3}dot 代码块输出 Graphviz DOT。图内文字直接写入，不要引用 image、href 或任何外部资源。</rules>
 </graphviz_rendering_rules>`;
 

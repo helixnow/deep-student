@@ -378,9 +378,9 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                               </div>
                             ) : (
                               <div className="flex items-center gap-2">
-                                <span className="px-2 py-1 bg-muted rounded text-xs font-mono min-w-[3rem] text-center text-foreground/90">
+                                <kbd className="inline-flex min-w-[3.25rem] items-center justify-center rounded-md border border-border/65 bg-background/90 px-2 py-1 text-center font-mono text-xs text-foreground shadow-2xs">
                                   {editing.newShortcut ? formatShortcut(editing.newShortcut) : '—'}
-                                </span>
+                                </kbd>
                                 {editing.conflict && (
                                   <div className="flex items-center gap-1 text-xs text-warning bg-warning/10 px-2 py-1 rounded">
                                     <Warning size={11} className="shrink-0" />
@@ -403,7 +403,7 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                             )}
                           </div>
                         ) : (
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5">
                             <DsButton
                               size="sm"
                               variant="ghost"
@@ -411,49 +411,44 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                               title={t('command_palette:edit_shortcut')}
                               aria-label={`${getCommandLabel(command.id)} - ${t('command_palette:edit_shortcut')}`}
                               className={cn(
-                                'px-2 font-mono text-xs min-w-[3rem] justify-center',
+                                'lg:h-7 min-w-[3.25rem] justify-center rounded-md px-2 font-mono text-xs',
                                 effectiveShortcut
-                                  ? 'bg-muted text-foreground/80 hover:bg-muted/80'
-                                  : 'text-muted-foreground/50 italic'
+                                  ? 'border border-border/65 bg-background/85 text-foreground/90 shadow-2xs hover:border-border hover:bg-background'
+                                  : 'border border-dashed border-border/45 bg-transparent text-muted-foreground/55 italic hover:border-border/75 hover:text-muted-foreground'
                               )}
                             >
                               {effectiveShortcut ? formatShortcut(effectiveShortcut) : t('command_palette:no_shortcut')}
                             </DsButton>
 
-                            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity">
-                              <DsButton
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => startEditing(command.id)}
-                              >
-                                {t('command_palette:edit_shortcut')}
-                              </DsButton>
-                              {hasCustom && (
-                                <DsButton
-                                  size="sm"
-                                  variant="ghost"
-                                  iconOnly
-                                  onClick={() => resetShortcut(command.id)}
-                                  title={t('command_palette:reset_shortcut')}
-                                  aria-label={t('command_palette:reset_shortcut')}
-                                >
-                                  <ArrowCounterClockwise size={12} />
-                                </DsButton>
-                              )}
-                              {effectiveShortcut && (
-                                <DsButton
-                                  size="sm"
-                                  variant="ghost"
-                                  iconOnly
-                                  onClick={() => disableShortcut(command.id)}
-                                  className="hover:text-destructive"
-                                  title={t('command_palette:disable_shortcut')}
-                                  aria-label={t('command_palette:disable_shortcut')}
-                                >
-                                   <Trash size={12} />
-                                </DsButton>
-                              )}
-                            </div>
+                            {(hasCustom || effectiveShortcut) ? (
+                              <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(pointer:coarse)]:opacity-100 transition-opacity">
+                                {hasCustom && (
+                                  <DsButton
+                                    size="sm"
+                                    variant="ghost"
+                                    iconOnly
+                                    onClick={() => resetShortcut(command.id)}
+                                    title={t('command_palette:reset_shortcut')}
+                                    aria-label={t('command_palette:reset_shortcut')}
+                                  >
+                                    <ArrowCounterClockwise size={12} />
+                                  </DsButton>
+                                )}
+                                {effectiveShortcut && (
+                                  <DsButton
+                                    size="sm"
+                                    variant="ghost"
+                                    iconOnly
+                                    onClick={() => disableShortcut(command.id)}
+                                    className="hover:text-destructive"
+                                    title={t('command_palette:disable_shortcut')}
+                                    aria-label={t('command_palette:disable_shortcut')}
+                                  >
+                                     <Trash size={12} />
+                                  </DsButton>
+                                )}
+                              </div>
+                            ) : null}
                           </div>
                         )}
                       </div>
@@ -462,21 +457,20 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
             };
 
             // 按分类聚合为虚拟项：每分类 = 外置标题 + 一张灰卡内含全部命令行
-            // （原为「标题+逐行」扁平项，无法给行组包卡片容器；虚拟器有 measureElement 动态测量，粒度变粗不影响正确性）
             const virtualItems: SettingsVirtualItem[] = [];
             let groupIdx = 0;
             for (const [category, commands] of groupedCommands) {
               const idx = groupIdx++;
               virtualItems.push({
                 key: `cat:${category}`,
-                estimateSize: (idx > 0 ? 76 : 44) + commands.length * 42 + 24,
+                estimateSize: (idx > 0 ? 68 : 44) + commands.length * 42 + 16,
                 render: () => (
-                  <div className={idx > 0 ? 'pt-8' : ''}>
+                  <div className={idx > 0 ? 'pt-6' : ''}>
                     <GroupTitle title={t(CATEGORY_CONFIG[category]?.labelKey ?? category, category)} />
-                    <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4">
-                      <div className="space-y-px">
+                    <div className="rounded-2xl bg-muted px-3 py-1.5 sm:px-4">
+                      <div className="divide-y divide-border/45">
                         {commands.map((command) => (
-                          <div key={command.id} className="pt-px">{renderCommandRow(command)}</div>
+                          <div key={command.id}>{renderCommandRow(command)}</div>
                         ))}
                       </div>
                     </div>

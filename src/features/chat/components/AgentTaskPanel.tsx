@@ -817,7 +817,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
                             )}
                           </DsButton>
                           {expandable && isOpen && (
-                            <div className="mb-2 mt-1 rounded-[6px] border border-[color:var(--border-soft)] bg-[color:var(--composer-panel-surface)] p-2">
+                            <div className="mb-2 mt-1 border-l-2 border-[color:var(--border-soft)] py-1 pl-2.5">
                               {renderArtifactDetail(entry)}
                             </div>
                           )}

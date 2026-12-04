@@ -119,143 +119,141 @@ export const WorkspacePane: React.FC<WorkspacePaneProps> = ({
         : t('notesWorkspace.panes.right', 'Right editor')}
       onPointerDown={() => active && onActivate(active.key)}
     >
-      <div className="notes-pane-content">
-        {!active && (
-          <div className="nes-empty-pane notes-empty-pane" data-nes-empty-pane>
-            <div className="nes-empty-pane__inner ui-zoom-fade-in">
-              <div className="nes-empty-pane__icon" aria-hidden>
-                <Notebook size={48} weight="thin" />
-              </div>
-              <p className="nes-empty-pane__title">
-                {t('workbench:notesWorkspace.empty.paneTitle')}
-              </p>
-              <div className="nes-empty-pane__actions">
-                <DsButton
-                  variant="outline"
-                  size="sm"
-                  className="nes-action"
-                  onClick={() => onCreateNote?.()}
-                >
-                  <FileText size={14} aria-hidden />
-                  {t('workbench:notesWorkspace.empty.paneNewNote')}
-                </DsButton>
-                {onCreateMindmap && (
-                  <DsButton
-                    variant="ghost"
-                    size="sm"
-                    className="nes-action nes-action--ghost"
-                    onClick={() => onCreateMindmap()}
-                  >
-                    <TreeStructure size={14} aria-hidden />
-                    {t('notes:workspace.emptyNewMindmap')}
-                  </DsButton>
-                )}
+      {!active && (
+        <div className="nes-empty-pane notes-empty-pane" data-nes-empty-pane>
+          <div className="nes-empty-pane__inner ui-zoom-fade-in">
+            <div className="nes-empty-pane__icon" aria-hidden>
+              <Notebook size={48} weight="thin" />
+            </div>
+            <p className="nes-empty-pane__title">
+              {t('workbench:notesWorkspace.empty.paneTitle')}
+            </p>
+            <div className="nes-empty-pane__actions">
+              <DsButton
+                variant="outline"
+                size="sm"
+                className="nes-action"
+                onClick={() => onCreateNote?.()}
+              >
+                <FileText size={14} aria-hidden />
+                {t('workbench:notesWorkspace.empty.paneNewNote')}
+              </DsButton>
+              {onCreateMindmap && (
                 <DsButton
                   variant="ghost"
                   size="sm"
                   className="nes-action nes-action--ghost"
-                  onClick={() => onOpenSearch?.()}
+                  onClick={() => onCreateMindmap()}
                 >
-                  <MagnifyingGlass size={14} aria-hidden />
-                  {t('workbench:notesWorkspace.empty.paneOpenSearch')}
+                  <TreeStructure size={14} aria-hidden />
+                  {t('notes:workspace.emptyNewMindmap')}
                 </DsButton>
-                <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onImport}>
-                  <FileArrowUp size={14} aria-hidden />
-                  {t('workbench:notesWorkspace.empty.paneImport', 'Import notes')}
-                </DsButton>
-                <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onAskAgent}>
-                  <Robot size={14} aria-hidden />
-                  {t('workbench:notesWorkspace.empty.paneAskAgent', 'Ask Agent')}
-                </DsButton>
-              </div>
-              {recentResources && recentResources.length > 0 && onOpenRecent && (
-                <div
-                  className="flex w-full max-w-xs flex-col gap-1 border-t border-border/50 pt-3 text-left"
-                  data-testid="notes-empty-recents"
-                >
-                  <p className="px-2 text-2xs font-medium text-muted-foreground/70">
-                    {t('notes:workspace.recentSectionTitle')}
-                  </p>
-                  {recentResources.map((node) => (
-                    <DsButton
-                      key={`${node.type}:${node.id}`}
-                      variant="ghost"
-                      size="sm"
-                      title={node.name}
-                      className="h-7 w-full min-w-0 justify-start gap-2 px-2 text-xs text-muted-foreground hover:text-foreground transition-colors duration-150 motion-reduce:transition-none"
-                      onClick={() => onOpenRecent(node)}
-                    >
-                      <ResourceGlyph type={node.type === 'mindmap' ? 'mindmap' : 'note'} id={node.id} size={14} />
-                      <span className="min-w-0 truncate">
-                        {t('notes:workspace.resumeItem', { title: node.name })}
-                      </span>
-                    </DsButton>
-                  ))}
-                </div>
               )}
-              <ul className="nes-empty-pane__hints">
-                <li className="nes-empty-pane__hint">
-                  <kbd className="nes-kbd">{modKey}P</kbd>
-                  <span>{t('notes:workspace.hintQuickSwitch')}</span>
-                </li>
-                <li className="nes-empty-pane__hint">
-                  <kbd className="nes-kbd">{modKey}O</kbd>
-                  <span>{t('workbench:notesWorkspace.empty.hintQuickOpen')}</span>
-                </li>
-                <li className="nes-empty-pane__hint">
-                  <kbd className="nes-kbd">{modKey}N</kbd>
-                  <span>{t('workbench:notesWorkspace.empty.hintNewNote')}</span>
-                </li>
-                <li className="nes-empty-pane__hint">
-                  <kbd className="nes-kbd">{modKey}\</kbd>
-                  <span>{t('notes:workspace.hintToggleSidebar')}</span>
-                </li>
-              </ul>
+              <DsButton
+                variant="ghost"
+                size="sm"
+                className="nes-action nes-action--ghost"
+                onClick={() => onOpenSearch?.()}
+              >
+                <MagnifyingGlass size={14} aria-hidden />
+                {t('workbench:notesWorkspace.empty.paneOpenSearch')}
+              </DsButton>
+              <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onImport}>
+                <FileArrowUp size={14} aria-hidden />
+                {t('workbench:notesWorkspace.empty.paneImport', 'Import notes')}
+              </DsButton>
+              <DsButton variant="ghost" size="sm" className="nes-action nes-action--ghost" onClick={onAskAgent}>
+                <Robot size={14} aria-hidden />
+                {t('workbench:notesWorkspace.empty.paneAskAgent', 'Ask Agent')}
+              </DsButton>
             </div>
-          </div>
-        )}
-        {tabs
-          .filter((tab) => tab.key === activeKey || mountedKeys.includes(tab.key))
-          .map((tab) => {
-            const visible = tab.key === activeKey;
-            return (
-              <div className="notes-document-host" hidden={!visible} key={tab.key}>
-                {tab.type === 'note' ? (
-                  <NotesChromeSlotVisibleContext.Provider value={visible}>
-                    <UnifiedAppPanel
-                      type="note"
-                      resourceId={tab.id}
-                      dstuPath={`/${tab.id}`}
-                      strictType
-                      isActive={workspaceActive && visible}
-                      focusOnActive={workspaceActive && visible}
-                      hostWindowId={windowId}
-                      propertiesPanelDisabled
-                      noteBreadcrumbs={getNoteBreadcrumbs?.(tab.id, tab.title)}
-                      onNoteBreadcrumbClick={onNoteBreadcrumbClick}
-                      suppressFloatingToc={suppressFloatingToc}
-                      onTitleChange={(title) => onTitleChange(tab.key, title)}
-                      onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
-                      className="h-full"
-                    />
-                  </NotesChromeSlotVisibleContext.Provider>
-                ) : (
-                  <React.Suspense fallback={<MindMapPaneFallback />}>
-                    <MindMapContentView
-                      resourceId={tab.id}
-                      storeInstanceId={`${windowId}:${tab.key}`}
-                      isActive={workspaceActive && visible}
-                      focusOnActive={workspaceActive && visible}
-                      onTitleChange={(title) => onTitleChange(tab.key, title)}
-                      onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
-                      className="h-full"
-                    />
-                  </React.Suspense>
-                )}
+            {recentResources && recentResources.length > 0 && onOpenRecent && (
+              <div
+                className="flex w-full max-w-xs flex-col gap-1 border-t border-border/50 pt-3 text-left"
+                data-testid="notes-empty-recents"
+              >
+                <p className="px-2 text-2xs font-medium text-muted-foreground/70">
+                  {t('notes:workspace.recentSectionTitle')}
+                </p>
+                {recentResources.map((node) => (
+                  <DsButton
+                    key={`${node.type}:${node.id}`}
+                    variant="ghost"
+                    size="sm"
+                    title={node.name}
+                    className="h-7 w-full min-w-0 justify-start gap-2 px-2 text-xs text-muted-foreground hover:text-foreground transition-colors duration-150 motion-reduce:transition-none"
+                    onClick={() => onOpenRecent(node)}
+                  >
+                    <ResourceGlyph type={node.type === 'mindmap' ? 'mindmap' : 'note'} id={node.id} size={14} />
+                    <span className="min-w-0 truncate">
+                      {t('notes:workspace.resumeItem', { title: node.name })}
+                    </span>
+                  </DsButton>
+                ))}
               </div>
-            );
-          })}
-      </div>
+            )}
+            <ul className="nes-empty-pane__hints">
+              <li className="nes-empty-pane__hint">
+                <kbd className="nes-kbd">{modKey}P</kbd>
+                <span>{t('notes:workspace.hintQuickSwitch')}</span>
+              </li>
+              <li className="nes-empty-pane__hint">
+                <kbd className="nes-kbd">{modKey}O</kbd>
+                <span>{t('workbench:notesWorkspace.empty.hintQuickOpen')}</span>
+              </li>
+              <li className="nes-empty-pane__hint">
+                <kbd className="nes-kbd">{modKey}N</kbd>
+                <span>{t('workbench:notesWorkspace.empty.hintNewNote')}</span>
+              </li>
+              <li className="nes-empty-pane__hint">
+                <kbd className="nes-kbd">{modKey}\</kbd>
+                <span>{t('notes:workspace.hintToggleSidebar')}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      )}
+      {tabs
+        .filter((tab) => tab.key === activeKey || mountedKeys.includes(tab.key))
+        .map((tab) => {
+          const visible = tab.key === activeKey;
+          return (
+            <div className="notes-document-host" hidden={!visible} key={tab.key}>
+              {tab.type === 'note' ? (
+                <NotesChromeSlotVisibleContext.Provider value={visible}>
+                  <UnifiedAppPanel
+                    type="note"
+                    resourceId={tab.id}
+                    dstuPath={`/${tab.id}`}
+                    strictType
+                    isActive={workspaceActive && visible}
+                    focusOnActive={workspaceActive && visible}
+                    hostWindowId={windowId}
+                    propertiesPanelDisabled
+                    noteBreadcrumbs={getNoteBreadcrumbs?.(tab.id, tab.title)}
+                    onNoteBreadcrumbClick={onNoteBreadcrumbClick}
+                    suppressFloatingToc={suppressFloatingToc}
+                    onTitleChange={(title) => onTitleChange(tab.key, title)}
+                    onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
+                    className="h-full"
+                  />
+                </NotesChromeSlotVisibleContext.Provider>
+              ) : (
+                <React.Suspense fallback={<MindMapPaneFallback />}>
+                  <MindMapContentView
+                    resourceId={tab.id}
+                    storeInstanceId={`${windowId}:${tab.key}`}
+                    isActive={workspaceActive && visible}
+                    focusOnActive={workspaceActive && visible}
+                    onTitleChange={(title) => onTitleChange(tab.key, title)}
+                    onSaveStateChange={(state) => onSaveStateChange(tab.key, state)}
+                    className="h-full"
+                  />
+                </React.Suspense>
+              )}
+            </div>
+          );
+        })}
     </section>
   );
 };

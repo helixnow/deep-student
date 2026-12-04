@@ -230,7 +230,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
                 type="date"
                 value={draftExamDate}
                 onChange={(event) => setDraftExamDate(event.target.value)}
-                className="min-h-[44px] w-full rounded-lg border border-border/35 bg-background px-3 py-2 font-mono text-sm tabular-nums text-foreground focus:border-primary/50 focus:outline-none"
+                className="min-h-[44px] w-full rounded-lg border border-border/35 bg-background px-3 py-2 font-mono text-base tabular-nums text-foreground focus:border-primary/50 focus:outline-none sm:text-sm"
               />
             </div>
 
@@ -278,7 +278,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
           </DsButton>
           <DsButton
             type="button"
-            variant="ghost"
+            variant="primary"
             size="sm"
             disabled={savingConfig}
             onClick={() => void handleSaveConfig()}
@@ -302,32 +302,42 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             className,
           )}
         >
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             data-testid="hud-header-exam-trigger"
             aria-label={t('examSprint.hud.editConfigLabel')}
             onClick={() => setConfigOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 transition-colors hover:bg-muted/60"
+            className={cn(
+              coarseHitClassFor28,
+              '!h-5 !min-h-0 gap-1.5 rounded px-1 py-0 text-xs font-normal hover:bg-muted/60',
+            )}
           >
             <span className="font-mono font-medium tabular-nums text-foreground">
               {countdownText}
             </span>
-          </button>
+          </DsButton>
 
           <span className="h-3 w-px shrink-0 bg-border/35" aria-hidden="true" />
 
           <span className="font-mono tabular-nums text-muted-foreground">{forecastLabel}</span>
 
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             disabled={sprintButtonDisabled}
             data-testid="hud-header-sprint-cta"
             onClick={() => handleStartSprint('study-space-header')}
-            className="inline-flex h-5 items-center gap-1 rounded-md bg-primary/12 px-2 font-mono text-2xs font-medium tabular-nums text-primary transition-colors hover:bg-primary/20 active:scale-95 active:opacity-80 disabled:cursor-default disabled:bg-muted/60 disabled:text-muted-foreground disabled:hover:bg-muted/60 disabled:active:scale-100"
+            className={cn(
+              coarseHitClassFor28,
+              '!h-5 !min-h-0 gap-1 rounded-md bg-primary/12 px-2 font-mono text-2xs font-medium tabular-nums text-primary hover:bg-primary/20 hover:text-primary disabled:bg-muted/60 disabled:text-muted-foreground',
+            )}
           >
             {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
-          </button>
+          </DsButton>
         </div>
         {configDialog}
       </>
@@ -350,27 +360,37 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             className,
           )}
         >
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             onClick={() => setConfigOpen(true)}
             aria-label={t('examSprint.hud.editConfigLabel')}
-            className="wb-agenda-sprint-summary inline-flex min-w-0 items-center gap-1.5 rounded-full px-1.5 py-0.5 text-left transition-colors"
+            className={cn(
+              coarseHitClassFor28,
+              'wb-agenda-sprint-summary !h-auto !min-h-0 min-w-0 justify-start gap-1.5 rounded-full px-1.5 py-0.5 text-left text-xs font-normal',
+            )}
           >
             <span className="truncate font-medium tabular-nums">
               {agendaSummary}
             </span>
-          </button>
+          </DsButton>
 
-          <button
+          <DsButton
             type="button"
+            variant="ghost"
+            size="sm"
             disabled={sprintButtonDisabled}
             data-testid="wb-agenda-sprint-cta"
             onClick={() => handleStartSprint('desktop-agenda')}
-            className="wb-agenda-sprint-cta inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 font-medium tabular-nums transition-colors active:scale-95 active:opacity-80 disabled:cursor-default disabled:opacity-60 disabled:active:scale-100"
+            className={cn(
+              coarseHitClassFor28,
+              'wb-agenda-sprint-cta !h-auto !min-h-0 shrink-0 gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium tabular-nums disabled:opacity-60',
+            )}
           >
             {!sprintButtonDisabled ? <Play size={10} weight="fill" aria-hidden="true" /> : null}
             <span>{ctaText}</span>
-          </button>
+          </DsButton>
         </div>
         {configDialog}
       </>
@@ -392,7 +412,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       <section
         data-testid="exam-readiness-hud-mobile"
         className={cn(
-          'flex flex-col gap-2 border-t border-border/40 bg-transparent px-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4',
+          'flex flex-col gap-2 border-t border-border/40 bg-transparent px-1 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4',
           className,
         )}
       >
@@ -457,9 +477,9 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             disabled={sprintButtonDisabled}
             data-testid="hud-mobile-sprint-cta"
             onClick={() => handleStartSprint('mobile-banner')}
-            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/35 bg-primary/12 px-3.5 text-xs font-medium tabular-nums text-primary hover:bg-primary/20 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:h-8 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
+            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-border/65 bg-card/70 px-3 text-xs font-medium tabular-nums text-foreground hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:h-8 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
           >
-            {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" /> : null}
+            {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" className="text-primary" /> : null}
             <span>{ctaText}</span>
           </DsButton>
         </div>

@@ -91,6 +91,7 @@ describe('real Notes host entrances', () => {
     act(() => window.dispatchEvent(new CustomEvent('canvas:ai-edit-request', { detail: {
       requestId: 'scope-ui', noteId: 'note_host', operation: 'set', content: 'CHANGED',
     } })));
+    fireEvent.click(await screen.findByRole('button', { name: '更多审阅选项' }));
     const scope = await screen.findByRole('combobox', { name: 'AI 编辑范围' });
     fireEvent.change(scope, { target: { value: 'selection' } });
     await waitFor(() => expect(readAIReviewSession(aiReviewSessionKey('note_host'))?.candidate).toBe(original.replace('target', 'CHANGED')));

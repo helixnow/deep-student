@@ -315,7 +315,7 @@ describe('Settings scrollability (G25) & 768px/125% responsive layout (G29)', ()
       resolve(process.cwd(), 'src/features/workbench/apps/system/SystemWindowShared.css'),
       'utf8',
     );
-    expect(sysCss).toMatch(/\[data-wb-sys-app='settings'\]\[data-wb-sys-size='medium'\]\s+\.wb-sys-aside[\s\S]*width:\s*min\(var\(--wb-sidebar-width-medium,\s*240px\),\s*28%\)/);
+    expect(sysCss).toMatch(/\[data-wb-sys-app='settings'\]\[data-wb-sys-size='medium'\]\s+\.wb-sys-aside[\s\S]*width:\s*min\(var\(--wb-sidebar-width-medium,\s*216px\),\s*28%\)/);
 
     view.unmount();
     await kernel.dispose();

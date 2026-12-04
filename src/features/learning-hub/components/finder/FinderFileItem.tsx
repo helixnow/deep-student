@@ -340,6 +340,20 @@ export const FinderFileItem = React.memo(function FinderFileItem({
     locale: i18n.language?.startsWith('zh') ? zhCN : enUS 
   }), [item.updatedAt, i18n.language]);
 
+  const compactTime = useMemo(() => {
+    const diffSec = Math.max(0, Math.floor((Date.now() - item.updatedAt) / 1000));
+    const isZh = i18n.language?.startsWith('zh');
+    if (diffSec < 60) return isZh ? '刚刚' : 'now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return isZh ? `${diffMin}分` : `${diffMin}m`;
+    const diffHour = Math.floor(diffMin / 60);
+    if (diffHour < 24) return isZh ? `${diffHour}时` : `${diffHour}h`;
+    const diffDay = Math.floor(diffHour / 24);
+    if (diffDay < 30) return isZh ? `${diffDay}天` : `${diffDay}d`;
+    const date = new Date(item.updatedAt);
+    return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }, [item.updatedAt, i18n.language]);
+
   const typeLabel = LABELED_TYPES.has(item.type)
     ? t(`learningHub:indexStatus.resourceType.${item.type}`)
     : undefined;
@@ -353,6 +367,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
     () => (MIDDLE_ELLIPSIS_NODE_TYPES.has(item.type) ? splitFilenameForMiddleEllipsis(shownName) : null),
     [item.type, shownName],
   );
+  const gridDisplayName = useMemo(() => {
+    if (isTrashView || !middleEllipsisParts || shownName.length <= 26) return shownName;
+    const maxHead = Math.max(8, 24 - middleEllipsisParts.tail.length);
+    return `${middleEllipsisParts.head.slice(0, maxHead)}…${middleEllipsisParts.tail}`;
+  }, [isTrashView, middleEllipsisParts, shownName]);
   const rowTitle = snippet
     ? `${shownName}\n${matchSource === 'index' ? `${t('learningHub:finder.matchFromIndex')} ` : ''}${snippet}`
     : shownName;
@@ -385,7 +404,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         onContextMenu={onContextMenu}
       >
         
-        {/* 多选勾选框（hover/focus-visible/已选中/多选模式下可见，单击累加切换而不清空已有选中） */}
+        {/* 多选勾选框：空闲态脱离文档流悬停叠放，避免常态白占 24px 左侧死区 */}
         <button
           type="button"
           role="checkbox"
@@ -402,12 +421,12 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           }}
           onDoubleClick={(e) => e.stopPropagation()}
           className={cn(
-            'shrink-0 flex h-4 w-4 items-center justify-center rounded border transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            'flex h-4 w-4 items-center justify-center rounded border transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             isSelected
-              ? 'opacity-100 border-primary-foreground/80 bg-primary-foreground text-primary'
+              ? 'shrink-0 opacity-100 border-primary-foreground/80 bg-primary-foreground text-primary'
               : multiSelectMode
-                ? 'opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70'
-                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70',
+                ? 'shrink-0 opacity-100 border-border bg-background/80 text-transparent hover:border-primary/70'
+                : 'absolute left-1.5 top-1/2 -translate-y-1/2 z-10 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:pointer-events-none [@media(pointer:coarse)]:opacity-0 border-border bg-background/95 shadow-xs text-transparent hover:border-primary/70',
           )}
         >
           {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
@@ -460,7 +479,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                   isSelected ? 'text-primary-foreground' : 'text-foreground/90'
                 )}
                 // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放
-                inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-[16px] [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-[16px]"
+                inputClassName="h-6 text-ui max-md:!h-9 max-md:!text-base [@media(pointer:coarse)]:!h-9 [@media(pointer:coarse)]:!text-base"
               />
             )}
             {isFavorite && (
@@ -498,6 +517,16 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         {/* 右侧元数据 - 宽容器同行展示，窄容器退让给主标题 */}
         {(!compact || useComfortableList) && (
           <div className="flex items-center gap-2.5 shrink-0">
+            {!compact && !useComfortableList && !isTrashView && (
+              <span
+                className={cn(
+                  'hidden @[280px]/finder-row:inline-block @[440px]/finder-row:hidden text-caption tabular-nums shrink-0',
+                  isSelected ? 'text-primary-foreground/75' : 'text-muted-foreground/55',
+                )}
+              >
+                {compactTime}
+              </span>
+            )}
             {!compact && (
               <div className="hidden @[440px]/finder-row:flex items-center gap-2.5 shrink-0">
                 {/* 子项数量（文件夹）或文件大小（文件类） */}
@@ -645,10 +674,10 @@ export const FinderFileItem = React.memo(function FinderFileItem({
       data-drop-target={activeGridDropTarget ? 'true' : undefined}
       data-spring-loading={activeGridSpringLoading ? 'true' : undefined}
       className={cn(
-        "group relative flex flex-col items-center cursor-default select-none",
+        "group relative flex flex-col items-center justify-start cursor-default select-none",
         isTrashView
-          ? "p-[6px] box-border w-full max-w-[136px] h-[112px] shrink-0"
-          : "p-[8px] box-border w-full max-w-[136px] min-h-[104px] h-[112px] shrink-0",
+          ? "p-1.5 box-border w-full max-w-[132px] h-[108px] shrink-0"
+          : "p-2 box-border w-full max-w-[132px] h-[108px] shrink-0",
         // ui-press-coarse：触屏按压缩放反馈（仅 pointer:coarse 生效，桌面不变）
         "ui-press-coarse transition-opacity duration-100 ease-out",
         isDragging && "opacity-40",
@@ -683,33 +712,12 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             ? 'opacity-100 border-primary bg-primary text-primary-foreground'
             : multiSelectMode
               ? 'opacity-100 border-border bg-background/90 text-transparent hover:border-primary/70'
-              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-border bg-background/90 text-transparent hover:border-primary/70',
+              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:pointer-events-none [@media(pointer:coarse)]:opacity-0 border-border bg-background/90 text-transparent hover:border-primary/70',
         )}
       >
         {isSelected && <Check size={11} strokeWidth={3} aria-hidden="true" />}
       </button>
-      {/* 已关联标记（触屏态放图标右下角避免与右上角更多钮撞车） */}
-      {isHighlighted && (
-        <div
-          className={cn(
-            'absolute z-10 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground',
-            isTouchPrimary ? 'bottom-9 right-2' : 'top-1.5 right-6',
-          )}
-        >
-          <Check size={10} strokeWidth={3} />
-        </div>
-      )}
-      {/* 收藏星标 */}
-      {isFavorite && (
-        <Star
-          size={12}
-          className={cn(
-            'absolute text-warning fill-current',
-            isTouchPrimary ? 'bottom-9 left-2' : 'top-1.5 right-1.5',
-          )}
-        />
-      )}
-      {/* 触屏更多操作入口（N-4）：网格模式无 hover/双指，常显右上角 */}
+      {/* 触屏更多操作入口（N-4）：网格模式右上角唯一驻留，微标下移至图标盒底角彻底解耦 */}
       {isTouchPrimary && !isEditing && onContextMenu && (
         <DsButton
           variant="ghost"
@@ -724,33 +732,45 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         </DsButton>
       )}
       
-      {/* 自定义 SVG 图标或程序化封面：固定盒，防止被网格单元横向拉伸 */}
+      {/* 自定义 SVG 图标或程序化封面：52x52px 图标盒，收藏与关联微标贴附底角防撞 */}
       <div className={cn(
-        'flex shrink-0 items-center justify-center overflow-hidden rounded-lg',
-        isTrashView ? 'mb-[4px] h-[36px] w-[36px]' : 'mb-[6px] h-[48px] w-[48px]',
+        'relative flex shrink-0 items-center justify-center rounded-lg',
+        isTrashView ? 'mb-1 h-[36px] w-[36px]' : 'mb-1.5 h-[52px] w-[52px]',
         isActive && !isSelected && 'bg-[var(--interactive-selected)]'
       )}>
-        {item.metadata?.coverMode === 'procedural' && item.type !== 'folder' ? (
-          <img
-            src={renderProceduralTextCoverDataUrl({
-              title: shownName.replace(/\.(md|markdown|txt)$/i, ''),
-              preview: snippet ?? (typeof item.metadata?.contentPreview === 'string' ? item.metadata.contentPreview : ''),
-            })}
-            alt={shownName}
-            data-testid="finder-item-procedural-cover"
-            className="h-full w-full rounded-md object-cover"
-            draggable={false}
-          />
-        ) : (
-          <CustomIcon
-            size={isTrashView ? 36 : 48}
-            className={isTrashView ? 'h-[36px] w-[36px] max-w-full shrink-0' : 'h-[48px] w-[48px] max-w-full shrink-0'}
-          />
+        <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg">
+          {item.metadata?.coverMode === 'procedural' && item.type !== 'folder' ? (
+            <img
+              src={renderProceduralTextCoverDataUrl({
+                title: shownName.replace(/\.(md|markdown|txt)$/i, ''),
+                preview: snippet ?? (typeof item.metadata?.contentPreview === 'string' ? item.metadata.contentPreview : ''),
+              })}
+              alt={shownName}
+              data-testid="finder-item-procedural-cover"
+              className="h-full w-full rounded-md object-cover"
+              draggable={false}
+            />
+          ) : (
+            <CustomIcon
+              size={isTrashView ? 36 : 52}
+              className={isTrashView ? 'h-[36px] w-[36px] max-w-full shrink-0' : 'h-[52px] w-[52px] max-w-full shrink-0'}
+            />
+          )}
+        </div>
+        {isFavorite && (
+          <span className="pointer-events-none absolute -bottom-0.5 -left-0.5 z-10 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-background/90 shadow-2xs">
+            <Star size={11} className="text-warning fill-current" />
+          </span>
+        )}
+        {isHighlighted && (
+          <span className="pointer-events-none absolute -bottom-0.5 -right-0.5 z-10 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground ring-1 ring-background">
+            <Check size={9} strokeWidth={3} />
+          </span>
         )}
       </div>
       
-      {/* 文件名 */}
-      <div className="w-full min-w-0 overflow-hidden text-center">
+      {/* 文件名：常规网格锁定 2 行视觉预算（33px），保证同行卡片底缘与基线严格对齐 */}
+      <div className={cn('w-full min-w-0 overflow-hidden text-center', !isTrashView && 'h-[33px]')}>
         {isEditing ? (
           <InlineEditText
             value={item.name}
@@ -767,7 +787,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             autoSize
             className="mx-auto text-center"
             // 统一 16px：<16px 的输入框在 iOS 聚焦时会触发页面自动缩放（编辑框调高到 44px 触达）
-            inputClassName="!h-[18px] !rounded !border-primary/70 !bg-background !px-1 !py-0 !text-center !text-xs !leading-tight !shadow-none focus:!ring-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!text-[16px]"
+            inputClassName="!h-[18px] !rounded !border-primary/70 !bg-background !px-1 !py-0 !text-center !text-xs !leading-tight !shadow-none focus:!ring-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!text-base"
           />
         ) : (
           <span
@@ -778,7 +798,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground/85'
             )}
           >
-            {shownName}
+            {gridDisplayName}
           </span>
         )}
       </div>
@@ -796,7 +816,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               variant="ghost"
               size="sm"
               data-testid="finder-trash-permanent-delete-confirm-action"
-              className="h-5 w-full justify-center px-1 gap-0.5 text-[10px] font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              className="h-5 w-full justify-center px-1 gap-0.5 text-2xs font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90"
               onClick={(e) => {
                 e.stopPropagation();
                 setConfirmingPermanentDelete(false);
@@ -812,7 +832,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               variant="ghost"
               size="sm"
               data-testid="finder-trash-permanent-delete-cancel"
-              className="h-5 w-full justify-center px-1 text-[10px] text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
+              className="h-5 w-full justify-center px-1 text-2xs text-muted-foreground hover:text-foreground hover:bg-[var(--interactive-hover)]"
               onClick={(e) => {
                 e.stopPropagation();
                 setConfirmingPermanentDelete(false);
@@ -841,7 +861,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
                 variant="ghost"
                 size="sm"
                 data-testid="finder-trash-permanent-delete"
-                className="h-5 min-w-0 px-1 gap-0.5 text-[10px] font-medium whitespace-nowrap text-destructive hover:bg-destructive/10"
+                className="h-5 min-w-0 px-1 gap-0.5 text-2xs font-medium whitespace-nowrap text-destructive hover:bg-destructive/10"
                 onClick={(e) => {
                   e.stopPropagation();
                   setConfirmingPermanentDelete(true);
@@ -935,7 +955,7 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
       tabIndex={0}
       aria-selected={props.isSelected}
       aria-label={props.displayName || props.item.name || undefined}
-      className={props.viewMode === 'grid' ? 'flex w-full max-w-[168px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
+      className={props.viewMode === 'grid' ? 'flex w-full max-w-[132px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
     >
       <FinderFileItem
         {...props}

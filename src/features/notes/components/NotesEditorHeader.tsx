@@ -708,101 +708,13 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
 
     return (
         <header
-            className="notes-document-header group relative min-w-0 pt-5 pb-2"
+            className="notes-document-header group relative min-w-0 pt-5 pb-1.5"
             data-notes-preset={appearance.value.preset}
             data-notes-small-text={appearance.value.smallText ? 'true' : undefined}
             data-notes-full-width={appearance.value.fullWidth ? 'true' : undefined}
             data-notes-font={appearance.value.font}
+            data-empty-title={!titleInput.trim() ? 'true' : undefined}
         >
-            {/* Notion：图标在操作行之上，点击图标即可更换 */}
-            {hasIcon && <button type="button" className="notes-document-icon text-foreground/85"
-                data-note-icon={appearance.value.icon}
-                aria-label={t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })}
-                disabled={appearance.loading || appearance.error === 'load'}
-                onClick={() => setAppearanceOpen(true)}>
-                <span aria-hidden="true" className="inline-flex items-center justify-center">
-                    {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.65em') : <FileText size={40} aria-hidden="true" />}
-                </span>
-            </button>}
-            {/* Notion 式页面操作行：平时隐身，悬停标题区或键盘聚焦时浮现；触屏常显 */}
-            <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
-                <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
-                    <PopoverTrigger asChild>
-                        <button ref={appearanceTriggerRef} type="button" className="notes-document-affordance" aria-label={appearanceLabel} aria-haspopup="dialog" aria-controls={appearanceOpen ? `${appearanceTitleId}-panel` : undefined}>
-                            <Smiley size={14} aria-hidden="true" />
-                            <span>{hasIcon
-                                ? t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })
-                                : t('notes:appearance.add_icon', { defaultValue: isZh ? '添加图标' : 'Add icon' })}</span>
-                        </button>
-                    </PopoverTrigger>
-    <PopoverContent ref={appearancePanelRef} id={`${appearanceTitleId}-panel`} tabIndex={-1} align="end" className="notes-appearance-panel w-80 max-w-[calc(100vw-16px)] p-3" aria-labelledby={appearanceTitleId} aria-busy={appearance.saving}
-                            onKeyDown={(event) => {
-                                if (event.key !== 'Escape') return;
-                                if (isComposingKeyEvent(event)) {
-                                    // The shared Popover also listens on document. Leave
-                                    // IME cancellation native, without closing that layer.
-                                    event.stopPropagation();
-                                    return;
-                                }
-                                event.preventDefault();
-                                event.stopPropagation();
-                                setAppearanceOpen(false);
-                                appearanceTriggerRef.current?.focus();
-                            }}>
-                            <div className="mb-2 flex items-center justify-between">
-                                <h3 id={appearanceTitleId} className="text-sm font-medium">{appearanceLabel}</h3>
-                                    <DsButton variant="ghost" size="sm" className="h-6 px-2 text-xs" disabled={appearance.loading || appearance.error === 'load'} aria-disabled={appearance.saving}
-                                        onClick={() => {
-                                            const pool = ALL_NOTE_ICONS.filter((icon) => icon !== appearance.value.icon);
-                                            void appearance.update({ icon: pool[Math.floor(Math.random() * pool.length)] });
-                                        }}>
-                                        {t('notes:appearance.icon_random', { defaultValue: isZh ? '随机' : 'Random' })}
-                                    </DsButton>
-                                </div>
-                            <fieldset disabled={appearance.loading || appearance.error === 'load'}>
-                                <legend className="sr-only">{appearanceLabel}</legend>
-                                <div className="flex flex-wrap gap-1">
-                                    {NOTE_APPEARANCE_ICONS.map((icon, index) => (
-                                        <DsButton key={icon} variant="ghost" size="icon" iconOnly className="notes-appearance-option text-foreground/80" aria-label={iconLabels[index]} title={iconLabels[index]} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
-                                            {icon ? (renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />) : <X size={14} aria-hidden="true" />}
-                                        </DsButton>
-                                    ))}
-                                </div>
-                                <div className="notes-icon-grid mt-2 max-h-48 overflow-y-auto pr-1">
-                                    {NOTE_ICON_GROUPS.map((group) => (
-                                        <div key={group.key} role="group" aria-label={t(`notes:appearance.icon_group_${group.key}`, { defaultValue: group.key })} className="grid grid-cols-8 gap-0.5 py-1">
-                                            {group.icons.map((icon) => (
-                                                <button key={icon} type="button" className="notes-icon-option text-foreground/80" aria-label={icon.replace(/-/g, ' ')} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
-                                                    {renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />}
-                                                </button>
-                                            ))}
-                                        </div>
-                                    ))}
-                                </div>
-                            </fieldset>
-                            {(appearance.loading || appearance.saving) && <p role="status" className="mt-2 text-xs text-muted-foreground">{appearance.loading ? t('common:loading') : t('notes:editor.save_status.saving')}</p>}
-                            {appearance.error && <div role="alert" className="mt-2 text-xs text-destructive">
-                                {appearance.error === 'load'
-                                    ? t('notes:appearance.load_failed', { defaultValue: isZh ? '外观加载失败' : 'Could not load appearance' })
-                                    : t('notes:appearance.save_failed', { defaultValue: isZh ? '外观未保存，请重新选择' : 'Appearance was not saved. Please select again.' })}
-                                {appearance.error === 'load' && <DsButton variant="ghost" size="sm" onClick={() => void appearance.reload()}>{t('notes:editor.save_status.retry')}</DsButton>}
-                            </div>}
-                        </PopoverContent>
-                </Popover>
-                {showAddTagInline && (
-                    <button
-                        ref={tagTriggerRef}
-                        type="button"
-                        className="notes-document-affordance"
-                        onClick={() => setTagInputOpen(true)}
-                        aria-label={t('notes:header.add_tags')}
-                    >
-                        <TagIcon size={14} aria-hidden="true" />
-                        <span>{t('notes:header.add_tags')}</span>
-                    </button>
-                )}
-            </div>
-
             {showBreadcrumbs && (
                 <div className="notes-document-breadcrumbs-row mb-1.5 flex min-h-5 flex-wrap items-center">
                     <nav
@@ -910,6 +822,95 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                     </nav>
                 </div>
             )}
+            {hasIcon && <button type="button" className="notes-document-icon text-foreground/85"
+                data-note-icon={appearance.value.icon}
+                aria-label={t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })}
+                disabled={appearance.loading || appearance.error === 'load'}
+                onClick={() => setAppearanceOpen(true)}>
+                <span aria-hidden="true" className="inline-flex items-center justify-center">
+                    {renderNoteIcon ? renderNoteIcon(appearance.value.icon, '0.82em') : <FileText size={32} aria-hidden="true" />}
+                </span>
+            </button>}
+            {/* Notion 式页面操作行：平时隐身，悬停标题区或键盘聚焦时浮现；触屏常显 */}
+            <div className="notes-document-affordances" data-has-icon={hasIcon || undefined}>
+                <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
+                    <PopoverTrigger asChild>
+                        <button ref={appearanceTriggerRef} type="button" className="notes-document-affordance" aria-label={appearanceLabel} aria-haspopup="dialog" aria-controls={appearanceOpen ? `${appearanceTitleId}-panel` : undefined}>
+                            <Smiley size={14} aria-hidden="true" />
+                            <span>{hasIcon
+                                ? t('notes:appearance.change_icon', { defaultValue: isZh ? '更换图标' : 'Change icon' })
+                                : t('notes:appearance.add_icon', { defaultValue: isZh ? '添加图标' : 'Add icon' })}</span>
+                        </button>
+                    </PopoverTrigger>
+    <PopoverContent ref={appearancePanelRef} id={`${appearanceTitleId}-panel`} tabIndex={-1} align="end" className="notes-appearance-panel w-80 max-w-[calc(100vw-16px)] p-3" aria-labelledby={appearanceTitleId} aria-busy={appearance.saving}
+                            onKeyDown={(event) => {
+                                if (event.key !== 'Escape') return;
+                                if (isComposingKeyEvent(event)) {
+                                    // The shared Popover also listens on document. Leave
+                                    // IME cancellation native, without closing that layer.
+                                    event.stopPropagation();
+                                    return;
+                                }
+                                event.preventDefault();
+                                event.stopPropagation();
+                                setAppearanceOpen(false);
+                                appearanceTriggerRef.current?.focus();
+                            }}>
+                            <div className="mb-2 flex items-center justify-between">
+                                <h3 id={appearanceTitleId} className="text-sm font-medium">{appearanceLabel}</h3>
+                                    <DsButton variant="ghost" size="sm" className="h-6 px-2 text-xs" disabled={appearance.loading || appearance.error === 'load'} aria-disabled={appearance.saving}
+                                        onClick={() => {
+                                            const pool = ALL_NOTE_ICONS.filter((icon) => icon !== appearance.value.icon);
+                                            void appearance.update({ icon: pool[Math.floor(Math.random() * pool.length)] });
+                                        }}>
+                                        {t('notes:appearance.icon_random', { defaultValue: isZh ? '随机' : 'Random' })}
+                                    </DsButton>
+                                </div>
+                            <fieldset disabled={appearance.loading || appearance.error === 'load'}>
+                                <legend className="sr-only">{appearanceLabel}</legend>
+                                <div className="flex flex-wrap gap-1">
+                                    {NOTE_APPEARANCE_ICONS.map((icon, index) => (
+                                        <DsButton key={icon} variant="ghost" size="icon" iconOnly className="notes-appearance-option text-foreground/80" aria-label={iconLabels[index]} title={iconLabels[index]} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
+                                            {icon ? (renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />) : <X size={14} aria-hidden="true" />}
+                                        </DsButton>
+                                    ))}
+                                </div>
+                                <div className="notes-icon-grid mt-2 max-h-48 overflow-y-auto pr-1">
+                                    {NOTE_ICON_GROUPS.map((group) => (
+                                        <div key={group.key} role="group" aria-label={t(`notes:appearance.icon_group_${group.key}`, { defaultValue: group.key })} className="grid grid-cols-8 gap-0.5 py-1">
+                                            {group.icons.map((icon) => (
+                                                <button key={icon} type="button" className="notes-icon-option text-foreground/80" aria-label={icon.replace(/-/g, ' ')} aria-pressed={appearance.value.icon === icon} aria-disabled={appearance.saving} onClick={() => void appearance.update({ icon })}>
+                                                    {renderNoteIcon ? renderNoteIcon(icon, 16) : <FileText size={16} aria-hidden="true" />}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    ))}
+                                </div>
+                            </fieldset>
+                            {(appearance.loading || appearance.saving) && <p role="status" className="mt-2 text-xs text-muted-foreground">{appearance.loading ? t('common:loading') : t('notes:editor.save_status.saving')}</p>}
+                            {appearance.error && <div role="alert" className="mt-2 text-xs text-destructive">
+                                {appearance.error === 'load'
+                                    ? t('notes:appearance.load_failed', { defaultValue: isZh ? '外观加载失败' : 'Could not load appearance' })
+                                    : t('notes:appearance.save_failed', { defaultValue: isZh ? '外观未保存，请重新选择' : 'Appearance was not saved. Please select again.' })}
+                                {appearance.error === 'load' && <DsButton variant="ghost" size="sm" onClick={() => void appearance.reload()}>{t('notes:editor.save_status.retry')}</DsButton>}
+                            </div>}
+                        </PopoverContent>
+                </Popover>
+                {showAddTagInline && (
+                    <button
+                        ref={tagTriggerRef}
+                        type="button"
+                        className="notes-document-affordance"
+                        onClick={() => setTagInputOpen(true)}
+                        aria-label={t('notes:header.add_tags')}
+                    >
+                        <TagIcon size={14} aria-hidden="true" />
+                        <span>{t('notes:header.add_tags')}</span>
+                    </button>
+                )}
+            </div>
+
+
 
             <textarea
                 ref={titleRef}
@@ -952,7 +953,7 @@ export const NotesEditorHeader: React.FC<NotesEditorHeaderProps> = ({
                                 animate={{ opacity: 1, scale: 1 }}
                                 exit={{ opacity: 0, scale: 0.85 }}
                                 transition={motionSafe(springSnap)}
-                                className="inline-flex items-center gap-0.5 rounded-[5px] border-0 bg-[var(--notes-surface-subtle,hsl(var(--foreground)/0.045))] py-0.5 pl-2 pr-1 text-[11px] leading-none text-muted-foreground"
+                                className="inline-flex items-center gap-0.5 rounded-[5px] border-0 bg-[var(--notes-surface-subtle,hsl(var(--foreground)/0.045))] py-0.5 pl-2 pr-1 text-2xs leading-none text-muted-foreground"
                             >
                                 <span className="max-w-[140px] min-w-0 truncate" title={tag}>{tag}</span>
                                 {canEditTags ? (

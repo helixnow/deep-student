@@ -30,7 +30,7 @@ import {
   AppMenuTrigger,
 } from '@/components/ui/app-menu';
 import { coarseHitClassFor24, coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { Checkbox } from '@/components/ui/shad/Checkbox';
 import { Label } from '@/components/ui/shad/Label';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
@@ -367,7 +367,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   const roundButtonClass = cn(
     !navigateRoundsInHeader && 'md:hidden essay-round-nav-inline',
     coarseHitClassFor24,
-    '!h-6 !w-6 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30',
+    '!h-6 !w-6 text-muted-foreground/60 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30',
   );
   const roundFraction = roundNavigation
     ? t('essay_grading:round.label_fraction', { current: currentRound, total: Math.max(roundNavigation.total, currentRound) })
@@ -497,7 +497,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
             size="icon"
             iconOnly
             aria-label={t('common:more', { defaultValue: '更多' })}
-            className={cn(coarseHitClassFor28, '!h-7 !w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground hover:text-foreground')}
+            className={cn(coarseHitClassFor28, '!h-7 !w-7 text-muted-foreground hover:text-foreground')}
           >
             <DotsThree size={18} weight="bold" />
           </DsButton>
@@ -684,7 +684,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                     }}
                     className={cn(
                       coarseHitClassFor32,
-                      'essay-result-tab-btn h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 gap-1.5 rounded-md px-2.5 text-sm whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none',
+                      'essay-result-tab-btn !h-7 !min-h-0 shrink-0 gap-1.5 rounded-md px-2.5 text-sm whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none',
                       isSelected
                         ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15 hover:text-primary'
                         : 'text-muted-foreground/75 hover:bg-[var(--interactive-hover)] hover:text-foreground',
@@ -740,7 +740,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                 onClick={() => handleFilterChange(filter)}
                 className={cn(
                   coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 gap-1 rounded-full px-2.5 text-xs tabular-nums whitespace-nowrap',
+                  '!h-7 !min-h-0 shrink-0 gap-1 rounded-full px-2.5 text-xs tabular-nums whitespace-nowrap',
                   isSelected
                     ? 'bg-primary/10 font-medium text-primary hover:bg-primary/15 hover:text-primary'
                     : 'text-muted-foreground/70 hover:bg-[var(--interactive-hover)] hover:text-foreground',
@@ -882,7 +882,8 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
               {headerInTabs && banners}
               <ScrollArea
                 className="flex-1 min-h-0"
-                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                viewportClassName="h-full px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                applyDefaultViewportClassName={false}
               >
                 <SentenceDetailView
                   markers={parseResult.markers}
@@ -901,7 +902,8 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
               {headerInTabs && banners}
               <ScrollArea
                 className="flex-1 min-h-0"
-                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                viewportClassName="h-full px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                applyDefaultViewportClassName={false}
               >
                 {polishGenerating ? (
                   <SectionGeneratingPlaceholder label={t('essay_grading:sections.generating_polish')} />
@@ -915,7 +917,8 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
               {headerInTabs && banners}
               <ScrollArea
                 className="flex-1 min-h-0"
-                viewportClassName="px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                viewportClassName="h-full px-[max(1rem,calc((100%-52rem)/2))] pt-4 pb-16"
+                applyDefaultViewportClassName={false}
               >
                 {modelEssayGenerating ? (
                   <SectionGeneratingPlaceholder label={t('essay_grading:sections.generating_model_essay')} />
@@ -954,7 +957,7 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
                   iconOnly
                   onClick={onDismissMistakesFeedback}
                   aria-label={t('common:close', { defaultValue: '关闭' })}
-                  className={cn(coarseHitClassFor24, '!h-5 !w-5 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 shrink-0 text-muted-foreground hover:text-foreground')}
+                  className={cn(coarseHitClassFor24, '!h-5 !w-5 !min-h-0 !min-w-0 shrink-0 text-muted-foreground hover:text-foreground')}
                 >
                   <X size={12} />
                 </DsButton>

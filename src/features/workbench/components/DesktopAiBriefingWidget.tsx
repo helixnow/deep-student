@@ -166,10 +166,14 @@ export const DesktopAiBriefingWidget: React.FC = React.memo(() => {
                 data-empty={tile.count === 0 || undefined}
                 onClick={tile.onOpen}
               >
-                <span className="wb-ai-briefing-tile-count">{tile.count}</span>
+                <span className="wb-ai-briefing-tile-head">
+                  <span className="wb-ai-briefing-tile-count">{tile.count}</span>
+                  {tile.alert ? (
+                    <span className="wb-ai-briefing-tile-alert">{tile.alert}</span>
+                  ) : null}
+                </span>
                 <span className="wb-ai-briefing-tile-label" title={tile.label}>{tile.label}</span>
                 {tile.sub ? <span className="wb-ai-briefing-tile-sub">{tile.sub}</span> : null}
-                {tile.alert ? <span className="wb-ai-briefing-tile-alert">{tile.alert}</span> : null}
               </button>
             ))}
           </div>

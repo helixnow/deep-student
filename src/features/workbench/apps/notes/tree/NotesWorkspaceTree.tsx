@@ -186,7 +186,7 @@ export function NotesWorkspaceTree({
     count: shouldVirtualizeTree ? rows.length : 0,
     getScrollElement: () => treeRef.current,
     getItemKey: (index) => rows[index]?.id ?? index,
-    estimateSize: () => 32,
+    estimateSize: () => 30,
     overscan: 8,
     scrollMargin: treeScrollMargin,
   });
