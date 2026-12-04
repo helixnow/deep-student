@@ -14,11 +14,11 @@ export interface RendererCapabilities {
   geojson: boolean;
 }
 
-/** 化学结构已是现有能力，默认保留；其余按用户明确启用才提示模型。 */
+/** 通用数据图表与关系图默认开启；其余学科专用格式按用户明确启用才提示模型。 */
 export const DEFAULT_RENDERER_CAPABILITIES: RendererCapabilities = {
-  chemicalStructures: true,
-  charts: false,
-  graphviz: false,
+  chemicalStructures: false,
+  charts: true,
+  graphviz: true,
   music: false,
   timing: false,
   chemicalFiles: false,

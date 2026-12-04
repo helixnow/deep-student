@@ -205,13 +205,20 @@ export function AppSelect({
     </AppMenuItem>
   );
 
-  // 检测是否通过 className 自定义了宽度
-  const hasCustomWidth = className?.includes('max-w-') || className?.includes('w-') || className?.includes('flex-1');
+  // 按完整 class token 检测宽度，避免把 `max-w-full` 误判成 `w-full` 导致触发器撑满整行并挤换行内相邻按钮
+  const classTokens = (className ?? '').split(/\s+/).filter(Boolean);
+  const hasFullWidth = classTokens.some((token) => /^(?:[^:\s]+:)*!?w-full$/.test(token));
+  const hasCustomWidth = classTokens.some(
+    (token) =>
+      /^(?:[^:\s]+:)*!?flex-1$/.test(token)
+      || /^(?:[^:\s]+:)*!?w-/.test(token)
+      || /^(?:[^:\s]+:)*!?min-w-/.test(token),
+  );
 
   return (
     <AppMenu
       onOpenChange={onOpenChange}
-      className={cn(className?.includes('w-full') && 'w-full', rootClassName)}
+      className={cn(hasFullWidth && 'w-full', rootClassName)}
     >
       <AppMenuTrigger asChild>
         <DsButton

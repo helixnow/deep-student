@@ -148,22 +148,22 @@ export const AboutTab: React.FC = () => {
               <p className="text-xs text-muted-foreground/70 mt-0.5">{VERSION_INFO.FULL_VERSION}</p>
             </div>
           </div>
-          <div className="md:w-2/3">
+          <div className="min-w-0 md:w-2/3">
             <GroupTitle title={t('acknowledgements.developer.title')} />
-            <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4"><div className="space-y-px">
+            <div className="rounded-2xl bg-muted px-3 py-3 sm:px-4 [container-type:inline-size]"><div className="space-y-px">
               <SettingRow
                 title={t('acknowledgements.developer.fields.developer')}
                 className="!flex-row !items-center !justify-between gap-3"
-                controlClassName="!w-auto"
+                controlClassName="!w-auto min-w-0"
               >
                 <span className="text-sm text-foreground/90">DeepStudent Team</span>
               </SettingRow>
             <SettingRow
               title={t('acknowledgements.developer.fields.version')}
               className="!flex-row !items-center !justify-between gap-3"
-              controlClassName="!w-auto"
+              controlClassName="!w-auto min-w-0"
             >
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <span className="text-sm font-mono text-foreground/90 whitespace-nowrap">
                   {VERSION_INFO.FULL_VERSION}
                   {VERSION_INFO.GIT_HASH &&
@@ -423,16 +423,16 @@ export const AboutTab: React.FC = () => {
             <SettingRow
               title={t('acknowledgements.developer.fields.license')}
               className="!flex-row !items-center !justify-between gap-3"
-              controlClassName="!w-auto"
+              controlClassName="!w-auto min-w-0"
             >
               <span className="text-sm text-foreground/90">AGPL-3.0-or-later</span>
             </SettingRow>
             <SettingRow
               title={t('acknowledgements.developer.fields.platforms')}
               className="!flex-row !items-center !justify-between gap-3"
-              controlClassName="!w-auto text-right"
+              controlClassName="!w-auto min-w-0 text-right"
             >
-              <span className="text-sm text-foreground/90">
+              <span className="break-words text-sm text-foreground/90">
                 {t('acknowledgements.developer.values.platforms', 'Windows / macOS / Linux / iPadOS / Android')}
               </span>
             </SettingRow>
