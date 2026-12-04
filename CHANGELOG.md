@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.21](https://github.com/helixnow/deep-student/compare/v0.20.20...v0.20.21) (2026-12-04)
+
+
+### Bug Fixes
+
+* polish workbench, chat, notes, flashcards, qbank, mindmap, media, todo UI craft and web boot preflight ([#606](https://github.com/helixnow/deep-student/issues/606)) ([a107700](https://github.com/helixnow/deep-student/commit/a107700ce20f376c3e2734847aaef0e5644086b0))
+
 ## [0.20.20](https://github.com/helixnow/deep-student/compare/v0.20.19...v0.20.20) (2026-12-03)
 
 
