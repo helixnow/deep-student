@@ -250,7 +250,7 @@ function NewSessionShortcutHint({ shortcut }: { shortcut: string }) {
   return (
     <kbd
       aria-hidden="true"
-      className="hidden shrink-0 items-center rounded-md border border-black/10 bg-white/55 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[color:var(--shell-navigation-muted)] opacity-0 transition-opacity duration-150 ease-out group-hover/new-session-action:opacity-100 group-focus-visible/new-session-action:opacity-100 motion-reduce:transition-none dark:border-white/10 dark:bg-white/5 lg:inline-flex"
+      className="hidden shrink-0 items-center rounded-md border border-black/10 bg-white/55 px-1.5 py-0.5 text-2xs font-medium leading-none text-[color:var(--shell-navigation-muted)] opacity-0 transition-opacity duration-150 ease-out group-hover/new-session-action:opacity-100 group-focus-visible/new-session-action:opacity-100 motion-reduce:transition-none dark:border-white/10 dark:bg-white/5 lg:inline-flex"
     >
       {shortcut}
     </kbd>
@@ -278,7 +278,7 @@ function SidebarSessionOverflowToggle({
     <button
       type="button"
       aria-label={label}
-      className="sidebar-session-toggle block w-full cursor-default appearance-none border-0 bg-transparent py-1 pl-9 pr-2.5 text-left text-[12px] font-normal leading-none text-[color:var(--shell-navigation-muted)] outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
+      className="sidebar-session-toggle block w-full cursor-default appearance-none border-0 bg-transparent py-1 pl-7 pr-2.5 text-left text-xs font-normal leading-none text-[color:var(--shell-navigation-muted)] outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-11"
       onClick={onClick}
     >
       {label}
@@ -1281,7 +1281,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
               ) : null}
             </>
           ) : (
-            <div className="px-2 py-1.5 text-xs text-[color:var(--shell-navigation-muted)] opacity-70">
+            <div className="py-1.5 pl-7 pr-2 text-xs text-[color:var(--shell-navigation-muted)] opacity-70">
               {t('sidebar:sections.emptyGroup')}
             </div>
           )}
@@ -1350,8 +1350,8 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                 draggable={!isPinnedGroup}
                 isActive={false}
                 className={cn(
-                  // 分组 icon 与「课题」分区标题共用左侧基准线；操作菜单作为同级兄弟挂载，右侧在展开操作时让出空间
-                  't-acc-head !pl-3 !pr-2 select-none group-hover/sidebar-section:!pr-14 group-focus-within/sidebar-section:!pr-14 group-data-[menu-open=true]/sidebar-section:!pr-14 [@media(pointer:coarse)]:!pr-[5.5rem]',
+                  // 分组 icon 与「课题」分区标题共用 x=12px 左侧基准线；操作菜单作为同级兄弟挂载，右侧在展开操作时让出空间
+                  't-acc-head !pl-1 !pr-2 select-none group-hover/sidebar-section:!pr-14 group-focus-within/sidebar-section:!pr-14 group-data-[menu-open=true]/sidebar-section:!pr-14 [@media(pointer:coarse)]:!pr-[5.5rem]',
                   draggedRecentGroupId === group.id && 'cursor-grabbing opacity-60',
                   dragOverRecentGroupId === group.id && draggedRecentGroupId !== group.id && 'bg-[color:var(--sidebar-quiet-hover)] ring-1 ring-black/8 dark:ring-white/10'
                 )}
@@ -1426,7 +1426,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
           size="icon"
           iconOnly
           aria-label={newConversationLabel}
-          className="!h-6 !w-6 !rounded-none text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+          className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 rounded-md text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)]"
           onClick={(event) => {
             event.stopPropagation();
             if (useStudySpaceStore.getState().activeSpaceId !== INBOX_SPACE_ID) {
@@ -1448,20 +1448,20 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     <WorkbenchSidebarSurface
       ariaLabel={t('sidebar:aria.sidebar_navigation')}
       className="z-20"
-      style={{ paddingTop: 'calc(var(--shell-titlebar-height) + var(--shell-layout-gap))' }}
+      style={{ paddingTop: 'var(--shell-titlebar-height)' }}
     >
       <WorkbenchSidebarFixed
         data-no-drag
         data-sidebar-fixed-region="sidebar-brand"
       >
-        <div className="flex h-8 items-center justify-between gap-2 px-2">
-          <span className="min-w-0 truncate font-[var(--font-family-display,var(--font-family))] text-[18px] font-semibold leading-none text-[color:var(--shell-navigation-foreground)]">
+        <div className="flex h-8 items-center justify-between gap-2 px-1">
+          <span className="min-w-0 truncate font-[var(--font-family-display,var(--font-family))] text-lg font-semibold leading-none text-[color:var(--shell-navigation-foreground)]">
             DeepStudent
           </span>
           <div className="flex shrink-0 items-center gap-0.5">
             <SidebarFilterMenu
               t={t}
-              triggerClassName="!h-8 !w-8 shrink-0 text-[color:var(--shell-navigation-muted)] hover:text-[color:var(--shell-navigation-foreground)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+              triggerClassName="lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg shrink-0 text-[color:var(--shell-navigation-muted)] hover:text-[color:var(--shell-navigation-foreground)]"
             />
             <CommonTooltip content={t('command_palette:session_search_placeholder', '搜索会话...')} position="right">
               <DsButton
@@ -1469,7 +1469,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                 size="icon"
                 iconOnly
                 aria-label={t('command_palette:session_search_placeholder', '搜索会话...')}
-                className="!h-8 !w-8 shrink-0 text-[color:var(--shell-navigation-muted)] hover:text-[color:var(--shell-navigation-foreground)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="lg:h-7 lg:w-7 lg:min-h-7 lg:min-w-7 rounded-lg shrink-0 text-[color:var(--shell-navigation-muted)] hover:text-[color:var(--shell-navigation-foreground)]"
                 onClick={openSessionSearch}
               >
                 <MagnifyingGlass size={16} weight="bold" />
@@ -1529,7 +1529,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                           size="icon"
                           iconOnly
                           aria-label={toggleAllTopicsLabel}
-                          className="!h-6 !w-6 !rounded-none text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                          className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 rounded-md text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)]"
                           onClick={handleToggleAllTopicGroups}
                         >
                           {areAllTopicGroupsExpanded ? (
@@ -1546,7 +1546,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                         size="icon"
                         iconOnly
                         aria-label={createTopicLabel}
-                        className="!h-6 !w-6 !rounded-none text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                        className="lg:h-6 lg:w-6 lg:min-h-6 lg:min-w-6 rounded-md text-[color:var(--shell-navigation-muted)] hover:bg-transparent hover:text-[color:var(--shell-navigation-foreground)] active:bg-transparent active:text-[color:var(--shell-navigation-foreground)]"
                         onClick={handleCreateRecentGroup}
                       >
                         <FolderPlus className="size-3.5" strokeWidth={2} />
@@ -1637,10 +1637,12 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                       variant="ghost"
                       size="sm"
                       onClick={() => openArchivedSessionsSettings()}
-                      className="mt-1 !h-auto w-full justify-start gap-2 rounded-lg !border-0 !bg-transparent px-2.5 py-1.5 text-left text-xs font-normal text-muted-foreground transition-colors hover:!bg-muted/60 hover:text-foreground"
+                      className="mt-1 lg:h-7 w-full justify-start gap-2 rounded-lg !border-0 !bg-transparent px-1 py-1.5 text-left text-xs font-normal text-muted-foreground transition-colors hover:!bg-muted/60 hover:text-foreground"
                       data-testid="sidebar-archived-sessions-entry"
                     >
-                      <Archive size={14} className="shrink-0 opacity-75" />
+                      <span className="flex w-4 shrink-0 items-center justify-center">
+                        <Archive size={14} className="shrink-0 opacity-75" />
+                      </span>
                       <span className="truncate">{t('chatV2:page.archivedSessionsEntry', { defaultValue: 'Archived Sessions' })}</span>
                     </DsButton>
                   ) : null}

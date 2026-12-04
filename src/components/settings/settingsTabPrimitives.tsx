@@ -21,12 +21,12 @@ export const SettingRow = ({
   // 主内容区不足 600px，自动纵向堆叠且不 overflow-hidden 裁切右侧控件。
   <div
     className={cn(
-      'group flex min-w-0 max-w-full flex-col gap-2 px-1 py-2.5 [@container_(min-width:600px)]:flex-row [@container_(min-width:600px)]:items-start',
+      'group flex min-w-0 max-w-full flex-col gap-2 px-1 py-2.5 [@container_(min-width:600px)]:flex-row [@container_(min-width:600px)]:items-center',
       settingsQuietInteractiveRowClassName,
       className,
     )}
   >
-    <div className="w-full min-w-0 flex-1 self-stretch pt-1.5 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:min-w-[180px] [@container_(min-width:600px)]:self-auto">
+    <div className="w-full min-w-0 flex-1 self-stretch py-0.5 [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:min-w-[180px] [@container_(min-width:600px)]:self-auto">
       <h3 className="text-sm text-foreground/90 leading-tight">{title}</h3>
       {description && (
         <p className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 [@container_(min-width:600px)]:line-clamp-2">
@@ -34,10 +34,10 @@ export const SettingRow = ({
         </p>
       )}
     </div>
-    {/* Narrow containers (<600px): stack full-width below the label; wide containers (>=600px): shrink-to-content on the right without viewport md: mismatch. */}
+    {/* Narrow containers (<600px): stack flush-left below the label; wide containers (>=600px): shrink-to-content on the right without viewport md: mismatch. */}
     <div
       className={cn(
-        'w-full min-w-0 max-w-full [@container_(max-width:599.98px)]:flex [@container_(max-width:599.98px)]:w-full [@container_(max-width:599.98px)]:flex-wrap [@container_(max-width:599.98px)]:items-center [@container_(max-width:599.98px)]:justify-end [@container_(max-width:599.98px)]:gap-2 [@container_(max-width:599.98px)]:self-stretch [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:max-w-full [@container_(min-width:600px)]:shrink-0',
+        'w-full min-w-0 max-w-full [@container_(max-width:599.98px)]:flex [@container_(max-width:599.98px)]:w-full [@container_(max-width:599.98px)]:flex-wrap [@container_(max-width:599.98px)]:items-center [@container_(max-width:599.98px)]:justify-start [@container_(max-width:599.98px)]:gap-2 [@container_(max-width:599.98px)]:self-stretch [@container_(min-width:600px)]:w-auto [@container_(min-width:600px)]:max-w-full [@container_(min-width:600px)]:shrink-0',
         controlClassName,
       )}
     >
@@ -75,7 +75,7 @@ export const SwitchRow = ({
       <div className="flex-1 min-w-0">
         <h3 id={switchLabelId} className="text-sm text-foreground/90 leading-tight">{title}</h3>
         {description && (
-          <p id={switchDescriptionId} className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 md:line-clamp-2">
+          <p id={switchDescriptionId} className="mt-0.5 break-words text-xs leading-relaxed text-muted-foreground/70 [@container_(min-width:600px)]:line-clamp-2">
             {description}
           </p>
         )}
@@ -153,7 +153,9 @@ export const SettingsGroup = ({
       className,
     )}
   >
-    <GroupTitle title={title} description={description} actions={actions} />
+    {(title || description || actions) ? (
+      <GroupTitle title={title} description={description} actions={actions} />
+    ) : null}
     <div className="rounded-2xl bg-muted px-3 py-1.5 sm:px-4 [container-type:inline-size]">
       <div className="divide-y divide-border/45">
         {children}
@@ -172,25 +174,35 @@ export const SettingsSlider: React.FC<{
   disabled?: boolean;
   showValue?: boolean;
   suffix?: string;
-}> = ({ value, min, max, step, onChange, disabled, showValue = true, suffix = '' }) => (
-  <div className="flex w-full min-w-0 items-center gap-2">
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      onChange={(e) => onChange(parseFloat(e.target.value))}
-      disabled={disabled}
-      className={cn(
-        'settings-range-slider flex-1 h-1.5 bg-foreground/15 rounded-full appearance-none cursor-pointer',
-        disabled && 'opacity-50 cursor-not-allowed'
+  ariaLabel?: string;
+}> = ({ value, min, max, step, onChange, disabled, showValue = true, suffix = '', ariaLabel }) => {
+  const span = max - min;
+  const progressPct = span > 0 ? Math.min(100, Math.max(0, ((value - min) / span) * 100)) : 0;
+  return (
+    <div className="flex w-full min-w-0 items-center gap-2">
+      <input
+        type="range"
+        aria-label={ariaLabel}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        disabled={disabled}
+        style={{ '--slider-progress': `${progressPct}%` } as React.CSSProperties}
+        className={cn(
+          'settings-range-slider flex-1 h-1.5 bg-transparent rounded-full appearance-none cursor-pointer',
+          disabled && 'opacity-50 cursor-not-allowed'
+        )}
+      />
+      {showValue && (
+        <output
+          aria-live="polite"
+          className="min-w-[3.5rem] text-right text-xs tabular-nums text-muted-foreground/80"
+        >
+          {value}{suffix}
+        </output>
       )}
-    />
-    {showValue && (
-      <span className="min-w-[3.5rem] text-right text-xs tabular-nums text-muted-foreground/80">
-        {value}{suffix}
-      </span>
-    )}
-  </div>
-);
+    </div>
+  );
+};

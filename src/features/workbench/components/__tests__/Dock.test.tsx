@@ -809,12 +809,12 @@ describe('autohide', () => {
     }
   });
 
-  it('窄屏（<= 640px）约束 Dock 最大宽度在视口内并启用隐藏滚动条的横向滚动', () => {
+  it('窄屏（<= 767px）约束 Dock 最大宽度在视口内并启用隐藏滚动条的横向滚动', () => {
     const css = readFileSync(resolve(__dirname, '../Dock.css'), 'utf8');
     const collapsedHotzoneIdx = css.indexOf(".wb-dock-hotzone[data-collapsed='true']");
     expect(collapsedHotzoneIdx).toBeGreaterThan(-1);
     expect(css.slice(collapsedHotzoneIdx, collapsedHotzoneIdx + 120)).toContain('height: 6px;');
-    const mediaIdx = css.indexOf('@media (max-width: 640px)');
+    const mediaIdx = css.indexOf('@media (max-width: 767px)');
     expect(mediaIdx).toBeGreaterThan(-1);
     const mobileBlock = css.slice(mediaIdx);
     expect(mobileBlock).toContain('max-width: calc(100vw - 16px);');

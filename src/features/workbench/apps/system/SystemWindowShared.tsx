@@ -12,7 +12,8 @@
  *
  * 全部新类以 wb-sys- 前缀隔离；不触碰 workbench.css 契约类。
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { SidebarSimple, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -176,11 +177,28 @@ export const WorkbenchSidebarLayout: React.FC<WorkbenchSidebarLayoutProps> = ({
     setInternalDrawerOpen(open);
     onDrawerOpenChange?.(open);
   }, [onDrawerOpenChange]);
+  const splitRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
   const handleRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const compact = sizeClass === 'compact';
   const showDrawerHandle = compact && !hideDrawerHandle;
+  const [titlebarSlotEl, setTitlebarSlotEl] = useState<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!showDrawerHandle) {
+      setTitlebarSlotEl(null);
+      return;
+    }
+    const winEl = splitRef.current?.closest('[data-wb-window]');
+    if (!winEl || winEl.querySelector('[data-wb-app-tabs]')) {
+      setTitlebarSlotEl(null);
+      return;
+    }
+    setTitlebarSlotEl(winEl.querySelector<HTMLElement>('[data-wb-titlebar-slot]'));
+  }, [showDrawerHandle]);
+
+  const showInlineCompactBar = showDrawerHandle && !titlebarSlotEl;
   const wasCompactRef = useRef(compact);
   // 焦点陷阱（aria-modal 契约缺口修补）：抽屉开着时 Tab 不得穿透到遮罩后内容。
   // 初始聚焦 / 关闭归还由下方既有 effect 负责，这里只补 Tab 循环。
@@ -261,9 +279,10 @@ export const WorkbenchSidebarLayout: React.FC<WorkbenchSidebarLayoutProps> = ({
 
   return (
     <div
+      ref={splitRef}
       className="wb-sys-split"
       data-wb-sys-drawer-mode={compact ? 'true' : 'false'}
-      data-wb-sys-drawer-bar={showDrawerHandle ? 'true' : 'false'}
+      data-wb-sys-drawer-bar={showInlineCompactBar ? 'true' : 'false'}
       data-wb-sys-sidebar-collapsed={!compact && sidebarCollapsed ? 'true' : 'false'}
     >
       {/* 并排侧栏（compact 档由 CSS 离场） */}
@@ -272,8 +291,29 @@ export const WorkbenchSidebarLayout: React.FC<WorkbenchSidebarLayoutProps> = ({
         {!compact && sidebar}
       </div>
 
-      {/* 窄窗文档流顶条：替代原 left:0/top:50% 浮动把手，彻底避免 360px 覆盖正文 */}
-      {showDrawerHandle && (
+      {/* 窗口宿主具备标题栏槽位时直接将侧栏抽屉开关注入 38px 窗口标题栏，省去 44px 二级顶条 */}
+      {showDrawerHandle && titlebarSlotEl
+        ? createPortal(
+            <DsButton
+              ref={handleRef}
+              variant="ghost"
+              size="icon"
+              iconOnly
+              className="wb-sys-drawer-handle wb-sys-titlebar-drawer-handle pointer-events-auto"
+              onClick={() => setDrawerOpen(true)}
+              aria-label={openLabel}
+              aria-expanded={drawerOpen}
+              title={openLabel}
+              data-wb-sys-drawer-handle
+            >
+              <SidebarSimple size={16} weight="regular" className="shrink-0" aria-hidden />
+            </DsButton>,
+            titlebarSlotEl,
+          )
+        : null}
+
+      {/* 独立渲染或标签栏窗口向后兼容分支：保留文档流顶条与 .wb-sys-drawer-handle */}
+      {showInlineCompactBar && (
         <div className="wb-sys-compact-bar" data-wb-sys-compact-bar>
           <DsButton
             ref={handleRef}

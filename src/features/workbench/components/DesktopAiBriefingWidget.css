@@ -1,15 +1,13 @@
 .wb-ai-briefing-widget {
-  /* 定位由父容器 .wb-desktop-widget-column 承担（右上角纵列，日程下方）；
-     对标 macOS Tahoe Clear Widget：24px 柔润圆角 + 零内嵌套娃框 + 纯净字阶排版 */
   display: flex;
   width: 100%;
   min-height: 96px;
   flex: 0 1 auto;
   flex-direction: column;
   gap: 12px;
-  padding: 15px 16px 16px;
+  padding: 16px;
   overflow: hidden auto;
-  border-radius: 24px;
+  border-radius: var(--wb-radius-xl, 18px);
   box-shadow: var(--wb-shadow-idle);
   pointer-events: auto;
   color: var(--text-primary, hsl(var(--foreground)));
@@ -19,11 +17,6 @@
     filter 220ms var(--wb-ease-out, ease-out);
 }
 
-/*
- * Sonoma/Tahoe/Golden Gate 单色玻璃融合：前景有可见窗口时桌面小组件以柔和的
- * 去饱和单色玻璃退入壁纸背景，悬停 / 键盘进入时丝滑恢复全彩；
- * minimal 档保持全彩与全不透明（性能/可读优先）。
- */
 .wb-ai-briefing-widget[data-wb-widget-dim] {
   opacity: 0.72;
   filter: saturate(0.22) contrast(0.95);
@@ -45,7 +38,7 @@
   align-items: center;
   gap: 8px;
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .wb-ai-briefing-summary {
@@ -58,8 +51,8 @@
 
 .wb-ai-briefing-collapse {
   display: inline-flex;
-  width: 27px;
-  height: 27px;
+  width: 28px;
+  height: 28px;
   flex: none;
   align-items: center;
   justify-content: center;
@@ -86,11 +79,11 @@
   padding-block: 12px;
 }
 
-/* 2×2 呼吸感网格：单格约 132px，彻底避免 340px 栏内 4 列挤压叠字 */
+/* 2×2 KPI 网格 + 行内右对齐逾期徽标，零绝对定位叠字 */
 .wb-ai-briefing-tiles {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 10px;
+  gap: 8px 12px;
 }
 
 .wb-ai-briefing-tile {
@@ -99,10 +92,10 @@
   min-width: 0;
   flex-direction: column;
   align-items: flex-start;
-  gap: 3px;
-  padding: 7px 10px;
+  gap: 4px;
+  padding: 8px 10px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--wb-radius-md, 12px);
   background: transparent;
   color: inherit;
   text-align: left;
@@ -114,7 +107,7 @@
   content: '';
   position: absolute;
   top: 20%;
-  right: -5px;
+  right: -6px;
   bottom: 20%;
   width: 1px;
   background: hsl(var(--foreground) / 10%);
@@ -125,8 +118,8 @@
   background: hsl(var(--foreground) / 7%);
 }
 
-:root.dark .wb-ai-briefing-tile:not(:last-child)::after,
-.wb-ai-briefing-widget[data-wb-glass-tone='dark'] .wb-ai-briefing-tile:not(:last-child)::after {
+:root.dark .wb-ai-briefing-tile:nth-child(odd)::after,
+.wb-ai-briefing-widget[data-wb-glass-tone='dark'] .wb-ai-briefing-tile:nth-child(odd)::after {
   background: rgb(255 255 255 / 16%);
 }
 
@@ -140,9 +133,18 @@
   outline-offset: 1px;
 }
 
+.wb-ai-briefing-tile-head {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .wb-ai-briefing-tile-count {
   font-size: 24px;
-  font-weight: 550;
+  font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.08;
   font-variant-numeric: tabular-nums;
@@ -151,7 +153,7 @@
 .wb-ai-briefing-tile-label {
   max-width: 100%;
   overflow: hidden;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: hsl(var(--foreground) / 64%);
   text-overflow: ellipsis;
@@ -161,8 +163,8 @@
 .wb-ai-briefing-tile-sub {
   max-width: 100%;
   overflow: hidden;
-  font-size: 10px;
-  font-weight: 450;
+  font-size: 11px;
+  font-weight: 400;
   color: hsl(var(--foreground) / 52%);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -170,20 +172,19 @@
 
 .wb-ai-briefing-tile[data-empty] .wb-ai-briefing-tile-count {
   color: hsl(var(--foreground) / 48%);
-  font-weight: 450;
+  font-weight: 400;
 }
 
 .wb-ai-briefing-tile-alert {
-  position: absolute;
-  top: 6px;
-  right: 4px;
-  padding: 0 5px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0 6px;
   border-radius: 999px;
   background: hsl(var(--foreground) / 10%);
   color: hsl(var(--foreground) / 86%);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 16px;
+  line-height: 18px;
   text-shadow: none;
   white-space: nowrap;
 }
@@ -203,7 +204,6 @@
   display: none;
 }
 
-/* Tahoe 单色无框玻璃胶囊：主操作高反差实心胶囊（同日历今日圆点），次操作轻透玻璃胶囊 */
 .wb-ai-briefing-action {
   flex: 1 1 0;
   min-height: 32px;
@@ -212,8 +212,8 @@
   border-radius: 999px;
   background: hsl(var(--foreground) / 8%);
   color: inherit;
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
   transition: background-color 150ms ease, opacity 150ms ease;
 }

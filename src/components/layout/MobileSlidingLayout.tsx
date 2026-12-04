@@ -38,10 +38,10 @@ export type ScreenPosition = 'left' | 'center' | 'right';
 const DEFAULT_DRAWER_BRAND = (
   <div
     data-mobile-sidebar-fixed-region="top"
-    className="flex min-w-0 items-center gap-2.5"
+    className="flex min-w-0 items-center gap-2"
   >
-    <DeepStudentMark className="size-[26px] shrink-0" />
-    <p className="min-w-0 truncate text-[20px] font-semibold leading-none tracking-[-0.02em] text-foreground">
+    <DeepStudentMark className="size-6 shrink-0" />
+    <p className="min-w-0 truncate text-lg font-semibold leading-none tracking-[-0.02em] text-foreground">
       DeepStudent
     </p>
   </div>
@@ -952,18 +952,16 @@ export const MobileSlidingLayout: React.FC<MobileSlidingLayoutProps> = ({
                       </div>
                     </CustomScrollArea>
                   </div>
-                  {/* 等宽 4×2 悬浮应用 Dock：7 项工作区 + 设置共 8 格完全等宽等高，消除尺寸割裂 */}
+                  {/* 等宽 4×2 底部应用网格：1px 顶分割线 + 52px 触控格，去除外层套框节省抽屉高度 */}
                   {showSidebarAppNavigation ? (
                     <div
                       data-mobile-drawer-launcher
-                      className="shrink-0 bg-[color:var(--shell-navigation-surface)] px-[10px] pt-1 pl-[calc(10px+var(--mobile-safe-area-left,0px))] pb-[calc(8px+var(--mobile-safe-area-bottom,0px))]"
+                      className="shrink-0 border-t border-[color:var(--shell-navigation-border)] bg-[color:var(--shell-navigation-surface)] px-2 pt-1.5 pl-[calc(8px+var(--mobile-safe-area-left,0px))] pb-[calc(6px+var(--mobile-safe-area-bottom,0px))]"
                     >
-                      <div className="rounded-2xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--surface-elevated)] p-[6px]">
-                        <MobileSidebarNavigation
-                          includeSettingsTile
-                          onNavigate={closeSidebarAfterAppNavigation}
-                        />
-                      </div>
+                      <MobileSidebarNavigation
+                        includeSettingsTile
+                        onNavigate={closeSidebarAfterAppNavigation}
+                      />
                     </div>
                   ) : null}
                 </>

@@ -262,11 +262,11 @@ export const VendorSidebar: React.FC = () => {
   }, [isSmallScreen, openMobileVendorDetail, setSelectedVendorId]);
 
   return (
-    <div className="space-y-3 w-full min-w-0 pr-0 @[520px]/apis:border-r @[520px]/apis:border-border/40 @[520px]/apis:pr-5 @[520px]/apis:sticky @[520px]/apis:top-4 @[520px]/apis:self-start">
+    <div className="space-y-3 w-full min-w-0 pr-0 @[520px]/apis:border-r @[520px]/apis:border-border/40 @[520px]/apis:pr-4 @[520px]/apis:sticky @[520px]/apis:top-0 @[520px]/apis:self-start">
       <div className="w-full">
         {/* 移动端：标题与新建按钮已收进统一顶栏（Settings.tsx rightActions），页内不再重复 */}
         {!isSmallScreen && (
-          <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
             <div className="text-sm font-medium text-foreground">
               {t('settings:vendor_panel.list_title')}
             </div>
@@ -275,7 +275,6 @@ export const VendorSidebar: React.FC = () => {
                 variant="ghost"
                 size="sm"
                 iconOnly
-                className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
                 onClick={() => handleOpenVendorModal(null)}
                 title={t('settings:vendor_panel.add_vendor_button')}
                 aria-label={t('settings:vendor_panel.add_vendor_button')}
@@ -306,7 +305,7 @@ export const VendorSidebar: React.FC = () => {
               items={displayVendors.map((vendor) => vendor.id)}
               strategy={verticalListSortingStrategy}
             >
-              <div className="flex flex-col gap-0.5 rounded-2xl bg-muted p-1.5">
+              <div className="flex flex-col gap-0.5">
                 {displayVendors.map((vendor) => {
                   const providerLabel = getProviderDisplayName(vendor.providerType, t);
                   return (

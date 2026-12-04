@@ -183,10 +183,7 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
   if (variant === 'card') {
     return (
       <div className={cn('flex min-w-0 flex-wrap items-center gap-1', className)}>
-        <Chip icon={<Package size={10} />} tone={source === 'builtin' ? 'default' : 'primary'}>
-          {sourceLabel(source, t)}
-        </Chip>
-        {trust === 'untrusted' && (
+        {trust === 'untrusted' ? (
           <>
             <Chip
               icon={<ShieldWarning size={10} />}
@@ -207,58 +204,16 @@ export const SkillPackageSummary: React.FC<SkillPackageSummaryProps> = ({
                   void handleTrustToggle();
                 }}
                 title={t('skills:package.trust_effect_trusted')}
-                className={cn("!h-auto !rounded-full border-primary/40 bg-primary/10 !px-2 !py-0.5 text-[10px] font-medium text-primary hover:bg-primary/20", coarseHitClassFor24)}
+                className={cn('!h-auto !min-h-0 !rounded-full border-primary/40 bg-primary/10 !px-2 !py-0.5 text-2xs font-medium text-primary hover:bg-primary/20', coarseHitClassFor24)}
               >
                 {t('skills:package.trust_enable')}
               </DsButton>
             )}
           </>
-        )}
-        {trust === 'trusted' && canToggleTrust && (
-          <DsButton
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={isTrustUpdating}
-            data-testid={`skill-card-revoke-trust-${skill.id}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              void handleTrustToggle();
-            }}
-            title={t('skills:package.trust_effect_untrusted')}
-            className={cn("!h-auto !rounded-full !px-2 !py-0.5 text-[10px] text-muted-foreground hover:text-foreground", coarseHitClassFor24)}
-          >
-            {t('skills:package.trust_trusted')}
-          </DsButton>
-        )}
-        {summary.dependencies > 0 && (
-          <Chip icon={<LinkSimple size={10} />}>
-            {t('skills:package.dependencies_count', { count: summary.dependencies })}
+        ) : (
+          <Chip icon={<Package size={10} />} tone={source === 'builtin' ? 'default' : 'primary'}>
+            {sourceLabel(source, t)}
           </Chip>
-        )}
-        {summary.embeddedTools > 0 && (
-          <Chip icon={<Wrench size={10} />}>
-            {summary.embeddedTools}
-          </Chip>
-        )}
-        {summary.packageFiles > 1 && (
-          <Chip icon={<TreeStructure size={10} />}>
-            {summary.packageFiles}
-          </Chip>
-        )}
-        {hasRequires && (
-          <>
-            {requiresBins.length > 0 && (
-              <Chip icon={<Terminal size={10} />} title={requiresBins.join(', ')}>
-                {t('skills:package.requires_bins', { list: requiresBins.join(', ') })}
-              </Chip>
-            )}
-            {requiresEnv.length > 0 && (
-              <Chip icon={<Terminal size={10} />} title={requiresEnv.join(', ')}>
-                {t('skills:package.requires_env', { list: requiresEnv.join(', ') })}
-              </Chip>
-            )}
-          </>
         )}
       </div>
     );

@@ -311,11 +311,21 @@ export const WorkbenchDesktop: React.FC = () => {
   const [dockSize, setDockSize] = useState(DOCK_SIZE_DEFAULT);
   const [dockAutohide, setDockAutohide] = useState(false);
   const immersiveWindowId = useImmersiveWindowId();
-  /** 桌面端常驻 Dock（autohide=false 且非沉浸态）时底部预留高度，防止悬浮 Dock 永久遮挡最大化/平铺窗底部操作栏 */
+  const hasManagedActiveWindow = useWindowStore((s) => {
+    for (let i = s.focusStack.length - 1; i >= 0; i -= 1) {
+      const win = s.windows[s.focusStack[i]];
+      if (win && !win.minimized) {
+        return win.displayMode !== 'floating';
+      }
+    }
+    return Object.values(s.windows).some((w) => !w.minimized && w.displayMode !== 'floating');
+  });
+  const effectiveDockAutohide = dockAutohide || hasManagedActiveWindow;
+  /** 桌面端常驻 Dock（未自动隐藏且非最大化/平铺/沉浸态）时底部预留高度 */
   const desktopDockClearancePx = useMemo(() => {
-    if (dockAutohide || Boolean(immersiveWindowId)) return 0;
+    if (effectiveDockAutohide || Boolean(immersiveWindowId)) return 0;
     return Math.ceil(FLOATING_DOCK_CLEARANCE * (dockSize / DOCK_SIZE_DEFAULT));
-  }, [dockAutohide, dockSize, immersiveWindowId]);
+  }, [effectiveDockAutohide, dockSize, immersiveWindowId]);
   const desktopDockClearanceRef = useRef(desktopDockClearancePx);
   desktopDockClearanceRef.current = desktopDockClearancePx;
 
@@ -793,6 +803,10 @@ export const WorkbenchDesktop: React.FC = () => {
   const windowLayerBottomStyle = isNarrowDesktop
     ? 'var(--wb-mobile-dock-clearance, 0px)'
     : `${desktopDockClearancePx}px`;
+  const widgetsVisible =
+    hydrated &&
+    desktopWidgets &&
+    (widgetAgenda || widgetBriefing || (contributedWidgets?.length ?? 0) > 0);
 
   return (
     <div
@@ -822,6 +836,7 @@ export const WorkbenchDesktop: React.FC = () => {
         ref={workAreaRef}
         data-wb-desktop
         data-wb-workarea
+        data-wb-widgets-visible={widgetsVisible ? 'true' : 'false'}
         data-wb-dock-revealed={mobileDockClearance.revealed ? 'true' : undefined}
         className="absolute inset-x-0 bottom-0 overflow-clip"
         style={{
@@ -837,7 +852,7 @@ export const WorkbenchDesktop: React.FC = () => {
       >
         {/* 桌面组件可关：关掉后窄工作区不再被日程与 AI 简报组件挤占。
             两组件收进右上角纵列（.wb-desktop-widget-column），简报不再与桌面图标重叠 */}
-        {hydrated && desktopWidgets && (widgetAgenda || widgetBriefing || (contributedWidgets?.length ?? 0) > 0) && (
+        {widgetsVisible && (
           <div className="wb-desktop-widget-column">
             {widgetAgenda && <DesktopAgendaWidget />}
             {widgetBriefing && <DesktopAiBriefingWidget />}
@@ -852,7 +867,7 @@ export const WorkbenchDesktop: React.FC = () => {
                     role="region"
                     aria-label={entry.value.title}
                     data-testid="wb-desktop-plugin-widget"
-                    className="pointer-events-auto wb-glass wb-glass-highlight overflow-auto rounded-2xl p-3"
+                    className="pointer-events-auto wb-glass wb-glass-highlight overflow-auto rounded-[var(--wb-radius-lg,18px)] p-3"
                     style={{ maxHeight }}
                   >
                     <Component size={size} />
@@ -977,7 +992,7 @@ export const WorkbenchDesktop: React.FC = () => {
         <ShortcutCheatsheet />
 
         <Dock
-          autohide={dockAutohide}
+          autohide={effectiveDockAutohide}
           size={dockSize}
           onMobileClearanceChange={handleMobileDockClearanceChange}
         />

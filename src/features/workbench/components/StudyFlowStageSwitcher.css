@@ -1,9 +1,10 @@
 /**
  * W04 — StudyFlowStageSwitcher 样式
  *
- * 顶栏学习流阶段预设胶囊：
- * - Desktop (>= 960px)：24px 高紧凑分段胶囊居中于 wb-menubar，激活态呈青瓷微染底与 6px 状态点
- * - Compact (< 960px)：折叠为单枚 24px 胶囊触发器 + 1px border-border/35 弹出菜单，避免窄屏顶栏溢出
+ * 顶栏学习流阶段预设切换器：
+ * - Desktop (>= 1120px)：26px 高 / 6px 圆角无外框无嵌套模糊，居中于三栏对称状态栏
+ * - Compact (< 1120px)：折叠为单枚 26px/6px 紧凑触发器（当前阶段图标 + 名称 + 下拉箭头）
+ * - Coarse pointer：通过 ::after 扩展 44×44px 触控热区，绝不撑破 32px 状态栏高度
  */
 
 .wb-menubar-stage-slot {
@@ -22,13 +23,17 @@
 }
 
 .wb-stage-switcher {
-  height: 24px;
+  height: 26px;
+  border-radius: var(--wb-menubar-item-radius, 6px);
+  background: color-mix(in hsl, hsl(var(--foreground)) 5%, transparent 95%);
   box-sizing: border-box;
 }
 
 .wb-stage-pill {
-  height: 20px;
+  position: relative;
+  height: 22px;
   border: none;
+  border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
   user-select: none;
@@ -49,14 +54,16 @@
 .wb-stage-compact-trigger:focus-visible,
 .wb-stage-compact-item:focus-visible {
   outline: var(--wb-focus-ring-width, 2px) solid
-    var(--wb-focus-ring-color, hsl(var(--primary) / 0.85));
+    var(--wb-focus-ring-color, hsl(var(--primary) / 85%));
   outline-offset: 1px;
 }
 
 .wb-stage-sidecar-btn {
-  height: 20px;
-  width: 20px;
+  position: relative;
+  height: 22px;
+  width: 22px;
   border: none;
+  border-radius: 5px;
   cursor: pointer;
   transition:
     background-color 140ms ease-out,
@@ -71,7 +78,11 @@
 }
 
 .wb-stage-compact-trigger {
-  height: 24px;
+  position: relative;
+  height: 26px;
+  border: none;
+  border-radius: var(--wb-menubar-item-radius, 6px);
+  background: color-mix(in hsl, hsl(var(--foreground)) 5%, transparent 95%);
   box-sizing: border-box;
   cursor: pointer;
   white-space: nowrap;
@@ -87,7 +98,7 @@
   left: 50%;
   transform: translateX(-50%);
   z-index: calc(var(--wb-z-menubar-flyout, 9150) + 1);
-  min-width: 176px;
+  min-width: 184px;
   box-shadow: var(--wb-glass-edge), var(--wb-shadow-popover);
 }
 
@@ -97,24 +108,6 @@
   cursor: pointer;
   text-align: left;
   transition: background-color 140ms ease-out;
-}
-
-@media (max-width: 959.98px) {
-  .wb-menubar-stage-slot {
-    position: relative;
-    left: auto;
-    transform: none;
-    margin-left: auto;
-    flex-shrink: 0;
-  }
-}
-
-:root[data-wb-material='minimal'] .wb-stage-switcher,
-:root[data-wb-material='reduced'] .wb-stage-switcher,
-:root[data-wb-material='minimal'] .wb-stage-compact-trigger,
-:root[data-wb-material='reduced'] .wb-stage-compact-trigger {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
 }
 
 :root[data-wb-material='minimal'] .wb-stage-pill,
@@ -139,16 +132,19 @@
 
 @media (pointer: coarse) {
   .wb-stage-switcher {
-    height: auto;
-    min-height: 44px;
+    height: 26px;
+    min-height: 26px;
   }
 
   .wb-stage-pill,
   .wb-stage-sidecar-btn,
   .wb-stage-compact-trigger {
     position: relative;
-    min-width: 44px;
-    min-height: 44px;
+    min-height: 22px;
+  }
+
+  .wb-stage-compact-trigger {
+    min-height: 26px;
   }
 
   .wb-stage-pill::after,
@@ -156,7 +152,11 @@
   .wb-stage-compact-trigger::after {
     content: '';
     position: absolute;
-    inset: -2px 0;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 44px);
+    height: 44px;
+    transform: translate(-50%, -50%);
   }
 
   .wb-stage-compact-item {

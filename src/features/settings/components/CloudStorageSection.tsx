@@ -156,7 +156,7 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
   );
 
   const content = (
-    <div className={isDialog ? 'space-y-4' : 'space-y-6'}>
+    <div className={isDialog ? '[container-type:inline-size] space-y-4' : '[container-type:inline-size] space-y-6'}>
       {cfg.secureStoreIssue && (
         <div
           role="alert"

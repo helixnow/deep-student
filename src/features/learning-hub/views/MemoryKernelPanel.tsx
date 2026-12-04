@@ -545,7 +545,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           ) : (
             <CaretRight size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           )}
-          <span className="shrink-0 text-sm font-medium text-foreground">
+          <span className="shrink-0 text-sm font-semibold text-foreground">
             {t('learningHub:memory.kernelPanel.title')}
           </span>
           <span
@@ -992,8 +992,8 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
             </div>
           </div>
 
-          {/* 2. 薄弱环节 & 学习目标（窄容器自动单列排布，杜绝挤压与 placeholder 截断） */}
-          <div className="grid grid-cols-1 gap-4 border-t border-border/40 px-1 pt-3 @[560px]/kernel:grid-cols-2">
+          {/* 2. 薄弱环节 & 学习目标（窄容器自动单列排布，宽容器 3fr : 2fr 层级配平） */}
+          <div className="grid grid-cols-1 gap-4 border-t border-border/40 px-1 pt-3 @[560px]/kernel:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
             {/* Weak points */}
             <div className="min-w-0 space-y-1.5">
               <div className="text-xs font-medium text-foreground/85">

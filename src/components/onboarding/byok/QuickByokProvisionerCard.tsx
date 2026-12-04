@@ -253,7 +253,8 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
     <div
       data-testid="byok-provisioner-card"
       className={cn(
-        'rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)] p-4 space-y-3',
+        'rounded-[var(--radius-card)] border border-border/35 bg-[var(--surface-elevated)]',
+        mode === 'onboarding' ? 'p-3.5 space-y-2.5' : 'p-4 space-y-3',
         className,
       )}
     >
@@ -370,22 +371,19 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                     : (isZh ? '显示密钥' : 'Show API key')
                 }
                 onClick={() => setRevealed((prev) => !prev)}
-                className="absolute right-0.5 top-1/2 -translate-y-1/2 !h-8 !w-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 text-muted-foreground hover:text-foreground"
+                className="absolute right-0.5 top-1/2 -translate-y-1/2 lg:h-8 lg:w-8 lg:min-h-8 lg:min-w-8 text-muted-foreground hover:text-foreground"
               >
                 {revealed ? <EyeSlash size={15} /> : <Eye size={15} />}
               </DsButton>
             </div>
 
-            <button
+            <DsButton
               type="submit"
+              variant="primary"
+              size="sm"
               data-testid="byok-submit-button"
               disabled={isBusy || !detection.sanitizedApiKey}
-              className={cn(
-                'inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-control px-3.5 text-xs font-medium transition-colors',
-                'bg-foreground text-background hover:bg-foreground/90',
-                'disabled:opacity-40 disabled:pointer-events-none',
-                '[@media(pointer:coarse)]:!min-h-11',
-              )}
+              className="lg:h-9 shrink-0 gap-1.5 rounded-control !border-transparent !bg-foreground px-3.5 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background"
             >
               {isBusy ? (
                 <CircleNotch size={14} className="animate-spin" />
@@ -397,7 +395,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                   ? (isZh ? '正在连接并配置…' : 'Connecting & setting up…')
                   : (isZh ? '一键连接并配置' : 'Connect & Set Up')}
               </span>
-            </button>
+            </DsButton>
           </div>
 
           {/* Detected Provider Chip + Custom URL Toggle */}
@@ -438,11 +436,13 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
               )}
             </div>
 
-            <button
+            <DsButton
               type="button"
+              variant="ghost"
+              size="sm"
               data-testid="byok-toggle-custom-url"
               onClick={() => setShowCustomUrl((prev) => !prev)}
-              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+              className="lg:h-6 gap-1 border-0 bg-transparent px-1 text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
             >
               <span>
                 {isZh ? '自定义服务地址' : 'Custom server address'}
@@ -451,40 +451,44 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 size={12}
                 className={cn('transition-transform', showCustomUrl && 'rotate-180')}
               />
-            </button>
+            </DsButton>
           </div>
 
           {/* Ambiguous sk-* Provider Pills */}
           {showDisambiguationPills && (
             <div className="flex flex-wrap items-center gap-1.5" data-testid="byok-candidate-pills">
-              <button
+              <DsButton
                 type="button"
+                variant="ghost"
+                size="sm"
                 onClick={() => setSelectedPresetId(null)}
                 disabled={isBusy}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors',
+                  'lg:h-7 gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors',
                   selectedPresetId === null
                     ? 'border-foreground/40 bg-foreground/[0.07] font-medium text-foreground'
-                    : 'border-border/35 bg-background/50 text-muted-foreground hover:text-foreground',
+                    : 'border-border/35 bg-background/50 font-normal text-muted-foreground hover:text-foreground',
                 )}
               >
                 <span>{isZh ? '自动识别' : 'Auto-detect'}</span>
-              </button>
+              </DsButton>
 
               {detection.candidates.map((candidate) => {
                 const isSelected = selectedPresetId === candidate.id;
                 return (
-                  <button
+                  <DsButton
                     key={candidate.id}
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     data-testid={`byok-pill-${candidate.id}`}
                     onClick={() => setSelectedPresetId(candidate.id)}
                     disabled={isBusy}
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors',
+                      'lg:h-7 gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors',
                       isSelected
                         ? 'border-foreground/40 bg-foreground/[0.07] font-medium text-foreground'
-                        : 'border-border/35 bg-background/50 text-muted-foreground hover:text-foreground',
+                        : 'border-border/35 bg-background/50 font-normal text-muted-foreground hover:text-foreground',
                     )}
                   >
                     <ProviderIcon
@@ -494,7 +498,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                       variant="color"
                     />
                     <span>{getLocalizedPresetName(candidate)}</span>
-                  </button>
+                  </DsButton>
                 );
               })}
             </div>
@@ -653,7 +657,7 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                   {isZh ? LEARNER_ROLE_LABELS[slot.roleId].zh : LEARNER_ROLE_LABELS[slot.roleId].en}
                 </span>
               </div>
-              <span className="max-w-[48%] truncate font-mono tabular-nums text-[11px] text-muted-foreground">
+              <span className="max-w-[48%] truncate font-mono tabular-nums text-2xs text-muted-foreground">
                 {slot.modelLabel ??
                   (slot.preservedExisting && slot.configId
                     ? (isZh ? '已配置' : 'Configured')
@@ -687,18 +691,16 @@ export const QuickByokProvisionerCard: React.FC<QuickByokProvisionerCardProps> =
                 </DsButton>
               )}
               {onCompleted && (
-                <button
+                <DsButton
                   type="button"
+                  variant="primary"
+                  size="sm"
                   data-testid="byok-enter-app-button"
                   onClick={() => onCompleted(summary)}
-                  className={cn(
-                    'inline-flex h-9 items-center justify-center rounded-control px-4 text-xs font-medium transition-colors',
-                    'bg-foreground text-background hover:bg-foreground/90',
-                    '[@media(pointer:coarse)]:!min-h-11',
-                  )}
+                  className="lg:h-9 rounded-control !border-transparent !bg-foreground px-4 text-xs font-medium !text-background hover:!bg-foreground/90 hover:!text-background"
                 >
                   {isZh ? '开始学习' : 'Start Learning'}
-                </button>
+                </DsButton>
               )}
             </div>
           )}

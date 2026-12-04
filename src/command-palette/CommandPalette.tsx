@@ -1193,16 +1193,18 @@ export function CommandPalette() {
                         >
                           <div className="command-palette-item-left">
                             {Icon && <Icon className="command-palette-item-icon" size={16} />}
-                            <span className="command-palette-item-name">
-                              {highlightNeedle ? renderHighlightedText(displayName, highlightNeedle) : displayName}
-                            </span>
-                            {displayDescription && (
-                              <span className="command-palette-item-description">
-                                {highlightNeedle
-                                  ? renderHighlightedText(displayDescription, highlightNeedle)
-                                  : displayDescription}
+                            <div className="command-palette-item-text">
+                              <span className="command-palette-item-name">
+                                {highlightNeedle ? renderHighlightedText(displayName, highlightNeedle) : displayName}
                               </span>
-                            )}
+                              {displayDescription && (
+                                <span className="command-palette-item-description">
+                                  {highlightNeedle
+                                    ? renderHighlightedText(displayDescription, highlightNeedle)
+                                    : displayDescription}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           {/* 收藏按钮（资源直达项为动态结果，不支持收藏） */}
                           {!isResource && (

@@ -65,7 +65,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
   return (
     <>
       {syncStatus && (
-        <div className="border rounded-lg p-4 space-y-3">
+        <div className="border-t border-border/40 pt-4 space-y-3">
           <h4 className="font-medium flex items-center gap-2">
             {syncStatus.connected ? (
               <CheckCircle size={16} className="text-success" />
@@ -74,7 +74,7 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
             )}
             {t('cloudStorage:status.title')}
           </h4>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+          <div className="grid grid-cols-2 [@container_(min-width:620px)]:grid-cols-4 gap-4 text-sm">
             <div>
               <span className="text-muted-foreground">{t('cloudStorage:status.cloudVersions')}:</span>
               <span className="ml-2 font-medium">{syncStatus.cloudVersionCount}</span>
@@ -260,17 +260,17 @@ export const SyncStatusAndHistoryCard: React.FC<SyncStatusAndHistoryCardProps> =
       )}
 
       {showHistory && (
-        <div className="border rounded-lg p-4 space-y-3">
+        <div className="border-t border-border/40 pt-4 space-y-3">
           <h4 className="font-medium">{t('cloudStorage:history.title')}</h4>
           {versions.length === 0 ? (
             <p className="text-sm text-muted-foreground">{t('cloudStorage:history.empty')}</p>
           ) : (
             <ScrollArea className="h-64" viewportClassName="pr-1">
-              <div className="space-y-2">
+              <div className="divide-y divide-border/40">
                 {versions.map((version) => (
                   <div
                     key={version.id}
-                    className="flex items-center justify-between p-3 rounded-lg border bg-muted/30"
+                    className="flex items-center justify-between gap-3 py-2.5 px-1"
                   >
                     <div className="space-y-1">
                       <div className="font-medium">{version.id}</div>

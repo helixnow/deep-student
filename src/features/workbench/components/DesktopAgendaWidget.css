@@ -1,6 +1,4 @@
 .wb-agenda-widget {
-  /* 定位由父容器 .wb-desktop-widget-column 承担（右上角纵列）；
-     对标 macOS Tahoe Clear Calendar Widget：全单色玻璃字阶 + 零彩色杂点 + 居中圆徽 */
   --wb-agenda-today-bg: hsl(var(--foreground) / 86%);
   --wb-agenda-today-fg: hsl(var(--background));
   --wb-agenda-selected-bg: hsl(var(--foreground) / 10%);
@@ -19,13 +17,13 @@
   display: flex;
   width: 100%;
   height: auto;
-  min-height: 416px;
-  max-height: min(520px, calc(100vh - 280px));
+  min-height: 380px;
+  max-height: min(500px, calc(100vh - var(--wb-desktop-dock-clearance, 74px) - 210px));
   flex: 0 1 auto;
   flex-direction: column;
-  padding: 15px 16px 16px;
+  padding: 16px;
   overflow: hidden;
-  border-radius: 24px;
+  border-radius: var(--wb-radius-xl, 18px);
   box-shadow: var(--wb-shadow-idle);
   pointer-events: auto;
   color: var(--text-primary, hsl(var(--foreground)));
@@ -59,11 +57,6 @@
   box-shadow: var(--wb-shadow-focused, var(--wb-shadow-idle));
 }
 
-/*
- * Sonoma/Tahoe/Golden Gate 单色玻璃融合：前景有可见窗口时桌面小组件以柔和的
- * 去饱和单色玻璃退入壁纸背景，悬停 / 键盘进入时丝滑恢复全彩；
- * minimal 档保持全彩与全不透明（性能/可读优先）。
- */
 .wb-agenda-widget[data-wb-widget-dim] {
   opacity: 0.72;
   filter: saturate(0.22) contrast(0.95);
@@ -102,10 +95,8 @@
 .wb-agenda-month {
   min-width: 0;
   gap: 8px;
-
-  /* 负边距抵消 padding：hover 药丸不改变排版基线 */
-  margin: -3px -7px;
-  padding: 3px 7px;
+  margin: -4px -8px;
+  padding: 4px 8px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -120,18 +111,17 @@
   background: hsl(var(--foreground) / 7%);
 }
 
-/* 对标 macOS Tahoe 日历顶行「11月 | 十月十九」：月份与待安排数单行轻竖线并排 */
 .wb-agenda-month-copy {
   display: flex;
   min-width: 0;
   align-items: baseline;
-  gap: 7px;
+  gap: 8px;
 }
 
 .wb-agenda-month-copy strong {
   overflow: hidden;
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -140,7 +130,7 @@
   position: relative;
   padding-left: 8px;
   color: hsl(var(--foreground) / 56%);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -171,8 +161,8 @@
 
 .wb-agenda-icon-button {
   display: grid;
-  width: 27px;
-  height: 27px;
+  width: 28px;
+  height: 28px;
   place-items: center;
   padding: 0;
   border: 0;
@@ -202,7 +192,7 @@
 }
 
 .wb-agenda-calendar {
-  margin-top: 10px;
+  margin-top: 8px;
 }
 
 .wb-agenda-weekdays,
@@ -215,7 +205,7 @@
   height: 22px;
   color: hsl(var(--foreground) / 54%);
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   line-height: 22px;
   text-align: center;
 }
@@ -250,8 +240,8 @@
   color: inherit;
   cursor: pointer;
   font: inherit;
-  font-size: 13.5px;
-  font-weight: 520;
+  font-size: 13px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
@@ -259,7 +249,6 @@
   opacity: 0.32;
 }
 
-/* 对标 macOS Tahoe 日历今日圆徽：反色纯圆居中凸显今天，单色体系与玻璃浑然一体 */
 .wb-agenda-day[data-today] > span:first-child {
   display: inline-grid;
   width: 26px;
@@ -268,7 +257,7 @@
   border-radius: 999px;
   background: var(--wb-agenda-today-bg);
   color: var(--wb-agenda-today-fg);
-  font-weight: 650;
+  font-weight: 600;
   text-shadow: none;
 }
 
@@ -316,11 +305,10 @@
 .wb-agenda-divider {
   height: 1px;
   flex: 0 0 1px;
-  margin: 10px 0;
+  margin: 8px 0;
   background: var(--wb-agenda-divider-bg);
 }
 
-/* 备考冲刺条：与 AI 学习简报同源的无框单色玻璃胶囊，不再出现突兀蓝框 */
 .wb-agenda-sprint-strip {
   border-bottom: 1px solid var(--wb-agenda-divider-bg);
 }
@@ -330,7 +318,7 @@
   border: 0;
   background: transparent;
   color: hsl(var(--foreground) / 72%);
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
 }
 
@@ -365,33 +353,32 @@
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
 }
 
 .wb-agenda-list-header strong {
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* 与 AI 学习简报「逾期 1」完全同源的单色玻璃徽标 */
 .wb-agenda-overdue-count {
   flex: 0 0 auto;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--wb-agenda-pill-bg);
   color: var(--wb-agenda-pill-fg);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 17px;
+  line-height: 18px;
   text-shadow: none;
 }
 
 .wb-agenda-open-button {
   flex: 0 0 auto;
-  gap: 3px;
+  gap: 4px;
   padding: 4px 2px;
   border: 0;
   background: transparent;
@@ -399,7 +386,7 @@
   cursor: pointer;
   font: inherit;
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   transition: color 120ms ease;
 }
 
@@ -408,7 +395,6 @@
   color: var(--text-primary, hsl(var(--foreground)));
 }
 
-/* hover 时箭头轻微右移，暗示可跳转 */
 .wb-agenda-open-button svg {
   transition: transform 120ms ease;
 }
@@ -420,8 +406,8 @@
 
 .wb-agenda-list {
   display: flex;
-  min-height: 92px;
-  max-height: 184px;
+  min-height: 84px;
+  max-height: 176px;
   flex: 1 1 auto;
   flex-direction: column;
   margin-top: 4px;
@@ -431,16 +417,16 @@
 }
 
 .wb-agenda-item {
-  min-height: 38px;
-  gap: 7px;
-  border-radius: 12px;
+  min-height: 36px;
+  gap: 8px;
+  border-radius: var(--wb-radius-md, 12px);
   transition:
     background-color 120ms ease,
     transform 120ms ease;
 }
 
 .wb-agenda-item:hover {
-  background: hsl(var(--foreground) / 4.5%);
+  background: hsl(var(--foreground) / 5%);
 }
 
 .wb-agenda-check {
@@ -477,7 +463,6 @@
   transform: scale(1.06);
 }
 
-/* 完成请求进行中：单色反色圆点填充，确保对勾清晰可见 */
 .wb-agenda-check:disabled {
   cursor: default;
 }
@@ -494,7 +479,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  padding: 4px 5px 4px 0;
+  padding: 4px 4px 4px 0;
   border: 0;
   background: transparent;
   color: inherit;
@@ -505,8 +490,8 @@
 .wb-agenda-item-title {
   width: 100%;
   overflow: hidden;
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -520,7 +505,7 @@
   gap: 4px;
   overflow: hidden;
   color: hsl(var(--foreground) / 56%);
-  font-size: 10.5px;
+  font-size: 11px;
   white-space: nowrap;
 }
 
@@ -530,12 +515,12 @@
 }
 
 .wb-agenda-empty {
-  min-height: 88px;
+  min-height: 84px;
   flex: 1;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   color: hsl(var(--foreground) / 56%);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .wb-agenda-empty-action {
@@ -551,7 +536,7 @@
 
 .wb-agenda-empty-action:hover,
 .wb-agenda-empty-action:focus-visible {
-  background: hsl(var(--foreground) / 4.5%);
+  background: hsl(var(--foreground) / 5%);
 }
 
 .wb-agenda-empty-arrow {
@@ -573,7 +558,7 @@
   min-height: 18px;
   flex: 0 0 18px;
   text-align: center;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .wb-agenda-more {
@@ -605,8 +590,8 @@
 @media (height <= 720px) {
   .wb-agenda-widget {
     height: auto;
-    min-height: 360px;
-    max-height: min(440px, calc(100vh - 240px));
+    min-height: 336px;
+    max-height: min(420px, calc(100vh - var(--wb-desktop-dock-clearance, 74px) - 180px));
   }
 
   .wb-agenda-days {
@@ -632,16 +617,7 @@
   }
 }
 
-/*
- * 触屏：可点控件命中区放大至 44px（HIG 最小触控目标）。
- * 块置于文件末尾——与基础规则同特异性，靠书写顺序保证 coarse 值胜出
- * （旧版写在 .wb-agenda-check 基础规则之前，width/flex-basis 被基础值压回 28px）。
- * 月历日格保持 32px 行高：列宽本已 ≈44px，加高会把定宽组件撑爆，属密度折衷
- * （与 MiniCalendar 同类）。
- */
 @media (pointer: coarse) {
-  /* 44px 命中会自然增高内容；定高 424px 必然剪掉待办列表，改为随内容自适应。
-     纵列空间不足时由下方简报收缩兜底（其 min-height + overflow:auto） */
   .wb-agenda-widget {
     height: auto;
   }
@@ -651,7 +627,6 @@
     height: 44px;
   }
 
-  /* 头部本就 min-height 44：月份药丸加高不改排版基线 */
   .wb-agenda-month {
     min-height: 44px;
   }
@@ -668,7 +643,6 @@
     flex-basis: 44px;
   }
 
-  /* 勾选钮已把行撑到 44：正文按钮跟满行高，不再新增高度 */
   .wb-agenda-item-main {
     min-height: 44px;
   }
@@ -679,7 +653,6 @@
   }
 }
 
-/* 手动折叠：只留标题行（月份 + 待办数 + 新建 / 展开），月历与列表收起 */
 .wb-agenda-widget[data-collapsed] {
   height: auto;
   min-height: 0;

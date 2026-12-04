@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   BookOpenText,
   Cards,
@@ -44,7 +44,7 @@ interface StageItemMeta {
   Icon: typeof BookOpenText;
 }
 
-const COMPACT_VIEWPORT_WIDTH = 960;
+const COMPACT_VIEWPORT_WIDTH = 1120;
 
 const STAGE_ITEMS: readonly StageItemMeta[] = [
   {
@@ -219,6 +219,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
   if (isCompact) {
     const currentItem =
       STAGE_ITEMS.find((item) => item.id === activeStagePreset) ?? STAGE_ITEMS[3];
+    const CurrentIcon = currentItem.Icon;
     return (
       <div ref={compactWrapRef} className="wb-stage-compact-wrap">
         <button
@@ -230,15 +231,12 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
           title={t(currentItem.hintKey)}
           onClick={() => updateMenuOpen(!menuOpen)}
           className={cn(
-            'wb-stage-compact-trigger rounded-full border border-border/35 bg-background/45 px-2.5 backdrop-blur-sm inline-flex items-center gap-1.5 text-xs leading-none font-medium text-foreground hover:bg-background/65',
+            'wb-stage-compact-trigger inline-flex items-center gap-1.5 px-2.5 text-xs leading-none font-medium text-foreground hover:bg-foreground/8',
           )}
         >
-          <span
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-            aria-hidden="true"
-          />
+          <CurrentIcon size={13} weight="duotone" className="shrink-0 opacity-85" aria-hidden="true" />
           <span>{t(currentItem.labelKey)}</span>
-          <CaretDown size={11} className="shrink-0 opacity-75" aria-hidden="true" />
+          <CaretDown size={11} className="shrink-0 opacity-70" aria-hidden="true" />
         </button>
 
         {menuOpen ? (
@@ -246,7 +244,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
             role="menu"
             aria-label={t('stagePresets.groupLabel')}
             data-testid="wb-stage-compact-menu"
-            className="wb-stage-compact-menu rounded-xl border border-border/35 bg-popover p-1 text-popover-foreground"
+            className="wb-stage-compact-menu rounded-xl border border-border/45 bg-popover p-1 text-popover-foreground"
           >
             {STAGE_ITEMS.map((stage) => {
               const isActive = stage.id === activeStagePreset;
@@ -263,18 +261,16 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
                   className={cn(
                     'wb-stage-compact-item flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium',
                     isActive
-                      ? 'bg-primary/14 text-foreground'
+                      ? 'bg-primary/12 text-foreground'
                       : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
                   )}
                 >
-                  {isActive ? (
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Icon size={13} className="shrink-0 opacity-80" aria-hidden="true" />
-                  )}
+                  <Icon
+                    size={14}
+                    weight={isActive ? 'fill' : 'regular'}
+                    className={cn('shrink-0', isActive ? 'text-[var(--accent-foreground-text)]' : 'opacity-80')}
+                    aria-hidden="true"
+                  />
                   <span>{t(stage.labelKey)}</span>
                 </button>
               );
@@ -291,14 +287,14 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
                     className={cn(
                       'wb-stage-compact-item flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium',
                       dualReaderActive
-                        ? 'bg-primary/14 text-foreground'
+                        ? 'bg-primary/12 text-foreground'
                         : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
                     )}
                   >
                     <Columns
-                      size={13}
+                      size={14}
                       weight={dualReaderActive ? 'fill' : 'regular'}
-                      className="shrink-0"
+                      className={cn('shrink-0', dualReaderActive && 'text-[var(--accent-foreground-text)]')}
                       aria-hidden="true"
                     />
                     <span>{t('stagePresets.toggleDualReader')}</span>
@@ -313,14 +309,14 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
                   className={cn(
                     'wb-stage-compact-item flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium',
                     sidecarActive
-                      ? 'bg-primary/14 text-foreground'
+                      ? 'bg-primary/12 text-foreground'
                       : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
                   )}
                 >
                   <SidebarSimple
-                    size={13}
+                    size={14}
                     weight={sidecarActive ? 'fill' : 'regular'}
-                    className="shrink-0"
+                    className={cn('shrink-0', sidecarActive && 'text-[var(--accent-foreground-text)]')}
                     aria-hidden="true"
                   />
                   <span>{t('stagePresets.toggleSidecar')}</span>
@@ -338,9 +334,7 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
       role="group"
       aria-label={t('stagePresets.groupLabel')}
       data-testid="wb-stage-switcher"
-      className={cn(
-        'wb-stage-switcher rounded-full border border-border/35 bg-background/45 px-0.5 py-0.5 backdrop-blur-sm inline-flex items-center gap-0.5',
-      )}
+      className="wb-stage-switcher inline-flex items-center gap-0.5 px-0.5 py-0.5"
     >
       {STAGE_ITEMS.map((stage) => {
         const isActive = stage.id === activeStagePreset;
@@ -354,21 +348,18 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
             title={t(stage.hintKey)}
             onClick={() => handleSelectStage(stage.id)}
             className={cn(
-              'wb-stage-pill px-1.5 text-xs leading-none font-medium rounded-full inline-flex items-center gap-1 whitespace-nowrap',
+              'wb-stage-pill inline-flex items-center gap-1 px-2 text-xs leading-none font-medium whitespace-nowrap',
               isActive
-                ? 'bg-primary/14 text-foreground'
+                ? 'bg-foreground/10 text-foreground'
                 : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',
             )}
           >
-            {isActive ? (
-              <span
-                data-testid={`wb-stage-dot-${stage.id}`}
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-                aria-hidden="true"
-              />
-            ) : (
-              <Icon size={12} weight="regular" className="shrink-0 opacity-80" aria-hidden="true" />
-            )}
+            <Icon
+              size={12}
+              weight={isActive ? 'fill' : 'regular'}
+              className={cn('shrink-0', isActive ? 'text-[var(--accent-foreground-text)]' : 'opacity-80')}
+              aria-hidden="true"
+            />
             <span>{t(stage.labelKey)}</span>
           </button>
         );
@@ -392,9 +383,9 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
               title={t('stagePresets.toggleDualReader')}
               onClick={handleToggleDualReader}
               className={cn(
-                'wb-stage-sidecar-btn !h-5 !w-5 !p-0 !border-0 rounded-full',
+                'wb-stage-sidecar-btn !h-5 !w-5 !p-0 !border-0',
                 dualReaderActive
-                  ? 'bg-primary/14 text-primary'
+                  ? 'bg-primary/14 text-[var(--accent-foreground-text)]'
                   : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',
               )}
             >
@@ -416,9 +407,9 @@ export const StudyFlowStageSwitcher: React.FC<StudyFlowStageSwitcherProps> = ({
             title={t('stagePresets.toggleSidecar')}
             onClick={handleToggleSidecar}
             className={cn(
-              'wb-stage-sidecar-btn !h-5 !w-5 !p-0 !border-0 rounded-full',
+              'wb-stage-sidecar-btn !h-5 !w-5 !p-0 !border-0',
               sidecarActive
-                ? 'bg-primary/14 text-primary'
+                ? 'bg-primary/14 text-[var(--accent-foreground-text)]'
                 : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',
             )}
           >

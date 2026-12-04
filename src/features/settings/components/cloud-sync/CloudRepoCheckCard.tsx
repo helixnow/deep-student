@@ -32,7 +32,7 @@ export const CloudRepoCheckCard: React.FC<CloudRepoCheckCardProps> = ({
   if (!syncStatus) return null;
 
   return (
-    <div className="border rounded-lg p-4 space-y-3">
+    <div className="border-t border-border/40 pt-4 space-y-3">
       <h4 className="font-medium">
         {t('cloudStorage:repoCheck.title')}
       </h4>

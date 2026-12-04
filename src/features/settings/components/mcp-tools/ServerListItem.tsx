@@ -106,14 +106,14 @@ export function ServerListItem({
   return (
     <div
       className={cn(
-        'rounded-lg overflow-hidden transition-colors duration-200 border border-transparent',
-        isExpanded ? 'bg-muted/30 border-border/40' : 'hover:bg-[var(--interactive-hover)] hover:border-border/20',
+        'overflow-hidden transition-colors duration-150',
+        isExpanded ? 'bg-background/45 rounded-xl my-1' : 'hover:bg-[var(--interactive-hover)] rounded-xl',
         !isBuiltin && !isEnabled && 'opacity-70'
       )}
     >
       {/* 删除确认栏 */}
       {confirmingDelete && (
-        <div className="flex items-center justify-between px-4 py-2.5 bg-destructive/10 border-b border-destructive/20">
+        <div className="flex items-center justify-between px-3 py-2 bg-destructive/10 border-b border-destructive/20">
           <span className="text-xs text-destructive font-medium">
             {t('settings:mcp_descriptions.confirm_delete')}
           </span>
@@ -145,7 +145,7 @@ export function ServerListItem({
           </div>
         </div>
       )}
-      {/* 主行 */}
+      {/* 主行：64–72px 双行横向排布 */}
       <div
         role="button"
         tabIndex={0}
@@ -166,146 +166,163 @@ export function ServerListItem({
         onFocusCapture={() => {
           if (!actionsWarm) setActionsWarm(true);
         }}
-        className={cn(
-          'group relative w-full text-left px-4 py-3 cursor-pointer',
-          'transition-colors duration-100'
-        )}
+        className="group relative flex min-h-16 w-full cursor-pointer items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors duration-100"
       >
-        {/* 主要内容 */}
-        <div className="flex items-start gap-4">
-          {/* 服务器信息 */}
-          <div className="flex-1 min-w-0 space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-medium text-foreground truncate">
-                {displayName}
+        {/* 左侧两行信息 */}
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-medium text-foreground">
+              {displayName}
+            </span>
+            {isBuiltin ? (
+              <span className="flex shrink-0 items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-2xs text-primary">
+                <Lock className="h-2.5 w-2.5" />
+                {t('settings:mcp_server_list.builtin')}
               </span>
-              {isBuiltin && (
-                <span className="text-2xs px-1.5 py-0.5 rounded bg-primary/10 text-primary flex-shrink-0 flex items-center gap-1">
-                  <Lock className="w-2.5 h-2.5" />
-                  {t('settings:mcp_server_list.builtin')}
-                </span>
-              )}
-              {!isBuiltin && (
-                <span className="text-2xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground flex-shrink-0 border border-border/50">
-                  {transportLabel}
-                </span>
-              )}
-              {!isBuiltin && !isEnabled && (
-                <span className="text-2xs px-1.5 py-0.5 rounded bg-warning/10 text-warning flex-shrink-0">
-                  {t('settings:mcp_server_list.disabled_badge')}
-                </span>
-              )}
-            </div>
-            {secondaryLine && (
-              <div className="text-xs text-muted-foreground truncate font-mono opacity-70">
-                {secondaryLine}
-              </div>
+            ) : (
+              <span className="shrink-0 rounded bg-background/70 px-1.5 py-0.5 text-2xs text-muted-foreground">
+                {transportLabel}
+              </span>
             )}
-
-            {/* 工具预览 - 移到服务器信息下方 */}
-            {cachedToolCount > 0 && toolNames.length > 0 && (
-              <div className="pt-1">
-                <div className="text-xs text-muted-foreground truncate opacity-80">
-                  {toolNames.slice(0, 3).join(', ')}{cachedToolCount > 3 ? ' ...' : ''}
-                </div>
-              </div>
+            {!isBuiltin && !isEnabled && (
+              <span className="shrink-0 rounded bg-warning/10 px-1.5 py-0.5 text-2xs text-warning">
+                {t('settings:mcp_server_list.disabled_badge')}
+              </span>
             )}
-
-            {/* 错误信息 */}
-            {status?.error && (
-              <div className="pt-1 flex items-center gap-1.5 text-2xs text-destructive">
-                <WifiSlash className="w-3 h-3" />
-                <span className="truncate">{status.error}</span>
-              </div>
-            )}
+            <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+              <span>{cachedToolCount}</span>{' '}
+              <span>{t('settings:mcp_server_list.tools')}</span>
+            </span>
           </div>
 
-          {/* 右侧区域：启停开关 + 工具数量 + 操作按钮 */}
-          <div className="flex flex-col items-end gap-2 flex-shrink-0">
-            {/* 启停开关：与 agent 的 mcp_server_set_enabled 共享 mcp.tools.list 的 enabled 字段 */}
-            {!isBuiltin && (
-              <span onClick={(e) => e.stopPropagation()}>
-                <Switch
-                  checked={isEnabled}
-                  disabled={toggling}
-                  onCheckedChange={(checked) => {
-                    void (async () => {
-                      if (toggling) return;
-                      setToggling(true);
-                      try {
-                        await onSave({ enabled: checked });
-                      } finally {
-                        if (isMountedRef.current) setToggling(false);
-                      }
-                    })();
-                  }}
-                  aria-label={t('settings:mcp_server_list.toggle_enabled', { name: displayName })}
-                />
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            {status?.error ? (
+              <span className="flex min-w-0 items-center gap-1.5 text-2xs text-destructive">
+                <WifiSlash className="h-3 w-3 shrink-0" />
+                <span className="truncate">{status.error}</span>
               </span>
-            )}
-            {/* 工具数量 */}
-            <div className="text-right">
-              <div className="text-sm font-medium tabular-nums text-foreground">{cachedToolCount}</div>
-              <div className="text-2xs text-muted-foreground">{t('settings:mcp_server_list.tools')}</div>
-            </div>
+            ) : secondaryLine ? (
+              <span className="truncate font-mono opacity-75">
+                {secondaryLine}
+              </span>
+            ) : cachedToolCount > 0 && toolNames.length > 0 ? (
+              <span className="truncate opacity-80">
+                {toolNames.slice(0, 3).join(', ')}{cachedToolCount > 3 ? ' ...' : ''}
+              </span>
+            ) : null}
+          </div>
+        </div>
 
-            {/* 操作按钮 - 移到右下角；触屏（pointer:coarse）无 hover，需常显，
-                隐藏态补 pointer-events-none 防止不可见按钮被误触 */}
-            <div className={cn(
-              'flex items-center gap-1',
-              'transition-opacity duration-100',
+        {/* 右侧单行操作簇 + 启停开关 */}
+        <div className="flex shrink-0 items-center gap-2">
+          <div
+            className={cn(
+              'flex items-center gap-1 transition-opacity duration-100',
               showActions || isExpanded
                 ? 'opacity-100'
                 : 'opacity-0 pointer-events-none [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto'
-            )}>
-              {!(actionsWarm || isExpanded) ? (
-                /* 冷态占位：宽度 = 按钮数 × w-7 + gap-1，首次 hover 挂载真身，无布局跳动 */
-                <div className="h-7" style={{ width: isBuiltin ? 28 : 124 }} aria-hidden="true" />
-              ) : (
+            )}
+          >
+            {!(actionsWarm || isExpanded) ? (
+              <div className="h-7" style={{ width: isBuiltin ? 28 : 124 }} aria-hidden="true" />
+            ) : (
               <>
-              <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); onToggleExpand(expandedPanel === 'preview' ? null : 'preview'); }} className={cn('!h-7 !w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11', expandedPanel === 'preview' && 'text-primary bg-primary/10')} title={t('settings:mcp_descriptions.action_preview')} aria-label={t('settings:mcp_descriptions.action_preview')}>
-                <Eye className="w-3.5 h-3.5" />
-              </DsButton>
-              {!isBuiltin && (
-                <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); onTest(); }} disabled={disableTest || isTesting} className="!h-7 !w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11" title={t('settings:mcp_descriptions.action_test')} aria-label={t('settings:mcp_descriptions.action_test')}>
-                  {isTesting ? (
-                    <ArrowClockwise className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
-                  ) : (
-                    <Flask className="w-3.5 h-3.5" />
-                  )}
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  onClick={(e) => { e.stopPropagation(); onToggleExpand(expandedPanel === 'preview' ? null : 'preview'); }}
+                  className={cn('lg:h-7 lg:w-7', expandedPanel === 'preview' && 'text-primary bg-primary/10')}
+                  title={t('settings:mcp_descriptions.action_preview')}
+                  aria-label={t('settings:mcp_descriptions.action_preview')}
+                >
+                  <Eye className="h-3.5 w-3.5" />
                 </DsButton>
-              )}
-              {isTesting && testStepLabel && (
-                <span className="text-2xs text-muted-foreground whitespace-nowrap">
-                  {testStepLabel}
-                </span>
-              )}
-              {!isBuiltin && (
-                <>
-                  <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); if (onEditInPanel) { onEditInPanel(); } else { onToggleExpand(expandedPanel === 'edit' ? null : 'edit'); } }} className={cn('!h-7 !w-7 [@media(pointer:coarse)]:!h-10 [@media(pointer:coarse)]:!w-10', expandedPanel === 'edit' && 'text-primary bg-primary/10')} title={t('settings:mcp_descriptions.action_edit')} aria-label={t('settings:a11y.edit')}>
-                    <PencilSimple className="w-3.5 h-3.5" />
+                {!isBuiltin && (
+                  <DsButton
+                    variant="ghost"
+                    size="icon"
+                    iconOnly
+                    onClick={(e) => { e.stopPropagation(); onTest(); }}
+                    disabled={disableTest || isTesting}
+                    className="lg:h-7 lg:w-7"
+                    title={t('settings:mcp_descriptions.action_test')}
+                    aria-label={t('settings:mcp_descriptions.action_test')}
+                  >
+                    {isTesting ? (
+                      <ArrowClockwise className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Flask className="h-3.5 w-3.5" />
+                    )}
                   </DsButton>
-                  <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); setConfirmingDelete(true); }} className="!h-7 !w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 hover:text-destructive" title={t('settings:mcp_descriptions.action_delete')} aria-label={t('settings:a11y.delete')}>
-                    <Trash className="w-3.5 h-3.5" />
-                  </DsButton>
-                </>
-              )}
+                )}
+                {isTesting && testStepLabel && (
+                  <span className="whitespace-nowrap text-2xs text-muted-foreground">
+                    {testStepLabel}
+                  </span>
+                )}
+                {!isBuiltin && (
+                  <>
+                    <DsButton
+                      variant="ghost"
+                      size="icon"
+                      iconOnly
+                      onClick={(e) => { e.stopPropagation(); if (onEditInPanel) { onEditInPanel(); } else { onToggleExpand(expandedPanel === 'edit' ? null : 'edit'); } }}
+                      className={cn('lg:h-7 lg:w-7', expandedPanel === 'edit' && 'text-primary bg-primary/10')}
+                      title={t('settings:mcp_descriptions.action_edit')}
+                      aria-label={t('settings:a11y.edit')}
+                    >
+                      <PencilSimple className="h-3.5 w-3.5" />
+                    </DsButton>
+                    <DsButton
+                      variant="ghost"
+                      size="icon"
+                      iconOnly
+                      onClick={(e) => { e.stopPropagation(); setConfirmingDelete(true); }}
+                      className="lg:h-7 lg:w-7 hover:text-destructive"
+                      title={t('settings:mcp_descriptions.action_delete')}
+                      aria-label={t('settings:a11y.delete')}
+                    >
+                      <Trash className="h-3.5 w-3.5" />
+                    </DsButton>
+                  </>
+                )}
               </>
-              )}
-            </div>
+            )}
           </div>
+
+          {!isBuiltin && (
+            <span onClick={(e) => e.stopPropagation()}>
+              <Switch
+                checked={isEnabled}
+                disabled={toggling}
+                onCheckedChange={(checked) => {
+                  void (async () => {
+                    if (toggling) return;
+                    setToggling(true);
+                    try {
+                      await onSave({ enabled: checked });
+                    } finally {
+                      if (isMountedRef.current) setToggling(false);
+                    }
+                  })();
+                }}
+                aria-label={t('settings:mcp_server_list.toggle_enabled', { name: displayName })}
+              />
+            </span>
+          )}
         </div>
       </div>
 
       {/* 展开区域 - 仅预览 */}
       {isExpanded && expandedPanel === 'preview' && (
-        <div className="border-t border-border/40 bg-muted/20">
+        <div className="border-t border-border/40 px-3 py-3">
           <ServerPreviewPanel server={server} toolNames={toolNames} cachedToolCount={cachedToolCount} />
         </div>
       )}
       {/* 展开区域 - 编辑 */}
       {isExpanded && expandedPanel === 'edit' && (
-        <div className="border-t border-border/40 bg-muted/20">
+        <div className="border-t border-border/40 px-3 py-3">
           <ServerEditPanel server={server} onSave={onSave} onClose={() => onToggleExpand(null)} />
         </div>
       )}

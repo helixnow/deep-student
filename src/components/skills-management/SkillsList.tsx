@@ -141,7 +141,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
               {t('skills:selector.loading')}
             </p>
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" aria-hidden="true">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-3.5" aria-hidden="true">
             {[0, 1, 2].map((index) => (
               <div
                 key={index}
@@ -172,7 +172,7 @@ export const SkillsList: React.FC<SkillsListProps> = ({
   }
 
   return (
-    <div className={cn('grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-3 lg:gap-5', className)}>
+    <div className={cn('grid grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-3.5', className)}>
       {skills.map((skill) => {
         const isDefaultEnabled = defaultSkillIds.includes(skill.id);
         const isSelected = selectedSkillId === skill.id;
@@ -291,40 +291,34 @@ export const SkillsList: React.FC<SkillsListProps> = ({
               </p>
             </div>
 
-            {/* 底部标签栏 */}
+            {/* 底部标签栏：左侧收敛为单状态徽标，右侧主启停 + 编辑/更多 */}
             <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[color:var(--shell-workspace-border)] pt-2.5 sm:mt-3 sm:pt-3">
-              <div className={cn('flex min-w-0 items-center gap-1.5 sm:gap-2', isDisabledSkill && 'opacity-60')}>
-                {/* 位置标签 */}
-                <SkillPackageSummary skill={skill} variant="card" />
-
-                {/* 停用标记 */}
-                {isDisabledSkill && (
+              <div className={cn('flex min-w-0 items-center gap-1.5', isDisabledSkill && 'opacity-60')}>
+                {isDisabledSkill && !isUntrustedExternal ? (
                   <div
                     className="study-shell-badge study-shell-badge--borderless text-2xs"
                     title={t('skills:package.disabled_hint')}
                   >
                     {t('skills:package.disabled_badge')}
                   </div>
-                )}
-
-                {/* 自定义标记 */}
-                {isBuiltin && isCustomized && (
+                ) : isBuiltin && isCustomized ? (
                   <div className="study-shell-badge study-shell-badge--warning study-shell-badge--borderless text-2xs">
                     {t('skills:management.customized')}
                   </div>
+                ) : (
+                  <SkillPackageSummary skill={skill} variant="card" />
                 )}
               </div>
 
               {/* 右下角操作按钮 */}
               <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                {/* 停用/启用开关（仅已信任/内置技能显示；未信任外部技能统一由左侧「信任此技能」主按钮接管，避免同时出现「待信任（未注入）」与「停用」的矛盾双态） */}
                 {!isUntrustedExternal && (
                   <DsButton
                     variant="ghost"
                     size="sm"
                     data-testid={`skill-card-toggle-${skill.id}`}
                     className={cn(
-                      '!h-auto !rounded-lg !px-2.5 !py-1 max-lg:!h-9 max-lg:!px-2.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!px-2.5 text-xs font-medium',
+                      'lg:h-7 rounded-lg px-2.5 text-xs font-medium',
                       isDisabledSkill
                         ? 'border-primary/35 bg-primary/10 text-primary hover:bg-primary/20'
                         : 'border-border/60 bg-background/40 text-muted-foreground hover:text-foreground',
@@ -346,13 +340,13 @@ export const SkillsList: React.FC<SkillsListProps> = ({
                       : t('skills:package.disable')}
                   </DsButton>
                 )}
-                <DsButton variant="ghost" size="icon" iconOnly className="!h-9 !w-9 !p-1.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 text-muted-foreground/70 hover:text-foreground" onClick={() => { const cardEl = cardRefs.current[skill.id]; const rect = cardEl?.getBoundingClientRect(); onEdit(skill, rect); }} title={t('common:actions.edit')} aria-label={t('common:actions.edit')}>
+                <DsButton variant="ghost" size="icon" iconOnly className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground" onClick={() => { const cardEl = cardRefs.current[skill.id]; const rect = cardEl?.getBoundingClientRect(); onEdit(skill, rect); }} title={t('common:actions.edit')} aria-label={t('common:actions.edit')}>
                   <Pencil size={15} />
                 </DsButton>
 
                 <AppMenu>
                   <AppMenuTrigger asChild>
-                    <DsButton variant="ghost" size="icon" iconOnly data-testid={`skill-card-more-${skill.id}`} className="!h-9 !w-9 !p-1.5 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11 text-muted-foreground/70 hover:text-foreground" title={t('common:more')} aria-label={t('common:more')}>
+                    <DsButton variant="ghost" size="icon" iconOnly data-testid={`skill-card-more-${skill.id}`} className="lg:h-7 lg:w-7 p-1.5 text-muted-foreground/70 hover:text-foreground" title={t('common:more')} aria-label={t('common:more')}>
                       <DotsThree size={16} />
                     </DsButton>
                   </AppMenuTrigger>

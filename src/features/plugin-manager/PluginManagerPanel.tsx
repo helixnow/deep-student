@@ -63,8 +63,8 @@ export interface PluginManagerPanelProps {
 
 /** 空/加载文案：与设置页其它分区一致的安静小字。 */
 const LIST_EMPTY_CLASS = 'px-1 py-2.5 text-sm text-muted-foreground';
-/** 粗指针（触屏）保底 44px 命中高度，与设置页按钮写法一致。 */
-const COARSE_TOUCH = '[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]';
+/** DsButton 已内置粗指针保底高度，此处保留空串常量以维持桌面紧凑布局。 */
+const COARSE_TOUCH = '';
 const GROUP_ICONS = { ChatCircle, BookOpen, MagnifyingGlass, Wrench, Package, PuzzlePiece } as const;
 /** 对话开场白：点一下，带着这句话进插件工坊（只填进输入框，由用户自己发送）。 */
 const STARTERS = ['app', 'selection', 'tool'] as const;
@@ -707,11 +707,11 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
         <WorkshopComposer workshop={workshop} disabled={safeMode} safeMode={safeMode} />
 
         {/* 一条轻的工具栏：搜索 + 范围 + 导入/安全模式入口（单一权威入口）。 */}
-        <div role="search" data-testid="plugin-toolbar" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+        <div role="search" data-testid="plugin-toolbar" className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-2">
           <div className="relative min-w-[12rem] flex-1">
             <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" aria-hidden="true" />
             <Input value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('manager.search')}
-              placeholder={t('manager.search')} className="!pl-9" />
+              placeholder={t('manager.search')} className="h-8 !pl-9 text-xs sm:text-sm" />
           </div>
           <SegmentedControl<PluginFilter> ariaLabel={t('manager.filterLabel')} value={filter} onValueChange={setFilter} size="compact" className="max-w-full flex-wrap"
             options={pluginFiltersForMode(safeMode).map((value) => ({ value, label: t(`manager.filters.${value}`) }))} />
@@ -727,7 +727,7 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
               title={<>{t('mine.title')}<SectionCount testId="plugin-count-community" count={community.length} /></>} />
             {community.length ? (
               <div role="list" aria-label={t('mine.title')} data-testid="plugin-mine-grid"
-                className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))] gap-3">
+                className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-3">
                 {community.map((plugin) => {
                   const fact = facts(plugin);
                   return (
@@ -742,14 +742,14 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
                 })}
               </div>
             ) : (
-              <div data-testid="plugin-mine-empty" className="flex min-w-0 flex-col items-center gap-2 rounded-2xl bg-muted px-4 py-8 text-center">
+              <div data-testid="plugin-mine-empty" className="flex min-w-0 flex-col items-center gap-1.5 rounded-2xl bg-muted px-4 py-6 text-center">
                 <PuzzlePiece className="size-5 text-muted-foreground/70" aria-hidden="true" />
                 <p className="text-sm font-medium text-foreground">{t('mine.emptyTitle')}</p>
                 <p className="max-w-md text-xs leading-relaxed text-muted-foreground">{t('mine.emptyDescription')}</p>
               </div>
             )}
             {workshop?.creations ? (
-              <div className="mt-3 min-w-0">
+              <div className="mt-2.5 min-w-0">
                 <DsButton variant="ghost" size="sm" aria-expanded={creationsOpen} aria-controls={creationsId} data-testid="plugin-creations-toggle"
                   className={cn('gap-1.5 text-muted-foreground', COARSE_TOUCH)}
                   onClick={() => { userToggledCreationsRef.current = true; setCreationsOpen((open) => !open); }}>
@@ -764,25 +764,23 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
         ) : null}
 
         {!listLoading && showStarters ? (
-          <section data-testid="plugin-starters" className="min-w-0">
-            <GroupTitle title={t('starters.title')} description={t('starters.description')} />
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <section data-testid="plugin-starters" aria-label={t('starters.title')} className="min-w-0 pt-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {STARTERS.map((starter) => (
                 <DsButton key={starter} variant="outline" size="sm" data-testid="plugin-starter" data-starter={starter}
                   disabled={!workshop} onClick={() => workshop?.onCreate(t(`starters.${starter}`))}
-                  className={cn('!h-auto min-h-9 max-w-full gap-1.5 !whitespace-normal !rounded-full bg-muted !px-3.5 !py-1.5 text-left', COARSE_TOUCH)}>
+                  className={cn('!h-auto min-h-8 max-w-full gap-1.5 !whitespace-normal !rounded-full bg-muted !px-3 !py-1 text-xs text-left', COARSE_TOUCH)}>
                   <PuzzlePiece className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <span className="min-w-0 [overflow-wrap:anywhere]">{t(`starters.${starter}`)}</span>
                 </DsButton>
               ))}
               <DsButton variant="ghost" size="sm" data-testid="plugin-create" disabled={!workshop}
-                // 与开场白同一种胶囊：一样可点，图标换成笔，表示「自己写」。
-                className={cn('!h-auto min-h-9 max-w-full gap-1.5 !rounded-full bg-muted !px-3.5 !py-1.5 text-muted-foreground', COARSE_TOUCH)} onClick={() => workshop?.onCreate()}>
+                className={cn('!h-auto min-h-8 max-w-full gap-1.5 !rounded-full bg-muted !px-3 !py-1 text-xs text-muted-foreground', COARSE_TOUCH)} onClick={() => workshop?.onCreate()}>
                 <PencilSimple className="size-3.5 shrink-0" aria-hidden="true" />
                 {t('manager.create')}
               </DsButton>
             </div>
-            {!workshop ? <p className="mt-2 px-1 text-xs text-muted-foreground" data-testid="plugin-workshop-pending">{t('manager.workshopPending')}</p> : null}
+            {!workshop ? <p className="mt-1.5 px-1 text-xs text-muted-foreground" data-testid="plugin-workshop-pending">{t('manager.workshopPending')}</p> : null}
           </section>
         ) : null}
 

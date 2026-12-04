@@ -61,13 +61,19 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
     } finally { setSending(false); }
   };
 
+  const [focused, setFocused] = useState(false);
+  const expanded = focused || prompt.trim().length > 0 || Boolean(error);
+
   return (
     <form
-      className="space-y-3 rounded-2xl border border-border bg-background p-4"
+      className={cn(
+        'rounded-xl border border-border/60 bg-background transition-colors',
+        expanded ? 'space-y-2.5 p-3' : 'p-2',
+      )}
       data-testid="workshop-composer"
       onSubmit={event => { event.preventDefault(); void submit(); }}
     >
-      <label htmlFor={id} className="block text-base font-semibold">{t('workshop.composer.title')}</label>
+      <label htmlFor={id} className="sr-only">{t('workshop.composer.title')}</label>
       {statusMessage ? (
         <div
           id={statusId}
@@ -75,10 +81,10 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
           data-testid="workshop-composer-status"
           data-reason={statusKind ?? undefined}
           className={cn(
-            'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed',
+            'mb-2 flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs leading-relaxed',
             statusKind === 'safe-mode'
               ? 'border-warning/30 bg-warning/10 text-warning'
-              : 'border-border bg-muted/60 text-muted-foreground',
+              : 'border-border/60 bg-muted/50 text-muted-foreground',
           )}
         >
           {statusKind === 'safe-mode'
@@ -89,31 +95,42 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
           </span>
         </div>
       ) : null}
-      <Textarea
-        id={id}
-        data-testid="workshop-request"
-        value={prompt}
-        onChange={event => setPrompt(event.target.value)}
-        placeholder={t('workshop.composer.placeholder')}
-        rows={3}
-        disabled={inputDisabled}
-        aria-describedby={statusMessage ? statusId : undefined}
-        onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void submit(); } }}
-      />
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">{t('workshop.composer.description')}</p>
-        <DsButton
-          type="submit"
-          variant="primary"
-          disabled={!prompt.trim() || !canSubmit || sending}
+      <div className={cn('flex gap-2', expanded ? 'flex-col' : 'items-center')}>
+        <Textarea
+          id={id}
+          data-testid="workshop-request"
+          value={prompt}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onChange={event => setPrompt(event.target.value)}
+          placeholder={t('workshop.composer.placeholder')}
+          rows={expanded ? 3 : 1}
+          disabled={inputDisabled}
           aria-describedby={statusMessage ? statusId : undefined}
-          data-testid="workshop-submit"
-        >
-          <Sparkle className="mr-1.5 size-4" aria-hidden="true" />
-          {t(sending ? 'workshop.composer.sending' : 'workshop.composer.submit')}
-        </DsButton>
+          className={cn(
+            'min-w-0 flex-1 resize-none border-transparent bg-muted/35 text-sm focus-visible:border-border focus-visible:bg-background',
+            !expanded && 'min-h-8 py-1.5',
+          )}
+          onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void submit(); } }}
+        />
+        <div className={cn('flex items-center gap-3', expanded ? 'flex-wrap justify-between' : 'shrink-0')}>
+          {expanded && (
+            <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">{t('workshop.composer.description')}</p>
+          )}
+          <DsButton
+            type="submit"
+            variant="primary"
+            size="sm"
+            disabled={!prompt.trim() || !canSubmit || sending}
+            aria-describedby={statusMessage ? statusId : undefined}
+            data-testid="workshop-submit"
+          >
+            <Sparkle className="mr-1 size-3.5" aria-hidden="true" />
+            {t(sending ? 'workshop.composer.sending' : 'workshop.composer.submit')}
+          </DsButton>
+        </div>
       </div>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     </form>
   );
 }

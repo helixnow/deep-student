@@ -323,7 +323,7 @@ describe('双击标题栏（按设置分发）', () => {
 });
 
 describe('移动端 / 触屏三键真实命中框（360px 回归）', () => {
-  it('WindowTitleBar.css 在 coarse / <= 640px 下将标题栏增至 44px、扩大真实 button 命中框至 44×44px 并保持居中 12px 圆点与 140px 避让', () => {
+  it('WindowTitleBar.css 在 coarse / <= 640px 下将标题栏增至 44px、扩大真实 button 命中框至 44×44px，并在 <= 640px 下收敛为单关闭键与右侧窗口菜单', () => {
     const css = readFileSync(
       resolve(__dirname, '../WindowTitleBar.css'),
       'utf8',
@@ -340,6 +340,8 @@ describe('移动端 / 触屏三键真实命中框（360px 回归）', () => {
     expect(mobileBlock).toContain('height: var(--wb-traffic-size, 12px);');
     expect(mobileBlock).toContain('.wb-titlebar.wb-title-bar .wb-traffic-zoom-wrap');
     expect(mobileBlock).toContain('left: 140px;');
+    expect(mobileBlock).toContain('@media (max-width: 640px)');
+    expect(mobileBlock).toContain('.wb-titlebar.wb-title-bar .wb-traffic-min');
   });
 });
 

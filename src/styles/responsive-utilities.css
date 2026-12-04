@@ -57,39 +57,34 @@
 /* 767.98px 与 useBreakpoint 的 not (min-width: 768px) 判定对齐：
    Android 显示缩放/分屏下视口宽可能为 767.x 的小数，767px 整数上限会漏判 */
 @media (max-width: 767.98px) {
-  /* 移动 header 顶部保留一段实色，向内容区自然淡出，避免硬边压住首行内容 */
+  /* 移动顶栏背景交由 MobileProgressiveBlurBar 单源渐进模糊渲染，消除双层渐变接缝 */
   [data-mobile-shell='header'] {
-    background: linear-gradient(
-      to bottom,
-      var(--shell-titlebar-surface) 0%,
-      transparent 100%
-    ) !important;
+    background: transparent !important;
     border-bottom-color: transparent !important;
   }
 
   [data-mobile-shell='floating-sidebar-trigger'] [data-mobile-floating-menu-button] {
     background: color-mix(in srgb, var(--shell-titlebar-surface) 88%, transparent) !important;
     color: var(--shell-navigation-foreground) !important;
-    box-shadow: 0 8px 20px -16px hsl(var(--shadow-base) / 0.45) !important;
+    box-shadow: 0 8px 20px -16px hsl(var(--shadow-base) / 45%) !important;
   }
 
-  /* 移动抽屉是独立的导航层：用导航表面与工作区区分，并在右缘保留浮层边界。
-     启用 inline-size 容器查询，让字体、图标、行高与底部 Dock 按抽屉实际宽度等比缩放。 */
+  /* 移动抽屉锁定语义字阶（18/15/12px，行高 44px，底部磁贴 52px），彻底清除 cqi 引发的 20px 字号膨胀 */
   [data-mobile-unified-drawer] {
     container-type: inline-size;
     --md-brand-size: 18px;
     --md-brand-mark: 22px;
-    --md-row-size: clamp(17.5px, 5.4cqi, 20px);
+    --md-row-size: 15px;
     --md-row-icon: 18px;
-    --md-meta-size: clamp(14px, 4.3cqi, 16px);
+    --md-meta-size: 12px;
     --md-row-height: 44px;
     --md-dock-icon: 20px;
-    --md-dock-label: clamp(14px, 4.3cqi, 16px);
+    --md-dock-label: 12px;
     --md-dock-tile-height: 52px;
     background: var(--shell-navigation-surface) !important;
     color: var(--shell-navigation-foreground) !important;
     border-right: 1px solid var(--shell-navigation-border) !important;
-    box-shadow: 8px 0 24px -18px hsl(var(--shadow-base) / 0.48) !important;
+    box-shadow: 8px 0 24px -18px hsl(var(--shadow-base) / 48%) !important;
   }
 
   [data-mobile-unified-drawer] [data-mobile-drawer-page] > *,

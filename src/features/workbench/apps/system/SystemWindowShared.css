@@ -90,7 +90,7 @@
 }
 
 .wb-sys-skel-aside {
-  width: var(--wb-sidebar-width, 272px);
+  width: var(--wb-sidebar-width, 244px);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -130,7 +130,7 @@
 
 /* 中窗骨架：侧栏骨架同步收窄，加载完成零跳变 */
 [data-wb-sys-size='medium'] .wb-sys-skel-aside {
-  width: var(--wb-sidebar-width-medium, 240px);
+  width: var(--wb-sidebar-width-medium, 216px);
 }
 
 /* 窄窗骨架：侧栏骨架随之收起，与真实布局对齐 */
@@ -172,7 +172,7 @@
 }
 
 .wb-sys-aside {
-  width: var(--wb-sidebar-width, 272px);
+  width: var(--wb-sidebar-width, 244px);
   flex-shrink: 0;
   min-height: 0;
   overflow: hidden;
@@ -190,13 +190,13 @@
 
 /* 中窗：侧栏收窄，还内容一口气 */
 [data-wb-sys-size='medium'] .wb-sys-aside {
-  width: var(--wb-sidebar-width-medium, 240px);
+  width: var(--wb-sidebar-width-medium, 216px);
 }
 
 /* 设置中窗（如 768×1024 平板）：限制侧栏占比，为外观/表单内容留足水平空间 */
 [data-wb-sys-app='settings'][data-wb-sys-size='medium'] .wb-sys-aside,
 [data-wb-sys-app='settings'][data-wb-sys-size='medium'] .wb-sys-skel-aside {
-  width: min(var(--wb-sidebar-width-medium, 240px), 28%);
+  width: min(var(--wb-sidebar-width-medium, 216px), 28%);
 }
 
 /* 窗口内的 legacy Shell 侧栏组件（SettingsSidebar / TodoShellSidebar 等）
@@ -294,6 +294,26 @@
   /* 焦点环统一走 O1 token（minimal 档不降级，属 a11y） */
   outline: 2px solid var(--wb-focus-ring-color, hsl(var(--primary) / 65%));
   outline-offset: 1px;
+}
+
+.wb-sys-titlebar-drawer-handle {
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  pointer-events: auto;
+}
+
+@media (pointer: coarse) {
+  .wb-sys-titlebar-drawer-handle {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 /* ---- 遮罩 ---- */

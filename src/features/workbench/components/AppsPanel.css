@@ -67,12 +67,12 @@
   width: min(720px, 100%);
   max-height: min(560px, 100%);
   min-height: 0;
-  border-radius: var(--wb-radius-xl, 18px);
+  border-radius: var(--wb-radius-xl, 22px);
   /* 内缘四边高光（--wb-glass-edge）+ 中央玻璃件 overlay 阴影档
    *（--wb-dock-shadow 是 Dock 条专用，层级语义不同） */
   box-shadow:
     var(--wb-glass-edge),
-    var(--wb-shadow-overlay, 0 32px 96px hsl(var(--shadow-base, 0 0% 0%) / 0.30));
+    var(--wb-shadow-overlay, 0 32px 96px hsl(var(--shadow-base, 0 0% 0%) / 30%));
   color: var(--wb-titlebar-fg, inherit);
   opacity: 0;
   transform: translateY(10px) scale(0.97);
@@ -93,83 +93,34 @@
   background-color: var(--wb-glass-liquid-bg-strong, var(--wb-glass-bg-strong));
 }
 
-/* ==== 头部 / 搜索 ======================================================= */
-
-.wb-apps-header {
-  position: relative;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 14px 16px 10px;
-  flex: none;
-}
-
-.wb-apps-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  flex: 1;
-  min-width: 0;
-}
-
-.wb-apps-close {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  flex: none;
-  border: none;
-  border-radius: 50%;
-  background: color-mix(in hsl, hsl(var(--muted-foreground)) 16%, transparent 84%);
-  color: inherit;
-  cursor: pointer;
-  opacity: 0.75;
-  transition:
-    opacity var(--wb-apps-duration) var(--wb-apps-ease),
-    transform var(--wb-apps-duration) var(--wb-apps-ease);
-}
-
-.wb-apps-close:hover {
-  opacity: 1;
-}
-
-.wb-apps-close:active {
-  transform: scale(0.92);
-}
-
-.wb-apps-close:focus-visible {
-  outline: none;
-  opacity: 1;
-  box-shadow: var(--wb-focus-ring);
-}
+/* ==== 置顶无框搜索条 ==================================================== */
 
 .wb-apps-search-wrap {
   position: relative;
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin: 0 16px 12px;
-  padding: 8px 12px;
+  gap: 10px;
+  min-height: 48px;
+  margin: 0;
+  padding: 0 14px 0 16px;
   flex: none;
-  border-radius: 10px;
+  border-radius: 0;
   pointer-events: auto;
-  /* 玻璃面搜索框：低透明墨色 inset + 发丝边框，不用实色灰底 */
-  border: 1px solid color-mix(in hsl, hsl(var(--border)) 60%, transparent 40%);
-  background: color-mix(in hsl, hsl(var(--foreground)) 5%, transparent 95%);
+  border: 0;
+  border-bottom: 1px solid color-mix(in hsl, var(--wb-glass-border, hsl(var(--border))) 65%, transparent 35%);
+  background: transparent;
 }
 
-/* 聚焦态描边走独立伪元素的 opacity 淡入（动画纪律：仅 transform/opacity） */
+/* 聚焦态底边高亮细线（动画纪律：仅 transform/opacity） */
 .wb-apps-search-wrap::after {
   content: '';
   position: absolute;
-  inset: -1px;
-  border-radius: inherit;
-  border: 1px solid var(--wb-focus-ring-color, hsl(var(--primary) / 0.65));
-  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.14);
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 1px;
+  background: var(--wb-focus-ring-color, hsl(var(--primary) / 65%));
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--wb-apps-duration) var(--wb-apps-ease);
@@ -407,6 +358,24 @@
   height: 31px;
 }
 
+/* 非应用快捷动作/资源/会话行：撤除白瓷投影方盒，统一轻量 18px 线框图标 */
+.wb-apps-item.wb-apps-command .wb-apps-item-icon,
+:root.dark .wb-apps-item.wb-apps-command .wb-apps-item-icon {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  box-shadow: none;
+  color: hsl(var(--muted-foreground));
+  font-size: 18px;
+}
+
+.wb-apps-item.wb-apps-command .wb-apps-item-icon > svg {
+  width: 18px;
+  height: 18px;
+}
+
 .wb-apps-item-name {
   font-size: 12px;
   font-weight: 500;
@@ -513,7 +482,7 @@
   background: color-mix(in hsl, hsl(var(--muted-foreground)) 8%, transparent 92%);
   box-shadow: inset 0 -1px 0 color-mix(in hsl, hsl(var(--border)) 55%, transparent 45%);
   font-family: inherit;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -524,16 +493,11 @@
   .wb-apps-grid .wb-apps-item[data-wb-apps-active='true'] .wb-apps-item-icon {
     transform: none;
   }
-
-  .wb-apps-close:active {
-    transform: none;
-  }
 }
 
 :root[data-wb-material='minimal'] .wb-apps-item:active,
 :root[data-wb-material='minimal'] .wb-apps-item .wb-apps-item-icon,
-:root[data-wb-material='minimal'] .wb-apps-grid .wb-apps-item:hover .wb-apps-item-icon,
-:root[data-wb-material='minimal'] .wb-apps-close:active {
+:root[data-wb-material='minimal'] .wb-apps-grid .wb-apps-item:hover .wb-apps-item-icon {
   transform: none;
 }
 
@@ -582,19 +546,15 @@
   border-radius: 5px;
   background: color-mix(in hsl, hsl(var(--muted-foreground)) 8%, transparent 92%);
   font-family: inherit;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
   color: hsl(var(--muted-foreground));
 }
 
 /* ==== 触屏命中区（pointer: coarse） ====================================== */
 
-/* 桌面细指针保持 24/28 密度；触屏把关闭/视图切换升到 44×44 最小命中区 */
+/* 桌面细指针保持紧凑密度；触屏把视图切换升到 44×44 最小命中区 */
 @media (pointer: coarse) {
-  .wb-apps-close {
-    min-width: 44px;
-    min-height: 44px;
-  }
 
   .wb-apps-view-btn {
     min-width: 44px;

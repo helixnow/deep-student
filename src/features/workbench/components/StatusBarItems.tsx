@@ -127,16 +127,17 @@ const SyncConflictStatusItem: React.FC<{ onBeforeNavigate?: () => void }> = ({
       type="button"
       variant="ghost"
       size="sm"
-      className="wb-menubar-item bg-warning/15 text-warning hover:bg-warning/25"
+      className="wb-menubar-item"
       data-testid="global-sync-conflict-badge"
       data-wb-status-item="syncConflicts"
       aria-label={conflictLabel}
       title={conflictLabel}
       onClick={() => launchSyncConflicts(onBeforeNavigate)}
     >
+      <span className="wb-menubar-status-dot" data-tone="warning" aria-hidden="true" />
       <Warning size={14} weight="duotone" className="wb-menubar-item-icon" aria-hidden />
       <span
-        className="wb-menubar-item-tag hidden lg:inline text-2xs font-medium"
+        className="wb-menubar-item-tag sr-only"
         data-testid="wb-menubar-sync-conflicts-tag"
         aria-hidden="true"
       >
@@ -177,10 +178,7 @@ const PomodoroStatusItem: React.FC<{ onBeforeNavigate?: () => void }> = ({
   return (
     <button
       type="button"
-      className={cn(
-        'wb-menubar-item',
-        paused ? 'bg-muted/40' : isBreak ? 'bg-success/10' : 'bg-primary/10',
-      )}
+      className="wb-menubar-item"
       data-testid="wb-menubar-pomodoro"
       data-wb-status-item="pomodoro"
       data-status={paused ? 'paused' : isBreak ? 'break' : 'focus'}
@@ -191,9 +189,10 @@ const PomodoroStatusItem: React.FC<{ onBeforeNavigate?: () => void }> = ({
         launchApp('pomodoro');
       }}
     >
+      {!paused ? <span className="wb-menubar-status-dot" aria-hidden="true" /> : null}
       <Timer size={14} weight="duotone" className="wb-menubar-item-icon" aria-hidden />
       <span
-        className="wb-menubar-item-tag hidden xl:inline text-2xs opacity-80"
+        className="wb-menubar-item-tag sr-only"
         data-testid="wb-menubar-pomodoro-tag"
         aria-hidden="true"
       >
@@ -283,7 +282,7 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
       {dueCount > 0 ? (
         <button
           type="button"
-          className="wb-menubar-item bg-warning/10"
+          className="wb-menubar-item"
           data-testid="wb-menubar-flashcards"
           data-wb-status-item="flashcards"
           aria-label={flashcardsLabel}
@@ -293,9 +292,10 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
             launchFlashcardsDue();
           }}
         >
+          <span className="wb-menubar-status-dot" aria-hidden="true" />
           <Stack size={14} weight="duotone" className="wb-menubar-item-icon" aria-hidden />
           <span
-            className="wb-menubar-item-tag hidden xl:inline text-2xs opacity-80"
+            className="wb-menubar-item-tag sr-only"
             data-testid="wb-menubar-flashcards-tag"
             aria-hidden="true"
           >
@@ -308,7 +308,7 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
       {taskCount > 0 ? (
         <button
           type="button"
-          className="wb-menubar-item bg-primary/10"
+          className="wb-menubar-item"
           data-testid="wb-menubar-anki-tasks"
           data-wb-status-item="ankiTasks"
           aria-label={tasksLabel}
@@ -318,9 +318,10 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
             launchApp('taskDashboard');
           }}
         >
+          <span className="wb-menubar-status-dot" aria-hidden="true" />
           <ChartBar size={14} weight="duotone" className="wb-menubar-item-icon" aria-hidden />
           <span
-            className="wb-menubar-item-tag hidden xl:inline text-2xs opacity-80"
+            className="wb-menubar-item-tag sr-only"
             data-testid="wb-menubar-anki-tasks-tag"
             aria-hidden="true"
           >
@@ -332,14 +333,7 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
 
       <button
         type="button"
-        className={cn(
-          'wb-menubar-item',
-          runningCount > 0
-            ? 'bg-primary/10'
-            : failedCount > 0
-              ? 'bg-destructive/10'
-              : undefined,
-        )}
+        className={cn('wb-menubar-item')}
         data-testid="wb-menubar-automations"
         data-wb-status-item="automations"
         data-status={runningCount > 0 ? 'running' : failedCount > 0 ? 'error' : 'idle'}
@@ -362,12 +356,7 @@ export const StatusBarItems: React.FC<StatusBarItemsProps> = ({
         </span>
         {automationTag ? (
           <span
-            className={cn(
-              'wb-menubar-item-tag text-2xs',
-              runningCount > 0 || failedCount > 0
-                ? 'hidden lg:inline opacity-85'
-                : 'hidden xl:inline opacity-75',
-            )}
+            className="wb-menubar-item-tag sr-only"
             data-testid="wb-menubar-automations-tag"
             aria-hidden="true"
           >

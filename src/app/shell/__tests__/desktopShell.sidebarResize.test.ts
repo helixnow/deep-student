@@ -9,12 +9,12 @@ import {
 } from '../desktopShell';
 
 describe('desktop sidebar resize rules', () => {
-  it('uses a roomier balanced default width', () => {
-    expect(DESKTOP_SHELL.navigationWidth).toBe(320);
+  it('uses a balanced 256px default width', () => {
+    expect(DESKTOP_SHELL.navigationWidth).toBe(256);
   });
 
   it('uses a larger practical free-resize range', () => {
-    expect(DESKTOP_SHELL.navigationMinWidth).toBe(260);
+    expect(DESKTOP_SHELL.navigationMinWidth).toBe(240);
     expect(DESKTOP_SHELL.navigationMaxWidth).toBe(480);
     expect(DESKTOP_SHELL.minMainWorkspaceWidth).toBe(480);
     expect(DESKTOP_SHELL.navigationCloseSnapWidth).toBe(180);
@@ -80,13 +80,13 @@ describe('desktop sidebar resize rules', () => {
     expect(getShellSidebarMaxWidth(1200)).toBe(408);
     expect(getShellSidebarMaxWidth(1000)).toBe(340);
     expect(getShellSidebarMaxWidth(800)).toBe(272);
-    expect(getShellSidebarMaxWidth(700)).toBe(260);
+    expect(getShellSidebarMaxWidth(700)).toBe(240);
 
     expect(getShellSidebarDragLayout(600, 272, 1440).trackWidth).toBe(480);
     expect(getShellSidebarDragLayout(600, 272, 800).trackWidth).toBe(272);
 
     expect(shouldAutoCollapseSidebarForViewport(960)).toBe(false);
-    expect(shouldAutoCollapseSidebarForViewport(740)).toBe(false);
-    expect(shouldAutoCollapseSidebarForViewport(739)).toBe(true);
+    expect(shouldAutoCollapseSidebarForViewport(720)).toBe(false);
+    expect(shouldAutoCollapseSidebarForViewport(719)).toBe(true);
   });
 });

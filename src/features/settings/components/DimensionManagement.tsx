@@ -22,7 +22,6 @@ import {
   Trash,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { Badge } from '@/components/ui/shad/Badge';
 import { cn } from '@/lib/utils';
@@ -359,14 +358,25 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
     <section className="@container/dims min-w-0">
       <GroupTitle
         title={t('settings:dimension_management.title')}
-        description={t('settings:dimension_management.description')}
+        description={
+          !loading && dimensions.length > 0 ? (
+            <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>{t('settings:dimension_management.description')}</span>
+              <span className="font-mono tabular-nums text-foreground/75">
+                ({stats.totalDimensions} · {stats.totalRecords.toLocaleString()})
+              </span>
+            </span>
+          ) : (
+            t('settings:dimension_management.description')
+          )
+        }
         actions={
           !isAddingNew ? (
             <DsButton
               variant="outline"
               size="sm"
               onClick={handleOpenCreateDialog}
-              className="flex-1 sm:flex-none [@media(pointer:coarse)]:!h-11"
+              className="flex-1 sm:flex-none"
             >
               <Plus size={12} className="mr-1" />
               <span>{t('settings:dimension_management.create_dimension')}</span>
@@ -465,62 +475,33 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
       )}
 
       <div>
-        {!loading && dimensions.length > 0 && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4 text-xs">
-            <div className="flex flex-col gap-0.5 py-1.5 px-2.5 rounded bg-muted/20 border border-muted-foreground/5 transition-colors hover:bg-muted/30 hover:border-muted-foreground/10">
-              <span className="text-muted-foreground/60 uppercase tracking-wider font-semibold">{t('settings:dimension_management.stats_dimensions')}</span>
-              <span className="font-medium text-sm">{stats.totalDimensions}</span>
-            </div>
-            <div className="flex flex-col gap-0.5 py-1.5 px-2.5 rounded bg-muted/20 border border-muted-foreground/5 transition-colors hover:bg-muted/30 hover:border-muted-foreground/10">
-              <span className="text-muted-foreground/60 uppercase tracking-wider font-semibold">{t('settings:dimension_management.stats_records')}</span>
-              <span className="font-medium text-sm">{stats.totalRecords.toLocaleString()}</span>
-            </div>
-            <div className="flex flex-col gap-0.5 py-1.5 px-2.5 rounded bg-muted/20 border border-muted-foreground/5 transition-colors hover:bg-muted/30 hover:border-muted-foreground/10">
-              <span className="text-muted-foreground/60 uppercase tracking-wider font-semibold">{t('settings:dimension_management.type_text')}</span>
-              <span className="font-medium text-sm text-info/80">{stats.textDimensions}</span>
-            </div>
-            <div className="flex flex-col gap-0.5 py-1.5 px-2.5 rounded bg-muted/20 border border-muted-foreground/5 transition-colors hover:bg-muted/30 hover:border-muted-foreground/10">
-              <span className="text-muted-foreground/60 uppercase tracking-wider font-semibold">{t('settings:dimension_management.type_multimodal')}</span>
-              <span className="font-medium text-sm text-primary/80">{stats.multimodalDimensions}</span>
-            </div>
-          </div>
-        )}
-
         {loading ? (
-          <div className="space-y-3" aria-busy="true">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <Skeleton key={i} className="h-11 rounded" />
-              ))}
-            </div>
-            <div className="border rounded-md overflow-hidden bg-background/50 divide-y divide-border/40">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="flex items-center gap-3 px-4 h-12">
-                  <Skeleton className="h-3.5 w-12 shrink-0" />
-                  <Skeleton className="h-3.5 w-full max-w-[220px]" />
-                  <Skeleton className="h-3.5 w-16 ml-auto shrink-0" />
-                  <Skeleton className="h-3.5 w-14 shrink-0" />
-                </div>
-              ))}
-            </div>
+          <div className="border rounded-lg overflow-hidden bg-background/50 divide-y divide-border/40" aria-busy="true">
+            {Array.from({ length: 3 }).map((_, i) => (
+              <div key={i} className="flex items-center gap-3 px-4 h-12">
+                <Skeleton className="h-3.5 w-12 shrink-0" />
+                <Skeleton className="h-3.5 w-full max-w-[220px]" />
+                <Skeleton className="h-3.5 w-16 ml-auto shrink-0" />
+                <Skeleton className="h-3.5 w-14 shrink-0" />
+              </div>
+            ))}
           </div>
         ) : dimensions.length === 0 ? (
-          <div className="flex flex-col items-start justify-center py-12 px-4 border border-dashed rounded-lg bg-muted/5">
+          <div className="flex flex-col items-start justify-center py-10 px-4 border border-dashed rounded-lg bg-background/30">
             <p className="text-sm text-muted-foreground/70 mb-2">
               {t('settings:dimension_management.no_data')}
             </p>
             <p className="text-xs text-muted-foreground/50 mb-4 max-w-md">
               {t('settings:dimension_management.no_data_hint')}
             </p>
-            <DsButton onClick={handleOpenCreateDialog} variant="outline" size="sm" className="[@media(pointer:coarse)]:!h-11">
+            <DsButton onClick={handleOpenCreateDialog} variant="outline" size="sm">
               {t('settings:dimension_management.create_first_dimension')}
             </DsButton>
           </div>
         ) : (
           <>
-            {/* 桌面端表格 */}
-            <div className="hidden @[620px]/dims:block border rounded-md overflow-hidden bg-background/50">
-              <CustomScrollArea className="h-[min(400px,50dvh)]">
+            {/* 桌面端表格（去除内部嵌套滚动条，随设置主视口自然滚动） */}
+            <div className="hidden @[620px]/dims:block border border-border/50 rounded-xl overflow-hidden bg-background/55">
                 <Table>
                   <TableHeader className="bg-muted/30 sticky top-0 z-10">
                     <TableRow className="hover:bg-transparent border-b">
@@ -782,7 +763,6 @@ export const DimensionManagement: React.FC<DimensionManagementProps> = ({
                     })}
                   </TableBody>
                 </Table>
-              </CustomScrollArea>
             </div>
             {/* 窄容器 / 移动端卡片 */}
             <div className="@[620px]/dims:hidden space-y-2">
