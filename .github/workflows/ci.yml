@@ -193,9 +193,6 @@ jobs:
               'package-lock.json',
               'CHANGELOG.md',
               '.release-please-manifest.json',
-              'src-tauri/tauri.conf.json',
-              'src-tauri/Cargo.toml',
-              'src-tauri/Cargo.lock',
               'src/version.ts',
               'android/app/build.gradle',
             ]);
