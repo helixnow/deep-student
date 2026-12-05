@@ -57,7 +57,7 @@ export function installFrontendDiagnosticsCollector(): void {
         });
         longTaskObserver.observe({ type: 'longtask', buffered: true });
       } catch (err) {
-        console.debug('[diagnostics] longtask observer unavailable:', err);
+        console.warn('[diagnostics] longtask observer unavailable:', err);
       }
     }
     if (supported.includes('event')) {
@@ -81,7 +81,7 @@ export function installFrontendDiagnosticsCollector(): void {
           buffered: true,
         } as PerformanceObserverInit);
       } catch (err) {
-        console.debug('[diagnostics] event timing observer unavailable:', err);
+        console.warn('[diagnostics] event timing observer unavailable:', err);
       }
     }
   }
@@ -104,8 +104,9 @@ export function installFrontendDiagnosticsCollector(): void {
         }
       });
     };
-    window.addEventListener('keydown', trackFrameLatency('keydown->raf'), { passive: true, capture: true });
-    window.addEventListener('pointerdown', trackFrameLatency('pointerdown->raf'), { passive: true, capture: true });
+    const eventTarget: EventTarget = globalThis;
+    eventTarget.addEventListener('keydown', trackFrameLatency('keydown->raf'), { passive: true, capture: true });
+    eventTarget.addEventListener('pointerdown', trackFrameLatency('pointerdown->raf'), { passive: true, capture: true });
   }
 }
 

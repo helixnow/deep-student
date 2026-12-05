@@ -149,13 +149,13 @@ function checkVfsFileDeletedOrMissing(id: string): boolean | Promise<boolean> {
       | Promise<VfsFileStatusSnapshot>;
     if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
       return (res as Promise<VfsFileStatusSnapshot>).then(isFileSnapshotDeleted, (err) => {
-        console.debug('[workbench] vfs_get_file check skipped:', err);
+        console.warn('[workbench] vfs_get_file check skipped:', err);
         return false;
       });
     }
     return isFileSnapshotDeleted(res as VfsFileStatusSnapshot);
   } catch (err) {
-    console.debug('[workbench] vfs_get_file check skipped:', err);
+    console.warn('[workbench] vfs_get_file check skipped:', err);
     return false;
   }
 }
