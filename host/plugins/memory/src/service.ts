@@ -27,7 +27,7 @@ import { createInsightJobQueue } from '../repository/insight-jobs.ts';
 import {
   addItemToFolder, buildFolderPath, createFolder, createNote, deleteNoteWithFolderItem,
   filterAliveNoteIds, findNoteByTitle, recordInjectionPresenceNotes, recordUsedNotes, folderExists, getFolder, getFolderIdsRecursive,
-  getNote, getNoteContent, getNoteLocation, getSpaceMemoryBinding, listActiveSpaceMemoryBindings, listCategoryNotes,
+  getNote, getNoteContent, getNoteLocation, getSpaceExamDate, getSpaceMemoryBinding, listActiveSpaceMemoryBindings, listCategoryNotes,
   listFoldersByParent, listItemsByFolder, listLiveNotesInFolders, listNoteIdsInFolders, markDisabled, markIndexed,
   markPending, nextUpdatedAt, updateNote, vfsDependencies, type MemoryVfsDependencies, type VfsNote,
 } from '../repository/vfs.ts';
@@ -329,6 +329,10 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       return binding.memoryFolderId;
     }
     return null;
+  }
+
+  getSpaceExamDate(spaceId: string): string | null {
+    return getSpaceExamDate(this.deps, this.db, spaceId);
   }
 
   rootId(): string {

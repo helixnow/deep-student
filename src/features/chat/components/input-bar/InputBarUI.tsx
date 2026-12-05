@@ -793,6 +793,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
         const entry = entries[0];
         const h = Math.round(entry?.contentRect?.height || el.offsetHeight);
         slashAndSend.syncGhostStyles();
+        slashAndSend.adjustTextareaHeight();
         const delta = Math.abs(h - lastMeasuredHeightRef.current);
         if (delta >= HEIGHT_CHANGE_THRESHOLD) {
           lastMeasuredHeightRef.current = h;
@@ -805,7 +806,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
       isDisposed = true;
       if (observer) observer.disconnect();
     };
-  }, [slashAndSend.syncGhostStyles]);
+  }, [slashAndSend.syncGhostStyles, slashAndSend.adjustTextareaHeight]);
 
   const keyboardInsetPx = isMobile && composerEditableFocused ? globalKeyboardInset : 0;
   const isMobileKeyboardActive = isMobile && keyboardInsetPx > 0;

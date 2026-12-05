@@ -556,6 +556,14 @@ export default definePlugin({
           }
         }
 
+        if (typeof options?.frontendContextJson === 'string' && options.frontendContextJson.trim() !== '') {
+          const cappedContext = options.frontendContextJson.slice(0, 262_144);
+          collected.push({
+            name: 'frontend_context.json',
+            text: sanitizeLogTextWithPlatform(cappedContext, detailed, ctx.app.platform),
+          });
+        }
+
         const ringSanitized = log.entries().map(line => sanitizeDiagnosticMessageWithPlatform(line, ctx.app.platform));
         const systemInfo = {
           app_version: ctx.app.version,

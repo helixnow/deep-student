@@ -1436,6 +1436,7 @@
   },
   "pdfRef": {
     "openFailedTitle": "Cannot Open PDF Reference",
+    "fileDeletedOrMissing": "The original file has been deleted or moved to Trash and cannot be opened",
     "openFailedDesc": "Could not find a previewable PDF file. It may have been removed or the reference information is incomplete.",
     "textbookTitle": "Textbook"
   },

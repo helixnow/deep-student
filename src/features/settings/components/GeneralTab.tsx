@@ -42,8 +42,7 @@ import {
 import { openQuickAssistantWindow } from '@/quick-assistant/window';
 import {
   canExportDiagnostics,
-  chooseAndExportDiagnostics,
-  revealDiagnostics,
+  runExportDiagnosticsWithFeedback,
 } from '@/logging/exportDiagnostics';
 import { canRevealInFolder } from '@/utils/systemFileOpener';
 import {
@@ -420,27 +419,10 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
                 onClick={async () => {
                   setDiagnosticsExporting(true);
                   try {
-                    const result = await chooseAndExportDiagnostics(includeDetailedDiagnostics);
-                    if (!result) return;
-                    showGlobalNotification(
-                      result.skippedCount > 0 ? 'warning' : 'success',
-                      result.skippedCount > 0
-                        ? t('settings:diagnostics.export.partial', {
-                            count: result.fileCount,
-                            skipped: result.skippedCount,
-                            defaultValue: `Exported ${result.fileCount} files; ${result.skippedCount} could not be included`,
-                          })
-                        : t('settings:diagnostics.export.success', {
-                            count: result.fileCount,
-                            defaultValue: `Diagnostic bundle exported (${result.fileCount} files)`,
-                          }),
+                    await runExportDiagnosticsWithFeedback(
+                      (type, message) => showGlobalNotification(type, message),
+                      includeDetailedDiagnostics,
                     );
-                    // Android 上这一步是唯一出口（系统分享面板），失败必须告知
-                    void revealDiagnostics(result).catch((error: unknown) => {
-                      if (isAndroid()) showGlobalNotification('error', getErrorMessage(error));
-                    });
-                  } catch (error: unknown) {
-                    showGlobalNotification('error', getErrorMessage(error));
                   } finally {
                     setDiagnosticsExporting(false);
                   }

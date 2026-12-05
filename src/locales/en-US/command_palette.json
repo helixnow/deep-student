@@ -193,6 +193,7 @@
     "settings.backup": "Backup Data",
     "settings.restore": "Restore Data",
     "settings.cloud-sync": "Cloud Sync",
+    "settings.export-diagnostics": "Export Diagnostic Bundle",
 
     "notes.new": "New Note",
     "notes.new-folder": "New Folder",
@@ -340,6 +341,7 @@
     "settings.backup": "Export all data locally",
     "settings.restore": "Restore from backup file",
     "settings.cloud-sync": "Open cloud storage settings",
+    "settings.export-diagnostics": "Export redacted logs and frontend runtime snapshot as a ZIP without databases or documents",
 
     "notes.new": "Create a new note",
     "notes.new-folder": "Create a new folder",
@@ -525,7 +527,8 @@
     "settings.api-config": ["api", "config", "openai", "model"],
     "settings.backup": ["backup", "export"],
     "settings.restore": ["restore", "import"],
-    "settings.cloud-sync": ["cloud", "sync", "webdav"],
+    "settings.cloud-sync": ["cloud", "sync", "sync now", "webdav"],
+    "settings.export-diagnostics": ["diagnostics", "export", "logs", "bundle", "feedback", "troubleshoot"],
 
     "dev.toggle-debug-panel": ["debug", "panel"],
     "dev.open-devtools": ["devtools", "console"],

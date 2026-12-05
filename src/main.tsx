@@ -30,6 +30,7 @@ import {
   reportFrontendError,
   serializeUnknown,
 } from './logging/errorReporter';
+import { installFrontendDiagnosticsCollector } from './logging/frontendDiagnosticsSnapshot';
 import { getStartupRecoveryStatus } from './features/data-recovery/dataRecoveryApi';
 import { RecoveryShell } from './features/data-recovery/RecoveryShell';
 import { BootShell } from './boot/BootShell';
@@ -98,6 +99,7 @@ const registerCleanup = (fn: CleanupFn) => {
 };
 
 registerCleanup(installGlobalErrorReporter());
+installFrontendDiagnosticsCollector();
 
 // 过滤特定 Tauri 警告（调试开关关闭时）
 const installConsoleWarningFilter = () => {

@@ -690,6 +690,10 @@ export const vfsMemorySkill: SkillDefinition = {
             type: 'boolean',
             description: 'Pin as required (true when explicitly requested by the user) / 是否置顶必遵（用户明确要求时为 true）',
           },
+          expiresAt: {
+            type: 'string',
+            description: 'Optional ISO-8601 expiry timestamp (e.g. "2026-12-07T23:59:59Z") for temporary/pre-exam/time-bounded rules, or "" (empty string) to clear expiry when converting a temporary rule into a standing permanent rule. MUST be set whenever the user states a deadline, exam cutoff, or temporary window ("for the next 2 days", "before the exam") so the rule automatically releases after expiry. / 临时或考前规则的可选失效时间（ISO-8601，如 "2026-12-07T23:59:59Z"），或传空字符串 "" 将临时规则转为长期常驻规则；凡带截止日期、考前冲刺或短期时效的规则必须设置，过期后自动释放。',
+          },
         },
         required: ['instruction'],
       },

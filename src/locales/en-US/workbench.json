@@ -1430,7 +1430,8 @@
     }
   },
   "bridge": {
-    "knowledgeLocateFailed": "Could not locate this knowledge source"
+    "knowledgeLocateFailed": "Could not locate this knowledge source",
+    "fileDeletedOrMissing": "The original file has been deleted or moved to Trash and cannot be opened"
   },
   "desktopWidgets": {
     "collapse": "Collapse",

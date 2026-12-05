@@ -110,14 +110,20 @@ const STATUS_LABEL: Record<QuestionStatus, string> = {
 };
 
 /** `serde_json::to_string(&question.images)`：字段按 Rust 结构顺序，`role` 为 None 时省略。 */
-function imagesJson(images: readonly QuestionImage[]): string {
-  return JSON.stringify(images.map(image => ({
+function imagesJson(images: readonly QuestionImage[], includeStandardAnswer: boolean): string {
+  const filtered = includeStandardAnswer
+    ? images
+    : images.filter(image => {
+        const role = String(image.role ?? '').trim().toLowerCase();
+        return role !== 'answer' && role !== 'source';
+      });
+  return JSON.stringify(filtered.map(image => ({
     id: image.id, name: image.name, mime: image.mime, hash: image.hash,
     ...(image.role != null ? { role: image.role } : {}),
   })));
 }
 
-function fieldValue(question: VfsQuestion, field: string): string {
+function fieldValue(question: VfsQuestion, field: string, includeStandardAnswer: boolean): string {
   switch (field) {
     case 'content': return question.content;
     case 'question_type': return QUESTION_TYPE_LABEL[question.question_type];
@@ -136,7 +142,7 @@ function fieldValue(question: VfsQuestion, field: string): string {
     case 'user_note': return question.user_note ?? '';
     case 'created_at': return question.created_at;
     case 'updated_at': return question.updated_at;
-    case 'images': return imagesJson(question.images);
+    case 'images': return imagesJson(question.images, includeStandardAnswer);
     default: return '';
   }
 }
@@ -189,11 +195,12 @@ export function exportCsv(host: CsvExportHost, request: CsvExportRequest): CsvEx
       if (request.encoding === 'utf8_bom') {
         writeAll(handle, Uint8Array.from([0xEF, 0xBB, 0xBF]), '写入 BOM 失败', host.platform);
       }
+      const includeStandardAnswer = fields.includes('answer');
       writeAll(handle, encodeRow(fields.map(fieldDisplayName), request.encoding), '写入 CSV 行失败', host.platform);
       let current = firstPage;
       for (;;) {
         for (const question of current.questions) {
-          writeAll(handle, encodeRow(fields.map(field => fieldValue(question, field)), request.encoding),
+          writeAll(handle, encodeRow(fields.map(field => fieldValue(question, field, includeStandardAnswer)), request.encoding),
             '写入 CSV 行失败', host.platform);
           exportedCount += 1;
         }

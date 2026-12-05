@@ -1973,6 +1973,17 @@
         },
         "includeDebugLogs": {
           "type": "boolean"
+        },
+        "frontendContextJson": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "null"
         }
       },
       "required": [

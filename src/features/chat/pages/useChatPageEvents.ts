@@ -46,6 +46,23 @@ import { resolveMediaResourceName } from '../components/MediaCitationBadge';
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 const WORKBENCH_HANDLED_ATTACHMENT_TYPES = new Set(['note', 'file', 'textbook', 'mindmap']);
 
+async function checkChatVfsFileDeletedOrMissing(id: string): Promise<boolean> {
+  if (!id.startsWith('file_') && !id.startsWith('tb_')) return false;
+  try {
+    const fileRecord = await invoke<{
+      status?: string | null;
+      deleted_at?: string | null;
+      deletedAt?: string | null;
+    } | null | undefined>('vfs_get_file', { fileId: id });
+    if (fileRecord === undefined) return false;
+    if (fileRecord === null) return true;
+    return fileRecord.status === 'deleted' || Boolean(fileRecord.deleted_at || fileRecord.deletedAt);
+  } catch (err) {
+    console.debug('[ChatV2Page] vfs_get_file check skipped:', err);
+    return false;
+  }
+}
+
 export interface UseChatPageEventsDeps {
   notesContext: { openCanvasWithNote?: (noteId: string) => void } | null;
   t: TFunction<any, any>;
@@ -355,6 +372,15 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
       const pageNumber = pageMatch ? Number(pageMatch[1]) : undefined;
       const sourceId = source.sourceId;
+      if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
+        showGlobalNotification(
+          'warning',
+          t('pdfRef.fileDeletedOrMissing', {
+            defaultValue: '原文件已删除或移入回收站，无法打开',
+          }),
+        );
+        return;
+      }
       const dstuPath = sourceId.startsWith('/') ? sourceId : `/${sourceId}`;
       const isAttachmentLike = sourceId.startsWith('att_') || sourceId.startsWith('file_');
       const isTextbook = sourceId.startsWith('tb_') || sourceId.startsWith('file_');
@@ -451,6 +477,15 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
         return;
       }
+      if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
+        showGlobalNotification(
+          'warning',
+          t('pdfRef.fileDeletedOrMissing', {
+            defaultValue: '原文件已删除或移入回收站，无法打开',
+          }),
+        );
+        return;
+      }
 
       const displayName = resource.metadata?.title || resource.metadata?.name || '';
       console.log('[ChatV2Page] Navigating to resource:', { typeId, sourceId, displayName });
@@ -525,12 +560,21 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       }
 
       // 用户在学习资源页（笔记来源行「摘自《…》第 N 页」等）：聊天页此时保活隐藏，
-      // 开进聊天右侧面板等于没反应——就地以标签打开资料并跳页（与工作台同一套重发节奏）
+      // 开进聊天右侧面板等于没反应——先校验文件未删除，再就地以标签打开资料并跳页
       if (
         rawSourceId &&
         isKnownResourceId(rawSourceId) &&
         useViewStore.getState().currentView === 'learning-hub'
       ) {
+        if (await checkChatVfsFileDeletedOrMissing(rawSourceId)) {
+          showGlobalNotification(
+            'warning',
+            t('pdfRef.fileDeletedOrMissing', {
+              defaultValue: '原文件已删除或移入回收站，无法打开',
+            }),
+          );
+          return;
+        }
         requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, { dstuPath: `/${rawSourceId}` });
         requestPdfFocusUntilHandled({ sourceId: rawSourceId, pageNumber, quote });
         return;
@@ -652,6 +696,15 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       }
 
       try {
+        if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
+          showGlobalNotification(
+            'warning',
+            t('pdfRef.fileDeletedOrMissing', {
+              defaultValue: '原文件已删除或移入回收站，无法打开',
+            }),
+          );
+          return;
+        }
         const dstuPath = sourceId.startsWith('/') ? sourceId : `/${sourceId}`;
         const isAttachmentLike = sourceId.startsWith('att_') || sourceId.startsWith('file_');
         // 教材同样在聊天右侧面板打开：旧实现派发 NAVIGATE_TO_VIEW 把学习者踢出聊天页

@@ -609,33 +609,44 @@ export const WelcomeOnboardingDialog: React.FC<WelcomeOnboardingDialogProps> = (
                     aria-pressed={isSelected}
                     onClick={() => handleSelectFeature(f.id)}
                     className={cn(
-                      'h-auto w-full items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left whitespace-normal transition-colors sm:flex-col sm:gap-1.5 sm:p-2.5',
+                      '!h-auto lg:!h-auto w-full min-w-0 overflow-hidden items-start justify-start gap-2.5 rounded-lg border px-2.5 py-2 text-left !whitespace-normal transition-colors sm:flex-col sm:gap-1.5 sm:p-2.5',
+                      '[&_span[data-step-check]_svg]:!h-[11px] [&_span[data-step-check]_svg]:!w-[11px]',
                       isSelected
                         ? 'border-primary/40 bg-primary/[0.06] ring-1 ring-primary/20 hover:bg-primary/[0.08]'
                         : 'border-border/35 bg-transparent hover:border-border/65 hover:bg-foreground/[0.03]',
                     )}
                   >
-                    <div className="flex w-full items-center justify-between gap-1.5">
+                    <div className="flex shrink-0 items-center justify-between gap-1.5 sm:w-full">
                       <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md bg-foreground/[0.05]">
                         {f.icon}
                       </span>
                       {isSelected && (
                         <span
                           aria-hidden="true"
-                          className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary"
+                          data-step-check="true"
+                          className="hidden h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:flex"
                         >
-                          <Check size={11} weight="bold" />
+                          <Check size={11} weight="bold" className="!h-[11px] !w-[11px]" />
                         </span>
                       )}
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-medium leading-snug text-foreground/90">
+                    <div className="min-w-0 w-full flex-1">
+                      <p className="break-words !whitespace-normal text-xs font-medium leading-snug text-foreground/90">
                         {isZh ? f.titleZh : f.titleEn}
                       </p>
-                      <p className="mt-0.5 text-2xs leading-snug text-foreground/55">
+                      <p className="mt-0.5 break-words !whitespace-normal text-2xs leading-snug text-foreground/55">
                         {isZh ? f.descZh : f.descEn}
                       </p>
                     </div>
+                    {isSelected && (
+                      <span
+                        aria-hidden="true"
+                        data-step-check="true"
+                        className="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary sm:hidden"
+                      >
+                        <Check size={11} weight="bold" className="!h-[11px] !w-[11px]" />
+                      </span>
+                    )}
                   </DsButton>
                 );
               })}

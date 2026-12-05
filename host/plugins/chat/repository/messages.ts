@@ -8,6 +8,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { StorageError } from '../../../platform/storage/api.ts';
 import { ChatV2Error } from '../src/error.ts';
 import { errorText, type ChatLogger } from '../src/logger.ts';
+import { databaseNow } from '../src/types.ts';
 import { databaseOperation } from './errors.ts';
 import { rs, toRustJson } from '../../../platform/serde-compat/index.ts';
 import { rowToBlock, type BlockRow, type StoredBlock, BLOCK_COLUMNS_QUALIFIED } from './blocks.ts';
@@ -306,6 +307,21 @@ export function rowToMessage(row: MessageRow, log?: ChatLogger): ChatMessage {
 
 export function createMessage(db: SqlExecutor, message: ChatMessage, log?: ChatLogger): void {
   databaseOperation(() => {
+    // Guarantee any hidden cold-start draft parent session is promoted to a visible synced session
+    // before or alongside its first persisted message, even if frontend promotion IPC was skipped.
+    db.run(
+      `UPDATE chat_v2_sessions
+         SET metadata_json = CASE
+               WHEN json_remove(metadata_json, '$.chatV2Draft') = '{}' THEN NULL
+               ELSE json_remove(metadata_json, '$.chatV2Draft')
+             END,
+             updated_at = ?2
+       WHERE id = ?1
+         AND metadata_json IS NOT NULL
+         AND json_valid(metadata_json)
+         AND COALESCE(json_extract(metadata_json, '$.chatV2Draft.hidden'), 0) = 1`,
+      [message.sessionId, databaseNow()],
+    );
     db.run(`INSERT INTO chat_v2_messages (id, session_id, role, block_ids_json, timestamp, persistent_stable_id, parent_id, supersedes, meta_json, attachments_json, active_variant_id, variants_json, shared_context_json)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
       ON CONFLICT(id) DO UPDATE SET

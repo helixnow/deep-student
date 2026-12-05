@@ -1436,6 +1436,7 @@
   },
   "pdfRef": {
     "openFailedTitle": "无法打开 PDF 引用",
+    "fileDeletedOrMissing": "原文件已删除或移入回收站，无法打开",
     "openFailedDesc": "未找到可预览的 PDF 文件，可能已被移除或引用信息不完整",
     "textbookTitle": "教材"
   },

@@ -30,14 +30,15 @@ import { resolveSourceWindowId } from '@/utils/sourceWindowId';
 afterEach(() => { cleanup(); launch.mockReset(); });
 
 describe('WorkbenchEventBridge opens cited resources beside their source window', () => {
-  it('passes the citing window as the beside anchor for pdf-ref:open', () => {
+  it('passes the citing window as the beside anchor for pdf-ref:open', async () => {
     vi.useFakeTimers();
     try {
       render(<WorkbenchEventBridge />);
-      act(() => {
+      await act(async () => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', {
           detail: { sourceId: 'file_paper', pageNumber: 2, sourceWindowId: 'win_chat' },
         }));
+        await Promise.resolve();
       });
       act(() => { vi.advanceTimersByTime(0); });
       expect(launch).toHaveBeenCalledWith(expect.objectContaining({

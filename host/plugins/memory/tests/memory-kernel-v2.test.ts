@@ -66,6 +66,51 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       expect(renderHardRules(serviceOf(host).loadHardRules().rules)).not.toContain('Use short sentences');
     } finally { clock.mockRestore(); }
   });
+
+  it('auto-infers expiresAt for temporary pre-exam rules from explicit cutoff date or study space exam_date', async () => {
+    const { host } = await setup();
+    const service = serviceOf(host);
+    const executor = new MemoryToolExecutor({
+      service: () => service,
+      llmAvailable: () => true,
+      emit: () => {},
+      log: { debug: () => {}, info: () => {}, warn: () => {} },
+    });
+
+    const explicitCutoff = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: '考前临时规则（仅 2026-12-05 至 2026-12-06 有效，2026-12-07 考试结束后失效）：不要推新卡',
+      scope: 'global',
+      pinned: true,
+    });
+    expect((explicitCutoff.output as Record<string, any>).success).toBe(true);
+    expect((explicitCutoff.output as Record<string, any>).rule.expiresAt).toBe('2026-12-06T23:59:59.999Z');
+
+    // Space-scoped pre-exam rule without explicit date falls back to vfs_study_space_profiles.exam_date.
+    current!.db.run(
+      `INSERT INTO vfs_study_space_profiles (space_id, root_folder_id, exam_date, created_at, updated_at)
+       VALUES ('space_cn', 'fld_cn', '2026-12-07', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')`,
+    );
+    const spaceScoped = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: '考前两天别推新卡，只给核心错题',
+      scope: 'space:space_cn',
+      pinned: true,
+    });
+    expect((spaceScoped.output as Record<string, any>).success).toBe(true);
+    expect((spaceScoped.output as Record<string, any>).rule.expiresAt).toBe('2026-12-07T23:59:59.999Z');
+
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-10T00:00:00Z'));
+    try {
+      const snap = providerOf(host).buildSessionSnapshot({
+        sessionId: 'sess_after_exam',
+        memoryEnabled: true,
+        spaceId: 'space_cn',
+      });
+      expect(snap.renderedKernel).not.toContain('不要推新卡');
+      expect(snap.renderedKernel).not.toContain('考前两天别推新卡');
+    } finally {
+      clock.mockRestore();
+    }
+  });
   it('upserts, lists, filters by scope, and removes L1 HardRules via tools & IPC', async () => {
     const { host } = await setup();
     const service = serviceOf(host);
@@ -694,5 +739,70 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
       updatedAt: '2026-11-25T00:00:00Z',
     }]);
     expect(zhRendered).toContain('不得遗漏任何子问题');
+  });
+
+  it('handles temporary-to-permanent rule promotion, strict calendar validation, localized space scope, and non-cutoff plans', async () => {
+    const { host } = await setup();
+    const service = serviceOf(host);
+    const executor = new MemoryToolExecutor({
+      service: () => service,
+      llmAvailable: () => true,
+      emit: () => {},
+      log: { debug: () => {}, info: () => {}, warn: () => {} },
+    });
+
+    // 1. Invalid calendar date (Feb 31) and long-term goal statement must NOT invent expiresAt.
+    const invalidDateRes = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: '截至 2026-02-31 只给提示',
+      scope: 'global',
+    });
+    expect((invalidDateRes.output as Record<string, any>).rule.expiresAt).toBeUndefined();
+
+    const goalStatementRes = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: '我计划到 2027-06-30 毕业，请按这个目标规划讲解深度',
+      scope: 'global',
+    });
+    expect((goalStatementRes.output as Record<string, any>).rule.expiresAt).toBeUndefined();
+
+    // 2. English month cutoff + temporary-to-permanent update via explicit null & permanent cue.
+    const tempEn = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: 'Only give step-1 hints until Dec 6, 2026',
+      scope: 'global',
+    });
+    const tempRule = (tempEn.output as Record<string, any>).rule;
+    expect(tempRule.expiresAt).toBe('2026-12-06T23:59:59.999Z');
+
+    const promotedCue = await callTool(executor, 'builtin-memory_rule_upsert', {
+      id: tempRule.id,
+      instruction: 'From now on always give step-1 hints first',
+      scope: 'global',
+    });
+    expect((promotedCue.output as Record<string, any>).rule.expiresAt).toBeNull();
+
+    // Re-add temporary expiry then clear explicitly with expiresAt: null.
+    await callTool(executor, 'builtin-memory_rule_upsert', {
+      id: tempRule.id,
+      instruction: 'Give step-1 hints first',
+      scope: 'global',
+      expiresAt: '2026-12-09T23:59:59Z',
+    });
+    const clearedExplicit = await callTool(executor, 'builtin-memory_rule_upsert', {
+      id: tempRule.id,
+      instruction: 'Give step-1 hints first',
+      scope: 'global',
+      expiresAt: null,
+    });
+    expect((clearedExplicit.output as Record<string, any>).rule.expiresAt).toBeNull();
+
+    // 3. Localized 空间:<id> scope + full ISO exam_date in vfs_study_space_profiles.
+    current!.db.run(
+      `INSERT INTO vfs_study_space_profiles (space_id, root_folder_id, exam_date, created_at, updated_at)
+       VALUES ('space_iso', 'fld_iso', '2026-12-20T09:00:00Z', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')`,
+    );
+    const localizedSpace = await callTool(executor, 'builtin-memory_rule_upsert', {
+      instruction: '考前冲刺期只练高频错题',
+      scope: '空间:space_iso',
+    });
+    expect((localizedSpace.output as Record<string, any>).rule.expiresAt).toBe('2026-12-20T23:59:59.999Z');
   });
 });

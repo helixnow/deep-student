@@ -1,8 +1,10 @@
 import React from 'react';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const { launch, activate, isEnabled, getApp, getCurrentSessionId, openChatSessionMock, launchNewChatSessionMock, resourceTypeToAppTypeIdMock } = vi.hoisted(() => ({
+const { invokeMock, showGlobalNotificationMock, launch, activate, isEnabled, getApp, getCurrentSessionId, openChatSessionMock, launchNewChatSessionMock, resourceTypeToAppTypeIdMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  showGlobalNotificationMock: vi.fn(),
   launch: vi.fn(),
   activate: vi.fn(async () => true),
   isEnabled: vi.fn(() => true),
@@ -15,7 +17,7 @@ const { launch, activate, isEnabled, getApp, getCurrentSessionId, openChatSessio
   resourceTypeToAppTypeIdMock: vi.fn<(type: string) => string | null>((type: string) => type),
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('../../core/workbenchBus', () => ({ workbenchBus: { launch, activate, isEnabled } }));
 vi.mock('../../core/appRegistry', () => ({ appRegistry: { get: getApp } }));
 vi.mock('../../core/windowStore', () => ({
@@ -35,13 +37,15 @@ vi.mock('@/features/chat/core/session/sessionManager', () => ({
   sessionManager: { getCurrentSessionId },
 }));
 vi.mock('../../hooks/useWorkbenchA11y', () => ({ announceWorkbench: vi.fn() }));
-vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
+vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: showGlobalNotificationMock }));
 
 import { notifyWorkbenchHostChanged } from '@/shared/workbenchHost';
 import WorkbenchEventBridge from '../WorkbenchEventBridge';
 
 afterEach(() => {
   cleanup();
+  invokeMock.mockReset();
+  showGlobalNotificationMock.mockReset();
   launch.mockReset();
   activate.mockClear();
   isEnabled.mockReset().mockReturnValue(true);
@@ -81,15 +85,50 @@ describe('WorkbenchEventBridge classic navigation events (previously dead in wor
     expect(launch).toHaveBeenCalledWith(expect.objectContaining({ instanceKey: 'tb_42' }));
   });
 
-  it('routes knowledge-base locate to the document and memory locate to the Files memory view', () => {
+  it('routes knowledge-base locate to the document and memory locate to the Files memory view', async () => {
     render(<WorkbenchEventBridge />);
     fire('DSTU_NAVIGATE_TO_KNOWLEDGE_BASE', { preferTab: 'manage', locator: { sourceId: 'file_9', resourceType: 'file', title: 'Doc' } });
-    expect(launch).toHaveBeenCalledWith(expect.objectContaining({ typeId: 'file', instanceKey: 'file_9' }));
+    await waitFor(() => {
+      expect(launch).toHaveBeenCalledWith(expect.objectContaining({ typeId: 'file', instanceKey: 'file_9' }));
+    });
     fire('DSTU_NAVIGATE_TO_KNOWLEDGE_BASE', { preferTab: 'memory', locator: { sourceId: 'note_m' } });
     expect(activate).toHaveBeenCalledWith(expect.objectContaining({
       typeId: 'files', action: 'openQuickAccess', payload: { type: 'memory' },
       fallbackLaunch: expect.objectContaining({ typeId: 'files' }),
     }));
+  });
+
+  it('announces a warning instead of silent no-op when opening a deleted file or textbook across preview entry points', async () => {
+    invokeMock.mockImplementation(async (cmd: string, args?: { fileId?: string; resourceId?: string }) => {
+      if (cmd === 'vfs_get_file') {
+        if (args?.fileId === 'file_deleted') return { id: 'file_deleted', status: 'deleted' };
+        if (args?.fileId === 'tb_deleted') return null;
+      }
+      if (cmd === 'vfs_get_resource' && args?.resourceId === 'res_del') {
+        return { sourceId: 'file_deleted', metadata: { title: 'Gone.pdf' } };
+      }
+      return undefined;
+    });
+    render(<WorkbenchEventBridge />);
+    fire('DSTU_NAVIGATE_TO_KNOWLEDGE_BASE', { preferTab: 'manage', locator: { sourceId: 'file_deleted', resourceType: 'file', title: 'Gone.pdf' } });
+    await waitFor(() => {
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', expect.any(String));
+    });
+    showGlobalNotificationMock.mockClear();
+
+    fire('CHAT_OPEN_ATTACHMENT_PREVIEW', { id: 'tb_deleted', type: 'textbook', title: 'DeletedTextbook.pdf' });
+    await waitFor(() => {
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', expect.any(String));
+    });
+    showGlobalNotificationMock.mockClear();
+
+    act(() => {
+      document.dispatchEvent(new CustomEvent('context-ref:preview', { detail: { resourceId: 'res_del', typeId: 'file' } }));
+    });
+    await waitFor(() => {
+      expect(showGlobalNotificationMock).toHaveBeenCalledWith('warning', expect.any(String));
+    });
+    expect(launch).not.toHaveBeenCalled();
   });
 
   it('opens the chat window with fallbackLaunch when CHAT_V2_SET_INPUT arrives with a closed chat window', () => {

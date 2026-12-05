@@ -94,7 +94,7 @@ export function createSessionAction(
   if (title !== null && title !== undefined) session.title = title;
   if (metadata !== null && metadata !== undefined) session.metadata = metadata;
   if (normalizedGroupId !== null) session.groupId = normalizedGroupId;
-  createSession(db, session);
+  databaseOperation(() => db.transaction(tx => createSession(tx, session), { behavior: 'immediate' }));
   try { initializeRuntimeRoots(session.id); }
   catch (error) { log.warn(`[ChatV2::handlers] Failed to initialize runtime roots for ${session.id}: ${errorText(error)}`); }
   log.info(`[ChatV2::handlers] Created session: id=${session.id}, mode=${session.mode}`);

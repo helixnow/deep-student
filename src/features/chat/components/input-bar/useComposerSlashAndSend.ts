@@ -421,28 +421,28 @@ export function useComposerSlashAndSend({
     return true;
   }, [skillSlash, onInputChange, setComposerCaretPos, onExecuteBuiltinSlashCommand, uiKernel, sessionId, t, textareaRef]);
 
-  const scrollCaretIntoView = useCallback(() => {
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      const ghost = ghostRef.current;
-      const viewport = textareaScrollViewportRef.current;
-      if (!textarea || !ghost || !viewport) return;
-      if (viewport.scrollHeight <= viewport.clientHeight) return;
-      const caret = textarea.selectionEnd ?? textarea.value.length;
-      const prevText = ghost.textContent;
-      ghost.textContent = textarea.value.slice(0, caret) + '\u200b';
-      const caretBottom = ghost.scrollHeight;
-      ghost.textContent = prevText;
-      const lineHeight = 24;
-      const top = viewport.scrollTop;
-      const bottom = top + viewport.clientHeight;
-      if (caretBottom > bottom) {
-        viewport.scrollTop = caretBottom - viewport.clientHeight;
-      } else if (caretBottom - lineHeight < top) {
-        viewport.scrollTop = Math.max(0, caretBottom - lineHeight);
+  const ghostTextNodeRef = useRef<Text | null>(null);
+  const lastContentHeightRef = useRef<number | null>(null);
+  const lastViewportHeightRef = useRef<number | null>(null);
+  const pendingMeasureRef = useRef(false);
+  const pendingCaretScrollRef = useRef(false);
+  const layoutRafIdRef = useRef<number | null>(null);
+
+  const setGhostText = useCallback((ghost: HTMLDivElement, nextText: string) => {
+    let textNode = ghostTextNodeRef.current;
+    if (!textNode || textNode.parentNode !== ghost) {
+      if (ghost.childNodes.length === 1 && ghost.firstChild?.nodeType === Node.TEXT_NODE) {
+        textNode = ghost.firstChild as Text;
+      } else {
+        textNode = document.createTextNode(nextText);
+        ghost.replaceChildren(textNode);
       }
-    });
-  }, [textareaRef, ghostRef, textareaScrollViewportRef]);
+      ghostTextNodeRef.current = textNode;
+    }
+    if (textNode.data !== nextText) {
+      textNode.data = nextText;
+    }
+  }, []);
 
   const ghostStylesSyncedRef = useRef(false);
   const syncGhostStyles = useCallback(() => {
@@ -462,36 +462,106 @@ export function useComposerSlashAndSend({
     ghostStylesSyncedRef.current = true;
   }, [textareaRef, ghostRef]);
 
-  const adjustTextareaHeight = useCallback(() => {
+  const flushComposerLayout = useCallback(() => {
+    layoutRafIdRef.current = null;
+    const shouldMeasure = pendingMeasureRef.current;
+    const shouldScrollCaret = pendingCaretScrollRef.current;
+    pendingMeasureRef.current = false;
+    pendingCaretScrollRef.current = false;
+
     const textarea = textareaRef.current;
     const ghost = ghostRef.current;
-    const maxHeight = INPUT_BAR_CONFIG.heights.textareaMax;
-    const minHeight = INPUT_BAR_CONFIG.heights.textareaMin;
-    if (textarea && ghost) {
-      if (!ghostStylesSyncedRef.current) {
-        syncGhostStyles();
+
+    if (shouldMeasure) {
+      const maxHeight = INPUT_BAR_CONFIG.heights.textareaMax;
+      const minHeight = INPUT_BAR_CONFIG.heights.textareaMin;
+      if (textarea && ghost) {
+        if (!ghostStylesSyncedRef.current) {
+          syncGhostStyles();
+        }
+        setGhostText(ghost, textarea.value + '\u200b');
+        const contentHeight = Math.max(ghost.scrollHeight, minHeight);
+        const targetViewportHeight = Math.min(contentHeight, maxHeight);
+        if (lastContentHeightRef.current !== contentHeight) {
+          lastContentHeightRef.current = contentHeight;
+          textarea.style.height = `${contentHeight}px`;
+        }
+        if (lastViewportHeightRef.current !== targetViewportHeight) {
+          lastViewportHeightRef.current = targetViewportHeight;
+          setTextareaViewportHeight(targetViewportHeight);
+          if (inputContainerRef.current) {
+            setInputContainerHeight(inputContainerRef.current.offsetHeight);
+          }
+        }
+      } else if (textarea) {
+        textarea.style.height = 'auto';
+        const contentHeight = Math.max(textarea.scrollHeight, minHeight);
+        const targetViewportHeight = Math.min(contentHeight, maxHeight);
+        lastContentHeightRef.current = contentHeight;
+        textarea.style.height = `${contentHeight}px`;
+        if (lastViewportHeightRef.current !== targetViewportHeight) {
+          lastViewportHeightRef.current = targetViewportHeight;
+          setTextareaViewportHeight(targetViewportHeight);
+          if (inputContainerRef.current) {
+            setInputContainerHeight(inputContainerRef.current.offsetHeight);
+          }
+        }
+      } else if (lastViewportHeightRef.current !== minHeight) {
+        lastViewportHeightRef.current = minHeight;
+        setTextareaViewportHeight(minHeight);
       }
-      ghost.textContent = textarea.value + '\u200b';
-      const contentHeight = Math.max(ghost.scrollHeight, minHeight);
-      const targetViewportHeight = Math.min(contentHeight, maxHeight);
-      textarea.style.height = `${contentHeight}px`;
-      setTextareaViewportHeight(targetViewportHeight);
-      if (inputContainerRef.current) {
-        setInputContainerHeight(inputContainerRef.current.offsetHeight);
-      }
-    } else if (textarea) {
-      textarea.style.height = 'auto';
-      const contentHeight = Math.max(textarea.scrollHeight, minHeight);
-      const targetViewportHeight = Math.min(contentHeight, maxHeight);
-      textarea.style.height = `${contentHeight}px`;
-      setTextareaViewportHeight(targetViewportHeight);
-      if (inputContainerRef.current) {
-        setInputContainerHeight(inputContainerRef.current.offsetHeight);
-      }
-    } else {
-      setTextareaViewportHeight(minHeight);
     }
-  }, [textareaRef, ghostRef, inputContainerRef, setTextareaViewportHeight, setInputContainerHeight, syncGhostStyles]);
+
+    if (shouldScrollCaret) {
+      const viewport = textareaScrollViewportRef.current;
+      if (!textarea || !ghost || !viewport) return;
+      if (viewport.scrollHeight <= viewport.clientHeight) return;
+      const caret = textarea.selectionEnd ?? textarea.value.length;
+      setGhostText(ghost, textarea.value.slice(0, caret) + '\u200b');
+      const caretBottom = ghost.scrollHeight;
+      const lineHeight = 24;
+      const top = viewport.scrollTop;
+      const bottom = top + viewport.clientHeight;
+      if (caretBottom > bottom) {
+        viewport.scrollTop = caretBottom - viewport.clientHeight;
+      } else if (caretBottom - lineHeight < top) {
+        viewport.scrollTop = Math.max(0, caretBottom - lineHeight);
+      }
+    }
+  }, [
+    textareaRef,
+    ghostRef,
+    textareaScrollViewportRef,
+    inputContainerRef,
+    setTextareaViewportHeight,
+    setInputContainerHeight,
+    syncGhostStyles,
+    setGhostText,
+  ]);
+
+  const scheduleComposerLayout = useCallback(() => {
+    if (layoutRafIdRef.current !== null) return;
+    layoutRafIdRef.current = requestAnimationFrame(flushComposerLayout);
+  }, [flushComposerLayout]);
+
+  const scrollCaretIntoView = useCallback(() => {
+    pendingCaretScrollRef.current = true;
+    scheduleComposerLayout();
+  }, [scheduleComposerLayout]);
+
+  const adjustTextareaHeight = useCallback(() => {
+    pendingMeasureRef.current = true;
+    scheduleComposerLayout();
+  }, [scheduleComposerLayout]);
+
+  useEffect(() => {
+    return () => {
+      if (layoutRafIdRef.current !== null) {
+        cancelAnimationFrame(layoutRafIdRef.current);
+        layoutRafIdRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     adjustTextareaHeight();
