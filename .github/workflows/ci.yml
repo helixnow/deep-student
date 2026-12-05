@@ -193,6 +193,7 @@ jobs:
               'package-lock.json',
               'CHANGELOG.md',
               '.release-please-manifest.json',
+              'resources/app/tauri.conf.json',
               'src/version.ts',
               'android/app/build.gradle',
             ]);
@@ -223,9 +224,10 @@ jobs:
                 process.exit(0);
               }
 
-              if (files.includes('package.json')) {
-                const pkgDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', 'package.json'], { encoding: 'utf8' });
-                const changedLines = pkgDiff
+              for (const versionOnlyFile of ['package.json', 'resources/app/tauri.conf.json']) {
+                if (!files.includes(versionOnlyFile)) continue;
+                const fileDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', versionOnlyFile], { encoding: 'utf8' });
+                const changedLines = fileDiff
                   .split('\n')
                   .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'));
                 const onlyVersion = changedLines.length > 0 && changedLines.every((l) => /^[+-]\s*"version":\s*"[^"]+",?$/.test(l));
