@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.22](https://github.com/helixnow/deep-student/compare/v0.20.21...v0.20.22) (2026-12-05)
+
+
+### Bug Fixes
+
+* harden diagnostics export, qbank sanitization, chat composer, and workbench UI craft ([#608](https://github.com/helixnow/deep-student/issues/608)) ([6684cb7](https://github.com/helixnow/deep-student/commit/6684cb7582a0ddfaafb3e06c442df2a1185d6de9))
+
 ## [0.20.21](https://github.com/helixnow/deep-student/compare/v0.20.20...v0.20.21) (2026-12-04)
 
 
