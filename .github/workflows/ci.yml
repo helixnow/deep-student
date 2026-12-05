@@ -101,6 +101,8 @@ jobs:
 
   frontend-tests:
     name: Frontend Tests (Vitest ${{ matrix.shard }}/4)
+    needs: [changes]
+    if: needs.changes.outputs.release-only != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
@@ -128,7 +130,11 @@ jobs:
     outputs:
       provider-contract: ${{ steps.filter.outputs.provider-contract }}
       code: ${{ steps.classify.outputs.code }}
+      release-only: ${{ steps.release-classify.outputs.release_only }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
         if: github.event_name == 'pull_request'
         id: filter
@@ -165,11 +171,83 @@ jobs:
           else
             echo "code=true" >> "$GITHUB_OUTPUT"
           fi
+      # Version-bump-only release-please PRs / merge commits only change version
+      # metadata and CHANGELOG. Skipping full Vitest/host/Docker re-runs avoids
+      # ~100 min of duplicate CI while still running Frontend (lint/typecheck/build),
+      # Backend (migration gate), and Build Configuration Contracts.
+      - name: Classify version-bump-only release commits
+        id: release-classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node <<'NODE'
+            const { execFileSync } = require('node:child_process');
+            const fs = require('node:fs');
+            const out = process.env.GITHUB_OUTPUT;
+            const emit = (val) => fs.appendFileSync(out, `release_only=${val}\n`);
+
+            const ALLOW = new Set([
+              'package.json',
+              'package-lock.json',
+              'CHANGELOG.md',
+              '.release-please-manifest.json',
+              'src-tauri/tauri.conf.json',
+              'src-tauri/Cargo.toml',
+              'src-tauri/Cargo.lock',
+              'src/version.ts',
+              'android/app/build.gradle',
+            ]);
+
+            try {
+              const event = process.env.EVENT_NAME;
+              const isReleasePr =
+                event === 'pull_request' &&
+                (/^release-please--branches--main/.test(process.env.PR_HEAD_REF || '') ||
+                  /^chore\(main\): release \d+\.\d+\.\d+/.test(process.env.PR_TITLE || ''));
+              const commitSubject = execFileSync('git', ['log', '-1', '--pretty=%s'], { encoding: 'utf8' }).trim();
+              const isReleasePush =
+                event === 'push' && /^chore\(main\): release \d+\.\d+\.\d+/.test(commitSubject);
+
+              if (!isReleasePr && !isReleasePush) {
+                emit('false');
+                process.exit(0);
+              }
+
+              const diffRange = event === 'pull_request' ? 'HEAD^1..HEAD' : 'HEAD~1..HEAD';
+              const files = execFileSync('git', ['diff', '--name-only', diffRange], { encoding: 'utf8' })
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+              if (files.length === 0 || !files.every((f) => ALLOW.has(f))) {
+                emit('false');
+                process.exit(0);
+              }
+
+              if (files.includes('package.json')) {
+                const pkgDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', 'package.json'], { encoding: 'utf8' });
+                const changedLines = pkgDiff
+                  .split('\n')
+                  .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'));
+                const onlyVersion = changedLines.length > 0 && changedLines.every((l) => /^[+-]\s*"version":\s*"[^"]+",?$/.test(l));
+                if (!onlyVersion) {
+                  emit('false');
+                  process.exit(0);
+                }
+              }
+
+              emit('true');
+            } catch {
+              emit('false');
+            }
+          NODE
 
   provider-contract:
     name: Cloud Provider Contract Gate (${{ matrix.provider }})
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true'
+    if: needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true')
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
@@ -276,7 +354,7 @@ jobs:
 
   host-checks:
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.code != 'false')
     uses: ./.github/workflows/host-checks.yml
     permissions:
       contents: read
@@ -291,14 +369,17 @@ jobs:
       - name: Assert required results (only path-filtered jobs may skip)
         env:
           RESULTS: ${{ toJSON(needs) }}
-          PROVIDER_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true' }}
+          PROVIDER_REQUIRED: ${{ needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true') }}
           CODE_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code != 'false' }}
+          RELEASE_ONLY: ${{ needs.changes.outputs.release-only == 'true' }}
         run: |
           node <<'NODE'
             const n = JSON.parse(process.env.RESULTS);
+            const releaseOnly = process.env.RELEASE_ONLY === "true";
             for (const [k, v] of Object.entries(n)) {
               if (v.result === "skipped" && k === "provider-contract" && process.env.PROVIDER_REQUIRED !== "true") continue;
               if (v.result === "skipped" && (k === "migration-gate" || k === "host-checks") && process.env.CODE_REQUIRED !== "true") continue;
+              if (v.result === "skipped" && releaseOnly && (k === "frontend-tests" || k === "host-checks" || k === "provider-contract")) continue;
               if (v.result !== "success") throw Error(`${k}: ${v.result}`);
             }
           NODE
