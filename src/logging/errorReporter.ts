@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { installFrontendDiagnosticsCollector } from './frontendDiagnosticsSnapshot';
 
 export type FrontendErrorKind =
   | 'WINDOW_ERROR'
@@ -239,6 +240,7 @@ type ReporterWindow = Window & {
 
 export function installGlobalErrorReporter(): () => void {
   if (typeof window === 'undefined') return () => undefined;
+  installFrontendDiagnosticsCollector();
   const globalWindow = window as ReporterWindow;
   globalWindow.__DSTU_ERROR_REPORTER_CLEANUP__?.();
   globalWindow.__DSTU_BOOT_DIAGNOSTICS_CLEANUP__?.();

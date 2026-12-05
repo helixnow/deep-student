@@ -140,7 +140,7 @@ export function recordRoundUsage(usage: Pick<LlmUsageService, 'recordLlmUsageCac
     callerType: 'chat_v2', model: record.model, promptTokens: record.promptTokens,
     completionTokens: record.completionTokens, reasoningTokens: record.reasoningTokens,
     cachedTokens: record.cachedTokens, cacheWriteTokens: record.cacheWriteTokens, sessionId: record.sessionId,
-    durationMs: record.durationMs, success: record.success, errorMessage: record.errorMessage,
+    durationMs: record.durationMs, firstTokenMs: record.firstTokenMs, success: record.success, errorMessage: record.errorMessage,
     adapter: record.protocol, tokenSource: record.tokenSource,
   });
 }

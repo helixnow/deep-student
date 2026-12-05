@@ -43,6 +43,26 @@ it('export_diagnostics_bundle redacts credentials and user content, excludes det
     await host.invoke('export_diagnostics_bundle', { options: { destination, includeDebugLogs: true } });
     const detailed = await JSZip.loadAsync(await readFile(destination));
     expect(await detailed.file('current/debug-logs/request.json')!.async('string')).toContain('private prompt');
+
+    const withFrontendCtx = join(host.app.dataDir, 'diagnostics-with-frontend.zip');
+    const feResult = await host.invoke<{ path: string; fileCount: number }>('export_diagnostics_bundle', {
+      options: {
+        destination: withFrontendCtx,
+        includeDebugLogs: false,
+        frontendContextJson: JSON.stringify({
+          schema_version: 1,
+          ui_responsiveness: { recorded_count: 1, max_duration_ms: 92.4 },
+          accidental_token: 'sk-1234567890abcdefghijklmnop',
+        }),
+      },
+    });
+    const feZip = await JSZip.loadAsync(await readFile(withFrontendCtx));
+    const feCtxRaw = await feZip.file('frontend_context.json')!.async('string');
+    expect(feCtxRaw).toContain('host_runtime');
+    expect(feCtxRaw).toContain('ui_responsiveness');
+    expect(feCtxRaw).not.toContain('sk-1234567890abcdefghijklmnop');
+    expect(JSON.parse(await feZip.file('manifest.json')!.async('string')).file_count).toBe(feResult.fileCount);
+
     await expect(host.invoke('export_diagnostics_bundle', { options: { destination: 'relative.zip' } })).rejects.toBe('诊断包保存路径必须是绝对路径');
   } finally { await host.dispose(); }
 });

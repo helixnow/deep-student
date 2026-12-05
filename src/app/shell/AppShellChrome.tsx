@@ -556,6 +556,7 @@ export function AppShellChrome(props: AppShellChromeProps) {
       <DsDialog
         open={showCloudStorageSettings}
         onOpenChange={setShowCloudStorageSettings}
+        aria-label={t('cloudStorage:title', { defaultValue: '云存储' })}
         maxWidth="max-w-[min(94vw,640px)]"
         className="w-[min(94vw,640px)] max-h-[min(88dvh,780px)]"
       >

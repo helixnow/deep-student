@@ -44,4 +44,80 @@ describe('question_export_service.rs', () => {
       await host.dispose();
     }
   });
+
+  it('omits answer and source role images from CSV images column when answer field is excluded', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { exportCsv } = await import('../src/csv-export.ts');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-qbank-csv-'));
+    try {
+      const noAnsPath = path.join(tmpDir, 'no-ans.csv');
+      const withAnsPath = path.join(tmpDir, 'with-ans.csv');
+      const mockHost = {
+        db: {} as any,
+        platform: process.platform,
+        log: { info: () => {}, warn: () => {} },
+        questions: {
+          listQuestions: () => ({
+            total: 1,
+            page: 1,
+            page_size: 200,
+            has_more: false,
+            questions: [{
+              id: 'q1',
+              exam_id: 'ex1',
+              content: '求导数',
+              question_type: 'calculation',
+              options: null,
+              answer: '2x',
+              explanation: null,
+              difficulty: 'easy',
+              tags: [],
+              images: [
+                { id: 'img_q', name: 'stem.png', mime: 'image/png', hash: 'h1', role: 'question' },
+                { id: 'img_a', name: 'solution.png', mime: 'image/png', hash: 'h2', role: 'Answer' },
+                { id: 'img_s', name: 'key.png', mime: 'image/png', hash: 'h3', role: 'source' },
+              ],
+              question_label: '1',
+              user_answer: null,
+              is_correct: null,
+              attempt_count: 0,
+              correct_count: 0,
+              status: 'new',
+              is_favorite: false,
+              user_note: null,
+              created_at: '2026-12-05T00:00:00Z',
+              updated_at: '2026-12-05T00:00:00Z',
+            }],
+          }),
+        } as any,
+      };
+      exportCsv(mockHost, {
+        exam_id: 'ex1',
+        file_path: noAnsPath,
+        fields: ['content', 'images'],
+        filters: {},
+        include_answers: false,
+        encoding: 'utf8',
+      });
+      const noAnsText = fs.readFileSync(noAnsPath, 'utf8');
+      expect(noAnsText).toContain('stem.png');
+      expect(noAnsText).not.toContain('solution.png');
+      expect(noAnsText).not.toContain('key.png');
+
+      exportCsv(mockHost, {
+        exam_id: 'ex1',
+        file_path: withAnsPath,
+        fields: ['content', 'answer', 'images'],
+        filters: {},
+        include_answers: false,
+        encoding: 'utf8',
+      });
+      const withAnsText = fs.readFileSync(withAnsPath, 'utf8');
+      expect(withAnsText).toContain('solution.png');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

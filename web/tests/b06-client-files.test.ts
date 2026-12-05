@@ -176,3 +176,47 @@ it('starts one direct HTTP export only after a successful server-side copy', asy
   expect(anchor.download).toBe('report.pdf');
   expect(fetchMock).toHaveBeenCalledTimes(1); // No fetch/blob/base64 round-trip for downloading.
 });
+
+it('triggers browser export download when export_diagnostics_bundle succeeds with nested options.destination', async () => {
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  fetchMock.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({
+      path: '/exports/Deep-Student-Diagnostics.zip',
+      exportId: 'export-diag-1',
+      fileName: 'Deep-Student-Diagnostics.zip',
+    }),
+  });
+  bridge.transport!.send(
+    invoke('plugin:dialog|save', 60, { options: { defaultPath: 'Deep-Student-Diagnostics.zip' } }),
+  );
+  await flush();
+  bridge.transport!.send(
+    invoke('export_diagnostics_bundle', 62, {
+      options: {
+        destination: '/exports/Deep-Student-Diagnostics.zip',
+        includeDebugLogs: false,
+        frontendContextJson: '{"schema_version":1}',
+      },
+    }),
+  );
+  expect(click).not.toHaveBeenCalled();
+  socket.reply({
+    type: 'result',
+    callbackId: 62,
+    otherId: 63,
+    body: {
+      kind: 'json',
+      data: JSON.stringify({
+        path: '/exports/Deep-Student-Diagnostics.zip',
+        fileCount: 3,
+        skippedCount: 0,
+        sizeBytes: 1024,
+      }),
+    },
+  });
+  expect(click).toHaveBeenCalledTimes(1);
+  const anchor = click.mock.instances[0] as unknown as HTMLAnchorElement;
+  expect(anchor.getAttribute('href')).toBe('/api/files/export?exportId=export-diag-1');
+  expect(anchor.download).toBe('Deep-Student-Diagnostics.zip');
+});

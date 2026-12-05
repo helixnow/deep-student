@@ -104,6 +104,7 @@ export type DebugTextbookPageInfo = {
 export type DiagnosticsExportOptions = {
   destination: string;
   includeDebugLogs?: boolean;
+  frontendContextJson?: string | null;
 };
 /** deep_student_lib::diagnostics::DiagnosticsExportResult */
 export type DiagnosticsExportResult = {

@@ -3990,10 +3990,29 @@
         "keywords": [
           "cloud",
           "sync",
+          "sync now",
           "webdav"
         ],
         "name": "Cloud Sync",
         "priority": 78
+      },
+      {
+        "category": "settings",
+        "description": "Export redacted logs and frontend runtime snapshot as a ZIP without databases or documents",
+        "execute": "ƒ",
+        "icon": "<DownloadIcon>",
+        "id": "settings.export-diagnostics",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "diagnostics",
+          "export",
+          "logs",
+          "bundle",
+          "feedback",
+          "troubleshoot"
+        ],
+        "name": "Export Diagnostic Bundle",
+        "priority": 77
       },
       {
         "category": "notes",

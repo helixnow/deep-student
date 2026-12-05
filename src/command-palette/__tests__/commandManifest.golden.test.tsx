@@ -29,6 +29,10 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
     state.trace.push(['dialog.open', Object.keys(options).sort()]);
     return '/fixture/deck.apkg';
   }),
+  save: vi.fn(async (options: Record<string, unknown>) => {
+    state.trace.push(['dialog.save', Object.keys(options).sort()]);
+    return null;
+  }),
 }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
@@ -298,11 +302,11 @@ describe('command palette manifest (FE-B1 golden)', () => {
     expect(result).toEqual(golden);
   });
 
-  it('keeps 96 commands in development and drops exactly the 9 dev commands in production', () => {
+  it('keeps 97 commands in development and drops exactly the 9 dev commands in production', () => {
     const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
     const dev = golden.development.commands.map((c: { id: string }) => c.id);
     const prod = golden.production.commands.map((c: { id: string }) => c.id);
-    expect(dev).toHaveLength(96);
+    expect(dev).toHaveLength(97);
     expect(dev.filter((id: string) => !prod.includes(id))).toEqual(dev.filter((id: string) => id.startsWith('dev.')));
     expect(prod.every((id: string) => dev.includes(id))).toBe(true);
   });

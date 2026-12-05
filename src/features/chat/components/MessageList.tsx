@@ -1385,7 +1385,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
           role="log"
           aria-live="polite"
           aria-relevant="additions"
-          style={{ width: '100%', paddingBottom: inputOverlapPx }}
+          style={{ width: '100%', paddingBottom: inputOverlapPx, contain: 'layout style' }}
         >
           <AnimatePresence>
             {messageOrder.slice(directRenderStart).map((messageId, sliceIndex) => {

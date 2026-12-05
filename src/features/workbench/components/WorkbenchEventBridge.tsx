@@ -124,6 +124,50 @@ function isKnownResourceId(id: string): boolean {
   return Object.keys(RESOURCE_ID_PREFIX_MAP).some((prefix) => id.startsWith(prefix));
 }
 
+function isVfsFileBackedId(id: string): boolean {
+  return id.startsWith('file_') || id.startsWith('tb_');
+}
+
+type VfsFileStatusSnapshot = {
+  status?: string | null;
+  deleted_at?: string | null;
+  deletedAt?: string | null;
+} | null | undefined;
+
+function isFileSnapshotDeleted(file: VfsFileStatusSnapshot): boolean {
+  if (file === undefined) return false;
+  if (file === null) return true;
+  return file.status === 'deleted' || Boolean(file.deleted_at || file.deletedAt);
+}
+
+/** 检查 VFS 文件/教材是否已被删除或不存在；同步无返回值的测试桩同步放行，异步 IPC 等待校验。 */
+function checkVfsFileDeletedOrMissing(id: string): boolean | Promise<boolean> {
+  if (!isVfsFileBackedId(id)) return false;
+  try {
+    const res = invoke<VfsFileStatusSnapshot>('vfs_get_file', { fileId: id }) as
+      | VfsFileStatusSnapshot
+      | Promise<VfsFileStatusSnapshot>;
+    if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+      return (res as Promise<VfsFileStatusSnapshot>).then(isFileSnapshotDeleted, (err) => {
+        console.warn('[workbench] vfs_get_file check skipped:', err);
+        return false;
+      });
+    }
+    return isFileSnapshotDeleted(res as VfsFileStatusSnapshot);
+  } catch (err) {
+    console.warn('[workbench] vfs_get_file check skipped:', err);
+    return false;
+  }
+}
+
+function warnDeletedFileInWorkbench(): void {
+  announceBridgeFailure(
+    i18n.t('workbench:bridge.fileDeletedOrMissing', {
+      defaultValue: '原文件已删除或移入回收站，无法打开',
+    }),
+  );
+}
+
 function launchResourceWindow(
   resourceId: string,
   preferredType?: string,
@@ -259,11 +303,41 @@ export const WorkbenchEventBridge: React.FC = () => {
       void launchNewChatSession({ reason: 'command' });
     };
 
+    let previewGuardSeq = 0;
+    const launchCheckedResource = (
+      id: string,
+      preferredType?: string,
+      title?: string,
+      placement?: LaunchPlacement,
+      afterLaunch?: () => void,
+    ) => {
+      const check = checkVfsFileDeletedOrMissing(id);
+      if (typeof check === 'boolean') {
+        if (check) {
+          warnDeletedFileInWorkbench();
+          return;
+        }
+        launchResourceWindow(id, preferredType, title, placement);
+        afterLaunch?.();
+        return;
+      }
+      const seq = ++previewGuardSeq;
+      void check.then((missing) => {
+        if (seq !== previewGuardSeq) return;
+        if (missing) {
+          warnDeletedFileInWorkbench();
+          return;
+        }
+        launchResourceWindow(id, preferredType, title, placement);
+        afterLaunch?.();
+      });
+    };
+
     const onAttachmentPreview = (e: Event) => {
       const { id, type, title } = (e as CustomEvent<{ id?: string; type?: string; title?: string }>)
         .detail ?? {};
       if (!id) return;
-      launchResourceWindow(id, type, title);
+      launchCheckedResource(id, type, title);
     };
 
     const onContextRefPreview = (e: Event) => {
@@ -272,20 +346,12 @@ export const WorkbenchEventBridge: React.FC = () => {
       if (!resourceId) return;
       void (async () => {
         try {
-          // resourceId 是 chat_v2 的 res_xxx，需解析出真实 sourceId（与 legacy 逻辑一致）
           const resource = await invoke<{
             sourceId?: string;
             metadata?: { title?: string; name?: string };
             data?: unknown;
           } | null>('vfs_get_resource', { resourceId });
 
-          // P0 选区即上下文：selection 快照资源没有 sourceId，回链目标在
-          // data.source（kind/sourceId/locator/title）。ChatV2Page 也监听同一事件
-          // （经典壳路由 + message 滚动定位），本桥负责 workbench 壳开窗：
-          // - message：交给 ChatV2Page scrollToMessage，本桥无动作（且不报错）
-          // - pdf：launch 对应资源窗 + pdf-ref:focus 带回执重发跳页
-          // - mindmap/note：launch 对应资源窗（与 CHAT_OPEN_ATTACHMENT_PREVIEW
-          //   同 instanceKey，重复 launch 退化为聚焦，无害）
           if (typeId === 'selection') {
             let parsed: { source?: { kind?: string; sourceId?: string; locator?: string; title?: string } } | null = null;
             try {
@@ -298,9 +364,11 @@ export const WorkbenchEventBridge: React.FC = () => {
             if (!source?.kind || source.kind === 'message') return;
             if (!source.sourceId) return;
             if (source.kind === 'pdf') {
-              launchResourceWindow(source.sourceId, undefined, source.title);
+              const targetId = source.sourceId;
               const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
-              if (pageMatch) dispatchPdfFocusUntilHandled(source.sourceId, Number(pageMatch[1]));
+              launchCheckedResource(targetId, undefined, source.title, undefined, () => {
+                if (pageMatch) dispatchPdfFocusUntilHandled(targetId, Number(pageMatch[1]));
+              });
               return;
             }
             if (source.kind === 'mindmap' || source.kind === 'note') {
@@ -318,7 +386,7 @@ export const WorkbenchEventBridge: React.FC = () => {
             return;
           }
           const title = resource?.metadata?.title || resource?.metadata?.name || sourceId;
-          launchResourceWindow(sourceId, typeId, title);
+          launchCheckedResource(sourceId, typeId, title);
         } catch (error) {
           console.warn('[workbench] context-ref:preview failed:', error);
           announceBridgeFailure(
@@ -336,16 +404,32 @@ export const WorkbenchEventBridge: React.FC = () => {
         sourceWindowId?: string;
       }>).detail ?? {};
       if (!Number.isFinite(pageNumber) || (pageNumber as number) <= 0) return;
-      // 只认带资源 id 前缀的引用（与 useChatPageEvents 的分工对称）：没有 sourceId 或
-      // 不是资源 id 的旧引用要扫描会话附件解析，由对话页处理（解析失败它自己提示）。
-      // 这里再开一扇 'file' 窗会和对话页的右侧面板各开一份，或开出打不开的窗。
       if (!sourceId || !isKnownResourceId(sourceId)) return;
       const placement = besidePlacement(sourceWindowId);
-      setTimeout(() => {
-        launchResourceWindow(sourceId, undefined, undefined, placement);
-        dispatchPdfFocusUntilHandled(sourceId, pageNumber as number, quote);
-      }, 0);
-
+      const openPdf = () => {
+        setTimeout(() => {
+          launchResourceWindow(sourceId, undefined, undefined, placement);
+          dispatchPdfFocusUntilHandled(sourceId, pageNumber as number, quote);
+        }, 0);
+      };
+      const check = checkVfsFileDeletedOrMissing(sourceId);
+      if (typeof check === 'boolean') {
+        if (check) {
+          warnDeletedFileInWorkbench();
+          return;
+        }
+        openPdf();
+        return;
+      }
+      const seq = ++previewGuardSeq;
+      void check.then((missing) => {
+        if (seq !== previewGuardSeq) return;
+        if (missing) {
+          warnDeletedFileInWorkbench();
+          return;
+        }
+        openPdf();
+      });
     };
 
     const onMediaRefOpen = (e: Event) => {
@@ -399,7 +483,7 @@ export const WorkbenchEventBridge: React.FC = () => {
         return;
       }
       const resourceId = openResource.trim().replace(/^\/+/, '');
-      if (resourceId) launchResourceWindow(resourceId);
+      if (resourceId) launchCheckedResource(resourceId);
     };
 
     // 设置直达事件（欢迎引导、维护模式横幅、模型就绪提示、快捷键 ⌘, 等）：
@@ -484,7 +568,7 @@ export const WorkbenchEventBridge: React.FC = () => {
       }
       const id = detail.locator?.sourceId || detail.locator?.resourceId;
       if (id) {
-        launchResourceWindow(id, detail.locator?.resourceType, detail.locator?.title);
+        launchCheckedResource(id, detail.locator?.resourceType, detail.locator?.title);
         return;
       }
       announceBridgeFailure(i18n.t('workbench:bridge.knowledgeLocateFailed', { defaultValue: '无法定位该知识来源' }));

@@ -71,8 +71,50 @@ describe('buildCanonicalExportDocument', () => {
     expect(document.questions[0].is_favorite).toBe(true);
   });
 
-  it('strips answers only when the user opts out, never dropping structure', async () => {
-    invokeMock.mockResolvedValue(canonicalDocument);
+  it('strips answers, structured answer payloads, answer_origin, unmatched_answers, and answer/source images when the user opts out', async () => {
+    invokeMock.mockResolvedValue({
+      ...canonicalDocument,
+      unmatched_answers: [{ raw_label: '1', answer: '3.14' }],
+      questions: [
+        {
+          ...canonicalDocument.questions[0],
+          answer_origin: 'matched_key',
+          answer_source_refs: [{ source_id: 'src_1', page: 9 }],
+          images: [
+            { id: 'file_1', name: 'fig.png', mime: 'image/png', hash: 'a'.repeat(64), role: 'question' },
+            { id: 'file_ans', name: 'secret_answer_spoiler.png', mime: 'image/png', hash: 'b'.repeat(64), role: 'Answer' },
+            { id: 'file_src', name: 'answer_sheet_crop.png', mime: 'image/png', hash: 'c'.repeat(64), role: 'source' },
+          ],
+        },
+        {
+          local_id: 'q_fill',
+          content: '填空题',
+          question_type: 'fill_blank' as const,
+          options: null,
+          answer: '牛顿',
+          structured_data: { blanks: [{ index: 0, placeholder: '____', answers: ['牛顿', 'Newton'] }] },
+          images: [],
+        },
+        {
+          local_id: 'q_match',
+          content: '连线题',
+          question_type: 'matching' as const,
+          options: null,
+          answer: 'L1-R2',
+          structured_data: { left_items: ['L1'], right_items: ['R1', 'R2'], pairs: [{ left: 'L1', right: 'R2' }] },
+          images: [],
+        },
+        {
+          local_id: 'q_order',
+          content: '排序题',
+          question_type: 'ordering' as const,
+          options: null,
+          answer: 'B,A',
+          structured_data: { items: ['A', 'B'], correct_order: ['B', 'A'] },
+          images: [],
+        },
+      ],
+    });
 
     const document = await buildCanonicalExportDocument('exam_1', {
       includeAnswer: false,
@@ -81,9 +123,27 @@ describe('buildCanonicalExportDocument', () => {
       includeStats: false,
     }, progress);
 
+    expect(document.unmatched_answers).toEqual([]);
     expect(document.questions[0].answer).toBeUndefined();
+    expect((document.questions[0] as Record<string, unknown>).answer_origin).toBeUndefined();
     expect(document.questions[0].explanation).toBeUndefined();
-    expect(document.questions[0].structured_data).toEqual({ answer_value: 3.14, tolerance: 0.01 });
+    expect(document.questions[0].answer_source_refs).toBeUndefined();
+    expect(document.questions[0].images).toEqual([
+      { id: 'file_1', name: 'fig.png', mime: 'image/png', hash: 'a'.repeat(64), role: 'question' },
+    ]);
+    expect(document.questions[0].structured_data).toEqual({ tolerance: 0.01 });
+    expect(document.questions[1].structured_data).toEqual({
+      blanks: [{ index: 0, placeholder: '____', answers: [] }],
+    });
+    expect(document.questions[2].structured_data).toEqual({
+      left_items: ['L1'],
+      right_items: ['R1', 'R2'],
+      pairs: [],
+    });
+    expect(document.questions[3].structured_data).toEqual({
+      items: ['A', 'B'],
+      correct_order: [],
+    });
     expect(document.questions[0].group_id).toBe('qgroup_1');
     expect(document.questions[0].status).toBeUndefined();
   });

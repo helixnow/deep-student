@@ -24,9 +24,9 @@ permissions:
 
 jobs:
   gates:
-    name: Host typecheck / tests / contracts / boundaries
+    name: Host typecheck / contracts / boundaries
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
@@ -38,11 +38,8 @@ jobs:
       - name: Typecheck host
         run: npm run typecheck:host
 
-      - name: Host tests (Node ABI)
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
-          npx vitest run -c vitest.host.config.ts --exclude 'electron/tests/**' --maxWorkers=2
-          npm run test:plugin-manager-host
+      - name: Plugin manager host tests
+        run: npm run test:plugin-manager-host
 
       - name: Contracts drift check
         if: ${{ !cancelled() }}
@@ -52,10 +49,30 @@ jobs:
         if: ${{ !cancelled() }}
         run: node scripts/arch/boundaries.mjs --check
 
+  host-tests:
+    name: Host tests (Node ABI ${{ matrix.shard }}/4)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --legacy-peer-deps
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - name: Host tests (Node ABI shard ${{ matrix.shard }}/4)
+        run: npx vitest run -c vitest.host.config.ts --exclude 'electron/tests/**' --shard=${{ matrix.shard }}/4 --maxWorkers=2
+
   host-electron:
     name: Host tests in Electron's Node (native modules, Electron ABI)
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
@@ -64,11 +81,24 @@ jobs:
           cache: npm
       # ELECTRON_MIRROR 只在需要镜像的网络环境（本地 GFW 内）设置；CI 直连官方下载源。
       - run: npm ci --legacy-peer-deps
+      - name: Cache Electron-ABI better-sqlite3 binary
+        id: cache-sqlite-abi
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: node_modules/better-sqlite3/build/Release
+          key: electron-better-sqlite3-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Rebuild native modules for Electron ABI
+        if: steps.cache-sqlite-abi.outputs.cache-hit != 'true'
         run: npx @electron/rebuild -f -w better-sqlite3
       - name: Electron runtime libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb libnss3 libgbm1 libasound2 libgtk-3-0 bubblewrap
-      - name: Host tests (Electron ABI)
-        run: npm run test:host:electron -- --exclude 'electron/tests/**' --maxWorkers=2
+      - name: Native & storage tests (Electron ABI)
+        run: >-
+          npm run test:host:electron --
+          host/platform/storage/tests
+          host/platform/native/tests
+          host/platform/secrets/tests
+          electron/storage-migration/tests
+          --maxWorkers=2
       - name: Electron shell tests and real process integration
         run: xvfb-run -a npm run test:host:electron -- electron/tests --no-file-parallelism

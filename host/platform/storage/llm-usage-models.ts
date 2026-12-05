@@ -98,6 +98,7 @@ export interface UsageRecord {
   cacheWriteTokens?: number | null;
   estimatedCostUsd?: number | null;
   durationMs?: number | null;
+  firstTokenMs?: number | null;
   success: boolean;
   errorMessage?: string | null;
   createdAt: string;
@@ -137,6 +138,7 @@ export class UsageRecordBuilder {
   withCacheWriteTokens(tokens: number): this { this.record.cacheWriteTokens = tokens; return this; }
   withEstimatedCost(costUsd: number): this { this.record.estimatedCostUsd = costUsd; return this; }
   withDuration(durationMs: number): this { this.record.durationMs = durationMs; return this; }
+  withFirstTokenMs(firstTokenMs: number): this { this.record.firstTokenMs = firstTokenMs; return this; }
   withError(error: string): this { this.record.success = false; this.record.errorMessage = error; return this; }
 
   build(): UsageRecord { return this.record; }

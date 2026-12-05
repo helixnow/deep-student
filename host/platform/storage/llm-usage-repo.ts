@@ -315,6 +315,7 @@ export function insertParams(record: UsageRecord, provider: string): SqlParam[] 
     optional(record.cacheWriteTokens),
     record.tokenSource ?? 'api',
     optional(record.durationMs),
+    optional(record.firstTokenMs),
     callerTypeToString(record.callerType),
     optional(record.callerId),
     optional(record.variantId),
@@ -330,12 +331,12 @@ INSERT INTO llm_usage_logs (
     id, timestamp, provider, model, adapter, api_config_id,
     prompt_tokens, completion_tokens, total_tokens,
     reasoning_tokens, cached_tokens, cache_write_tokens, token_source,
-    duration_ms, caller_type, session_id, variant_id, run_id,
+    duration_ms, first_token_ms, caller_type, session_id, variant_id, run_id,
     status, error_message, cost_estimate
 ) VALUES (
     ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?,
     ?, ?, ?
 )`;
 
@@ -676,7 +677,7 @@ export function getRecentUsagePage(conn: SqlExecutor, offset: number, limit: num
     `SELECT id, timestamp, provider, model, api_config_id,
             prompt_tokens, completion_tokens, total_tokens,
             reasoning_tokens, cached_tokens,
-            duration_ms, caller_type, session_id, status, error_message, cost_estimate,
+            duration_ms, ${optionalCol('first_token_ms')}, caller_type, session_id, status, error_message, cost_estimate,
             ${optionalCol('adapter')}, ${optionalCol('token_source')},
             ${optionalCol('cache_write_tokens')}, ${optionalCol('variant_id')}, ${optionalCol('run_id')}
        FROM llm_usage_logs
@@ -718,6 +719,7 @@ export function getRecentUsagePage(conn: SqlExecutor, offset: number, limit: num
         : { cacheWriteTokens: nonNegInt(row.cache_write_tokens, U32_MAX) }),
       ...(row.cost_estimate === null || row.cost_estimate === undefined ? {} : { estimatedCostUsd: num(row.cost_estimate) }),
       ...(row.duration_ms === null || row.duration_ms === undefined ? {} : { durationMs: nonNegInt(row.duration_ms) }),
+      ...(row.first_token_ms === null || row.first_token_ms === undefined ? {} : { firstTokenMs: nonNegInt(row.first_token_ms) }),
       success: text(row.status) === 'success',
       ...(row.error_message === null || row.error_message === undefined ? {} : { errorMessage: text(row.error_message) }),
       createdAt,

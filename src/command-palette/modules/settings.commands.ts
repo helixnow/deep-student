@@ -16,6 +16,7 @@ import {
 } from '@phosphor-icons/react';
 import type { Command } from '../registry/types';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
+import { isAndroid, isMobilePlatform } from '@/utils/platform';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 
 /** 备份 / 恢复都在「设置 › 数据治理 › 备份」完成（含任务进度、校验与回滚）。
@@ -136,6 +137,23 @@ export const settingsCommands: Command[] = [
     priority: 78,
     execute: () => {
       window.dispatchEvent(new CustomEvent('DSTU_OPEN_CLOUD_STORAGE_SETTINGS'));
+    },
+  },
+  {
+    id: 'settings.export-diagnostics',
+    get name() { return i18next.t('command_palette:commands.settings.export-diagnostics', 'Export Diagnostic Bundle'); },
+    get description() { return i18next.t('command_palette:descriptions.settings.export-diagnostics', 'Export redacted logs and frontend runtime snapshot as a ZIP without databases or documents'); },
+    category: 'settings',
+    icon: Download,
+    get keywords() { return kw('settings.export-diagnostics'); },
+    priority: 77,
+    isEnabled: () => !isMobilePlatform() || isAndroid(),
+    execute: async (deps) => {
+      const { runExportDiagnosticsWithFeedback } = await import('@/logging/exportDiagnostics');
+      await runExportDiagnosticsWithFeedback(
+        (type, message) => deps.showNotification(type, message),
+        false,
+      );
     },
   },
 ];

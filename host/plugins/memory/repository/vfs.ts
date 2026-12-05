@@ -454,6 +454,34 @@ export function getSpaceMemoryBinding(
   return all.find(item => item.spaceId === trimmed) ?? null;
 }
 
+export function getSpaceExamDate(
+  deps: MemoryVfsDependencies,
+  db: SqlExecutor,
+  spaceId: string,
+): string | null {
+  const trimmed = spaceId.trim();
+  if (trimmed === '') return null;
+  if (deps.repos.studySpaces !== undefined) {
+    try {
+      const profile = deps.repos.studySpaces.getProfile(db, trimmed);
+      const examDate = typeof profile?.examDate === 'string' ? profile.examDate.trim() : '';
+      if (examDate !== '') return examDate;
+    } catch (error) {
+      void error;
+    }
+  }
+  try {
+    const row = db.get<{ examDate: string | null }>(
+      'SELECT exam_date AS examDate FROM vfs_study_space_profiles WHERE space_id = ?1 AND deleted_at IS NULL',
+      [trimmed],
+    );
+    const examDate = typeof row?.examDate === 'string' ? row.examDate.trim() : '';
+    return examDate !== '' ? examDate : null;
+  } catch {
+    return null;
+  }
+}
+
 export function bindSpaceMemoryFolder(
   deps: MemoryVfsDependencies,
   db: SqlExecutor,

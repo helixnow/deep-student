@@ -1157,3 +1157,21 @@ it('uses date_key B-tree index pre-filter for local calendar day queries', () =>
   const planText = plan.map((row) => String(row.detail ?? '')).join('\n');
   expect(planText).toMatch(/SEARCH llm_usage_logs USING INDEX idx_llm_usage_logs_date_/);
 });
+
+it('persists and reads back firstTokenMs (TTFT) in getRecentUsagePage without inventing 0 for NULL rows', () => {
+  const { db } = openMigrated();
+  const withTtft = newUsageRecord(CallerType.ChatV2, 'deepseek-chat', 400, 120).build();
+  withTtft.firstTokenMs = 185;
+  withTtft.durationMs = 940;
+  withTtft.createdAt = '2026-12-05T02:00:00Z';
+
+  const withoutTtft = newUsageRecord(CallerType.ChatV2, 'deepseek-chat', 200, 80).build();
+  withoutTtft.createdAt = '2026-12-05T01:00:00Z';
+
+  insertUsage(db, withTtft);
+  insertUsage(db, withoutTtft);
+
+  const page = getRecentUsagePage(db, 0, 10);
+  expect(page.find(r => r.id === withTtft.id)?.firstTokenMs).toBe(185);
+  expect('firstTokenMs' in (page.find(r => r.id === withoutTtft.id) ?? {})).toBe(false);
+});

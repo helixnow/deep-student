@@ -113,7 +113,7 @@ describe('round usage ledger (tool_loop.rs:1618/1680)', () => {
       protocol: 'openai_chat_completions', tokenSource: 'api' });
     expect(usage.recordLlmUsageCacheExt).toHaveBeenCalledWith({ callerType: 'chat_v2', model: 'deepseek-chat',
       promptTokens: 10, completionTokens: 5, reasoningTokens: null, cachedTokens: 2, cacheWriteTokens: null,
-      sessionId: 'sess', durationMs: 37, success: false, errorMessage: 'boom',
+      sessionId: 'sess', durationMs: 37, firstTokenMs: 8, success: false, errorMessage: 'boom',
       adapter: 'openai_chat_completions', tokenSource: 'api' });
   });
 });

@@ -206,8 +206,26 @@ function ResizingThinkingLabel({ text, title }: { text: string; title?: string }
   const [labelWidth, setLabelWidth] = useState<number | null>(null);
 
   useLayoutEffect(() => {
-    const width = Math.ceil(measureRef.current?.getBoundingClientRect().width ?? 0);
-    if (width > 0) setLabelWidth(width);
+    const el = measureRef.current;
+    if (!el) return;
+    const measure = () => {
+      // Measure unscaled layout width (scrollWidth / offsetWidth) instead of
+      // getBoundingClientRect().width so ancestor CSS transform: scale(...)
+      // window-open animations never lock a truncated label width.
+      const width = Math.ceil(Math.max(el.scrollWidth, el.offsetWidth));
+      if (width > 0) setLabelWidth(width);
+    };
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    let cancelled = false;
+    void document.fonts?.ready?.then(() => {
+      if (!cancelled) measure();
+    });
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+    };
   }, [text]);
 
   return (

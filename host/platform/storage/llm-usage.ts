@@ -70,6 +70,7 @@ export interface LlmUsageCall {
   reasoningTokens: number | null;
   cachedTokens: number | null;
   durationMs: number | null;
+  firstTokenMs?: number | null;
   success: boolean;
   errorMessage: string | null;
 }
@@ -123,6 +124,7 @@ export function recordLlmUsageCacheExtWithIdentity(collectorSource: UsageCollect
   if (call.variantId !== null) builder.withVariantId(call.variantId);
   if (call.runId !== null) builder.withRunId(call.runId);
   if (call.durationMs !== null) builder.withDuration(call.durationMs);
+  if (call.firstTokenMs !== null && call.firstTokenMs !== undefined) builder.withFirstTokenMs(call.firstTokenMs);
   if (call.adapter !== null) builder.withAdapter(call.adapter);
   if (call.tokenSource !== null) builder.withTokenSource(call.tokenSource);
   if (!call.success) builder.withError(call.errorMessage ?? 'Unknown error');

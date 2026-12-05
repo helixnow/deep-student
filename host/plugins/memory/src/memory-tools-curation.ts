@@ -14,7 +14,8 @@ import {
   renderedCharCount, type LearnerProfileUpdate, type WeakPoint,
 } from './learner-profile.ts';
 import {
-  isChineseDominantText, isHardRuleActive, renderHardRules, renderedHardRulesCharCount, type HardRuleOrigin,
+  formatScopeBinding, isChineseDominantText, isHardRuleActive, normalizeRuleInstruction, parseScopeBinding,
+  renderHardRules, renderedHardRulesCharCount, type HardRuleOrigin,
 } from './hard-rules.ts';
 import type { HardRuleProfileReconciliation } from './profile-store.ts';
 import { exportPage, exportPagination, parseBatchMoveArgs, parseTags, truncateExportContent } from './memory-executor.ts';
@@ -560,6 +561,127 @@ function extractReconciledProfile(outcome: object): HardRuleProfileReconciliatio
   return candidate && typeof candidate === 'object' ? candidate : undefined;
 }
 
+const STRONG_CUTOFF_ISO_RE =
+  /(?:截至|截止(?:到|至)?|有效期至|有效至|until|through|expires?\s*(?:on|at)?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/i;
+const CONDITIONAL_CUTOFF_ISO_RE =
+  /(?:至|到|before|by)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})/i;
+const SUFFIX_CUTOFF_ISO_RE =
+  /([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?\s*(?:前|之前|以前)?[^\n]{0,20}?(?:失效|结束|过期|截止|考完|之后失效|后失效|有效)/i;
+const ONLY_DAY_ISO_RE =
+  /(?:仅|只限?)\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})\s*(?:日|号)?(?=\s*(?:前|之前|当天|当日|有效|内)|$|[，,。；;：:\)])/i;
+const ZH_MONTH_DAY_CUTOFF_RE =
+  /(?:(?:截至|截止(?:到|至)?|有效期至|有效至)\s*([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)?|([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*(?:日|号)\s*(?:前|之前|以前)?[^\n]{0,14}?(?:失效|结束|过期|截止|考完|之后失效|后失效|有效))/;
+const EN_MONTH_MAP: Readonly<Record<string, number>> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+const EN_MONTH_CUTOFF_RE =
+  /(?:until|through|expires?\s*(?:on|at)?)\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\s*([0-9]{4}))?\b/i;
+const TEMPORARY_RULE_CUE_RE =
+  /(?:暂时|临时|近期|仅|只|期间|考前|考试结束|冲刺|有效|失效|过期|截止|考完|这两天|最近两天|for\s+now|temporar(?:y|ily)|only\s+(?:until|for|before)|valid\s+until|pre-exam|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam)/i;
+const PERMANENT_RULE_CUE_RE =
+  /(?:长期|永久|一直|始终|常态|以后都|往后都|\balways\b|\bpermanently\b|\bstanding\s+rule\b|\bfrom\s+now\s+on\b)/i;
+const PRE_EXAM_TEMP_RE =
+  /(?:考前|考试结束|冲刺期|考完|这两天|最近两天|before\s+(?:the\s+)?exam|until\s+(?:the\s+)?exam|pre-exam)/i;
+
+function endOfUtcCalendarDayIso(year: number, month: number, day: number): string | undefined {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return undefined;
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  const utcMs = Date.UTC(year, month - 1, day, 23, 59, 59, 999);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return check.toISOString();
+}
+
+function resolveYearlessMonthDayIso(month: number, day: number): string | undefined {
+  const nowMs = Date.now();
+  const currentYear = new Date(nowMs).getUTCFullYear();
+  const thisYearIso = endOfUtcCalendarDayIso(currentYear, month, day);
+  if (thisYearIso !== undefined && Date.parse(thisYearIso) >= nowMs) {
+    return thisYearIso;
+  }
+  return endOfUtcCalendarDayIso(currentYear + 1, month, day);
+}
+
+function parseExamDateToExpiryIso(rawExamDate: string): string | undefined {
+  const trimmed = rawExamDate.trim();
+  const ymdMatch = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:$|T|\s)/.exec(trimmed);
+  if (ymdMatch) {
+    const endOfDay = endOfUtcCalendarDayIso(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
+    if (endOfDay !== undefined) {
+      const parsedFull = Date.parse(trimmed);
+      if (Number.isFinite(parsedFull) && parsedFull > Date.parse(endOfDay)) {
+        return new Date(parsedFull).toISOString();
+      }
+      return endOfDay;
+    }
+  }
+  return undefined;
+}
+
+export function inferTemporaryRuleExpiresAt(
+  instruction: string,
+  scope: string,
+  service: MemoryServiceImpl,
+): string | undefined {
+  const strongIso = STRONG_CUTOFF_ISO_RE.exec(instruction);
+  if (strongIso) {
+    const iso = endOfUtcCalendarDayIso(Number(strongIso[1]), Number(strongIso[2]), Number(strongIso[3]));
+    if (iso !== undefined) return iso;
+  }
+  if (TEMPORARY_RULE_CUE_RE.test(instruction)) {
+    const condIso = CONDITIONAL_CUTOFF_ISO_RE.exec(instruction);
+    if (condIso) {
+      const iso = endOfUtcCalendarDayIso(Number(condIso[1]), Number(condIso[2]), Number(condIso[3]));
+      if (iso !== undefined) return iso;
+    }
+  }
+  const suffixIso = SUFFIX_CUTOFF_ISO_RE.exec(instruction) ?? ONLY_DAY_ISO_RE.exec(instruction);
+  if (suffixIso) {
+    const iso = endOfUtcCalendarDayIso(Number(suffixIso[1]), Number(suffixIso[2]), Number(suffixIso[3]));
+    if (iso !== undefined) return iso;
+  }
+  const zhMd = ZH_MONTH_DAY_CUTOFF_RE.exec(instruction);
+  if (zhMd) {
+    const month = Number(zhMd[1] ?? zhMd[3]);
+    const day = Number(zhMd[2] ?? zhMd[4]);
+    const iso = resolveYearlessMonthDayIso(month, day);
+    if (iso !== undefined) return iso;
+  }
+  const enMd = EN_MONTH_CUTOFF_RE.exec(instruction);
+  if (enMd) {
+    const month = EN_MONTH_MAP[enMd[1]!.toLowerCase()];
+    const day = Number(enMd[2]);
+    if (month !== undefined) {
+      const iso = enMd[3]
+        ? endOfUtcCalendarDayIso(Number(enMd[3]), month, day)
+        : resolveYearlessMonthDayIso(month, day);
+      if (iso !== undefined) return iso;
+    }
+  }
+  if (PRE_EXAM_TEMP_RE.test(instruction)) {
+    const parsedScope = parseScopeBinding(scope);
+    const spaceId = parsedScope.kind === 'space' && parsedScope.id
+      ? parsedScope.id.trim()
+      : (service.activeScope?.spaceId?.trim() ?? '');
+    if (spaceId !== '' && (parsedScope.kind === 'space' || scope === 'global')) {
+      const examDate = service.getSpaceExamDate(spaceId);
+      if (examDate !== null) {
+        const iso = parseExamDateToExpiryIso(examDate);
+        if (iso !== undefined) return iso;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Upserts an L1 HardRule with Hermes-style hard-limit rejection forcing in-turn condensation. */
 export async function memoryRuleUpsert(
   args: Args,
@@ -584,12 +706,34 @@ export async function memoryRuleUpsert(
     : 'global';
   const explicitScope = asStr(args['scope'])?.trim() || '';
   const scope = explicitScope || defaultScope;
-  const binding = scope === `space:${activeSpaceId}` && activeSpaceId !== null
+  const parsedBinding = parseScopeBinding(scope);
+  const binding = parsedBinding.kind === 'space' && parsedBinding.id === activeSpaceId && activeSpaceId !== null
     ? { kind: 'space' as const, id: activeSpaceId, label: service.activeScope?.contextLabel ?? null }
     : undefined;
-  const expiry = args.expiresAt;
-  if (expiry != null && typeof expiry !== 'string' && typeof expiry !== 'number') {
+  const rawExpiry = args.expiresAt;
+  if (rawExpiry !== undefined && rawExpiry !== null && typeof rawExpiry !== 'string' && typeof rawExpiry !== 'number') {
     throw new Error('Invalid hard rule expiry');
+  }
+  let expiry: string | number | null | undefined;
+  if (
+    rawExpiry === null
+    || (typeof rawExpiry === 'string' && ['', 'null', 'none'].includes(rawExpiry.trim().toLowerCase()))
+  ) {
+    expiry = null;
+  } else if (rawExpiry !== undefined) {
+    expiry = typeof rawExpiry === 'string' ? rawExpiry.trim() : rawExpiry;
+  } else {
+    expiry = inferTemporaryRuleExpiresAt(instruction, scope, service);
+    if (expiry === undefined && PERMANENT_RULE_CUE_RE.test(instruction) && !TEMPORARY_RULE_CUE_RE.test(instruction)) {
+      const canonicalScope = formatScopeBinding(parseScopeBinding(scope, binding));
+      const normalizedInst = normalizeRuleInstruction(instruction).toLowerCase();
+      const existing = service.loadHardRules().rules.find(r =>
+        (id !== null && r.id === id) || (r.scope === canonicalScope && r.instruction.toLowerCase() === normalizedInst),
+      );
+      if (existing?.expiresAt != null) {
+        expiry = null;
+      }
+    }
   }
   const pinned = typeof args['pinned'] === 'boolean' ? args['pinned'] : undefined;
   const originRaw = asStr(args['origin']);

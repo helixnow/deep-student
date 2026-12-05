@@ -206,10 +206,8 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             // 合成结束时用最终值同步 store，确保不丢字
             onInputChange(composedTarget.value);
             onCaretPosChange(composedTarget.selectionStart);
-            setTimeout(() => {
-              adjustTextareaHeight();
-              scrollCaretIntoView();
-            }, 0);
+            adjustTextareaHeight();
+            scrollCaretIntoView();
           }}
           onChange={(e) => {
             // compositionend 之后若用户产生了新的文本变更（与刚提交的候选词不同），立即解除宽限期
@@ -224,10 +222,8 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
             if (!isComposingRef.current || !isMobile || isAndroid()) {
               onInputChange(e.target.value);
             }
-            setTimeout(() => {
-              adjustTextareaHeight();
-              scrollCaretIntoView();
-            }, 0);
+            adjustTextareaHeight();
+            scrollCaretIntoView();
             // 更新光标位置（用于斜杠命令 / 模型提及检测）
             onCaretPosChange(e.target.selectionStart);
             if (modelMentionActions) {
@@ -408,6 +404,7 @@ export const ComposerTextarea: React.FC<ComposerTextareaProps> = ({
           lineHeight: '24px',
           visibility: 'hidden',
           pointerEvents: 'none',
+          contain: 'layout style',
         }}
       />
     </>

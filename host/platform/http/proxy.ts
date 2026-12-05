@@ -154,9 +154,34 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
     identity = false;
   }
   const defaultAgent = direct;
-  async function dispatcher(url: string): Promise<Dispatcher> {
+  const isLoopbackProxy = (proxyUrl: string): boolean => {
+    try {
+      const host = normalizeHost(new URL(proxyUrl).hostname).replace(/^\[|\]$/g, '');
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    } catch {
+      return false;
+    }
+  };
+  const isUnreachableProxyError = (error: unknown): boolean => {
+    const queue: unknown[] = [error];
+    const seen = new Set<unknown>();
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (!current || typeof current !== 'object' || seen.has(current)) continue;
+      seen.add(current);
+      const code = (current as { code?: unknown }).code;
+      if (code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') return true;
+      const cause = (current as { cause?: unknown }).cause;
+      if (cause) queue.push(cause);
+      const errors = (current as { errors?: unknown }).errors;
+      if (Array.isArray(errors)) queue.push(...errors);
+    }
+    return false;
+  };
+  const warnedDeadProxies = new Set<string>();
+  async function resolveDispatcher(url: string): Promise<{ agent: Dispatcher; proxy: string | null }> {
     const proxy = proxyUrlFor(url, env, await resolveSystemProxyOnce());
-    if (proxy === null) return defaultAgent;
+    if (proxy === null) return { agent: defaultAgent, proxy: null };
     let agent = proxies.get(proxy);
     if (agent === undefined) {
       // `factory` also builds the plain-HTTP forwarding client and `clientFactory` the CONNECT client; undici hands
@@ -167,7 +192,7 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
         requestTls: { rejectUnauthorized: true }, proxyTls: { rejectUnauthorized: true } });
       proxies.set(proxy, agent);
     }
-    return agent;
+    return { agent, proxy };
   }
   return {
     async fetch(input, init) {
@@ -184,11 +209,30 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
       let body = init?.body ?? (input instanceof Request ? input.body : undefined);
       const redirect = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
       for (let redirects = 0; ; redirects++) {
+        const resolved = await resolveDispatcher(url);
         const options: RequestInit & { dispatcher: Dispatcher; duplex?: 'half' } = {
-          ...init, method, body, headers, signal, redirect: 'manual', dispatcher: await dispatcher(url),
+          ...init, method, body, headers, signal, redirect: 'manual', dispatcher: resolved.agent,
           ...(body instanceof ReadableStream ? { duplex: 'half' as const } : {}),
         };
-        const response = await globalThis.fetch(url, options);
+        let response: Response;
+        try {
+          response = await globalThis.fetch(url, options);
+        } catch (error) {
+          const canRetryBody = !(body instanceof ReadableStream && body.locked);
+          if (resolved.proxy !== null && isLoopbackProxy(resolved.proxy) && isUnreachableProxyError(error) && canRetryBody) {
+            if (!warnedDeadProxies.has(resolved.proxy)) {
+              warnedDeadProxies.add(resolved.proxy);
+              log.warn(`本地代理 ${resolved.proxy} 不可达（连接被拒），已自动降级直连`);
+            }
+            const directOptions: RequestInit & { dispatcher: Dispatcher; duplex?: 'half' } = {
+              ...options,
+              dispatcher: defaultAgent,
+            };
+            response = await globalThis.fetch(url, directOptions);
+          } else {
+            throw error;
+          }
+        }
         if (![301, 302, 303, 307, 308].includes(response.status) || redirect === 'manual') return response;
         const location = response.headers.get('location');
         if (location === null) return response;

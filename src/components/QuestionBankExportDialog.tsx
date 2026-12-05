@@ -86,6 +86,36 @@ interface ExportOutcome {
  * 材料、题组、structured_data、source_refs 与图片始终保留（无损契约）；
  * includeStatus/includeStats 只补充本机作答进度，不改变题目内容。
  */
+function isAnswerOrSpoilerImage(img: unknown): boolean {
+  if (!img || typeof img !== 'object') return false;
+  const role = String((img as { role?: unknown }).role ?? '').trim().toLowerCase();
+  return role === 'answer' || role === 'source';
+}
+
+export function sanitizeStructuredDataWithoutAnswer(raw: unknown): unknown {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const next: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if ('answer_value' in next) {
+    delete next.answer_value;
+  }
+  if (Array.isArray(next.blanks)) {
+    next.blanks = next.blanks.map((blank) =>
+      blank && typeof blank === 'object' && !Array.isArray(blank)
+        ? { ...(blank as Record<string, unknown>), answers: [] }
+        : blank,
+    );
+  }
+  if (Array.isArray(next.pairs)) {
+    next.pairs = [];
+  }
+  if (Array.isArray(next.correct_order)) {
+    next.correct_order = [];
+  }
+  return next;
+}
+
 export async function buildCanonicalExportDocument(
   examId: string,
   options: Pick<ExportOptions, 'includeAnswer' | 'includeExplanation' | 'includeStatus' | 'includeStats'>,
@@ -97,7 +127,19 @@ export async function buildCanonicalExportDocument(
     const id = String(item.local_id ?? item.id ?? '');
     const progress = progressById.get(id);
     const next: Record<string, unknown> = { ...item };
-    if (!options.includeAnswer) delete next.answer;
+    if (!options.includeAnswer) {
+      delete next.answer;
+      delete next.answer_origin;
+      delete next.answerOrigin;
+      delete next.answer_source_refs;
+      delete next.answerSourceRefs;
+      if (next.structured_data !== undefined && next.structured_data !== null) {
+        next.structured_data = sanitizeStructuredDataWithoutAnswer(next.structured_data);
+      }
+      if (Array.isArray(next.images)) {
+        next.images = next.images.filter((img) => !isAnswerOrSpoilerImage(img));
+      }
+    }
     if (!options.includeExplanation) delete next.explanation;
     if (options.includeStatus && progress) next.status = progress.status;
     if (options.includeStats && progress) {
@@ -107,7 +149,11 @@ export async function buildCanonicalExportDocument(
     }
     return next as QuestionDocumentV2['questions'][number];
   });
-  return { ...document, questions };
+  return {
+    ...document,
+    questions,
+    ...(options.includeAnswer ? {} : { unmatched_answers: [] }),
+  };
 }
 
 // CSV 可导出字段定义
@@ -404,11 +450,15 @@ export const QuestionBankExportDialog: React.FC<QuestionBankExportDialogProps> =
         options: q.options,
         ...(options.includeAnswer && { answer: q.answer }),
         ...(options.includeExplanation && { explanation: q.explanation }),
-        structured_data: q.structured_data ?? null,
+        structured_data: options.includeAnswer
+          ? (q.structured_data ?? null)
+          : (sanitizeStructuredDataWithoutAnswer(q.structured_data ?? null) as Question['structured_data'] ?? null),
         difficulty: q.difficulty,
         tags: q.tags,
         source_ref: q.sourceRef ?? null,
-        images: q.images ?? [],
+        images: options.includeAnswer
+          ? (q.images ?? [])
+          : (q.images ?? []).filter((img) => !isAnswerOrSpoilerImage(img)),
         ...(options.includeStatus && { status: q.status }),
         ...(options.includeStats && {
           attempt_count: q.attemptCount,

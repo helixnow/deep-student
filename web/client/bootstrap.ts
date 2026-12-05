@@ -1971,21 +1971,28 @@ export function bootstrapWebClient(): BootstrappedWebClient {
       msg.cmd === 'copy_file' ||
       msg.cmd === 'export_multi_template_apkg' ||
       msg.cmd === 'export_startup_recovery_report' ||
-      msg.cmd === 'export_startup_recovery_incident'
+      msg.cmd === 'export_startup_recovery_incident' ||
+      msg.cmd === 'export_diagnostics_bundle'
     ) {
       const args = parseJsonArgs(msg);
+      const nestedOpts =
+        args.options && typeof args.options === 'object' && !Array.isArray(args.options)
+          ? (args.options as Record<string, unknown>)
+          : null;
       const targetPath =
         typeof args.path === 'string'
           ? args.path
           : typeof args.destination === 'string'
             ? args.destination
-            : typeof args.destPath === 'string'
-              ? args.destPath
-              : typeof args.outputPath === 'string'
-                ? args.outputPath
-                : typeof args.output_path === 'string'
-                  ? args.output_path
-                  : null;
+            : typeof nestedOpts?.destination === 'string'
+              ? nestedOpts.destination
+              : typeof args.destPath === 'string'
+                ? args.destPath
+                : typeof args.outputPath === 'string'
+                  ? args.outputPath
+                  : typeof args.output_path === 'string'
+                    ? args.output_path
+                    : null;
       if (targetPath && pendingSavesByPath.has(targetPath)) {
         const origCb = msg.callback;
         const watcher = (incoming: MainToRenderer) => {

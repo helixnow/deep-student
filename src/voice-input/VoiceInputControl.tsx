@@ -160,11 +160,11 @@ export function VoiceInputControl({
         if (coarsePointer) event.preventDefault();
       }}
       className={cn(
-        'native-touch-target shrink-0 touch-none select-none [-webkit-touch-callout:none] inline-flex h-8 items-center gap-2 rounded-full border px-2.5 text-sm font-medium transition-colors motion-reduce:transition-none',
+        'native-touch-target shrink-0 touch-none select-none [-webkit-touch-callout:none] inline-flex h-8 items-center justify-center gap-2 rounded-full border px-2.5 text-sm font-medium transition-colors motion-reduce:transition-none',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--ring)]',
-        // 触屏直接给 44px 物理最小高（px 固定，不受 rem 锚点 14px 缩水影响），
-        // 与输入栏其余工具按钮（发送/添加均为 44px）对齐
-        '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+        // 触屏直接给 44×44px 物理最小命中区（px 固定，不受 rem 锚点 14px 缩水影响），
+        // 与输入栏其余工具按钮（发送/添加均为 44×44px）对齐
+        '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]',
         isRecording
           ? 'border-destructive/40 bg-destructive/10 text-destructive shadow-[0_0_0_3px_hsl(var(--destructive)/0.08)]'
           : 'border-[color:var(--button-plain-border)] bg-[var(--button-plain-bg)] text-[color:var(--button-utility-foreground)] hover:bg-[var(--button-plain-hover-bg)] hover:text-[color:var(--text-primary)]',

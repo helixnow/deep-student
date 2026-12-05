@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 import * as sessions from '../repository/sessions.ts';
+import { createMessage } from '../repository/messages.ts';
 import { searchSessions } from '../repository/search.ts';
 import { newSession } from '../src/types.ts';
 
@@ -137,5 +138,39 @@ describe('chat_v2/repo.rs sessions', () => {
     });
     expect(single?.groupId).toBeUndefined();
     expect(single?.createdAt).toBe('2026-11-20T00:00:00Z');
+  });
+
+  it('suppresses Sync __change_log INSERT pollution for hidden cold-start draft sessions', () => {
+    sessions.createSession(f.db, {
+      ...newSession('sess_hidden_cold_draft', 'chat'),
+      metadata: { chatV2Draft: { hidden: true, scope: 'chat:root' } },
+    });
+    sessions.createSession(f.db, {
+      ...newSession('sess_real_user', 'chat'),
+      title: 'Real Session',
+    });
+
+    const pending = f.db.all<{ record_id: string; operation: string }>(
+      "SELECT record_id, operation FROM __change_log WHERE table_name = 'chat_v2_sessions' AND sync_version = 0",
+    );
+    expect(pending.some(row => row.record_id === 'sess_hidden_cold_draft')).toBe(false);
+    expect(pending.some(row => row.record_id === 'sess_real_user' && row.operation === 'INSERT')).toBe(true);
+
+    // Even if frontend promotion IPC is skipped, persisting the first message auto-promotes the parent draft
+    // so both session listing and Sync __change_log stay consistent.
+    createMessage(f.db, {
+      id: 'msg_promote_1',
+      sessionId: 'sess_hidden_cold_draft',
+      role: 'user',
+      blockIds: [],
+      timestamp: Date.now(),
+    });
+    const promoted = sessions.getSession(f.db, 'sess_hidden_cold_draft');
+    expect(promoted?.metadata).toBeUndefined();
+    expect(sessions.listSessions(f.db, 'active', null, 50, 0).some(s => s.id === 'sess_hidden_cold_draft')).toBe(true);
+    const afterMsgPending = f.db.all<{ record_id: string; operation: string }>(
+      "SELECT record_id, operation FROM __change_log WHERE table_name = 'chat_v2_sessions' AND record_id = 'sess_hidden_cold_draft' AND sync_version = 0",
+    );
+    expect(afterMsgPending.length).toBeGreaterThan(0);
   });
 });

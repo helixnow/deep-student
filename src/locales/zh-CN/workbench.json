@@ -1430,7 +1430,8 @@
     }
   },
   "bridge": {
-    "knowledgeLocateFailed": "无法定位该知识来源"
+    "knowledgeLocateFailed": "无法定位该知识来源",
+    "fileDeletedOrMissing": "原文件已删除或移入回收站，无法打开"
   },
   "desktopWidgets": {
     "collapse": "折叠",

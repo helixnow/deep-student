@@ -82,6 +82,30 @@ export async function exportDiagnosticsBundle(ctx: Context, options: Diagnostics
         total += size; fileCount++;
       }
     }
+    if (typeof options.frontendContextJson === 'string' && options.frontendContextJson.trim() !== '') {
+      const cappedRaw = options.frontendContextJson.slice(0, 262_144);
+      let contextText = cappedRaw;
+      try {
+        const parsed: unknown = JSON.parse(cappedRaw);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          contextText = JSON.stringify({
+            ...(parsed as Record<string, unknown>),
+            host_runtime: {
+              node: process.versions.node,
+              electron: process.versions.electron ?? null,
+              chrome: process.versions.chrome ?? null,
+              v8: process.versions.v8 ?? null,
+              platform: process.platform,
+              arch: process.arch,
+            },
+          }, null, 2);
+        }
+      } catch (error) {
+        log.logger('diagnostics').debug(`frontendContextJson parse skipped: ${ioMessage(error)}`);
+      }
+      files.push({ name: 'frontend_context.json', text: contextText });
+      fileCount++;
+    }
     const manifest = { generated_at: chronoRfc3339(), app_version: ctx.app.version, build_number: process.env.BUILD_NUMBER ?? 'unknown', git_hash: process.env.GIT_HASH ?? 'unknown',
       os: ctx.app.platform === 'darwin' ? 'macos' : ctx.app.platform === 'win32' ? 'windows' : 'linux', arch: process.arch === 'x64' ? 'x86_64' : process.arch === 'arm64' ? 'aarch64' : process.arch,
       include_debug_logs: options.includeDebugLogs ?? false, file_count: fileCount, skipped,

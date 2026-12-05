@@ -125,12 +125,34 @@ export function sessionRows(rows: SessionRow[], log?: ChatLogger): ChatSession[]
   });
 }
 
+function isHiddenDraftSessionMetadata(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return false;
+  const draft = (metadata as Record<string, unknown>).chatV2Draft;
+  return Boolean(draft && typeof draft === 'object' && !Array.isArray(draft) && (draft as Record<string, unknown>).hidden === true);
+}
+
+function hasChangeLogTable(db: SqlExecutor): boolean {
+  return Number(db.pluck<number>(
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '__change_log'",
+  ) ?? 0) > 0;
+}
+
 export function createSession(db: SqlExecutor, s: ChatSession): void {
-  databaseOperation(() => db.run(`INSERT INTO chat_v2_sessions
-    (id, mode, title, description, summary_hash, title_locked, persist_status, created_at, updated_at, metadata_json, group_id)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-  [s.id, s.mode, s.title ?? null, s.description ?? null, s.summaryHash ?? null, s.titleLocked, s.persistStatus,
-    databaseTimestamp(s.createdAt), databaseTimestamp(s.updatedAt), s.metadata === undefined ? null : JSON.stringify(s.metadata), s.groupId ?? null]));
+  databaseOperation(() => {
+    db.run(`INSERT INTO chat_v2_sessions
+      (id, mode, title, description, summary_hash, title_locked, persist_status, created_at, updated_at, metadata_json, group_id)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+    [s.id, s.mode, s.title ?? null, s.description ?? null, s.summaryHash ?? null, s.titleLocked, s.persistStatus,
+      databaseTimestamp(s.createdAt), databaseTimestamp(s.updatedAt), s.metadata === undefined ? null : JSON.stringify(s.metadata), s.groupId ?? null]);
+    // Hidden cold-start draft sessions have no messages yet and must not pollute Sync __change_log;
+    // when the user sends their first message, promotion (or createMessage auto-promotion) logs the real session.
+    if (isHiddenDraftSessionMetadata(s.metadata) && hasChangeLogTable(db)) {
+      db.run(
+        "DELETE FROM __change_log WHERE table_name = 'chat_v2_sessions' AND record_id = ?1 AND operation = 'INSERT' AND sync_version = 0",
+        [s.id],
+      );
+    }
+  });
 }
 
 export function getSession(db: SqlExecutor, id: string): ChatSession | null {
