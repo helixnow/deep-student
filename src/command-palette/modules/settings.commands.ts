@@ -16,7 +16,7 @@ import {
 } from '@phosphor-icons/react';
 import type { Command } from '../registry/types';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { canExportDiagnostics, runExportDiagnosticsWithFeedback } from '@/logging/exportDiagnostics';
+import { isAndroid, isMobilePlatform } from '@/utils/platform';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 
 /** 备份 / 恢复都在「设置 › 数据治理 › 备份」完成（含任务进度、校验与回滚）。
@@ -147,8 +147,9 @@ export const settingsCommands: Command[] = [
     icon: Download,
     get keywords() { return kw('settings.export-diagnostics'); },
     priority: 77,
-    isEnabled: () => canExportDiagnostics(),
+    isEnabled: () => !isMobilePlatform() || isAndroid(),
     execute: async (deps) => {
+      const { runExportDiagnosticsWithFeedback } = await import('@/logging/exportDiagnostics');
       await runExportDiagnosticsWithFeedback(
         (type, message) => deps.showNotification(type, message),
         false,

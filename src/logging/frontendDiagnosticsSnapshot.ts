@@ -104,7 +104,7 @@ export function installFrontendDiagnosticsCollector(): void {
         }
       });
     };
-    const eventTarget: EventTarget = globalThis;
+    const eventTarget: EventTarget = window;
     eventTarget.addEventListener('keydown', trackFrameLatency('keydown->raf'), { passive: true, capture: true });
     eventTarget.addEventListener('pointerdown', trackFrameLatency('pointerdown->raf'), { passive: true, capture: true });
   }

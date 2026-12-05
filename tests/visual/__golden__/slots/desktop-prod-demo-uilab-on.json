@@ -2875,280 +2875,284 @@
     "commands": [
       {
         "category": "navigation",
-        "description": "Chat V2 - AI chat main entry",
+        "description": "Chat V2 - AI对话主入口",
         "execute": "ƒ",
         "icon": "<ChatIcon>",
         "id": "nav.goto.chat-v2",
         "keywords": [
-          "chat",
-          "conversation",
-          "ai",
-          "smart",
-          "v2"
+          "聊天",
+          "对话",
+          "智能",
+          "ai"
         ],
-        "name": "Go to Smart Chat",
+        "name": "跳转到智能对话",
         "priority": 100,
         "shortcut": "mod+1"
       },
       {
         "category": "navigation",
-        "description": "MCP skills and tools management",
+        "description": "MCP技能与工具管理",
         "execute": "ƒ",
         "icon": "<LightningIcon>",
         "id": "nav.goto.skills-management",
         "keywords": [
-          "skills",
-          "mcp",
-          "tools",
-          "management"
+          "技能",
+          "工具",
+          "管理",
+          "mcp"
         ],
-        "name": "Go to Skills Management",
+        "name": "跳转到技能管理",
         "priority": 95
       },
       {
         "category": "navigation",
-        "description": "Media: transcripts, handouts, Q&A and practice for lectures and recordings",
+        "description": "音视频：网课、讲座、录音的转写、讲义、问答与练习",
         "execute": "ƒ",
         "icon": "<MonitorPlayIcon>",
         "id": "nav.goto.media",
         "keywords": [
+          "音视频",
+          "视频",
+          "音频",
+          "网课",
+          "讲座",
+          "录音",
+          "字幕",
+          "转写",
+          "讲义",
           "media",
-          "video",
-          "audio",
-          "lecture",
-          "course",
-          "recording",
-          "subtitles",
-          "transcript",
-          "handout"
+          "video"
         ],
-        "name": "Go to Media",
+        "name": "跳转到音视频",
         "priority": 96
       },
       {
         "category": "navigation",
-        "description": "Flashcards › Review: today's queue, card library and statistics",
+        "description": "闪卡 › 复习：今日队列、卡库与统计",
         "execute": "ƒ",
         "icon": "<CardsIcon>",
         "id": "nav.goto.flashcards",
         "keywords": [
-          "flashcards",
-          "review",
-          "cards",
-          "library",
-          "memory",
+          "闪卡",
+          "复习",
+          "卡片",
+          "卡库",
+          "记忆",
           "anki",
           "fsrs"
         ],
-        "name": "Go to Flashcards Review",
+        "name": "跳转到闪卡复习",
         "priority": 94
       },
       {
         "category": "navigation",
-        "description": "Flashcards › Generate: manage card generation tasks",
+        "description": "闪卡 › 制卡：管理 AI 制卡任务",
         "execute": "ƒ",
         "icon": "<StackIcon>",
         "id": "nav.goto.task-dashboard",
         "keywords": [
+          "制卡",
+          "卡片",
+          "记忆",
           "anki",
-          "flashcard",
-          "cards",
-          "memory",
-          "tasks"
+          "任务"
         ],
-        "name": "Go to Card Tasks",
+        "name": "跳转到制卡任务",
         "priority": 94,
         "shortcut": "mod+shift+6"
       },
       {
         "category": "navigation",
-        "description": "Todo lists and pomodoro focus",
+        "description": "待办清单与番茄专注",
         "execute": "ƒ",
         "icon": "<CheckSquareIcon>",
         "id": "nav.goto.todo",
         "keywords": [
-          "todo",
-          "task",
-          "list",
-          "pomodoro",
-          "focus"
+          "待办",
+          "任务",
+          "清单",
+          "番茄",
+          "todo"
         ],
-        "name": "Go to Todo",
+        "name": "跳转到待办事项",
         "priority": 92
       },
       {
         "category": "navigation",
-        "description": "Files: manage and search textbooks, notes, exam sets and documents",
+        "description": "资源库：教材、笔记、题目集与文档的统一管理与检索",
         "execute": "ƒ",
         "icon": "<GraduationCapIcon>",
         "id": "nav.goto.learning-hub",
         "keywords": [
-          "files",
-          "library",
-          "resources",
-          "learning",
-          "hub",
-          "translate",
-          "essay"
+          "资源库",
+          "资源",
+          "文件",
+          "学习",
+          "中心",
+          "翻译",
+          "作文"
         ],
-        "name": "Go to Files",
+        "name": "跳转到资源库",
         "priority": 93,
         "shortcut": "mod+shift+7"
       },
       {
         "category": "navigation",
-        "description": "Flashcards › Templates: manage card templates",
+        "description": "闪卡 › 模板：管理卡片模板",
         "execute": "ƒ",
         "icon": "<PaletteIcon>",
         "id": "nav.goto.template-management",
         "keywords": [
-          "template",
-          "card template",
-          "flashcards",
+          "模板",
+          "卡片模板",
+          "闪卡",
           "anki"
         ],
-        "name": "Go to Card Templates",
+        "name": "跳转到卡片模板",
         "priority": 88
       },
       {
         "category": "navigation",
-        "description": "Read and annotate PDF documents",
+        "description": "阅读和标注PDF文档",
         "execute": "ƒ",
         "icon": "<FileTextIcon>",
         "id": "nav.goto.pdf-reader",
         "keywords": [
-          "pdf",
-          "reader",
-          "document",
-          "annotate"
+          "阅读",
+          "文档",
+          "标注",
+          "pdf"
         ],
-        "name": "Go to PDF Reader",
+        "name": "跳转到PDF阅读器",
         "priority": 87
       },
       {
         "category": "navigation",
-        "description": "HTML / preview sandbox workbench",
+        "description": "HTML / 预览沙箱工作台",
         "execute": "ƒ",
         "icon": "<CubeIcon>",
         "id": "nav.goto.sandbox-workbench",
         "keywords": [
-          "sandbox",
-          "workbench",
-          "preview",
-          "html"
+          "沙箱",
+          "工作台",
+          "预览",
+          "html",
+          "sandbox"
         ],
-        "name": "Go to Sandbox Workbench",
+        "name": "跳转到沙箱工作台",
         "priority": 86
       },
       {
         "category": "navigation",
-        "description": "Data statistics and overview",
+        "description": "数据统计与概览",
         "execute": "ƒ",
         "icon": "<ChartBarIcon>",
         "id": "nav.goto.dashboard",
         "keywords": [
-          "dashboard",
-          "statistics",
-          "overview",
-          "data",
-          "today",
-          "weekly report",
-          "summary"
+          "仪表盘",
+          "统计",
+          "概览",
+          "数据",
+          "总览",
+          "今日",
+          "周报",
+          "学习报告"
         ],
-        "name": "Go to Dashboard",
+        "name": "跳转到仪表盘",
         "priority": 85,
         "shortcut": "mod+5"
       },
       {
         "category": "navigation",
-        "description": "Data import/export and backup",
+        "description": "数据导入导出与备份",
         "execute": "ƒ",
         "icon": "<DatabaseIcon>",
         "id": "nav.goto.data-management",
         "keywords": [
-          "data",
-          "management",
-          "backup",
-          "import",
-          "export"
+          "数据",
+          "管理",
+          "备份",
+          "导入",
+          "导出"
         ],
-        "name": "Go to Data Management",
+        "name": "跳转到数据管理",
         "priority": 84,
         "shortcut": "mod+e"
       },
       {
         "category": "navigation",
-        "description": "App settings and preferences",
+        "description": "应用设置与偏好",
         "execute": "ƒ",
         "icon": "<GearIcon>",
         "id": "nav.goto.settings",
         "keywords": [
-          "settings",
-          "system",
-          "preferences"
+          "设置",
+          "系统设置",
+          "系统",
+          "偏好"
         ],
-        "name": "Go to Settings",
+        "name": "跳转到设置",
         "priority": 80,
         "shortcut": "mod+,"
       },
       {
         "category": "navigation",
-        "description": "Go back to previous page",
+        "description": "返回上一个页面",
         "execute": "ƒ",
         "icon": "<CaretLeftIcon>",
         "id": "nav.back",
         "keywords": [
-          "back",
-          "previous"
+          "返回",
+          "后退"
         ],
-        "name": "Go Back",
+        "name": "后退",
         "priority": 70,
         "shortcut": "mod+["
       },
       {
         "category": "navigation",
-        "description": "Go forward to next page",
+        "description": "前往下一个页面",
         "execute": "ƒ",
         "icon": "<CaretRightIcon>",
         "id": "nav.forward",
         "keywords": [
-          "forward",
-          "next"
+          "前进"
         ],
-        "name": "Go Forward",
+        "name": "前进",
         "priority": 69,
         "shortcut": "mod+]"
       },
       {
         "category": "navigation",
-        "description": "Return to app home page",
+        "description": "返回应用首页",
         "execute": "ƒ",
         "icon": "<HouseIcon>",
         "id": "nav.home",
         "keywords": [
-          "home",
-          "start"
+          "首页",
+          "主页",
+          "开始"
         ],
-        "name": "Go to Home",
+        "name": "返回首页",
         "priority": 68,
         "shortcut": "mod+shift+h"
       },
       {
         "category": "chat",
-        "description": "Start a new AI conversation",
+        "description": "开始新的AI对话",
         "execute": "ƒ",
         "icon": "<ChatDotsIcon>",
         "id": "chat.new-session",
         "isEnabled": "ƒ",
         "keywords": [
-          "new",
-          "conversation",
-          "chat",
-          "session",
-          "create",
-          "start"
+          "新建",
+          "对话",
+          "会话",
+          "聊天",
+          "创建",
+          "开始"
         ],
-        "name": "New Conversation",
+        "name": "新建对话",
         "priority": 100,
         "shortcut": "mod+n",
         "visibleInViews": [
@@ -3161,21 +3165,21 @@
       },
       {
         "category": "chat",
-        "description": "Upload images for OCR recognition and question analysis",
+        "description": "上传图片进行OCR识别和题目分析",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassIcon>",
         "id": "chat.new-analysis-session",
         "isEnabled": "ƒ",
         "keywords": [
-          "new",
-          "analysis",
-          "question",
-          "ocr",
-          "image",
-          "scan",
-          "recognize"
+          "新建",
+          "分析",
+          "题目",
+          "OCR",
+          "识别",
+          "图片",
+          "扫描"
         ],
-        "name": "New Question Analysis",
+        "name": "新建题目分析",
         "priority": 99,
         "shortcut": "mod+shift+a",
         "visibleInViews": [
@@ -3188,19 +3192,18 @@
       },
       {
         "category": "chat",
-        "description": "Stop AI response generation",
+        "description": "停止AI响应生成",
         "execute": "ƒ",
         "icon": "<SquareIcon>",
         "id": "chat.stop",
         "isEnabled": "ƒ",
         "keywords": [
-          "stop",
-          "generation",
-          "cancel",
-          "halt",
-          "abort"
+          "停止",
+          "生成",
+          "取消",
+          "中止"
         ],
-        "name": "Stop Generation",
+        "name": "停止生成",
         "priority": 98,
         "shortcut": "mod+.",
         "visibleInViews": [
@@ -3213,19 +3216,19 @@
       },
       {
         "category": "chat",
-        "description": "Copy last AI response",
+        "description": "复制AI最后一条回复",
         "execute": "ƒ",
         "icon": "<CopyIcon>",
         "id": "chat.copy-last-response",
         "isEnabled": "ƒ",
         "keywords": [
-          "copy",
-          "response",
-          "clipboard",
-          "last",
-          "reply"
+          "复制",
+          "回复",
+          "剪贴板",
+          "最后",
+          "响应"
         ],
-        "name": "Copy Last Response",
+        "name": "复制最后回复",
         "priority": 85,
         "shortcut": "mod+shift+c",
         "visibleInViews": [
@@ -3238,21 +3241,21 @@
       },
       {
         "category": "chat",
-        "description": "Enable/disable retrieval augmentation",
+        "description": "开启/关闭检索增强",
         "execute": "ƒ",
         "icon": "<BooksIcon>",
         "id": "chat.toggle-rag",
         "isEnabled": "ƒ",
         "keywords": [
-          "rag",
-          "retrieval",
-          "augmented",
-          "augmentation",
-          "knowledge",
-          "toggle",
-          "mode"
+          "RAG",
+          "检索",
+          "增强",
+          "知识",
+          "知识库",
+          "切换",
+          "模式"
         ],
-        "name": "Toggle RAG Mode",
+        "name": "切换RAG模式",
         "priority": 90,
         "shortcut": "mod+shift+r",
         "visibleInViews": [
@@ -3265,19 +3268,19 @@
       },
       {
         "category": "chat",
-        "description": "Enable/disable knowledge graph query",
+        "description": "开启/关闭知识图谱查询",
         "execute": "ƒ",
         "icon": "<TreeStructureIcon>",
         "id": "chat.toggle-graph",
         "isEnabled": "ƒ",
         "keywords": [
-          "graph",
-          "knowledge",
-          "network",
-          "toggle",
-          "mode"
+          "图谱",
+          "知识",
+          "网络",
+          "切换",
+          "模式"
         ],
-        "name": "Toggle Graph Mode",
+        "name": "切换图谱模式",
         "priority": 89,
         "shortcut": "mod+shift+g",
         "visibleInViews": [
@@ -3290,19 +3293,19 @@
       },
       {
         "category": "chat",
-        "description": "Enable/disable real-time web search",
+        "description": "开启/关闭实时网络搜索",
         "execute": "ƒ",
         "icon": "<GlobeIcon>",
         "id": "chat.toggle-web-search",
         "isEnabled": "ƒ",
         "keywords": [
-          "web",
-          "search",
-          "internet",
-          "online",
-          "toggle"
+          "联网",
+          "搜索",
+          "网络",
+          "在线",
+          "切换"
         ],
-        "name": "Toggle Web Search",
+        "name": "切换联网搜索",
         "priority": 88,
         "shortcut": "mod+shift+w",
         "visibleInViews": [
@@ -3315,20 +3318,20 @@
       },
       {
         "category": "chat",
-        "description": "Enable/disable MCP tool calling",
+        "description": "开启/关闭MCP工具调用",
         "execute": "ƒ",
         "icon": "<WrenchIcon>",
         "id": "chat.toggle-mcp",
         "isEnabled": "ƒ",
         "keywords": [
-          "mcp",
-          "tools",
-          "toggle",
-          "plugin",
-          "function",
-          "calling"
+          "MCP",
+          "工具",
+          "切换",
+          "插件",
+          "函数",
+          "调用"
         ],
-        "name": "Toggle MCP Tools",
+        "name": "切换MCP工具",
         "priority": 87,
         "visibleInViews": [
           "chat-v2",
@@ -3340,19 +3343,19 @@
       },
       {
         "category": "chat",
-        "description": "Show/hide conversation history sidebar",
+        "description": "显示/隐藏对话历史侧边栏",
         "execute": "ƒ",
         "icon": "<SidebarSimpleIcon>",
         "id": "chat.toggle-sidebar",
         "isEnabled": "ƒ",
         "keywords": [
-          "sidebar",
-          "history",
-          "toggle",
-          "panel",
-          "left"
+          "侧边栏",
+          "历史",
+          "切换",
+          "面板",
+          "左侧"
         ],
-        "name": "Toggle History Sidebar",
+        "name": "切换历史侧边栏",
         "priority": 60,
         "shortcut": "mod+\\",
         "visibleInViews": [
@@ -3365,19 +3368,19 @@
       },
       {
         "category": "chat",
-        "description": "Show/hide right feature panel",
+        "description": "显示/隐藏右侧功能面板",
         "execute": "ƒ",
         "icon": "<SidebarSimpleIcon>",
         "id": "chat.toggle-panel",
         "isEnabled": "ƒ",
         "keywords": [
-          "panel",
-          "feature",
-          "toggle",
-          "right",
-          "tools"
+          "面板",
+          "功能",
+          "切换",
+          "右侧",
+          "工具"
         ],
-        "name": "Toggle Feature Panel",
+        "name": "切换功能面板",
         "priority": 59,
         "shortcut": "mod+shift+\\",
         "visibleInViews": [
@@ -3390,19 +3393,19 @@
       },
       {
         "category": "chat",
-        "description": "Add current conversation to favorites",
+        "description": "将当前对话添加到收藏",
         "execute": "ƒ",
         "icon": "<BookmarkSimpleIcon>",
         "id": "chat.bookmark",
         "isEnabled": "ƒ",
         "keywords": [
-          "bookmark",
-          "favorite",
-          "star",
-          "save",
-          "collection"
+          "收藏",
+          "书签",
+          "星标",
+          "保存",
+          "集合"
         ],
-        "name": "Bookmark Conversation",
+        "name": "收藏当前对话",
         "priority": 57,
         "visibleInViews": [
           "chat-v2",
@@ -3414,19 +3417,19 @@
       },
       {
         "category": "chat",
-        "description": "Let AI continue current content",
+        "description": "让AI继续当前内容",
         "execute": "ƒ",
         "icon": "<RobotIcon>",
         "id": "chat.ai-continue",
         "isEnabled": "ƒ",
         "keywords": [
-          "continue",
-          "ai",
-          "extend",
-          "more",
-          "generate"
+          "续写",
+          "AI",
+          "继续",
+          "扩展",
+          "生成"
         ],
-        "name": "AI Continue",
+        "name": "AI续写",
         "priority": 50,
         "shortcut": "mod+j",
         "visibleInViews": [
@@ -3439,575 +3442,587 @@
       },
       {
         "category": "global",
-        "description": "Quick access to all commands",
+        "description": "快速访问所有命令",
         "execute": "ƒ",
         "icon": "<CommandIcon>",
         "id": "global.command-palette",
         "isEnabled": "ƒ",
         "keywords": [
-          "command",
-          "palette",
-          "search",
-          "quick",
-          "actions",
-          "menu"
+          "命令",
+          "面板",
+          "搜索",
+          "快速",
+          "操作",
+          "菜单"
         ],
-        "name": "Open Command Palette",
+        "name": "打开命令面板",
         "priority": 100,
         "shortcut": "mod+k"
       },
       {
         "category": "global",
-        "description": "Search notes, conversations, documents",
+        "description": "搜索笔记、对话、文档",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassIcon>",
         "id": "global.quick-search",
         "isEnabled": "ƒ",
         "keywords": [
-          "search",
-          "global",
-          "find",
-          "notes",
-          "documents",
-          "conversations"
+          "搜索",
+          "全局",
+          "查找",
+          "笔记",
+          "文档",
+          "对话"
         ],
-        "name": "Global Search",
+        "name": "全局搜索",
         "priority": 99,
         "shortcut": "mod+p"
       },
       {
         "category": "global",
-        "description": "Customize keyboard shortcuts",
+        "description": "自定义键盘快捷键",
         "execute": "ƒ",
         "icon": "<KeyboardIcon>",
         "id": "global.shortcut-settings",
         "isEnabled": "ƒ",
         "keywords": [
-          "shortcut",
-          "keyboard",
-          "hotkey",
-          "keybinding",
-          "settings",
-          "customize"
+          "快捷键",
+          "键盘",
+          "热键",
+          "绑定",
+          "设置",
+          "自定义"
         ],
-        "name": "Shortcut Settings",
+        "name": "快捷键设置",
         "priority": 90
       },
       {
         "category": "global",
-        "description": "Reload application page",
+        "description": "重新加载应用页面",
         "execute": "ƒ",
         "icon": "<ArrowClockwiseIcon>",
         "id": "global.reload",
         "isEnabled": "ƒ",
         "keywords": [
-          "reload",
-          "refresh",
-          "restart",
-          "page"
+          "刷新",
+          "重新加载",
+          "重启",
+          "重载",
+          "页面"
         ],
-        "name": "Reload App",
+        "name": "刷新应用",
         "priority": 50,
         "shortcut": "mod+alt+r"
       },
       {
         "category": "global",
-        "description": "Toggle fullscreen display mode",
+        "description": "切换全屏显示模式",
         "execute": "ƒ",
         "icon": "<ArrowsOutIcon>",
         "id": "global.toggle-fullscreen",
         "isEnabled": "ƒ",
         "keywords": [
-          "fullscreen",
-          "toggle",
-          "maximize",
-          "screen",
-          "expand",
-          "window"
+          "全屏",
+          "切换",
+          "最大化",
+          "屏幕",
+          "展开",
+          "窗口"
         ],
-        "name": "Toggle Fullscreen",
+        "name": "全屏切换",
         "priority": 49,
         "shortcut": "f11"
       },
       {
         "category": "global",
-        "description": "Increase interface zoom level",
+        "description": "增大界面缩放比例",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassPlusIcon>",
         "id": "global.zoom-in",
         "isEnabled": "ƒ",
         "keywords": [
-          "zoom",
-          "in",
-          "enlarge",
-          "bigger",
-          "magnify",
-          "increase"
+          "放大",
+          "缩放",
+          "增大",
+          "变大",
+          "界面"
         ],
-        "name": "Zoom In",
+        "name": "放大",
         "priority": 48,
         "shortcut": "mod+="
       },
       {
         "category": "global",
-        "description": "Decrease interface zoom level",
+        "description": "减小界面缩放比例",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassMinusIcon>",
         "id": "global.zoom-out",
         "isEnabled": "ƒ",
         "keywords": [
-          "zoom",
-          "out",
-          "shrink",
-          "smaller",
-          "reduce",
-          "decrease"
+          "缩小",
+          "缩放",
+          "减小",
+          "变小",
+          "界面"
         ],
-        "name": "Zoom Out",
+        "name": "缩小",
         "priority": 47,
         "shortcut": "mod+-"
       },
       {
         "category": "global",
-        "description": "Restore default zoom level",
+        "description": "恢复默认缩放比例",
         "execute": "ƒ",
         "icon": "<ArrowCounterClockwiseIcon>",
         "id": "global.zoom-reset",
         "isEnabled": "ƒ",
         "keywords": [
-          "zoom",
-          "reset",
-          "default",
-          "restore",
-          "normal"
+          "缩放",
+          "重置",
+          "默认",
+          "恢复",
+          "还原"
         ],
-        "name": "Reset Zoom",
+        "name": "重置缩放",
         "priority": 46,
         "shortcut": "mod+0"
       },
       {
         "category": "global",
-        "description": "Toggle light/dark theme",
+        "description": "切换亮色/暗色主题",
         "execute": "ƒ",
         "icon": "<MoonIcon>",
         "id": "global.toggle-theme",
         "isEnabled": "ƒ",
         "keywords": [
-          "theme",
-          "toggle",
-          "dark",
-          "light",
-          "mode",
-          "appearance"
+          "主题",
+          "切换",
+          "暗色",
+          "亮色",
+          "模式",
+          "外观"
         ],
-        "name": "Toggle Theme",
+        "name": "切换主题",
         "priority": 80,
         "shortcut": "mod+shift+t"
       },
       {
         "category": "global",
-        "description": "Switch to light theme",
+        "description": "切换到亮色主题",
         "execute": "ƒ",
         "icon": "<SunIcon>",
         "id": "global.theme-light",
         "isEnabled": "ƒ",
         "keywords": [
-          "light",
-          "theme",
-          "bright",
-          "day",
-          "white"
+          "亮色",
+          "主题",
+          "明亮",
+          "白天",
+          "浅色"
         ],
-        "name": "Light Theme",
+        "name": "亮色主题",
         "priority": 79
       },
       {
         "category": "global",
-        "description": "Switch to dark theme",
+        "description": "切换到暗色主题",
         "execute": "ƒ",
         "icon": "<MoonIcon>",
         "id": "global.theme-dark",
         "isEnabled": "ƒ",
         "keywords": [
-          "dark",
-          "theme",
-          "night",
-          "black"
+          "暗色",
+          "主题",
+          "夜间",
+          "深色"
         ],
-        "name": "Dark Theme",
+        "name": "暗色主题",
         "priority": 78
       },
       {
         "category": "global",
-        "description": "Use system default theme setting",
+        "description": "使用系统默认主题设置",
         "execute": "ƒ",
         "icon": "<MonitorIcon>",
         "id": "global.theme-system",
         "isEnabled": "ƒ",
         "keywords": [
-          "system",
-          "theme",
-          "auto",
-          "default",
-          "os"
+          "系统",
+          "主题",
+          "自动",
+          "默认",
+          "跟随"
         ],
-        "name": "System Theme",
+        "name": "跟随系统主题",
         "priority": 77
       },
       {
         "category": "global",
-        "description": "Enable/disable app notifications",
+        "description": "开启/关闭应用通知",
         "execute": "ƒ",
         "icon": "<BellIcon>",
         "id": "global.toggle-notifications",
         "isEnabled": "ƒ",
         "keywords": [
-          "notifications",
-          "toggle",
-          "alerts",
-          "bell"
+          "通知",
+          "切换",
+          "提醒",
+          "铃声"
         ],
-        "name": "Toggle Notifications",
+        "name": "切换通知",
         "priority": 60
       },
       {
         "category": "global",
-        "description": "Mute all sound alerts",
+        "description": "关闭所有声音提示",
         "execute": "ƒ",
         "icon": "<SpeakerSlashIcon>",
         "id": "global.mute-sounds",
         "isEnabled": "ƒ",
         "keywords": [
-          "mute",
-          "sounds",
-          "sound",
-          "silent",
-          "quiet",
-          "volume"
+          "静音",
+          "声音",
+          "安静",
+          "音量",
+          "关闭"
         ],
-        "name": "Mute Sounds",
+        "name": "静音",
         "priority": 59
       },
       {
         "category": "global",
-        "description": "Check API connection status",
+        "description": "检查API连接状态",
         "execute": "ƒ",
         "icon": "<WifiHighIcon>",
         "id": "global.check-connection",
         "isEnabled": "ƒ",
         "keywords": [
-          "connection",
-          "check",
-          "network",
-          "api",
-          "status",
-          "online"
+          "连接",
+          "检查",
+          "网络",
+          "API",
+          "状态",
+          "在线"
         ],
-        "name": "Check Connection",
+        "name": "检查网络连接",
         "priority": 55
       },
       {
         "category": "global",
-        "description": "Manually trigger data sync",
+        "description": "手动触发数据同步",
         "execute": "ƒ",
         "icon": "<ArrowClockwiseIcon>",
         "id": "global.sync-now",
         "isEnabled": "ƒ",
         "keywords": [
-          "sync",
-          "synchronize",
-          "update",
-          "refresh",
-          "data"
+          "立即同步",
+          "同步",
+          "立即",
+          "更新",
+          "刷新",
+          "数据"
         ],
-        "name": "Sync Now",
+        "name": "立即同步",
         "priority": 54
       },
       {
         "category": "global",
-        "description": "Copy current page URL",
+        "description": "复制当前页面URL",
         "execute": "ƒ",
         "icon": "<CopyIcon>",
         "id": "global.copy-current-url",
         "isEnabled": "ƒ",
         "keywords": [
-          "copy",
-          "url",
-          "link",
-          "address",
-          "clipboard"
+          "复制",
+          "链接",
+          "URL",
+          "地址",
+          "剪贴板"
         ],
-        "name": "Copy Current URL",
+        "name": "复制当前链接",
         "priority": 40
       },
       {
         "category": "global",
-        "description": "Read clipboard content",
+        "description": "读取剪贴板内容",
         "execute": "ƒ",
         "icon": "<ClipboardIcon>",
         "id": "global.paste-from-clipboard",
         "isEnabled": "ƒ",
         "keywords": [
-          "paste",
-          "clipboard",
-          "content",
-          "read"
+          "粘贴",
+          "剪贴板",
+          "内容",
+          "读取"
         ],
-        "name": "Paste from Clipboard",
+        "name": "从剪贴板粘贴",
         "priority": 39
       },
       {
         "category": "global",
-        "description": "Open help documentation",
+        "description": "打开帮助文档",
         "execute": "ƒ",
         "icon": "<QuestionIcon>",
         "id": "global.show-help",
         "isEnabled": "ƒ",
         "keywords": [
-          "help",
-          "documentation",
-          "docs",
-          "guide",
-          "support",
-          "faq"
+          "帮助",
+          "文档",
+          "指南",
+          "支持",
+          "说明"
         ],
-        "name": "Help Documentation",
+        "name": "帮助文档",
         "priority": 30,
         "shortcut": "f1"
       },
       {
         "category": "global",
-        "description": "View app version and information",
+        "description": "查看应用版本和信息",
         "execute": "ƒ",
         "icon": "<InfoIcon>",
         "id": "global.about",
         "isEnabled": "ƒ",
         "keywords": [
-          "about",
-          "version",
-          "info",
-          "information",
-          "app"
+          "关于",
+          "版本",
+          "信息",
+          "应用"
         ],
-        "name": "About App",
+        "name": "关于应用",
         "priority": 29
       },
       {
         "category": "global",
-        "description": "View version update log",
+        "description": "查看版本更新记录",
         "execute": "ƒ",
         "icon": "<InfoIcon>",
         "id": "global.changelog",
         "isEnabled": "ƒ",
         "keywords": [
-          "changelog",
-          "update",
-          "updates",
-          "version",
-          "history",
-          "release",
-          "notes"
+          "更新日志",
+          "版本",
+          "历史",
+          "发布",
+          "变更"
         ],
-        "name": "Changelog",
+        "name": "更新日志",
         "priority": 28
       },
       {
         "category": "global",
-        "description": "Submit bug report",
+        "description": "提交Bug反馈",
         "execute": "ƒ",
         "icon": "<BugIcon>",
         "id": "global.report-bug",
         "isEnabled": "ƒ",
         "keywords": [
-          "bug",
-          "report",
-          "issue",
-          "feedback",
-          "problem",
-          "error"
+          "报告",
+          "Bug",
+          "问题",
+          "反馈",
+          "错误"
         ],
-        "name": "Report Bug",
+        "name": "报告问题",
         "priority": 27
       },
       {
         "category": "global",
-        "description": "Export all application data",
+        "description": "导出应用全部数据",
         "execute": "ƒ",
         "icon": "<DownloadIcon>",
         "id": "global.export-all",
         "isEnabled": "ƒ",
         "keywords": [
-          "export",
-          "all",
-          "data",
-          "backup",
-          "download"
+          "导出",
+          "全部",
+          "数据",
+          "备份",
+          "下载"
         ],
-        "name": "Export All Data",
+        "name": "导出所有数据",
         "priority": 35
       },
       {
         "category": "global",
-        "description": "Import data from file",
+        "description": "从文件导入数据",
         "execute": "ƒ",
         "icon": "<UploadIcon>",
         "id": "global.import-data",
         "isEnabled": "ƒ",
         "keywords": [
-          "import",
-          "data",
-          "upload",
-          "restore",
-          "load"
+          "导入",
+          "数据",
+          "上传",
+          "恢复",
+          "加载"
         ],
-        "name": "Import Data",
+        "name": "导入数据",
         "priority": 34
       },
       {
         "category": "global",
-        "description": "Lock app, requires password to unlock",
+        "description": "锁定应用需要密码解锁",
         "execute": "ƒ",
         "icon": "<LockIcon>",
         "id": "global.lock-app",
         "isEnabled": "ƒ",
         "keywords": [
-          "lock",
-          "app",
-          "security",
-          "password",
-          "protect"
+          "锁定",
+          "应用",
+          "安全",
+          "密码",
+          "保护"
         ],
-        "name": "Lock App",
+        "name": "锁定应用",
         "priority": 20,
         "shortcut": "mod+l"
       },
       {
         "category": "global",
-        "description": "Tasks currently being processed",
+        "description": "当前正在处理中的任务",
         "execute": "ƒ",
         "icon": "<CircleNotchIcon>",
         "id": "global.show-loading",
         "isEnabled": "ƒ",
         "keywords": [
-          "loading",
-          "status",
-          "progress",
-          "tasks",
-          "processing"
+          "加载",
+          "状态",
+          "进度",
+          "任务",
+          "处理"
         ],
-        "name": "Show Loading Status",
+        "name": "显示加载状态",
         "priority": 10
       },
       {
         "category": "settings",
-        "description": "Open app settings and preferences",
+        "description": "打开应用设置与偏好",
         "execute": "ƒ",
         "icon": "<GearIcon>",
         "id": "settings.open",
         "keywords": [
-          "settings",
-          "system",
-          "preferences"
+          "设置",
+          "系统",
+          "偏好"
         ],
-        "name": "Open Settings",
+        "name": "打开设置",
         "priority": 100
       },
       {
         "category": "settings",
-        "description": "Light/Dark toggle",
+        "description": "亮色/暗色切换",
         "execute": "ƒ",
         "icon": "<MoonIcon>",
         "id": "settings.toggle-theme",
         "keywords": [
-          "theme",
-          "dark",
-          "light"
+          "主题",
+          "暗色",
+          "亮色"
         ],
-        "name": "Toggle Theme",
+        "name": "切换主题",
         "priority": 99
       },
       {
         "category": "settings",
-        "description": "Switch between Chinese and English",
+        "description": "中文/English",
         "execute": "ƒ",
         "icon": "<TranslateIcon>",
         "id": "settings.switch-language",
         "keywords": [
-          "language",
-          "chinese",
-          "english"
+          "语言",
+          "中文",
+          "英文"
         ],
-        "name": "Switch Language",
+        "name": "切换语言",
         "priority": 98
       },
       {
         "category": "settings",
-        "description": "Manage AI model API settings",
+        "description": "管理 AI 模型 API 设置",
         "execute": "ƒ",
         "icon": "<KeyIcon>",
         "id": "settings.api-config",
         "keywords": [
+          "配置",
           "api",
-          "config",
-          "openai",
-          "model"
+          "openai"
         ],
-        "name": "Configure API",
+        "name": "配置 API",
         "priority": 90
       },
       {
         "category": "settings",
-        "description": "Export all data locally",
+        "description": "导出所有数据到本地",
         "execute": "ƒ",
         "icon": "<DownloadIcon>",
         "id": "settings.backup",
         "keywords": [
-          "backup",
-          "export"
+          "备份",
+          "导出"
         ],
-        "name": "Backup Data",
+        "name": "备份数据",
         "priority": 80
       },
       {
         "category": "settings",
-        "description": "Restore from backup file",
+        "description": "从备份文件恢复",
         "execute": "ƒ",
         "icon": "<UploadIcon>",
         "id": "settings.restore",
         "keywords": [
-          "restore",
-          "import"
+          "恢复",
+          "导入"
         ],
-        "name": "Restore Data",
+        "name": "恢复数据",
         "priority": 79
       },
       {
         "category": "settings",
-        "description": "Open cloud storage settings",
+        "description": "打开云存储设置",
         "execute": "ƒ",
         "icon": "<CloudIcon>",
         "id": "settings.cloud-sync",
         "keywords": [
-          "cloud",
-          "sync",
+          "云",
+          "同步",
+          "立即同步",
           "webdav"
         ],
-        "name": "Cloud Sync",
+        "name": "云同步",
         "priority": 78
       },
       {
+        "category": "settings",
+        "description": "打包脱敏运行日志与前端环境快照为 ZIP，不含数据库与个人文档",
+        "execute": "ƒ",
+        "icon": "<DownloadIcon>",
+        "id": "settings.export-diagnostics",
+        "isEnabled": "ƒ",
+        "keywords": [
+          "诊断",
+          "导出诊断包",
+          "日志",
+          "反馈",
+          "排障",
+          "diagnostics"
+        ],
+        "name": "导出诊断包",
+        "priority": 77
+      },
+      {
         "category": "notes",
-        "description": "Create a new note",
+        "description": "创建新笔记",
         "execute": "ƒ",
         "icon": "<FilePlusIcon>",
         "id": "notes.new",
         "isEnabled": "ƒ",
         "keywords": [
-          "new",
-          "note",
-          "create"
+          "新建",
+          "笔记",
+          "创建"
         ],
-        "name": "New Note",
+        "name": "新建笔记",
         "priority": 100,
         "shortcut": "mod+n",
         "visibleInViews": [
@@ -4020,17 +4035,17 @@
       },
       {
         "category": "notes",
-        "description": "Create a new folder",
+        "description": "创建新文件夹",
         "execute": "ƒ",
         "icon": "<FolderPlusIcon>",
         "id": "notes.new-folder",
         "isEnabled": "ƒ",
         "keywords": [
-          "folder",
-          "directory",
-          "new"
+          "新建",
+          "文件夹",
+          "目录"
         ],
-        "name": "New Folder",
+        "name": "新建文件夹",
         "priority": 99,
         "shortcut": "mod+shift+n",
         "visibleInViews": [
@@ -4044,18 +4059,18 @@
       },
       {
         "category": "notes",
-        "description": "Quickly open a note or mind map",
+        "description": "快速打开笔记或思维导图",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassIcon>",
         "id": "notes.quick-switch",
         "isEnabled": "ƒ",
         "keywords": [
-          "quick",
-          "switch",
-          "open",
-          "note"
+          "快速",
+          "切换",
+          "打开",
+          "笔记"
         ],
-        "name": "Quick Switcher",
+        "name": "快速切换",
         "priority": 120,
         "shortcut": "mod+p",
         "visibleInViews": [
@@ -4067,16 +4082,16 @@
       },
       {
         "category": "notes",
-        "description": "Search notes or filter files",
+        "description": "搜索笔记或筛选文件",
         "execute": "ƒ",
         "icon": "<MagnifyingGlassIcon>",
         "id": "notes.search",
         "isEnabled": "ƒ",
         "keywords": [
-          "search",
-          "find"
+          "搜索",
+          "查找"
         ],
-        "name": "Search Notes",
+        "name": "搜索笔记",
         "priority": 98,
         "shortcut": "mod+shift+f",
         "visibleInViews": [
@@ -4090,16 +4105,16 @@
       },
       {
         "category": "notes",
-        "description": "Force save current note",
+        "description": "强制保存当前笔记",
         "execute": "ƒ",
         "icon": "<FloppyDiskIcon>",
         "id": "notes.save",
         "isEnabled": "ƒ",
         "keywords": [
-          "save",
-          "store"
+          "保存",
+          "存储"
         ],
-        "name": "Save Note",
+        "name": "保存笔记",
         "priority": 97,
         "shortcut": "mod+s",
         "visibleInViews": [
@@ -4112,16 +4127,16 @@
       },
       {
         "category": "notes",
-        "description": "Show/hide notes sidebar",
+        "description": "显示/隐藏笔记侧边栏",
         "execute": "ƒ",
         "icon": "<SidebarSimpleIcon>",
         "id": "notes.toggle-sidebar",
         "isEnabled": "ƒ",
         "keywords": [
-          "sidebar",
-          "toggle"
+          "侧边栏",
+          "切换"
         ],
-        "name": "Toggle Sidebar",
+        "name": "切换侧边栏",
         "priority": 90,
         "shortcut": "mod+\\",
         "visibleInViews": [
@@ -4134,17 +4149,17 @@
       },
       {
         "category": "notes",
-        "description": "Show or hide linked notes",
+        "description": "显示或隐藏关联笔记",
         "execute": "ƒ",
         "icon": "<LinkIcon>",
         "id": "notes.toggle-backlinks",
         "isEnabled": "ƒ",
         "keywords": [
-          "backlinks",
-          "links",
-          "references"
+          "反向链接",
+          "链接",
+          "关联"
         ],
-        "name": "Toggle Backlinks",
+        "name": "切换反向链接",
         "priority": 89,
         "visibleInViews": [
           "workbench"
@@ -4155,17 +4170,17 @@
       },
       {
         "category": "notes",
-        "description": "Show or hide the current note's document outline panel",
+        "description": "显示或隐藏当前笔记的文档目录面板",
         "execute": "ƒ",
         "icon": "<ListIcon>",
         "id": "notes.toggle-outline",
         "isEnabled": "ƒ",
         "keywords": [
-          "note",
-          "outline",
-          "toc"
+          "笔记",
+          "文档目录",
+          "标题"
         ],
-        "name": "Note: Toggle document outline",
+        "name": "笔记：显示/隐藏文档目录",
         "priority": 89,
         "shortcut": "mod+shift+o",
         "visibleInViews": [
@@ -4178,18 +4193,18 @@
       },
       {
         "category": "notes",
-        "description": "Switch the active mind map between outline and canvas",
+        "description": "在当前导图的大纲与脑图画布之间切换",
         "execute": "ƒ",
         "icon": "<GitBranchIcon>",
         "id": "mindmap.toggle-view",
         "isEnabled": "ƒ",
         "keywords": [
-          "mind map",
-          "canvas",
-          "outline",
-          "switch view"
+          "导图",
+          "脑图",
+          "大纲",
+          "切换视图"
         ],
-        "name": "Mind map: switch outline / canvas",
+        "name": "导图：切换大纲/脑图",
         "priority": 88,
         "shortcut": "mod+alt+shift+m",
         "visibleInViews": [
@@ -4202,16 +4217,16 @@
       },
       {
         "category": "notes",
-        "description": "Export current note as file",
+        "description": "将当前笔记导出为文件",
         "execute": "ƒ",
         "icon": "<FileArrowDownIcon>",
         "id": "notes.export-current",
         "isEnabled": "ƒ",
         "keywords": [
-          "export",
-          "current"
+          "导出",
+          "当前"
         ],
-        "name": "Export Current Note",
+        "name": "导出当前笔记",
         "priority": 80,
         "visibleInViews": [
           "learning-hub",
@@ -4223,12 +4238,12 @@
       },
       {
         "category": "notes",
-        "description": "Export all notes as a Markdown ZIP",
+        "description": "将全部笔记导出为 Markdown ZIP",
         "execute": "ƒ",
         "icon": "<FileArchiveIcon>",
         "id": "notes.export-all",
         "isEnabled": "ƒ",
-        "name": "Export All Notes",
+        "name": "导出全部笔记",
         "priority": 79,
         "visibleInViews": [
           "workbench"
@@ -4239,12 +4254,12 @@
       },
       {
         "category": "notes",
-        "description": "Import a notes library from a Markdown ZIP",
+        "description": "从 Markdown ZIP 导入笔记库",
         "execute": "ƒ",
         "icon": "<PackageIcon>",
         "id": "notes.import-library",
         "isEnabled": "ƒ",
-        "name": "Import Notes Library",
+        "name": "导入笔记库",
         "priority": 78,
         "visibleInViews": [
           "workbench"
@@ -4255,17 +4270,17 @@
       },
       {
         "category": "notes",
-        "description": "Insert LaTeX math formula",
+        "description": "插入LaTeX数学公式",
         "execute": "ƒ",
         "icon": "<CalculatorIcon>",
         "id": "notes.insert-math",
         "isEnabled": "ƒ",
         "keywords": [
-          "math",
-          "latex",
-          "formula"
+          "公式",
+          "数学",
+          "latex"
         ],
-        "name": "Insert Math Formula",
+        "name": "插入公式",
         "priority": 70,
         "shortcut": "mod+m",
         "visibleInViews": [
@@ -4278,16 +4293,16 @@
       },
       {
         "category": "notes",
-        "description": "Insert a table",
+        "description": "插入表格",
         "execute": "ƒ",
         "icon": "<TableIcon>",
         "id": "notes.insert-table",
         "isEnabled": "ƒ",
         "keywords": [
-          "table",
-          "insert"
+          "表格",
+          "插入"
         ],
-        "name": "Insert Table",
+        "name": "插入表格",
         "priority": 69,
         "shortcut": "mod+shift+e",
         "visibleInViews": [
@@ -4300,17 +4315,16 @@
       },
       {
         "category": "notes",
-        "description": "Insert a code block",
+        "description": "插入代码块",
         "execute": "ƒ",
         "icon": "<CodeIcon>",
         "id": "notes.insert-codeblock",
         "isEnabled": "ƒ",
         "keywords": [
-          "code",
-          "block",
-          "codeblock"
+          "代码",
+          "代码块"
         ],
-        "name": "Insert Code Block",
+        "name": "插入代码块",
         "priority": 68,
         "shortcut": "mod+shift+c",
         "visibleInViews": [
@@ -4323,16 +4337,15 @@
       },
       {
         "category": "notes",
-        "description": "Insert a hyperlink",
+        "description": "插入超链接",
         "execute": "ƒ",
         "icon": "<LinkIcon>",
         "id": "notes.insert-link",
         "isEnabled": "ƒ",
         "keywords": [
-          "link",
-          "url"
+          "链接"
         ],
-        "name": "Insert Link",
+        "name": "插入链接",
         "priority": 67,
         "visibleInViews": [
           "learning-hub",
@@ -4344,15 +4357,16 @@
       },
       {
         "category": "notes",
-        "description": "Insert an image",
+        "description": "插入图片",
         "execute": "ƒ",
         "icon": "<ImageIcon>",
         "id": "notes.insert-image",
         "isEnabled": "ƒ",
         "keywords": [
-          "image"
+          "图片",
+          "图像"
         ],
-        "name": "Insert Image",
+        "name": "插入图片",
         "priority": 66,
         "visibleInViews": [
           "learning-hub",
@@ -4364,16 +4378,16 @@
       },
       {
         "category": "learning",
-        "description": "Launch AI translation workbench",
+        "description": "启动AI翻译工作台",
         "execute": "ƒ",
         "icon": "<TranslateIcon>",
         "id": "learning.translate",
         "isEnabled": "ƒ",
         "keywords": [
-          "translate",
-          "language"
+          "翻译",
+          "语言"
         ],
-        "name": "Open Translator",
+        "name": "打开翻译工具",
         "priority": 100,
         "shortcut": "mod+t",
         "visibleInViews": [
@@ -4382,17 +4396,17 @@
       },
       {
         "category": "learning",
-        "description": "Launch AI essay grading tool",
+        "description": "启动AI作文批改工具",
         "execute": "ƒ",
         "icon": "<NotePencilIcon>",
         "id": "learning.essay-grading",
         "isEnabled": "ƒ",
         "keywords": [
-          "essay",
-          "grading",
-          "score"
+          "作文",
+          "批改",
+          "评分"
         ],
-        "name": "Open Essay Grading",
+        "name": "打开作文批改",
         "priority": 95,
         "visibleInViews": [
           "learning-hub"
@@ -4400,16 +4414,16 @@
       },
       {
         "category": "learning",
-        "description": "AI grade current essay",
+        "description": "对当前作文进行AI批改",
         "execute": "ƒ",
         "icon": "<FileTextIcon>",
         "id": "learning.grade-essay",
         "isEnabled": "ƒ",
         "keywords": [
-          "grade",
-          "score"
+          "批改",
+          "评分"
         ],
-        "name": "Grade Essay",
+        "name": "开始批改",
         "priority": 94,
         "shortcut": "mod+g",
         "visibleInViews": [
@@ -4418,16 +4432,16 @@
       },
       {
         "category": "learning",
-        "description": "Get essay improvement suggestions",
+        "description": "获取作文改进建议",
         "execute": "ƒ",
         "icon": "<LightbulbIcon>",
         "id": "learning.essay-suggestions",
         "isEnabled": "ƒ",
         "keywords": [
-          "suggestion",
-          "improve"
+          "建议",
+          "改进"
         ],
-        "name": "Get Suggestions",
+        "name": "获取改进建议",
         "priority": 93,
         "visibleInViews": [
           "learning-hub"
@@ -4435,7 +4449,7 @@
       },
       {
         "category": "global",
-        "description": "Switch to the todo automations view",
+        "description": "切换到待办的定时任务视图",
         "execute": "ƒ",
         "icon": "<RobotIcon>",
         "id": "automation.open",
@@ -4449,12 +4463,12 @@
           "scheduled",
           "cron"
         ],
-        "name": "Open Scheduled Tasks",
+        "name": "打开定时任务",
         "priority": 60
       },
       {
         "category": "global",
-        "description": "Open the automations view and start creating a task",
+        "description": "打开定时任务视图并开始新建任务",
         "execute": "ƒ",
         "icon": "<PlusIcon>",
         "id": "automation.create",
@@ -4468,12 +4482,12 @@
           "scheduled",
           "cron"
         ],
-        "name": "New Scheduled Task",
+        "name": "新建定时任务",
         "priority": 59
       },
       {
         "category": "global",
-        "description": "Turn off the background switch: tasks stop running after the window closes; per-task enabled states are untouched",
+        "description": "关闭后台运行开关：窗口关闭后定时任务不再执行，不改变每个任务的启用状态",
         "execute": "ƒ",
         "icon": "<PauseIcon>",
         "id": "automation.pause-background",
@@ -4488,12 +4502,12 @@
           "scheduled",
           "cron"
         ],
-        "name": "Pause Background Automations",
+        "name": "暂停后台自动化",
         "priority": 58
       },
       {
         "category": "global",
-        "description": "Allow scheduled tasks to keep running in the background after the window closes",
+        "description": "重新允许定时任务在窗口关闭后继续在后台执行",
         "execute": "ƒ",
         "icon": "<PlayIcon>",
         "id": "automation.resume-background",
@@ -4508,145 +4522,144 @@
           "scheduled",
           "cron"
         ],
-        "name": "Resume Background Automations",
+        "name": "恢复后台自动化",
         "priority": 57
       },
       {
         "category": "anki",
-        "description": "Choose a local .apkg file and import it into the card library",
+        "description": "选择本地 .apkg 文件并导入卡片库",
         "execute": "ƒ",
         "icon": "<UploadSimpleIcon>",
         "id": "anki.import-apkg",
         "keywords": [
           "anki",
           "apkg",
-          "import",
-          "deck",
-          "flashcard",
-          "cards"
+          "导入",
+          "牌组",
+          "闪卡",
+          "卡片"
         ],
-        "name": "Import Anki Deck (.apkg)",
+        "name": "导入 Anki 牌组（.apkg）",
         "priority": 90
       },
       {
         "category": "dev",
-        "description": "Show/hide debug panel",
+        "description": "显示/隐藏调试面板",
         "execute": "ƒ",
         "icon": "<BugIcon>",
         "id": "dev.toggle-debug-panel",
         "keywords": [
-          "debug",
-          "panel"
+          "调试",
+          "面板"
         ],
-        "name": "Toggle Debug Panel",
+        "name": "切换调试面板",
         "priority": 100,
         "shortcut": "mod+shift+d"
       },
       {
         "category": "dev",
-        "description": "Open browser developer tools",
+        "description": "打开浏览器开发者工具",
         "execute": "ƒ",
         "icon": "<TerminalIcon>",
         "id": "dev.open-devtools",
         "keywords": [
-          "devtools",
-          "console"
+          "开发者工具",
+          "控制台"
         ],
-        "name": "Open DevTools",
+        "name": "打开开发者工具",
         "priority": 99,
         "shortcut": "f12"
       },
       {
         "category": "dev",
-        "description": "Open database debug panel",
+        "description": "打开数据库调试面板",
         "execute": "ƒ",
         "icon": "<DatabaseIcon>",
         "id": "dev.view-database",
         "keywords": [
-          "database",
+          "数据库",
           "sqlite",
           "cozo"
         ],
-        "name": "View Database",
+        "name": "查看数据库",
         "priority": 90
       },
       {
         "category": "dev",
-        "description": "Export current app state as JSON",
+        "description": "导出当前应用状态为 JSON",
         "execute": "ƒ",
         "icon": "<FileJsIcon>",
         "id": "dev.export-state",
         "keywords": [
-          "export",
-          "state"
+          "导出",
+          "状态"
         ],
-        "name": "Export App State",
+        "name": "导出应用状态",
         "priority": 80
       },
       {
         "category": "dev",
-        "description": "Open performance monitoring",
+        "description": "打开性能监控",
         "execute": "ƒ",
         "icon": "<CpuIcon>",
         "id": "dev.view-performance",
         "keywords": [
-          "performance",
-          "monitor"
+          "性能",
+          "监控"
         ],
-        "name": "Performance Monitor",
+        "name": "性能监控",
         "priority": 70
       },
       {
         "category": "dev",
-        "description": "Force reload the application",
+        "description": "强制重新加载应用",
         "execute": "ƒ",
         "icon": "<ArrowClockwiseIcon>",
         "id": "dev.reload-app",
         "keywords": [
-          "reload",
-          "refresh"
+          "重载",
+          "刷新"
         ],
-        "name": "Force Reload App",
+        "name": "强制重载应用",
         "priority": 60
       },
       {
         "category": "dev",
-        "description": "Clear localStorage and IndexedDB",
+        "description": "清除 localStorage 和 IndexedDB",
         "execute": "ƒ",
         "icon": "<TrashIcon>",
         "id": "dev.clear-cache",
         "keywords": [
-          "clear",
-          "cache"
+          "清除",
+          "缓存"
         ],
-        "name": "Clear Cache",
+        "name": "清除缓存",
         "priority": 50
       },
       {
         "category": "dev",
-        "description": "View application logs",
+        "description": "查看应用日志",
         "execute": "ƒ",
         "icon": "<EyeIcon>",
         "id": "dev.view-logs",
         "keywords": [
-          "logs",
-          "view"
+          "日志",
+          "查看"
         ],
-        "name": "View Logs",
+        "name": "查看日志",
         "priority": 40
       },
       {
         "category": "dev",
-        "description": "Open Crepe editor demo page",
+        "description": "打开 Crepe 编辑器演示页面",
         "execute": "ƒ",
         "icon": "<CodeIcon>",
         "id": "dev.crepe-demo",
         "keywords": [
-          "crepe",
-          "editor",
-          "demo"
+          "编辑器",
+          "crepe"
         ],
-        "name": "Open Crepe Editor Demo",
+        "name": "打开 Crepe 编辑器演示",
         "priority": 30
       }
     ],

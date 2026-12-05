@@ -1,4 +1,5 @@
 import { mkdtemp, open, readFile, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
@@ -14,7 +15,7 @@ async function setup() {
     env: { HOME: host.app.dataDir, USERPROFILE: host.app.dataDir, APPDATA: host.app.dataDir, LOCALAPPDATA: host.app.dataDir } }));
   await host.install(log);
   await host.install(secrets);
-  const dir = await mkdtemp('/tmp/opencode/f4-short-write-');
+  const dir = await mkdtemp(join(tmpdir(), 'f4-short-write-'));
   const input = join(dir, 'input'), encrypted = join(dir, 'encrypted'), output = join(dir, 'output');
   const data = Buffer.from('真实文件中的多语言 backup bytes 😀\n'.repeat(100));
   await writeFile(input, data);

@@ -99,6 +99,11 @@ describe('InputBarUI 360px mobile bottom Dock clearance contract (S4-17)', () =>
     expect(root.style.getPropertyValue('--chat-mobile-dock-clearance')).toBe('0px');
     expect(root.style.paddingBottom).toContain('--wb-mobile-dock-clearance');
     expect(root.style.paddingBottom).toContain('--mobile-dock-height');
+    // Flush initial scheduleIdle measurement in jsdom so collapsedDockedHeight
+    // and revealedDockedHeight measure from the same baseline container height.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     const collapsedDockedHeight = Number.parseFloat(
       root.style.getPropertyValue('--unified-input-docked-height'),
     );
