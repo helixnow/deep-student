@@ -36,6 +36,20 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           skip-github-release: true
 
+      - name: Enable auto-merge on release PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          release_pr=$(gh pr list --repo "$GH_REPO" --state open --base main --limit 20 \
+            --json number,headRefName,autoMergeRequest \
+            --jq '.[] | select(.headRefName == "release-please--branches--main" or (.headRefName | startswith("release-please--branches--main--"))) | select(.autoMergeRequest == null) | .number' \
+            | head -n 1 || true)
+          if [[ -n "$release_pr" ]]; then
+            gh pr merge "$release_pr" --repo "$GH_REPO" --auto --squash --delete-branch || true
+          fi
+
       - name: Dispatch required checks for repository-token release PRs
         if: env.BOT_TOKEN_CONFIGURED != 'true'
         env:
