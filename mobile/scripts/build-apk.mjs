@@ -309,25 +309,48 @@ function patchAndroidManifest(android) {
   writeFileSync(file, text);
 }
 
-/** The real Deep Student icon, replacing Capacitor's default placeholder in every generated density. */
+/**
+ * The real Deep Student icon, replacing Capacitor's default placeholder in every generated density.
+ * Android 8+ adaptive icons use a 108dp canvas where launchers crop to the center 72dp viewport
+ * (66dp circular safe zone), so `ic_launcher_foreground.png` must use the safe-zone padded
+ * foreground asset paired with a solid `#FFFFFF` background rather than raw `public/app-icon.png`.
+ */
 function copyAppIcon(mobile, android) {
-  const icon = join(mobile, '../public/app-icon.png');
-  if (!existsSync(icon)) throw new Error(`build-apk: official app icon not found at ${icon}`);
+  const foregroundIcon = join(mobile, '../resources/app/android/ic_launcher_foreground.png');
+  const legacyIcon = join(mobile, '../resources/app/android/ic_launcher_legacy.png');
+  const fallbackIcon = join(mobile, '../public/app-icon.png');
+  const fgSource = existsSync(foregroundIcon) ? foregroundIcon : fallbackIcon;
+  const legacySource = existsSync(legacyIcon) ? legacyIcon : fallbackIcon;
+  if (!existsSync(fgSource)) throw new Error(`build-apk: official Android foreground icon not found at ${fgSource}`);
+  if (!existsSync(legacySource)) throw new Error(`build-apk: official Android legacy icon not found at ${legacySource}`);
+
   const res = join(android, 'app/src/main/res');
   if (!existsSync(res)) throw new Error(`build-apk: Android resources not found at ${res}`);
   let copied = 0;
   for (const entry of readdirSync(res)) {
     if (!entry.startsWith('mipmap-') || entry.startsWith('mipmap-anydpi')) continue;
     const dir = join(res, entry);
-    for (const name of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+    for (const [name, source] of [
+      ['ic_launcher.png', legacySource],
+      ['ic_launcher_round.png', legacySource],
+      ['ic_launcher_foreground.png', fgSource],
+    ]) {
       const target = join(dir, name);
       if (existsSync(target)) {
-        copyFileSync(icon, target);
+        copyFileSync(source, target);
         copied += 1;
       }
     }
   }
   if (copied === 0) throw new Error('build-apk: no mipmap-* icon targets found in the generated Android project');
+
+  // Ensure the adaptive icon background stays solid white so OEM masks cut clean edges.
+  const bgValuesDir = join(res, 'values');
+  mkdirSync(bgValuesDir, { recursive: true });
+  writeFileSync(
+    join(bgValuesDir, 'ic_launcher_background.xml'),
+    '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n',
+  );
   console.log(`App icon copied to ${copied} launcher assets (${APP_NAME})`);
 }
 
