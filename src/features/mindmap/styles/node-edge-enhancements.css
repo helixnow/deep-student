@@ -153,13 +153,16 @@
   }
 }
 
-[data-large-graph='true'] .react-flow__node,
-[data-large-graph='true'] .react-flow__node *,
-[data-large-graph='true'] .react-flow__edge path {
-  transition: none !important;
-}
-
 [data-large-graph='true'] {
+  --mm-root-shadow: none;
+  --mm-branch-shadow: none;
+  --mm-shadow-node: none;
+  --mm-shadow-sm: none;
+  --mm-hover-transition: 0ms;
+  --notes-hover-transition: 0ms;
+  --mm-dur-structure: 0ms;
+  --notes-popup-enter-duration: 0ms;
+
   contain: layout style;
 }
 
@@ -170,9 +173,21 @@
 [data-large-graph='true'] .react-flow__node {
   text-rendering: auto;
   contain: layout style;
+  transition: none;
 }
 
-[data-large-graph='true'] .mm-node-card {
+[data-large-graph='true'] .mm-root-node,
+[data-large-graph='true'] .mm-branch-node,
+[data-large-graph='true'] [data-node-chrome='underline'],
+[data-large-graph='true'] .react-flow__edge-path,
+[data-large-graph='true'] .mm-tree-edge {
+  /* stylelint-disable-next-line declaration-no-important */
+  transition: none !important;
+  animation: none;
+}
+
+[data-large-graph='true'] .mm-root-node:not(.selected, .editing, .search-match, .search-match-current),
+[data-large-graph='true'] .mm-branch-node:not(.selected, .editing, .search-match, .search-match-current) {
   box-shadow: none;
 }
 

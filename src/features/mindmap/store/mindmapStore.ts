@@ -33,13 +33,21 @@ export type {
   MergeWithPreviousResult,
   MindMapHistoryUiSnapshot,
   MindMapHistoryEntry,
+  MindMapBatchNodeUpdate,
+  UpdateNodesBatchOptions,
   MindMapConflictSnapshot,
   MindMapStoreState,
   IngestExcerptOptions,
   ExcerptInsertContext,
 } from './mindmapStoreTypes';
-export { MAX_MINDMAP_DEPTH, MAX_MINDMAP_NODES } from './mindmapStoreHelpers';
+export {
+  MAX_MINDMAP_DEPTH,
+  MAX_MINDMAP_NODES,
+  getCachedNodeIndex,
+  type NodeIndex,
+} from './mindmapStoreHelpers';
 export { HISTORY_COALESCE_WINDOW_MS } from './mindmapStoreRuntime';
+export { flushPendingMindMapInteropSync } from '../interop/mindmapCardProjection';
 
 /** ACR R1-11：agentEnteringIds 使用 Set，需启用 Immer MapSet 插件 */
 enableMapSet();
@@ -131,6 +139,7 @@ export function createMindMapStore(): MindMapStoreApi {
       ...createSearchSlice(set, get, rt),
       ...createClipboardSlice(set, get, rt),
       ...createExcerptSlice(set, get, rt),
+      setMeasuredNodeHeight: rt.queueMeasuredNodeHeight,
     };
     })
   );
@@ -172,10 +181,30 @@ interface MindMapStoreReadyWaiter {
   callback: (store: MindMapStoreApi) => void;
 }
 const readyWaiters = new Map<string, Set<MindMapStoreReadyWaiter>>();
+const activeReadyStoreUnsubs = new Map<MindMapStoreApi, { resourceId: string; unsubscribe: () => void }>();
+
+function disarmStoreReadySubscription(store: MindMapStoreApi): void {
+  const existing = activeReadyStoreUnsubs.get(store);
+  if (!existing) return;
+  activeReadyStoreUnsubs.delete(store);
+  existing.unsubscribe();
+}
+
+function disarmAllReadySubscriptionsForResource(resourceId: string): void {
+  for (const [store, entry] of [...activeReadyStoreUnsubs.entries()]) {
+    if (entry.resourceId === resourceId) {
+      activeReadyStoreUnsubs.delete(store);
+      entry.unsubscribe();
+    }
+  }
+}
 
 function flushReadyWaiters(resourceId: string): void {
   const waiters = readyWaiters.get(resourceId);
-  if (!waiters || waiters.size === 0) return;
+  if (!waiters || waiters.size === 0) {
+    disarmAllReadySubscriptionsForResource(resourceId);
+    return;
+  }
   for (const waiter of [...waiters]) {
     const store = waiter.instanceId
       ? getMindMapStoreForInstance(waiter.instanceId, resourceId)
@@ -186,7 +215,32 @@ function flushReadyWaiters(resourceId: string): void {
     waiters.delete(waiter);
     waiter.callback(store);
   }
-  if (waiters.size === 0) readyWaiters.delete(resourceId);
+  if (waiters.size === 0) {
+    readyWaiters.delete(resourceId);
+    disarmAllReadySubscriptionsForResource(resourceId);
+  }
+}
+
+function armReadySubscriptionForStore(resourceId: string, store: MindMapStoreApi): void {
+  if (activeReadyStoreUnsubs.has(store)) return;
+  if (!readyWaiters.get(resourceId)?.size) return;
+  if (store.getState().mindmapId === resourceId) return;
+
+  const unsubscribe = store.subscribe(() => {
+    flushReadyWaiters(resourceId);
+    if (store.getState().mindmapId === resourceId || !readyWaiters.get(resourceId)?.size) {
+      disarmStoreReadySubscription(store);
+    }
+  });
+  activeReadyStoreUnsubs.set(store, { resourceId, unsubscribe });
+}
+
+function armReadySubscriptionsForResource(resourceId: string): void {
+  if (!readyWaiters.get(resourceId)?.size) return;
+  const stores = registeredStores.get(resourceId) ?? [];
+  for (const store of stores) {
+    armReadySubscriptionForStore(resourceId, store);
+  }
 }
 
 /** 注册一个已挂载的资源实例；同资源多实例时最近注册者优先。 */
@@ -195,13 +249,14 @@ export function registerMindMapStore(
   store: MindMapStoreApi,
   instanceId?: string,
 ): () => void {
+  disarmStoreReadySubscription(store);
   const current = registeredStores.get(resourceId) ?? [];
   registeredStores.set(resourceId, [...current.filter((item) => item !== store), store]);
   if (instanceId) registeredStoresByInstance.set(instanceId, { resourceId, store });
-  const unsubscribeStore = store.subscribe(() => flushReadyWaiters(resourceId));
   flushReadyWaiters(resourceId);
+  armReadySubscriptionForStore(resourceId, store);
   return () => {
-    unsubscribeStore();
+    disarmStoreReadySubscription(store);
     const next = (registeredStores.get(resourceId) ?? []).filter((item) => item !== store);
     if (next.length > 0) registeredStores.set(resourceId, next);
     else registeredStores.delete(resourceId);
@@ -209,6 +264,7 @@ export function registerMindMapStore(
       registeredStoresByInstance.delete(instanceId);
     }
     flushReadyWaiters(resourceId);
+    armReadySubscriptionsForResource(resourceId);
   };
 }
 
@@ -267,11 +323,15 @@ export function subscribeMindMapStoreReady(
   const waiter = { instanceId, callback };
   waiters.add(waiter);
   readyWaiters.set(resourceId, waiters);
+  armReadySubscriptionsForResource(resourceId);
   return () => {
     const current = readyWaiters.get(resourceId);
     if (!current) return;
     current.delete(waiter);
-    if (current.size === 0) readyWaiters.delete(resourceId);
+    if (current.size === 0) {
+      readyWaiters.delete(resourceId);
+      disarmAllReadySubscriptionsForResource(resourceId);
+    }
   };
 }
 
@@ -291,16 +351,24 @@ export function subscribeMindMapStoreReadyForWindow(
   const waiter = { windowId, callback };
   waiters.add(waiter);
   readyWaiters.set(resourceId, waiters);
+  armReadySubscriptionsForResource(resourceId);
   return () => {
     const current = readyWaiters.get(resourceId);
     if (!current) return;
     current.delete(waiter);
-    if (current.size === 0) readyWaiters.delete(resourceId);
+    if (current.size === 0) {
+      readyWaiters.delete(resourceId);
+      disarmAllReadySubscriptionsForResource(resourceId);
+    }
   };
 }
 
 /** 仅供测试清理资源实例注册表。 */
 export function __resetMindMapStoreRegistry(): void {
+  for (const [, entry] of activeReadyStoreUnsubs) {
+    entry.unsubscribe();
+  }
+  activeReadyStoreUnsubs.clear();
   registeredStores.clear();
   registeredStoresByInstance.clear();
   readyWaiters.clear();

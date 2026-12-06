@@ -10,7 +10,10 @@ import type { MindMapConflictSnapshot } from '../mindmapStoreTypes';
 import { normalizeStyleId } from '../mindmapStoreHelpers';
 import { removeDraftFromStorage } from '../mindmapDraftStorage';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
-import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardProjection';
+import {
+  cancelPendingMindMapInteropSync,
+  reconcileMindMapProjectedFlashcards,
+} from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createPersistenceSlice: MindMapSliceCreator<
@@ -107,7 +110,8 @@ export const createPersistenceSlice: MindMapSliceCreator<
           }
         });
 
-        // 出处反向链接与闪卡投影：按已保存文档对账（无内核 / IPC 时静默跳过，永不影响保存结果）
+        // 出处反向链接与闪卡投影：取消防抖挂起并按已保存文档立即对账（无内核 / IPC 时静默跳过，永不影响保存结果）
+        cancelPendingMindMapInteropSync(savingMindmapId);
         syncMindMapAnchorEdges(savingMindmapId, document.root, { styleId: savingStyleId });
         reconcileMindMapProjectedFlashcards(savingMindmapId, document.root);
 

@@ -24,9 +24,10 @@ import { getSiblingGap, getLevelGap } from '../../constants/layout';
 import {
   calculateNodeWidth,
   calculateNodeHeight,
-  calculateBounds,
+  calculatePlacedNodesBounds,
   normalizeLayoutRoot,
 } from '../../utils/layout/helpers';
+import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 
 /** 时间轴节点数据类型 */
 interface TimelineNodeData extends Record<string, unknown> {
@@ -46,6 +47,32 @@ interface TimelineNodeData extends Record<string, unknown> {
 
 /** 二级及更深节点相对父节点的水平缩进（px） */
 const TIMELINE_CHILD_INDENT = 24;
+const MAX_TIMELINE_CACHE_SLOTS = 8;
+
+interface HangingWidthCacheEntry {
+  hangingWidth: number;
+  childrenLen: number;
+  collapsed: boolean;
+}
+
+const hangingWidthCacheSlots = new Map<string, WeakMap<MindMapNode, HangingWidthCacheEntry>>();
+
+function getHangingWidthCacheMap(config: LayoutConfig): WeakMap<MindMapNode, HangingWidthCacheEntry> {
+  const key = `${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.unnamedNodeLabel ?? ''}`;
+  let map = hangingWidthCacheSlots.get(key);
+  if (map) {
+    hangingWidthCacheSlots.delete(key);
+    hangingWidthCacheSlots.set(key, map);
+    return map;
+  }
+  if (hangingWidthCacheSlots.size >= MAX_TIMELINE_CACHE_SLOTS) {
+    const oldest = hangingWidthCacheSlots.keys().next().value;
+    if (oldest !== undefined) hangingWidthCacheSlots.delete(oldest);
+  }
+  map = new WeakMap();
+  hangingWidthCacheSlots.set(key, map);
+  return map;
+}
 
 /**
  * 时间轴布局引擎
@@ -62,28 +89,42 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
   readonly defaultDirection: LayoutDirection = 'right';
 
   /**
-   * 计算悬挂子树占用的水平宽度（节点宽度与缩进后代宽度的较大者）
+   * 计算悬挂子树占用的水平宽度（带多槽 WeakMap 缓存，与 layoutHanging 单趟回填共享缓存槽）
    */
-  private calculateHangingWidth(
+  calculateHangingWidth(
     node: MindMapNode,
-    config: LayoutConfig,
+    config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
     depth: number = 0
   ): number {
     if (depth > MAX_TREE_DEPTH) {
       console.warn(`[TimelineLayoutEngine] calculateHangingWidth depth exceeds limit (${MAX_TREE_DEPTH})`);
       return calculateNodeWidth(node, config);
     }
-
-    const nodeWidth = calculateNodeWidth(node, config);
-    if (!node.children || node.children.length === 0 || node.collapsed) {
-      return nodeWidth;
+    const cache = getHangingWidthCacheMap(config);
+    const children = node.children;
+    const childrenLen = children ? children.length : 0;
+    const isCollapsed = !!node.collapsed;
+    const cached = cache.get(node);
+    if (
+      cached !== undefined &&
+      cached.childrenLen === childrenLen &&
+      cached.collapsed === isCollapsed
+    ) {
+      return cached.hangingWidth;
     }
 
-    const maxChildWidth = node.children.reduce(
-      (max, child) => Math.max(max, this.calculateHangingWidth(child, config, depth + 1)),
-      0
-    );
-    return Math.max(nodeWidth, TIMELINE_CHILD_INDENT + maxChildWidth);
+    const nodeWidth = calculateNodeWidth(node, config);
+    let hangingWidth = nodeWidth;
+    if (children && childrenLen > 0 && !isCollapsed) {
+      let maxChildWidth = 0;
+      for (let i = 0; i < childrenLen; i++) {
+        const w = this.calculateHangingWidth(children[i], config, depth + 1);
+        if (w > maxChildWidth) maxChildWidth = w;
+      }
+      hangingWidth = Math.max(nodeWidth, TIMELINE_CHILD_INDENT + maxChildWidth);
+    }
+    cache.set(node, { hangingWidth, childrenLen, collapsed: isCollapsed });
+    return hangingWidth;
   }
 
   /**
@@ -103,26 +144,16 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
     const edges: Edge[] = [];
     const siblingGap = getSiblingGap(config);
     const levelGap = getLevelGap(config);
-    const mindmapNodeById = new Map<string, MindMapNode>();
-    // 深度超限截断标记（随 bounds 返回，供上层提示）
-    let truncated = false;
-
-    // ★ 深度限制，防止栈溢出
-    const collectMindMapNode = (current: MindMapNode, depth: number = 0) => {
-      if (depth > MAX_TREE_DEPTH) {
-        console.warn(`[TimelineLayoutEngine] Tree depth exceeds limit (${MAX_TREE_DEPTH})`);
-        truncated = true;
-        return;
-      }
-      mindmapNodeById.set(current.id, current);
-      current.children?.forEach(child => collectMindMapNode(child, depth + 1));
-    };
-    collectMindMapNode(root, 0);
+    const hangingWidthCache = getHangingWidthCacheMap(config);
+    // 深度超限截断标记（随 bounds 返回，供上层提示；折叠深树由 countDescendants 缓存 O(1) 兜底检测）
+    let truncated = isTreeDepthExceeded(root);
 
     const pushNode = (
       node: MindMapNode,
       x: number,
       y: number,
+      width: number,
+      height: number,
       level: number,
       sourcePosition: TimelineNodeData['sourcePosition'],
       targetPosition: TimelineNodeData['targetPosition']
@@ -133,8 +164,8 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
         id: node.id,
         type: isRootNode ? 'rootNode' : 'branchNode',
         position: { x, y },
-        width: calculateNodeWidth(node, config, isRootNode),
-        height: calculateNodeHeight(node, isRootNode, config),
+        width,
+        height,
         data: {
           label: node.text || '',
           note: node.note,
@@ -155,8 +186,8 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
     };
 
     /**
-     * 递归布局悬挂子树（level >= 2 的缩进列表）
-     * @returns 子树垂直总高度
+     * 单趟递归布局悬挂子树（level >= 2 的缩进列表），同步返回子树垂直高度与水平悬挂宽度，
+     * 并将子树悬挂宽度写入 WeakMap 缓存，彻底消除二次 calculateHangingWidth 遍历。
      */
     const layoutHanging = (
       node: MindMapNode,
@@ -164,15 +195,19 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
       y: number,
       level: number,
       parentId: string
-    ): number => {
+    ): { height: number; hangingWidth: number } => {
       if (level > MAX_TREE_DEPTH) {
         console.warn(`[TimelineLayoutEngine] Layout depth exceeds limit (${MAX_TREE_DEPTH})`);
         truncated = true;
-        return config.nodeHeight;
+        return {
+          height: config.nodeHeight,
+          hangingWidth: calculateNodeWidth(node, config),
+        };
       }
 
+      const nodeWidth = calculateNodeWidth(node, config);
       const nodeHeight = calculateNodeHeight(node, false, config);
-      pushNode(node, x, y, level, 'bottom', 'top');
+      pushNode(node, x, y, nodeWidth, nodeHeight, level, 'bottom', 'top');
       edges.push({
         id: `e-${parentId}-${node.id}`,
         source: parentId,
@@ -184,23 +219,47 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
         },
       });
 
-      if (!node.children || node.children.length === 0 || node.collapsed) {
-        return nodeHeight;
+      const children = node.children;
+      const childrenLen = children ? children.length : 0;
+      const isCollapsed = !!node.collapsed;
+      if (!children || childrenLen === 0 || isCollapsed) {
+        hangingWidthCache.set(node, {
+          hangingWidth: nodeWidth,
+          childrenLen,
+          collapsed: isCollapsed,
+        });
+        return { height: nodeHeight, hangingWidth: nodeWidth };
       }
 
       let currentY = y + nodeHeight + siblingGap;
-      node.children.forEach(child => {
-        const childHeight = layoutHanging(child, x + TIMELINE_CHILD_INDENT, currentY, level + 1, node.id);
-        currentY += childHeight + siblingGap;
+      let maxChildWidth = 0;
+      for (let i = 0; i < childrenLen; i++) {
+        const childRes = layoutHanging(
+          children[i],
+          x + TIMELINE_CHILD_INDENT,
+          currentY,
+          level + 1,
+          node.id
+        );
+        currentY += childRes.height + siblingGap;
+        if (childRes.hangingWidth > maxChildWidth) {
+          maxChildWidth = childRes.hangingWidth;
+        }
+      }
+      const hangingWidth = Math.max(nodeWidth, TIMELINE_CHILD_INDENT + maxChildWidth);
+      hangingWidthCache.set(node, {
+        hangingWidth,
+        childrenLen,
+        collapsed: isCollapsed,
       });
       // 最后一个子树之后多加了一个 siblingGap，扣回
-      return currentY - siblingGap - y;
+      return { height: currentY - siblingGap - y, hangingWidth };
     };
 
     // 根节点
     const rootWidth = calculateNodeWidth(root, config, true);
     const rootHeight = calculateNodeHeight(root, true, config);
-    pushNode(root, 0, 0, 0, 'right', undefined);
+    pushNode(root, 0, 0, rootWidth, rootHeight, 0, 'right', undefined);
 
     if (root.collapsed || root.children.length === 0) {
       return {
@@ -220,12 +279,13 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
 
     // 一级节点：沿主轴水平排列，节点中心对齐根节点中心
     let currentX = rootWidth + levelGap;
-    root.children.forEach(entry => {
+    for (let i = 0; i < root.children.length; i++) {
+      const entry = root.children[i];
       const entryWidth = calculateNodeWidth(entry, config);
       const entryHeight = calculateNodeHeight(entry, false, config);
       const entryY = rootHeight / 2 - entryHeight / 2;
 
-      pushNode(entry, currentX, entryY, 1, 'bottom', 'left');
+      pushNode(entry, currentX, entryY, entryWidth, entryHeight, 1, 'bottom', 'left');
       edges.push({
         id: `e-${root.id}-${entry.id}`,
         source: root.id,
@@ -237,36 +297,38 @@ export class TimelineLayoutEngine extends BaseLayoutEngine {
         },
       });
 
-      // 悬挂后代：从时间节点正下方开始垂直堆叠
+      let slotWidth = entryWidth;
+      // 悬挂后代：从时间节点正下方开始垂直堆叠，同时在单趟递归中汇聚最大悬挂宽度
       if (entry.children && entry.children.length > 0 && !entry.collapsed) {
         let currentY = entryY + entryHeight + siblingGap;
-        entry.children.forEach(child => {
-          const childHeight = layoutHanging(
-            child,
+        let maxChildWidth = 0;
+        for (let j = 0; j < entry.children.length; j++) {
+          const childRes = layoutHanging(
+            entry.children[j],
             currentX + TIMELINE_CHILD_INDENT,
             currentY,
             2,
             entry.id
           );
-          currentY += childHeight + siblingGap;
-        });
+          currentY += childRes.height + siblingGap;
+          if (childRes.hangingWidth > maxChildWidth) {
+            maxChildWidth = childRes.hangingWidth;
+          }
+        }
+        slotWidth = Math.max(entryWidth, TIMELINE_CHILD_INDENT + maxChildWidth);
       }
+      hangingWidthCache.set(entry, {
+        hangingWidth: slotWidth,
+        childrenLen: entry.children ? entry.children.length : 0,
+        collapsed: !!entry.collapsed,
+      });
 
-      // 主轴槽位推进：取时间节点自身宽度与悬挂子树宽度的较大者
-      const slotWidth = Math.max(entryWidth, this.calculateHangingWidth(entry, config, 1));
       currentX += slotWidth + siblingGap;
-    });
+    }
 
-    // 计算边界
-    const layoutBoxes = nodes.map(node => {
-      const mmNode = mindmapNodeById.get(node.id);
-      const isRootNode = !!node.data?.isRoot || node.type === 'rootNode';
-      const width = mmNode ? calculateNodeWidth(mmNode, config, isRootNode) : config.nodeMinWidth;
-      const height = mmNode ? calculateNodeHeight(mmNode, isRootNode, config) : config.nodeHeight;
-      return { x: node.position.x, y: node.position.y, width, height };
-    });
+    // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界
     const bounds: LayoutBoundsWithMeta = {
-      ...calculateBounds(layoutBoxes),
+      ...calculatePlacedNodesBounds(nodes),
       ...(truncated ? { truncated: true } : {}),
     };
 

@@ -251,7 +251,8 @@ button.collapse-toggle:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   .outline-node-row.entering,
-  .outline-content-enter {
+  .outline-content-enter,
+  .outline-multiselect-bar {
     animation: none;
   }
 

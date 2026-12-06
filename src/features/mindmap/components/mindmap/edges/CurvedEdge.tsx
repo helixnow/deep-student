@@ -93,7 +93,6 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
   const edgePath = getMindMapPath({
@@ -118,7 +117,7 @@ const CurvedEdgeComponent: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
+      interactionWidth={0}
       className={withEmphasisClass('tree-edge mm-tree-edge', emphasized)}
       style={{ 
         strokeWidth: taperedStrokeWidth,

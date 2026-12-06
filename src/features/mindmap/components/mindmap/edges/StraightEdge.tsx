@@ -3,7 +3,7 @@ import { BaseEdge, EdgeProps, getStraightPath } from '@xyflow/react';
 import { getEdgeEmphasis, emphasizedEdgeStyle, withEmphasisClass } from './edgeEmphasis';
 import './edges.css';
 
-export const StraightEdge: React.FC<EdgeProps> = ({
+const StraightEdgeComponent: React.FC<EdgeProps> = ({
   sourceX,
   sourceY,
   targetX,
@@ -12,7 +12,6 @@ export const StraightEdge: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
   const [edgePath] = getStraightPath({
@@ -30,7 +29,7 @@ export const StraightEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
+      interactionWidth={0}
       className={withEmphasisClass('straight-edge mm-tree-edge', emphasized)}
       style={{
         strokeWidth: 1.5,
@@ -43,3 +42,6 @@ export const StraightEdge: React.FC<EdgeProps> = ({
     />
   );
 };
+
+export const StraightEdge = React.memo(StraightEdgeComponent);
+StraightEdge.displayName = 'StraightEdge';

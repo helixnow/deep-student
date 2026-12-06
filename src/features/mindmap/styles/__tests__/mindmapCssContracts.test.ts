@@ -86,8 +86,9 @@ describe('mindmap CSS modular architecture & visual contracts', () => {
     const nodesCss = readCss('src/features/mindmap/components/mindmap/nodes/nodes.css');
 
     // Edit-mode width/height/z-index unlock lives exclusively in mm-nodes-edges.css
-    // without inflating short nodes (min-width: 60px + --mm-edit-min-width) or shrinking wrapped nodes
-    expect(nodesEdgesCss).toContain(":has([data-node-editing='true'])");
+    // scoped to direct child > [data-node-editing='true'] without unconstrained descendant :has()
+    expect(nodesEdgesCss).toContain(":has(> [data-node-editing='true'])");
+    expect(nodesEdgesCss).not.toContain(':has(.editing)');
     expect(nodesEdgesCss).toContain('width: max-content !important');
     expect(nodesEdgesCss).toContain('height: auto !important');
     expect(nodesEdgesCss).toContain('z-index: 40 !important');
@@ -97,6 +98,7 @@ describe('mindmap CSS modular architecture & visual contracts', () => {
     expect(nodesEdgesCss).not.toContain('min-width: 140px');
     expect(nodesEdgesCss).not.toContain('max-width: 320px');
     expect(nodesCss).not.toContain(":has([data-node-editing='true'])");
+    expect(nodesCss).not.toContain(":has(> [data-node-editing='true'])");
 
     // FSRS mastery dot lives exclusively in nodes.css using --mm-mastery-* semantic tokens
     expect(nodesEdgesCss).not.toContain('[data-mastery-status]');
@@ -141,5 +143,18 @@ describe('mindmap CSS modular architecture & visual contracts', () => {
       expect(css, file).toContain('@media (pointer: coarse)');
       expect(css, file).toContain('@media (prefers-reduced-motion: reduce)');
     }
+  });
+
+  it('eliminates dead .mm-node-card, universal .react-flow__node *, spotlight saturate() filter, and large-graph edge animations', () => {
+    const enhancementsCss = readCss('src/features/mindmap/styles/node-edge-enhancements.css');
+    const canvasEnhancementsCss = readCss('src/features/mindmap/styles/canvas-enhancements.css');
+    const edgesCss = readCss('src/features/mindmap/components/mindmap/edges/edges.css');
+
+    expect(enhancementsCss).not.toContain('.mm-node-card');
+    expect(enhancementsCss).not.toContain('.react-flow__node *');
+    expect(enhancementsCss).toContain('--mm-branch-shadow: none');
+    expect(enhancementsCss).toContain('.mm-branch-node');
+    expect(edgesCss).toContain("[data-large-graph='true'] .react-flow__edge-path.mm-tree-edge");
+    expect(canvasEnhancementsCss).not.toContain('saturate(');
   });
 });

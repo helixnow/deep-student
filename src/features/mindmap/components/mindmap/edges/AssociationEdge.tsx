@@ -5,8 +5,8 @@ import {
   getBezierPath,
   type EdgeProps,
 } from '@xyflow/react';
-import { useTranslation } from 'react-i18next';
 import { useImeCompositionGuard } from '../../../hooks/useImeCompositionGuard';
+import { useMindMapTranslate } from '../../../hooks/useMindMapTheme';
 import './associationEdge.css';
 
 export type AssociationEdgeData = {
@@ -22,7 +22,7 @@ export type AssociationEdgeData = {
 /**
  * 跨分支关联线：虚线贝塞尔，色弱于树边，支持居中标签与选中加粗。
  */
-export const AssociationEdge: React.FC<EdgeProps> = ({
+const AssociationEdgeComponent: React.FC<EdgeProps> = ({
   id,
   sourceX,
   sourceY,
@@ -36,7 +36,7 @@ export const AssociationEdge: React.FC<EdgeProps> = ({
   markerEnd,
   interactionWidth,
 }) => {
-  const { t } = useTranslation('mindmap');
+  const t = useMindMapTranslate();
   const edgeData = data as AssociationEdgeData | undefined;
   const associationId = edgeData?.associationId ?? id;
   const label = edgeData?.label ?? '';
@@ -49,8 +49,6 @@ export const AssociationEdge: React.FC<EdgeProps> = ({
   useEffect(() => {
     if (!isEditing) return;
     setDraft(label);
-    // rAF 记录句柄并在清理时取消：进入编辑瞬间边被移除/退出编辑时不再对
-    // 已卸载的输入框做 focus/select
     const frame = requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
@@ -128,7 +126,6 @@ export const AssociationEdge: React.FC<EdgeProps> = ({
                 onCompositionEnd={onCompositionEnd}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  // IME 组字中 Enter/Escape 属于输入法按键，不提交标签
                   if (isComposingKeyEvent(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
@@ -151,3 +148,6 @@ export const AssociationEdge: React.FC<EdgeProps> = ({
     </>
   );
 };
+
+export const AssociationEdge = React.memo(AssociationEdgeComponent);
+AssociationEdge.displayName = 'AssociationEdge';

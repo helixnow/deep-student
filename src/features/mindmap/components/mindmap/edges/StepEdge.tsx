@@ -65,7 +65,7 @@ function getStepPath(
   }
 }
 
-export const StepEdge: React.FC<EdgeProps> = ({
+const StepEdgeComponent: React.FC<EdgeProps> = ({
   sourceX,
   sourceY,
   targetX,
@@ -75,10 +75,9 @@ export const StepEdge: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
-  // 源 Handle 在左/右边 ⇒ 水平布局，阶梯主轴应为横向
+  // 源 Handle 在左/右边 -> 水平布局，阶梯主轴应为横向
   const horizontalFirst =
     sourcePosition === Position.Left || sourcePosition === Position.Right;
   const edgePath = getStepPath(sourceX, sourceY, targetX, targetY, 4, horizontalFirst);
@@ -91,7 +90,7 @@ export const StepEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
+      interactionWidth={0}
       className={withEmphasisClass('step-edge mm-tree-edge', emphasized)}
       style={{
         strokeWidth: 1.5,
@@ -105,3 +104,6 @@ export const StepEdge: React.FC<EdgeProps> = ({
     />
   );
 };
+
+export const StepEdge = React.memo(StepEdgeComponent);
+StepEdge.displayName = 'StepEdge';

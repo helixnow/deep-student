@@ -6,8 +6,12 @@ import i18next from 'i18next';
 import type { MindMapDocument, LayoutDirection, EdgeType } from '../../types';
 import * as api from '../../api/mindmapApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { findNodeById } from '../../utils/node/find';
-import { normalizeStyleId, createDefaultDocument } from '../mindmapStoreHelpers';
+import {
+  normalizeStyleId,
+  createDefaultDocument,
+  getCachedNodeIndex,
+  areMindMapDocumentsEquivalent,
+} from '../mindmapStoreHelpers';
 import { readDraft, removeDraftFromStorage } from '../mindmapDraftStorage';
 import {
   normalizeDocumentStagingExcerpts,
@@ -15,7 +19,10 @@ import {
   treeHasExcerptFields,
 } from '../../utils/nodeAnchors';
 import { reconcileSummariesWithTree } from '../../utils/summaryBraces';
-import { seedMindMapProjectedFlashcardsBaseline } from '../../interop/mindmapCardProjection';
+import {
+  cancelPendingMindMapInteropSync,
+  seedMindMapProjectedFlashcardsBaseline,
+} from '../../interop/mindmapCardProjection';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 
 export const createLifecycleSlice: MindMapSliceCreator<
@@ -42,6 +49,10 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
       // 清除 pending timer，防止跨文档保存/重试
       clearPendingTimers();
+      if (initialState.mindmapId && initialState.mindmapId !== mindmapId) {
+        cancelPendingMindMapInteropSync(initialState.mindmapId);
+      }
+      cancelPendingMindMapInteropSync(mindmapId);
       rt.pendingSaveRequested = false;
 
       // M-066: 递增加载序列号，防止快速切换时旧请求覆盖新数据
@@ -94,12 +105,17 @@ export const createLifecycleSlice: MindMapSliceCreator<
         reconcileSummariesWithTree(document);
 
         rt.documentGeneration += 1;
+        const loadedNodeIndex = getCachedNodeIndex(document.root);
+        const hasConflictDraft = Boolean(
+          localDraft &&
+            !recoveredDraft &&
+            !areMindMapDocumentsEquivalent(localDraft.document, document),
+        );
         set((state) => {
           state.mindmapId = mindmapId;
           state.metadata = metadata;
           state.document = document;
-          state.conflictSnapshot = localDraft && !recoveredDraft
-            && JSON.stringify(localDraft.document) !== JSON.stringify(document)
+          state.conflictSnapshot = hasConflictDraft && localDraft
             ? {
               mindmapId,
               document: localDraft.document,
@@ -121,7 +137,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
             ? state.focusedNodeId
             : (recoveredDraft ? localDraft?.focusedNodeId : undefined) ||
               document.meta?.lastFocusId || null;
-          state.focusedNodeId = focusedNodeId && findNodeById(document.root, focusedNodeId)
+          state.focusedNodeId = focusedNodeId && loadedNodeIndex.nodeById.has(focusedNodeId)
             ? focusedNodeId
             : null;
           state.editingNodeId = null; // 修复: 重置编辑状态
@@ -252,6 +268,8 @@ export const createLifecycleSlice: MindMapSliceCreator<
 
     // 清全部 pending 定时器（宿主换 store 实例前调用）；幂等，不重置状态
     destroy: () => {
+      const currentId = get().mindmapId;
+      if (currentId) cancelPendingMindMapInteropSync(currentId);
       rt.documentGeneration += 1;
       set({ _loadSeq: get()._loadSeq + 1 });
       rt.pendingSaveRequested = false;
@@ -275,6 +293,7 @@ export const createLifecycleSlice: MindMapSliceCreator<
       rt.pendingSaveRequested = false;
       const currentId = get().mindmapId;
       if (currentId) {
+        cancelPendingMindMapInteropSync(currentId);
         removeDraftFromStorage(currentId);
         lastDraftVersionByMindmap.delete(currentId);
       }

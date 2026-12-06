@@ -33,7 +33,7 @@ export interface OutlineMultiselectBarProps {
   onClear: () => void;
 }
 
-export const OutlineMultiselectBar: React.FC<OutlineMultiselectBarProps> = ({
+const OutlineMultiselectBarImpl: React.FC<OutlineMultiselectBarProps> = ({
   count,
   onComplete,
   onIndent,
@@ -236,3 +236,6 @@ export const OutlineMultiselectBar: React.FC<OutlineMultiselectBarProps> = ({
     </div>
   );
 };
+
+export const OutlineMultiselectBar = React.memo(OutlineMultiselectBarImpl);
+OutlineMultiselectBar.displayName = 'OutlineMultiselectBar';

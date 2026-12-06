@@ -50,10 +50,11 @@ import {
   AppMenuSubTrigger,
   AppMenuSubContent,
 } from '@/components/ui/app-menu/AppMenu';
+import { useShallow } from 'zustand/react/shallow';
 import { useMindMapStore } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import { StructureSelector } from '../mindmap/StructureSelector';
 import { StyleSettings } from '../toolbar/StylePanel';
-import { getAliveSheetTabs, resolveActiveSheet } from '../../utils/sheetTabs';
 import {
   setMindMapPreferences,
   useMindMapPreferences,
@@ -82,21 +83,66 @@ export interface MindMapToolbarProps {
   onToggleMobileFormat?: () => void;
 }
 
-/** 仅当文档含 ≥2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销 */
+/** 仅当文档含 >=2 个 sheet 元数据时才挂载，常态单画布文档零订阅开销；打开态仅窄化订阅 sheets 与一级节点 {id, text} 摘要 */
 const ToolbarSheetSwitcherInner: React.FC<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }> = React.memo(({ open, onOpenChange }) => {
   const { t } = useTranslation(['mindmap']);
-  const doc = useMindMapStore((state) => state.document);
-  const viewRootId = useMindMapStore((state) => state.viewRootId);
-  const setViewRootId = useMindMapStore((state) => state.setViewRootId);
+  const { sheets, firstLevelSummaryKey, activeFirstLevelRootId, setViewRootId } = useMindMapStore(
+    useShallow((state) => {
+      const root = state.document.root;
+      const rawSheets = state.document.meta.sheets;
+      const firstLevelSummaryKey = root.children
+        .map((c) => `${c.id}\u0001${c.text}`)
+        .join('\u0000');
 
-  const sheetTabs = useMemo(() => getAliveSheetTabs(doc), [doc]);
-  const activeSheet = useMemo(
-    () => resolveActiveSheet(doc, sheetTabs, viewRootId),
-    [doc, sheetTabs, viewRootId],
+      let activeFirstLevelRootId: string | null = null;
+      const viewRootId = state.viewRootId;
+      if (viewRootId && viewRootId !== root.id) {
+        if (root.children.some((c) => c.id === viewRootId)) {
+          activeFirstLevelRootId = viewRootId;
+        } else {
+          const { parentById } = getCachedNodeIndex(root);
+          let curId: string | null = viewRootId;
+          while (curId) {
+            const parent = parentById.get(curId) ?? null;
+            if (!parent) break;
+            if (parent.id === root.id) {
+              activeFirstLevelRootId = curId;
+              break;
+            }
+            curId = parent.id;
+          }
+        }
+      }
+
+      return {
+        sheets: rawSheets,
+        firstLevelSummaryKey,
+        activeFirstLevelRootId,
+        setViewRootId: state.setViewRootId,
+      };
+    }),
   );
+
+  const sheetTabs = useMemo(() => {
+    if (!sheets || sheets.length < 2) return null;
+    const childIds = new Set<string>();
+    if (firstLevelSummaryKey) {
+      for (const item of firstLevelSummaryKey.split('\u0000')) {
+        const sep = item.indexOf('\u0001');
+        childIds.add(sep >= 0 ? item.slice(0, sep) : item);
+      }
+    }
+    const alive = sheets.filter((sheet) => childIds.has(sheet.rootNodeId));
+    return alive.length >= 2 ? alive : null;
+  }, [sheets, firstLevelSummaryKey]);
+
+  const activeSheet = useMemo(() => {
+    if (!sheetTabs || !activeFirstLevelRootId) return null;
+    return sheetTabs.find((sheet) => sheet.rootNodeId === activeFirstLevelRootId) ?? null;
+  }, [sheetTabs, activeFirstLevelRootId]);
 
   const handleSelectSheet = useCallback(
     (rootNodeId: string | null) => {

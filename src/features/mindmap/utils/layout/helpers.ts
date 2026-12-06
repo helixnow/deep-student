@@ -5,12 +5,14 @@
 import type { MindMapNode, LayoutConfig, SubtreeSize } from '../../types';
 import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
 import {
+  DEFAULT_DEPTH_GAP_SCALING,
   NODE_DECORATION_ALLOWANCE,
   NOTE_FONT_SIZE,
   NOTE_LINE_HEIGHT_RATIO,
   ROOT_TEXT_RENDER_ALLOWANCE,
   depthGapScale,
-  getDepthVerticalGap,
+  getSiblingGap,
+  type DepthGapScalingConfig,
 } from '../../constants/layout';
 import {
   getThemeFontMetrics,
@@ -53,36 +55,97 @@ export function normalizeLayoutRoot(root: MindMapNode): MindMapNode {
   return Array.isArray(root.children) ? root : { ...root, children: [] };
 }
 
-/** 计算节点文本宽度（估算）；fontSize 缺省取主题分支字号 */
+/**
+ * 判断 BMP 码点是否属于全角/东亚宽字符区间（零正则开销）
+ * 覆盖：CJK 部首补充、康熙部首、CJK 标点符号 (3000..303F)、平片假名、注音、
+ * 兼容谚文、CJK 扩展 A、统一表意文字 (4E00..9FFF)、韩文音节 (AC00..D7AF)、
+ * 兼容表意文字 (F900..FAFF)、竖排兼容标点 (FE30..FE4F)、全角 ASCII/标点 (FF00..FF60) 及全角符号 (FFE0..FFE6)。
+ */
+function isFullWidthBmpCode(code: number): boolean {
+  if (code < 0x2e80) return false;
+  return (
+    code <= 0x9fff ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  );
+}
+
+/** 计算节点文本宽度（估算，基于 charCodeAt 整数区间，零子串分配、零正则）；fontSize 缺省取主题分支字号 */
 export function estimateTextWidth(text: string, fontSize?: number): number {
   // 安全检查：防止 text 为 undefined 或 null
   if (!text) {
     return 0;
   }
   const size = fontSize ?? defaultFontMetrics(false).fontSize;
-  // 简单估算：中文字符宽度约等于字号，英文字符约等于字号的 0.6 倍
-  let width = 0;
-  for (const char of text) {
-    if (/[\u4e00-\u9fa5]/.test(char)) {
-      width += size;
+  const narrowSize = size * 0.6;
+  const len = text.length;
+  let wideCount = 0;
+  let narrowCount = 0;
+
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x2e80) {
+      narrowCount++;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      // UTF-16 代理对（Emoji / CJK 扩展 B–I 等辅助平面字符）：成对步进并按宽字符计
+      if (i + 1 < len) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i++;
+        }
+      }
+      wideCount++;
+    } else if (isFullWidthBmpCode(code)) {
+      wideCount++;
     } else {
-      width += size * 0.6;
+      narrowCount++;
     }
   }
-  return width;
+  return wideCount * size + narrowCount * narrowSize;
 }
 
-/** 估算文本在指定宽度下的行数（支持中文宽度） */
+/** 估算文本在指定宽度下的行数（单趟 charCodeAt 扫描，零 split 数组分配） */
 function estimateWrappedLines(text: string, fontSize: number, maxWidth: number): number {
   if (!text) {
     return 0;
   }
   const safeWidth = Math.max(1, maxWidth);
-  return text.split('\n').reduce((total, line) => {
-    const lineWidth = estimateTextWidth(line, fontSize);
-    const lineCount = Math.max(1, Math.ceil(lineWidth / safeWidth));
-    return total + lineCount;
-  }, 0);
+  const narrowSize = fontSize * 0.6;
+  const len = text.length;
+  let totalLines = 0;
+  let wideCount = 0;
+  let narrowCount = 0;
+
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 10) {
+      const lineWidth = wideCount * fontSize + narrowCount * narrowSize;
+      totalLines += Math.max(1, Math.ceil(lineWidth / safeWidth));
+      wideCount = 0;
+      narrowCount = 0;
+    } else if (code < 0x2e80) {
+      narrowCount++;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i++;
+        }
+      }
+      wideCount++;
+    } else if (isFullWidthBmpCode(code)) {
+      wideCount++;
+    } else {
+      narrowCount++;
+    }
+  }
+
+  const lastLineWidth = wideCount * fontSize + narrowCount * narrowSize;
+  totalLines += Math.max(1, Math.ceil(lastLineWidth / safeWidth));
+  return totalLines;
 }
 
 /** 节点估算字号（主题权威值根 18 / 分支 15，节点级样式可覆盖） */
@@ -100,21 +163,112 @@ function resolveNodeHPadding(isRoot: boolean): number {
     + (isRoot ? ROOT_TEXT_RENDER_ALLOWANCE : NODE_DECORATION_ALLOWANCE);
 }
 
+interface IntrinsicNodeSizeEntry {
+  width: number;
+  height: number;
+  textRef: string | undefined;
+  noteRef: string | undefined;
+  refsLen: number;
+  fontSize: number | undefined;
+  headingLevel: string | undefined;
+}
+
+const MAX_PER_NODE_SIZE_VARIANTS = 4;
+/**
+ * 节点纯估算固有尺寸缓存（WeakMap<MindMapNode, Map<staticSizeKey, { width, height }>>）
+ *
+ * 键仅包含静态几何参数与 isRoot，不绑定 config 对象身份或 measuredNodeHeights 引用，
+ * 消除单趟布局中对同一节点 9~18 次重复文本扫描，并在跨帧结构共享下实现 O(1) 命中。
+ */
+const intrinsicNodeSizeCache = new WeakMap<MindMapNode, Map<string, IntrinsicNodeSizeEntry>>();
+
+function getIntrinsicNodeSize(
+  node: MindMapNode,
+  config: LayoutConfig,
+  isRoot: boolean
+): IntrinsicNodeSizeEntry {
+  const baseHeight = isRoot ? config.rootNodeHeight : config.nodeHeight;
+  const unnamedFallback = node.text ? '' : (config.unnamedNodeLabel || '');
+  const sizeKey = `${isRoot ? 1 : 0}|${config.nodeMinWidth}|${config.nodeMaxWidth}|${baseHeight}|${unnamedFallback}`;
+
+  let perNode = intrinsicNodeSizeCache.get(node);
+  const refsLen = node.refs ? node.refs.length : 0;
+  const styleFontSize = node.style?.fontSize;
+  const headingLevel = node.style?.headingLevel;
+
+  if (perNode) {
+    const cached = perNode.get(sizeKey);
+    if (
+      cached !== undefined &&
+      cached.textRef === node.text &&
+      cached.noteRef === node.note &&
+      cached.refsLen === refsLen &&
+      cached.fontSize === styleFontSize &&
+      cached.headingLevel === headingLevel
+    ) {
+      return cached;
+    }
+  }
+
+  const fontSize = resolveNodeFontSize(node, isRoot);
+  const rawText = node.text || unnamedFallback;
+  const textWidth = estimateTextWidth(rawText, fontSize);
+  const padding = resolveNodeHPadding(isRoot);
+  const rawWidth = textWidth + padding;
+  const finalWidth = node.note ? Math.max(rawWidth, 100) : rawWidth;
+  const width = Math.max(config.nodeMinWidth, Math.min(finalWidth, config.nodeMaxWidth));
+
+  // 文本行高估算：默认 line-height 1.5
+  // 单段无换行文本直接复用已算出的 textWidth，避免二次扫描字符串
+  const textLineHeight = Math.ceil(fontSize * MM_NODE_LINE_HEIGHT_RATIO);
+  const contentWidth = width - padding;
+  const textLines =
+    rawText.indexOf('\n') === -1
+      ? Math.max(1, Math.ceil(textWidth / Math.max(1, contentWidth)))
+      : Math.max(1, estimateWrappedLines(rawText, fontSize, contentWidth));
+  let height = baseHeight + (textLines - 1) * textLineHeight;
+
+  if (node.note) {
+    const noteContentWidth = width - 16;
+    const noteLines = estimateWrappedLines(node.note, NOTE_FONT_SIZE, noteContentWidth);
+    const noteLineHeight = Math.ceil(NOTE_FONT_SIZE * NOTE_LINE_HEIGHT_RATIO);
+    height += noteLines * noteLineHeight + 4;
+  }
+
+  if (refsLen > 0) {
+    height += refsLen * 24 + 4;
+  }
+
+  const entry: IntrinsicNodeSizeEntry = {
+    width,
+    height,
+    textRef: node.text,
+    noteRef: node.note,
+    refsLen,
+    fontSize: styleFontSize,
+    headingLevel,
+  };
+
+  if (!perNode) {
+    perNode = new Map([[sizeKey, entry]]);
+    intrinsicNodeSizeCache.set(node, perNode);
+  } else {
+    if (perNode.size >= MAX_PER_NODE_SIZE_VARIANTS) {
+      perNode.clear();
+    }
+    perNode.set(sizeKey, entry);
+  }
+
+  return entry;
+}
+
 /** 计算节点实际宽度 */
 export function calculateNodeWidth(
   node: MindMapNode,
   config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
   isRoot: boolean = false
 ): number {
-  const fontSize = resolveNodeFontSize(node, isRoot);
-  const textWidth = estimateTextWidth(node.text || config.unnamedNodeLabel || '', fontSize);
-  const padding = resolveNodeHPadding(isRoot);
-  const width = textWidth + padding;
-
-  // 如果有 note，宽度稍微增加一点以示区别（可选）
-  const finalWidth = node.note ? Math.max(width, 100) : width;
-
-  return Math.max(config.nodeMinWidth, Math.min(finalWidth, config.nodeMaxWidth));
+  return getIntrinsicNodeSize(node, config, isRoot).width;
 }
 
 /** 计算节点高度 */
@@ -123,109 +277,169 @@ export function calculateNodeHeight(
   isRoot: boolean,
   config: LayoutConfig = DEFAULT_LAYOUT_CONFIG
 ): number {
-  const baseHeight = isRoot ? config.rootNodeHeight : config.nodeHeight;
-
   const measuredHeight = config.measuredNodeHeights?.[node.id];
-  if (Number.isFinite(measuredHeight) && (measuredHeight as number) > 0) {
-    return measuredHeight as number;
+  if (typeof measuredHeight === 'number' && Number.isFinite(measuredHeight) && measuredHeight > 0) {
+    return measuredHeight;
   }
-
-  const nodeWidth = calculateNodeWidth(node, config, isRoot);
-
-  // 文本行高估算：默认 line-height 1.5
-  // ★ P0 修复：长句到达 nodeMaxWidth 后会自动换行，
-  //   这里复用 note 的换行估算逻辑，按可用内容宽度估算实际行数，
-  //   避免首帧低估高度导致节点重叠。
-  const textFontSize = resolveNodeFontSize(node, isRoot);
-  const textLineHeight = Math.ceil(textFontSize * MM_NODE_LINE_HEIGHT_RATIO);
-  const contentWidth = nodeWidth - resolveNodeHPadding(isRoot);
-  const textLines = Math.max(1, estimateWrappedLines(node.text || config.unnamedNodeLabel || '', textFontSize, contentWidth));
-  const extraTextHeight = (textLines - 1) * textLineHeight;
-
-  const totalHeight = baseHeight + extraTextHeight;
-
-  if (!node.note && !node.refs?.length) {
-    return totalHeight;
-  }
-
-  // 备注高度估算（whitespace-pre-wrap，按可用宽度换行）
-  let extraHeight = 0;
-  if (node.note) {
-    // 备注区可用宽度（扣除左右 padding）
-    const noteContentWidth = nodeWidth - 16;
-    const noteLines = estimateWrappedLines(node.note, NOTE_FONT_SIZE, noteContentWidth);
-    const noteLineHeight = Math.ceil(NOTE_FONT_SIZE * NOTE_LINE_HEIGHT_RATIO);
-    extraHeight += noteLines * noteLineHeight + 4; // +4 for margin-top
-  }
-
-  // 引用卡片高度估算：每张 ≈ 24px（图标 + 文字 + padding）+ 4px 间隔
-  if (node.refs && node.refs.length > 0) {
-    extraHeight += node.refs.length * 24 + 4; // +4 for margin-top
-  }
-
-  return totalHeight + extraHeight;
+  return getIntrinsicNodeSize(node, config, isRoot).height;
 }
 
 /**
- * 子树高度缓存
+ * 多槽有界子树高度/宽度缓存（8 槽 LRU，按静态布局度量值签名 metricKey 索引）
  *
- * 布局引擎在一次 calculate() 中对同一子树会重复调用 calculateSubtreeHeight
- * （父层分配 + 每层递归），无缓存时整体接近 O(n²)。
- * 文档树经 immer 冻结、结构共享：节点变更必然产生新对象身份，
- * 因此以「节点对象 + config 对象」双身份做缓存键是安全的——
- * config 变化（如 measuredNodeHeights 更新）时整体失效。
- * 注意：若在测试中原地 mutate 普通对象树并复用同一 config，需自行换新 config 引用。
- *
- * 深度间距收敛后子树高度随节点绝对层级变化，缓存值须记录计算时的
- * depth，仅在 depth 一致时命中（单次布局内每个节点层级唯一 → 仍 O(n)；
- * 子树被移动到不同深度时自然失效重算）。
+ * 解决上游每次构造新 `{ ...DEFAULT_LAYOUT_CONFIG }` 字面量，以及主画布与 Ghost 预览层交替调用
+ * 导致的单槽 `config !== prevConfig` 100% 跨帧失效问题：
+ * - 同一 metricKey 下分离 `unmeasuredMap`（无实测覆盖）与 `measuredMap`（绑定 `measuredNodeHeights` 引用）；
+ * - 单点编辑节点时，未变子树保持 MindMapNode 引用与 measuredNodeHeights 引用不变，命中率 >99.8%，
+ *   复杂度从 O(N) 降至 O(D)。
  */
-let subtreeHeightCacheConfig: LayoutConfig | null = null;
-let subtreeHeightCache = new WeakMap<MindMapNode, { depth: number; height: number }>();
+const MAX_METRIC_CACHE_SLOTS = 8;
 
-/** 计算子树高度（递归，带 WeakMap 缓存 → 单次布局 O(n)）
- * ★ P0 修复：添加深度限制参数
- *
- * @param depth 节点的绝对层级（根 = 0）。除递归防御外还决定深度间距收敛：
- *   本节点的直接子节点之间的兄弟距 = verticalGap × depthGapScale(config, depth)。
- *   收敛关闭时任意 depth 结果一致（scale 恒 1），保持旧行为。
- */
-export function calculateSubtreeHeight(
+interface SubtreeMetricCacheEntry {
+  depth: number;
+  value: number;
+  childrenLen: number;
+  collapsed: boolean;
+}
+
+interface SubtreeHeightCacheSlot {
+  unmeasuredMap: WeakMap<MindMapNode, SubtreeMetricCacheEntry>;
+  heightsRef: Record<string, number> | null;
+  measuredMap: WeakMap<MindMapNode, SubtreeMetricCacheEntry>;
+}
+
+const subtreeHeightCacheSlots = new Map<string, SubtreeHeightCacheSlot>();
+const subtreeWidthCacheSlots = new Map<string, WeakMap<MindMapNode, SubtreeMetricCacheEntry>>();
+
+function resolveDepthScalingKey(config: LayoutConfig): string {
+  const raw = (config as DepthGapScalingConfig).depthGapScaling;
+  if (raw === false) return 'off';
+  if (!raw) return 'def';
+  const ratio =
+    Number.isFinite(raw.ratio) && raw.ratio > 0 && raw.ratio <= 1
+      ? raw.ratio
+      : DEFAULT_DEPTH_GAP_SCALING.ratio;
+  const min =
+    Number.isFinite(raw.min) && raw.min > 0 && raw.min <= 1
+      ? raw.min
+      : DEFAULT_DEPTH_GAP_SCALING.min;
+  return `${ratio}:${min}`;
+}
+
+function hasAnyMeasuredHeights(
+  heights: Record<string, number> | undefined
+): heights is Record<string, number> {
+  if (!heights) return false;
+  for (const _ in heights) {
+    return true;
+  }
+  return false;
+}
+
+function getSubtreeHeightCacheMap(
+  config: LayoutConfig,
+  baseSiblingGap: number
+): WeakMap<MindMapNode, SubtreeMetricCacheEntry> {
+  const metricKey = `${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.nodeHeight}|${config.rootNodeHeight}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
+  let slot = subtreeHeightCacheSlots.get(metricKey);
+  if (slot) {
+    subtreeHeightCacheSlots.delete(metricKey);
+    subtreeHeightCacheSlots.set(metricKey, slot);
+  } else {
+    if (subtreeHeightCacheSlots.size >= MAX_METRIC_CACHE_SLOTS) {
+      const oldestKey = subtreeHeightCacheSlots.keys().next().value;
+      if (oldestKey !== undefined) {
+        subtreeHeightCacheSlots.delete(oldestKey);
+      }
+    }
+    slot = {
+      unmeasuredMap: new WeakMap(),
+      heightsRef: null,
+      measuredMap: new WeakMap(),
+    };
+    subtreeHeightCacheSlots.set(metricKey, slot);
+  }
+
+  const heights = config.measuredNodeHeights;
+  if (!hasAnyMeasuredHeights(heights)) {
+    return slot.unmeasuredMap;
+  }
+  if (slot.heightsRef !== heights) {
+    slot.heightsRef = heights;
+    slot.measuredMap = new WeakMap();
+  }
+  return slot.measuredMap;
+}
+
+function getSubtreeWidthCacheMap(
+  config: LayoutConfig,
+  baseSiblingGap: number
+): WeakMap<MindMapNode, SubtreeMetricCacheEntry> {
+  const metricKey = `${config.nodeMinWidth}|${config.nodeMaxWidth}|${config.unnamedNodeLabel ?? ''}|${baseSiblingGap}|${resolveDepthScalingKey(config)}`;
+  let map = subtreeWidthCacheSlots.get(metricKey);
+  if (map) {
+    subtreeWidthCacheSlots.delete(metricKey);
+    subtreeWidthCacheSlots.set(metricKey, map);
+    return map;
+  }
+  if (subtreeWidthCacheSlots.size >= MAX_METRIC_CACHE_SLOTS) {
+    const oldestKey = subtreeWidthCacheSlots.keys().next().value;
+    if (oldestKey !== undefined) {
+      subtreeWidthCacheSlots.delete(oldestKey);
+    }
+  }
+  map = new WeakMap();
+  subtreeWidthCacheSlots.set(metricKey, map);
+  return map;
+}
+
+function computeSubtreeHeightCached(
   node: MindMapNode,
-  config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
-  isRoot: boolean = false,
-  depth: number = 0
+  config: LayoutConfig,
+  isRoot: boolean,
+  depth: number,
+  baseSiblingGap: number,
+  cacheMap: WeakMap<MindMapNode, SubtreeMetricCacheEntry>
 ): number {
-  // 深度限制检查
   if (depth > MAX_HELPER_DEPTH) {
     console.warn(`[helpers] calculateSubtreeHeight depth exceeds limit (${MAX_HELPER_DEPTH})`);
     return config.nodeHeight;
   }
 
-  if (subtreeHeightCacheConfig !== config) {
-    subtreeHeightCacheConfig = config;
-    subtreeHeightCache = new WeakMap();
-  }
-  // 根节点高度受 isRoot 影响且每次布局只算一次，不进缓存
+  const children = node.children;
+  const childrenLen = children ? children.length : 0;
+  const isCollapsed = !!node.collapsed;
+
   if (!isRoot) {
-    const cached = subtreeHeightCache.get(node);
-    if (cached !== undefined && cached.depth === depth) return cached.height;
+    const cached = cacheMap.get(node);
+    if (
+      cached !== undefined &&
+      cached.depth === depth &&
+      cached.childrenLen === childrenLen &&
+      cached.collapsed === isCollapsed
+    ) {
+      return cached.value;
+    }
   }
 
-  // ★ 2026-01-31 修复：使用实际节点高度而不是固定高度
   const nodeHeight = calculateNodeHeight(node, isRoot, config);
 
   let result: number;
-  if (node.collapsed || !node.children || node.children.length === 0) {
+  if (isCollapsed || !children || childrenLen === 0) {
     result = nodeHeight;
   } else {
-    // 兄弟距随本节点层级收敛（根到一级 scale(0)=1 保持现值）
-    const siblingGap = getDepthVerticalGap(config, depth);
+    const siblingGap = baseSiblingGap * depthGapScale(config, depth);
     let totalHeight = 0;
-    for (let i = 0; i < node.children.length; i++) {
-      // 子节点不是根节点
-      totalHeight += calculateSubtreeHeight(node.children[i], config, false, depth + 1);
-      if (i < node.children.length - 1) {
+    for (let i = 0; i < childrenLen; i++) {
+      totalHeight += computeSubtreeHeightCached(
+        children[i],
+        config,
+        false,
+        depth + 1,
+        baseSiblingGap,
+        cacheMap
+      );
+      if (i < childrenLen - 1) {
         totalHeight += siblingGap;
       }
     }
@@ -233,9 +447,98 @@ export function calculateSubtreeHeight(
   }
 
   if (!isRoot) {
-    subtreeHeightCache.set(node, { depth, height: result });
+    cacheMap.set(node, { depth, value: result, childrenLen, collapsed: isCollapsed });
   }
   return result;
+}
+
+/** 计算子树高度（递归，带多槽 WeakMap 缓存 → 单次布局 O(n)、跨帧增量 O(d)）
+ * ★ P0 修复：添加深度限制参数
+ *
+ * @param depth 节点的绝对层级（根 = 0）。除递归防御外还决定深度间距收敛：
+ *   本节点的直接子节点之间的兄弟距 = baseSiblingGap × depthGapScale(config, depth)。
+ * @param baseSiblingGap 兄弟间距基准值（缺省 config.verticalGap；水平组织图可传语义化 siblingGap）
+ */
+export function calculateSubtreeHeight(
+  node: MindMapNode,
+  config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
+  isRoot: boolean = false,
+  depth: number = 0,
+  baseSiblingGap: number = config.verticalGap
+): number {
+  const cacheMap = getSubtreeHeightCacheMap(config, baseSiblingGap);
+  return computeSubtreeHeightCached(node, config, isRoot, depth, baseSiblingGap, cacheMap);
+}
+
+function computeSubtreeWidthCached(
+  node: MindMapNode,
+  config: LayoutConfig,
+  isRoot: boolean,
+  depth: number,
+  baseSiblingGap: number,
+  cacheMap: WeakMap<MindMapNode, SubtreeMetricCacheEntry>
+): number {
+  if (depth > MAX_HELPER_DEPTH) {
+    console.warn(`[helpers] calculateSubtreeWidth depth exceeds limit (${MAX_HELPER_DEPTH})`);
+    return calculateNodeWidth(node, config, isRoot);
+  }
+
+  const children = node.children;
+  const childrenLen = children ? children.length : 0;
+  const isCollapsed = !!node.collapsed;
+
+  if (!isRoot) {
+    const cached = cacheMap.get(node);
+    if (
+      cached !== undefined &&
+      cached.depth === depth &&
+      cached.childrenLen === childrenLen &&
+      cached.collapsed === isCollapsed
+    ) {
+      return cached.value;
+    }
+  }
+
+  const nodeWidth = calculateNodeWidth(node, config, isRoot);
+
+  let result: number;
+  if (isCollapsed || !children || childrenLen === 0) {
+    result = nodeWidth;
+  } else {
+    const siblingGap = baseSiblingGap * depthGapScale(config, depth);
+    let childrenWidth = 0;
+    for (let i = 0; i < childrenLen; i++) {
+      childrenWidth += computeSubtreeWidthCached(
+        children[i],
+        config,
+        false,
+        depth + 1,
+        baseSiblingGap,
+        cacheMap
+      );
+      if (i > 0) {
+        childrenWidth += siblingGap;
+      }
+    }
+    result = Math.max(nodeWidth, childrenWidth);
+  }
+
+  if (!isRoot) {
+    cacheMap.set(node, { depth, value: result, childrenLen, collapsed: isCollapsed });
+  }
+  return result;
+}
+
+/** 计算子树水平占用宽度（垂直组织结构图使用，带多槽 WeakMap 缓存 → 单次布局 O(n)、跨帧增量 O(d)） */
+export function calculateSubtreeWidth(
+  node: MindMapNode,
+  config: LayoutConfig = DEFAULT_LAYOUT_CONFIG,
+  isRoot: boolean = false,
+  depth: number = 0,
+  baseSiblingGap: number = getSiblingGap(config)
+): number {
+  const cacheMap = getSubtreeWidthCacheMap(config, baseSiblingGap);
+  return computeSubtreeWidthCached(node, config, isRoot, depth, baseSiblingGap, cacheMap);
 }
 
 /**
@@ -345,9 +648,48 @@ export function calculateBounds(
   };
 }
 
+/** 直接从已放置的 ReactFlow 节点数组单趟零分配计算布局包围盒（省去中间 layoutBoxes 数组分配与重复宽高计算） */
+export function calculatePlacedNodesBounds(
+  nodes: ReadonlyArray<{ position: { x: number; y: number }; width?: number; height?: number }>
+): { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number } {
+  const len = nodes.length;
+  if (len === 0) {
+    return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < len; i++) {
+    const node = nodes[i];
+    const x = node.position.x;
+    const y = node.position.y;
+    const width = node.width || 100;
+    const height = node.height || 36;
+
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x + width > maxX) maxX = x + width;
+    if (y + height > maxY) maxY = y + height;
+  }
+
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
+
 interface LayoutNodeLike {
   id: string;
   position: { x: number; y: number };
+  width?: number;
+  height?: number;
   data?: { isRoot?: boolean };
 }
 
@@ -397,37 +739,55 @@ function shiftBounds(bounds: SubtreeBounds, deltaX: number, deltaY: number): Sub
 }
 
 /**
- * 移动子树（支持 X/Y 双轴平移）
- * ★ P0 修复：添加深度限制参数
+ * 单趟自顶向下应用延迟的子树 X/Y 偏移（消除逐层 shiftSubtree 造成的 O(N²) 重复子树遍历）
  */
-function shiftSubtree(
+function applyDeferredSubtreeShifts(
   node: MindMapNode,
   nodesById: Map<string, LayoutNodeLike>,
-  deltaX: number,
-  deltaY: number,
-  depth: number = 0
+  deltaXByNodeId: ReadonlyMap<string, number> | null,
+  deltaYByNodeId: ReadonlyMap<string, number> | null,
+  inheritedX: number,
+  inheritedY: number,
+  depth: number
 ): void {
-  // 深度限制检查
   if (depth > MAX_HELPER_DEPTH) {
-    console.warn(`[helpers] shiftSubtree depth exceeds limit (${MAX_HELPER_DEPTH})`);
     return;
   }
 
   const layoutNode = nodesById.get(node.id);
-  if (layoutNode) {
-    layoutNode.position.x += deltaX;
-    layoutNode.position.y += deltaY;
+  if (!layoutNode) {
+    return;
   }
+
+  const accX = inheritedX + (deltaXByNodeId ? (deltaXByNodeId.get(node.id) ?? 0) : 0);
+  const accY = inheritedY + (deltaYByNodeId ? (deltaYByNodeId.get(node.id) ?? 0) : 0);
+
+  if (accX !== 0 || accY !== 0) {
+    layoutNode.position.x += accX;
+    layoutNode.position.y += accY;
+  }
+
   if (node.collapsed || !node.children || node.children.length === 0) {
     return;
   }
-  node.children.forEach(child => shiftSubtree(child, nodesById, deltaX, deltaY, depth + 1));
+
+  for (let i = 0; i < node.children.length; i++) {
+    applyDeferredSubtreeShifts(
+      node.children[i],
+      nodesById,
+      deltaXByNodeId,
+      deltaYByNodeId,
+      accX,
+      accY,
+      depth + 1
+    );
+  }
 }
 
 /**
- * 递归消除子树重叠（按实际节点高度）
+ * 递归消除子树重叠（按实际节点高度，延迟偏移单趟 O(N) 下发）
  * 仅在同侧（X 范围重叠）时施加垂直分离
- * ★ P0 修复：添加深度限制参数
+ * ★ P0 修复：添加深度限制参数与截断未入表子节点过滤
  * @param depth 节点绝对层级（引擎从根调用时为 0，递归层数 == 层级）；
  *   node 的直接子节点间实际分离间距 = siblingGap × depthGapScale(config, depth)，
  *   与初排的深度收敛间距一致（收敛关闭时 scale 恒 1，保持旧行为）
@@ -441,53 +801,87 @@ export function resolveSubtreeOverlaps(
   depth: number = 0,
   siblingGap: number = config.verticalGap
 ): SubtreeBounds {
-  const layoutNode = nodesById.get(node.id);
-  const nodeBounds = getNodeBounds(node, layoutNode, config, isRoot);
+  const deltaYByNodeId = new Map<string, number>();
 
-  // 深度限制检查
-  if (depth > MAX_HELPER_DEPTH) {
-    console.warn(`[helpers] resolveSubtreeOverlaps depth exceeds limit (${MAX_HELPER_DEPTH})`);
-    return nodeBounds;
-  }
+  const resolveBottomUp = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number
+  ): SubtreeBounds => {
+    const layoutNode = nodesById.get(current.id);
+    const nodeBounds = getNodeBounds(current, layoutNode, config, currentIsRoot);
 
-  if (node.collapsed || !node.children || node.children.length === 0) {
-    return nodeBounds;
-  }
+    if (currentDepth > MAX_HELPER_DEPTH) {
+      console.warn(`[helpers] resolveSubtreeOverlaps depth exceeds limit (${MAX_HELPER_DEPTH})`);
+      return nodeBounds;
+    }
 
-  const parentCenterX = (nodeBounds.minX + nodeBounds.maxX) / 2;
-  const childrenWithBounds = node.children.map(child => ({
-    node: child,
-    bounds: resolveSubtreeOverlaps(child, nodesById, config, false, depth + 1, siblingGap),
-  }));
+    if (
+      currentDepth === MAX_HELPER_DEPTH ||
+      current.collapsed ||
+      !current.children ||
+      current.children.length === 0
+    ) {
+      return nodeBounds;
+    }
 
-  const leftChildren = childrenWithBounds.filter(({ bounds }) => bounds.maxX <= parentCenterX);
-  const rightChildren = childrenWithBounds.filter(({ bounds }) => bounds.minX >= parentCenterX);
-  const overlapChildren = childrenWithBounds.filter(
-    ({ bounds }) => bounds.minX < parentCenterX && bounds.maxX > parentCenterX
-  );
+    const parentCenterX = (nodeBounds.minX + nodeBounds.maxX) / 2;
+    const leftChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const rightChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const overlapChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    const allPlacedChildren: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
 
-  // 本节点的子节点间分离间距随层级收敛（scale(0)=1 → 根级保持基准值）
-  const gapAtDepth = siblingGap * depthGapScale(config, depth);
-  const applySeparation = (items: Array<{ node: MindMapNode; bounds: SubtreeBounds }>) => {
-    let prev: SubtreeBounds | null = null;
-    items.forEach(item => {
-      if (prev && item.bounds.minY < prev.maxY + gapAtDepth) {
-        const delta = prev.maxY + gapAtDepth - item.bounds.minY;
-        shiftSubtree(item.node, nodesById, 0, delta, depth + 1);
-        item.bounds = shiftBounds(item.bounds, 0, delta);
+    for (let i = 0; i < current.children.length; i++) {
+      const child = current.children[i];
+      if (!nodesById.has(child.id)) continue;
+      const item = {
+        node: child,
+        bounds: resolveBottomUp(child, false, currentDepth + 1),
+      };
+      allPlacedChildren.push(item);
+      if (item.bounds.maxX <= parentCenterX) {
+        leftChildren.push(item);
+      } else if (item.bounds.minX >= parentCenterX) {
+        rightChildren.push(item);
+      } else {
+        overlapChildren.push(item);
       }
-      prev = item.bounds;
-    });
+    }
+
+    if (allPlacedChildren.length === 0) {
+      return nodeBounds;
+    }
+
+    const gapAtDepth = siblingGap * depthGapScale(config, currentDepth);
+    const applySeparation = (items: Array<{ node: MindMapNode; bounds: SubtreeBounds }>) => {
+      let prev: SubtreeBounds | null = null;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (prev && item.bounds.minY < prev.maxY + gapAtDepth) {
+          const delta = prev.maxY + gapAtDepth - item.bounds.minY;
+          deltaYByNodeId.set(item.node.id, (deltaYByNodeId.get(item.node.id) ?? 0) + delta);
+          item.bounds = shiftBounds(item.bounds, 0, delta);
+        }
+        prev = item.bounds;
+      }
+    };
+
+    applySeparation(leftChildren);
+    applySeparation(rightChildren);
+    applySeparation(overlapChildren);
+
+    let combined = nodeBounds;
+    for (let i = 0; i < allPlacedChildren.length; i++) {
+      combined = mergeBounds(combined, allPlacedChildren[i].bounds);
+    }
+    return combined;
   };
 
-  applySeparation(leftChildren);
-  applySeparation(rightChildren);
-  applySeparation(overlapChildren);
-
-  return childrenWithBounds.reduce(
-    (acc, current) => mergeBounds(acc, current.bounds),
-    nodeBounds
-  );
+  const bounds = resolveBottomUp(node, isRoot, depth);
+  if (deltaYByNodeId.size > 0) {
+    applyDeferredSubtreeShifts(node, nodesById, null, deltaYByNodeId, 0, 0, depth);
+  }
+  return bounds;
 }
 
 /**
@@ -505,26 +899,31 @@ export function recenterParents(
   if (node.collapsed || !node.children || node.children.length === 0) return;
 
   // 先递归处理子树（自底向上）
-  node.children.forEach(child => recenterParents(child, nodesById, config, false, depth + 1));
+  for (let i = 0; i < node.children.length; i++) {
+    recenterParents(node.children[i], nodesById, config, false, depth + 1);
+  }
 
   const parentNode = nodesById.get(node.id);
   if (!parentNode) return;
 
-  // 收集所有直接子节点的布局位置
-  const childLayoutNodes = node.children
-    .map(c => nodesById.get(c.id))
-    .filter((n): n is LayoutNodeLike => !!n);
-  if (childLayoutNodes.length === 0) return;
+  // 零中间数组分配查找首末已布局子节点
+  let firstLayout: LayoutNodeLike | undefined;
+  let lastLayout: LayoutNodeLike | undefined;
+  let lastChildModel: MindMapNode | undefined;
+  for (let i = 0; i < node.children.length; i++) {
+    const childModel = node.children[i];
+    const childLayout = nodesById.get(childModel.id);
+    if (!childLayout) continue;
+    if (!firstLayout) firstLayout = childLayout;
+    lastLayout = childLayout;
+    lastChildModel = childModel;
+  }
+  if (!firstLayout || !lastLayout || !lastChildModel) return;
 
   const parentHeight = calculateNodeHeight(node, isRoot, config);
-
-  // 子节点的实际 Y 范围
-  const firstChildY = childLayoutNodes[0].position.y;
-  const lastChild = childLayoutNodes[childLayoutNodes.length - 1];
-  const lastChildHeight = calculateNodeHeight(
-    node.children[node.children.length - 1], false, config
-  );
-  const lastChildBottom = lastChild.position.y + lastChildHeight;
+  const firstChildY = firstLayout.position.y;
+  const lastChildHeight = calculateNodeHeight(lastChildModel, false, config);
+  const lastChildBottom = lastLayout.position.y + lastChildHeight;
 
   // 将父节点居中于子节点范围
   const childrenMidY = (firstChildY + lastChildBottom) / 2;
@@ -532,7 +931,7 @@ export function recenterParents(
 }
 
 /**
- * 递归消除子树重叠（水平排列版本，垂直组织图使用）
+ * 递归消除子树重叠（水平排列版本，垂直组织图使用，延迟偏移单趟 O(N) 下发）
  *
  * 兄弟子树沿 X 轴顺序排列，若相邻子树的水平包围盒间距不足 siblingGap
  * 则整体右移后者。与 resolveSubtreeOverlaps 的 Y 轴逻辑对称
@@ -546,39 +945,69 @@ export function resolveSubtreeOverlapsX(
   isRoot: boolean = false,
   depth: number = 0
 ): SubtreeBounds {
-  const layoutNode = nodesById.get(node.id);
-  const nodeBounds = getNodeBounds(node, layoutNode, config, isRoot);
+  const deltaXByNodeId = new Map<string, number>();
 
-  if (depth > MAX_HELPER_DEPTH) {
-    console.warn(`[helpers] resolveSubtreeOverlapsX depth exceeds limit (${MAX_HELPER_DEPTH})`);
-    return nodeBounds;
-  }
+  const resolveBottomUpX = (
+    current: MindMapNode,
+    currentIsRoot: boolean,
+    currentDepth: number
+  ): SubtreeBounds => {
+    const layoutNode = nodesById.get(current.id);
+    const nodeBounds = getNodeBounds(current, layoutNode, config, currentIsRoot);
 
-  if (node.collapsed || !node.children || node.children.length === 0) {
-    return nodeBounds;
-  }
-
-  const childrenWithBounds = node.children.map(child => ({
-    node: child,
-    bounds: resolveSubtreeOverlapsX(child, nodesById, config, siblingGap, false, depth + 1),
-  }));
-
-  // 组织图兄弟按文档顺序从左到右排列，直接按序分离（间距随层级收敛）
-  const gapAtDepth = siblingGap * depthGapScale(config, depth);
-  let prev: SubtreeBounds | null = null;
-  childrenWithBounds.forEach(item => {
-    if (prev && item.bounds.minX < prev.maxX + gapAtDepth) {
-      const delta = prev.maxX + gapAtDepth - item.bounds.minX;
-      shiftSubtree(item.node, nodesById, delta, 0, depth + 1);
-      item.bounds = shiftBounds(item.bounds, delta, 0);
+    if (currentDepth > MAX_HELPER_DEPTH) {
+      console.warn(`[helpers] resolveSubtreeOverlapsX depth exceeds limit (${MAX_HELPER_DEPTH})`);
+      return nodeBounds;
     }
-    prev = item.bounds;
-  });
 
-  return childrenWithBounds.reduce(
-    (acc, current) => mergeBounds(acc, current.bounds),
-    nodeBounds
-  );
+    if (
+      currentDepth === MAX_HELPER_DEPTH ||
+      current.collapsed ||
+      !current.children ||
+      current.children.length === 0
+    ) {
+      return nodeBounds;
+    }
+
+    const childrenWithBounds: Array<{ node: MindMapNode; bounds: SubtreeBounds }> = [];
+    for (let i = 0; i < current.children.length; i++) {
+      const child = current.children[i];
+      if (!nodesById.has(child.id)) continue;
+      childrenWithBounds.push({
+        node: child,
+        bounds: resolveBottomUpX(child, false, currentDepth + 1),
+      });
+    }
+
+    if (childrenWithBounds.length === 0) {
+      return nodeBounds;
+    }
+
+    // 组织图兄弟按文档顺序从左到右排列，直接按序分离（间距随层级收敛）
+    const gapAtDepth = siblingGap * depthGapScale(config, currentDepth);
+    let prev: SubtreeBounds | null = null;
+    for (let i = 0; i < childrenWithBounds.length; i++) {
+      const item = childrenWithBounds[i];
+      if (prev && item.bounds.minX < prev.maxX + gapAtDepth) {
+        const delta = prev.maxX + gapAtDepth - item.bounds.minX;
+        deltaXByNodeId.set(item.node.id, (deltaXByNodeId.get(item.node.id) ?? 0) + delta);
+        item.bounds = shiftBounds(item.bounds, delta, 0);
+      }
+      prev = item.bounds;
+    }
+
+    let combined = nodeBounds;
+    for (let i = 0; i < childrenWithBounds.length; i++) {
+      combined = mergeBounds(combined, childrenWithBounds[i].bounds);
+    }
+    return combined;
+  };
+
+  const bounds = resolveBottomUpX(node, isRoot, depth);
+  if (deltaXByNodeId.size > 0) {
+    applyDeferredSubtreeShifts(node, nodesById, deltaXByNodeId, null, 0, 0, depth);
+  }
+  return bounds;
 }
 
 /**
@@ -596,25 +1025,30 @@ export function recenterParentsX(
   if (node.collapsed || !node.children || node.children.length === 0) return;
 
   // 先递归处理子树（自底向上）
-  node.children.forEach(child => recenterParentsX(child, nodesById, config, false, depth + 1));
+  for (let i = 0; i < node.children.length; i++) {
+    recenterParentsX(node.children[i], nodesById, config, false, depth + 1);
+  }
 
   const parentNode = nodesById.get(node.id);
   if (!parentNode) return;
 
-  const childLayoutNodes = node.children
-    .map(c => nodesById.get(c.id))
-    .filter((n): n is LayoutNodeLike => !!n);
-  if (childLayoutNodes.length === 0) return;
+  let firstLayout: LayoutNodeLike | undefined;
+  let lastLayout: LayoutNodeLike | undefined;
+  let lastChildModel: MindMapNode | undefined;
+  for (let i = 0; i < node.children.length; i++) {
+    const childModel = node.children[i];
+    const childLayout = nodesById.get(childModel.id);
+    if (!childLayout) continue;
+    if (!firstLayout) firstLayout = childLayout;
+    lastLayout = childLayout;
+    lastChildModel = childModel;
+  }
+  if (!firstLayout || !lastLayout || !lastChildModel) return;
 
   const parentWidth = calculateNodeWidth(node, config, isRoot);
-
-  // 子节点的实际 X 范围（首子左边缘 → 末子右边缘）
-  const firstChildX = childLayoutNodes[0].position.x;
-  const lastChild = childLayoutNodes[childLayoutNodes.length - 1];
-  const lastChildWidth = calculateNodeWidth(
-    node.children[node.children.length - 1], config, false
-  );
-  const lastChildRight = lastChild.position.x + lastChildWidth;
+  const firstChildX = firstLayout.position.x;
+  const lastChildWidth = calculateNodeWidth(lastChildModel, config, false);
+  const lastChildRight = lastLayout.position.x + lastChildWidth;
 
   // 将父节点水平居中于子节点范围
   const childrenMidX = (firstChildX + lastChildRight) / 2;

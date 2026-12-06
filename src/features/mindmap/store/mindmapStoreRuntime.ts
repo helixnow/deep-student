@@ -13,7 +13,7 @@ import type {
   MindMapHistoryEntry,
   MindMapStoreState,
 } from './mindmapStoreTypes';
-import { buildNodeIndex } from './mindmapStoreHelpers';
+import { getCachedNodeIndex } from './mindmapStoreHelpers';
 import { writeDraft, type MindMapDraftPayload } from './mindmapDraftStorage';
 
 const MAX_HISTORY = 50;
@@ -66,7 +66,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     let hasChanges = false;
     for (const [nodeId, height] of entries) {
       const prev = currentHeights[nodeId];
-      if (!prev || Math.abs(prev - height) >= 1) {
+      if (prev === undefined || Math.abs(prev - height) > 1) {
         hasChanges = true;
         break;
       }
@@ -76,10 +76,58 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     set((state) => {
       for (const [nodeId, height] of entries) {
         const prev = state.measuredNodeHeights[nodeId];
-        if (prev && Math.abs(prev - height) < 1) continue;
+        if (prev !== undefined && Math.abs(prev - height) <= 1) continue;
         state.measuredNodeHeights[nodeId] = height;
       }
     });
+  };
+
+  /**
+   * 守卫实测高度上报：
+   * - `prev !== undefined && Math.abs(prev - rounded) <= 1` 时直接跳过入队与定时器调度；
+   * - 尚未写入自定义高度且传入 `expectedHeight` 时，若与预估高度误差 `<= 1px` 同样跳过，避免首帧重复触发布局重算。
+   */
+  const queueMeasuredNodeHeight = (
+    nodeId: string,
+    height: number,
+    expectedHeight?: number,
+  ): void => {
+    if (!nodeId || !Number.isFinite(height) || height <= 0) {
+      return;
+    }
+    const rounded = Math.round(height);
+    const currentHeights = get().measuredNodeHeights;
+    const prev = measuredHeightsQueue.get(nodeId) ?? currentHeights[nodeId];
+    if (prev !== undefined && Math.abs(prev - rounded) <= 1) {
+      return;
+    }
+    if (
+      prev === undefined &&
+      expectedHeight !== undefined &&
+      Number.isFinite(expectedHeight) &&
+      Math.abs(expectedHeight - rounded) <= 1
+    ) {
+      return;
+    }
+
+    measuredHeightsQueue.set(nodeId, rounded);
+    const now = Date.now();
+    if (measuredFirstQueuedAt === null) {
+      measuredFirstQueuedAt = now;
+    }
+    const burst =
+      measuredHeightsQueue.size > 30 || Object.keys(currentHeights).length > 80;
+    if (measuredFlushTimer) {
+      if (!burst || now - measuredFirstQueuedAt >= 250) {
+        return;
+      }
+      clearTimeout(measuredFlushTimer);
+    }
+    const delayMs = burst ? 100 : 16;
+    measuredFlushTimer = setTimeout(() => {
+      measuredFlushTimer = null;
+      flushMeasuredNodeHeights();
+    }, delayMs);
   };
 
   const cancelDraftIdle = () => {
@@ -237,6 +285,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     }
   ) => {
     const before = get();
+    let historyEntryToPush: MindMapHistoryEntry | null = null;
     if (!options?.skipHistory) {
       const now = Date.now();
       const key = options?.coalesceKey ?? null;
@@ -251,7 +300,11 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
         // 沿用上一个快照：本次不 pushHistory，undo 一次回到合并组之前
         lastCoalesce = { key: key!, at: now };
       } else {
-        pushHistory(before.document, captureUiSnapshot(before));
+        // before.document 已由前序 Immer 事务冻结，合并进下方单次 set() 即可把每次编辑的 Zustand 广播从 2 次降为 1 次
+        historyEntryToPush = {
+          document: before.document,
+          ui: captureUiSnapshot(before),
+        };
         lastCoalesce = key !== null ? { key, at: now } : null;
       }
     } else {
@@ -260,6 +313,13 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
       lastCoalesce = null;
     }
     set((state) => {
+      if (historyEntryToPush) {
+        state.history.past.push(historyEntryToPush);
+        if (state.history.past.length > MAX_HISTORY) {
+          state.history.past.shift();
+        }
+        state.history.future = [];
+      }
       mutate(state);
       refreshSearchResults(state);
       reconcileFilteredInteractionState(state);
@@ -315,7 +375,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
   function reconcileRevealedBlanks(state: MindMapStoreState) {
     const nodeIds = Object.keys(state.revealedBlanks);
     if (nodeIds.length === 0) return;
-    const nodeById = buildNodeIndex(state.document.root).nodeById;
+    const nodeById = getCachedNodeIndex(state.document.root).nodeById;
     for (const nodeId of nodeIds) {
       const node = nodeById.get(nodeId);
       if (!node?.blankedRanges?.length) {
@@ -344,7 +404,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
    * 旧条目（无 ui 字段）退化为「清理不存在的 ID + meta.lastFocusId 兜底」。
    */
   function restoreUiSnapshot(state: MindMapStoreState, entry: MindMapHistoryEntry) {
-    const nodeById = buildNodeIndex(state.document.root).nodeById;
+    const nodeById = getCachedNodeIndex(entry.document.root).nodeById;
     if (entry.ui) {
       state.selection = entry.ui.selection.filter((id) => nodeById.has(id));
       state.viewRootId =
@@ -427,6 +487,7 @@ export function createMindMapStoreRuntime(set: MindMapStoreSet, get: MindMapStor
     measuredHeightsQueue,
     lastDraftVersionByMindmap,
     flushMeasuredNodeHeights,
+    queueMeasuredNodeHeight,
     persistDraftNow,
     scheduleDraftPersist,
     clearPendingTimers,

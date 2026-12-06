@@ -16,6 +16,7 @@ import {
   consumePendingTypeToEditChar,
   useMindMapKeyboard,
 } from '../useMindMapKeyboard';
+import { setMindMapPreferences } from '../../utils/mindmapPreferences';
 import type { MindMapDocument } from '../../types';
 
 function createSampleDoc(): MindMapDocument {
@@ -520,5 +521,65 @@ describe('useMindMapKeyboard flow upgrades', () => {
     });
 
     expect(store.getState().document.root.children.map((c) => c.id)).toEqual(['n1', 'n2']);
+  });
+
+  it('causes zero host re-renders on store updates and performs zero-reflow spatial navigation via _reactFlowGetter', () => {
+    setMindMapPreferences({ canvasNavigation: 'spatial' });
+    try {
+      const store = setupStore({
+        focusedNodeId: 'n1',
+        selection: ['n1'],
+        _reactFlowGetter: () => ({
+          getNodes: () => [
+            { id: 'root', position: { x: 0, y: 100 }, measured: { width: 120, height: 40 } },
+            { id: 'n1', position: { x: 220, y: 40 }, measured: { width: 120, height: 40 } },
+            { id: 'n2', position: { x: 220, y: 180 }, measured: { width: 120, height: 40 } },
+          ],
+        }),
+      });
+
+      let hostRenders = 0;
+      const PureHookHost: React.FC = () => {
+        hostRenders += 1;
+        useMindMapKeyboard();
+        return null;
+      };
+
+      const addListenerSpy = vi.spyOn(window.document, 'addEventListener');
+      const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+
+      render(
+        <MindMapStoreContext.Provider value={store}>
+          <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+            <PureHookHost />
+          </MindMapActiveContext.Provider>
+        </MindMapStoreContext.Provider>,
+      );
+
+      const initialRenders = hostRenders;
+      const initialKeydownBinds = addListenerSpy.mock.calls.filter(([t]) => t === 'keydown').length;
+
+      act(() => {
+        store.setState({ revealedBlanks: { n1: { 0: true } } });
+        store.getState().updateNode('n1', { text: '修改后不重绑键盘监听' });
+      });
+
+      expect(hostRenders).toBe(initialRenders);
+      expect(addListenerSpy.mock.calls.filter(([t]) => t === 'keydown').length).toBe(
+        initialKeydownBinds,
+      );
+
+      rectSpy.mockClear();
+      act(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+        );
+      });
+
+      expect(store.getState().focusedNodeId).toBe('n2');
+      expect(rectSpy).not.toHaveBeenCalled();
+    } finally {
+      setMindMapPreferences({ canvasNavigation: 'document' });
+    }
   });
 });

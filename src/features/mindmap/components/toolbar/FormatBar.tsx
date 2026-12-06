@@ -10,7 +10,8 @@
  * - 批量样式 / 闪卡 / 属性修改聚合为单步 Undo（首节点记历史，其余 skipHistory: true）。
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
 import {
   TextB,
@@ -42,9 +43,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Po
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { useMindMapStore } from '../../store';
+import { useMindMapStore, useMindMapStoreApi, type MindMapStoreState } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
+import type { MindMapBatchNodeUpdate } from '../../store/mindmapStoreTypes';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
-import { findNodeById } from '../../utils/node/find';
 import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
 import { resolveSiblingRangeForSummary } from '../../utils/summaryBraces';
 import type { MindMapNode, NodeStyle, UpdateNodeParams } from '../../types';
@@ -177,17 +179,86 @@ const ColorPalettePopover: React.FC<{
   );
 };
 
+function resolveFormatTargetIds(state: MindMapStoreState): readonly string[] {
+  if (state.selection.length > 0) return state.selection;
+  return state.focusedNodeId ? [state.focusedNodeId] : [];
+}
+
+const EMPTY_FORMAT_PROJECTION = {
+  hasPrimary: false,
+  primaryId: null as string | null,
+  fontWeight: undefined as NodeStyle['fontWeight'],
+  fontStyle: undefined as NodeStyle['fontStyle'],
+  textDecoration: undefined as NodeStyle['textDecoration'],
+  headingLevel: undefined as NodeStyle['headingLevel'],
+  textColor: undefined as string | undefined,
+  bgColor: undefined as string | undefined,
+  showCheckbox: false,
+  priority: undefined as MindMapNode['priority'],
+  progress: undefined as number | undefined,
+  href: undefined as string | undefined,
+  allFlashcards: false,
+  canAddSummaryBrace: false,
+  mindmapId: null as string | null,
+};
+
 export const MindMapFormatBar: React.FC = () => {
   const { t } = useTranslation('mindmap');
   const isDark = useMindMapDarkMode();
+  const storeApi = useMindMapStoreApi();
 
-  const document = useMindMapStore((state) => state.document);
-  const focusedNodeId = useMindMapStore((state) => state.focusedNodeId);
-  const selection = useMindMapStore((state) => state.selection);
-  const updateNode = useMindMapStore((state) => state.updateNode);
-  const addSummaryBrace = useMindMapStore((state) => state.addSummaryBrace);
-  const mindmapId = useMindMapStore((state) => state.mindmapId);
-  const mapTitle = useMindMapStore((state) => state.metadata?.title);
+  // 窄化订阅：仅投影代表节点的纯量样式字段、allFlashcards 与 canAddSummaryBrace 布尔值，
+  // 在任意节点输入正文时 useShallow 比较恒等，0 次重渲染！
+  const projection = useMindMapStore(
+    useShallow((state) => {
+      const targetIds = resolveFormatTargetIds(state);
+      if (targetIds.length === 0) {
+        return state.mindmapId === null
+          ? EMPTY_FORMAT_PROJECTION
+          : { ...EMPTY_FORMAT_PROJECTION, mindmapId: state.mindmapId };
+      }
+      const { nodeById } = getCachedNodeIndex(state.document.root);
+      let primary: MindMapNode | null = null;
+      let allFlashcards = true;
+      let foundAny = false;
+      for (let i = 0; i < targetIds.length; i += 1) {
+        const node = nodeById.get(targetIds[i]);
+        if (!node) {
+          allFlashcards = false;
+          continue;
+        }
+        foundAny = true;
+        if (!primary) primary = node;
+        if (node.isFlashcard !== true) allFlashcards = false;
+      }
+      if (!primary) {
+        return state.mindmapId === null
+          ? EMPTY_FORMAT_PROJECTION
+          : { ...EMPTY_FORMAT_PROJECTION, mindmapId: state.mindmapId };
+      }
+      const canAddSummaryBrace =
+        targetIds.length >= 2 &&
+        resolveSiblingRangeForSummary(state.document.root, targetIds) !== null;
+      const st = primary.style;
+      return {
+        hasPrimary: true,
+        primaryId: primary.id,
+        fontWeight: st?.fontWeight,
+        fontStyle: st?.fontStyle,
+        textDecoration: st?.textDecoration,
+        headingLevel: st?.headingLevel,
+        textColor: st?.textColor,
+        bgColor: st?.bgColor,
+        showCheckbox: Boolean(st?.showCheckbox),
+        priority: primary.priority,
+        progress: primary.progress,
+        href: primary.href,
+        allFlashcards: foundAny && allFlashcards,
+        canAddSummaryBrace,
+        mindmapId: state.mindmapId,
+      };
+    }),
+  );
 
   const [w08Open, setW08Open] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -195,53 +266,39 @@ export const MindMapFormatBar: React.FC = () => {
   const [hrefInvalid, setHrefInvalid] = useState(false);
   const hrefImeGuard = useImeCompositionGuard();
 
-  const targetIds = useMemo(() => {
-    if (selection.length > 0) return selection;
-    return focusedNodeId ? [focusedNodeId] : [];
-  }, [selection, focusedNodeId]);
-
-  const siblingSummaryRange = useMemo(
-    () => resolveSiblingRangeForSummary(document.root, targetIds),
-    [document.root, targetIds],
-  );
-
-  const allFlashcards = useMemo(() => {
-    if (targetIds.length === 0) return false;
-    return targetIds.every((id) => findNodeById(document.root, id)?.isFlashcard === true);
-  }, [document.root, targetIds]);
-
-  /** 活跃态以第一个目标节点为准（多选时作代表值） */
-  const primaryNode: MindMapNode | null = useMemo(() => {
-    for (const id of targetIds) {
-      const node = findNodeById(document.root, id);
-      if (node) return node;
-    }
-    return null;
-  }, [document, targetIds]);
-
   useEffect(() => {
-    setHrefDraft(primaryNode?.href ?? '');
+    setHrefDraft(projection.href ?? '');
     setHrefInvalid(false);
-  }, [primaryNode?.id, primaryNode?.href]);
+  }, [projection.primaryId, projection.href]);
 
-  /** 批量更新节点：首个节点记历史，其余 skipHistory: true，聚合为单步 Undo */
+  /** 批量更新节点：单事务 updateNodesBatch({ coalesceKey: null })，兼容回退逐个 updateNode */
   const applyBatchNodeUpdates = useCallback(
     (buildPatch: (node: MindMapNode) => UpdateNodeParams | null) => {
-      let recordedHistory = false;
+      const storeState = storeApi.getState();
+      const targetIds = resolveFormatTargetIds(storeState);
+      if (targetIds.length === 0) return;
+      const { nodeById } = getCachedNodeIndex(storeState.document.root);
+      const updates: MindMapBatchNodeUpdate[] = [];
       for (const id of targetIds) {
-        const node = findNodeById(document.root, id);
+        const node = nodeById.get(id);
         if (!node) continue;
         const patch = buildPatch(node);
-        if (!patch) continue;
-        if (!recordedHistory) {
-          updateNode(id, patch, { coalesceKey: null });
-          recordedHistory = true;
-        } else {
-          updateNode(id, patch, { skipHistory: true });
-        }
+        if (patch) updates.push({ nodeId: id, patch });
+      }
+      if (updates.length === 0) return;
+      if (typeof storeState.updateNodesBatch === 'function') {
+        storeState.updateNodesBatch(updates, { coalesceKey: null });
+      } else {
+        updates.forEach(({ nodeId, patch }, idx) => {
+          storeState.updateNode(
+            nodeId,
+            patch,
+            idx === 0 ? { coalesceKey: null } : { skipHistory: true },
+          );
+        });
       }
     },
-    [document.root, targetIds, updateNode],
+    [storeApi],
   );
 
   const applyStylePatch = useCallback(
@@ -252,12 +309,12 @@ export const MindMapFormatBar: React.FC = () => {
   );
 
   const handleToggleFlashcard = useCallback(() => {
-    const next = !allFlashcards;
+    const next = !projection.allFlashcards;
     applyBatchNodeUpdates((node) => {
       if ((node.isFlashcard === true) === next) return null;
       return { isFlashcard: next ? true : undefined };
     });
-  }, [allFlashcards, applyBatchNodeUpdates]);
+  }, [applyBatchNodeUpdates, projection.allFlashcards]);
 
   const handleApplyHref = useCallback(() => {
     const normalized = normalizeSafeHref(hrefDraft);
@@ -269,18 +326,29 @@ export const MindMapFormatBar: React.FC = () => {
     applyBatchNodeUpdates(() => ({ href: normalized }));
   }, [applyBatchNodeUpdates, hrefDraft]);
 
+  const handleAddSummaryBrace = useCallback(() => {
+    const storeState = storeApi.getState();
+    const targetIds = resolveFormatTargetIds(storeState);
+    if (targetIds.length >= 2) {
+      storeState.addSummaryBrace([...targetIds]);
+    }
+  }, [storeApi]);
+
   const handleExportHandout = useCallback(() => {
+    const storeState = storeApi.getState();
+    const targetIds = resolveFormatTargetIds(storeState);
+    const { nodeById } = getCachedNodeIndex(storeState.document.root);
     const selectedNodes: MindMapNode[] = [];
     for (const id of targetIds) {
-      const node = findNodeById(document.root, id);
+      const node = nodeById.get(id);
       if (node) selectedNodes.push(node);
     }
     if (selectedNodes.length === 0) return;
 
     void exportMindMapSelectionToHandoutNote({
       nodes: selectedNodes,
-      mindmapId,
-      mindmapTitle: document.root.text,
+      mindmapId: storeState.mindmapId,
+      mindmapTitle: storeState.document.root.text,
       defaultNoteSuffix: t('mn5.exportHandoutSuffix'),
     })
       .then((outcome) => {
@@ -295,32 +363,38 @@ export const MindMapFormatBar: React.FC = () => {
           t('mn5.exportHandoutFailed', { error: getErrorMessage(err) }),
         );
       });
-  }, [document.root, mindmapId, t, targetIds]);
+  }, [storeApi, t]);
 
   const sendSelectionToChat = useCallback(
     (promptPrefix?: string) => {
-      if (!mindmapId) return;
+      const storeState = storeApi.getState();
+      if (!storeState.mindmapId) return;
+      const targetIds = resolveFormatTargetIds(storeState);
+      const { nodeById } = getCachedNodeIndex(storeState.document.root);
       const nodes: MindMapNode[] = [];
       for (const id of targetIds) {
-        const node = findNodeById(document.root, id);
+        const node = nodeById.get(id);
         if (node) nodes.push(node);
       }
       if (nodes.length === 0) return;
       const outlineText = serializeNodesToOutlineText(nodes);
       const text = promptPrefix ? `${promptPrefix}\n${outlineText}` : outlineText;
+      const sourceId = storeState.mindmapId;
+      const title = storeState.metadata?.title || undefined;
+      const locator = targetIds.length === 1 ? `node:${targetIds[0]}` : `nodes:${targetIds.length}`;
       void import('@/features/chat/context/selectionRef').then(({ selectionToChat }) =>
         selectionToChat({
           text,
           source: {
             kind: 'mindmap',
-            sourceId: mindmapId,
-            locator: targetIds.length === 1 ? `node:${targetIds[0]}` : `nodes:${targetIds.length}`,
-            title: mapTitle || undefined,
+            sourceId,
+            locator,
+            title,
           },
         }),
       );
     },
-    [document.root, mapTitle, mindmapId, targetIds],
+    [storeApi],
   );
 
   const handleAddAsContext = useCallback(() => {
@@ -329,11 +403,13 @@ export const MindMapFormatBar: React.FC = () => {
 
   const handleAiAction = useCallback(
     (action: 'expand' | 'summarize') => {
-      const targetNodeId = targetIds[0] ?? primaryNode?.id;
+      const storeState = storeApi.getState();
+      const targetIds = resolveFormatTargetIds(storeState);
+      const targetNodeId = targetIds[0] ?? projection.primaryId;
       if (typeof window !== 'undefined' && targetNodeId) {
         const aiEvent = new CustomEvent('mindmap:ai-action', {
           cancelable: true,
-          detail: { action, nodeId: targetNodeId, mindmapId },
+          detail: { action, nodeId: targetNodeId, mindmapId: storeState.mindmapId },
         });
         window.dispatchEvent(aiEvent);
         if (aiEvent.defaultPrevented) {
@@ -348,16 +424,25 @@ export const MindMapFormatBar: React.FC = () => {
       sendSelectionToChat(prompt);
       setAiOpen(false);
     },
-    [mindmapId, primaryNode?.id, sendSelectionToChat, t, targetIds],
+    [projection.primaryId, sendSelectionToChat, storeApi, t],
   );
 
-  if (!primaryNode) return null;
+  if (!projection.hasPrimary) return null;
 
-  const style = primaryNode.style;
+  const { mindmapId, allFlashcards, canAddSummaryBrace } = projection;
+  const style: Partial<NodeStyle> = {
+    fontWeight: projection.fontWeight,
+    fontStyle: projection.fontStyle,
+    textDecoration: projection.textDecoration,
+    headingLevel: projection.headingLevel,
+    textColor: projection.textColor,
+    bgColor: projection.bgColor,
+    showCheckbox: projection.showCheckbox ? true : undefined,
+  };
   const hasW08Decoration =
-    primaryNode.priority !== undefined ||
-    primaryNode.progress !== undefined ||
-    Boolean(primaryNode.href);
+    projection.priority !== undefined ||
+    projection.progress !== undefined ||
+    Boolean(projection.href);
 
   const toggles: Array<{
     key: string;
@@ -520,7 +605,7 @@ export const MindMapFormatBar: React.FC = () => {
               </div>
               <div className="flex flex-wrap items-center gap-1" role="group">
                 {PRIORITY_LEVELS.map((level) => {
-                  const active = primaryNode.priority === level;
+                  const active = projection.priority === level;
                   return (
                     <button
                       key={level}
@@ -542,7 +627,7 @@ export const MindMapFormatBar: React.FC = () => {
                     </button>
                   );
                 })}
-                {primaryNode.priority !== undefined && (
+                {projection.priority !== undefined && (
                   <button
                     type="button"
                     className="h-6 px-1.5 rounded text-[11px] text-[var(--mm-text-muted)] hover:bg-[var(--mm-bg-hover)] transition-colors motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
@@ -562,7 +647,7 @@ export const MindMapFormatBar: React.FC = () => {
               </div>
               <div className="flex flex-wrap items-center gap-1" role="group">
                 {PROGRESS_STEPS.map((pct) => {
-                  const active = primaryNode.progress === pct;
+                  const active = projection.progress === pct;
                   return (
                     <button
                       key={pct}
@@ -584,7 +669,7 @@ export const MindMapFormatBar: React.FC = () => {
                     </button>
                   );
                 })}
-                {primaryNode.progress !== undefined && (
+                {projection.progress !== undefined && (
                   <button
                     type="button"
                     className="h-6 px-1.5 rounded text-[11px] text-[var(--mm-text-muted)] hover:bg-[var(--mm-bg-hover)] transition-colors motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
@@ -674,13 +759,13 @@ export const MindMapFormatBar: React.FC = () => {
       <div className="w-px h-4 bg-[var(--mm-border)] shrink-0" />
 
       {/* 学习动作：归纳总结 } / 投影闪卡 / 导出讲义 */}
-      {siblingSummaryRange && (
+      {canAddSummaryBrace && (
         <Tooltip>
           <TooltipTrigger asChild>
             <DsButton
               variant="ghost"
               className={formatPillBtnClass(false)}
-              onClick={() => addSummaryBrace(targetIds)}
+              onClick={handleAddSummaryBrace}
               aria-label={t('mn5.addSummaryBrace')}
               data-testid="mm-format-add-summary-brace"
             >

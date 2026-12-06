@@ -1,6 +1,6 @@
 /**
  * 组织结构图专用边组件
- * 
+ *
  * 支持两种模式：
  * 1. 从父节点到连接器节点的主干线（垂直或水平）
  * 2. 从连接器节点到子节点的分支线（L形或带圆角）
@@ -32,7 +32,7 @@ function getTrunkPath(
   direction: string
 ): string {
   const isVertical = direction === 'up' || direction === 'down';
-  
+
   if (isVertical) {
     // 垂直布局：画垂直线（使用 sourceX）
     return `M ${sourceX} ${sourceY} L ${sourceX} ${targetY}`;
@@ -45,12 +45,12 @@ function getTrunkPath(
 /**
  * 计算分支线路径（父节点到子节点）
  *
- * 使用 3 段阶梯形路径（trunk → rail → drop）。
- * - 分叉处（trunk→rail，多条边共享）：直角，确保重叠处平整
- * - 非分叉处（rail→drop，各自独立）：圆角，视觉更柔和
+ * 使用 3 段阶梯形路径（trunk -> rail -> drop）。
+ * - 分叉处（trunk -> rail，多条边共享）：直角，确保重叠处平整
+ * - 非分叉处（rail -> drop，各自独立）：圆角，视觉更柔和
  *
- * 垂直布局 (up/down)：竖直 → 水平 → 竖直
- * 水平布局 (left/right)：水平 → 竖直 → 水平
+ * 垂直布局 (up/down)：竖直 -> 水平 -> 竖直
+ * 水平布局 (left/right)：水平 -> 竖直 -> 水平
  */
 function getBranchPath(
   sourceX: number,
@@ -72,15 +72,13 @@ function getBranchPath(
   }
 
   if (isVertical) {
-    // ── 垂直布局（up/down）──
+    // 垂直布局（up/down）
     const goingDown = targetY > sourceY;
-    // railOffset 确保同父兄弟的 rail 位置一致；无则退化为中点
     const midY = railOffset != null
       ? sourceY + (goingDown ? railOffset : -railOffset)
       : (sourceY + targetY) / 2;
     const goingRight = targetX > sourceX;
 
-    // 圆角仅用于 corner 2（rail→drop，非分叉处）
     const railLen = Math.abs(targetX - sourceX);
     const dropLen = Math.abs(targetY - midY);
     const r = Math.max(0, Math.min(cornerRadius, railLen / 2, dropLen / 2));
@@ -98,15 +96,13 @@ function getBranchPath(
             Q ${targetX} ${midY} ${targetX} ${midY + c2dy}
             L ${targetX} ${targetY}`;
   } else {
-    // ── 水平布局（left/right）──
+    // 水平布局（left/right）
     const goingRight = targetX > sourceX;
-    // railOffset 确保同父兄弟的 rail 位置一致；无则退化为中点
     const midX = railOffset != null
       ? sourceX + (goingRight ? railOffset : -railOffset)
       : (sourceX + targetX) / 2;
     const goingDown = targetY > sourceY;
 
-    // 圆角仅用于 corner 2（rail→branch，非分叉处）
     const railLen = Math.abs(targetY - sourceY);
     const branchLen = Math.abs(targetX - midX);
     const r = Math.max(0, Math.min(cornerRadius, railLen / 2, branchLen / 2));
@@ -126,30 +122,29 @@ function getBranchPath(
   }
 }
 
-export const OrgChartEdge: React.FC<EdgeProps> = ({
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  id,
-  data,
-  markerEnd,
-  markerStart,
-  interactionWidth,
-  style,
-}) => {
+function renderOrgChartEdge(
+  {
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    id,
+    data,
+    markerEnd,
+    markerStart,
+    style,
+  }: EdgeProps,
+  defaultDirection: 'down' | 'right',
+): React.ReactElement {
   const edgeData = data as OrgChartEdgeData | undefined;
   const edgeMode = edgeData?.edgeMode || 'branch';
-  const direction = edgeData?.direction || 'down';
+  const direction = edgeData?.direction || defaultDirection;
   const railOffset = edgeData?.railOffset;
-  
-  let edgePath: string;
-  
-  if (edgeMode === 'trunk') {
-    edgePath = getTrunkPath(sourceX, sourceY, targetX, targetY, direction);
-  } else {
-    edgePath = getBranchPath(sourceX, sourceY, targetX, targetY, direction, railOffset);
-  }
+
+  const edgePath =
+    edgeMode === 'trunk'
+      ? getTrunkPath(sourceX, sourceY, targetX, targetY, direction)
+      : getBranchPath(sourceX, sourceY, targetX, targetY, direction, railOffset);
 
   const emphasized = getEdgeEmphasis(data);
 
@@ -159,7 +154,7 @@ export const OrgChartEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
+      interactionWidth={0}
       className={withEmphasisClass('orgchart-edge mm-tree-edge', emphasized)}
       style={{
         strokeWidth: 1.5,
@@ -172,17 +167,20 @@ export const OrgChartEdge: React.FC<EdgeProps> = ({
       }}
     />
   );
-};
+}
+
+const OrgChartEdgeComponent: React.FC<EdgeProps> = (props) =>
+  renderOrgChartEdge(props, 'down');
+
+export const OrgChartEdge = React.memo(OrgChartEdgeComponent);
+OrgChartEdge.displayName = 'OrgChartEdge';
 
 /**
  * 水平组织结构图专用边
- * 与 OrgChartEdge 相同，但默认方向为 right
+ * 与 OrgChartEdge 相同，默认方向为 right，零临时 data 对象分配
  */
-export const OrgChartHorizontalEdge: React.FC<EdgeProps> = (props) => {
-  const edgeData = props.data as OrgChartEdgeData | undefined;
-  const newData: Record<string, unknown> = {
-    ...edgeData,
-    direction: edgeData?.direction || 'right',
-  };
-  return <OrgChartEdge {...props} data={newData} />;
-};
+const OrgChartHorizontalEdgeComponent: React.FC<EdgeProps> = (props) =>
+  renderOrgChartEdge(props, 'right');
+
+export const OrgChartHorizontalEdge = React.memo(OrgChartHorizontalEdgeComponent);
+OrgChartHorizontalEdge.displayName = 'OrgChartHorizontalEdge';

@@ -9,7 +9,7 @@
   border: none;
   box-shadow: none;
   padding: 0;
-  text-rendering: optimizelegibility;
+  text-rendering: auto;
 }
 
 .mindmap-container .react-flow__node > div {
@@ -24,8 +24,7 @@
 /* 编辑态防挤压（单一数据源）：解除 ReactFlow 固定宽高与 z-index 锁死；
    实际编辑宽度由内层镜像文本驱动并锚定编辑前宽度（--mm-edit-min-width），
    在默认 nodeMaxWidth (300px) 处自然换行，杜绝短节点暴涨或长多行节点骤缩 */
-.mindmap-container .react-flow__node:has([data-node-editing='true']),
-.mindmap-container .react-flow__node:has(.editing) {
+.mindmap-container .react-flow__node:has(> [data-node-editing='true']) {
   /* stylelint-disable declaration-no-important */
   width: max-content !important;
   height: auto !important;

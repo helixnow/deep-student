@@ -1,5 +1,6 @@
 /**
  * 拖拽预览：显示被拖节点及其子树缩略；多选时显示数量徽章。
+ * 使用 React.memo + WeakMap 后代计数缓存，避免拖拽悬停期间重复递归遍历大子树。
  */
 
 import React from 'react';
@@ -11,14 +12,29 @@ import { countDescendants } from '../../utils/outlineCaret';
 const MAX_PREVIEW_DEPTH = 3;   // 最多展示 3 层
 const MAX_CHILDREN_SHOW = 4;   // 每层最多展示 4 个子节点
 
-export const OutlineDragOverlayContent: React.FC<{
+const descendantCountCache = new WeakMap<MindMapNode, number>();
+
+function getCachedDescendantCount(node: MindMapNode): number {
+  const cached = descendantCountCache.get(node);
+  if (cached !== undefined) return cached;
+  const count = countDescendants(node);
+  descendantCountCache.set(node, count);
+  return count;
+}
+
+export interface OutlineDragOverlayContentProps {
   node: MindMapNode;
   dragCount?: number;
-}> = ({ node, dragCount = 1 }) => {
+}
+
+const OutlineDragOverlayContentImpl: React.FC<OutlineDragOverlayContentProps> = ({
+  node,
+  dragCount = 1,
+}) => {
   const { t } = useTranslation('mindmap');
 
   const renderNode = (n: MindMapNode, depth: number) => {
-    const hasChildren = n.children && n.children.length > 0;
+    const hasChildren = Boolean(n.children && n.children.length > 0);
     const childrenToShow = hasChildren ? n.children!.slice(0, MAX_CHILDREN_SHOW) : [];
     const hiddenCount = hasChildren ? n.children!.length - childrenToShow.length : 0;
 
@@ -42,7 +58,7 @@ export const OutlineDragOverlayContent: React.FC<{
             ⋯ {depth >= MAX_PREVIEW_DEPTH
               ? t('mindmap:outline.subtreeItemCount', {
                   defaultValue: '{{count}} 项',
-                  count: countDescendants(n),
+                  count: getCachedDescendantCount(n),
                 })
               : t('mindmap:outline.subtreeItemCount', {
                   defaultValue: '{{count}} 项',
@@ -57,7 +73,7 @@ export const OutlineDragOverlayContent: React.FC<{
 
   return (
     // 轻微倾斜 + 抬升阴影：拖起时的「拿起来了」质感（motion-reduce 回正）
-    <div className="drag-overlay-item !items-start !flex-col !py-2 !px-3 min-w-[120px] max-w-[300px] relative rotate-1 motion-reduce:rotate-0 shadow-lg will-change-transform">
+    <div className="drag-overlay-item !items-start !flex-col !py-2 !px-3 min-w-[120px] max-w-[300px] relative scale-[1.02] rotate-1 motion-reduce:scale-100 motion-reduce:rotate-0 shadow-lg will-change-transform">
       {dragCount > 1 && (
         <span className="outline-drag-count-badge">{dragCount}</span>
       )}
@@ -65,3 +81,6 @@ export const OutlineDragOverlayContent: React.FC<{
     </div>
   );
 };
+
+export const OutlineDragOverlayContent = React.memo(OutlineDragOverlayContentImpl);
+OutlineDragOverlayContent.displayName = 'OutlineDragOverlayContent';

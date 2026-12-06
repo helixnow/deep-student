@@ -10,12 +10,11 @@ import {
   getBranchColor,
 } from '../../../constants';
 import { filterCompletedTree } from '../../../utils/hideCompleted';
-import { findNodeById } from '../../../utils/node/find';
-import { getAncestors } from '../../../utils/node/traverse';
+import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
 
 const HOVER_PATH_CLASS = 'mm-edge-hover-path';
 
-/** 计算像素对齐后的画布布局节点与树边 */
+/** 计算像素对齐后的画布布局节点与树边（树边预置 selectable: false 与 kind: 'tree'，避免渲染期二次克隆） */
 export function computeCanvasLayout(params: {
   root: MindMapNode | undefined;
   viewRootId: string | null;
@@ -76,7 +75,7 @@ export function computeCanvasLayout(params: {
 
   let layoutRoot = root;
   if (viewRootId) {
-    const focused = findNodeById(root, viewRootId);
+    const focused = getCachedNodeIndex(root).nodeById.get(viewRootId);
     if (focused) layoutRoot = focused;
   }
   if (hideCompleted) layoutRoot = filterCompletedTree(layoutRoot);
@@ -87,14 +86,19 @@ export function computeCanvasLayout(params: {
       ? n
       : { ...n, position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } },
   );
-  return { nodes: pixelAlignedNodes, edges: layoutResult.edges };
+  const treeEdges = layoutResult.edges.map((edge) => ({
+    ...edge,
+    selectable: false,
+    data: { ...(edge.data as object | undefined), kind: 'tree' as const },
+  }));
+  return { nodes: pixelAlignedNodes, edges: treeEdges };
 }
 
 /** 计算新节点生长动画起点（父节点中心） */
 export function computeNodeSpawnOrigin(
   node: Node,
-  parentIdByNodeId: Map<string, string>,
-  layoutNodeById: Map<string, Node>,
+  parentIdByNodeId: ReadonlyMap<string, string>,
+  layoutNodeById: ReadonlyMap<string, Node>,
 ): { x: number; y: number } | undefined {
   if (node.className && /\bagent-(?:entering|exiting)\b/.test(node.className)) {
     return undefined;
@@ -114,7 +118,7 @@ export function computeNodeSpawnOrigin(
 
 /** 基于当前激活主题色板构建 MiniMap 分支配色表（自动同步暗色/主题切换） */
 export function buildMinimapBranchColorMap(
-  branchIndexById: Map<string, number>,
+  branchIndexById: ReadonlyMap<string, number>,
   palette: readonly string[] | undefined,
 ): Map<string, string> {
   const map = new Map<string, string>();
@@ -133,7 +137,7 @@ export function computeBranchIndexMap(
   const map = new Map<string, number>();
   let branchRoot = root;
   if (viewRootId) {
-    const focused = findNodeById(root, viewRootId);
+    const focused = getCachedNodeIndex(root).nodeById.get(viewRootId);
     if (focused) branchRoot = focused;
   }
   branchRoot.children.forEach((branch, index) => {
@@ -155,7 +159,7 @@ export function computeSpotlightActiveIds(
   presentationBranchId: string | null,
 ): Set<string> | null {
   if (!presentationMode || !presentationBranchId) return null;
-  const branchNode = findNodeById(root, presentationBranchId);
+  const branchNode = getCachedNodeIndex(root).nodeById.get(presentationBranchId);
   if (!branchNode) return null;
   const active = new Set<string>([root.id]);
   if (viewRootId) active.add(viewRootId);
@@ -170,11 +174,11 @@ export function computeSpotlightActiveIds(
 
 export interface BuildStyledCanvasEdgesParams {
   allEdges: Edge[];
-  layoutNodeById: Map<string, Node>;
+  layoutNodeById: ReadonlyMap<string, Node>;
   ancestorPathEdgeKeys: Set<string> | null;
   focusedNodeId: string | null;
   useBranchPalette: boolean;
-  branchIndexById: Map<string, number>;
+  branchIndexById: ReadonlyMap<string, number>;
   isDarkTheme: boolean;
   spotlightActiveIds: Set<string> | null;
   /** 上一帧已着色的边索引（用于结构共享复用未变化边引用，避免切焦点触发全图边重渲染） */
@@ -295,20 +299,51 @@ export function buildStyledCanvasEdges({
   });
 }
 
-/** 计算节点 → 根的祖先链树边键集合（"parent->child"） */
+/**
+ * O(depth) 回溯节点 -> 根的树边键列表（"parent->child"），
+ * 优先使用传入的 parentIdByNodeId，缺省走 WeakMap 缓存树索引 getCachedNodeIndex(root)。
+ */
+function collectAncestorEdgeKeysFast(
+  root: MindMapNode,
+  nodeId: string,
+  parentIdByNodeId?: ReadonlyMap<string, string>,
+): string[] {
+  const keys: string[] = [];
+  const visited = new Set<string>();
+  if (parentIdByNodeId && parentIdByNodeId.has(nodeId)) {
+    let cur: string | undefined = nodeId;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const parentId = parentIdByNodeId.get(cur);
+      if (!parentId) break;
+      keys.push(`${parentId}->${cur}`);
+      cur = parentId;
+    }
+    return keys;
+  }
+
+  const parentById = getCachedNodeIndex(root).parentById;
+  let cur: string | null = nodeId;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const parent = parentById.get(cur);
+    if (!parent) break;
+    keys.push(`${parent.id}->${cur}`);
+    cur = parent.id;
+  }
+  return keys;
+}
+
+/** 计算节点 -> 根的祖先链树边键集合（"parent->child"），O(depth) 复杂度 */
 export function computeAncestorPathEdgeKeys(
   root: MindMapNode,
   nodeId: string | null,
+  parentIdByNodeId?: ReadonlyMap<string, string>,
 ): Set<string> | null {
   if (!nodeId) return null;
-  const ancestors = getAncestors(root, nodeId);
-  if (ancestors.length === 0) return null;
-  const path = [...ancestors.map((n) => n.id), nodeId];
-  const keys = new Set<string>();
-  for (let i = 0; i < path.length - 1; i++) {
-    keys.add(`${path[i]}->${path[i + 1]}`);
-  }
-  return keys;
+  const edgeKeys = collectAncestorEdgeKeysFast(root, nodeId, parentIdByNodeId);
+  if (edgeKeys.length === 0) return null;
+  return new Set(edgeKeys);
 }
 
 function escapeAttrValue(value: string): string {
@@ -322,6 +357,7 @@ export interface UseCanvasHoverPathOptions {
   canvasContainerRef: React.RefObject<HTMLDivElement | null>;
   root: MindMapNode;
   edges: Edge[];
+  parentIdByNodeId?: ReadonlyMap<string, string>;
   focusedNodeId: string | null;
   ancestorPathEdgeKeys: Set<string> | null;
   isCoarsePointer: boolean;
@@ -336,14 +372,14 @@ export interface UseCanvasHoverPathResult {
 
 /**
  * 零 React 重渲染的悬停祖先路径高亮：
- * 鼠标移入节点时，仅对 `node -> root` 链路上命中的 `.react-flow__edge[data-id="..."]`
- * DOM 元素直接增删 `.mm-edge-hover-path` 类（O(depth) DOM 操作，0 React state 更新，
- * 0 `styledEdges` 全量重建）。触屏（coarse pointer）与拖拽中自动跳过并清理。
+ * - O(depth) 父指针回溯 + DOM classList 操作，0 state 更新，0 styledEdges 重建；
+ * - 通过 ref 读取动态状态，保持 onNodeMouseEnter / onNodeMouseLeave 引用恒定，不击穿 ReactFlow 内部 memo。
  */
 export function useCanvasHoverPath({
   canvasContainerRef,
   root,
   edges,
+  parentIdByNodeId,
   focusedNodeId,
   ancestorPathEdgeKeys,
   isCoarsePointer,
@@ -359,6 +395,25 @@ export function useCanvasHoverPath({
     return map;
   }, [edges]);
 
+  const liveRef = useRef({
+    root,
+    parentIdByNodeId,
+    edgeIdByKey,
+    focusedNodeId,
+    ancestorPathEdgeKeys,
+    isCoarsePointer,
+    isDragging,
+  });
+  liveRef.current = {
+    root,
+    parentIdByNodeId,
+    edgeIdByKey,
+    focusedNodeId,
+    ancestorPathEdgeKeys,
+    isCoarsePointer,
+    isDragging,
+  };
+
   const clearHoverPath = useCallback(() => {
     const active = activeEdgeElsRef.current;
     if (active.length === 0) return;
@@ -370,23 +425,30 @@ export function useCanvasHoverPath({
 
   const onNodeMouseEnter = useCallback(
     (_: React.MouseEvent, node: Node) => {
+      const {
+        root: curRoot,
+        parentIdByNodeId: curParentMap,
+        edgeIdByKey: curEdgeMap,
+        focusedNodeId: curFocusedId,
+        ancestorPathEdgeKeys: curAncestorKeys,
+        isCoarsePointer,
+        isDragging: curDragging,
+      } = liveRef.current;
       if (isCoarsePointer) return;
       clearHoverPath();
-      if (isDragging || !node.id || node.id === focusedNodeId) return;
+      if (curDragging || !node.id || node.id === curFocusedId) return;
 
       const container = canvasContainerRef.current;
       if (!container) return;
 
-      const ancestors = getAncestors(root, node.id);
-      if (ancestors.length === 0) return;
+      const edgeKeys = collectAncestorEdgeKeysFast(curRoot, node.id, curParentMap);
+      if (edgeKeys.length === 0) return;
 
-      const path = [...ancestors.map((n) => n.id), node.id];
       const nextActive: Element[] = [];
-      for (let i = 0; i < path.length - 1; i++) {
-        const edgeKey = `${path[i]}->${path[i + 1]}`;
-        // 焦点祖先链已处于更强高亮档位，不叠加悬停类
-        if (ancestorPathEdgeKeys?.has(edgeKey)) continue;
-        const edgeId = edgeIdByKey.get(edgeKey);
+      for (let i = 0; i < edgeKeys.length; i++) {
+        const edgeKey = edgeKeys[i]!;
+        if (curAncestorKeys?.has(edgeKey)) continue;
+        const edgeId = curEdgeMap.get(edgeKey);
         if (!edgeId) continue;
         const el = container.querySelector(
           `.react-flow__edge[data-id="${escapeAttrValue(edgeId)}"]`,
@@ -398,16 +460,7 @@ export function useCanvasHoverPath({
       }
       activeEdgeElsRef.current = nextActive;
     },
-    [
-      isCoarsePointer,
-      isDragging,
-      focusedNodeId,
-      canvasContainerRef,
-      root,
-      ancestorPathEdgeKeys,
-      edgeIdByKey,
-      clearHoverPath,
-    ],
+    [canvasContainerRef, clearHoverPath],
   );
 
   const onNodeMouseLeave = useCallback(() => {
@@ -421,9 +474,12 @@ export function useCanvasHoverPath({
 
   useEffect(() => clearHoverPath, [clearHoverPath]);
 
-  return {
-    onNodeMouseEnter,
-    onNodeMouseLeave,
-    clearHoverPath,
-  };
+  return useMemo(
+    () => ({
+      onNodeMouseEnter,
+      onNodeMouseLeave,
+      clearHoverPath,
+    }),
+    [onNodeMouseEnter, onNodeMouseLeave, clearHoverPath],
+  );
 }

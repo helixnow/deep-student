@@ -534,4 +534,32 @@ describe('Nodes, Lightbox, Embed Theme Sync & Selection Bubble Remediation', () 
     });
     expect(branchEl.style.getPropertyValue('--mm-edit-min-width')).toBe('');
   });
+
+  it('prevents isEmbed preview nodes from subscribing to or leaking document metadata from global MindMapStore', () => {
+    const store = createMindMapStore();
+    const rootId = store.getState().document.root.id;
+    store.getState().updateNode(rootId, {
+      text: 'Main Editor Root',
+      priority: 1,
+      excerptQuote: 'Leaked main editor quote',
+    });
+    const subscribeSpy = vi.spyOn(store, 'subscribe');
+
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <RootNode
+          {...makeRootProps({
+            nodeId: rootId,
+            label: 'Embedded Preview Root',
+            embedStyleId: 'paper',
+            isEmbed: true,
+          })}
+        />
+      </MindMapStoreContext.Provider>,
+    );
+
+    expect(subscribeSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('.mm-deco-priority')).toBeNull();
+    expect(container.querySelector('[data-testid="mm-node-source-pills"]')).toBeNull();
+  });
 });

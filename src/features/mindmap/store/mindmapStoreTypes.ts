@@ -53,6 +53,21 @@ export interface MindMapHistoryEntry {
   ui?: MindMapHistoryUiSnapshot;
 }
 
+/** 批量节点补丁项 */
+export interface MindMapBatchNodeUpdate {
+  nodeId: string;
+  patch: UpdateNodeParams;
+}
+
+/** 批量节点更新选项 */
+export interface UpdateNodesBatchOptions {
+  skipHistory?: boolean;
+  skipSave?: boolean;
+  markDirty?: boolean;
+  preserveBlankedRanges?: boolean;
+  coalesceKey?: string | null;
+}
+
 // ============================================================================
 // Store 状态定义
 // ============================================================================
@@ -304,6 +319,23 @@ export interface MindMapStoreState {
       coalesceKey?: string | null;
     }
   ) => void;
+  /**
+   * 批量更新多个节点（单次 applyMutation、单次 history、按只读索引路径 O(depth) 直达 Draft 节点）。
+   * 支持 `updateNodesBatch([{ nodeId, patch }], options)` 或同构便捷形式 `updateNodesBatch(nodeIds, patchOrBuilder, options)`。
+   */
+  updateNodesBatch: {
+    (
+      updates: ReadonlyArray<MindMapBatchNodeUpdate>,
+      options?: UpdateNodesBatchOptions,
+    ): void;
+    (
+      nodeIds: readonly string[],
+      patchOrBuilder:
+        | UpdateNodeParams
+        | ((node: MindMapNode) => UpdateNodeParams | null | undefined),
+      options?: UpdateNodesBatchOptions,
+    ): void;
+  };
   addNode: (parentId: string, index?: number) => string;
   /**
    * 在各节点原位置之后插入其深拷贝（全部重新生成 id；style/refs/blankedRanges 深拷贝）。
@@ -517,7 +549,7 @@ export interface MindMapStoreState {
   setLayoutDirection: (direction: LayoutDirection) => void;
   setStyleId: (styleId: string) => void;
   setEdgeType: (edgeType: EdgeType) => void;
-  setMeasuredNodeHeight: (nodeId: string, height: number) => void;
+  setMeasuredNodeHeight: (nodeId: string, height: number, expectedHeight?: number) => void;
   applyPreset: (presetId: string) => void;
   getRenderConfig: () => MindMapRenderConfig;
 

@@ -411,6 +411,38 @@ describe('StyleSettings upgrades', () => {
     expect(onStyleOpenChange).toHaveBeenCalledWith(false);
     expect(onStructureOpenChange).not.toHaveBeenCalled();
   });
+
+  it('keeps MindMapFormatBar and closed StyleSettings/StructureSelector at 0 store re-renders while typing in nodes', () => {
+    let formatRenderCount = 0;
+    const FormatProbe: React.FC = () => {
+      formatRenderCount += 1;
+      return <MindMapFormatBar />;
+    };
+
+    render(
+      <div>
+        <FormatProbe />
+        <StyleSettings open={false} />
+        <StructureSelector open={false} />
+      </div>,
+    );
+
+    expect(screen.queryByTestId('mm-style-popover')).toBeNull();
+    expect(screen.queryByTestId('mm-structure-popover')).toBeNull();
+    const baselineRenders = formatRenderCount;
+
+    // Editing text on focused node AND unrelated sibling node -> FormatBar must NOT re-render
+    act(() => {
+      useMindMapStore.getState().updateNode('l2_a1', { text: '红黑树（手改）' });
+      useMindMapStore.getState().updateNode('l1_b', { text: '动态规划与状态压缩' });
+    });
+    expect(formatRenderCount).toBe(baselineRenders);
+
+    // Batch style click calls updateNodesBatch once
+    const batchSpy = vi.spyOn(useMindMapStore.getState(), 'updateNodesBatch');
+    fireEvent.click(screen.getByRole('button', { name: '加粗' }));
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('MindMapStagingTray & OutlineNodeMenu upgrades', () => {

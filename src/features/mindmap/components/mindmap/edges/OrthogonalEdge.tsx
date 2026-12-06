@@ -57,7 +57,7 @@ function getOrthogonalPath(
           L ${targetX} ${targetY}`;
 }
 
-export const OrthogonalEdge: React.FC<EdgeProps> = ({
+const OrthogonalEdgeComponent: React.FC<EdgeProps> = ({
   sourceX,
   sourceY,
   targetX,
@@ -67,10 +67,9 @@ export const OrthogonalEdge: React.FC<EdgeProps> = ({
   data,
   markerEnd,
   markerStart,
-  interactionWidth,
   style,
 }) => {
-  // 源 Handle 在上/下边 ⇒ 垂直布局，折线主轴应为竖向
+  // 源 Handle 在上/下边 -> 垂直布局，折线主轴应为竖向
   const verticalFirst = sourcePosition === Position.Top || sourcePosition === Position.Bottom;
   const edgePath = getOrthogonalPath(sourceX, sourceY, targetX, targetY, 8, verticalFirst);
 
@@ -82,7 +81,7 @@ export const OrthogonalEdge: React.FC<EdgeProps> = ({
       path={edgePath}
       markerEnd={markerEnd}
       markerStart={markerStart}
-      interactionWidth={interactionWidth}
+      interactionWidth={0}
       className={withEmphasisClass('orthogonal-edge mm-tree-edge', emphasized)}
       style={{
         strokeWidth: 1.5,
@@ -96,3 +95,6 @@ export const OrthogonalEdge: React.FC<EdgeProps> = ({
     />
   );
 };
+
+export const OrthogonalEdge = React.memo(OrthogonalEdgeComponent);
+OrthogonalEdge.displayName = 'OrthogonalEdge';

@@ -53,7 +53,7 @@ import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { tweenFast, transitionInstant } from '@/styles/motion-springs';
 import {
   BACK_PRIORITY,
@@ -61,12 +61,13 @@ import {
 } from '@/app/navigation/androidBackCoordinator';
 import { useMindMapStore, useMindMapStoreApi } from '../../store';
 import type { MindMapStoreApi } from '../../store';
+import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
+import type { MindMapBatchNodeUpdate } from '../../store/mindmapStoreTypes';
 import { useMindMapIsActive } from '../../MindMapActiveContext';
 import { useMindMapDarkMode } from '../../hooks/useMindMapTheme';
 import { useImeCompositionGuard } from '../../hooks/useImeCompositionGuard';
 import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport';
-import { findNodeById, findParentNode } from '../../utils/node/find';
-import { collectTopLevelNodeIds, traverseDFS } from '../../utils/node/traverse';
+import { collectTopLevelNodeIds } from '../../utils/node/traverse';
 import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
 import { countAllDescendants } from '../../utils/layout/countDescendants';
 import { resolveSiblingRangeForSummary } from '../../utils/summaryBraces';
@@ -131,11 +132,7 @@ function resolveClipboardTargetNodes(
     sourceIds = root.children.map((child) => child.id);
   }
   const ids = collectTopLevelNodeIds(root, sourceIds, options);
-  const wanted = new Set(ids);
-  const nodeById = new Map<string, MindMapNode>();
-  traverseDFS(root, (item) => {
-    if (wanted.has(item.id)) nodeById.set(item.id, item);
-  });
+  const { nodeById } = getCachedNodeIndex(root);
   return {
     ids,
     nodes: ids.flatMap((id) => {
@@ -404,8 +401,9 @@ export const ColorPalette: React.FC<{
   );
 };
 
-export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
+const CanvasContextMenuContent: React.FC<CanvasContextMenuProps & { exiting: boolean }> = ({
   isOpen,
+  exiting,
   position,
   nodeId,
   associationId = null,
@@ -463,10 +461,6 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   const prefersReducedMotion = useReducedMotion();
   /** 钳位后的最终坐标；null = 尚未测量（隐藏渲染，避免越界闪跳） */
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
-  const presence = useMotionPresence(isOpen, {
-    exitMs: readCssDurationMs('--dropdown-close-dur', 150),
-    enter: 'animation',
-  });
 
   useEffect(() => {
     if (!isOpen || !isMindMapActive) return;
@@ -496,7 +490,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
     ? document.associations?.find((a) => a.id === associationId) ?? null
     : null;
 
-  const node = nodeId ? findNodeById(document.root, nodeId) : null;
+  const treeIndex = useMemo(() => getCachedNodeIndex(document.root), [document.root]);
+  const node = nodeId ? (treeIndex.nodeById.get(nodeId) ?? null) : null;
   const isRoot = nodeId === document.root.id;
   const hasChildren = node ? node.children.length > 0 : false;
   const isCollapsed = node?.collapsed ?? false;
@@ -510,9 +505,9 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   const targetNodes = useMemo(
     () =>
       Array.from(new Set(targetIds))
-        .map((id) => findNodeById(document.root, id))
+        .map((id) => treeIndex.nodeById.get(id))
         .filter((item): item is MindMapNode => Boolean(item)),
-    [document.root, targetIds],
+    [treeIndex, targetIds],
   );
   const deletableIds = useMemo(
     () => collectTopLevelNodeIds(document.root, targetIds, { excludeRoot: true }),
@@ -521,32 +516,52 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   const deletableDescendantCount = useMemo(
     () =>
       deletableIds.reduce((sum, id) => {
-        const target = findNodeById(document.root, id);
+        const target = treeIndex.nodeById.get(id);
         return sum + (target ? countAllDescendants(target) : 0);
       }, 0),
-    [document.root, deletableIds],
+    [treeIndex, deletableIds],
   );
   const allTargetFlashcards = targetNodes.length > 0 && targetNodes.every((item) => Boolean(item.isFlashcard));
 
+  const summaryCandidateIds = useMemo(() => {
+    if (!nodeId || reciteMode) return [] as string[];
+    return selection.includes(nodeId) ? selection : [...selection, nodeId];
+  }, [nodeId, reciteMode, selection]);
+
+  const canAddSummaryBrace = useMemo(
+    () =>
+      summaryCandidateIds.length >= 2 &&
+      resolveSiblingRangeForSummary(document.root, summaryCandidateIds) !== null,
+    [document.root, summaryCandidateIds],
+  );
+
+  const hasSubtreeBlanks = useMemo(
+    () => (!reciteMode && node ? subtreeHasBlanks(node) : false),
+    [node, reciteMode],
+  );
+
   /**
-   * 批量更新选中集（单次 undo 步）：首个实际变更节点记入独立历史快照（coalesceKey: null），
-   * 其余跳过历史记录，避免 800ms 内连续点加粗+改色合并为一步 Undo。
+   * 批量更新选中集（单次原子事务 + 单步 Undo）：优先调用 updateNodesBatch({ coalesceKey: null })，
+   * 测试 mock store 缺省时回退逐个 updateNode。
    */
   const applyBatchUpdate = useCallback(
     (buildPatch: (target: MindMapNode) => UpdateNodeParams | null) => {
-      let recordedHistory = false;
+      const updates: MindMapBatchNodeUpdate[] = [];
       for (const target of targetNodes) {
         const patch = buildPatch(target);
-        if (!patch) continue;
-        if (!recordedHistory) {
-          updateNode(target.id, patch, { coalesceKey: null });
-          recordedHistory = true;
-        } else {
-          updateNode(target.id, patch, { skipHistory: true });
-        }
+        if (patch) updates.push({ nodeId: target.id, patch });
+      }
+      if (updates.length === 0) return;
+      const storeState = storeApi.getState();
+      if (typeof storeState.updateNodesBatch === 'function') {
+        storeState.updateNodesBatch(updates, { coalesceKey: null });
+      } else {
+        updates.forEach(({ nodeId: id, patch }, idx) => {
+          updateNode(id, patch, idx === 0 ? { coalesceKey: null } : { skipHistory: true });
+        });
       }
     },
-    [targetNodes, updateNode],
+    [storeApi, targetNodes, updateNode],
   );
 
   /**
@@ -793,12 +808,13 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
     visibility: coords ? 'visible' : 'hidden',
   };
 
-  if (!presence.mounted) return null;
-  const menuDataState = presence.exiting ? 'closed' : 'open';
+  const menuDataState = exiting ? 'closed' : 'open';
+  const menuViewportClass =
+    'h-full max-h-[inherit] min-h-0 w-full min-w-0 overscroll-contain p-[var(--menu-shell-padding)]';
 
   if (isAssociationMenu && association) {
     return createPortal(
-      <CustomScrollArea
+      <ScrollArea
         ref={menuRef}
         role="menu"
         tabIndex={-1}
@@ -806,9 +822,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
         className={MENU_SHELL_CLASS}
         data-testid="mm-context-menu"
         data-state={menuDataState}
-        aria-hidden={presence.exiting || undefined}
-        viewportClassName="max-h-[inherit] overscroll-contain p-[var(--menu-shell-padding)]"
-        fullHeight={false}
+        aria-hidden={exiting || undefined}
+        viewportClassName={menuViewportClass}
         style={menuStyle}
         onKeyDown={handleMenuKeyDown}
       >
@@ -826,7 +841,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           destructive
           onClick={() => exec(() => onDeleteAssociation?.(association.id))}
         />
-      </CustomScrollArea>,
+      </ScrollArea>,
       window.document.body,
     );
   }
@@ -834,7 +849,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   // 画布空白处右键菜单：新建主题 / 粘贴 / 适应视图 / 全部展开折叠
   if (paneMenu && !nodeId && !associationId) {
     return createPortal(
-      <CustomScrollArea
+      <ScrollArea
         ref={menuRef}
         role="menu"
         tabIndex={-1}
@@ -842,9 +857,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
         className={MENU_SHELL_CLASS}
         data-testid="mm-context-menu"
         data-state={menuDataState}
-        aria-hidden={presence.exiting || undefined}
-        viewportClassName="max-h-[inherit] overscroll-contain p-[var(--menu-shell-padding)]"
-        fullHeight={false}
+        aria-hidden={exiting || undefined}
+        viewportClassName={menuViewportClass}
         style={menuStyle}
         onKeyDown={handleMenuKeyDown}
       >
@@ -892,7 +906,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           label={t('toolbar.collapseAll', { defaultValue: '折叠全部' })}
           onClick={() => exec(() => collapseAll())}
         />
-      </CustomScrollArea>,
+      </ScrollArea>,
       window.document.body,
     );
   }
@@ -907,7 +921,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   );
 
   return createPortal(
-    <CustomScrollArea
+    <ScrollArea
       ref={menuRef}
       role="menu"
       tabIndex={-1}
@@ -915,9 +929,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
       className={MENU_SHELL_CLASS}
       data-testid="mm-context-menu"
       data-state={menuDataState}
-      aria-hidden={presence.exiting || undefined}
-      viewportClassName="max-h-[inherit] overscroll-contain p-[var(--menu-shell-padding)]"
-      fullHeight={false}
+      aria-hidden={exiting || undefined}
+      viewportClassName={menuViewportClass}
       style={menuStyle}
       onKeyDown={handleMenuKeyDown}
     >
@@ -939,9 +952,9 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           label={t('contextMenu.addSibling')}
           shortcut="Enter"
           onClick={() => exec(() => {
-            const parent = findParentNode(document.root, nodeId);
+            const parent = treeIndex.parentById.get(nodeId) ?? null;
             if (parent) {
-              const idx = parent.children.findIndex(c => c.id === nodeId);
+              const idx = treeIndex.indexById.get(nodeId) ?? parent.children.findIndex(c => c.id === nodeId);
               const newId = addNode(parent.id, idx + 1);
               if (newId) {
                 setFocusedNodeId(newId);
@@ -1323,16 +1336,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
               }
             })}
           />
-          {resolveSiblingRangeForSummary(
-            document.root,
-            selection.includes(nodeId) ? selection : [...selection, nodeId],
-          ) && (
+          {canAddSummaryBrace && (
             <MenuItem
               icon={<BracketsCurly className="w-4 h-4" />}
               label={t('mn5.addSummaryBrace', { defaultValue: '添加归纳总结' })}
               onClick={() => exec(() => {
-                const ids = selection.includes(nodeId) ? selection : [...selection, nodeId];
-                addSummaryBrace(ids);
+                addSummaryBrace(summaryCandidateIds);
               })}
             />
           )}
@@ -1346,7 +1355,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
               }
             })}
           />
-          {subtreeHasBlanks(node) && (
+          {hasSubtreeBlanks && (
             <MenuItem
               icon={<Eye className="w-4 h-4" />}
               label={t('recite.clearBranchBlanks', { defaultValue: '清除分支挖空' })}
@@ -1488,7 +1497,17 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           </AnimatePresence>
         </>
       )}
-    </CustomScrollArea>,
+    </ScrollArea>,
     window.document.body
   );
+};
+
+/** 零 Store 订阅门控壳：未打开时直接返回 null，彻底消除幽灵订阅与全树扫描 */
+export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = (props) => {
+  const presence = useMotionPresence(props.isOpen, {
+    exitMs: readCssDurationMs('--dropdown-close-dur', 150),
+    enter: 'animation',
+  });
+  if (!presence.mounted) return null;
+  return <CanvasContextMenuContent {...props} exiting={presence.exiting} />;
 };

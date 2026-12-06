@@ -585,6 +585,9 @@ async function printImageBlobAsPdf(blob: Blob, title: string): Promise<void> {
 
 // 额外 padding 用于防止 bezier 曲线等 edge 被裁剪
 const EDGE_PADDING = 20;
+/** 浏览器/WebKit/Skia Canvas 单边最大安全像素上限与总面积上限 */
+export const MAX_CANVAS_DIMENSION = 16_384;
+export const MAX_CANVAS_AREA = 268_000_000;
 
 // 等待所有节点完成 measured（DOM 渲染 + 尺寸测量），最长等待 maxMs
 async function waitForNodesMeasured(rfInstance: { getNodes: () => unknown[] }, maxMs = 2000): Promise<void> {
@@ -717,21 +720,26 @@ export async function exportToImage(
     totalPadding,
   );
 
-  // [安全修复] 检查 Canvas 尺寸限制 (浏览器通常限制 ~268MP)
-  // 如果尺寸过大，强制降低缩放比例
-  const MAX_CANVAS_AREA = 268_000_000; // 安全余量
+  // [安全修复] 同时校验 Canvas 总像素上限 (~268MP) 与单边最大像素上限 (16384px)
+  // 宽扁树或超深单链导图极易先触碰单边纹理上限而未超面积上限，必须双重钳制缩放比例
   let safeScale = effectiveScale;
-  const estimatedArea = (contentWidth * effectiveScale) * (contentHeight * effectiveScale);
-  
-  if (estimatedArea > MAX_CANVAS_AREA) {
-    safeScale = Math.sqrt(MAX_CANVAS_AREA / (contentWidth * contentHeight));
-    // 向下取整保留2位小数，防止精度问题溢出
-    safeScale = Math.floor(safeScale * 100) / 100;
+  const maxDimension = Math.max(contentWidth, contentHeight);
+  const areaLimitScale =
+    contentWidth > 0 && contentHeight > 0
+      ? Math.sqrt(MAX_CANVAS_AREA / (contentWidth * contentHeight))
+      : effectiveScale;
+  const dimensionLimitScale =
+    maxDimension > 0 ? MAX_CANVAS_DIMENSION / maxDimension : effectiveScale;
+  const maxAllowedScale = Math.min(areaLimitScale, dimensionLimitScale);
+
+  if (effectiveScale > maxAllowedScale) {
+    // 向下取整保留 2 位小数，防止浮点精度微溢触发 Canvas 0x0 静默失败
+    safeScale = Math.floor(maxAllowedScale * 100) / 100;
     console.warn(`Export size exceeds limit, downsizing scale from ${effectiveScale} to ${safeScale}`);
-    
+
     // 如果缩放后甚至小于 0.1，说明图太大无法导出清晰图，抛出错误让用户拆分
     if (safeScale < 0.1) {
-       throw new Error('Mind map is too large to export as image. Please try splitting it.');
+      throw new Error('Mind map is too large to export as image. Please try splitting it.');
     }
   }
 

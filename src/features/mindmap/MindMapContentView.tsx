@@ -72,11 +72,12 @@ import { captureOutlineResumePoint, prepareOutlineResume, type OutlineResumePoin
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMindMapPreferences } from './utils/mindmapPreferences';
 import { useCoarsePointer, useMobileScreen } from './hooks/useCoarsePointer';
-import { getAncestors } from './utils/node/traverse';
+import { getCachedNodeIndex } from './store/mindmapStoreHelpers';
 import type { MindMapDocument } from './types';
 import './styles/mindmap.css';
 
 const EMPTY_MASTERY_STATUS: Record<string, MindMapNodeMasteryStatus> = {};
+const EMPTY_FIRST_LEVEL_BRANCH_IDS: readonly string[] = [];
 const MINDMAP_IMPORT_EXTENSIONS = ['xmind', 'mmap', 'opml', 'md', 'markdown', 'json', 'mm', 'txt'] as const;
 const MINDMAP_IMPORT_ACCEPT = MINDMAP_IMPORT_EXTENSIONS.map((ext) => `.${ext}`).join(',');
 
@@ -226,7 +227,16 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
     })),
   );
   const { currentView, reciteMode, autoExcerptEnabled, stagingTrayOpen, viewRootId, styleId, docRootTitle, outlineScrollRestore, mindMapViewportRestore } = slice;
-  const firstLevelBranchIds = useMindMapStore(useShallow((s) => s.document.root.children.map((c) => c.id)));
+
+  // Spotlight 分支演示状态（-1 = 全图总览；0..N-1 = 一级分支步进）
+  // 仅在演示模式开启时才订阅并计算一级分支 ID 列表，常态编辑 0 订阅开销
+  const [presentationMode, setPresentationMode] = useState(false);
+  const [presentationStepIndex, setPresentationStepIndex] = useState(-1);
+  const firstLevelBranchIds = useMindMapStore(
+    useShallow((s) =>
+      presentationMode ? s.document.root.children.map((c) => c.id) : EMPTY_FIRST_LEVEL_BRANCH_IDS,
+    ),
+  );
 
   const currentTheme = useMindMapTheme(styleId, { enabled: currentView === 'mindmap' });
   const themeCanvasBg = currentView === 'mindmap' ? currentTheme?.canvas?.background : undefined;
@@ -257,10 +267,6 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const [importReport, setImportReport] = useState<MindMapImportReportBannerData | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [associationModeRequest, setAssociationModeRequest] = useState(0);
-
-  // Spotlight 分支演示状态（-1 = 全图总览；0..N-1 = 一级分支步进）
-  const [presentationMode, setPresentationMode] = useState(false);
-  const [presentationStepIndex, setPresentationStepIndex] = useState(-1);
 
   // FSRS 掌握度热力图闭环
   const [showMasteryOverlay, setShowMasteryOverlay] = useState(false);
@@ -608,7 +614,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
       }
       if (!state.viewRootId) return false;
       const root = state.document.root;
-      const parent = getAncestors(root, state.viewRootId).at(-1);
+      const parent = getCachedNodeIndex(root).parentById.get(state.viewRootId) ?? null;
       state.setViewRootId(parent && parent.id !== root.id ? parent.id : null);
       return true;
     }, BACK_PRIORITY.view);

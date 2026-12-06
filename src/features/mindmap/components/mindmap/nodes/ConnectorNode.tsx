@@ -1,6 +1,6 @@
 /**
  * 连接器节点组件
- * 
+ *
  * 用于组织结构图的连接线分支，是一个微小的不可见点节点
  * 所有子节点的边都从这个连接器节点出发
  */
@@ -18,18 +18,33 @@ interface ConnectorNodeData {
 // 连接器尺寸（必须 > 0 才能让 ReactFlow 正确计算 Handle 位置）
 const CONNECTOR_SIZE = 2;
 
+const CONNECTOR_WRAPPER_STYLE: React.CSSProperties = Object.freeze({
+  width: CONNECTOR_SIZE,
+  height: CONNECTOR_SIZE,
+  opacity: 0,
+  pointerEvents: 'none',
+});
+
+const CONNECTOR_HANDLE_STYLE: React.CSSProperties = Object.freeze({
+  width: 1,
+  height: 1,
+  minWidth: 1,
+  minHeight: 1,
+  background: 'transparent',
+  border: 'none',
+});
+
 /**
  * 连接器节点
  * 一个微小的不可见节点，用于组织结构图的连接线分支
  */
-export const ConnectorNode: React.FC<NodeProps> = ({ data }) => {
+const ConnectorNodeComponent: React.FC<NodeProps> = ({ data }) => {
   const nodeData = data as ConnectorNodeData | undefined;
   const direction = nodeData?.direction || 'down';
-  
-  // 根据方向确定 Handle 位置
+
   let targetPosition: Position;
   let sourcePosition: Position;
-  
+
   switch (direction) {
     case 'up':
       targetPosition = Position.Bottom;
@@ -51,41 +66,24 @@ export const ConnectorNode: React.FC<NodeProps> = ({ data }) => {
       targetPosition = Position.Top;
       sourcePosition = Position.Bottom;
   }
-  
-  // Handle 样式：微小但存在
-  const handleStyle: React.CSSProperties = {
-    width: 1,
-    height: 1,
-    minWidth: 1,
-    minHeight: 1,
-    background: 'transparent',
-    border: 'none',
-  };
-  
+
   return (
-    <div 
-      className="connector-node" 
-      style={{ 
-        width: CONNECTOR_SIZE, 
-        height: CONNECTOR_SIZE,
-        opacity: 0,
-        pointerEvents: 'none',
-      }}
-    >
-      {/* Target handle - 连接到父节点 */}
+    <div className="connector-node" style={CONNECTOR_WRAPPER_STYLE}>
       <Handle
         type="target"
         position={targetPosition}
-        style={handleStyle}
+        style={CONNECTOR_HANDLE_STYLE}
         isConnectable={false}
       />
-      {/* Source handle - 连接到子节点 */}
       <Handle
         type="source"
         position={sourcePosition}
-        style={handleStyle}
+        style={CONNECTOR_HANDLE_STYLE}
         isConnectable={false}
       />
     </div>
   );
 };
+
+export const ConnectorNode = React.memo(ConnectorNodeComponent);
+ConnectorNode.displayName = 'ConnectorNode';

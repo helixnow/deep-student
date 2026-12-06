@@ -59,6 +59,8 @@ export function isCompactionEnabled(config: LayoutConfig): boolean {
 interface LayoutNodeLike {
   id: string;
   position: { x: number; y: number };
+  width?: number;
+  height?: number;
 }
 
 interface Box {
@@ -104,8 +106,14 @@ function nodeBox(
   config: LayoutConfig,
   isRoot: boolean
 ): Box {
-  const width = calculateNodeWidth(node, config, isRoot);
-  const height = calculateNodeHeight(node, isRoot, config);
+  const width =
+    layoutNode && typeof layoutNode.width === 'number' && layoutNode.width > 0
+      ? layoutNode.width
+      : calculateNodeWidth(node, config, isRoot);
+  const height =
+    layoutNode && typeof layoutNode.height === 'number' && layoutNode.height > 0
+      ? layoutNode.height
+      : calculateNodeHeight(node, isRoot, config);
   const x = layoutNode?.position.x ?? 0;
   const y = layoutNode?.position.y ?? 0;
   return { minX: x, maxX: x + width, minY: y, maxY: y + height };
@@ -384,7 +392,10 @@ function compactSubtreeContour(
     };
   }
 
-  if (node.collapsed || !node.children || node.children.length === 0) {
+  if (node.collapsed || !node.children || node.children.length === 0 || depth === MAX_COMPACT_DEPTH) {
+    if (depth === MAX_COMPACT_DEPTH && node.children && node.children.length > 0 && !node.collapsed) {
+      console.warn(`[compactTree] compactSiblingSubtrees depth exceeds limit (${MAX_COMPACT_DEPTH})`);
+    }
     return {
       node,
       ownBox,
@@ -396,10 +407,26 @@ function compactSubtreeContour(
     };
   }
 
-  // 先递归紧凑每个子树内部（返回各子树的压缩上下轮廓）
-  const childrenContours = node.children.map(child =>
-    compactSubtreeContour(child, nodesById, config, false, depth + 1, siblingGap, pendingShifts, boxByNode)
-  );
+  // 先递归紧凑每个已放置子树内部（跳过因深度超限未写入 nodesById 的截断子节点，防止产生 (0,0) 幽灵盒）
+  const childrenContours: SubtreeContour[] = [];
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i];
+    if (!nodesById.has(child.id)) continue;
+    childrenContours.push(
+      compactSubtreeContour(child, nodesById, config, false, depth + 1, siblingGap, pendingShifts, boxByNode)
+    );
+  }
+  if (childrenContours.length === 0) {
+    return {
+      node,
+      ownBox,
+      minX: ownBox.minX,
+      maxX: ownBox.maxX,
+      topContour: ownTop,
+      bottomContour: ownBottom,
+      yOffset: 0,
+    };
+  }
 
   // 同侧分组（与 resolveSubtreeOverlaps 语义一致），避免平衡布局左右分支互相牵拉
   const parentCenterX = (ownBox.minX + ownBox.maxX) / 2;
@@ -416,6 +443,17 @@ function compactSubtreeContour(
   const gapAtDepth = siblingGap * depthGapScale(config, depth);
   const compactGroup = (items: SubtreeContour[]): GroupContourResult | null => {
     if (items.length === 0) return null;
+    // 单子组零拷贝快路径：首元素无前序兄弟可上提（yOffset === 0），直接复用其轮廓数组避免沿单子链逐层全量克隆
+    if (items.length === 1 && items[0].yOffset === 0) {
+      const only = items[0];
+      return {
+        topContour: only.topContour,
+        bottomContour: only.bottomContour,
+        minX: only.minX,
+        maxX: only.maxX,
+      };
+    }
+
     const placedBottom: ContourSpan[] = [];
     let groupMinX = Infinity;
     let groupMaxX = -Infinity;
@@ -465,15 +503,47 @@ function compactSubtreeContour(
     if (ownBottom.length > 0) ownBottom[0].y = ownBox.maxY;
   }
 
-  let combinedTop = ownTop;
-  let combinedBottom = ownBottom;
+  // 以最大组轮廓为原地归并基底，将单段 ownTop/ownBottom 经二分局部插入（O(log |C|)），
+  // 消除单子深链逐层把整条子轮廓全量拷贝导致的 O(N·D) 分配开销
   let minX = ownBox.minX;
   let maxX = ownBox.maxX;
-  for (const group of groupResults) {
-    combinedTop = mergeContours(combinedTop, 0, group.topContour, 0, false);
-    combinedBottom = mergeContours(combinedBottom, 0, group.bottomContour, 0, true);
-    if (group.minX < minX) minX = group.minX;
-    if (group.maxX > maxX) maxX = group.maxX;
+  let combinedTop: ContourSpan[];
+  let combinedBottom: ContourSpan[];
+
+  if (groupResults.length === 0) {
+    combinedTop = ownTop;
+    combinedBottom = ownBottom;
+  } else {
+    let baseIdx = 0;
+    for (let i = 1; i < groupResults.length; i++) {
+      if (groupResults[i].topContour.length > groupResults[baseIdx].topContour.length) {
+        baseIdx = i;
+      }
+    }
+    combinedTop = groupResults[baseIdx].topContour;
+    combinedBottom = groupResults[baseIdx].bottomContour;
+    if (groupResults[baseIdx].minX < minX) minX = groupResults[baseIdx].minX;
+    if (groupResults[baseIdx].maxX > maxX) maxX = groupResults[baseIdx].maxX;
+
+    mergeIntoContourInPlace(combinedTop, ownTop, 0, false);
+    mergeIntoContourInPlace(combinedBottom, ownBottom, 0, true);
+
+    for (let i = 0; i < groupResults.length; i++) {
+      if (i === baseIdx) continue;
+      const g = groupResults[i];
+      if (g.minX < minX) minX = g.minX;
+      if (g.maxX > maxX) maxX = g.maxX;
+      if (g.topContour.length <= combinedTop.length) {
+        mergeIntoContourInPlace(combinedTop, g.topContour, 0, false);
+      } else {
+        combinedTop = mergeContours(combinedTop, 0, g.topContour, 0, false);
+      }
+      if (g.bottomContour.length <= combinedBottom.length) {
+        mergeIntoContourInPlace(combinedBottom, g.bottomContour, 0, true);
+      } else {
+        combinedBottom = mergeContours(combinedBottom, 0, g.bottomContour, 0, true);
+      }
+    }
   }
 
   return {
@@ -520,6 +590,7 @@ function applyPendingShifts(
 
   if (node.collapsed || !node.children || node.children.length === 0) return;
   for (const child of node.children) {
+    if (!nodesById.has(child.id)) continue;
     applyPendingShifts(child, nodesById, pendingShifts, boxByNode, shiftY, depth + 1, outBoxes);
   }
 }

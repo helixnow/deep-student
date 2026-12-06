@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
-import type { Node, NodeChange, OnNodeDrag } from '@xyflow/react';
+import type { Node, NodeChange, OnNodeDrag, Position } from '@xyflow/react';
 import type { LayoutDirection, MindMapNode } from '../../../types';
-import { findNodeById, findParentNode, isDescendantOf } from '../../../utils/node/find';
+import { isDescendantOf } from '../../../utils/node/find';
+import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
 import {
   resolveDropTarget,
   dropOrientationForDirection,
+  buildDropSpatialGrid,
+  queryDropSpatialGrid,
   DROP_TARGET_RADIUS,
+  DROP_GRID_CELL_SIZE,
   type DropMode,
   type DropCandidate,
   type DropOrientation,
+  type DropSpatialGrid,
 } from '../../../utils/dropTarget';
 import {
   computeDropPreview,
@@ -21,9 +26,237 @@ import {
   resolveCanvasDragNodeIds,
 } from '../../../utils/canvasDragSelection';
 
+type StaticNodeHandle = NonNullable<Node['handles']>[number];
+
+const DEFAULT_HANDLE_SIZE = 6;
+const CONNECTOR_HANDLE_SIZE = 1;
+const RF_POS_LEFT = 'left' as Position;
+const RF_POS_RIGHT = 'right' as Position;
+const RF_POS_TOP = 'top' as Position;
+const RF_POS_BOTTOM = 'bottom' as Position;
+
+function toRfPosition(raw: string | undefined, fallback: Position): Position {
+  switch (raw) {
+    case 'left':
+      return RF_POS_LEFT;
+    case 'right':
+      return RF_POS_RIGHT;
+    case 'top':
+      return RF_POS_TOP;
+    case 'bottom':
+      return RF_POS_BOTTOM;
+    default:
+      return fallback;
+  }
+}
+
+function buildBoxEdgeHandle(
+  type: 'source' | 'target',
+  position: Position,
+  width: number,
+  height: number,
+  handleSize = DEFAULT_HANDLE_SIZE,
+  id?: string,
+): StaticNodeHandle {
+  const half = handleSize / 2;
+  switch (position) {
+    case RF_POS_LEFT:
+      return {
+        ...(id ? { id } : {}),
+        type,
+        position,
+        x: -half,
+        y: height / 2 - half,
+        width: handleSize,
+        height: handleSize,
+      };
+    case RF_POS_RIGHT:
+      return {
+        ...(id ? { id } : {}),
+        type,
+        position,
+        x: width - half,
+        y: height / 2 - half,
+        width: handleSize,
+        height: handleSize,
+      };
+    case RF_POS_TOP:
+      return {
+        ...(id ? { id } : {}),
+        type,
+        position,
+        x: width / 2 - half,
+        y: -half,
+        width: handleSize,
+        height: handleSize,
+      };
+    case RF_POS_BOTTOM:
+    default:
+      return {
+        ...(id ? { id } : {}),
+        type,
+        position,
+        x: width / 2 - half,
+        y: height - half,
+        width: handleSize,
+        height: handleSize,
+      };
+  }
+}
+
+function buildUnderlineBranchHandle(
+  type: 'source' | 'target',
+  posStr: string,
+  width: number,
+  height: number,
+): StaticNodeHandle {
+  if (posStr === 'top') {
+    return {
+      type,
+      position: RF_POS_TOP,
+      x: width / 2 - 3,
+      y: -3,
+      width: DEFAULT_HANDLE_SIZE,
+      height: DEFAULT_HANDLE_SIZE,
+    };
+  }
+  if (posStr === 'bottom') {
+    return {
+      type,
+      position: RF_POS_BOTTOM,
+      x: width / 2 - 3,
+      y: height - 2,
+      width: DEFAULT_HANDLE_SIZE,
+      height: DEFAULT_HANDLE_SIZE,
+    };
+  }
+  if (posStr === 'left') {
+    return {
+      type,
+      position: RF_POS_LEFT,
+      x: -3,
+      y: height - 2,
+      width: DEFAULT_HANDLE_SIZE,
+      height: DEFAULT_HANDLE_SIZE,
+    };
+  }
+  return {
+    type,
+    position: RF_POS_RIGHT,
+    x: width - 3,
+    y: height - 2,
+    width: DEFAULT_HANDLE_SIZE,
+    height: DEFAULT_HANDLE_SIZE,
+  };
+}
+
+/**
+ * 为导图节点预计算与 RootNode / BranchNode / ConnectorNode DOM 锚点逐像素一致的静态 handles，
+ * 使 @xyflow/react 的 getNodesInside 在首帧即拥有完整的 handleBounds，避免视口外节点触发 forceInitialRender 挂载回流。
+ */
+export function computeStaticNodeHandles(
+  nodeType: string | undefined,
+  nodeData: Record<string, unknown> | undefined,
+  width: number,
+  height: number,
+): StaticNodeHandle[] {
+  if (nodeType === 'connectorNode') {
+    const dir = (nodeData?.direction as string | undefined) || 'down';
+    const w = width > 0 ? width : 2;
+    const h = height > 0 ? height : 2;
+    switch (dir) {
+      case 'up':
+        return [
+          buildBoxEdgeHandle('target', RF_POS_BOTTOM, w, h, CONNECTOR_HANDLE_SIZE),
+          buildBoxEdgeHandle('source', RF_POS_TOP, w, h, CONNECTOR_HANDLE_SIZE),
+        ];
+      case 'left':
+        return [
+          buildBoxEdgeHandle('target', RF_POS_RIGHT, w, h, CONNECTOR_HANDLE_SIZE),
+          buildBoxEdgeHandle('source', RF_POS_LEFT, w, h, CONNECTOR_HANDLE_SIZE),
+        ];
+      case 'right':
+        return [
+          buildBoxEdgeHandle('target', RF_POS_LEFT, w, h, CONNECTOR_HANDLE_SIZE),
+          buildBoxEdgeHandle('source', RF_POS_RIGHT, w, h, CONNECTOR_HANDLE_SIZE),
+        ];
+      default:
+        return [
+          buildBoxEdgeHandle('target', RF_POS_TOP, w, h, CONNECTOR_HANDLE_SIZE),
+          buildBoxEdgeHandle('source', RF_POS_BOTTOM, w, h, CONNECTOR_HANDLE_SIZE),
+        ];
+    }
+  }
+
+  if (nodeType === 'rootNode' || nodeType === 'root') {
+    const sourcePos = (nodeData?.sourcePosition as string | undefined) || 'right';
+    if (sourcePos === 'both') {
+      return [
+        buildBoxEdgeHandle('source', RF_POS_LEFT, width, height, DEFAULT_HANDLE_SIZE, 'left'),
+        buildBoxEdgeHandle('source', RF_POS_RIGHT, width, height, DEFAULT_HANDLE_SIZE, 'right'),
+      ];
+    }
+    return [
+      buildBoxEdgeHandle(
+        'source',
+        toRfPosition(sourcePos, RF_POS_RIGHT),
+        width,
+        height,
+        DEFAULT_HANDLE_SIZE,
+      ),
+    ];
+  }
+
+  const targetPos = (nodeData?.targetPosition as string | undefined) || 'left';
+  const sourcePos = (nodeData?.sourcePosition as string | undefined) || 'right';
+  const level = typeof nodeData?.level === 'number' ? nodeData.level : 1;
+  const isUnderline = level >= 2;
+
+  if (isUnderline) {
+    return [
+      buildUnderlineBranchHandle('target', targetPos, width, height),
+      buildUnderlineBranchHandle('source', sourcePos, width, height),
+    ];
+  }
+
+  return [
+    buildBoxEdgeHandle(
+      'target',
+      toRfPosition(targetPos, RF_POS_LEFT),
+      width,
+      height,
+      DEFAULT_HANDLE_SIZE,
+    ),
+    buildBoxEdgeHandle(
+      'source',
+      toRfPosition(sourcePos, RF_POS_RIGHT),
+      width,
+      height,
+      DEFAULT_HANDLE_SIZE,
+    ),
+  ];
+}
+
+function canReuseStaticHandles(
+  prevNode: Node,
+  nextType: string | undefined,
+  nextData: Record<string, unknown>,
+  measured: Node['measured'],
+): boolean {
+  if (!prevNode.handles || prevNode.type !== nextType) return false;
+  if (!measuredEqual(prevNode.measured, measured)) return false;
+  const prevData = prevNode.data as Record<string, unknown> | undefined;
+  return (
+    prevData?.sourcePosition === nextData.sourcePosition &&
+    prevData?.targetPosition === nextData.targetPosition &&
+    prevData?.level === nextData.level &&
+    prevData?.direction === nextData.direction
+  );
+}
+
 export interface UseCanvasNodeDragOptions {
   root: MindMapNode;
-  /** 当前视图根节点 ID（分支聚焦时锁死 viewRootId 不可拖拽；默认回退 document.root.id） */
+  /** 当前视图根节点 ID（分支聚焦时锁死 viewRootId 不可拖拽且仅允许作为父级接收子节点；默认回退 document.root.id） */
   effectiveRootId?: string;
   /** 是否禁用节点拖拽（背诵/关联线模式等，拖拽中禁用会立即中断并复位状态） */
   disabled?: boolean;
@@ -34,6 +267,8 @@ export interface UseCanvasNodeDragOptions {
   setFocusedNodeId: (id: string | null) => void;
   moveNodes: (nodeIds: string[], newParentId: string, index: number) => boolean;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
+  /** 单叶节点拖拽时是否仍同步回写 dragPositionOverride（如画布存在归纳大括号需实时跟随） */
+  trackSingleNodePosition?: boolean;
 }
 
 export interface UseCanvasNodeDragResult {
@@ -57,7 +292,7 @@ export interface UseCanvasNodeDragResult {
  * 默认追加到目标节点子节点列表末尾（符合主流导图与用户直觉）。
  */
 export function resolveChildAppendIndex(root: MindMapNode, targetId: string): number {
-  const targetNode = findNodeById(root, targetId);
+  const targetNode = getCachedNodeIndex(root).nodeById.get(targetId);
   return targetNode ? targetNode.children.length : 0;
 }
 
@@ -107,7 +342,8 @@ export function applyDragPositionOverrides<T extends Node>(
   nodes: T[],
   dragPositionOverride: Record<string, { x: number; y: number }>,
 ): T[] {
-  if (Object.keys(dragPositionOverride).length === 0) return nodes;
+  const keys = Object.keys(dragPositionOverride);
+  if (keys.length === 0) return nodes;
   return nodes.map((node) => {
     const posOverride = dragPositionOverride[node.id];
     return posOverride ? { ...node, position: posOverride } : node;
@@ -162,7 +398,7 @@ export interface EnrichCanvasNodesParams {
   excerptNodeTargetId: string | null;
   excerptNodeTargetMerge: boolean;
   spotlightActiveIds: Set<string> | null;
-  branchIndexById: Map<string, number>;
+  branchIndexById: ReadonlyMap<string, number>;
   showMasteryOverlay: boolean;
   masteryStatusByNodeId?: Readonly<Record<string, 'due' | 'struggling' | 'learning' | 'mastered'>>;
   openNodeContextMenu: (nodeId: string, position: { x: number; y: number }) => void;
@@ -172,8 +408,10 @@ export interface EnrichCanvasNodesParams {
 }
 
 /**
- * 组装画布节点展示态：合并拖拽/Agent/摘录/Spotlight 类名，
- * 并通过 WeakMap 缓存注入稳定的 onOpenMenu / branchIndex / FSRS 掌握度，避免击穿 React.memo。
+ * 组装画布节点展示态：
+ * - 合并拖拽/Agent/摘录/Spotlight 类名；
+ * - 预注入估算或实测 measured 与静态 handles，实现 @xyflow/react 零屏外 DOM 首帧挂载；
+ * - 通过 WeakMap 缓存与字段比对结构共享未变节点，避免击穿 React.memo。
  */
 export function enrichCanvasNodes({
   layoutNodes,
@@ -252,8 +490,34 @@ export function enrichCanvasNodes({
     const selected = selectionSet ? selectionSet.has(node.id) : node.id === focusedNodeId;
     const draggable = node.id !== rootId && !isSubtreeOfDragged;
     const className = classes.length > 0 ? classes.join(' ') : undefined;
-    const measured = measuredById?.get(node.id) ?? node.measured;
+
+    const rawMeasured = measuredById?.get(node.id) ?? node.measured;
+    const resolvedWidth =
+      typeof rawMeasured?.width === 'number' && rawMeasured.width > 0
+        ? rawMeasured.width
+        : typeof node.width === 'number' && node.width > 0
+          ? node.width
+          : 100;
+    const resolvedHeight =
+      typeof rawMeasured?.height === 'number' && rawMeasured.height > 0
+        ? rawMeasured.height
+        : typeof node.height === 'number' && node.height > 0
+          ? node.height
+          : 36;
     const prevNode = prevNodesById?.get(node.id);
+    const candidateMeasured =
+      rawMeasured && rawMeasured.width === resolvedWidth && rawMeasured.height === resolvedHeight
+        ? rawMeasured
+        : { width: resolvedWidth, height: resolvedHeight };
+    const resolvedMeasured =
+      prevNode?.measured && measuredEqual(prevNode.measured, candidateMeasured)
+        ? prevNode.measured
+        : candidateMeasured;
+
+    const handles =
+      prevNode && canReuseStaticHandles(prevNode, node.type, data, resolvedMeasured)
+        ? prevNode.handles!
+        : computeStaticNodeHandles(node.type, data, resolvedWidth, resolvedHeight);
 
     if (
       prevNode &&
@@ -267,17 +531,16 @@ export function enrichCanvasNodes({
       prevNode.draggable === draggable &&
       prevNode.className === className &&
       prevNode.style === node.style &&
-      measuredEqual(prevNode.measured, measured)
+      prevNode.measured === resolvedMeasured &&
+      prevNode.handles === handles
     ) {
       return prevNode;
     }
 
-    const resolvedMeasured =
-      prevNode && measuredEqual(prevNode.measured, measured) ? prevNode.measured : measured;
-
     return {
       ...node,
-      ...(resolvedMeasured ? { measured: resolvedMeasured } : {}),
+      measured: resolvedMeasured,
+      handles,
       data,
       selected,
       draggable,
@@ -288,10 +551,9 @@ export function enrichCanvasNodes({
 
 /**
  * 画布节点拖拽编排 Hook：
- * - 多选/子树跟随位移（rAF 节流合帧，避免 mousemove 同步 flushSync 卡顿）
- * - 滞回落点解析（child / sibling-before / sibling-after，方向感知）
- * - ghost 插槽预览（几何去重，非每帧 setState）
- * - 落点提交（子节点模式追加到末尾；兄弟模式插入前后位）
+ * - 拖拽开始一次性构建 250x250 二维空间网格，将落点检索从 O(N) 降为 O(1) 邻域查询
+ * - Leading + rAF 尾部合帧节流，消除高回报率鼠标（240Hz~1000Hz）下的同帧重复计算
+ * - 对当前视图根 effectiveRootId 强制钳制为 child 模式，杜绝分支聚焦下拖至边缘把节点踢出当前视图
  */
 export function useCanvasNodeDrag({
   root,
@@ -304,69 +566,157 @@ export function useCanvasNodeDrag({
   setFocusedNodeId,
   moveNodes,
   prevFocusedNodeIdRef,
+  trackSingleNodePosition = false,
 }: UseCanvasNodeDragOptions): UseCanvasNodeDragResult {
   const lockedRootId = effectiveRootId ?? root.id;
+  const lockedRootIdRef = useRef(lockedRootId);
+  lockedRootIdRef.current = lockedRootId;
+  const trackSingleRef = useRef(trackSingleNodePosition);
+  trackSingleRef.current = trackSingleNodePosition;
+
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [dropMode, setDropMode] = useState<DropMode>('child');
-  // 滞回读取用 ref，避免 onNodeDrag 闭包依赖 drop 状态导致重建
   const dropTargetIdRef = useRef<string | null>(null);
   const dropModeRef = useRef<DropMode>('child');
   const [isDragging, setIsDragging] = useState(false);
   const dragNodeIdRef = useRef<string | null>(null);
   const dragRootIdsRef = useRef<string[]>([]);
   const dragSubtreeIdsRef = useRef<Set<string>>(new Set());
-  // 拖拽 ghost 插槽预览：仅目标/模式变化时更新（dropPreviewEquals 去重），非每帧 setState
+  const spatialGridRef = useRef<DropSpatialGrid | null>(null);
+
   const [dropPreview, setDropPreview] = useState<DropPreviewRect | null>(null);
   const dropPreviewRef = useRef<DropPreviewRect | null>(null);
-  // 多选拖拽数量角标：>1 时跟随被拖节点右上角
   const [dragCount, setDragCount] = useState(0);
   const dragNodeSizeRef = useRef<{ width: number; height: number }>({ width: 100, height: 36 });
   const [dragPositionOverride, setDragPositionOverride] = useState<
     Record<string, { x: number; y: number }>
   >({});
-  // rAF 合帧：mousemove 只写 pending，每帧最多一次 setState，避免 flushSync 卡顿
-  const pendingDragOverrideRef = useRef<Record<string, { x: number; y: number }> | null>(null);
-  const dragRafRef = useRef<number | null>(null);
-  // 拖拽子树：记录所有后代节点相对于被拖节点的偏移
+
+  const pendingDragNodeRef = useRef<Node | null>(null);
+  const dragFrameRafRef = useRef<number | null>(null);
+  const dragSubtreeOffsetsListRef = useRef<Array<{ id: string; dx: number; dy: number }>>([]);
   const dragSubtreeOffsetsRef = useRef<Record<string, { dx: number; dy: number }>>({});
 
-  // 兄弟排列轴：left/right/both 布局兄弟上下排列（vertical），up/down 布局左右排列（horizontal）。
   const dropOrientation = dropOrientationForDirection(effectiveLayoutDirection);
   const dropOrientationRef = useRef(dropOrientation);
   dropOrientationRef.current = dropOrientation;
   const effectiveLayoutDirectionRef = useRef(effectiveLayoutDirection);
   effectiveLayoutDirectionRef.current = effectiveLayoutDirection;
 
-  const flushPendingDragOverride = useCallback(() => {
-    dragRafRef.current = null;
-    const pending = pendingDragOverrideRef.current;
-    if (!pending) return;
-    pendingDragOverrideRef.current = null;
-    setDragPositionOverride(pending);
-  }, []);
+  const evaluateDropForNode = useCallback(
+    (draggedNode: Node) => {
+      const dragId = dragNodeIdRef.current;
+      if (!dragId) return;
+      const dragPos = draggedNode.position;
+      const dragW = draggedNode.measured?.width || draggedNode.width || 100;
+      const dragH = draggedNode.measured?.height || draggedNode.height || 36;
+      const dragCenterX = dragPos.x + dragW / 2;
+      const dragCenterY = dragPos.y + dragH / 2;
 
-  const scheduleDragOverride = useCallback(
-    (next: Record<string, { x: number; y: number }>) => {
-      pendingDragOverrideRef.current = next;
-      if (dragRafRef.current != null) return;
-      dragRafRef.current = requestAnimationFrame(flushPendingDragOverride);
+      let candidates: DropCandidate[];
+      const grid = spatialGridRef.current;
+      if (grid) {
+        candidates = queryDropSpatialGrid(grid, dragCenterX, dragCenterY, DROP_TARGET_RADIUS);
+      } else {
+        const allNodes = getNodes();
+        const offsets = dragSubtreeOffsetsRef.current;
+        const dragSubtreeIds = dragSubtreeIdsRef.current;
+        candidates = [];
+        for (let i = 0; i < allNodes.length; i += 1) {
+          const n = allNodes[i]!;
+          if (n.id === dragId || n.id in offsets || dragSubtreeIds.has(n.id)) continue;
+          const width = n.measured?.width || n.width || 100;
+          const height = n.measured?.height || n.height || 36;
+          if (
+            Math.abs(dragCenterX - (n.position.x + width / 2)) > DROP_TARGET_RADIUS ||
+            Math.abs(dragCenterY - (n.position.y + height / 2)) > DROP_TARGET_RADIUS
+          ) {
+            continue;
+          }
+          candidates.push({ id: n.id, x: n.position.x, y: n.position.y, width, height });
+        }
+      }
+
+      const resolved = resolveDropTarget({
+        dragCenterX,
+        dragCenterY,
+        candidates,
+        previousTargetId: dropTargetIdRef.current,
+        previousMode: dropModeRef.current,
+        orientation: dropOrientationRef.current,
+        lockedChildOnlyId: lockedRootIdRef.current,
+      });
+
+      if (resolved.targetId !== dropTargetIdRef.current) {
+        dropTargetIdRef.current = resolved.targetId;
+        setDropTargetId(resolved.targetId);
+      }
+      if (resolved.targetId) {
+        if (resolved.mode !== dropModeRef.current) {
+          dropModeRef.current = resolved.mode;
+          setDropMode(resolved.mode);
+        }
+      } else if (dropModeRef.current !== 'child') {
+        dropModeRef.current = 'child';
+        setDropMode('child');
+      }
+
+      let nextPreview: DropPreviewRect | null = null;
+      if (resolved.targetId) {
+        const target =
+          grid?.byId.get(resolved.targetId) ??
+          candidates.find((c) => c.id === resolved.targetId);
+        if (target) {
+          nextPreview = computeDropPreview({
+            target,
+            mode: resolved.mode,
+            orientation: dropOrientationRef.current,
+            layoutDirection: effectiveLayoutDirectionRef.current,
+            dragCenterX,
+            dragCenterY,
+          });
+        }
+      }
+      if (!dropPreviewEquals(dropPreviewRef.current, nextPreview)) {
+        dropPreviewRef.current = nextPreview;
+        setDropPreview(nextPreview);
+      }
     },
-    [flushPendingDragOverride],
+    [getNodes],
   );
 
-  const cancelPendingDragOverride = useCallback(() => {
-    if (dragRafRef.current != null) {
-      cancelAnimationFrame(dragRafRef.current);
-      dragRafRef.current = null;
+  const commitDragPositionForNode = useCallback((draggedNode: Node) => {
+    const dragId = dragNodeIdRef.current;
+    if (!dragId) return;
+    const offsetList = dragSubtreeOffsetsListRef.current;
+    const needsOverride =
+      offsetList.length > 0 || dragRootIdsRef.current.length > 1 || trackSingleRef.current;
+    if (!needsOverride) return;
+
+    const dragPos = draggedNode.position;
+    const next: Record<string, { x: number; y: number }> = { [dragId]: dragPos };
+    for (let i = 0; i < offsetList.length; i += 1) {
+      const item = offsetList[i]!;
+      next[item.id] = { x: dragPos.x + item.dx, y: dragPos.y + item.dy };
     }
-    pendingDragOverrideRef.current = null;
+    setDragPositionOverride(next);
+  }, []);
+
+  const cancelPendingDragOverride = useCallback(() => {
+    if (dragFrameRafRef.current != null) {
+      cancelAnimationFrame(dragFrameRafRef.current);
+      dragFrameRafRef.current = null;
+    }
+    pendingDragNodeRef.current = null;
   }, []);
 
   const resetDragState = useCallback(() => {
     dragNodeIdRef.current = null;
     dragRootIdsRef.current = [];
     dragSubtreeIdsRef.current = new Set();
+    dragSubtreeOffsetsListRef.current = [];
     dragSubtreeOffsetsRef.current = {};
+    spatialGridRef.current = null;
     cancelPendingDragOverride();
     dropTargetIdRef.current = null;
     dropModeRef.current = 'child';
@@ -381,7 +731,7 @@ export function useCanvasNodeDrag({
 
   useEffect(() => () => cancelPendingDragOverride(), [cancelPendingDragOverride]);
 
-  // 拖拽中断清理：窗口失焦或按下 Escape 时立即复位所有拖拽状态，避免残留悬空幽灵线与位置覆写
+  // 拖拽中断清理：窗口失焦或按下 Escape 时立即复位所有拖拽状态，并终止底层 d3-drag 会话
   useEffect(() => {
     if (!isDragging) return;
     const handleBlur = () => {
@@ -392,6 +742,9 @@ export function useCanvasNodeDrag({
         event.preventDefault();
         event.stopPropagation();
         resetDragState();
+        if (typeof MouseEvent === 'function') {
+          window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        }
       }
     };
     window.addEventListener('blur', handleBlur);
@@ -410,7 +763,7 @@ export function useCanvasNodeDrag({
       return;
     }
     const draggedId = dragNodeIdRef.current;
-    if (draggedId && !findNodeById(root, draggedId)) {
+    if (draggedId && !getCachedNodeIndex(root).nodeById.has(draggedId)) {
       resetDragState();
     }
   }, [isDragging, disabled, root, resetDragState]);
@@ -418,7 +771,6 @@ export function useCanvasNodeDrag({
   const onNodeDragStart = useCallback<OnNodeDrag>(
     (_, node) => {
       if (disabled || node.id === lockedRootId) return;
-      // 拖拽选中不强制居中
       prevFocusedNodeIdRef.current = node.id;
       const dragRootIds = resolveCanvasDragNodeIds(root, selection, node.id);
       if (!selection.includes(node.id)) setSelection([node.id]);
@@ -432,35 +784,57 @@ export function useCanvasNodeDrag({
       setDropTargetId(null);
       setDropMode('child');
       setIsDragging(true);
-      // 多选拖拽角标 + 角标定位所需的节点尺寸
       setDragCount(dragRootIds.length);
       dragNodeSizeRef.current = {
-        width: node.measured?.width || 100,
-        height: node.measured?.height || 36,
+        width: node.measured?.width || node.width || 100,
+        height: node.measured?.height || node.height || 36,
       };
       dropPreviewRef.current = null;
       setDropPreview(null);
 
-      // 收集所有后代节点的相对偏移，使子树跟随拖拽（先建索引 O(n) 避免 O(n²)）
+      // 一次扫描同时收集：(a) 后代偏移列表与字典；(b) 非拖拽子树节点的二维空间哈希网格
       const allNodes = getNodes();
-      const nodeById = new Map(allNodes.map((n) => [n.id, n]));
+      const nodeById = new Map<string, Node>();
+      const staticCandidates: DropCandidate[] = [];
+      for (let i = 0; i < allNodes.length; i += 1) {
+        const n = allNodes[i]!;
+        nodeById.set(n.id, n);
+        if (n.id === node.id || draggedTreeIds.has(n.id) || n.type === 'connectorNode') {
+          continue;
+        }
+        staticCandidates.push({
+          id: n.id,
+          x: n.position.x,
+          y: n.position.y,
+          width: n.measured?.width || n.width || 100,
+          height: n.measured?.height || n.height || 36,
+        });
+      }
+      spatialGridRef.current = buildDropSpatialGrid(staticCandidates, DROP_GRID_CELL_SIZE);
+
       const offsets: Record<string, { dx: number; dy: number }> = {};
+      const offsetList: Array<{ id: string; dx: number; dy: number }> = [];
       const overrides: Record<string, { x: number; y: number }> = { [node.id]: node.position };
 
       for (const draggedId of draggedTreeIds) {
         if (draggedId === node.id) continue;
         const layoutNode = nodeById.get(draggedId);
         if (!layoutNode) continue;
-        offsets[draggedId] = {
-          dx: layoutNode.position.x - node.position.x,
-          dy: layoutNode.position.y - node.position.y,
-        };
+        const dx = layoutNode.position.x - node.position.x;
+        const dy = layoutNode.position.y - node.position.y;
+        offsets[draggedId] = { dx, dy };
+        offsetList.push({ id: draggedId, dx, dy });
         overrides[draggedId] = layoutNode.position;
       }
 
       dragSubtreeOffsetsRef.current = offsets;
+      dragSubtreeOffsetsListRef.current = offsetList;
       cancelPendingDragOverride();
-      setDragPositionOverride(overrides);
+      if (offsetList.length > 0 || dragRootIds.length > 1 || trackSingleRef.current) {
+        setDragPositionOverride(overrides);
+      } else {
+        setDragPositionOverride({});
+      }
     },
     [
       root,
@@ -478,112 +852,58 @@ export function useCanvasNodeDrag({
   const onNodeDrag = useCallback<OnNodeDrag>(
     (_, draggedNode) => {
       if (!dragNodeIdRef.current) return;
-      const dragId = dragNodeIdRef.current;
-      const dragPos = draggedNode.position;
-      const offsets = dragSubtreeOffsetsRef.current;
-
-      // rAF 合帧更新子树位置
-      const next: Record<string, { x: number; y: number }> = { [dragId]: dragPos };
-      for (const [childId, offset] of Object.entries(offsets)) {
-        next[childId] = { x: dragPos.x + offset.dx, y: dragPos.y + offset.dy };
-      }
-      scheduleDragOverride(next);
-
-      const allNodes = getNodes();
-      const dragW = draggedNode.measured?.width || 100;
-      const dragH = draggedNode.measured?.height || 36;
-      const dragCenterX = dragPos.x + dragW / 2;
-      const dragCenterY = dragPos.y + dragH / 2;
-      const dragSubtreeIds = dragSubtreeIdsRef.current;
-
-      const candidates: DropCandidate[] = [];
-      for (const n of allNodes) {
-        if (n.id === dragId) continue;
-        if (n.id in offsets) continue;
-        if (dragSubtreeIds.has(n.id)) continue;
-
-        const width = n.measured?.width || 100;
-        const height = n.measured?.height || 36;
-        if (
-          Math.abs(dragCenterX - (n.position.x + width / 2)) > DROP_TARGET_RADIUS ||
-          Math.abs(dragCenterY - (n.position.y + height / 2)) > DROP_TARGET_RADIUS
-        ) {
-          continue;
-        }
-
-        candidates.push({
-          id: n.id,
-          x: n.position.x,
-          y: n.position.y,
-          width,
-          height,
+      // 首事件立即做一次 O(1) 网格落点评估保证零延迟反馈，同帧后续高频指针事件合并到下一 rAF 统一处理
+      if (dragFrameRafRef.current == null) {
+        evaluateDropForNode(draggedNode);
+        pendingDragNodeRef.current = draggedNode;
+        dragFrameRafRef.current = requestAnimationFrame(() => {
+          dragFrameRafRef.current = null;
+          const latest = pendingDragNodeRef.current;
+          pendingDragNodeRef.current = null;
+          if (!latest) return;
+          commitDragPositionForNode(latest);
+          if (latest !== draggedNode) {
+            evaluateDropForNode(latest);
+          }
         });
+        return;
       }
-
-      const resolved = resolveDropTarget({
-        dragCenterX,
-        dragCenterY,
-        candidates,
-        previousTargetId: dropTargetIdRef.current,
-        previousMode: dropModeRef.current,
-        orientation: dropOrientationRef.current,
-      });
-
-      if (resolved.targetId !== dropTargetIdRef.current) {
-        dropTargetIdRef.current = resolved.targetId;
-        setDropTargetId(resolved.targetId);
-      }
-      if (resolved.targetId) {
-        if (resolved.mode !== dropModeRef.current) {
-          dropModeRef.current = resolved.mode;
-          setDropMode(resolved.mode);
-        }
-      } else if (dropModeRef.current !== 'child') {
-        dropModeRef.current = 'child';
-        setDropMode('child');
-      }
-
-      // ghost 插槽预览：算出预计插入位置的指示线；仅几何变化时 setState
-      let nextPreview: DropPreviewRect | null = null;
-      if (resolved.targetId) {
-        const target = candidates.find((c) => c.id === resolved.targetId);
-        if (target) {
-          nextPreview = computeDropPreview({
-            target,
-            mode: resolved.mode,
-            orientation: dropOrientationRef.current,
-            layoutDirection: effectiveLayoutDirectionRef.current,
-            dragCenterX,
-            dragCenterY,
-          });
-        }
-      }
-      if (!dropPreviewEquals(dropPreviewRef.current, nextPreview)) {
-        dropPreviewRef.current = nextPreview;
-        setDropPreview(nextPreview);
-      }
+      pendingDragNodeRef.current = draggedNode;
     },
-    [getNodes, scheduleDragOverride],
+    [commitDragPositionForNode, evaluateDropForNode],
   );
 
   const onNodeDragStop = useCallback<OnNodeDrag>(() => {
+    // 若最后一帧仍有尚未冲刷的指针采样，先同步评估落点确保快速甩放准确命中
+    if (pendingDragNodeRef.current) {
+      const lastPending = pendingDragNodeRef.current;
+      pendingDragNodeRef.current = null;
+      evaluateDropForNode(lastPending);
+    }
+
     const draggedId = dragNodeIdRef.current;
     const draggedRootIds = dragRootIdsRef.current;
-    // 用 ref 而非 React state，避免最后一帧滞回未 flush 时落到旧目标
+    const draggedSubtreeIds = dragSubtreeIdsRef.current;
     const finalTargetId = dropTargetIdRef.current;
-    const finalMode = dropModeRef.current;
+    const finalMode =
+      finalTargetId === lockedRootIdRef.current ? 'child' : dropModeRef.current;
 
     resetDragState();
 
     if (draggedId && finalTargetId && draggedId !== finalTargetId) {
-      if (!isDescendantOf(root, draggedId, finalTargetId)) {
+      const isInvalidSelfDrop =
+        draggedSubtreeIds.size > 0
+          ? draggedSubtreeIds.has(finalTargetId)
+          : isDescendantOf(root, draggedId, finalTargetId);
+      if (!isInvalidSelfDrop) {
         const idsToMove = draggedRootIds.length > 0 ? draggedRootIds : [draggedId];
         if (finalMode === 'child') {
           moveNodes(idsToMove, finalTargetId, resolveChildAppendIndex(root, finalTargetId));
         } else {
-          const parent = findParentNode(root, finalTargetId);
-          if (parent) {
-            const idx = parent.children.findIndex((c) => c.id === finalTargetId);
+          const indexCache = getCachedNodeIndex(root);
+          const parent = indexCache.parentById.get(finalTargetId) ?? null;
+          const idx = indexCache.indexById.get(finalTargetId);
+          if (parent && idx !== undefined) {
             const insertIdx = finalMode === 'sibling-before' ? idx : idx + 1;
             moveNodes(idsToMove, parent.id, insertIdx);
           } else {
@@ -592,7 +912,7 @@ export function useCanvasNodeDrag({
         }
       }
     }
-  }, [root, moveNodes, resetDragState]);
+  }, [root, moveNodes, resetDragState, evaluateDropForNode]);
 
   return {
     isDragging,

@@ -4,6 +4,8 @@ import { createMindMapStore, type MindMapStoreApi } from '../../../store/mindmap
 import type { MindMapDocument, MindMapNode } from '../../../types';
 import {
   OUTLINE_STRUCTURE_FLAG as F,
+  canOutdentOutlineNode,
+  filterOutdentableNodeIds,
   getOutlineStructureFlags,
   runOutlineStructureAction,
   toggleOutlineSelection,
@@ -23,7 +25,11 @@ function doc(): MindMapDocument {
           id: 'a',
           text: 'A',
           children: [
-            { id: 'a1', text: 'A1', children: [] },
+            {
+              id: 'a1',
+              text: 'A1',
+              children: [{ id: 'a1_sub', text: 'A1-sub', children: [] }],
+            },
             { id: 'a2', text: 'A2', children: [] },
           ],
         },
@@ -93,6 +99,19 @@ describe('getOutlineStructureFlags', () => {
   it('unknown node yields no actions', () => {
     expect(getOutlineStructureFlags(doc().root, 'missing')).toBe(0);
   });
+
+  it('viewRootId focus boundary: disables outdent on direct children of viewRootId and all actions on viewRootId itself', () => {
+    const root = doc().root;
+    // 'a' itself is the zoomed focus root -> no structure actions allowed
+    expect(getOutlineStructureFlags(root, 'a', 'a')).toBe(0);
+    // 'a2' is a direct child of zoomed 'a' -> can indent & moveUp, CANNOT outdent out of 'a'
+    expect(getOutlineStructureFlags(root, 'a2', 'a')).toBe(F.indent | F.moveUp);
+    // 'a1_sub' is depth 2 inside zoomed 'a' -> CAN outdent to become child of 'a'
+    expect(getOutlineStructureFlags(root, 'a1_sub', 'a')).toBe(F.outdent);
+    expect(canOutdentOutlineNode(root, 'a1', 'a')).toBe(false);
+    expect(canOutdentOutlineNode(root, 'a1_sub', 'a')).toBe(true);
+    expect(filterOutdentableNodeIds(root, ['a', 'a1', 'a2', 'a1_sub'], 'a')).toEqual(['a1_sub']);
+  });
 });
 
 describe('runOutlineStructureAction (shared with keyboard shortcuts)', () => {
@@ -108,9 +127,20 @@ describe('runOutlineStructureAction (shared with keyboard shortcuts)', () => {
     run(store, 'outdent', 'a1');
     expect(childIds(store.getState().document.root)).toEqual(['a', 'a1', 'b', 'c']);
     // 反缩进语义：原后续同级被收养
-    expect(childIds(find(store, 'a1'))).toEqual(['a2']);
+    expect(childIds(find(store, 'a1'))).toEqual(['a1_sub', 'a2']);
     store.getState().undo();
     expect(childIds(find(store, 'a'))).toEqual(['a1', 'a2']);
+  });
+
+  it('prevents outdenting a direct child out of the active viewRootId scope', () => {
+    const store = mountStore();
+    store.getState().setViewRootId('a');
+    run(store, 'outdent', 'a1');
+    // 'a1' remains inside 'a' rather than escaping to root
+    expect(childIds(find(store, 'a'))).toEqual(['a1', 'a2']);
+    // deeper descendant 'a1_sub' can still outdent into 'a'
+    run(store, 'outdent', 'a1_sub');
+    expect(childIds(find(store, 'a'))).toEqual(['a1', 'a1_sub', 'a2']);
   });
 
   it('move up / move down reorder within the same parent', () => {

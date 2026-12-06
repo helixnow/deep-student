@@ -14,11 +14,12 @@ import {
   calculateSubtreeHeight,
   calculateNodeWidth,
   calculateNodeHeight,
-  calculateBounds,
+  calculatePlacedNodesBounds,
   resolveSubtreeOverlaps,
   recenterParents,
   normalizeLayoutRoot,
 } from '../../utils/layout/helpers';
+import { isTreeDepthExceeded } from '../../utils/layout/countDescendants';
 import { BaseLayoutEngine, MAX_TREE_DEPTH } from '../base/LayoutEngine';
 
 /** 逻辑图平衡布局节点数据类型 */
@@ -129,21 +130,8 @@ export class LogicBalancedLayoutEngine extends BaseLayoutEngine {
     root = normalizeLayoutRoot(root);
     const nodes: Node<LogicBalancedNodeData>[] = [];
     const edges: Edge[] = [];
-    const mindmapNodeById = new Map<string, MindMapNode>();
-    // 深度超限截断标记（随 bounds 返回，供上层提示）
-    let truncated = false;
-
-    // ★ P0 修复：添加深度限制，防止栈溢出
-    const collectMindMapNode = (current: MindMapNode, depth: number = 0) => {
-      if (depth > MAX_TREE_DEPTH) {
-        console.warn(`[LogicBalancedLayoutEngine] Tree depth exceeds limit (${MAX_TREE_DEPTH})`);
-        truncated = true;
-        return;
-      }
-      mindmapNodeById.set(current.id, current);
-      current.children?.forEach(child => collectMindMapNode(child, depth + 1));
-    };
-    collectMindMapNode(root, 0);
+    // 深度超限截断标记（随 bounds 返回，供上层提示；折叠深树由 countDescendants 缓存 O(1) 兜底检测）
+    let truncated = isTreeDepthExceeded(root);
 
     // 根节点
     const rootWidth = calculateNodeWidth(root, config, true);
@@ -345,16 +333,9 @@ export class LogicBalancedLayoutEngine extends BaseLayoutEngine {
     resolveSubtreeOverlaps(root, nodesById, config, true);
     recenterParents(root, nodesById, config, true);
 
-    // 计算边界（直接查原始节点，避免用 data 拼装的伪节点丢失 refs 等高度因素）
-    const layoutBoxes = nodes.map(node => {
-      const mmNode = mindmapNodeById.get(node.id);
-      const isRootNode = !!node.data?.isRoot || node.type === 'rootNode';
-      const width = mmNode ? calculateNodeWidth(mmNode, config, isRootNode) : config.nodeMinWidth;
-      const height = mmNode ? calculateNodeHeight(mmNode, isRootNode, config) : config.nodeHeight;
-      return { x: node.position.x, y: node.position.y, width, height };
-    });
+    // 直接从已布局节点的最终坐标与自身尺寸单趟计算边界
     const bounds: LayoutBoundsWithMeta = {
-      ...calculateBounds(layoutBoxes),
+      ...calculatePlacedNodesBounds(nodes),
       ...(truncated ? { truncated: true } : {}),
     };
 

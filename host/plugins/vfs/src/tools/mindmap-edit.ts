@@ -15,7 +15,14 @@ const MAX_SUMMARY_LABEL_CHARS = 240;
 
 export function sanitizeMindmapSummaries(value: unknown, log: ResourceToolContext['services']['logger']): void {
   const doc = recordOf(value);
-  if (doc === null || !Object.hasOwn(doc, 'root')) return;
+  if (doc === null || !Object.hasOwn(doc, 'root') || !Object.hasOwn(doc, 'summaries')) return;
+  const raw = doc.summaries;
+  delete doc.summaries;
+  if (!Array.isArray(raw)) {
+    log.warn('[BuiltinResourceExecutor] mindmap summaries is not an array; dropping field');
+    return;
+  }
+  if (raw.length === 0) return;
   const childIdsByParent = new Map<string, string[]>();
   const collect = (nodeValue: unknown, depth: number) => {
     if (depth > 100) return;
@@ -32,13 +39,6 @@ export function sanitizeMindmapSummaries(value: unknown, log: ResourceToolContex
     if (id !== '') childIdsByParent.set(id, childIds);
   };
   collect(doc.root, 0);
-  if (!Object.hasOwn(doc, 'summaries')) return;
-  const raw = doc.summaries;
-  delete doc.summaries;
-  if (!Array.isArray(raw)) {
-    log.warn('[BuiltinResourceExecutor] mindmap summaries is not an array; dropping field');
-    return;
-  }
   const reservedExplicitIds = new Set<string>();
   for (const item of raw) {
     const rawId = rustTrim(valueString(recordOf(item)?.id) ?? '');
@@ -181,12 +181,12 @@ export async function editToolMindmap(
   if (operations.length === 0 && associations === null && summaries === null) return { success: true, appliedCount: 0, totalOperations: 0 };
   services.logger.info('[BuiltinResourceExecutor] mindmap_edit_nodes: id=%s, ops=%d, associations=%s, summaries=%s', id, operations.length, associations?.length ?? null, summaries?.length ?? null);
   if (associations === null && summaries === null) { const frontend = await tryFrontend(ctx, toolCallId, id, operations); if (frontend !== null) return frontend; }
-  const start = performance.now(), repo = toolVfsRepos(services).mindmaps, db = toolVfsDatabase(services).getConnSafe();
+  const start = performance.now(), repos = toolVfsRepos(services), repo = repos.mindmaps, db = toolVfsDatabase(services).getConnSafe();
   let mindmap;
   try { mindmap = repo.getMindmap(db, id); } catch (error) { throw new Error(`Failed to get mindmap: ${detail(error)}`); }
   if (mindmap === null) throw new Error(`Mindmap not found: ${id}. 请先调用 resource_list(type="mindmap") 确认导图存在。`);
-  let content;
-  try { content = repo.getMindmapContent(db, id); } catch (error) { throw new Error(`Failed to get mindmap content: ${detail(error)}`); }
+  let content: string | null;
+  try { content = repos.resources.getResource(db, mindmap.resourceId)?.data ?? null; } catch (error) { throw new Error(`Failed to get mindmap content: ${detail(error)}`); }
   if (content === null) throw new Error(`Mindmap content is empty: ${id}`);
   let doc: unknown;
   try { doc = parseSerdeJson(content); } catch (error) { throw new Error(`Failed to parse mindmap content JSON: ${detail(error)}`); }
@@ -215,29 +215,29 @@ export async function editToolMindmap(
       sanitizeMindmapSummaries(object, services.logger);
     }
   }
+  let updatedMindmap = mindmap;
+  let afterVersion = null;
   if (applied > 0 || associationsUpdated || summariesUpdated) {
-    let updated;
-    try { updated = repo.updateMindmap(db, id, { content: JSON.stringify(doc), expectedUpdatedAt: mindmap.updatedAt, versionSource: 'chat_edit_nodes' }); }
-    catch (error) { throw new Error(`Failed to save mindmap after edit: ${detail(error)}`); }
-    const node = mindmapToDstuNode(updated);
+    try {
+      [updatedMindmap, afterVersion] = repo.updateMindmapReturningVersion(
+        db,
+        id,
+        { content: JSON.stringify(doc), expectedUpdatedAt: mindmap.updatedAt, versionSource: 'chat_edit_nodes' },
+        true,
+      );
+    } catch (error) { throw new Error(`Failed to save mindmap after edit: ${detail(error)}`); }
+    const node = mindmapToDstuNode(updatedMindmap);
     emitDstuWatchEvent({ database: toolVfsDatabase(services), log: services.logger, emit: (name, payload) => services.backendEvents.emit(name, payload) }, updatedEvent(node.path, node));
   }
   const durationMs = Math.floor(performance.now() - start);
   services.logger.info('[BuiltinResourceExecutor] mindmap_edit_nodes completed: id=%s, applied=%d/%d in %dms', id, applied, operations.length, durationMs);
   const result: Record<string, unknown> = { success: errors.length === 0, appliedCount: applied, totalOperations: operations.length, associationsUpdated, summariesUpdated, durationMs,
     mode: 'backend', plane: 'backend', delegated: false, message: '导图未打开/桌面未就绪，已直接写入后端（OCC + 版本快照）', ...(errors.length === 0 ? {} : { errors }) };
-  if (applied > 0 || associationsUpdated || summariesUpdated) {
-    let finalContent: string | null;
-    try { finalContent = repo.getMindmapContent(db, id); } catch { finalContent = null; }
-    if (finalContent !== null) {
-      let title: string;
-      try { title = repo.getMindmap(db, id)?.title ?? '思维导图'; } catch { title = '思维导图'; }
-      try {
-        const version = repo.createVersion(db, id, finalContent, title, null, 'chat_edit_nodes');
-        result.versionId = version.versionId; result.citation = `[思维导图:${version.versionId}:${title}]`;
-        result.hint = '请在回复中使用上方 citation 字段的引用文本，让用户可以点击查看编辑后的导图。';
-      } catch (error) { services.logger.warn('[BuiltinResourceExecutor] Failed to create post-edit version for mindmap %s: %s', id, detail(error)); }
-    }
+  if (afterVersion !== null) {
+    const title = updatedMindmap.title || '思维导图';
+    result.versionId = afterVersion.versionId;
+    result.citation = `[思维导图:${afterVersion.versionId}:${title}]`;
+    result.hint = '请在回复中使用上方 citation 字段的引用文本，让用户可以点击查看编辑后的导图。';
   }
   return result;
 }

@@ -19,8 +19,21 @@ import {
 import {
   resolveChildAppendIndex,
   enrichCanvasNodes,
+  computeStaticNodeHandles,
   useCanvasNodeDrag,
 } from '../hooks/useCanvasNodeDrag';
+import {
+  useCanvasPointerHandlers,
+  useOffscreenEditViewportRescue,
+} from '../hooks/useCanvasPointerHandlers';
+import { EMPTY_ASSOCIATION_EDGES } from '../hooks/useCanvasAssociationMode';
+import { buildDropSpatialGrid, queryDropSpatialGrid } from '../../../utils/dropTarget';
+import { collapseDeepBranchesForEmbedPreview } from '../MindMapEmbed';
+import {
+  buildInitialXmindCollapsedIds,
+  flattenVisibleXmindRows,
+  type XmindPreviewNode,
+} from '@/features/learning-hub/apps/views/XmindPreview';
 import {
   buildCanvasThemeVars,
   useCanvasZoomShortcuts,
@@ -882,6 +895,360 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
       });
       // Targets final layout coordinates (500 + 60, 300 + 20) instead of mid-animation (10, 20)
       expect(setCenter).toHaveBeenCalledWith(560, 320, expect.objectContaining({ zoom: 0.85 }));
+    });
+  });
+
+  describe('6. Track 2 virtualization, static handles, spatial grid & embed hardening', () => {
+    it('keeps onlyRenderVisibleElements={!isExporting} active during editing and rescues offscreen edited nodes synchronously', () => {
+      const canvasSource = readFileSync(
+        resolve(process.cwd(), 'src/features/mindmap/components/mindmap/MindMapCanvas.tsx'),
+        'utf-8',
+      );
+      expect(canvasSource).toContain('onlyRenderVisibleElements={!isExporting}');
+      expect(canvasSource).not.toContain('!editingNodeId && !editingNoteNodeId');
+      expect(canvasSource).not.toContain('prevMeasureScopeRef.current.layoutDirection !== layoutDirection');
+
+      const setCenter = vi.fn();
+      const offscreenNode: Node = {
+        id: 'offscreen-edit',
+        position: { x: 2400, y: 1800 },
+        width: 140,
+        height: 40,
+        data: {},
+      };
+      const visibleNode: Node = {
+        id: 'visible-edit',
+        position: { x: 120, y: 100 },
+        width: 120,
+        height: 40,
+        data: {},
+      };
+      const layoutNodeById = new Map<string, Node>([
+        ['offscreen-edit', offscreenNode],
+        ['visible-edit', visibleNode],
+      ]);
+      const rfMock = {
+        getNodes: () => [offscreenNode, visibleNode],
+        getZoom: () => 0.7,
+        flowToScreenPosition: (p: { x: number; y: number }) => p,
+        setCenter,
+      } as unknown as ReactFlowInstance;
+
+      function RescueHarness({
+        editingNodeId = null as string | null,
+        editingNoteNodeId = null as string | null,
+      }) {
+        const containerRef = useRef<HTMLDivElement>(null);
+        const rfMeasuredRef = useRef(new Map<string, { width: number; height: number }>());
+        React.useLayoutEffect(() => {
+          if (containerRef.current) {
+            containerRef.current.getBoundingClientRect = () =>
+              ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 } as DOMRect);
+          }
+        }, []);
+        useOffscreenEditViewportRescue({
+          editingNodeId,
+          editingNoteNodeId,
+          isCanvasReady: true,
+          canvasContainerRef: containerRef,
+          layoutNodeById,
+          rfMeasuredRef,
+          reactFlowInstance: rfMock,
+        });
+        return <div ref={containerRef} />;
+      }
+
+      const { rerender } = render(<RescueHarness editingNodeId="visible-edit" />);
+      expect(setCenter).not.toHaveBeenCalled();
+
+      rerender(<RescueHarness editingNodeId="offscreen-edit" />);
+      expect(setCenter).toHaveBeenCalledWith(
+        2470,
+        1820,
+        expect.objectContaining({ zoom: 0.85, duration: 0 }),
+      );
+
+      setCenter.mockClear();
+      rerender(<RescueHarness editingNoteNodeId="offscreen-edit" />);
+      expect(setCenter).not.toHaveBeenCalled(); // same active target already rescued
+      rerender(<RescueHarness editingNoteNodeId={null} />);
+      rerender(<RescueHarness editingNoteNodeId="offscreen-edit" />);
+      expect(setCenter).toHaveBeenCalledTimes(1);
+    });
+
+    it('precomputes deterministic measured and static handles for rootNode (both/single), branchNode (box/underline), and connectorNode while preserving reference stability', () => {
+      const bothHandles = computeStaticNodeHandles('rootNode', { sourcePosition: 'both' }, 160, 48);
+      expect(bothHandles).toHaveLength(2);
+      expect(bothHandles[0]).toMatchObject({ id: 'left', type: 'source', position: 'left' });
+      expect(bothHandles[1]).toMatchObject({ id: 'right', type: 'source', position: 'right' });
+
+      const underlineHandles = computeStaticNodeHandles(
+        'branchNode',
+        { level: 2, targetPosition: 'left', sourcePosition: 'right' },
+        120,
+        34,
+      );
+      expect(underlineHandles).toHaveLength(2);
+      expect(underlineHandles[0].y).toBe(32);
+      expect(underlineHandles[1].y).toBe(32);
+
+      const connectorHandles = computeStaticNodeHandles('connectorNode', { direction: 'down' }, 2, 2);
+      expect(connectorHandles).toHaveLength(2);
+      expect(connectorHandles[0].position).toBe('top');
+      expect(connectorHandles[1].position).toBe('bottom');
+
+      const root = createSampleTree();
+      const { nodes } = createSampleFlowGraph();
+      const branchIndexById = computeBranchIndexMap(root, null);
+      const cache = new WeakMap<object, Record<string, unknown>>();
+      const openMenu = vi.fn();
+
+      const first = enrichCanvasNodes({
+        layoutNodes: nodes.map((n) => ({ ...n, width: 120, height: 38 })),
+        rootId: 'root',
+        focusedNodeId: 'b1',
+        selection: ['b1'],
+        agentEnteringIds: new Set(),
+        agentExitingIds: new Set(),
+        agentUpdatedIds: new Set(),
+        isDragging: false,
+        dragNodeId: null,
+        dragSubtreeOffsets: {},
+        dropTargetId: null,
+        dropMode: 'child',
+        dropOrientation: 'vertical',
+        excerptNodeTargetId: null,
+        excerptNodeTargetMerge: false,
+        spotlightActiveIds: null,
+        branchIndexById,
+        showMasteryOverlay: false,
+        openNodeContextMenu: openMenu,
+        dataCache: cache,
+      });
+
+      expect(first.every((n) => n.measured?.width === 120 && Array.isArray(n.handles) && n.handles.length > 0)).toBe(true);
+      const prevMap = new Map(first.map((n) => [n.id, n]));
+
+      const second = enrichCanvasNodes({
+        layoutNodes: nodes.map((n) => ({ ...n, width: 120, height: 38 })),
+        rootId: 'root',
+        focusedNodeId: 'b2',
+        selection: ['b2'],
+        agentEnteringIds: new Set(),
+        agentExitingIds: new Set(),
+        agentUpdatedIds: new Set(),
+        isDragging: false,
+        dragNodeId: null,
+        dragSubtreeOffsets: {},
+        dropTargetId: null,
+        dropMode: 'child',
+        dropOrientation: 'vertical',
+        excerptNodeTargetId: null,
+        excerptNodeTargetMerge: false,
+        spotlightActiveIds: null,
+        branchIndexById,
+        showMasteryOverlay: false,
+        openNodeContextMenu: openMenu,
+        dataCache: cache,
+        prevNodesById: prevMap,
+      });
+
+      // Unchanged nodes keep exact object identity; changed selection node still reuses static handles array
+      expect(second[2]).toBe(first[2]);
+      expect(second[1].handles).toBe(first[1].handles);
+      expect(EMPTY_ASSOCIATION_EDGES).toHaveLength(0);
+    });
+
+    it('queries 2D spatial grid in O(1) neighborhood and clamps effectiveRootId (viewRootId) drops to child mode so focused-branch nodes never vanish', () => {
+      const candidates = Array.from({ length: 2000 }, (_, i) => ({
+        id: `n_${i}`,
+        x: (i % 50) * 320,
+        y: Math.floor(i / 50) * 180,
+        width: 120,
+        height: 40,
+      }));
+      const grid = buildDropSpatialGrid(candidates);
+      const nearby = queryDropSpatialGrid(grid, 640 + 60, 360 + 20, 150);
+      expect(nearby.some((c) => c.id === 'n_102')).toBe(true);
+      expect(nearby.length).toBeLessThan(12);
+
+      // Focus branch mode: effectiveRootId = 'b1' (whose parent in document.root is 'root').
+      // Dragging 'b1-2' onto top edge of 'b1' MUST clamp to child of 'b1', NEVER sibling under 'root'!
+      const root = createSampleTree();
+      const moveNodes = vi.fn(() => true);
+      const flowNodes: Node[] = [
+        { id: 'b1', position: { x: 0, y: 100 }, measured: { width: 120, height: 48 }, data: {} },
+        { id: 'b1-1', position: { x: 240, y: 60 }, measured: { width: 120, height: 36 }, data: {} },
+        { id: 'b1-2', position: { x: 240, y: 140 }, measured: { width: 120, height: 36 }, data: {} },
+      ];
+      let dragApi!: ReturnType<typeof useCanvasNodeDrag>;
+
+      function FocusedRootDragHarness() {
+        const prevRef = useRef<string | null>(null);
+        dragApi = useCanvasNodeDrag({
+          root,
+          effectiveRootId: 'b1',
+          selection: ['b1-2'],
+          effectiveLayoutDirection: 'right',
+          getNodes: () => flowNodes,
+          setSelection: vi.fn(),
+          setFocusedNodeId: vi.fn(),
+          moveNodes,
+          prevFocusedNodeIdRef: prevRef,
+        });
+        return null;
+      }
+
+      render(<FocusedRootDragHarness />);
+      act(() => {
+        dragApi.onNodeDragStart({} as React.MouseEvent, flowNodes[2], [flowNodes[2]]);
+      });
+      // Drag 'b1-2' to the extreme top band of 'b1' (y = 82 -> well above b1 center 124)
+      act(() => {
+        dragApi.onNodeDrag(
+          {} as React.MouseEvent,
+          { ...flowNodes[2], position: { x: 0, y: 64 } },
+          [flowNodes[2]],
+        );
+      });
+      expect(dragApi.dropTargetId).toBe('b1');
+      expect(dragApi.dropMode).toBe('child');
+      act(() => {
+        dragApi.onNodeDragStop({} as React.MouseEvent, flowNodes[2], [flowNodes[2]]);
+      });
+      expect(moveNodes).toHaveBeenCalledWith(['b1-2'], 'b1', 2);
+    });
+
+    it('keeps pointer handlers reference-stable across assoc/touch wrapper re-allocations', () => {
+      const root = createSampleTree();
+      const storeApi = {
+        getState: () => ({
+          document: { root },
+          selection: [] as string[],
+          focusedNodeId: null,
+          editingNodeId: null,
+          setSelection: vi.fn(),
+          setFocusedNodeId: vi.fn(),
+          setEditingNodeId: vi.fn(),
+          setEditingNoteNodeId: vi.fn(),
+          addAssociation: vi.fn(),
+          moveNode: vi.fn(),
+        }),
+      } as unknown as Parameters<typeof useCanvasPointerHandlers>[0]['storeApi'];
+
+      const clearAssociationMode = vi.fn();
+      const setSelectedAssociationId = vi.fn();
+      const setEditingAssociationId = vi.fn();
+      const cancelLongPress = vi.fn();
+      const suppressNextNodeClick = vi.fn();
+      const openMobileNodeActions = vi.fn();
+      const openNodeContextMenu = vi.fn();
+      const closeContextMenu = vi.fn();
+      const suppressNodeClickRef = { current: false };
+      const rfMeasuredRef = { current: new Map<string, { width: number; height: number }>() };
+      const prevFocusedRef = { current: null as string | null };
+
+      let latest!: ReturnType<typeof useCanvasPointerHandlers>;
+      function HandlerHarness({ tick }: { tick: number }) {
+        void tick;
+        latest = useCanvasPointerHandlers({
+          root: { ...root },
+          storeApi,
+          assoc: {
+            associatingFromId: null,
+            clearAssociationMode,
+            setSelectedAssociationId,
+            setEditingAssociationId,
+          },
+          touch: {
+            suppressNodeClickRef,
+            cancelLongPress,
+            suppressNextNodeClick,
+            openMobileNodeActions,
+          },
+          isCoarsePointer: false,
+          reciteMode: false,
+          rfMeasuredRef,
+          prevFocusedNodeIdRef: prevFocusedRef,
+          openNodeContextMenu,
+          closeContextMenu,
+        });
+        return null;
+      }
+
+      const { rerender } = render(<HandlerHarness tick={0} />);
+      const firstHandlers = latest;
+      rerender(<HandlerHarness tick={1} />);
+      expect(latest).toBe(firstHandlers);
+      expect(latest.onNodeClick).toBe(firstHandlers.onNodeClick);
+      expect(latest.onConnect).toBe(firstHandlers.onConnect);
+    });
+
+    it('hardens MindMapEmbed and XmindPreview with virtualization, deep-branch auto-collapse, and shad Tooltip', () => {
+      const embedSource = readFileSync(
+        resolve(process.cwd(), 'src/features/mindmap/components/mindmap/MindMapEmbed.tsx'),
+        'utf-8',
+      );
+      expect(embedSource).toContain('onlyRenderVisibleElements');
+      expect(embedSource).toContain('MindMapStoreContext.Provider');
+      expect(embedSource).toContain('MindMapThemeContext.Provider');
+      expect(embedSource).not.toContain('CommonTooltip');
+
+      const deepDocRoot: MindMapNode = {
+        id: 'r',
+        text: 'Root',
+        children: [
+          {
+            id: 'l1',
+            text: 'L1',
+            children: [
+              {
+                id: 'l2',
+                text: 'L2',
+                children: [{ id: 'l3', text: 'L3', children: [] }],
+              },
+            ],
+          },
+        ],
+      };
+      const collapsedPreview = collapseDeepBranchesForEmbedPreview(deepDocRoot, 2);
+      expect(collapsedPreview.children[0].collapsed).toBeFalsy();
+      expect(collapsedPreview.children[0].children[0].collapsed).toBe(true);
+      expect(deepDocRoot.children[0].children[0].collapsed).toBeUndefined();
+
+      // Build > 300 node XMind sheet and verify depth >= 2 branches auto-collapse
+      const xmindRoot: XmindPreviewNode = {
+        id: 'xr',
+        title: 'XRoot',
+        labels: [],
+        children: Array.from({ length: 10 }, (_, b) => ({
+          id: `xb_${b}`,
+          title: `Branch ${b}`,
+          labels: [],
+          children: Array.from({ length: 8 }, (__, s) => ({
+            id: `xs_${b}_${s}`,
+            title: `Sub ${b}-${s}`,
+            labels: [],
+            children: Array.from({ length: 4 }, (___, l) => ({
+              id: `xl_${b}_${s}_${l}`,
+              title: `Leaf ${l}`,
+              labels: [],
+              children: [],
+            })),
+          })),
+        })),
+      };
+      const collapsedSet = buildInitialXmindCollapsedIds({
+        id: 'sheet_big',
+        title: 'Big',
+        root: xmindRoot,
+        nodeCount: 411,
+      });
+      expect(collapsedSet.has('xb_0')).toBe(false);
+      expect(collapsedSet.has('xs_0_0')).toBe(true);
+      const flat = flattenVisibleXmindRows(xmindRoot, collapsedSet);
+      // 1 root + 10 level-1 + 80 collapsed level-2 = 91 visible rows instead of 411!
+      expect(flat).toHaveLength(91);
     });
   });
 });

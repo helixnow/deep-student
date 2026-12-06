@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowRight, Check, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
@@ -7,10 +7,9 @@ import { cn } from '@/utils/cn';
 import {
   acceptMindmapSuggestionBranch,
   rejectMindmapSuggestionBranch,
-} from '@/stores/mindmapSuggestionStore';
-import {
   getMindmapSuggestion,
   subscribeMindmapSuggestions,
+  type MindmapAgentSuggestion,
 } from '@/stores/mindmapSuggestionStore';
 import { useMindMapStore } from '../../store';
 import { computeGhostCanvasProjection, type RenderedNodeBox } from './ghostProjection';
@@ -137,48 +136,29 @@ function extractRenderedPositions(
 }
 
 // ============================================================================
-// 组件实现
+// 仅在存在活跃 AI 建议且非背诵模式时挂载的投影层（无建议时零 document.root / measuredNodeHeights 订阅）
 // ============================================================================
 
-export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps> = ({
-  hostRef,
-}) => {
+const MindMapGhostProposalLayerActive: React.FC<{
+  hostRef: React.RefObject<HTMLElement | null>;
+  mindmapId: string;
+  suggestion: MindmapAgentSuggestion;
+}> = ({ hostRef, mindmapId, suggestion }) => {
   const { t } = useTranslation(['graph_conflict', 'mindmap']);
   const markerUid = useId().replace(/:/g, '');
   const arrowMarkerId = `mm-ghost-arrow-${markerUid}`;
 
-  const mindmapId = useMindMapStore((s) => s.mindmapId);
   const root = useMindMapStore((s) => s.document.root);
   const viewRootId = useMindMapStore((s) => s.viewRootId);
   const layoutId = useMindMapStore((s) => s.layoutId);
   const layoutDirection = useMindMapStore((s) => s.layoutDirection);
   const measuredNodeHeights = useMindMapStore((s) => s.measuredNodeHeights);
-  const reciteMode = useMindMapStore((s) => s.reciteMode);
   const reactFlowGetter = useMindMapStore((s) => s._reactFlowGetter);
 
-  const [suggestionVersion, setSuggestionVersion] = useState(0);
   const [busyBranchId, setBusyBranchId] = useState<string | null>(null);
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
 
-  useEffect(() => {
-    if (!mindmapId) return undefined;
-    return subscribeMindmapSuggestions((changedId) => {
-      if (changedId === mindmapId) {
-        setSuggestionVersion((v) => v + 1);
-      }
-    });
-  }, [mindmapId]);
-
-  const suggestion = useMemo(() => {
-    void suggestionVersion;
-    return mindmapId ? getMindmapSuggestion(mindmapId) : null;
-  }, [mindmapId, suggestionVersion]);
-
   const syncPortalTarget = useCallback(() => {
-    if (!mindmapId || reciteMode || !suggestion) {
-      setPortalTarget((prev) => (prev === null ? prev : null));
-      return;
-    }
     const hostEl = hostRef.current;
     if (!hostEl) {
       setPortalTarget((prev) => (prev === null ? prev : null));
@@ -187,19 +167,15 @@ export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps>
     const vp = hostEl.querySelector('.react-flow__viewport') as HTMLElement | null;
     const next = vp ?? hostEl;
     setPortalTarget((prev) => (prev === next ? prev : next));
-  }, [hostRef, mindmapId, reciteMode, suggestion]);
-
-  useLayoutEffect(() => {
-    syncPortalTarget();
-  }, [syncPortalTarget, reactFlowGetter]);
+  }, [hostRef]);
 
   useEffect(() => {
     syncPortalTarget();
-  }, [syncPortalTarget, reactFlowGetter]);
+  }, [syncPortalTarget, reactFlowGetter, suggestion]);
 
   const handleAcceptBranch = useCallback(
     (branchId: string) => {
-      if (!mindmapId || !suggestion || busyBranchId) return;
+      if (busyBranchId) return;
       setBusyBranchId(branchId);
       void acceptMindmapSuggestionBranch(suggestion.id, mindmapId, branchId)
         .then((result) => {
@@ -226,19 +202,18 @@ export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps>
           setBusyBranchId(null);
         });
     },
-    [mindmapId, suggestion, busyBranchId, t],
+    [mindmapId, suggestion.id, busyBranchId, t],
   );
 
   const handleRejectBranch = useCallback(
     (branchId: string) => {
-      if (!mindmapId || !suggestion || busyBranchId) return;
+      if (busyBranchId) return;
       rejectMindmapSuggestionBranch(suggestion.id, mindmapId, branchId);
     },
-    [mindmapId, suggestion, busyBranchId],
+    [mindmapId, suggestion.id, busyBranchId],
   );
 
   const projection = useMemo(() => {
-    if (!mindmapId || reciteMode || !suggestion) return null;
     const realPositions = extractRenderedPositions(reactFlowGetter);
     return computeGhostCanvasProjection({
       root,
@@ -250,8 +225,6 @@ export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps>
       realRenderedNodePositions: realPositions,
     });
   }, [
-    mindmapId,
-    reciteMode,
     suggestion,
     root,
     viewRootId,
@@ -261,7 +234,7 @@ export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps>
     reactFlowGetter,
   ]);
 
-  if (!mindmapId || reciteMode || !suggestion || !projection) {
+  if (!projection) {
     return null;
   }
 
@@ -504,6 +477,40 @@ export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps>
     hostRef.current;
 
   return resolvedPortalTarget ? createPortal(overlay, resolvedPortalTarget) : overlay;
+};
+
+export const MindMapGhostProposalLayer: React.FC<MindMapGhostProposalLayerProps> = ({
+  hostRef,
+}) => {
+  const mindmapId = useMindMapStore((s) => s.mindmapId);
+  const reciteMode = useMindMapStore((s) => s.reciteMode);
+  const [suggestionVersion, setSuggestionVersion] = useState(0);
+
+  useEffect(() => {
+    if (!mindmapId) return undefined;
+    return subscribeMindmapSuggestions((changedId) => {
+      if (changedId === mindmapId) {
+        setSuggestionVersion((v) => v + 1);
+      }
+    });
+  }, [mindmapId]);
+
+  const suggestion = useMemo(() => {
+    void suggestionVersion;
+    return mindmapId ? getMindmapSuggestion(mindmapId) : null;
+  }, [mindmapId, suggestionVersion]);
+
+  if (!mindmapId || reciteMode || !suggestion) {
+    return null;
+  }
+
+  return (
+    <MindMapGhostProposalLayerActive
+      hostRef={hostRef}
+      mindmapId={mindmapId}
+      suggestion={suggestion}
+    />
+  );
 };
 
 export default MindMapGhostProposalLayer;

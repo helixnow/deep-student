@@ -343,4 +343,46 @@ describe('CanvasContextMenu upgrades', () => {
     expect(escMenu.defaultPrevented).toBe(true);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('registers zero store listeners while closed and batches multi-select style updates via updateNodesBatch', () => {
+    const store = createMindMapStore();
+    const rootId = store.getState().document.root.id;
+    const n1 = store.getState().addNode(rootId)!;
+    const n2 = store.getState().addNode(rootId)!;
+    store.setState({ selection: [n1, n2], focusedNodeId: n1 });
+
+    const subscribeSpy = vi.spyOn(store, 'subscribe');
+    const batchSpy = vi.spyOn(store.getState(), 'updateNodesBatch');
+
+    const { rerender } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <CanvasContextMenu
+            isOpen={false}
+            position={{ x: 0, y: 0 }}
+            nodeId={null}
+            onClose={vi.fn()}
+          />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+
+    expect(subscribeSpy).not.toHaveBeenCalled();
+
+    rerender(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <CanvasContextMenu
+            isOpen={true}
+            position={{ x: 80, y: 80 }}
+            nodeId={n1}
+            onClose={vi.fn()}
+          />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByTitle('contextMenu.bold'));
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+  });
 });

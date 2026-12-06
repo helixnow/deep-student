@@ -138,13 +138,10 @@
   }
 }
 
-/* --- Spotlight 分支演示模式淡化 --- */
+/* --- Spotlight 分支演示模式淡化（仅动合成层 opacity，禁 filter 防离屏纹理爆炸） --- */
 .mindmap-container .react-flow__node.mm-spotlight-dimmed {
   opacity: 0.2;
-  filter: saturate(0.4);
-  transition:
-    opacity 0.24s ease,
-    filter 0.24s ease;
+  transition: opacity 0.24s ease;
 }
 
 .mindmap-container .react-flow__edge.mm-spotlight-dimmed {

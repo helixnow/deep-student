@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence } from 'framer-motion';
 import {
@@ -199,32 +199,87 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
     const searchFilterMode = useMindMapStore((state) => state.searchFilterMode);
     const setSearchFilterMode = useMindMapStore((state) => state.setSearchFilterMode);
 
+    const [localQuery, setLocalQuery] = useState(searchInput);
     const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
     const [searchWholeWord, setSearchWholeWord] = useState(false);
     const imeGuard = useImeCompositionGuard();
+    const isImeComposingRef = useRef(false);
+    const debounceTimerRef = useRef<number | null>(null);
+    const pendingSearchRef = useRef<{
+      query: string;
+      caseSensitive: boolean;
+      wholeWord: boolean;
+    } | null>(null);
 
-    const runSearch = useCallback(
+    const cancelPendingSearch = useCallback(() => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingSearchRef.current = null;
+    }, []);
+
+    useEffect(() => {
+      setLocalQuery(searchInput);
+    }, [searchInput]);
+
+    useEffect(() => {
+      if (!showSearch) {
+        isImeComposingRef.current = false;
+        cancelPendingSearch();
+      }
+    }, [cancelPendingSearch, showSearch]);
+
+    useEffect(() => () => cancelPendingSearch(), [cancelPendingSearch]);
+
+    const flushSearchNow = useCallback(
       (query: string, caseSensitive: boolean, wholeWord: boolean) => {
+        cancelPendingSearch();
         searchFn(query, { caseSensitive, wholeWord });
       },
-      [searchFn],
+      [cancelPendingSearch, searchFn],
+    );
+
+    const scheduleSearch = useCallback(
+      (query: string, caseSensitive: boolean, wholeWord: boolean) => {
+        if (!query.trim()) {
+          flushSearchNow(query, caseSensitive, wholeWord);
+          return;
+        }
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+        }
+        pendingSearchRef.current = { query, caseSensitive, wholeWord };
+        debounceTimerRef.current = window.setTimeout(() => {
+          debounceTimerRef.current = null;
+          const pending = pendingSearchRef.current;
+          pendingSearchRef.current = null;
+          if (pending) {
+            searchFn(pending.query, {
+              caseSensitive: pending.caseSensitive,
+              wholeWord: pending.wholeWord,
+            });
+          }
+        }, 120);
+      },
+      [flushSearchNow, searchFn],
     );
 
     const toggleSearchCaseSensitive = useCallback(() => {
       setSearchCaseSensitive((prev) => {
         const next = !prev;
-        runSearch(searchInput, next, searchWholeWord);
+        flushSearchNow(localQuery, next, searchWholeWord);
         return next;
       });
-    }, [runSearch, searchInput, searchWholeWord]);
+    }, [flushSearchNow, localQuery, searchWholeWord]);
 
     const toggleSearchWholeWord = useCallback(() => {
       setSearchWholeWord((prev) => {
         const next = !prev;
-        runSearch(searchInput, searchCaseSensitive, next);
+        flushSearchNow(localQuery, searchCaseSensitive, next);
         return next;
       });
-    }, [runSearch, searchCaseSensitive, searchInput]);
+    }, [flushSearchNow, localQuery, searchCaseSensitive]);
 
     if (!showSearch) return null;
 
@@ -239,12 +294,32 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                 type="search"
                 className="mm-search-input"
                 placeholder={t('mindmap:toolbar.searchPlaceholder')}
-                value={searchInput}
-                onCompositionStart={imeGuard.onCompositionStart}
-                onCompositionEnd={imeGuard.onCompositionEnd}
+                value={localQuery}
+                onCompositionStart={() => {
+                  isImeComposingRef.current = true;
+                  cancelPendingSearch();
+                  imeGuard.onCompositionStart();
+                }}
+                onCompositionEnd={(e) => {
+                  isImeComposingRef.current = false;
+                  imeGuard.onCompositionEnd();
+                  const committedValue = e.currentTarget.value;
+                  setLocalQuery(committedValue);
+                  onSearchInputChange(committedValue);
+                  scheduleSearch(committedValue, searchCaseSensitive, searchWholeWord);
+                }}
                 onChange={(e) => {
-                  onSearchInputChange(e.target.value);
-                  runSearch(e.target.value, searchCaseSensitive, searchWholeWord);
+                  const nextValue = e.target.value;
+                  setLocalQuery(nextValue);
+                  onSearchInputChange(nextValue);
+                  const nativeComposing = Boolean(
+                    (e.nativeEvent as InputEvent | undefined)?.isComposing,
+                  );
+                  if (nativeComposing || isImeComposingRef.current) {
+                    cancelPendingSearch();
+                    return;
+                  }
+                  scheduleSearch(nextValue, searchCaseSensitive, searchWholeWord);
                 }}
                 onKeyDown={(e) => {
                   if (imeGuard.isComposingKeyEvent(e)) {
@@ -253,11 +328,20 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                   if (e.key === 'Escape') {
                     e.preventDefault();
                     e.stopPropagation();
+                    cancelPendingSearch();
                     onCloseSearch();
                     return;
                   }
                   if (e.key === 'Enter') {
                     e.preventDefault();
+                    const hadPending = pendingSearchRef.current !== null;
+                    if (hadPending) {
+                      flushSearchNow(localQuery, searchCaseSensitive, searchWholeWord);
+                      if (e.shiftKey) {
+                        prevSearchResult();
+                      }
+                      return;
+                    }
                     if (e.shiftKey) {
                       prevSearchResult();
                     } else {
@@ -320,7 +404,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                 </Tooltip>
               </div>
 
-              {searchInput.trim() && (
+              {localQuery.trim() && (
                 <div
                   className="mm-search-mode"
                   role="group"
@@ -370,7 +454,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                 </div>
               )}
 
-              {searchInput.trim() && searchResults.length === 0 && (
+              {localQuery.trim() && searchResults.length === 0 && (
                 <span
                   className="text-xs text-[var(--mm-text-muted)] whitespace-nowrap"
                   aria-live="polite"
